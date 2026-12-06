@@ -21,6 +21,8 @@ pub(crate) fn request_frame(app: &mut App) {
 }
 
 pub(crate) fn frame(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, EngineError>> {
+    app.text_runtime.begin_frame();
+    app.text_runtime.plan_atlas_frame_boundary();
     if let Some(error) = app
         .window_set
         .windows

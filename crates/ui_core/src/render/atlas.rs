@@ -29,6 +29,109 @@ pub(crate) fn texel_bytes(kind: AtlasKind) -> u32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AtlasLayerCopy {
+    pub content: u64,
+}
+
+#[derive(Default)]
+struct WindowAtlasKind {
+    spec: Option<AtlasArraySpec>,
+    layers: Vec<Option<AtlasLayerCopy>>,
+}
+
+impl WindowAtlasKind {
+    fn set_spec(&mut self, spec: AtlasArraySpec) {
+        if self.spec == Some(spec) {
+            return;
+        }
+        self.spec = Some(spec);
+        self.layers.clear();
+    }
+
+    fn clear(&mut self) {
+        self.spec = None;
+        self.layers.clear();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WindowAtlasPages {
+    kinds: [WindowAtlasKind; 3],
+}
+
+impl WindowAtlasPages {
+    fn kind(&self, kind: AtlasKind) -> &WindowAtlasKind {
+        &self.kinds[kind.index() as usize]
+    }
+
+    fn kind_mut(&mut self, kind: AtlasKind) -> &mut WindowAtlasKind {
+        &mut self.kinds[kind.index() as usize]
+    }
+
+    pub(crate) fn spec(&self, kind: AtlasKind) -> Option<AtlasArraySpec> {
+        self.kind(kind).spec
+    }
+
+    pub(crate) fn matches(&self, kind: AtlasKind, spec: AtlasArraySpec) -> bool {
+        self.kind(kind).spec == Some(spec)
+    }
+
+    pub(crate) fn set_spec(&mut self, kind: AtlasKind, spec: AtlasArraySpec) {
+        if !self.matches(kind, spec) {
+            let old_layers = self.kind(kind).layers.len();
+            for layer in (spec.layers as usize..old_layers).rev() {
+                self.remove_layer(kind, u16::try_from(layer).unwrap_or(u16::MAX));
+            }
+        }
+        self.kind_mut(kind).set_spec(spec);
+    }
+
+    pub(crate) fn layer(&self, kind: AtlasKind, layer: u16) -> Option<AtlasLayerCopy> {
+        self.kind(kind)
+            .layers
+            .get(usize::from(layer))
+            .copied()
+            .flatten()
+    }
+
+    pub(crate) fn layer_content(&self, kind: AtlasKind, layer: u16) -> Option<u64> {
+        self.layer(kind, layer).map(|copy| copy.content)
+    }
+
+    pub(crate) fn request_layer(&self, kind: AtlasKind, layer: u16, content: u64) -> bool {
+        self.layer_content(kind, layer) != Some(content)
+    }
+
+    pub(crate) fn note_layer_uploaded(&mut self, kind: AtlasKind, layer: u16, content: u64) {
+        let slot = &mut self.kind_mut(kind).layers;
+        let index = usize::from(layer);
+        if slot.len() <= index {
+            slot.resize(index + 1, None);
+        }
+        slot[index] = Some(AtlasLayerCopy { content });
+    }
+
+    pub(crate) fn remove_layer(&mut self, kind: AtlasKind, layer: u16) {
+        if let Some(slot) = self.kind_mut(kind).layers.get_mut(usize::from(layer)) {
+            *slot = None;
+        }
+    }
+
+    pub(crate) fn clear(&mut self, kind: AtlasKind) {
+        self.kind_mut(kind).clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uploaded_layers(&self, kind: AtlasKind) -> usize {
+        self.kind(kind)
+            .layers
+            .iter()
+            .filter(|layer| layer.is_some())
+            .count()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct AtlasRebuilt {
     pub glyph: bool,
@@ -648,7 +751,7 @@ fn touches(a: DeviceRect, b: DeviceRect) -> bool {
 mod tests {
     use super::{
         ATLAS_PAGE_STEPS, AtlasAllocator, DirtyRects, ImageAtlasPager, MAX_ATLAS_PAGE,
-        MIN_ATLAS_PAGE, RectChunk, pack_rects,
+        MIN_ATLAS_PAGE, RectChunk, WindowAtlasPages, pack_rects,
     };
     use crate::{
         math::{DeviceRect, dp},
@@ -1415,5 +1518,56 @@ mod tests {
             !page_sized.covers_page(128),
             "64² 的矩形不覆盖 128² 页（按页尺寸判定，不是只看哨兵）"
         );
+    }
+
+    fn spec(page: u32, layers: u32) -> crate::render::AtlasArraySpec {
+        crate::render::AtlasArraySpec { page, layers }
+    }
+
+    #[test]
+    fn per_window_atlas_pages_track_independent_content_versions() {
+        let mut first = WindowAtlasPages::default();
+        let mut second = WindowAtlasPages::default();
+        let target = spec(512, 2);
+        first.set_spec(AtlasKind::Glyph, target);
+        second.set_spec(AtlasKind::Glyph, target);
+        assert!(first.matches(AtlasKind::Glyph, target));
+        assert!(second.matches(AtlasKind::Glyph, target));
+        assert!(
+            first.request_layer(AtlasKind::Glyph, 0, 7),
+            "未上传的 layer 必须请求上传"
+        );
+        first.note_layer_uploaded(AtlasKind::Glyph, 0, 7);
+        assert!(!first.request_layer(AtlasKind::Glyph, 0, 7));
+        assert!(first.request_layer(AtlasKind::Glyph, 0, 8));
+        assert!(
+            second.request_layer(AtlasKind::Glyph, 0, 7),
+            "另一个窗口必须维护自己的 GPU 副本版本"
+        );
+        assert_eq!(first.uploaded_layers(AtlasKind::Glyph), 1);
+        assert_eq!(second.uploaded_layers(AtlasKind::Glyph), 0);
+    }
+
+    #[test]
+    fn per_window_atlas_pages_support_add_remove_and_resize() {
+        let mut pages = WindowAtlasPages::default();
+        let small = spec(512, 1);
+        pages.set_spec(AtlasKind::ColorGlyph, small);
+        pages.note_layer_uploaded(AtlasKind::ColorGlyph, 0, 3);
+        assert_eq!(pages.layer_content(AtlasKind::ColorGlyph, 0), Some(3));
+        pages.remove_layer(AtlasKind::ColorGlyph, 0);
+        assert!(
+            pages.request_layer(AtlasKind::ColorGlyph, 0, 3),
+            "删除后必须重传"
+        );
+        pages.note_layer_uploaded(AtlasKind::ColorGlyph, 0, 4);
+        let large = spec(1024, 1);
+        pages.set_spec(AtlasKind::ColorGlyph, large);
+        assert!(pages.matches(AtlasKind::ColorGlyph, large));
+        assert!(
+            pages.request_layer(AtlasKind::ColorGlyph, 0, 4),
+            "尺寸变化必须使旧 GPU 副本失效"
+        );
+        assert_eq!(pages.uploaded_layers(AtlasKind::ColorGlyph), 0);
     }
 }

@@ -299,12 +299,7 @@ pub struct Window {
     resource_worker: Option<resources::ResourceReceiver>,
     resource_error: Option<EngineError>,
     presentation: VecDeque<FramePresentation>,
-    glyph_array: Option<crate::render::AtlasArraySpec>,
-    glyph_layers_received: [bool; MAX_GLYPH_PAGES as usize],
-    color_glyph_array: Option<crate::render::AtlasArraySpec>,
-    color_glyph_layers_received: [bool; MAX_GLYPH_PAGES as usize],
-    image_page_received: Option<crate::render::AtlasArraySpec>,
-    image_layers_received: [bool; MAX_IMAGE_PAGES as usize],
+    gpu_atlas: crate::render::atlas::WindowAtlasPages,
     image_drawable_layers: u32,
     #[cfg(test)]
     atlas_participating_override: Option<bool>,
@@ -408,12 +403,7 @@ impl Window {
             resource_worker: None,
             resource_error: None,
             presentation: VecDeque::with_capacity(FRAME_PRESENTATION_HISTORY),
-            glyph_array: None,
-            glyph_layers_received: [false; MAX_GLYPH_PAGES as usize],
-            color_glyph_array: None,
-            color_glyph_layers_received: [false; MAX_GLYPH_PAGES as usize],
-            image_page_received: None,
-            image_layers_received: [false; MAX_IMAGE_PAGES as usize],
+            gpu_atlas: crate::render::atlas::WindowAtlasPages::default(),
             image_drawable_layers: u32::MAX,
             #[cfg(test)]
             atlas_participating_override: None,
@@ -1012,15 +1002,24 @@ impl Window {
     pub(crate) fn color_glyph_layer_received(&self, layer: u16) -> bool {
         surface::glyph_layer_received(self, AtlasKind::ColorGlyph, layer)
     }
-    pub(crate) fn mark_glyph_layer_received(&mut self, kind: AtlasKind, layer: u16) {
-        surface::mark_glyph_layer_received(self, kind, layer)
+    pub(crate) fn glyph_layer_needs_upload(
+        &self,
+        kind: AtlasKind,
+        layer: u16,
+        content: u64,
+    ) -> bool {
+        surface::glyph_layer_needs_upload(self, kind, layer, content)
+    }
+
+    pub(crate) fn mark_glyph_layer_content(&mut self, kind: AtlasKind, layer: u16, content: u64) {
+        surface::mark_glyph_layer_content(self, kind, layer, content)
     }
     #[cfg(test)]
     pub(crate) fn image_page_received(&self) -> bool {
         surface::image_page_received(self)
     }
     pub(crate) fn image_array_spec(&self) -> Option<crate::render::AtlasArraySpec> {
-        self.image_page_received
+        surface::image_array_spec(self)
     }
     pub(crate) fn image_layer_received(&self, layer: u16) -> bool {
         surface::image_layer_received(self, layer)

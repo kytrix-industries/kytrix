@@ -29,6 +29,10 @@ pub(crate) struct TextRuntime {
     pub image_array_established: Option<crate::render::AtlasArraySpec>,
     pub image_growth_deferrals: u32,
     pub packed: Vec<u8>,
+    pub frame_serial: u64,
+    pub atlas_boundary: crate::text::atlas::AtlasFrameBoundaryPlan,
+    #[cfg(test)]
+    pub in_screen_pages: ahash::HashMap<WindowId, Vec<crate::text::atlas::GlyphPageRef>>,
     #[cfg(feature = "perf-probe")]
     pub atlas_epoch_bumps_seen: u32,
 }
@@ -53,9 +57,37 @@ impl TextRuntime {
             image_array_established: None,
             image_growth_deferrals: 0,
             packed: Vec::new(),
+            frame_serial: 0,
+            atlas_boundary: crate::text::atlas::AtlasFrameBoundaryPlan::default(),
+            #[cfg(test)]
+            in_screen_pages: ahash::HashMap::default(),
             #[cfg(feature = "perf-probe")]
             atlas_epoch_bumps_seen: 0,
         }
+    }
+
+    pub(crate) fn begin_frame(&mut self) {
+        let frame = self.frame_serial.wrapping_add(1);
+        self.frame_serial = frame;
+        self.glyph_atlas.begin_frame(frame);
+    }
+
+    pub(crate) fn plan_atlas_frame_boundary(&mut self) {
+        self.atlas_boundary = self.glyph_atlas.plan_frame_boundary();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_in_screen_pages(
+        &mut self,
+        window: WindowId,
+        pages: Vec<crate::text::atlas::GlyphPageRef>,
+    ) {
+        self.in_screen_pages.insert(window, pages);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_in_screen_pages(&mut self, window: WindowId) {
+        self.in_screen_pages.remove(&window);
     }
 }
 
@@ -149,12 +181,18 @@ fn upload_glyph_atlas(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
     };
     buffers.resize_with(usize::from(layers), Vec::new);
     let mut dirty: Vec<crate::render::DirtyRects> = Vec::with_capacity(usize::from(layers));
+    let mut content_epochs: Vec<u64> = Vec::with_capacity(usize::from(layers));
     for layer in 0..layers {
         let rects = if kind == AtlasKind::ColorGlyph {
             glyph_atlas.take_color_page_dirty(layer).unwrap_or_default()
         } else {
             glyph_atlas.take_page_dirty(layer).unwrap_or_default()
         };
+        content_epochs.push(
+            glyph_atlas
+                .device_page(kind, layer)
+                .map_or(0, |page| page.content_epoch),
+        );
         let buffer = &mut buffers[usize::from(layer)];
         if buffer.len() != len {
             buffer.clear();
@@ -188,11 +226,8 @@ fn upload_glyph_atlas(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
         } else {
             (0..layers)
                 .filter(|layer| {
-                    !if kind == AtlasKind::ColorGlyph {
-                        window.color_glyph_layer_received(*layer)
-                    } else {
-                        window.glyph_layer_received(*layer)
-                    }
+                    let content = content_epochs[usize::from(*layer)];
+                    window.glyph_layer_needs_upload(kind, *layer, content)
                 })
                 .collect()
         };
@@ -216,11 +251,15 @@ fn upload_glyph_atlas(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
                 enqueued.push(*layer);
             }
             if enqueued.len() == missing.len() {
+                window.mark_atlas_page_received(kind, target);
                 for layer in enqueued {
-                    window.mark_glyph_layer_received(kind, layer);
+                    window.mark_glyph_layer_content(
+                        kind,
+                        layer,
+                        content_epochs[usize::from(layer)],
+                    );
                     window.clear_atlas_rects(kind, layer);
                 }
-                window.mark_atlas_page_received(kind, target);
             }
             continue;
         }
@@ -246,6 +285,11 @@ fn upload_glyph_atlas(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
                     &buffers[usize::from(layer)],
                     full_rects.clone(),
                 ) {
+                    window.mark_glyph_layer_content(
+                        kind,
+                        layer,
+                        content_epochs[usize::from(layer)],
+                    );
                     window.clear_atlas_rects(kind, layer);
                 }
                 continue;
@@ -260,6 +304,7 @@ fn upload_glyph_atlas(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
             );
             let rects = window.atlas_rects(kind, layer).clone();
             if window.queue_atlas_upload(kind, layer, target, &buf, rects) {
+                window.mark_glyph_layer_content(kind, layer, content_epochs[usize::from(layer)]);
                 window.clear_atlas_rects(kind, layer);
             }
             *packed = buf;
@@ -395,10 +440,10 @@ pub(crate) fn upload_image_page(app: &mut App) {
                     enqueued.push(layer);
                 }
                 if enqueued.len() == page_count {
+                    window.mark_atlas_page_received(AtlasKind::Image, target);
                     for layer in enqueued {
                         window.mark_image_layer_received(layer);
                     }
-                    window.mark_atlas_page_received(AtlasKind::Image, target);
                     window.clear_all_atlas_rects(AtlasKind::Image);
                     window.set_image_drawable_layers(target.layers);
                     advanced = true;
@@ -487,11 +532,11 @@ pub(crate) fn upload_image_page(app: &mut App) {
                         .count()
                 };
                 if enqueued.len() == needed {
+                    window.mark_atlas_page_received(AtlasKind::Image, target);
                     for layer in enqueued {
                         window.mark_image_layer_received(layer);
                         window.clear_atlas_rects(AtlasKind::Image, layer);
                     }
-                    window.mark_atlas_page_received(AtlasKind::Image, target);
                     if array_missing {
                         window.clear_all_atlas_rects(AtlasKind::Image);
                     }
@@ -1315,6 +1360,31 @@ mod tests {
             .build(w.tree_mut(), root)
             .expect("挂载成功");
         (rt, app, window, node)
+    }
+
+    #[test]
+    fn atlas_frame_boundary_hook_records_pages_and_advances_frame_serial() {
+        let (_rt, mut app) = new_app();
+        let window = app.create_window(WindowOptions::default());
+        let page = crate::text::atlas::GlyphPageRef {
+            atlas: AtlasKind::Glyph,
+            page: 0,
+            epoch: 1,
+        };
+        app.text_runtime.record_in_screen_pages(window, vec![page]);
+        assert_eq!(
+            app.text_runtime
+                .in_screen_pages
+                .get(&window)
+                .map(Vec::as_slice),
+            Some(&[page][..])
+        );
+        let serial = app.text_runtime.frame_serial;
+        let _ = app.frame(window);
+        assert_eq!(app.text_runtime.frame_serial, serial + 1);
+        assert_eq!(app.text_runtime.atlas_boundary.frame, serial + 1);
+        app.text_runtime.clear_in_screen_pages(window);
+        assert!(!app.text_runtime.in_screen_pages.contains_key(&window));
     }
 
     fn frame_text(app: &mut App, window: WindowId) -> crate::text::TextLayoutReport {
