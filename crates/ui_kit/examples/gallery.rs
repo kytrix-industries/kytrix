@@ -6808,6 +6808,13 @@ impl RealPixelAcceptance {
                     "escape-level2",
                     format_smolstr!("第二次 Esc 关闭根菜单，实际 stack={after_second}"),
                 );
+                let focus = app.focus(self.window);
+                report.note(format_smolstr!(
+                    "Esc 关闭后焦点还原到触发按钮 {:?}（焦点环 visible={}，键盘模态的合法视觉）；残影比较前清除焦点，使比较只针对关闭后的像素残留",
+                    focus.node,
+                    focus.visible
+                ));
+                let _ = app.set_focus(self.window, None);
                 report.interact_step = 3;
                 report.interact_at = Some(now);
             }
@@ -7111,6 +7118,13 @@ impl RealPixelAcceptance {
                     "scroll-close-call",
                     format_smolstr!("滚动还原并关闭通用弹层 -> {closed}"),
                 );
+                let focus = app.focus(self.window);
+                report.note(format_smolstr!(
+                    "滚动弹层关闭后焦点还原到 {:?}（焦点环 visible={}，键盘模态的合法视觉）；残影比较前清除焦点，使比较只针对滚动还原后的像素残留",
+                    focus.node,
+                    focus.visible
+                ));
+                let _ = app.set_focus(self.window, None);
                 report.interact_step = 1;
                 report.interact_at = Some(now);
             }

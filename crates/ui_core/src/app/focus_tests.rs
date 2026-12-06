@@ -720,6 +720,65 @@ fn popup_close_from_mouse_keeps_hidden() {
 }
 
 #[test]
+fn escape_closing_an_auto_popup_restores_the_opener_ring() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    click(&mut app, window, LogicalPoint::new(px(40.0), px(30.0)));
+    assert_eq!(app.focus(window).node, Some(trigger));
+    assert!(!visible(&app, window), "鼠标聚焦不画环");
+    let mut spec = PopupSpec::new(Anchor::Node { node: trigger }, PlacementSpec::default());
+    spec.focus = FocusPolicy::Take {
+        restore: RestoreFocus::Opener,
+    };
+    spec.opener = Some(trigger);
+    spec.animation = PopupAnimation::None;
+    let slot = Rc::new(Cell::new(None));
+    let authored = slot.clone();
+    let id = app
+        .open_popup(
+            window,
+            spec,
+            move |app, window, content| {
+                let button = NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(px(0.0), px(0.0), px(120.0), px(40.0)))
+                    .on_click(Action::custom("focus.test.escape.popup"))
+                    .focus(FocusBehavior::Tab)
+                    .build(app.window_mut(window).expect("window").tree_mut(), content)?;
+                authored.set(Some(button));
+                Ok(())
+            },
+            None,
+        )
+        .expect("popup");
+    frame(&mut app, window);
+    let popup_button = slot.get().expect("popup button");
+    assert_eq!(app.focus(window).node, Some(popup_button), "弹层接管焦点");
+
+    press_key(&mut app, window, KeyCode::Escape, Modifiers::empty());
+
+    assert!(app.popup_rect(id).is_none(), "Esc 必须关闭 Auto 弹层");
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "关闭后焦点必须还原到 opener"
+    );
+    assert!(visible(&app, window), "Esc 键盘事件后还原的焦点环必须可见");
+    frame(&mut app, window);
+    let rings = ring_quads(&app, window);
+    assert!(
+        rings.iter().any(|(node, _)| *node == trigger),
+        "关闭后必须画出 opener 的焦点环：{rings:?}"
+    );
+}
+
+#[test]
 fn modal_scope_blocks_outside_focus_and_the_background_is_not_focusable() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
@@ -1160,6 +1219,45 @@ fn focus_change_paints_old_and_new_ring_hosts() {
     assert!(
         damage_covers(&app, window, second_screen),
         "新环外扩区必须进 damage"
+    );
+}
+
+#[test]
+fn clearing_focus_repaints_the_old_ring_host_and_erases_the_ring() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let button = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(button)));
+    frame(&mut app, window);
+    assert!(
+        ring_quads(&app, window)
+            .iter()
+            .any(|(node, _)| *node == button),
+        "前置：聚焦帧必须画出焦点环"
+    );
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .clear_all_dirty_for_test();
+
+    assert!(app.set_focus(window, None));
+
+    assert_eq!(app.focus(window).node, None, "清空焦点后不得有焦点目标");
+    assert!(
+        dirty(&app, window, button).contains(DirtyFlags::PAINT),
+        "清空焦点必须重画旧环宿主（擦掉旧环）"
+    );
+    frame(&mut app, window);
+    assert!(
+        ring_quads(&app, window).is_empty(),
+        "清空焦点后的帧不得残留焦点环：{:?}",
+        ring_quads(&app, window)
     );
 }
 
