@@ -281,6 +281,7 @@ impl WaylandState {
             data_device_manager,
             queue_handle.clone(),
         );
+        let cursor = CursorManager::new(cursor_shape_manager, shm, connection.clone());
         let mut state = Self {
             windows: Vec::new(),
             active: 0,
@@ -299,7 +300,7 @@ impl WaylandState {
             pointer: None,
             _data_device: data_device,
             text_input,
-            cursor: CursorManager::new(cursor_shape_manager, shm),
+            cursor,
             text_input_route: TextInputRoute::default(),
             outputs: Vec::with_capacity(2),
             clipboard,
