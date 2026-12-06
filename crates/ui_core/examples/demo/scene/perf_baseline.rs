@@ -36,6 +36,10 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_TIMEOUT: Duration = Duration::from_millis(700);
 const TEXT_LOAD_INTERVAL: Duration = Duration::from_millis(100);
 const TEXT_LOAD_CHUNK: &str = "行情更新，价格波动";
+const TEXT_DIGITS_CHUNK: &str =
+    "12345678901234567890 98765432109876543210 31415926535897932384626433832795";
+const TEXT_EDIT10K_LINES: usize = 10_000;
+const TEXT_EDIT10K_LINE: &str = "第{index}行行情数据价格波动测试文本";
 #[cfg(not(test))]
 const DRAIN_LIMIT: Duration = Duration::from_millis(500);
 #[cfg(test)]
@@ -64,11 +68,19 @@ const SOURCE_CLIP_LIMIT_HITS: &str = "FramePayload::clip_limit_hits(): clip tabl
 const SOURCE_CLIP_LIMIT_DROPPED: &str = "FramePayload::clip_limit_dropped(): original clip table entries truncated when the rebuilt table exceeds MAX_CLIP_ENTRIES";
 const SOURCE_EXPAND_MS: &str = "render-thread RenderRequest::expand compose cost incl. clip-table rebuild/limit enforcement; timed on the render thread and carried via FramePayload/RenderStats.expand_ns (not a UI-thread segment, not part of submit_ns)";
 const SOURCE_UPLOAD_BYTES: &str = "perf-probe FrameProfile.instance_bytes_uploaded/glyph_run_bytes_uploaded/glyph_quad_bytes_uploaded/geometry_uploaded_bytes for the presented frame";
+const SOURCE_TEXT_PASS_MS: &str =
+    "perf-probe FrameProfile.text_ns (text pass total) for the presented frame";
+const SOURCE_TEXT_FANOUT_MS: &str = "perf-probe FrameProfile.text_fanout_ns";
+const SOURCE_TEXT_SHAPE_MS: &str = "perf-probe FrameProfile.text_shape_ns";
+const SOURCE_TEXT_REGEN_MS: &str = "perf-probe FrameProfile.text_regen_ns";
+const SOURCE_TEXT_UPLOAD_MS: &str = "perf-probe FrameProfile.text_upload_ns";
+const SOURCE_TEXT_COUNTS: &str = "perf-probe FrameProfile.text_shaped/text_laid/text_reused/text_rasterized/text_stale counters for the presented frame";
 const SCHEMA_NOTES: &[&str] = &[
     "schema_version stays 1: M2 metric blocks are additive optional fields, so M0/M1 readers that ignore unknown fields keep working",
     "M2 blocks per load scenario: batches, drawn_runs, drawn_quads, instances, clip_limit_hits, clip_limit_dropped, expand_ms, instance_bytes_uploaded, glyph_run_bytes_uploaded, glyph_quad_bytes_uploaded, geometry_uploaded_bytes",
     "every metric block is an object with p50/p95/p99/max over the measurement window; *_ms values are milliseconds, *_bytes values are bytes, expand_ms is render-thread RenderRequest::expand timing carried via FramePayload/RenderStats.expand_ns (not a UI-thread segment)",
     "static/idle stay cadence-free (null cadence blocks) while draw/batch/upload blocks remain available for static frames when present",
+    "text blocks are additive: text_pass_ms/text_fanout_ms/text_shape_ms/text_regen_ms/text_upload_ms plus text_shaped/laid/reused/rasterized/stale counters; --text-load selects cjk/digits/edit10k/scroll load for the text scenario",
 ];
 const PRESENTED_SOURCE: &str = "presented_at";
 const COMPLETED_SOURCE: &str = "completed_at_fallback";
@@ -132,6 +144,39 @@ impl ScenarioSelection {
     fn measures_startup(self) -> bool {
         matches!(self, Self::Startup | Self::All)
     }
+
+    fn includes_text(self) -> bool {
+        matches!(self, Self::Text | Self::All)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextLoad {
+    Cjk,
+    Digits,
+    Edit10k,
+    Scroll,
+}
+
+impl TextLoad {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "cjk" => Ok(Self::Cjk),
+            "digits" => Ok(Self::Digits),
+            "edit10k" => Ok(Self::Edit10k),
+            "scroll" => Ok(Self::Scroll),
+            other => Err(format!("未知文本负载：{other}")),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cjk => "cjk",
+            Self::Digits => "digits",
+            Self::Edit10k => "edit10k",
+            Self::Scroll => "scroll",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +200,7 @@ pub(crate) struct Options {
     warmup_s: f64,
     duration_s: f64,
     refresh_hz: u32,
+    text_load: TextLoad,
     out: PathBuf,
 }
 
@@ -178,7 +224,7 @@ pub(crate) fn options_from_args() -> Option<Options> {
         Err(message) => {
             eprintln!("demo --perf-baseline: {message}");
             eprintln!(
-                "用法：--perf-baseline --scenario <static|text|animation|scroll|idle|startup|all> --warmup-s <秒> --duration-s <秒> --refresh-hz <Hz> --out <路径>"
+                "用法：--perf-baseline --scenario <static|text|animation|scroll|idle|startup|all> [--text-load <cjk|digits|edit10k|scroll>] --warmup-s <秒> --duration-s <秒> --refresh-hz <Hz> --out <路径>"
             );
             std::process::exit(2);
         }
@@ -193,6 +239,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
     let mut warmup_s = DEFAULT_WARMUP_S;
     let mut duration_s = DEFAULT_DURATION_S;
     let mut refresh_hz = DEFAULT_REFRESH_HZ;
+    let mut text_load = TextLoad::Cjk;
     let mut out: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
@@ -215,6 +262,10 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
                 refresh_hz = value_of(args, index, argument)?
                     .parse::<u32>()
                     .map_err(|_| format!("{argument} 不是合法的刷新率"))?;
+                index += 2;
+            }
+            "--text-load" => {
+                text_load = TextLoad::parse(value_of(args, index, argument)?)?;
                 index += 2;
             }
             "--out" => {
@@ -241,6 +292,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
         warmup_s,
         duration_s,
         refresh_hz,
+        text_load,
         out,
     }))
 }
@@ -268,6 +320,7 @@ struct BaselineReport {
     measured_refresh_hz: Option<f64>,
     warnings: Vec<String>,
     scenario: &'static str,
+    text_load: Option<&'static str>,
     window: WindowJson,
     scenarios: ScenariosReport,
     sources: SourcesJson,
@@ -293,6 +346,12 @@ struct SourcesJson {
     clip_limit_dropped: &'static str,
     expand_ms: &'static str,
     upload_bytes: &'static str,
+    text_pass_ms: &'static str,
+    text_fanout_ms: &'static str,
+    text_shape_ms: &'static str,
+    text_regen_ms: &'static str,
+    text_upload_ms: &'static str,
+    text_counts: &'static str,
     drives_frames: &'static str,
     drop_rate: &'static str,
     expected_frames: &'static str,
@@ -374,6 +433,16 @@ struct FrameMetrics {
     glyph_run_bytes_uploaded: Option<MetricStats>,
     glyph_quad_bytes_uploaded: Option<MetricStats>,
     geometry_uploaded_bytes: Option<MetricStats>,
+    text_pass_ms: Option<MetricStats>,
+    text_fanout_ms: Option<MetricStats>,
+    text_shape_ms: Option<MetricStats>,
+    text_regen_ms: Option<MetricStats>,
+    text_upload_ms: Option<MetricStats>,
+    text_shaped: Option<MetricStats>,
+    text_laid: Option<MetricStats>,
+    text_reused: Option<MetricStats>,
+    text_rasterized: Option<MetricStats>,
+    text_stale: Option<MetricStats>,
     damage_rects_p50: Option<f64>,
     full_blit_frames: u64,
 }
@@ -407,6 +476,16 @@ struct FrameSample {
     glyph_run_bytes_uploaded: Option<u64>,
     glyph_quad_bytes_uploaded: Option<u64>,
     geometry_uploaded_bytes: Option<u64>,
+    text_ns: Option<u64>,
+    text_fanout_ns: Option<u64>,
+    text_shape_ns: Option<u64>,
+    text_regen_ns: Option<u64>,
+    text_upload_ns: Option<u64>,
+    text_shaped: Option<u32>,
+    text_laid: Option<u32>,
+    text_reused: Option<u32>,
+    text_rasterized: Option<u32>,
+    text_stale: Option<u32>,
     damage_rects: Option<u32>,
     full_blit: Option<bool>,
 }
@@ -650,6 +729,54 @@ fn load_metrics(
                 .iter()
                 .filter_map(|sample| sample.geometry_uploaded_bytes.as_ref()),
         ),
+        text_pass_ms: stats_from_milliseconds(
+            measured.iter().filter_map(|sample| sample.text_ns.as_ref()),
+        ),
+        text_fanout_ms: stats_from_milliseconds(
+            measured
+                .iter()
+                .filter_map(|sample| sample.text_fanout_ns.as_ref()),
+        ),
+        text_shape_ms: stats_from_milliseconds(
+            measured
+                .iter()
+                .filter_map(|sample| sample.text_shape_ns.as_ref()),
+        ),
+        text_regen_ms: stats_from_milliseconds(
+            measured
+                .iter()
+                .filter_map(|sample| sample.text_regen_ns.as_ref()),
+        ),
+        text_upload_ms: stats_from_milliseconds(
+            measured
+                .iter()
+                .filter_map(|sample| sample.text_upload_ns.as_ref()),
+        ),
+        text_shaped: stats_from_counts(
+            measured
+                .iter()
+                .filter_map(|sample| sample.text_shaped.as_ref()),
+        ),
+        text_laid: stats_from_counts(
+            measured
+                .iter()
+                .filter_map(|sample| sample.text_laid.as_ref()),
+        ),
+        text_reused: stats_from_counts(
+            measured
+                .iter()
+                .filter_map(|sample| sample.text_reused.as_ref()),
+        ),
+        text_rasterized: stats_from_counts(
+            measured
+                .iter()
+                .filter_map(|sample| sample.text_rasterized.as_ref()),
+        ),
+        text_stale: stats_from_counts(
+            measured
+                .iter()
+                .filter_map(|sample| sample.text_stale.as_ref()),
+        ),
         damage_rects_p50: stats_from_counts(
             measured
                 .iter()
@@ -785,6 +912,9 @@ struct RunState {
     startup_timed_out_ms: f64,
     startup_timed_out: bool,
     startup_checks: u32,
+    text_load: TextLoad,
+    text_initialized: bool,
+    edit_cursor: usize,
     next_text_write: Instant,
     animation_step: u8,
     scroll_y: f32,
@@ -805,6 +935,7 @@ impl RunState {
         refresh_period: Duration,
     ) -> Self {
         let scenarios = options.scenario.scenarios();
+        let text_load = options.text_load;
         let now = Instant::now();
         Self {
             options,
@@ -834,6 +965,9 @@ impl RunState {
             startup_timed_out_ms: 0.0,
             startup_timed_out: false,
             startup_checks: 0,
+            text_load,
+            text_initialized: false,
+            edit_cursor: 0,
             next_text_write: now,
             animation_step: 0,
             scroll_y: 0.0,
@@ -1167,6 +1301,11 @@ impl RunState {
             measured_refresh_hz: measured_refresh_hz.map(f64::from),
             warnings: refresh_warnings(self.options.refresh_hz, measured_refresh_hz),
             scenario: self.options.scenario.label(),
+            text_load: self
+                .options
+                .scenario
+                .includes_text()
+                .then_some(self.options.text_load.label()),
             window: WindowJson {
                 width: f64::from(size.width.value()),
                 height: f64::from(size.height.value()),
@@ -1184,6 +1323,12 @@ impl RunState {
                 clip_limit_dropped: SOURCE_CLIP_LIMIT_DROPPED,
                 expand_ms: SOURCE_EXPAND_MS,
                 upload_bytes: SOURCE_UPLOAD_BYTES,
+                text_pass_ms: SOURCE_TEXT_PASS_MS,
+                text_fanout_ms: SOURCE_TEXT_FANOUT_MS,
+                text_shape_ms: SOURCE_TEXT_SHAPE_MS,
+                text_regen_ms: SOURCE_TEXT_REGEN_MS,
+                text_upload_ms: SOURCE_TEXT_UPLOAD_MS,
+                text_counts: SOURCE_TEXT_COUNTS,
                 drives_frames: SOURCE_DRIVES_FRAMES,
                 drop_rate: SOURCE_DROP_RATE,
                 expected_frames: SOURCE_EXPECTED_FRAMES,
@@ -1268,6 +1413,16 @@ impl RunState {
                     .and_then(|profile| profile.glyph_quad_bytes_uploaded),
                 geometry_uploaded_bytes: profile
                     .and_then(|profile| profile.geometry_uploaded_bytes),
+                text_ns: profile.map(|profile| profile.text_ns),
+                text_fanout_ns: profile.map(|profile| profile.text_fanout_ns),
+                text_shape_ns: profile.map(|profile| profile.text_shape_ns),
+                text_regen_ns: profile.map(|profile| profile.text_regen_ns),
+                text_upload_ns: profile.map(|profile| profile.text_upload_ns),
+                text_shaped: profile.and_then(|profile| profile.text_shaped),
+                text_laid: profile.and_then(|profile| profile.text_laid),
+                text_reused: profile.and_then(|profile| profile.text_reused),
+                text_rasterized: profile.and_then(|profile| profile.text_rasterized),
+                text_stale: profile.and_then(|profile| profile.text_stale),
                 damage_rects: profile.and_then(|profile| profile.damage_rects),
                 full_blit: profile.and_then(|profile| profile.full_blit),
             });
@@ -1280,10 +1435,44 @@ impl RunState {
         }
         self.next_text_write = now + TEXT_LOAD_INTERVAL;
         let mut field = (*app.read(&self.ime)).clone();
-        if field.committed().is_empty() {
-            field.insert(TEXT_LOAD_CHUNK);
-        } else {
-            field.set_text("");
+        match self.text_load {
+            TextLoad::Cjk => {
+                if field.committed().is_empty() {
+                    field.insert(TEXT_LOAD_CHUNK);
+                } else {
+                    field.set_text("");
+                }
+            }
+            TextLoad::Digits => {
+                if field.committed().is_empty() {
+                    field.insert(TEXT_DIGITS_CHUNK);
+                } else {
+                    field.set_text("");
+                }
+            }
+            TextLoad::Edit10k => {
+                if self.text_initialized {
+                    if self.edit_cursor.is_multiple_of(2) {
+                        field.insert("触");
+                        self.edit_cursor += 1;
+                    } else {
+                        field.backspace();
+                        self.edit_cursor = self.edit_cursor.saturating_sub(1);
+                    }
+                } else {
+                    field.set_text(&edit10k_base());
+                    self.text_initialized = true;
+                    self.edit_cursor = 1;
+                }
+            }
+            TextLoad::Scroll => {
+                if field.committed().is_empty() {
+                    field.insert(TEXT_LOAD_CHUNK);
+                } else {
+                    field.set_text("");
+                }
+                self.drive_scroll(app);
+            }
         }
         let _ = app.write(&self.ime, field);
     }
@@ -1302,6 +1491,15 @@ impl RunState {
     fn current_scenario(&self) -> Option<ScenarioKind> {
         self.scenarios.get(self.scenario_index).copied()
     }
+}
+
+fn edit10k_base() -> String {
+    let mut text = String::with_capacity(TEXT_EDIT10K_LINES * TEXT_EDIT10K_LINE.len());
+    for index in 1..=TEXT_EDIT10K_LINES {
+        text.push_str(&TEXT_EDIT10K_LINE.replace("{index}", &index.to_string()));
+        text.push('\n');
+    }
+    text
 }
 
 fn frame_index(app: &App, window: WindowId) -> u32 {
@@ -1420,6 +1618,16 @@ mod tests {
             glyph_run_bytes_uploaded: Some(index as u64 * 10),
             glyph_quad_bytes_uploaded: Some(index as u64 * 20),
             geometry_uploaded_bytes: Some(index as u64 * 4),
+            text_ns: Some(cpu_ms * 1_000_000),
+            text_fanout_ns: Some(cpu_ms * 100_000),
+            text_shape_ns: Some(cpu_ms * 200_000),
+            text_regen_ns: Some(cpu_ms * 300_000),
+            text_upload_ns: Some(cpu_ms * 400_000),
+            text_shaped: Some(index),
+            text_laid: Some(index * 2),
+            text_reused: Some(0),
+            text_rasterized: Some(index * 3),
+            text_stale: Some(index / 2),
             damage_rects: Some(index * 3),
             full_blit: Some(index.is_multiple_of(2)),
         }
@@ -1468,6 +1676,8 @@ mod tests {
             "2",
             "--refresh-hz",
             "144",
+            "--text-load",
+            "digits",
             "--out",
             "target/perf.json",
         ]))
@@ -1478,6 +1688,7 @@ mod tests {
         assert_eq!(parsed.warmup_s, 1.5);
         assert_eq!(parsed.duration_s, 2.0);
         assert_eq!(parsed.refresh_hz, 144);
+        assert_eq!(parsed.text_load, TextLoad::Digits);
         assert_eq!(parsed.out, PathBuf::from("target/perf.json"));
     }
 
@@ -1568,6 +1779,13 @@ mod tests {
                 "--refresh-hz",
                 "1001",
             ]),
+            args(&[
+                "--perf-baseline",
+                "--out",
+                "perf.json",
+                "--text-load",
+                "soak",
+            ]),
         ] {
             assert!(parse_args(&invalid).is_err(), "{invalid:?}");
         }
@@ -1656,6 +1874,19 @@ mod tests {
             10.0
         );
         assert_eq!(metrics.damage_rects_p50, Some(7.5));
+        assert!((metrics.text_pass_ms.expect("text_pass 样本").p50 - 3.0).abs() < 1e-12);
+        assert!((metrics.text_fanout_ms.expect("text_fanout 样本").p50 - 0.3).abs() < 1e-12);
+        assert!((metrics.text_shape_ms.expect("text_shape 样本").p50 - 0.6).abs() < 1e-12);
+        assert!((metrics.text_regen_ms.expect("text_regen 样本").p50 - 0.9).abs() < 1e-12);
+        assert!((metrics.text_upload_ms.expect("text_upload 样本").p50 - 1.2).abs() < 1e-12);
+        assert_eq!(metrics.text_shaped.expect("text_shaped 样本").p50, 2.5);
+        assert_eq!(metrics.text_laid.expect("text_laid 样本").p50, 5.0);
+        assert_eq!(metrics.text_reused.expect("text_reused 样本").p50, 0.0);
+        assert_eq!(
+            metrics.text_rasterized.expect("text_rasterized 样本").p50,
+            7.5
+        );
+        assert_eq!(metrics.text_stale.expect("text_stale 样本").p50, 1.0);
         assert_eq!(metrics.full_blit_frames, 2);
         assert!(metrics.frame_gpu_ms.is_none());
         assert_eq!(metrics.frame_upload_cpu_ms.expect("upload 样本").max, 0.6);
@@ -1748,6 +1979,7 @@ mod tests {
             warmup_s: 0.0,
             duration_s: 0.001,
             refresh_hz: 60,
+            text_load: TextLoad::Cjk,
             out: PathBuf::from("unused.json"),
         }
     }
@@ -2075,6 +2307,7 @@ mod tests {
             measured_refresh_hz: Some(59.94),
             warnings: Vec::new(),
             scenario: "all",
+            text_load: Some("digits"),
             window: WindowJson {
                 width: 960.0,
                 height: 740.0,
@@ -2139,6 +2372,12 @@ mod tests {
                 clip_limit_dropped: SOURCE_CLIP_LIMIT_DROPPED,
                 expand_ms: SOURCE_EXPAND_MS,
                 upload_bytes: SOURCE_UPLOAD_BYTES,
+                text_pass_ms: SOURCE_TEXT_PASS_MS,
+                text_fanout_ms: SOURCE_TEXT_FANOUT_MS,
+                text_shape_ms: SOURCE_TEXT_SHAPE_MS,
+                text_regen_ms: SOURCE_TEXT_REGEN_MS,
+                text_upload_ms: SOURCE_TEXT_UPLOAD_MS,
+                text_counts: SOURCE_TEXT_COUNTS,
                 drives_frames: SOURCE_DRIVES_FRAMES,
                 drop_rate: SOURCE_DROP_RATE,
                 expected_frames: SOURCE_EXPECTED_FRAMES,
@@ -2160,6 +2399,7 @@ mod tests {
             "measured_refresh_hz",
             "warnings",
             "scenario",
+            "text_load",
             "window",
             "scenarios",
             "sources",
@@ -2167,6 +2407,7 @@ mod tests {
         ] {
             assert!(value.get(key).is_some(), "缺少顶层字段 {key}");
         }
+        assert_eq!(value["text_load"], "digits");
         assert!(
             value["features"]
                 .as_array()
@@ -2243,6 +2484,12 @@ mod tests {
             "clip_limit_dropped",
             "expand_ms",
             "upload_bytes",
+            "text_pass_ms",
+            "text_fanout_ms",
+            "text_shape_ms",
+            "text_regen_ms",
+            "text_upload_ms",
+            "text_counts",
             "drives_frames",
             "drop_rate",
             "expected_frames",
@@ -2299,6 +2546,16 @@ mod tests {
             "glyph_run_bytes_uploaded",
             "glyph_quad_bytes_uploaded",
             "geometry_uploaded_bytes",
+            "text_pass_ms",
+            "text_fanout_ms",
+            "text_shape_ms",
+            "text_regen_ms",
+            "text_upload_ms",
+            "text_shaped",
+            "text_laid",
+            "text_reused",
+            "text_rasterized",
+            "text_stale",
             "damage_rects_p50",
             "full_blit_frames",
         ] {

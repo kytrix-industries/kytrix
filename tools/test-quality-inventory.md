@@ -160,7 +160,7 @@
 - `crates/ui_core/examples/demo/scene/a11y.rs:384`
 - `crates/ui_core/examples/demo/scene/cjk.rs:85`
 - `crates/ui_core/examples/demo/scene/ime.rs:570`
-- `crates/ui_core/examples/demo/scene/perf_baseline.rs:672`
+- `crates/ui_core/examples/demo/scene/perf_baseline.rs:799`
 - `crates/ui_core/examples/demo/scene/swatch.rs:127`
 - `crates/ui_core/src/a11y.rs:671`
 - `crates/ui_core/src/a11y.rs:678`
@@ -1206,7 +1206,7 @@
 - `crates/ui_core/examples/demo/scene.rs:382`
 - `crates/ui_core/examples/demo/scene.rs:453`
 - `crates/ui_core/examples/demo/scene.rs:726`
-- `crates/ui_core/examples/demo/scene/perf_baseline.rs:669`
+- `crates/ui_core/examples/demo/scene/perf_baseline.rs:796`
 - `crates/ui_core/src/app.rs:8`
 - `crates/ui_core/src/app.rs:40`
 - `crates/ui_core/src/app.rs:125`
