@@ -80,6 +80,8 @@ impl ResizeFrameDriver {
     pub(crate) fn frame(&self, scale: DevicePixelRatio, client: (u32, u32)) -> Option<EngineError> {
         let app = self.app.upgrade()?;
         let mut app = app.try_borrow_mut().ok()?;
+        app.sync_clock_live();
+        app.tick_animation_deadlines();
         if let Err(error) = app.poll_renderers() {
             return Some(error);
         }
@@ -116,6 +118,8 @@ impl ResizeFrameDriver {
         if !dispatcher.take_frame_wake() {
             return None;
         }
+        app.sync_clock_live();
+        app.tick_animation_deadlines();
         if let Err(error) = app.poll_renderers() {
             return Some(error);
         }
@@ -136,6 +140,8 @@ impl ResizeFrameDriver {
     pub(crate) fn modal_tick_tokens(&self, dispatcher: &Arc<Dispatcher>) -> Option<EngineError> {
         let app = self.app.upgrade()?;
         let mut app = app.try_borrow_mut().ok()?;
+        app.sync_clock_live();
+        app.tick_animation_deadlines();
         if let Err(error) = app.poll_renderers() {
             return Some(error);
         }

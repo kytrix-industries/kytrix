@@ -61,6 +61,28 @@ impl Dispatcher {
 
     pub(crate) fn attach(&self, hwnd: isize) {
         self.hwnd.store(hwnd, Ordering::Release);
+        if hwnd != 0 && self.frame_pending.load(Ordering::Acquire) && !self.post_wake() {
+            self.frame_pending.store(false, Ordering::Release);
+        }
+    }
+
+    fn post_wake(&self) -> bool {
+        #[cfg(windows)]
+        let thread = self.thread.load(Ordering::Acquire);
+        #[cfg(not(windows))]
+        let thread = 0;
+        (self.post)(self.hwnd.load(Ordering::Acquire), thread)
+    }
+
+    fn wake_target_available(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.hwnd.load(Ordering::Acquire) != 0 || self.thread.load(Ordering::Acquire) != 0
+        }
+        #[cfg(not(windows))]
+        {
+            self.hwnd.load(Ordering::Acquire) != 0
+        }
     }
 
     #[cfg(windows)]
@@ -74,12 +96,15 @@ impl Dispatcher {
     }
 
     pub(crate) fn wake(&self) {
-        if !self.frame_pending.swap(true, Ordering::AcqRel) {
-            #[cfg(windows)]
-            let thread = self.thread.load(Ordering::Acquire);
-            #[cfg(not(windows))]
-            let thread = 0;
-            let _ = (self.post)(self.hwnd.load(Ordering::Acquire), thread);
+        if self.frame_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.post_wake() || !self.wake_target_available() {
+            return;
+        }
+        self.frame_pending.store(false, Ordering::Release);
+        if !self.frame_pending.swap(true, Ordering::AcqRel) && !self.post_wake() {
+            self.frame_pending.store(false, Ordering::Release);
         }
     }
 
@@ -178,6 +203,8 @@ mod tests {
 
     static POSTS: AtomicUsize = AtomicUsize::new(0);
 
+    static POST_FAILS: AtomicUsize = AtomicUsize::new(0);
+
     fn lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -186,6 +213,21 @@ mod tests {
     fn counting_post(_hwnd: isize, _thread: u32) -> bool {
         POSTS.fetch_add(1, Ordering::SeqCst);
         true
+    }
+
+    fn flaky_post(_hwnd: isize, _thread: u32) -> bool {
+        POSTS.fetch_add(1, Ordering::SeqCst);
+        let remaining = POST_FAILS.load(Ordering::SeqCst);
+        if remaining == 0 {
+            return true;
+        }
+        POST_FAILS.store(remaining - 1, Ordering::SeqCst);
+        false
+    }
+
+    fn attach_aware_post(hwnd: isize, _thread: u32) -> bool {
+        POSTS.fetch_add(1, Ordering::SeqCst);
+        hwnd != 0
     }
 
     #[test]
@@ -231,17 +273,67 @@ mod tests {
         assert!(!dispatcher.has_pending_wake());
     }
     #[test]
-    fn failed_post_keeps_the_pending_flag() {
-        fn failing_post(_hwnd: isize, _thread: u32) -> bool {
-            false
-        }
-        let dispatcher = Dispatcher::with_post(failing_post);
+    fn a_failed_post_with_a_target_rolls_back_and_recovers_on_the_next_wake() {
+        let _guard = lock();
+        POSTS.store(0, Ordering::SeqCst);
+        POST_FAILS.store(0, Ordering::SeqCst);
+        let dispatcher = Dispatcher::with_post(flaky_post);
+        dispatcher.attach(7);
+
+        POST_FAILS.store(2, Ordering::SeqCst);
+        dispatcher.wake();
+
+        assert_eq!(
+            POSTS.load(Ordering::SeqCst),
+            2,
+            "post 失败后必须立即重试一次"
+        );
+        assert!(
+            !dispatcher.has_pending_wake(),
+            "有投递目标时二次失败必须回滚合并位（否则后续 wake 被永久吞掉）"
+        );
+
+        POST_FAILS.store(0, Ordering::SeqCst);
+        dispatcher.wake();
+
+        assert_eq!(
+            POSTS.load(Ordering::SeqCst),
+            3,
+            "回滚后的下一次 wake 必须重新投递"
+        );
+        assert!(dispatcher.take_frame_wake(), "重投成功的唤醒必须可被泵消费");
+    }
+
+    #[test]
+    fn a_wake_without_a_target_survives_until_attach_reposts_it() {
+        let _guard = lock();
+        POSTS.store(0, Ordering::SeqCst);
+        let dispatcher = Dispatcher::with_post(attach_aware_post);
 
         dispatcher.wake();
 
+        assert_eq!(
+            POSTS.load(Ordering::SeqCst),
+            1,
+            "目标未就绪时只尝试一次 post"
+        );
         assert!(
-            dispatcher.take_frame_wake(),
-            "post 失败也必须保留待处理状态（drain-then-check 兜住）"
+            dispatcher.has_pending_wake(),
+            "目标未 attach 时合并位必须保留（drain-then-check / attach 重投）"
+        );
+
+        dispatcher.attach(7);
+
+        assert_eq!(POSTS.load(Ordering::SeqCst), 2, "attach 必须重投挂起的唤醒");
+        assert!(dispatcher.take_frame_wake());
+        assert!(!dispatcher.has_pending_wake());
+
+        dispatcher.attach(8);
+
+        assert_eq!(
+            POSTS.load(Ordering::SeqCst),
+            2,
+            "没有挂起唤醒时 attach 不得重投"
         );
     }
 
