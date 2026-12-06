@@ -521,36 +521,6 @@ fn dpi_change_rerasterizes_text_only() {
 }
 
 #[test]
-fn digit_fast_path_hit_rate_is_observable() {
-    let (_rt, mut app, window, _node) = text_app("1,234.56", None);
-    let report = refresh(&mut app, window);
-    if report.fast_path_shaped == 0 {
-        eprintln!("skip: the host font rejects the digit fast path");
-        assert_eq!(report.fast_path_queries, 1, "验证降级也计入候选分母");
-        assert_eq!(report.fast_path_ineligible, 0);
-    } else {
-        assert_eq!(report.fast_path_queries, 1);
-        assert_eq!(report.fast_path_shaped, 1);
-        assert_eq!(report.fast_path_ineligible, 0);
-        assert!(app.digit_fast_path_enabled());
-    }
-
-    let (_rt2, mut app2, window2, _node2) = text_app("frame a", None);
-    let report2 = refresh(&mut app2, window2);
-    assert_eq!(report2.fast_path_queries, 1, "字母文本必须计入候选分母");
-    assert_eq!(report2.fast_path_shaped, 0);
-    assert_eq!(report2.fast_path_ineligible, 1);
-
-    let (_rt3, mut app3, window3, _node3) = text_app("1,234.56", None);
-    app3.set_digit_fast_path(false);
-    assert!(!app3.digit_fast_path_enabled());
-    let report3 = refresh(&mut app3, window3);
-    assert_eq!(report3.fast_path_queries, 0);
-    assert_eq!(report3.fast_path_shaped, 0);
-    assert_eq!(report3.fast_path_ineligible, 0);
-}
-
-#[test]
 fn text_diagnostics_start_empty_for_supported_text() {
     let (_rt, mut app, window, _node) = text_app("ascii only", None);
     let _ = refresh(&mut app, window);
@@ -2329,5 +2299,121 @@ fn shared_shaped_run_keeps_each_nodes_alignment_geometry() {
         )
         .expect("中 hit"),
         0
+    );
+}
+
+#[cfg(all(feature = "perf-probe", feature = "test-support"))]
+#[test]
+fn dense_digit_text_pipeline_median_cost() {
+    fn median(samples: &mut [std::time::Duration]) -> std::time::Duration {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    let (_rt, mut app) = new_app();
+    let window = app.create_window(WindowOptions::default());
+    let nodes: Vec<NodeId> = {
+        let w = app.window_mut(window).expect("窗口存在");
+        let root = w.tree().root();
+        (0..50)
+            .map(|_| {
+                NodeBuilder::text("1234567890.55", crate::text::TextStylePatch::new(px(14.0)))
+                    .style(text_style(Some(200.0)))
+                    .build(w.tree_mut(), root)
+                    .expect("挂载数字文本")
+            })
+            .collect()
+    };
+    refresh(&mut app, window);
+    layout(&mut app, window);
+    let _ = text_layout(&mut app, window);
+
+    let mut static_samples = Vec::with_capacity(40);
+    for _ in 0..40 {
+        let start = std::time::Instant::now();
+        refresh(&mut app, window);
+        layout(&mut app, window);
+        let _ = text_layout(&mut app, window);
+        static_samples.push(start.elapsed());
+    }
+
+    let mut single_samples = Vec::with_capacity(40);
+    for round in 0..40u32 {
+        let node = nodes[round as usize % nodes.len()];
+        {
+            let tree = app.window_mut(window).expect("窗口存在").tree_mut();
+            let mut content = tree.text_content(node).expect("文本").clone();
+            content.text = smol_str::format_smolstr!("123456789{}.55", round);
+            content.style = crate::text::TextStylePatch::new(px(14.0));
+            tree.set_text_content(node, content);
+        }
+        let start = std::time::Instant::now();
+        refresh(&mut app, window);
+        layout(&mut app, window);
+        let _ = text_layout(&mut app, window);
+        single_samples.push(start.elapsed());
+    }
+
+    let mut all_samples = Vec::with_capacity(40);
+    for round in 0..40u32 {
+        {
+            let tree = app.window_mut(window).expect("窗口存在").tree_mut();
+            for (index, node) in nodes.iter().enumerate() {
+                let text = smol_str::format_smolstr!("{}{}.55", round, index);
+                let style = crate::text::TextStylePatch::new(px(14.0));
+                let mut content = tree.text_content(*node).expect("文本").clone();
+                content.text = text;
+                content.style = style;
+                tree.set_text_content(*node, content);
+            }
+        }
+        let start = std::time::Instant::now();
+        refresh(&mut app, window);
+        layout(&mut app, window);
+        let _ = text_layout(&mut app, window);
+        all_samples.push(start.elapsed());
+    }
+
+    let static_median = median(&mut static_samples);
+    let single_median = median(&mut single_samples);
+    let all_median = median(&mut all_samples);
+    eprintln!(
+        "M404A_PERF static_ns={} single_edit_ns={} all_edit_ns={} rounds={}",
+        static_median.as_nanos(),
+        single_median.as_nanos(),
+        all_median.as_nanos(),
+        all_samples.len()
+    );
+
+    let mut static_frame_samples = Vec::with_capacity(40);
+    for _ in 0..40 {
+        app.wake();
+        let start = std::time::Instant::now();
+        let _ = app.frame(window).expect("窗口存在").expect("帧");
+        static_frame_samples.push(start.elapsed());
+    }
+
+    let mut single_frame_samples = Vec::with_capacity(40);
+    for round in 0..40u32 {
+        let node = nodes[round as usize % nodes.len()];
+        {
+            let tree = app.window_mut(window).expect("窗口存在").tree_mut();
+            let mut content = tree.text_content(node).expect("文本").clone();
+            content.text = smol_str::format_smolstr!("987654321{}.55", round);
+            content.style = crate::text::TextStylePatch::new(px(14.0));
+            tree.set_text_content(node, content);
+        }
+        app.wake();
+        let start = std::time::Instant::now();
+        let _ = app.frame(window).expect("窗口存在").expect("帧");
+        single_frame_samples.push(start.elapsed());
+    }
+
+    let static_frame_median = median(&mut static_frame_samples);
+    let single_frame_median = median(&mut single_frame_samples);
+    eprintln!(
+        "M404A_PERF_FRAME static_ns={} single_edit_ns={}",
+        static_frame_median.as_nanos(),
+        single_frame_median.as_nanos()
     );
 }

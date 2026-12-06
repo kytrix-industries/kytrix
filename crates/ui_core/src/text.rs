@@ -13,8 +13,6 @@ use crate::{
 pub(crate) mod atlas;
 pub(crate) mod cache;
 pub(crate) mod context;
-pub(crate) mod fast_path;
-pub(crate) mod inline_flow;
 pub(crate) mod keys;
 pub(crate) mod raster;
 pub(crate) mod shape;
@@ -787,74 +785,6 @@ impl ResolvedTextStyle {
         self.decorations().hash_into(hasher);
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_wrap(mut self, wrap: TextWrap) -> Self {
-        self.wrap = wrap;
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_direction(mut self, direction: TextDirection) -> Self {
-        self.direction = direction;
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_line_height(mut self, factor: f32) -> Self {
-        self.line_height = Some(factor);
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_letter_spacing(mut self, spacing: LogicalPx) -> Self {
-        self.letter_spacing = spacing;
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_stretch(mut self, stretch: u16) -> Self {
-        self.extras.get_or_insert_with(Box::default).stretch = Some(stretch);
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_locale(mut self, locale: impl Into<SmolStr>) -> Self {
-        self.extras.get_or_insert_with(Box::default).locale = Some(locale.into());
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_font_features(
-        mut self,
-        features: impl IntoIterator<Item = TextFeature>,
-    ) -> Self {
-        let extras = self.extras.get_or_insert_with(Box::default);
-        let mut combined: Vec<TextFeature> = extras
-            .font_features
-            .as_ref()
-            .map(|existing| existing.as_slice().to_vec())
-            .unwrap_or_default();
-        combined.extend(features);
-        extras.font_features = thin_slice(combined);
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_font_variations(
-        mut self,
-        variations: impl IntoIterator<Item = TextFontVariation>,
-    ) -> Self {
-        let extras = self.extras.get_or_insert_with(Box::default);
-        let mut combined: Vec<TextFontVariation> = extras
-            .font_variations
-            .as_ref()
-            .map(|existing| existing.as_slice().to_vec())
-            .unwrap_or_default();
-        combined.extend(variations);
-        extras.font_variations = thin_slice(combined);
-        self
-    }
-
     pub(crate) fn color_at(&self, range: &Range<usize>) -> Color {
         self.explicit_run_color(range)
             .or(self.explicit_color)
@@ -1337,9 +1267,6 @@ pub struct TextPassReport {
     pub reused: usize,
     pub skipped: usize,
     pub dirty_spans: usize,
-    pub fast_path_shaped: usize,
-    pub fast_path_queries: usize,
-    pub fast_path_ineligible: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

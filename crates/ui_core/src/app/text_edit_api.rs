@@ -56,14 +56,6 @@ macro_rules! text_methods {
             text_pass::reload_system_fonts(self)
         }
 
-        pub fn set_digit_fast_path(&mut self, enabled: bool) {
-            text_pass::set_digit_fast_path(self, enabled);
-        }
-
-        #[must_use]
-        pub fn digit_fast_path_enabled(&self) -> bool {
-            text_pass::digit_fast_path_enabled(self)
-        }
         pub fn refresh_text(
             &mut self,
             window: crate::window::WindowId,

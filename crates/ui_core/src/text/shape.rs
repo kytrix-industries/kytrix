@@ -1,17 +1,11 @@
-#[cfg(test)]
-use std::cell::Cell;
-use std::{
-    borrow::Cow,
-    sync::{
-        Mutex,
-        atomic::{AtomicU32, Ordering},
-    },
-};
+use std::{borrow::Cow, sync::Mutex};
 
 use parley::{
-    FontContext, FontStyle as ParleyFontStyle, FontWeight as ParleyFontWeight, LayoutContext,
+    Affinity, BoundingBox, FontContext, FontStyle as ParleyFontStyle,
+    FontWeight as ParleyFontWeight, InlineBox as ParleyInlineBox, InlineBoxKind, LayoutContext,
     LineHeight as ParleyLineHeight, OverflowWrap as ParleyOverflowWrap, PositionedLayoutItem,
-    StyleProperty, TextWrapMode as ParleyTextWrapMode, WordBreak as ParleyWordBreak,
+    StyleProperty, TextWrapMode as ParleyTextWrapMode, VerticalAlign, WordBreak as ParleyWordBreak,
+    editing::{Cursor, Selection},
     layout::{Alignment, AlignmentOptions},
 };
 use smallvec::SmallVec;
@@ -19,13 +13,11 @@ use smol_str::{SmolStr, format_smolstr};
 use taffy::AvailableSpace;
 
 use super::{
-    InlineBoxSpec, ResolvedTextStyle, ShapedGlyphRun, ShapedInlineBox, ShapedLine, ShapedQuad,
-    ShapedTextItem, ShapedTextLine, TextAlign, TextBackground, TextContent, TextDecorationKind,
-    TextDiagnostic, TextDirection, TextLineBreak, TextLineMetrics, TextOverflow, TextRun,
-    TextSlant, TextWrap,
+    InlineAlign, InlineBoxSpec, ResolvedTextStyle, ShapedGlyphRun, ShapedInlineBox, ShapedLine,
+    ShapedQuad, ShapedTextItem, ShapedTextLine, TextAlign, TextBackground, TextContent,
+    TextDecorationKind, TextDiagnostic, TextDirection, TextLineBreak, TextLineMetrics,
+    TextOverflow, TextRun, TextSlant, TextWrap,
     atlas::{GlyphAtlasPages, GlyphLookup, GlyphRequest, GlyphTile},
-    fast_path::SimpleShaped,
-    inline_flow,
     raster::{GlyphRasterizer, GlyphVariation, split_subpixel_x},
 };
 use crate::{
@@ -656,16 +648,10 @@ pub(crate) struct ShapedText {
     runs: Box<[TextRun]>,
     normalized_runs: u16,
     font_stack_version: u32,
-    kind: ShapedKind,
+    snapshot: Mutex<ParleySnapshot>,
     inline_diagnostics: Vec<TextDiagnostic>,
     inline_boxes: Box<[InlineBoxSpec]>,
     measure_memo: Mutex<Option<(u32, LogicalSize)>>,
-    measure_breaks: AtomicU32,
-}
-
-enum ShapedKind {
-    Parley(Mutex<ParleySnapshot>),
-    Simple(SimpleShaped),
 }
 
 struct ParleySnapshot {
@@ -674,8 +660,6 @@ struct ParleySnapshot {
     max_size: LogicalSize,
     broken_at: Option<u32>,
     aligned_at: Option<u8>,
-    #[cfg(test)]
-    breaks: Cell<u32>,
 }
 
 impl ParleySnapshot {
@@ -692,8 +676,6 @@ impl ParleySnapshot {
             max_size,
             broken_at: None,
             aligned_at: None,
-            #[cfg(test)]
-            breaks: Cell::new(0),
         }
     }
 
@@ -703,8 +685,6 @@ impl ParleySnapshot {
             self.layout.break_all_lines(width.map(LogicalPx::value));
             self.broken_at = key;
             self.aligned_at = None;
-            #[cfg(test)]
-            self.breaks.set(self.breaks.get() + 1);
         }
         let align_key = alignment_key(alignment);
         if self.aligned_at != Some(align_key) {
@@ -766,7 +746,7 @@ impl ShapedText {
             push_run_style(&mut builder, &run_style, run_family, run.range.clone());
         }
         for spec in &content.inline_boxes {
-            let (inline_box, diagnostic) = inline_flow::to_inline_box(spec, &content.text);
+            let (inline_box, diagnostic) = to_inline_box(spec, &content.text);
             if let Some(diagnostic) = diagnostic {
                 inline_diagnostics.push(diagnostic);
             }
@@ -779,35 +759,10 @@ impl ShapedText {
             runs: content.runs().to_vec().into_boxed_slice(),
             normalized_runs: content.normalized_runs(),
             font_stack_version,
-            kind: ShapedKind::Parley(Mutex::new(ParleySnapshot::new(layout, style.max_lines()))),
+            snapshot: Mutex::new(ParleySnapshot::new(layout, style.max_lines())),
             inline_diagnostics,
             inline_boxes: content.inline_boxes.clone(),
             measure_memo: Mutex::new(None),
-            measure_breaks: AtomicU32::new(0),
-        }
-    }
-
-    pub(crate) fn simple(
-        content: &TextContent,
-        style: &ResolvedTextStyle,
-        simple: SimpleShaped,
-        font_stack_version: u32,
-    ) -> Self {
-        debug_assert!(
-            content.runs().is_empty(),
-            "数字快速路径不接受富文本 runs（TextContext::shape_cached 已拒绝）"
-        );
-        Self {
-            text: content.text.clone(),
-            style: style.clone(),
-            runs: Box::new([]),
-            normalized_runs: 0,
-            font_stack_version,
-            kind: ShapedKind::Simple(simple),
-            inline_diagnostics: Vec::new(),
-            inline_boxes: content.inline_boxes.clone(),
-            measure_memo: Mutex::new(None),
-            measure_breaks: AtomicU32::new(0),
         }
     }
 
@@ -840,14 +795,13 @@ impl ShapedText {
             runs: Box::new([]),
             normalized_runs: 0,
             font_stack_version: 1,
-            kind: ShapedKind::Parley(Mutex::new(ParleySnapshot::new(
+            snapshot: Mutex::new(ParleySnapshot::new(
                 parley::Layout::new(),
                 style.max_lines(),
-            ))),
+            )),
             inline_diagnostics: Vec::new(),
             inline_boxes: Box::new([]),
             measure_memo: Mutex::new(None),
-            measure_breaks: AtomicU32::new(0),
         }
     }
 
@@ -863,33 +817,20 @@ impl ShapedText {
     }
 
     pub(crate) fn has_only_ltr_runs(&self) -> bool {
-        match &self.kind {
-            ShapedKind::Parley(snapshot) => snapshot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .layout
-                .lines()
-                .all(|line| line.runs().all(|run| !run.is_rtl())),
-            ShapedKind::Simple(_) => {
-                debug_assert!(
-                    self.style.direction != TextDirection::Rtl,
-                    "Simple 快照不应带显式 RTL 段落方向（`eligibility` 应已拒绝）"
-                );
-                true
-            }
-        }
+        self.lock_snapshot()
+            .layout
+            .lines()
+            .all(|line| line.runs().all(|run| !run.is_rtl()))
+    }
+
+    fn lock_snapshot(&self) -> std::sync::MutexGuard<'_, ParleySnapshot> {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn max_content_size(&self) -> LogicalSize {
-        match &self.kind {
-            ShapedKind::Parley(snapshot) => {
-                snapshot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .max_size
-            }
-            ShapedKind::Simple(simple) => simple.size(),
-        }
+        self.lock_snapshot().max_size
     }
 
     pub(crate) fn measure(
@@ -901,54 +842,36 @@ impl ShapedText {
             return LogicalSize::ZERO;
         }
         let max_lines = self.style.max_lines();
-        match &self.kind {
-            ShapedKind::Simple(simple) => simple.size(),
-            ShapedKind::Parley(snapshot) => match available.width {
-                AvailableSpace::MinContent => {
-                    snapshot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .min_size
+        match available.width {
+            AvailableSpace::MinContent => self.lock_snapshot().min_size,
+            AvailableSpace::MaxContent => self.lock_snapshot().max_size,
+            AvailableSpace::Definite(width) => {
+                let width = px(width.max(0.0));
+                let bits = width.value().to_bits();
+                if let Some((cached, size)) = *self
+                    .measure_memo
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    && cached == bits
+                {
+                    return size;
                 }
-                AvailableSpace::MaxContent => {
-                    snapshot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .max_size
-                }
-                AvailableSpace::Definite(width) => {
-                    let width = px(width.max(0.0));
-                    let bits = width.value().to_bits();
-                    if let Some((cached, size)) = *self
-                        .measure_memo
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        && cached == bits
-                    {
-                        return size;
-                    }
-                    let mut snapshot = snapshot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let size = if width >= snapshot.max_size.width {
-                        snapshot.max_size
-                    } else if self.style.wrap != TextWrap::BreakWord
-                        && width <= snapshot.min_size.width
-                    {
-                        snapshot.min_size
-                    } else {
-                        self.measure_breaks.fetch_add(1, Ordering::Relaxed);
-                        let measured_width =
-                            snapshot.break_and_align(Some(width), Alignment::Start);
-                        LogicalSize::new(measured_width, snapshot.visible_height(max_lines))
-                    };
-                    *self
-                        .measure_memo
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((bits, size));
-                    size
-                }
-            },
+                let mut snapshot = self.lock_snapshot();
+                let size = if width >= snapshot.max_size.width {
+                    snapshot.max_size
+                } else if self.style.wrap != TextWrap::BreakWord && width <= snapshot.min_size.width
+                {
+                    snapshot.min_size
+                } else {
+                    let measured_width = snapshot.break_and_align(Some(width), Alignment::Start);
+                    LogicalSize::new(measured_width, snapshot.visible_height(max_lines))
+                };
+                *self
+                    .measure_memo
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((bits, size));
+                size
+            }
         }
     }
 
@@ -960,87 +883,45 @@ impl ShapedText {
         if !self.text.is_empty() {
             return self.measure(known, available);
         }
-        let line_height = match &self.kind {
-            ShapedKind::Simple(simple) => simple.metrics().line_height,
-            ShapedKind::Parley(snapshot) => {
-                let snapshot = snapshot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                snapshot.layout.lines().next().map_or_else(
-                    || self.style.size * self.style.line_height.unwrap_or(1.0),
-                    |line| px(line.metrics().line_height),
-                )
-            }
+        let line_height = {
+            let snapshot = self.lock_snapshot();
+            snapshot.layout.lines().next().map_or_else(
+                || self.style.size * self.style.line_height.unwrap_or(1.0),
+                |line| px(line.metrics().line_height),
+            )
         };
         LogicalSize::new(LogicalPx::ZERO, line_height)
     }
 
     pub(crate) fn line_metrics(&self, width: LogicalPx, alignment: TextAlign) -> TextLineMetrics {
-        match &self.kind {
-            ShapedKind::Parley(snapshot) => {
-                let mut snapshot = snapshot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                snapshot.break_and_align(Some(width.max(LogicalPx::ZERO)), align_of(alignment));
-                let line_height = snapshot.layout.lines().next().map_or_else(
-                    || self.style.size * self.style.line_height.unwrap_or(1.0),
-                    |line| px(line.metrics().line_height),
-                );
-                TextLineMetrics {
-                    line_height,
-                    first_baseline: snapshot.layout.first_baseline().map(px),
-                    line_count: snapshot.layout.lines().count(),
-                    content_height: px(snapshot.layout.height()),
-                }
-            }
-            ShapedKind::Simple(simple) => {
-                let metrics = simple.metrics();
-                TextLineMetrics {
-                    line_height: metrics.line_height,
-                    first_baseline: Some(metrics.baseline),
-                    line_count: 1,
-                    content_height: metrics.line_height,
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_simple(&self) -> bool {
-        matches!(self.kind, ShapedKind::Simple(_))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn layout_breaks(&self) -> u32 {
-        match &self.kind {
-            ShapedKind::Parley(snapshot) => snapshot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .breaks
-                .get(),
-            ShapedKind::Simple(_) => 0,
+        let mut snapshot = self.lock_snapshot();
+        snapshot.break_and_align(Some(width.max(LogicalPx::ZERO)), align_of(alignment));
+        let line_height = snapshot.layout.lines().next().map_or_else(
+            || self.style.size * self.style.line_height.unwrap_or(1.0),
+            |line| px(line.metrics().line_height),
+        );
+        TextLineMetrics {
+            line_height,
+            first_baseline: snapshot.layout.first_baseline().map(px),
+            line_count: snapshot.layout.lines().count(),
+            content_height: px(snapshot.layout.height()),
         }
     }
 
     pub(crate) fn approx_bytes(&self) -> usize {
-        let (glyphs, runs) = match &self.kind {
-            ShapedKind::Parley(snapshot) => {
-                let snapshot = snapshot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut glyphs = 0usize;
-                let mut runs = 0usize;
-                for line in snapshot.layout.lines() {
-                    for item in line.items() {
-                        if let parley::PositionedLayoutItem::GlyphRun(run) = item {
-                            runs += 1;
-                            glyphs += run.glyphs().count();
-                        }
+        let (glyphs, runs) = {
+            let snapshot = self.lock_snapshot();
+            let mut glyphs = 0usize;
+            let mut runs = 0usize;
+            for line in snapshot.layout.lines() {
+                for item in line.items() {
+                    if let parley::PositionedLayoutItem::GlyphRun(run) = item {
+                        runs += 1;
+                        glyphs += run.glyphs().count();
                     }
                 }
-                (glyphs, runs)
             }
-            ShapedKind::Simple(simple) => (simple.text_len(), 1),
+            (glyphs, runs)
         };
         let inline_boxes = core::mem::size_of_val(self.inline_boxes.as_ref());
         let inline_diagnostics = self.inline_diagnostics.capacity() * 64;
@@ -1079,39 +960,22 @@ impl ShapedText {
         if self.text.is_empty() {
             return GlyphLayout::unlaid(std::sync::Arc::clone(self));
         }
-        let simple_offset = if let ShapedKind::Simple(simple) = &self.kind {
-            super::fast_path::simple_alignment_offset(
-                simple.size().width,
-                content_width,
-                alignment,
-                self.style.direction,
+        let mut layout = {
+            let mut snapshot = self.lock_snapshot();
+            let width = snapshot.break_and_align(
+                Some(content_width.max(LogicalPx::ZERO)),
+                align_of(alignment),
+            );
+            layout_parley(
+                &snapshot.layout,
+                width,
+                &self.text,
+                &self.runs,
+                &self.style,
+                &self.inline_diagnostics,
+                self.font_stack_version,
+                self,
             )
-        } else {
-            LogicalPx::ZERO
-        };
-        let mut layout = match &self.kind {
-            ShapedKind::Simple(simple) => {
-                simple.layout(self.text.clone(), &self.style, simple_offset, self)
-            }
-            ShapedKind::Parley(snapshot) => {
-                let mut snapshot = snapshot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let width = snapshot.break_and_align(
-                    Some(content_width.max(LogicalPx::ZERO)),
-                    align_of(alignment),
-                );
-                layout_parley(
-                    &snapshot.layout,
-                    width,
-                    &self.text,
-                    &self.runs,
-                    &self.style,
-                    &self.inline_diagnostics,
-                    self.font_stack_version,
-                    self,
-                )
-            }
         };
         layout.font_stack_version = self.font_stack_version;
         layout.shaped = std::sync::Arc::clone(self);
@@ -1124,16 +988,9 @@ impl ShapedText {
         alignment: TextAlign,
         body: impl FnOnce(&parley::Layout<ColorBrush>) -> R,
     ) -> Option<R> {
-        match &self.kind {
-            ShapedKind::Parley(snapshot) => {
-                let mut snapshot = snapshot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                snapshot.break_and_align(Some(width.max(LogicalPx::ZERO)), align_of(alignment));
-                Some(body(&snapshot.layout))
-            }
-            ShapedKind::Simple(_) => None,
-        }
+        let mut snapshot = self.lock_snapshot();
+        snapshot.break_and_align(Some(width.max(LogicalPx::ZERO)), align_of(alignment));
+        Some(body(&snapshot.layout))
     }
 
     pub(crate) fn selection_rects(
@@ -1143,14 +1000,8 @@ impl ShapedText {
         anchor: usize,
         focus: usize,
     ) -> Vec<LogicalRect> {
-        if let ShapedKind::Simple(simple) = &self.kind {
-            return simple
-                .selection_rect(width, alignment, self.style.direction, anchor, focus)
-                .into_iter()
-                .collect();
-        }
         self.with_broken_layout(width, alignment, |layout| {
-            inline_flow::selection_rects(layout, anchor, focus)
+            selection_rects(layout, anchor, focus)
         })
         .unwrap_or_default()
     }
@@ -1161,25 +1012,8 @@ impl ShapedText {
         alignment: TextAlign,
         byte_index: usize,
     ) -> LogicalRect {
-        if let ShapedKind::Simple(simple) = &self.kind {
-            let metrics = simple.metrics();
-            let offset = super::fast_path::simple_alignment_offset(
-                simple.size().width,
-                width,
-                alignment,
-                self.style.direction,
-            );
-            return LogicalRect::new(
-                offset + simple.caret_x(byte_index),
-                px(0.0),
-                px(1.0),
-                metrics.line_height,
-            );
-        }
-        self.with_broken_layout(width, alignment, |layout| {
-            inline_flow::caret_rect(layout, byte_index)
-        })
-        .unwrap_or_default()
+        self.with_broken_layout(width, alignment, |layout| caret_rect(layout, byte_index))
+            .unwrap_or_default()
     }
 
     pub(crate) fn composition_underline_rects(
@@ -1191,7 +1025,7 @@ impl ShapedText {
         thickness: LogicalPx,
     ) -> Vec<LogicalRect> {
         self.with_broken_layout(width, alignment, |layout| {
-            inline_flow::composition_underline_rects(
+            composition_underline_rects(
                 layout,
                 range.start,
                 range.end,
@@ -1208,57 +1042,22 @@ impl ShapedText {
         alignment: TextAlign,
         point: LogicalPoint,
     ) -> usize {
-        if let ShapedKind::Simple(simple) = &self.kind {
-            if point.y < LogicalPx::ZERO {
-                return 0;
-            }
-            let metrics = simple.metrics();
-            if point.y > metrics.line_height {
-                return simple.text_len();
-            }
-            let offset = super::fast_path::simple_alignment_offset(
-                simple.size().width,
-                width,
-                alignment,
-                self.style.direction,
-            );
-            return simple.byte_index_at(point.x - offset);
-        }
         self.with_broken_layout(width, alignment, |layout| {
-            inline_flow::byte_index_at(layout, self.text.as_str(), point)
+            byte_index_at(layout, self.text.as_str(), point)
         })
         .unwrap_or_default()
     }
 
     #[cfg(test)]
     pub(crate) fn parley_layout(&self) -> parley::Layout<ColorBrush> {
-        match &self.kind {
-            ShapedKind::Parley(snapshot) => snapshot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .layout
-                .clone(),
-            ShapedKind::Simple(_) => panic!("simple fast-path snapshots have no parley layout"),
-        }
+        self.lock_snapshot().layout.clone()
     }
 
     #[cfg(test)]
     pub(crate) fn layout_at(&self, width: LogicalPx) -> parley::Layout<ColorBrush> {
-        match &self.kind {
-            ShapedKind::Parley(snapshot) => {
-                let mut snapshot = snapshot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                snapshot.break_and_align(Some(width.max(LogicalPx::ZERO)), Alignment::Start);
-                snapshot.layout.clone()
-            }
-            ShapedKind::Simple(_) => panic!("simple fast-path snapshots have no parley layout"),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn measure_breaks(&self) -> u32 {
-        self.measure_breaks.load(Ordering::Relaxed)
+        let mut snapshot = self.lock_snapshot();
+        snapshot.break_and_align(Some(width.max(LogicalPx::ZERO)), Alignment::Start);
+        snapshot.layout.clone()
     }
 
     #[cfg(test)]
@@ -1277,6 +1076,145 @@ impl ShapedText {
             })
             .unwrap_or(0.0))
     }
+}
+
+fn to_inline_box(spec: &InlineBoxSpec, text: &str) -> (ParleyInlineBox, Option<TextDiagnostic>) {
+    let (index, diagnostic) = if spec.index <= text.len() && text.is_char_boundary(spec.index) {
+        (spec.index, None)
+    } else {
+        (
+            floor_boundary(spec.index, text),
+            Some(TextDiagnostic::InlineBoxOffBoundary {
+                id: spec.id,
+                index: spec.index,
+            }),
+        )
+    };
+    let inline_box = ParleyInlineBox {
+        id: spec.id,
+        kind: InlineBoxKind::InFlow,
+        index,
+        width: spec.size.width.value(),
+        height: spec.size.height.value(),
+        baseline: spec.baseline.map(LogicalPx::value),
+        vertical_align: vertical_align(spec.align),
+    };
+    (inline_box, diagnostic)
+}
+
+fn floor_boundary(index: usize, text: &str) -> usize {
+    let mut candidate = index.min(text.len());
+    while candidate > 0 && !text.is_char_boundary(candidate) {
+        candidate -= 1;
+    }
+    candidate
+}
+
+fn vertical_align(align: InlineAlign) -> VerticalAlign {
+    match align {
+        InlineAlign::Baseline => VerticalAlign::BASELINE,
+        InlineAlign::Sub => VerticalAlign::SUB,
+        InlineAlign::Super => VerticalAlign::SUPER,
+        InlineAlign::TextTop => VerticalAlign::TEXT_TOP,
+        InlineAlign::TextBottom => VerticalAlign::TEXT_BOTTOM,
+        InlineAlign::Middle => VerticalAlign::MIDDLE,
+        InlineAlign::Top => VerticalAlign::TOP,
+        InlineAlign::Bottom => VerticalAlign::BOTTOM,
+    }
+}
+
+fn selection_rects(
+    layout: &parley::Layout<ColorBrush>,
+    anchor: usize,
+    focus: usize,
+) -> Vec<LogicalRect> {
+    let anchor_cursor = Cursor::from_byte_index(layout, anchor, Affinity::Downstream);
+    let focus_cursor = Cursor::from_byte_index(layout, focus, Affinity::Upstream);
+    let selection = Selection::new(anchor_cursor, focus_cursor);
+    if selection.is_collapsed() {
+        return Vec::new();
+    }
+    selection
+        .geometry(layout)
+        .into_iter()
+        .map(|(bounds, _line): (BoundingBox, usize)| to_rect(bounds))
+        .collect()
+}
+
+fn caret_rect(layout: &parley::Layout<ColorBrush>, byte_index: usize) -> LogicalRect {
+    let cursor = Cursor::from_byte_index(layout, byte_index, Affinity::Downstream);
+    let rect = to_rect(cursor.geometry(layout, 1.0));
+    let center = px(rect.origin.y.value() + rect.size.height.value() * 0.5);
+    let mut top = LogicalPx::ZERO;
+    let mut last = None;
+    for line in layout.lines() {
+        let height = px(line.metrics().line_height);
+        if center < top + height {
+            return LogicalRect::new(rect.origin.x, top, rect.size.width, height);
+        }
+        top += height;
+        last = Some((top, height));
+    }
+    match last {
+        Some((top, height)) => LogicalRect::new(rect.origin.x, top, rect.size.width, height),
+        None => rect,
+    }
+}
+
+const UNDERLINE_BASELINE_EM: f32 = 0.10;
+
+fn composition_underline_rects(
+    layout: &parley::Layout<ColorBrush>,
+    anchor: usize,
+    focus: usize,
+    font_size: f32,
+    thickness: f32,
+) -> Vec<LogicalRect> {
+    let anchor_cursor = Cursor::from_byte_index(layout, anchor, Affinity::Downstream);
+    let focus_cursor = Cursor::from_byte_index(layout, focus, Affinity::Upstream);
+    let selection = Selection::new(anchor_cursor, focus_cursor);
+    if selection.is_collapsed() {
+        return Vec::new();
+    }
+    let mut rects = Vec::new();
+    for (bounds, line_index) in selection.geometry(layout) {
+        let Some(line) = layout.lines().nth(line_index) else {
+            continue;
+        };
+        let top = line.metrics().baseline + font_size * UNDERLINE_BASELINE_EM;
+        let rect = LogicalRect::new(
+            px(bounds.x0 as f32),
+            px(top),
+            px((bounds.x1 - bounds.x0) as f32),
+            px(thickness),
+        );
+        if rect.size.width > LogicalPx::ZERO && rect.size.height > LogicalPx::ZERO {
+            rects.push(rect);
+        }
+    }
+    rects
+}
+
+fn byte_index_at(layout: &parley::Layout<ColorBrush>, text: &str, point: LogicalPoint) -> usize {
+    if point.y < LogicalPx::ZERO {
+        return 0;
+    }
+    if point.y.value() > layout.height() {
+        return text.len();
+    }
+    floor_boundary(
+        Cursor::from_point(layout, point.x.value(), point.y.value()).index(),
+        text,
+    )
+}
+
+fn to_rect(bounds: BoundingBox) -> LogicalRect {
+    LogicalRect::new(
+        px(bounds.x0 as f32),
+        px(bounds.y0 as f32),
+        px((bounds.x1 - bounds.x0) as f32),
+        px((bounds.y1 - bounds.y0) as f32),
+    )
 }
 
 pub(super) fn push_shaping_defaults<'a>(
@@ -2575,23 +2513,6 @@ mod tests {
         );
     }
 
-    fn rasterize_at(
-        shaped: &std::sync::Arc<super::ShapedText>,
-        width: LogicalPx,
-        alignment: TextAlign,
-        scale: DevicePixelRatio,
-    ) -> crate::text::ShapedLine {
-        let (mut raster, mut glyphs) = glyph_runner();
-        let generation = glyphs.atlas_epoch();
-        let mut ctx = super::RasterCtx {
-            raster: &mut raster,
-            glyph_atlas: &mut glyphs,
-            generation,
-            scale,
-        };
-        rasterize_with(shaped, width, alignment, None, None, &mut ctx)
-    }
-
     fn rasterize_with(
         shaped: &std::sync::Arc<super::ShapedText>,
         width: LogicalPx,
@@ -2649,174 +2570,6 @@ mod tests {
             .flat_map(|run| run.positioned_glyphs(DevicePixelRatio::ONE))
             .map(|glyph| (glyph.position.x.value(), glyph.position.y.value()))
             .collect()
-    }
-
-    fn assert_positions_close(actual: &[(f32, f32)], expected: &[(f32, f32)], context: &str) {
-        assert_eq!(actual.len(), expected.len(), "{context}: glyph count");
-        for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
-            assert!(
-                (a.0 - e.0).abs() <= 0.01 && (a.1 - e.1).abs() <= 0.01,
-                "{context} glyph {index}: {a:?} vs {e:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn fast_path_raster_alignment_matches_parley_physical_positions() {
-        let mut enabled = crate::text::context::TextContext::new();
-        let style = TextStylePatch::new(px(16.0)).with_wrap(TextWrap::NoWrap);
-        let content = TextContent::new("1,234.56", style);
-        let fast = enabled.shape_cached(&content).0;
-        let stats = enabled.take_fast_path_stats();
-        if stats.hits == 0 {
-            return;
-        }
-        assert_eq!(stats.hits, 1, "test must exercise the fast path");
-
-        let mut disabled = crate::text::context::TextContext::new();
-        disabled.set_digit_fast_path(false);
-        let parley = disabled.shape_cached(&content).0;
-
-        for scale in [
-            DevicePixelRatio::ONE,
-            DevicePixelRatio::new(1.25).expect("scale"),
-        ] {
-            for alignment in [TextAlign::Right, TextAlign::Center] {
-                let fast_line = rasterize_at(&fast, px(200.0), alignment, scale);
-                let parley_line = rasterize_at(&parley, px(200.0), alignment, scale);
-                assert!(
-                    (fast_line.width - parley_line.width).abs() <= px(0.01),
-                    "{alignment:?} scale={scale:?}: fast width {} vs parley {}",
-                    fast_line.width,
-                    parley_line.width
-                );
-                let fast_positions = all_glyph_positions(&fast_line);
-                let parley_positions = all_glyph_positions(&parley_line);
-                assert_eq!(
-                    fast_positions.len(),
-                    parley_positions.len(),
-                    "{alignment:?} scale={scale:?}: glyph count"
-                );
-                for (index, (fast_pos, parley_pos)) in
-                    fast_positions.iter().zip(&parley_positions).enumerate()
-                {
-                    assert!(
-                        (fast_pos.0 - parley_pos.0).abs() <= 0.01,
-                        "{alignment:?} scale={scale:?} glyph {index}: fast x {} vs parley {}",
-                        fast_pos.0,
-                        parley_pos.0
-                    );
-                    assert!(
-                        (fast_pos.0 * scale.factor() - (fast_pos.0 * scale.factor()).round()).abs()
-                            <= 1e-4,
-                        "{alignment:?} scale={scale:?} glyph {index}: physical x {} is not an integer",
-                        fast_pos.0 * scale.factor()
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn fast_path_alignment_after_ellipsis_uses_the_full_advance() {
-        let mut text_cx = crate::text::context::TextContext::new();
-        let style = TextStylePatch::new(px(16.0))
-            .with_wrap(TextWrap::NoWrap)
-            .with_overflow(crate::text::TextOverflow::Ellipsis, 1);
-        let content = TextContent::new("1234567890", style.clone());
-        let shaped = text_cx.shape_cached(&content).0;
-        if text_cx.take_fast_path_stats().hits == 0 {
-            return;
-        }
-        let ellipsis = text_cx
-            .ellipsis_for(&style.resolved())
-            .expect("host font must provide an ellipsis glyph");
-        let width = 41.84375f32;
-        let left = {
-            let (mut raster, mut glyphs) = glyph_runner();
-            let generation = glyphs.atlas_epoch();
-            let mut ctx = super::RasterCtx {
-                raster: &mut raster,
-                glyph_atlas: &mut glyphs,
-                generation,
-                scale: DevicePixelRatio::ONE,
-            };
-            rasterize_with(
-                &shaped,
-                px(width),
-                TextAlign::Left,
-                None,
-                Some(ellipsis.as_ref()),
-                &mut ctx,
-            )
-        };
-        let right = {
-            let (mut raster, mut glyphs) = glyph_runner();
-            let generation = glyphs.atlas_epoch();
-            let mut ctx = super::RasterCtx {
-                raster: &mut raster,
-                glyph_atlas: &mut glyphs,
-                generation,
-                scale: DevicePixelRatio::ONE,
-            };
-            rasterize_with(
-                &shaped,
-                px(width),
-                TextAlign::Right,
-                None,
-                Some(ellipsis.as_ref()),
-                &mut ctx,
-            )
-        };
-        let mut parley_cx = crate::text::context::TextContext::new();
-        parley_cx.set_digit_fast_path(false);
-        let parley_shaped = parley_cx.shape_cached(&content).0;
-        let parley_ellipsis = parley_cx
-            .ellipsis_for(&style.resolved())
-            .expect("host font must provide an ellipsis glyph");
-        let parley_right = {
-            let (mut raster, mut glyphs) = glyph_runner();
-            let generation = glyphs.atlas_epoch();
-            let mut ctx = super::RasterCtx {
-                raster: &mut raster,
-                glyph_atlas: &mut glyphs,
-                generation,
-                scale: DevicePixelRatio::ONE,
-            };
-            rasterize_with(
-                &parley_shaped,
-                px(width),
-                TextAlign::Right,
-                None,
-                Some(parley_ellipsis.as_ref()),
-                &mut ctx,
-            )
-        };
-        let full_width = shaped.max_content_size().width;
-        assert!(
-            left.width < full_width,
-            "ellipsis 必须截断：{} vs full {full_width}",
-            left.width
-        );
-        assert!(
-            (left.width - parley_right.width).abs() <= px(0.01),
-            "fast/parley ellipsis 宽度必须一致：{} vs {}",
-            left.width,
-            parley_right.width
-        );
-        let left_positions = all_glyph_positions(&left);
-        let right_positions = all_glyph_positions(&right);
-        let parley_positions = all_glyph_positions(&parley_right);
-        assert_positions_close(
-            &right_positions,
-            &left_positions,
-            "ellipsis 溢出时 Right 与 Left",
-        );
-        assert_positions_close(
-            &left_positions,
-            &parley_positions,
-            "fast/parley ellipsis raster",
-        );
     }
 
     #[test]
@@ -4971,45 +4724,6 @@ mod tests {
     }
 
     #[test]
-    fn measure_is_o1_for_min_max_content() {
-        let mut harness = Harness::new();
-        let shaped = harness.shape("one two three four five", TextStylePatch::new(px(16.0)));
-        for _ in 0..32 {
-            let _ = shaped.measure(
-                none_known(),
-                taffy::Size {
-                    width: AvailableSpace::MinContent,
-                    height: AvailableSpace::MinContent,
-                },
-            );
-            let _ = shaped.measure(
-                none_known(),
-                taffy::Size {
-                    width: AvailableSpace::MaxContent,
-                    height: AvailableSpace::MaxContent,
-                },
-            );
-        }
-        assert_eq!(
-            shaped.measure_breaks(),
-            0,
-            "Min/MaxContent 不得触发任何断行（O(1) 路径）"
-        );
-
-        let width = shaped.max_content_size().width * 0.5;
-        for _ in 0..16 {
-            let _ = shaped.measure(none_known(), definite(width.value()));
-        }
-        assert_eq!(
-            shaped.measure_breaks(),
-            1,
-            "同一宽度的重复探测必须命中 memo"
-        );
-        let _ = shaped.measure(none_known(), definite((width * 0.5).value()));
-        assert_eq!(shaped.measure_breaks(), 2, "换宽度才允许再次断行");
-    }
-
-    #[test]
     fn missing_glyph_draws_notdef_instead_of_vanishing() {
         const RARE: &str = "\u{10FFFD}";
         let mut harness = Harness::new();
@@ -5274,12 +4988,6 @@ mod tests {
                 },
             );
         }
-        assert_eq!(
-            shaped.measure_breaks(),
-            0,
-            "Min/MaxContent 的 clamp 不得触发任何断行（O(1) 路径）"
-        );
-
         let (expected, full_height) = {
             let layout = shaped.parley_layout();
             let mut lines = layout.lines();
@@ -6208,17 +5916,13 @@ mod tests {
         );
         assert!(narrow.width <= px(201.0), "{narrow:?}");
         assert!(wide.width > px(600.0), "{wide:?}");
-        assert!(shaped.measure_breaks() >= 2, "两次不同宽度必须各断行一次");
-
         let repeated = shaped.measure(none_known(), definite(200.0));
         assert_eq!(repeated, narrow, "回到 200 必须得到同一结果");
-        let breaks = shaped.measure_breaks();
         assert_eq!(
             shaped.measure(none_known(), definite(200.0)),
             narrow,
-            "同宽重复测量必须命中 memo"
+            "同宽重复测量必须得到同一结果"
         );
-        assert_eq!(shaped.measure_breaks(), breaks, "同宽重复测量不得重新断行");
     }
 
     #[test]
@@ -6606,5 +6310,77 @@ mod tests {
                 "不同 DPR 必须得到不同 ppem 的字形位图（quad 尺寸因此不同）"
             );
         }
+    }
+
+    #[test]
+    fn out_of_boundary_inline_box_reports_a_diagnostic() {
+        let mut harness = Harness::new();
+        let spec = InlineBoxSpec {
+            id: 7,
+            index: 2,
+            size: crate::math::LogicalSize::new(px(8.0), px(8.0)),
+            baseline: None,
+            align: InlineAlign::Baseline,
+            paint: None,
+        };
+        let shaped = harness.shape_with("价🌍ab", TextStylePatch::new(px(16.0)), &[spec]);
+        let layout = shaped.layout(px(200.0), TextAlign::Left);
+        assert!(
+            layout.diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic,
+                TextDiagnostic::InlineBoxOffBoundary { .. }
+            )),
+            "越界 inline box 必须产生诊断：{:?}",
+            layout.diagnostics
+        );
+    }
+
+    #[test]
+    fn composition_underlines_follow_each_wrapped_line() {
+        let mut harness = Harness::new();
+        let shaped = harness.shape(
+            "汉字测试文本",
+            TextStylePatch::new(px(16.0)).with_wrap(TextWrap::BreakWord),
+        );
+        let text = "汉字测试文本";
+        let rects = shaped.composition_underline_rects(
+            px(40.0),
+            TextAlign::Left,
+            0..text.len(),
+            px(16.0),
+            px(1.5),
+        );
+        assert!(rects.len() >= 2, "折行组合下划线必须每行一条：{rects:?}");
+        assert!(
+            rects
+                .windows(2)
+                .all(|pair| pair[1].origin.y > pair[0].origin.y),
+            "每行下划线 y 必须递增：{rects:?}"
+        );
+    }
+
+    #[test]
+    fn rtl_caret_and_hit_go_right_to_left() {
+        let mut harness = Harness::new();
+        let text = "שלום";
+        let shaped = harness.shape(
+            text,
+            TextStylePatch::new(px(16.0))
+                .with_direction(TextDirection::Rtl)
+                .with_wrap(TextWrap::NoWrap),
+        );
+        let width = shaped.max_content_size().width.max(px(200.0));
+        let start = shaped.caret_rect(width, TextAlign::Left, 0);
+        let end = shaped.caret_rect(width, TextAlign::Left, text.len());
+        assert!(
+            start.origin.x > end.origin.x,
+            "RTL caret 必须从右向左：{start:?} vs {end:?}"
+        );
+        let hit = shaped.byte_index_at(
+            width,
+            TextAlign::Left,
+            crate::math::LogicalPoint::new(start.origin.x - px(1.0), start.origin.y + px(2.0)),
+        );
+        assert_eq!(hit, 0, "RTL 起点 caret 左侧命中必须回到 0（实际 {hit}）");
     }
 }

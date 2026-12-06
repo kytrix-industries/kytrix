@@ -630,11 +630,7 @@ pub(crate) fn refresh_text(
         };
         content.style = tree.effective_text_style(node, &content.style);
         let editable = tree.editable(node).is_some();
-        let (shaped, hit) = if editable {
-            text.shape_cached_editable(&content)
-        } else {
-            text.shape_cached(&content)
-        };
+        let (shaped, hit) = text.shape_cached(&content);
         if hit {
             report.reused += 1;
         } else {
@@ -644,18 +640,14 @@ pub(crate) fn refresh_text(
             .editable(node)
             .and_then(|editable| editable.placeholder_content())
         {
-            let (placeholder_shaped, _hit) = text.shape_cached_editable(&placeholder);
+            let (placeholder_shaped, _hit) = text.shape_cached(&placeholder);
             if tree.editable_mut(node).is_some_and(|editable| {
                 editable.ensure_placeholder(placeholder, placeholder_shaped)
             }) {
                 tree.mark_text_layout_dirty(node);
             }
         }
-        let key = if editable {
-            ShapeKey::parley_only(&content, text.font_stack_version())
-        } else {
-            ShapeKey::new(&content, text.font_stack_version())
-        };
+        let key = ShapeKey::new(&content, text.font_stack_version());
         let resolved_style = crate::text::ResolvedTextStyle::new(&content.style, content.runs());
         let content_width = tree.text_content_width(node);
         let laid_width = if content_width > crate::math::LogicalPx::ZERO {
@@ -701,10 +693,6 @@ pub(crate) fn refresh_text(
             measured,
         );
     }
-    let fast = text.take_fast_path_stats();
-    report.fast_path_shaped = fast.hits;
-    report.fast_path_queries = fast.queries;
-    report.fast_path_ineligible = fast.ineligible();
     report.dirty_spans = pending_dirty_rect_count(app);
     Some(Ok(report))
 }
@@ -820,7 +808,7 @@ pub(crate) fn layout_text(
             let placeholder_style =
                 crate::text::ResolvedTextStyle::new(&placeholder.style, placeholder.runs());
             let placeholder_key = LayoutKey::new(
-                ShapeKey::parley_only(&placeholder, text.font_stack_version()),
+                ShapeKey::new(&placeholder, text.font_stack_version()),
                 width,
                 &placeholder_style,
             );
@@ -1078,15 +1066,6 @@ pub(crate) fn font_stack(app: &App) -> &FontStack {
 #[must_use]
 pub(crate) fn font_stack_version(app: &App) -> u32 {
     app.text_runtime.text.font_stack_version()
-}
-
-pub(crate) fn set_digit_fast_path(app: &mut App, enabled: bool) {
-    app.text_runtime.text.set_digit_fast_path(enabled);
-}
-
-#[must_use]
-pub(crate) fn digit_fast_path_enabled(app: &App) -> bool {
-    app.text_runtime.text.digit_fast_path_enabled()
 }
 
 #[must_use]

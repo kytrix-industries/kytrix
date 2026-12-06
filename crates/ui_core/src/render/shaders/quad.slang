@@ -178,12 +178,7 @@ float4 ps_main(QuadVsOut input) : SV_Target {
     uint page = input.kind_page >> 8;
 
     float4 color;
-    if (kind == KYTRIX_KIND_GLYPH) {
-        color = input.color0 * sample_glyph(input.uv, page);
-    } else if (kind == KYTRIX_KIND_COLOR_GLYPH) {
-        float4 texel = sample_color_glyph(input.uv, page);
-        color = float4(texel.rgb * texel.a, texel.a);
-    } else if (kind == KYTRIX_KIND_IMAGE) {
+    if (kind == KYTRIX_KIND_IMAGE) {
         color = sample_image(input.uv, page) * input.color0;
     } else if (kind == KYTRIX_KIND_SHADOW) {
         color = input.color0 * analytic_shadow(input.local_px, input.half_size, input.radii,

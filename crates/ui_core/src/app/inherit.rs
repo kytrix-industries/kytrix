@@ -550,4 +550,122 @@ mod tests {
         assert!(!selection.is_empty());
         assert!(selection[0].size.width > px(0.0), "{selection:?}");
     }
+
+    #[test]
+    fn reparenting_a_text_subtree_reshapes_with_the_new_parent_style() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let (small, large, narrow, text) = {
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let root = tree.root();
+            let small = NodeBuilder::boxed()
+                .style(
+                    crate::paint::style_builder::StyleBuilder::new()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .size(px(400.0), px(60.0))
+                        .build(),
+                )
+                .build(tree, root)
+                .expect("small container");
+            let large = NodeBuilder::boxed()
+                .style(
+                    crate::paint::style_builder::StyleBuilder::new()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(80.0))
+                        .size(px(400.0), px(60.0))
+                        .build(),
+                )
+                .build(tree, root)
+                .expect("large container");
+            let narrow = NodeBuilder::boxed()
+                .style(
+                    crate::paint::style_builder::StyleBuilder::new()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(160.0))
+                        .size(px(60.0), px(160.0))
+                        .build(),
+                )
+                .build(tree, root)
+                .expect("narrow container");
+            let text = NodeBuilder::text("Wide text wraps here", TextStylePatch::default())
+                .build(tree, small)
+                .expect("text");
+            let _ = tree.set_style_patch_for_test(
+                small,
+                StylePatch {
+                    text: TextStylePatch {
+                        size: Some(px(14.0)),
+                        ..TextStylePatch::default()
+                    },
+                    ..StylePatch::default()
+                },
+            );
+            let _ = tree.set_style_patch_for_test(
+                large,
+                StylePatch {
+                    text: TextStylePatch {
+                        size: Some(px(20.0)),
+                        ..TextStylePatch::default()
+                    },
+                    ..StylePatch::default()
+                },
+            );
+            (small, large, narrow, text)
+        };
+        let _ = small;
+        app.drain().expect("warm frame");
+        let before = text_width(&app, text);
+
+        {
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            tree.append_child(large, text).expect("重挂文本节点");
+        }
+        app.app_mut().wake();
+        let record = app.drain().expect("reparent frame");
+        assert!(
+            record.stats.text.is_some_and(|report| report.shaped > 0),
+            "重挂到新父节点后必须重新塑形（report: {:?}）",
+            record.stats.text
+        );
+        let after = text_width(&app, text);
+        assert!(
+            after > before * 1.3,
+            "换父字号 14→20 后文本必须变宽：{before} → {after}"
+        );
+        assert_eq!(
+            app.app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .text_slot(text)
+                .expect("text slot")
+                .explicit_style()
+                .size,
+            px(20.0),
+            "生效样式必须来自新父节点"
+        );
+
+        {
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            tree.append_child(narrow, text).expect("重挂到窄父节点");
+        }
+        app.app_mut().wake();
+        let _ = app.drain().expect("rewrap frame");
+        let line = app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .text_line(text)
+            .expect("文本行");
+        assert!(
+            line.lines.len() > 1,
+            "重挂到窄父节点后必须重新换行（实际 {} 行）",
+            line.lines.len()
+        );
+    }
 }

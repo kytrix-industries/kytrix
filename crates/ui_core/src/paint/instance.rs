@@ -138,7 +138,7 @@ pub(crate) const GLYPH_RUN_META_CLIP_DEPTH_SHIFT: u32 = 16;
 
 pub(crate) const GLYPH_RUN_META_CLIP_DEPTH_MASK: u32 = 0xFF;
 
-#[cfg(any(debug_assertions, test))]
+#[cfg(debug_assertions)]
 pub(crate) const GLYPH_RUN_META_FLAGS_SHIFT: u32 = 24;
 
 #[cfg(any(debug_assertions, test))]
@@ -197,12 +197,8 @@ const _: () = {
 };
 
 pub(crate) const KIND_QUAD: f32 = 0.0;
-#[cfg(any(debug_assertions, test))]
-pub(crate) const KIND_GLYPH: f32 = 1.0;
 pub(crate) const KIND_IMAGE: f32 = 2.0;
 pub(crate) const KIND_SHADOW: f32 = 3.0;
-#[cfg(any(debug_assertions, test))]
-pub(crate) const KIND_COLOR_GLYPH: f32 = 8.0;
 
 pub(crate) const KIND_PAGE_SCALE: f32 = 256.0;
 
@@ -282,20 +278,6 @@ impl ClipKind {
             Self::Rounded => CLIP_KIND_ROUNDED as u32,
         }
     }
-}
-
-#[cfg(any(debug_assertions, test))]
-static LEGACY_GLYPH_INSTANCES: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
-pub(crate) fn set_legacy_glyph_instances(legacy: bool) {
-    LEGACY_GLYPH_INSTANCES.store(legacy, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(any(debug_assertions, test))]
-fn legacy_glyph_instances() -> bool {
-    LEGACY_GLYPH_INSTANCES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1247,7 +1229,7 @@ fn self_check(buffer: &InstanceBuffer) {
             "kind | atlas_page 必须是整数值"
         );
         debug_assert!(
-            encoded_kind(primitive.params1[2]) <= KIND_COLOR_GLYPH as u32,
+            encoded_kind(primitive.params1[2]) <= KIND_SHADOW as u32,
             "instance kind out of range"
         );
         let mut depth = 0usize;
@@ -1437,17 +1419,6 @@ impl SegmentEncoder<'_> {
             Primitive::GlyphRun(run) => {
                 if !run.color.is_transparent() {
                     let color0 = self.colors.resolve(&self.resolver, run.color);
-                    #[cfg(any(debug_assertions, test))]
-                    {
-                        if legacy_glyph_instances() {
-                            for glyph in &run.glyphs {
-                                self.emit_glyph(color0, glyph, offset);
-                            }
-                        } else {
-                            self.emit_glyphs(color0, &run.glyphs, offset);
-                        }
-                    }
-                    #[cfg(not(any(debug_assertions, test)))]
                     self.emit_glyphs(color0, &run.glyphs, offset);
                 }
             }
@@ -1942,56 +1913,6 @@ impl SegmentEncoder<'_> {
                 self.clip_depth(),
             ],
             uv: image.tile.uv(),
-            clip_rect: self.clip_rect(),
-        };
-        self.instances.push(instance);
-    }
-
-    #[cfg(any(debug_assertions, test))]
-    fn emit_glyph(
-        &mut self,
-        color0: LinearPremulRgba,
-        glyph: &crate::paint::primitive::PositionedGlyph,
-        offset: LogicalPoint,
-    ) {
-        self.ensure_clip();
-        debug_assert!(
-            u32::from(glyph.tile.page) < u32::from(crate::paint::atlas::MAX_GLYPH_PAGES),
-            "glyph atlas tile page {} out of range (MAX_GLYPH_PAGES={})",
-            glyph.tile.page,
-            crate::paint::atlas::MAX_GLYPH_PAGES
-        );
-        debug_assert!(
-            glyph.tile.atlas.is_glyph(),
-            "glyph run tile must come from a glyph atlas"
-        );
-        if glyph.size.is_empty() {
-            return;
-        }
-        let position = LogicalPoint::new(glyph.position.x + offset.x, glyph.position.y + offset.y);
-        let bounds = device_bounds(
-            self.scale
-                .to_device_rect(LogicalRect::from_origin_size(position, glyph.size)),
-        );
-        let kind = if glyph.tile.atlas == crate::paint::atlas::AtlasKind::ColorGlyph {
-            KIND_COLOR_GLYPH
-        } else {
-            KIND_GLYPH
-        };
-        self.kinds |= kind_bit(kind);
-        let instance = GpuPrimitive {
-            bounds,
-            corner_radius: [0.0; 4],
-            color0: color0.to_array(),
-            color1: [0.0; 4],
-            params0: [0.0; 4],
-            params1: [
-                self.clip_index(),
-                self.transform_slot,
-                kind_page(kind, glyph.tile.page),
-                self.clip_depth(),
-            ],
-            uv: glyph.tile.uv(),
             clip_rect: self.clip_rect(),
         };
         self.instances.push(instance);

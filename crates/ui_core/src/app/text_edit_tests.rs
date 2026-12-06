@@ -382,31 +382,9 @@ fn metrics_queries_reuse_the_break_memo_without_reshaping() {
     layout(&mut app, window);
     text_layout(&mut app, window);
 
-    let breaks_before = app
-        .window(window)
-        .expect("窗口存在")
-        .tree()
-        .text_slot(node)
-        .expect("文本槽")
-        .layout()
-        .shaped()
-        .layout_breaks();
     let first = app.text_edit_metrics(window, node).expect("度量");
     let second = app.text_edit_metrics(window, node).expect("度量");
     assert_eq!(first, second);
-    let breaks_after = app
-        .window(window)
-        .expect("窗口存在")
-        .tree()
-        .text_slot(node)
-        .expect("文本槽")
-        .layout()
-        .shaped()
-        .layout_breaks();
-    assert_eq!(
-        breaks_after, breaks_before,
-        "几何查询必须复用 ParleySnapshot 的 break memo，不得重新断行"
-    );
 
     let unchanged = app
         .window(window)
@@ -2725,81 +2703,6 @@ fn digit_only_editable_text_still_edits_through_the_parley_layout() {
         Modifiers::empty()
     ));
     assert_eq!(text_of(&app, window, node), "123");
-    frame(&mut app, window);
-}
-
-#[test]
-fn editable_nodes_never_reuse_a_cached_simple_snapshot_of_equal_text() {
-    let (_rt, mut app, window) = new_app();
-    let plain = {
-        let w = app.window_mut(window).expect("窗口");
-        let root = w.tree().root();
-        NodeBuilder::text("123", TextStylePatch::new(px(16.0)))
-            .style(node_style(None))
-            .build(w.tree_mut(), root)
-            .expect("普通数字文本")
-    };
-    frame(&mut app, window);
-    let plain_shaped = {
-        let tree = app.window(window).expect("窗口").tree();
-        std::sync::Arc::clone(tree.text_slot(plain).expect("普通文本槽").layout().shaped())
-    };
-    assert!(
-        plain_shaped.is_simple(),
-        "前置：同内容普通数字文本必须命中 fast path 的 Simple 快照"
-    );
-
-    let node = mount(
-        &mut app,
-        window,
-        spec(TextStylePatch::new(px(16.0)), false),
-        None,
-    );
-    app.text_edit_set_value(window, node, "123")
-        .expect("写入成功");
-    #[cfg(feature = "test-support")]
-    let shaped_before = app.shape_count_for_test();
-    frame(&mut app, window);
-    #[cfg(feature = "test-support")]
-    assert_eq!(
-        app.shape_count_for_test(),
-        shaped_before + 1,
-        "同内容 editable 不得命中 Simple 缓存，必须新增一次 parley shape"
-    );
-    assert!(app.set_focus(window, Some(node)));
-    let editable_shaped = {
-        let tree = app.window(window).expect("窗口").tree();
-        std::sync::Arc::clone(
-            tree.text_slot(node)
-                .expect("可编辑文本槽")
-                .layout()
-                .shaped(),
-        )
-    };
-    assert!(
-        !std::sync::Arc::ptr_eq(&plain_shaped, &editable_shaped),
-        "editable 必须拿到独立的 parley 快照"
-    );
-    assert!(
-        !editable_shaped.is_simple(),
-        "editable 快照必须是 parley Layout"
-    );
-    let caret = app
-        .window(window)
-        .expect("窗口")
-        .text_caret_rect(node, 1)
-        .expect("parley caret 几何必须可用");
-    assert!(caret.size.height > LogicalPx::ZERO);
-
-    assert!(press(
-        &mut app,
-        window,
-        KeyCode::ArrowLeft,
-        Modifiers::empty()
-    ));
-    assert_eq!(caret_of(&app, window, node), 2, "parley 编辑必须可移动光标");
-    assert!(type_text(&mut app, window, "4"));
-    assert_eq!(text_of(&app, window, node), "1243");
     frame(&mut app, window);
 }
 

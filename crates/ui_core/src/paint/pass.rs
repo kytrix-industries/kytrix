@@ -10891,7 +10891,7 @@ mod tests {
         }
 
         #[test]
-        fn a_group_alpha_reaching_zero_never_takes_the_fast_path() {
+        fn a_group_alpha_reaching_zero_never_takes_the_merged_group_path() {
             let mut h = Harness::new();
             let group = layered_group(&mut h, 0.5);
             h.paint();

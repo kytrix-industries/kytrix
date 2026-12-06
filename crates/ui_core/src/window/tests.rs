@@ -1189,16 +1189,11 @@ fn text_byte_index_at_round_trips_with_caret_rect() {
 }
 
 #[test]
-fn text_byte_index_at_round_trips_the_numeric_fast_path() {
+fn text_byte_index_at_round_trips_numeric_text() {
     let (_rt, mut app, window, node) = text_window("1234567890", 200.0);
-    let report = app
-        .refresh_text(window)
+    app.refresh_text(window)
         .expect("窗口存在")
         .expect("文本 pass");
-    assert!(
-        report.fast_path_shaped >= 1,
-        "fixture 必须命中数字快速路径（报告：{report:?}）"
-    );
     commit_frame(&mut app, window);
     let window_ref = app.window(window).expect("窗口存在");
 
@@ -1561,21 +1556,16 @@ fn text_byte_index_at_rejects_layout_width_changed_after_the_text_pass() {
 }
 
 #[test]
-fn text_byte_index_at_guards_the_numeric_fast_path_alignment_offset() {
+fn text_byte_index_at_guards_alignment_offset() {
     for alignment in [TextAlign::Center, TextAlign::Right] {
         let (_rt, mut app, window, node) = text_window_with_style(
             "1234567890",
             200.0,
             TextStylePatch::new(px(16.0)).with_alignment(alignment),
         );
-        let report = app
-            .refresh_text(window)
+        app.refresh_text(window)
             .expect("窗口存在")
             .expect("文本 pass");
-        assert!(
-            report.fast_path_shaped >= 1,
-            "{alignment:?} fixture 必须命中数字快速路径（报告：{report:?}）"
-        );
         commit_frame(&mut app, window);
         let window_ref = app.window(window).expect("窗口存在");
         let bounds = window_ref.tree().get(node).expect("节点").layout().bounds;
@@ -1583,7 +1573,7 @@ fn text_byte_index_at_guards_the_numeric_fast_path_alignment_offset() {
         let caret = window_ref.text_caret_rect(node, 0).expect("caret");
         assert!(
             caret.origin.x - bounds.origin.x - content_offset.x > px(1.0),
-            "{alignment:?} 的快速路径对齐偏移必须非零（否则本用例测不到 offset）"
+            "{alignment:?} 的对齐偏移必须非零（否则本用例测不到 offset）"
         );
 
         let last = if matches!(alignment, TextAlign::Right) {

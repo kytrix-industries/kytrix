@@ -108,8 +108,6 @@ pub struct FrameProfile {
     pub cache_hits: Option<u32>,
     pub cache_misses: Option<u32>,
     pub cache_invalidations: Option<u32>,
-    pub fast_path_hits: Option<u32>,
-    pub fast_path_candidates: Option<u32>,
     pub draw_calls: Option<u32>,
     pub batches: Option<u32>,
     pub instances: Option<u32>,
@@ -201,12 +199,7 @@ impl FrameProfile {
     }
 }
 
-pub const DEFERRED_FIELDS: &[&str] = &[
-    "color_patch_bytes",
-    "channel_redecided",
-    "fast_path_hits",
-    "fast_path_candidates",
-];
+pub const DEFERRED_FIELDS: &[&str] = &["color_patch_bytes", "channel_redecided"];
 
 pub const ENCODE_SEGMENT_SCOPE: &str = "encode_ns sums App::refresh_styles publish_decision";
 
@@ -331,7 +324,6 @@ mod tests {
             input_events: 2,
             text_ns: 400,
             paint_ns: 200,
-            fast_path_candidates: Some(7),
             draw_calls: Some(2),
             instances: Some(9),
             glyph_runs: Some(4),
@@ -353,8 +345,6 @@ mod tests {
         assert_eq!(json["input_events"], 2);
         assert_eq!(json["text_ns"], 400);
         assert_eq!(json["paint_ns"], 200);
-        assert_eq!(json["fast_path_candidates"], 7);
-        assert_eq!(json["fast_path_hits"], serde_json::Value::Null);
         assert_eq!(json["draw_calls"], 2);
         assert_eq!(json["instances"], 9);
         assert_eq!(json["glyph_runs"], 4);
@@ -415,8 +405,6 @@ mod tests {
             "effect_updates",
             "effect_repaints",
             "channel_redecided",
-            "fast_path_hits",
-            "fast_path_candidates",
             "draw_calls",
             "instances",
             "clip_draws",

@@ -12,19 +12,10 @@ pub(crate) struct ShapeKey {
     font_stack_version: u32,
     locale_hash: u32,
     text_len: u32,
-    parley_only: bool,
 }
 
 impl ShapeKey {
     pub(crate) fn new(content: &TextContent, font_stack_version: u32) -> Self {
-        Self::with_parley_only(content, font_stack_version, false)
-    }
-
-    pub(crate) fn parley_only(content: &TextContent, font_stack_version: u32) -> Self {
-        Self::with_parley_only(content, font_stack_version, true)
-    }
-
-    fn with_parley_only(content: &TextContent, font_stack_version: u32, parley_only: bool) -> Self {
         let mut text_hasher = AHasher::default();
         content.text.as_bytes().hash(&mut text_hasher);
         let style = ResolvedTextStyle::resolve(&content.style);
@@ -54,7 +45,6 @@ impl ShapeKey {
             font_stack_version,
             locale_hash: locale_hash(&style),
             text_len: content.text.len() as u32,
-            parley_only,
         }
     }
 }
@@ -206,7 +196,6 @@ mod tests {
 
         assert_eq!(base, ShapeKey::new(&content, 1));
         assert_ne!(base, ShapeKey::new(&content, 2));
-        assert_ne!(base, ShapeKey::parley_only(&content, 1));
     }
 
     #[test]

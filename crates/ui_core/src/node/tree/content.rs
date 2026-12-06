@@ -255,6 +255,24 @@ pub(crate) fn set_text_content(tree: &mut NodeTree, node: NodeId, content: TextC
     }
 }
 
+pub(crate) fn mark_text_dirty_subtree(tree: &mut NodeTree, root: NodeId) -> usize {
+    let mut stack = vec![root];
+    let mut marked = 0usize;
+    while let Some(current) = stack.pop() {
+        if tree
+            .arena
+            .get(current)
+            .is_some_and(|target| target.kind_tag().is_text())
+        {
+            tree.mark_text_dirty(current);
+            marked += 1;
+        }
+        let children: Vec<NodeId> = tree.children_ids(current).collect();
+        stack.extend(children);
+    }
+    marked
+}
+
 pub(crate) fn mark_text_dirty(tree: &mut NodeTree, node: NodeId) {
     tree.text_dirty.push(node);
 }

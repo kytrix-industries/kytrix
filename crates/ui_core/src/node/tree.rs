@@ -2153,6 +2153,9 @@ impl NodeTree {
     fn mark_text_dirty(&mut self, node: NodeId) {
         content::mark_text_dirty(self, node)
     }
+    pub(crate) fn mark_text_dirty_subtree(&mut self, node: NodeId) -> usize {
+        content::mark_text_dirty_subtree(self, node)
+    }
     pub(crate) fn take_text_dirty(&mut self, out: &mut Vec<NodeId>) {
         content::take_text_dirty(self, out)
     }

@@ -3754,4 +3754,68 @@ mod tests {
         }
         (min_x != u32::MAX).then_some((min_x, max_x))
     }
+
+    #[test]
+    fn dense_digits_and_cjk_render_with_stable_pixels() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::with_options(crate::window::WindowOptions {
+            title: "m4-04a dense text".into(),
+            size: crate::math::LogicalSize::new(px(320.0), px(160.0)),
+            ..crate::window::WindowOptions::default()
+        });
+        backdrop(&mut app);
+        let window = app.window_id();
+        let (digits, cjk) = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let root = tree.root();
+            let digits = NodeBuilder::text(
+                "1234567890.55",
+                TextStylePatch {
+                    size: Some(px(24.0)),
+                    color: Some(Color::srgb(0.0, 0.0, 0.0, 1.0)),
+                    ..TextStylePatch::default()
+                },
+            )
+            .layout_override(LogicalRect::new(px(10.0), px(10.0), px(280.0), px(40.0)))
+            .build(tree, root)
+            .expect("数字文本");
+            let cjk = NodeBuilder::text(
+                "汉字测试文本",
+                TextStylePatch {
+                    size: Some(px(24.0)),
+                    color: Some(Color::srgb(0.0, 0.0, 0.0, 1.0)),
+                    ..TextStylePatch::default()
+                },
+            )
+            .layout_override(LogicalRect::new(px(10.0), px(70.0), px(280.0), px(40.0)))
+            .build(tree, root)
+            .expect("CJK 文本");
+            (digits, cjk)
+        };
+        let _ = drain(&mut app);
+        let pixels = baseline(&app);
+        let digit_region = text_region(&app, digits);
+        let cjk_region = text_region(&app, cjk);
+        let digit_ink = ink_span(&pixels, digit_region).expect("数字必须有字形像素");
+        let cjk_ink = ink_span(&pixels, cjk_region).expect("CJK 必须有字形像素");
+        assert!(
+            digit_ink.1 - digit_ink.0 > 60,
+            "密集数字字形宽度必须合理：{digit_ink:?}"
+        );
+        assert!(
+            cjk_ink.1 - cjk_ink.0 > 60,
+            "CJK 字形宽度必须合理：{cjk_ink:?}"
+        );
+        if let Ok(dir) = std::env::var("KYTRIX_M4_04A_PNG_DIR") {
+            std::fs::create_dir_all(&dir).expect("创建 PNG 目录");
+            image::save_buffer(
+                std::path::Path::new(&dir).join("dense_digits_cjk.png"),
+                &pixels.rgba8,
+                pixels.width,
+                pixels.height,
+                image::ColorType::Rgba8,
+            )
+            .expect("导出 PNG");
+        }
+    }
 }

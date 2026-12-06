@@ -482,6 +482,7 @@ pub(crate) fn append_child(
         tree.scroll_reg_epoch = tree.scroll_reg_epoch.wrapping_add(1);
     }
     tree.mark_structure(parent);
+    tree.mark_text_dirty_subtree(child);
     Ok(())
 }
 
