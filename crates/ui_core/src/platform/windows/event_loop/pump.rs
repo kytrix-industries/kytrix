@@ -148,7 +148,6 @@ fn apply_interaction_actions(actions: Vec<InteractionAction>) {
 }
 
 pub(crate) fn run(mut app: App) -> Result<(), EngineError> {
-    crate::platform::windows::version::require_windows11()?;
     dpi_awareness::install()?;
     install_input_thresholds(&mut app);
     let dispatcher = app.dispatcher();
