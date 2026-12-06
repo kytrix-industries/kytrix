@@ -6,7 +6,7 @@ use crate::{
     text::{
         FontStack, FontStackStatus, TextDiagnostic, TextLayoutReport, TextPassReport,
         cache::ShapeKey,
-        keys::{GlyphDataKey, LayoutKey},
+        keys::{LayoutKey, TextLayoutKey},
     },
     window::WindowId,
 };
@@ -807,20 +807,8 @@ pub(crate) fn layout_text(
         if let Some((placeholder, placeholder_shaped)) = placeholder {
             let placeholder_style =
                 crate::text::ResolvedTextStyle::new(&placeholder.style, placeholder.runs());
-            let placeholder_key = LayoutKey::new(
-                ShapeKey::new(&placeholder, text.font_stack_version()),
-                width,
-                &placeholder_style,
-            );
-            let placeholder_layout = if let Some(cached) = text_cache.get_layout(&placeholder_key) {
-                cached
-            } else {
-                let layout = std::sync::Arc::new(
-                    placeholder_shaped.layout(width, placeholder_style.alignment),
-                );
-                text_cache.insert_layout(placeholder_key, std::sync::Arc::clone(&layout));
-                layout
-            };
+            let placeholder_layout =
+                std::sync::Arc::new(placeholder_shaped.layout(width, placeholder_style.alignment));
             let placeholder_ellipsis = text.ellipsis_for(&placeholder_style);
             let mut ctx = crate::text::shape::RasterCtx {
                 raster,
@@ -890,58 +878,35 @@ pub(crate) fn layout_text(
             reused += 1;
             continue;
         }
-        let glyph_key = GlyphDataKey::new(layout_key, scale, content_resolved.size, 0);
+        let text_layout_key = TextLayoutKey::new(layout_key, scale, content_resolved.size, 0);
         let cached = text_cache
-            .get_glyphs(&glyph_key)
+            .get(&text_layout_key)
             .filter(|cached| cached.live_in(glyph_atlas));
         if let Some(cached) = cached {
             report.tiles_reused += cached.glyph_count();
-            let same_runs = tree.text_slot(node).is_some_and(|slot| {
-                slot.runs().len() == cached.runs.len()
-                    && slot
-                        .runs()
-                        .iter()
-                        .zip(cached.runs.iter())
-                        .all(|(header, quads)| std::sync::Arc::ptr_eq(&header.quads, quads))
-            });
-            if same_runs {
-                if let Some(slot) = tree.text_slot_mut(node) {
-                    slot.refresh_generation(
-                        std::sync::Arc::new(layout_key),
-                        width,
-                        generation,
-                        color_generation,
-                    );
-                }
-            } else {
-                let style = crate::text::ResolvedTextStyle::new(&content_style, &content_runs);
-                let runs = crate::text::shape::run_headers(&cached.layout, &cached.runs, &style);
-                if let Some(slot) = tree.text_slot_mut(node) {
-                    slot.reload_laid_layout(
-                        std::sync::Arc::clone(&cached.layout),
-                        std::sync::Arc::new(layout_key),
-                        runs,
-                        std::sync::Arc::new(style),
-                        width,
-                        generation,
-                        color_generation,
-                    );
-                }
+            let style = crate::text::ResolvedTextStyle::new(&content_style, &content_runs);
+            let runs = crate::text::shape::run_headers(&cached.layout, &cached.runs, &style);
+            if let Some(slot) = tree.text_slot_mut(node) {
+                slot.reload_laid_layout(
+                    std::sync::Arc::clone(&cached.layout),
+                    std::sync::Arc::new(layout_key),
+                    runs,
+                    std::sync::Arc::new(style),
+                    width,
+                    generation,
+                    color_generation,
+                );
             }
             tree.mark_paint(node);
             reused += 1;
             continue;
         }
-        let layout = if let Some(cached) = text_cache.get_layout(&layout_key) {
-            cached
-        } else {
+        let layout = {
             let Some(slot) = tree.text_slot(node) else {
                 continue;
             };
             let shaped = std::sync::Arc::clone(&slot.layout().shaped);
-            let layout = std::sync::Arc::new(shaped.layout(width, content_resolved.alignment));
-            text_cache.insert_layout(layout_key, std::sync::Arc::clone(&layout));
-            layout
+            std::sync::Arc::new(shaped.layout(width, content_resolved.alignment))
         };
         let style = crate::text::ResolvedTextStyle::new(&content_style, &content_runs);
         let ellipsis = text.ellipsis_for(&content_resolved);
@@ -1024,14 +989,14 @@ pub(crate) fn layout_text(
         let mut diagnostics = layout.diagnostics.clone();
         diagnostics.extend(resolved.take_diagnostics());
         text.push_diagnostics(diagnostics);
-        let cached = std::sync::Arc::new(crate::text::cache::GlyphText {
+        let cached = std::sync::Arc::new(crate::text::cache::TextLayout {
             layout: std::sync::Arc::clone(&laid_layout),
             runs: emitted_runs.clone(),
             pages: glyph_pages(glyph_atlas, &emitted_runs),
             atlas_epoch: glyph_atlas.atlas_epoch(),
             color_atlas_epoch: glyph_atlas.color_atlas_epoch(),
         });
-        text_cache.insert_glyphs(glyph_key, std::sync::Arc::clone(&cached));
+        text_cache.insert(text_layout_key, std::sync::Arc::clone(&cached));
         let runs = crate::text::shape::run_headers(&laid_layout, &emitted_runs, &style);
         if let Some(slot) = tree.text_slot_mut(node) {
             slot.reload_laid_layout(
@@ -2220,12 +2185,12 @@ mod tests {
             assert_eq!(tree.text_layout_dirty_len(), 1, "延后节点必须重新入队");
         }
         assert_eq!(
-            app.text_runtime.text_cache.glyph_len(),
+            app.text_runtime.text_cache.len(),
             0,
-            "带占位的行不得进入字形缓存"
+            "带占位的行不得进入渲染缓存"
         );
         let mut frames = 1usize;
-        while app.text_runtime.text_cache.glyph_len() == 0 {
+        while app.text_runtime.text_cache.len() == 0 {
             let _ = app
                 .layout_text(window)
                 .expect("窗口存在")

@@ -32,7 +32,6 @@ pub(crate) fn resolve_canvas_text(
         text,
         raster,
         glyph_atlas,
-        text_cache,
         ..
     } = text_runtime;
     let target = windows.get_mut(&window)?;
@@ -80,18 +79,7 @@ pub(crate) fn resolve_canvas_text(
             let (shaped, _hit) = text.shape_cached(&recipe);
             let width = shaped.max_content_size().width;
             let style = crate::text::ResolvedTextStyle::new(&recipe.style, recipe.runs());
-            let layout_key = crate::text::keys::LayoutKey::new(
-                crate::text::keys::ShapeKey::new(&recipe, text.font_stack_version()),
-                width,
-                &style,
-            );
-            let layout = if let Some(cached) = text_cache.get_layout(&layout_key) {
-                cached
-            } else {
-                let layout = std::sync::Arc::new(shaped.layout(width, style.alignment));
-                text_cache.insert_layout(layout_key, std::sync::Arc::clone(&layout));
-                layout
-            };
+            let layout = std::sync::Arc::new(shaped.layout(width, style.alignment));
             let ellipsis = text.ellipsis_for(&style);
             let raster_generation = glyph_atlas.atlas_epoch();
             let mut context = RasterCtx {

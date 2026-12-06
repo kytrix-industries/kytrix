@@ -140,14 +140,14 @@ impl LayoutKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct GlyphDataKey {
+pub(crate) struct TextLayoutKey {
     layout: LayoutKey,
     subpixel: u8,
     ppem_bits: u32,
     scale_bits: u32,
 }
 
-impl GlyphDataKey {
+impl TextLayoutKey {
     pub(crate) fn new(
         layout: LayoutKey,
         scale: DevicePixelRatio,
@@ -167,7 +167,7 @@ impl GlyphDataKey {
 mod tests {
     use core::mem::size_of;
 
-    use super::{GlyphDataKey, LayoutKey, ShapeKey};
+    use super::{LayoutKey, ShapeKey, TextLayoutKey};
     use crate::{
         math::{DevicePixelRatio, LogicalSize, px},
         paint::color::Color,
@@ -186,7 +186,7 @@ mod tests {
     fn keys_fit_the_budgeted_layout() {
         assert_eq!(size_of::<ShapeKey>(), 32);
         assert_eq!(size_of::<LayoutKey>(), 48);
-        assert_eq!(size_of::<GlyphDataKey>(), 64);
+        assert_eq!(size_of::<TextLayoutKey>(), 64);
     }
 
     #[test]
@@ -602,13 +602,13 @@ mod tests {
         let layout = LayoutKey::new(ShapeKey::new(&content, 1), px(120.0), &resolved(&content));
         let one = DevicePixelRatio::ONE;
         let two = DevicePixelRatio::new(2.0).expect("dpr");
-        let base = GlyphDataKey::new(layout, one, px(16.0), 0);
+        let base = TextLayoutKey::new(layout, one, px(16.0), 0);
 
-        assert_eq!(base, GlyphDataKey::new(layout, one, px(16.0), 0));
+        assert_eq!(base, TextLayoutKey::new(layout, one, px(16.0), 0));
         for (name, key) in [
-            ("ppem", GlyphDataKey::new(layout, one, px(18.0), 0)),
-            ("scale", GlyphDataKey::new(layout, two, px(16.0), 0)),
-            ("subpixel", GlyphDataKey::new(layout, one, px(16.0), 1)),
+            ("ppem", TextLayoutKey::new(layout, one, px(18.0), 0)),
+            ("scale", TextLayoutKey::new(layout, two, px(16.0), 0)),
+            ("subpixel", TextLayoutKey::new(layout, one, px(16.0), 1)),
         ] {
             assert_ne!(base, key, "{name} 必须参与字形解析键");
         }
@@ -651,8 +651,8 @@ mod tests {
             assert_eq!(layout, control, "{name} 不得进入布局键");
             let one = DevicePixelRatio::ONE;
             assert_eq!(
-                GlyphDataKey::new(layout, one, px(16.0), 0),
-                GlyphDataKey::new(control, one, px(16.0), 0),
+                TextLayoutKey::new(layout, one, px(16.0), 0),
+                TextLayoutKey::new(control, one, px(16.0), 0),
                 "{name} 不得进入字形键"
             );
             assert_ne!(resolved(left), resolved(right), "{name} 必须被颜色签名识别");

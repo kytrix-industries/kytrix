@@ -4,13 +4,11 @@ use smallvec::SmallVec;
 
 pub(crate) use crate::text::keys::ShapeKey;
 use crate::text::{
-    keys::{GlyphDataKey, LayoutKey},
+    keys::TextLayoutKey,
     shape::{GlyphLayout, LayoutItem, ShapedText},
 };
 
 const SHAPE_CACHE_BUDGET: usize = 8 * 1024 * 1024;
-const LAYOUT_CACHE_BUDGET: usize = 16 * 1024 * 1024;
-const GLYPH_CACHE_BUDGET: usize = 8 * 1024 * 1024;
 
 const NIL: u32 = u32::MAX;
 
@@ -229,7 +227,7 @@ impl ShapeCache {
     }
 }
 
-pub(crate) struct GlyphText {
+pub(crate) struct TextLayout {
     pub layout: std::sync::Arc<GlyphLayout>,
     pub runs: SmallVec<[std::sync::Arc<[crate::paint::primitive::GlyphQuad]>; 1]>,
     pub pages: SmallVec<[crate::text::atlas::GlyphPageRef; 2]>,
@@ -237,7 +235,7 @@ pub(crate) struct GlyphText {
     pub color_atlas_epoch: u32,
 }
 
-impl GlyphText {
+impl TextLayout {
     pub(crate) fn glyph_count(&self) -> usize {
         self.runs.iter().map(|quads| quads.len()).sum()
     }
@@ -252,58 +250,44 @@ impl GlyphText {
     }
 }
 
+const TEXT_LAYOUT_CACHE_BUDGET: usize = 24 * 1024 * 1024;
+
 pub(crate) struct TextCache {
-    layouts: LruCache<LayoutKey, std::sync::Arc<GlyphLayout>>,
-    glyphs: LruCache<GlyphDataKey, std::sync::Arc<GlyphText>>,
+    entries: LruCache<TextLayoutKey, std::sync::Arc<TextLayout>>,
 }
 
 impl TextCache {
     pub(crate) fn new() -> Self {
-        Self::with_budgets(LAYOUT_CACHE_BUDGET, GLYPH_CACHE_BUDGET)
+        Self::with_budget(TEXT_LAYOUT_CACHE_BUDGET)
     }
 
-    fn with_budgets(layout_budget: usize, glyph_budget: usize) -> Self {
+    fn with_budget(budget: usize) -> Self {
         Self {
-            layouts: LruCache::new(layout_budget),
-            glyphs: LruCache::new(glyph_budget),
+            entries: LruCache::new(budget),
         }
     }
 
-    pub(crate) fn get_layout(&mut self, key: &LayoutKey) -> Option<std::sync::Arc<GlyphLayout>> {
-        self.layouts.get(key).cloned()
+    pub(crate) fn get(&mut self, key: &TextLayoutKey) -> Option<std::sync::Arc<TextLayout>> {
+        self.entries.get(key).cloned()
     }
 
-    pub(crate) fn insert_layout(&mut self, key: LayoutKey, layout: std::sync::Arc<GlyphLayout>) {
-        let bytes = layout_bytes(&layout);
-        self.layouts.insert(key, layout, bytes);
-    }
-
-    pub(crate) fn get_glyphs(&mut self, key: &GlyphDataKey) -> Option<std::sync::Arc<GlyphText>> {
-        self.glyphs.get(key).cloned()
-    }
-
-    pub(crate) fn insert_glyphs(&mut self, key: GlyphDataKey, text: std::sync::Arc<GlyphText>) {
-        let bytes = glyph_bytes(&text);
-        self.glyphs.insert(key, text, bytes);
+    pub(crate) fn insert(&mut self, key: TextLayoutKey, layout: std::sync::Arc<TextLayout>) {
+        let bytes = text_layout_bytes(&layout);
+        self.entries.insert(key, layout, bytes);
     }
 
     pub(crate) fn clear(&mut self) {
-        self.layouts.clear();
-        self.glyphs.clear();
+        self.entries.clear();
     }
 
     #[cfg(test)]
-    pub(crate) fn layout_len(&self) -> usize {
-        self.layouts.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn glyph_len(&self) -> usize {
-        self.glyphs.len()
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
-fn layout_bytes(layout: &GlyphLayout) -> usize {
+fn text_layout_bytes(value: &TextLayout) -> usize {
+    let layout = &value.layout;
     let mut glyphs = 0usize;
     let mut items = 0usize;
     let mut decorations = 0usize;
@@ -318,32 +302,28 @@ fn layout_bytes(layout: &GlyphLayout) -> usize {
             }
         }
     }
-    size_of::<GlyphLayout>()
+    let layout_bytes = size_of::<GlyphLayout>()
         + layout.text.len()
         + layout.lines.len() * size_of::<crate::text::shape::LayoutLine>()
         + items * size_of::<crate::text::shape::LayoutItem>()
         + glyphs * (size_of::<crate::text::shape::LayoutGlyph>() + 40)
         + decorations * size_of::<crate::text::shape::LayoutDecoration>()
-        + backgrounds * size_of::<crate::text::shape::LayoutSpan>()
-}
-
-fn glyph_bytes(text: &GlyphText) -> usize {
-    let glyphs: usize = text.runs.iter().map(|quads| quads.len()).sum();
-    text.runs.len() * size_of::<std::sync::Arc<[crate::paint::primitive::GlyphQuad]>>()
-        + glyphs * 24
-        + text.pages.len() * size_of::<crate::text::atlas::GlyphPageRef>()
+        + backgrounds * size_of::<crate::text::shape::LayoutSpan>();
+    let quads: usize = value.runs.iter().map(|quads| quads.len()).sum();
+    layout_bytes
+        + value.runs.len() * size_of::<std::sync::Arc<[crate::paint::primitive::GlyphQuad]>>()
+        + quads * 24
+        + value.pages.len() * size_of::<crate::text::atlas::GlyphPageRef>()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::mem::size_of;
-
-    use super::{GlyphText, LruCache, TextCache};
+    use super::{LruCache, TextCache, TextLayout};
     use crate::{
-        math::{DevicePixelRatio, px},
+        math::{DevicePixelRatio, LogicalPx, px},
         text::{
             TextContent, TextStylePatch,
-            keys::{GlyphDataKey, LayoutKey, ShapeKey},
+            keys::{LayoutKey, ShapeKey, TextLayoutKey},
             shape::ShapedText,
         },
     };
@@ -352,9 +332,9 @@ mod tests {
         TextStylePatch::new(px(16.0))
     }
 
-    fn layout_key(text: &str, width: f32) -> LayoutKey {
+    fn layout_key(text: &str, width: f32, font_stack_version: u32) -> LayoutKey {
         let content = TextContent::new(text, style());
-        let key = ShapeKey::new(&content, 1);
+        let key = ShapeKey::new(&content, font_stack_version);
         LayoutKey::new(key, px(width), &style().resolved())
     }
 
@@ -365,8 +345,37 @@ mod tests {
         ))
     }
 
-    fn cached_layout(text: &str) -> std::sync::Arc<crate::text::shape::GlyphLayout> {
-        std::sync::Arc::new(crate::text::shape::GlyphLayout::unlaid(shaped(text)))
+    fn render(text: &str) -> std::sync::Arc<TextLayout> {
+        std::sync::Arc::new(TextLayout {
+            layout: std::sync::Arc::new(crate::text::shape::GlyphLayout::unlaid(shaped(text))),
+            runs: smallvec::smallvec![std::sync::Arc::from(
+                vec![crate::paint::primitive::GlyphQuad::BLANK].into_boxed_slice()
+            )],
+            pages: smallvec::SmallVec::new(),
+            atlas_epoch: 1,
+            color_atlas_epoch: 1,
+        })
+    }
+
+    fn render_key(
+        text: &str,
+        width: f32,
+        scale: DevicePixelRatio,
+        size: LogicalPx,
+        subpixel: u8,
+    ) -> TextLayoutKey {
+        TextLayoutKey::new(layout_key(text, width, 1), scale, size, subpixel)
+    }
+
+    fn aligned_render_key(
+        text: &str,
+        width: f32,
+        alignment: crate::text::TextAlign,
+    ) -> TextLayoutKey {
+        let content = TextContent::new(text, style());
+        let aligned = style().with_alignment(alignment);
+        let layout = LayoutKey::new(ShapeKey::new(&content, 1), px(width), &aligned.resolved());
+        TextLayoutKey::new(layout, DevicePixelRatio::ONE, px(16.0), 0)
     }
 
     #[test]
@@ -395,32 +404,107 @@ mod tests {
     }
 
     #[test]
-    fn layout_cache_is_shared_per_exact_width() {
+    fn text_cache_hits_only_the_exact_render_key() {
         let mut cache = TextCache::new();
-        let key = layout_key("hello", 120.0);
-        cache.insert_layout(key, cached_layout("hello"));
-        assert!(cache.get_layout(&key).is_some());
-        assert_eq!(cache.layout_len(), 1);
-        let wider = layout_key("hello", 121.0);
+        let key = render_key("hello", 120.0, DevicePixelRatio::ONE, px(16.0), 0);
+        cache.insert(key, render("hello"));
+        assert!(cache.get(&key).is_some());
+        assert_eq!(cache.len(), 1);
         assert!(
-            cache.get_layout(&wider).is_none(),
-            "宽度是布局键的一部分（不做量化）"
+            cache
+                .get(&render_key(
+                    "hello",
+                    121.0,
+                    DevicePixelRatio::ONE,
+                    px(16.0),
+                    0
+                ))
+                .is_none(),
+            "宽度必须进布局键（不做量化）"
+        );
+        assert!(
+            cache
+                .get(&render_key(
+                    "hello",
+                    120.0,
+                    DevicePixelRatio::new(2.0).expect("2x"),
+                    px(16.0),
+                    0
+                ))
+                .is_none(),
+            "DPR 必须进渲染键"
+        );
+        assert!(
+            cache
+                .get(&render_key(
+                    "hello",
+                    120.0,
+                    DevicePixelRatio::ONE,
+                    px(24.0),
+                    0
+                ))
+                .is_none(),
+            "字体物理尺寸（ppem）必须进渲染键"
+        );
+        assert!(
+            cache
+                .get(&render_key(
+                    "hello",
+                    120.0,
+                    DevicePixelRatio::ONE,
+                    px(16.0),
+                    1
+                ))
+                .is_none(),
+            "亚像素相位必须进渲染键"
+        );
+        let other_stack = TextLayoutKey::new(
+            layout_key("hello", 120.0, 2),
+            DevicePixelRatio::ONE,
+            px(16.0),
+            0,
+        );
+        assert!(cache.get(&other_stack).is_none(), "字体栈版本必须进键");
+        assert!(
+            cache
+                .get(&render_key(
+                    "world",
+                    120.0,
+                    DevicePixelRatio::ONE,
+                    px(16.0),
+                    0
+                ))
+                .is_none(),
+            "文本变化必须进键（ShapeKey）"
+        );
+        assert!(
+            cache
+                .get(&aligned_render_key(
+                    "hello",
+                    120.0,
+                    crate::text::TextAlign::Center
+                ))
+                .is_none(),
+            "对齐必须进布局键"
+        );
+        assert!(
+            cache.get(&key).is_some(),
+            "同输入重复查询必须命中（LRU 不淘汰）"
         );
     }
 
     #[test]
-    fn glyph_cache_entries_carry_page_identity() {
+    fn text_cache_entry_carries_page_identity() {
         let mut cache = TextCache::new();
-        let layout = layout_key("hello", 120.0);
-        let key = GlyphDataKey::new(layout, DevicePixelRatio::ONE, px(16.0), 0);
+        let key = render_key("hello", 120.0, DevicePixelRatio::ONE, px(16.0), 0);
         let pages: smallvec::SmallVec<[crate::text::atlas::GlyphPageRef; 2]> =
             smallvec::smallvec![crate::text::atlas::GlyphPageRef {
                 atlas: crate::paint::atlas::AtlasKind::Glyph,
                 page: 1,
                 epoch: 7,
             }];
-        let value = std::sync::Arc::new(GlyphText {
-            layout: cached_layout("hello"),
+        let value = std::sync::Arc::new(TextLayout {
+            layout: std::sync::Arc::new(crate::text::shape::GlyphLayout::unlaid(shaped("hello"))),
             runs: smallvec::smallvec![std::sync::Arc::from(
                 vec![crate::paint::primitive::GlyphQuad::BLANK].into_boxed_slice()
             )],
@@ -428,44 +512,34 @@ mod tests {
             atlas_epoch: 0,
             color_atlas_epoch: 0,
         });
-        cache.insert_glyphs(key, std::sync::Arc::clone(&value));
-        let hit = cache.get_glyphs(&key).expect("命中");
+        cache.insert(key, std::sync::Arc::clone(&value));
+        let hit = cache.get(&key).expect("命中");
         assert_eq!(hit.pages, pages, "缓存条目必须携带页身份（页 epoch 校验）");
         assert_eq!(value.glyph_count(), 1);
-        assert!(
-            size_of::<GlyphText>() <= 96,
-            "GlyphText 必须紧凑（实际 {} B）",
-            size_of::<GlyphText>()
-        );
     }
 
     #[test]
-    fn text_cache_budget_evicts_both_tiers() {
-        let mut cache = TextCache::with_budgets(64, 64);
-        for index in 0..8u32 {
-            let text = format!("line {index}");
-            let key = layout_key(&text, 120.0);
-            let layout = cached_layout(&text);
-            cache.insert_layout(key, std::sync::Arc::clone(&layout));
-            let glyph = GlyphDataKey::new(key, DevicePixelRatio::ONE, px(16.0), 0);
-            cache.insert_glyphs(
-                glyph,
-                std::sync::Arc::new(GlyphText {
-                    layout,
-                    runs: smallvec::smallvec![std::sync::Arc::from(
-                        vec![crate::paint::primitive::GlyphQuad::BLANK].into_boxed_slice()
-                    )],
-                    pages: smallvec::SmallVec::new(),
-                    atlas_epoch: 0,
-                    color_atlas_epoch: 0,
-                }),
-            );
+    fn text_cache_budget_evicts_and_rebuilds_entries() {
+        let mut cache = TextCache::with_budget(1024);
+        let anchor_text = "anchor entry";
+        let anchor = render_key(anchor_text, 120.0, DevicePixelRatio::ONE, px(16.0), 0);
+        cache.insert(anchor, render(anchor_text));
+        assert!(cache.get(&anchor).is_some(), "前置：锚点条目必须命中");
+        for index in 0..64u32 {
+            let text = format!("filler entry {index}");
+            let key = render_key(&text, 120.0, DevicePixelRatio::ONE, px(16.0), 0);
+            cache.insert(key, render(&text));
         }
         assert!(
-            cache.layout_len() < 8 && cache.glyph_len() < 8,
-            "字节预算对两级都生效（layout {} glyph {}）",
-            cache.layout_len(),
-            cache.glyph_len()
+            cache.get(&anchor).is_none(),
+            "字节预算必须淘汰最旧条目（{} 条在缓存）",
+            cache.len()
+        );
+        assert!(cache.len() < 65, "预算内不得保留全部条目");
+        cache.insert(anchor, render(anchor_text));
+        assert!(
+            cache.get(&anchor).is_some(),
+            "淘汰后重建同键条目必须可直接命中"
         );
     }
 }

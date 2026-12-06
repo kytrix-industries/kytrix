@@ -2336,20 +2336,6 @@ impl TextSlot {
         self.flags = 0;
     }
 
-    pub(crate) fn refresh_generation(
-        &mut self,
-        layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
-        laid_width: LogicalPx,
-        generation: u32,
-        color_generation: u32,
-    ) {
-        self.layout_key = layout_key;
-        self.laid_width_bits = laid_width.value().to_bits();
-        self.generation = generation;
-        self.color_generation = color_generation;
-        self.flags = 0;
-    }
-
     pub(crate) fn mark_raster_pending(
         &mut self,
         layout: std::sync::Arc<crate::text::shape::GlyphLayout>,
