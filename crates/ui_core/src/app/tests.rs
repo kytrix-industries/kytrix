@@ -2417,3 +2417,30 @@ fn dense_digit_text_pipeline_median_cost() {
         single_frame_median.as_nanos()
     );
 }
+
+#[test]
+fn paragraph_model_attaches_to_text_slots_and_partitions_lines() {
+    let (_rt, mut app, window, node) = text_app("one two\nthree four", Some(60.0));
+    refresh(&mut app, window);
+    layout(&mut app, window);
+    let laid = text_layout(&mut app, window);
+    assert!(laid.laid > 0, "前置：文本必须完成布局");
+    let tree = app.window(window).expect("窗口存在").tree();
+    let block = tree.text_block(node).expect("布局后必须挂接段落模型");
+    assert_eq!(block.paragraph_count(), 2, "按 hard break 切两段");
+    let mut next = 0usize;
+    for index in 0..block.paragraph_count() {
+        let bytes = block.paragraph_bytes(index).expect("段字节");
+        assert!(!bytes.is_empty());
+        let layout = block.paragraph_layout(index).expect("段布局视图");
+        let count = layout.lines().count();
+        assert_eq!(layout.paragraph().text, bytes);
+        next += count;
+    }
+    assert_eq!(next, block.line_count(), "段落行必须覆盖整块布局的行");
+    assert_eq!(tree.text_paragraph_at_byte(node, 0), Some(0));
+    assert_eq!(
+        tree.text_paragraphs_for_edit(node, 0..block.paragraph_bytes(1).expect("段1").start),
+        Some(0..1)
+    );
+}

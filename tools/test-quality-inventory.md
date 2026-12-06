@@ -7,7 +7,7 @@
 
 ## 生成规则
 
-- 扫描范围：`crates/ui_core/src` 与（存在时）`crates/ui_core/examples` 下全部 `.rs` 文件，本次共 320 个（src 308、examples 12）。
+- 扫描范围：`crates/ui_core/src` 与（存在时）`crates/ui_core/examples` 下全部 `.rs` 文件，本次共 321 个（src 309、examples 12）。
 - 匹配方式：逐行文本匹配，不解析语法；每个匹配记一处，位置为仓库相对路径与 1 起行号。
 - 确定性：文件按相对路径字典序、行号升序；路径统一使用 `/`；输出无时间戳、无绝对路径、无主机信息。
 - `cfg(feature = "X")`：统计 `feature = "X"` 的出现处，覆盖 `cfg`、`cfg!`、`cfg_attr` 以及 `all`/`any`/`not` 组合，等价空白写法也计入。
@@ -319,13 +319,13 @@
 - `crates/ui_core/src/app/text_pass.rs:527`
 - `crates/ui_core/src/app/text_pass.rs:556`
 - `crates/ui_core/src/app/text_pass.rs:573`
-- `crates/ui_core/src/app/text_pass.rs:1783`
-- `crates/ui_core/src/app/text_pass.rs:2042`
-- `crates/ui_core/src/app/text_pass.rs:2104`
-- `crates/ui_core/src/app/text_pass.rs:2143`
-- `crates/ui_core/src/app/text_pass.rs:2170`
-- `crates/ui_core/src/app/text_pass.rs:2396`
-- `crates/ui_core/src/app/text_pass.rs:2469`
+- `crates/ui_core/src/app/text_pass.rs:1790`
+- `crates/ui_core/src/app/text_pass.rs:2049`
+- `crates/ui_core/src/app/text_pass.rs:2111`
+- `crates/ui_core/src/app/text_pass.rs:2150`
+- `crates/ui_core/src/app/text_pass.rs:2177`
+- `crates/ui_core/src/app/text_pass.rs:2403`
+- `crates/ui_core/src/app/text_pass.rs:2476`
 - `crates/ui_core/src/app/timer.rs:125`
 - `crates/ui_core/src/app/virtual_list.rs:391`
 - `crates/ui_core/src/app/virtual_list.rs:981`
@@ -366,17 +366,17 @@
 - `crates/ui_core/src/node/tree.rs:2054`
 - `crates/ui_core/src/node/tree.rs:2058`
 - `crates/ui_core/src/node/tree.rs:2063`
-- `crates/ui_core/src/node/tree.rs:2508`
-- `crates/ui_core/src/node/tree.rs:2645`
-- `crates/ui_core/src/node/tree.rs:2680`
-- `crates/ui_core/src/node/tree.rs:2685`
+- `crates/ui_core/src/node/tree.rs:2547`
+- `crates/ui_core/src/node/tree.rs:2684`
+- `crates/ui_core/src/node/tree.rs:2719`
+- `crates/ui_core/src/node/tree.rs:2724`
 - `crates/ui_core/src/node/tree/arena.rs:72`
 - `crates/ui_core/src/node/tree/arena.rs:89`
 - `crates/ui_core/src/node/tree/arena.rs:113`
 - `crates/ui_core/src/node/tree/arena.rs:710`
-- `crates/ui_core/src/node/tree/content.rs:1719`
-- `crates/ui_core/src/node/tree/content.rs:1722`
-- `crates/ui_core/src/node/tree/content.rs:1961`
+- `crates/ui_core/src/node/tree/content.rs:1760`
+- `crates/ui_core/src/node/tree/content.rs:1763`
+- `crates/ui_core/src/node/tree/content.rs:2002`
 - `crates/ui_core/src/node/tree/dirty.rs:443`
 - `crates/ui_core/src/node/tree/dirty.rs:454`
 - `crates/ui_core/src/node/tree/dirty.rs:463`
@@ -811,9 +811,9 @@
 - `crates/ui_core/src/app/tests.rs:2305`
 - `crates/ui_core/src/app/text_pass.rs:33`
 - `crates/ui_core/src/app/text_pass.rs:58`
-- `crates/ui_core/src/app/text_pass.rs:1066`
-- `crates/ui_core/src/app/text_pass.rs:1068`
-- `crates/ui_core/src/app/text_pass.rs:1098`
+- `crates/ui_core/src/app/text_pass.rs:1073`
+- `crates/ui_core/src/app/text_pass.rs:1075`
+- `crates/ui_core/src/app/text_pass.rs:1105`
 - `crates/ui_core/src/app/window_set.rs:292`
 - `crates/ui_core/src/app/window_set.rs:300`
 - `crates/ui_core/src/app/window_set.rs:567`
@@ -1163,8 +1163,8 @@
 - `crates/ui_core/src/app/automation.rs:55`
 - `crates/ui_core/src/app/automation.rs:60`
 - `crates/ui_core/src/app/input.rs:293`
-- `crates/ui_core/src/node/tree.rs:2680`
-- `crates/ui_core/src/node/tree.rs:2685`
+- `crates/ui_core/src/node/tree.rs:2719`
+- `crates/ui_core/src/node/tree.rs:2724`
 
 ## 4. `cfg(feature = "hud")`
 

@@ -7630,3 +7630,69 @@ fn inherited_font_size_drives_ime_composition_geometry() {
     }
     assert_eq!(quads[2].fill, ColorResolver.resolve(caret_color));
 }
+
+#[test]
+fn paragraph_model_maps_editable_text_and_edit_ranges() {
+    let (_rt, mut app, window) = new_app();
+    let node = mount_editable(
+        &mut app,
+        window,
+        spec(TextStylePatch::new(px(16.0)), true),
+        Some(300.0),
+        "aa\nbb\ncc",
+    );
+    frame(&mut app, window);
+    assert_eq!(
+        app.text_edit_paragraph_bytes(window, node, 0).expect("段0"),
+        0..3
+    );
+    assert_eq!(
+        app.text_edit_paragraph_bytes(window, node, 1).expect("段1"),
+        3..6
+    );
+    assert_eq!(
+        app.text_edit_paragraph_bytes(window, node, 2).expect("段2"),
+        6..8
+    );
+    assert!(
+        app.text_edit_paragraph_bytes(window, node, 3).is_err(),
+        "越界段索引必须返回强类型错误"
+    );
+    assert_eq!(
+        app.text_edit_paragraph_at_byte(window, node, 4)
+            .expect("段内字节"),
+        (1, 1),
+        "全局字节 4 = 第 1 段局部字节 1"
+    );
+    assert!(
+        app.text_edit_paragraph_at_byte(window, node, 99).is_ok(),
+        "超出文本的字节必须钳制到最后一段"
+    );
+    assert_eq!(
+        app.text_edit_paragraph_global_byte(window, node, 1, 2)
+            .expect("全局字节"),
+        5
+    );
+    assert!(
+        app.text_edit_paragraph_global_byte(window, node, 1, 99)
+            .is_err(),
+        "段内越界必须失败"
+    );
+    assert_eq!(
+        app.text_edit_paragraphs_for_edit(window, node, 2..4)
+            .expect("编辑范围"),
+        0..2,
+        "跨 hard break 的编辑范围覆盖两段"
+    );
+    assert_eq!(
+        app.text_edit_paragraphs_for_edit(window, node, 3..3)
+            .expect("边界插入"),
+        1..2,
+        "边界插入归属后一段"
+    );
+    assert_eq!(
+        app.text_edit_paragraphs_for_edit(window, node, 0..8)
+            .expect("全选"),
+        0..3
+    );
+}

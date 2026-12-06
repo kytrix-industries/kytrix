@@ -897,6 +897,7 @@ pub(crate) fn layout_text(
                     color_generation,
                 );
             }
+            tree.set_text_block(node, std::sync::Arc::clone(&cached.block));
             tree.mark_paint(node);
             reused += 1;
             continue;
@@ -959,6 +960,9 @@ pub(crate) fn layout_text(
                     color_generation,
                 );
             }
+            let block =
+                crate::text::block::TextBlock::new(std::sync::Arc::clone(&placeholder.layout));
+            tree.set_text_block(node, block);
             tree.mark_text_layout_dirty(node);
             tree.mark_paint(node);
             laid += 1;
@@ -989,8 +993,10 @@ pub(crate) fn layout_text(
         let mut diagnostics = layout.diagnostics.clone();
         diagnostics.extend(resolved.take_diagnostics());
         text.push_diagnostics(diagnostics);
+        let block = crate::text::block::TextBlock::new(std::sync::Arc::clone(&laid_layout));
         let cached = std::sync::Arc::new(crate::text::cache::TextLayout {
             layout: std::sync::Arc::clone(&laid_layout),
+            block: std::sync::Arc::clone(&block),
             runs: emitted_runs.clone(),
             pages: glyph_pages(glyph_atlas, &emitted_runs),
             atlas_epoch: glyph_atlas.atlas_epoch(),
@@ -1009,6 +1015,7 @@ pub(crate) fn layout_text(
                 color_generation,
             );
         }
+        tree.set_text_block(node, block);
         tree.mark_paint(node);
         laid += 1;
     }

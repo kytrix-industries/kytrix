@@ -412,6 +412,7 @@ pub(crate) fn set_text_shaped(
     }
     let fresh = TextSlot {
         layout,
+        block: None,
         layout_key,
         runs: SmallVec::new(),
         explicit_style,
@@ -629,6 +630,7 @@ fn install_test_slot(
     }
     let fresh = TextSlot {
         layout,
+        block: None,
         layout_key,
         runs: test_runs(line),
         explicit_style: test_explicit_style(content, line),
@@ -947,6 +949,45 @@ pub(crate) fn text_byte_index_at(
         return Err(EngineError::StaleNode { node });
     }
     Ok(shaped.byte_index_at(width, slot.explicit_style().alignment, local_point))
+}
+
+pub(crate) fn text_block(
+    tree: &NodeTree,
+    node: NodeId,
+) -> Option<&std::sync::Arc<crate::text::block::TextBlock>> {
+    tree.text_slot(node)?.block()
+}
+
+pub(crate) fn set_text_block(
+    tree: &mut NodeTree,
+    node: NodeId,
+    block: std::sync::Arc<crate::text::block::TextBlock>,
+) -> bool {
+    let Some(slot) = tree.text_slot_mut(node) else {
+        return false;
+    };
+    slot.block = Some(block);
+    true
+}
+
+pub(crate) fn text_paragraph_at_byte(tree: &NodeTree, node: NodeId, byte: usize) -> Option<usize> {
+    text_block(tree, node)?.paragraph_at_byte(byte)
+}
+
+pub(crate) fn text_paragraph_bytes(
+    tree: &NodeTree,
+    node: NodeId,
+    index: usize,
+) -> Option<core::ops::Range<usize>> {
+    text_block(tree, node)?.paragraph_bytes(index)
+}
+
+pub(crate) fn text_paragraphs_for_edit(
+    tree: &NodeTree,
+    node: NodeId,
+    range: core::ops::Range<usize>,
+) -> Option<core::ops::Range<usize>> {
+    Some(text_block(tree, node)?.paragraph_for_edit(range))
 }
 
 pub(crate) fn invalidate_text_line(tree: &mut NodeTree, node: NodeId) -> bool {
@@ -2260,6 +2301,7 @@ impl Default for TextDirtyQueue {
 
 pub(crate) struct TextSlot {
     pub layout: std::sync::Arc<crate::text::shape::GlyphLayout>,
+    pub block: Option<std::sync::Arc<crate::text::block::TextBlock>>,
     pub layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
     pub runs: SmallVec<[crate::text::RunHeader; 1]>,
     pub explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
@@ -2277,6 +2319,10 @@ impl TextSlot {
 
     pub(crate) fn layout(&self) -> &crate::text::shape::GlyphLayout {
         &self.layout
+    }
+
+    pub(crate) fn block(&self) -> Option<&std::sync::Arc<crate::text::block::TextBlock>> {
+        self.block.as_ref()
     }
 
     pub(crate) fn layout_key(&self) -> &crate::text::keys::LayoutKey {
@@ -2359,7 +2405,7 @@ impl TextSlot {
 
 pub(crate) const RASTER_PENDING: u8 = 1;
 
-const _: () = assert!(std::mem::size_of::<TextSlot>() <= 104);
+const _: () = assert!(std::mem::size_of::<TextSlot>() <= 112);
 
 #[cfg(test)]
 mod tests {
@@ -2435,8 +2481,8 @@ mod tests {
             std::mem::size_of::<crate::text::shape::LayoutLine>(),
         );
         assert!(
-            std::mem::size_of::<TextSlot>() <= 104,
-            "TextSlot 必须 ≤104 B（实际 {}）",
+            std::mem::size_of::<TextSlot>() <= 112,
+            "TextSlot 必须 ≤112 B（实际 {}）",
             std::mem::size_of::<TextSlot>()
         );
         assert_eq!(std::mem::size_of::<crate::text::RunHeader>(), 40);

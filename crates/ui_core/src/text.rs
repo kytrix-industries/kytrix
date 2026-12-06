@@ -11,6 +11,7 @@ use crate::{
 };
 
 pub(crate) mod atlas;
+pub(crate) mod block;
 pub(crate) mod cache;
 pub(crate) mod context;
 pub(crate) mod keys;

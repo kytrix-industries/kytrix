@@ -2252,6 +2252,45 @@ impl NodeTree {
         content::editable_mut(self, node)
     }
     #[must_use]
+    pub(crate) fn text_block(
+        &self,
+        node: NodeId,
+    ) -> Option<&std::sync::Arc<crate::text::block::TextBlock>> {
+        content::text_block(self, node)
+    }
+
+    pub(crate) fn set_text_block(
+        &mut self,
+        node: NodeId,
+        block: std::sync::Arc<crate::text::block::TextBlock>,
+    ) -> bool {
+        content::set_text_block(self, node, block)
+    }
+
+    #[must_use]
+    pub(crate) fn text_paragraph_at_byte(&self, node: NodeId, byte: usize) -> Option<usize> {
+        content::text_paragraph_at_byte(self, node, byte)
+    }
+
+    #[must_use]
+    pub(crate) fn text_paragraph_bytes(
+        &self,
+        node: NodeId,
+        index: usize,
+    ) -> Option<core::ops::Range<usize>> {
+        content::text_paragraph_bytes(self, node, index)
+    }
+
+    #[must_use]
+    pub(crate) fn text_paragraphs_for_edit(
+        &self,
+        node: NodeId,
+        range: core::ops::Range<usize>,
+    ) -> Option<core::ops::Range<usize>> {
+        content::text_paragraphs_for_edit(self, node, range)
+    }
+
+    #[must_use]
     pub(crate) fn text_layout_width(&self, node: NodeId) -> Option<LogicalPx> {
         let slot = self.text_slot(node)?;
         Some(content::expected_layout_width(

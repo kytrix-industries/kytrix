@@ -4,6 +4,7 @@ use smallvec::SmallVec;
 
 pub(crate) use crate::text::keys::ShapeKey;
 use crate::text::{
+    block::{ParagraphLayout, TextBlock},
     keys::TextLayoutKey,
     shape::{GlyphLayout, LayoutItem, ShapedText},
 };
@@ -229,6 +230,7 @@ impl ShapeCache {
 
 pub(crate) struct TextLayout {
     pub layout: std::sync::Arc<GlyphLayout>,
+    pub block: std::sync::Arc<TextBlock>,
     pub runs: SmallVec<[std::sync::Arc<[crate::paint::primitive::GlyphQuad]>; 1]>,
     pub pages: SmallVec<[crate::text::atlas::GlyphPageRef; 2]>,
     pub atlas_epoch: u32,
@@ -251,9 +253,28 @@ impl TextLayout {
 }
 
 const TEXT_LAYOUT_CACHE_BUDGET: usize = 24 * 1024 * 1024;
+const PARAGRAPH_CACHE_BUDGET: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ParagraphKey {
+    block: TextLayoutKey,
+    start: u32,
+    end: u32,
+}
+
+impl ParagraphKey {
+    pub(crate) fn new(block: TextLayoutKey, start: usize, end: usize) -> Self {
+        Self {
+            block,
+            start: u32::try_from(start).unwrap_or(u32::MAX),
+            end: u32::try_from(end).unwrap_or(u32::MAX),
+        }
+    }
+}
 
 pub(crate) struct TextCache {
     entries: LruCache<TextLayoutKey, std::sync::Arc<TextLayout>>,
+    paragraphs: LruCache<ParagraphKey, std::sync::Arc<ParagraphLayout>>,
 }
 
 impl TextCache {
@@ -264,6 +285,7 @@ impl TextCache {
     fn with_budget(budget: usize) -> Self {
         Self {
             entries: LruCache::new(budget),
+            paragraphs: LruCache::new(PARAGRAPH_CACHE_BUDGET),
         }
     }
 
@@ -272,12 +294,38 @@ impl TextCache {
     }
 
     pub(crate) fn insert(&mut self, key: TextLayoutKey, layout: std::sync::Arc<TextLayout>) {
+        let block = std::sync::Arc::clone(&layout.block);
+        for (index, paragraph) in block.paragraphs().iter().enumerate() {
+            let Some(paragraph_layout) = block.paragraph_layout(index) else {
+                continue;
+            };
+            let paragraph_key = ParagraphKey::new(key, paragraph.text.start, paragraph.text.end);
+            let bytes = size_of::<ParagraphLayout>()
+                + paragraph_layout.lines().count() * size_of::<crate::text::shape::LayoutLine>()
+                + paragraph_layout.paragraph().text.len();
+            self.paragraphs
+                .insert(paragraph_key, std::sync::Arc::new(paragraph_layout), bytes);
+        }
         let bytes = text_layout_bytes(&layout);
         self.entries.insert(key, layout, bytes);
     }
 
+    #[cfg(test)]
+    pub(crate) fn get_paragraph(
+        &mut self,
+        key: &ParagraphKey,
+    ) -> Option<std::sync::Arc<ParagraphLayout>> {
+        self.paragraphs.get(key).cloned()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.paragraphs.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paragraph_len(&self) -> usize {
+        self.paragraphs.len()
     }
 
     #[cfg(test)]
@@ -318,13 +366,12 @@ fn text_layout_bytes(value: &TextLayout) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{LruCache, TextCache, TextLayout};
+    use super::{LruCache, ParagraphKey, TextCache, TextLayout};
     use crate::{
         math::{DevicePixelRatio, LogicalPx, px},
         text::{
             TextContent, TextStylePatch,
             keys::{LayoutKey, ShapeKey, TextLayoutKey},
-            shape::ShapedText,
         },
     };
 
@@ -338,16 +385,12 @@ mod tests {
         LayoutKey::new(key, px(width), &style().resolved())
     }
 
-    fn shaped(text: &str) -> std::sync::Arc<ShapedText> {
-        std::sync::Arc::new(ShapedText::blank_for_text_test(
-            smol_str::SmolStr::new(text),
-            style().resolved(),
-        ))
-    }
-
     fn render(text: &str) -> std::sync::Arc<TextLayout> {
+        let layout = crate::text::block::test_single_line_layout(text);
+        let block = crate::text::block::TextBlock::new(std::sync::Arc::clone(&layout));
         std::sync::Arc::new(TextLayout {
-            layout: std::sync::Arc::new(crate::text::shape::GlyphLayout::unlaid(shaped(text))),
+            layout,
+            block,
             runs: smallvec::smallvec![std::sync::Arc::from(
                 vec![crate::paint::primitive::GlyphQuad::BLANK].into_boxed_slice()
             )],
@@ -410,6 +453,16 @@ mod tests {
         cache.insert(key, render("hello"));
         assert!(cache.get(&key).is_some());
         assert_eq!(cache.len(), 1);
+        assert_eq!(cache.paragraph_len(), 1, "插入布局必须登记段落条目");
+        let paragraph_key = ParagraphKey::new(key, 0, 5);
+        assert!(
+            cache.get_paragraph(&paragraph_key).is_some(),
+            "同块同范围的段落必须命中"
+        );
+        assert!(
+            cache.get_paragraph(&ParagraphKey::new(key, 0, 4)).is_none(),
+            "段落范围必须进键"
+        );
         assert!(
             cache
                 .get(&render_key(
@@ -503,8 +556,11 @@ mod tests {
                 page: 1,
                 epoch: 7,
             }];
+        let block_layout = crate::text::block::test_single_line_layout("hello");
+        let block = crate::text::block::TextBlock::new(std::sync::Arc::clone(&block_layout));
         let value = std::sync::Arc::new(TextLayout {
-            layout: std::sync::Arc::new(crate::text::shape::GlyphLayout::unlaid(shaped("hello"))),
+            layout: block_layout,
+            block,
             runs: smallvec::smallvec![std::sync::Arc::from(
                 vec![crate::paint::primitive::GlyphQuad::BLANK].into_boxed_slice()
             )],

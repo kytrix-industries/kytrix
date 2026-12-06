@@ -79,6 +79,10 @@ pub(crate) fn character_metrics(
         return None;
     }
     tree.text_caret_rect(node, 0).ok()?;
+    let block = tree.text_block(node)?;
+    if block.line_count() != 1 || block.paragraph_count() != 1 {
+        return None;
+    }
     let width = px(f32::from_bits(slot.laid_width_bits()));
     let alignment = style.alignment;
     let content_x = tree.content_offset(node).x;

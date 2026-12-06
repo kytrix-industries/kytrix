@@ -3109,6 +3109,78 @@ fn validate_node(tree: &NodeTree, window: WindowId, node: NodeId) -> Result<(), 
     tree.get(node).map(|_| ())
 }
 
+pub(crate) fn paragraph_at_byte(
+    app: &App,
+    window: WindowId,
+    node: NodeId,
+    byte: usize,
+) -> Result<(usize, usize), EngineError> {
+    let tree = app
+        .window(window)
+        .ok_or(EngineError::UnknownWindow { window })?
+        .tree();
+    validate_node(tree, window, node)?;
+    let len = tree
+        .text_content(node)
+        .map_or(0, |content| content.text.len());
+    let byte = byte.min(len);
+    let index = tree
+        .text_paragraph_at_byte(node, byte)
+        .ok_or_else(|| layout_error(node))?;
+    let block = tree.text_block(node).ok_or_else(|| layout_error(node))?;
+    let local = block
+        .paragraph_local_byte(index, byte)
+        .ok_or_else(|| layout_error(node))?;
+    Ok((index, local))
+}
+
+pub(crate) fn paragraph_bytes(
+    app: &App,
+    window: WindowId,
+    node: NodeId,
+    index: usize,
+) -> Result<core::ops::Range<usize>, EngineError> {
+    let tree = app
+        .window(window)
+        .ok_or(EngineError::UnknownWindow { window })?
+        .tree();
+    validate_node(tree, window, node)?;
+    tree.text_paragraph_bytes(node, index)
+        .ok_or_else(|| layout_error(node))
+}
+
+pub(crate) fn paragraphs_for_edit(
+    app: &App,
+    window: WindowId,
+    node: NodeId,
+    range: core::ops::Range<usize>,
+) -> Result<core::ops::Range<usize>, EngineError> {
+    let tree = app
+        .window(window)
+        .ok_or(EngineError::UnknownWindow { window })?
+        .tree();
+    validate_node(tree, window, node)?;
+    tree.text_paragraphs_for_edit(node, range)
+        .ok_or_else(|| layout_error(node))
+}
+
+pub(crate) fn paragraph_global_byte(
+    app: &App,
+    window: WindowId,
+    node: NodeId,
+    index: usize,
+    local: usize,
+) -> Result<usize, EngineError> {
+    let tree = app
+        .window(window)
+        .ok_or(EngineError::UnknownWindow { window })?
+        .tree();
+    validate_node(tree, window, node)?;
+    tree.text_block(node)
+        .and_then(|block| block.paragraph_global_byte(index, local))
+        .ok_or_else(|| layout_error(node))
+}
+
 fn layout_error(node: NodeId) -> EngineError {
     EngineError::TextEditLayout {
         node,
