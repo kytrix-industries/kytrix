@@ -1324,15 +1324,11 @@ mod tests {
         harness.hover(harness.trigger_center());
         let _ = harness.sync();
         assert!(harness.tip.is_visible(harness.app.app()));
-        {
-            let tree = harness
-                .app
-                .app_mut()
-                .window_mut(harness.window)
-                .expect("窗口")
-                .tree_mut();
-            tree.remove(harness.trigger).expect("移除触发器");
-        }
+        let _ = harness
+            .app
+            .app_mut()
+            .remove_node(harness.window, harness.trigger)
+            .expect("移除触发器");
         let _ = harness.app.drain().expect("帧");
         let _ = harness.sync();
         assert!(!harness.tip.is_visible(harness.app.app()));

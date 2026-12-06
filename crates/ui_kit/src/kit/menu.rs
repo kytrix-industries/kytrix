@@ -6484,13 +6484,10 @@ mod tests {
                 root,
             )
             .expect("临时节点");
-        harness
+        let _ = harness
             .app
             .app_mut()
-            .window_mut(harness.window)
-            .expect("窗口")
-            .tree_mut()
-            .remove(gone)
+            .remove_node(harness.window, gone)
             .expect("移除临时节点");
         let failed = menu.open(
             harness.app.app_mut(),

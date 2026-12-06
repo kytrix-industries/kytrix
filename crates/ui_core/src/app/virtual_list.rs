@@ -6,7 +6,7 @@ use crate::{
         VirtualListConfig, VirtualListState, VirtualSlot, scroll, virtual_list,
     },
     math::{LogicalPoint, LogicalPx, LogicalSize, px},
-    node::{builder::NodeBuilder, dependency::Owner, id::NodeId, tree::NodeTree},
+    node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
     paint::style::Clip,
     window::WindowId,
 };
@@ -242,26 +242,12 @@ fn set_virtual_items_inner(
     }
     if !removed_rows.is_empty() {
         let mut removed: ahash::HashSet<NodeId> = ahash::HashSet::default();
-        if let Some(target) = app.windows.get_mut(&window) {
-            for row in removed_rows {
-                target.tree().for_each_subtree(row, |id| {
-                    removed.insert(id);
-                });
-                if let Ok(detached) = target.tree_mut().remove(row) {
-                    for (removed_node, channel, deps) in detached {
-                        for signal in deps {
-                            app.graph.detach(
-                                signal,
-                                Owner {
-                                    window,
-                                    node: removed_node,
-                                    channel,
-                                },
-                            );
-                        }
-                    }
-                }
+        for row in removed_rows {
+            if let Ok(ids) = super::window_set::remove_subtree(app, window, row) {
+                removed.extend(ids);
             }
+        }
+        if let Some(target) = app.windows.get_mut(&window) {
             reorder_virtual_rows(target.tree_mut(), node);
         }
         let _ = super::window_set::cleanup_removed_subtree(app, window, &removed);
@@ -334,122 +320,130 @@ pub(crate) fn rewindow_virtuals(app: &mut App, window: WindowId) {
 }
 
 pub(crate) fn rewindow_virtual(app: &mut App, window: WindowId, node: NodeId) {
-    let Some(target) = app.windows.get_mut(&window) else {
-        return;
-    };
-    let Some((range, content, content_width, mounted)) =
-        target.tree().virtual_slot(node).and_then(|slot| {
-            let scroll = target.tree().scroll_slot(node)?;
-            let viewport = scroll::viewport(target.tree(), node).size;
-            Some((
-                virtual_list::visible_window(slot, scroll.offset.y, viewport.height),
-                virtual_list::content_height(slot),
-                slot.content_width.unwrap_or(viewport.width),
-                slot.mounted.clone(),
-            ))
-        })
-    else {
-        return;
-    };
-    #[cfg(any(test, feature = "test-support"))]
-    target.tree_mut().note_virtual_rewindow();
-    let first_inside = mounted.partition_point(|(index, _)| *index < range.start);
-    let last_inside = mounted.partition_point(|(index, _)| *index < range.end);
-    let mut missing: Vec<(usize, LogicalPx, LogicalPx)> = Vec::with_capacity(range.len());
-    if let Some(slot) = target.tree().virtual_slot(node) {
-        let mut cursor = first_inside;
-        for index in range {
-            while cursor < last_inside && mounted[cursor].0 < index {
-                cursor += 1;
+    let Some((first_inside, last_inside, mounted, missing, stale, content, content_width)) = ({
+        let Some(target) = app.windows.get(&window) else {
+            return;
+        };
+        let tree = target.tree();
+        let Some((range, content, content_width, mounted)) =
+            tree.virtual_slot(node).and_then(|slot| {
+                let scroll = tree.scroll_slot(node)?;
+                let viewport = scroll::viewport(tree, node).size;
+                Some((
+                    virtual_list::visible_window(slot, scroll.offset.y, viewport.height),
+                    virtual_list::content_height(slot),
+                    slot.content_width.unwrap_or(viewport.width),
+                    slot.mounted.clone(),
+                ))
+            })
+        else {
+            return;
+        };
+        let first_inside = mounted.partition_point(|(index, _)| *index < range.start);
+        let last_inside = mounted.partition_point(|(index, _)| *index < range.end);
+        let mut missing: Vec<(usize, LogicalPx, LogicalPx)> = Vec::with_capacity(range.len());
+        if let Some(slot) = tree.virtual_slot(node) {
+            let mut cursor = first_inside;
+            for index in range {
+                while cursor < last_inside && mounted[cursor].0 < index {
+                    cursor += 1;
+                }
+                if cursor < last_inside && mounted[cursor].0 == index {
+                    cursor += 1;
+                    continue;
+                }
+                let (top, height) = virtual_list::row_top_height(slot, index);
+                missing.push((index, top, height));
             }
-            if cursor < last_inside && mounted[cursor].0 == index {
-                cursor += 1;
-                continue;
-            }
-            let (top, height) = virtual_list::row_top_height(slot, index);
-            missing.push((index, top, height));
         }
-    }
-    let mut stale: Vec<(usize, NodeId)> = Vec::with_capacity(mounted.len());
-    stale.extend_from_slice(&mounted[..first_inside]);
-    stale.extend_from_slice(&mounted[last_inside..]);
+        let mut stale: Vec<(usize, NodeId)> = Vec::with_capacity(mounted.len());
+        stale.extend_from_slice(&mounted[..first_inside]);
+        stale.extend_from_slice(&mounted[last_inside..]);
+        Some((
+            first_inside,
+            last_inside,
+            mounted,
+            missing,
+            stale,
+            content,
+            content_width,
+        ))
+    }) else {
+        return;
+    };
+
     let mut changed = false;
     let mut removed: ahash::HashSet<NodeId> = ahash::HashSet::default();
     for (_, row) in &stale {
-        let mut ids: Vec<NodeId> = Vec::new();
-        target.tree().for_each_subtree(*row, |id| ids.push(id));
-        if let Ok(detached) = target.tree_mut().remove(*row) {
-            for (removed_node, channel, deps) in detached {
-                for signal in deps {
-                    app.graph.detach(
-                        signal,
-                        Owner {
-                            window,
-                            node: removed_node,
-                            channel,
-                        },
-                    );
-                }
-            }
+        if let Ok(ids) = super::window_set::remove_subtree(app, window, *row) {
             removed.extend(ids);
             changed = true;
         }
     }
-    if let Some(slot) = target.tree_mut().virtual_slot_mut(node) {
-        slot.mounted = mounted[first_inside..last_inside].to_vec();
-    }
-    for (index, top, height) in missing {
-        let Some(mut builder) = target
-            .tree_mut()
-            .virtual_slot_mut(node)
-            .and_then(|slot| slot.builder.take())
-        else {
-            break;
+    {
+        let Some(target) = app.windows.get_mut(&window) else {
+            return;
         };
-        let built = builder(index).build(target.tree_mut(), node);
+        #[cfg(any(test, feature = "test-support"))]
+        target.tree_mut().note_virtual_rewindow();
         if let Some(slot) = target.tree_mut().virtual_slot_mut(node) {
-            slot.builder = Some(builder);
+            slot.mounted = mounted[first_inside..last_inside].to_vec();
         }
-        let Ok(row) = built else {
-            break;
-        };
-        target.tree_mut().set_virtual_row(row, top, height);
-        if let Some(slot) = target.tree_mut().virtual_slot_mut(node) {
-            slot.mounted.push((index, row));
+        for (index, top, height) in missing {
+            let Some(mut builder) = target
+                .tree_mut()
+                .virtual_slot_mut(node)
+                .and_then(|slot| slot.builder.take())
+            else {
+                break;
+            };
+            let built = builder(index).build(target.tree_mut(), node);
+            if let Some(slot) = target.tree_mut().virtual_slot_mut(node) {
+                slot.builder = Some(builder);
+            }
+            let Ok(row) = built else {
+                break;
+            };
+            target.tree_mut().set_virtual_row(row, top, height);
+            if let Some(slot) = target.tree_mut().virtual_slot_mut(node) {
+                slot.mounted.push((index, row));
+            }
+            changed = true;
         }
-        changed = true;
-    }
-    if let Some(slot) = target.tree_mut().scroll_slot_mut(node) {
-        slot.content = LogicalSize::new(content_width, content);
-    }
-    let mut moved = false;
-    let rows: Vec<(NodeId, LogicalPx, LogicalPx)> = target
-        .tree()
-        .virtual_slot(node)
-        .map(|slot| {
-            slot.mounted
-                .iter()
-                .map(|&(index, row)| {
-                    let (top, height) = virtual_list::row_top_height(slot, index);
-                    (row, top, height)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    for (row, top, height) in rows {
-        if row_matches(target.tree(), row, top, height) {
-            continue;
+        if let Some(slot) = target.tree_mut().scroll_slot_mut(node) {
+            slot.content = LogicalSize::new(content_width, content);
         }
-        target.tree_mut().set_virtual_row(row, top, height);
-        moved = true;
+        let mut moved = false;
+        let rows: Vec<(NodeId, LogicalPx, LogicalPx)> = target
+            .tree()
+            .virtual_slot(node)
+            .map(|slot| {
+                slot.mounted
+                    .iter()
+                    .map(|&(index, row)| {
+                        let (top, height) = virtual_list::row_top_height(slot, index);
+                        (row, top, height)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (row, top, height) in rows {
+            if row_matches(target.tree(), row, top, height) {
+                continue;
+            }
+            target.tree_mut().set_virtual_row(row, top, height);
+            moved = true;
+        }
+        changed |= moved;
+        if changed {
+            if let Some(slot) = target.tree_mut().virtual_slot_mut(node) {
+                slot.mounted.sort_unstable_by_key(|(index, _)| *index);
+            }
+            reorder_virtual_rows(target.tree_mut(), node);
+            target.tree_mut().mark_structure(node);
+        }
     }
-    changed |= moved;
     if changed {
-        if let Some(slot) = target.tree_mut().virtual_slot_mut(node) {
-            slot.mounted.sort_unstable_by_key(|(index, _)| *index);
-        }
-        reorder_virtual_rows(target.tree_mut(), node);
-        target.tree_mut().mark_structure(node);
         app.wake();
     }
     if !removed.is_empty() {

@@ -1401,7 +1401,7 @@ impl NodeTree {
     pub(crate) fn order_epoch(&self) -> u32 {
         self.order_epoch
     }
-    pub fn remove(
+    pub(crate) fn remove(
         &mut self,
         node: NodeId,
     ) -> Result<

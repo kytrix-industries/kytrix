@@ -601,12 +601,12 @@ impl PopupPanel {
         };
         let measure = self.inner.measure.borrow().clone();
         let previous = self.inner.state.borrow_mut().measure_node.take();
+        if let Some(previous) = previous {
+            let _ = app.remove_node(window, previous);
+        }
         let Some(tree) = app.window_mut(window).map(|target| target.tree_mut()) else {
             return;
         };
-        if let Some(previous) = previous {
-            let _ = tree.remove(previous);
-        }
         let node = measure
             .and_then(|measure| build_measure_node(tree, body, &measure, &self.inner.key).ok());
         self.inner.state.borrow_mut().measure_node = node;
@@ -675,9 +675,9 @@ impl PopupPanel {
             if tree.set_style(panel_node, style).is_err() {
                 return false;
             }
-            if let Some(measure_node) = self.inner.state.borrow_mut().measure_node.take() {
-                let _ = tree.remove(measure_node);
-            }
+        }
+        if let Some(measure_node) = self.inner.state.borrow_mut().measure_node.take() {
+            let _ = app.remove_node(window, measure_node);
         }
         self.inner.state.borrow_mut().content_width = content_width;
         let _ = app.request_popup_measure(id);

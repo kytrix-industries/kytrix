@@ -1999,3 +1999,61 @@ fn standalone_geometry_structural_changes_escalate_to_full_damage() {
         "I6 边界：删除独立 Geometry 节点仍升级为整帧 damage"
     );
 }
+
+#[test]
+fn removing_a_pointer_captured_subtree_cancels_capture_without_panicking() {
+    let (_rt, mut app, window) = setup();
+    let root = root(&app, window);
+    let parent = mount_box(&mut app, window, root);
+    let child = mount_box(&mut app, window, parent);
+    assert!(app.capture_pointer(window, child), "前置：捕获成功");
+    assert_eq!(app.pointer_captured(window), Some(child));
+
+    let outcome = app.remove_node(window, parent).expect("删除被捕获子树");
+    assert!(outcome.removed_nodes >= 2, "被删除子树必须整体回收");
+    assert!(
+        app.window(window)
+            .expect("window")
+            .pointer()
+            .capture
+            .is_none(),
+        "删除被捕获子树必须从窗口指针状态里清掉捕获（不经过滤）"
+    );
+    assert_eq!(app.pointer_captured(window), None);
+    assert!(!app.capture_pointer(window, child), "陈旧节点不得重新捕获");
+    frame_once(&mut app, window);
+}
+
+#[test]
+fn stale_handles_after_removal_are_typed_and_never_panic() {
+    let (_rt, mut app, window) = setup();
+    let root = root(&app, window);
+    let node = mount_box(&mut app, window, root);
+    app.remove_node(window, node).expect("删除节点");
+
+    assert!(matches!(
+        app.request_node_repaint(window, node),
+        Err(EngineError::StaleNode { node: reported }) if reported == node
+    ));
+    assert!(matches!(
+        app.remove_node(window, node),
+        Err(EngineError::StaleNode { node: reported }) if reported == node
+    ));
+    let scope = app.signal_scope();
+    assert!(matches!(
+        app.remove_node_with_scope(window, node, scope),
+        Err(EngineError::StaleNode { node: reported }) if reported == node
+    ));
+    assert!(
+        !app.set_focus(window, Some(node)),
+        "陈旧句柄的焦点请求必须被拒绝"
+    );
+    assert!(!app.capture_pointer(window, node), "陈旧句柄不得捕获指针");
+    assert_eq!(app.pointer_captured(window), None);
+    frame_once(&mut app, window);
+    assert!(
+        app.a11y_take(window)
+            .is_none_or(|snapshot| snapshot.node_for(node).is_none()),
+        "移除后的节点不得残留在 a11y 快照"
+    );
+}

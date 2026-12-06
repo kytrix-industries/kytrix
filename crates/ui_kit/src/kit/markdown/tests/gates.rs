@@ -2,7 +2,7 @@ use taffy::style::LengthPercentage;
 use ui_core::{
     math::{LogicalPx, px},
     node::{id::NodeId, tree::NodeKind},
-    test_support::app::TestApp,
+    test_support::{app::TestApp, diagnostics::dependency_dump},
     window::FrameOutcome,
 };
 
@@ -244,26 +244,25 @@ fn gate_six_the_markdown_subtree_holds_no_dependency_edges() {
     let window = app.window_id();
     let blocks = children(&app, node.root());
     assert_eq!(blocks.len(), 11);
+    let edges = dependency_dump(app.app()).edges;
     for child in blocks {
-        let removed = app
+        let _ = app
             .app_mut()
-            .window_mut(window)
-            .expect("window")
-            .tree_mut()
-            .remove(child)
+            .remove_node(window, child)
             .expect("remove the markdown subtree");
-        assert!(removed.is_empty(), "a markdown subtree holds no bind_*");
+        assert_eq!(
+            dependency_dump(app.app()).edges,
+            edges,
+            "a markdown subtree holds no bind_*"
+        );
     }
-    let root_edges = app
+    assert_eq!(edges, 1, "只有 markdown root 持有一条 appearance 依赖");
+    let outcome = app
         .app_mut()
-        .window_mut(window)
-        .expect("window")
-        .tree_mut()
-        .remove(node.root())
+        .remove_node(window, node.root())
         .expect("remove the markdown root");
-    assert_eq!(root_edges.len(), 1);
-    assert_eq!(root_edges[0].0, node.root());
-    assert_eq!(root_edges[0].2.len(), 1);
+    assert!(outcome.removed_nodes > 0);
+    assert_eq!(dependency_dump(app.app()).edges, 0);
 }
 
 #[test]

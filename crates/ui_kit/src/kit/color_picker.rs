@@ -1948,9 +1948,7 @@ impl ColorPicker {
             BodyView::Palette(view) => view.root,
             BodyView::Sliders(view) => view.root,
         };
-        if let Some(window) = app.window_mut(panel.window) {
-            let _ = window.tree_mut().remove(old_root);
-        }
+        let _ = app.remove_node(panel.window, old_root);
         if let Ok(view) = self.build_body(app, panel.window, panel.body, active) {
             panel.body_view = view;
             panel.tab_active = active;

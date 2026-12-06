@@ -842,7 +842,7 @@ mod ui_tests {
         math::{LogicalPoint, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId},
         paint::{style::StylePatch, style_builder::StyleBuilder},
-        test_support::app::TestApp,
+        test_support::{app::TestApp, diagnostics::dependency_dump},
     };
 
     use super::{ScrollBar, ScrollbarAxis, ScrollbarMode, ScrollbarOptions};
@@ -1116,15 +1116,18 @@ mod ui_tests {
         let _ = harness.app.drain().expect("frame");
         let _ = harness.bar.sync(harness.app.app_mut()).expect("sync");
         let window = harness.app.window_id();
+        let edges_before = dependency_dump(harness.app.app()).edges;
         let removed = harness
             .app
             .app_mut()
-            .window_mut(window)
-            .expect("window")
-            .tree_mut()
-            .remove(harness.container)
+            .remove_node(window, harness.container)
             .expect("remove container");
-        assert!(!removed.is_empty());
+        assert!(removed.removed_nodes > 0);
+        let edges_after = dependency_dump(harness.app.app()).edges;
+        assert!(
+            edges_after < edges_before,
+            "子树依赖边必须由 remove 内部消化（{edges_before} -> {edges_after}）"
+        );
         let released = harness.bar.release(harness.app.app_mut());
         assert!(
             released >= 3,

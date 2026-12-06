@@ -29,13 +29,55 @@ pub(crate) fn remove_node_with_scope(
     remove(app, window, node, Some(scope))
 }
 
+pub(crate) fn remove_subtree(
+    app: &mut App,
+    window: WindowId,
+    node: NodeId,
+) -> Result<ahash::HashSet<NodeId>, EngineError> {
+    let mut ids: Vec<NodeId> = Vec::new();
+    {
+        let Some(target) = app.windows.get(&window) else {
+            return Err(EngineError::UnknownWindow { window });
+        };
+        let tree = target.tree();
+        if tree.get(node).is_err() || node == tree.root() {
+            return Err(EngineError::StaleNode { node });
+        }
+        tree.for_each_subtree(node, |id| ids.push(id));
+    }
+    let removed_set: ahash::HashSet<NodeId> = ids.into_iter().collect();
+    detach_subtree(app, window, node)?;
+    Ok(removed_set)
+}
+
+fn detach_subtree(app: &mut App, window: WindowId, node: NodeId) -> Result<(), EngineError> {
+    let App { windows, graph, .. } = app;
+    let Some(target) = windows.get_mut(&window) else {
+        return Err(EngineError::UnknownWindow { window });
+    };
+    let detached = target.tree_mut().remove(node)?;
+    for (removed_node, channel, deps) in detached {
+        for signal in deps {
+            graph.detach(
+                signal,
+                Owner {
+                    window,
+                    node: removed_node,
+                    channel,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
 fn remove(
     app: &mut App,
     window: WindowId,
     node: NodeId,
     scope: Option<SignalScope>,
 ) -> Result<RemoveOutcome, EngineError> {
-    let (mut outcome, removed_set) = {
+    let (mut outcome, removed_ids) = {
         let Some(target) = app.windows.get(&window) else {
             return Err(EngineError::UnknownWindow { window });
         };
@@ -51,7 +93,7 @@ fn remove(
         };
         (outcome, ids)
     };
-    let removed_set: ahash::HashSet<NodeId> = removed_set.into_iter().collect();
+    let removed_set: ahash::HashSet<NodeId> = removed_ids.into_iter().collect();
     #[cfg(debug_assertions)]
     {
         let tree = app.windows.get(&window).expect("① 已校验窗口").tree();
@@ -111,24 +153,7 @@ fn remove(
             .then(|| crate::interaction::style::chain(target.tree(), Some(pressed)))
     });
     crate::focus::scope::exit_removed_subtree(app, window, &removed_set);
-    let detached = {
-        let Some(target) = app.windows.get_mut(&window) else {
-            return Err(EngineError::UnknownWindow { window });
-        };
-        target.tree_mut().remove(node)?
-    };
-    for (removed_node, channel, deps) in detached {
-        for signal in deps {
-            app.graph.detach(
-                signal,
-                Owner {
-                    window,
-                    node: removed_node,
-                    channel,
-                },
-            );
-        }
-    }
+    detach_subtree(app, window, node)?;
     input::cleanup_removed_pointer_state(
         app,
         window,
