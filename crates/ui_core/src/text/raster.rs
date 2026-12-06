@@ -5,7 +5,15 @@ use swash::{
 
 pub(crate) const SUBPIXEL_PHASES: u8 = 4;
 
-pub(crate) const HINTING: bool = false;
+pub(crate) const HINT_MIN_PPEM: f32 = 8.0;
+pub(crate) const HINT_MAX_PPEM: f32 = 20.0;
+
+#[must_use]
+pub(crate) fn hinting_for(ppem: f32, dpr: f32) -> bool {
+    let integral_dpr = (dpr - dpr.round()).abs() < 0.01;
+    let integral_ppem = (ppem - ppem.round()).abs() < 0.01;
+    integral_dpr && integral_ppem && (HINT_MIN_PPEM..=HINT_MAX_PPEM).contains(&ppem)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FontKey {
@@ -247,6 +255,8 @@ pub(crate) struct GlyphRasterizer {
     ctx: ScaleContext,
     fonts: ahash::HashMap<FontKey, FontEntry>,
     font_epoch: u32,
+    #[cfg(test)]
+    hinting_override: Option<bool>,
 }
 
 impl GlyphRasterizer {
@@ -255,7 +265,14 @@ impl GlyphRasterizer {
             ctx: ScaleContext::with_max_entries(16),
             fonts: ahash::HashMap::default(),
             font_epoch: 1,
+            #[cfg(test)]
+            hinting_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hinting_override_for_test(&mut self, hinting: Option<bool>) {
+        self.hinting_override = hinting;
     }
 
     pub(crate) fn font_epoch(&self) -> u32 {
@@ -269,6 +286,7 @@ impl GlyphRasterizer {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn rasterize(
         &mut self,
         font: &parley::FontData,
@@ -276,6 +294,18 @@ impl GlyphRasterizer {
         ppem: f32,
         subpixel_x: u8,
         variation: &GlyphVariation,
+    ) -> Option<RasterGlyph> {
+        self.rasterize_with_hinting(font, glyph, ppem, subpixel_x, variation, false)
+    }
+
+    pub(crate) fn rasterize_with_hinting(
+        &mut self,
+        font: &parley::FontData,
+        glyph: u32,
+        ppem: f32,
+        subpixel_x: u8,
+        variation: &GlyphVariation,
+        hinting: bool,
     ) -> Option<RasterGlyph> {
         debug_assert!(
             subpixel_x < SUBPIXEL_PHASES,
@@ -304,10 +334,20 @@ impl GlyphRasterizer {
             }
         });
         let swash_font = entry.swash_font()?;
+        let hinting = {
+            #[cfg(test)]
+            {
+                self.hinting_override.unwrap_or(hinting)
+            }
+            #[cfg(not(test))]
+            {
+                hinting
+            }
+        };
         let builder = ctx
             .builder(swash_font)
             .size(ppem)
-            .hint(HINTING)
+            .hint(hinting)
             .normalized_coords(variation.coords.iter());
         let mut scaler = builder.build();
         let mut render = Render::new(&[
@@ -636,7 +676,7 @@ fn append_colr_v1_paint(data: &[u8], glyph: u16) -> Vec<u8> {
 mod tests {
     use super::{
         ColorGlyphCoverage, ColrCoverage, GlyphRasterizer, GlyphVariation, color_pixels,
-        gpu_pixels_exempt_value, probe_emoji_font, probe_font, probe_variable_font,
+        gpu_pixels_exempt_value, hinting_for, probe_emoji_font, probe_font, probe_variable_font,
         require_color_glyph_monochrome_fixture, split_subpixel_x,
     };
 
@@ -1402,5 +1442,125 @@ mod tests {
         let swash_font = swash::FontRef::from_index(font.data.data(), font.index as usize)?;
         let glyph = swash_font.charmap().map(ch);
         (glyph != 0).then_some(glyph)
+    }
+
+    #[test]
+    fn hinting_policy_honors_integral_dpr_ppem_and_small_text_range() {
+        assert!(hinting_for(10.0, 1.0));
+        assert!(hinting_for(12.0, 1.0));
+        assert!(hinting_for(14.0, 1.0));
+        assert!(hinting_for(20.0, 1.0));
+        assert!(hinting_for(10.0, 2.0));
+        assert!(!hinting_for(10.0, 1.5));
+        assert!(!hinting_for(10.0, 1.25));
+        assert!(!hinting_for(12.0, 1.5));
+        assert!(!hinting_for(16.0, 1.25));
+        assert!(!hinting_for(15.0, 1.25));
+        assert!(!hinting_for(17.5, 1.0));
+        assert!(!hinting_for(24.0, 2.0));
+        assert!(!hinting_for(32.0, 1.0));
+        assert!(!hinting_for(7.0, 1.0));
+        assert!(!hinting_for(21.0, 1.0));
+    }
+
+    #[test]
+    fn hinting_changes_small_glyph_coverage_but_preserves_r8_shape() {
+        let Some(font) = probe_font() else {
+            eprintln!("skip: no system font available");
+            return;
+        };
+        let Some(glyph) = first_glyph(&font, 'A') else {
+            eprintln!("skip: no 'A' glyph in the first system font");
+            return;
+        };
+        let mut raster = GlyphRasterizer::new();
+        let variation = GlyphVariation::default();
+        let plain = raster
+            .rasterize_with_hinting(&font, u32::from(glyph), 16.0, 0, &variation, false)
+            .expect("unhinted glyph");
+        let hinted = raster
+            .rasterize_with_hinting(&font, u32::from(glyph), 16.0, 0, &variation, true)
+            .expect("hinted glyph");
+        assert_eq!(
+            plain.data.len() as u32,
+            plain.placement.width * plain.placement.height
+        );
+        assert_eq!(
+            hinted.data.len() as u32,
+            hinted.placement.width * hinted.placement.height
+        );
+        assert_ne!(plain.placement.width, 0);
+        assert_ne!(hinted.placement.width, 0);
+        assert!(
+            plain.data != hinted.data
+                || plain.placement.width != hinted.placement.width
+                || plain.placement.height != hinted.placement.height,
+            "16px 数字/字母的 hinting A/B 必须有可见差异"
+        );
+    }
+
+    #[test]
+    fn raster_coverage_matches_swash_alpha_without_gamma_transform() {
+        let Some(font) = probe_font() else {
+            eprintln!("skip: no system font available");
+            return;
+        };
+        let Some(glyph) = first_glyph(&font, 'A') else {
+            eprintln!("skip: no 'A' glyph in the first system font");
+            return;
+        };
+        let mut raster = GlyphRasterizer::new();
+        let variation = GlyphVariation::default();
+        let ours = raster
+            .rasterize_with_hinting(&font, u32::from(glyph), 48.0, 0, &variation, false)
+            .expect("unhinted glyph");
+        let font_ref =
+            swash::FontRef::from_index(font.data.data(), font.index as usize).expect("swash font");
+        let mut ctx = swash::scale::ScaleContext::new();
+        let mut scaler = ctx.builder(font_ref).size(48.0).hint(false).build();
+        let mut render = swash::scale::Render::new(&[swash::scale::Source::Outline]);
+        render.format(swash::zeno::Format::Alpha);
+        let direct = render
+            .render(&mut scaler, glyph)
+            .expect("direct swash glyph");
+        assert_eq!(
+            ours.data, direct.data,
+            "R8 覆盖率必须直接使用 swash/zeno 的线性 coverage，不得做 gamma/LUT 变换"
+        );
+        assert_eq!(ours.placement.width, direct.placement.width);
+        assert_eq!(ours.placement.height, direct.placement.height);
+    }
+
+    #[test]
+    fn raster_coverage_retains_quarter_half_three_quarter_levels() {
+        let Some(font) = probe_font() else {
+            eprintln!("skip: no system font available");
+            return;
+        };
+        let mut raster = GlyphRasterizer::new();
+        let variation = GlyphVariation::default();
+        let mut seen = [false; 3];
+        for ch in ['O', '8', 'A', 'W'] {
+            let Some(glyph) = first_glyph(&font, ch) else {
+                continue;
+            };
+            let image = raster
+                .rasterize_with_hinting(&font, u32::from(glyph), 64.0, 0, &variation, false)
+                .expect("unhinted glyph");
+            for value in image.data {
+                if (62..=66).contains(&value) {
+                    seen[0] = true;
+                }
+                if (125..=129).contains(&value) {
+                    seen[1] = true;
+                }
+                if (189..=193).contains(&value) {
+                    seen[2] = true;
+                }
+            }
+        }
+        assert!(seen[0], "栅格输出必须保留 25% 覆盖像素（约 64）");
+        assert!(seen[1], "栅格输出必须保留 50% 覆盖像素（约 127）");
+        assert!(seen[2], "栅格输出必须保留 75% 覆盖像素（约 191）");
     }
 }

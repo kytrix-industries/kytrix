@@ -682,6 +682,295 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn snapshot_solid_text(
+        background: Color,
+        color: Color,
+    ) -> crate::test_support::snapshot::SnapshotImage {
+        let mut app = TestApp::with_options(crate::window::WindowOptions {
+            title: "gamma ladder".into(),
+            size: LogicalSize::new(px(240.0), px(80.0)),
+            ..crate::window::WindowOptions::default()
+        });
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let _backplate = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(240.0), px(80.0)))
+            .paint(PaintSpec {
+                background,
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+                root,
+            )
+            .expect("backplate");
+        let _text = NodeBuilder::text(
+            "WWWW",
+            TextStylePatch {
+                size: Some(px(32.0)),
+                color: Some(color),
+                ..TextStylePatch::default()
+            },
+        )
+        .layout_override(LogicalRect::new(px(8.0), px(8.0), px(224.0), px(56.0)))
+        .build(
+            app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+            root,
+        )
+        .expect("text");
+        let _ = app.drain().expect("text frame");
+        app.snapshot(SnapshotCase {
+            scene: crate::test_support::snapshot::SnapshotScene::Shapes,
+            theme: crate::test_support::snapshot::SnapshotTheme::Light,
+            size: LogicalSize::new(px(240.0), px(80.0)),
+            scale: DevicePixelRatio::ONE,
+        })
+        .expect("WARP snapshot")
+    }
+
+    #[cfg(windows)]
+    fn snapshot_matrix_text(
+        text: &str,
+        size: f32,
+        weight: Option<u16>,
+        slant: Option<crate::text::TextSlant>,
+        dpr: DevicePixelRatio,
+        hinting: Option<bool>,
+        light: bool,
+    ) -> crate::test_support::snapshot::SnapshotImage {
+        let mut app = TestApp::with_options(crate::window::WindowOptions {
+            title: "hinting matrix".into(),
+            size: LogicalSize::new(px(240.0), px(100.0)),
+            ..crate::window::WindowOptions::default()
+        });
+        app.set_dpr(dpr);
+        app.app_mut().set_hinting_override_for_test(hinting);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let _backplate = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(240.0), px(100.0)))
+            .paint(PaintSpec {
+                background: if light { Color::WHITE } else { Color::BLACK },
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+                root,
+            )
+            .expect("backplate");
+        let _text = NodeBuilder::text(
+            text,
+            TextStylePatch {
+                size: Some(px(size)),
+                weight,
+                slant,
+                color: Some(if light { Color::BLACK } else { Color::WHITE }),
+                ..TextStylePatch::default()
+            },
+        )
+        .layout_override(LogicalRect::new(px(8.0), px(8.0), px(224.0), px(84.0)))
+        .build(
+            app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+            root,
+        )
+        .expect("text");
+        let _ = app.drain().expect("text frame");
+        app.snapshot(SnapshotCase {
+            scene: crate::test_support::snapshot::SnapshotScene::Shapes,
+            theme: crate::test_support::snapshot::SnapshotTheme::Light,
+            size: LogicalSize::new(px(240.0), px(100.0)),
+            scale: dpr,
+        })
+        .expect("WARP snapshot")
+    }
+
+    #[cfg(windows)]
+    fn coverage_metrics(image: &crate::test_support::snapshot::SnapshotImage) -> (f64, f64, f64) {
+        let pixels = image.rgba8.as_chunks::<4>().0;
+        let luminance: Vec<f64> = pixels.iter().map(|pixel| f64::from(pixel[0])).collect();
+        let energy = luminance.iter().sum::<f64>();
+        let mut edge = 0.0f64;
+        for y in 0..image.height as usize {
+            for x in 0..image.width as usize {
+                let index = y * image.width as usize + x;
+                if x + 1 < image.width as usize {
+                    edge += (luminance[index] - luminance[index + 1]).abs();
+                }
+                if y + 1 < image.height as usize {
+                    edge += (luminance[index] - luminance[index + image.width as usize]).abs();
+                }
+            }
+        }
+        (
+            energy,
+            if energy == 0.0 { 0.0 } else { edge / energy },
+            luminance.iter().cloned().fold(0.0, f64::max),
+        )
+    }
+
+    #[cfg(windows)]
+    fn image_difference(
+        left: &crate::test_support::snapshot::SnapshotImage,
+        right: &crate::test_support::snapshot::SnapshotImage,
+    ) -> f64 {
+        assert_eq!((left.width, left.height), (right.width, right.height));
+        let pixels = left.rgba8.as_chunks::<4>().0;
+        let other = right.rgba8.as_chunks::<4>().0;
+        pixels
+            .iter()
+            .zip(other)
+            .map(|(a, b)| f64::from(a[0].abs_diff(b[0])))
+            .sum::<f64>()
+            / (left.width * left.height) as f64
+    }
+
+    #[cfg(windows)]
+    fn save_matrix_image(name: &str, image: &crate::test_support::snapshot::SnapshotImage) {
+        let Ok(root) = std::env::var("M4_06_ARTIFACTS") else {
+            return;
+        };
+        let directory = std::path::Path::new(&root);
+        let _ = std::fs::create_dir_all(directory);
+        let path = directory.join(name);
+        let Some(rgba) = image::RgbaImage::from_raw(image.width, image.height, image.rgba8.clone())
+        else {
+            return;
+        };
+        let _ = rgba.save(path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hinting_ab_matrix_reports_policy_on_and_off_differences() {
+        use crate::text::TextSlant;
+
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let styles: [(&str, &str, Option<u16>, Option<TextSlant>); 4] = [
+            ("digits", "0123456789", None, None),
+            ("cjk", "汉字中文字", None, None),
+            ("italic", "Italic", None, Some(TextSlant::Italic)),
+            ("bold", "Bold", Some(700), None),
+        ];
+        let mut rows = String::new();
+        let mut policy_on_differences = 0usize;
+        let mut policy_on_total = 0usize;
+        let mut off_mismatches = 0usize;
+        for dpr in [1.0f32, 1.25, 2.0] {
+            let scale = DevicePixelRatio::new(dpr).expect("dpr");
+            for size in [12.0f32, 14.0, 16.0, 24.0, 32.0] {
+                let policy_on = crate::text::raster::hinting_for(size * dpr, dpr);
+                for (name, text, weight, slant) in styles {
+                    let hint_on =
+                        snapshot_matrix_text(text, size, weight, slant, scale, None, false);
+                    let hint_off =
+                        snapshot_matrix_text(text, size, weight, slant, scale, Some(false), false);
+                    let (energy, sharpness, contrast) = coverage_metrics(&hint_on);
+                    let difference = image_difference(&hint_on, &hint_off);
+                    let (_, off_sharpness, _) = coverage_metrics(&hint_off);
+                    let stem = format!("dpr{dpr}_px{size}_{name}");
+                    rows.push_str(&format!(
+                        "{stem} policy_on={policy_on} energy={energy:.0} sharp_on={sharpness:.4} sharp_off={off_sharpness:.4} contrast={contrast:.0} diff={difference:.4}\n"
+                    ));
+                    save_matrix_image(&format!("{stem}_hint_on.png"), &hint_on);
+                    save_matrix_image(&format!("{stem}_hint_off.png"), &hint_off);
+                    if policy_on {
+                        policy_on_total += 1;
+                        if difference > 0.0 {
+                            policy_on_differences += 1;
+                        }
+                    } else if difference != 0.0 {
+                        off_mismatches += 1;
+                    }
+                }
+            }
+        }
+        println!("{rows}");
+        assert_eq!(
+            off_mismatches, 0,
+            "策略关闭时必须与未 hinting 的栅格完全一致"
+        );
+        assert_eq!(policy_on_total, 12, "主矩阵 policy-on 必须恰好 12 组");
+        assert_eq!(
+            policy_on_differences, policy_on_total,
+            "所有 policy-on 组合都必须产生 hinting 像素差"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hinting_supplementary_matrix_covers_10px_dpr15_and_light_theme() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let cases = [("digits", "0123456789"), ("cjk", "汉字中文字")];
+        let mut rows = String::new();
+        let mut policy_on_total = 0usize;
+        let mut policy_on_differences = 0usize;
+        let mut off_mismatches = 0usize;
+        for dpr in [1.0f32, 1.5, 2.0] {
+            let scale = DevicePixelRatio::new(dpr).expect("dpr");
+            for size in [10.0f32, 12.0, 16.0] {
+                let policy_on = crate::text::raster::hinting_for(size * dpr, dpr);
+                for (name, text) in cases {
+                    for light in [false, true] {
+                        let hint_on =
+                            snapshot_matrix_text(text, size, None, None, scale, None, light);
+                        let hint_off =
+                            snapshot_matrix_text(text, size, None, None, scale, Some(false), light);
+                        let difference = image_difference(&hint_on, &hint_off);
+                        let theme = if light { "light" } else { "dark" };
+                        let stem = format!("supp_dpr{dpr}_px{size}_{name}_{theme}");
+                        rows.push_str(&format!(
+                            "{stem} policy_on={policy_on} diff={difference:.4}\n"
+                        ));
+                        save_matrix_image(&format!("{stem}_hint_on.png"), &hint_on);
+                        save_matrix_image(&format!("{stem}_hint_off.png"), &hint_off);
+                        if policy_on {
+                            policy_on_total += 1;
+                            if difference > 0.0 {
+                                policy_on_differences += 1;
+                            }
+                        } else if difference != 0.0 {
+                            off_mismatches += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!("{rows}");
+        assert_eq!(off_mismatches, 0);
+        assert_eq!(
+            policy_on_total, 16,
+            "10px/DPR1.5/浅主题补充矩阵 on 集合固定"
+        );
+        assert_eq!(policy_on_differences, policy_on_total);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn text_dark_and_light_rendering_archives_reverted_baseline() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let dark = snapshot_solid_text(Color::BLACK, Color::WHITE);
+        let light = snapshot_solid_text(Color::WHITE, Color::BLACK);
+        let dark_pixels = dark.rgba8.as_chunks::<4>().0;
+        let light_pixels = light.rgba8.as_chunks::<4>().0;
+        assert!(
+            dark_pixels.iter().any(|pixel| pixel[0] > 128),
+            "dark background baseline must contain light glyph pixels"
+        );
+        assert!(
+            light_pixels.iter().any(|pixel| pixel[0] < 128),
+            "light background baseline must contain dark glyph pixels"
+        );
+        assert_ne!(dark.rgba8, light.rgba8);
+        save_matrix_image("revert_dark_text.png", &dark);
+        save_matrix_image("revert_light_text.png", &light);
+        println!(
+            "M4-06 reverted coverage dark_pixels={} light_pixels={}",
+            dark_pixels.len(),
+            light_pixels.len()
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
     fn rendered_text_produces_visible_glyph_pixels() {
         let _guard = crate::render::windows::device::gpu_test_lock();

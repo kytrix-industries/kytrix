@@ -18,6 +18,7 @@ pub(crate) struct GlyphKey {
     ppem_q: u32,
     subpixel_x: u8,
     variation: u64,
+    hinting: bool,
 }
 
 pub(crate) const PPEM_KEY_QUANTIZATION: f32 = 64.0;
@@ -77,6 +78,7 @@ pub(crate) struct GlyphRequest<'a> {
     pub ppem: f32,
     pub subpixel_x: u8,
     pub variation: &'a crate::text::raster::GlyphVariation,
+    pub hinting: bool,
 }
 
 impl GlyphRequest<'_> {
@@ -87,6 +89,7 @@ impl GlyphRequest<'_> {
             ppem_q: ppem_key(self.ppem),
             subpixel_x: self.subpixel_x,
             variation: crate::text::raster::GlyphVariation::hash(self.variation),
+            hinting: self.hinting,
         }
     }
 }
@@ -640,12 +643,13 @@ impl GlyphAtlasPages {
             self.frame.misses += 1;
             self.totals.misses = self.totals.misses.saturating_add(1);
         }
-        let Some(image) = raster.rasterize(
+        let Some(image) = raster.rasterize_with_hinting(
             request.font,
             request.glyph,
             request.ppem,
             request.subpixel_x,
             request.variation,
+            request.hinting,
         ) else {
             self.missing.insert(key);
             return Ok(None);
@@ -1310,6 +1314,7 @@ mod tests {
                     ppem,
                     subpixel_x: 0,
                     variation: &variation,
+                    hinting: false,
                 },
             )
             .expect("glyph fill must not fail")
@@ -1333,6 +1338,7 @@ mod tests {
                     ppem,
                     subpixel_x,
                     variation: &variation,
+                    hinting: false,
                 },
             )
             .expect("glyph fill must not fail")
@@ -1355,6 +1361,7 @@ mod tests {
                     ppem,
                     subpixel_x: 0,
                     variation: &variation,
+                    hinting: false,
                 },
             )
             .expect("glyph lookup must not fail")
@@ -1443,6 +1450,7 @@ mod tests {
             ppem_q: 0,
             subpixel_x: 0,
             variation: 0,
+            hinting: false,
         };
         pages.records.insert(key, record);
         pages.color_records = 1;
@@ -1696,6 +1704,7 @@ mod tests {
         let mut raster = GlyphRasterizer::new();
         let first_key = GlyphKey {
             variation: 0,
+            hinting: false,
             font: FontKey::of(&font, raster.font_epoch()),
             glyph: 36,
             ppem_q: ppem_key(16.0),
@@ -1704,6 +1713,7 @@ mod tests {
         raster.set_font_epoch(raster.font_epoch() + 1);
         let second_key = GlyphKey {
             variation: 0,
+            hinting: false,
             font: FontKey::of(&font, raster.font_epoch()),
             glyph: 36,
             ppem_q: ppem_key(16.0),
@@ -2372,6 +2382,7 @@ mod tests {
                     ppem_q: 0,
                     subpixel_x: 0,
                     variation: 0,
+                    hinting: false,
                 },
                 GlyphRecord {
                     tile: AtlasTile {

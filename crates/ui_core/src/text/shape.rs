@@ -18,7 +18,7 @@ use super::{
     TextDecorationKind, TextDiagnostic, TextDirection, TextLineBreak, TextLineMetrics,
     TextOverflow, TextRun, TextSlant, TextWrap,
     atlas::{GlyphAtlasPages, GlyphLookup, GlyphRequest, GlyphTile},
-    raster::{GlyphRasterizer, GlyphVariation, split_subpixel_x},
+    raster::{GlyphRasterizer, GlyphVariation, hinting_for, split_subpixel_x},
 };
 use crate::{
     error::EngineError,
@@ -209,6 +209,7 @@ struct PendingGlyph {
     ppem: f32,
     subpixel_x: u8,
     variation: GlyphVariation,
+    hinting: bool,
     text_range: core::ops::Range<usize>,
 }
 
@@ -280,6 +281,7 @@ impl GlyphLayout {
                 };
                 let ppem = scale.to_physical(run.font_size).value().clamp(1.0, 512.0);
                 let variation = GlyphVariation::of(&run.variation_coords, run.synthesis, ppem);
+                let hinting = hinting_for(ppem, scale.factor());
                 for glyph in &run.glyphs {
                     let (_, subpixel_x) = split_subpixel_x(scale.to_physical(glyph.x).value());
                     let request = GlyphRequest {
@@ -288,6 +290,7 @@ impl GlyphLayout {
                         ppem,
                         subpixel_x,
                         variation: &variation,
+                        hinting,
                     };
                     let index = resolved.tiles.len();
                     let lookup = glyph_atlas.lookup(raster, request)?;
@@ -315,6 +318,7 @@ impl GlyphLayout {
                                 ppem,
                                 subpixel_x,
                                 variation: variation.clone(),
+                                hinting,
                                 text_range: run.text_range.clone(),
                             });
                         }
@@ -360,6 +364,7 @@ impl GlyphLayout {
                 ppem: pending.ppem,
                 subpixel_x: pending.subpixel_x,
                 variation: &pending.variation,
+                hinting: pending.hinting,
             };
             match glyph_atlas.fill(raster, request)? {
                 Some(tile) => {
@@ -2123,6 +2128,7 @@ fn rasterize_ellipsis_quads(
             ppem,
             subpixel_x,
             variation: &variation,
+            hinting: hinting_for(ppem, scale.factor()),
         };
         let tile = match glyph_atlas.lookup(raster, request)? {
             GlyphLookup::Hit(tile) => Some(tile),
@@ -4531,27 +4537,27 @@ mod tests {
         let centered = |size: f32| {
             TextStylePatch::new(px(size)).with_alignment(crate::text::TextAlign::Center)
         };
-        let fractional = harness.shape("R", centered(16.0));
+        let fractional = harness.shape("R", centered(10.0));
         let integer = harness.shape("R", centered(20.0));
-        let fractional_logical = fractional.first_glyph_x_at(px(200.0));
-        let integer_logical = integer.first_glyph_x_at(px(250.0));
+        let fractional_logical = fractional.first_glyph_x_at(px(100.0));
+        let integer_logical = integer.first_glyph_x_at(px(200.0));
         assert!(
-            (fractional_logical * 1.25 - integer_logical).abs() < px(1e-2),
+            (fractional_logical * 2.0 - integer_logical).abs() < px(1e-2),
             "precondition: 物理落点必须一致（{} → {integer_logical}）",
-            fractional_logical * 1.25
+            fractional_logical * 2.0
         );
 
         let (mut raster, mut glyphs) = glyph_runner();
         let (fractional_line, _, fractional_stats) = rasterize_line(
             &fractional,
-            px(200.0),
-            DevicePixelRatio::new(1.25).expect("scale"),
+            px(100.0),
+            DevicePixelRatio::new(2.0).expect("scale"),
             &mut raster,
             &mut glyphs,
         );
         let (integer_line, _, integer_stats) = rasterize_line(
             &integer,
-            px(250.0),
+            px(200.0),
             DevicePixelRatio::ONE,
             &mut raster,
             &mut glyphs,
@@ -4575,6 +4581,52 @@ mod tests {
             first_glyph_tile(&integer_line),
             "同一物理字形必须复用同一 tile"
         );
+    }
+
+    #[test]
+    fn hinting_keeps_horizontal_layout_and_line_metrics() {
+        if crate::text::raster::probe_font().is_none() {
+            eprintln!("skip: no system font available");
+            return;
+        }
+        let mut harness = Harness::new();
+        let shaped = harness.shape("AV To 123", TextStylePatch::new(px(16.0)));
+        let (mut raster_off, mut glyphs_off) = glyph_runner();
+        raster_off.set_hinting_override_for_test(Some(false));
+        let (line_off, _, _) = rasterize_line(
+            &shaped,
+            px(300.0),
+            DevicePixelRatio::ONE,
+            &mut raster_off,
+            &mut glyphs_off,
+        );
+        let (mut raster_on, mut glyphs_on) = glyph_runner();
+        raster_on.set_hinting_override_for_test(Some(true));
+        let (line_on, _, _) = rasterize_line(
+            &shaped,
+            px(300.0),
+            DevicePixelRatio::ONE,
+            &mut raster_on,
+            &mut glyphs_on,
+        );
+        assert_eq!(line_off.width, line_on.width);
+        assert_eq!(line_off.height, line_on.height);
+        assert_eq!(line_off.first_baseline, line_on.first_baseline);
+        let off = all_glyphs(&line_off);
+        let on = all_glyphs(&line_on);
+        assert_eq!(off.len(), on.len());
+        for (off, on) in off.iter().zip(&on) {
+            assert_eq!(
+                off.position.x, on.position.x,
+                "hinting 不得改变横向字形/光标/命中位置"
+            );
+            assert!(
+                (off.position.y - on.position.y).abs() <= px(1.0),
+                "hinting 只能做 ≤1 逻辑像素的纵向位图对齐（off={}, on={}）",
+                off.position.y,
+                on.position.y
+            );
+        }
     }
 
     #[test]

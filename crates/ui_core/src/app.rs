@@ -2104,6 +2104,13 @@ impl App {
         text_pass::invalidate_all_text(self)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_hinting_override_for_test(&mut self, hinting: Option<bool>) {
+        self.text_runtime
+            .raster
+            .set_hinting_override_for_test(hinting);
+    }
+
     fn invalidate(&mut self, signal: SignalId) {
         style_pass::invalidate(self, signal)
     }
