@@ -7,7 +7,7 @@ use crate::{
     event::{Action, Event, ImeEvent, InputEvent, KeyCode, KeyState, Modifiers},
     focus::behavior::FocusBehavior,
     interaction::{ScrollAxes, ScrollConfig},
-    math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
+    math::{DevicePixelRatio, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::{
         color::Color,
@@ -7828,6 +7828,49 @@ fn text_editor_ten_thousand_lines_key_p99_stays_within_budget() {
         node_metrics.push((profile.layout_ns, profile.paint_ns, profile.styles_ns));
         total.push(profile.total_ns);
     }
+    let bounds = app
+        .window(window)
+        .expect("窗口")
+        .tree()
+        .get(node)
+        .expect("节点")
+        .layout()
+        .bounds;
+    let point = LogicalPoint::new(bounds.origin.x + px(12.0), bounds.origin.y + px(8.0));
+    let local = LogicalPoint::new(px(12.0), px(8.0));
+    let cold_started = Instant::now();
+    let cold_hit = crate::text_edit::pointer_press(
+        &mut app,
+        window,
+        node,
+        point,
+        local,
+        1,
+        Modifiers::empty(),
+    );
+    let pointer_cold_ns = cold_started.elapsed().as_nanos() as u64;
+    let warm_started = Instant::now();
+    let warm_hit = crate::text_edit::pointer_press(
+        &mut app,
+        window,
+        node,
+        point,
+        local,
+        1,
+        Modifiers::empty(),
+    );
+    let pointer_warm_ns = warm_started.elapsed().as_nanos() as u64;
+    let drag_point = LogicalPoint::new(point.x + px(80.0), point.y + px(90.0));
+    let drag_started = Instant::now();
+    let drag_handled = crate::text_edit::pointer_move(&mut app, window, drag_point, 0.0);
+    let pointer_drag_ns = drag_started.elapsed().as_nanos() as u64;
+    let release_started = Instant::now();
+    let release_handled = crate::text_edit::pointer_release(&mut app, window, drag_point);
+    let pointer_release_ns = release_started.elapsed().as_nanos() as u64;
+    assert!(
+        cold_hit && warm_hit && drag_handled && release_handled,
+        "10k 指针交互必须全部生效"
+    );
     shrink.sort_unstable();
     total.sort_unstable();
     let shape_p99 = shape_only
@@ -7857,15 +7900,14 @@ fn text_editor_ten_thousand_lines_key_p99_stays_within_budget() {
     let total_p50 = total[total.len() / 2];
     let total_p99 = total[(total.len() - 1) * 99 / 100];
     eprintln!(
-        "M4-05b text-editor-10k shrink p50={shrink_p50}ns p99={shrink_p99}ns shape_p50={shape_p50}ns shape_max={shape_p99}ns layout_p50={layout_p50}ns paint_p50={paint_p50}ns regen_p50={regen_p50}ns regen_max={regen_p99}ns total p50={total_p50}ns p99={total_p99}ns samples={}",
+        "M4-05b text-editor-10k shrink p50={shrink_p50}ns p99={shrink_p99}ns shape_p50={shape_p50}ns shape_max={shape_p99}ns layout_p50={layout_p50}ns paint_p50={paint_p50}ns regen_p50={regen_p50}ns regen_max={regen_p99}ns pointer_cold={pointer_cold_ns}ns pointer_warm={pointer_warm_ns}ns pointer_drag={pointer_drag_ns}ns pointer_release={pointer_release_ns}ns total p50={total_p50}ns p99={total_p99}ns samples={}",
         shrink.len()
     );
-    if !cfg!(debug_assertions) {
-        assert!(
-            shrink_p99 <= 4_000_000,
-            "10k 行按键增量 reshape p99 必须 ≤4ms：{shrink_p99}ns（p50={shrink_p50}ns total_p99={total_p99}ns）"
-        );
-    }
+    #[cfg(not(debug_assertions))]
+    assert!(
+        shrink_p99 <= 4_000_000,
+        "10k 行按键增量 reshape p99 必须 ≤4ms：{shrink_p99}ns（p50={shrink_p50}ns total_p99={total_p99}ns）"
+    );
 }
 
 #[test]
@@ -8031,7 +8073,7 @@ fn clear_all(app: &mut App, window: WindowId) -> bool {
 }
 
 #[test]
-fn review_clear_all_and_retype_refresh_measured_height() {
+fn clearing_and_retyping_refreshes_measured_height() {
     let (_rt, mut app, window) = new_app();
     let node = mount_editable(
         &mut app,
@@ -8081,7 +8123,7 @@ fn review_clear_all_and_retype_refresh_measured_height() {
 }
 
 #[test]
-fn review_in_place_empty_first_char_grows_measured_height() {
+fn first_character_after_clear_grows_measured_height_in_place() {
     let (_rt, mut app, window) = new_app();
     let node = mount_editable(
         &mut app,
@@ -8133,7 +8175,7 @@ fn review_in_place_empty_first_char_grows_measured_height() {
 }
 
 #[test]
-fn review_random_sixty_steps_matches_full_rebuild() {
+fn sixty_deterministic_edits_match_full_rebuild() {
     let (_rt, mut app, window) = new_app();
     let node = mount_editable(
         &mut app,
@@ -8235,6 +8277,775 @@ fn review_random_sixty_steps_matches_full_rebuild() {
             assert_near(line.line_height, full_line.line_height);
             assert_near(line.baseline, full_line.baseline);
             assert_eq!(line.text_range, full_line.text_range, "step {step}");
+        }
+    }
+}
+
+fn char_boundaries(text: &str) -> Vec<usize> {
+    let mut boundaries: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+    boundaries.push(text.len());
+    boundaries.dedup();
+    boundaries
+}
+
+fn text_block_signature(app: &App, window: WindowId, node: NodeId) -> String {
+    use std::fmt::Write as _;
+
+    let tree = app.window(window).expect("窗口").tree();
+    let block = tree.text_block(node).expect("文本块");
+    let mut out = String::new();
+    let _ = writeln!(out, "text:{:?}", block.text());
+    let _ = writeln!(out, "metrics:{:?}", block.line_metrics());
+    let _ = writeln!(
+        out,
+        "w:{:?} h:{:?} laid:{:?} first:{:?}",
+        block.width(),
+        block.height(),
+        block.laid_width(),
+        block.first_baseline()
+    );
+    let _ = writeln!(out, "measured:{:?}", tree.text_measured_size(node));
+    let _ = writeln!(
+        out,
+        "bounds:{:?}",
+        tree.get(node).expect("节点").layout().bounds
+    );
+    for (index, paragraph) in block.paragraphs().iter().enumerate() {
+        let layout = &block.layouts()[index];
+        let _ = writeln!(
+            out,
+            "p{index}:text={:?} top={:?} lines={} trail={:?}",
+            paragraph.text,
+            paragraph.top,
+            layout.line_count(),
+            layout.trailing_line_height()
+        );
+        for line in &layout.layout().lines {
+            let _ = writeln!(
+                out,
+                " line {:?} top={:?} base={:?} h={:?} adv={:?}",
+                line.text_range, line.line_top, line.baseline, line.line_height, line.advance
+            );
+        }
+        match block.paint(index) {
+            Some(paint) => {
+                for run in &paint.runs {
+                    let _ = writeln!(out, " run color={:?} flags={}", run.color, run.flags);
+                    for quad in run.quads.iter() {
+                        let _ = writeln!(
+                            out,
+                            "  quad x={} y={} page={} gw={} gh={} flags={} uv={:?}",
+                            quad.x, quad.y, quad.page, quad.gw, quad.gh, quad.flags, quad.uv
+                        );
+                    }
+                }
+            }
+            None => out.push_str(" paint:none\n"),
+        }
+    }
+    let boundaries = char_boundaries(block.text());
+    for &byte in &boundaries {
+        let _ = writeln!(out, "caret:{byte}:{:?}", block.caret_rect(byte));
+    }
+    for &start in &boundaries {
+        let mut end = start;
+        for _ in 0..4 {
+            let Some(next) = block.text()[end..].chars().next() else {
+                break;
+            };
+            end += next.len_utf8();
+            let _ = writeln!(
+                out,
+                "sel:{start}..{end}:{:?}",
+                block.selection_rects(start, end)
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "sel:all:{:?}",
+        block.selection_rects(0, block.text().len())
+    );
+    let laid_width = block.laid_width();
+    let height = block.height();
+    let mut y = 0.0_f32;
+    while y <= height.value() + 6.0 {
+        let mut x = 0.0_f32;
+        while x <= laid_width.value() + 6.0 {
+            let point = LogicalPoint::new(px(x), px(y));
+            let _ = writeln!(out, "hit:{x},{y}:{}", block.byte_index_at(point));
+            x += 17.0;
+        }
+        y += 9.0;
+    }
+    if let Ok(Some(composition)) = crate::text_edit::composition(app, window, node) {
+        let _ = writeln!(
+            out,
+            "composition:{:?} caret:{} clauses:{:?}",
+            composition.preedit, composition.caret, composition.clauses
+        );
+        if let Some(range) = composition.clauses.last().cloned() {
+            let _ = writeln!(
+                out,
+                "underlines:{:?}",
+                block.composition_underline_rects(range, px(16.0), px(2.0))
+            );
+        }
+    }
+    out
+}
+
+fn force_full_text_rebuild(app: &mut App, window: WindowId, node: NodeId) -> bool {
+    let tree = app.window_mut(window).expect("窗口").tree_mut();
+    let _ = tree.take_text_edit_range(node);
+    let Some(slot) = tree.text_slot_mut(node) else {
+        return false;
+    };
+    slot.block = None;
+    slot.shaped = None;
+    slot.measure = None;
+    slot.laid_width_bits = 0;
+    slot.generation = 0;
+    slot.color_generation = 0;
+    slot.flags = 0;
+    let _ = tree.mark_text_dirty_subtree(node);
+    tree.mark_text_layout_dirty(node);
+    tree.mark_layout(node);
+    tree.mark_paint(node);
+    true
+}
+
+fn block_arc(app: &App, window: WindowId, node: NodeId) -> Arc<crate::text::block::TextBlock> {
+    app.window(window)
+        .expect("窗口")
+        .tree()
+        .text_slot(node)
+        .expect("文本槽")
+        .block()
+        .expect("文本块")
+        .clone()
+}
+
+fn assert_incremental_matches_full(
+    app: &mut App,
+    window: WindowId,
+    node: NodeId,
+    step: usize,
+    op: &str,
+) {
+    frame(app, window);
+    let incremental_arc = block_arc(app, window, node);
+    let incremental = text_block_signature(app, window, node);
+    assert!(
+        force_full_text_rebuild(app, window, node),
+        "第 {step} 步 op={op}：文本槽必须存在"
+    );
+    frame(app, window);
+    let full_arc = block_arc(app, window, node);
+    assert!(
+        !Arc::ptr_eq(&incremental_arc, &full_arc),
+        "第 {step} 步 op={op}：强制全量必须重建新文本块（对拍不能退化为 no-op）"
+    );
+    let full = text_block_signature(app, window, node);
+    assert_eq!(
+        incremental, full,
+        "第 {step} 步 op={op}：增量块与全量重建不一致"
+    );
+}
+
+#[test]
+fn thousand_deterministic_edits_match_full_rebuild() {
+    let (_rt, mut app, window) = new_app();
+    let node = mount_editable(
+        &mut app,
+        window,
+        spec(TextStylePatch::new(px(16.0)), true),
+        Some(300.0),
+        "",
+    );
+    frame(&mut app, window);
+    let mut seed = 0x0bad_c0de_1234_5678_u64;
+    let mut size_index = 0usize;
+    let mut width_index = 0usize;
+    let mut dpr_index = 0usize;
+    for step in 0..1000_usize {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let op = (seed >> 33) % 21;
+        let value_len = app.text_edit_value(window, node).expect("值").len();
+        let op_name = match op {
+            0..=5 => {
+                if value_len < 180 {
+                    assert!(type_text(&mut app, window, "a"));
+                    "insert-ascii"
+                } else {
+                    let _ = press(&mut app, window, KeyCode::Backspace, Modifiers::empty());
+                    "trim"
+                }
+            }
+            6 => {
+                if value_len < 180 {
+                    assert!(type_text(&mut app, window, "界"));
+                }
+                "insert-cjk"
+            }
+            7 => {
+                if value_len < 180 {
+                    assert!(type_text(&mut app, window, "🙂"));
+                }
+                "insert-emoji"
+            }
+            8 => {
+                let _ = press(&mut app, window, KeyCode::Backspace, Modifiers::empty());
+                "backspace"
+            }
+            9 => {
+                let _ = clear_all(&mut app, window);
+                "clear-all"
+            }
+            10 => {
+                if value_len < 180 {
+                    assert!(type_text(&mut app, window, "ab\ncd"));
+                }
+                "insert-multiline"
+            }
+            11 => {
+                size_index = (size_index + 1) % 3;
+                let size = [16.0_f32, 20.0, 24.0][size_index];
+                let _ = app
+                    .text_edit_set_text_style(window, node, TextStylePatch::new(px(size)))
+                    .expect("样式");
+                assert!(type_text(&mut app, window, "x"));
+                "style-same-frame"
+            }
+            12 => {
+                let align = [TextAlign::Left, TextAlign::Center, TextAlign::Right]
+                    [(seed >> 20) as usize % 3];
+                let _ = app
+                    .text_edit_set_text_style(
+                        window,
+                        node,
+                        TextStylePatch::new(px(16.0)).with_alignment(align),
+                    )
+                    .expect("对齐");
+                assert!(type_text(&mut app, window, "y"));
+                "align-same-frame"
+            }
+            13 => {
+                dpr_index = (dpr_index + 1) % 3;
+                let scale = crate::math::DevicePixelRatio::new([1.0_f32, 1.25, 2.0][dpr_index])
+                    .expect("合法 DPR");
+                app.window_mut(window).expect("窗口").set_scale(scale);
+                assert!(type_text(&mut app, window, "z"));
+                "dpr-same-frame"
+            }
+            14 => {
+                width_index = (width_index + 1) % 3;
+                let width = [300.0_f32, 220.0, 380.0][width_index];
+                app.window_mut(window)
+                    .expect("窗口")
+                    .tree_mut()
+                    .set_style(node, node_style(Some(width)))
+                    .expect("宽度样式");
+                assert!(type_text(&mut app, window, "w"));
+                "width-same-frame"
+            }
+            15 => {
+                let _ = press(&mut app, window, KeyCode::Enter, Modifiers::empty());
+                "newline"
+            }
+            16 => {
+                assert!(dispatch_ime(&mut app, window, ImeEvent::Start));
+                assert!(preedit(
+                    &mut app,
+                    window,
+                    "ni",
+                    Some(1),
+                    smallvec::smallvec![0..2],
+                    None
+                ));
+                "ime-preedit"
+            }
+            17 => {
+                if app
+                    .text_edit_composition(window, node)
+                    .expect("组合")
+                    .is_some()
+                {
+                    assert!(commit_ime(&mut app, window, "你", None));
+                    let _ = dispatch_ime(&mut app, window, ImeEvent::End);
+                }
+                "ime-commit"
+            }
+            18 => {
+                let value = format!("a\n\nbc{step}\n界\tx");
+                let _ = app
+                    .text_edit_set_value(window, node, value.as_str())
+                    .expect("写入");
+                "set-multiline-value"
+            }
+            19 => {
+                if app
+                    .text_edit_composition(window, node)
+                    .expect("组合")
+                    .is_some()
+                {
+                    let _ = dispatch_ime(&mut app, window, ImeEvent::End);
+                }
+                "ime-end"
+            }
+            _ => {
+                let boundaries = char_boundaries(&text_of(&app, window, node));
+                let target = boundaries[(seed >> 21) as usize % boundaries.len()];
+                crate::text_edit::set_selection(&mut app, window, node, target, target)
+                    .expect("中点选择");
+                if value_len < 180 {
+                    assert!(type_text(&mut app, window, "q"));
+                } else {
+                    let _ = press(&mut app, window, KeyCode::Backspace, Modifiers::empty());
+                }
+                "mid-caret-insert"
+            }
+        };
+        assert_incremental_matches_full(&mut app, window, node, step, op_name);
+    }
+}
+
+#[test]
+fn hit_testing_uses_block_coordinates_at_multibyte_and_empty_paragraph_boundaries() {
+    let (_rt, mut app, window) = new_app();
+    let text = "a😀界\n\n尾\n";
+    let node = mount_editable(
+        &mut app,
+        window,
+        spec(TextStylePatch::new(px(16.0)), true),
+        Some(220.0),
+        text,
+    );
+    frame(&mut app, window);
+    let tree = app.window(window).expect("窗口").tree();
+    let block = tree.text_block(node).expect("文本块");
+    assert_eq!(block.paragraph_count(), 4, "多段/空段/尾随空段");
+    for &byte in &char_boundaries(block.text()) {
+        let caret = block.caret_rect(byte);
+        let probe = LogicalPoint::new(
+            caret.origin.x + px(0.4),
+            caret.origin.y + caret.size.height * 0.5,
+        );
+        let hit = block.byte_index_at(probe);
+        assert!(
+            block.text().is_char_boundary(hit),
+            "byte {byte} 命中 {hit} 不得落在多字节字符内部"
+        );
+    }
+    let emoji_start = 1usize;
+    let emoji_end = emoji_start + "😀".len();
+    let left = block.caret_rect(emoji_start);
+    let right = block.caret_rect(emoji_end);
+    let middle = LogicalPoint::new(
+        (left.origin.x + right.origin.x) * 0.5,
+        left.origin.y + left.size.height * 0.5,
+    );
+    let hit = block.byte_index_at(middle);
+    assert!(
+        hit == emoji_start || hit == emoji_end,
+        "emoji 中部命中必须收敛到字符簇边界：{hit}"
+    );
+    for (index, paragraph) in block.paragraphs().iter().enumerate() {
+        let layout = &block.layouts()[index];
+        if layout.content_len() != 0 {
+            continue;
+        }
+        let y = paragraph.top + block.paragraph_height(index) * 0.5;
+        let hit = block.byte_index_at(LogicalPoint::new(px(90.0), y));
+        if layout.break_len() == 0 {
+            assert_eq!(hit, block.text().len(), "尾随空段命中必须到文本末尾");
+        } else {
+            assert_eq!(hit, paragraph.text.start, "中间空段命中必须到段首");
+        }
+    }
+    let below = block.byte_index_at(LogicalPoint::new(px(10.0), block.height() + px(40.0)));
+    assert_eq!(below, block.text().len(), "块底以下命中收敛到末尾");
+    let above = block.byte_index_at(LogicalPoint::new(px(10.0), px(-40.0)));
+    assert_eq!(above, 0, "块顶以上命中收敛到开头");
+}
+
+#[test]
+fn word_navigation_and_drag_selection_cross_paragraph_and_multibyte_boundaries() {
+    let (_rt, mut app, window) = new_app();
+    let text = "one two 界three\n\nfour🙂";
+    let node = mount_editable(
+        &mut app,
+        window,
+        spec(TextStylePatch::new(px(16.0)), true),
+        Some(320.0),
+        text,
+    );
+    frame(&mut app, window);
+    let len = text_of(&app, window, node).len();
+
+    crate::text_edit::set_selection(&mut app, window, node, len, len).expect("选择末尾");
+    frame(&mut app, window);
+    let mut previous = len;
+    let mut word_steps = 0usize;
+    for _ in 0..16 {
+        if !press(&mut app, window, KeyCode::ArrowLeft, word_modifiers()) {
+            break;
+        }
+        frame(&mut app, window);
+        let caret = snapshot_of(&app, window, node).selection.range().start;
+        assert!(caret < previous, "词左移必须前进：{caret} vs {previous}");
+        assert!(
+            text_of(&app, window, node).is_char_boundary(caret),
+            "词移动不得落在多字节字符内部：{caret}"
+        );
+        previous = caret;
+        word_steps += 1;
+        if caret == 0 {
+            break;
+        }
+    }
+    assert!(word_steps > 0, "词移动必须至少前进一次");
+
+    crate::text_edit::set_selection(&mut app, window, node, 2, 2).expect("选择第二字节");
+    frame(&mut app, window);
+    let before = {
+        let tree = app.window(window).expect("窗口").tree();
+        let block = tree.text_block(node).expect("文本块");
+        block.caret_rect(2)
+    };
+    assert!(press(
+        &mut app,
+        window,
+        KeyCode::ArrowDown,
+        Modifiers::empty()
+    ));
+    frame(&mut app, window);
+    let (first_down, first_rect) = {
+        let first_down = snapshot_of(&app, window, node).selection.range().start;
+        let tree = app.window(window).expect("窗口").tree();
+        let block = tree.text_block(node).expect("文本块");
+        (first_down, block.caret_rect(first_down))
+    };
+    assert!(
+        first_rect.origin.y > before.origin.y,
+        "下移必须换行：{first_down} y={:?} vs {:?}",
+        first_rect.origin.y,
+        before.origin.y
+    );
+    assert!(text_of(&app, window, node).is_char_boundary(first_down));
+    assert!(press(
+        &mut app,
+        window,
+        KeyCode::ArrowDown,
+        Modifiers::empty()
+    ));
+    frame(&mut app, window);
+    let second_down = snapshot_of(&app, window, node).selection.range().start;
+    assert!(
+        second_down >= 18,
+        "连续下移必须跨过空段进入第三段：{second_down}"
+    );
+    assert!(text_of(&app, window, node).is_char_boundary(second_down));
+
+    let (press_position, press_local) = pointer_point_at(&app, window, node, 1);
+    assert!(crate::text_edit::pointer_press(
+        &mut app,
+        window,
+        node,
+        press_position,
+        press_local,
+        1,
+        Modifiers::empty()
+    ));
+    let (target, _target_local) = pointer_point_at(&app, window, node, len);
+    assert!(crate::text_edit::pointer_move(
+        &mut app, window, target, 0.0
+    ));
+    assert!(crate::text_edit::pointer_release(&mut app, window, target));
+    frame(&mut app, window);
+    let range = snapshot_of(&app, window, node).selection.range();
+    assert_eq!(range, 1..len, "拖选必须按块坐标覆盖多段");
+    assert!(
+        text_of(&app, window, node).is_char_boundary(range.start)
+            && text_of(&app, window, node).is_char_boundary(range.end)
+    );
+    let tree = app.window(window).expect("窗口").tree();
+    let block = tree.text_block(node).expect("文本块");
+    let rects = block.selection_rects(range.start, range.end);
+    assert!(rects.len() >= 3, "多段拖选必须产出多行矩形");
+    for pair in rects.windows(2) {
+        assert!(pair[1].origin.y >= pair[0].origin.y, "选区矩形必须按行下移");
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn incremental_edits_match_full_rebuild_pixels_across_matrix() {
+    use crate::test_support::{
+        app::TestApp,
+        pixels::{archive_snapshot, compare_pixels},
+    };
+
+    let texts = [
+        "plain ascii wrapping across several words and more words\nsecond line\n\n尾",
+        "中文段落 换行\n\nemoji 🙂 与多字节",
+    ];
+    let mut case_index = 0usize;
+    let mut archived: Vec<std::path::PathBuf> = Vec::new();
+    for dpr in [1.0_f32, 1.25, 2.0] {
+        for align in [TextAlign::Left, TextAlign::Center] {
+            for text in texts {
+                case_index += 1;
+                let mut app = TestApp::with_scale(DevicePixelRatio::new(dpr).expect("DPR"));
+                let window = app.window_id();
+                let style = TextStylePatch::new(px(16.0)).with_alignment(align);
+                let node = {
+                    let window_ref = app.app_mut().window_mut(window).expect("窗口");
+                    let root = window_ref.tree().root();
+                    NodeBuilder::editable_text(spec(style.clone(), true))
+                        .style(node_style(Some(220.0)))
+                        .build(window_ref.tree_mut(), root)
+                        .expect("可编辑节点")
+                };
+                {
+                    let window_ref = app.app_mut().window_mut(window).expect("窗口");
+                    let root = window_ref.tree().root();
+                    for (index, size) in [14.0_f32, 20.0].into_iter().enumerate() {
+                        let color = if index == 0 {
+                            crate::paint::color::Color::BLACK
+                        } else {
+                            crate::paint::color::Color::from_rgba8([20, 90, 200, 255])
+                        };
+                        NodeBuilder::text(
+                            if index == 0 {
+                                "多段样式 CJK 🙂 静态文本"
+                            } else {
+                                "second static paragraph with larger style"
+                            },
+                            TextStylePatch::new(px(size)).with_color(color),
+                        )
+                        .style(node_style(None))
+                        .build(window_ref.tree_mut(), root)
+                        .expect("静态文本节点");
+                    }
+                }
+                app.app_mut()
+                    .text_edit_set_value(window, node, text)
+                    .expect("写入");
+                assert!(
+                    app.app_mut().set_focus(window, Some(node)),
+                    "可编辑节点必须可聚焦"
+                );
+                app.drain().expect("首帧");
+                let handled = app
+                    .app_mut()
+                    .dispatch_input_tracked(
+                        window,
+                        InputEvent::Text {
+                            text: smol_str::SmolStr::new_static("ab"),
+                            timestamp: Instant::now(),
+                        },
+                    )
+                    .1;
+                assert!(handled, "case {case_index}：编辑 dispatch 必须生效");
+                app.drain().expect("增量帧");
+                let incremental_arc = block_arc(app.app(), window, node);
+                let incremental = app.read_pixels().expect("GPU 读回-增量");
+                assert!(
+                    text_of(app.app(), window, node).ends_with("ab"),
+                    "case {case_index}：增量编辑必须写入显示文本"
+                );
+                assert!(
+                    force_full_text_rebuild(app.app_mut(), window, node),
+                    "case {case_index}：必须能清空文本槽以强制全量"
+                );
+                app.drain().expect("全量帧");
+                let full_arc = block_arc(app.app(), window, node);
+                assert!(
+                    !Arc::ptr_eq(&incremental_arc, &full_arc),
+                    "case {case_index}：对照帧必须重建新文本块（像素对比不能退化为 no-op）"
+                );
+                let full = app.read_pixels().expect("GPU 读回-全量");
+                let diff = compare_pixels(&incremental, &full, &[]);
+                assert_eq!(
+                    diff.span, 0,
+                    "case {case_index} dpr={dpr} align={align:?}：增量帧与全量重建像素必须一致（span {}）",
+                    diff.span
+                );
+                let incremental_png = archive_snapshot(
+                    &format!("case{case_index:02}_dpr{dpr}_incremental.png"),
+                    &incremental,
+                );
+                let full_png =
+                    archive_snapshot(&format!("case{case_index:02}_dpr{dpr}_full.png"), &full);
+                assert!(
+                    incremental_png.exists() && full_png.exists(),
+                    "case {case_index}：像素产物必须落盘"
+                );
+                archived.push(incremental_png);
+                archived.push(full_png);
+            }
+        }
+    }
+    assert_eq!(archived.len(), 24, "12 case × 增量/全量 = 24 张归档 PNG");
+    assert!(
+        archived.iter().all(|path| path.exists()),
+        "全部归档 PNG 必须真实存在"
+    );
+}
+
+#[test]
+fn paragraph_cache_frame_cost_stays_bounded_for_editable_edits() {
+    use std::fmt::Write as _;
+
+    let (_rt, mut app, window) = new_app();
+    let mut text = String::with_capacity(500 * 40);
+    for index in 0..500 {
+        let _ = writeln!(text, "第{index:03}行 内容测试 abc");
+    }
+    let _node = mount_editable(
+        &mut app,
+        window,
+        spec(TextStylePatch::new(px(16.0)), true),
+        Some(360.0),
+        text.as_str(),
+    );
+    frame(&mut app, window);
+    let initial_len = app.text_runtime.text_cache.paragraph_len();
+    let initial_bytes = app.text_runtime.text_cache.paragraph_bytes();
+    assert!(initial_len >= 500, "500 段必须登记：{initial_len}");
+    assert!(
+        initial_bytes <= 4 * 1024 * 1024,
+        "段落缓存 {initial_bytes} B 超过 4 MiB"
+    );
+    let mut frames = Vec::new();
+    for step in 0..24 {
+        let started = Instant::now();
+        assert!(type_text(
+            &mut app,
+            window,
+            if step % 2 == 0 { "a" } else { "界" }
+        ));
+        frame(&mut app, window);
+        frames.push(started.elapsed());
+        let _ = press(&mut app, window, KeyCode::Backspace, Modifiers::empty());
+    }
+    let final_len = app.text_runtime.text_cache.paragraph_len();
+    let final_bytes = app.text_runtime.text_cache.paragraph_bytes();
+    frames.sort_unstable();
+    eprintln!(
+        "M4-05c paragraph-cache frame_cost frames={} p50={:?} max={:?} initial_len={initial_len} final_len={final_len} initial_bytes={initial_bytes} final_bytes={final_bytes}",
+        frames.len(),
+        frames[frames.len() / 2],
+        frames[frames.len() - 1]
+    );
+    assert!(
+        final_bytes <= 4 * 1024 * 1024 + 64 * 1024,
+        "编辑后段落缓存 {final_bytes} B 超过预算"
+    );
+    assert!(
+        final_len <= initial_len + 64,
+        "编辑后驻留膨胀：{final_len} vs {initial_len}"
+    );
+}
+
+#[test]
+fn raster_pending_is_tracked_per_paragraph_and_filled_across_frames() {
+    let (_rt, mut app, window) = new_app();
+    let mut value = String::new();
+    for line in 0..6_u32 {
+        for column in 0..20_u32 {
+            let code = 0x4e00 + line * 20 + column;
+            value.push(char::from_u32(code).expect("CJK 字符"));
+        }
+        value.push_str("\n\n");
+    }
+    value.push_str("界🙂尾行");
+    let node = mount(
+        &mut app,
+        window,
+        spec(TextStylePatch::new(px(16.0)), true),
+        Some(360.0),
+    );
+    app.text_edit_set_value(window, node, value.as_str())
+        .expect("写入");
+    assert!(app.set_focus(window, Some(node)), "可编辑节点必须可聚焦");
+    app.text_runtime.text_budget_frames = 0;
+    frame(&mut app, window);
+    assert!(type_text(&mut app, window, "新"));
+    let expected = format!("{value}新");
+    let mut frames = 1usize;
+    loop {
+        let pending = app
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .text_slot(node)
+            .expect("文本槽")
+            .raster_pending();
+        if !pending {
+            break;
+        }
+        assert!(frames < 8, "预算 0 下跨帧补齐必须收敛");
+        {
+            let tree = app.window(window).expect("窗口").tree();
+            let slot = tree.text_slot(node).expect("文本槽");
+            let block = slot.block().expect("文本块");
+            assert_eq!(
+                block.text(),
+                if frames == 1 {
+                    value.as_str()
+                } else {
+                    expected.as_str()
+                },
+                "pending 中间态文本必须稳定"
+            );
+        }
+        frame(&mut app, window);
+        frames += 1;
+        let tree = app.window(window).expect("窗口").tree();
+        let slot = tree.text_slot(node).expect("文本槽");
+        let block = slot.block().expect("文本块");
+        assert_eq!(
+            block.text(),
+            expected.as_str(),
+            "pending 中间态文本必须稳定"
+        );
+        if slot.raster_pending() {
+            assert!(
+                !block.paints_are_live(slot.generation(), slot.color_generation()),
+                "pending 中间态不得声称全部段 paint 新鲜"
+            );
+        }
+    }
+    assert!(frames > 1, "预算 0 必须至少跨一帧补齐");
+    let tree = app.window(window).expect("窗口").tree();
+    let slot = tree.text_slot(node).expect("文本槽");
+    let block = slot.block().expect("文本块");
+    assert!(!slot.raster_pending(), "补齐后必须清除待补齐标记");
+    assert_eq!(
+        block.text(),
+        expected.as_str(),
+        "pending 期间编辑后必须收敛到新文本"
+    );
+    assert!(
+        block.paints_are_live(slot.generation(), slot.color_generation()),
+        "补齐后每段 paint 必须带当前代际"
+    );
+    for index in 0..block.paragraph_count() {
+        let paint = block.paint(index).expect("补齐后每段必须有 paint");
+        if block.layouts()[index].content_len() > 0 {
+            assert!(!paint.runs.is_empty(), "有内容段 {index} 的 paint 不得为空");
+            assert!(
+                paint
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.quads.iter())
+                    .all(|quad| !quad.is_blank()),
+                "补齐后不得残留空白占位字形"
+            );
         }
     }
 }

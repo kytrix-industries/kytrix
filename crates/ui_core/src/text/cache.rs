@@ -314,6 +314,11 @@ impl TextCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn paragraph_bytes(&self) -> usize {
+        self.paragraphs.bytes()
+    }
+
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -622,5 +627,48 @@ mod tests {
                 .is_none(),
             "段落文本必须进键"
         );
+    }
+
+    #[test]
+    fn paragraph_cache_residency_budget_and_hit_costs_are_measured() {
+        use core::ops::Range;
+        let mut cache = TextCache::new();
+        let started = std::time::Instant::now();
+        let inserted = 20_000usize;
+        for index in 0..inserted {
+            let text = format!("段落{index:05} 内容测试 abc");
+            let paragraph = crate::text::block::test_paragraph_layout(
+                paragraph_key(&text, 120.0),
+                &text,
+                &[Range {
+                    start: 0,
+                    end: text.len(),
+                }],
+            );
+            cache.insert_paragraph(&paragraph);
+        }
+        let insert_elapsed = started.elapsed();
+        let bytes = cache.paragraph_bytes();
+        let resident = cache.paragraph_len();
+        assert!(
+            bytes <= super::PARAGRAPH_CACHE_BUDGET,
+            "段落缓存驻留 {bytes} B 超过预算 {} B",
+            super::PARAGRAPH_CACHE_BUDGET
+        );
+        assert!(resident < inserted, "超预算必须淘汰：{resident}/{inserted}");
+        let hit_started = std::time::Instant::now();
+        let mut hits = 0usize;
+        for index in (inserted - 500)..inserted {
+            let text = format!("段落{index:05} 内容测试 abc");
+            if cache.get_paragraph(&paragraph_key(&text, 120.0)).is_some() {
+                hits += 1;
+            }
+        }
+        let hit_elapsed = hit_started.elapsed();
+        eprintln!(
+            "M4-05c paragraph-cache inserted={inserted} insert={insert_elapsed:?} resident={resident} bytes={bytes} budget={} hits={hits}/500 hit_500={hit_elapsed:?}",
+            super::PARAGRAPH_CACHE_BUDGET
+        );
+        assert!(hits > 0, "最近段落必须仍驻留");
     }
 }

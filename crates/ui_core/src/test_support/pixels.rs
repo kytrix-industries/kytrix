@@ -168,6 +168,23 @@ pub struct PixelDiff {
     pub at: (u32, u32),
 }
 
+#[cfg(test)]
+pub(crate) fn archive_snapshot(name: &str, image: &SnapshotImage) -> std::path::PathBuf {
+    let root = std::env::var("M4_05C_ARTIFACTS").unwrap_or_else(|_| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.docs/exec/tasks/M4-05c-pixels")
+            .to_string_lossy()
+            .into_owned()
+    });
+    let directory = std::path::Path::new(&root);
+    std::fs::create_dir_all(directory).expect("像素产物目录必须可创建");
+    let rgba = image::RgbaImage::from_raw(image.width, image.height, image.rgba8.clone())
+        .expect("像素回读尺寸与缓冲区必须匹配");
+    let path = directory.join(name);
+    rgba.save(&path).expect("像素产物必须可写");
+    path
+}
+
 #[must_use]
 pub fn compare_pixels(
     reference: &SnapshotImage,

@@ -27,14 +27,14 @@
 
 | 编号 | 类别 | 出现处 | 其中 src | 其中 examples | 涉及文件 | 高密度文件（单文件 ≥ 20 处） |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 | `cfg(feature = "test-support")` | 556 | 545 | 11 | 85 | 9 |
+| 1 | `cfg(feature = "test-support")` | 557 | 546 | 11 | 85 | 9 |
 | 2 | `cfg(feature = "perf-probe")` | 374 | 366 | 8 | 44 | 5 |
 | 3 | `cfg(feature = "automation")` | 11 | 11 | 0 | 4 | 0 |
 | 4 | `cfg(feature = "hud")` | 75 | 69 | 6 | 18 | 0 |
 | 5 | `include_str!` | 17 | 17 | 0 | 6 | 0 |
 | 6 | `#[ignore]` | 3 | 3 | 0 | 2 | 0 |
-| — | cfg 插桩合计（四个 feature） | 1016 | 991 | 25 | 95 | 19 |
-| — | 全部类别合计 | 1036 | 1011 | 25 | 100 | 19 |
+| — | cfg 插桩合计（四个 feature） | 1017 | 992 | 25 | 95 | 19 |
+| — | 全部类别合计 | 1037 | 1012 | 25 | 100 | 19 |
 
 ## 重点文件
 
@@ -48,14 +48,14 @@
 | `crates/ui_core/src/render/macos/compositor.rs` | 15 | 35 | 0 | 0 | 0 | 0 | 50 |
 | `crates/ui_core/src/render/windows/renderer.rs` | 26 | 19 | 0 | 5 | 0 | 0 | 50 |
 | `crates/ui_core/src/render/macos/renderer.rs` | 27 | 15 | 0 | 6 | 0 | 0 | 48 |
-| `crates/ui_core/src/app/text_edit_tests.rs` | 43 | 1 | 0 | 0 | 0 | 0 | 44 |
+| `crates/ui_core/src/app/text_edit_tests.rs` | 44 | 1 | 0 | 0 | 0 | 0 | 45 |
 | `crates/ui_core/src/app.rs` | 27 | 4 | 4 | 7 | 0 | 0 | 42 |
 | `crates/ui_core/src/render/linux/renderer.rs` | 21 | 14 | 0 | 5 | 0 | 0 | 40 |
 | `crates/ui_core/src/render/stats.rs` | 0 | 35 | 0 | 0 | 0 | 0 | 35 |
 
 ## 1. `cfg(feature = "test-support")`
 
-- 出现处：556（其中 src 545、examples 11）
+- 出现处：557（其中 src 546、examples 11）
 - 涉及文件：85
 - 高密度文件（单文件 ≥ 20 处）：9
 
@@ -64,7 +64,7 @@
 | 文件 | 出现处 |
 | --- | ---: |
 | `crates/ui_core/src/popup/tests.rs` | 63 |
-| `crates/ui_core/src/app/text_edit_tests.rs` | 43 |
+| `crates/ui_core/src/app/text_edit_tests.rs` | 44 |
 | `crates/ui_core/src/window.rs` | 34 |
 | `crates/ui_core/src/app.rs` | 27 |
 | `crates/ui_core/src/render/macos/renderer.rs` | 27 |
@@ -317,6 +317,7 @@
 - `crates/ui_core/src/app/text_edit_tests.rs:6236`
 - `crates/ui_core/src/app/text_edit_tests.rs:6285`
 - `crates/ui_core/src/app/text_edit_tests.rs:7554`
+- `crates/ui_core/src/app/text_edit_tests.rs:8783`
 - `crates/ui_core/src/app/text_pass.rs:527`
 - `crates/ui_core/src/app/text_pass.rs:556`
 - `crates/ui_core/src/app/text_pass.rs:573`
