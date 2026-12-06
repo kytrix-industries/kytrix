@@ -97,12 +97,22 @@ fn emit_rerun(manifest: &Path, shader_dir: &Path) {
             shader_dir.join(source).display()
         );
     }
+    let workspace = manifest
+        .parent()
+        .and_then(Path::parent)
+        .expect("ui_core 必须位于 workspace 的 crates/ 目录下");
     for pinned in [
         "tools/shader-toolchain.toml",
         "tools/install-shader-toolchain.ps1",
         "tools/install-shader-toolchain.sh",
     ] {
-        println!("cargo:rerun-if-changed={}", manifest.join(pinned).display());
+        let path = workspace.join(pinned);
+        assert!(
+            path.is_file(),
+            "缺少 shader toolchain 固定文件 {}（workspace 根 tools/）",
+            path.display()
+        );
+        println!("cargo:rerun-if-changed={}", path.display());
     }
     println!(
         "cargo:rerun-if-changed={}",
