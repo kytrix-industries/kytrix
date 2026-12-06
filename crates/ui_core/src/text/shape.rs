@@ -68,6 +68,7 @@ pub(crate) struct GlyphLayout {
     pub shaped: std::sync::Arc<ShapedText>,
 }
 
+#[derive(Clone)]
 pub(crate) struct LayoutLine {
     pub text_range: core::ops::Range<usize>,
     pub baseline: LogicalPx,
@@ -81,23 +82,27 @@ pub(crate) struct LayoutLine {
     pub clipped: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct LayoutDecoration {
     pub rect: LogicalRect,
     pub kind: TextDecorationKind,
     pub source: StyleSource,
 }
 
+#[derive(Clone)]
 pub(crate) struct LayoutSpan {
     pub left: LogicalPx,
     pub right: LogicalPx,
     pub source: StyleSource,
 }
 
+#[derive(Clone)]
 pub(crate) enum LayoutItem {
     GlyphRun(LayoutGlyphRun),
     InlineBox(ShapedInlineBox),
 }
 
+#[derive(Clone)]
 pub(crate) struct LayoutGlyphRun {
     pub text_range: core::ops::Range<usize>,
     pub font: parley::FontData,
@@ -226,10 +231,6 @@ pub(crate) struct ResolvedGlyphs {
 }
 
 impl GlyphLayout {
-    pub(crate) fn shaped(&self) -> &std::sync::Arc<ShapedText> {
-        &self.shaped
-    }
-
     pub(crate) fn unlaid(shaped: std::sync::Arc<ShapedText>) -> Self {
         Self {
             text: shaped.text.clone(),
@@ -836,6 +837,10 @@ impl ShapedText {
 
     pub(crate) fn max_content_size(&self) -> LogicalSize {
         self.lock_snapshot().max_size
+    }
+
+    pub(crate) fn min_content_size(&self) -> LogicalSize {
+        self.lock_snapshot().min_size
     }
 
     pub(crate) fn measure(

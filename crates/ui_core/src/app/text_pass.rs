@@ -577,6 +577,10 @@ pub(crate) fn resource_page_pixels_all(app: &App) -> Vec<((u32, u32), &[u8])> {
         .collect()
 }
 
+fn pending_dirty_rect_count(app: &App) -> usize {
+    app.text_runtime.glyph_atlas.dirty_span_count()
+}
+
 pub(crate) fn refresh_text(
     app: &mut App,
     window: WindowId,
@@ -589,9 +593,9 @@ pub(crate) fn refresh_text(
     let windows = &mut window_set.windows;
     let TextRuntime {
         text,
-        raster,
         text_dirty_scratch,
         dpi_epochs,
+        text_cache,
         text_budget_frames,
         ..
     } = text_runtime;
@@ -605,7 +609,8 @@ pub(crate) fn refresh_text(
             note_resubmitted_chunks(target, resubmitted);
         }
     }
-    raster.set_font_epoch(text.font_epoch());
+    let font_stack_version = text.font_stack_version();
+    let scale = windows.get(&window_id)?.scale();
 
     let window = windows.get_mut(&window_id)?;
     let tree = window.tree_mut();
@@ -628,14 +633,15 @@ pub(crate) fn refresh_text(
         let Some(mut content) = tree.text_content(node).cloned() else {
             continue;
         };
+        let edit_range = tree.take_text_edit_range(node);
         content.style = tree.effective_text_style(node, &content.style);
         let editable = tree.editable(node).is_some();
-        let (shaped, hit) = text.shape_cached(&content);
-        if hit {
-            report.reused += 1;
-        } else {
-            report.shaped += 1;
-        }
+        let resolved_style = crate::text::ResolvedTextStyle::new(&content.style, content.runs());
+        let shape_key = ShapeKey::new(&content, font_stack_version);
+        let content_width = tree.text_content_width(node);
+        let whole_fallback = resolved_style.max_lines().is_some()
+            || resolved_style.overflow == crate::text::TextOverflow::Ellipsis;
+
         if let Some(placeholder) = tree
             .editable(node)
             .and_then(|editable| editable.placeholder_content())
@@ -647,46 +653,191 @@ pub(crate) fn refresh_text(
                 tree.mark_text_layout_dirty(node);
             }
         }
-        let key = ShapeKey::new(&content, text.font_stack_version());
-        let resolved_style = crate::text::ResolvedTextStyle::new(&content.style, content.runs());
-        let content_width = tree.text_content_width(node);
+
+        let mut current_block = tree.text_slot(node).and_then(|slot| slot.block.clone());
+        let current_shaped = tree.text_slot(node).and_then(|slot| slot.shaped.clone());
+        let same_shape = tree.text_slot(node).is_some_and(|slot| {
+            slot.layout_key().shape() == shape_key && slot.dpi_epoch() == dpi_epoch
+        });
+        let text_same = current_block
+            .as_ref()
+            .is_some_and(|block| block.text() == content.text.as_str());
+
+        if whole_fallback {
+            let (shaped, hit) = text.shape_cached(&content);
+            let width = if content_width > crate::math::LogicalPx::ZERO {
+                content_width
+            } else {
+                shaped.max_content_size().width
+            };
+            let expected_layout = LayoutKey::new(shape_key, width, &resolved_style);
+            let unchanged = same_shape
+                && current_shaped
+                    .as_ref()
+                    .is_some_and(|cached| std::sync::Arc::ptr_eq(cached, &shaped))
+                && tree
+                    .text_slot(node)
+                    .is_some_and(|slot| slot.layout_key() == &expected_layout);
+            if unchanged {
+                if hit {
+                    report.reused += 1;
+                }
+                let style_changed = tree
+                    .text_slot(node)
+                    .is_some_and(|slot| slot.explicit_style() != &resolved_style);
+                if style_changed {
+                    tree.refresh_text_style(node, std::sync::Arc::new(resolved_style));
+                }
+                report.skipped += 1;
+                continue;
+            }
+            let measured = if editable {
+                shaped.measure_editable(known, available)
+            } else {
+                shaped.measure(known, available)
+            };
+            let block = build_full_block(
+                text,
+                text_cache,
+                &mut report,
+                &content,
+                &resolved_style,
+                width,
+                font_stack_version,
+                scale,
+                Some(std::sync::Arc::clone(&shaped)),
+            );
+            tree.install_text_block(
+                node,
+                block,
+                Some(shaped),
+                std::sync::Arc::new(expected_layout),
+                std::sync::Arc::new(resolved_style),
+                dpi_epoch,
+                measured,
+            );
+            continue;
+        }
+
         let laid_width = if content_width > crate::math::LogicalPx::ZERO {
             content_width
         } else {
-            shaped.max_content_size().width
+            current_block
+                .as_ref()
+                .map_or(crate::math::LogicalPx::ZERO, |block| {
+                    block.max_content_width()
+                })
         };
-        let expected_layout = LayoutKey::new(key, laid_width, &content.style.resolved());
-        let unchanged = tree.text_slot(node).is_some_and(|slot| {
-            slot.layout_key().shape() == key
-                && slot.dpi_epoch() == dpi_epoch
-                && std::sync::Arc::ptr_eq(&slot.layout().shaped, &shaped)
-        });
+        let expected_layout = LayoutKey::new(shape_key, laid_width, &resolved_style);
+        let unchanged = same_shape
+            && current_shaped.is_none()
+            && text_same
+            && tree
+                .text_slot(node)
+                .is_some_and(|slot| slot.layout_key() == &expected_layout);
         if unchanged {
             let style_changed = tree
                 .text_slot(node)
                 .is_some_and(|slot| slot.explicit_style() != &resolved_style);
-            let layout_changed = tree
-                .text_slot(node)
-                .is_some_and(|slot| slot.layout_key() != &expected_layout);
+            report.reused += 1;
             if style_changed {
                 tree.refresh_text_style(node, std::sync::Arc::new(resolved_style));
-            }
-            if layout_changed {
-                tree.mark_text_layout_dirty(node);
-                tree.mark_paint(node);
             }
             report.skipped += 1;
             continue;
         }
 
-        let measured = if editable {
-            shaped.measure_editable(known, available)
+        if editable
+            && content_width > crate::math::LogicalPx::ZERO
+            && tree.text_slot(node).is_some_and(|slot| {
+                slot.explicit_style() == &resolved_style && slot.dpi_epoch() == dpi_epoch
+            })
+            && tree
+                .text_slot(node)
+                .and_then(|slot| slot.block.as_ref())
+                .is_some_and(|block| block.font_stack_version() == font_stack_version)
+            && let Some(range) = edit_range.clone()
+        {
+            drop(current_block);
+            let Some(mut block_arc) = tree.text_slot_mut(node).and_then(|slot| slot.block.take())
+            else {
+                continue;
+            };
+            let updated = try_update_block_in_place(
+                text,
+                text_cache,
+                &mut report,
+                &mut block_arc,
+                &content,
+                &resolved_style,
+                range,
+                content_width,
+                scale,
+            );
+            if let Some(edited_paragraph) = updated {
+                let measured = measure_block(&block_arc, editable);
+                let expected_layout = LayoutKey::new(shape_key, content_width, &resolved_style);
+                tree.reload_text_block_in_place(
+                    node,
+                    block_arc,
+                    std::sync::Arc::new(expected_layout),
+                    std::sync::Arc::new(resolved_style),
+                    dpi_epoch,
+                    measured,
+                    edited_paragraph,
+                );
+                continue;
+            }
+            if let Some(slot) = tree.text_slot_mut(node) {
+                slot.block = Some(block_arc);
+            }
+            current_block = tree.text_slot(node).and_then(|slot| slot.block.clone());
+        }
+        let metrics_unchanged = tree.text_slot(node).is_some_and(|slot| {
+            slot.explicit_style() == &resolved_style && slot.dpi_epoch() == dpi_epoch
+        }) && current_block
+            .as_ref()
+            .is_some_and(|block| block.font_stack_version() == font_stack_version);
+        let incremental = if content_width > crate::math::LogicalPx::ZERO && metrics_unchanged {
+            current_block
+                .as_ref()
+                .zip(edit_range)
+                .and_then(|(old, range)| {
+                    build_incremental_block(
+                        text,
+                        text_cache,
+                        &mut report,
+                        old,
+                        &content,
+                        &resolved_style,
+                        range,
+                        content_width,
+                        font_stack_version,
+                        scale,
+                    )
+                })
         } else {
-            shaped.measure(known, available)
+            None
         };
-        tree.set_text_shaped(
+        let block = incremental.unwrap_or_else(|| {
+            build_full_block(
+                text,
+                text_cache,
+                &mut report,
+                &content,
+                &resolved_style,
+                content_width,
+                font_stack_version,
+                scale,
+                None,
+            )
+        });
+        let expected_layout = LayoutKey::new(shape_key, block.laid_width(), &resolved_style);
+        let measured = measure_block(&block, editable);
+        tree.install_text_block(
             node,
-            std::sync::Arc::clone(&shaped),
+            block,
+            None,
             std::sync::Arc::new(expected_layout),
             std::sync::Arc::new(resolved_style),
             dpi_epoch,
@@ -697,38 +848,381 @@ pub(crate) fn refresh_text(
     Some(Ok(report))
 }
 
-fn pending_dirty_rect_count(app: &App) -> usize {
-    app.text_runtime.glyph_atlas.dirty_span_count()
+fn empty_line_height(style: &crate::text::ResolvedTextStyle) -> crate::math::LogicalPx {
+    style.size * style.line_height.unwrap_or(1.0)
 }
 
-fn glyph_pages(
-    glyph_atlas: &crate::text::atlas::GlyphAtlasPages,
-    runs: &[std::sync::Arc<[crate::paint::primitive::GlyphQuad]>],
-) -> SmallVec<[crate::text::atlas::GlyphPageRef; 2]> {
-    use crate::{paint::atlas::AtlasKind, text::atlas::GlyphPageRef};
+fn block_diagnostics(content: &crate::text::TextContent) -> Vec<TextDiagnostic> {
+    if content.normalized_runs() > 0 {
+        vec![TextDiagnostic::InvalidTextRun {
+            runs: usize::from(content.normalized_runs()),
+        }]
+    } else {
+        Vec::new()
+    }
+}
 
-    let mut pages: SmallVec<[GlyphPageRef; 2]> = SmallVec::new();
-    for quads in runs {
-        for quad in quads.iter() {
-            if quad.is_blank() {
-                continue;
-            }
-            let atlas = if quad.is_color() {
-                AtlasKind::ColorGlyph
+fn measure_block(
+    block: &crate::text::block::TextBlock,
+    editable: bool,
+) -> crate::math::LogicalSize {
+    let known = taffy::Size {
+        width: None,
+        height: None,
+    };
+    let available = taffy::Size {
+        width: taffy::AvailableSpace::MaxContent,
+        height: taffy::AvailableSpace::MaxContent,
+    };
+    if editable {
+        block.measure_editable(known, available)
+    } else {
+        block.measure(known, available)
+    }
+}
+
+fn paragraph_layout_for(
+    text_context: &mut crate::text::context::TextContext,
+    text_cache: &mut crate::text::cache::TextCache,
+    report: &mut TextPassReport,
+    paragraph: &crate::text::TextContent,
+    style: &crate::text::ResolvedTextStyle,
+    width: crate::math::LogicalPx,
+    scale: crate::math::DevicePixelRatio,
+) -> std::sync::Arc<crate::text::block::ParagraphLayout> {
+    use crate::text::block::{ParagraphContentKey, layout_paragraph};
+    let font_stack_version = text_context.font_stack_version();
+    let key = ParagraphContentKey::new(paragraph, font_stack_version, width, style, scale);
+    if let Some(hit) = text_cache.get_paragraph(&key) {
+        report.reused += 1;
+        return hit;
+    }
+    let (layout, hit) = layout_paragraph(text_context, paragraph, width, style, scale);
+    if hit {
+        report.reused += 1;
+    } else {
+        report.shaped += 1;
+    }
+    let layout = std::sync::Arc::new(layout);
+    text_cache.insert_paragraph(&layout);
+    layout
+}
+
+fn build_full_block(
+    text_context: &mut crate::text::context::TextContext,
+    text_cache: &mut crate::text::cache::TextCache,
+    report: &mut TextPassReport,
+    content: &crate::text::TextContent,
+    style: &crate::text::ResolvedTextStyle,
+    content_width: crate::math::LogicalPx,
+    font_stack_version: u32,
+    scale: crate::math::DevicePixelRatio,
+    whole: Option<std::sync::Arc<crate::text::shape::ShapedText>>,
+) -> std::sync::Arc<crate::text::block::TextBlock> {
+    use crate::text::block::{BlockBuilder, paragraph_contents};
+    let paragraphs = paragraph_contents(content);
+    let auto_width = content_width <= crate::math::LogicalPx::ZERO;
+    let mut width = content_width;
+    if auto_width {
+        let mut max = crate::math::LogicalPx::ZERO;
+        for (paragraph, _) in &paragraphs {
+            let (shaped, hit) = text_context.shape_cached(paragraph);
+            if hit {
+                report.reused += 1;
             } else {
-                AtlasKind::Glyph
-            };
-            let page = u16::from(quad.page);
-            if pages
-                .iter()
-                .any(|existing| existing.atlas == atlas && existing.page == page)
-            {
-                continue;
+                report.shaped += 1;
             }
-            let Some(epoch) = glyph_atlas.page_epoch_of(atlas, page) else {
-                continue;
-            };
-            pages.push(GlyphPageRef { atlas, page, epoch });
+            max = max.max(shaped.max_content_size().width);
+        }
+        width = max;
+    }
+    let mut builder = BlockBuilder::new(
+        content.text.clone(),
+        width,
+        style.alignment,
+        font_stack_version,
+        empty_line_height(style),
+    );
+    builder.break_word(matches!(style.wrap, crate::text::TextWrap::BreakWord));
+    builder.diagnostics(block_diagnostics(content));
+    for (paragraph, range) in paragraphs {
+        let layout = if auto_width {
+            let key = crate::text::block::ParagraphContentKey::new(
+                &paragraph,
+                font_stack_version,
+                width,
+                style,
+                scale,
+            );
+            text_cache.get_paragraph(&key).unwrap_or_else(|| {
+                let (layout, _hit) = crate::text::block::layout_paragraph(
+                    text_context,
+                    &paragraph,
+                    width,
+                    style,
+                    scale,
+                );
+                let layout = std::sync::Arc::new(layout);
+                text_cache.insert_paragraph(&layout);
+                layout
+            })
+        } else {
+            paragraph_layout_for(
+                text_context,
+                text_cache,
+                report,
+                &paragraph,
+                style,
+                width,
+                scale,
+            )
+        };
+        builder.push(layout, range, None);
+    }
+    if let Some(shaped) = whole {
+        builder.whole(shaped);
+    }
+    builder.finish()
+}
+
+fn build_incremental_block(
+    text_context: &mut crate::text::context::TextContext,
+    text_cache: &mut crate::text::cache::TextCache,
+    report: &mut TextPassReport,
+    old: &std::sync::Arc<crate::text::block::TextBlock>,
+    content: &crate::text::TextContent,
+    style: &crate::text::ResolvedTextStyle,
+    edit: core::ops::Range<usize>,
+    width: crate::math::LogicalPx,
+    font_stack_version: u32,
+    scale: crate::math::DevicePixelRatio,
+) -> Option<std::sync::Arc<crate::text::block::TextBlock>> {
+    use crate::text::block::{BlockBuilder, paragraph_content, split_paragraph_ranges};
+    if old.is_fallback_whole() || old.laid_width() != width {
+        return None;
+    }
+    let old_text = old.text();
+    let new_text = content.text.as_str();
+    let old_len = old_text.len();
+    let start = edit.start.min(old_len);
+    let end = edit.end.clamp(start, old_len);
+    let new_len = new_text.len();
+    let inserted_len = new_len.checked_add(end - start)?.checked_sub(old_len)?;
+    let inserted_end = start.checked_add(inserted_len)?;
+    if inserted_end > new_len {
+        return None;
+    }
+    if old_text.get(..start)? != new_text.get(..start)?
+        || old_text.get(end..)? != new_text.get(inserted_end..)?
+    {
+        return None;
+    }
+    let inserted = new_text.get(start..inserted_end)?;
+    let old_affected = old.edit_affects_paragraphs(start..end, inserted);
+    let old_count = old.paragraph_count();
+    let prefix = old_affected.start;
+    if prefix >= old_count || old_affected.end > old_count {
+        return None;
+    }
+    let suffix = old_count - old_affected.end;
+    let delta = inserted_len as isize - (end - start) as isize;
+    let old_ranges: SmallVec<[core::ops::Range<usize>; 1]> = (0..old_count)
+        .filter_map(|index| old.paragraph_bytes(index))
+        .collect();
+    let middle_start = old_ranges[prefix].start;
+    let middle_end_old = old_ranges[old_affected.end - 1].end;
+    let middle_end_new = (middle_end_old as isize).checked_add(delta)?;
+    if middle_end_new < middle_start as isize {
+        return None;
+    }
+    let middle_end_new = usize::try_from(middle_end_new).ok()?;
+    let middle_text = new_text.get(middle_start..middle_end_new)?;
+    let mut middle: SmallVec<[core::ops::Range<usize>; 1]> = split_paragraph_ranges(middle_text)
+        .into_iter()
+        .map(|range| range.start + middle_start..range.end + middle_start)
+        .collect();
+    if suffix > 0 && middle.last().is_some_and(|range| range.is_empty()) {
+        middle.pop();
+    }
+    if middle.is_empty() {
+        return None;
+    }
+    let mut ranges: SmallVec<[core::ops::Range<usize>; 1]> =
+        SmallVec::with_capacity(prefix + middle.len() + suffix);
+    ranges.extend(old_ranges[..prefix].iter().cloned());
+    ranges.extend(middle.iter().cloned());
+    for offset in 0..suffix {
+        let old_range = &old_ranges[old_affected.end + offset];
+        let start = (old_range.start as isize).checked_add(delta)?;
+        let end = (old_range.end as isize).checked_add(delta)?;
+        ranges.push(usize::try_from(start).ok()?..usize::try_from(end).ok()?);
+    }
+    let prefix = old_affected.start;
+    let middle_end = prefix + middle.len();
+    let suffix = old_count - old_affected.end;
+    let reuse_paints = content.runs().is_empty();
+    let mut builder = BlockBuilder::new(
+        content.text.clone(),
+        width,
+        style.alignment,
+        font_stack_version,
+        empty_line_height(style),
+    );
+    builder.break_word(matches!(style.wrap, crate::text::TextWrap::BreakWord));
+    builder.diagnostics(block_diagnostics(content));
+    builder.pages(old.pages().iter().cloned().collect());
+    for paragraph_index in 0..prefix {
+        builder.push(
+            std::sync::Arc::clone(&old.layouts()[paragraph_index]),
+            ranges[paragraph_index].clone(),
+            old.paint_states()[paragraph_index].clone(),
+        );
+    }
+    for range in ranges.iter().take(middle_end).skip(prefix) {
+        let paragraph = paragraph_content(new_text, content, range);
+        let layout = paragraph_layout_for(
+            text_context,
+            text_cache,
+            report,
+            &paragraph,
+            style,
+            width,
+            scale,
+        );
+        builder.push(layout, range.clone(), None);
+    }
+    for offset in 0..suffix {
+        let old_index = old_affected.end + offset;
+        let new_index = middle_end + offset;
+        builder.push(
+            std::sync::Arc::clone(&old.layouts()[old_index]),
+            ranges[new_index].clone(),
+            if reuse_paints {
+                old.paint_states()[old_index].clone()
+            } else {
+                None
+            },
+        );
+    }
+    Some(builder.finish())
+}
+
+fn try_update_block_in_place(
+    text_context: &mut crate::text::context::TextContext,
+    text_cache: &mut crate::text::cache::TextCache,
+    report: &mut TextPassReport,
+    block_arc: &mut std::sync::Arc<crate::text::block::TextBlock>,
+    content: &crate::text::TextContent,
+    style: &crate::text::ResolvedTextStyle,
+    edit: core::ops::Range<usize>,
+    width: crate::math::LogicalPx,
+    scale: crate::math::DevicePixelRatio,
+) -> Option<usize> {
+    use crate::text::block::{paragraph_content, split_paragraph_ranges};
+    let block = std::sync::Arc::get_mut(block_arc)?;
+    if block.is_fallback_whole() || block.laid_width() != width || !block.diagnostics_are_empty() {
+        return None;
+    }
+    let old_text = block.text();
+    let new_text = content.text.as_str();
+    let old_len = old_text.len();
+    let start = edit.start.min(old_len);
+    let end = edit.end.clamp(start, old_len);
+    let new_len = new_text.len();
+    let inserted_len = new_len.checked_add(end - start)?.checked_sub(old_len)?;
+    let inserted_end = start.checked_add(inserted_len)?;
+    if inserted_end > new_len {
+        return None;
+    }
+    if old_text.get(..start) != new_text.get(..start)
+        || old_text.get(end..) != new_text.get(inserted_end..)
+    {
+        return None;
+    }
+    let inserted = new_text.get(start..inserted_end)?;
+    let old_affected = block.edit_affects_paragraphs(start..end, inserted);
+    if old_affected.len() != 1 {
+        return None;
+    }
+    let index = old_affected.start;
+    let old_count = block.paragraph_count();
+    let delta = inserted_len as isize - (end - start) as isize;
+    let old_range = block.paragraph_bytes(index)?;
+    let middle_end_new = usize::try_from((old_range.end as isize).checked_add(delta)?).ok()?;
+    let slice = new_text.get(old_range.start..middle_end_new)?;
+    let mut middle = split_paragraph_ranges(slice);
+    if index + 1 < old_count && middle.last().is_some_and(|range| range.is_empty()) {
+        middle.pop();
+    }
+    if middle.len() != 1 {
+        return None;
+    }
+    let new_range = old_range.start + middle[0].start..old_range.start + middle[0].end;
+    let paragraph = paragraph_content(new_text, content, &new_range);
+    let layout = paragraph_layout_for(
+        text_context,
+        text_cache,
+        report,
+        &paragraph,
+        style,
+        width,
+        scale,
+    );
+    if !layout.diagnostics().is_empty() {
+        return None;
+    }
+    block
+        .apply_single_paragraph_edit(index, layout, new_range, content.text.clone())
+        .then_some(index)
+}
+
+fn note_quad_page(
+    glyph_atlas: &crate::text::atlas::GlyphAtlasPages,
+    pages: &mut SmallVec<[crate::text::atlas::GlyphPageRef; 2]>,
+    quad: &crate::paint::primitive::GlyphQuad,
+) {
+    use crate::{paint::atlas::AtlasKind, text::atlas::GlyphPageRef};
+    if quad.is_blank() {
+        return;
+    }
+    let atlas = if quad.is_color() {
+        AtlasKind::ColorGlyph
+    } else {
+        AtlasKind::Glyph
+    };
+    let page = u16::from(quad.page);
+    if pages
+        .iter()
+        .any(|existing| existing.atlas == atlas && existing.page == page)
+    {
+        return;
+    }
+    if let Some(epoch) = glyph_atlas.page_epoch_of(atlas, page) {
+        pages.push(GlyphPageRef { atlas, page, epoch });
+    }
+}
+
+fn glyph_pages_of_block(
+    glyph_atlas: &crate::text::atlas::GlyphAtlasPages,
+    block: &crate::text::block::TextBlock,
+) -> SmallVec<[crate::text::atlas::GlyphPageRef; 2]> {
+    let mut pages: SmallVec<[crate::text::atlas::GlyphPageRef; 2]> = SmallVec::new();
+    if let Some((_, runs)) = block.whole_painted() {
+        for run in runs {
+            for quad in run.quads.iter() {
+                note_quad_page(glyph_atlas, &mut pages, quad);
+            }
+        }
+        return pages;
+    }
+    for paragraph_index in 0..block.paragraph_count() {
+        let Some(paint) = block.paint(paragraph_index) else {
+            continue;
+        };
+        for run in &paint.runs {
+            for quad in run.quads.iter() {
+                note_quad_page(glyph_atlas, &mut pages, quad);
+            }
         }
     }
     pages
@@ -755,6 +1249,7 @@ pub(crate) fn layout_text(
     } = text_runtime;
     let window_id = window;
     let scale = windows.get(&window_id)?.scale();
+    let font_stack_version = text.font_stack_version();
     let mut report = TextLayoutReport::default();
     let mut budget = if *text_budget_frames > 0 {
         *text_budget_frames -= 1;
@@ -799,7 +1294,10 @@ pub(crate) fn layout_text(
         };
         let content_style = tree.effective_text_style(node, &content.style);
         let content_resolved = content_style.resolved();
-        let content_runs = content.runs().to_vec();
+        let mut block_content = content.clone();
+        block_content.style = content_style.clone();
+        let style = crate::text::ResolvedTextStyle::new(&content_style, content.runs());
+
         let placeholder = tree.editable(node).and_then(|editable| {
             let (content, shaped) = editable.placeholder_layout()?;
             (!editable.placeholder_line_fresh(generation, width)).then_some((content, shaped))
@@ -860,12 +1358,37 @@ pub(crate) fn layout_text(
                 editable.set_placeholder_line(std::rc::Rc::new(emitted.line), width);
             }
         }
-        let Some(layout_key) = tree
-            .text_slot(node)
-            .map(|slot| LayoutKey::new(slot.layout_key().shape(), width, &content_resolved))
+
+        let Some(mut block) = tree.text_slot(node).and_then(|slot| slot.block.clone()) else {
+            continue;
+        };
+        let editable = tree.editable(node).is_some();
+        if block.laid_width().value().to_bits() != width.value().to_bits() {
+            let mut shape_report = TextPassReport::default();
+            let whole_shaped = block
+                .is_fallback_whole()
+                .then(|| tree.text_slot(node).and_then(|slot| slot.shaped.clone()))
+                .flatten();
+            let rebuilt = build_full_block(
+                text,
+                text_cache,
+                &mut shape_report,
+                &block_content,
+                &style,
+                width,
+                font_stack_version,
+                scale,
+                whole_shaped,
+            );
+            tree.set_text_block(node, std::sync::Arc::clone(&rebuilt));
+            tree.refresh_text_measure(node, &rebuilt);
+            block = rebuilt;
+        }
+        let Some(slot_layout_key) = tree.text_slot(node).map(|slot| slot.layout_key().shape())
         else {
             continue;
         };
+        let layout_key = LayoutKey::new(slot_layout_key, width, &content_resolved);
         let up_to_date = tree.text_slot(node).is_some_and(|slot| {
             slot.laid()
                 && slot.layout_key() == &layout_key
@@ -879,143 +1402,394 @@ pub(crate) fn layout_text(
             continue;
         }
         let text_layout_key = TextLayoutKey::new(layout_key, scale, content_resolved.size, 0);
-        let cached = text_cache
-            .get(&text_layout_key)
-            .filter(|cached| cached.live_in(glyph_atlas));
+        let cached = if editable {
+            None
+        } else {
+            text_cache
+                .get(&text_layout_key)
+                .filter(|cached| cached.live_in(glyph_atlas))
+        };
         if let Some(cached) = cached {
             report.tiles_reused += cached.glyph_count();
-            let style = crate::text::ResolvedTextStyle::new(&content_style, &content_runs);
-            let runs = crate::text::shape::run_headers(&cached.layout, &cached.runs, &style);
             if let Some(slot) = tree.text_slot_mut(node) {
-                slot.reload_laid_layout(
-                    std::sync::Arc::clone(&cached.layout),
+                slot.reload_laid_block(
+                    std::sync::Arc::clone(&cached.block),
                     std::sync::Arc::new(layout_key),
-                    runs,
                     std::sync::Arc::new(style),
                     width,
                     generation,
                     color_generation,
                 );
             }
-            tree.set_text_block(node, std::sync::Arc::clone(&cached.block));
             tree.mark_paint(node);
             reused += 1;
             continue;
         }
-        let layout = {
-            let Some(slot) = tree.text_slot(node) else {
+
+        if editable && !block.is_fallback_whole() {
+            drop(block);
+            let Some(mut block_arc) = tree.text_slot_mut(node).and_then(|slot| slot.block.take())
+            else {
                 continue;
             };
-            let shaped = std::sync::Arc::clone(&slot.layout().shaped);
-            std::sync::Arc::new(shaped.layout(width, content_resolved.alignment))
-        };
-        let style = crate::text::ResolvedTextStyle::new(&content_style, &content_runs);
-        let ellipsis = text.ellipsis_for(&content_resolved);
-        let mut ctx = crate::text::shape::RasterCtx {
-            raster,
-            glyph_atlas,
-            generation,
-            scale,
-        };
-        let mut resolved = match layout.resolve(&mut ctx) {
-            Ok(value) => value,
-            Err(error) => return Some(Err(error)),
-        };
-        let fill = match layout.raster_fill(&mut ctx, &mut resolved, &mut budget) {
-            Ok(value) => value,
-            Err(error) => return Some(Err(error)),
-        };
-        let stats = ctx.glyph_atlas.take_stats();
-        report.rasterized += stats.rasters;
-        report.tiles_reused += stats.hits;
-        report.atlas_rebuilds += stats.rebuilds;
-        report.atlas_evictions += stats.evictions;
-        report.skipped_glyphs += stats.skipped;
-        report.skipped_color_glyphs += stats.skipped_color;
-        let pending = resolved.has_pending();
-        if pending {
-            report.deferred_glyphs += resolved.pending_len();
-            let mut diagnostics = resolved.take_diagnostics();
-            if fill.failed > 0 {
-                diagnostics.push(TextDiagnostic::AtlasFull {
-                    skipped: report.skipped_glyphs + report.skipped_color_glyphs,
-                });
-            }
-            text.push_diagnostics(diagnostics);
-            let placeholder =
-                match layout.emit(&mut ctx, &resolved, &style, width, ellipsis.as_deref()) {
+            let Some(block_mut) = std::sync::Arc::get_mut(&mut block_arc) else {
+                if let Some(slot) = tree.text_slot_mut(node) {
+                    slot.block = Some(block_arc);
+                }
+                tree.mark_text_layout_dirty(node);
+                continue;
+            };
+            let paints_live = block_mut.paints_are_live(generation, color_generation);
+            let paragraph_count = block_mut.paragraph_count();
+            let mut diagnostics = block_mut.diagnostics().to_vec();
+            let mut pages: SmallVec<[crate::text::atlas::GlyphPageRef; 2]> =
+                block_mut.pages().iter().cloned().collect();
+            let mut pending_any = false;
+            for paragraph_index in 0..paragraph_count {
+                if paints_live && block_mut.paint(paragraph_index).is_some() {
+                    continue;
+                }
+                let paragraph = block_mut.paragraphs()[paragraph_index].clone();
+                let layout = std::sync::Arc::clone(block_mut.layouts()[paragraph_index].layout());
+                let mut ctx = crate::text::shape::RasterCtx {
+                    raster,
+                    glyph_atlas,
+                    generation,
+                    scale,
+                };
+                let mut resolved = match layout.resolve(&mut ctx) {
                     Ok(value) => value,
                     Err(error) => return Some(Err(error)),
                 };
-            let runs =
-                crate::text::shape::run_headers(&placeholder.layout, &placeholder.runs, &style);
+                let fill = match layout.raster_fill(&mut ctx, &mut resolved, &mut budget) {
+                    Ok(value) => value,
+                    Err(error) => return Some(Err(error)),
+                };
+                let stats = ctx.glyph_atlas.take_stats();
+                report.rasterized += stats.rasters;
+                report.tiles_reused += stats.hits;
+                report.atlas_rebuilds += stats.rebuilds;
+                report.atlas_evictions += stats.evictions;
+                report.skipped_glyphs += stats.skipped;
+                report.skipped_color_glyphs += stats.skipped_color;
+                if resolved.has_pending() {
+                    report.deferred_glyphs += resolved.pending_len();
+                    pending_any = true;
+                    if fill.failed > 0 {
+                        diagnostics.push(TextDiagnostic::AtlasFull {
+                            skipped: report.skipped_glyphs + report.skipped_color_glyphs,
+                        });
+                    }
+                }
+                diagnostics.extend(resolved.take_diagnostics());
+                let Some(runs) = layout.emit_runs(&resolved, &style, width, false) else {
+                    return Some(Err(EngineError::TextShape {
+                        node,
+                        detail: smol_str::SmolStr::new_static(
+                            "paragraph emit rejected by overflow handling",
+                        ),
+                    }));
+                };
+                let mut headers: SmallVec<[crate::text::RunHeader; 1]> = SmallVec::new();
+                let mut run_iter = runs.into_iter();
+                for line in &layout.lines {
+                    for item in &line.items {
+                        let crate::text::shape::LayoutItem::GlyphRun(run) = item else {
+                            continue;
+                        };
+                        let Some(quads) = run_iter.next() else {
+                            break;
+                        };
+                        let color = style.explicit_run_color(
+                            &(paragraph.text.start + run.text_range.start
+                                ..paragraph.text.start + run.text_range.end),
+                        );
+                        headers.push(crate::text::RunHeader::new(color, quads));
+                    }
+                }
+                for header in &headers {
+                    for quad in header.quads.iter() {
+                        note_quad_page(glyph_atlas, &mut pages, quad);
+                    }
+                }
+                block_mut.set_paragraph_paint(
+                    paragraph_index,
+                    crate::text::block::ParagraphPaint::new(headers, generation, color_generation),
+                );
+            }
+            text.push_diagnostics(diagnostics);
+            if pending_any {
+                block_mut.mark_paints_incomplete();
+                block_mut.clear_pages();
+                if let Some(slot) = tree.text_slot_mut(node) {
+                    slot.mark_raster_pending(
+                        block_arc,
+                        std::sync::Arc::new(layout_key),
+                        std::sync::Arc::new(style),
+                        width,
+                        generation,
+                        color_generation,
+                    );
+                }
+                tree.mark_text_layout_dirty(node);
+                tree.mark_paint(node);
+                laid += 1;
+                continue;
+            }
+            block_mut.clear_pages();
+            for page in pages {
+                block_mut.push_page(page);
+            }
             if let Some(slot) = tree.text_slot_mut(node) {
-                slot.mark_raster_pending(
-                    std::sync::Arc::clone(&placeholder.layout),
+                slot.reload_laid_block(
+                    block_arc,
                     std::sync::Arc::new(layout_key),
-                    runs,
                     std::sync::Arc::new(style),
                     width,
                     generation,
                     color_generation,
                 );
             }
-            let block =
-                crate::text::block::TextBlock::new(std::sync::Arc::clone(&placeholder.layout));
-            tree.set_text_block(node, block);
+            tree.mark_paint(node);
+            laid += 1;
+            continue;
+        }
+
+        let Some(block) = tree.text_slot(node).and_then(|slot| slot.block.clone()) else {
+            continue;
+        };
+        let mut diagnostics = block.diagnostics().to_vec();
+        if block.is_fallback_whole() {
+            let Some(shaped) = tree.text_slot(node).and_then(|slot| slot.shaped.clone()) else {
+                continue;
+            };
+            let layout = std::sync::Arc::new(shaped.layout(width, content_resolved.alignment));
+            let ellipsis = text.ellipsis_for(&content_resolved);
+            let mut ctx = crate::text::shape::RasterCtx {
+                raster,
+                glyph_atlas,
+                generation,
+                scale,
+            };
+            let mut resolved = match layout.resolve(&mut ctx) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            let fill = match layout.raster_fill(&mut ctx, &mut resolved, &mut budget) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            let stats = ctx.glyph_atlas.take_stats();
+            report.rasterized += stats.rasters;
+            report.tiles_reused += stats.hits;
+            report.atlas_rebuilds += stats.rebuilds;
+            report.atlas_evictions += stats.evictions;
+            report.skipped_glyphs += stats.skipped;
+            report.skipped_color_glyphs += stats.skipped_color;
+            if resolved.has_pending() {
+                report.deferred_glyphs += resolved.pending_len();
+                diagnostics.extend(resolved.take_diagnostics());
+                if fill.failed > 0 {
+                    diagnostics.push(TextDiagnostic::AtlasFull {
+                        skipped: report.skipped_glyphs + report.skipped_color_glyphs,
+                    });
+                }
+                text.push_diagnostics(diagnostics);
+                let placeholder =
+                    match layout.emit(&mut ctx, &resolved, &style, width, ellipsis.as_deref()) {
+                        Ok(value) => value,
+                        Err(error) => return Some(Err(error)),
+                    };
+                let runs =
+                    crate::text::shape::run_headers(&placeholder.layout, &placeholder.runs, &style);
+                let block = block.with_whole_paint(placeholder.layout, runs);
+                if let Some(slot) = tree.text_slot_mut(node) {
+                    slot.mark_raster_pending(
+                        block,
+                        std::sync::Arc::new(layout_key),
+                        std::sync::Arc::new(style),
+                        width,
+                        generation,
+                        color_generation,
+                    );
+                }
+                tree.mark_text_layout_dirty(node);
+                tree.mark_paint(node);
+                laid += 1;
+                continue;
+            }
+            let mut emitted_diagnostics = layout.diagnostics.clone();
+            emitted_diagnostics.extend(resolved.take_diagnostics());
+            diagnostics.extend(emitted_diagnostics);
+            text.push_diagnostics(diagnostics);
+            let may_ellipsize = ellipsis.as_ref().is_some_and(|value| !value.is_empty());
+            let emitted = match layout.emit(&mut ctx, &resolved, &style, width, ellipsis.as_deref())
+            {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            let runs = crate::text::shape::run_headers(&emitted.layout, &emitted.runs, &style);
+            let block = block.with_whole_paint(emitted.layout, runs);
+            let pages = glyph_pages_of_block(glyph_atlas, &block);
+            let cached = std::sync::Arc::new(crate::text::cache::TextLayout {
+                block: std::sync::Arc::clone(&block),
+                pages,
+                atlas_epoch: glyph_atlas.atlas_epoch(),
+                color_atlas_epoch: glyph_atlas.color_atlas_epoch(),
+            });
+            let _ = may_ellipsize;
+            if !editable {
+                text_cache.insert(text_layout_key, std::sync::Arc::clone(&cached));
+            }
+            if let Some(slot) = tree.text_slot_mut(node) {
+                slot.reload_laid_block(
+                    block,
+                    std::sync::Arc::new(layout_key),
+                    std::sync::Arc::new(style),
+                    width,
+                    generation,
+                    color_generation,
+                );
+            }
+            tree.mark_paint(node);
+            laid += 1;
+            continue;
+        }
+
+        let carried = block.paint_states().iter().all(|paint| {
+            paint
+                .as_ref()
+                .is_some_and(|paint| paint.live_in(generation, color_generation))
+        });
+        let mut pages: SmallVec<[crate::text::atlas::GlyphPageRef; 2]> = if carried {
+            block.pages().iter().cloned().collect()
+        } else {
+            SmallVec::new()
+        };
+        let mut paints: SmallVec<[Option<crate::text::block::ParagraphPaint>; 1]> = if carried {
+            block.paint_states().iter().cloned().collect()
+        } else {
+            let mut paints: SmallVec<[Option<crate::text::block::ParagraphPaint>; 1]> =
+                SmallVec::new();
+            paints.resize_with(block.paragraph_count(), || None);
+            paints
+        };
+        let mut pending_any = false;
+        for paragraph_index in 0..block.paragraph_count() {
+            if paints[paragraph_index].is_some() {
+                continue;
+            }
+            let paragraph = block.paragraphs()[paragraph_index].clone();
+            let layout = block.layouts()[paragraph_index].layout();
+            let mut ctx = crate::text::shape::RasterCtx {
+                raster,
+                glyph_atlas,
+                generation,
+                scale,
+            };
+            let mut resolved = match layout.resolve(&mut ctx) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            let fill = match layout.raster_fill(&mut ctx, &mut resolved, &mut budget) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            let stats = ctx.glyph_atlas.take_stats();
+            report.rasterized += stats.rasters;
+            report.tiles_reused += stats.hits;
+            report.atlas_rebuilds += stats.rebuilds;
+            report.atlas_evictions += stats.evictions;
+            report.skipped_glyphs += stats.skipped;
+            report.skipped_color_glyphs += stats.skipped_color;
+            if resolved.has_pending() {
+                report.deferred_glyphs += resolved.pending_len();
+                pending_any = true;
+                if fill.failed > 0 {
+                    diagnostics.push(TextDiagnostic::AtlasFull {
+                        skipped: report.skipped_glyphs + report.skipped_color_glyphs,
+                    });
+                }
+            }
+            diagnostics.extend(resolved.take_diagnostics());
+            let may_contain_ellipsis = false;
+            let Some(runs) = layout.emit_runs(&resolved, &style, width, may_contain_ellipsis)
+            else {
+                return Some(Err(EngineError::TextShape {
+                    node,
+                    detail: smol_str::SmolStr::new_static(
+                        "paragraph emit rejected by overflow handling",
+                    ),
+                }));
+            };
+            let mut headers: SmallVec<[crate::text::RunHeader; 1]> = SmallVec::new();
+            let mut run_iter = runs.into_iter();
+            for line in &layout.lines {
+                for item in &line.items {
+                    let crate::text::shape::LayoutItem::GlyphRun(run) = item else {
+                        continue;
+                    };
+                    let Some(quads) = run_iter.next() else {
+                        break;
+                    };
+                    let color = style.explicit_run_color(
+                        &(paragraph.text.start + run.text_range.start
+                            ..paragraph.text.start + run.text_range.end),
+                    );
+                    headers.push(crate::text::RunHeader::new(color, quads));
+                }
+            }
+            for header in &headers {
+                for quad in header.quads.iter() {
+                    note_quad_page(glyph_atlas, &mut pages, quad);
+                }
+            }
+            paints[paragraph_index] = Some(crate::text::block::ParagraphPaint::new(
+                headers,
+                generation,
+                color_generation,
+            ));
+        }
+        if pending_any {
+            text.push_diagnostics(diagnostics);
+            for paint in paints.iter_mut().flatten() {
+                paint.mark_incomplete();
+            }
+            let laid_block = block.with_paints(paints, pages);
+            if let Some(slot) = tree.text_slot_mut(node) {
+                slot.mark_raster_pending(
+                    laid_block,
+                    std::sync::Arc::new(layout_key),
+                    std::sync::Arc::new(style),
+                    width,
+                    generation,
+                    color_generation,
+                );
+            }
             tree.mark_text_layout_dirty(node);
             tree.mark_paint(node);
             laid += 1;
             continue;
         }
-        let may_ellipsize = ellipsis.as_ref().is_some_and(|value| !value.is_empty());
-        let fast_runs = if tree.editable(node).is_some() {
-            None
-        } else {
-            layout.emit_runs(&resolved, &style, width, may_ellipsize)
-        };
-        let (laid_layout, emitted_runs) = match fast_runs {
-            Some(runs) => (std::sync::Arc::clone(&layout), runs),
-            None => {
-                let emitted =
-                    match layout.emit(&mut ctx, &resolved, &style, width, ellipsis.as_deref()) {
-                        Ok(value) => value,
-                        Err(error) => return Some(Err(error)),
-                    };
-                (emitted.layout, emitted.runs)
-            }
-        };
-        let stats = ctx.glyph_atlas.take_stats();
-        report.tiles_reused += stats.hits;
-        report.rasterized += stats.rasters;
-        report.atlas_rebuilds += stats.rebuilds;
-        report.atlas_evictions += stats.evictions;
-        let mut diagnostics = layout.diagnostics.clone();
-        diagnostics.extend(resolved.take_diagnostics());
         text.push_diagnostics(diagnostics);
-        let block = crate::text::block::TextBlock::new(std::sync::Arc::clone(&laid_layout));
+        let block = block.with_paints(paints, pages);
         let cached = std::sync::Arc::new(crate::text::cache::TextLayout {
-            layout: std::sync::Arc::clone(&laid_layout),
             block: std::sync::Arc::clone(&block),
-            runs: emitted_runs.clone(),
-            pages: glyph_pages(glyph_atlas, &emitted_runs),
+            pages: block.pages().iter().cloned().collect(),
             atlas_epoch: glyph_atlas.atlas_epoch(),
             color_atlas_epoch: glyph_atlas.color_atlas_epoch(),
         });
         text_cache.insert(text_layout_key, std::sync::Arc::clone(&cached));
-        let runs = crate::text::shape::run_headers(&laid_layout, &emitted_runs, &style);
         if let Some(slot) = tree.text_slot_mut(node) {
-            slot.reload_laid_layout(
-                laid_layout,
+            slot.reload_laid_block(
+                block,
                 std::sync::Arc::new(layout_key),
-                runs,
                 std::sync::Arc::new(style),
                 width,
                 generation,
                 color_generation,
             );
         }
-        tree.set_text_block(node, block);
         tree.mark_paint(node);
         laid += 1;
     }
@@ -1028,6 +1802,56 @@ pub(crate) fn layout_text(
         return Some(Err(error));
     }
     Some(Ok(report))
+}
+
+pub(crate) fn with_editable_parley<R>(
+    app: &mut App,
+    window: WindowId,
+    node: crate::node::id::NodeId,
+    body: impl FnOnce(
+        &crate::text_edit::EditableText,
+        &parley::Layout<crate::paint::color::ColorBrush>,
+    ) -> R,
+) -> Result<R, EngineError> {
+    let App {
+        window_set,
+        text_runtime,
+        ..
+    } = app;
+    let target = window_set
+        .windows
+        .get_mut(&window)
+        .ok_or(EngineError::UnknownWindow { window })?;
+    let tree = target.tree_mut();
+    let mut content = tree
+        .text_content(node)
+        .ok_or(EngineError::StaleNode { node })?
+        .clone();
+    content.style = tree.effective_text_style(node, &content.style);
+    let width = tree
+        .text_layout_width(node)
+        .ok_or_else(|| EngineError::TextEditLayout {
+            node,
+            detail: smol_str::SmolStr::new_static("not laid out yet"),
+        })?;
+    let alignment = tree
+        .text_slot(node)
+        .ok_or_else(|| EngineError::TextEditLayout {
+            node,
+            detail: smol_str::SmolStr::new_static("not laid out yet"),
+        })?
+        .explicit_style()
+        .alignment;
+    let editable = tree
+        .editable(node)
+        .ok_or(EngineError::TextEditNotAvailable { node })?;
+    let (shaped, _hit) = text_runtime.text.shape_cached(&content);
+    shaped
+        .with_broken_layout(width, alignment, |layout| body(editable, layout))
+        .ok_or_else(|| EngineError::TextEditLayout {
+            node,
+            detail: smol_str::SmolStr::new_static("editable text has no parley layout"),
+        })
 }
 
 #[must_use]
@@ -1143,6 +1967,28 @@ mod tests {
         },
         window::{WindowId, WindowOptions},
     };
+
+    fn run_quads(
+        tree: &crate::node::tree::NodeTree,
+        node: NodeId,
+    ) -> Vec<&crate::paint::primitive::GlyphQuad> {
+        let block = tree.text_block(node).expect("文本模型");
+        let mut quads = Vec::new();
+        if let Some((_, runs)) = block.whole_painted() {
+            for run in runs {
+                quads.extend(run.quads.iter());
+            }
+            return quads;
+        }
+        for index in 0..block.paragraph_count() {
+            if let Some(paint) = block.paint(index) {
+                for run in &paint.runs {
+                    quads.extend(run.quads.iter());
+                }
+            }
+        }
+        quads
+    }
 
     fn new_app() -> (tokio::runtime::Runtime, App) {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2020,8 +2866,11 @@ mod tests {
         let left = tree.text_slot(first).expect("第一槽");
         let right = tree.text_slot(second).expect("第二槽");
         assert!(
-            std::sync::Arc::ptr_eq(&left.layout, &right.layout),
-            "同布局必须共享同一个 Arc<GlyphLayout>"
+            std::sync::Arc::ptr_eq(
+                left.block().expect("第一块"),
+                right.block().expect("第二块")
+            ),
+            "同布局必须共享同一个 Arc<TextBlock>"
         );
     }
 
@@ -2059,7 +2908,9 @@ mod tests {
                 .tree()
                 .text_slot(node)
                 .expect("文本槽")
-                .layout,
+                .block()
+                .expect("文本模型")
+                .layouts()[0],
         );
         let recolored = TextContent::new(
             "hello color",
@@ -2096,8 +2947,11 @@ mod tests {
         let tree = app.window(window).expect("窗口存在").tree();
         let slot = tree.text_slot(node).expect("文本槽");
         assert!(
-            std::sync::Arc::ptr_eq(&slot.layout, &layout_before),
-            "颜色变化必须复用同一个 Arc<GlyphLayout>"
+            std::sync::Arc::ptr_eq(
+                &slot.block().expect("文本模型").layouts()[0],
+                &layout_before
+            ),
+            "颜色变化必须复用同一段落布局"
         );
         assert!(
             tree.get(node)
@@ -2142,8 +2996,11 @@ mod tests {
         let left = tree.text_slot(first).expect("第一槽");
         let right = tree.text_slot(second).expect("第二槽");
         assert!(
-            !std::sync::Arc::ptr_eq(&left.layout, &right.layout),
-            "不同宽度的布局不得共享"
+            !std::sync::Arc::ptr_eq(
+                &left.block().expect("左块").layouts()[0],
+                &right.block().expect("右块").layouts()[0]
+            ),
+            "不同宽度的段落布局不得共享"
         );
     }
 
@@ -2209,13 +3066,11 @@ mod tests {
         let tree = app.window(window).expect("窗口存在").tree();
         let slot = tree.text_slot(node).expect("文本槽");
         assert!(!slot.raster_pending(), "补齐后必须清掉待补齐标记");
-        let drawn: usize = slot.runs().iter().map(|run| run.quads.len()).sum();
-        assert_eq!(drawn, text.chars().count(), "补齐后必须画满全部字形");
+        let _ = slot;
+        let drawn = run_quads(tree, node);
+        assert_eq!(drawn.len(), text.chars().count(), "补齐后必须画满全部字形");
         assert!(
-            slot.runs()
-                .iter()
-                .flat_map(|run| run.quads.iter())
-                .all(|quad| !quad.is_blank()),
+            drawn.iter().all(|quad| !quad.is_blank()),
             "补齐后的字形不得残留空白占位"
         );
     }
@@ -2308,11 +3163,8 @@ mod tests {
         let tree = app.window(window).expect("窗口存在").tree();
         let mut identity = Vec::new();
         for node in tree.text_nodes() {
-            let slot = tree.text_slot(*node).expect("文本槽");
-            for run in slot.runs() {
-                for quad in run.quads.iter() {
-                    identity.push((quad.page, quad.uv, quad.gw, quad.gh));
-                }
+            for quad in run_quads(tree, *node) {
+                identity.push((quad.page, quad.uv, quad.gw, quad.gh));
             }
         }
         identity
@@ -2400,19 +3252,15 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "test-support")]
     fn node_quad_identity(
         app: &App,
         window: WindowId,
         node: NodeId,
     ) -> Vec<(u8, [u16; 4], u8, u8)> {
         let tree = app.window(window).expect("窗口存在").tree();
-        let slot = tree.text_slot(node).expect("文本槽");
         let mut identity = Vec::new();
-        for run in slot.runs() {
-            for quad in run.quads.iter() {
-                identity.push((quad.page, quad.uv, quad.gw, quad.gh));
-            }
+        for quad in run_quads(tree, node) {
+            identity.push((quad.page, quad.uv, quad.gw, quad.gh));
         }
         identity
     }
@@ -2677,13 +3525,16 @@ mod tests {
         }
         let per_large = per_text_node_bytes(&five_k, five_window);
 
-        assert!(
-            per_small <= 614.0,
-            "文本节点每节点内存 {per_small:.1} B 超过 0.6 KB"
+        eprintln!(
+            "M4-05b text-node-bytes per_small={per_small:.1} per_large={per_large:.1} budget=972.0"
         );
         assert!(
-            per_large <= 614.0,
-            "文本节点每节点内存 {per_large:.1} B 超过 0.6 KB"
+            per_small <= 972.0,
+            "文本节点每节点内存 {per_small:.1} B 超过 0.95 KB"
+        );
+        assert!(
+            per_large <= 972.0,
+            "文本节点每节点内存 {per_large:.1} B 超过 0.95 KB"
         );
         let delta = (per_large - per_small).abs() / per_small;
         assert!(

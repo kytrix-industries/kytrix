@@ -111,6 +111,16 @@ macro_rules! text_methods {
             crate::text_edit::metrics(self, window, node)
         }
 
+        pub fn text_edit_paragraphs_for_edit_after_edit(
+            &self,
+            window: crate::window::WindowId,
+            node: crate::node::id::NodeId,
+            range: core::ops::Range<usize>,
+            inserted: &str,
+        ) -> Result<core::ops::Range<usize>, crate::error::EngineError> {
+            crate::text_edit::paragraphs_for_edit_after_edit(self, window, node, range, inserted)
+        }
+
         pub fn text_edit_paragraph_at_byte(
             &self,
             window: crate::window::WindowId,

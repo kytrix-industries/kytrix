@@ -23,6 +23,7 @@ mod signal_api;
 mod style_pass;
 mod text_edit_api;
 mod text_pass;
+pub(crate) use text_pass::with_editable_parley;
 mod timer;
 mod virtual_list;
 mod window_set;

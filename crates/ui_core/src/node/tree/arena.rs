@@ -90,6 +90,7 @@ pub(crate) fn new() -> NodeTree {
         virtual_rewindow_calls: 0,
         text_dirty: crate::node::tree::content::TextDirtyQueue::new(),
         text_layout_dirty: crate::node::tree::content::TextDirtyQueue::new(),
+        text_edit_ranges: ahash::HashMap::default(),
         removed_chunks: Vec::new(),
         hoisted: ahash::HashMap::default(),
         layout_epoch: 0,

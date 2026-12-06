@@ -908,6 +908,7 @@ pub struct NodeTree {
     virtual_rewindow_calls: usize,
     text_dirty: content::TextDirtyQueue,
     text_layout_dirty: content::TextDirtyQueue,
+    text_edit_ranges: ahash::HashMap<NodeId, core::ops::Range<usize>>,
     removed_chunks: Vec<ChunkId>,
     hoisted: ahash::HashMap<NodeId, SmallVec<[NodeId; 2]>>,
     layout_epoch: u32,
@@ -2182,18 +2183,20 @@ impl NodeTree {
     pub(crate) fn mark_canvas_nodes_paint(&mut self) -> usize {
         content::mark_canvas_nodes_paint(self)
     }
-    pub(crate) fn set_text_shaped(
+    pub(crate) fn install_text_block(
         &mut self,
         node: NodeId,
-        shaped: std::sync::Arc<crate::text::shape::ShapedText>,
+        block: std::sync::Arc<crate::text::block::TextBlock>,
+        shaped: Option<std::sync::Arc<crate::text::shape::ShapedText>>,
         layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
         explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
         dpi_epoch: u32,
         measured: LogicalSize,
     ) -> bool {
-        content::set_text_shaped(
+        content::install_text_block(
             self,
             node,
+            block,
             shaped,
             layout_key,
             explicit_style,
@@ -2251,6 +2254,59 @@ impl NodeTree {
     pub(crate) fn editable_mut(&mut self, node: NodeId) -> Option<&mut EditableText> {
         content::editable_mut(self, node)
     }
+    pub(crate) fn note_text_edit_range(&mut self, node: NodeId, range: core::ops::Range<usize>) {
+        content::note_text_edit_range(self, node, range);
+    }
+
+    pub(crate) fn take_text_edit_range(&mut self, node: NodeId) -> Option<core::ops::Range<usize>> {
+        content::take_text_edit_range(self, node)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn text_edit_range(&self, node: NodeId) -> Option<&core::ops::Range<usize>> {
+        content::text_edit_range(self, node)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn text_paragraphs(
+        &self,
+        node: NodeId,
+    ) -> Option<&[std::sync::Arc<crate::text::block::ParagraphLayout>]> {
+        content::text_paragraphs(self, node)
+    }
+
+    pub(crate) fn refresh_text_measure(
+        &mut self,
+        node: NodeId,
+        block: &std::sync::Arc<crate::text::block::TextBlock>,
+    ) -> bool {
+        content::refresh_text_measure(self, node, block)
+    }
+
+    pub(crate) fn reload_text_block_in_place(
+        &mut self,
+        node: NodeId,
+        block: std::sync::Arc<crate::text::block::TextBlock>,
+        layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
+        explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
+        dpi_epoch: u32,
+        measured: LogicalSize,
+        edited_paragraph: usize,
+    ) -> bool {
+        content::reload_text_block_in_place(
+            self,
+            node,
+            block,
+            layout_key,
+            explicit_style,
+            dpi_epoch,
+            measured,
+            edited_paragraph,
+        )
+    }
+
     #[must_use]
     pub(crate) fn text_block(
         &self,
@@ -2292,12 +2348,7 @@ impl NodeTree {
 
     #[must_use]
     pub(crate) fn text_layout_width(&self, node: NodeId) -> Option<LogicalPx> {
-        let slot = self.text_slot(node)?;
-        Some(content::expected_layout_width(
-            self,
-            slot.layout().shaped(),
-            node,
-        ))
+        content::expected_layout_width(self, node)
     }
     #[must_use]
     pub(crate) fn text_laid_width(&self, node: NodeId) -> Option<LogicalPx> {

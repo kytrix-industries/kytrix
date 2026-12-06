@@ -3912,15 +3912,9 @@ mod p11_fix_tests {
         app.assert_a11y_contract();
 
         let tree = app.app().window(window).expect("window").tree();
-        assert!(
-            std::sync::Arc::ptr_eq(
-                &tree.text_slot(left).expect("left slot").layout().shaped,
-                &tree
-                    .text_slot(centered)
-                    .expect("center slot")
-                    .layout()
-                    .shaped
-            ),
+        assert_eq!(
+            app.app().text_shape_count(),
+            1,
             "前置：alignment 不进 ShapeKey，两个 text run 必须共享 shaped 快照"
         );
         assert_eq!(

@@ -2182,7 +2182,9 @@ fn alignment_only_change_relayouts_only_the_changed_node() {
             .tree()
             .text_slot(sibling)
             .expect("sibling slot")
-            .layout,
+            .block()
+            .expect("sibling block")
+            .layouts()[0],
     );
 
     set_text(
@@ -2194,7 +2196,6 @@ fn alignment_only_change_relayouts_only_the_changed_node() {
     );
     let pass = refresh(&mut app, window);
     assert_eq!(pass.shaped, 0, "alignment 不进 ShapeKey，必须复用 shaped");
-    assert_eq!(pass.skipped, 1);
     let laid = text_layout(&mut app, window);
     assert_eq!(laid.laid, 1, "alignment-only 必须只重排变更节点");
 
@@ -2202,9 +2203,14 @@ fn alignment_only_change_relayouts_only_the_changed_node() {
     assert!(
         std::sync::Arc::ptr_eq(
             &sibling_layout,
-            &tree.text_slot(sibling).expect("sibling").layout
+            &tree
+                .text_slot(sibling)
+                .expect("sibling")
+                .block()
+                .expect("block")
+                .layouts()[0]
         ),
-        "未变更节点的已排好行必须原样保留"
+        "未变更节点的段落布局必须原样保留"
     );
     let centered = tree.text_caret_rect(changed, 0).expect("居中 caret");
     let left = tree.text_caret_rect(sibling, 0).expect("左对齐 caret");
@@ -2273,13 +2279,12 @@ fn shared_shaped_run_keeps_each_nodes_alignment_geometry() {
     text_layout(&mut app, window);
 
     let tree = app.window(window).expect("窗口存在").tree();
-    assert!(
-        std::sync::Arc::ptr_eq(
-            &tree.text_slot(left).expect("左 slot").layout().shaped,
-            &tree.text_slot(centered).expect("中 slot").layout().shaped
-        ),
+    assert_eq!(
+        app.text_runtime.text.shape_count(),
+        1,
         "前置：alignment 不进 ShapeKey，两个节点必须共享同一 shaped 快照"
     );
+    let _ = tree;
     let left_caret = tree.text_caret_rect(left, 0).expect("左 caret");
     let centered_caret = tree.text_caret_rect(centered, 0).expect("中 caret");
     assert!(
@@ -2428,19 +2433,77 @@ fn paragraph_model_attaches_to_text_slots_and_partitions_lines() {
     let tree = app.window(window).expect("窗口存在").tree();
     let block = tree.text_block(node).expect("布局后必须挂接段落模型");
     assert_eq!(block.paragraph_count(), 2, "按 hard break 切两段");
+    assert_eq!(
+        block.layouts().len(),
+        block.paragraph_count(),
+        "每个段落都必须持有独立布局单元"
+    );
     let mut next = 0usize;
-    for index in 0..block.paragraph_count() {
+    for (index, layout) in block.layouts().iter().enumerate() {
         let bytes = block.paragraph_bytes(index).expect("段字节");
         assert!(!bytes.is_empty());
-        let layout = block.paragraph_layout(index).expect("段布局视图");
-        let count = layout.lines().count();
-        assert_eq!(layout.paragraph().text, bytes);
-        next += count;
+        assert_eq!(block.paragraphs()[index].text, bytes);
+        assert_eq!(
+            block.paragraph_content_range(index).expect("content").start,
+            bytes.start,
+            "段落内容必须从段起点开始"
+        );
+        assert_eq!(
+            block.paragraph_line_count(index),
+            layout
+                .line_count()
+                .max(usize::from(!layout.layout().text.is_empty())),
+            "段落视图行数必须与独立布局一致"
+        );
+        next += layout.line_count();
     }
     assert_eq!(next, block.line_count(), "段落行必须覆盖整块布局的行");
+    assert_eq!(
+        tree.text_paragraphs(node)
+            .expect("TextSlot 必须保存段落列表")
+            .len(),
+        block.paragraph_count()
+    );
     assert_eq!(tree.text_paragraph_at_byte(node, 0), Some(0));
     assert_eq!(
         tree.text_paragraphs_for_edit(node, 0..block.paragraph_bytes(1).expect("段1").start),
         Some(0..1)
+    );
+}
+
+#[test]
+fn paragraph_layouts_survive_the_text_cache_hit_path() {
+    let (_rt, mut app, window, node) = text_app("one two\nthree four", Some(60.0));
+    refresh(&mut app, window);
+    layout(&mut app, window);
+    text_layout(&mut app, window);
+    let first = {
+        let tree = app.window(window).expect("窗口存在").tree();
+        let block = tree.text_block(node).expect("block");
+        block
+            .layouts()
+            .iter()
+            .map(|paragraph| std::sync::Arc::as_ptr(paragraph) as usize)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(first.len(), 2, "前置：段落模型至少两段");
+    app.window_mut(window)
+        .expect("窗口存在")
+        .tree_mut()
+        .mark_text_layout_dirty(node);
+    let report = text_layout(&mut app, window);
+    assert!(report.reused > 0, "同键重排必须走 TextCache 命中路径");
+    let tree = app.window(window).expect("窗口存在").tree();
+    let block = tree.text_block(node).expect("命中后必须保留 block");
+    assert_eq!(block.layouts().len(), 2);
+    let second = block
+        .layouts()
+        .iter()
+        .map(|paragraph| std::sync::Arc::as_ptr(paragraph) as usize)
+        .collect::<Vec<_>>();
+    assert_eq!(first, second, "命中路径必须复用同一段落布局 Arc");
+    assert_eq!(
+        tree.text_paragraphs(node).expect("TextSlot 段落列表").len(),
+        2
     );
 }

@@ -4420,7 +4420,9 @@ fn dm1_08_a_repeated_content_epoch_skips_the_upload_on_a_reused_slot() {
     payload.set_content_epoch(7);
     let mut reference: Option<Vec<u8>> = None;
     for index in 1..=4u32 {
-        let (image, _stats) = dm1_08_submit(&mut renderer, index, &payload);
+        let (image, stats) = dm1_08_submit(&mut renderer, index, &payload);
+        #[cfg(not(feature = "perf-probe"))]
+        let _ = stats;
         match &reference {
             None => reference = Some(image.rgba8),
             Some(first) => assert_eq!(
@@ -4435,7 +4437,7 @@ fn dm1_08_a_repeated_content_epoch_skips_the_upload_on_a_reused_slot() {
             );
             #[cfg(feature = "perf-probe")]
             assert_eq!(
-                _stats.instance_bytes_uploaded, 0,
+                stats.instance_bytes_uploaded, 0,
                 "同 epoch 跳过帧的实例上传字节必须为 0"
             );
         }

@@ -641,9 +641,8 @@ fn resolved_canvas(
 }
 
 struct TextPaintSnapshot {
-    layout: std::sync::Arc<crate::text::shape::GlyphLayout>,
+    block: std::sync::Arc<crate::text::block::TextBlock>,
     style: std::sync::Arc<crate::text::ResolvedTextStyle>,
-    runs: SmallVec<[crate::text::RunHeader; 1]>,
     generation: u32,
     color_generation: u32,
 }
@@ -651,9 +650,8 @@ struct TextPaintSnapshot {
 fn text_paint_snapshot(tree: &NodeTree, node: NodeId) -> Option<TextPaintSnapshot> {
     let slot = tree.text_slot(node)?;
     Some(TextPaintSnapshot {
-        layout: std::sync::Arc::clone(&slot.layout),
-        style: std::sync::Arc::clone(&slot.explicit_style),
-        runs: slot.runs().iter().cloned().collect(),
+        block: std::sync::Arc::clone(slot.block()?),
+        style: slot.explicit_style.clone(),
         generation: slot.generation(),
         color_generation: slot.color_generation(),
     })
@@ -3530,22 +3528,15 @@ struct EditDecorations {
 fn text_decorations(tree: &NodeTree, node: NodeId) -> Option<EditDecorations> {
     let editable = tree.editable(node)?;
     let slot = tree.text_slot(node)?;
-    let shaped = slot.layout().shaped();
-    if shaped.text() != editable.display_text() {
+    let block = slot.block()?;
+    if block.text() != editable.display_text() {
         return None;
     }
-    let width = tree.text_layout_width(node)?;
-    let alignment = slot.explicit_style().alignment;
     let selection = editable.selection();
     let selection_rects = if selection.is_collapsed() {
         Vec::new()
     } else {
-        shaped.selection_rects(
-            width,
-            alignment,
-            selection.range().start,
-            selection.range().end,
-        )
+        block.selection_rects(selection.range().start, selection.range().end)
     };
     let caret = (editable.focused() && editable.caret_visible())
         .then(|| tree.text_caret_rect(node, selection.focus().byte).ok())
@@ -3555,9 +3546,7 @@ fn text_decorations(tree: &NodeTree, node: NodeId) -> Option<EditDecorations> {
         let font_size = slot.explicit_style().size;
         for (index, range) in ranges.iter().enumerate() {
             let thickness = if index % 2 == 0 { px(1.0) } else { px(1.5) };
-            underlines.extend(shaped.composition_underline_rects(
-                width,
-                alignment,
+            underlines.extend(block.composition_underline_rects(
                 range.clone(),
                 font_size,
                 thickness,
@@ -4057,30 +4046,7 @@ impl PrimitiveEmitter {
             self.bounds.origin.x + self.content_offset.x,
             self.bounds.origin.y + self.content_offset.y,
         );
-        let layout = &snapshot.layout;
         let style = &snapshot.style;
-        for line in &layout.lines {
-            let mut backgrounds = line.background_quads(style);
-            if line.clipped {
-                crate::text::shape::truncate_line_rects(
-                    &mut backgrounds,
-                    line.offset,
-                    line.advance,
-                );
-            }
-            for background in backgrounds
-                .iter()
-                .filter(|background| background.is_visible())
-            {
-                self.emit_solid_quad(
-                    context,
-                    background.rect.translate(origin),
-                    background.corner_radius,
-                    background.color,
-                    opacity,
-                );
-            }
-        }
         let decorations = text_decorations(context.tree, self.node);
         if let Some(decorations) = &decorations {
             for rect in &decorations.selection {
@@ -4104,75 +4070,131 @@ impl PrimitiveEmitter {
                     .collect()
             })
             .unwrap_or_default();
-        let mut runs = snapshot.runs.iter();
         let mut runs_consumed = 0usize;
-        for line in &layout.lines {
-            for item in &line.items {
-                match item {
-                    crate::text::shape::LayoutItem::GlyphRun(_) => {
-                        let Some(header) = runs.next() else {
-                            break;
-                        };
-                        runs_consumed += 1;
-                        let glyphs = glyph_run_glyphs(
-                            &header.quads,
-                            header.has_blank(),
-                            context.scale,
-                            snapshot.generation,
-                            snapshot.color_generation,
-                            origin,
-                        );
-                        if glyphs.is_empty() {
-                            continue;
+        let mut runs_total = 0usize;
+        let mut runs_mismatch = false;
+        if let Some((layout, runs)) = snapshot.block.whole_painted() {
+            runs_total = runs.len();
+            for line in &layout.lines {
+                let mut backgrounds = line.background_quads(style);
+                if line.clipped {
+                    crate::text::shape::truncate_line_rects(
+                        &mut backgrounds,
+                        line.offset,
+                        line.advance,
+                    );
+                }
+                for background in backgrounds
+                    .iter()
+                    .filter(|background| background.is_visible())
+                {
+                    self.emit_solid_quad(
+                        context,
+                        background.rect.translate(origin),
+                        background.corner_radius,
+                        background.color,
+                        opacity,
+                    );
+                }
+            }
+            let mut runs = runs.iter();
+            for line in &layout.lines {
+                for item in &line.items {
+                    match item {
+                        crate::text::shape::LayoutItem::GlyphRun(_) => {
+                            let Some(header) = runs.next() else {
+                                runs_mismatch = true;
+                                break;
+                            };
+                            runs_consumed += 1;
+                            self.emit_text_glyph_run(
+                                context, &snapshot, style, header, origin, opacity,
+                            );
                         }
-                        let mut glyph_bounds = LogicalRect::default();
-                        for glyph in &glyphs {
-                            glyph_bounds = glyph_bounds
-                                .union(LogicalRect::from_origin_size(glyph.position, glyph.size));
+                        crate::text::shape::LayoutItem::InlineBox(inline) => {
+                            self.emit_text_inline_box(
+                                context,
+                                &inline_paints,
+                                inline,
+                                origin,
+                                opacity,
+                            );
                         }
-                        let color = header
-                            .color
-                            .or(style.explicit_color)
-                            .or(self.foreground)
-                            .unwrap_or(Color::BLACK)
-                            .with_opacity(opacity);
-                        if color.is_transparent() {
-                            continue;
-                        }
-                        self.push(context, Primitive::GlyphRun(GlyphRun { color, glyphs }));
-                        self.push_damage(context, glyph_bounds, physical_px(0.0));
                     }
-                    crate::text::shape::LayoutItem::InlineBox(inline) => {
-                        let paint = inline_paints
-                            .iter()
-                            .find(|(id, _)| *id == inline.id)
-                            .and_then(|(_, paint)| *paint);
-                        self.emit_inline_box(
+                }
+                self.emit_text_decorations_line(context, style, line, origin, opacity);
+            }
+        } else {
+            for (paragraph_index, paragraph) in snapshot.block.paragraphs().iter().enumerate() {
+                let local = snapshot.block.layouts()[paragraph_index].layout();
+                let paragraph_origin = LogicalPoint::new(origin.x, origin.y + paragraph.top);
+                let paint = snapshot.block.paint(paragraph_index);
+                runs_total += paint.map_or(0, |paint| paint.runs.len());
+                for line in &local.lines {
+                    let mut backgrounds = line.background_quads(style);
+                    if line.clipped {
+                        crate::text::shape::truncate_line_rects(
+                            &mut backgrounds,
+                            line.offset,
+                            line.advance,
+                        );
+                    }
+                    for background in backgrounds
+                        .iter()
+                        .filter(|background| background.is_visible())
+                    {
+                        self.emit_solid_quad(
                             context,
-                            inline.rect,
-                            inline.id,
-                            paint,
-                            origin,
+                            background.rect.translate(paragraph_origin),
+                            background.corner_radius,
+                            background.color,
                             opacity,
                         );
                     }
                 }
-            }
-            let mut decorations = line.decoration_quads(style, self.foreground);
-            if line.clipped {
-                crate::text::shape::clamp_line_rects(&mut decorations, line.offset, line.advance);
-            }
-            for decoration in decorations {
-                self.emit_solid_quad(
-                    context,
-                    decoration.rect.translate(origin),
-                    decoration.corner_radius,
-                    decoration.color,
-                    opacity,
-                );
+                let mut runs = paint.map(|paint| paint.runs.iter()).into_iter().flatten();
+                for line in &local.lines {
+                    for item in &line.items {
+                        match item {
+                            crate::text::shape::LayoutItem::GlyphRun(_) => {
+                                let Some(header) = runs.next() else {
+                                    runs_mismatch = true;
+                                    break;
+                                };
+                                runs_consumed += 1;
+                                self.emit_text_glyph_run(
+                                    context,
+                                    &snapshot,
+                                    style,
+                                    header,
+                                    paragraph_origin,
+                                    opacity,
+                                );
+                            }
+                            crate::text::shape::LayoutItem::InlineBox(inline) => {
+                                self.emit_text_inline_box(
+                                    context,
+                                    &inline_paints,
+                                    inline,
+                                    paragraph_origin,
+                                    opacity,
+                                );
+                            }
+                        }
+                    }
+                    self.emit_text_decorations_line(
+                        context,
+                        style,
+                        line,
+                        paragraph_origin,
+                        opacity,
+                    );
+                }
             }
         }
-        if runs_consumed != snapshot.runs.len() && !context.stale_text.contains(&self.node) {
+        if (runs_mismatch || runs_consumed != runs_total)
+            && !context.stale_text.contains(&self.node)
+        {
             context.stale_text.push(self.node);
         }
         if let Some(decorations) = decorations {
@@ -4205,6 +4227,82 @@ impl PrimitiveEmitter {
                     opacity,
                 );
             }
+        }
+    }
+
+    fn emit_text_glyph_run(
+        &mut self,
+        context: &mut PaintContext<'_>,
+        snapshot: &TextPaintSnapshot,
+        style: &crate::text::ResolvedTextStyle,
+        header: &crate::text::RunHeader,
+        origin: LogicalPoint,
+        opacity: f32,
+    ) {
+        let glyphs = glyph_run_glyphs(
+            &header.quads,
+            header.has_blank(),
+            context.scale,
+            snapshot.generation,
+            snapshot.color_generation,
+            origin,
+        );
+        if glyphs.is_empty() {
+            return;
+        }
+        let mut glyph_bounds = LogicalRect::default();
+        for glyph in &glyphs {
+            glyph_bounds =
+                glyph_bounds.union(LogicalRect::from_origin_size(glyph.position, glyph.size));
+        }
+        let color = header
+            .color
+            .or(style.explicit_color)
+            .or(self.foreground)
+            .unwrap_or(Color::BLACK)
+            .with_opacity(opacity);
+        if color.is_transparent() {
+            return;
+        }
+        self.push(context, Primitive::GlyphRun(GlyphRun { color, glyphs }));
+        self.push_damage(context, glyph_bounds, physical_px(0.0));
+    }
+
+    fn emit_text_inline_box(
+        &mut self,
+        context: &mut PaintContext<'_>,
+        inline_paints: &SmallVec<[(u64, Option<InlineBoxPaint>); 4]>,
+        inline: &crate::text::ShapedInlineBox,
+        origin: LogicalPoint,
+        opacity: f32,
+    ) {
+        let paint = inline_paints
+            .iter()
+            .find(|(id, _)| *id == inline.id)
+            .and_then(|(_, paint)| *paint);
+        self.emit_inline_box(context, inline.rect, inline.id, paint, origin, opacity);
+    }
+
+    fn emit_text_decorations_line(
+        &mut self,
+        context: &mut PaintContext<'_>,
+        style: &crate::text::ResolvedTextStyle,
+        line: &crate::text::shape::LayoutLine,
+        origin: LogicalPoint,
+        opacity: f32,
+    ) {
+        let mut decorations = line.decoration_quads(style, self.foreground);
+        if line.clipped {
+            crate::text::shape::clamp_line_rects(&mut decorations, line.offset, line.advance);
+        }
+        for decoration in decorations {
+            self.emit_solid_quad(
+                context,
+                decoration.rect.translate(origin),
+                decoration.corner_radius,
+                decoration.color,
+                opacity,
+            );
         }
     }
 

@@ -16,6 +16,12 @@ macro_rules! probe_methods {
             self.run_frame_hook();
         }
 
+        #[cfg(all(test, feature = "test-support"))]
+        #[must_use]
+        pub fn text_shape_count(&self) -> u32 {
+            self.text_runtime.text.shape_count()
+        }
+
         #[cfg(feature = "perf-probe")]
         pub fn set_a11y_capture_for_probe(&mut self, window: crate::window::WindowId, on: bool) {
             a11y::set_a11y_capture(self, window, on);
