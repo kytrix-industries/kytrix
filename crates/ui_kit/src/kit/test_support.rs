@@ -192,11 +192,6 @@ pub fn a11y_of(snapshot: &A11yTreeSnapshot, node: NodeId) -> &A11yNode {
         .unwrap_or_else(|| panic!("a11y 快照里没有引擎节点 {node:?}（需要全树快照）"))
 }
 
-#[must_use]
-pub fn a11y_id(snapshot: &A11yTreeSnapshot, node: NodeId) -> A11yNodeId {
-    a11y_of(snapshot, node).id
-}
-
 pub fn assert_single_parent_per_node(snapshot: &A11yTreeSnapshot) {
     let mut by_id: ahash::HashMap<A11yNodeId, &A11yNode> = ahash::HashMap::default();
     for node in snapshot.nodes() {

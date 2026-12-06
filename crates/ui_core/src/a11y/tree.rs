@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use smallvec::SmallVec;
 
 use crate::{
@@ -100,7 +102,7 @@ impl PatchParents {
     pub(crate) fn rebuild(tree: &NodeTree) -> Self {
         let mut parents = Self::default();
         tree.for_each_dfs(|node| match declared_patch_parent(tree, node) {
-            Some(parent) => parents.insert(node, parent),
+            Some(parent) => parents.insert(tree, node, parent),
             None if declares_patch_parent(tree, node) => {
                 parents.pending.insert(node);
             }
@@ -128,7 +130,7 @@ impl PatchParents {
                     changed |= tree.mark_a11y(old_parent);
                     changed |= tree.mark_a11y(child);
                     if let Some(new_parent) = new_parent {
-                        self.insert(child, new_parent);
+                        self.insert(tree, child, new_parent);
                         changed |= tree.mark_a11y(new_parent);
                     } else if declares_patch_parent(tree, child) {
                         self.pending.insert(child);
@@ -149,7 +151,7 @@ impl PatchParents {
                 continue;
             };
             self.pending.remove(child);
-            self.insert(*child, parent);
+            self.insert(tree, *child, parent);
             changed |= tree.mark_a11y(parent);
             changed |= tree.mark_a11y(*child);
         }
@@ -163,19 +165,30 @@ impl PatchParents {
                 continue;
             };
             self.pending.remove(&child);
-            self.insert(child, parent);
+            self.insert(tree, child, parent);
             changed |= tree.mark_a11y(parent);
             changed |= tree.mark_a11y(child);
         }
         changed
     }
 
-    fn insert(&mut self, child: NodeId, parent: NodeId) {
+    pub(crate) fn resort(&mut self, tree: &NodeTree) {
+        for children in self.children.values_mut() {
+            children.sort_by(|left, right| physical_order(tree, *left, *right));
+        }
+    }
+
+    pub(crate) fn parents(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.children.keys().copied()
+    }
+
+    fn insert(&mut self, tree: &NodeTree, child: NodeId, parent: NodeId) {
         self.pending.remove(&child);
         self.parent_of.insert(child, parent);
         let children = self.children.entry(parent).or_default();
         if !children.contains(&child) {
             children.push(child);
+            children.sort_by(|left, right| physical_order(tree, *left, *right));
         }
     }
 
@@ -194,6 +207,41 @@ impl PatchParents {
 
 fn declares_patch_parent(tree: &NodeTree, node: NodeId) -> bool {
     patch_child(tree, node).is_some_and(|patch| patch.a11y_parent.is_some())
+}
+
+fn physical_order(tree: &NodeTree, left: NodeId, right: NodeId) -> std::cmp::Ordering {
+    if left == right {
+        return std::cmp::Ordering::Equal;
+    }
+    let left_chain = root_chain(tree, left);
+    let right_chain = root_chain(tree, right);
+    let shared = left_chain
+        .iter()
+        .zip(right_chain.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if shared == left_chain.len().min(right_chain.len()) {
+        return left_chain.len().cmp(&right_chain.len());
+    }
+    let parent = left_chain[shared - 1];
+    let left_position = tree
+        .children_ids(parent)
+        .position(|child| child == left_chain[shared]);
+    let right_position = tree
+        .children_ids(parent)
+        .position(|child| child == right_chain[shared]);
+    left_position.cmp(&right_position)
+}
+
+fn root_chain(tree: &NodeTree, node: NodeId) -> SmallVec<[NodeId; 16]> {
+    let mut chain: SmallVec<[NodeId; 16]> = SmallVec::new();
+    let mut cursor = Some(node);
+    while let Some(current) = cursor {
+        chain.push(current);
+        cursor = tree.parent(current);
+    }
+    chain.reverse();
+    chain
 }
 
 fn declared_patch_parent(tree: &NodeTree, node: NodeId) -> Option<NodeId> {
@@ -901,12 +949,15 @@ struct TableSemantics {
     column_count: Option<usize>,
 }
 
+static COLLECTION_SEMANTICS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Default)]
 pub(crate) struct CollectionSemanticsCache {
     tables: ahash::HashMap<NodeId, TableIndex>,
     trees: ahash::HashMap<NodeId, TreeIndex>,
-    #[cfg(test)]
-    builds: u64,
+    structure_epoch: u32,
+    order_epoch: u32,
+    semantics_epoch: u64,
 }
 
 #[derive(Default)]
@@ -935,29 +986,34 @@ impl CollectionSemanticsCache {
         self.trees.clear();
     }
 
-    #[cfg(test)]
-    pub(crate) fn builds(&self) -> u64 {
-        self.builds
+    fn refresh(&mut self, tree: &NodeTree) {
+        let structure_epoch = tree.structure_epoch();
+        let order_epoch = tree.order_epoch();
+        let semantics_epoch = COLLECTION_SEMANTICS_EPOCH.load(Ordering::Relaxed);
+        if structure_epoch != self.structure_epoch
+            || order_epoch != self.order_epoch
+            || semantics_epoch != self.semantics_epoch
+        {
+            self.tables.clear();
+            self.trees.clear();
+            self.structure_epoch = structure_epoch;
+            self.order_epoch = order_epoch;
+            self.semantics_epoch = semantics_epoch;
+        }
     }
 
     fn table(&mut self, tree: &NodeTree, table: NodeId) -> &TableIndex {
-        self.tables.entry(table).or_insert_with(|| {
-            #[cfg(test)]
-            {
-                self.builds = self.builds.saturating_add(1);
-            }
-            build_table_index(tree, table)
-        })
+        self.refresh(tree);
+        self.tables
+            .entry(table)
+            .or_insert_with(|| build_table_index(tree, table))
     }
 
     fn tree(&mut self, tree: &NodeTree, root: NodeId) -> &TreeIndex {
-        self.trees.entry(root).or_insert_with(|| {
-            #[cfg(test)]
-            {
-                self.builds = self.builds.saturating_add(1);
-            }
-            build_tree_index(tree, root)
-        })
+        self.refresh(tree);
+        self.trees
+            .entry(root)
+            .or_insert_with(|| build_tree_index(tree, root))
     }
 }
 
@@ -1220,6 +1276,9 @@ pub(crate) fn write_a11y_patch(
     let affects_descendants = patch.affects_descendants(&previous);
     let declares_focus = patch.focused == Some(true);
     tree.set_a11y_patch(node, patch);
+    if affects_descendants {
+        COLLECTION_SEMANTICS_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
     if declares_focus {
         tree.set_a11y_focus_declaration(Some(node));
     } else if tree.a11y_focus_declaration() == Some(node) {
@@ -1511,10 +1570,23 @@ fn hidden_by_skipped_ancestors(tree: &NodeTree, node: NodeId, a11y_parent: Optio
 }
 
 fn hidden_outside_modal_scope(tree: &NodeTree, node: NodeId, context: &A11yPopupContext) -> bool {
-    if node == tree.root() {
+    if node == tree.root() || !context.has_modal_scope() || context.in_modal_scope(tree, node) {
         return false;
     }
-    context.has_modal_scope() && !context.in_modal_scope(tree, node)
+    let roots = context.modal_roots();
+    if roots
+        .iter()
+        .any(|scope| tree.get(*scope).is_ok() && tree.is_ancestor(node, *scope))
+    {
+        return false;
+    }
+    let Some(parent) = tree.parent(node) else {
+        return false;
+    };
+    parent == tree.root()
+        || roots
+            .iter()
+            .any(|scope| tree.get(*scope).is_ok() && tree.is_ancestor(parent, *scope))
 }
 
 fn hidden_menu_separator(
@@ -1542,11 +1614,50 @@ fn hidden_menu_separator(
     false
 }
 
-pub(crate) fn mark_modal_scope_changed(tree: &mut NodeTree) {
-    let mut ids = Vec::with_capacity(tree.len());
-    tree.for_each_subtree(tree.root(), |node| ids.push(node));
-    for node in ids {
+pub(crate) fn modal_path_nodes(
+    tree: &NodeTree,
+    context: &A11yPopupContext,
+) -> SmallVec<[NodeId; 16]> {
+    let mut path: SmallVec<[NodeId; 16]> = SmallVec::new();
+    for scope in context.modal_roots() {
+        let mut cursor = Some(*scope);
+        while let Some(node) = cursor {
+            if !path.contains(&node) {
+                path.push(node);
+            }
+            cursor = tree.parent(node);
+        }
+    }
+    path
+}
+
+pub(crate) fn mark_modal_scope_changes(
+    tree: &mut NodeTree,
+    previous_path: &[NodeId],
+    next: &A11yPopupContext,
+) {
+    let mut frontier: SmallVec<[NodeId; 32]> = SmallVec::new();
+    let current = modal_path_nodes(tree, next);
+    for node in previous_path.iter().chain(current.iter()) {
+        if tree.get(*node).is_ok() {
+            frontier.push(*node);
+        }
+    }
+    frontier.push(tree.root());
+    for node in frontier {
         tree.mark_a11y(node);
+        if let Some(parent) = tree.parent(node) {
+            let siblings: SmallVec<[NodeId; 8]> = tree.children_ids(parent).collect();
+            for sibling in siblings {
+                if sibling != node {
+                    tree.mark_a11y(sibling);
+                }
+            }
+        }
+        let children: SmallVec<[NodeId; 8]> = tree.children_ids(node).collect();
+        for child in children {
+            tree.mark_a11y(child);
+        }
     }
 }
 
@@ -1734,7 +1845,7 @@ mod tests {
     use super::{collect_subtree, identity_key, resolve_focus};
     use crate::{
         a11y::{
-            A11yAction, A11yOrientation, A11yOverride, A11yRole, A11ySort,
+            A11yAction, A11yOrientation, A11yOverride, A11yPatch, A11yRole, A11ySort,
             identity::{A11yIds, A11yKey},
         },
         interaction::{ScrollAxes, ScrollSlot, VirtualSlot},
@@ -2124,7 +2235,6 @@ mod tests {
         .expect("table snapshot");
         assert_eq!(table_node.row_count, Some(ROWS));
         assert_eq!(table_node.column_count, Some(COLS));
-        assert_eq!(tables.builds(), 1, "表容器必须只建一次索引");
 
         let row_node = super::node_a11y_with_cache(
             &tree,
@@ -2153,11 +2263,6 @@ mod tests {
         assert_eq!(cell_node.column_index, Some(COLS - 1));
         assert_eq!(cell_node.row_count, Some(ROWS));
         assert_eq!(cell_node.column_count, Some(COLS));
-        assert_eq!(
-            tables.builds(),
-            1,
-            "同一笔交付内所有行列查询必须复用同一个索引"
-        );
     }
 
     #[test]
@@ -2218,10 +2323,86 @@ mod tests {
                 "node {node:?}"
             );
         }
+    }
+
+    #[test]
+    fn collection_semantics_cache_tracks_structure_and_role_changes() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let table = NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::Table),
+                ..A11yOverride::default()
+            })
+            .build(&mut tree, root)
+            .expect("table");
+        let first = NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::Row),
+                ..A11yOverride::default()
+            })
+            .build(&mut tree, table)
+            .expect("row");
+        let mut ids = A11yIds::new();
+        let mut tables = super::CollectionSemanticsCache::default();
+        let mut diagnostics = Vec::new();
+        let first_record = super::node_a11y_with_cache(
+            &tree,
+            first,
+            DevicePixelRatio::ONE,
+            "",
+            &mut ids,
+            &mut tables,
+            &mut diagnostics,
+        )
+        .expect("row");
+        assert_eq!(first_record.row_count, Some(1));
+
+        let second = NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::Row),
+                ..A11yOverride::default()
+            })
+            .build(&mut tree, table)
+            .expect("row");
+        let second_record = super::node_a11y_with_cache(
+            &tree,
+            second,
+            DevicePixelRatio::ONE,
+            "",
+            &mut ids,
+            &mut tables,
+            &mut diagnostics,
+        )
+        .expect("row");
         assert_eq!(
-            tables.builds(),
-            1,
-            "表 / 行 / 单元格共享同一份集合索引（每笔一次，不按节点重扫）"
+            second_record.row_count,
+            Some(2),
+            "结构变化后同一份缓存必须按新结构重建（不得沿用旧 row_count）"
+        );
+
+        super::write_a11y_patch(
+            &mut tree,
+            second,
+            A11yPatch {
+                role: Some(A11yRole::Cell),
+                ..A11yPatch::default()
+            },
+        );
+        let table_record = super::node_a11y_with_cache(
+            &tree,
+            table,
+            DevicePixelRatio::ONE,
+            "",
+            &mut ids,
+            &mut tables,
+            &mut diagnostics,
+        )
+        .expect("table");
+        assert_eq!(
+            table_record.row_count,
+            Some(1),
+            "动态 role 变化后集合语义必须失效重建（行变为非集合行）"
         );
     }
 

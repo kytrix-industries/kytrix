@@ -1055,7 +1055,7 @@ mod ui_tests {
     use super::{Tree, TreeItem, TreeOptions};
     use crate::{
         kit::test_support::{
-            A11yUpdates, a11y_id, a11y_of, assert_single_parent_per_node, frame_a11y, full_a11y,
+            A11yUpdates, a11y_of, assert_single_parent_per_node, frame_a11y, full_a11y,
         },
         theme::{appearance::Appearance, handle::ThemeHandle, resolved::Theme, role::Role},
     };
@@ -1624,7 +1624,7 @@ mod ui_tests {
         settle(&mut harness);
         let snapshot = full_a11y(&mut harness.app);
         assert_single_parent_per_node(&snapshot);
-        let outer_id = a11y_id(&snapshot, outer);
+        let outer_id = a11y_of(&snapshot, outer).id;
         let row0 = harness
             .tree
             .list()

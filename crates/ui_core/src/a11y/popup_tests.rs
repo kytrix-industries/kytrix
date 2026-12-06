@@ -17,8 +17,8 @@ use crate::{
     node::{builder::NodeBuilder, id::NodeId},
     popup::{
         Anchor, DismissOutcome, DismissReason, FocusPolicy, HasPopup, InitialFocus, PlacementSpec,
-        PopupA11y, PopupDismiss, PopupId, PopupSnapshotEntry, PopupSpec, PopupState, PopupTier,
-        RestoreFocus, ScrimSpec,
+        PopupA11y, PopupClose, PopupDismiss, PopupId, PopupSnapshotEntry, PopupSpec, PopupState,
+        PopupTier, RestoreFocus, ScrimSpec,
     },
     test_support::{
         a11y::{assert_no_hidden_ancestors, assert_relations_resolve},
@@ -1934,4 +1934,224 @@ fn the_active_descendant_of_the_focus_record_is_projected() {
         None,
         "清除 active descendant 后 a11y 不得残留"
     );
+}
+
+#[test]
+fn popup_semantics_matrix_covers_auto_manual_and_modal_close_policies() {
+    struct Case {
+        tier: PopupTier,
+        close: PopupClose,
+        focus: FocusPolicy,
+        role: A11yRole,
+        has_popup: HasPopup,
+        modal: bool,
+        dismiss_reason: DismissReason,
+    }
+
+    let cases = [
+        Case {
+            tier: PopupTier::Auto,
+            close: PopupClose::Auto,
+            focus: FocusPolicy::Take {
+                restore: RestoreFocus::Opener,
+            },
+            role: A11yRole::Menu,
+            has_popup: HasPopup::Menu,
+            modal: false,
+            dismiss_reason: DismissReason::Escape,
+        },
+        Case {
+            tier: PopupTier::Auto,
+            close: PopupClose::Manual,
+            focus: FocusPolicy::Take {
+                restore: RestoreFocus::Opener,
+            },
+            role: A11yRole::ListBox,
+            has_popup: HasPopup::ListBox,
+            modal: false,
+            dismiss_reason: DismissReason::Programmatic,
+        },
+        Case {
+            tier: PopupTier::Modal,
+            close: PopupClose::Modal { dismissible: true },
+            focus: FocusPolicy::Trap {
+                restore: RestoreFocus::Opener,
+                initial: InitialFocus::Container,
+            },
+            role: A11yRole::Dialog,
+            has_popup: HasPopup::Dialog,
+            modal: true,
+            dismiss_reason: DismissReason::Escape,
+        },
+    ];
+    let ak_has_popup = |popup: HasPopup| match popup {
+        HasPopup::Menu => accesskit::HasPopup::Menu,
+        HasPopup::ListBox => accesskit::HasPopup::Listbox,
+        HasPopup::Tree => accesskit::HasPopup::Tree,
+        HasPopup::Grid => accesskit::HasPopup::Grid,
+        HasPopup::Dialog => accesskit::HasPopup::Dialog,
+    };
+
+    for case in cases {
+        let mut app = TestApp::new();
+        app.enable_a11y_capture();
+        let window = window(&app);
+        let root = app.app().window(window).expect("window").tree().root();
+        let trigger = NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::Button),
+                label: Some(SmolStr::new_static("打开")),
+                ..A11yOverride::default()
+            })
+            .focus(FocusBehavior::Tab)
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                root,
+            )
+            .expect("trigger");
+        let background = mount(app.app_mut(), window, root, A11yRole::Button, "背景");
+        let _ = app.app_mut().set_focus(window, Some(trigger));
+        let _ = app.drain().expect("focus frame");
+        let mut popup_spec = spec(trigger, case.role, "弹层");
+        popup_spec.tier = case.tier;
+        popup_spec.close = case.close;
+        popup_spec.focus = case.focus;
+        popup_spec.a11y.has_popup = Some(case.has_popup);
+        if case.modal {
+            popup_spec.scrim = Some(ScrimSpec {
+                density: 0.4,
+                ..ScrimSpec::default()
+            });
+        }
+        let popup = app
+            .app_mut()
+            .open_popup(window, popup_spec, |_app, _window, _content| Ok(()), None)
+            .expect("popup");
+        let popup_node = popup_node(&app, popup);
+        app.advance(Duration::from_millis(120));
+        let _ = app.drain().expect("open frame");
+        let snapshot = app.a11y().expect("open delivery").clone();
+        let update = app.a11y_update().expect("open update").clone();
+        app.assert_a11y_contract();
+        let trigger_record = snapshot.node_for(trigger).expect("trigger delivered");
+        assert_eq!(
+            trigger_record.has_popup,
+            Some(case.has_popup),
+            "tier {:?} 的 haspopup",
+            case.tier
+        );
+        if case.modal {
+            assert!(
+                trigger_record.hidden,
+                "modal 打开时 opener 位于 modal scope 之外必须 hidden"
+            );
+        } else {
+            assert_eq!(
+                trigger_record.expanded,
+                Some(true),
+                "tier {:?} 展开态必须与打开同步",
+                case.tier
+            );
+        }
+        if case.modal {
+            assert_eq!(
+                trigger_record.controls.as_slice(),
+                &[a11y_id(&snapshot, popup_node)],
+                "modal 弹层 opener 的 controls 必须指向弹层（logical parent 为 root，不撞 Owned 过滤）"
+            );
+        } else {
+            assert!(
+                trigger_record.controls.is_empty(),
+                "非 modal 弹层的 logical parent 是 opener 自身，controls 不得重复声明为子关系"
+            );
+        }
+        let popup_record = snapshot.node_for(popup_node).expect("popup delivered");
+        assert_eq!(
+            popup_record.role, case.role,
+            "tier {:?} 的弹层角色",
+            case.tier
+        );
+        assert!(!popup_record.hidden, "弹层打开期间不得 hidden");
+        assert_eq!(
+            popup_record.modal, case.modal,
+            "aria-modal 只随 FocusPolicy::Trap 派生（tier {:?}）",
+            case.tier
+        );
+        if case.modal {
+            assert!(
+                snapshot
+                    .node_for(background)
+                    .expect("modal 背景边界节点必须随增量重发")
+                    .hidden,
+                "modal 打开只隐藏背景边界（tier {:?}）",
+                case.tier
+            );
+        } else {
+            assert!(
+                snapshot.node_for(background).is_none(),
+                "非 modal 打开不得重发未变化的背景（tier {:?}）",
+                case.tier
+            );
+        }
+        let trigger_id = trigger_record.id;
+        let ak = accesskit_node(&update, trigger_id);
+        assert_eq!(ak.has_popup(), Some(ak_has_popup(case.has_popup)));
+        if case.modal {
+            assert_eq!(ak.is_expanded(), None, "hidden opener 不得携带展开态");
+        } else {
+            assert_eq!(ak.is_expanded(), Some(true));
+        }
+        assert_eq!(
+            accesskit_node(&update, popup_record.id).is_modal(),
+            case.modal
+        );
+
+        app.app_mut()
+            .begin_close_popup(popup, case.dismiss_reason)
+            .expect("begin close");
+        app.advance(Duration::from_millis(120));
+        let _ = app.drain().expect("close frame");
+        let closing = app.a11y().expect("close delivery").clone();
+        app.assert_a11y_contract();
+        let closing_record = closing
+            .node_for(trigger)
+            .expect("关闭开始帧 opener 必须随增量重发");
+        assert_ne!(
+            closing_record.expanded,
+            Some(true),
+            "关闭开始同帧必须清除 expanded（tier {:?}）",
+            case.tier
+        );
+        settle_close(&mut app, popup);
+        let _ = app.drain().expect("restore frame");
+        let snapshot = full_a11y(&mut app);
+        let trigger_record = snapshot.node_for(trigger).expect("trigger after close");
+        assert_eq!(trigger_record.expanded, None, "关闭后不得残留 expanded");
+        assert_eq!(trigger_record.has_popup, None, "关闭后不得残留 haspopup");
+        assert!(
+            trigger_record.controls.is_empty(),
+            "关闭后 controls 必须清空"
+        );
+        assert!(
+            snapshot.node_for(popup_node).is_none(),
+            "关闭 settle 后弹层节点必须从 a11y 树移除（tier {:?}）",
+            case.tier
+        );
+        assert!(
+            !snapshot.node_for(background).expect("background").hidden,
+            "modal 关闭后背景必须恢复可见（tier {:?}）",
+            case.tier
+        );
+        assert_eq!(
+            snapshot.focus,
+            a11y_id(&snapshot, trigger),
+            "关闭后 a11y 焦点必须恢复到 opener（tier {:?}）",
+            case.tier
+        );
+        assert!(
+            popup_entries(&app).is_empty(),
+            "关闭 settle 后弹层栈必须清空（tier {:?}）",
+            case.tier
+        );
+    }
 }

@@ -854,6 +854,7 @@ mod tests {
             .map(|(_, node)| node)
             .expect("模态包装必须在本笔增量里");
         assert!(wrapper_ak.is_modal());
+        assert_incremental_within(update, 16);
 
         let _ = app
             .app_mut()
@@ -872,4 +873,133 @@ mod tests {
             .expect("背景恢复可见必须在增量里（对称标全树 A11Y）");
         assert!(!background_node.is_hidden(), "模态关闭后背景必须恢复可见");
     }
+}
+
+#[test]
+fn a_modal_scope_change_touches_only_the_frontier() {
+    use crate::{
+        a11y::{A11yOverride, A11yRole},
+        math::{LogicalRect, px},
+        node::builder::NodeBuilder,
+        paint::style_builder::StyleBuilder,
+        popup::{
+            Anchor, DismissReason, FocusPolicy, InitialFocus, PlacementSpec, PopupA11y,
+            PopupAnimation, PopupClose, PopupSpec, PopupTier, RestoreFocus,
+        },
+        test_support::app::TestApp,
+    };
+
+    let mut app = TestApp::new();
+    app.enable_a11y_capture();
+    let window = app.window_id();
+    let root = app.app().window(window).expect("窗口").tree().root();
+    let mut boundary = None;
+    for group in 0..60 {
+        let container = NodeBuilder::boxed()
+            .style(StyleBuilder::new().size(px(200.0), px(20.0)).build())
+            .build(
+                app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+                root,
+            )
+            .expect("container");
+        for item in 0..20 {
+            NodeBuilder::boxed()
+                .layout_override(LogicalRect::new(
+                    px(item as f32 * 10.0),
+                    px(0.0),
+                    px(10.0),
+                    px(20.0),
+                ))
+                .a11y(A11yOverride {
+                    role: Some(A11yRole::Button),
+                    label: Some(smol_str::SmolStr::new_static("背景")),
+                    ..A11yOverride::default()
+                })
+                .build(
+                    app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+                    container,
+                )
+                .expect("button");
+            if group == 0 {
+                boundary = Some(container);
+            }
+        }
+    }
+    let boundary = boundary.expect("boundary");
+    let _ = app.drain().expect("首帧");
+    app.assert_a11y_contract();
+    let tree_len = app.app().window(window).expect("窗口").tree().len();
+    assert!(tree_len > 1000, "前置条件：大树（实际 {tree_len} 节点）");
+
+    let mut spec = PopupSpec::new(
+        Anchor::WindowRect(LogicalRect::new(px(150.0), px(50.0), px(0.0), px(0.0))),
+        PlacementSpec::default(),
+    );
+    spec.tier = PopupTier::Modal;
+    spec.focus = FocusPolicy::Trap {
+        restore: RestoreFocus::Opener,
+        initial: InitialFocus::Container,
+    };
+    spec.close = PopupClose::Modal { dismissible: true };
+    spec.animation = PopupAnimation::None;
+    spec.a11y = PopupA11y {
+        role: Some(A11yRole::Dialog),
+        label: Some(smol_str::SmolStr::new_static("确认")),
+        ..PopupA11y::default()
+    };
+    let modal = app
+        .app_mut()
+        .open_popup(window, spec, |_app, _window, _content| Ok(()), None)
+        .expect("modal");
+    let _ = app.drain().expect("模态帧");
+    let open_snapshot = app.a11y().expect("打开快照").clone();
+    let update = app.a11y_update().expect("打开增量").clone();
+    app.assert_a11y_contract();
+    let open_nodes = update.nodes.len();
+    assert!(
+        open_nodes.saturating_mul(8) < tree_len,
+        "modal 打开增量必须只覆盖 frontier（路径+边界），不得全树重发：{open_nodes} vs 全树 {tree_len}"
+    );
+    let boundary_id =
+        accesskit::NodeId(open_snapshot.node_for(boundary).expect("边界记录").id.get());
+    let boundary_node = update
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == boundary_id)
+        .map(|(_, node)| node)
+        .expect("modal 外顶层边界节点必须随增量重发");
+    assert!(
+        boundary_node.is_hidden(),
+        "modal 外顶层边界节点必须 hidden（后代由 AT 继承隐藏）"
+    );
+
+    app.app_mut()
+        .begin_close_popup(modal, DismissReason::Programmatic)
+        .expect("关闭");
+    let _ = app.drain().expect("关闭帧");
+    for _ in 0..40 {
+        if app
+            .app()
+            .popup_stack(window)
+            .is_none_or(|stack| stack.entries.is_empty())
+        {
+            break;
+        }
+        app.advance(std::time::Duration::from_millis(100));
+        let _ = app.drain().expect("关闭收敛帧");
+    }
+    app.assert_a11y_contract();
+    let update = app.a11y_update().expect("关闭增量");
+    let close_nodes = update.nodes.len();
+    assert!(
+        close_nodes.saturating_mul(8) < tree_len,
+        "modal 关闭增量必须只覆盖 frontier：{close_nodes} vs 全树 {tree_len}"
+    );
+    let boundary_node = update
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == boundary_id)
+        .map(|(_, node)| node)
+        .expect("modal 外边界节点必须随关闭增量重发");
+    assert!(!boundary_node.is_hidden(), "modal 关闭后边界必须恢复可见");
 }
