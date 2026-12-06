@@ -19,7 +19,7 @@ use crate::{
     math::{DevicePoint, dp},
     platform::{
         dispatcher::{WM_APP_COMPOSITION_WAKE, WM_APP_FRAME_WAKE},
-        event::{PlatformEvent, StampedEvent, hiword_signed, loword_signed, translate},
+        event::{PlatformEvent, hiword_signed, loword_signed, translate},
         windows::{composition, dark_mode, dpi, ime},
     },
 };
@@ -231,12 +231,7 @@ pub(crate) extern "system" fn wndproc(
             if msg == WM_KILLFOCUS {
                 let ticks = message_ticks();
                 if let Some(end) = (*state).translate.ime_mut().finish_composition() {
-                    let scale = (*state).scale();
-                    (*state).push_stamped_event(StampedEvent {
-                        event: PlatformEvent::Ime(end),
-                        ticks_ms: ticks,
-                        scale,
-                    });
+                    (*state).push_stamped(PlatformEvent::Ime(end), ticks);
                     (*state).wake();
                 }
             }
@@ -318,22 +313,17 @@ pub(crate) extern "system" fn wndproc(
                 (*state).note_ime_applied(applied);
             }
             if !outcome.events.is_empty() {
-                let scale = (*state).scale();
                 for event in outcome.events {
-                    (*state).push_stamped_event(StampedEvent {
-                        event: PlatformEvent::Ime(event),
-                        ticks_ms: ticks,
-                        scale,
-                    });
+                    (*state).push_stamped(PlatformEvent::Ime(event), ticks);
                 }
                 (*state).wake();
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
-        let stamped = if msg == WM_SETTINGCHANGE {
+        if msg == WM_SETTINGCHANGE {
             (*state).refresh_wheel_lines();
-            appearance_dark(lparam_value).map(|dark| {
+            if let Some(dark) = appearance_dark(lparam_value) {
                 let applied = dark_mode::set_titlebar(hwnd, dark);
                 #[cfg(test)]
                 {
@@ -341,22 +331,20 @@ pub(crate) extern "system" fn wndproc(
                 }
                 #[cfg(not(test))]
                 let _ = applied;
-                StampedEvent {
-                    event: PlatformEvent::Appearance(dark),
-                    ticks_ms: ticks,
-                    scale: (*state).scale(),
-                }
-            })
-        } else {
-            let context = (*state).context(ticks);
-            translate(
-                msg,
-                wparam_value,
-                lparam_value,
-                context,
-                &mut (*state).translate,
-            )
-        };
+                (*state).push_stamped(PlatformEvent::Appearance(dark), ticks);
+                (*state).wake();
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        let context = (*state).context(ticks);
+        let stamped = translate(
+            msg,
+            wparam_value,
+            lparam_value,
+            context,
+            &mut (*state).translate,
+        );
 
         if let Some(stamped) = stamped {
             if (*state).suppress_move && matches!(stamped.event, PlatformEvent::Moved { .. }) {

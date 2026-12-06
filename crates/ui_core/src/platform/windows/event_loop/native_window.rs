@@ -156,7 +156,7 @@ pub(super) fn apply_event(
             crate::math::dp(y),
         ))
     };
-    let modifiers = native.state_mut().modifiers();
+    let modifiers = stamped.modifiers;
     let timestamp = timestamp_from_ticks_32(now, now_ticks, stamped.ticks_ms);
     let app_event = match stamped.event {
         PlatformEvent::Pointer { x, y, kind } => {
@@ -223,7 +223,7 @@ pub(super) fn apply_event(
             code,
             state,
             repeat,
-            modifiers: native.state_mut().modifiers(),
+            modifiers,
             timestamp,
         }),
         PlatformEvent::Text(text) => Event::Input(InputEvent::Text { text, timestamp }),
@@ -284,12 +284,12 @@ mod tests {
     use super::{apply_display_recovery, apply_event, resolve_owner};
     use crate::{
         app::App,
-        event::Event,
+        event::{Event, KeyCode, KeyState, Modifiers, PointerButton},
         math::{DevicePixelRatio, px},
         node::builder::NodeBuilder,
         platform::{
             dispatcher::Dispatcher,
-            event::{PlatformEvent, StampedEvent},
+            event::{PlatformEvent, PointerKind, StampedEvent},
             windows::window::NativeWindow,
         },
         render::windows::display,
@@ -462,6 +462,7 @@ mod tests {
                 event: PlatformEvent::Focus(false),
                 ticks_ms: 0,
                 scale: DevicePixelRatio::ONE,
+                modifiers: Modifiers::empty(),
             },
             std::time::Instant::now(),
             0,
@@ -478,6 +479,112 @@ mod tests {
                 *window == id && matches!(event, Event::WindowFocusChanged { active: false })
             }),
             "失焦事件本身仍必须派发"
+        );
+    }
+
+    #[test]
+    fn every_input_path_uses_the_stamped_modifier_snapshot() {
+        let runtime = runtime();
+        let mut app = App::new(runtime.handle().clone());
+        let options = WindowOptions::default();
+        let id = app.create_window(options.clone());
+        let dispatcher = Dispatcher::new();
+        let mut native = NativeWindow::create(
+            id,
+            &options,
+            None,
+            Arc::clone(&dispatcher),
+            None,
+            app.window_a11y_epoch(id).expect("window exists"),
+        )
+        .expect("window");
+        let _ = dispatcher.take_frame_wake();
+        let _ = app.drain_events();
+
+        let stamps = [
+            (PlatformEvent::PointerEnter, Modifiers::CONTROL),
+            (
+                PlatformEvent::Pointer {
+                    x: 5,
+                    y: 6,
+                    kind: PointerKind::Move,
+                },
+                Modifiers::CONTROL,
+            ),
+            (
+                PlatformEvent::Pointer {
+                    x: 5,
+                    y: 6,
+                    kind: PointerKind::Down(PointerButton::Primary),
+                },
+                Modifiers::CONTROL,
+            ),
+            (
+                PlatformEvent::Pointer {
+                    x: 5,
+                    y: 6,
+                    kind: PointerKind::Up(PointerButton::Primary),
+                },
+                Modifiers::CONTROL,
+            ),
+            (
+                PlatformEvent::Scroll {
+                    x: 5,
+                    y: 6,
+                    dx_lines: 0.0,
+                    dy_lines: 3.0,
+                },
+                Modifiers::SHIFT,
+            ),
+            (PlatformEvent::PointerLeave, Modifiers::SHIFT),
+            (
+                PlatformEvent::Key {
+                    code: KeyCode::KeyC,
+                    state: KeyState::Down,
+                    repeat: false,
+                },
+                Modifiers::CONTROL | Modifiers::SHIFT,
+            ),
+        ];
+        for (event, modifiers) in stamps {
+            apply_event(
+                &mut app,
+                &mut native,
+                &dispatcher,
+                id,
+                StampedEvent {
+                    event,
+                    ticks_ms: 0,
+                    scale: DevicePixelRatio::ONE,
+                    modifiers,
+                },
+                std::time::Instant::now(),
+                0,
+            )
+            .expect("apply_event");
+        }
+
+        let delivered: Vec<Modifiers> = app
+            .drain_events()
+            .into_iter()
+            .filter(|(window, _)| *window == id)
+            .filter_map(|(_, event)| match event {
+                Event::Input(input) => Some(input.modifiers()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            delivered,
+            vec![
+                Modifiers::CONTROL,
+                Modifiers::CONTROL,
+                Modifiers::CONTROL,
+                Modifiers::CONTROL,
+                Modifiers::SHIFT,
+                Modifiers::SHIFT,
+                Modifiers::CONTROL | Modifiers::SHIFT,
+            ],
+            "Enter/Move/Down/Up/Scroll/Leave/Key 的 modifiers 必须来自各自 StampedEvent 快照，而不是窗口实时状态（测试里实时状态始终为空）"
         );
     }
 }
