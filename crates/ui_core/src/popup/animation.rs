@@ -185,7 +185,7 @@ pub(crate) fn tick(app: &mut App, window: WindowId) -> PopupAnimationTick {
                 opacity,
                 scale,
                 pivot,
-                blocked: matches!(state, PopupState::DismissPending | PopupState::Closing),
+                blocked: matches!(state, PopupState::Closing),
             })
         };
         if previous != next {

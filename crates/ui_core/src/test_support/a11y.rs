@@ -759,8 +759,8 @@ mod tests {
             math::{LogicalRect, px},
             node::builder::NodeBuilder,
             popup::{
-                Anchor, DismissPolicy, DismissReason, FocusPolicy, InitialFocus, PlacementSpec,
-                PopupA11y, PopupAnimation, PopupSpec, PopupTier, RestoreFocus,
+                Anchor, DismissReason, FocusPolicy, InitialFocus, PlacementSpec, PopupA11y,
+                PopupAnimation, PopupClose, PopupSpec, PopupTier, RestoreFocus,
             },
             test_support::app::TestApp,
         };
@@ -797,10 +797,7 @@ mod tests {
             restore: RestoreFocus::Opener,
             initial: InitialFocus::Container,
         };
-        spec.dismiss = DismissPolicy::Explicit {
-            outside: false,
-            escape: true,
-        };
+        spec.close = PopupClose::Modal { dismissible: true };
         spec.animation = PopupAnimation::None;
         spec.a11y = PopupA11y {
             role: Some(A11yRole::Dialog),

@@ -199,7 +199,6 @@ struct SelectorState<S: PredictionEventSource> {
     tabs_count: usize,
     body_node: Option<NodeId>,
     body_children: Vec<NodeId>,
-    card_actions: Vec<Action>,
     page_text: Signal<SmolStr>,
     translate_visible: Signal<bool>,
     translate_button: Option<Button>,
@@ -397,7 +396,6 @@ impl<S: PredictionEventSource> SelectorState<S> {
             tabs_count: 0,
             body_node: None,
             body_children: Vec::new(),
-            card_actions: Vec::new(),
             page_text,
             translate_visible,
             translate_button: None,
@@ -1625,13 +1623,11 @@ impl<S: PredictionEventSource> SelectorState<S> {
         let selected = self.selected.as_ref() == Some(&card.event);
         let reduce_motion = self.host.reduce_motion(app);
         let action = Action::Custom(format_smolstr!("{}:select:{index}", self.key));
-        if !self.card_actions.contains(&action) {
-            self.card_actions.push(action.clone());
-        }
         let event = card.event.clone();
         let title = card.title.clone();
         let weak = Weak::clone(&self.weak);
-        app.on_action(action.clone(), move |ctx| {
+        let list_window = self.window;
+        let _ = app.set_action_handler(list_window, parent, action.clone(), move |ctx| {
             if let Some(selector) = weak.upgrade() {
                 selector.inner.borrow_mut().select_card(
                     ctx.app_mut(),
@@ -1919,9 +1915,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
         if let Some(search) = self.search_node.take() {
             search.release(app);
         }
-        for action in self.card_actions.drain(..) {
-            app.off_action(&action);
-        }
+
         if let Some(id) = self.route_id.take() {
             self.router.unregister(id);
         }

@@ -1285,8 +1285,8 @@ fn two_panes_should_keep_their_own_header_handlers() {
         .collect();
     assert_eq!(actions.len(), 2, "each pane registered its own refresh");
     assert_ne!(actions[0], actions[1], "two panes never share an action");
-    assert!(harness.app().has_action_handler(&actions[0]));
-    assert!(harness.app().has_action_handler(&actions[1]));
+    assert!(harness.app().node_handler_registered(&actions[0]));
+    assert!(harness.app().node_handler_registered(&actions[1]));
 
     let (first, scope) = &mut panes[0];
     let services = Rc::clone(harness.services_rc());
@@ -1295,7 +1295,7 @@ fn two_panes_should_keep_their_own_header_handlers() {
     let mut cx = widget::cx::WidgetCx::new(app, window, &services, *scope);
     first.release(&mut cx);
     assert!(
-        harness.app().has_action_handler(&actions[1]),
+        harness.app().node_handler_registered(&actions[1]),
         "the second pane's handler survives the first one's release"
     );
 }

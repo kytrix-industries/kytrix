@@ -1313,7 +1313,7 @@ fn two_panes_confirm_their_own_selector_and_release_only_their_own_handlers() {
         for suffix in [":ok.click", ":cancel.click"] {
             let action = ui_core::event::Action::Custom(format_smolstr!("{key}{suffix}"));
             assert!(
-                !harness.app().has_action_handler(&action),
+                !harness.app().node_handler_registered(&action),
                 "{key}{suffix} is reclaimed when the dialog finishes"
             );
         }
@@ -1321,7 +1321,7 @@ fn two_panes_confirm_their_own_selector_and_release_only_their_own_handlers() {
         assert!(
             !harness
                 .app()
-                .has_action_handler(&ui_core::event::Action::Custom(format_smolstr!(
+                .node_handler_registered(&ui_core::event::Action::Custom(format_smolstr!(
                     "{list}.select"
                 ))),
             "the list's selection action is reclaimed"
@@ -1330,7 +1330,7 @@ fn two_panes_confirm_their_own_selector_and_release_only_their_own_handlers() {
         assert!(
             !harness
                 .app()
-                .has_action_handler(&ui_core::event::Action::Custom(format_smolstr!(
+                .node_handler_registered(&ui_core::event::Action::Custom(format_smolstr!(
                     "{venues}.up"
                 ))),
             "the venue tree's arrow action is reclaimed"
@@ -1339,7 +1339,7 @@ fn two_panes_confirm_their_own_selector_and_release_only_their_own_handlers() {
         assert!(
             !harness
                 .app()
-                .has_action_handler(&ui_core::event::Action::Custom(format_smolstr!(
+                .node_handler_registered(&ui_core::event::Action::Custom(format_smolstr!(
                     "ui_kit.input.{filter}.click"
                 ))),
             "the filter input's click action is reclaimed"

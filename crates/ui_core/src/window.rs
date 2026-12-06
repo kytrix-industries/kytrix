@@ -602,10 +602,8 @@ impl Window {
 
     #[must_use]
     pub(crate) fn press_style_target(&self) -> Option<crate::node::id::NodeId> {
-        self.pointer
-            .press
-            .filter(|press| press.button.is_primary())
-            .and_then(|press| press.node)
+        let press = self.pointer.press.as_ref()?;
+        press.button.is_primary().then_some(press.node).flatten()
     }
 
     #[must_use]

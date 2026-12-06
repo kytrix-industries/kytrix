@@ -56,7 +56,6 @@ pub(super) struct Wiring {
 
 pub(super) struct BuiltRows {
     pub controls: Vec<Control>,
-    pub actions: Vec<Action>,
     pub cards: Vec<(IndicatorId, NodeId)>,
 }
 
@@ -76,13 +75,11 @@ pub(super) fn build_rows(
         hover,
         expanded,
         controls: Vec::with_capacity(32),
-        actions: Vec::with_capacity(INDICATOR_CATALOG.len() * 2),
         cards: Vec::with_capacity(INDICATOR_CATALOG.len()),
     };
     rows.build_all(config, content)?;
     Ok(BuiltRows {
         controls: rows.controls,
-        actions: rows.actions,
         cards: rows.cards,
     })
 }
@@ -94,7 +91,6 @@ struct Rows<'a, 'b> {
     hover: Vec<(IndicatorId, Signal<bool>)>,
     expanded: Vec<(IndicatorId, bool)>,
     controls: Vec<Control>,
-    actions: Vec<Action>,
     cards: Vec<(IndicatorId, NodeId)>,
 }
 
@@ -256,8 +252,12 @@ impl Rows<'_, '_> {
                 ..A11yPatch::default()
             });
         if expandable {
-            let action = self.register_expand(id, &format_smolstr!("panel.node.{name}.row"));
-            row = row.on_click(action).focus(FocusBehavior::Programmatic);
+            let (action, handler) =
+                self.register_expand(id, &format_smolstr!("panel.node.{name}.row"));
+            row = row
+                .on_click(action.clone())
+                .on_action_handler(action, handler)
+                .focus(FocusBehavior::Programmatic);
         }
         let row = row.build(self.cx.tree_mut(), parent)?;
         if expandable {
@@ -750,16 +750,22 @@ impl Rows<'_, '_> {
         Ok(())
     }
 
-    fn register_expand(&mut self, id: IndicatorId, suffix: &str) -> Action {
+    fn register_expand(
+        &mut self,
+        id: IndicatorId,
+        suffix: &str,
+    ) -> (
+        Action,
+        impl FnMut(&mut ui_core::interaction::ActionCtx<'_>) + 'static,
+    ) {
         let action = Action::Custom(format_smolstr!("{}.click", self.cx.unique_key(suffix)));
         let edits = self.wiring.edits;
         let window = self.cx.window();
-        self.cx.app_mut().on_action(action.clone(), move |ctx| {
+        let handler = move |ctx: &mut ui_core::interaction::ActionCtx<'_>| {
             ctx.write(&edits, Some(PanelEdit::ToggleExpanded(id)));
             let _ = ctx.app_mut().request_frame(window);
-        });
-        self.actions.push(action.clone());
-        action
+        };
+        (action, handler)
     }
 
     fn hover_signal(&self, id: IndicatorId) -> Signal<bool> {

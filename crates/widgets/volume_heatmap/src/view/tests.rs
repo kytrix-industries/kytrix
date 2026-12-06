@@ -1849,7 +1849,7 @@ fn two_panes_should_keep_their_own_header_handlers() {
     };
     for key in first_keys.iter().chain(&second_keys) {
         assert!(
-            harness.app().has_action_handler(&action_of(key)),
+            harness.app().node_handler_registered(&action_of(key)),
             "every pane's control keeps its own handler: {key}"
         );
     }
@@ -1857,13 +1857,13 @@ fn two_panes_should_keep_their_own_header_handlers() {
     first.release(harness.app_mut());
     for key in &first_keys {
         assert!(
-            !harness.app().has_action_handler(&action_of(key)),
+            !harness.app().node_handler_registered(&action_of(key)),
             "the released pane takes its own handler down: {key}"
         );
     }
     for key in &second_keys {
         assert!(
-            harness.app().has_action_handler(&action_of(key)),
+            harness.app().node_handler_registered(&action_of(key)),
             "and leaves the other pane's handler alone: {key}"
         );
     }

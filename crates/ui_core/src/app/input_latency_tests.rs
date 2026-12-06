@@ -164,7 +164,7 @@ fn an_action_handler_is_application_work_outside_t() {
     let (mut app, window, _first, _second) = app_with_hover_rows();
     let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
     let seen = calls.clone();
-    app.on_action(Action::custom("slow"), move |_ctx| {
+    app.register_window_action(window, Action::custom("slow"), move |_ctx| {
         seen.set(seen.get() + 1);
         std::thread::sleep(Duration::from_millis(5));
     });

@@ -583,10 +583,7 @@ impl PopupStack {
                 if entry.opener != Some(current) || entry.tier != PopupTier::Auto {
                     continue;
                 }
-                if matches!(
-                    entry.state,
-                    PopupState::Closing | PopupState::DismissPending
-                ) {
+                if matches!(entry.state, PopupState::Closing) {
                     return Some(id);
                 }
             }

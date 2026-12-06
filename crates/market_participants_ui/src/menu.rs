@@ -21,7 +21,7 @@ use ui_core::{
     },
     paint::{style::StylePatch, style_builder::StyleBuilder},
     popup::{
-        Anchor, DismissPolicy, FocusPolicy, InitialFocus, PlacementSpec, PopupA11y, PopupAnimation,
+        Anchor, FocusPolicy, InitialFocus, PlacementSpec, PopupA11y, PopupAnimation, PopupClose,
         PopupSpec, PopupTier, RestoreFocus,
     },
     text::{TextOverflow, TextStylePatch},
@@ -289,11 +289,8 @@ impl MenuInner {
         self.rows = read_rows(self.host.directory());
         self.panel_signature = None;
         let mut spec = PopupSpec::new(Anchor::Node { node: trigger }, PlacementSpec::default());
-        spec.tier = PopupTier::Modal;
-        spec.dismiss = DismissPolicy::Explicit {
-            outside: true,
-            escape: true,
-        };
+        spec.tier = PopupTier::Auto;
+        spec.close = PopupClose::Auto;
         spec.focus = FocusPolicy::Trap {
             restore: RestoreFocus::Opener,
             initial: InitialFocus::Container,
@@ -557,8 +554,12 @@ impl MenuInner {
                 .ok_action(move |_, app| {
                     dialog.close(app);
                 })
-        })
-        .build(app, theme, key);
+        });
+        let dialog = match self.panel.as_ref().and_then(PopupPanel::id) {
+            Some(parent) => dialog.parent(parent),
+            None => dialog,
+        };
+        let dialog = dialog.build(app, theme, key);
         dialog.open(app, window)?;
         self.alert = Some(dialog);
         Ok(())

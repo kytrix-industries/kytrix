@@ -2048,11 +2048,11 @@ impl Gallery {
             "打开 Popup",
             overlay_action.clone(),
         );
-        app.on_action(overlay_action, {
+        let _ = app.set_window_action_handler(window, overlay_action, {
             let overlay = overlay.clone();
             let panel_theme = theme.clone();
             move |ctx| {
-                let node = ctx.node();
+                let node = ctx.target();
                 let window = ctx.window();
                 let app = ctx.app_mut();
                 let theme = panel_theme.clone();
@@ -2203,10 +2203,10 @@ impl Gallery {
             "打开 Menu",
             menu_action.clone(),
         );
-        app.on_action(menu_action, {
+        let _ = app.set_window_action_handler(window, menu_action, {
             let menu = menu.clone();
             move |ctx| {
-                let node = ctx.node();
+                let node = ctx.target();
                 let window = ctx.window();
                 let app = ctx.app_mut();
                 let opened = menu.open(app, window, popup_anchor(node));
@@ -2293,10 +2293,10 @@ impl Gallery {
             "打开 ContextMenu",
             context_action.clone(),
         );
-        app.on_action(context_action, {
+        let _ = app.set_window_action_handler(window, context_action, {
             let context_menu = context_menu.clone();
             move |ctx| {
-                let node = ctx.node();
+                let node = ctx.target();
                 let window = ctx.window();
                 let app = ctx.app_mut();
                 let point = app
@@ -6250,7 +6250,7 @@ impl RealPixelAcceptance {
             .build(tree(app, window), root)
             .expect("real-pixel replay target");
         let replay_signal_for_action = replay_on;
-        app.on_action(replay_action, move |ctx| {
+        let _ = app.set_window_action_handler(window, replay_action, move |ctx| {
             let next = !*ctx.read(&replay_signal_for_action);
             ctx.write(&replay_signal_for_action, next);
         });

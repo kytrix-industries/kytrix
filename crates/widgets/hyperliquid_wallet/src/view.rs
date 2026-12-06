@@ -613,9 +613,7 @@ impl WidgetView for HyperliquidWalletWidget {
         for (_, controls) in controls {
             release_row_controls(controls, cx);
         }
-        for action in std::mem::take(&mut self.row_actions) {
-            cx.app_mut().off_action(&action);
-        }
+
         for (_, button) in std::mem::take(&mut self.tab_buttons) {
             button.release(cx.app_mut());
         }
@@ -727,12 +725,15 @@ impl HyperliquidWalletWidget {
             let action = Action::Custom(format_smolstr!("{base}.row.{index}.open"));
             let intent = self.intent;
             let intents = self.intents;
-            cx.app_mut().on_action(action.clone(), move |ctx| {
-                ctx.write(&intent, Some(Intent::OpenWallet(index)));
-                ctx.update(&intents, |count| *count += 1);
-                let window = ctx.window();
-                let _ = ctx.app_mut().request_frame(window);
-            });
+            let list_window = cx.window();
+            let _ =
+                cx.app_mut()
+                    .set_action_handler(list_window, parent, action.clone(), move |ctx| {
+                        ctx.write(&intent, Some(Intent::OpenWallet(index)));
+                        ctx.update(&intents, |count| *count += 1);
+                        let window = ctx.window();
+                        let _ = ctx.app_mut().request_frame(window);
+                    });
             self.row_actions.push(action);
         }
 
@@ -3786,11 +3787,11 @@ mod tests {
             .action_identity()
             .expect("an action");
         assert_ne!(first_action, second_action, "each pane has its own key");
-        assert!(harness.app().has_action_handler(&first_action));
-        assert!(harness.app().has_action_handler(&second_action));
+        assert!(harness.app().node_handler_registered(&first_action));
+        assert!(harness.app().node_handler_registered(&second_action));
 
         pane_cx(&mut harness, first.scope, |cx| first.widget.release(cx));
-        assert!(harness.app().has_action_handler(&second_action));
+        assert!(harness.app().node_handler_registered(&second_action));
     }
 
     fn dispatch(harness: &mut WidgetTestApp, action: Action, node: NodeId) {
@@ -4211,7 +4212,7 @@ mod tests {
             "the control is rebuilt in the language now showing"
         );
         assert!(
-            harness.app().has_action_handler(
+            harness.app().node_handler_registered(
                 &pane
                     .widget
                     .header

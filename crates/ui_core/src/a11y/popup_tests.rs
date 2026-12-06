@@ -911,7 +911,7 @@ fn a_modal_dialog_and_its_inner_popup_accept_at_actions() {
     let select_hits = Rc::new(Cell::new(0u32));
     let select_counter = Rc::clone(&select_hits);
     app.app_mut()
-        .on_action(Action::custom("activate"), move |_ctx| {
+        .register_window_action(window, Action::custom("activate"), move |_ctx| {
             select_counter.set(select_counter.get() + 1);
         });
     let mut inner = None;
@@ -1248,7 +1248,7 @@ fn a_cross_channel_a11y_parent_cycle_falls_back_to_the_physical_parent() {
 }
 
 #[test]
-fn a_dismiss_pending_popup_is_hidden_and_clears_expanded_before_removal() {
+fn a_closing_popup_is_hidden_and_clears_expanded_before_removal() {
     let mut app = TestApp::new();
     app.enable_a11y_capture();
     let window = window(&app);
@@ -1263,10 +1263,7 @@ fn a_dismiss_pending_popup_is_hidden_and_clears_expanded_before_removal() {
             .expect("begin close")
     );
     assert!(
-        matches!(
-            app.app().popup_state(popup),
-            Some(PopupState::DismissPending | PopupState::Closing)
-        ),
+        matches!(app.app().popup_state(popup), Some(PopupState::Closing)),
         "begin_close_popup 必须进入关闭事务：{:?}",
         app.app().popup_state(popup)
     );
@@ -1286,7 +1283,7 @@ fn a_dismiss_pending_popup_is_hidden_and_clears_expanded_before_removal() {
     );
     assert!(
         snapshot.node_for(popup_node).expect("closing popup").hidden,
-        "DismissPending/Closing 的 popup 必须 a11y hidden"
+        "Closing 的 popup 必须 a11y hidden"
     );
     settle_close(&mut app, popup);
     let snapshot = full_a11y(&mut app);

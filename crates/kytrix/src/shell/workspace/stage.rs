@@ -40,7 +40,6 @@ struct SplitBar {
     split: SplitId,
     node: NodeId,
     orientation: PaneOrientation,
-    action: Action,
     drag_fraction: Option<f32>,
     extent: LogicalPx,
 }
@@ -472,7 +471,6 @@ impl Stage {
 
     fn rebuild_bars(&mut self, app: &mut App, window: WindowId) -> Result<(), EngineError> {
         for bar in std::mem::take(&mut self.bars) {
-            app.off_action(&bar.action);
             let _ = app.remove_node(window, bar.node);
         }
         let splits = self.tree.splits();
@@ -506,7 +504,7 @@ impl Stage {
                 .paint(bar_paint)
                 .build(ui::tree(app, window)?, node)?;
             let intents = self.intents();
-            app.on_action(action.clone(), move |ctx| {
+            app.set_action_handler(window, node, action.clone(), move |ctx| {
                 if let ui_core::event::ActionSource::Drag { phase, delta } = ctx.source() {
                     let intent = Intent::SplitDrag {
                         split,
@@ -517,12 +515,11 @@ impl Stage {
                     ctx.app_mut().request_frame(window).ok();
                     intents.borrow_mut().push(intent);
                 }
-            });
+            })?;
             self.bars.push(SplitBar {
                 split,
                 node,
                 orientation,
-                action,
                 drag_fraction: None,
                 extent: LogicalPx::ZERO,
             });
@@ -590,7 +587,6 @@ impl Stage {
             page.release(app);
         }
         for bar in std::mem::take(&mut self.bars) {
-            app.off_action(&bar.action);
             let _ = app.remove_node(self.window, bar.node);
         }
         for mut pane in std::mem::take(&mut self.panes) {

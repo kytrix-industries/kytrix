@@ -26,8 +26,8 @@ use ui_core::{
         style_builder::StyleBuilder,
     },
     popup::{
-        Alignment, Anchor, DismissPolicy, EscapePolicy, FocusPolicy, HasPopup, OutsidePress,
-        PlacementSpec, PopupA11y, PopupAnimation, PopupSpec, PopupTier, RestoreFocus, Side,
+        Alignment, Anchor, FocusPolicy, HasPopup, PlacementSpec, PopupA11y, PopupAnimation,
+        PopupClose, PopupSpec, PopupTier, RestoreFocus, Side,
     },
     text::{TextOverflow, TextStylePatch, TextWrap},
     window::WindowId,
@@ -404,12 +404,7 @@ impl MenuInner {
             },
         );
         spec.tier = PopupTier::Auto;
-        spec.dismiss = DismissPolicy::Chain {
-            outside: OutsidePress::Replay,
-            escape: EscapePolicy::CloseTopmost,
-            anchor_lost: true,
-            focus_lost: true,
-        };
+        spec.close = PopupClose::Auto;
         spec.focus = FocusPolicy::Take {
             restore: RestoreFocus::Opener,
         };
@@ -491,7 +486,7 @@ impl MenuInner {
                 .height(list_height)
                 .build(),
         )?;
-        let select_actions = Rc::new(self.register_actions(app));
+        let select_actions = Rc::new(self.register_actions(app, window, list_area));
         let slots: Rc<RefCell<BTreeMap<usize, NodeId>>> = Rc::new(RefCell::new(BTreeMap::new()));
         let row_entries = Rc::clone(&entries);
         let row_select = Rc::clone(&select_actions);
@@ -551,19 +546,18 @@ impl MenuInner {
             list,
             slots,
             rows: BTreeMap::new(),
-            actions: select_actions,
             can_delete: self.can_delete,
         });
         Ok(())
     }
-    fn register_actions(&self, app: &mut App) -> Vec<Action> {
+    fn register_actions(&self, app: &mut App, window: WindowId, list_area: NodeId) -> Vec<Action> {
         let mut actions = Vec::with_capacity(self.entries.len());
         for index in 0..self.entries.len() {
             let action = Action::Custom(format_smolstr!("{LIST_KEY}.select.{index}"));
             let intents = Rc::clone(&self.intents);
             let panel = self.panel.clone();
             let name = self.entries[index].clone();
-            app.on_action(action.clone(), move |ctx| {
+            let _ = app.set_action_handler(window, list_area, action.clone(), move |ctx| {
                 choose(ctx, &intents, &panel, Intent::SelectWorkspace(name.clone()));
             });
             actions.push(action);
@@ -610,7 +604,6 @@ struct MenuContent {
     list: List,
     slots: Rc<RefCell<BTreeMap<usize, NodeId>>>,
     rows: BTreeMap<usize, RowActions>,
-    actions: Rc<Vec<Action>>,
     can_delete: bool,
 }
 impl MenuContent {
@@ -702,12 +695,9 @@ impl MenuContent {
             add,
             list,
             rows,
-            actions,
             ..
         } = self;
-        for action in actions.iter() {
-            app.off_action(action);
-        }
+
         for row in rows.into_values() {
             release_row_actions(app, window, row);
         }

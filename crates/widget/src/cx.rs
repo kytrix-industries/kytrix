@@ -413,21 +413,21 @@ mod tests {
             first_action, second_action,
             "each pane's control registered its own action identity"
         );
-        assert!(harness.app().has_action_handler(&first_action));
-        assert!(harness.app().has_action_handler(&second_action));
+        assert!(harness.app().node_handler_registered(&first_action));
+        assert!(harness.app().node_handler_registered(&second_action));
 
         first_button.release(harness.app_mut());
         assert!(
-            !harness.app().has_action_handler(&first_action),
+            !harness.app().node_handler_registered(&first_action),
             "the closed pane's handler is unregistered"
         );
         assert!(
-            harness.app().has_action_handler(&second_action),
+            harness.app().node_handler_registered(&second_action),
             "releasing one pane removed another pane's handler — every instance uses the \
              same action key"
         );
 
         second_button.release(harness.app_mut());
-        assert!(!harness.app().has_action_handler(&second_action));
+        assert!(!harness.app().node_handler_registered(&second_action));
     }
 }

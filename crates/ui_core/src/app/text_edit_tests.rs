@@ -1894,7 +1894,7 @@ fn enter_submits_a_single_line_input_once_and_ignores_auto_repeat() {
     let (_rt, mut app, window) = new_app();
     let submitted = Rc::new(Cell::new(0_u32));
     let seen = Rc::clone(&submitted);
-    app.on_action(Action::custom("submit"), move |_ctx| {
+    app.register_window_action(window, Action::custom("submit"), move |_ctx| {
         seen.set(seen.get() + 1);
     });
     let mut editable = spec(TextStylePatch::new(px(16.0)), false);
@@ -2467,7 +2467,7 @@ fn readonly_single_line_enter_neither_submits_nor_consumes() {
     let (_rt, mut app, window) = new_app();
     let submitted = Rc::new(Cell::new(0_u32));
     let seen = Rc::clone(&submitted);
-    app.on_action(Action::custom("submit"), move |_ctx| {
+    app.register_window_action(window, Action::custom("submit"), move |_ctx| {
         seen.set(seen.get() + 1);
     });
     let mut editable = spec(TextStylePatch::new(px(16.0)), false);
@@ -3807,7 +3807,7 @@ fn enter_during_composition_neither_submits_nor_inserts_a_newline() {
     let (_rt, mut app, window) = new_app();
     let submitted = Rc::new(Cell::new(0_u32));
     let seen = Rc::clone(&submitted);
-    app.on_action(Action::custom("submit"), move |_ctx| {
+    app.register_window_action(window, Action::custom("submit"), move |_ctx| {
         seen.set(seen.get() + 1);
     });
     let mut editable = spec(TextStylePatch::new(px(16.0)), false);

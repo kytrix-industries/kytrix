@@ -115,6 +115,22 @@ fn press(app: &mut App, window: WindowId, code: KeyCode) {
     app.dispatch_input(window, InputEvent::key_down(code, Modifiers::empty()));
 }
 
+fn registered_handler_actions(app: &App, window: WindowId) -> Vec<Action> {
+    let tree = app.window(window).expect("window").tree();
+    let mut actions = Vec::new();
+    tree.for_each_dfs(|node| {
+        if let Some(interaction) = tree.interaction(node) {
+            actions.extend(
+                interaction
+                    .handlers
+                    .iter()
+                    .map(|(action, _)| action.clone()),
+            );
+        }
+    });
+    actions
+}
+
 #[test]
 fn removing_a_subtree_cleans_bindings_timers_and_animations_with_counts() {
     let (_rt, mut app, window) = setup();
@@ -576,36 +592,91 @@ fn action_handlers_and_global_bindings_are_application_owned() {
     let scoped_action = Action::custom("scoped");
     let scoped_hits = Rc::new(Cell::new(0u32));
     let sink = Rc::clone(&scoped_hits);
-    app.on_action(scoped_action.clone(), move |_ctx| {
+    app.set_action_handler(window, node, scoped_action.clone(), move |_ctx| {
         sink.set(sink.get() + 1);
-    });
-    app.bind_key_scoped(window, node, binding(KeyCode::ArrowDown, scoped_action))
-        .expect("bind scoped");
+    })
+    .expect("节点存在");
+    app.bind_key_scoped(
+        window,
+        node,
+        binding(KeyCode::ArrowDown, scoped_action.clone()),
+    )
+    .expect("bind scoped");
     assert!(app.set_focus(window, Some(node)));
     press(&mut app, window, KeyCode::ArrowDown);
     assert_eq!(scoped_hits.get(), 1, "前置条件：scoped 绑定命中");
 
     let action = Action::custom("activate");
-    app.on_action(action.clone(), |_ctx| {});
+    app.register_window_action(window, action.clone(), |_ctx| {});
     app.bind_key(KeyBinding {
         key: KeyCode::KeyS,
         modifiers: Modifiers::CONTROL,
         action: action.clone(),
     });
     let global_bindings = app.bindings.len();
-    assert!(app.has_action_handler(&action));
+    assert!(app.node_handler_registered(&action));
 
     let outcome = app.remove_node(window, node).expect("remove node");
     assert_eq!(outcome.scoped_key_bindings, 1);
     assert!(
-        app.has_action_handler(&action),
-        "全局 Action handler 必须保留（引擎无法归属到子树）"
+        app.node_handler_registered(&action),
+        "窗口根节点上的 Action handler 必须保留（应用所有）"
+    );
+    assert!(
+        !app.node_handler_registered(&scoped_action),
+        "节点释放后其 handler 随之回收：整棵树不得残留该 Action"
     );
     assert_eq!(app.bindings.len(), global_bindings, "全局键绑定保留");
     assert_eq!(app.scoped_bindings.len(), 0, "scoped 绑定清空");
     press(&mut app, window, KeyCode::ArrowDown);
     assert_eq!(scoped_hits.get(), 1, "被卸载 scope 的绑定不得再命中");
-    assert!(app.off_action(&action), "调用方仍可显式摘除 handler");
+}
+
+#[test]
+fn removing_an_ancestor_reclaims_every_handler_in_the_subtree() {
+    let (_rt, mut app, window) = setup();
+    let root = root(&app, window);
+    let parent = mount_box(&mut app, window, root);
+    let child = mount_box(&mut app, window, parent);
+    let grandchild = mount_box(&mut app, window, child);
+    let survivor = mount_box(&mut app, window, root);
+    let removed = [
+        (parent, Action::custom("parent")),
+        (child, Action::custom("child")),
+        (grandchild, Action::custom("grandchild")),
+    ];
+    for (node, action) in &removed {
+        app.set_action_handler(window, *node, action.clone(), |_ctx| {})
+            .expect("节点存在");
+    }
+    let survivor_action = Action::custom("survivor");
+    app.set_action_handler(window, survivor, survivor_action.clone(), |_ctx| {})
+        .expect("节点存在");
+    assert_eq!(
+        registered_handler_actions(&app, window).len(),
+        4,
+        "前置条件：兄弟节点与子树各自挂了 handler"
+    );
+
+    let outcome = app.remove_node(window, parent).expect("remove subtree");
+    assert_eq!(outcome.removed_nodes, 3, "删除祖先回收整棵子树");
+
+    let remaining = registered_handler_actions(&app, window);
+    assert_eq!(
+        remaining,
+        vec![survivor_action.clone()],
+        "整棵树只剩存活兄弟节点的 handler"
+    );
+    for (_, action) in &removed {
+        assert!(
+            !app.node_handler_registered(action),
+            "被删子树的 {action:?} handler 不得残留"
+        );
+    }
+    assert!(
+        app.node_handler_registered(&survivor_action),
+        "存活节点的 handler 不得被连带回收"
+    );
 }
 
 #[test]
@@ -849,6 +920,7 @@ fn removing_a_hovered_subtree_derives_a_leave_event() {
             .expect("window")
             .pointer()
             .press
+            .as_ref()
             .and_then(|press| press.node),
         Some(inner),
         "前置条件：press 指向 inner"

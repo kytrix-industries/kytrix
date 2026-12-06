@@ -1801,7 +1801,7 @@ fn scrolling_should_pair_the_row_controls_with_the_rows_the_table_mounts() {
     assert!(!scrolled_out.is_empty(), "rows left the window");
     for (row, action) in scrolled_out {
         assert!(
-            !fixture.harness.app().has_action_handler(&action),
+            !fixture.harness.app().node_handler_registered(&action),
             "the controls of row {row} were released with the row"
         );
     }
@@ -1859,7 +1859,7 @@ fn resizing_should_pair_the_row_controls_with_the_rows_the_table_mounts() {
     left.retain(|(row, _)| !back.contains(row));
     for (row, action) in left {
         assert!(
-            !fixture.harness.app().has_action_handler(&action),
+            !fixture.harness.app().node_handler_registered(&action),
             "the controls of row {row} were released with the row"
         );
     }
@@ -2654,8 +2654,8 @@ fn two_panes_should_keep_their_own_row_controls() {
                 .expect("the control carries its click")
         })
         .collect();
-    assert!(harness.app().has_action_handler(&actions[0]));
-    assert!(harness.app().has_action_handler(&actions[1]));
+    assert!(harness.app().node_handler_registered(&actions[0]));
+    assert!(harness.app().node_handler_registered(&actions[1]));
 
     {
         let (widget, _, scope, _) = &mut panes[0];
@@ -2665,11 +2665,11 @@ fn two_panes_should_keep_their_own_row_controls() {
         widget.release(cx);
     }
     assert!(
-        !harness.app().has_action_handler(&actions[0]),
+        !harness.app().node_handler_registered(&actions[0]),
         "the released pane takes its handler down"
     );
     assert!(
-        harness.app().has_action_handler(&actions[1]),
+        harness.app().node_handler_registered(&actions[1]),
         "and leaves the other pane's handler alone"
     );
 }
@@ -2755,8 +2755,8 @@ fn two_panes_should_keep_their_own_header_controls() {
                 .expect("the control carries its click")
         })
         .collect();
-    assert!(harness.app().has_action_handler(&actions[0]));
-    assert!(harness.app().has_action_handler(&actions[1]));
+    assert!(harness.app().node_handler_registered(&actions[0]));
+    assert!(harness.app().node_handler_registered(&actions[1]));
 
     {
         let (widget, scope) = &mut panes[0];
@@ -2766,11 +2766,11 @@ fn two_panes_should_keep_their_own_header_controls() {
         widget.release(cx);
     }
     assert!(
-        !harness.app().has_action_handler(&actions[0]),
+        !harness.app().node_handler_registered(&actions[0]),
         "the released pane takes its header handler down"
     );
     assert!(
-        harness.app().has_action_handler(&actions[1]),
+        harness.app().node_handler_registered(&actions[1]),
         "and leaves the other pane's header handler alone"
     );
 }

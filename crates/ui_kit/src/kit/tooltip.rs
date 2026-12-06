@@ -13,8 +13,8 @@ use ui_core::{
     node::{builder::NodeBuilder, id::NodeId, signal::SignalScope, tree::NodeTree},
     paint::{style::StylePatch, style_builder::StyleBuilder},
     popup::{
-        Alignment, Anchor, DismissPolicy, FocusPolicy, Placement, PlacementSpec, PopupA11y,
-        PopupAnimation, PopupSpec, PopupTier, Side,
+        Alignment, Anchor, FocusPolicy, Placement, PlacementSpec, PopupA11y, PopupAnimation,
+        PopupClose, PopupSpec, PopupTier, Side,
     },
     text::TextStylePatch,
     window::WindowId,
@@ -429,7 +429,7 @@ impl Tooltip {
         spec.tier = PopupTier::Hint;
         spec.focus = FocusPolicy::None;
         spec.pointer_transparent = true;
-        spec.dismiss = DismissPolicy::Hint { escape: true };
+        spec.close = PopupClose::Auto;
         spec.animation = self.inner.options.animation;
         spec.opener = Some(trigger);
         spec.a11y = PopupA11y {
@@ -569,7 +569,7 @@ mod tests {
         node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
         paint::style_builder::StyleBuilder,
         popup::{
-            Alignment, DismissPolicy, FocusPolicy, InitialFocus, PlacementSpec, PopupId, PopupSpec,
+            Alignment, FocusPolicy, InitialFocus, PlacementSpec, PopupClose, PopupId, PopupSpec,
             PopupTier, RestoreFocus, Side,
         },
         test_support::app::TestApp,
@@ -740,10 +740,7 @@ mod tests {
                 restore: RestoreFocus::Opener,
                 initial: InitialFocus::Container,
             };
-            spec.dismiss = DismissPolicy::Explicit {
-                outside: false,
-                escape: true,
-            };
+            spec.close = PopupClose::Modal { dismissible: true };
             spec.animation = ui_core::popup::PopupAnimation::None;
             let app = self.app.app_mut();
             let window = self.window;
@@ -776,10 +773,7 @@ mod tests {
                 PlacementSpec::default(),
             );
             spec.focus = FocusPolicy::None;
-            spec.dismiss = DismissPolicy::Explicit {
-                outside: false,
-                escape: true,
-            };
+            spec.close = PopupClose::Manual;
             spec.animation = ui_core::popup::PopupAnimation::None;
             spec.opener = Some(self.trigger);
             let app = self.app.app_mut();
@@ -1215,8 +1209,8 @@ mod tests {
         harness
             .app
             .app_mut()
-            .on_action(action.clone(), move |_ctx| {
-                counter.set(counter.get() + 1);
+            .register_window_action(harness.window, action.clone(), move |_ctx| {
+                counter.set(counter.get() + 1)
             });
         let target = {
             let root = harness

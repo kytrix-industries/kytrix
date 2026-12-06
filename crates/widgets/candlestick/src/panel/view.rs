@@ -1,7 +1,6 @@
 use i18n::language::codes::LanguageCode;
 use ui_core::{
     error::EngineError,
-    event::Action,
     interaction::{ScrollConfig, ScrollHandle},
     math::{LogicalSize, px},
     node::{
@@ -134,7 +133,7 @@ pub(crate) struct IndicatorPanel {
     scroll_handle: Option<ScrollHandle>,
     scrollbar: Option<ScrollBar>,
     controls: Vec<Control>,
-    actions: Vec<Action>,
+
     cards: Vec<(IndicatorId, NodeId)>,
     expanded: Vec<(IndicatorId, bool)>,
     built_config: Option<CandlestickIndicatorConfig>,
@@ -157,7 +156,7 @@ impl IndicatorPanel {
             scroll_handle: None,
             scrollbar: None,
             controls: Vec::new(),
-            actions: Vec::new(),
+
             cards: Vec::new(),
             expanded: INDICATOR_CATALOG
                 .iter()
@@ -354,9 +353,7 @@ impl IndicatorPanel {
         for control in self.controls.drain(..) {
             control.release(cx);
         }
-        for action in self.actions.drain(..) {
-            cx.app_mut().off_action(&action);
-        }
+
         if let Some(scrollbar) = self.scrollbar.take() {
             scrollbar.release(cx.app_mut());
         }
@@ -404,9 +401,7 @@ impl IndicatorPanel {
         for control in self.controls.drain(..) {
             control.release(cx);
         }
-        for action in self.actions.drain(..) {
-            cx.app_mut().off_action(&action);
-        }
+
         self.cards.clear();
         cx.write(&invalid, None);
         let theme = cx.theme().clone();
@@ -420,7 +415,7 @@ impl IndicatorPanel {
             content,
         )?;
         self.controls = built.controls;
-        self.actions = built.actions;
+
         self.cards = built.cards;
         self.hovered_card = None;
         self.built_config = Some(config.clone());

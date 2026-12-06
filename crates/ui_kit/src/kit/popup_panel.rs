@@ -300,12 +300,8 @@ impl PopupPanel {
 
     #[must_use]
     pub fn is_closing(&self, app: &App) -> bool {
-        self.state(app).is_some_and(|state| {
-            matches!(
-                state,
-                PopupState::DismissPending | PopupState::Closing | PopupState::Closed
-            )
-        })
+        self.state(app)
+            .is_some_and(|state| matches!(state, PopupState::Closing | PopupState::Closed))
     }
 
     #[must_use]
@@ -544,7 +540,7 @@ impl PopupPanel {
             None | Some(PopupState::Closed) => {
                 changed |= self.finish_close(app);
             }
-            Some(PopupState::DismissPending | PopupState::Closing) => {
+            Some(PopupState::Closing) => {
                 if *app.read(&self.inner.open) {
                     let _ = app.write(&self.inner.open, false);
                     changed = true;
@@ -1266,10 +1262,7 @@ mod tests {
             !*harness.app.app().read(&harness.panel.open_state()),
             "关闭开始时 open 信号同步为 false（expanded 同帧清除）"
         );
-        assert!(
-            !harness.hits_popup(center),
-            "Closing/DismissPending 层不可命中"
-        );
+        assert!(!harness.hits_popup(center), "Closing 层不可命中");
     }
 
     #[test]

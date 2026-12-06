@@ -1906,7 +1906,7 @@ fn the_header_should_offer_the_instrument_control_and_the_drawing_controls() {
             Action::Custom(format_smolstr!("{key}.trigger"))
         };
         assert!(
-            fixture.harness.app().has_action_handler(&action),
+            fixture.harness.app().node_handler_registered(&action),
             "the header control registers its handler: {suffix}"
         );
     }
@@ -2100,7 +2100,7 @@ fn the_drawing_pickers_should_be_rebuilt_in_the_language_showing_now() {
         fixture
             .harness
             .app()
-            .has_action_handler(&Action::Custom(format_smolstr!("{price_key}.trigger"))),
+            .node_handler_registered(&Action::Custom(format_smolstr!("{price_key}.trigger"))),
         "the rebuilt picker registers its handler again"
     );
 }
@@ -2128,7 +2128,7 @@ fn two_panes_should_not_share_a_single_component_key() {
     ];
     for action in &first_actions {
         assert!(
-            fixture.harness.app().has_action_handler(action),
+            fixture.harness.app().node_handler_registered(action),
             "the first pane registers every header control: {action:?}"
         );
     }
@@ -2222,7 +2222,7 @@ fn two_panes_should_not_share_a_single_component_key() {
     assert_ne!(first_node, peer_node, "and builds its own control");
     for action in &peer_actions {
         assert!(
-            fixture.harness.app().has_action_handler(action),
+            fixture.harness.app().node_handler_registered(action),
             "the second pane's control is live beside the first: {action:?}"
         );
     }
@@ -2230,13 +2230,13 @@ fn two_panes_should_not_share_a_single_component_key() {
     fixture.with_cx(|widget, cx| widget.release(cx));
     for action in &first_actions {
         assert!(
-            !fixture.harness.app().has_action_handler(action),
+            !fixture.harness.app().node_handler_registered(action),
             "the released pane takes its own component down: {action:?}"
         );
     }
     for action in &peer_actions {
         assert!(
-            fixture.harness.app().has_action_handler(action),
+            fixture.harness.app().node_handler_registered(action),
             "and leaves the other pane's component alone: {action:?}"
         );
     }

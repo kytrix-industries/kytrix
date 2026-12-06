@@ -2215,11 +2215,11 @@ mod tests {
         let select = Action::Custom(SmolStr::new_static("ForceOrderTable:body.select"));
         let sort = Action::Custom(SmolStr::new_static("ForceOrderTable.sort"));
         assert!(
-            fixture.harness.app().has_action_handler(&select),
+            fixture.harness.app().node_handler_registered(&select),
             "the mounted table registers its row handler"
         );
         assert!(
-            fixture.harness.app().has_action_handler(&sort),
+            fixture.harness.app().node_handler_registered(&sort),
             "the mounted table registers its sort handler"
         );
 
@@ -2230,11 +2230,11 @@ mod tests {
             "release drops the widget's table"
         );
         assert!(
-            !fixture.harness.app().has_action_handler(&select),
+            !fixture.harness.app().node_handler_registered(&select),
             "a table left un-released keeps its row handler registered"
         );
         assert!(
-            !fixture.harness.app().has_action_handler(&sort),
+            !fixture.harness.app().node_handler_registered(&sort),
             "a table left un-released keeps its sort handler registered"
         );
     }

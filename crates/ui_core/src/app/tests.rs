@@ -1188,6 +1188,7 @@ fn edit_menu_availability_requires_a_binding_with_a_handler() {
     };
 
     let (_rt, mut app) = new_app();
+    let window = app.create_window(WindowOptions::default());
     let nothing_bound = app.edit_menu_availability(true);
     assert!(!nothing_bound.allows(MenuCommand::Copy));
 
@@ -1202,7 +1203,7 @@ fn edit_menu_availability_requires_a_binding_with_a_handler() {
         "只有绑定、没有处理器 ⇒ 必须置灰"
     );
 
-    app.on_action(copy, |_ctx| {});
+    app.register_window_action(window, copy, |_ctx| {});
     let available = app.edit_menu_availability(true);
     assert!(available.allows(MenuCommand::Copy), "绑定 + 处理器 ⇒ 启用");
     assert!(
@@ -1847,14 +1848,16 @@ fn a_handler_registered_from_inside_a_handler_survives() {
     let first = Rc::clone(&first_hits);
     let second = Rc::clone(&second_hits);
     let registered = action.clone();
-    app.on_action(action.clone(), move |ctx| {
+    app.set_action_handler(window, node, action.clone(), move |ctx| {
         first.set(first.get() + 1);
         let second = Rc::clone(&second);
-        let registered = registered.clone();
-        ctx.app_mut().on_action(registered, move |_ctx| {
-            second.set(second.get() + 1);
-        });
-    });
+        ctx.app_mut()
+            .set_action_handler(window, node, registered.clone(), move |_ctx| {
+                second.set(second.get() + 1);
+            })
+            .expect("节点存活");
+    })
+    .expect("node alive");
 
     assert!(app.dispatch_action(window, node, action.clone(), ActionSource::Programmatic));
     assert_eq!(first_hits.get(), 1);
@@ -1873,7 +1876,7 @@ fn a_panicking_handler_is_not_lost() {
     let action = Action::custom("explode");
     let hits = Rc::new(Cell::new(0u32));
     let counter = Rc::clone(&hits);
-    app.on_action(action.clone(), move |_ctx| {
+    app.register_window_action(window, action.clone(), move |_ctx| {
         counter.set(counter.get() + 1);
         panic!("动作处理器炸了");
     });

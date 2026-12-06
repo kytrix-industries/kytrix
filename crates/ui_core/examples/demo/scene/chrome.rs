@@ -33,9 +33,7 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const DOUBLE_CLICK_DISTANCE: LogicalPx = px(4.0);
 
 #[derive(Clone)]
-pub(crate) struct Chrome {
-    edges: Vec<(NodeId, WindowResizeEdge)>,
-}
+pub(crate) struct Chrome;
 
 pub(crate) fn build(app: &mut App, window: WindowId, root: NodeId) -> Chrome {
     let tree = card::tree(app, window);
@@ -52,9 +50,40 @@ pub(crate) fn build(app: &mut App, window: WindowId, root: NodeId) -> Chrome {
         .build(tree, root)
         .expect("标题栏挂载");
 
+    let mut last_press: Option<(Instant, LogicalPoint)> = None;
     let drag = NodeBuilder::boxed()
         .style(fill_style())
         .on_drag(Action::custom("chrome.move"))
+        .on_action_handler(Action::custom("chrome.move"), move |ctx| {
+            if !matches!(
+                ctx.source(),
+                ActionSource::Drag {
+                    phase: DragPhase::Start,
+                    ..
+                }
+            ) {
+                return;
+            }
+            let point = ctx.hit().map_or(LogicalPoint::ZERO, |hit| hit.local_point);
+            let now = Instant::now();
+            let double_click = last_press.is_some_and(|(at, previous)| {
+                now.duration_since(at) <= DOUBLE_CLICK
+                    && (point.x - previous.x).abs() <= DOUBLE_CLICK_DISTANCE
+                    && (point.y - previous.y).abs() <= DOUBLE_CLICK_DISTANCE
+            });
+            last_press = if double_click {
+                None
+            } else {
+                Some((now, point))
+            };
+            let control = if double_click {
+                WindowControl::ToggleMaximize
+            } else {
+                WindowControl::BeginMove
+            };
+            let window = ctx.window();
+            let _ = ctx.app_mut().request_window_control(window, control);
+        })
         .a11y(hidden())
         .build(card::tree(app, window), bar)
         .expect("标题栏拖动区挂载");
@@ -67,7 +96,7 @@ pub(crate) fn build(app: &mut App, window: WindowId, root: NodeId) -> Chrome {
         text_style(px(12.5), 600, MUTED_RGBA),
     );
 
-    let _ = button(
+    let close = button(
         app,
         window,
         bar,
@@ -76,7 +105,12 @@ pub(crate) fn build(app: &mut App, window: WindowId, root: NodeId) -> Chrome {
         "关闭",
         Action::custom("chrome.close"),
     );
-    let _ = button(
+    app.set_action_handler(window, close, Action::custom("chrome.close"), |ctx| {
+        let window = ctx.window();
+        let _ = ctx.app_mut().close_window(window);
+    })
+    .expect("标题栏按钮存在");
+    let maximize = button(
         app,
         window,
         bar,
@@ -85,7 +119,14 @@ pub(crate) fn build(app: &mut App, window: WindowId, root: NodeId) -> Chrome {
         "最大化",
         Action::custom("chrome.maximize"),
     );
-    let _ = button(
+    app.set_action_handler(window, maximize, Action::custom("chrome.maximize"), |ctx| {
+        let window = ctx.window();
+        let _ = ctx
+            .app_mut()
+            .request_window_control(window, WindowControl::ToggleMaximize);
+    })
+    .expect("标题栏按钮存在");
+    let minimize = button(
         app,
         window,
         bar,
@@ -94,8 +135,14 @@ pub(crate) fn build(app: &mut App, window: WindowId, root: NodeId) -> Chrome {
         "最小化",
         Action::custom("chrome.minimize"),
     );
+    app.set_action_handler(window, minimize, Action::custom("chrome.minimize"), |ctx| {
+        let window = ctx.window();
+        let _ = ctx
+            .app_mut()
+            .request_window_control(window, WindowControl::Minimize);
+    })
+    .expect("标题栏按钮存在");
 
-    let mut edges = Vec::with_capacity(8);
     for (style, edge) in [
         (edge_style(Edge::Top), WindowResizeEdge::Top),
         (edge_style(Edge::Bottom), WindowResizeEdge::Bottom),
@@ -106,87 +153,30 @@ pub(crate) fn build(app: &mut App, window: WindowId, root: NodeId) -> Chrome {
         (edge_style(Edge::BottomLeft), WindowResizeEdge::BottomLeft),
         (edge_style(Edge::BottomRight), WindowResizeEdge::BottomRight),
     ] {
-        let node = NodeBuilder::boxed()
+        NodeBuilder::boxed()
             .style(style)
             .on_drag(Action::custom("chrome.resize"))
+            .on_action_handler(Action::custom("chrome.resize"), move |ctx| {
+                if !matches!(
+                    ctx.source(),
+                    ActionSource::Drag {
+                        phase: DragPhase::Start,
+                        ..
+                    }
+                ) {
+                    return;
+                }
+                let window = ctx.window();
+                let _ = ctx
+                    .app_mut()
+                    .request_window_control(window, WindowControl::BeginResize(edge));
+            })
             .a11y(hidden())
             .build(card::tree(app, window), root)
             .expect("边框热区挂载");
-        edges.push((node, edge));
     }
 
-    Chrome { edges }
-}
-
-pub(crate) fn install(app: &mut App, scene: &super::Scene) {
-    app.on_action(Action::custom("chrome.close"), |ctx| {
-        let window = ctx.window();
-        let _ = ctx.app_mut().close_window(window);
-    });
-    app.on_action(Action::custom("chrome.minimize"), |ctx| {
-        let window = ctx.window();
-        let _ = ctx
-            .app_mut()
-            .request_window_control(window, WindowControl::Minimize);
-    });
-    app.on_action(Action::custom("chrome.maximize"), |ctx| {
-        let window = ctx.window();
-        let _ = ctx
-            .app_mut()
-            .request_window_control(window, WindowControl::ToggleMaximize);
-    });
-
-    let mut last_press: Option<(Instant, LogicalPoint)> = None;
-    app.on_action(Action::custom("chrome.move"), move |ctx| {
-        if !matches!(
-            ctx.source(),
-            ActionSource::Drag {
-                phase: DragPhase::Start,
-                ..
-            }
-        ) {
-            return;
-        }
-        let point = ctx.hit().map_or(LogicalPoint::ZERO, |hit| hit.local_point);
-        let now = Instant::now();
-        let double_click = last_press.is_some_and(|(at, previous)| {
-            now.duration_since(at) <= DOUBLE_CLICK
-                && (point.x - previous.x).abs() <= DOUBLE_CLICK_DISTANCE
-                && (point.y - previous.y).abs() <= DOUBLE_CLICK_DISTANCE
-        });
-        last_press = if double_click {
-            None
-        } else {
-            Some((now, point))
-        };
-        let control = if double_click {
-            WindowControl::ToggleMaximize
-        } else {
-            WindowControl::BeginMove
-        };
-        let window = ctx.window();
-        let _ = ctx.app_mut().request_window_control(window, control);
-    });
-
-    let edges = scene.chrome.edges.clone();
-    app.on_action(Action::custom("chrome.resize"), move |ctx| {
-        if !matches!(
-            ctx.source(),
-            ActionSource::Drag {
-                phase: DragPhase::Start,
-                ..
-            }
-        ) {
-            return;
-        }
-        let Some((_, edge)) = edges.iter().find(|(node, _)| *node == ctx.node()) else {
-            return;
-        };
-        let window = ctx.window();
-        let _ = ctx
-            .app_mut()
-            .request_window_control(window, WindowControl::BeginResize(*edge));
-    });
+    Chrome
 }
 
 fn button(

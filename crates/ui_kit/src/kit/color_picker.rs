@@ -27,8 +27,8 @@ use ui_core::{
         style_builder::{PaintBuilder, StyleBuilder},
     },
     popup::{
-        Anchor, DismissPolicy, DismissReason, FocusPolicy, InitialFocus, PlacementSpec, PopupA11y,
-        PopupAnimation, PopupError, PopupSpec, PopupState, PopupTier, RestoreFocus,
+        Anchor, DismissReason, FocusPolicy, InitialFocus, PlacementSpec, PopupA11y, PopupAnimation,
+        PopupClose, PopupError, PopupSpec, PopupState, PopupTier, RestoreFocus,
     },
     text::{TextAlign, TextStylePatch},
     window::WindowId,
@@ -85,11 +85,6 @@ const CONTROL_RADIUS: f32 = 4.0;
 const RING_WIDTH: f32 = 2.0;
 const RING_INSET: f32 = 1.0;
 const CHECKER_CELL: f32 = 4.0;
-
-const PICKER_DISMISS: DismissPolicy = DismissPolicy::Explicit {
-    outside: true,
-    escape: true,
-};
 
 fn picker_surface() -> PopupSurface {
     PopupSurface {
@@ -913,8 +908,6 @@ impl ColorPicker {
         if app.window(window).is_none() {
             return Err(EngineError::UnknownWindow { window });
         }
-        self.register_actions(app);
-
         let inner = &self.inner;
         let side = inner.size.h();
         let border = inner.theme.tokens().border_width;
@@ -924,6 +917,16 @@ impl ColorPicker {
             .clone()
             .corner_radius(px(TRIGGER_RADIUS));
         let trigger = control.build_bare(app, window, parent)?;
+        let this = self.clone();
+        app.set_action_handler(
+            window,
+            trigger,
+            self.inner.actions.trigger.clone(),
+            move |ctx| {
+                this.on_trigger(ctx);
+            },
+        )
+        .map_err(|_| EngineError::StaleNode { node: trigger })?;
         let mut style = app
             .window_mut(window)
             .ok_or(EngineError::UnknownWindow { window })?
@@ -1015,9 +1018,6 @@ impl ColorPicker {
 
     pub fn release(&self, app: &mut App) -> usize {
         let inner = &self.inner;
-        for action in self.action_list() {
-            app.off_action(&action);
-        }
         inner.popup.release(app);
         if let Some(panel) = inner.panel.borrow_mut().take() {
             panel.input.release(app);
@@ -1026,40 +1026,37 @@ impl ColorPicker {
         inner.trigger_control.release(app) + app.release_scope(inner.scope)
     }
 
-    fn action_list(&self) -> Vec<Action> {
-        let actions = &self.inner.actions;
-        let mut list = Vec::with_capacity(12);
-        list.push(actions.trigger.clone());
-        list.push(actions.confirm.clone());
-        list.push(actions.hex_submit.clone());
-        list.push(actions.palette.clone());
-        list.extend(actions.tab.iter().cloned());
-        list.extend(actions.track.iter().cloned());
-        list.extend(actions.drag.iter().cloned());
-
-        list
-    }
-
-    fn register_actions(&self, app: &mut App) {
-        let trigger = self.clone();
-        app.on_action(self.inner.actions.trigger.clone(), move |ctx| {
-            trigger.on_trigger(ctx);
-        });
-        let confirm = self.clone();
-        app.on_action(self.inner.actions.confirm.clone(), move |ctx| {
-            confirm.on_confirm(ctx.app_mut());
-        });
-        let submit = self.clone();
-        app.on_action(self.inner.actions.hex_submit.clone(), move |ctx| {
-            submit.on_hex_submit(ctx.app_mut());
-        });
-        let palette = self.clone();
-        app.on_action(self.inner.actions.palette.clone(), move |ctx| {
-            palette.on_palette(ctx);
-        });
+    fn attach_panel_handlers(&self, app: &mut App, window: WindowId, node: NodeId) {
+        let this = self.clone();
+        let _ = app.set_action_handler(
+            window,
+            node,
+            self.inner.actions.confirm.clone(),
+            move |ctx| {
+                this.on_confirm(ctx.app_mut());
+            },
+        );
+        let this = self.clone();
+        let _ = app.set_action_handler(
+            window,
+            node,
+            self.inner.actions.hex_submit.clone(),
+            move |ctx| {
+                this.on_hex_submit(ctx.app_mut());
+            },
+        );
+        let this = self.clone();
+        let _ = app.set_action_handler(
+            window,
+            node,
+            self.inner.actions.palette.clone(),
+            move |ctx| {
+                this.on_palette(ctx);
+            },
+        );
         for (index, action) in self.inner.actions.tab.clone().into_iter().enumerate() {
             let picker = self.clone();
-            app.on_action(action, move |ctx| {
+            let _ = app.set_action_handler(window, node, action, move |ctx| {
                 picker.clear_preview(ctx.app_mut());
                 let tab = tab_of(index);
                 picker.set_active_tab(ctx.app_mut(), tab);
@@ -1067,13 +1064,13 @@ impl ColorPicker {
         }
         for (index, action) in self.inner.actions.track.clone().into_iter().enumerate() {
             let picker = self.clone();
-            app.on_action(action, move |ctx| {
+            let _ = app.set_action_handler(window, node, action, move |ctx| {
                 picker.on_track_click(ctx, HslaChannel::ALL[index]);
             });
         }
         for (index, action) in self.inner.actions.drag.clone().into_iter().enumerate() {
             let picker = self.clone();
-            app.on_action(action, move |ctx| {
+            let _ = app.set_action_handler(window, node, action, move |ctx| {
                 picker.on_track_drag(ctx, HslaChannel::ALL[index]);
             });
         }
@@ -1341,7 +1338,7 @@ impl ColorPicker {
             restore: RestoreFocus::Previous,
             initial: InitialFocus::FirstFocusable,
         };
-        spec.dismiss = PICKER_DISMISS;
+        spec.close = PopupClose::Auto;
         spec.opener = Some(trigger);
         spec.animation = PopupAnimation::FadeScale;
         spec.a11y = PopupA11y {
@@ -1663,6 +1660,7 @@ impl ColorPicker {
         }
         *inner.last_hex_text.borrow_mut() = hex;
         inner.last_hex_focus.set(false);
+        self.attach_panel_handlers(app, window, content);
 
         Ok(())
     }
@@ -2952,7 +2950,9 @@ mod ui_tests {
                 .tree()
                 .root();
             let action = Action::Custom(format_smolstr!("{id}.click"));
-            self.app.app_mut().on_action(action.clone(), move |_| {});
+            self.app
+                .app_mut()
+                .register_window_action(self.window, action.clone(), move |_| {});
             let tree = self
                 .app
                 .app_mut()

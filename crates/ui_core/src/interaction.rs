@@ -84,9 +84,10 @@ impl InteractionSubscription {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PressRecord {
     pub node: Option<NodeId>,
+    pub path: SmallVec<[NodeId; 8]>,
     pub position: LogicalPoint,
     pub button: PointerButton,
     pub at: Instant,
@@ -879,6 +880,7 @@ impl InputThresholds {
 pub struct ActionCtx<'a> {
     app: &'a mut App,
     window: WindowId,
+    target: NodeId,
     node: NodeId,
     hit: Option<HitResult>,
     modifiers: Modifiers,
@@ -890,6 +892,7 @@ impl<'a> ActionCtx<'a> {
     pub(crate) fn new(
         app: &'a mut App,
         window: WindowId,
+        target: NodeId,
         node: NodeId,
         hit: Option<HitResult>,
         modifiers: Modifiers,
@@ -898,6 +901,7 @@ impl<'a> ActionCtx<'a> {
         Self {
             app,
             window,
+            target,
             node,
             hit,
             modifiers,
@@ -923,6 +927,11 @@ impl<'a> ActionCtx<'a> {
     #[must_use]
     pub fn node(&self) -> NodeId {
         self.node
+    }
+
+    #[must_use]
+    pub fn target(&self) -> NodeId {
+        self.target
     }
 
     #[must_use]
@@ -1012,6 +1021,63 @@ impl NodeInteraction {
             self.handlers.push((action, handler));
         }
     }
+
+    pub(crate) fn set_handler(&mut self, action: Action, handler: ActionHandler) {
+        if let Some(slot) = self
+            .handlers
+            .iter_mut()
+            .find(|(existing, _)| *existing == action)
+        {
+            slot.1 = handler;
+        } else {
+            self.handlers.push((action, handler));
+        }
+    }
+
+    pub(crate) fn clear_handler(&mut self, action: &Action) -> bool {
+        let Some(index) = self
+            .handlers
+            .iter()
+            .position(|(existing, _)| existing == action)
+        else {
+            return false;
+        };
+        let _ = self.handlers.remove(index);
+        true
+    }
+
+    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+    pub(crate) fn has_handler(&self, action: &Action) -> bool {
+        self.handlers.iter().any(|(existing, _)| existing == action)
+    }
+}
+
+pub(crate) fn press_path(
+    tree: &crate::node::tree::NodeTree,
+    node: NodeId,
+) -> SmallVec<[NodeId; 8]> {
+    let mut path = SmallVec::new();
+    let mut cursor = Some(node);
+    while let Some(current) = cursor {
+        path.push(current);
+        cursor = tree.parent(current);
+    }
+    path
+}
+
+pub(crate) fn common_ancestor(
+    tree: &crate::node::tree::NodeTree,
+    press_path: &[NodeId],
+    release: NodeId,
+) -> Option<NodeId> {
+    let mut cursor = Some(release);
+    while let Some(current) = cursor {
+        if press_path.contains(&current) {
+            return Some(current);
+        }
+        cursor = tree.parent(current);
+    }
+    None
 }
 
 impl std::fmt::Debug for NodeInteraction {

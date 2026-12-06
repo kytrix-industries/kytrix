@@ -11,8 +11,8 @@ use ui_core::{
     node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
     paint::{style::StylePatch, style_builder::StyleBuilder},
     popup::{
-        Alignment, Anchor, DismissPolicy, DismissReason, EscapePolicy, FocusPolicy, HasPopup,
-        OutsidePress, PlacementSpec, PopupError, PopupTier, RestoreFocus, Side,
+        Alignment, Anchor, DismissReason, FocusPolicy, HasPopup, PlacementSpec, PopupClose,
+        PopupError, PopupTier, RestoreFocus, Side,
     },
     text::{TextOverflow, TextStylePatch, TextWrap},
     window::WindowId,
@@ -30,13 +30,6 @@ use crate::{
         size::{UnifiedSizable, UnifiedSize},
     },
     theme::{components::InteractiveVariant, handle::ThemeHandle, role::Role},
-};
-
-const DROPDOWN_DISMISS: DismissPolicy = DismissPolicy::Chain {
-    outside: OutsidePress::Replay,
-    escape: EscapePolicy::CloseTopmost,
-    anchor_lost: true,
-    focus_lost: true,
 };
 
 const DROPDOWN_ROLES: PanelRoles = PanelRoles {
@@ -206,7 +199,7 @@ impl Dropdown {
                 max_height: options.max_height,
                 row_height: options.size.h(),
                 placement: options.placement.clone(),
-                dismiss: DROPDOWN_DISMISS,
+                close: PopupClose::Auto,
                 tier: PopupTier::Auto,
                 roles: DROPDOWN_ROLES,
                 label: options.label.clone(),
@@ -254,7 +247,7 @@ impl Dropdown {
             state: RefCell::new(DropdownState::default()),
         });
         let dropdown = Self { inner };
-        dropdown.install_handlers(app);
+        dropdown.install_handlers();
         dropdown
     }
 
@@ -445,6 +438,21 @@ impl Dropdown {
             state.trigger_icon = icon_slot.get();
             state.icon_shown = current_icon;
         }
+        let this = self.clone();
+        let disabled = self.inner.trigger.disabled_signal();
+        let click = self.inner.actions.trigger_click.clone();
+        app.set_action_handler(window, node, click, move |ctx: &mut ActionCtx<'_>| {
+            if *ctx.read(&disabled) {
+                return;
+            }
+            let app = ctx.app_mut();
+            if this.is_open(app) {
+                this.close(app);
+            } else {
+                let _ = this.open(app);
+            }
+        })
+        .map_err(|_| EngineError::StaleNode { node })?;
         Ok(node)
     }
 
@@ -462,9 +470,24 @@ impl Dropdown {
                 KeyBinding {
                     key,
                     modifiers: Modifiers::empty(),
-                    action,
+                    action: action.clone(),
                 },
             )?;
+            let this = self.clone();
+            let down = key == KeyCode::ArrowDown;
+            app.set_action_handler(window, trigger, action, move |ctx| {
+                let app = ctx.app_mut();
+                let _ = this.open(app);
+                let row = if down {
+                    app.read_with(&this.inner.selected, |selected| *selected)
+                        .or_else(|| this.first_enabled())
+                } else {
+                    let items = this.inner.items.borrow();
+                    (0..items.len()).rev().find(|index| !items[*index].disabled)
+                };
+                this.inner.panel.set_highlighted(app, row);
+            })
+            .map_err(|_| EngineError::StaleNode { node: trigger })?;
         }
         Ok(())
     }
@@ -566,13 +589,6 @@ impl Dropdown {
 
     pub fn release(&self, app: &mut App) -> usize {
         self.inner.watch.borrow_mut().reset();
-        for action in [
-            &self.inner.actions.trigger_click,
-            &self.inner.actions.down,
-            &self.inner.actions.up,
-        ] {
-            app.off_action(action);
-        }
         self.inner.trigger.release(app) + self.inner.panel.release(app)
     }
 
@@ -640,39 +656,7 @@ impl Dropdown {
         }
     }
 
-    fn install_handlers(&self, app: &mut App) {
-        let this = self.clone();
-        let disabled = self.inner.trigger.disabled_signal();
-        let click = self.inner.actions.trigger_click.clone();
-        app.on_action(click, move |ctx: &mut ActionCtx<'_>| {
-            if *ctx.read(&disabled) {
-                return;
-            }
-            let app = ctx.app_mut();
-            if this.is_open(app) {
-                this.close(app);
-            } else {
-                let _ = this.open(app);
-            }
-        });
-        let this = self.clone();
-        app.on_action(self.inner.actions.down.clone(), move |ctx| {
-            let app = ctx.app_mut();
-            let _ = this.open(app);
-            let row = app
-                .read_with(&this.inner.selected, |selected| *selected)
-                .or_else(|| this.first_enabled());
-            this.inner.panel.set_highlighted(app, row);
-        });
-        let this = self.clone();
-        app.on_action(self.inner.actions.up.clone(), move |ctx| {
-            let app = ctx.app_mut();
-            let _ = this.open(app);
-            let items = this.inner.items.borrow();
-            let last = (0..items.len()).rev().find(|index| !items[*index].disabled);
-            drop(items);
-            this.inner.panel.set_highlighted(app, last);
-        });
+    fn install_handlers(&self) {
         let this = self.clone();
         self.inner.panel.on_activate(move |app, row| {
             this.select_row(app, row);
@@ -892,7 +876,8 @@ mod tests {
             let theme = ThemeHandle::new(app.app_mut(), Appearance::Light);
             let clicks = Rc::new(Cell::new(0));
             let sink = clicks.clone();
-            app.app_mut().on_action(
+            app.app_mut().register_window_action(
+                window,
                 Action::Custom(SmolStr::new_static("background.click")),
                 move |_| sink.set(sink.get() + 1),
             );
@@ -1044,7 +1029,9 @@ mod tests {
                 .tree()
                 .root();
             let action = Action::Custom(format_smolstr!("{id}.click"));
-            self.app.app_mut().on_action(action.clone(), move |_| {});
+            self.app
+                .app_mut()
+                .register_window_action(self.window, action.clone(), move |_| {});
             let tree = self
                 .app
                 .app_mut()

@@ -55,7 +55,9 @@ fn build(
             .build(),
     );
     if let Some(handler) = handler {
-        builder = builder.on_action_handler(Action::custom("press"), handler);
+        builder = builder
+            .on_click(Action::custom("press"))
+            .on_action_handler(Action::custom("press"), handler);
     }
     builder
         .build(app.window_mut(window).expect("window").tree_mut(), parent)
@@ -216,7 +218,7 @@ fn handlers_only_react_to_their_own_action() {
     let seen = Rc::clone(&calls);
     let node = NodeBuilder::boxed()
         .layout_override(square(10.0, 10.0))
-        .on_action(Action::custom("press"))
+        .on_click(Action::custom("press"))
         .on_action_handler(Action::custom("other"), move |_ctx| {
             seen.set(seen.get() + 1);
         })
@@ -275,7 +277,7 @@ fn removed_nodes_do_not_keep_their_handlers() {
     let seen = Rc::clone(&calls);
     let node = NodeBuilder::boxed()
         .layout_override(square(10.0, 10.0))
-        .on_action(Action::custom("press"))
+        .on_click(Action::custom("press"))
         .on_action_handler(Action::custom("press"), move |_ctx| {
             seen.set(seen.get() + 1);
         })
@@ -296,12 +298,12 @@ fn removed_nodes_do_not_keep_their_handlers() {
 }
 
 #[test]
-fn the_global_handler_path_still_receives_actions() {
+fn a_window_root_handler_receives_click_actions() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
     let calls = Rc::new(Cell::new(0_u32));
     let seen = Rc::clone(&calls);
-    app.on_action(Action::custom("press"), move |_ctx| {
+    app.register_window_action(window, Action::custom("press"), move |_ctx| {
         seen.set(seen.get() + 1);
     });
     NodeBuilder::boxed()
@@ -313,19 +315,19 @@ fn the_global_handler_path_still_receives_actions() {
 
     click_at(&mut app, window, at(20.0, 20.0));
 
-    assert_eq!(calls.get(), 1, "全局 map 双轨在本批必须保持可用");
+    assert_eq!(calls.get(), 1, "点击必须沿祖先链到达窗口根节点 handler");
 }
 
 #[test]
-fn a_node_handler_shadows_the_global_handler_for_the_same_action() {
+fn a_click_bubbles_through_the_node_handler_to_the_window_root_handler() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
-    let global_calls = Rc::new(Cell::new(0_u32));
+    let root_calls = Rc::new(Cell::new(0_u32));
     let node_calls = Rc::new(Cell::new(0_u32));
-    let seen_global = Rc::clone(&global_calls);
+    let seen_root = Rc::clone(&root_calls);
     let seen_node = Rc::clone(&node_calls);
-    app.on_action(Action::custom("press"), move |_ctx| {
-        seen_global.set(seen_global.get() + 1);
+    app.register_window_action(window, Action::custom("press"), move |_ctx| {
+        seen_root.set(seen_root.get() + 1);
     });
     NodeBuilder::boxed()
         .layout_override(square(10.0, 10.0))
@@ -339,8 +341,8 @@ fn a_node_handler_shadows_the_global_handler_for_the_same_action() {
 
     click_at(&mut app, window, at(20.0, 20.0));
 
-    assert_eq!(node_calls.get(), 1, "节点 handler 必须优先");
-    assert_eq!(global_calls.get(), 0, "节点命中后不得再落入全局 map");
+    assert_eq!(node_calls.get(), 1, "先调用最近的节点 handler");
+    assert_eq!(root_calls.get(), 1, "再沿祖先链调用根节点 handler");
 }
 
 #[test]
@@ -386,6 +388,7 @@ fn re_registering_an_action_handler_replaces_the_previous_handler() {
     let seen_second = Rc::clone(&second);
     NodeBuilder::boxed()
         .style(sized(10.0, 10.0, 40.0))
+        .on_click(Action::custom("press"))
         .on_action_handler(Action::custom("press"), move |_ctx: &mut ActionCtx<'_>| {
             seen_first.set(seen_first.get() + 1);
         })
@@ -594,6 +597,7 @@ fn a_handler_that_removes_its_own_node_does_not_break_bubbling() {
     let child_calls = Rc::clone(&calls);
     let child = NodeBuilder::boxed()
         .style(sized(0.0, 0.0, 40.0))
+        .on_click(Action::custom("press"))
         .on_action_handler(Action::custom("press"), move |ctx: &mut ActionCtx<'_>| {
             child_calls.borrow_mut().push("child");
             let window = ctx.window();
@@ -640,6 +644,7 @@ fn a_handler_that_removes_an_ancestor_skips_the_removed_handlers() {
     let removed_parent = parent;
     let child = NodeBuilder::boxed()
         .style(sized(0.0, 0.0, 40.0))
+        .on_click(Action::custom("press"))
         .on_action_handler(Action::custom("press"), move |ctx: &mut ActionCtx<'_>| {
             child_calls.borrow_mut().push("child");
             let window = ctx.window();
@@ -666,4 +671,160 @@ fn a_handler_that_removes_an_ancestor_skips_the_removed_handlers() {
             .is_err(),
         "被删除祖先的子树必须一并释放"
     );
+}
+
+fn click_from_to(app: &mut App, window: WindowId, down: LogicalPoint, up: LogicalPoint) {
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_down(down, PointerButton::Primary, Modifiers::empty()),
+    );
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_up(up, PointerButton::Primary, Modifiers::empty()),
+    );
+}
+
+fn absolute(x: f32, y: f32, width: f32, height: f32) -> crate::paint::style::Style {
+    StyleBuilder::new()
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .size(px(width), px(height))
+        .build()
+}
+
+fn two_children_with_common_ancestor(app: &mut App, window: WindowId) -> NodeId {
+    let root = root_of(app, window);
+    let parent = NodeBuilder::boxed()
+        .style(absolute(10.0, 10.0, 40.0, 40.0))
+        .on_click(Action::custom("press"))
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("mount parent");
+    NodeBuilder::boxed()
+        .style(absolute(0.0, 0.0, 20.0, 40.0))
+        .build(app.window_mut(window).expect("window").tree_mut(), parent)
+        .expect("mount first");
+    NodeBuilder::boxed()
+        .style(absolute(20.0, 0.0, 20.0, 40.0))
+        .build(app.window_mut(window).expect("window").tree_mut(), parent)
+        .expect("mount second");
+    NodeBuilder::boxed()
+        .style(absolute(50.0, 10.0, 40.0, 40.0))
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("mount outside");
+    frame(app, window);
+    parent
+}
+
+#[test]
+fn a_click_across_two_children_dispatches_the_common_ancestor_action() {
+    let (_rt, mut app, window) = setup();
+    let calls = Rc::new(Cell::new(0_u32));
+    let seen = Rc::clone(&calls);
+    let parent = two_children_with_common_ancestor(&mut app, window);
+    app.set_action_handler(window, parent, Action::custom("press"), move |_ctx| {
+        seen.set(seen.get() + 1);
+    })
+    .expect("parent alive");
+
+    click_from_to(&mut app, window, at(28.0, 20.0), at(31.0, 20.0));
+
+    assert_eq!(calls.get(), 1, "按下/抬起命中不同子节点时从共同祖先派发");
+}
+
+#[test]
+fn a_press_that_starts_outside_and_releases_inside_does_not_click() {
+    let (_rt, mut app, window) = setup();
+    let calls = Rc::new(Cell::new(0_u32));
+    let seen = Rc::clone(&calls);
+    let parent = two_children_with_common_ancestor(&mut app, window);
+    app.set_action_handler(window, parent, Action::custom("press"), move |_ctx| {
+        seen.set(seen.get() + 1);
+    })
+    .expect("parent alive");
+
+    click_from_to(&mut app, window, at(7.0, 20.0), at(12.0, 20.0));
+
+    assert_eq!(calls.get(), 0, "按下在动作目标之外时抬起不得触发点击");
+}
+
+#[test]
+fn a_press_inside_that_releases_outside_does_not_click() {
+    let (_rt, mut app, window) = setup();
+    let calls = Rc::new(Cell::new(0_u32));
+    let seen = Rc::clone(&calls);
+    let parent = two_children_with_common_ancestor(&mut app, window);
+    app.set_action_handler(window, parent, Action::custom("press"), move |_ctx| {
+        seen.set(seen.get() + 1);
+    })
+    .expect("parent alive");
+
+    click_from_to(&mut app, window, at(48.0, 20.0), at(52.0, 20.0));
+
+    assert_eq!(calls.get(), 0, "滑出动作目标后抬起不得触发点击");
+}
+
+#[test]
+fn the_click_slop_boundary_keeps_the_common_ancestor_click() {
+    let (_rt, mut app, window) = setup();
+    let calls = Rc::new(Cell::new(0_u32));
+    let seen = Rc::clone(&calls);
+    let parent = two_children_with_common_ancestor(&mut app, window);
+    app.set_action_handler(window, parent, Action::custom("press"), move |_ctx| {
+        seen.set(seen.get() + 1);
+    })
+    .expect("parent alive");
+
+    click_from_to(&mut app, window, at(18.0, 20.0), at(22.0, 20.0));
+
+    assert_eq!(calls.get(), 1, "位移正好等于 slop 阈值仍算点击");
+}
+
+#[test]
+fn moving_beyond_the_click_slop_cancels_the_click() {
+    let (_rt, mut app, window) = setup();
+    let calls = Rc::new(Cell::new(0_u32));
+    let seen = Rc::clone(&calls);
+    let parent = two_children_with_common_ancestor(&mut app, window);
+    app.set_action_handler(window, parent, Action::custom("press"), move |_ctx| {
+        seen.set(seen.get() + 1);
+    })
+    .expect("parent alive");
+
+    click_from_to(&mut app, window, at(18.0, 20.0), at(23.0, 20.0));
+
+    assert_eq!(calls.get(), 0, "位移超过 slop 阈值取消点击");
+}
+
+#[test]
+fn the_same_action_on_two_nodes_keeps_one_handler_each() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let first_hits = Rc::new(Cell::new(0_u32));
+    let second_hits = Rc::new(Cell::new(0_u32));
+    let seen_first = Rc::clone(&first_hits);
+    let seen_second = Rc::clone(&second_hits);
+    NodeBuilder::boxed()
+        .style(absolute(10.0, 10.0, 40.0, 40.0))
+        .on_click(Action::custom("press"))
+        .on_action_handler(Action::custom("press"), move |_ctx| {
+            seen_first.set(seen_first.get() + 1);
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("mount first");
+    NodeBuilder::boxed()
+        .style(absolute(60.0, 10.0, 40.0, 40.0))
+        .on_click(Action::custom("press"))
+        .on_action_handler(Action::custom("press"), move |_ctx| {
+            seen_second.set(seen_second.get() + 1);
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("mount second");
+    frame(&mut app, window);
+
+    click_at(&mut app, window, at(20.0, 20.0));
+    click_at(&mut app, window, at(70.0, 20.0));
+
+    assert_eq!(first_hits.get(), 1, "第一个节点保留自己的 handler");
+    assert_eq!(second_hits.get(), 1, "第二个节点不被覆盖");
 }

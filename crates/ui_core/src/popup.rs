@@ -76,7 +76,6 @@ pub enum PopupTier {
 pub enum PopupState {
     Opening,
     Open,
-    DismissPending,
     Closing,
     Closed,
 }
@@ -107,77 +106,10 @@ impl PopupDirty {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutsidePress {
-    Consume,
-    Replay,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EscapePolicy {
-    CloseTopmost,
-    Ignore,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DismissPolicy {
-    Chain {
-        outside: OutsidePress,
-        escape: EscapePolicy,
-        anchor_lost: bool,
-        focus_lost: bool,
-    },
-    Explicit {
-        outside: bool,
-        escape: bool,
-    },
-    Hint {
-        escape: bool,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopupClose {
     Auto,
     Manual,
     Modal { dismissible: bool },
-}
-
-impl DismissPolicy {
-    pub(crate) fn close(self, tier: PopupTier) -> PopupClose {
-        let escape = match self {
-            Self::Chain { escape, .. } => escape == EscapePolicy::CloseTopmost,
-            Self::Explicit { escape, .. } => escape,
-            Self::Hint { escape } => escape,
-        };
-        if tier == PopupTier::Modal {
-            return PopupClose::Modal {
-                dismissible: escape,
-            };
-        }
-        match self {
-            Self::Chain { escape, .. } => {
-                if escape == EscapePolicy::CloseTopmost {
-                    PopupClose::Auto
-                } else {
-                    PopupClose::Manual
-                }
-            }
-            Self::Explicit { outside: true, .. } => PopupClose::Auto,
-            Self::Explicit { outside: false, .. } => PopupClose::Manual,
-            Self::Hint { .. } => PopupClose::Auto,
-        }
-    }
-}
-
-impl Default for DismissPolicy {
-    fn default() -> Self {
-        Self::Chain {
-            outside: OutsidePress::Replay,
-            escape: EscapePolicy::CloseTopmost,
-            anchor_lost: true,
-            focus_lost: true,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,7 +195,7 @@ pub struct PopupSpec {
     pub tier: PopupTier,
     pub anchor: Anchor,
     pub placement: PlacementSpec,
-    pub dismiss: DismissPolicy,
+    pub close: PopupClose,
     pub focus: FocusPolicy,
     pub opener: Option<NodeId>,
     pub pointer_transparent: bool,
@@ -280,7 +212,7 @@ impl PopupSpec {
             tier: PopupTier::Auto,
             anchor,
             placement,
-            dismiss: DismissPolicy::default(),
+            close: PopupClose::Auto,
             focus: FocusPolicy::Take {
                 restore: RestoreFocus::Opener,
             },

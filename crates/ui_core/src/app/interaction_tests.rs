@@ -26,7 +26,7 @@ use crate::{
         style_builder::StyleBuilder,
     },
     popup::{
-        Alignment, Anchor, DismissPolicy, FocusPolicy, InitialFocus, PlacementSpec, PopupAnimation,
+        Alignment, Anchor, FocusPolicy, InitialFocus, PlacementSpec, PopupAnimation, PopupClose,
         PopupId, PopupSpec, PopupTier, RestoreFocus, ScrimSpec, Side,
     },
     window::{FrameOutcome, WindowId, WindowOptions},
@@ -321,12 +321,14 @@ fn click_dispatches_the_action_and_marks_only_the_target() {
     let (_rt, mut app, window) = setup();
     let calls = Rc::new(Cell::new(0_u32));
     let seen = calls.clone();
-    app.on_action(Action::custom("hit"), move |_ctx| seen.set(seen.get() + 1));
     let root = root_of(&app, window);
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(10.0), px(10.0), px(80.0), px(40.0)))
         .paint(background())
         .on_click(Action::custom("hit"))
+        .on_action_handler(Action::custom("hit"), move |_ctx| {
+            seen.set(seen.get() + 1);
+        })
         .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
@@ -388,14 +390,14 @@ fn enter_activates_the_focused_node() {
     let seen = calls.clone();
     let source = Rc::new(Cell::new(None::<ActionSource>));
     let seen_source = source.clone();
-    app.on_action(Action::custom("activate"), move |ctx| {
+    app.register_window_action(window, Action::custom("activate"), move |ctx| {
         seen.set(seen.get() + 1);
         seen_source.set(Some(ctx.source()));
     });
     let root = root_of(&app, window);
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(50.0), px(50.0)))
-        .on_action(Action::custom("activate"))
+        .on_click(Action::custom("activate"))
         .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
@@ -435,7 +437,7 @@ fn key_binding_reports_the_key_source() {
     let (_rt, mut app, window) = setup();
     let source = Rc::new(Cell::new(false));
     let seen = source.clone();
-    app.on_action(Action::custom("save"), move |ctx| {
+    app.register_window_action(window, Action::custom("save"), move |ctx| {
         seen.set(matches!(ctx.source(), ActionSource::Key));
     });
     app.bind_key(KeyBinding {
@@ -1582,10 +1584,7 @@ fn dismiss_action_closes_the_topmost_popup_including_explicit() {
     let (_rt, mut app, window) = setup();
     frame(&mut app, window);
     let mut spec = at_point(0.0, 0.0);
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Manual;
     let id = open_box(&mut app, window, spec, (20.0, 20.0));
     let root = root_of(&app, window);
 
@@ -1603,7 +1602,7 @@ fn drag_streams_deltas_and_suppresses_the_click() {
     let (_rt, mut app, window) = setup();
     let phases = Rc::new(Cell::new(Vec::<DragPhase>::new()));
     let seen = phases.clone();
-    app.on_action(Action::custom("split"), move |ctx| {
+    app.register_window_action(window, Action::custom("split"), move |ctx| {
         if let ActionSource::Drag { phase, .. } = ctx.source() {
             let mut list = seen.take();
             list.push(phase);
@@ -1931,13 +1930,13 @@ fn key_modifiers_reach_the_handler() {
     let (_rt, mut app, window) = setup();
     let seen = Rc::new(Cell::new(Modifiers::empty()));
     let slot = seen.clone();
-    app.on_action(Action::custom("activate"), move |ctx| {
+    app.register_window_action(window, Action::custom("activate"), move |ctx| {
         slot.set(ctx.modifiers());
     });
     let root = root_of(&app, window);
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
-        .on_action(Action::custom("activate"))
+        .on_click(Action::custom("activate"))
         .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
@@ -2073,7 +2072,7 @@ fn pointer_cancel_ends_the_drag_without_committing_a_click() {
         .on_drag(Action::custom("split"))
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
-    app.on_action(Action::custom("split"), move |ctx| {
+    app.register_window_action(window, Action::custom("split"), move |ctx| {
         if let ActionSource::Drag { phase, .. } = ctx.source() {
             seen.borrow_mut().push(phase);
         }
@@ -2120,7 +2119,7 @@ fn second_pointer_down_during_drag_is_ignored() {
         .on_drag(Action::custom("split"))
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
-    app.on_action(Action::custom("split"), |_ctx| {});
+    app.register_window_action(window, Action::custom("split"), |_ctx| {});
     frame(&mut app, window);
 
     app.dispatch_input(
@@ -2154,7 +2153,9 @@ fn moving_past_the_drag_threshold_suppresses_the_click() {
     let (_rt, mut app, window) = setup();
     let clicks = Rc::new(Cell::new(0_u32));
     let seen = clicks.clone();
-    app.on_action(Action::custom("hit"), move |_ctx| seen.set(seen.get() + 1));
+    app.register_window_action(window, Action::custom("hit"), move |_ctx| {
+        seen.set(seen.get() + 1)
+    });
     let root = root_of(&app, window);
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(10.0), px(10.0), px(100.0), px(100.0)))
@@ -2238,7 +2239,9 @@ fn auto_repeat_neither_fires_bindings_nor_activation() {
     let (_rt, mut app, window) = setup();
     let calls = Rc::new(Cell::new(0_u32));
     let seen = calls.clone();
-    app.on_action(Action::custom("save"), move |_ctx| seen.set(seen.get() + 1));
+    app.register_window_action(window, Action::custom("save"), move |_ctx| {
+        seen.set(seen.get() + 1)
+    });
     app.bind_key(KeyBinding {
         key: KeyCode::KeyS,
         modifiers: Modifiers::CONTROL,
@@ -2265,13 +2268,13 @@ fn auto_repeat_neither_fires_bindings_nor_activation() {
 
     let activations = Rc::new(Cell::new(0_u32));
     let seen = activations.clone();
-    app.on_action(Action::custom("activate"), move |_ctx| {
+    app.register_window_action(window, Action::custom("activate"), move |_ctx| {
         seen.set(seen.get() + 1)
     });
     let root = root_of(&app, window);
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
-        .on_action(Action::custom("activate"))
+        .on_click(Action::custom("activate"))
         .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
@@ -2302,7 +2305,7 @@ fn secondary_button_neither_clicks_nor_takes_focus() {
     let seen = clicks.clone();
     let button_source = Rc::new(Cell::new(None::<PointerButton>));
     let source_slot = button_source.clone();
-    app.on_action(Action::custom("hit"), move |ctx| {
+    app.register_window_action(window, Action::custom("hit"), move |ctx| {
         seen.set(seen.get() + 1);
         if let ActionSource::Click { button, .. } = ctx.source() {
             source_slot.set(Some(button));
@@ -2460,7 +2463,7 @@ fn a_press_below_the_drag_threshold_is_a_click() {
     let (_rt, mut app, window) = setup();
     let phases = Rc::new(Cell::new(Vec::<DragPhase>::new()));
     let seen = phases.clone();
-    app.on_action(Action::custom("split"), move |ctx| {
+    app.register_window_action(window, Action::custom("split"), move |ctx| {
         if let ActionSource::Drag { phase, .. } = ctx.source() {
             let mut list = seen.take();
             list.push(phase);
@@ -2469,7 +2472,7 @@ fn a_press_below_the_drag_threshold_is_a_click() {
     });
     let hits = Rc::new(Cell::new(0_u32));
     let seen = hits.clone();
-    app.on_action(Action::custom("click"), move |_ctx| {
+    app.register_window_action(window, Action::custom("click"), move |_ctx| {
         seen.set(seen.get() + 1)
     });
     let root = root_of(&app, window);
@@ -2518,7 +2521,7 @@ fn the_drag_start_waits_for_the_threshold_and_carries_the_real_delta() {
     let (_rt, mut app, window) = setup();
     let starts = Rc::new(Cell::new(Vec::<f32>::new()));
     let seen = starts.clone();
-    app.on_action(Action::custom("split"), move |ctx| {
+    app.register_window_action(window, Action::custom("split"), move |ctx| {
         if let ActionSource::Drag { phase, delta } = ctx.source()
             && phase == DragPhase::Start
         {
@@ -2660,7 +2663,7 @@ fn key_up_lands_and_arrow_keys_scroll_the_focused_container() {
 
     let intercepted = Rc::new(Cell::new(0_u32));
     let seen = intercepted.clone();
-    app.on_action(Action::custom("intercept"), move |_ctx| {
+    app.register_window_action(window, Action::custom("intercept"), move |_ctx| {
         seen.set(seen.get() + 1)
     });
     app.bind_key(KeyBinding {
@@ -3192,7 +3195,7 @@ fn a_modal_opened_without_any_focus_fills_the_first_focusable_node() {
     let (_rt, mut app, window) = setup();
     let activations = Rc::new(Cell::new(0_u32));
     let seen = activations.clone();
-    app.on_action(Action::custom("modal.ok"), move |_ctx| {
+    app.register_window_action(window, Action::custom("modal.ok"), move |_ctx| {
         seen.set(seen.get() + 1);
     });
     let root = root_of(&app, window);
@@ -3228,10 +3231,7 @@ fn a_modal_opened_without_any_focus_fills_the_first_focusable_node() {
         restore: RestoreFocus::Opener,
         initial: InitialFocus::FirstFocusable,
     };
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Modal { dismissible: true };
     let _modal = app
         .open_popup(
             window,
@@ -3275,11 +3275,11 @@ fn enter_cannot_activate_a_background_button_behind_a_modal() {
     let background_hits = Rc::new(Cell::new(0_u32));
     let modal_hits = Rc::new(Cell::new(0_u32));
     let seen_background = background_hits.clone();
-    app.on_action(Action::custom("background"), move |_ctx| {
+    app.register_window_action(window, Action::custom("background"), move |_ctx| {
         seen_background.set(seen_background.get() + 1);
     });
     let seen_modal = modal_hits.clone();
-    app.on_action(Action::custom("modal.ok"), move |_ctx| {
+    app.register_window_action(window, Action::custom("modal.ok"), move |_ctx| {
         seen_modal.set(seen_modal.get() + 1);
     });
 
@@ -3301,10 +3301,7 @@ fn enter_cannot_activate_a_background_button_behind_a_modal() {
         restore: RestoreFocus::Opener,
         initial: InitialFocus::FirstFocusable,
     };
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Modal { dismissible: true };
     spec.opener = Some(background);
     let modal = app
         .open_popup(
@@ -3436,7 +3433,7 @@ fn only_the_primary_button_drives_drag_sessions() {
     let (_rt, mut app, window) = setup();
     let phases = Rc::new(Cell::new(Vec::<DragPhase>::new()));
     let seen = phases.clone();
-    app.on_action(Action::custom("grip"), move |ctx| {
+    app.register_window_action(window, Action::custom("grip"), move |ctx| {
         if let ActionSource::Drag { phase, .. } = ctx.source() {
             let mut list = seen.take();
             list.push(phase);
@@ -4834,10 +4831,7 @@ fn wheel_outside_modal_scope_is_dropped() {
         restore: RestoreFocus::Previous,
         initial: InitialFocus::Container,
     };
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Modal { dismissible: true };
     let _modal = open_box(&mut app, window, spec, (80.0, 60.0));
     frame(&mut app, window);
 
@@ -4893,10 +4887,7 @@ fn modal_overlay_lifecycle_clears_scroll_sequence() {
         restore: RestoreFocus::Previous,
         initial: InitialFocus::Container,
     };
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Modal { dismissible: true };
     let modal = open_box(&mut app, window, spec, (200.0, 150.0));
     assert!(
         scroll_session_of(&app, window).is_none(),
@@ -4956,10 +4947,7 @@ fn closing_a_modal_clears_a_session_targeting_its_background() {
         restore: RestoreFocus::Previous,
         initial: InitialFocus::Container,
     };
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Modal { dismissible: true };
     let modal = open_box(&mut app, window, spec, (200.0, 150.0));
     app.window_mut(window)
         .expect("window")
@@ -4997,10 +4985,7 @@ fn wheel_on_a_modal_scrim_is_dropped() {
         restore: RestoreFocus::Previous,
         initial: InitialFocus::Container,
     };
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Modal { dismissible: true };
     spec.scrim = Some(ScrimSpec::default());
     let _modal = open_box(&mut app, window, spec, (100.0, 80.0));
     frame(&mut app, window);
@@ -7042,6 +7027,7 @@ fn a_press_consumed_by_a_modal_popup_clears_the_press_readers() {
     );
     let mut spec = at_point(200.0, 100.0);
     spec.tier = PopupTier::Modal;
+    spec.close = PopupClose::Modal { dismissible: true };
     spec.focus = FocusPolicy::Trap {
         restore: RestoreFocus::Previous,
         initial: InitialFocus::Container,

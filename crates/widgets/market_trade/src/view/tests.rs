@@ -1299,11 +1299,11 @@ fn releasing_the_widget_should_release_the_table() {
     let sort = fixture.table_sort_action();
     let click = fixture.header_action();
     assert!(
-        fixture.harness.app().has_action_handler(&sort),
+        fixture.harness.app().node_handler_registered(&sort),
         "the mounted table registers its sort handler"
     );
     assert!(
-        fixture.harness.app().has_action_handler(&click),
+        fixture.harness.app().node_handler_registered(&click),
         "the header control registers its click handler"
     );
 
@@ -1314,11 +1314,11 @@ fn releasing_the_widget_should_release_the_table() {
         "release drops the widget's table"
     );
     assert!(
-        !fixture.harness.app().has_action_handler(&sort),
+        !fixture.harness.app().node_handler_registered(&sort),
         "a table left un-released keeps its sort handler registered"
     );
     assert!(
-        !fixture.harness.app().has_action_handler(&click),
+        !fixture.harness.app().node_handler_registered(&click),
         "a header control left un-released keeps its click handler registered"
     );
 }
@@ -1680,7 +1680,7 @@ fn a_control_with_no_market_loaded_should_carry_no_click() {
         "a control that follows nothing states the offer"
     );
     assert!(
-        !fixture.harness.app().has_action_handler(&click),
+        !fixture.harness.app().node_handler_registered(&click),
         "a control with no market to offer must not answer a click with a selector"
     );
 }
@@ -1820,22 +1820,22 @@ fn two_panes_should_not_share_their_control_identities() {
         "each pane's control registered its own action identity"
     );
     assert!(
-        fixture.harness.app().has_action_handler(&first_click),
+        fixture.harness.app().node_handler_registered(&first_click),
         "the first pane's control is live"
     );
     assert!(
-        fixture.harness.app().has_action_handler(&peer_click),
+        fixture.harness.app().node_handler_registered(&peer_click),
         "the second pane's control is live"
     );
 
     fixture.with_cx(|widget, cx| widget.release(cx));
 
     assert!(
-        !fixture.harness.app().has_action_handler(&first_click),
+        !fixture.harness.app().node_handler_registered(&first_click),
         "the closed pane released the control it built"
     );
     assert!(
-        fixture.harness.app().has_action_handler(&peer_click),
+        fixture.harness.app().node_handler_registered(&peer_click),
         "releasing one pane removed another pane's header handler"
     );
     assert!(

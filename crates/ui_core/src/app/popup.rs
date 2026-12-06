@@ -1,3 +1,5 @@
+use smallvec::SmallVec;
+
 use super::App;
 use crate::{
     error::EngineError,
@@ -274,7 +276,7 @@ pub(crate) fn open_popup(
             None => (0, stack.reserve_z()),
         }
     };
-    let close = spec.dismiss.close(spec.tier);
+    let close = spec.close;
     close_replaced_popups(app, window, spec.tier, close, owner_modal, spec.parent)?;
     if let Some(parent) = spec.parent {
         let existing = {
@@ -298,7 +300,7 @@ pub(crate) fn open_popup(
         tier,
         anchor,
         placement: _spec_placement,
-        dismiss: _dismiss,
+        close: _close,
         focus,
         opener,
         pointer_transparent,
@@ -473,11 +475,17 @@ fn close_replaced_popups(
             .get(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
         let stack = target.popups();
+        let parent_chain: SmallVec<[PopupId; 8]> = parent
+            .and_then(|parent| stack.chain(parent).ok())
+            .unwrap_or_default();
         stack
             .order()
             .iter()
             .copied()
             .filter(|id| {
+                if parent_chain.contains(id) {
+                    return false;
+                }
                 stack.entry(*id).is_ok_and(|entry| {
                     if !entry.state.is_dismissable() {
                         return false;
@@ -897,10 +905,7 @@ pub(crate) fn dismiss_topmost(app: &mut App, window: WindowId, reason: DismissRe
     let Ok(entry) = target.popups().entry(id) else {
         return false;
     };
-    let allowed = match entry.close {
-        PopupClose::Auto | PopupClose::Manual => true,
-        PopupClose::Modal { dismissible } => dismissible,
-    };
+    let allowed = crate::popup::dismiss::escape_allowed(entry);
     if !allowed && reason == DismissReason::Escape {
         return false;
     }

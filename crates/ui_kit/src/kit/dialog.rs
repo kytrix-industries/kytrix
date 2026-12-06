@@ -21,8 +21,8 @@ use ui_core::{
     },
     paint::{style::StylePatch, style_builder::StyleBuilder},
     popup::{
-        Anchor, DismissPolicy, FocusPolicy, InitialFocus, PlacementSpec, PopupA11y, PopupAnimation,
-        PopupError, PopupSpec, PopupTier, RestoreFocus, ScrimSpec, ShiftPolicy,
+        Anchor, FocusPolicy, InitialFocus, PlacementSpec, PopupA11y, PopupAnimation, PopupClose,
+        PopupError, PopupId, PopupSpec, PopupTier, RestoreFocus, ScrimSpec, ShiftPolicy,
     },
     text::{TextAlign, TextStylePatch},
     window::WindowId,
@@ -118,9 +118,9 @@ struct DialogConfig {
     header: bool,
     close_button: bool,
     close_label: SmolStr,
-    outside: bool,
     escape: bool,
     fade: bool,
+    parent: Option<PopupId>,
 }
 
 impl DialogConfig {
@@ -132,9 +132,9 @@ impl DialogConfig {
             header: true,
             close_button: true,
             close_label: SmolStr::new_static("Close"),
-            outside: false,
             escape: true,
             fade: true,
+            parent: None,
         }
     }
 
@@ -315,8 +315,8 @@ impl DialogBuilder {
     }
 
     #[must_use]
-    pub fn outside(mut self, outside: bool) -> Self {
-        self.config.outside = outside;
+    pub fn parent(mut self, parent: PopupId) -> Self {
+        self.config.parent = Some(parent);
         self
     }
 
@@ -404,13 +404,13 @@ impl Dialog {
             DialogConfig::placement(),
         );
         spec.tier = PopupTier::Modal;
+        spec.parent = self.inner.config.parent;
         spec.focus = FocusPolicy::Trap {
             restore: RestoreFocus::Previous,
             initial: InitialFocus::DefaultButton,
         };
-        spec.dismiss = DismissPolicy::Explicit {
-            outside: self.inner.config.outside,
-            escape: self.inner.config.escape,
+        spec.close = PopupClose::Modal {
+            dismissible: self.inner.config.escape,
         };
         spec.animation = if self.inner.config.fade {
             PopupAnimation::FadeScale
@@ -1275,9 +1275,11 @@ mod tests {
                     .expect("背景")
             };
             let clicks_for_handler = clicks;
-            self.app.app_mut().on_action(action, move |ctx| {
-                ctx.update(&clicks_for_handler, |count| *count += 1);
-            });
+            self.app
+                .app_mut()
+                .register_window_action(self.window, action, move |ctx| {
+                    ctx.update(&clicks_for_handler, |count| *count += 1);
+                });
             (node, clicks)
         }
 
@@ -1836,7 +1838,7 @@ mod tests {
         let _ = dialog.sync(harness.app.app_mut()).expect("同步");
         assert!(
             dialog.is_open(harness.app.app()),
-            "Explicit{{outside:false}} 不得被外部点击关闭"
+            "Modal 不得被外部点击关闭（DM3-03：外部主键不再关闭模态）"
         );
         assert_eq!(
             *harness.app.app().read(&clicks),
@@ -1844,26 +1846,6 @@ mod tests {
             "模态必须消费背景上的按下"
         );
         assert_eq!(reason.get(), None, "没关闭就没有关闭回调");
-    }
-
-    #[test]
-    fn an_outside_click_policy_closes_the_dialog() {
-        let mut harness = Harness::new();
-        let reason = Rc::new(Cell::new(None));
-        let dialog = harness.dialog(
-            DialogBuilder::new("Outside")
-                .fade(false)
-                .outside(true)
-                .on_close(record_close(reason.clone())),
-            "outside",
-        );
-        harness.click_at(LogicalPoint::new(px(10.0), px(10.0)));
-        let _ = dialog.sync(harness.app.app_mut()).expect("同步");
-        assert!(
-            !dialog.is_open(harness.app.app()),
-            "outside=true 点遮罩即关闭"
-        );
-        assert_eq!(reason.get(), Some(DialogClose::Dismissed));
     }
 
     #[test]
@@ -2789,6 +2771,58 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_with_a_parent_keeps_its_host_popup_open() {
+        let mut harness = Harness::new();
+        let context_menu = ContextMenu::new(
+            harness.app.app_mut(),
+            harness.theme.clone(),
+            "host",
+            [MenuEntry::Action(MenuAction::new("copy", "Copy"))],
+            ContextMenuOptions::default(),
+        );
+        assert!(
+            context_menu
+                .open(
+                    harness.app.app_mut(),
+                    harness.window,
+                    LogicalPoint::new(px(40.0), px(40.0))
+                )
+                .expect("打开宿主菜单")
+        );
+        let menu_node = context_menu.popup_node().expect("菜单节点");
+        let _ = harness.app.drain().expect("帧");
+        let menu_id = harness
+            .stack()
+            .entries
+            .iter()
+            .find(|entry| entry.node == menu_node)
+            .expect("宿主菜单在栈里")
+            .id;
+
+        let dialog = harness.build(
+            DialogBuilder::new("Child").fade(false).parent(menu_id),
+            "child-dialog",
+        );
+        assert!(
+            dialog
+                .open(harness.app.app_mut(), harness.window)
+                .expect("打开子弹层")
+        );
+        harness.settle(&dialog);
+
+        assert!(
+            harness.tree_has(menu_node),
+            "带 parent 的 Dialog 不得关闭宿主弹层"
+        );
+        assert_eq!(
+            harness.entry_of(&dialog).parent,
+            Some(menu_id),
+            "Dialog 必须以宿主 PopupId 作为 parent"
+        );
+        assert!(dialog.is_open(harness.app.app()));
+    }
+
+    #[test]
     fn a_second_alert_stacks_above_the_first() {
         let mut harness = Harness::new();
         let first_reason = Rc::new(Cell::new(None));
@@ -3123,14 +3157,14 @@ mod tests {
         assert_eq!(actions.len(), 3, "确认 / 取消 / 关闭三个按钮");
         for action in &actions {
             assert!(
-                harness.app.app().has_action_handler(action),
+                harness.app.app().node_handler_registered(action),
                 "{action:?} 必须在册"
             );
         }
         dialog.release(harness.app.app_mut());
         for action in &actions {
             assert!(
-                !harness.app.app().has_action_handler(action),
+                !harness.app.app().node_handler_registered(action),
                 "{action:?} 必须在 release 后摘除（D9）"
             );
         }
@@ -3164,12 +3198,12 @@ mod tests {
             .flatten()
             .expect("alert Cancel 动作身份");
         for action in [&ok_action, &cancel_action] {
-            assert!(harness.app.app().has_action_handler(action));
+            assert!(harness.app.app().node_handler_registered(action));
         }
         dialog.release(harness.app.app_mut());
         for action in [&ok_action, &cancel_action] {
             assert!(
-                !harness.app.app().has_action_handler(action),
+                !harness.app.app().node_handler_registered(action),
                 "{action:?} 必须在 release 后摘除（alert 内容侧）"
             );
         }

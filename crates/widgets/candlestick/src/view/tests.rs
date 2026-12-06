@@ -2190,7 +2190,7 @@ fn the_header_should_offer_the_instrument_control_and_the_settings_button() {
 
     let key = format_smolstr!("candlestick.header.instrument@{}.click", pane.scope.index());
     assert!(
-        !harness.app().has_action_handler(&Action::Custom(key)),
+        !harness.app().node_handler_registered(&Action::Custom(key)),
         "the instrument control is dead until a route is loaded"
     );
 }
@@ -2205,7 +2205,7 @@ fn the_settings_button_should_be_dead_until_the_market_is_loaded() {
 
     let key = format_smolstr!("candlestick.header.settings@{}.click", pane.scope.index());
     assert!(
-        !harness.app().has_action_handler(&Action::Custom(key)),
+        !harness.app().node_handler_registered(&Action::Custom(key)),
         "a control whose market is not loaded draws disabled and registers no handler"
     );
 

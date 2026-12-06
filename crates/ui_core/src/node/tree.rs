@@ -2653,6 +2653,30 @@ impl NodeTree {
             interaction.restore_handler(action, handler);
         }
     }
+    pub(crate) fn set_action_handler(
+        &mut self,
+        node: NodeId,
+        action: Action,
+        handler: crate::event::ActionHandler,
+    ) -> bool {
+        let Some(interaction) = self.ensure_interaction(node) else {
+            return false;
+        };
+        interaction.set_handler(action, handler);
+        true
+    }
+    pub(crate) fn clear_action_handler(&mut self, node: NodeId, action: &Action) -> bool {
+        let Some(interaction) = self.ensure_interaction(node) else {
+            return false;
+        };
+        interaction.clear_handler(action)
+    }
+    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+    #[must_use]
+    pub(crate) fn handles_action(&self, node: NodeId, action: &Action) -> bool {
+        self.interaction(node)
+            .is_some_and(|interaction| interaction.has_handler(action))
+    }
     #[must_use]
     #[cfg(test)]
     pub(crate) fn is_hittable(&self, node: NodeId) -> bool {

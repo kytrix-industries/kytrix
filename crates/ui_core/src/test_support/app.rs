@@ -934,7 +934,8 @@ mod p10_tests {
             .focus(FocusBehavior::Tab)
             .build(tree, root)
             .expect("mount");
-        app.app_mut().on_action(Action::custom("press"), |_ctx| {});
+        app.app_mut()
+            .register_window_action(window, Action::custom("press"), |_ctx| {});
         app.drain().expect("first frame");
         (app, node)
     }

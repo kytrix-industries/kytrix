@@ -1031,7 +1031,7 @@ fn closing_the_form_should_release_its_control_handlers() {
     let confirm_action =
         ui_core::event::Action::Custom(smol_str::format_smolstr!("{EDIT_FORM}.confirm.click"));
     assert!(
-        harness.app().has_action_handler(&confirm_action),
+        harness.app().node_handler_registered(&confirm_action),
         "an open form's confirm button should have its handler"
     );
 
@@ -1039,7 +1039,7 @@ fn closing_the_form_should_release_its_control_handlers() {
     harness.settle(2);
 
     assert!(
-        !harness.app().has_action_handler(&confirm_action),
+        !harness.app().node_handler_registered(&confirm_action),
         "the form should take its confirm handler with it when it closes"
     );
 }
@@ -1055,22 +1055,22 @@ fn leaving_the_page_should_release_the_catalog_and_its_dialogs() {
     let confirm_action =
         ui_core::event::Action::Custom(smol_str::format_smolstr!("{ADD_FORM}.confirm.click"));
     assert!(
-        harness.app().has_action_handler(&add_action),
+        harness.app().node_handler_registered(&add_action),
         "the page's add button should have its handler"
     );
     assert!(
-        harness.app().has_action_handler(&row_action),
+        harness.app().node_handler_registered(&row_action),
         "a catalog row should have its handler"
     );
     assert!(
-        harness.app().has_action_handler(&confirm_action),
+        harness.app().node_handler_registered(&confirm_action),
         "the open form's confirm button should have its handler"
     );
 
     harness.press(KeyCode::Escape);
     harness.settle(2);
     assert!(
-        !harness.app().has_action_handler(&confirm_action),
+        !harness.app().node_handler_registered(&confirm_action),
         "the form should take its handlers with it when it closes"
     );
 
@@ -1078,11 +1078,11 @@ fn leaving_the_page_should_release_the_catalog_and_its_dialogs() {
     harness.settle(2);
 
     assert!(
-        !harness.app().has_action_handler(&add_action),
+        !harness.app().node_handler_registered(&add_action),
         "the page should take its add handler with it"
     );
     assert!(
-        !harness.app().has_action_handler(&row_action),
+        !harness.app().node_handler_registered(&row_action),
         "the page should take its row handlers with it"
     );
     assert!(
@@ -1271,7 +1271,7 @@ fn a_language_change_should_release_the_form_the_page_owned() {
     let confirm_action =
         ui_core::event::Action::Custom(smol_str::format_smolstr!("{EDIT_FORM}.confirm.click"));
     assert!(
-        harness.app().has_action_handler(&confirm_action),
+        harness.app().node_handler_registered(&confirm_action),
         "the open form's confirm button should have its handler"
     );
 
@@ -1283,7 +1283,7 @@ fn a_language_change_should_release_the_form_the_page_owned() {
         "the form should not be left over the rebuilt page"
     );
     assert!(
-        !harness.app().has_action_handler(&confirm_action),
+        !harness.app().node_handler_registered(&confirm_action),
         "the form's handlers should be released with the page"
     );
     assert!(

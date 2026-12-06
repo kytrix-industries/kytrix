@@ -431,9 +431,10 @@ impl TabBar {
                 },
             )?;
             let bar = self.clone();
-            app.on_action(action, move |ctx| {
+            app.set_action_handler(window, row, action, move |ctx| {
                 bar.move_selection(ctx, step);
-            });
+            })
+            .map_err(|_| EngineError::StaleNode { node: row })?;
         }
         Ok(())
     }
@@ -466,14 +467,15 @@ impl TabBar {
     }
 
     pub fn release(&self, app: &mut App) -> usize {
-        if let (Some(window), Some(row)) = (
-            self.inner.geometry.borrow().window,
-            self.inner.geometry.borrow().row,
-        ) {
+        let (window, row) = {
+            let geometry = self.inner.geometry.borrow();
+            (geometry.window, geometry.row)
+        };
+        if let (Some(window), Some(row)) = (window, row) {
             app.unbind_scope_keys(window, row);
+            let _ = app.clear_action_handler(window, row, &self.inner.actions.left);
+            let _ = app.clear_action_handler(window, row, &self.inner.actions.right);
         }
-        app.off_action(&self.inner.actions.left);
-        app.off_action(&self.inner.actions.right);
         let mut released = app.release_scope(self.inner.scope);
         for tab in self.inner.tabs.borrow().iter() {
             released += tab.release(app);
@@ -726,7 +728,7 @@ mod tests {
 
     use ui_core::{
         a11y::A11yRole,
-        event::{InputEvent, KeyCode, Modifiers, PointerButton},
+        event::{ActionSource, InputEvent, KeyCode, Modifiers, PointerButton},
         focus::behavior::FocusBehavior,
         math::{LogicalPoint, LogicalRect, px},
         node::{builder::NodeBuilder, id::NodeId, tree::NodeKind},
@@ -1218,7 +1220,7 @@ mod tests {
         );
         for action in [&left, &right, &tab_action, &close_action] {
             assert!(
-                harness.app.app().has_action_handler(action),
+                harness.app.app().node_handler_registered(action),
                 "{action:?} 必须在册"
             );
         }
@@ -1228,12 +1230,33 @@ mod tests {
             0,
             "release 必须摘掉 E8 scoped 键"
         );
+        assert!(
+            harness.app.probe().bounds(row).is_some(),
+            "release 不得删除页签栏节点"
+        );
+        let changed_before = harness.changed.get();
         for action in [&left, &right, &tab_action, &close_action] {
             assert!(
-                !harness.app.app().has_action_handler(action),
-                "{action:?} 必须在 release 后摘除"
+                !harness.app.app().node_handler_registered(action),
+                "{action:?} 必须在 release 后从仍存活的节点摘除"
             );
         }
+        for action in [&left, &right] {
+            assert!(
+                !harness.app.app_mut().dispatch_action(
+                    window,
+                    row,
+                    action.clone(),
+                    ActionSource::Programmatic,
+                ),
+                "release 后派发 {action:?} 不得再命中页签栏 handler"
+            );
+        }
+        assert_eq!(
+            harness.changed.get(),
+            changed_before,
+            "release 后方向键不得再移动选择"
+        );
         assert_eq!(
             harness.bar.release(harness.app.app_mut()),
             0,

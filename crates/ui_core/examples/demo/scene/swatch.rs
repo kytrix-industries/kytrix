@@ -10,7 +10,7 @@ use ui_core::{
     window::WindowId,
 };
 
-use super::{Scene, TEXT_RGBA, card, color, ring, text_style};
+use super::{TEXT_RGBA, card, color, ring, text_style};
 
 pub(crate) const LABELS: [&str; 3] = ["色块 1（红）", "色块 2（绿）", "色块 3（蓝）"];
 
@@ -52,6 +52,10 @@ pub(crate) fn build(
                 ..PaintSpec::default()
             })
             .on_click(Action::custom("swatch.select"))
+            .on_action_handler(Action::custom("swatch.select"), move |ctx| {
+                ctx.write(&active, index as u8);
+                let _ = ctx.app_mut().set_clipboard_text(HEX[index]);
+            })
             .focus(FocusBehavior::Tab)
             .a11y(A11yOverride {
                 role: Some(A11yRole::RadioButton),
@@ -93,18 +97,6 @@ fn selected_line(active: u8) -> SmolStr {
     } else {
         SmolStr::new_static("选中：（无）—— 点击任一色块")
     }
-}
-
-pub(crate) fn install(app: &mut App, scene: &Scene) {
-    let swatches = scene.swatches.clone();
-    let active = scene.active;
-    app.on_action(Action::custom("swatch.select"), move |ctx| {
-        let Some(index) = swatches.iter().position(|node| *node == ctx.node()) else {
-            return;
-        };
-        ctx.write(&active, index as u8);
-        let _ = ctx.app_mut().set_clipboard_text(HEX[index]);
-    });
 }
 
 #[cfg(test)]

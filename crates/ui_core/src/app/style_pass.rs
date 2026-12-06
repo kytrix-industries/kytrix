@@ -2,9 +2,9 @@ use smallvec::SmallVec;
 
 use super::{App, StylePassReport};
 use crate::{
-    event::{Action, KeyBinding, KeyCode, Modifiers},
+    event::{KeyBinding, KeyCode, Modifiers},
     focus::visible,
-    interaction::{ActionCtx, InteractionSubscription, style},
+    interaction::{InteractionSubscription, style},
     node::{
         dependency::{BindChannel, DependencyGraph, Owner, ReadCtx, ReadTracker},
         dirty::DirtyFlags,
@@ -15,23 +15,6 @@ use crate::{
     text::{TextContent, TextStylePatch},
     window::WindowId,
 };
-
-pub(crate) fn on_action(
-    app: &mut App,
-    action: Action,
-    handler: impl FnMut(&mut ActionCtx<'_>) + 'static,
-) {
-    app.handlers.insert(action, Box::new(handler));
-}
-
-pub(crate) fn off_action(app: &mut App, action: &Action) -> bool {
-    app.handlers.remove(action).is_some()
-}
-
-#[cfg(feature = "test-support")]
-pub(crate) fn has_action_handler(app: &App, action: &Action) -> bool {
-    app.handlers.contains_key(action)
-}
 
 #[cfg(feature = "test-support")]
 pub(crate) fn scoped_binding_count(

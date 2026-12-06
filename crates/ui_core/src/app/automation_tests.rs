@@ -44,7 +44,7 @@ fn injected_input_should_take_the_platform_path() {
     let (_runtime, mut app, window) = setup();
     let calls = Rc::new(Cell::new(0_u32));
     let seen = Rc::clone(&calls);
-    app.on_action(Action::custom("automation.hit"), move |_ctx| {
+    app.register_window_action(window, Action::custom("automation.hit"), move |_ctx| {
         seen.set(seen.get() + 1);
     });
     let root = app.window(window).expect("window").tree().root();

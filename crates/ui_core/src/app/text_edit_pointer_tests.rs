@@ -779,7 +779,7 @@ fn editable_pointer_events_are_consumed_and_skip_host_actions() {
     let clicks = Rc::new(Cell::new(0_u32));
     let seen = Rc::clone(&clicks);
     app.app_mut()
-        .on_action(Action::custom("host.click"), move |_ctx| {
+        .register_window_action(id, Action::custom("host.click"), move |_ctx| {
             seen.set(seen.get() + 1);
         });
     let root = app.app().window(id).expect("窗口").tree().root();

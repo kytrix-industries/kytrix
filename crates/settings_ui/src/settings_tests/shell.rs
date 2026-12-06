@@ -132,11 +132,11 @@ fn a_second_page_should_not_share_the_first_pages_controls() {
     let first = Action::Custom(format!("{}.trigger", appearance_key("settings.test")).into());
     let second = Action::Custom(format!("{}.trigger", appearance_key("settings.other")).into());
     assert!(
-        harness.app().has_action_handler(&first),
+        harness.app().node_handler_registered(&first),
         "the first page's appearance control should be wired"
     );
     assert!(
-        harness.app().has_action_handler(&second),
+        harness.app().node_handler_registered(&second),
         "the second page's appearance control should be wired"
     );
 
@@ -145,11 +145,11 @@ fn a_second_page_should_not_share_the_first_pages_controls() {
     harness.drain();
 
     assert!(
-        harness.app().has_action_handler(&first),
+        harness.app().node_handler_registered(&first),
         "releasing the second page must not unwire the first page's control"
     );
     assert!(
-        !harness.app().has_action_handler(&second),
+        !harness.app().node_handler_registered(&second),
         "releasing the second page should unwire its own control"
     );
 }
@@ -182,7 +182,7 @@ fn releasing_the_page_should_take_its_nodes_and_actions_away() {
     let released_action =
         Action::Custom(format!("{}.trigger", appearance_key("settings.released")).into());
     assert!(
-        harness.app().has_action_handler(&released_action),
+        harness.app().node_handler_registered(&released_action),
         "the page's control should be wired before it is released"
     );
 
@@ -204,7 +204,7 @@ fn releasing_the_page_should_take_its_nodes_and_actions_away() {
         "releasing the page should remove the nodes it built"
     );
     assert!(
-        !harness.app().has_action_handler(&released_action),
+        !harness.app().node_handler_registered(&released_action),
         "releasing the page should unwire the controls it built"
     );
     assert!(

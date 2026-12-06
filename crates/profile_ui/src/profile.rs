@@ -21,8 +21,8 @@ use ui_core::{
         signal::{Signal, SignalScope},
     },
     popup::{
-        Alignment, Anchor, DismissPolicy, DismissReason, EscapePolicy, FocusPolicy, OutsidePress,
-        Placement, PlacementSpec, PopupA11y, PopupAnimation, PopupSpec, RestoreFocus, Side,
+        Alignment, Anchor, DismissReason, FocusPolicy, Placement, PlacementSpec, PopupA11y,
+        PopupAnimation, PopupClose, PopupSpec, RestoreFocus, Side,
     },
     resources::PendingResource,
     window::WindowId,
@@ -678,12 +678,7 @@ impl ProfileMenu {
         };
         let trigger = state.trigger.node;
         let mut spec = PopupSpec::new(Anchor::Node { node: trigger }, menu_placement());
-        spec.dismiss = DismissPolicy::Chain {
-            outside: OutsidePress::Replay,
-            escape: EscapePolicy::CloseTopmost,
-            anchor_lost: true,
-            focus_lost: true,
-        };
+        spec.close = PopupClose::Auto;
         spec.focus = FocusPolicy::Take {
             restore: RestoreFocus::Opener,
         };

@@ -27,8 +27,8 @@ use ui_core::{
         style_builder::{PaintBuilder, StyleBuilder},
     },
     popup::{
-        Alignment, Anchor, DismissPolicy, DismissReason, EscapePolicy, FocusPolicy, HasPopup,
-        OutsidePress, PlacementSpec, PopupError, PopupTier, RestoreFocus, Side,
+        Alignment, Anchor, DismissReason, FocusPolicy, HasPopup, PlacementSpec, PopupClose,
+        PopupError, PopupTier, RestoreFocus, Side,
     },
     text::{TextOverflow, TextStylePatch, TextWrap},
     window::WindowId,
@@ -51,12 +51,7 @@ use crate::{
 const TAG_RADIUS: LogicalPx = LogicalPx::new(4.0);
 const TAG_GAP: LogicalPx = LogicalPx::new(4.0);
 const CHECK_COLUMN: LogicalPx = LogicalPx::new(14.0);
-const SELECT_DISMISS: DismissPolicy = DismissPolicy::Chain {
-    outside: OutsidePress::Replay,
-    escape: EscapePolicy::CloseTopmost,
-    anchor_lost: true,
-    focus_lost: true,
-};
+
 const SELECT_ROLES: PanelRoles = PanelRoles {
     panel: Some(A11yRole::ListBox),
     row: A11yRole::ListBoxOption,
@@ -254,7 +249,7 @@ impl Select {
                 max_height: options.max_height,
                 row_height: options.size.h(),
                 placement: options.placement.clone(),
-                dismiss: SELECT_DISMISS,
+                close: PopupClose::Auto,
                 tier: PopupTier::Auto,
                 roles: SELECT_ROLES,
                 label: options.label.clone(),
@@ -305,7 +300,7 @@ impl Select {
             state: RefCell::new(SelectState::default()),
         });
         let select = Self { inner };
-        select.install_handlers(app);
+        select.install_handlers();
         select
     }
 
@@ -707,6 +702,30 @@ impl Select {
         }
         self.sync_trigger_a11y(app);
         self.sync_tags(app);
+        let this = self.clone();
+        let disabled = self.inner.trigger.disabled_signal();
+        let click = self.inner.actions.trigger_click.clone();
+        app.set_action_handler(window, node, click, move |ctx: &mut ActionCtx<'_>| {
+            if *ctx.read(&disabled) {
+                return;
+            }
+            let app = ctx.app_mut();
+            if this.is_open(app) {
+                this.close(app);
+            } else {
+                let _ = this.open(app);
+            }
+        })
+        .map_err(|_| EngineError::StaleNode { node })?;
+        let this = self.clone();
+        let clear = self.inner.actions.clear.clone();
+        app.set_action_handler(window, node, clear, move |ctx| {
+            let app = ctx.app_mut();
+            if this.clear(app) {
+                let _ = this.inner.panel.close(app);
+            }
+        })
+        .map_err(|_| EngineError::StaleNode { node })?;
         Ok(node)
     }
 
@@ -724,9 +743,26 @@ impl Select {
                 KeyBinding {
                     key,
                     modifiers: Modifiers::empty(),
-                    action,
+                    action: action.clone(),
                 },
             )?;
+            let this = self.clone();
+            let down = key == KeyCode::ArrowDown;
+            app.set_action_handler(window, trigger, action, move |ctx| {
+                let app = ctx.app_mut();
+                let _ = this.open(app);
+                let row = if down {
+                    this.chosen_indices(app)
+                        .first()
+                        .copied()
+                        .or_else(|| this.first_enabled())
+                } else {
+                    let items = this.inner.items.borrow();
+                    (0..items.len()).rev().find(|index| !items[*index].disabled)
+                };
+                this.inner.panel.set_highlighted(app, row);
+            })
+            .map_err(|_| EngineError::StaleNode { node: trigger })?;
         }
         Ok(())
     }
@@ -831,14 +867,6 @@ impl Select {
 
     pub fn release(&self, app: &mut App) -> usize {
         self.inner.watch.borrow_mut().reset();
-        for action in [
-            &self.inner.actions.trigger_click,
-            &self.inner.actions.down,
-            &self.inner.actions.up,
-            &self.inner.actions.clear,
-        ] {
-            app.off_action(action);
-        }
         let released = self.inner.trigger.release(app) + self.inner.panel.release(app);
         released + app.release_scope(self.inner.scope)
     }
@@ -927,48 +955,7 @@ impl Select {
         }
     }
 
-    fn install_handlers(&self, app: &mut App) {
-        let this = self.clone();
-        let disabled = self.inner.trigger.disabled_signal();
-        let click = self.inner.actions.trigger_click.clone();
-        app.on_action(click, move |ctx: &mut ActionCtx<'_>| {
-            if *ctx.read(&disabled) {
-                return;
-            }
-            let app = ctx.app_mut();
-            if this.is_open(app) {
-                this.close(app);
-            } else {
-                let _ = this.open(app);
-            }
-        });
-        let this = self.clone();
-        app.on_action(self.inner.actions.down.clone(), move |ctx| {
-            let app = ctx.app_mut();
-            let _ = this.open(app);
-            let row = this
-                .chosen_indices(app)
-                .first()
-                .copied()
-                .or_else(|| this.first_enabled());
-            this.inner.panel.set_highlighted(app, row);
-        });
-        let this = self.clone();
-        app.on_action(self.inner.actions.up.clone(), move |ctx| {
-            let app = ctx.app_mut();
-            let _ = this.open(app);
-            let items = this.inner.items.borrow();
-            let last = (0..items.len()).rev().find(|index| !items[*index].disabled);
-            drop(items);
-            this.inner.panel.set_highlighted(app, last);
-        });
-        let this = self.clone();
-        app.on_action(self.inner.actions.clear.clone(), move |ctx| {
-            let app = ctx.app_mut();
-            if this.clear(app) {
-                let _ = this.inner.panel.close(app);
-            }
-        });
+    fn install_handlers(&self) {
         let this = self.clone();
         self.inner.panel.on_activate(move |app, row| {
             this.activate_row(app, row);
@@ -1348,7 +1335,8 @@ mod tests {
             let theme = ThemeHandle::new(app.app_mut(), Appearance::Light);
             let clicks = Rc::new(std::cell::Cell::new(0));
             let sink = clicks.clone();
-            app.app_mut().on_action(
+            app.app_mut().register_window_action(
+                window,
                 Action::Custom(SmolStr::new_static("background.click")),
                 move |_| sink.set(sink.get() + 1),
             );
@@ -1497,7 +1485,9 @@ mod tests {
                 .tree()
                 .root();
             let action = Action::Custom(format_smolstr!("{id}.click"));
-            self.app.app_mut().on_action(action.clone(), move |_| {});
+            self.app
+                .app_mut()
+                .register_window_action(self.window, action.clone(), move |_| {});
             let tree = self
                 .app
                 .app_mut()

@@ -1072,12 +1072,12 @@ fn closing_the_dialog_should_release_its_fields() {
     open_credentials_dialog(&mut harness, kind);
     let confirm = Action::Custom(format_smolstr!("{}:confirm.click", dialog_key(kind)));
     assert!(
-        harness.app().has_action_handler(&confirm),
+        harness.app().node_handler_registered(&confirm),
         "the open dialog's confirm button is a live control"
     );
     cancel_dialog(&mut harness);
     assert!(
-        !harness.app().has_action_handler(&confirm),
+        !harness.app().node_handler_registered(&confirm),
         "the closed dialog's controls were released with it"
     );
 
@@ -1110,13 +1110,13 @@ fn leaving_the_page_should_release_the_dialog() {
     open_credentials_dialog(&mut harness, kind);
 
     let confirm = Action::Custom(format_smolstr!("{}:confirm.click", dialog_key(kind)));
-    assert!(harness.app().has_action_handler(&confirm));
+    assert!(harness.app().node_handler_registered(&confirm));
 
     harness.update_config(|config| config.language = Language::ZhCn);
     harness.settle(3);
 
     assert!(
-        !harness.app().has_action_handler(&confirm),
+        !harness.app().node_handler_registered(&confirm),
         "the dialog's controls should be released with the page that opened them"
     );
     assert_eq!(

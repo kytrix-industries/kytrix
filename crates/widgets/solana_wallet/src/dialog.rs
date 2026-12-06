@@ -221,7 +221,6 @@ struct DialogState {
     dialog: Option<Dialog>,
     list: Option<List>,
     input: Option<InputNode>,
-    input_submit: Option<Action>,
     spinner: Option<Spinner>,
     spinner_parent: Option<NodeId>,
     refresh: Option<Button>,
@@ -285,7 +284,6 @@ struct MarkdownMessage {
 struct DialogComponents {
     dialog: Option<Dialog>,
     input: Option<InputNode>,
-    input_submit: Option<Action>,
     list: Option<List>,
     spinner: Option<Spinner>,
     refresh: Option<Button>,
@@ -333,7 +331,6 @@ impl DialogState {
             dialog: None,
             list: None,
             input: None,
-            input_submit: None,
             spinner: None,
             spinner_parent: None,
             refresh: None,
@@ -942,7 +939,6 @@ impl DialogState {
                 .build(tree, toolbar)
         })?;
         let submit = Action::Custom(format_smolstr!("{}.submit", self.keys.input));
-        self.input_submit = Some(submit.clone());
         let spec = Arc::new(InputSpec {
             name: self.keys.input.clone(),
             label: None,
@@ -978,7 +974,7 @@ impl DialogState {
         let submit_known = self.known;
         let submit_operation = self.operation;
         let submit_add_request = self.add_request;
-        app.on_action(submit, move |ctx| {
+        app.set_action_handler(window, body, submit, move |ctx| {
             offer_typed_address(
                 ctx,
                 &submit_input,
@@ -989,7 +985,7 @@ impl DialogState {
                 &submit_operation,
                 &submit_add_request,
             );
-        });
+        })?;
         self.input = Some(input);
 
         let add_holder = build_node(app, window, toolbar, |tree, toolbar| {
@@ -1357,7 +1353,6 @@ impl DialogState {
         DialogComponents {
             dialog: self.dialog.take(),
             input: self.input.take(),
-            input_submit: self.input_submit.take(),
             list: self.list.take(),
             spinner: self.spinner.take(),
             refresh: self.refresh.take(),
@@ -1563,9 +1558,7 @@ fn release_components(app: &mut App, components: DialogComponents) {
     if let Some(input) = components.input {
         input.release(app);
     }
-    if let Some(action) = components.input_submit {
-        app.off_action(&action);
-    }
+
     if let Some(list) = components.list {
         list.release(app);
     }

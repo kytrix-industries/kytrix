@@ -39,8 +39,8 @@ use crate::debug_hud::DebugHudState;
 use crate::{
     error::EngineError,
     event::{
-        Action, ActionHandler, ActionSource, CloseHandler, Event, InputEvent, InputOutcome,
-        KeyBinding, KeyCode, KeyState, Modifiers, PointerButton,
+        Action, ActionSource, CloseHandler, Event, InputEvent, InputOutcome, KeyBinding, KeyCode,
+        KeyState, Modifiers, PointerButton,
     },
     focus::FocusState,
     interaction::{
@@ -135,7 +135,6 @@ pub struct App {
     frame_hook_active: FrameHookTriggers,
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     frame_hook_invocations: u64,
-    handlers: ahash::HashMap<Action, ActionHandler>,
     close_handlers: ahash::HashMap<WindowId, CloseHandler>,
     bindings: Vec<KeyBinding>,
     scoped_bindings: Vec<ScopedKeyBinding>,
@@ -435,7 +434,6 @@ impl App {
             frame_hook_active: FrameHookTriggers::NONE,
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             frame_hook_invocations: 0,
-            handlers: ahash::HashMap::default(),
             close_handlers: ahash::HashMap::default(),
             bindings: default_bindings(),
             scoped_bindings: Vec::new(),
@@ -1106,18 +1104,109 @@ impl App {
         frame::request_frame(self)
     }
 
-    pub fn on_action(&mut self, action: Action, handler: impl FnMut(&mut ActionCtx<'_>) + 'static) {
-        style_pass::on_action(self, action, handler)
+    pub fn set_action_handler(
+        &mut self,
+        window: WindowId,
+        node: NodeId,
+        action: Action,
+        handler: impl FnMut(&mut ActionCtx<'_>) + 'static,
+    ) -> Result<(), EngineError> {
+        let target = self
+            .windows
+            .get_mut(&window)
+            .ok_or(EngineError::UnknownWindow { window })?;
+        if target
+            .tree_mut()
+            .set_action_handler(node, action, Box::new(handler))
+        {
+            Ok(())
+        } else {
+            Err(EngineError::StaleNode { node })
+        }
     }
 
-    pub fn off_action(&mut self, action: &Action) -> bool {
-        style_pass::off_action(self, action)
+    pub fn set_window_action_handler(
+        &mut self,
+        window: WindowId,
+        action: Action,
+        handler: impl FnMut(&mut ActionCtx<'_>) + 'static,
+    ) -> Result<(), EngineError> {
+        let root = self
+            .window(window)
+            .ok_or(EngineError::UnknownWindow { window })?
+            .tree()
+            .root();
+        self.set_action_handler(window, root, action, handler)
     }
 
-    #[cfg(feature = "test-support")]
+    pub fn clear_action_handler(
+        &mut self,
+        window: WindowId,
+        node: NodeId,
+        action: &Action,
+    ) -> bool {
+        let Some(target) = self.windows.get_mut(&window) else {
+            return false;
+        };
+        target.tree_mut().clear_action_handler(node, action)
+    }
+
+    pub fn clear_window_action_handler(&mut self, window: WindowId, action: &Action) -> bool {
+        let Some(root) = self.window(window).map(|target| target.tree().root()) else {
+            return false;
+        };
+        self.clear_action_handler(window, root, action)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn register_window_action(
+        &mut self,
+        window: WindowId,
+        action: Action,
+        handler: impl FnMut(&mut ActionCtx<'_>) + 'static,
+    ) -> bool {
+        let Some(target) = self.window(window) else {
+            return false;
+        };
+        let root = target.tree().root();
+        self.set_action_handler(window, root, action, handler)
+            .is_ok()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub fn has_action_handler(&self, action: &Action) -> bool {
-        style_pass::has_action_handler(self, action)
+    pub fn node_handler_registered(&self, action: &Action) -> bool {
+        self.has_registered_handler(action)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn action_target_node(&self, window: WindowId, action: &Action) -> Option<NodeId> {
+        let target = self.window(window)?;
+        let tree = target.tree();
+        let mut found = None;
+        tree.for_each_dfs(|node| {
+            if found.is_none()
+                && tree
+                    .interaction(node)
+                    .is_some_and(|interaction| interaction.action.as_ref() == Some(action))
+            {
+                found = Some(node);
+            }
+        });
+        found
+    }
+
+    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+    fn has_registered_handler(&self, action: &Action) -> bool {
+        self.windows.values().any(|window| {
+            let tree = window.tree();
+            let mut found = false;
+            tree.for_each_dfs(|node| {
+                found = found || tree.handles_action(node, action);
+            });
+            found
+        })
     }
 
     #[cfg(feature = "test-support")]
@@ -1169,7 +1258,7 @@ impl App {
                     && (matches!(
                         binding.action,
                         Action::FocusNext | Action::FocusPrev | Action::Dismiss
-                    ) || self.handlers.contains_key(&binding.action))
+                    ) || self.has_registered_handler(&binding.action))
             })
         })
     }
@@ -1226,6 +1315,19 @@ impl App {
         modifiers: Modifiers,
     ) -> bool {
         input::dispatch_action_with_hit(self, window, node, action, source, hit, modifiers)
+    }
+
+    pub(crate) fn dispatch_action_from(
+        &mut self,
+        window: WindowId,
+        start: NodeId,
+        target: NodeId,
+        action: Action,
+        source: ActionSource,
+        hit: Option<HitResult>,
+        modifiers: Modifiers,
+    ) -> bool {
+        input::dispatch_action_from(self, window, start, target, action, source, hit, modifiers)
     }
 
     #[cfg(any(test, feature = "test-support", feature = "automation"))]

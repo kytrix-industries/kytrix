@@ -297,7 +297,6 @@ struct DialogComponents {
     input: Option<InputNode>,
     list: Option<List>,
     spinner: Option<Spinner>,
-    submit: Option<Action>,
     refresh: Option<Button>,
     add: Option<Button>,
     retry: Option<Button>,
@@ -408,33 +407,6 @@ impl DialogState {
         self.shown_addresses = Some(count);
         self.list = Some(list);
 
-        let addresses = self.addresses;
-        let limit = self.limit;
-        let ready = self.ready;
-        let known = self.known;
-        let operation = self.operation;
-        let add_request = self.add_request;
-        let input_slot = Rc::clone(&self.input_slot);
-        cx.app_mut().on_action(self.submit.clone(), move |ctx| {
-            let Some(input) = input_slot.borrow().clone() else {
-                return;
-            };
-            let text = input.value(ctx.app_mut());
-            let address = addable_from(
-                ctx,
-                text.as_str(),
-                &addresses,
-                &limit,
-                &ready,
-                &known,
-                &operation,
-            );
-            if let Some(address) = address {
-                ctx.write(&add_request, Some(address));
-                let window = ctx.window();
-                let _ = ctx.app_mut().request_frame(window);
-            }
-        });
         Ok(())
     }
 
@@ -1144,6 +1116,33 @@ impl DialogState {
         })?;
         self.close_parent = Some(close_holder);
         self.build_button(app, window, close_holder, DialogButtonKind::Close)?;
+        let addresses = self.addresses;
+        let limit = self.limit;
+        let ready = self.ready;
+        let known = self.known;
+        let operation = self.operation;
+        let add_request = self.add_request;
+        let input_slot = Rc::clone(&self.input_slot);
+        app.set_action_handler(window, body, self.submit.clone(), move |ctx| {
+            let Some(input) = input_slot.borrow().clone() else {
+                return;
+            };
+            let text = input.value(ctx.app_mut());
+            let address = addable_from(
+                ctx,
+                text.as_str(),
+                &addresses,
+                &limit,
+                &ready,
+                &known,
+                &operation,
+            );
+            if let Some(address) = address {
+                ctx.write(&add_request, Some(address));
+                let window = ctx.window();
+                let _ = ctx.app_mut().request_frame(window);
+            }
+        })?;
         Ok(())
     }
 
@@ -1383,7 +1382,6 @@ impl DialogState {
             input: self.input.take(),
             list: self.list.take(),
             spinner: self.spinner.take(),
-            submit: Some(self.submit.clone()),
             refresh: self.refresh.take(),
             add: self.add.take(),
             retry: self.retry.take(),
@@ -1563,9 +1561,7 @@ fn release_components(app: &mut App, components: DialogComponents) {
     if let Some(dialog) = components.dialog {
         dialog.release(app);
     }
-    if let Some(action) = components.submit {
-        app.off_action(&action);
-    }
+
     if let Some(input) = components.input {
         input.release(app);
     }
@@ -2149,7 +2145,7 @@ mod tests {
         );
         let submit = dialog.test_submit_action();
         assert!(
-            harness.app().has_action_handler(&submit),
+            harness.app().node_handler_registered(&submit),
             "the address field's submit action is registered"
         );
 
@@ -2171,7 +2167,7 @@ mod tests {
             "releasing the dialog reclaims its values"
         );
         assert!(
-            !harness.app().has_action_handler(&submit),
+            !harness.app().node_handler_registered(&submit),
             "releasing the dialog unregisters the address field's submit action"
         );
     }

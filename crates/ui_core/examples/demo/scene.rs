@@ -221,7 +221,6 @@ pub struct Scene {
     input_focused: Signal<bool>,
     ime: Signal<ImeField>,
     a11y: Signal<A11yState>,
-    swatches: Vec<NodeId>,
     focus_targets: Vec<(NodeId, &'static str)>,
     ime_field: NodeId,
     ime_text: NodeId,
@@ -367,7 +366,6 @@ impl Scene {
             input_focused,
             ime,
             a11y,
-            swatches,
             focus_targets,
             ime_field,
             ime_text,
@@ -390,10 +388,7 @@ impl Scene {
     }
 
     pub(crate) fn wire(&self, app: &mut App) {
-        swatch::install(app, self);
         a11y::install(app, self);
-        #[cfg(target_os = "linux")]
-        chrome::install(app, self);
         if let Some((first, _)) = self.focus_targets.first().copied() {
             let _ = app.set_focus(self.window, Some(first));
             let _ = app.write(

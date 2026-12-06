@@ -65,17 +65,50 @@ pub(crate) fn dispatch_action_with_hit(
     hit: Option<HitResult>,
     modifiers: Modifiers,
 ) -> bool {
+    dispatch_action_from(app, window, node, node, action, source, hit, modifiers)
+}
+
+pub(crate) fn dispatch_action_from(
+    app: &mut App,
+    window: WindowId,
+    start: NodeId,
+    target_node: NodeId,
+    action: Action,
+    source: ActionSource,
+    hit: Option<HitResult>,
+    modifiers: Modifiers,
+) -> bool {
     let Some(target) = app.windows.get(&window) else {
         return false;
     };
-    if target.tree().get(node).is_err() {
+    if target.tree().get(start).is_err() {
         return false;
     }
     let _cascade = ActionCascadeGuard::enter();
-    if dispatch_node_action(app, window, node, &action, source, hit, modifiers) {
+    if dispatch_node_action(
+        app,
+        window,
+        start,
+        target_node,
+        &action,
+        source,
+        hit,
+        modifiers,
+    ) {
         return true;
     }
-    dispatch_global_action(app, window, node, action, source, hit, modifiers)
+    match action {
+        Action::FocusNext => {
+            app.focus_next(window);
+            true
+        }
+        Action::FocusPrev => {
+            app.focus_prev(window);
+            true
+        }
+        Action::Dismiss => crate::popup::dismiss::escape(app, window),
+        Action::Custom(_) => false,
+    }
 }
 
 struct ActionCall {
@@ -162,13 +195,15 @@ fn action_chain(app: &App, window: WindowId, node: NodeId) -> SmallVec<[NodeId; 
 fn dispatch_node_action(
     app: &mut App,
     window: WindowId,
-    node: NodeId,
+    start: NodeId,
+    target_node: NodeId,
     action: &Action,
     source: ActionSource,
     hit: Option<HitResult>,
     modifiers: Modifiers,
 ) -> bool {
-    let chain = action_chain(app, window, node);
+    let chain = action_chain(app, window, start);
+
     let mut handled = false;
     for current in chain {
         if !note_dispatch_call(window, current, action) {
@@ -190,60 +225,32 @@ fn dispatch_node_action(
             handler: Some(handler),
         };
         let stopped;
+        #[cfg(feature = "perf-probe")]
+        let handler_started = Instant::now();
         {
-            let mut ctx = ActionCtx::new(guard.app, window, current, hit, modifiers, source);
+            let mut ctx = ActionCtx::new(
+                guard.app,
+                window,
+                target_node,
+                current,
+                hit,
+                modifiers,
+                source,
+            );
+
             if let Some(handler) = guard.handler.as_mut() {
                 handler(&mut ctx);
             }
             stopped = ctx.propagation_stopped();
         }
+        #[cfg(feature = "perf-probe")]
+        crate::perf::note_input_action(handler_started.elapsed());
         drop(guard);
         if stopped {
             return true;
         }
     }
     handled
-}
-
-fn dispatch_global_action(
-    app: &mut App,
-    window: WindowId,
-    node: NodeId,
-    action: Action,
-    source: ActionSource,
-    hit: Option<HitResult>,
-    modifiers: Modifiers,
-) -> bool {
-    if let Some(handler) = app.handlers.remove(&action) {
-        #[cfg(feature = "perf-probe")]
-        let handler_started = Instant::now();
-        let mut guard = HandlerGuard {
-            app,
-            action,
-            handler: Some(handler),
-        };
-        {
-            let mut ctx = ActionCtx::new(guard.app, window, node, hit, modifiers, source);
-            if let Some(handler) = guard.handler.as_mut() {
-                handler(&mut ctx);
-            }
-        }
-        #[cfg(feature = "perf-probe")]
-        crate::perf::note_input_action(handler_started.elapsed());
-        return true;
-    }
-    match action {
-        Action::FocusNext => {
-            app.focus_next(window);
-            true
-        }
-        Action::FocusPrev => {
-            app.focus_prev(window);
-            true
-        }
-        Action::Dismiss => crate::popup::dismiss::escape(app, window),
-        Action::Custom(_) => false,
-    }
 }
 
 #[cfg(any(test, feature = "test-support", feature = "automation"))]
@@ -397,6 +404,7 @@ pub(crate) fn on_pointer_down(
     }
     crate::text_edit::cancel_pointer_press(app, window);
     let hit = app.hit_at(window, position);
+
     outcome.hit = hit;
     if crate::app::focus::scope_active(app, window)
         && !hit.is_some_and(|result| crate::app::focus::in_input_scope(app, window, result.node))
@@ -408,11 +416,20 @@ pub(crate) fn on_pointer_down(
         pointer.modifiers = modifiers;
         pointer.last_hit = hit;
     }
+    let press_node = hit.map(|result| result.node);
+    let path = press_node
+        .and_then(|node| {
+            app.windows
+                .get(&window)
+                .map(|target| crate::interaction::press_path(target.tree(), node))
+        })
+        .unwrap_or_default();
     set_press(
         app,
         window,
         Some(PressRecord {
-            node: hit.map(|result| result.node),
+            node: press_node,
+            path,
             position,
             button,
             at: timestamp,
@@ -468,6 +485,7 @@ pub(crate) fn on_pointer_down(
             .then_some(focus_target);
             Some((focus_target, text_target))
         });
+
         if let Some((focus_target, _)) = press_target {
             let _ = crate::app::focus::set_focus_with_options(
                 app,
@@ -691,19 +709,27 @@ pub(crate) fn on_pointer_up(
     if drag_util::crosses_threshold(moved, app.thresholds.drag_distance) {
         return false;
     }
-    if hit.map(|result| result.node) != Some(press_node) {
+    let Some(release_node) = hit.map(|result| result.node) else {
         return false;
-    }
+    };
+    let (common, target_action) = {
+        let Some(target) = app.windows.get(&window) else {
+            return false;
+        };
+        let tree = target.tree();
+        let Some(common) = crate::interaction::common_ancestor(tree, &press.path, release_node)
+        else {
+            return false;
+        };
+        (common, target::action_target(tree, common))
+    };
     let count = app.click_count(window, press_node, position, button, timestamp);
     outcome.click_count = count;
-    let target_action = app
-        .windows
-        .get(&window)
-        .and_then(|target| target::action_target(target.tree(), press_node));
-    if let Some((node, action)) = target_action {
-        let handled = app.dispatch_action_with_hit(
+    if let Some((target_node, action)) = target_action {
+        let handled = app.dispatch_action_from(
             window,
-            node,
+            common,
+            target_node,
             action.clone(),
             ActionSource::Click {
                 click_count: count,
@@ -714,7 +740,7 @@ pub(crate) fn on_pointer_up(
         );
         if handled {
             outcome.action = Some(action);
-            outcome.target = Some(node);
+            outcome.target = Some(target_node);
         }
     }
     false
@@ -757,6 +783,7 @@ pub(crate) fn on_scroll(
     outcome: &mut InputOutcome,
 ) {
     let hit = app.hit_at(window, position);
+
     outcome.hit = hit;
     if crate::app::focus::scope_active(app, window)
         && !hit.is_some_and(|result| crate::app::focus::in_input_scope(app, window, result.node))
@@ -1112,6 +1139,7 @@ fn take_press(app: &mut App, window: WindowId, button: PointerButton) -> Option<
         let taken = if target
             .pointer()
             .press
+            .as_ref()
             .is_some_and(|press| press.button == button)
         {
             target.pointer_mut().press.take()
@@ -1220,6 +1248,7 @@ pub(crate) fn cleanup_removed_pointer_state(
         let pointer = target.pointer_mut();
         if pointer
             .press
+            .as_ref()
             .is_some_and(|press| press.node.is_some_and(|node| removed.contains(&node)))
         {
             pointer.press = None;
@@ -1385,23 +1414,6 @@ pub(crate) fn take_capture_requests(app: &mut App) -> Vec<(WindowId, bool)> {
         .into_iter()
         .collect()
 }
-struct HandlerGuard<'a> {
-    app: &'a mut App,
-    action: Action,
-    handler: Option<Box<dyn FnMut(&mut ActionCtx<'_>)>>,
-}
-
-impl Drop for HandlerGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(handler) = self.handler.take() {
-            self.app
-                .handlers
-                .entry(self.action.clone())
-                .or_insert(handler);
-        }
-    }
-}
-
 struct NodeHandlerGuard<'a> {
     app: &'a mut App,
     window: WindowId,

@@ -25,8 +25,8 @@ use crate::{
     paint::style::{Clip, PaintSpec},
     paint::style_builder::StyleBuilder,
     popup::{
-        DismissOutcome, DismissPolicy, DismissReason, InitialFocus, PlacementInput, PopupSpec,
-        RestoreFocus, ScrimSpec, Side,
+        DismissOutcome, DismissReason, InitialFocus, PlacementInput, PopupSpec, RestoreFocus,
+        ScrimSpec, Side,
     },
     test_support::app::TestApp,
     window::WindowOptions,
@@ -1118,6 +1118,47 @@ fn opening_a_new_auto_root_closes_the_previous_auto_chain() {
 
 #[cfg(feature = "test-support")]
 #[test]
+fn a_modal_child_keeps_its_parent_chain_open_but_still_replaces_a_hint() {
+    let mut app = TestApp::new();
+    let panel = open_popup(&mut app, PopupTier::Auto, None, (100.0, 40.0));
+    let hint = open_popup(&mut app, PopupTier::Hint, None, (40.0, 20.0));
+    let alert = open_popup(&mut app, PopupTier::Modal, Some(panel), (80.0, 30.0));
+    let window = app.window_id();
+
+    let snapshot = app.app().popup_stack(window).expect("snapshot");
+    let ids: Vec<PopupId> = snapshot.entries.iter().map(|entry| entry.id).collect();
+    assert_eq!(ids, vec![panel, alert], "Modal 子弹层不得替换它的父链祖先");
+    assert!(
+        ids.iter().all(|id| *id != hint),
+        "父链之外的 Hint 仍按规则关闭"
+    );
+    assert_eq!(
+        snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.id == alert)
+            .expect("alert")
+            .parent,
+        Some(panel)
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_modal_without_a_parent_still_replaces_the_auto_root() {
+    let mut app = TestApp::new();
+    let auto = open_popup(&mut app, PopupTier::Auto, None, (100.0, 40.0));
+    let modal = open_popup(&mut app, PopupTier::Modal, None, (60.0, 30.0));
+    let window = app.window_id();
+
+    let snapshot = app.app().popup_stack(window).expect("snapshot");
+    let ids: Vec<PopupId> = snapshot.entries.iter().map(|entry| entry.id).collect();
+    assert_eq!(ids, vec![modal], "无父链的 Modal 仍替换 Auto 根");
+    assert!(ids.iter().all(|id| *id != auto));
+}
+
+#[cfg(feature = "test-support")]
+#[test]
 fn hint_popups_do_not_replace_auto_roots() {
     let mut app = TestApp::new();
     let auto = open_popup(&mut app, PopupTier::Auto, None, (100.0, 40.0));
@@ -1681,7 +1722,7 @@ fn a_panel_shadow_is_painted_outside_the_popup_content_bounds() {
 fn open_policy_popup(
     app: &mut TestApp,
     tier: PopupTier,
-    close: DismissPolicy,
+    close: PopupClose,
     focus: FocusPolicy,
     opener: Option<NodeId>,
     size: (f32, f32),
@@ -1689,7 +1730,7 @@ fn open_policy_popup(
     let window = app.window_id();
     let mut spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
     spec.tier = tier;
-    spec.dismiss = close;
+    spec.close = close;
     spec.focus = focus;
     spec.opener = opener;
     spec.animation = PopupAnimation::None;
@@ -1734,7 +1775,7 @@ fn auto_popups_close_on_an_outside_press() {
     let id = open_policy_popup(
         &mut app,
         PopupTier::Auto,
-        DismissPolicy::default(),
+        PopupClose::Auto,
         FocusPolicy::None,
         None,
         (120.0, 80.0),
@@ -1757,10 +1798,7 @@ fn manual_popups_ignore_an_outside_press_but_close_on_escape() {
     let id = open_policy_popup(
         &mut app,
         PopupTier::Auto,
-        DismissPolicy::Explicit {
-            outside: false,
-            escape: true,
-        },
+        PopupClose::Manual,
         FocusPolicy::None,
         None,
         (120.0, 80.0),
@@ -1789,7 +1827,7 @@ fn modal_popups_ignore_an_outside_press_and_close_only_explicitly() {
     let id = open_policy_popup(
         &mut app,
         PopupTier::Modal,
-        DismissPolicy::default(),
+        PopupClose::Modal { dismissible: true },
         FocusPolicy::None,
         None,
         (120.0, 80.0),
@@ -1830,7 +1868,7 @@ fn closing_an_auto_popup_restores_focus_to_its_opener() {
     let id = open_policy_popup(
         &mut app,
         PopupTier::Auto,
-        DismissPolicy::default(),
+        PopupClose::Auto,
         FocusPolicy::Take {
             restore: RestoreFocus::Opener,
         },
@@ -1862,7 +1900,7 @@ fn a_single_placement_pass_matches_the_solver_prediction() {
     let id = open_policy_popup(
         &mut app,
         PopupTier::Auto,
-        DismissPolicy::default(),
+        PopupClose::Auto,
         FocusPolicy::None,
         None,
         (120.0, 80.0),
@@ -1944,7 +1982,7 @@ fn moving_the_anchor_repositions_without_retry_frames() {
     let id = open_policy_popup(
         &mut app,
         PopupTier::Auto,
-        DismissPolicy::default(),
+        PopupClose::Auto,
         FocusPolicy::None,
         None,
         (120.0, 80.0),
@@ -1973,10 +2011,7 @@ fn an_auto_popup_with_a_focus_trap_still_closes_on_an_outside_press() {
     let id = open_policy_popup(
         &mut app,
         PopupTier::Auto,
-        DismissPolicy::Explicit {
-            outside: true,
-            escape: true,
-        },
+        PopupClose::Auto,
         FocusPolicy::Trap {
             restore: RestoreFocus::Previous,
             initial: InitialFocus::FirstFocusable,
@@ -2002,10 +2037,7 @@ fn a_modal_popup_honours_the_dismissible_switch_for_escape() {
     let blocked = open_policy_popup(
         &mut app,
         PopupTier::Modal,
-        DismissPolicy::Explicit {
-            outside: false,
-            escape: false,
-        },
+        PopupClose::Modal { dismissible: false },
         FocusPolicy::None,
         None,
         (120.0, 80.0),
@@ -2022,10 +2054,7 @@ fn a_modal_popup_honours_the_dismissible_switch_for_escape() {
     let dismissible = open_policy_popup(
         &mut app,
         PopupTier::Modal,
-        DismissPolicy::Explicit {
-            outside: false,
-            escape: true,
-        },
+        PopupClose::Modal { dismissible: true },
         FocusPolicy::None,
         None,
         (120.0, 80.0),
@@ -2068,12 +2097,12 @@ fn open_popup_on_anchor(
     app: &mut TestApp,
     anchor: NodeId,
     tier: PopupTier,
-    close: DismissPolicy,
+    close: PopupClose,
     size: (f32, f32),
 ) -> PopupId {
     let mut spec = PopupSpec::new(Anchor::Node { node: anchor }, PlacementSpec::default());
     spec.tier = tier;
-    spec.dismiss = close;
+    spec.close = close;
     spec.focus = FocusPolicy::None;
     open_configured_popup(app, spec, size)
 }
@@ -2315,7 +2344,7 @@ fn auto_popups_close_when_their_anchor_node_is_removed() {
         &mut app,
         anchor,
         PopupTier::Auto,
-        DismissPolicy::default(),
+        PopupClose::Auto,
         (120.0, 80.0),
     );
     app.drain().expect("open frame");
@@ -2342,17 +2371,14 @@ fn manual_and_modal_popups_survive_an_anchor_node_loss() {
         &mut app,
         anchor,
         PopupTier::Auto,
-        DismissPolicy::Explicit {
-            outside: false,
-            escape: true,
-        },
+        PopupClose::Manual,
         (120.0, 80.0),
     );
     let modal = open_popup_on_anchor(
         &mut app,
         anchor,
         PopupTier::Modal,
-        DismissPolicy::default(),
+        PopupClose::Modal { dismissible: true },
         (100.0, 60.0),
     );
     app.drain().expect("open frame");
@@ -2379,13 +2405,11 @@ fn window_deactivation_closes_auto_roots_but_keeps_manual_and_modal() {
     let window = app.window_id();
     let mut modal_spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
     modal_spec.tier = PopupTier::Modal;
+    modal_spec.close = PopupClose::Modal { dismissible: true };
     modal_spec.focus = FocusPolicy::None;
     let modal = open_configured_popup(&mut app, modal_spec, (100.0, 60.0));
     let mut manual_spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
-    manual_spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    manual_spec.close = PopupClose::Manual;
     manual_spec.focus = FocusPolicy::None;
     let manual = open_configured_popup(&mut app, manual_spec, (110.0, 70.0));
     let mut auto_spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
@@ -2422,10 +2446,7 @@ fn closing_a_parent_closes_a_manual_child_chain() {
     app.drain().expect("parent frame");
     let mut child_spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
     child_spec.parent = Some(parent);
-    child_spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    child_spec.close = PopupClose::Manual;
     child_spec.focus = FocusPolicy::None;
     let child = open_configured_popup(&mut app, child_spec, (90.0, 50.0));
     app.drain().expect("child frame");
@@ -2467,10 +2488,7 @@ fn a_manual_popup_routes_the_outside_press_to_the_background() {
     let background = mount_clickable_background(&mut app);
     app.drain().expect("initial frame");
     let mut spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Manual;
     spec.focus = FocusPolicy::None;
     let id = open_configured_popup(&mut app, spec, (120.0, 80.0));
     app.drain().expect("open frame");

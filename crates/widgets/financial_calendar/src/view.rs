@@ -2976,7 +2976,7 @@ mod tests {
         build_body(&mut harness, &mut pane);
         let sort = Action::Custom(format_smolstr!("{}.sort", table(&pane).key()));
         assert!(
-            harness.app().has_action_handler(&sort),
+            harness.app().node_handler_registered(&sort),
             "the mounted table registers its handler"
         );
 
@@ -2987,7 +2987,7 @@ mod tests {
             "release drops the widget's table"
         );
         assert!(
-            !harness.app().has_action_handler(&sort),
+            !harness.app().node_handler_registered(&sort),
             "a table left un-released keeps its handler registered"
         );
     }

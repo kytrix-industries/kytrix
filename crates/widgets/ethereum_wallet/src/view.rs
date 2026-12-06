@@ -2650,7 +2650,7 @@ mod tests {
             )
         );
         assert!(
-            harness.app().has_action_handler(
+            harness.app().node_handler_registered(
                 &rebound
                     .action_identity()
                     .expect("the rebuilt control registers a click")
@@ -2707,19 +2707,19 @@ mod tests {
             first_action, second_action,
             "each pane's control is keyed by its own instance"
         );
-        assert!(harness.app().has_action_handler(&first_action));
-        assert!(harness.app().has_action_handler(&second_action));
+        assert!(harness.app().node_handler_registered(&first_action));
+        assert!(harness.app().node_handler_registered(&second_action));
 
         {
             let mut cx = WidgetCx::new(harness.app_mut(), window, &services, scope);
             let _ = first.widget.release_manage_button(&mut cx, true);
         }
         assert!(
-            !harness.app().has_action_handler(&first_action),
+            !harness.app().node_handler_registered(&first_action),
             "the closed pane's handler is unregistered"
         );
         assert!(
-            harness.app().has_action_handler(&second_action),
+            harness.app().node_handler_registered(&second_action),
             "releasing one pane must not unregister another pane's handler"
         );
     }
@@ -2793,7 +2793,7 @@ mod tests {
         harness.with_cx(|cx| pane.widget.release(cx));
 
         assert!(
-            !harness.app().has_action_handler(&action),
+            !harness.app().node_handler_registered(&action),
             "the header control's handler is unregistered"
         );
         assert!(

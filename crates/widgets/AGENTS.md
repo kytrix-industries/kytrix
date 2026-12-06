@@ -46,10 +46,11 @@ header 声音按钮、`perpetual_statistics` 的一 crate 多 widget 布局）�
 9. **应用设置只经注入的服务读**：语言 / 外观 / 数据时区 / 账户 / 目录 / 服务连接全部在 `WidgetServices` 里，不读进程全局、不
    自造 watch / 轮询。
 10. **动画由 widget 自己请求帧、收敛即停，并尊重 `reduce_motion`**（见 §8）。
-11. **kit 组件的 `key` / action 名必须经 `cx.unique_key(后缀)` 生成，禁止常量 key**：kit 的 key 是**应用级** Action 身份
-    （`"<key>.click"`，`App::on_action` 同 Action 后写覆盖）与调试 id 前缀。两个 pane 用同一常量 key 时，后建的覆盖先建的，
-    先 release / 先重建的一方再把对方的 handler 摘掉（点击派发到错的 pane 或没有 handler；W2a 审查 F1 实测）。后缀在
-    widget 内唯一标识控件位置；多行重复控件把行身份拼进后缀；同一控件跨帧重建必须用同一后缀。写法与释放配对见 §9。
+11. **kit 组件的 `key` / action 名必须经 `cx.unique_key(后缀)` 生成，禁止常量 key**：kit 的 key 派生调试 id 与节点上的
+    action 身份（`"<key>.click"` 等 `Action::Custom` 只是节点派发键，不再有应用级 map）。两个 pane 用同一常量 key 时，
+    两边节点各自持有自己的 handler（同节点同 Action 后写替换，跨节点不覆盖），但 action 身份在应用内不再唯一：程序化派发 /
+    测试按 action 定位会歧义，语义上两个 pane 的控件也必须各有身份。后缀在 widget 内唯一标识控件位置；多行重复控件把行
+    身份拼进后缀；同一控件跨帧重建必须用同一后缀。写法与释放配对见 §9。
 
 ---
 
@@ -404,12 +405,12 @@ if generation != self.seen {
   - `sync`：结构 / 画布 / 实测回写（列表行内容、canvas、行高）。
 - **kit 组件也走五段式**：`new(app, …)` → `build(tree, parent)`（或 `build(app, window, parent)`）→ `mount`/`attach`（如列表）→
   `sync(app)` → `dispatch(app, &event)` → `release(app)`。控件的 `on_click` 回调是 `Rc` 闭包，捕获 widget 需要的信号与动作。
-- **kit 组件的 `key` 只从 `cx.unique_key(后缀)` 取，禁止常量**（硬约束 11）。kit 的 key 是**应用级**动作身份
-  （`Button::on_click` 由 key 派生 `Action::Custom("<key>.click")`，`App::on_action` 同 Action 后写覆盖）与调试 id 前缀。
-  两个 pane 都建同一个 header 控件时，常量 key 让后建的覆盖先建的，先 release / 先重建的一方再把对方 handler 摘掉
-  （点击派发到错 pane 或没有 handler；W2a 审查 F1 实测）。后缀是 **widget 内的控件位置名**：一个控件一个后缀；行内重复
-  控件把行身份拼进后缀（`format_smolstr!("row.{index}.sound")`）。同一控件跨帧 / 语言切换重建必须用**同一后缀**
-  （返回同一 key），重建与释放才配得上对。
+- **kit 组件的 `key` 只从 `cx.unique_key(后缀)` 取，禁止常量**（硬约束 11）。kit 的 key 派生调试 id 与节点上的 action
+  身份（`Button::on_click` 由 key 派生 `Action::Custom("<key>.click")`；handler 挂在按钮自己的节点上，随节点回收）。
+  两个 pane 用同一常量 key 时，两边节点各自持有自己的 handler（同节点同 Action 后写替换，跨节点不覆盖），但 action 身份
+  在应用内不再唯一：程序化派发 / 测试按 action 定位会歧义，语义上两个 pane 的控件也必须各有身份。后缀是 **widget 内的
+  控件位置名**：一个控件一个后缀；行内重复控件把行身份拼进后缀（`format_smolstr!("row.{index}.sound")`）。同一控件跨帧 /
+  语言切换重建必须用**同一后缀**（返回同一 key），重建与释放才配得上对。
 
   ```rust
   // body / header：key 由本实例身份派生（`<后缀>@<scope>`），两个 pane 不会撞。
@@ -426,12 +427,12 @@ if generation != self.seen {
 
   // release / 重建前（存活守卫通过后）：先摘自己建的节点，再释放组件。
   if let Some(control) = self.header.take() {
-      control.button.release(cx.app_mut()); // off_action(<key>.click) + release_scope
+      control.button.release(cx.app_mut()); // 摘自有节点 handler + release_scope
   }
   ```
 
-  **只 `off_action` 不 `Button::release` 会漏组件作用域**（W2a 审查 F2：header 每次重建 +10 live 信号槽）；kit 组件的
-  `release` 两件事都做，所以优先在字段里保留组件句柄。需要「只摘 handler、不交还组件」的接缝属于 selector 批（§15.5）。
+  **不 `Button::release` 会漏组件作用域**（W2a 审查 F2：header 每次重建 +10 live 信号槽）；kit 组件的
+  `release` 释放组件作用域，并从仍存活的组件节点上摘除自己挂的 handler；节点已随行删除时 handler 已随节点回收。
 - **kit 组件用 `cx` 的主题装配**：`PopupPanel` / `Tooltip` / 对话框 / 菜单 / 选择器的构造要 `theme.clone()`（`cx.theme()`），
   浮层生命周期由引擎 popup 栈持有，不再接收 `Layer` / `AnimationRouter`；`sync` 由 `cx.frame_router()` 上的路由驱动
   （widget 自己的 `sync` 里调 `component.sync(cx.app_mut())` 即可，不要再注册第二个 `App::on_frame`）。
@@ -629,8 +630,9 @@ if generation != self.seen {
   （workspace 单写者统一登记）。
 - 覆盖建议：状态上报（含去重）、有 / 无内容两种失败出口、迟到消息与 `RequestId` 挡迟到、恢复动作、取消与替换、
   空快照的「暂无数据」、容器的能力裁剪、配置写回与规则 2 回默认、语言切换后的重绘、a11y hidden。
-- **多 pane / 多实例**：kit key 与 `App` 级 action 是全局的，涉及它们的行为必须用**同一 `WidgetTestApp` 的两个 widget 实例**
-  测：两个实例的 `cx.unique_key(同后缀)` 不同、两边的 handler 都在、release 一个之后另一个的 handler / 节点 / 帧路由仍在
+- **多 pane / 多实例**：kit key 派生的 action 是节点身份（没有应用级 action map），涉及多 pane 的行为必须用**同一
+  `WidgetTestApp` 的两个 widget 实例**测：两个实例的 `cx.unique_key(同后缀)` 不同、两边节点上的 handler 都在、release 一个
+  之后另一个的节点 / handler / 帧路由仍在
   （P3-1h 的契约测试是 `cx::tests::releasing_one_pane_leaves_the_other_pane_s_action_handler` 与
   `test_support::tests::two_widget_instances_live_side_by_side`，widget crate 照此写自己的版本）。
 - **会踩的坑**：
@@ -755,13 +757,13 @@ W1（`news` / `force_order`）实迁与 P3-1f 契约补充暴露的 **kit 侧、
    不记节点 id；记在 widget 自己的字段里，跨帧存活。
 2. **`sync` 比较**：在 widget 的 `sync` 里读现值（`*cx.read(&cx.language())`、`cx.config_ref`、宿主可用性），相等就直接
    返回——稳态不写信号、不请求帧（I3）。
-3. **存活守卫摘节点 + release**：值变了，先摘自己建的节点、再释放组件作用域与 action handler。
+3. **存活守卫摘节点 + release**：值变了，先摘自己建的节点、再释放组件（组件 release 会摘自己节点上的 handler）。
    - **摘节点前查存活**：`if cx.tree().get(node).is_err() { return Ok(()); }`。header 行由 pane 重建，旧控件节点已随行
      消失；直接 `remove_node` 会返回 `StaleNode`，整次重建失败、控件再也没有（W1a2 F2 的实测缺陷）。
    - **父节点同样查存活**：pane 重建 header 行后旧 `parent` 也是陈旧句柄；`cx.tree().get(parent).is_err()` 时直接放弃
      重建（控件已随行消失，没有可重建的目标）。
    - **顺序 = 「节点先删 → 组件 `release`」**：与框架 E16 / `remove_node_with_scope` 的顺序一致；`Button::release` 释放
-     组件作用域与 `"{key}.click"` action handler。
+     组件作用域，并摘除自有节点上的 `"{key}.click"` handler（节点已删则无 handler 可摘）。
 4. **按现值重建**：用同一 key 规则 / 同一父节点的现值重建组件，并把新的 key 值记回去（`sound_built = (language, enabled, available)`）。
 
 **行内静态组件（表格 / 列表的行闭包）**没有 `App`，也不该在行闭包里做结构性更新：用容器的 `list::set_count` **重建可见
@@ -819,8 +821,8 @@ P3-1h 冻结 `cx.unique_key` 后，**已迁移**代码里两类写法要在各�
 
 - **常量 key**（W2a 审查 F1，必修）：`market_trade` 的 `HEADER_KEY = "MarketTradeInstrument"` 与表格 key
   `"MarketTradeTable"` 是同一个 App 内多个 pane 共用的动作身份。改为 `cx.unique_key("market_trade.header.instrument")` /
-  `cx.unique_key("market_trade.table")`，并把生成出的 `Action` 存进 `HeaderControl` / 表格字段供 release 用；两个 pane
-  的回归测试按 §11「多 pane」写。
+  `cx.unique_key("market_trade.table")`，并把生成出的 `Action` 存进 `HeaderControl` / 表格字段供程序化派发与测试定位用；
+  两个 pane 的回归测试按 §11「多 pane」写。
 - **按 owner 节点手拼的 key**：`news` 的 `format_smolstr!("news.sound.{}", parent.to_bits())`（`view.rs:884`）在同一实例的
   header 行重建后会换身份（parent 变了）；它今天正确只因 widget 把 `Button` 句柄存进字段、release 用的是组件自己的 key。
   改用 `cx.unique_key("news.sound")`（同一实例同后缀恒同 key，与 parent 无关），测试的 `find_by_debug_prefix(.., "news.sound")`
@@ -829,9 +831,10 @@ P3-1h 冻结 `cx.unique_key` 后，**已迁移**代码里两类写法要在各�
 **验收口径**：已迁移 widget 里不再出现字面量 kit key / 字面量 `Action::Custom`（测试里直接构造的组件除外）；kit key 只从
 `cx.unique_key` 来。
 
-**selector 批的释放面（W2a 审查 F2）**：`InstrumentButton::build` 消费掉 `Button` 只返回 `NodeId`，widget 只能
-`off_action`、不能 `Button::release`（组件信号作用域泄漏；W2a 实测 `live 18→28→38`）。selector 批需让 `build` 交还可释放
-句柄（或等价的 `release(&mut App)`）；本批只把契约写成「优先保留组件句柄，`release` 同时摘 handler 与释放 scope」。
+**selector 批的释放面（W2a 审查 F2）**：`InstrumentButton::build` 消费掉 `Button` 只返回 `NodeId`，widget 拿不到组件句柄、
+无法调用 `Button::release`（组件信号作用域泄漏；W2a 实测 `live 18→28→38`；节点 handler 虽随节点回收，组件作用域不会）。
+selector 批需让 `build` 交还可释放句柄（或等价的 `release(&mut App)`）；本批只把契约写成「优先保留组件句柄，`release` 同时
+摘节点 handler 与释放组件 scope」。
 
 ### 15.6 `kit::tooltip` 内容没有宽度上限（kit 后续批）
 

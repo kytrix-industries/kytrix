@@ -117,20 +117,11 @@ impl NodeBuilder {
     }
 
     #[must_use]
-    pub fn on_action(mut self, action: Action) -> Self {
-        self.action = Some(action);
-        self
-    }
-
-    #[must_use]
     pub fn on_action_handler(
         mut self,
         action: Action,
         handler: impl FnMut(&mut crate::interaction::ActionCtx<'_>) + 'static,
     ) -> Self {
-        if self.action.is_none() {
-            self.action = Some(action.clone());
-        }
         let handler: ActionHandler = Box::new(handler);
         if let Some(slot) = self
             .handlers

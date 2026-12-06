@@ -1405,7 +1405,7 @@ fn the_header_key_should_be_the_pane_s_own() {
     assert!(
         harness
             .app()
-            .has_action_handler(&Action::Custom(smol_str::format_smolstr!(
+            .node_handler_registered(&Action::Custom(smol_str::format_smolstr!(
                 "{second_key}.trigger"
             ))),
         "the surviving pane still owns its filter"

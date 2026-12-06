@@ -255,7 +255,7 @@ fn close_is_auto(entry: &crate::popup::PopupEntry) -> bool {
     entry.close == PopupClose::Auto
 }
 
-fn escape_allowed(entry: &crate::popup::PopupEntry) -> bool {
+pub(crate) fn escape_allowed(entry: &crate::popup::PopupEntry) -> bool {
     match entry.close {
         PopupClose::Auto | PopupClose::Manual => true,
         PopupClose::Modal { dismissible } => dismissible,

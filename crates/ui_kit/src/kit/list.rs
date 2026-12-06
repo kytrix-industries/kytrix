@@ -601,25 +601,28 @@ impl List {
     }
 
     pub fn release(&self, app: &mut App) -> usize {
-        app.off_action(&self.inner.select_action);
-        let navigation = &self.inner.navigation;
-        for action in [
-            &navigation.up,
-            &navigation.down,
-            &navigation.home,
-            &navigation.end,
-            &navigation.page_up,
-            &navigation.page_down,
-        ] {
-            app.off_action(action);
-        }
-        let unbound = match (
-            self.inner.geometry.borrow().window,
-            self.inner.geometry.borrow().viewport,
-        ) {
-            (Some(window), Some(viewport)) => app.unbind_scope_keys(window, viewport),
-            _ => 0,
+        let (window, viewport, unbound) = {
+            let geometry = self.inner.geometry.borrow();
+            let unbound = match (geometry.window, geometry.viewport) {
+                (Some(window), Some(viewport)) => app.unbind_scope_keys(window, viewport),
+                _ => 0,
+            };
+            (geometry.window, geometry.viewport, unbound)
         };
+        if let (Some(window), Some(viewport)) = (window, viewport) {
+            let navigation = &self.inner.navigation;
+            for action in [
+                &self.inner.select_action,
+                &navigation.up,
+                &navigation.down,
+                &navigation.home,
+                &navigation.end,
+                &navigation.page_up,
+                &navigation.page_down,
+            ] {
+                let _ = app.clear_action_handler(window, viewport, action);
+            }
+        }
         self.inner.scrollbar.release(app) + app.release_scope(self.inner.scope) + unbound
     }
 
@@ -736,9 +739,15 @@ impl List {
             self.inner.scrollbar.attach(app, window, viewport)?;
         }
         let select = self.clone();
-        app.on_action(self.inner.select_action.clone(), move |ctx| {
-            select.on_click(ctx);
-        });
+        app.set_action_handler(
+            window,
+            viewport,
+            self.inner.select_action.clone(),
+            move |ctx| {
+                select.on_click(ctx);
+            },
+        )
+        .map_err(|_| EngineError::StaleNode { node: viewport })?;
         self.bind_keys(app)?;
         self.populate_first_frame(app, window)?;
         Ok(())
@@ -1162,9 +1171,10 @@ impl List {
                 },
             )?;
             let list = self.clone();
-            app.on_action(action.clone(), move |ctx| {
+            app.set_action_handler(window, viewport, action.clone(), move |ctx| {
                 list.on_navigation_key(ctx, key);
-            });
+            })
+            .map_err(|_| EngineError::StaleNode { node: viewport })?;
         }
         Ok(())
     }
@@ -1981,7 +1991,7 @@ mod ui_tests {
         let mut harness = harness(5);
         let select_action = harness.list.inner.select_action.clone();
         assert!(
-            harness.app.app().has_action_handler(&select_action),
+            harness.app.app().node_handler_registered(&select_action),
             "attach 必须注册点击 handler"
         );
         let row0 = harness.list.row_node(harness.app.app(), 0).expect("row 0");
@@ -2000,13 +2010,15 @@ mod ui_tests {
 
         assert!(harness.list.release(harness.app.app_mut()) > 0);
         assert!(
-            !harness.app.app().has_action_handler(&select_action),
-            "release 必须摘掉点击 handler（否则 App 永久持有 Rc<List>）"
+            harness.list.row_node(harness.app.app(), 0).is_some(),
+            "release 不得删除列表节点"
+        );
+        assert!(
+            !harness.app.app().node_handler_registered(&select_action),
+            "release 后节点仍存活时点击 handler 必须已摘除（App 不再持有 Rc<List>）"
         );
 
-        let row1 = harness.list.row_node(harness.app.app(), 1).expect("row 1");
-        let point1 = center(&harness.app, row1);
-        let click1 = click_outcome(&mut harness.app, point1);
+        let click1 = click_outcome(&mut harness.app, point0);
         assert_eq!(click1.action, None, "释放后重放点击不得再命中列表 handler");
     }
 
