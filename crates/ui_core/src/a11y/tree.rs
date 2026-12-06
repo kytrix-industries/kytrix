@@ -535,7 +535,10 @@ pub(crate) fn node_a11y_records_with_cache(
         .copied()
     });
     let text_run = editable.then(|| {
-        let run_id = ids.id_for_text_run(node);
+        let owner_key = identity_key(tree, node, over, patch).map(|key| A11yKey::VirtualTextRun {
+            owner: Box::new(key),
+        });
+        let run_id = ids.id_for_text_run(node, owner_key);
         let run = text_run_record(
             tree,
             node,
@@ -734,13 +737,56 @@ fn identity_key(
     {
         return Some(A11yKey::App(key));
     }
-    let parent = tree.parent(node)?;
-    let slot = tree.virtual_slot(parent)?;
-    let (index, _) = slot.mounted.iter().find(|(_, row)| *row == node)?;
-    Some(A11yKey::VirtualRow {
-        list: parent,
-        index: *index,
-    })
+    let mut chain: SmallVec<[NodeId; 16]> = SmallVec::new();
+    let mut cursor = node;
+    let row = loop {
+        let parent = tree.parent(cursor)?;
+        if tree.virtual_slot(parent).is_some() {
+            break (parent, cursor);
+        }
+        chain.push(cursor);
+        cursor = parent;
+    };
+    let (list, row) = row;
+    let key = virtual_row_key(tree, list, row)?;
+    if chain.is_empty() {
+        return Some(A11yKey::VirtualRow { list, key });
+    }
+    let mut path: SmallVec<[u16; 4]> = SmallVec::with_capacity(chain.len());
+    for index in (0..chain.len()).rev() {
+        let child = chain[index];
+        let parent = chain.get(index + 1).copied().unwrap_or(row);
+        let position = tree
+            .children_ids(parent)
+            .position(|candidate| candidate == child)?;
+        path.push(u16::try_from(position).ok()?);
+    }
+    Some(A11yKey::VirtualRowDescendant { list, key, path })
+}
+
+fn virtual_row_key(tree: &NodeTree, list: NodeId, row: NodeId) -> Option<u64> {
+    let slot = tree.virtual_slot(list)?;
+    let (index, _) = slot.mounted.iter().find(|(_, mounted)| *mounted == row)?;
+    tree.virtual_keys(list)
+        .and_then(|keys| keys.get(*index).copied())
+        .or_else(|| u64::try_from(*index).ok())
+}
+
+pub(crate) fn live_fingerprint(tree: &NodeTree, node: NodeId) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let patch = tree.a11y_of(node).map(|slot| &slot.patch);
+    patch
+        .and_then(|patch| patch.value.as_deref())
+        .hash(&mut hasher);
+    patch
+        .and_then(|patch| patch.selection)
+        .map(|selection| (selection.anchor, selection.focus))
+        .hash(&mut hasher);
+    patch.and_then(|patch| patch.focused).hash(&mut hasher);
+    patch.and_then(|patch| patch.checked).hash(&mut hasher);
+    patch.and_then(|patch| patch.selected).hash(&mut hasher);
+    hasher.finish()
 }
 
 fn virtual_set_position(tree: &NodeTree, node: NodeId) -> Option<(usize, usize)> {
@@ -1628,10 +1674,13 @@ pub(crate) fn resolve_focus(tree: &NodeTree, focus: Option<NodeId>) -> (NodeId, 
 mod tests {
     use smallvec::SmallVec;
 
-    use super::{collect_subtree, resolve_focus};
+    use super::{collect_subtree, identity_key, resolve_focus};
     use crate::{
-        a11y::{A11yAction, A11yOrientation, A11yOverride, A11yRole, A11ySort, identity::A11yIds},
-        interaction::{ScrollAxes, ScrollSlot},
+        a11y::{
+            A11yAction, A11yOrientation, A11yOverride, A11yRole, A11ySort,
+            identity::{A11yIds, A11yKey},
+        },
+        interaction::{ScrollAxes, ScrollSlot, VirtualSlot},
         math::{DevicePixelRatio, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, px},
         node::{
             builder::NodeBuilder,
@@ -1809,6 +1858,63 @@ mod tests {
             resolve_focus(&tree, Some(inner)),
             (root, None),
             "全链不可投影必须回退 root"
+        );
+    }
+
+    #[test]
+    fn virtual_row_identity_uses_item_keys_and_row_relative_paths() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let list = NodeBuilder::boxed().build(&mut tree, root).expect("list");
+        let mut slot = VirtualSlot::new(px(20.0), 0);
+        slot.count = 3;
+        tree.ensure_interaction(list)
+            .expect("interaction")
+            .virtual_list = Some(slot);
+        tree.set_virtual_keys(list, vec![11, 22, 33]);
+        let row = NodeBuilder::boxed().build(&mut tree, list).expect("row");
+        tree.virtual_slot_mut(list).expect("virtual slot").mounted = vec![(1, row)];
+        let child = NodeBuilder::boxed().build(&mut tree, row).expect("child");
+        let sibling = NodeBuilder::boxed()
+            .build(&mut tree, child)
+            .expect("sibling");
+        let grandchild = NodeBuilder::boxed()
+            .build(&mut tree, child)
+            .expect("grandchild");
+        assert_eq!(
+            identity_key(&tree, row, None, None),
+            Some(A11yKey::VirtualRow { list, key: 22 }),
+            "行身份必须取 item key，而不是挂载序号"
+        );
+        assert_eq!(
+            identity_key(&tree, child, None, None),
+            Some(A11yKey::VirtualRowDescendant {
+                list,
+                key: 22,
+                path: smallvec::smallvec![0],
+            }),
+            "行内后代必须带行相对路径"
+        );
+        assert_eq!(
+            identity_key(&tree, grandchild, None, None),
+            Some(A11yKey::VirtualRowDescendant {
+                list,
+                key: 22,
+                path: smallvec::smallvec![0, 1],
+            })
+        );
+        assert_eq!(
+            identity_key(&tree, sibling, None, None),
+            Some(A11yKey::VirtualRowDescendant {
+                list,
+                key: 22,
+                path: smallvec::smallvec![0, 0],
+            }),
+            "同一父下不同位置必须是不同身份"
+        );
+        assert!(
+            identity_key(&tree, root, None, None).is_none(),
+            "虚拟列表之外的身份仍由引擎 NodeId 承担"
         );
     }
 

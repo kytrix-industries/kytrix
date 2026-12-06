@@ -72,6 +72,10 @@ pub(crate) struct A11yBridge {
     refresh: SmallVec<[NodeId; 8]>,
     popup: A11yPopupContext,
     patch_parents: crate::a11y::tree::PatchParentIndex,
+    last_caret: Option<(NodeId, usize)>,
+    last_active_descendant: Option<NodeId>,
+    last_focus_live: Option<u64>,
+    urgent: bool,
     #[cfg(test)]
     refresh_deferred: u64,
     tree_info_pending: bool,
@@ -100,6 +104,10 @@ impl A11yBridge {
             refresh: SmallVec::new(),
             popup: A11yPopupContext::default(),
             patch_parents: crate::a11y::tree::PatchParentIndex::default(),
+            last_caret: None,
+            last_active_descendant: None,
+            last_focus_live: None,
+            urgent: false,
             #[cfg(test)]
             refresh_deferred: 0,
             tree_info_pending: false,
@@ -133,6 +141,30 @@ impl A11yBridge {
 
     pub(crate) fn focus_pending(&self, tree: &NodeTree, focus: Option<NodeId>) -> bool {
         self.focus_changed(tree, focus)
+    }
+
+    pub(crate) fn note_urgent(&mut self) {
+        self.urgent = true;
+    }
+
+    pub(crate) fn urgent_pending(
+        &self,
+        tree: &NodeTree,
+        focus: Option<NodeId>,
+        active_descendant: Option<NodeId>,
+        caret: Option<(NodeId, usize)>,
+    ) -> bool {
+        if self.urgent
+            || self.last_caret != caret
+            || self.last_active_descendant != active_descendant
+        {
+            return true;
+        }
+        let (resolved, _) = resolve_focus(tree, focus);
+        self.last_focus == Some(resolved)
+            && self
+                .last_focus_live
+                .is_some_and(|last| crate::a11y::tree::live_fingerprint(tree, resolved) != last)
     }
 
     pub(crate) fn backlog(&self) -> bool {
@@ -455,6 +487,10 @@ impl A11yBridge {
         self.delivered.insert(focus_node.engine);
         self.queued.remove(&focus_node.engine);
         self.last_focus = Some(focus_id);
+        self.last_caret = caret;
+        self.last_active_descendant = active_descendant;
+        self.last_focus_live = Some(crate::a11y::tree::live_fingerprint(tree, focus_id));
+        self.urgent = false;
         let root_id = self.ids.stable_of(tree.root())?;
         Some(A11yTreeSnapshot {
             full: emit_tree_info,

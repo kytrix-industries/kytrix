@@ -94,6 +94,7 @@ pub(crate) fn a11y_pending(app: &App, window: WindowId) -> bool {
         return false;
     }
     target.a11y_focus_pending()
+        || target.a11y_urgent_pending()
         || target.a11y_consumer_epoch_pending()
         || target.a11y_rebuild_pending()
         || target.a11y_backlog_pending()
@@ -166,13 +167,20 @@ pub(crate) fn set_a11y_patch(
     node: crate::node::id::NodeId,
     patch: crate::a11y::A11yPatch,
 ) -> Result<(), crate::error::EngineError> {
-    {
+    let live = patch.value.is_some() || patch.selection.is_some() || patch.focused.is_some();
+    let changed = {
         let Some(target) = app.window_set.windows.get_mut(&window) else {
             return Err(crate::error::EngineError::UnknownWindow { window });
         };
         let tree = target.tree_mut();
         tree.get(node)?;
-        crate::a11y::tree::write_a11y_patch(tree, node, patch);
+        crate::a11y::tree::write_a11y_patch(tree, node, patch)
+    };
+    if changed
+        && live
+        && let Some(target) = app.window_set.windows.get_mut(&window)
+    {
+        target.a11y_note_urgent();
     }
     app.wake();
     Ok(())
@@ -203,12 +211,16 @@ mod tests {
     use crate::{
         a11y::{A11yDiagnostic, A11yOverride, A11yPatch, A11yRole},
         app::App,
+        focus::behavior::FocusBehavior,
         math::{LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId, signal::Signal},
         paint::{
             color::Color,
             style::{PaintSpec, StylePatch},
         },
+        test_support::app::TestApp,
+        text::TextStylePatch,
+        text_edit::EditableSpec,
         window::{FrameOutcome, WindowId, WindowOptions},
     };
 
@@ -618,5 +630,154 @@ mod tests {
         let snapshot = app.a11y_take(window).expect("恢复显示必须交付 a11y");
         let record = snapshot.node_for(node).expect("恢复后节点回到 a11y 树");
         assert!(!record.hidden, "恢复显示后节点不得再标记 hidden");
+    }
+
+    fn throttle_fixture() -> (TestApp, NodeId, NodeId) {
+        let mut app = TestApp::new();
+        app.enable_a11y_capture();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let label = NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                label: Some(SmolStr::new_static("价格")),
+                ..A11yOverride::default()
+            })
+            .layout_override(LogicalRect::new(px(0.0), px(140.0), px(80.0), px(20.0)))
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                root,
+            )
+            .expect("label");
+        let input = NodeBuilder::editable_text(EditableSpec {
+            role: A11yRole::TextInput,
+            label: SmolStr::new_static("搜索"),
+            placeholder: SmolStr::new_static(""),
+            multiline: false,
+            masked: false,
+            readonly: false,
+            max_length: None,
+            submit: None,
+            text_style: TextStylePatch::new(px(16.0)),
+            caret_color: Color::BLACK,
+            selection_color: Color::BLACK,
+            placeholder_color: Some(Color::BLACK),
+            composition_color: Color::BLACK,
+        })
+        .layout_override(LogicalRect::new(px(0.0), px(0.0), px(160.0), px(24.0)))
+        .build(
+            app.app_mut().window_mut(window).expect("window").tree_mut(),
+            root,
+        )
+        .expect("input");
+        assert!(
+            app.app_mut().set_focus(window, Some(input)),
+            "可编辑输入必须可聚焦"
+        );
+        let _ = app.drain().expect("seed");
+        (app, input, label)
+    }
+
+    #[test]
+    fn focus_changes_bypass_the_a11y_throttle() {
+        let (mut app, _input, _label) = throttle_fixture();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let button = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(200.0), px(60.0), px(20.0)))
+            .focus(FocusBehavior::Tab)
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                root,
+            )
+            .expect("button");
+        let _ = app.drain().expect("settle");
+        assert!(!app.app().a11y_pending(window));
+        assert!(app.app_mut().set_focus(window, Some(button)));
+        assert!(
+            app.app().a11y_pending(window),
+            "焦点变化必须绕过节流立即投递"
+        );
+        let _ = app.drain().expect("focus delivery");
+        assert!(!app.app().a11y_pending(window), "交付后不得残留待办");
+    }
+
+    #[test]
+    fn focused_text_value_and_selection_changes_bypass_the_a11y_throttle() {
+        let (mut app, input, label) = throttle_fixture();
+        let window = app.window_id();
+        assert!(
+            !app.app().a11y_pending(window),
+            "首笔交付后的节流窗口内不得有普通待办"
+        );
+
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .mark_a11y(label);
+        assert!(
+            !app.app().a11y_pending(window),
+            "普通结构变更必须继续受 100ms 节流（省电目标不变）"
+        );
+
+        assert!(crate::text_edit::set_value(app.app_mut(), window, input, "abc").expect("value"));
+        assert!(
+            app.app().a11y_pending(window),
+            "焦点文本的值变化必须绕过节流立即投递"
+        );
+        let _ = app.drain().expect("value delivery");
+        assert_eq!(
+            app.a11y()
+                .expect("snapshot")
+                .node_for(input)
+                .expect("input a11y")
+                .value
+                .as_deref(),
+            Some("abc")
+        );
+        assert!(!app.app().a11y_pending(window), "交付后不得残留待办");
+
+        assert!(
+            crate::text_edit::set_selection(app.app_mut(), window, input, 1, 3).expect("selection")
+        );
+        assert!(
+            app.app().a11y_pending(window),
+            "光标/选中变化必须绕过节流立即投递"
+        );
+        let _ = app.drain().expect("selection delivery");
+        assert!(!app.app().a11y_pending(window), "交付后不得残留待办");
+    }
+
+    #[test]
+    fn an_a11y_value_patch_bypasses_the_throttle_without_a_focus_change() {
+        let (mut app, _input, label) = throttle_fixture();
+        let window = app.window_id();
+        assert!(!app.app().a11y_pending(window));
+
+        app.app_mut()
+            .set_a11y_patch(
+                window,
+                label,
+                A11yPatch {
+                    value: Some(SmolStr::new_static("42")),
+                    ..A11yPatch::default()
+                },
+            )
+            .expect("value patch");
+        assert!(
+            app.app().a11y_pending(window),
+            "非焦点节点的值变化必须绕过节流立即投递"
+        );
+        let _ = app.drain().expect("value delivery");
+        assert_eq!(
+            app.a11y()
+                .expect("snapshot")
+                .node_for(label)
+                .expect("label a11y")
+                .value
+                .as_deref(),
+            Some("42")
+        );
+        assert!(!app.app().a11y_pending(window), "交付后不得残留待办");
     }
 }

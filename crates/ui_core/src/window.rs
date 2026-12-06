@@ -618,6 +618,13 @@ impl Window {
         a11y::a11y_focus_pending(self)
     }
     #[must_use]
+    pub(crate) fn a11y_urgent_pending(&self) -> bool {
+        a11y::a11y_urgent_pending(self)
+    }
+    pub(crate) fn a11y_note_urgent(&mut self) {
+        a11y::a11y_note_urgent(self);
+    }
+    #[must_use]
     pub(crate) fn a11y_consumer_epoch(&self) -> crate::a11y::adapter::A11yConsumerEpoch {
         a11y::a11y_consumer_epoch(self)
     }

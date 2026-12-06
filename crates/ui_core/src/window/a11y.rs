@@ -16,6 +16,32 @@ fn a11y_focus(window: &Window) -> Option<NodeId> {
     (!suppressed).then_some(focus)
 }
 
+fn a11y_caret(window: &Window) -> Option<(NodeId, usize)> {
+    window
+        .ime_cursor
+        .map(|request| (request.node, request.byte_index))
+}
+
+fn a11y_active_descendant(window: &Window) -> Option<NodeId> {
+    window
+        .focus_record()
+        .active_descendant()
+        .filter(|node| window.tree.get(*node).is_ok())
+}
+
+pub(crate) fn a11y_urgent_pending(window: &Window) -> bool {
+    window.a11y.urgent_pending(
+        &window.tree,
+        a11y_focus(window),
+        a11y_active_descendant(window),
+        a11y_caret(window),
+    )
+}
+
+pub(crate) fn a11y_note_urgent(window: &mut Window) {
+    window.a11y.note_urgent();
+}
+
 pub(crate) fn a11y_pending(window: &Window) -> bool {
     window.a11y.pending(&window.tree, a11y_focus(window)) || popup_a11y_pending(window)
 }
@@ -70,20 +96,16 @@ pub(crate) fn a11y_take(
     diagnostics: &mut Vec<crate::a11y::A11yDiagnostic>,
 ) -> Option<crate::a11y::A11yTreeSnapshot> {
     let focus = a11y_focus(window);
-    let active_descendant = window
-        .focus_record()
-        .active_descendant()
-        .filter(|node| window.tree.get(*node).is_ok());
+    let active_descendant = a11y_active_descendant(window);
+    let caret = a11y_caret(window);
     let popup = crate::a11y::popup::project(&window.tree, window.popups(), diagnostics);
     let Window {
         tree,
         a11y,
         scale,
         options,
-        ime_cursor,
         ..
     } = window;
-    let caret = ime_cursor.map(|request| (request.node, request.byte_index));
     a11y.take(
         tree,
         focus,
