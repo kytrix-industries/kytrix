@@ -257,7 +257,7 @@ pub(crate) fn set_cache_mode(tree: &mut NodeTree, node: NodeId, mode: CacheMode)
         return false;
     }
     traits.set_cache_bitmap(bitmap);
-    tree.force_full_paint = true;
+    tree.paint.force_full_paint = true;
     true
 }
 

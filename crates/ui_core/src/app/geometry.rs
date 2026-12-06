@@ -51,7 +51,7 @@ fn mark_bound_nodes(app: &mut App, geometry: GeometryId, damaged: LogicalRect) -
         return false;
     }
     let mut marked = false;
-    for window in app.windows.values_mut() {
+    for window in app.window_set.windows.values_mut() {
         marked |= window.tree_mut().mark_geometry_updated(geometry) > 0;
     }
     marked
@@ -66,8 +66,11 @@ pub(crate) fn set_geometry_transform(
     transform: Transform,
 ) -> Result<(), EngineError> {
     let App {
-        windows, geometry, ..
+        window_set,
+        geometry,
+        ..
     } = app;
+    let windows = &mut window_set.windows;
     let target = windows
         .get_mut(&window)
         .ok_or(EngineError::UnknownWindow { window })?;

@@ -7,7 +7,7 @@ use crate::{
 };
 
 pub(crate) fn request_frame(app: &mut App, window: WindowId) -> Result<(), EngineError> {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return Err(EngineError::UnknownWindow { window });
     };
     target.note_frame_request();
@@ -20,7 +20,7 @@ pub(crate) fn request_repaint(
     window: WindowId,
     damage: LogicalRect,
 ) -> Result<(), EngineError> {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return Err(EngineError::UnknownWindow { window });
     };
     if !damage.is_convertible() {
@@ -38,7 +38,7 @@ pub(crate) fn request_repaint(
 }
 
 pub(crate) fn request_full_repaint(app: &mut App, window: WindowId) -> Result<(), EngineError> {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return Err(EngineError::UnknownWindow { window });
     };
     target.request_full_repaint();
@@ -51,7 +51,7 @@ pub(crate) fn request_node_repaint(
     window: WindowId,
     node: NodeId,
 ) -> Result<bool, EngineError> {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return Err(EngineError::UnknownWindow { window });
     };
     let tree = target.tree_mut();

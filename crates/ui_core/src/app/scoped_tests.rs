@@ -79,7 +79,7 @@ fn press(app: &mut App, window: WindowId, code: KeyCode) {
 }
 
 fn scoped_bindings(app: &App) -> usize {
-    app.scoped_bindings.len()
+    app.input_state.scoped_bindings.len()
 }
 
 fn set_focus(app: &mut App, window: WindowId, node: NodeId) {
@@ -534,12 +534,12 @@ fn releasing_a_scope_reclaims_scoped_transients_and_cancels_their_animations() {
         animation(Duration::from_millis(100)),
     )
     .expect("color animation");
-    assert_eq!(app.animations.len(), 3);
+    assert_eq!(app.animation_state.animations.len(), 3);
 
     assert_eq!(app.release_scope(scope), 3, "信号 1 + 瞬态值 2");
     assert_eq!(scoped_bindings(&app), 0, "无关的表不受影响");
     assert_eq!(
-        app.animations.len(),
+        app.animation_state.animations.len(),
         1,
         "引用已释放瞬态值的动画必须同批取消"
     );

@@ -2,13 +2,14 @@ use super::App;
 use crate::{node::tree::style::StyleResolveStats, window::WindowId};
 
 pub(crate) fn last_style_resolve(app: &App, window: WindowId) -> Option<StyleResolveStats> {
-    app.windows
+    app.window_set
+        .windows
         .get(&window)
         .map(|target| target.tree().style_resolve_stats())
 }
 
 pub(crate) fn resolve(app: &mut App, window: WindowId) -> Option<StyleResolveStats> {
-    let target = app.windows.get_mut(&window)?;
+    let target = app.window_set.windows.get_mut(&window)?;
     let tree = target.tree_mut();
     let stats = tree.resolve_styles();
     if stats.paint_marked > 0 || stats.text_marked > 0 || stats.a11y_marked > 0 {

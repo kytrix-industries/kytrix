@@ -19,7 +19,7 @@ use crate::{
     math::{LogicalPoint, LogicalRect},
     node::{
         dependency::ReadCtx,
-        dirty::{DirtyFlags, DirtySet},
+        dirty::DirtyFlags,
         id::{Arena, NodeId},
         signal::SignalId,
     },
@@ -47,12 +47,11 @@ pub(crate) fn new() -> NodeTree {
             ..NodeCold::default()
         })),
     });
-    let mut dirty_layout = DirtySet::new();
-    dirty_layout.insert(root);
-    let mut dirty_paint = DirtySet::new();
-    dirty_paint.insert(root);
-    let mut dirty_a11y = DirtySet::new();
-    dirty_a11y.insert(root);
+    let mut dirty = super::dirty::DirtyState::new();
+    dirty.layout.insert(root);
+    dirty.paint.insert(root);
+    dirty.a11y.insert(root);
+    dirty.damage_cleanup.push(root);
     NodeTree {
         arena,
         root,
@@ -81,13 +80,7 @@ pub(crate) fn new() -> NodeTree {
         image_nodes: Vec::new(),
         canvas_nodes: Vec::new(),
         text_nodes: Vec::new(),
-        dirty_bind: DirtySet::new(),
-        dirty_layout,
-        dirty_paint,
-        dirty_a11y,
-        paint_effects: Vec::new(),
-        damage_cleanup: vec![root],
-        layout_moved: Vec::new(),
+        dirty,
         interaction_subscribers: ahash::HashMap::default(),
         interaction_subscription: vec![crate::interaction::InteractionSubscription::EMPTY],
         scroll_containers: Vec::new(),
@@ -106,46 +99,19 @@ pub(crate) fn new() -> NodeTree {
         geometry_transforms: ahash::HashMap::default(),
         geometry_chunks: ahash::HashMap::default(),
         geometry_bindings: ahash::HashMap::default(),
-        order_tracking: true,
-        order_splices: 0,
-        order_frame_splices: 0,
-        order_fallback: false,
-        permutation_marks: Vec::new(),
-        permutation_epoch: 0,
+        paint: super::paint::PaintState::new(),
         scroll_slot_of: vec![0],
         cache_invalidations: 0,
         structure_epoch: 0,
-        painted_structure_epoch: 0,
         scroll_reg_epoch: 0,
-        painted_scroll_reg_epoch: 0,
-        force_full_paint: false,
-        paint_visited: 0,
-        paint_order_rebuilds: 0,
-        paint_order_splice_roots: 0,
-        paint_full_frames: 0,
-        paint_incremental_frames: 0,
-        effect_repaints: 0,
         layers: crate::render::layer::LayerTable::default(),
         scroll_tile_chains: ahash::HashMap::default(),
-        dirty_scratch: Vec::new(),
-        paint_tail: SmallVec::new(),
-        order_dirty: false,
-        order_epoch: 0,
         retired_scopes: SmallVec::new(),
         a11y_focus: None,
         popup_root: None,
-        computed: vec![None],
-        resolved_epoch: vec![0],
-        style_value_masks: vec![0],
-        subtree_override_counts: vec![super::style::SubtreeOverrideCounts::default()],
-        style_epoch: super::style::INITIAL_STYLE_EPOCH,
-        style_writes: Vec::new(),
-        style_write_marks: vec![0],
-        style_write_round: 1,
-        style_resolve: super::style::StyleResolveStats::default(),
+        style: super::style::StyleState::new(),
         #[cfg(feature = "test-support")]
         scanned: std::cell::RefCell::new(ahash::HashSet::default()),
-        bound_nodes: 0,
     }
 }
 
@@ -168,15 +134,15 @@ pub(crate) fn bind_window(tree: &mut NodeTree, window: crate::window::WindowId) 
     tree.root = root;
     tree.window = Some(window);
     for set in [
-        &mut tree.dirty_layout,
-        &mut tree.dirty_paint,
-        &mut tree.dirty_a11y,
+        &mut tree.dirty.layout,
+        &mut tree.dirty.paint,
+        &mut tree.dirty.a11y,
     ] {
         set.clear();
         set.insert(root);
     }
-    tree.damage_cleanup.clear();
-    tree.damage_cleanup.push(root);
+    tree.dirty.damage_cleanup.clear();
+    tree.dirty.damage_cleanup.push(root);
 }
 
 pub(crate) fn get(tree: &NodeTree, node: NodeId) -> Result<&Node, EngineError> {
@@ -317,7 +283,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         tree.mark_text_dirty(id);
     }
     if bound {
-        tree.bound_nodes += 1;
+        tree.style.bound_nodes += 1;
         let _ = tree.touch(id, DirtyFlags::BIND);
     }
     tree.debug_ids[index] = debug_id;
@@ -326,10 +292,10 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
     if tree.editable(id).is_some() {
         crate::text_edit::sync_a11y_patch(tree, id);
     }
-    tree.dirty_layout.insert(id);
-    tree.dirty_paint.insert(id);
-    tree.dirty_a11y.insert(id);
-    tree.damage_cleanup.push(id);
+    tree.dirty.layout.insert(id);
+    tree.dirty.paint.insert(id);
+    tree.dirty.a11y.insert(id);
+    tree.dirty.damage_cleanup.push(id);
     tree.hoisted.remove(&id);
     if let Some(node) = tree.arena.get_mut(id) {
         node.parent = NodeSlot::from_index(parent.index());
@@ -391,17 +357,18 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
         tree.render_slots
             .resize_with(len, crate::paint::scene::RenderSlot::default);
     }
-    if tree.computed.len() < len {
-        tree.computed.resize_with(len, || None);
+    if tree.style.computed.len() < len {
+        tree.style.computed.resize_with(len, || None);
     }
-    if tree.resolved_epoch.len() < len {
-        tree.resolved_epoch.resize(len, 0);
+    if tree.style.resolved_epoch.len() < len {
+        tree.style.resolved_epoch.resize(len, 0);
     }
-    if tree.style_value_masks.len() < len {
-        tree.style_value_masks.resize(len, 0);
+    if tree.style.value_masks.len() < len {
+        tree.style.value_masks.resize(len, 0);
     }
-    if tree.subtree_override_counts.len() < len {
-        tree.subtree_override_counts
+    if tree.style.subtree_override_counts.len() < len {
+        tree.style
+            .subtree_override_counts
             .resize(len, super::style::SubtreeOverrideCounts::default());
     }
 }
@@ -451,19 +418,19 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
         slot.reset();
         tree.chains.release_chain(chain);
     }
-    if let Some(slot) = tree.computed.get_mut(index) {
+    if let Some(slot) = tree.style.computed.get_mut(index) {
         *slot = None;
     }
-    if let Some(epoch) = tree.resolved_epoch.get_mut(index) {
+    if let Some(epoch) = tree.style.resolved_epoch.get_mut(index) {
         *epoch = 0;
     }
-    if let Some(mask) = tree.style_value_masks.get_mut(index) {
+    if let Some(mask) = tree.style.value_masks.get_mut(index) {
         *mask = 0;
     }
-    if let Some(counts) = tree.subtree_override_counts.get_mut(index) {
+    if let Some(counts) = tree.style.subtree_override_counts.get_mut(index) {
         *counts = super::style::SubtreeOverrideCounts::default();
     }
-    if let Some(mark) = tree.style_write_marks.get_mut(index) {
+    if let Some(mark) = tree.style.write_marks.get_mut(index) {
         *mark = 0;
     }
     if let Some(cache) = tree.layout_cache.get_mut(index)
@@ -566,14 +533,14 @@ fn child_index(tree: &NodeTree, parent: NodeId, child: NodeId) -> Option<usize> 
 
 fn child_insert_position(tree: &NodeTree, parent: NodeId) -> usize {
     let count = tree.child_count(parent);
-    if parent != tree.root() || tree.paint_tail.is_empty() {
+    if parent != tree.root() || tree.paint.tail.is_empty() {
         return count;
     }
     let mut position = count;
     while position > 0
         && tree
             .child_at(parent, position - 1)
-            .is_some_and(|child| tree.paint_tail.contains(&child))
+            .is_some_and(|child| tree.paint.tail.contains(&child))
     {
         position -= 1;
     }
@@ -585,8 +552,8 @@ pub(crate) fn pin_tail_child(tree: &mut NodeTree, node: NodeId) {
         tree.parent(node) == Some(tree.root),
         "only root children can be pinned to the paint tail"
     );
-    if !tree.paint_tail.contains(&node) {
-        tree.paint_tail.push(node);
+    if !tree.paint.tail.contains(&node) {
+        tree.paint.tail.push(node);
     }
     let moved = detach_with_order(tree, tree.root, node);
     tree.push_child(tree.root, node);
@@ -647,10 +614,14 @@ fn valid_permutation(tree: &mut NodeTree, parent: NodeId, order: &[NodeId]) -> b
     let NodeTree {
         arena,
         child_arena,
+        paint,
+        ..
+    } = tree;
+    let super::paint::PaintState {
         permutation_marks,
         permutation_epoch,
         ..
-    } = tree;
+    } = paint;
     *permutation_epoch = permutation_epoch.wrapping_add(1);
     if *permutation_epoch == 0 {
         permutation_marks.fill(0);
@@ -791,18 +762,20 @@ pub(crate) fn remove(
     for id in block.iter().rev() {
         let index = id.index() as usize;
         reset_slot_tables(tree, index);
-        tree.dirty_bind.remove(*id);
-        tree.dirty_layout.remove(*id);
-        tree.dirty_paint.remove(*id);
-        tree.dirty_a11y.remove(*id);
+        tree.dirty.bind.remove(*id);
+        tree.dirty.layout.remove(*id);
+        tree.dirty.paint.remove(*id);
+        tree.dirty.a11y.remove(*id);
         let (had_effect, had_cleanup) = tree.arena.get(*id).map_or((false, false), |target| {
             (target.effect_intent(), target.damage_cleanup_queued())
         });
         if had_effect {
-            tree.paint_effects.retain(|candidate| candidate != id);
+            tree.dirty.paint_effects.retain(|candidate| candidate != id);
         }
         if had_cleanup {
-            tree.damage_cleanup.retain(|candidate| candidate != id);
+            tree.dirty
+                .damage_cleanup
+                .retain(|candidate| candidate != id);
         }
         tree.hoisted.remove(id);
         tree.geometry_transforms.remove(id);
@@ -825,7 +798,7 @@ pub(crate) fn remove(
                 .and_then(|slot| slot.as_deref())
                 .is_some_and(|slot| slot.bind.is_some());
         if had_bind {
-            tree.bound_nodes = tree.bound_nodes.saturating_sub(1);
+            tree.style.bound_nodes = tree.style.bound_nodes.saturating_sub(1);
         }
         let retired_scope = tree
             .arena
@@ -873,13 +846,13 @@ pub(crate) fn remove(
     if !tree.text_nodes.is_empty() {
         tree.text_nodes.retain(|id| !removed.contains(id));
     }
-    if !tree.paint_tail.is_empty() {
-        tree.paint_tail.retain(|id| !removed.contains(id));
+    if !tree.paint.tail.is_empty() {
+        tree.paint.tail.retain(|id| !removed.contains(id));
     }
-    tree.dirty_bind.shrink_stale();
-    tree.dirty_layout.shrink_stale();
-    tree.dirty_paint.shrink_stale();
-    tree.dirty_a11y.shrink_stale();
+    tree.dirty.bind.shrink_stale();
+    tree.dirty.layout.shrink_stale();
+    tree.dirty.paint.shrink_stale();
+    tree.dirty.a11y.shrink_stale();
     tree.compact_children_if_needed();
     tree.mark_structure(parent);
     super::layout::recompute_bounds_upwards(tree, parent);

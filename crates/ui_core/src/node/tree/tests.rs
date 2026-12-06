@@ -1708,7 +1708,7 @@ fn structure_changes_keep_incremental_painting_and_scroll_registry_changes_force
     tree.note_paint_frame(true, 2);
     assert!(!tree.scroll_registry_changed());
 
-    tree.force_full_paint = true;
+    tree.paint.force_full_paint = true;
     assert!(tree.take_force_full_paint(), "强制全量标志必须被消费");
     assert!(!tree.take_force_full_paint(), "强制标志只消费一次");
 }
@@ -2492,4 +2492,19 @@ fn the_channel_queues_dedupe_and_drain_idempotently() {
         })
         .expect("layout");
     assert!(!tree.has_layout_work(), "LAYOUT 队列布局后排空");
+}
+
+#[test]
+fn subsystem_fields_stay_partitioned() {
+    let tree = NodeTree::new();
+    assert_eq!(tree.dirty.layout.len(), 1);
+    assert_eq!(tree.dirty.paint.len(), 1);
+    assert_eq!(tree.dirty.a11y.len(), 1);
+    assert_eq!(tree.dirty.damage_cleanup.len(), 1);
+    assert_eq!(tree.dirty.bind.len(), 0);
+    assert_eq!(tree.style.bound_nodes, 0);
+    assert_eq!(tree.style.epoch, super::style::INITIAL_STYLE_EPOCH);
+    assert!(!tree.paint.force_full_paint);
+    assert_eq!(tree.text_dirty.len(), 0);
+    assert_eq!(tree.text_layout_dirty.len(), 0);
 }

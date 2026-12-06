@@ -16,10 +16,12 @@ mod inherit;
 mod input;
 mod invalidate;
 pub(crate) mod popup;
+mod probe;
 mod resources;
 pub(crate) mod scroll;
 mod signal_api;
 mod style_pass;
+mod text_edit_api;
 mod text_pass;
 mod timer;
 mod virtual_list;
@@ -39,8 +41,8 @@ use crate::debug_hud::DebugHudState;
 use crate::{
     error::EngineError,
     event::{
-        Action, ActionSource, CloseHandler, Event, InputEvent, InputOutcome, KeyBinding, KeyCode,
-        KeyState, Modifiers, PointerButton,
+        Action, ActionSource, Event, InputEvent, InputOutcome, KeyBinding, KeyCode, KeyState,
+        Modifiers, PointerButton,
     },
     focus::FocusState,
     interaction::{
@@ -64,10 +66,6 @@ use crate::{
     },
     resources::{
         DecodeState, ImageDiagnostic, PendingResource, ResourceCache, ResourceId, ResourceImage,
-    },
-    text::{
-        FontStack, FontStackStatus, TextContent, TextDiagnostic, TextLayoutReport, TextPassReport,
-        TextStylePatch, atlas::GlyphAtlasPages, context::TextContext, raster::GlyphRasterizer,
     },
     window::{FrameOutcome, FramePresentation, FrameTicket, Window, WindowId, WindowOptions},
 };
@@ -98,80 +96,36 @@ pub struct RemoveOutcome {
 pub struct App {
     store: StateStore,
     graph: DependencyGraph,
-    windows: ahash::HashMap<WindowId, Window>,
+    window_set: window_set::WindowSet,
     wake_requested: bool,
-    next_window_id: u32,
     runtime: tokio::runtime::Handle,
-    text: TextContext,
-    raster: GlyphRasterizer,
-    text_cache: crate::text::cache::TextCache,
-    text_budget_frames: u8,
+    text_runtime: text_pass::TextRuntime,
+
     resources: ResourceCache,
     pending_resource_results: Vec<(PendingResource, DecodeState)>,
     geometry: crate::paint::geometry_store::GeometryStore,
-    glyph_atlas: GlyphAtlasPages,
-    atlas_fanout: usize,
-    atlas_epoch_seen: u32,
-    color_atlas_epoch_seen: u32,
-    text_dirty_scratch: Vec<crate::node::id::NodeId>,
-    text_layout_scratch: Vec<crate::node::id::NodeId>,
-    dpi_epochs: ahash::HashMap<WindowId, u32>,
-    image_dpi_epochs: ahash::HashMap<WindowId, u32>,
+
     image_diagnostics: Vec<ImageDiagnostic>,
-    #[cfg(feature = "perf-probe")]
-    atlas_epoch_bumps_seen: u32,
-    focused_window: Option<WindowId>,
-    image_array_established: Option<crate::render::AtlasArraySpec>,
-    image_growth_deferrals: u32,
-    glyph_pages: Vec<Vec<u8>>,
-    color_glyph_pages: Vec<Vec<u8>>,
-    packed: Vec<u8>,
+
     dispatcher: Arc<Dispatcher>,
-    events: event_queue::EventQueue,
-    held_keys: ahash::HashMap<WindowId, ahash::HashSet<KeyCode>>,
-    consumed_keys: ahash::HashMap<WindowId, ahash::HashSet<KeyCode>>,
+    input_state: input::InputState,
+
     frame_hook: Option<Box<dyn FnMut(&mut App)>>,
     frame_hook_triggers: FrameHookTriggers,
     frame_hook_active: FrameHookTriggers,
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     frame_hook_invocations: u64,
-    close_handlers: ahash::HashMap<WindowId, CloseHandler>,
-    bindings: Vec<KeyBinding>,
-    scoped_bindings: Vec<ScopedKeyBinding>,
-    thresholds: InputThresholds,
+
     clock: Instant,
     clock_live: bool,
-    caret_blink: crate::text_edit::CaretBlink,
-    a11y_delivered: ahash::HashMap<WindowId, Instant>,
-    a11y_delivered_round: bool,
-    last_click: Option<ClickRecord>,
-    animations: Vec<AnimationSlot>,
-    next_animation: u32,
-    reduce_motion: bool,
-    reduce_motion_source: Option<Signal<bool>>,
-    scroll_momenta: Vec<scroll::ScrollMomentum>,
-    animation_completions: std::collections::VecDeque<AnimationCompletion>,
-    animation_complete_handler: Option<Box<dyn FnMut(&mut App, AnimationCompletion)>>,
-    dispatching_animation_completions: bool,
-    timers: Vec<timer::TimerEntry>,
-    next_timer: u32,
-    cursor_pending: Option<(WindowId, Cursor)>,
-    capture_requests: ahash::HashMap<WindowId, bool>,
-    ime_disabled: ahash::HashSet<WindowId>,
-    window_control: Option<(WindowId, crate::window::WindowControl)>,
-    a11y_handlers: ahash::HashMap<
-        crate::a11y::A11yAction,
-        Box<dyn FnMut(&mut crate::a11y::A11yActionCtx<'_>)>,
-    >,
-    a11y_diagnostics: Vec<crate::a11y::A11yDiagnostic>,
+    animation_state: animation::AnimationState,
+    a11y_state: a11y::A11yState,
+
     #[cfg(feature = "hud")]
     debug_hud: ahash::HashMap<WindowId, DebugHudState>,
-    window_scopes: ahash::HashMap<WindowId, SignalScope>,
     batch_depth: u32,
     batch_wake: bool,
     frame_requests: u64,
-    window_schedule: crate::window::resources::WindowSchedule,
-    window_gpu_budget_bytes: u64,
     #[cfg(feature = "test-support")]
     signal_write_calls: u64,
 }
@@ -397,79 +351,35 @@ impl App {
         Self {
             store: StateStore::with_capacity(64),
             graph: DependencyGraph::new(),
-            windows: ahash::HashMap::default(),
+            window_set: window_set::WindowSet::new(),
             wake_requested: false,
-            next_window_id: 1,
             runtime: runtime.clone(),
-            text: TextContext::new(),
-            raster: GlyphRasterizer::new(),
-            text_cache: crate::text::cache::TextCache::new(),
-            text_budget_frames: crate::text::atlas::RasterBudget::DPR_SWITCH_FRAMES as u8,
+            text_runtime: text_pass::TextRuntime::new(),
+
             resources: ResourceCache::new(runtime, Arc::clone(&dispatcher)),
             pending_resource_results: Vec::new(),
             geometry: crate::paint::geometry_store::GeometryStore::new(),
-            glyph_atlas: GlyphAtlasPages::new(),
-            atlas_fanout: 0,
-            atlas_epoch_seen: 0,
-            color_atlas_epoch_seen: 0,
-            text_dirty_scratch: Vec::new(),
-            text_layout_scratch: Vec::new(),
-            dpi_epochs: ahash::HashMap::default(),
-            image_dpi_epochs: ahash::HashMap::default(),
+
             image_diagnostics: Vec::new(),
-            #[cfg(feature = "perf-probe")]
-            atlas_epoch_bumps_seen: 0,
-            focused_window: None,
-            image_array_established: None,
-            image_growth_deferrals: 0,
-            glyph_pages: Vec::new(),
-            color_glyph_pages: Vec::new(),
-            packed: Vec::new(),
+
             dispatcher,
-            events: event_queue::EventQueue::new(),
-            held_keys: ahash::HashMap::default(),
-            consumed_keys: ahash::HashMap::default(),
+            input_state: input::InputState::new(),
             frame_hook: None,
             frame_hook_triggers: FrameHookTriggers::NONE,
             frame_hook_active: FrameHookTriggers::NONE,
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             frame_hook_invocations: 0,
-            close_handlers: ahash::HashMap::default(),
-            bindings: default_bindings(),
-            scoped_bindings: Vec::new(),
-            thresholds: InputThresholds::platform_default(),
+
             clock: Instant::now(),
             clock_live: true,
-            caret_blink: crate::text_edit::CaretBlink::new(Instant::now()),
-            a11y_delivered: ahash::HashMap::default(),
-            a11y_delivered_round: false,
-            last_click: None,
-            animations: Vec::new(),
-            next_animation: 1,
-            reduce_motion: false,
-            reduce_motion_source: None,
-            scroll_momenta: Vec::new(),
-            animation_completions: std::collections::VecDeque::new(),
-            animation_complete_handler: None,
-            dispatching_animation_completions: false,
-            timers: Vec::new(),
-            next_timer: 1,
-            cursor_pending: None,
-            capture_requests: ahash::HashMap::default(),
-            ime_disabled: ahash::HashSet::default(),
-            window_control: None,
-            a11y_handlers: ahash::HashMap::default(),
-            a11y_diagnostics: Vec::new(),
+            animation_state: animation::AnimationState::new(Instant::now()),
+            a11y_state: a11y::A11yState::new(),
+
             #[cfg(feature = "hud")]
             debug_hud: ahash::HashMap::default(),
-            window_scopes: ahash::HashMap::default(),
             batch_depth: 0,
             batch_wake: false,
             frame_requests: 0,
-            window_schedule: crate::window::resources::WindowSchedule::new(
-                crate::window::resources::DEFAULT_MAX_WINDOWS_PER_TICK,
-            ),
-            window_gpu_budget_bytes: crate::window::resources::DEFAULT_WINDOW_GPU_BUDGET_BYTES,
             #[cfg(feature = "test-support")]
             signal_write_calls: 0,
         }
@@ -501,36 +411,6 @@ impl App {
         self.note_frame_hook_trigger(FrameHookTrigger::AppDirty);
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    #[must_use]
-    pub fn frame_hook_invocations(&self) -> u64 {
-        self.frame_hook_invocations
-    }
-
-    #[cfg(feature = "test-support")]
-    pub fn note_frame_hook_trigger_for_test(&mut self, trigger: FrameHookTrigger) {
-        self.note_frame_hook_trigger(trigger);
-    }
-
-    #[cfg(feature = "test-support")]
-    pub fn run_frame_hook_for_test(&mut self) {
-        self.run_frame_hook();
-    }
-
-    #[cfg(feature = "perf-probe")]
-    #[must_use]
-    pub fn a11y_snapshot_for_probe(
-        &mut self,
-        window: WindowId,
-    ) -> Option<crate::a11y::A11yTreeSnapshot> {
-        self.a11y_take(window)
-    }
-
-    #[cfg(feature = "perf-probe")]
-    pub fn set_a11y_capture_for_probe(&mut self, window: WindowId, on: bool) {
-        a11y::set_a11y_capture(self, window, on);
-    }
-
     pub(crate) fn run_frame_hook(&mut self) {
         timer::run_due(self);
         animation::dispatch_completions(self);
@@ -555,11 +435,6 @@ impl App {
                 self.frame_hook = Some(hook);
             }
         }
-    }
-
-    #[cfg(feature = "perf-probe")]
-    pub fn run_frame_hook_for_probe(&mut self) {
-        self.run_frame_hook();
     }
 
     pub(crate) fn poll_resources(&mut self) {
@@ -598,7 +473,7 @@ impl App {
 
     #[must_use]
     pub fn events_dropped(&self) -> u64 {
-        self.events.dropped()
+        self.input_state.events.dropped()
     }
 
     pub(crate) fn dispatch(&mut self, window: WindowId, event: Event) {
@@ -629,33 +504,10 @@ impl App {
         text_pass::upload_image_page(self)
     }
 
-    #[cfg(feature = "perf-probe")]
-    pub fn force_atlas_rebuild(&mut self, kind: crate::paint::atlas::AtlasKind) -> bool {
-        self.glyph_atlas.force_rebuild(kind)
-    }
-
-    #[cfg(any(test, feature = "perf-probe"))]
-    pub fn evict_glyph_atlas_page_for_probe(
-        &mut self,
-        kind: crate::paint::atlas::AtlasKind,
-        page: u16,
-    ) -> bool {
-        self.glyph_atlas.evict_page(kind, page)
-    }
-
-    #[cfg(any(test, feature = "perf-probe"))]
-    #[must_use]
-    pub fn glyph_atlas_page_epoch_for_probe(
-        &self,
-        kind: crate::paint::atlas::AtlasKind,
-        page: u16,
-    ) -> Option<u32> {
-        self.glyph_atlas.page_epoch_of(kind, page)
-    }
-
     #[cfg(test)]
     pub(crate) fn grow_glyph_atlas_for_test(&mut self) -> bool {
-        self.glyph_atlas
+        self.text_runtime
+            .glyph_atlas
             .grow_extent(crate::paint::atlas::AtlasKind::Glyph)
     }
 
@@ -666,59 +518,21 @@ impl App {
         color_extent: u32,
         max_pages: u16,
     ) {
-        self.glyph_atlas =
+        self.text_runtime.glyph_atlas =
             crate::text::atlas::GlyphAtlasPages::with_extents(mono_extent, color_extent, max_pages);
     }
 
     #[cfg(test)]
     pub(crate) fn block_glyph_atlas_growth_for_test(&mut self) {
-        self.glyph_atlas.block_growth();
+        self.text_runtime.glyph_atlas.block_growth();
     }
 
     #[cfg(test)]
     pub(crate) fn glyph_atlases_for_test(&self) -> crate::window::canvas_text::GlyphAtlases {
         crate::window::canvas_text::GlyphAtlases {
-            mono_epoch: self.glyph_atlas.atlas_epoch(),
-            color_epoch: self.glyph_atlas.color_atlas_epoch(),
+            mono_epoch: self.text_runtime.glyph_atlas.atlas_epoch(),
+            color_epoch: self.text_runtime.glyph_atlas.color_atlas_epoch(),
         }
-    }
-
-    #[cfg(feature = "perf-probe")]
-    #[must_use]
-    pub fn atlas_epoch(&self) -> u32 {
-        self.glyph_atlas.atlas_epoch()
-    }
-
-    #[cfg(feature = "perf-probe")]
-    #[must_use]
-    pub fn color_atlas_epoch(&self) -> u32 {
-        self.glyph_atlas.color_atlas_epoch()
-    }
-
-    #[cfg(feature = "perf-probe")]
-    #[must_use]
-    pub fn atlas_page_count(&self) -> u16 {
-        self.glyph_atlas.page_count()
-    }
-
-    #[cfg(feature = "perf-probe")]
-    #[must_use]
-    pub fn text_pending_for_probe(&self) -> (usize, usize) {
-        let mut pending = 0usize;
-        let mut total = 0usize;
-        for window in self.windows.values() {
-            let tree = window.tree();
-            for node in tree.text_nodes() {
-                total += 1;
-                if tree
-                    .text_slot(*node)
-                    .is_some_and(|slot| slot.raster_pending())
-                {
-                    pending += 1;
-                }
-            }
-        }
-        (pending, total)
     }
 
     #[cfg(test)]
@@ -886,12 +700,12 @@ impl App {
 
     #[cfg(all(test, windows))]
     pub(crate) fn image_array_established_for_test(&self) -> Option<crate::render::AtlasArraySpec> {
-        self.image_array_established
+        self.text_runtime.image_array_established
     }
 
     #[cfg(test)]
     pub(crate) fn set_next_window_id_for_test(&mut self, next: u32) {
-        self.next_window_id = next;
+        self.window_set.next_window_id = next;
     }
 
     #[must_use]
@@ -918,7 +732,8 @@ impl App {
 
     pub fn window_signal<T: Clone + 'static>(&mut self, window: WindowId, initial: T) -> Signal<T> {
         let scope = *self
-            .window_scopes
+            .window_set
+            .scopes
             .get(&window)
             .expect("window signal scope: window does not exist");
         signal_api::signal_scoped(self, scope, initial)
@@ -992,12 +807,6 @@ impl App {
         self.frame_requests
     }
 
-    #[cfg(feature = "test-support")]
-    #[must_use]
-    pub fn signal_write_calls(&self) -> u64 {
-        self.signal_write_calls
-    }
-
     pub(crate) fn take_wake_request(&mut self) -> bool {
         frame::take_wake_request(self)
     }
@@ -1029,6 +838,7 @@ impl App {
         mode: crate::node::cache::CacheMode,
     ) -> Result<(), EngineError> {
         let state = self
+            .window_set
             .windows
             .get(&window)
             .ok_or(EngineError::UnknownWindow { window })?;
@@ -1040,7 +850,8 @@ impl App {
                     "a bitmap cache group cannot contain a scrolling chunk",
                 ))
             } else {
-                self.animations
+                self.animation_state
+                    .animations
                     .iter()
                     .filter(|slot| slot.window == window)
                     .find_map(|slot| match &slot.track {
@@ -1059,6 +870,7 @@ impl App {
             }
         }
         let changed = self
+            .window_set
             .windows
             .get_mut(&window)
             .is_some_and(|state| state.tree_mut().set_cache_mode(node, mode));
@@ -1074,7 +886,8 @@ impl App {
         window: WindowId,
         node: NodeId,
     ) -> Option<crate::node::cache::CacheMode> {
-        self.windows
+        self.window_set
+            .windows
             .get(&window)
             .map(|state| state.tree().cache_mode(node))
     }
@@ -1089,7 +902,7 @@ impl App {
 
     pub(crate) fn push_event(&mut self, window: WindowId, event: crate::event::Event) {
         self.note_frame_hook_trigger(FrameHookTrigger::AppDirty);
-        self.events.push(window, event);
+        self.input_state.events.push(window, event);
     }
 
     pub(crate) fn wake(&mut self) {
@@ -1112,6 +925,7 @@ impl App {
         handler: impl FnMut(&mut ActionCtx<'_>) + 'static,
     ) -> Result<(), EngineError> {
         let target = self
+            .window_set
             .windows
             .get_mut(&window)
             .ok_or(EngineError::UnknownWindow { window })?;
@@ -1145,7 +959,7 @@ impl App {
         node: NodeId,
         action: &Action,
     ) -> bool {
-        let Some(target) = self.windows.get_mut(&window) else {
+        let Some(target) = self.window_set.windows.get_mut(&window) else {
             return false;
         };
         target.tree_mut().clear_action_handler(node, action)
@@ -1158,48 +972,9 @@ impl App {
         self.clear_action_handler(window, root, action)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn register_window_action(
-        &mut self,
-        window: WindowId,
-        action: Action,
-        handler: impl FnMut(&mut ActionCtx<'_>) + 'static,
-    ) -> bool {
-        let Some(target) = self.window(window) else {
-            return false;
-        };
-        let root = target.tree().root();
-        self.set_action_handler(window, root, action, handler)
-            .is_ok()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn node_handler_registered(&self, action: &Action) -> bool {
-        self.has_registered_handler(action)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn action_target_node(&self, window: WindowId, action: &Action) -> Option<NodeId> {
-        let target = self.window(window)?;
-        let tree = target.tree();
-        let mut found = None;
-        tree.for_each_dfs(|node| {
-            if found.is_none()
-                && tree
-                    .interaction(node)
-                    .is_some_and(|interaction| interaction.action.as_ref() == Some(action))
-            {
-                found = Some(node);
-            }
-        });
-        found
-    }
-
     #[cfg(any(target_os = "macos", test, feature = "test-support"))]
     fn has_registered_handler(&self, action: &Action) -> bool {
-        self.windows.values().any(|window| {
+        self.window_set.windows.values().any(|window| {
             let tree = window.tree();
             let mut found = false;
             tree.for_each_dfs(|node| {
@@ -1207,12 +982,6 @@ impl App {
             });
             found
         })
-    }
-
-    #[cfg(feature = "test-support")]
-    #[must_use]
-    pub fn scoped_key_binding_count(&self, window: WindowId, scope: NodeId) -> usize {
-        style_pass::scoped_binding_count(self, window, scope)
     }
 
     pub fn bind_key(&mut self, binding: KeyBinding) {
@@ -1252,7 +1021,7 @@ impl App {
         text_editing: bool,
     ) -> crate::platform::menu::EditAvailability {
         crate::platform::menu::EditAvailability::resolve(text_editing, |key, modifiers| {
-            self.bindings.iter().any(|binding| {
+            self.input_state.bindings.iter().any(|binding| {
                 binding.key == key
                     && binding.modifiers == modifiers
                     && (matches!(
@@ -1431,7 +1200,7 @@ impl App {
     }
 
     fn apply_window_focus(&mut self, window: WindowId, focused: bool) {
-        let was_active = self.windows.get(&window).map(Window::is_active);
+        let was_active = self.window_set.windows.get(&window).map(Window::is_active);
         if !focused {
             input::on_window_focus_lost(self, window);
         }
@@ -1480,7 +1249,8 @@ impl App {
 
     #[must_use]
     pub fn key_down(&self, window: WindowId, code: KeyCode) -> bool {
-        self.held_keys
+        self.input_state
+            .held_keys
             .get(&window)
             .is_some_and(|held| held.contains(&code))
     }
@@ -1534,17 +1304,6 @@ impl App {
 
     pub fn focus_prev(&mut self, window: WindowId) -> Option<NodeId> {
         focus::focus_prev(self, window)
-    }
-
-    #[cfg(feature = "test-support")]
-    #[must_use]
-    pub fn focus_diagnostics(
-        &self,
-        window: WindowId,
-    ) -> Vec<crate::focus::diagnostics::FocusDiagnostic> {
-        self.windows
-            .get(&window)
-            .map_or_else(Vec::new, crate::focus::diagnostics::collect)
     }
 
     pub fn make_scroll(
@@ -1786,15 +1545,6 @@ impl App {
             .map_or_else(Vec::new, |target| target.popups().diagnostics().to_vec())
     }
 
-    #[cfg(feature = "test-support")]
-    pub fn dispatch_input_tracked_for_test(
-        &mut self,
-        window: WindowId,
-        event: crate::event::InputEvent,
-    ) -> (crate::event::InputOutcome, bool) {
-        input::dispatch_input_tracked(self, window, event)
-    }
-
     pub fn window_focus_lost(&mut self, window: WindowId) {
         self.note_frame_hook_trigger(FrameHookTrigger::Input);
         self.apply_window_focus(window, false);
@@ -1848,23 +1598,23 @@ impl App {
     }
 
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
-        self.reduce_motion = reduce_motion;
-        let Some(signal) = self.reduce_motion_source else {
+        self.animation_state.reduce_motion = reduce_motion;
+        let Some(signal) = self.animation_state.reduce_motion_source else {
             return;
         };
         let _ = self.write(&signal, reduce_motion);
     }
 
     pub fn bind_reduce_motion(&mut self, signal: Signal<bool>) {
-        self.reduce_motion = *self.read(&signal);
-        self.reduce_motion_source = Some(signal);
+        self.animation_state.reduce_motion = *self.read(&signal);
+        self.animation_state.reduce_motion_source = Some(signal);
     }
 
     #[must_use]
     pub fn reduce_motion(&self) -> bool {
-        match self.reduce_motion_source {
+        match self.animation_state.reduce_motion_source {
             Some(signal) => *self.read(&signal),
-            None => self.reduce_motion,
+            None => self.animation_state.reduce_motion,
         }
     }
 
@@ -1892,7 +1642,7 @@ impl App {
         &mut self,
         handler: impl FnMut(&mut App, AnimationCompletion) + 'static,
     ) {
-        self.animation_complete_handler = Some(Box::new(handler));
+        self.animation_state.complete_handler = Some(Box::new(handler));
     }
 
     pub fn after(
@@ -1924,11 +1674,11 @@ impl App {
 
     #[must_use]
     pub(crate) fn caret_blink(&self) -> &crate::text_edit::CaretBlink {
-        &self.caret_blink
+        &self.animation_state.caret_blink
     }
 
     pub(crate) fn caret_blink_mut(&mut self) -> &mut crate::text_edit::CaretBlink {
-        &mut self.caret_blink
+        &mut self.animation_state.caret_blink
     }
 
     #[must_use]
@@ -1969,7 +1719,7 @@ impl App {
     #[cfg(all(test, feature = "test-support"))]
     #[must_use]
     pub(crate) fn pending_animation_completions_for_test(&self) -> usize {
-        self.animation_completions.len()
+        self.animation_state.completions.len()
     }
 
     pub fn cancel_animation(&mut self, id: &AnimationId) -> bool {
@@ -2048,26 +1798,26 @@ impl App {
     }
 
     pub fn set_max_windows_per_tick(&mut self, max: u32) {
-        self.window_schedule.set_max_windows_per_tick(max);
+        self.window_set.schedule.set_max_windows_per_tick(max);
     }
 
     #[must_use]
     pub fn max_windows_per_tick(&self) -> u32 {
-        self.window_schedule.max_windows_per_tick()
+        self.window_set.schedule.max_windows_per_tick()
     }
 
     #[must_use]
     pub fn window_schedule_report(&self) -> crate::window::resources::WindowScheduleReport {
-        self.window_schedule.report()
+        self.window_set.schedule.report()
     }
 
     pub fn set_window_gpu_budget(&mut self, bytes: u64) {
-        self.window_gpu_budget_bytes = bytes.max(1);
+        self.window_set.gpu_budget_bytes = bytes.max(1);
     }
 
     #[must_use]
     pub fn window_gpu_budget(&self) -> u64 {
-        self.window_gpu_budget_bytes
+        self.window_set.gpu_budget_bytes
     }
 
     #[must_use]
@@ -2088,7 +1838,7 @@ impl App {
 
     pub fn poll_window_resources(&mut self) {
         let mut ready: Vec<crate::window::WindowId> = Vec::new();
-        for (id, window) in self.windows.iter_mut() {
+        for (id, window) in self.window_set.windows.iter_mut() {
             if window.poll_window_resources() {
                 ready.push(*id);
             }
@@ -2099,7 +1849,7 @@ impl App {
     }
 
     pub(crate) fn note_window_schedule_tick(&mut self, built: u32, deferred: u32, pending: u32) {
-        self.window_schedule.note_tick(built, deferred, pending);
+        self.window_set.schedule.note_tick(built, deferred, pending);
     }
 
     #[must_use]
@@ -2175,17 +1925,6 @@ impl App {
 
     pub fn windows(&self) -> impl Iterator<Item = (WindowId, &Window)> {
         window_set::windows(self)
-    }
-
-    #[cfg(feature = "hud")]
-    pub fn set_debug_hud(&mut self, window: WindowId, enabled: bool) -> Result<(), EngineError> {
-        debug::set_debug_hud(self, window, enabled)
-    }
-
-    #[cfg(feature = "hud")]
-    #[must_use]
-    pub fn debug_hud_enabled(&self, window: WindowId) -> bool {
-        debug::debug_hud_enabled(self, window)
     }
 
     #[cfg(feature = "hud")]
@@ -2323,192 +2062,6 @@ impl App {
         frame::record_idle(self, window)
     }
 
-    pub fn refresh_text(
-        &mut self,
-        window: WindowId,
-    ) -> Option<Result<TextPassReport, EngineError>> {
-        text_pass::refresh_text(self, window)
-    }
-
-    pub fn layout_text(
-        &mut self,
-        window: WindowId,
-    ) -> Option<Result<TextLayoutReport, EngineError>> {
-        text_pass::layout_text(self, window)
-    }
-
-    pub fn text_edit_value(
-        &self,
-        window: WindowId,
-        node: NodeId,
-    ) -> Result<smol_str::SmolStr, EngineError> {
-        crate::text_edit::value(self, window, node)
-    }
-
-    pub fn text_edit_set_value(
-        &mut self,
-        window: WindowId,
-        node: NodeId,
-        text: &str,
-    ) -> Result<bool, EngineError> {
-        crate::text_edit::set_value(self, window, node, text)
-    }
-
-    pub fn text_edit_snapshot(
-        &self,
-        window: WindowId,
-        node: NodeId,
-    ) -> Result<crate::text_edit::TextEditSnapshot, EngineError> {
-        crate::text_edit::snapshot(self, window, node)
-    }
-
-    pub fn text_edit_composition(
-        &self,
-        window: WindowId,
-        node: NodeId,
-    ) -> Result<Option<crate::text_edit::TextEditComposition>, EngineError> {
-        crate::text_edit::composition(self, window, node)
-    }
-
-    pub fn text_edit_undo(&mut self, window: WindowId, node: NodeId) -> Result<bool, EngineError> {
-        crate::text_edit::undo(self, window, node)
-    }
-
-    pub fn text_edit_redo(&mut self, window: WindowId, node: NodeId) -> Result<bool, EngineError> {
-        crate::text_edit::redo(self, window, node)
-    }
-
-    pub fn text_edit_metrics(
-        &self,
-        window: WindowId,
-        node: NodeId,
-    ) -> Result<crate::text_edit::TextEditMetrics, EngineError> {
-        crate::text_edit::metrics(self, window, node)
-    }
-
-    pub fn text_edit_set_placeholder(
-        &mut self,
-        window: WindowId,
-        node: NodeId,
-        placeholder: &str,
-    ) -> Result<bool, EngineError> {
-        crate::text_edit::set_placeholder(self, window, node, placeholder)
-    }
-
-    pub fn text_edit_set_label(
-        &mut self,
-        window: WindowId,
-        node: NodeId,
-        label: impl Into<smol_str::SmolStr>,
-    ) -> Result<bool, EngineError> {
-        crate::text_edit::set_label(self, window, node, label.into())
-    }
-
-    pub fn text_edit_placeholder_color(
-        &self,
-        window: WindowId,
-        node: NodeId,
-    ) -> Result<Option<Color>, EngineError> {
-        crate::text_edit::placeholder_color(self, window, node)
-    }
-
-    #[must_use]
-    pub fn focused_editable(&self, window: WindowId) -> Option<NodeId> {
-        crate::text_edit::focused_node(self, window)
-    }
-
-    #[must_use]
-    pub fn text_edit_caret_visible(&self, window: WindowId) -> Option<bool> {
-        crate::text_edit::caret_visible(self, window)
-    }
-
-    pub fn text_edit_set_a11y_invalid(
-        &mut self,
-        window: WindowId,
-        node: NodeId,
-        invalid: bool,
-    ) -> Result<bool, EngineError> {
-        crate::text_edit::set_a11y_invalid(self, window, node, invalid)
-    }
-
-    pub fn text_edit_set_placeholder_color(
-        &mut self,
-        window: WindowId,
-        node: NodeId,
-        color: Color,
-    ) -> Result<bool, EngineError> {
-        crate::text_edit::set_color(
-            self,
-            window,
-            node,
-            crate::text_edit::EditableColorSlot::Placeholder,
-            color,
-        )
-    }
-
-    pub fn text_edit_set_caret_color(
-        &mut self,
-        window: WindowId,
-        node: NodeId,
-        color: Color,
-    ) -> Result<bool, EngineError> {
-        crate::text_edit::set_color(
-            self,
-            window,
-            node,
-            crate::text_edit::EditableColorSlot::Caret,
-            color,
-        )
-    }
-
-    pub fn text_edit_set_selection_color(
-        &mut self,
-        window: WindowId,
-        node: NodeId,
-        color: Color,
-    ) -> Result<bool, EngineError> {
-        crate::text_edit::set_color(
-            self,
-            window,
-            node,
-            crate::text_edit::EditableColorSlot::Selection,
-            color,
-        )
-    }
-
-    pub fn text_edit_set_composition_color(
-        &mut self,
-        window: WindowId,
-        node: NodeId,
-        color: Color,
-    ) -> Result<bool, EngineError> {
-        crate::text_edit::set_color(
-            self,
-            window,
-            node,
-            crate::text_edit::EditableColorSlot::Composition,
-            color,
-        )
-    }
-
-    pub fn text_edit_set_text_style(
-        &mut self,
-        window: WindowId,
-        node: NodeId,
-        style: TextStylePatch,
-    ) -> Result<bool, EngineError> {
-        crate::text_edit::set_text_style(self, window, node, style)
-    }
-
-    #[must_use]
-    pub fn measure_text(
-        &mut self,
-        content: &TextContent,
-        max_width: Option<LogicalPx>,
-    ) -> LogicalSize {
-        canvas_text::measure_text(self, content, max_width)
-    }
-
     pub(crate) fn resolve_canvas_text(
         &mut self,
         window: WindowId,
@@ -2518,65 +2071,29 @@ impl App {
 
     #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn shape_count_for_test(&self) -> u32 {
-        self.text.shape_count()
+        self.text_runtime.text.shape_count()
     }
 
     #[cfg(test)]
     pub(crate) fn consumed_key_window_count_for_test(&self) -> usize {
-        self.consumed_keys.len()
+        self.input_state.consumed_keys.len()
     }
 
     #[must_use]
     pub(crate) fn focused_window(&self) -> Option<WindowId> {
-        self.focused_window
+        self.window_set.focused
     }
 
     pub(crate) fn note_window_focus(&mut self, window: WindowId, focused: bool) {
-        if let Some(target) = self.windows.get_mut(&window) {
+        if let Some(target) = self.window_set.windows.get_mut(&window) {
             target.note_active(focused);
         }
         if focused {
-            self.focused_window = Some(window);
-        } else if self.focused_window == Some(window) {
-            self.focused_window = None;
+            self.window_set.focused = Some(window);
+        } else if self.window_set.focused == Some(window) {
+            self.window_set.focused = None;
         }
         crate::text_edit::sync_window_focus(self, window, focused);
-    }
-
-    #[must_use]
-    pub fn font_stack(&self) -> &FontStack {
-        text_pass::font_stack(self)
-    }
-
-    #[must_use]
-    pub fn font_stack_version(&self) -> u32 {
-        text_pass::font_stack_version(self)
-    }
-
-    #[must_use]
-    pub fn text_diagnostics(&self) -> &[TextDiagnostic] {
-        text_pass::text_diagnostics(self)
-    }
-
-    pub fn font_stack_status(&mut self) -> FontStackStatus {
-        text_pass::font_stack_status(self)
-    }
-
-    pub fn set_font_stack(&mut self, stack: FontStack) -> u32 {
-        text_pass::set_font_stack(self, stack)
-    }
-
-    pub fn reload_system_fonts(&mut self) -> u32 {
-        text_pass::reload_system_fonts(self)
-    }
-
-    pub fn set_digit_fast_path(&mut self, enabled: bool) {
-        text_pass::set_digit_fast_path(self, enabled);
-    }
-
-    #[must_use]
-    pub fn digit_fast_path_enabled(&self) -> bool {
-        text_pass::digit_fast_path_enabled(self)
     }
 
     fn repaint_text_if_atlas_changed(&mut self) {
@@ -2591,33 +2108,19 @@ impl App {
         style_pass::invalidate(self, signal)
     }
 
-    #[cfg(feature = "automation")]
-    pub fn inject_input(
-        &mut self,
-        window: WindowId,
-        event: crate::event::InputEvent,
-    ) -> crate::event::InputOutcome {
-        automation::inject_input(self, window, event)
-    }
+    probe::probe_methods!();
+
+    text_edit_api::text_methods!();
+
+    #[cfg(feature = "hud")]
+    debug::hud_methods!();
 
     #[cfg(feature = "automation")]
-    #[must_use]
-    pub fn frame_index(&self, window: WindowId) -> Option<crate::window::FrameIndex> {
-        automation::frame_index(self, window)
-    }
-
-    #[cfg(feature = "automation")]
-    #[must_use]
-    pub fn painted_primitives(&self, window: WindowId) -> usize {
-        automation::painted_primitives(self, window)
-    }
-
-    #[cfg(feature = "automation")]
-    #[must_use]
-    pub fn texts(&self, window: WindowId) -> Vec<smol_str::SmolStr> {
-        automation::texts(self, window)
-    }
+    automation::automation_methods!();
 }
+
+#[cfg(test)]
+mod boundary_tests;
 
 #[cfg(test)]
 mod tests;

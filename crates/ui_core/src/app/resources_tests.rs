@@ -214,7 +214,10 @@ fn a_busy_window_queues_its_rects_without_blocking_idle_windows() {
             .expect("offscreen renderer");
     }
     mount_glyph_text(&mut app, first);
-    assert!(app.glyph_atlas.page_count() > 0, "前置：字形页已建立");
+    assert!(
+        app.text_runtime.glyph_atlas.page_count() > 0,
+        "前置：字形页已建立"
+    );
     assert!(
         !app.window(second)
             .expect("second")
@@ -222,7 +225,7 @@ fn a_busy_window_queues_its_rects_without_blocking_idle_windows() {
         "广播上传之后，还没提交帧的第二窗口必须是忙的"
     );
 
-    assert!(app.glyph_atlas.force_rebuild(AtlasKind::Glyph));
+    assert!(app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph));
     app.upload_atlas_pages();
 
     assert!(
@@ -251,18 +254,26 @@ fn a_page_change_rebuilds_the_glyph_page_buffer_from_zero() {
         .expect("offscreen renderer");
     mount_glyph_text(&mut app, window);
     app.upload_atlas_pages();
-    assert!(app.glyph_atlas.page_count() > 0, "前置：字形页已建立");
-    let extent = app.glyph_atlas.page_extent();
-    app.glyph_pages[0] = vec![0xFF; (extent * extent) as usize];
+    assert!(
+        app.text_runtime.glyph_atlas.page_count() > 0,
+        "前置：字形页已建立"
+    );
+    let extent = app.text_runtime.glyph_atlas.page_extent();
+    app.text_runtime.glyph_pages[0] = vec![0xFF; (extent * extent) as usize];
 
-    assert!(app.glyph_atlas.force_rebuild(AtlasKind::Glyph));
+    assert!(app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph));
     app.upload_atlas_pages();
 
-    let next = app.glyph_atlas.page_extent();
+    let next = app.text_runtime.glyph_atlas.page_extent();
     assert_eq!(next, extent, "强制重建保持同一页尺寸档");
-    assert_eq!(app.glyph_pages[0].len(), (next * next) as usize);
+    assert_eq!(
+        app.text_runtime.glyph_pages[0].len(),
+        (next * next) as usize
+    );
     assert!(
-        !app.glyph_pages[0].iter().all(|byte| *byte == 0xFF),
+        !app.text_runtime.glyph_pages[0]
+            .iter()
+            .all(|byte| *byte == 0xFF),
         "旧页字节不得残留在新页缓冲里"
     );
 }
@@ -280,8 +291,8 @@ fn a_deferred_atlas_frame_requests_a_follow_up() {
         .expect("offscreen renderer");
     mount_glyph_text(&mut app, window);
     app.upload_atlas_pages();
-    let page = app.glyph_atlas.page_extent();
-    let layers = u32::from(app.glyph_atlas.page_count());
+    let page = app.text_runtime.glyph_atlas.page_extent();
+    let layers = u32::from(app.text_runtime.glyph_atlas.page_count());
     assert!(
         app.window_mut(window).expect("window").queue_atlas_upload(
             AtlasKind::Glyph,
@@ -292,7 +303,7 @@ fn a_deferred_atlas_frame_requests_a_follow_up() {
         ),
         "offscreen 渲染器必须接受入队"
     );
-    assert!(app.glyph_atlas.force_rebuild(AtlasKind::Glyph));
+    assert!(app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph));
     app.window_mut(window)
         .expect("window")
         .request_full_repaint();
@@ -331,7 +342,11 @@ fn a_late_renderer_receives_the_current_glyph_page() {
         "晚挂上的渲染器必须拿到当前字形页"
     );
     assert!(
-        app.glyph_pages.iter().flatten().any(|byte| *byte != 0),
+        app.text_runtime
+            .glyph_pages
+            .iter()
+            .flatten()
+            .any(|byte| *byte != 0),
         "晚挂上的渲染器必须拿到当前字形页，而不是空页"
     );
 }

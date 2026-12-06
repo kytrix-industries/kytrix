@@ -1576,12 +1576,12 @@ fn close_window_forgets_both_dpi_epochs() {
     let _ = refresh(&mut app, window);
     let _ = app.frame(window).expect("窗口存在").expect("帧成功");
     assert!(
-        app.image_dpi_epochs.contains_key(&window),
+        app.text_runtime.image_dpi_epochs.contains_key(&window),
         "首帧必须登记图片 scale epoch（否则下面的清理断言是空断言）"
     );
     assert!(app.close_window(window));
     assert!(
-        !app.image_dpi_epochs.contains_key(&window),
+        !app.text_runtime.image_dpi_epochs.contains_key(&window),
         "关窗必须清 image_dpi_epochs（create/close 循环下否则无界增长）"
     );
     assert!(!app.close_window(window), "second close is a no-op");

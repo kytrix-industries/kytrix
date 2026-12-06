@@ -2,16 +2,60 @@ use std::time::{Duration, Instant};
 
 use taffy::style::Dimension;
 
-use super::{AnimatedFrom, AnimationEndKind, AnimationSlot, AnimationTrack, App, TransientTrack};
+use super::{
+    AnimatedFrom, AnimationCompletion, AnimationEndKind, AnimationSlot, AnimationTrack, App,
+    TransientTrack,
+};
 use crate::{
     error::EngineError,
     interaction::{AnimatedValue, AnimationId, AnimationSpec, AnimationTarget, animation as anim},
     math::{LogicalPoint, LogicalPx, px},
-    node::{id::NodeId, signal::SignalId},
+    node::{
+        id::NodeId,
+        signal::{Signal, SignalId},
+    },
     paint::{color::Color, style::Style},
     render::motion::{MotionBinding, MotionTable, MotionTrack, MotionValue},
     window::WindowId,
 };
+
+pub(crate) struct AnimationState {
+    pub animations: Vec<AnimationSlot>,
+    pub next_animation: u32,
+    pub reduce_motion: bool,
+    pub reduce_motion_source: Option<Signal<bool>>,
+    pub scroll_momenta: Vec<super::scroll::ScrollMomentum>,
+    pub completions: std::collections::VecDeque<AnimationCompletion>,
+    pub complete_handler: Option<Box<dyn FnMut(&mut App, AnimationCompletion)>>,
+    pub dispatching_completions: bool,
+    pub timers: Vec<super::timer::TimerEntry>,
+    pub next_timer: u32,
+    pub caret_blink: crate::text_edit::CaretBlink,
+}
+
+impl AnimationState {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            animations: Vec::new(),
+            next_animation: 1,
+            reduce_motion: false,
+            reduce_motion_source: None,
+            scroll_momenta: Vec::new(),
+            completions: std::collections::VecDeque::new(),
+            complete_handler: None,
+            dispatching_completions: false,
+            timers: Vec::new(),
+            next_timer: 1,
+            caret_blink: crate::text_edit::CaretBlink::new(now),
+        }
+    }
+}
+
+impl Default for AnimationState {
+    fn default() -> Self {
+        Self::new(Instant::now())
+    }
+}
 
 fn lerp_point(from: LogicalPoint, to: LogicalPoint, eased: f32) -> LogicalPoint {
     LogicalPoint::new(
@@ -21,7 +65,8 @@ fn lerp_point(from: LogicalPoint, to: LogicalPoint, eased: f32) -> LogicalPoint 
 }
 
 fn queue_completion(app: &mut App, id: AnimationId, kind: AnimationEndKind) {
-    app.animation_completions
+    app.animation_state
+        .completions
         .push_back(super::AnimationCompletion { id, kind });
     app.dispatcher.wake();
 }
@@ -76,7 +121,7 @@ fn current_motion_scale(app: &App, slot: &AnimationSlot) -> Option<crate::math::
 }
 
 fn chunk_base_translate(app: &App, window: WindowId, node: NodeId) -> Option<LogicalPoint> {
-    let tree = app.windows.get(&window)?.tree();
+    let tree = app.window_set.windows.get(&window)?.tree();
     if tree.layer_scale(node).is_some() {
         return Some(LogicalPoint::ZERO);
     }
@@ -92,7 +137,7 @@ fn current_motion_translate(app: &App, slot: &AnimationSlot) -> Option<LogicalPo
 }
 
 fn node_handoff_slot(app: &App, window: WindowId, node: NodeId) -> Option<&AnimationSlot> {
-    app.animations.iter().find(|slot| {
+    app.animation_state.animations.iter().find(|slot| {
         slot.window == window
             && slot.handoff.is_some()
             && matches!(&slot.track, AnimationTrack::Node { node: tracked, .. } if *tracked == node)
@@ -121,7 +166,7 @@ fn translate_device(
     value: LogicalPoint,
 ) -> Option<[f32; 2]> {
     let base = chunk_base_translate(app, window, node)?;
-    let factor = app.windows.get(&window)?.scale().factor();
+    let factor = app.window_set.windows.get(&window)?.scale().factor();
     Some([
         (base.x.value() + value.x.value()) * factor,
         (base.y.value() + value.y.value()) * factor,
@@ -130,7 +175,7 @@ fn translate_device(
 
 pub(crate) fn sync_motion_table(app: &mut App, window: WindowId) {
     let mut tracks: Vec<MotionTrack> = Vec::new();
-    for slot in app.animations.iter() {
+    for slot in app.animation_state.animations.iter() {
         if slot.window != window {
             continue;
         }
@@ -197,7 +242,7 @@ pub(crate) fn sync_motion_table(app: &mut App, window: WindowId) {
             curve: slot.curve,
         });
     }
-    if let Some(state) = app.windows.get_mut(&window) {
+    if let Some(state) = app.window_set.windows.get_mut(&window) {
         state.set_motion(std::sync::Arc::new(MotionTable::new(tracks)));
     }
 }
@@ -205,7 +250,7 @@ pub(crate) fn sync_motion_visual(app: &mut App, window: WindowId) {
     let mut translates: smallvec::SmallVec<[(NodeId, LogicalPoint); 4]> = smallvec::SmallVec::new();
     let mut scales: smallvec::SmallVec<[(NodeId, crate::math::Vec2); 4]> =
         smallvec::SmallVec::new();
-    for slot in app.animations.iter() {
+    for slot in app.animation_state.animations.iter() {
         if slot.window != window {
             continue;
         }
@@ -229,7 +274,7 @@ pub(crate) fn sync_motion_visual(app: &mut App, window: WindowId) {
     if translates.is_empty() && scales.is_empty() {
         return;
     }
-    if let Some(state) = app.windows.get_mut(&window) {
+    if let Some(state) = app.window_set.windows.get_mut(&window) {
         for (node, value) in translates {
             state.tree_mut().set_animated_translate(node, value);
         }
@@ -240,6 +285,7 @@ pub(crate) fn sync_motion_visual(app: &mut App, window: WindowId) {
 }
 pub(crate) fn catch_up_handoffs_on_scale_change(app: &mut App, window: WindowId) {
     let stale = app
+        .window_set
         .windows
         .get(&window)
         .is_some_and(crate::window::Window::motion_scale_stale);
@@ -247,7 +293,7 @@ pub(crate) fn catch_up_handoffs_on_scale_change(app: &mut App, window: WindowId)
         return;
     }
     let mut dirty = false;
-    let slots = std::mem::take(&mut app.animations);
+    let slots = std::mem::take(&mut app.animation_state.animations);
     let mut keep = Vec::with_capacity(slots.len());
     for mut slot in slots {
         if slot.window == window && slot.handoff.is_some() {
@@ -259,7 +305,7 @@ pub(crate) fn catch_up_handoffs_on_scale_change(app: &mut App, window: WindowId)
         }
         keep.push(slot);
     }
-    app.animations = keep;
+    app.animation_state.animations = keep;
     if dirty {
         sync_motion_table(app, window);
     }
@@ -298,7 +344,7 @@ fn catch_up_handoff(app: &mut App, slot: &AnimationSlot) {
 }
 
 pub(crate) fn sync_handoff_completions(app: &mut App, window: WindowId, now: Instant) -> bool {
-    let slots = std::mem::take(&mut app.animations);
+    let slots = std::mem::take(&mut app.animation_state.animations);
     let mut keep = Vec::with_capacity(slots.len());
     let mut finished = Vec::new();
     for mut slot in slots {
@@ -330,7 +376,7 @@ pub(crate) fn sync_handoff_completions(app: &mut App, window: WindowId, now: Ins
         finished.push(AnimationId::new(slot.window, slot.id));
     }
     let converged = !finished.is_empty();
-    app.animations = keep;
+    app.animation_state.animations = keep;
     if converged {
         sync_motion_table(app, window);
     }
@@ -342,7 +388,7 @@ pub(crate) fn sync_handoff_completions(app: &mut App, window: WindowId, now: Ins
 
 fn take_same_target_slots(app: &mut App, track: &AnimationTrack) -> Vec<AnimationId> {
     let mut replaced = Vec::new();
-    let slots = std::mem::take(&mut app.animations);
+    let slots = std::mem::take(&mut app.animation_state.animations);
     let mut keep = Vec::with_capacity(slots.len());
     for slot in slots {
         if slot.track.same_target(track) {
@@ -352,32 +398,32 @@ fn take_same_target_slots(app: &mut App, track: &AnimationTrack) -> Vec<Animatio
             keep.push(slot);
         }
     }
-    app.animations = keep;
+    app.animation_state.animations = keep;
     replaced
 }
 
 pub(crate) fn dispatch_completions(app: &mut App) {
-    if app.dispatching_animation_completions || app.animation_completions.is_empty() {
+    if app.animation_state.dispatching_completions || app.animation_state.completions.is_empty() {
         return;
     }
     app.note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::AppDirty);
-    app.dispatching_animation_completions = true;
-    if let Some(mut handler) = app.animation_complete_handler.take() {
-        while let Some(event) = app.animation_completions.pop_front() {
+    app.animation_state.dispatching_completions = true;
+    if let Some(mut handler) = app.animation_state.complete_handler.take() {
+        while let Some(event) = app.animation_state.completions.pop_front() {
             handler(app, event);
         }
-        if app.animation_complete_handler.is_none() {
-            app.animation_complete_handler = Some(handler);
+        if app.animation_state.complete_handler.is_none() {
+            app.animation_state.complete_handler = Some(handler);
         }
     } else {
-        app.animation_completions.clear();
+        app.animation_state.completions.clear();
     }
-    app.dispatching_animation_completions = false;
+    app.animation_state.dispatching_completions = false;
 }
 
 pub(crate) fn release_scope_animations(app: &mut App, signals: &[SignalId]) {
     let mut released = Vec::new();
-    let slots = std::mem::take(&mut app.animations);
+    let slots = std::mem::take(&mut app.animation_state.animations);
     let mut keep = Vec::with_capacity(slots.len());
     for slot in slots {
         if slot.track.targets_any(signals) {
@@ -387,14 +433,15 @@ pub(crate) fn release_scope_animations(app: &mut App, signals: &[SignalId]) {
             keep.push(slot);
         }
     }
-    app.animations = keep;
+    app.animation_state.animations = keep;
     for id in released {
         queue_completion(app, id, AnimationEndKind::Released);
     }
 }
 
 pub(crate) fn drop_completions_for_window(app: &mut App, window: WindowId) {
-    app.animation_completions
+    app.animation_state
+        .completions
         .retain(|event| event.id.window() != window);
 }
 
@@ -407,7 +454,7 @@ pub(crate) fn cancel_node_animations(
     let mut cancelled: Vec<AnimationId> = Vec::new();
     let mut motion_dirty = false;
     let mut released: Vec<MotionBinding> = Vec::new();
-    app.animations.retain_mut(|slot| {
+    app.animation_state.animations.retain_mut(|slot| {
         if slot.window != window {
             return true;
         }
@@ -450,11 +497,11 @@ pub(crate) fn animate_values(
     nodes: &[NodeId],
     spec: AnimationSpec,
 ) -> Result<AnimationId, EngineError> {
-    if !app.windows.contains_key(&window) {
+    if !app.window_set.windows.contains_key(&window) {
         return Err(EngineError::UnknownWindow { window });
     }
-    let id = app.next_animation;
-    app.next_animation = app.next_animation.wrapping_add(1);
+    let id = app.animation_state.next_animation;
+    app.animation_state.next_animation = app.animation_state.next_animation.wrapping_add(1);
     let target = match value {
         AnimatedValue::Scalar { target, to } => {
             let from = app
@@ -492,7 +539,7 @@ pub(crate) fn animate_values(
         return Ok(animation);
     }
     let replaced = take_same_target_slots(app, &track);
-    app.animations.push(AnimationSlot {
+    app.animation_state.animations.push(AnimationSlot {
         id,
         window,
         track,
@@ -515,7 +562,7 @@ pub(crate) fn animate_node(
     spec: AnimationSpec,
     layout: bool,
 ) -> Result<AnimationId, EngineError> {
-    if !app.windows.contains_key(&window) {
+    if !app.window_set.windows.contains_key(&window) {
         return Err(EngineError::UnknownWindow { window });
     }
     if layout != target.is_layout() {
@@ -531,7 +578,7 @@ pub(crate) fn animate_node(
         });
     }
     let target = target.validate(node)?;
-    let Some(state) = app.windows.get(&window) else {
+    let Some(state) = app.window_set.windows.get(&window) else {
         return Err(EngineError::UnknownWindow { window });
     };
     let tree = state.tree();
@@ -575,8 +622,8 @@ pub(crate) fn animate_node(
         }
     };
     let track = AnimationTrack::Node { node, target, from };
-    let id = app.next_animation;
-    app.next_animation = app.next_animation.wrapping_add(1);
+    let id = app.animation_state.next_animation;
+    app.animation_state.next_animation = app.animation_state.next_animation.wrapping_add(1);
     let animation = AnimationId::new(window, id);
     let curve = spec.curve();
     if app.reduce_motion() || curve.duration().is_zero() {
@@ -584,7 +631,7 @@ pub(crate) fn animate_node(
         return Ok(animation);
     }
     let replaced = take_same_target_slots(app, &track);
-    app.animations.push(AnimationSlot {
+    app.animation_state.animations.push(AnimationSlot {
         id,
         window,
         track,
@@ -603,7 +650,12 @@ fn current_opacity(app: &App, window: WindowId, node: NodeId) -> f32 {
     if let Some(value) = motion_visual_opacity(app, window, node) {
         return value;
     }
-    let Some(tree) = app.windows.get(&window).map(|state| state.tree()) else {
+    let Some(tree) = app
+        .window_set
+        .windows
+        .get(&window)
+        .map(|state| state.tree())
+    else {
         return 1.0;
     };
     let animated = tree.animated_opacity_at(node.index() as usize);
@@ -622,7 +674,8 @@ fn current_translate(app: &App, window: WindowId, node: NodeId) -> LogicalPoint 
     if let Some(value) = motion_visual_translate(app, window, node) {
         return value;
     }
-    app.windows
+    app.window_set
+        .windows
         .get(&window)
         .map_or(LogicalPoint::ZERO, |state| {
             state.tree().animated_translate_at(node.index() as usize)
@@ -633,7 +686,8 @@ fn current_scale(app: &App, window: WindowId, node: NodeId) -> crate::math::Vec2
     if let Some(value) = motion_visual_scale(app, window, node) {
         return value;
     }
-    app.windows
+    app.window_set
+        .windows
         .get(&window)
         .map_or(crate::math::Vec2::ONE, |state| {
             state.tree().animated_scale_at(node.index() as usize)
@@ -737,7 +791,7 @@ fn apply_node_target(
     node: NodeId,
     target: AnimationTarget,
 ) -> bool {
-    let Some(state) = app.windows.get_mut(&window) else {
+    let Some(state) = app.window_set.windows.get_mut(&window) else {
         return false;
     };
     let tree = state.tree_mut();
@@ -917,9 +971,9 @@ fn settle_immediately(app: &mut App, track: &AnimationTrack, window: WindowId, i
 }
 
 pub(crate) fn cancel_animation(app: &mut App, id: &AnimationId) -> bool {
-    let before = app.animations.len();
+    let before = app.animation_state.animations.len();
     let mut cancelled = Vec::new();
-    let slots = std::mem::take(&mut app.animations);
+    let slots = std::mem::take(&mut app.animation_state.animations);
     let mut keep = Vec::with_capacity(slots.len());
     for slot in slots {
         if slot.window == id.window() && slot.id == id.generation() {
@@ -929,23 +983,27 @@ pub(crate) fn cancel_animation(app: &mut App, id: &AnimationId) -> bool {
             keep.push(slot);
         }
     }
-    app.animations = keep;
+    app.animation_state.animations = keep;
     for id in cancelled {
         queue_completion(app, id, AnimationEndKind::Cancelled);
     }
-    app.animations.len() != before
+    app.animation_state.animations.len() != before
 }
 
 #[must_use]
 pub(crate) fn animations_running(app: &App, window: WindowId) -> bool {
-    app.animations.iter().any(|slot| slot.window == window)
+    app.animation_state
+        .animations
+        .iter()
+        .any(|slot| slot.window == window)
 }
 
 #[must_use]
 pub(crate) fn needs_service(app: &App, window: WindowId) -> bool {
     animations_running(app, window)
         || app
-            .animation_completions
+            .animation_state
+            .completions
             .iter()
             .any(|event| event.id.window() == window)
         || super::scroll::has_momentum(app, window)
@@ -953,12 +1011,12 @@ pub(crate) fn needs_service(app: &App, window: WindowId) -> bool {
 
 #[cfg(test)]
 pub(crate) fn has_animations(app: &App) -> bool {
-    !app.animations.is_empty()
+    !app.animation_state.animations.is_empty()
 }
 
 #[cfg(test)]
 pub(crate) fn needs_continuous_frames(app: &App) -> bool {
-    has_animations(app) || !app.scroll_momenta.is_empty()
+    has_animations(app) || !app.animation_state.scroll_momenta.is_empty()
 }
 
 fn finish_at(start: Instant, duration: Duration) -> Option<Instant> {
@@ -967,7 +1025,7 @@ fn finish_at(start: Instant, duration: Duration) -> Option<Instant> {
 
 pub(crate) fn completion_deadline(app: &App) -> Option<Instant> {
     let mut deadline: Option<Instant> = None;
-    for slot in app.animations.iter() {
+    for slot in app.animation_state.animations.iter() {
         let Some(finish_at) = finish_at(slot.start, slot.curve.duration()) else {
             continue;
         };
@@ -977,10 +1035,10 @@ pub(crate) fn completion_deadline(app: &App) -> Option<Instant> {
 }
 
 pub(crate) fn deadline_tick(app: &mut App, now: Instant) {
-    let windows: Vec<WindowId> = app.windows.keys().copied().collect();
+    let windows: Vec<WindowId> = app.window_set.windows.keys().copied().collect();
     let mut touched = false;
     for window in windows {
-        let due = app.animations.iter().any(|slot| {
+        let due = app.animation_state.animations.iter().any(|slot| {
             slot.window == window
                 && now.saturating_duration_since(slot.start) >= slot.curve.duration()
         });
@@ -998,7 +1056,7 @@ pub(crate) fn deadline_tick(app: &mut App, now: Instant) {
 }
 
 pub(crate) fn mark_nodes_paint(app: &mut App, window: WindowId, nodes: &[NodeId]) {
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         for node in nodes {
             target.tree_mut().mark_bind(*node);
             target.tree_mut().mark_paint(*node);
@@ -1011,11 +1069,12 @@ pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
         return;
     }
     let compositor = app
+        .window_set
         .windows
         .get(&window)
         .is_some_and(crate::window::Window::frames_via_sink);
     let now = app.clock;
-    let slots = std::mem::take(&mut app.animations);
+    let slots = std::mem::take(&mut app.animation_state.animations);
     let mut keep = Vec::with_capacity(slots.len());
     let mut finished: Vec<AnimationId> = Vec::new();
     let mut motion_dirty = false;
@@ -1089,7 +1148,7 @@ pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
             finished.push(AnimationId::new(slot.window, slot.id));
         }
     }
-    app.animations = keep;
+    app.animation_state.animations = keep;
     if motion_dirty {
         sync_motion_table(app, window);
         app.wake();
@@ -1115,7 +1174,7 @@ fn handoff_binding(
 }
 
 fn opacity_handoff_binding(app: &mut App, window: WindowId, node: NodeId) -> Option<MotionBinding> {
-    let state = app.windows.get_mut(&window)?;
+    let state = app.window_set.windows.get_mut(&window)?;
     let tree = state.tree_mut();
     let channel = tree.animated_opacity_at(node.index() as usize);
     let chain = tree
@@ -1141,7 +1200,7 @@ fn release_layer_alpha_slot(app: &mut App, window: WindowId, binding: &MotionBin
     let MotionBinding::LayerAlpha { layer_slot, .. } = binding else {
         return;
     };
-    let Some(state) = app.windows.get_mut(&window) else {
+    let Some(state) = app.window_set.windows.get_mut(&window) else {
         return;
     };
     state
@@ -1151,7 +1210,7 @@ fn release_layer_alpha_slot(app: &mut App, window: WindowId, binding: &MotionBin
 }
 
 fn palette_transform_slot(app: &App, window: WindowId, node: NodeId) -> Option<u32> {
-    let state = app.windows.get(&window)?;
+    let state = app.window_set.windows.get(&window)?;
     let tree = state.tree();
     if !matches!(
         tree.get(node).map(|target| target.kind()),
@@ -1186,7 +1245,7 @@ fn translate_handoff_binding(app: &App, window: WindowId, node: NodeId) -> Optio
 }
 
 fn layer_transform_slot(app: &App, window: WindowId, node: NodeId) -> Option<u32> {
-    let state = app.windows.get(&window)?;
+    let state = app.window_set.windows.get(&window)?;
     let entry = state.tree().layer_scale(node)?;
     crate::render::chain::translate_slot(entry.transform.index())
 }
@@ -2155,6 +2214,7 @@ mod cpu_motion_tests {
 
     fn has_handoff(app: &TestApp) -> bool {
         app.app()
+            .animation_state
             .animations
             .iter()
             .any(|slot| slot.handoff.is_some())
@@ -2236,7 +2296,10 @@ mod cpu_motion_tests {
             (tree.chains().palettes().alpha(effect) - 0.25).abs() < 1e-4,
             "收敛后权威调色板必须停在终值"
         );
-        assert!(app.app().animations.is_empty(), "完成的动画槽必须移除");
+        assert!(
+            app.app().animation_state.animations.is_empty(),
+            "完成的动画槽必须移除"
+        );
         assert!(
             !app.app().needs_continuous_frames(),
             "收敛之后不得再要求连续帧"
@@ -2610,6 +2673,7 @@ mod cpu_motion_tests {
     fn current_handoff_slot(app: &TestApp) -> (Instant, Duration, f32) {
         let slot = app
             .app()
+            .animation_state
             .animations
             .iter()
             .find(|slot| slot.handoff.is_some())
@@ -2682,6 +2746,7 @@ mod cpu_motion_tests {
         let (handoff_start, handoff_duration) = {
             let slot = app
                 .app()
+                .animation_state
                 .animations
                 .iter()
                 .find(|slot| slot.handoff.is_some())
@@ -2738,6 +2803,7 @@ mod cpu_motion_tests {
         assert_ne!(first, second);
         let slot = app
             .app()
+            .animation_state
             .animations
             .iter()
             .find(|slot| slot.id == second.generation())
@@ -2943,11 +3009,14 @@ mod cpu_motion_tests {
         }
         for _ in 0..60 {
             tick(&mut app, 16);
-            if app.app().animations.is_empty() {
+            if app.app().animation_state.animations.is_empty() {
                 break;
             }
         }
-        assert!(app.app().animations.is_empty(), "父子动画必须都收敛");
+        assert!(
+            app.app().animation_state.animations.is_empty(),
+            "父子动画必须都收敛"
+        );
         let parent_effect = effect_of(&app, parent);
         let child_effect = effect_of(&app, child);
         assert!(

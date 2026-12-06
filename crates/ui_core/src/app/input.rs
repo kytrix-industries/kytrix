@@ -5,8 +5,8 @@ use smallvec::SmallVec;
 use super::{App, ClickRecord};
 use crate::{
     event::{
-        Action, ActionSource, Event, InputEvent, InputOutcome, Key, KeyCode, KeyState, Modifiers,
-        PointerButton, ScrollPhase, ScrollUnit,
+        Action, ActionSource, Event, InputEvent, InputOutcome, Key, KeyBinding, KeyCode, KeyState,
+        Modifiers, PointerButton, ScrollPhase, ScrollUnit,
     },
     focus::{
         record::{FocusOptions, FocusOrigin},
@@ -23,8 +23,44 @@ use crate::{
     window::{Window, WindowId},
 };
 
+pub(crate) struct InputState {
+    pub events: super::event_queue::EventQueue,
+    pub held_keys: ahash::HashMap<WindowId, ahash::HashSet<KeyCode>>,
+    pub consumed_keys: ahash::HashMap<WindowId, ahash::HashSet<KeyCode>>,
+    pub last_click: Option<super::ClickRecord>,
+    pub thresholds: InputThresholds,
+    pub cursor_pending: Option<(WindowId, Cursor)>,
+    pub capture_requests: ahash::HashMap<WindowId, bool>,
+    pub ime_disabled: ahash::HashSet<WindowId>,
+    pub bindings: Vec<KeyBinding>,
+    pub scoped_bindings: Vec<super::ScopedKeyBinding>,
+}
+
+impl InputState {
+    pub(crate) fn new() -> Self {
+        Self {
+            events: super::event_queue::EventQueue::new(),
+            held_keys: ahash::HashMap::default(),
+            consumed_keys: ahash::HashMap::default(),
+            last_click: None,
+            thresholds: InputThresholds::platform_default(),
+            cursor_pending: None,
+            capture_requests: ahash::HashMap::default(),
+            ime_disabled: ahash::HashSet::default(),
+            bindings: super::default_bindings(),
+            scoped_bindings: Vec::new(),
+        }
+    }
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub(crate) fn set_input_thresholds(app: &mut App, thresholds: InputThresholds) {
-    app.thresholds = thresholds;
+    app.input_state.thresholds = thresholds;
 }
 
 pub(crate) fn dispatch_action(
@@ -78,7 +114,7 @@ pub(crate) fn dispatch_action_from(
     hit: Option<HitResult>,
     modifiers: Modifiers,
 ) -> bool {
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return false;
     };
     if target.tree().get(start).is_err() {
@@ -179,7 +215,7 @@ fn note_dispatch_call(window: WindowId, node: NodeId, action: &Action) -> bool {
 }
 
 fn action_chain(app: &App, window: WindowId, node: NodeId) -> SmallVec<[NodeId; 16]> {
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return SmallVec::new();
     };
     let tree = target.tree();
@@ -210,6 +246,7 @@ fn dispatch_node_action(
             continue;
         }
         let handler = app
+            .window_set
             .windows
             .get_mut(&window)
             .and_then(|target| target.tree_mut().take_action_handler(current, action));
@@ -267,10 +304,10 @@ pub(crate) fn dispatch_input_tracked(
     let input_started = Instant::now();
     let mut outcome = InputOutcome::default();
     let mut consumed = false;
-    if !app.windows.contains_key(&window) {
+    if !app.window_set.windows.contains_key(&window) {
         return (outcome, consumed);
     }
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.note_input_frame_pending();
     }
     let position = match &event {
@@ -283,7 +320,7 @@ pub(crate) fn dispatch_input_tracked(
         _ => None,
     };
     if let Some(position) = position
-        && let Some(target) = app.windows.get_mut(&window)
+        && let Some(target) = app.window_set.windows.get_mut(&window)
     {
         target.note_pointer_position(position);
     }
@@ -371,7 +408,8 @@ pub(crate) fn dispatch_input_tracked(
 }
 
 pub(crate) fn hit_at(app: &App, window: WindowId, position: LogicalPoint) -> Option<HitResult> {
-    app.windows
+    app.window_set
+        .windows
         .get(&window)
         .and_then(|target| target.tree().hit_test(position))
 }
@@ -386,6 +424,7 @@ pub(crate) fn on_pointer_down(
     outcome: &mut InputOutcome,
 ) -> bool {
     if app
+        .window_set
         .windows
         .get(&window)
         .is_some_and(|target| target.pointer().drag.is_some())
@@ -395,7 +434,7 @@ pub(crate) fn on_pointer_down(
     if crate::popup::dismiss::on_pointer_down(app, window, position)
         == crate::popup::dismiss::PressRouting::Consume
     {
-        if let Some(target) = app.windows.get_mut(&window) {
+        if let Some(target) = app.window_set.windows.get_mut(&window) {
             target.pointer_mut().pending_drag = None;
             target.pointer_mut().suppress_release = true;
         }
@@ -411,7 +450,7 @@ pub(crate) fn on_pointer_down(
     {
         return false;
     }
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         let pointer = target.pointer_mut();
         pointer.modifiers = modifiers;
         pointer.last_hit = hit;
@@ -419,7 +458,8 @@ pub(crate) fn on_pointer_down(
     let press_node = hit.map(|result| result.node);
     let path = press_node
         .and_then(|node| {
-            app.windows
+            app.window_set
+                .windows
                 .get(&window)
                 .map(|target| crate::interaction::press_path(target.tree(), node))
         })
@@ -439,11 +479,13 @@ pub(crate) fn on_pointer_down(
     if button.is_primary()
         && let Some(result) = hit
         && app
+            .window_set
             .windows
             .get(&window)
             .is_some_and(|target| target.tree().editable(result.node).is_some())
     {
         if app
+            .window_set
             .windows
             .get(&window)
             .is_some_and(|target| traversal::focusable(target, result.node))
@@ -476,7 +518,7 @@ pub(crate) fn on_pointer_down(
         return true;
     }
     if button.is_primary() {
-        let press_target = app.windows.get(&window).and_then(|target| {
+        let press_target = app.window_set.windows.get(&window).and_then(|target| {
             let result = hit?;
             let tree = target.tree();
             let focus_target = traversal::nearest_focusable(target, result.node)?;
@@ -502,7 +544,7 @@ pub(crate) fn on_pointer_down(
                 1
             };
             outcome.click_count = count;
-            let local_point = app.windows.get(&window).and_then(|target| {
+            let local_point = app.window_set.windows.get(&window).and_then(|target| {
                 crate::text_edit::text_node_local_point(target.tree(), text_target, position)
             });
             if let Some(local_point) = local_point
@@ -521,11 +563,11 @@ pub(crate) fn on_pointer_down(
         }
     }
     if button.is_primary() {
-        let drag = app.windows.get(&window).and_then(|target| {
+        let drag = app.window_set.windows.get(&window).and_then(|target| {
             hit.and_then(|result| target::drag_target(target.tree(), result.node))
         });
         if let Some((node, action)) = drag
-            && let Some(target) = app.windows.get_mut(&window)
+            && let Some(target) = app.window_set.windows.get_mut(&window)
         {
             target.pointer_mut().pending_drag = Some(PendingDrag {
                 node,
@@ -546,7 +588,7 @@ pub(crate) fn on_pointer_move(
 ) -> bool {
     let hit = app.hit_at(window, position);
     outcome.hit = hit;
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         let pointer = target.pointer_mut();
         pointer.modifiers = modifiers;
         pointer.last_hit = hit;
@@ -554,13 +596,13 @@ pub(crate) fn on_pointer_move(
     if crate::text_edit::text_pointer_press(app, window).is_some() {
         update_hover(app, window, hit.map(|result| result.node));
         update_cursor(app, window, hit);
-        let drag_distance = app.thresholds.drag_distance;
+        let drag_distance = app.input_state.thresholds.drag_distance;
         return crate::text_edit::pointer_move(app, window, position, drag_distance);
     }
-    let thresholds = app.thresholds;
+    let thresholds = app.input_state.thresholds;
     let mut promote: Option<(NodeId, Action, LogicalPoint)> = None;
     let mut moved: Option<(NodeId, Action, LogicalPoint)> = None;
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         let pointer = target.pointer_mut();
         if let Some(session) = pointer.drag.as_mut() {
             session.current = position;
@@ -586,7 +628,7 @@ pub(crate) fn on_pointer_move(
     update_hover(app, window, hit.map(|result| result.node));
     update_cursor(app, window, hit);
     if let Some((node, action, delta)) = promote {
-        app.capture_requests.insert(window, true);
+        app.input_state.capture_requests.insert(window, true);
         if app.dispatch_action_with_hit(
             window,
             node,
@@ -632,19 +674,20 @@ pub(crate) fn on_pointer_up(
     outcome: &mut InputOutcome,
 ) -> bool {
     let suppressed = app
+        .window_set
         .windows
         .get_mut(&window)
         .is_some_and(|target| std::mem::take(&mut target.pointer_mut().suppress_release));
     let hit = app.hit_at(window, position);
     outcome.hit = hit;
     if suppressed {
-        if let Some(target) = app.windows.get_mut(&window) {
+        if let Some(target) = app.window_set.windows.get_mut(&window) {
             target.pointer_mut().pending_drag = None;
         }
         clear_press(app, window);
         return true;
     }
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         let pointer = target.pointer_mut();
         pointer.modifiers = modifiers;
         pointer.last_hit = hit;
@@ -660,7 +703,7 @@ pub(crate) fn on_pointer_up(
             return false;
         }
     }
-    let session = app.windows.get_mut(&window).and_then(|target| {
+    let session = app.window_set.windows.get_mut(&window).and_then(|target| {
         let pointer = target.pointer_mut();
         if !button.is_primary() {
             return None;
@@ -669,7 +712,7 @@ pub(crate) fn on_pointer_up(
         pointer.end_drag()
     });
     if let Some(session) = session {
-        app.capture_requests.insert(window, false);
+        app.input_state.capture_requests.insert(window, false);
         clear_press(app, window);
         let delta = session.delta();
         let action = session.action;
@@ -699,21 +742,21 @@ pub(crate) fn on_pointer_up(
     let Some(press_node) = press.node else {
         return false;
     };
-    if let Some(target) = app.windows.get(&window) {
+    if let Some(target) = app.window_set.windows.get(&window) {
         let tree = target.tree();
         if tree.editable(press_node).is_some() {
             return !tree.effective_enabled(press_node);
         }
     }
     let moved = LogicalPoint::new(position.x - press.position.x, position.y - press.position.y);
-    if drag_util::crosses_threshold(moved, app.thresholds.drag_distance) {
+    if drag_util::crosses_threshold(moved, app.input_state.thresholds.drag_distance) {
         return false;
     }
     let Some(release_node) = hit.map(|result| result.node) else {
         return false;
     };
     let (common, target_action) = {
-        let Some(target) = app.windows.get(&window) else {
+        let Some(target) = app.window_set.windows.get(&window) else {
             return false;
         };
         let tree = target.tree();
@@ -749,7 +792,7 @@ pub(crate) fn on_pointer_up(
 pub(crate) fn on_pointer_leave(app: &mut App, window: WindowId, modifiers: Modifiers) {
     let mut changed = false;
     let mut capture = false;
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         let pointer = target.pointer_mut();
         pointer.modifiers = modifiers;
         capture = pointer.capture.is_some();
@@ -767,7 +810,7 @@ pub(crate) fn on_pointer_leave(app: &mut App, window: WindowId, modifiers: Modif
     }
     update_hover(app, window, None);
     if changed {
-        app.cursor_pending = Some((window, Cursor::Default));
+        app.input_state.cursor_pending = Some((window, Cursor::Default));
     }
 }
 
@@ -820,15 +863,21 @@ pub(crate) fn on_key(
 ) -> bool {
     match state {
         KeyState::Down => {
-            app.held_keys.entry(window).or_default().insert(code);
+            app.input_state
+                .held_keys
+                .entry(window)
+                .or_default()
+                .insert(code);
             let plain_key = Key::from_code(code).is_none_or(|key| !key.is_modifier())
                 && !modifiers.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META);
             if plain_key {
                 let changed = app
+                    .window_set
                     .windows
                     .get_mut(&window)
                     .is_some_and(|target| target.modality_mut().note_keyboard_event());
                 let has_focus = app
+                    .window_set
                     .windows
                     .get(&window)
                     .is_some_and(|target| target.effective_focus().is_some());
@@ -838,10 +887,11 @@ pub(crate) fn on_key(
             }
         }
         KeyState::Up => {
-            if let Some(held) = app.held_keys.get_mut(&window) {
+            if let Some(held) = app.input_state.held_keys.get_mut(&window) {
                 held.remove(&code);
             }
             return app
+                .input_state
                 .consumed_keys
                 .get_mut(&window)
                 .is_some_and(|consumed| consumed.remove(&code));
@@ -849,7 +899,7 @@ pub(crate) fn on_key(
     }
     let consumed = crate::text_edit::handle_key(app, window, code, repeat, modifiers);
     {
-        let consumed_keys = app.consumed_keys.entry(window).or_default();
+        let consumed_keys = app.input_state.consumed_keys.entry(window).or_default();
         if consumed {
             consumed_keys.insert(code);
         } else {
@@ -862,7 +912,7 @@ pub(crate) fn on_key(
     if !repeat {
         if matches!(code, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space) {
             let focused = app.focus(window).node;
-            let activation = app.windows.get(&window).and_then(|target| {
+            let activation = app.window_set.windows.get(&window).and_then(|target| {
                 focused
                     .filter(|node| crate::app::focus::in_input_scope(app, window, *node))
                     .and_then(|node| target::action_target(target.tree(), node))
@@ -886,11 +936,12 @@ pub(crate) fn on_key(
         let focused = app.focus(window).node;
         let mut scoped_actions: SmallVec<[Action; 4]> = SmallVec::new();
         if let Some(focused) = focused
-            && let Some(tree) = app.windows.get(&window).map(Window::tree)
+            && let Some(tree) = app.window_set.windows.get(&window).map(Window::tree)
         {
             let mut cursor = Some(focused);
             while let Some(scope) = cursor {
                 if let Some(action) = app
+                    .input_state
                     .scoped_bindings
                     .iter()
                     .find(|scoped| {
@@ -923,13 +974,18 @@ pub(crate) fn on_key(
             }
         }
         let binding = app
+            .input_state
             .bindings
             .iter()
             .find(|binding| binding.key == code && binding.modifiers == modifiers)
             .map(|binding| binding.action.clone());
         if let Some(action) = binding {
-            let node =
-                focused.or_else(|| app.windows.get(&window).map(|target| target.tree().root()));
+            let node = focused.or_else(|| {
+                app.window_set
+                    .windows
+                    .get(&window)
+                    .map(|target| target.tree().root())
+            });
             let Some(node) = node else {
                 return false;
             };
@@ -965,7 +1021,7 @@ fn default_key_scroll(app: &mut App, window: WindowId, code: KeyCode) -> bool {
     let Some(focused) = app.focus(window).node else {
         return false;
     };
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return false;
     };
     let tree = target.tree();
@@ -1035,24 +1091,24 @@ pub(crate) fn click_count(
     button: PointerButton,
     timestamp: Instant,
 ) -> u8 {
-    let count = match app.last_click {
+    let count = match app.input_state.last_click {
         Some(last)
             if last.window == window
                 && last.node == Some(node)
                 && last.button == button
                 && timestamp.saturating_duration_since(last.at)
-                    <= app.thresholds.double_click_time
+                    <= app.input_state.thresholds.double_click_time
                 && drag_util::within(
                     last.position,
                     position,
-                    app.thresholds.double_click_distance,
+                    app.input_state.thresholds.double_click_distance,
                 ) =>
         {
             last.count.saturating_add(1)
         }
         _ => 1,
     };
-    app.last_click = Some(ClickRecord {
+    app.input_state.last_click = Some(ClickRecord {
         window,
         node: Some(node),
         button,
@@ -1064,12 +1120,13 @@ pub(crate) fn click_count(
 }
 
 pub(crate) fn on_window_focus_lost(app: &mut App, window: WindowId) {
-    app.held_keys.remove(&window);
-    app.consumed_keys.remove(&window);
+    app.input_state.held_keys.remove(&window);
+    app.input_state.consumed_keys.remove(&window);
     crate::text_edit::commit_composition_on_focus_loss(app, window);
     crate::popup::dismiss::window_deactivated(app, window);
     scroll::clear_scroll_session(app, window);
     if app
+        .window_set
         .windows
         .get_mut(&window)
         .is_some_and(Window::clear_ime_cursor_request)
@@ -1082,15 +1139,17 @@ pub(crate) fn on_window_focus_lost(app: &mut App, window: WindowId) {
 pub(crate) fn cancel_pointer_session(app: &mut App, window: WindowId) {
     let had_text_press = crate::text_edit::cancel_pointer_press(app, window);
     let had_capture = app
+        .window_set
         .windows
         .get(&window)
         .is_some_and(|target| target.pointer().capture.is_some());
     let cancelled = app
+        .window_set
         .windows
         .get_mut(&window)
         .and_then(|target| target.pointer_mut().end_drag());
     if cancelled.is_some() || had_capture || had_text_press {
-        app.capture_requests.insert(window, false);
+        app.input_state.capture_requests.insert(window, false);
     }
     if let Some(session) = cancelled {
         let delta = session.delta();
@@ -1106,7 +1165,7 @@ pub(crate) fn cancel_pointer_session(app: &mut App, window: WindowId) {
             Modifiers::empty(),
         );
     }
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         let pointer = target.pointer_mut();
         pointer.pending_drag = None;
         pointer.suppress_release = false;
@@ -1118,7 +1177,7 @@ pub(crate) fn cancel_pointer_session(app: &mut App, window: WindowId) {
 
 fn set_press(app: &mut App, window: WindowId, press: Option<PressRecord>) {
     let previous = {
-        let Some(target) = app.windows.get_mut(&window) else {
+        let Some(target) = app.window_set.windows.get_mut(&window) else {
             return;
         };
         let previous = target.press_style_target();
@@ -1134,7 +1193,7 @@ pub(crate) fn clear_press(app: &mut App, window: WindowId) {
 
 fn take_press(app: &mut App, window: WindowId, button: PointerButton) -> Option<PressRecord> {
     let (taken, previous) = {
-        let target = app.windows.get_mut(&window)?;
+        let target = app.window_set.windows.get_mut(&window)?;
         let previous = target.press_style_target();
         let taken = if target
             .pointer()
@@ -1153,7 +1212,7 @@ fn take_press(app: &mut App, window: WindowId, button: PointerButton) -> Option<
 }
 
 fn note_press_change(app: &mut App, window: WindowId, previous: Option<NodeId>) {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return;
     };
     let next = target.press_style_target();
@@ -1171,7 +1230,7 @@ fn note_press_change(app: &mut App, window: WindowId, previous: Option<NodeId>) 
 
 fn update_hover(app: &mut App, window: WindowId, mut next: Option<NodeId>) {
     let (old_chain, new_chain) = {
-        let Some(target) = app.windows.get(&window) else {
+        let Some(target) = app.window_set.windows.get(&window) else {
             return;
         };
         let tree = target.tree();
@@ -1201,11 +1260,11 @@ fn update_hover(app: &mut App, window: WindowId, mut next: Option<NodeId>) {
         .filter(|node| !old_chain.contains(node))
         .copied()
         .collect();
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.pointer_mut().hovered = next;
         crate::interaction::style::invalidate_hover(target.tree_mut(), &old_chain, &new_chain);
     }
-    app.events.push(
+    app.input_state.events.push(
         window,
         Event::HoverChanged {
             hovered: next,
@@ -1217,7 +1276,7 @@ fn update_hover(app: &mut App, window: WindowId, mut next: Option<NodeId>) {
 }
 
 pub(crate) fn refresh_hover_under_pointer(app: &mut App, window: WindowId) {
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return;
     };
     if target.pointer().capture.is_some() {
@@ -1242,7 +1301,7 @@ pub(crate) fn cleanup_removed_pointer_state(
         crate::text_edit::cancel_pointer_press(app, window);
     }
     {
-        let Some(target) = app.windows.get_mut(&window) else {
+        let Some(target) = app.window_set.windows.get_mut(&window) else {
             return;
         };
         let pointer = target.pointer_mut();
@@ -1274,19 +1333,19 @@ pub(crate) fn cleanup_removed_pointer_state(
         }
     }
     if let Some(chain) = removed_press_chain
-        && let Some(target) = app.windows.get_mut(&window)
+        && let Some(target) = app.window_set.windows.get_mut(&window)
     {
         crate::interaction::style::invalidate_press(target.tree_mut(), &chain, &[]);
     }
     let Some(chain) = removed_hover_chain else {
         return;
     };
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.pointer_mut().hovered = None;
         crate::interaction::style::invalidate_hover(target.tree_mut(), &chain, &[]);
     }
     let left: Vec<NodeId> = chain.to_vec();
-    app.events.push(
+    app.input_state.events.push(
         window,
         Event::HoverChanged {
             hovered: None,
@@ -1299,20 +1358,25 @@ pub(crate) fn cleanup_removed_pointer_state(
 }
 
 fn update_cursor(app: &mut App, window: WindowId, hit: Option<HitResult>) {
-    let cursor = app.windows.get(&window).map_or(Cursor::Default, |target| {
-        let tree = target.tree();
-        let hit = hit.filter(|result| crate::app::focus::in_input_scope(app, window, result.node));
-        let editable = hit.is_some_and(|result| {
-            tree.editable(result.node).is_some() && tree.effective_enabled(result.node)
+    let cursor = app
+        .window_set
+        .windows
+        .get(&window)
+        .map_or(Cursor::Default, |target| {
+            let tree = target.tree();
+            let hit =
+                hit.filter(|result| crate::app::focus::in_input_scope(app, window, result.node));
+            let editable = hit.is_some_and(|result| {
+                tree.editable(result.node).is_some() && tree.effective_enabled(result.node)
+            });
+            if editable {
+                Cursor::Text
+            } else {
+                target::resolve_cursor(tree, hit.map(|result| result.node))
+            }
         });
-        if editable {
-            Cursor::Text
-        } else {
-            target::resolve_cursor(tree, hit.map(|result| result.node))
-        }
-    });
     let mut changed = false;
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         let pointer = target.pointer_mut();
         if pointer.cursor != cursor {
             pointer.cursor = cursor;
@@ -1320,12 +1384,12 @@ fn update_cursor(app: &mut App, window: WindowId, hit: Option<HitResult>) {
         }
     }
     if changed {
-        app.cursor_pending = Some((window, cursor));
+        app.input_state.cursor_pending = Some((window, cursor));
     }
 }
 
 pub(crate) fn capture_pointer(app: &mut App, window: WindowId, node: NodeId) -> bool {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return false;
     };
     if target.tree().get(node).is_err() {
@@ -1335,38 +1399,38 @@ pub(crate) fn capture_pointer(app: &mut App, window: WindowId, node: NodeId) -> 
         return false;
     }
     target.pointer_mut().capture = Some(node);
-    app.capture_requests.insert(window, true);
+    app.input_state.capture_requests.insert(window, true);
     true
 }
 
 pub(crate) fn release_pointer(app: &mut App, window: WindowId) -> bool {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return false;
     };
     if target.pointer_mut().capture.take().is_none() {
         return false;
     }
-    app.capture_requests.insert(window, false);
+    app.input_state.capture_requests.insert(window, false);
     true
 }
 
 #[must_use]
 pub(crate) fn pointer_captured(app: &App, window: WindowId) -> Option<NodeId> {
-    let target = app.windows.get(&window)?;
+    let target = app.window_set.windows.get(&window)?;
     let node = target.pointer().capture?;
     target.tree().get(node).is_ok().then_some(node)
 }
 
 #[must_use]
 pub(crate) fn drag_state(app: &App, window: WindowId) -> Option<DragState> {
-    let target = app.windows.get(&window)?;
+    let target = app.window_set.windows.get(&window)?;
     let session = target.pointer().drag.as_ref()?;
     Some(DragState::new(window, session.node))
 }
 
 #[must_use]
 pub(crate) fn drag(app: &App, state: &DragState) -> Option<DragInfo> {
-    let target = app.windows.get(&state.window())?;
+    let target = app.window_set.windows.get(&state.window())?;
     let session = target.pointer().drag.as_ref()?;
     if session.node != state.node() {
         return None;
@@ -1382,13 +1446,14 @@ pub(crate) fn drag(app: &App, state: &DragState) -> Option<DragInfo> {
 pub(crate) fn cancel_drag(app: &mut App, state: &DragState) -> bool {
     let window = state.window();
     let session = app
+        .window_set
         .windows
         .get_mut(&window)
         .and_then(|target| target.pointer_mut().end_drag());
     let Some(session) = session else {
         return false;
     };
-    app.capture_requests.insert(window, false);
+    app.input_state.capture_requests.insert(window, false);
     let delta = session.delta();
     let action = session.action;
     let _ = app.dispatch_action_with_hit(
@@ -1406,11 +1471,11 @@ pub(crate) fn cancel_drag(app: &mut App, state: &DragState) -> bool {
 }
 
 pub(crate) fn take_cursor_change(app: &mut App) -> Option<(WindowId, Cursor)> {
-    app.cursor_pending.take()
+    app.input_state.cursor_pending.take()
 }
 
 pub(crate) fn take_capture_requests(app: &mut App) -> Vec<(WindowId, bool)> {
-    std::mem::take(&mut app.capture_requests)
+    std::mem::take(&mut app.input_state.capture_requests)
         .into_iter()
         .collect()
 }
@@ -1427,7 +1492,7 @@ impl Drop for NodeHandlerGuard<'_> {
         let Some(handler) = self.handler.take() else {
             return;
         };
-        let Some(target) = self.app.windows.get_mut(&self.window) else {
+        let Some(target) = self.app.window_set.windows.get_mut(&self.window) else {
             return;
         };
         target

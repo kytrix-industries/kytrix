@@ -272,7 +272,7 @@ pub(crate) fn set_local_layout(tree: &mut NodeTree, slot: NodeSlot, layout: &taf
         target.dirty.remove(DirtyFlags::LAYOUT);
     }
     let node = tree.id_of_slot(slot);
-    tree.dirty_layout.remove(node);
+    tree.dirty.layout.remove(node);
     if width_changed {
         tree.mark_text_layout_dirty(node);
     }
@@ -333,7 +333,7 @@ pub(crate) fn take_invalid_measure(tree: &mut NodeTree) -> Option<EngineError> {
 }
 
 pub(crate) fn absolutize(tree: &mut NodeTree) {
-    tree.layout_moved.clear();
+    tree.dirty.layout_moved.clear();
     let epoch = tree.layout_epoch;
     tree.place_subtree(tree.root, LogicalPoint::ZERO, epoch, true, false);
     expand_hoisted_ancestors(tree);
@@ -404,7 +404,7 @@ pub(crate) fn place_subtree(
             }
         }
         super::dirty::schedule_damage_cleanup(tree, node);
-        tree.layout_moved.push(node);
+        tree.dirty.layout_moved.push(node);
         let _ = tree.touch(node, DirtyFlags::A11Y);
         if translate_only {
             tree.mark_translate_change(node);
@@ -466,10 +466,10 @@ fn store_subtree_bounds(tree: &mut NodeTree, node: NodeId, bounds: LogicalRect) 
 }
 
 fn expand_hoisted_ancestors(tree: &mut NodeTree) {
-    if tree.layout_moved.is_empty() {
+    if tree.dirty.layout_moved.is_empty() {
         return;
     }
-    let moved = std::mem::take(&mut tree.layout_moved);
+    let moved = std::mem::take(&mut tree.dirty.layout_moved);
 
     let mut ancestors: Vec<(u32, NodeId)> = Vec::new();
     let mut seen: ahash::HashSet<NodeId> = ahash::HashSet::default();

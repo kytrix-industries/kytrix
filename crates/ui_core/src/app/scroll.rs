@@ -39,7 +39,7 @@ impl ScrollMomentum {
 }
 
 fn write_offset(app: &mut App, window: WindowId, node: NodeId, offset: LogicalPoint) -> bool {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return false;
     };
     let Some(slot) = target.tree_mut().scroll_slot_mut(node) else {
@@ -86,7 +86,7 @@ pub(crate) fn begin_momentum(
         return;
     };
     cancel_momentum(app, window, Some(node));
-    app.scroll_momenta.push(ScrollMomentum {
+    app.animation_state.scroll_momenta.push(ScrollMomentum {
         window,
         node,
         started: now,
@@ -99,13 +99,14 @@ pub(crate) fn begin_momentum(
 }
 
 pub(crate) fn cancel_momentum(app: &mut App, window: WindowId, node: Option<NodeId>) {
-    let before = app.scroll_momenta.len();
-    app.scroll_momenta.retain(|momentum| {
+    let before = app.animation_state.scroll_momenta.len();
+    app.animation_state.scroll_momenta.retain(|momentum| {
         momentum.window != window || node.is_some_and(|node| momentum.node != node)
     });
-    if app.scroll_momenta.len() != before
+    if app.animation_state.scroll_momenta.len() != before
         && let Some(target) = app.window(window)
         && !app
+            .animation_state
             .scroll_momenta
             .iter()
             .any(|momentum| momentum.window == window)
@@ -115,7 +116,8 @@ pub(crate) fn cancel_momentum(app: &mut App, window: WindowId, node: Option<Node
 }
 
 pub(crate) fn has_momentum(app: &App, window: WindowId) -> bool {
-    app.scroll_momenta
+    app.animation_state
+        .scroll_momenta
         .iter()
         .any(|momentum| momentum.window == window)
 }
@@ -125,7 +127,7 @@ pub(crate) fn advance_momentum(app: &mut App, window: WindowId, now: Instant) {
     if !had_momentum {
         return;
     }
-    let mut pending = std::mem::take(&mut app.scroll_momenta);
+    let mut pending = std::mem::take(&mut app.animation_state.scroll_momenta);
     let mut keep = Vec::with_capacity(pending.len());
     let mut active = false;
     for momentum in pending.drain(..) {
@@ -188,7 +190,7 @@ pub(crate) fn advance_momentum(app: &mut App, window: WindowId, now: Instant) {
             active = true;
         }
     }
-    app.scroll_momenta = keep;
+    app.animation_state.scroll_momenta = keep;
     if let Some(target) = app.window(window) {
         target.frame_clock().set_animating(active);
     }
@@ -198,7 +200,8 @@ pub(crate) fn advance_momentum(app: &mut App, window: WindowId, now: Instant) {
 
 #[must_use]
 pub(crate) fn scroll_handle(app: &App, window: WindowId, node: NodeId) -> Option<ScrollHandle> {
-    app.windows
+    app.window_set
+        .windows
         .get(&window)?
         .tree()
         .scroll_slot(node)
@@ -211,7 +214,7 @@ pub(crate) fn make_scroll(
     node: NodeId,
     config: ScrollConfig,
 ) -> Result<ScrollHandle, EngineError> {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return Err(EngineError::NotScrollable { node });
     };
     let slot = target.tree().get(node)?;
@@ -240,7 +243,7 @@ pub(crate) fn set_scroll_proxy(
     node: NodeId,
     target: Option<NodeId>,
 ) -> Result<(), EngineError> {
-    let Some(target_window) = app.windows.get(&window) else {
+    let Some(target_window) = app.window_set.windows.get(&window) else {
         return Err(EngineError::UnknownWindow { window });
     };
     let tree = target_window.tree();
@@ -254,7 +257,7 @@ pub(crate) fn set_scroll_proxy(
             return Err(EngineError::InvalidScrollProxy { node, target });
         }
     }
-    let Some(target_window) = app.windows.get_mut(&window) else {
+    let Some(target_window) = app.window_set.windows.get_mut(&window) else {
         return Err(EngineError::UnknownWindow { window });
     };
     target_window.tree_mut().set_scroll_proxy(node, target);
@@ -267,7 +270,7 @@ pub(crate) fn set_scroll_thumb(
     container: NodeId,
     thumb: Option<NodeId>,
 ) -> Result<(), EngineError> {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return Err(EngineError::UnknownWindow { window });
     };
     target.tree().get(container)?;
@@ -285,7 +288,7 @@ pub(crate) fn set_scroll_content(
 ) -> Result<(), EngineError> {
     let window = handle.window();
     let node = handle.node();
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return Ok(());
     };
     let Some(slot) = target.tree_mut().scroll_slot_mut(node) else {
@@ -311,7 +314,7 @@ pub(crate) fn set_scroll_line_height(
         return Err(EngineError::NotScrollable { node });
     }
     let window = handle.window();
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return Ok(());
     };
     let Some(slot) = target.tree().scroll_slot(node) else {
@@ -339,7 +342,7 @@ pub(crate) fn scroll_to(
     let window = handle.window();
     let node = handle.node();
     {
-        let Some(target) = app.windows.get(&window) else {
+        let Some(target) = app.window_set.windows.get(&window) else {
             return Ok(());
         };
         if target.tree().get(node).is_err() {
@@ -367,6 +370,7 @@ pub(crate) fn scroll_to(
     app.note_frame_hook_trigger(FrameHookTrigger::Explicit);
     app.wake();
     if app
+        .window_set
         .windows
         .get(&window)
         .is_some_and(|target| target.tree().virtual_slot(node).is_some())
@@ -384,7 +388,7 @@ pub(crate) fn normalize_scroll_offsets(app: &mut App, window: WindowId) {
 }
 
 pub(crate) fn clamp_scroll_offsets(app: &mut App, window: WindowId) -> bool {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return false;
     };
     let nodes: SmallVec<[crate::node::id::NodeId; 8]> =
@@ -438,7 +442,7 @@ pub(crate) fn scroll_by(
 
 #[must_use]
 pub(crate) fn scroll_state(app: &App, handle: &ScrollHandle) -> Option<ScrollState> {
-    let target = app.windows.get(&handle.window())?;
+    let target = app.window_set.windows.get(&handle.window())?;
     let node = handle.node();
     let slot = target.tree().scroll_slot(node)?;
     Some(ScrollState {
@@ -452,7 +456,7 @@ pub(crate) fn scroll_state(app: &App, handle: &ScrollHandle) -> Option<ScrollSta
 pub(crate) fn clear_scroll(app: &mut App, handle: &ScrollHandle) -> Result<(), EngineError> {
     let window = handle.window();
     let node = handle.node();
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return Ok(());
     };
     if target.tree().get(node).is_err() {
@@ -600,6 +604,7 @@ mod tests {
         let start = offset(&app, &handle);
         let momentum = app
             .app()
+            .animation_state
             .scroll_momenta
             .iter()
             .find(|momentum| momentum.window() == app.window_id())

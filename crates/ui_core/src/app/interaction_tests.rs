@@ -2227,7 +2227,7 @@ fn ime_enabled_is_per_window_and_cleared_with_the_window() {
     app.set_ime_enabled(other, false);
     assert!(app.close_window(other));
     assert!(
-        !app.ime_disabled.contains(&other),
+        !app.input_state.ime_disabled.contains(&other),
         "关窗必须清掉 IME 旁表，否则 create/close 循环无界增长"
     );
     let third = app.create_window(WindowOptions::default());

@@ -11,6 +11,60 @@ use crate::{
     window::WindowId,
 };
 
+pub(crate) struct TextRuntime {
+    pub text: crate::text::context::TextContext,
+    pub raster: crate::text::raster::GlyphRasterizer,
+    pub text_cache: crate::text::cache::TextCache,
+    pub text_budget_frames: u8,
+    pub glyph_atlas: crate::text::atlas::GlyphAtlasPages,
+    pub atlas_fanout: usize,
+    pub atlas_epoch_seen: u32,
+    pub color_atlas_epoch_seen: u32,
+    pub glyph_pages: Vec<Vec<u8>>,
+    pub color_glyph_pages: Vec<Vec<u8>>,
+    pub text_dirty_scratch: Vec<crate::node::id::NodeId>,
+    pub text_layout_scratch: Vec<crate::node::id::NodeId>,
+    pub dpi_epochs: ahash::HashMap<WindowId, u32>,
+    pub image_dpi_epochs: ahash::HashMap<WindowId, u32>,
+    pub image_array_established: Option<crate::render::AtlasArraySpec>,
+    pub image_growth_deferrals: u32,
+    pub packed: Vec<u8>,
+    #[cfg(feature = "perf-probe")]
+    pub atlas_epoch_bumps_seen: u32,
+}
+
+impl TextRuntime {
+    pub(crate) fn new() -> Self {
+        Self {
+            text: crate::text::context::TextContext::new(),
+            raster: crate::text::raster::GlyphRasterizer::new(),
+            text_cache: crate::text::cache::TextCache::new(),
+            text_budget_frames: crate::text::atlas::RasterBudget::DPR_SWITCH_FRAMES as u8,
+            glyph_atlas: crate::text::atlas::GlyphAtlasPages::new(),
+            atlas_fanout: 0,
+            atlas_epoch_seen: 0,
+            color_atlas_epoch_seen: 0,
+            glyph_pages: Vec::new(),
+            color_glyph_pages: Vec::new(),
+            text_dirty_scratch: Vec::new(),
+            text_layout_scratch: Vec::new(),
+            dpi_epochs: ahash::HashMap::default(),
+            image_dpi_epochs: ahash::HashMap::default(),
+            image_array_established: None,
+            image_growth_deferrals: 0,
+            packed: Vec::new(),
+            #[cfg(feature = "perf-probe")]
+            atlas_epoch_bumps_seen: 0,
+        }
+    }
+}
+
+impl Default for TextRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub(crate) fn upload_atlas_pages(app: &mut App) {
     app.upload_glyph_page();
     app.upload_color_glyph_page();
@@ -27,25 +81,25 @@ pub(crate) fn upload_color_glyph_page(app: &mut App) {
 
 fn atlas_page_count(app: &App, kind: crate::paint::atlas::AtlasKind) -> u16 {
     if kind == crate::paint::atlas::AtlasKind::ColorGlyph {
-        app.glyph_atlas.color_page_count()
+        app.text_runtime.glyph_atlas.color_page_count()
     } else {
-        app.glyph_atlas.page_count()
+        app.text_runtime.glyph_atlas.page_count()
     }
 }
 
 fn atlas_page_extent(app: &App, kind: crate::paint::atlas::AtlasKind) -> u32 {
     if kind == crate::paint::atlas::AtlasKind::ColorGlyph {
-        app.glyph_atlas.color_page_extent()
+        app.text_runtime.glyph_atlas.color_page_extent()
     } else {
-        app.glyph_atlas.page_extent()
+        app.text_runtime.glyph_atlas.page_extent()
     }
 }
 
 fn reset_glyph_buffers(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
     if kind == crate::paint::atlas::AtlasKind::ColorGlyph {
-        app.color_glyph_pages.clear();
+        app.text_runtime.color_glyph_pages.clear();
     } else {
-        app.glyph_pages.clear();
+        app.text_runtime.glyph_pages.clear();
     }
 }
 
@@ -56,10 +110,11 @@ fn upload_glyph_atlas(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
     };
 
     let layers = atlas_page_count(app, kind);
-    let has_records = kind != AtlasKind::ColorGlyph || app.glyph_atlas.has_color_records();
+    let has_records =
+        kind != AtlasKind::ColorGlyph || app.text_runtime.glyph_atlas.has_color_records();
     if layers == 0 || !has_records {
         reset_glyph_buffers(app, kind);
-        for window in app.windows.values_mut() {
+        for window in app.window_set.windows.values_mut() {
             window.clear_all_atlas_rects(kind);
             window.mark_atlas_page_stale(kind);
         }
@@ -75,13 +130,18 @@ fn upload_glyph_atlas(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
     let full_rects = crate::render::DirtyRects::full();
 
     let App {
+        window_set,
+        text_runtime,
+        ..
+    } = app;
+    let windows = &mut window_set.windows;
+    let TextRuntime {
         glyph_atlas,
         glyph_pages,
         color_glyph_pages,
-        windows,
         packed,
         ..
-    } = app;
+    } = text_runtime;
     let buffers = if kind == AtlasKind::ColorGlyph {
         color_glyph_pages
     } else {
@@ -217,7 +277,7 @@ pub(crate) fn upload_image_page(app: &mut App) {
 
     let page_count = app.resources.page_count();
     if page_count == 0 {
-        for window in app.windows.values_mut() {
+        for window in app.window_set.windows.values_mut() {
             if window.has_renderer() {
                 window.set_image_drawable_layers(0);
             }
@@ -242,12 +302,13 @@ pub(crate) fn upload_image_page(app: &mut App) {
     let has_rects = dirty.iter().any(|rects| !rects.is_empty());
     let full_rects = crate::render::DirtyRects::full();
 
-    let established = app.image_array_established;
+    let established = app.text_runtime.image_array_established;
     let bootstrap = established.is_none();
     let needs_growth =
         established.is_none_or(|spec| spec.page != target.page || spec.layers < target.layers);
     if needs_growth {
         let blocked: Vec<crate::window::WindowId> = app
+            .window_set
             .windows
             .iter()
             .filter(|(_, window)| {
@@ -258,10 +319,11 @@ pub(crate) fn upload_image_page(app: &mut App) {
             .map(|(id, _)| *id)
             .collect();
         if !blocked.is_empty() {
-            app.image_growth_deferrals = app.image_growth_deferrals.saturating_add(1);
-            let degraded = app.image_growth_deferrals >= IMAGE_GROWTH_DEFER_LIMIT;
+            app.text_runtime.image_growth_deferrals =
+                app.text_runtime.image_growth_deferrals.saturating_add(1);
+            let degraded = app.text_runtime.image_growth_deferrals >= IMAGE_GROWTH_DEFER_LIMIT;
             if !degraded {
-                for window in app.windows.values_mut() {
+                for window in app.window_set.windows.values_mut() {
                     if !window.has_renderer() {
                         continue;
                     }
@@ -276,14 +338,14 @@ pub(crate) fn upload_image_page(app: &mut App) {
                     window.set_image_drawable_layers(drawable);
                 }
                 for id in blocked {
-                    if let Some(window) = app.windows.get_mut(&id) {
+                    if let Some(window) = app.window_set.windows.get_mut(&id) {
                         window.request_full_repaint();
                     }
                 }
                 app.dispatcher.wake();
                 return;
             }
-            for window in app.windows.values_mut() {
+            for window in app.window_set.windows.values_mut() {
                 if (bootstrap || window.atlas_participating())
                     && !window.atlas_idle(AtlasKind::Image)
                 {
@@ -295,8 +357,11 @@ pub(crate) fn upload_image_page(app: &mut App) {
         let mut advanced = false;
         {
             let App {
-                resources, windows, ..
+                resources,
+                window_set,
+                ..
             } = app;
+            let windows = &mut window_set.windows;
             for window in windows.values_mut() {
                 if !window.has_renderer() {
                     continue;
@@ -343,8 +408,8 @@ pub(crate) fn upload_image_page(app: &mut App) {
             }
         }
         if advanced {
-            app.image_array_established = Some(target);
-            app.image_growth_deferrals = 0;
+            app.text_runtime.image_array_established = Some(target);
+            app.text_runtime.image_growth_deferrals = 0;
         }
         return;
     }
@@ -352,10 +417,12 @@ pub(crate) fn upload_image_page(app: &mut App) {
     {
         let App {
             resources,
-            windows,
-            packed,
+            window_set,
+            text_runtime,
             ..
         } = app;
+        let windows = &mut window_set.windows;
+        let packed = &mut text_runtime.packed;
         for window in windows.values_mut() {
             if !window.has_renderer() {
                 continue;
@@ -492,19 +559,23 @@ pub(crate) fn upload_image_page(app: &mut App) {
 
 #[cfg(test)]
 pub(crate) fn glyph_page_pixels(app: &App) -> ((u32, u32), Vec<u8>) {
-    let page = app.glyph_atlas.page_extent();
+    let page = app.text_runtime.glyph_atlas.page_extent();
     let mut pixels = vec![0u8; (page as usize) * (page as usize)];
-    app.glyph_atlas.write_page(0, &mut pixels, page);
+    app.text_runtime
+        .glyph_atlas
+        .write_page(0, &mut pixels, page);
     ((page, page), pixels)
 }
 
 #[cfg(feature = "test-support")]
 pub(crate) fn glyph_page_pixels_all(app: &App) -> Vec<((u32, u32), Vec<u8>)> {
-    let extent = app.glyph_atlas.page_extent();
-    (0..app.glyph_atlas.page_count())
+    let extent = app.text_runtime.glyph_atlas.page_extent();
+    (0..app.text_runtime.glyph_atlas.page_count())
         .map(|layer| {
             let mut pixels = vec![0u8; (extent as usize) * (extent as usize)];
-            app.glyph_atlas.write_page(layer, &mut pixels, extent);
+            app.text_runtime
+                .glyph_atlas
+                .write_page(layer, &mut pixels, extent);
             ((extent, extent), pixels)
         })
         .collect()
@@ -512,25 +583,31 @@ pub(crate) fn glyph_page_pixels_all(app: &App) -> Vec<((u32, u32), Vec<u8>)> {
 
 #[cfg(test)]
 pub(crate) fn color_glyph_page_pixels(app: &App) -> Option<((u32, u32), Vec<u8>)> {
-    if app.glyph_atlas.color_page_count() == 0 || !app.glyph_atlas.has_color_records() {
+    if app.text_runtime.glyph_atlas.color_page_count() == 0
+        || !app.text_runtime.glyph_atlas.has_color_records()
+    {
         return None;
     }
-    let page = app.glyph_atlas.color_page_extent();
+    let page = app.text_runtime.glyph_atlas.color_page_extent();
     let mut pixels = vec![0u8; (page as usize) * (page as usize) * 4];
-    app.glyph_atlas.write_color_page(0, &mut pixels, page);
+    app.text_runtime
+        .glyph_atlas
+        .write_color_page(0, &mut pixels, page);
     Some(((page, page), pixels))
 }
 
 #[cfg(feature = "test-support")]
 pub(crate) fn color_glyph_page_pixels_all(app: &App) -> Vec<((u32, u32), Vec<u8>)> {
-    if !app.glyph_atlas.has_color_records() {
+    if !app.text_runtime.glyph_atlas.has_color_records() {
         return Vec::new();
     }
-    let extent = app.glyph_atlas.color_page_extent();
-    (0..app.glyph_atlas.color_page_count())
+    let extent = app.text_runtime.glyph_atlas.color_page_extent();
+    (0..app.text_runtime.glyph_atlas.color_page_count())
         .map(|layer| {
             let mut pixels = vec![0u8; (extent as usize) * (extent as usize) * 4];
-            app.glyph_atlas.write_color_page(layer, &mut pixels, extent);
+            app.text_runtime
+                .glyph_atlas
+                .write_color_page(layer, &mut pixels, extent);
             ((extent, extent), pixels)
         })
         .collect()
@@ -548,14 +625,19 @@ pub(crate) fn refresh_text(
     window: WindowId,
 ) -> Option<Result<TextPassReport, EngineError>> {
     let App {
+        window_set,
+        text_runtime,
+        ..
+    } = app;
+    let windows = &mut window_set.windows;
+    let TextRuntime {
         text,
         raster,
         text_dirty_scratch,
-        windows,
         dpi_epochs,
         text_budget_frames,
         ..
-    } = app;
+    } = text_runtime;
     let window_id = window;
     let dpi_epoch = windows.get(&window_id)?.dpi_epoch();
     if dpi_epochs.get(&window_id).copied().unwrap_or(0) != dpi_epoch {
@@ -665,7 +747,7 @@ pub(crate) fn refresh_text(
 }
 
 fn pending_dirty_rect_count(app: &App) -> usize {
-    app.glyph_atlas.dirty_span_count()
+    app.text_runtime.glyph_atlas.dirty_span_count()
 }
 
 fn glyph_pages(
@@ -706,15 +788,20 @@ pub(crate) fn layout_text(
     window: WindowId,
 ) -> Option<Result<TextLayoutReport, EngineError>> {
     let App {
+        window_set,
+        text_runtime,
+        ..
+    } = app;
+    let windows = &mut window_set.windows;
+    let TextRuntime {
         text,
         raster,
         text_cache,
         glyph_atlas,
-        windows,
         text_layout_scratch,
         text_budget_frames,
         ..
-    } = app;
+    } = text_runtime;
     let window_id = window;
     let scale = windows.get(&window_id)?.scale();
     let mut report = TextLayoutReport::default();
@@ -1061,44 +1148,48 @@ pub(crate) const MAX_LAYOUT_TEXT_PASSES: usize = 4;
 
 #[must_use]
 pub(crate) fn font_stack(app: &App) -> &FontStack {
-    app.text.font_stack()
+    app.text_runtime.text.font_stack()
 }
 
 #[must_use]
 pub(crate) fn font_stack_version(app: &App) -> u32 {
-    app.text.font_stack_version()
+    app.text_runtime.text.font_stack_version()
 }
 
 pub(crate) fn set_digit_fast_path(app: &mut App, enabled: bool) {
-    app.text.set_digit_fast_path(enabled);
+    app.text_runtime.text.set_digit_fast_path(enabled);
 }
 
 #[must_use]
 pub(crate) fn digit_fast_path_enabled(app: &App) -> bool {
-    app.text.digit_fast_path_enabled()
+    app.text_runtime.text.digit_fast_path_enabled()
 }
 
 #[must_use]
 pub(crate) fn text_diagnostics(app: &App) -> &[TextDiagnostic] {
-    app.text.diagnostics()
+    app.text_runtime.text.diagnostics()
 }
 
 pub(crate) fn font_stack_status(app: &mut App) -> FontStackStatus {
-    app.text.font_stack_status()
+    app.text_runtime.text.font_stack_status()
 }
 
 pub(crate) fn set_font_stack(app: &mut App, stack: FontStack) -> u32 {
-    let version = app.text.set_font_stack(stack);
-    app.glyph_atlas.clear();
-    app.raster.set_font_epoch(app.text.font_epoch());
+    let version = app.text_runtime.text.set_font_stack(stack);
+    app.text_runtime.glyph_atlas.clear();
+    app.text_runtime
+        .raster
+        .set_font_epoch(app.text_runtime.text.font_epoch());
     app.invalidate_all_text();
     version
 }
 
 pub(crate) fn reload_system_fonts(app: &mut App) -> u32 {
-    let version = app.text.reload_system_fonts();
-    app.glyph_atlas.clear();
-    app.raster.set_font_epoch(app.text.font_epoch());
+    let version = app.text_runtime.text.reload_system_fonts();
+    app.text_runtime.glyph_atlas.clear();
+    app.text_runtime
+        .raster
+        .set_font_epoch(app.text_runtime.text.font_epoch());
     app.invalidate_all_text();
     version
 }
@@ -1111,15 +1202,17 @@ fn note_resubmitted_chunks(window: &mut crate::window::Window, count: usize) {
 }
 
 pub(crate) fn repaint_text_if_atlas_changed(app: &mut App) {
-    let atlas_epoch = app.glyph_atlas.atlas_epoch();
-    let color_atlas_epoch = app.glyph_atlas.color_atlas_epoch();
-    if atlas_epoch == app.atlas_epoch_seen && color_atlas_epoch == app.color_atlas_epoch_seen {
+    let atlas_epoch = app.text_runtime.glyph_atlas.atlas_epoch();
+    let color_atlas_epoch = app.text_runtime.glyph_atlas.color_atlas_epoch();
+    if atlas_epoch == app.text_runtime.atlas_epoch_seen
+        && color_atlas_epoch == app.text_runtime.color_atlas_epoch_seen
+    {
         return;
     }
-    app.atlas_epoch_seen = atlas_epoch;
-    app.color_atlas_epoch_seen = color_atlas_epoch;
+    app.text_runtime.atlas_epoch_seen = atlas_epoch;
+    app.text_runtime.color_atlas_epoch_seen = color_atlas_epoch;
     let mut fanout = 0usize;
-    for window in app.windows.values_mut() {
+    for window in app.window_set.windows.values_mut() {
         let resubmitted = {
             let tree = window.tree_mut();
             let resubmitted = tree.invalidate_text_generations();
@@ -1129,19 +1222,20 @@ pub(crate) fn repaint_text_if_atlas_changed(app: &mut App) {
         fanout += resubmitted;
         note_resubmitted_chunks(window, resubmitted);
     }
-    app.atlas_fanout = fanout;
+    app.text_runtime.atlas_fanout = fanout;
     if fanout > 0 {
-        app.text_budget_frames = crate::text::atlas::RasterBudget::DPR_SWITCH_FRAMES as u8;
+        app.text_runtime.text_budget_frames =
+            crate::text::atlas::RasterBudget::DPR_SWITCH_FRAMES as u8;
     }
     #[cfg(any(test, feature = "perf-probe"))]
-    app.glyph_atlas.note_fanout(fanout);
+    app.text_runtime.glyph_atlas.note_fanout(fanout);
 }
 
 pub(crate) fn invalidate_all_text(app: &mut App) {
-    app.text_cache.clear();
-    let ids: SmallVec<[WindowId; 4]> = app.windows.keys().copied().collect();
+    app.text_runtime.text_cache.clear();
+    let ids: SmallVec<[WindowId; 4]> = app.window_set.windows.keys().copied().collect();
     for id in ids {
-        let Some(window) = app.windows.get_mut(&id) else {
+        let Some(window) = app.window_set.windows.get_mut(&id) else {
             continue;
         };
         let tree = window.tree_mut();
@@ -1322,11 +1416,11 @@ mod tests {
         frame_text(&mut app, first);
         app.upload_atlas_pages();
         let spec = AtlasArraySpec {
-            page: app.glyph_atlas.color_page_extent(),
+            page: app.text_runtime.glyph_atlas.color_page_extent(),
             layers: 1,
         };
         assert!(
-            app.glyph_atlas.color_page_count() > 0,
+            app.text_runtime.glyph_atlas.color_page_count() > 0,
             "前置：彩色字形页已建立"
         );
         for target in [first, second] {
@@ -1348,8 +1442,8 @@ mod tests {
             app.color_glyph_page_pixels().is_none(),
             "单色文本不得分配/上传彩色字形页（零额外 CPU/GPU 常驻）"
         );
-        assert_eq!(app.glyph_atlas.color_page_count(), 0);
-        assert!(!app.glyph_atlas.has_color_records());
+        assert_eq!(app.text_runtime.glyph_atlas.color_page_count(), 0);
+        assert!(!app.text_runtime.glyph_atlas.has_color_records());
     }
 
     #[test]
@@ -1501,16 +1595,16 @@ mod tests {
             ],
             "只有 emoji 进彩色图集，拉丁字形仍走 R8 图集"
         );
-        let generation = app.glyph_atlas.atlas_epoch();
-        let color_generation = app.glyph_atlas.color_atlas_epoch();
+        let generation = app.text_runtime.glyph_atlas.atlas_epoch();
+        let color_generation = app.text_runtime.glyph_atlas.color_atlas_epoch();
         let _ = app.frame(window).expect("窗口存在").expect("帧");
         assert_eq!(
-            app.glyph_atlas.atlas_epoch(),
+            app.text_runtime.glyph_atlas.atlas_epoch(),
             generation,
             "单色图集不得因 emoji 换代"
         );
         assert_eq!(
-            app.glyph_atlas.color_atlas_epoch(),
+            app.text_runtime.glyph_atlas.color_atlas_epoch(),
             color_generation,
             "彩色图集未增长/清空时代际不变"
         );
@@ -1617,7 +1711,7 @@ mod tests {
         );
 
         app.force_glyph_atlas_extents_for_test(512, 512, crate::paint::atlas::MAX_GLYPH_PAGES);
-        app.glyph_atlas.clear();
+        app.text_runtime.glyph_atlas.clear();
         let retried = app
             .layout_text(window)
             .expect("窗口存在")
@@ -1642,7 +1736,10 @@ mod tests {
             text.chars().count(),
             "重试后必须把少画的字形全部补上（重排轮数上限 {MAX_LAYOUT_TEXT_PASSES}）"
         );
-        assert_eq!(line.atlas_generation, app.glyph_atlas.atlas_epoch());
+        assert_eq!(
+            line.atlas_generation,
+            app.text_runtime.glyph_atlas.atlas_epoch()
+        );
     }
 
     #[test]
@@ -1656,7 +1753,7 @@ mod tests {
             .text_line(node)
             .expect("行快照")
             .atlas_generation;
-        assert_eq!(old_generation, app.glyph_atlas.atlas_epoch());
+        assert_eq!(old_generation, app.text_runtime.glyph_atlas.atlas_epoch());
 
         assert!(app.grow_glyph_atlas_for_test(), "512² → 1024² 必须成功");
         app.repaint_text_if_atlas_changed();
@@ -1682,7 +1779,7 @@ mod tests {
             .expect("行快照");
         assert_eq!(
             line.atlas_generation,
-            app.glyph_atlas.atlas_epoch(),
+            app.text_runtime.glyph_atlas.atlas_epoch(),
             "重光栅必须使用当前图集代际"
         );
         assert_ne!(line.atlas_generation, old_generation, "换代后必须换新代际");
@@ -1704,17 +1801,19 @@ mod tests {
         }
         let _ = frame_text(&mut app, window);
         assert_eq!(
-            app.glyph_atlas.page_count(),
+            app.text_runtime.glyph_atlas.page_count(),
             u16::try_from(sizes.len()).expect("页数"),
             "8 个 ppem 必须各占一页"
         );
         let page_zero_epoch = app
+            .text_runtime
             .glyph_atlas
             .page_epoch_of(AtlasKind::Glyph, 0)
             .expect("page 0");
         let other_epochs: Vec<u32> = (1..sizes.len())
             .map(|page| {
-                app.glyph_atlas
+                app.text_runtime
+                    .glyph_atlas
                     .page_epoch_of(AtlasKind::Glyph, u16::try_from(page).expect("page"))
                     .expect("page epoch")
             })
@@ -1725,7 +1824,9 @@ mod tests {
             "页淘汰必须成功"
         );
         assert_ne!(
-            app.glyph_atlas.page_epoch_of(AtlasKind::Glyph, 0),
+            app.text_runtime
+                .glyph_atlas
+                .page_epoch_of(AtlasKind::Glyph, 0),
             Some(page_zero_epoch),
             "被淘汰页必须换代"
         );
@@ -1746,7 +1847,9 @@ mod tests {
         for (offset, epoch) in other_epochs.into_iter().enumerate() {
             let page = u16::try_from(offset + 1).expect("page");
             assert_eq!(
-                app.glyph_atlas.page_epoch_of(AtlasKind::Glyph, page),
+                app.text_runtime
+                    .glyph_atlas
+                    .page_epoch_of(AtlasKind::Glyph, page),
                 Some(epoch),
                 "未淘汰页的 epoch 不得变化"
             );
@@ -1773,16 +1876,16 @@ mod tests {
         }
         let _ = frame_text(&mut app, window);
         assert!(
-            app.glyph_atlas.color_page_count() >= 1,
+            app.text_runtime.glyph_atlas.color_page_count() >= 1,
             "前置：彩色页必须已建立"
         );
-        let mono_epoch = app.glyph_atlas.atlas_epoch();
+        let mono_epoch = app.text_runtime.glyph_atlas.atlas_epoch();
         assert!(
             app.evict_glyph_atlas_page_for_probe(AtlasKind::ColorGlyph, 0),
             "彩色页淘汰必须成功"
         );
         assert_eq!(
-            app.glyph_atlas.atlas_epoch(),
+            app.text_runtime.glyph_atlas.atlas_epoch(),
             mono_epoch,
             "彩色页淘汰不得 bump 单色图集 epoch"
         );
@@ -1844,7 +1947,7 @@ mod tests {
             .expect("窗口存在")
             .tree()
             .text_content_width(node);
-        let current = app.glyph_atlas.atlas_epoch();
+        let current = app.text_runtime.glyph_atlas.atlas_epoch();
         let stale = {
             let mut line = app
                 .window(window)
@@ -1891,7 +1994,7 @@ mod tests {
             .expect("行快照");
         assert_eq!(
             line.atlas_generation,
-            app.glyph_atlas.atlas_epoch(),
+            app.text_runtime.glyph_atlas.atlas_epoch(),
             "下一帧必须用当前图集代际重光栅"
         );
         assert!(
@@ -2063,7 +2166,7 @@ mod tests {
         let (_rt, mut app, window, node) = text_app("hello color", Some(200.0));
         let first = frame_text(&mut app, window);
         assert_eq!(first.laid, 1, "首帧必须布局（report: {first:?}）");
-        let shaped_before = app.text.shape_count();
+        let shaped_before = app.text_runtime.text.shape_count();
         let layout_before = std::sync::Arc::clone(
             &app.window(window)
                 .expect("窗口存在")
@@ -2100,7 +2203,7 @@ mod tests {
             "颜色只重 emit，不得重排/重光栅（report: {report:?}）"
         );
         assert_eq!(
-            app.text.shape_count(),
+            app.text_runtime.text.shape_count(),
             shaped_before,
             "颜色不得进入形状缓存键"
         );
@@ -2125,7 +2228,7 @@ mod tests {
         let (_rt, mut app, window, first) = text_app("width change", Some(200.0));
         let initial = frame_text(&mut app, window);
         assert_eq!(initial.laid, 1);
-        let shaped_before = app.text.shape_count();
+        let shaped_before = app.text_runtime.text.shape_count();
         let second = {
             let w = app.window_mut(window).expect("窗口存在");
             let root = w.tree().root();
@@ -2137,7 +2240,7 @@ mod tests {
         let report = frame_text(&mut app, window);
         assert_eq!(report.laid, 1, "新宽度必须重排一次（report: {report:?}）");
         assert_eq!(
-            app.text.shape_count(),
+            app.text_runtime.text.shape_count(),
             shaped_before,
             "宽度变化必须命中形状缓存"
         );
@@ -2163,7 +2266,7 @@ mod tests {
     fn an_atlas_epoch_change_reemits_without_reshape() {
         let (_rt, mut app, window, node) = text_app("epoch only", Some(200.0));
         let _ = frame_text(&mut app, window);
-        let shaped_before = app.text.shape_count();
+        let shaped_before = app.text_runtime.text.shape_count();
         assert!(app.grow_glyph_atlas_for_test(), "单色页扩容必须成功");
         app.repaint_text_if_atlas_changed();
         let report = app
@@ -2172,7 +2275,7 @@ mod tests {
             .expect("换代重排不报错");
         assert_eq!(report.laid, 1, "换代后必须重发射（report: {report:?}）");
         assert_eq!(
-            app.text.shape_count(),
+            app.text_runtime.text.shape_count(),
             shaped_before,
             "图集换代不得重跑整形"
         );
@@ -2180,7 +2283,7 @@ mod tests {
         let slot = tree.text_slot(node).expect("文本槽");
         assert_eq!(
             slot.generation(),
-            app.glyph_atlas.atlas_epoch(),
+            app.text_runtime.glyph_atlas.atlas_epoch(),
             "重发射必须使用当前图集代际"
         );
     }
@@ -2190,7 +2293,7 @@ mod tests {
     fn steady_raster_budget_defers_glyphs_and_never_caches_placeholders() {
         let text = "0123456789".repeat(10);
         let (_rt, mut app, window, node) = text_app(&text, Some(2000.0));
-        app.text_budget_frames = 0;
+        app.text_runtime.text_budget_frames = 0;
         let first = frame_text(&mut app, window);
         assert!(
             first.deferred_glyphs > 0,
@@ -2202,9 +2305,13 @@ mod tests {
             assert!(slot.raster_pending(), "延后帧必须带「待补齐」标记");
             assert_eq!(tree.text_layout_dirty_len(), 1, "延后节点必须重新入队");
         }
-        assert_eq!(app.text_cache.glyph_len(), 0, "带占位的行不得进入字形缓存");
+        assert_eq!(
+            app.text_runtime.text_cache.glyph_len(),
+            0,
+            "带占位的行不得进入字形缓存"
+        );
         let mut frames = 1usize;
-        while app.text_cache.glyph_len() == 0 {
+        while app.text_runtime.text_cache.glyph_len() == 0 {
             let _ = app
                 .layout_text(window)
                 .expect("窗口存在")
@@ -2273,32 +2380,35 @@ mod tests {
             .len();
         assert_eq!(text_nodes, 32 * 32, "前置：1024 个文本节点");
         let _ = app.frame(window).expect("窗口存在").expect("稳定帧");
-        assert_eq!(app.atlas_fanout, 0, "没有换代时不得扇出");
+        assert_eq!(app.text_runtime.atlas_fanout, 0, "没有换代时不得扇出");
 
-        let bumps = app.glyph_atlas.epoch_bumps();
+        let bumps = app.text_runtime.glyph_atlas.epoch_bumps();
         assert!(
-            app.glyph_atlas.force_rebuild(AtlasKind::Glyph),
+            app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph),
             "强制重建必须成功"
         );
         assert_eq!(
-            app.glyph_atlas.epoch_bumps(),
+            app.text_runtime.glyph_atlas.epoch_bumps(),
             bumps + 1,
             "重建只允许一次换代"
         );
         let _ = app.frame(window).expect("窗口存在").expect("换代帧");
         assert_eq!(
-            app.atlas_fanout, text_nodes,
+            app.text_runtime.atlas_fanout, text_nodes,
             "一次换代必须把全部文本节点标记一次（9k 非文本不进扇出）"
         );
 
         let _ = app.frame(window).expect("窗口存在").expect("换代后第一帧");
-        assert_eq!(app.atlas_fanout, 0, "同一帧只扇出一次，后续帧必须归零");
+        assert_eq!(
+            app.text_runtime.atlas_fanout, 0,
+            "同一帧只扇出一次，后续帧必须归零"
+        );
         let tree = app.window(window).expect("窗口存在").tree();
         for node in tree.text_nodes() {
             let line = tree.text_line(*node).expect("换代后必须重发射文本行");
             assert_eq!(
                 line.atlas_generation,
-                app.glyph_atlas.atlas_epoch(),
+                app.text_runtime.glyph_atlas.atlas_epoch(),
                 "扇出后重新发射的行必须带当前 App 级 epoch"
             );
             assert!(
@@ -2340,11 +2450,14 @@ mod tests {
         let glyphs = identity.len();
 
         assert!(
-            app.glyph_atlas.force_rebuild(AtlasKind::Glyph),
+            app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph),
             "强制重建必须成功"
         );
         app.repaint_text_if_atlas_changed();
-        assert_eq!(app.atlas_fanout, text_nodes, "换代仍必须扇出全部文本节点");
+        assert_eq!(
+            app.text_runtime.atlas_fanout, text_nodes,
+            "换代仍必须扇出全部文本节点"
+        );
 
         let report = app
             .layout_text(window)
@@ -2364,7 +2477,7 @@ mod tests {
             "复用必须覆盖全部字形（report: {report:?}）"
         );
 
-        let epoch = app.glyph_atlas.atlas_epoch();
+        let epoch = app.text_runtime.glyph_atlas.atlas_epoch();
         let tree = app.window(window).expect("窗口存在").tree();
         for node in tree.text_nodes() {
             let line = tree.text_line(*node).expect("复用行必须可发射");
@@ -2487,7 +2600,7 @@ mod tests {
         );
 
         assert!(
-            app.glyph_atlas.force_rebuild(AtlasKind::Glyph),
+            app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph),
             "强制重建必须成功"
         );
         app.upload_atlas_pages();
@@ -2511,13 +2624,16 @@ mod tests {
         assert_eq!(text_nodes, 64, "前置：64 个文本节点");
         let identity = glyph_quad_identity(&app, window);
         let page_epoch = app
+            .text_runtime
             .glyph_atlas
             .page_epoch_of(AtlasKind::Glyph, 0)
             .expect("page 0");
 
         assert!(app.grow_glyph_atlas_for_test(), "页扩容必须成功");
         assert_ne!(
-            app.glyph_atlas.page_epoch_of(AtlasKind::Glyph, 0),
+            app.text_runtime
+                .glyph_atlas
+                .page_epoch_of(AtlasKind::Glyph, 0),
             Some(page_epoch),
             "扩容会重建页 ⇒ 页 epoch 必须变化"
         );
@@ -2560,7 +2676,7 @@ mod tests {
         assert_eq!(nodes.len(), 4, "前置：4 个文本节点");
 
         assert!(
-            app.glyph_atlas.force_rebuild(AtlasKind::Glyph),
+            app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph),
             "强制重建必须成功"
         );
         app.repaint_text_if_atlas_changed();
@@ -2592,8 +2708,8 @@ mod tests {
     fn opening_a_page_for_a_new_ppem_never_bumps_the_atlas_epoch() {
         let (_rt, mut app, window, node) = text_app("row 1 item", Some(200.0));
         let _ = app.frame(window).expect("窗口存在").expect("首帧");
-        let epoch = app.glyph_atlas.atlas_epoch();
-        let color_epoch = app.glyph_atlas.color_atlas_epoch();
+        let epoch = app.text_runtime.glyph_atlas.atlas_epoch();
+        let color_epoch = app.text_runtime.glyph_atlas.color_atlas_epoch();
 
         let one_five = crate::math::DevicePixelRatio::new(1.5).expect("dpr");
         app.window_mut(window)
@@ -2603,12 +2719,18 @@ mod tests {
         let _ = app.frame(window).expect("窗口存在").expect("DPR 补齐帧");
 
         assert_eq!(
-            app.glyph_atlas.atlas_epoch(),
+            app.text_runtime.glyph_atlas.atlas_epoch(),
             epoch,
             "拖窗到不同 DPI 只 bump 窗口 dpi_epoch，不得 bump App 级图集 epoch"
         );
-        assert_eq!(app.glyph_atlas.color_atlas_epoch(), color_epoch);
-        assert_eq!(app.atlas_fanout, 0, "DPR 变化不得触发文本节点扇出");
+        assert_eq!(
+            app.text_runtime.glyph_atlas.color_atlas_epoch(),
+            color_epoch
+        );
+        assert_eq!(
+            app.text_runtime.atlas_fanout, 0,
+            "DPR 变化不得触发文本节点扇出"
+        );
         let window_state = app.window(window).expect("窗口存在");
         let tree = window_state.tree();
         let slot = tree.text_slot(node).expect("文本槽");
@@ -2620,7 +2742,7 @@ mod tests {
         let line = tree.text_line(node).expect("文本行");
         assert_eq!(
             line.atlas_generation,
-            app.glyph_atlas.atlas_epoch(),
+            app.text_runtime.glyph_atlas.atlas_epoch(),
             "DPR 变化后重发射的行仍带当前 atlas epoch"
         );
         assert!(
@@ -2633,16 +2755,16 @@ mod tests {
     fn a_font_stack_change_bumps_the_epoch_and_fans_out_in_one_frame() {
         let (_rt, mut app, window, _node) = text_app("row 1 item", Some(200.0));
         let _ = app.frame(window).expect("窗口存在").expect("首帧");
-        let epoch = app.glyph_atlas.atlas_epoch();
+        let epoch = app.text_runtime.glyph_atlas.atlas_epoch();
         app.set_font_stack(crate::text::FontStack::new(["Segoe UI"]));
         assert!(
-            app.glyph_atlas.atlas_epoch() > epoch,
+            app.text_runtime.glyph_atlas.atlas_epoch() > epoch,
             "字体栈变化必须换代（清空页表）"
         );
         let _ = app.frame(window).expect("窗口存在").expect("换代帧");
-        assert_eq!(app.atlas_fanout, 1, "单文本节点换代扇出一次");
+        assert_eq!(app.text_runtime.atlas_fanout, 1, "单文本节点换代扇出一次");
         let _ = app.frame(window).expect("窗口存在").expect("稳定帧");
-        assert_eq!(app.atlas_fanout, 0);
+        assert_eq!(app.text_runtime.atlas_fanout, 0);
     }
 
     fn per_text_node_bytes(app: &App, window: WindowId) -> f64 {
@@ -2699,13 +2821,13 @@ mod tests {
             .enable_offscreen_renderer()
             .expect("offscreen renderer");
         mount_text_grid_for_atlas(&mut app, window, 4, 8);
-        app.text_budget_frames = 5;
+        app.text_runtime.text_budget_frames = 5;
         let _ = app.frame(window).expect("窗口存在").expect("帧");
 
-        let pages = app.glyph_atlas.page_count();
+        let pages = app.text_runtime.glyph_atlas.page_count();
         assert!(pages >= 2, "前置：多页图集必须按需开页（pages={pages}）");
         let target = AtlasArraySpec {
-            page: app.glyph_atlas.page_extent(),
+            page: app.text_runtime.glyph_atlas.page_extent(),
             layers: u32::from(pages),
         };
         let window_state = app.window(window).expect("窗口存在");

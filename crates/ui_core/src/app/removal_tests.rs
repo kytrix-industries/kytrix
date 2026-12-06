@@ -98,7 +98,7 @@ fn timer_count(app: &App) -> usize {
 }
 
 fn animation_count(app: &App) -> usize {
-    app.animations.len()
+    app.animation_state.animations.len()
 }
 
 fn settle(app: &mut App, window: WindowId) {
@@ -243,6 +243,7 @@ fn removing_a_subtree_cleans_bindings_timers_and_animations_with_counts() {
     assert_eq!(timer_count(&app), 1, "只取消子树 scope 的定时器");
     assert_eq!(animation_count(&app), 2);
     let shared_slot = app
+        .animation_state
         .animations
         .iter()
         .find(|slot| slot.id == shared_id.generation())
@@ -292,7 +293,7 @@ fn animations_that_only_drive_surviving_nodes_are_untouched() {
     assert_eq!(outcome.animations, 0);
     assert_eq!(animation_count(&app), 1);
     assert!(
-        app.animations.iter().any(|slot| {
+        app.animation_state.animations.iter().any(|slot| {
             slot.id == id.generation()
                 && matches!(
                     &slot.track,
@@ -483,7 +484,7 @@ fn removal_errors_are_strongly_typed_and_side_effect_free() {
     )
     .expect("animate");
     let before = (
-        app.scoped_bindings.len(),
+        app.input_state.scoped_bindings.len(),
         timer_count(&app),
         animation_count(&app),
         app.window(window).expect("window").tree().len(),
@@ -505,7 +506,7 @@ fn removal_errors_are_strongly_typed_and_side_effect_free() {
     );
 
     let after = (
-        app.scoped_bindings.len(),
+        app.input_state.scoped_bindings.len(),
         timer_count(&app),
         animation_count(&app),
         app.window(window).expect("window").tree().len(),
@@ -613,7 +614,7 @@ fn action_handlers_and_global_bindings_are_application_owned() {
         modifiers: Modifiers::CONTROL,
         action: action.clone(),
     });
-    let global_bindings = app.bindings.len();
+    let global_bindings = app.input_state.bindings.len();
     assert!(app.node_handler_registered(&action));
 
     let outcome = app.remove_node(window, node).expect("remove node");
@@ -626,8 +627,12 @@ fn action_handlers_and_global_bindings_are_application_owned() {
         !app.node_handler_registered(&scoped_action),
         "节点释放后其 handler 随之回收：整棵树不得残留该 Action"
     );
-    assert_eq!(app.bindings.len(), global_bindings, "全局键绑定保留");
-    assert_eq!(app.scoped_bindings.len(), 0, "scoped 绑定清空");
+    assert_eq!(
+        app.input_state.bindings.len(),
+        global_bindings,
+        "全局键绑定保留"
+    );
+    assert_eq!(app.input_state.scoped_bindings.len(), 0, "scoped 绑定清空");
     press(&mut app, window, KeyCode::ArrowDown);
     assert_eq!(scoped_hits.get(), 1, "被卸载 scope 的绑定不得再命中");
 }
@@ -732,7 +737,7 @@ fn thousand_node_lifecycles_keep_every_table_flat() {
         assert_eq!(outcome.released_values, VALUES_PER_SCOPE, "第 {cycle} 轮");
 
         app.run_frame_hook();
-        assert_eq!(app.scoped_bindings.len(), 0, "第 {cycle} 轮");
+        assert_eq!(app.input_state.scoped_bindings.len(), 0, "第 {cycle} 轮");
         assert_eq!(timer_count(&app), 0, "第 {cycle} 轮");
         assert_eq!(animation_count(&app), 0, "第 {cycle} 轮");
         assert_eq!(
@@ -781,12 +786,16 @@ fn close_window_path_is_unchanged() {
         animation(Duration::from_millis(100)),
     )
     .expect("animate");
-    assert_eq!(app.scoped_bindings.len(), 1);
+    assert_eq!(app.input_state.scoped_bindings.len(), 1);
     assert_eq!(timer_count(&app), 1);
     assert_eq!(animation_count(&app), 1);
 
     assert!(app.close_window(window), "关窗成功");
-    assert_eq!(app.scoped_bindings.len(), 0, "关窗清空该窗口的 scoped 绑定");
+    assert_eq!(
+        app.input_state.scoped_bindings.len(),
+        0,
+        "关窗清空该窗口的 scoped 绑定"
+    );
     assert_eq!(timer_count(&app), 0, "关窗取消该窗口的定时器");
     assert_eq!(animation_count(&app), 0, "关窗丢弃该窗口的动画槽");
     assert_eq!(app.next_wake_deadline(), None);
@@ -915,7 +924,8 @@ fn removing_a_hovered_subtree_derives_a_leave_event() {
     let _ = app.drain_events();
     assert_eq!(app.hovered(window), Some(inner), "前置条件：inner 被悬停");
     assert_eq!(
-        app.windows
+        app.window_set
+            .windows
             .get(&window)
             .expect("window")
             .pointer()
@@ -936,7 +946,12 @@ fn removing_a_hovered_subtree_derives_a_leave_event() {
     assert_eq!(outcome.removed_nodes, 2, "outer + inner");
 
     assert_eq!(app.hovered(window), None, "被卸载的悬停必须结束");
-    let pointer = app.windows.get(&window).expect("window").pointer();
+    let pointer = app
+        .window_set
+        .windows
+        .get(&window)
+        .expect("window")
+        .pointer();
     assert!(pointer.hovered.is_none(), "死句柄不得留在悬停槽里");
     assert!(pointer.press.is_none(), "落在被删子树的按压记录必须清掉");
     assert!(pointer.last_hit.is_none(), "落在被删子树的命中记录必须清掉");

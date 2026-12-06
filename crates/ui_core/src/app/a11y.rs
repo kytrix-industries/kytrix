@@ -1,8 +1,37 @@
+use std::time::Instant;
+
 use super::{A11Y_DIAGNOSTIC_CAPACITY, A11Y_THROTTLE, App};
 use crate::{
     platform::dispatcher::Dispatcher,
     window::{Window, WindowId},
 };
+
+pub(crate) struct A11yState {
+    pub delivered: ahash::HashMap<WindowId, Instant>,
+    pub delivered_round: bool,
+    pub handlers: ahash::HashMap<
+        crate::a11y::A11yAction,
+        Box<dyn FnMut(&mut crate::a11y::A11yActionCtx<'_>)>,
+    >,
+    pub diagnostics: Vec<crate::a11y::A11yDiagnostic>,
+}
+
+impl A11yState {
+    pub(crate) fn new() -> Self {
+        Self {
+            delivered: ahash::HashMap::default(),
+            delivered_round: false,
+            handlers: ahash::HashMap::default(),
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+impl Default for A11yState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub(crate) fn on_a11y_action(
     app: &mut App,
@@ -14,38 +43,38 @@ pub(crate) fn on_a11y_action(
     {
         return false;
     }
-    app.a11y_handlers.insert(action, Box::new(handler));
+    app.a11y_state.handlers.insert(action, Box::new(handler));
     true
 }
 
 pub(crate) fn off_a11y_action(app: &mut App, action: crate::a11y::A11yAction) -> bool {
-    app.a11y_handlers.remove(&action).is_some()
+    app.a11y_state.handlers.remove(&action).is_some()
 }
 
 #[must_use]
 pub(crate) fn a11y_diagnostics(app: &App) -> &[crate::a11y::A11yDiagnostic] {
-    &app.a11y_diagnostics
+    &app.a11y_state.diagnostics
 }
 
 pub(crate) fn a11y_note(app: &mut App, diagnostic: crate::a11y::A11yDiagnostic) {
-    if app.a11y_diagnostics.contains(&diagnostic) {
+    if app.a11y_state.diagnostics.contains(&diagnostic) {
         return;
     }
-    if app.a11y_diagnostics.len() >= A11Y_DIAGNOSTIC_CAPACITY {
-        app.a11y_diagnostics.remove(0);
+    if app.a11y_state.diagnostics.len() >= A11Y_DIAGNOSTIC_CAPACITY {
+        app.a11y_state.diagnostics.remove(0);
     }
-    app.a11y_diagnostics.push(diagnostic);
+    app.a11y_state.diagnostics.push(diagnostic);
 }
 
 pub(crate) fn a11y_has_handler(app: &App, action: crate::a11y::A11yAction) -> bool {
-    app.a11y_handlers.contains_key(&action)
+    app.a11y_state.handlers.contains_key(&action)
 }
 
 pub(crate) fn a11y_take_handler(
     app: &mut App,
     action: crate::a11y::A11yAction,
 ) -> Option<Box<dyn FnMut(&mut crate::a11y::A11yActionCtx<'_>)>> {
-    app.a11y_handlers.remove(&action)
+    app.a11y_state.handlers.remove(&action)
 }
 
 pub(crate) fn a11y_put_handler(
@@ -53,12 +82,12 @@ pub(crate) fn a11y_put_handler(
     action: crate::a11y::A11yAction,
     handler: Box<dyn FnMut(&mut crate::a11y::A11yActionCtx<'_>)>,
 ) {
-    app.a11y_handlers.insert(action, handler);
+    app.a11y_state.handlers.insert(action, handler);
 }
 
 #[must_use]
 pub(crate) fn a11y_pending(app: &App, window: WindowId) -> bool {
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return false;
     };
     if !target.a11y_pending() {
@@ -69,28 +98,36 @@ pub(crate) fn a11y_pending(app: &App, window: WindowId) -> bool {
         || target.a11y_rebuild_pending()
         || target.a11y_backlog_pending()
         || app
-            .a11y_delivered
+            .a11y_state
+            .delivered
             .get(&window)
             .is_none_or(|last| app.clock.saturating_duration_since(*last) >= A11Y_THROTTLE)
 }
 
 #[must_use]
 pub(crate) fn a11y_backlog_pending(app: &App) -> bool {
-    app.windows.values().any(Window::a11y_backlog_pending)
+    app.window_set
+        .windows
+        .values()
+        .any(Window::a11y_backlog_pending)
 }
 
 pub(crate) fn wake_for_a11y_backlog(app: &mut App, dispatcher: &Dispatcher) {
-    let delivered = std::mem::take(&mut app.a11y_delivered_round);
+    let delivered = std::mem::take(&mut app.a11y_state.delivered_round);
     if delivered && app.a11y_backlog_pending() {
         dispatcher.wake();
     }
 }
 
 pub(crate) fn a11y_retry_pending(app: &App) -> bool {
-    app.windows.keys().any(|window| {
-        app.windows.get(window).is_some_and(Window::a11y_pending)
+    app.window_set.windows.keys().any(|window| {
+        app.window_set
+            .windows
+            .get(window)
+            .is_some_and(Window::a11y_pending)
             && app
-                .a11y_delivered
+                .a11y_state
+                .delivered
                 .get(window)
                 .is_some_and(|last| app.clock.saturating_duration_since(*last) < A11Y_THROTTLE)
     })
@@ -101,21 +138,24 @@ pub(crate) fn window_a11y_epoch(
     app: &App,
     window: WindowId,
 ) -> Option<crate::a11y::adapter::A11yConsumerEpoch> {
-    app.windows.get(&window).map(Window::a11y_consumer_epoch)
+    app.window_set
+        .windows
+        .get(&window)
+        .map(Window::a11y_consumer_epoch)
 }
 
 pub(crate) fn a11y_take(app: &mut App, window: WindowId) -> Option<crate::a11y::A11yTreeSnapshot> {
     let mut diagnostics = Vec::new();
     let snapshot = {
-        let App { windows, .. } = app;
+        let windows = &mut app.window_set.windows;
         windows.get_mut(&window)?.a11y_take(&mut diagnostics)
     };
     for diagnostic in diagnostics {
         app.a11y_note(diagnostic);
     }
     if snapshot.is_some() {
-        app.a11y_delivered.insert(window, app.clock);
-        app.a11y_delivered_round = true;
+        app.a11y_state.delivered.insert(window, app.clock);
+        app.a11y_state.delivered_round = true;
     }
     snapshot
 }
@@ -127,7 +167,7 @@ pub(crate) fn set_a11y_patch(
     patch: crate::a11y::A11yPatch,
 ) -> Result<(), crate::error::EngineError> {
     {
-        let Some(target) = app.windows.get_mut(&window) else {
+        let Some(target) = app.window_set.windows.get_mut(&window) else {
             return Err(crate::error::EngineError::UnknownWindow { window });
         };
         let tree = target.tree_mut();
@@ -140,7 +180,7 @@ pub(crate) fn set_a11y_patch(
 
 #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) fn set_a11y_capture(app: &mut App, window: WindowId, on: bool) {
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.set_a11y_capture(on);
     }
 }
@@ -151,7 +191,7 @@ pub(crate) fn attach_a11y(
     window: WindowId,
     snapshot: crate::a11y::A11yTreeSnapshot,
 ) {
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.attach_a11y(snapshot);
     }
 }

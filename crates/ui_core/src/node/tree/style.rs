@@ -27,14 +27,50 @@ pub(crate) struct StyleWrite {
     pub previous: ComputedStyle,
 }
 
+pub(crate) struct StyleState {
+    pub computed: Vec<Option<Box<ComputedStyle>>>,
+    pub resolved_epoch: Vec<u32>,
+    pub value_masks: Vec<u16>,
+    pub subtree_override_counts: Vec<SubtreeOverrideCounts>,
+    pub epoch: u32,
+    pub writes: Vec<StyleWrite>,
+    pub write_marks: Vec<u32>,
+    pub write_round: u32,
+    pub resolve: StyleResolveStats,
+    pub bound_nodes: usize,
+}
+
+impl StyleState {
+    pub(crate) fn new() -> Self {
+        Self {
+            computed: vec![None],
+            resolved_epoch: vec![0],
+            value_masks: vec![0],
+            subtree_override_counts: vec![SubtreeOverrideCounts::default()],
+            epoch: INITIAL_STYLE_EPOCH,
+            writes: Vec::new(),
+            write_marks: vec![0],
+            write_round: 1,
+            resolve: StyleResolveStats::default(),
+            bound_nodes: 0,
+        }
+    }
+}
+
+impl Default for StyleState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn bump_style_epoch(tree: &mut NodeTree) {
-    tree.style_epoch = if tree.style_epoch < INITIAL_STYLE_EPOCH {
+    tree.style.epoch = if tree.style.epoch < INITIAL_STYLE_EPOCH {
         INITIAL_STYLE_EPOCH
     } else {
-        tree.style_epoch.wrapping_add(1)
+        tree.style.epoch.wrapping_add(1)
     };
-    if tree.style_epoch == 0 {
-        tree.style_epoch = INITIAL_STYLE_EPOCH;
+    if tree.style.epoch == 0 {
+        tree.style.epoch = INITIAL_STYLE_EPOCH;
     }
 }
 
@@ -47,27 +83,27 @@ pub(crate) fn note_write(tree: &mut NodeTree, node: NodeId) -> bool {
         return false;
     }
     let index = node.index() as usize;
-    if tree.style_write_marks.len() <= index {
-        tree.style_write_marks.resize(index + 1, 0);
+    if tree.style.write_marks.len() <= index {
+        tree.style.write_marks.resize(index + 1, 0);
     }
-    if tree.style_write_marks[index] == tree.style_write_round {
+    if tree.style.write_marks[index] == tree.style.write_round {
         bump_style_epoch(tree);
         return true;
     }
-    tree.style_write_marks[index] = tree.style_write_round;
+    tree.style.write_marks[index] = tree.style.write_round;
     let previous = resolve_computed(tree, node);
-    tree.style_writes.push(StyleWrite { node, previous });
+    tree.style.writes.push(StyleWrite { node, previous });
     bump_style_epoch(tree);
     true
 }
 
 pub(crate) fn resolve(tree: &mut NodeTree) -> StyleResolveStats {
     let mut stats = StyleResolveStats::default();
-    let writes = std::mem::take(&mut tree.style_writes);
-    tree.style_write_round = tree.style_write_round.wrapping_add(1);
-    if tree.style_write_round == 0 {
-        tree.style_write_round = 1;
-        tree.style_write_marks.fill(0);
+    let writes = std::mem::take(&mut tree.style.writes);
+    tree.style.write_round = tree.style.write_round.wrapping_add(1);
+    if tree.style.write_round == 0 {
+        tree.style.write_round = 1;
+        tree.style.write_marks.fill(0);
     }
     for write in writes {
         if tree.get(write.node).is_err() {
@@ -99,7 +135,7 @@ pub(crate) fn resolve(tree: &mut NodeTree) -> StyleResolveStats {
             propagate(tree, write.node, revivable, &next, &mut stats);
         }
     }
-    tree.style_resolve = stats;
+    tree.style.resolve = stats;
     stats
 }
 
@@ -253,7 +289,8 @@ fn mark_propagated(
 }
 
 pub(crate) fn style_value_mask(tree: &NodeTree, node: NodeId) -> FieldMask {
-    tree.style_value_masks
+    tree.style
+        .value_masks
         .get(node.index() as usize)
         .copied()
         .map_or_else(FieldMask::empty, FieldMask::from_bits_retain)
@@ -261,10 +298,10 @@ pub(crate) fn style_value_mask(tree: &NodeTree, node: NodeId) -> FieldMask {
 
 pub(crate) fn set_value_mask(tree: &mut NodeTree, node: NodeId, mask: FieldMask) {
     let index = node.index() as usize;
-    if tree.style_value_masks.len() <= index {
-        tree.style_value_masks.resize(index + 1, 0);
+    if tree.style.value_masks.len() <= index {
+        tree.style.value_masks.resize(index + 1, 0);
     }
-    tree.style_value_masks[index] = mask.bits();
+    tree.style.value_masks[index] = mask.bits();
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -299,7 +336,8 @@ pub(crate) fn revives_pointer_events(patch: &StylePatch) -> bool {
 
 #[must_use]
 pub(crate) fn subtree_override_total(tree: &NodeTree, node: NodeId) -> SubtreeOverrideCounts {
-    tree.subtree_override_counts
+    tree.style
+        .subtree_override_counts
         .get(node.index() as usize)
         .copied()
         .unwrap_or_default()
@@ -388,11 +426,12 @@ fn adjust_chain(tree: &mut NodeTree, start: NodeId, delta: [i64; 2]) {
 
 fn adjust_override_counts(tree: &mut NodeTree, node: NodeId, delta: [i64; 2]) {
     let index = node.index() as usize;
-    if tree.subtree_override_counts.len() <= index {
-        tree.subtree_override_counts
+    if tree.style.subtree_override_counts.len() <= index {
+        tree.style
+            .subtree_override_counts
             .resize(index + 1, SubtreeOverrideCounts::default());
     }
-    let counts = &mut tree.subtree_override_counts[index];
+    let counts = &mut tree.style.subtree_override_counts[index];
     counts.visible = apply_delta(counts.visible, delta[0]);
     counts.pointer_events = apply_delta(counts.pointer_events, delta[1]);
 }
@@ -406,7 +445,8 @@ fn apply_delta(value: u32, delta: i64) -> u32 {
 }
 
 fn is_materialized(tree: &NodeTree, node: NodeId) -> bool {
-    tree.computed
+    tree.style
+        .computed
         .get(node.index() as usize)
         .is_some_and(|slot| slot.is_some())
 }
@@ -421,35 +461,41 @@ fn materialize(tree: &mut NodeTree, node: NodeId) {
 
 fn is_fresh(tree: &NodeTree, node: NodeId) -> bool {
     let index = node.index() as usize;
-    tree.resolved_epoch.get(index).copied() == Some(tree.style_epoch)
-        && tree.computed.get(index).is_some_and(|slot| slot.is_some())
+    tree.style.resolved_epoch.get(index).copied() == Some(tree.style.epoch)
+        && tree
+            .style
+            .computed
+            .get(index)
+            .is_some_and(|slot| slot.is_some())
 }
 
 fn computed_at(tree: &NodeTree, node: NodeId) -> Option<&ComputedStyle> {
-    tree.computed
+    tree.style
+        .computed
         .get(node.index() as usize)
         .and_then(|slot| slot.as_deref())
 }
 
 fn computed_entry(tree: &mut NodeTree, node: NodeId) -> Option<&mut ComputedStyle> {
-    tree.computed
+    tree.style
+        .computed
         .get_mut(node.index() as usize)
         .and_then(|slot| slot.as_deref_mut())
 }
 
 fn store_computed(tree: &mut NodeTree, node: NodeId, style: ComputedStyle) {
     let index = node.index() as usize;
-    if tree.computed.len() <= index {
-        tree.computed.resize_with(index + 1, || None);
+    if tree.style.computed.len() <= index {
+        tree.style.computed.resize_with(index + 1, || None);
     }
-    if tree.resolved_epoch.len() <= index {
-        tree.resolved_epoch.resize(index + 1, 0);
+    if tree.style.resolved_epoch.len() <= index {
+        tree.style.resolved_epoch.resize(index + 1, 0);
     }
-    match &mut tree.computed[index] {
+    match &mut tree.style.computed[index] {
         Some(slot) => **slot = style,
-        None => tree.computed[index] = Some(Box::new(style)),
+        None => tree.style.computed[index] = Some(Box::new(style)),
     }
-    tree.resolved_epoch[index] = tree.style_epoch;
+    tree.style.resolved_epoch[index] = tree.style.epoch;
 }
 
 fn resolve_computed(tree: &NodeTree, node: NodeId) -> ComputedStyle {
@@ -546,7 +592,7 @@ pub(crate) fn effective_cursor(tree: &NodeTree, node: NodeId) -> Cursor {
 }
 
 pub(crate) fn effective_foreground(tree: &mut NodeTree, node: NodeId) -> Option<Color> {
-    if tree.style_epoch == INITIAL_STYLE_EPOCH {
+    if tree.style.epoch == INITIAL_STYLE_EPOCH {
         return None;
     }
     if !any_declared(tree, node, FieldMask::FOREGROUND) {
@@ -561,7 +607,7 @@ pub(crate) fn effective_text_style(
     node: NodeId,
     base: &TextStylePatch,
 ) -> TextStylePatch {
-    if tree.style_epoch == INITIAL_STYLE_EPOCH || !any_declared(tree, node, FieldMask::TEXT) {
+    if tree.style.epoch == INITIAL_STYLE_EPOCH || !any_declared(tree, node, FieldMask::TEXT) {
         return base.clone();
     }
     materialize(tree, node);
@@ -1155,7 +1201,7 @@ mod tests {
         let mut tree = NodeTree::new();
         let root = tree.root();
         let node = mount(&mut tree, root);
-        assert_eq!(tree.style_epoch, INITIAL_STYLE_EPOCH);
+        assert_eq!(tree.style.epoch, INITIAL_STYLE_EPOCH);
         assert!(tree.set_style_patch(
             node,
             StylePatch {
@@ -1163,8 +1209,8 @@ mod tests {
                 ..StylePatch::default()
             }
         ));
-        assert!(tree.style_writes.is_empty());
-        assert_eq!(tree.style_epoch, INITIAL_STYLE_EPOCH);
+        assert!(tree.style.writes.is_empty());
+        assert_eq!(tree.style.epoch, INITIAL_STYLE_EPOCH);
         let stats = tree.resolve_styles();
         assert_eq!(stats, StyleResolveStats::default());
     }

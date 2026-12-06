@@ -342,7 +342,7 @@ fn a_dpi_change_is_scoped_to_one_window() {
     frame(&mut app, window_a);
     frame(&mut app, window_b);
 
-    let atlas_epoch = app.glyph_atlas.atlas_epoch();
+    let atlas_epoch = app.text_runtime.glyph_atlas.atlas_epoch();
     let surface_b = app.window(window_b).expect("window b").physical_surface();
     let dpi_b = app.window(window_b).expect("window b").dpi_epoch();
 
@@ -395,7 +395,7 @@ fn a_dpi_change_is_scoped_to_one_window() {
         "A 窗 DPI 变化不得 bump B 窗 dpi_epoch"
     );
     assert_eq!(
-        app.glyph_atlas.atlas_epoch(),
+        app.text_runtime.glyph_atlas.atlas_epoch(),
         atlas_epoch,
         "窗口 DPI 变化不得 bump App 级图集世代"
     );
@@ -458,15 +458,15 @@ fn closing_one_window_releases_its_state_and_leaves_the_other_intact() {
     assert!(app.window(window_b).is_none(), "关闭后窗口句柄必须失效");
     assert_eq!(app.windows().count(), 1, "关闭后必须只剩 A 窗");
     assert!(
-        !app.dpi_epochs.contains_key(&window_b),
+        !app.text_runtime.dpi_epochs.contains_key(&window_b),
         "关闭窗口必须清掉 dpi_epochs 记账"
     );
     assert!(
-        !app.window_scopes.contains_key(&window_b),
+        !app.window_set.scopes.contains_key(&window_b),
         "关闭窗口必须释放窗口信号作用域"
     );
     assert!(
-        !app.a11y_delivered.contains_key(&window_b),
+        !app.a11y_state.delivered.contains_key(&window_b),
         "关闭窗口必须清掉 a11y 投递记账"
     );
 
@@ -572,7 +572,7 @@ fn resubmitted_chunks_stay_scoped_to_the_dpi_window() {
         frame(&mut app, window_a);
         frame(&mut app, window_b);
     }
-    let atlas_epoch = app.glyph_atlas.atlas_epoch();
+    let atlas_epoch = app.text_runtime.glyph_atlas.atlas_epoch();
     let doubled = DevicePixelRatio::new(2.0).expect("2x dpr");
     app.window_mut(window_a)
         .expect("window a")
@@ -600,8 +600,11 @@ fn resubmitted_chunks_stay_scoped_to_the_dpi_window() {
         0,
         "A 窗 DPI 变化时 B 窗 resubmitted_chunks 必须为 0"
     );
-    assert_eq!(app.glyph_atlas.atlas_epoch(), atlas_epoch);
-    assert_eq!(app.atlas_fanout, 0, "DPR 变化不得触发 App 级图集扇出");
+    assert_eq!(app.text_runtime.glyph_atlas.atlas_epoch(), atlas_epoch);
+    assert_eq!(
+        app.text_runtime.atlas_fanout, 0,
+        "DPR 变化不得触发 App 级图集扇出"
+    );
 }
 
 #[cfg(feature = "test-support")]
@@ -669,8 +672,8 @@ fn shared_atlas_glyph_uvs_and_focus_do_not_leak_across_windows() {
         .text_line(node_b)
         .expect("line b")
         .atlas_generation;
-    assert_eq!(generation_a, app.glyph_atlas.atlas_epoch());
-    assert_eq!(generation_b, app.glyph_atlas.atlas_epoch());
+    assert_eq!(generation_a, app.text_runtime.glyph_atlas.atlas_epoch());
+    assert_eq!(generation_b, app.text_runtime.glyph_atlas.atlas_epoch());
 
     assert!(app.set_focus(window_a, Some(focus_a)));
     assert_eq!(

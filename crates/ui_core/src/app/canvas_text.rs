@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use super::App;
+use super::{App, text_pass::TextRuntime};
 use crate::{
     error::EngineError,
     math::{LogicalPx, LogicalSize},
@@ -24,13 +24,18 @@ pub(crate) fn resolve_canvas_text(
     window: WindowId,
 ) -> Option<Result<CanvasTextReport, EngineError>> {
     let App {
+        window_set,
+        text_runtime,
+        ..
+    } = app;
+    let windows = &mut window_set.windows;
+    let TextRuntime {
         text,
         raster,
         glyph_atlas,
         text_cache,
-        windows,
         ..
-    } = app;
+    } = text_runtime;
     let target = windows.get_mut(&window)?;
     let scale = target.scale();
     let dpr_bits = scale.factor().to_bits();
@@ -237,13 +242,14 @@ pub(crate) fn measure_text(
     let max_width = match max_width {
         Some(width) if width.is_finite() && width >= LogicalPx::ZERO => Some(width),
         Some(width) => {
-            app.text
+            app.text_runtime
+                .text
                 .push_diagnostics(vec![TextDiagnostic::InvalidMeasureWidth { width }]);
             None
         }
         None => None,
     };
-    let (shaped, _hit) = app.text.shape_cached(content);
+    let (shaped, _hit) = app.text_runtime.text.shape_cached(content);
     let known = taffy::Size {
         width: max_width.map(LogicalPx::value),
         height: None,
@@ -393,6 +399,7 @@ mod tests {
             for glyph in &run.glyphs {
                 let expected_generation = app
                     .app()
+                    .text_runtime
                     .glyph_atlas
                     .page_generation(glyph.tile.atlas, glyph.tile.page);
                 assert_eq!(
@@ -421,7 +428,7 @@ mod tests {
     fn free_glyph_atlas(app: &mut TestApp) {
         let app_mut = app.app_mut();
         app_mut.force_glyph_atlas_extents_for_test(512, 512, crate::paint::atlas::MAX_GLYPH_PAGES);
-        app_mut.glyph_atlas.clear();
+        app_mut.text_runtime.glyph_atlas.clear();
         app_mut.wake();
     }
 
@@ -431,7 +438,7 @@ mod tests {
     }
 
     fn has_system_fonts(app: &mut TestApp) -> bool {
-        app.app_mut().text.family_count() > 0
+        app.app_mut().text_runtime.text.family_count() > 0
     }
 
     fn drain_main(app: &mut TestApp, window: WindowId) -> Result<FrameOutcome, EngineError> {
@@ -602,7 +609,7 @@ mod tests {
             .expect("resolution entry")
             .key;
 
-        app.app_mut().text.clear_shape_cache();
+        app.app_mut().text_runtime.text.clear_shape_cache();
         app.app_mut().wake();
         let _ = app.app_mut().a11y_take(window);
         app.drain().expect("second frame");
@@ -751,10 +758,10 @@ mod tests {
         let shaped_before = app.app().shape_count_for_test();
         let version = {
             let app_mut = app.app_mut();
-            let stack = app_mut.text.font_stack().clone();
-            app_mut.text.set_font_stack(stack)
+            let stack = app_mut.text_runtime.text.font_stack().clone();
+            app_mut.text_runtime.text.set_font_stack(stack)
         };
-        assert_eq!(version, app.app().text.font_stack_version());
+        assert_eq!(version, app.app().text_runtime.text.font_stack_version());
         assert_eq!(
             version,
             before.wrapping_add(1),
@@ -859,7 +866,7 @@ mod tests {
             );
         }
         assert_eq!(
-            app.app().glyph_atlas.dirty_span_count(),
+            app.app().text_runtime.glyph_atlas.dirty_span_count(),
             0,
             "resolution ran before upload_atlas_pages consumed the dirty rects"
         );

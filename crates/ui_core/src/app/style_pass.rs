@@ -22,17 +22,18 @@ pub(crate) fn scoped_binding_count(
     window: WindowId,
     scope: crate::node::id::NodeId,
 ) -> usize {
-    app.scoped_bindings
+    app.input_state
+        .scoped_bindings
         .iter()
         .filter(|binding| binding.window == window && binding.scope == scope)
         .count()
 }
 
 pub(crate) fn bind_key(app: &mut App, binding: KeyBinding) {
-    app.bindings.retain(|existing| {
+    app.input_state.bindings.retain(|existing| {
         !(existing.key == binding.key && existing.modifiers == binding.modifiers)
     });
-    app.bindings.push(binding);
+    app.input_state.bindings.push(binding);
 }
 
 pub(crate) fn bind_key_scoped(
@@ -42,21 +43,23 @@ pub(crate) fn bind_key_scoped(
     binding: KeyBinding,
 ) -> Result<(), crate::error::EngineError> {
     use crate::error::EngineError;
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return Err(EngineError::UnknownWindow { window });
     };
     target.tree().get(scope)?;
-    app.scoped_bindings.retain(|existing| {
+    app.input_state.scoped_bindings.retain(|existing| {
         !(existing.window == window
             && existing.scope == scope
             && existing.binding.key == binding.key
             && existing.binding.modifiers == binding.modifiers)
     });
-    app.scoped_bindings.push(super::ScopedKeyBinding {
-        window,
-        scope,
-        binding,
-    });
+    app.input_state
+        .scoped_bindings
+        .push(super::ScopedKeyBinding {
+            window,
+            scope,
+            binding,
+        });
     Ok(())
 }
 
@@ -67,14 +70,14 @@ pub(crate) fn unbind_key_scoped(
     key: KeyCode,
     modifiers: Modifiers,
 ) -> bool {
-    let before = app.scoped_bindings.len();
-    app.scoped_bindings.retain(|existing| {
+    let before = app.input_state.scoped_bindings.len();
+    app.input_state.scoped_bindings.retain(|existing| {
         !(existing.window == window
             && existing.scope == scope
             && existing.binding.key == key
             && existing.binding.modifiers == modifiers)
     });
-    app.scoped_bindings.len() != before
+    app.input_state.scoped_bindings.len() != before
 }
 
 pub(crate) fn unbind_scope_keys(
@@ -82,27 +85,31 @@ pub(crate) fn unbind_scope_keys(
     window: crate::window::WindowId,
     scope: crate::node::id::NodeId,
 ) -> usize {
-    let before = app.scoped_bindings.len();
-    app.scoped_bindings
+    let before = app.input_state.scoped_bindings.len();
+    app.input_state
+        .scoped_bindings
         .retain(|existing| !(existing.window == window && existing.scope == scope));
-    before - app.scoped_bindings.len()
+    before - app.input_state.scoped_bindings.len()
 }
 
 pub(crate) fn unbind_key(app: &mut App, key: KeyCode, modifiers: Modifiers) -> bool {
-    let before = app.bindings.len();
-    app.bindings
+    let before = app.input_state.bindings.len();
+    app.input_state
+        .bindings
         .retain(|binding| !(binding.key == key && binding.modifiers == modifiers));
-    app.bindings.len() != before
+    app.input_state.bindings.len() != before
 }
 
 pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePassReport> {
     let App {
         store,
         graph,
-        windows,
-        text,
+        window_set,
+        text_runtime,
         ..
     } = app;
+    let windows = &mut window_set.windows;
+    let text = &mut text_runtime.text;
     let window_state = windows.get_mut(&window)?;
     let focus_target = window_state.paint_target();
     let focus_visible = window_state.focus_record().visible();
@@ -308,7 +315,10 @@ fn clear_channel(
 
 pub(crate) fn invalidate(app: &mut App, signal: SignalId) {
     app.note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::AppDirty);
-    let App { graph, windows, .. } = app;
+    let App {
+        graph, window_set, ..
+    } = app;
+    let windows = &mut window_set.windows;
     let Some(owners) = graph.dependents_mut(signal) else {
         return;
     };

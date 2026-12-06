@@ -12,6 +12,40 @@ use crate::{
     },
 };
 
+pub(crate) struct WindowSet {
+    pub windows: ahash::HashMap<WindowId, Window>,
+    pub next_window_id: u32,
+    pub focused: Option<WindowId>,
+    pub scopes: ahash::HashMap<WindowId, SignalScope>,
+    pub control: Option<(WindowId, crate::window::WindowControl)>,
+    pub close_handlers: ahash::HashMap<WindowId, crate::event::CloseHandler>,
+    pub schedule: crate::window::resources::WindowSchedule,
+    pub gpu_budget_bytes: u64,
+}
+
+impl WindowSet {
+    pub(crate) fn new() -> Self {
+        Self {
+            windows: ahash::HashMap::default(),
+            next_window_id: 1,
+            focused: None,
+            scopes: ahash::HashMap::default(),
+            control: None,
+            close_handlers: ahash::HashMap::default(),
+            schedule: crate::window::resources::WindowSchedule::new(
+                crate::window::resources::DEFAULT_MAX_WINDOWS_PER_TICK,
+            ),
+            gpu_budget_bytes: crate::window::resources::DEFAULT_WINDOW_GPU_BUDGET_BYTES,
+        }
+    }
+}
+
+impl Default for WindowSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub(crate) fn remove_node(
     app: &mut App,
     window: WindowId,
@@ -36,7 +70,7 @@ pub(crate) fn remove_subtree(
 ) -> Result<ahash::HashSet<NodeId>, EngineError> {
     let mut ids: Vec<NodeId> = Vec::new();
     {
-        let Some(target) = app.windows.get(&window) else {
+        let Some(target) = app.window_set.windows.get(&window) else {
             return Err(EngineError::UnknownWindow { window });
         };
         let tree = target.tree();
@@ -51,7 +85,10 @@ pub(crate) fn remove_subtree(
 }
 
 fn detach_subtree(app: &mut App, window: WindowId, node: NodeId) -> Result<(), EngineError> {
-    let App { windows, graph, .. } = app;
+    let App {
+        window_set, graph, ..
+    } = app;
+    let windows = &mut window_set.windows;
     let Some(target) = windows.get_mut(&window) else {
         return Err(EngineError::UnknownWindow { window });
     };
@@ -78,7 +115,7 @@ fn remove(
     scope: Option<SignalScope>,
 ) -> Result<RemoveOutcome, EngineError> {
     let (mut outcome, removed_ids) = {
-        let Some(target) = app.windows.get(&window) else {
+        let Some(target) = app.window_set.windows.get(&window) else {
             return Err(EngineError::UnknownWindow { window });
         };
         let tree = target.tree();
@@ -96,7 +133,12 @@ fn remove(
     let removed_set: ahash::HashSet<NodeId> = removed_ids.into_iter().collect();
     #[cfg(debug_assertions)]
     {
-        let tree = app.windows.get(&window).expect("① 已校验窗口").tree();
+        let tree = app
+            .window_set
+            .windows
+            .get(&window)
+            .expect("① 已校验窗口")
+            .tree();
         let mut cursor = tree.parent(node);
         while let Some(ancestor) = cursor {
             let removed_row_mounted = tree.virtual_slot(ancestor).is_some_and(|slot| {
@@ -124,7 +166,7 @@ fn remove(
             reader,
         });
     }
-    let captured = app.windows.get(&window).is_some_and(|target| {
+    let captured = app.window_set.windows.get(&window).is_some_and(|target| {
         let tree = target.tree();
         target
             .pointer()
@@ -133,20 +175,20 @@ fn remove(
     });
     if captured {
         app.cancel_pointer_session(window);
-        app.events.push(
+        app.input_state.events.push(
             window,
             crate::event::Event::Input(crate::event::InputEvent::PointerCancel {
                 timestamp: std::time::Instant::now(),
             }),
         );
     }
-    let removed_hover_chain = app.windows.get(&window).and_then(|target| {
+    let removed_hover_chain = app.window_set.windows.get(&window).and_then(|target| {
         let hovered = target.pointer().hovered?;
         removed_set
             .contains(&hovered)
             .then(|| crate::interaction::style::chain(target.tree(), Some(hovered)))
     });
-    let removed_press_chain = app.windows.get(&window).and_then(|target| {
+    let removed_press_chain = app.window_set.windows.get(&window).and_then(|target| {
         let pressed = target.press_style_target()?;
         removed_set
             .contains(&pressed)
@@ -168,9 +210,9 @@ fn remove(
     outcome.animations = animations;
     super::popup::reap_orphan_scrims(app, window);
     if let Some(scope) = scope {
-        let animations_before = app.animations.len();
+        let animations_before = app.animation_state.animations.len();
         outcome.released_values = app.release_scope(scope);
-        outcome.animations += animations_before - app.animations.len();
+        outcome.animations += animations_before - app.animation_state.animations.len();
     }
     app.wake();
     Ok(outcome)
@@ -182,14 +224,15 @@ pub(crate) fn cleanup_removed_subtree(
     removed: &ahash::HashSet<NodeId>,
 ) -> (usize, usize, usize) {
     let scoped_key_bindings = {
-        let Some(target) = app.windows.get(&window) else {
+        let Some(target) = app.window_set.windows.get(&window) else {
             return (0, 0, 0);
         };
         let tree = target.tree();
-        let before = app.scoped_bindings.len();
-        app.scoped_bindings
+        let before = app.input_state.scoped_bindings.len();
+        app.input_state
+            .scoped_bindings
             .retain(|scoped| scoped.window != window || tree.get(scoped.scope).is_ok());
-        before - app.scoped_bindings.len()
+        before - app.input_state.scoped_bindings.len()
     };
     let timers = super::timer::retain_live_scopes(app, window);
     if app
@@ -206,7 +249,8 @@ pub(crate) fn cleanup_removed_subtree(
 }
 
 pub(crate) fn is_input_blocked_by_modal(app: &App, window: WindowId) -> bool {
-    app.windows
+    app.window_set
+        .windows
         .values()
         .any(|candidate| candidate.options().modal && candidate.options().owner == Some(window))
 }
@@ -217,8 +261,9 @@ pub(crate) fn try_create_window(
 ) -> Result<WindowId, EngineError> {
     let estimate =
         crate::window::resources::window_gpu_estimate_bytes(options.size, DevicePixelRatio::ONE);
-    let windows = u32::try_from(app.windows.len()).unwrap_or(u32::MAX);
+    let windows = u32::try_from(app.window_set.windows.len()).unwrap_or(u32::MAX);
     let current: u64 = app
+        .window_set
         .windows
         .values()
         .map(Window::resources_estimate_bytes)
@@ -237,15 +282,17 @@ pub(crate) fn try_create_window(
 }
 
 pub(crate) fn window_gpu_budget_report(app: &App) -> WindowGpuBudgetReport {
-    let windows = u32::try_from(app.windows.len()).unwrap_or(u32::MAX);
+    let windows = u32::try_from(app.window_set.windows.len()).unwrap_or(u32::MAX);
     let estimate_bytes = app
+        .window_set
         .windows
         .values()
         .map(Window::resources_estimate_bytes)
         .sum();
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     let measured_bytes = Some(
-        app.windows
+        app.window_set
+            .windows
             .values()
             .map(crate::window::resources::window_gpu_target_bytes)
             .sum(),
@@ -263,10 +310,10 @@ pub(crate) fn window_gpu_budget_report(app: &App) -> WindowGpuBudgetReport {
 
 pub(crate) fn frame_tick(app: &mut App) -> Result<FrameTickReport, EngineError> {
     app.poll_window_resources();
-    let ids: Vec<WindowId> = app.windows.keys().copied().collect();
+    let ids: Vec<WindowId> = app.window_set.windows.keys().copied().collect();
     let mut candidates: Vec<(bool, u32)> = Vec::with_capacity(ids.len());
     for id in ids {
-        let Some(window) = app.windows.get(&id) else {
+        let Some(window) = app.window_set.windows.get(&id) else {
             continue;
         };
         if !window.wants_frame() && !app.window_needs_service(id) {
@@ -305,8 +352,9 @@ pub(crate) fn frame_tick(app: &mut App) -> Result<FrameTickReport, EngineError> 
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 pub(crate) fn begin_frame_tick(app: &mut App) -> Result<FrameTickReport, EngineError> {
     app.poll_window_resources();
-    let mut candidates: Vec<(bool, Instant, u64, u32)> = Vec::with_capacity(app.windows.len());
-    for (id, window) in &app.windows {
+    let mut candidates: Vec<(bool, Instant, u64, u32)> =
+        Vec::with_capacity(app.window_set.windows.len());
+    for (id, window) in &app.window_set.windows {
         let Some(frame) = window.frame_clock().peek_begin_frame() else {
             continue;
         };
@@ -330,6 +378,7 @@ pub(crate) fn begin_frame_tick(app: &mut App) -> Result<FrameTickReport, EngineE
             continue;
         }
         let Some(frame) = app
+            .window_set
             .windows
             .get(&id)
             .and_then(|window| window.frame_clock().take_begin_frame())
@@ -337,11 +386,11 @@ pub(crate) fn begin_frame_tick(app: &mut App) -> Result<FrameTickReport, EngineE
             continue;
         };
         taken += 1;
-        if let Some(window) = app.windows.get_mut(&id) {
+        if let Some(window) = app.window_set.windows.get_mut(&id) {
             window.set_frame_present_deadline(frame.present_deadline());
         }
         let result = super::frame::frame(app, id);
-        if let Some(window) = app.windows.get_mut(&id) {
+        if let Some(window) = app.window_set.windows.get_mut(&id) {
             let _ = window.take_frame_present_deadline();
         }
         match result {
@@ -363,7 +412,7 @@ pub(crate) fn begin_frame_tick(app: &mut App) -> Result<FrameTickReport, EngineE
 
 pub(crate) fn create_window(app: &mut App, mut options: WindowOptions) -> WindowId {
     if let Some(owner) = options.owner
-        && !app.windows.contains_key(&owner)
+        && !app.window_set.windows.contains_key(&owner)
     {
         eprintln!(
             "kytrix: window owner {owner:?} does not exist; creating an independent top-level window"
@@ -377,29 +426,29 @@ pub(crate) fn create_window(app: &mut App, mut options: WindowOptions) -> Window
         options.modal = false;
     }
     assert!(
-        app.next_window_id <= MAX_WINDOW_ID,
+        app.window_set.next_window_id <= MAX_WINDOW_ID,
         "window handle space exhausted ({MAX_WINDOW_ID} windows created)"
     );
-    let id = WindowId::from_raw(app.next_window_id);
-    app.next_window_id += 1;
+    let id = WindowId::from_raw(app.window_set.next_window_id);
+    app.window_set.next_window_id += 1;
     let scope = app.store.new_scope();
-    app.window_scopes.insert(id, scope);
+    app.window_set.scopes.insert(id, scope);
     let window = Window::new(id, options);
-    app.windows.insert(id, window);
+    app.window_set.windows.insert(id, window);
     id
 }
 
 #[must_use]
 pub(crate) fn window(app: &App, id: WindowId) -> Option<&Window> {
-    app.windows.get(&id)
+    app.window_set.windows.get(&id)
 }
 
 pub(crate) fn window_mut(app: &mut App, id: WindowId) -> Option<&mut Window> {
-    app.windows.get_mut(&id)
+    app.window_set.windows.get_mut(&id)
 }
 
 pub(crate) fn set_drag_regions(app: &mut App, id: WindowId, regions: &[crate::math::LogicalRect]) {
-    let Some(target) = app.windows.get_mut(&id) else {
+    let Some(target) = app.window_set.windows.get_mut(&id) else {
         return;
     };
     if target.drag_regions() == regions {
@@ -414,10 +463,10 @@ pub(crate) fn on_close(
     id: WindowId,
     handler: impl FnMut(&mut App) -> bool + 'static,
 ) {
-    if !app.windows.contains_key(&id) {
+    if !app.window_set.windows.contains_key(&id) {
         return;
     }
-    app.close_handlers.insert(id, Box::new(handler));
+    app.window_set.close_handlers.insert(id, Box::new(handler));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -428,18 +477,19 @@ pub(crate) enum CloseVerdict {
 }
 
 pub(crate) fn can_close_window(app: &mut App, id: WindowId) -> CloseVerdict {
-    let Some(mut handler) = app.close_handlers.remove(&id) else {
-        return if app.windows.contains_key(&id) {
+    let Some(mut handler) = app.window_set.close_handlers.remove(&id) else {
+        return if app.window_set.windows.contains_key(&id) {
             CloseVerdict::Allowed
         } else {
             CloseVerdict::Gone
         };
     };
     let allow = handler(app);
-    if app.windows.contains_key(&id) && !app.close_handlers.contains_key(&id) {
-        app.close_handlers.insert(id, handler);
+    if app.window_set.windows.contains_key(&id) && !app.window_set.close_handlers.contains_key(&id)
+    {
+        app.window_set.close_handlers.insert(id, handler);
     }
-    if !app.windows.contains_key(&id) {
+    if !app.window_set.windows.contains_key(&id) {
         return CloseVerdict::Gone;
     }
     if allow {
@@ -474,6 +524,7 @@ pub(crate) fn request_close_all(app: &mut App, ids: &[WindowId]) -> bool {
 
 pub(crate) fn close_window(app: &mut App, id: WindowId) -> bool {
     let owned: Vec<WindowId> = app
+        .window_set
         .windows
         .iter()
         .filter(|(_, window)| window.options().owner == Some(id))
@@ -482,35 +533,47 @@ pub(crate) fn close_window(app: &mut App, id: WindowId) -> bool {
     for child in owned {
         close_window(app, child);
     }
-    app.close_handlers.remove(&id);
-    app.a11y_delivered.remove(&id);
-    app.dpi_epochs.remove(&id);
-    app.image_dpi_epochs.remove(&id);
-    app.scoped_bindings.retain(|scoped| scoped.window != id);
-    if app.focused_window == Some(id) {
-        app.focused_window = None;
+    app.window_set.close_handlers.remove(&id);
+    app.a11y_state.delivered.remove(&id);
+    app.text_runtime.dpi_epochs.remove(&id);
+    app.text_runtime.image_dpi_epochs.remove(&id);
+    app.input_state
+        .scoped_bindings
+        .retain(|scoped| scoped.window != id);
+    if app.window_set.focused == Some(id) {
+        app.window_set.focused = None;
     }
-    app.ime_disabled.remove(&id);
-    app.animations.retain(|slot| slot.window != id);
-    app.scroll_momenta
+    app.input_state.ime_disabled.remove(&id);
+    app.animation_state
+        .animations
+        .retain(|slot| slot.window != id);
+    app.animation_state
+        .scroll_momenta
         .retain(|momentum| momentum.window() != id);
     super::timer::cancel_window(app, id);
     super::animation::drop_completions_for_window(app, id);
-    app.held_keys.remove(&id);
-    app.consumed_keys.remove(&id);
-    if app.cursor_pending.is_some_and(|(window, _)| window == id) {
-        app.cursor_pending = None;
+    app.input_state.held_keys.remove(&id);
+    app.input_state.consumed_keys.remove(&id);
+    if app
+        .input_state
+        .cursor_pending
+        .is_some_and(|(window, _)| window == id)
+    {
+        app.input_state.cursor_pending = None;
     }
-    if app.windows.contains_key(&id) {
+    if app.window_set.windows.contains_key(&id) {
         app.cancel_pointer_session(id);
     }
     #[cfg(feature = "perf-probe")]
     crate::perf::forget_window(id);
-    app.capture_requests.remove(&id);
+    app.input_state.capture_requests.remove(&id);
     #[cfg(feature = "hud")]
     app.debug_hud.remove(&id);
-    app.last_click = app.last_click.filter(|record| record.window != id);
-    let Some(window) = app.windows.remove(&id) else {
+    app.input_state.last_click = app
+        .input_state
+        .last_click
+        .filter(|record| record.window != id);
+    let Some(window) = app.window_set.windows.remove(&id) else {
         return false;
     };
     app.resources.release_window(id);
@@ -534,7 +597,7 @@ pub(crate) fn close_window(app: &mut App, id: WindowId) -> bool {
             }
         }
     }
-    if let Some(scope) = app.window_scopes.remove(&id) {
+    if let Some(scope) = app.window_set.scopes.remove(&id) {
         super::signal_api::release_scope(app, scope);
     }
     if app.caret_blink().owner().and_then(NodeId::window) == Some(id) {
@@ -549,7 +612,7 @@ pub(crate) fn request_window_control(
     window: WindowId,
     control: crate::window::WindowControl,
 ) -> Result<(), EngineError> {
-    if !app.windows.contains_key(&window) {
+    if !app.window_set.windows.contains_key(&window) {
         return Err(EngineError::UnknownWindow { window });
     }
     if let Some(capability) = crate::platform::native::unsupported_window_control(control) {
@@ -562,24 +625,24 @@ pub(crate) fn request_window_control(
     ) {
         end_local_drag_session(app, window);
     }
-    app.window_control = Some((window, control));
+    app.window_set.control = Some((window, control));
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn end_local_drag_session(app: &mut App, window: WindowId) {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return;
     };
     target.pointer_mut().end_drag();
-    app.capture_requests.insert(window, false);
+    app.input_state.capture_requests.insert(window, false);
     input::clear_press(app, window);
 }
 
 pub(crate) fn take_window_control(
     app: &mut App,
 ) -> Option<(WindowId, crate::window::WindowControl)> {
-    app.window_control.take()
+    app.window_set.control.take()
 }
 
 pub(crate) fn set_title(
@@ -587,7 +650,7 @@ pub(crate) fn set_title(
     window: WindowId,
     title: smol_str::SmolStr,
 ) -> Result<(), EngineError> {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return Err(EngineError::UnknownWindow { window });
     };
     if target.options().title == title {
@@ -604,7 +667,7 @@ pub(crate) fn set_traffic_light_position(
     window: WindowId,
     inset: crate::math::LogicalPoint,
 ) -> Result<(), EngineError> {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return Err(EngineError::UnknownWindow { window });
     };
     if target.traffic_light_position().is_some() {
@@ -621,7 +684,7 @@ pub(crate) fn set_traffic_light_position(
     window: WindowId,
     _inset: crate::math::LogicalPoint,
 ) -> Result<(), EngineError> {
-    if !app.windows.contains_key(&window) {
+    if !app.window_set.windows.contains_key(&window) {
         return Err(EngineError::UnknownWindow { window });
     }
     Err(EngineError::UnsupportedWindowCapability {
@@ -635,7 +698,7 @@ pub(crate) fn traffic_light_inset(
     app: &App,
     window: WindowId,
 ) -> Option<crate::math::LogicalPoint> {
-    app.windows.get(&window)?.traffic_light_inset()
+    app.window_set.windows.get(&window)?.traffic_light_inset()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -647,7 +710,10 @@ pub(crate) fn traffic_light_inset(
 }
 
 pub(crate) fn windows(app: &App) -> impl Iterator<Item = (WindowId, &Window)> {
-    app.windows.iter().map(|(id, window)| (*id, window))
+    app.window_set
+        .windows
+        .iter()
+        .map(|(id, window)| (*id, window))
 }
 
 #[cfg(test)]

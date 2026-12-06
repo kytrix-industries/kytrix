@@ -22,18 +22,19 @@ pub(crate) fn request_frame(app: &mut App) {
 
 pub(crate) fn frame(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, EngineError>> {
     if let Some(error) = app
+        .window_set
         .windows
         .get_mut(&window)
         .and_then(Window::take_resource_error)
     {
         return Some(Err(error));
     }
-    let target = app.windows.get(&window)?;
+    let target = app.window_set.windows.get(&window)?;
     if !target.renderer_ready() {
         return Some(Ok(FrameOutcome::Idle));
     }
     perf_frame_begin!(window);
-    app.atlas_fanout = 0;
+    app.text_runtime.atlas_fanout = 0;
     let outcome = frame_impl(app, window);
 
     let committed = matches!(
@@ -41,7 +42,7 @@ pub(crate) fn frame(app: &mut App, window: WindowId) -> Option<Result<FrameOutco
         Some(Ok(crate::window::FrameOutcome::Committed(_)))
     );
 
-    if !committed && let Some(target) = app.windows.get_mut(&window) {
+    if !committed && let Some(target) = app.window_set.windows.get_mut(&window) {
         target.pump_scene_frame(app.clock);
     }
     #[cfg(feature = "perf-probe")]
@@ -50,17 +51,19 @@ pub(crate) fn frame(app: &mut App, window: WindowId) -> Option<Result<FrameOutco
         let profile = crate::perf::finish(committed, app.window(window));
         if let Some(mut profile) = profile {
             let sample = crate::perf::atlas_sample_due(
-                app.glyph_atlas.atlas_epoch(),
-                app.glyph_atlas.color_atlas_epoch(),
+                app.text_runtime.glyph_atlas.atlas_epoch(),
+                app.text_runtime.glyph_atlas.color_atlas_epoch(),
             )
-            .then(|| app.glyph_atlas.snapshot());
+            .then(|| app.text_runtime.glyph_atlas.snapshot());
             crate::perf::attach_atlas(&mut profile, sample.as_ref());
             let bumps = app
+                .text_runtime
                 .glyph_atlas
                 .epoch_bumps()
-                .wrapping_sub(app.atlas_epoch_bumps_seen);
-            app.atlas_epoch_bumps_seen = app.glyph_atlas.epoch_bumps();
-            profile.atlas_fanout = Some(u32::try_from(app.atlas_fanout).unwrap_or(u32::MAX));
+                .wrapping_sub(app.text_runtime.atlas_epoch_bumps_seen);
+            app.text_runtime.atlas_epoch_bumps_seen = app.text_runtime.glyph_atlas.epoch_bumps();
+            profile.atlas_fanout =
+                Some(u32::try_from(app.text_runtime.atlas_fanout).unwrap_or(u32::MAX));
             profile.atlas_epoch_bumps = Some(bumps);
             if let Some(target) = app.window_mut(window) {
                 profile.resubmitted_chunks = Some(target.take_resubmitted_chunks());
@@ -76,7 +79,11 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     #[cfg(feature = "perf-probe")]
     let mut perf_cursor = frame_started;
     super::timer::run_due(app);
-    let ui_handoff = app.animations.iter().any(|slot| slot.handoff.is_some());
+    let ui_handoff = app
+        .animation_state
+        .animations
+        .iter()
+        .any(|slot| slot.handoff.is_some());
     let now = app.clock;
     if ui_handoff {
         super::animation::sync_handoff_completions(app, window, now);
@@ -85,11 +92,11 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     }
     super::scroll::advance_momentum(app, window, now);
     super::animation::dispatch_completions(app);
-    if !app.windows.contains_key(&window) {
+    if !app.window_set.windows.contains_key(&window) {
         return None;
     }
     app.poll_resources();
-    app.events.trim();
+    app.input_state.events.trim();
     #[cfg(feature = "hud")]
     app.prepare_debug_hud(window);
     app.normalize_scroll_offsets(window);
@@ -98,13 +105,17 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     app.tick_animations(window);
     let popup_tick = crate::popup::animation::tick(app, window);
     note_popup_frame_work(app, window, popup_tick);
-    let (has_text, has_canvas) = app.windows.get(&window).map_or((false, false), |target| {
-        let tree = target.tree();
-        (
-            !tree.text_nodes().is_empty(),
-            !tree.canvas_nodes().is_empty() || !target.canvas_text().is_empty(),
-        )
-    });
+    let (has_text, has_canvas) =
+        app.window_set
+            .windows
+            .get(&window)
+            .map_or((false, false), |target| {
+                let tree = target.tree();
+                (
+                    !tree.text_nodes().is_empty(),
+                    !tree.canvas_nodes().is_empty() || !target.canvas_text().is_empty(),
+                )
+            });
     if has_text || has_canvas {
         perf_stage!(Text, {
             perf_guard!(TextFanout);
@@ -112,11 +123,12 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
         });
     }
     let needs_frame = app
+        .window_set
         .windows
         .get(&window)
         .is_some_and(|candidate| candidate.needs_frame(wake));
     if !needs_frame {
-        if let Some(target) = app.windows.get_mut(&window) {
+        if let Some(target) = app.window_set.windows.get_mut(&window) {
             let _ = target.take_input_frame_pending();
         }
         note_idle_cpu(app, window, frame_started.elapsed());
@@ -124,11 +136,17 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
         return Some(Ok(FrameOutcome::Idle));
     }
     let input_pending = app
+        .window_set
         .windows
         .get_mut(&window)
         .is_some_and(Window::take_input_frame_pending);
-    let Some(ticket) = app.windows.get_mut(&window).and_then(Window::begin_frame) else {
-        if input_pending && let Some(target) = app.windows.get_mut(&window) {
+    let Some(ticket) = app
+        .window_set
+        .windows
+        .get_mut(&window)
+        .and_then(Window::begin_frame)
+    else {
+        if input_pending && let Some(target) = app.window_set.windows.get_mut(&window) {
             target.note_input_frame_pending();
         }
         return Some(Ok(FrameOutcome::Idle));
@@ -150,7 +168,8 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     perf_stage!(Styles, super::inherit::resolve(app, window));
     if perf_stage!(
         A11y,
-        app.windows
+        app.window_set
+            .windows
             .get(&window)
             .is_some_and(Window::a11y_only_frame)
     ) && !crate::text_edit::reveal_pending(app, window)
@@ -160,10 +179,11 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
         crate::text_edit::sync_ime_cursor_area(app, window);
         app.abort_frame(window, ticket);
         #[cfg(feature = "test-support")]
-        if let Some(target) = app.windows.get_mut(&window) {
+        if let Some(target) = app.window_set.windows.get_mut(&window) {
             target.record_a11y_only_frame();
         }
         if app
+            .window_set
             .windows
             .get(&window)
             .is_some_and(|target| target.canvas_text_pending_frames() > 0)
@@ -191,7 +211,10 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     app.refresh_images(window);
     let mut layout = match perf_stage!(
         Layout,
-        app.windows.get_mut(&window).map(Window::layout_if_dirty)
+        app.window_set
+            .windows
+            .get_mut(&window)
+            .map(Window::layout_if_dirty)
     ) {
         Some(Ok(report)) => report,
         Some(Err(error)) => {
@@ -319,12 +342,14 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     });
     let painted = {
         let App {
-            windows,
+            window_set,
             geometry,
-            glyph_atlas,
+            text_runtime,
             resources,
             ..
         } = app;
+        let windows = &mut window_set.windows;
+        let glyph_atlas = &mut text_runtime.glyph_atlas;
         let atlases = crate::window::canvas_text::GlyphAtlases {
             mono_epoch: glyph_atlas.atlas_epoch(),
             color_epoch: glyph_atlas.color_atlas_epoch(),
@@ -346,7 +371,7 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     };
     #[cfg(feature = "test-support")]
     {
-        let Some(target) = app.windows.get(&window) else {
+        let Some(target) = app.window_set.windows.get(&window) else {
             app.abort_frame(window, ticket);
             return None;
         };
@@ -363,7 +388,7 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
             frame_cpu: Some(frame_started.elapsed()),
             a11y_only_frames: target.a11y_only_frames(),
         };
-        let Some(target) = app.windows.get_mut(&window) else {
+        let Some(target) = app.window_set.windows.get_mut(&window) else {
             app.abort_frame(window, ticket);
             return None;
         };
@@ -373,14 +398,14 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     {
         let _ = (&styles, &text, &text_layout, &layout, popup_tick);
     }
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         app.abort_frame(window, ticket);
         return None;
     };
     let stale_text = core::mem::take(&mut paint.stale_text);
     let unresolved_canvas_text = paint.unresolved_canvas_text;
     if !paint.skipped_inline_images.is_empty() {
-        app.text.push_diagnostics(
+        app.text_runtime.text.push_diagnostics(
             paint
                 .skipped_inline_images
                 .iter()
@@ -399,7 +424,7 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     }
     if !stale_text.is_empty() {
         let requested = {
-            let target = app.windows.get_mut(&window)?;
+            let target = app.window_set.windows.get_mut(&window)?;
             let tree = target.tree_mut();
             let mut requested = false;
             for node in stale_text {
@@ -412,37 +437,39 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
         }
     }
     if unresolved_canvas_text > 0 {
-        app.text
-            .push_diagnostics(vec![crate::text::TextDiagnostic::CanvasTextUnresolved {
+        app.text_runtime.text.push_diagnostics(vec![
+            crate::text::TextDiagnostic::CanvasTextUnresolved {
                 recipes: unresolved_canvas_text,
-            }]);
+            },
+        ]);
         let follow_up = app
+            .window_set
             .windows
             .get_mut(&window)
             .is_some_and(Window::note_canvas_text_skip);
         if follow_up {
             app.wake();
         }
-    } else if let Some(target) = app.windows.get_mut(&window) {
+    } else if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.reset_canvas_text_skip();
     }
-    let glyph_pages = app.glyph_atlas.page_count();
+    let glyph_pages = app.text_runtime.glyph_atlas.page_count();
     let glyph_spec = (glyph_pages > 0).then(|| crate::render::AtlasArraySpec {
-        page: app.glyph_atlas.page_extent(),
+        page: app.text_runtime.glyph_atlas.page_extent(),
         layers: u32::from(glyph_pages),
     });
-    let color_glyph_spec = (app.glyph_atlas.color_page_count() > 0
-        && app.glyph_atlas.has_color_records())
+    let color_glyph_spec = (app.text_runtime.glyph_atlas.color_page_count() > 0
+        && app.text_runtime.glyph_atlas.has_color_records())
     .then(|| crate::render::AtlasArraySpec {
-        page: app.glyph_atlas.color_page_extent(),
-        layers: u32::from(app.glyph_atlas.color_page_count()),
+        page: app.text_runtime.glyph_atlas.color_page_extent(),
+        layers: u32::from(app.text_runtime.glyph_atlas.color_page_count()),
     });
     let image_pages = app.resources.page_count();
     let image_spec = (image_pages > 0).then(|| crate::render::AtlasArraySpec {
         page: app.resources.page_extent(),
         layers: u32::try_from(image_pages).expect("image atlas page count fits u32"),
     });
-    let deferred = app.windows.get(&window).is_some_and(|target| {
+    let deferred = app.window_set.windows.get(&window).is_some_and(|target| {
         use crate::paint::atlas::AtlasKind;
         target.has_renderer()
             && (target.atlas_rects_pending()
@@ -462,16 +489,17 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     });
     if deferred {
         let retry = app
+            .window_set
             .windows
             .get_mut(&window)
             .is_some_and(Window::note_atlas_deferral);
         if retry {
-            if let Some(target) = app.windows.get_mut(&window) {
+            if let Some(target) = app.window_set.windows.get_mut(&window) {
                 target.request_full_repaint();
             }
             app.dispatcher.wake();
         }
-    } else if let Some(target) = app.windows.get_mut(&window) {
+    } else if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.reset_atlas_deferrals();
     }
     #[cfg(feature = "perf-probe")]
@@ -530,14 +558,14 @@ fn merge_text_layout_report(
 }
 
 pub(crate) fn abort_frame(app: &mut App, window: WindowId, ticket: FrameTicket) {
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.abort_frame(ticket);
     }
 }
 
 pub(crate) fn record_idle(app: &mut App, window: WindowId) {
     #[cfg(feature = "test-support")]
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.record_idle();
     }
     #[cfg(not(feature = "test-support"))]
@@ -546,7 +574,7 @@ pub(crate) fn record_idle(app: &mut App, window: WindowId) {
 
 fn note_idle_cpu(app: &mut App, window: WindowId, cpu: std::time::Duration) {
     #[cfg(feature = "test-support")]
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.set_frame_cpu(cpu);
     }
     #[cfg(not(feature = "test-support"))]
@@ -559,7 +587,7 @@ fn note_popup_frame_work(
     tick: crate::popup::animation::PopupAnimationTick,
 ) {
     #[cfg(feature = "test-support")]
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.set_popup_frame_work(tick);
     }
     #[cfg(not(feature = "test-support"))]

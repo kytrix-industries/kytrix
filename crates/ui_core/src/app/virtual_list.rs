@@ -17,7 +17,7 @@ pub(crate) fn make_virtual_list(
     container: NodeId,
     config: VirtualListConfig,
 ) -> Result<VirtualList, EngineError> {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return Err(EngineError::NotVirtualList { node: container });
     };
     let node = target.tree().get(container)?;
@@ -99,7 +99,7 @@ fn set_virtual_items_inner(
     let window = list.window();
     let node = list.node();
     let new_keys: Vec<u64> = keys.unwrap_or_else(|| (0..count as u64).collect());
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return Ok(());
     };
     let Some(slot) = target.tree().virtual_slot(node) else {
@@ -126,7 +126,7 @@ fn set_virtual_items_inner(
     let current_offset = scroll_slot.offset;
     let anchor_key = old_keys.get(anchor.0).copied();
     if count == old_count && old_keys == new_keys {
-        if let Some(target) = app.windows.get_mut(&window) {
+        if let Some(target) = app.window_set.windows.get_mut(&window) {
             let tree = target.tree_mut();
             tree.mark_a11y(node);
             if let Some(slot) = tree.virtual_slot_mut(node) {
@@ -184,7 +184,7 @@ fn set_virtual_items_inner(
         Some(mapped)
     });
     let (target_offset, content, extents_dropped) = {
-        let Some(target) = app.windows.get_mut(&window) else {
+        let Some(target) = app.window_set.windows.get_mut(&window) else {
             return Ok(());
         };
         let Some(slot) = target.tree_mut().virtual_slot_mut(node) else {
@@ -225,7 +225,7 @@ fn set_virtual_items_inner(
         (target_offset, content, extents_dropped)
     };
     {
-        let Some(target) = app.windows.get_mut(&window) else {
+        let Some(target) = app.window_set.windows.get_mut(&window) else {
             return Ok(());
         };
         let tree = target.tree_mut();
@@ -247,7 +247,7 @@ fn set_virtual_items_inner(
                 removed.extend(ids);
             }
         }
-        if let Some(target) = app.windows.get_mut(&window) {
+        if let Some(target) = app.window_set.windows.get_mut(&window) {
             reorder_virtual_rows(target.tree_mut(), node);
         }
         let _ = super::window_set::cleanup_removed_subtree(app, window, &removed);
@@ -284,7 +284,7 @@ fn reorder_virtual_rows(tree: &mut NodeTree, node: NodeId) {
 
 #[must_use]
 pub(crate) fn virtual_list_state(app: &App, list: &VirtualList) -> Option<VirtualListState> {
-    let target = app.windows.get(&list.window())?;
+    let target = app.window_set.windows.get(&list.window())?;
     let node = list.node();
     let slot = target.tree().virtual_slot(node)?;
     let scroll = target.tree().scroll_slot(node)?;
@@ -302,7 +302,7 @@ pub(crate) fn virtual_list_state(app: &App, list: &VirtualList) -> Option<Virtua
 
 #[must_use]
 pub(crate) fn virtual_row_index(app: &App, list: &VirtualList, row: NodeId) -> Option<usize> {
-    let target = app.windows.get(&list.window())?;
+    let target = app.window_set.windows.get(&list.window())?;
     let slot = target.tree().virtual_slot(list.node())?;
     slot.mounted
         .iter()
@@ -311,9 +311,13 @@ pub(crate) fn virtual_row_index(app: &App, list: &VirtualList, row: NodeId) -> O
 }
 
 pub(crate) fn rewindow_virtuals(app: &mut App, window: WindowId) {
-    let containers: Vec<NodeId> = app.windows.get(&window).map_or_else(Vec::new, |target| {
-        target.tree().virtual_containers().to_vec()
-    });
+    let containers: Vec<NodeId> = app
+        .window_set
+        .windows
+        .get(&window)
+        .map_or_else(Vec::new, |target| {
+            target.tree().virtual_containers().to_vec()
+        });
     for node in containers {
         app.rewindow_virtual(window, node);
     }
@@ -321,7 +325,7 @@ pub(crate) fn rewindow_virtuals(app: &mut App, window: WindowId) {
 
 pub(crate) fn rewindow_virtual(app: &mut App, window: WindowId, node: NodeId) {
     let Some((first_inside, last_inside, mounted, missing, stale, content, content_width)) = ({
-        let Some(target) = app.windows.get(&window) else {
+        let Some(target) = app.window_set.windows.get(&window) else {
             return;
         };
         let tree = target.tree();
@@ -381,7 +385,7 @@ pub(crate) fn rewindow_virtual(app: &mut App, window: WindowId, node: NodeId) {
         }
     }
     {
-        let Some(target) = app.windows.get_mut(&window) else {
+        let Some(target) = app.window_set.windows.get_mut(&window) else {
             return;
         };
         #[cfg(any(test, feature = "test-support"))]
@@ -458,7 +462,7 @@ pub(crate) fn set_virtual_extents(
 ) -> Result<(), EngineError> {
     let window = list.window();
     let node = list.node();
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return Err(EngineError::NotVirtualList { node });
     };
     let Some(slot) = target.tree().virtual_slot(node) else {
@@ -484,7 +488,7 @@ fn apply_virtual_extents(
     extents: &[LogicalPx],
 ) -> Result<(), EngineError> {
     let Some((anchor, current_offset, viewport, content_width)) =
-        app.windows.get(&window).and_then(|target| {
+        app.window_set.windows.get(&window).and_then(|target| {
             let slot = target.tree().virtual_slot(node)?;
             let scroll = target.tree().scroll_slot(node)?;
             let viewport = scroll::viewport(target.tree(), node).size;
@@ -499,7 +503,7 @@ fn apply_virtual_extents(
         return Err(EngineError::NotVirtualList { node });
     };
     let (target_offset, offset_changed) = {
-        let Some(target) = app.windows.get_mut(&window) else {
+        let Some(target) = app.window_set.windows.get_mut(&window) else {
             return Err(EngineError::NotVirtualList { node });
         };
         let Some(slot) = target.tree_mut().virtual_slot_mut(node) else {
@@ -530,7 +534,7 @@ fn apply_virtual_extents(
 
 fn reposition_mounted_rows(app: &mut App, window: WindowId, node: NodeId) {
     let rows: Vec<(NodeId, LogicalPx, LogicalPx)> = {
-        let Some(target) = app.windows.get(&window) else {
+        let Some(target) = app.window_set.windows.get(&window) else {
             return;
         };
         let Some(slot) = target.tree().virtual_slot(node) else {
@@ -545,7 +549,7 @@ fn reposition_mounted_rows(app: &mut App, window: WindowId, node: NodeId) {
             .collect()
     };
     let mut moved = false;
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         for (row, top, height) in rows {
             if row_matches(target.tree(), row, top, height) {
                 continue;
@@ -567,7 +571,7 @@ pub(crate) fn scroll_to_item(
 ) -> Result<(), EngineError> {
     let window = list.window();
     let node = list.node();
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return Err(EngineError::NotVirtualList { node });
     };
     let Some(slot) = target.tree().virtual_slot(node) else {

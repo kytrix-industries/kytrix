@@ -83,7 +83,8 @@ fn effective_placement(parented: bool, placement: &PlacementSpec) -> PlacementSp
 }
 
 fn viewport_of(app: &App, window: WindowId) -> Result<LogicalSize, PopupError> {
-    app.windows
+    app.window_set
+        .windows
         .get(&window)
         .map(Window::size)
         .ok_or(PopupError::UnknownWindow { window })
@@ -95,6 +96,7 @@ fn validate_open(
     spec: &PopupSpec,
 ) -> Result<(LogicalRect, Option<PopupId>), PopupError> {
     let target = app
+        .window_set
         .windows
         .get(&window)
         .ok_or(PopupError::UnknownWindow { window })?;
@@ -121,6 +123,7 @@ fn validate_open(
 
 fn check_limit(app: &App, window: WindowId, additional: usize) -> Result<(), PopupError> {
     let target = app
+        .window_set
         .windows
         .get(&window)
         .ok_or(PopupError::UnknownWindow { window })?;
@@ -138,6 +141,7 @@ fn create_content_node(
     policy: FocusPolicy,
 ) -> Result<NodeId, PopupError> {
     let target = app
+        .window_set
         .windows
         .get_mut(&window)
         .ok_or(PopupError::UnknownWindow { window })?;
@@ -170,6 +174,7 @@ fn create_scrim_node(
     spec: ScrimSpec,
 ) -> Result<NodeId, PopupError> {
     let target = app
+        .window_set
         .windows
         .get_mut(&window)
         .ok_or(PopupError::UnknownWindow { window })?;
@@ -185,6 +190,7 @@ fn create_scrim_node(
 
 fn insert_entry(app: &mut App, window: WindowId, entry: PopupEntry) -> Result<PopupId, PopupError> {
     let target = app
+        .window_set
         .windows
         .get_mut(&window)
         .ok_or(PopupError::UnknownWindow { window })?;
@@ -205,6 +211,7 @@ fn finalize_open(
 ) -> Result<(), PopupError> {
     {
         let target = app
+            .window_set
             .windows
             .get_mut(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
@@ -259,7 +266,7 @@ pub(crate) fn open_popup(
     let additional = 1 + usize::from(spec.scrim.is_some());
     check_limit(app, window, additional)?;
     if spec.tier == PopupTier::Hint
-        && let Some(target) = app.windows.get(&window)
+        && let Some(target) = app.window_set.windows.get(&window)
         && let Some(modal) = target.popups().topmost_modal()
         && owner_modal != Some(modal)
     {
@@ -267,6 +274,7 @@ pub(crate) fn open_popup(
     }
     let (scrim_z, modal_z) = {
         let target = app
+            .window_set
             .windows
             .get_mut(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
@@ -281,6 +289,7 @@ pub(crate) fn open_popup(
     if let Some(parent) = spec.parent {
         let existing = {
             let target = app
+                .window_set
                 .windows
                 .get(&window)
                 .ok_or(PopupError::UnknownWindow { window })?;
@@ -318,7 +327,7 @@ pub(crate) fn open_popup(
         });
     }
     if let Some(active) = a11y.active_descendant {
-        let valid = app.windows.get(&window).is_some_and(|target| {
+        let valid = app.window_set.windows.get(&window).is_some_and(|target| {
             a11y_active_descendant_in_scope(target.tree(), content_node, &a11y.owns, active)
         });
         if !valid {
@@ -404,6 +413,7 @@ pub(crate) fn open_popup(
         };
         if let Err(error) = insert_entry(app, window, scrim_entry) {
             let removed = app
+                .window_set
                 .windows
                 .get_mut(&window)
                 .and_then(|target| target.popups_mut().remove(modal_id).ok());
@@ -416,6 +426,7 @@ pub(crate) fn open_popup(
     }
     if let Some(parent) = parent {
         let target = app
+            .window_set
             .windows
             .get_mut(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
@@ -423,6 +434,7 @@ pub(crate) fn open_popup(
     }
     {
         let target = app
+            .window_set
             .windows
             .get_mut(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
@@ -436,6 +448,7 @@ pub(crate) fn open_popup(
     }
     if let Some(handler) = on_dismiss {
         let target = app
+            .window_set
             .windows
             .get_mut(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
@@ -456,7 +469,7 @@ pub(crate) fn open_popup(
 }
 
 fn force_full_paint(app: &mut App, window: WindowId) {
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.force_full_republish();
     }
 }
@@ -471,6 +484,7 @@ fn close_replaced_popups(
 ) -> Result<(), PopupError> {
     let replaced: Vec<PopupId> = {
         let target = app
+            .window_set
             .windows
             .get(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
@@ -524,6 +538,7 @@ pub(crate) fn close_popup_chain(app: &mut App, id: PopupId) -> Result<(), PopupE
     let window = id.window();
     let chain = {
         let target = app
+            .window_set
             .windows
             .get(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
@@ -537,6 +552,7 @@ fn close_subtree(app: &mut App, id: PopupId) -> Result<(), PopupError> {
     let window = id.window();
     let subtree = {
         let target = app
+            .window_set
             .windows
             .get(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
@@ -555,7 +571,7 @@ pub(crate) fn close_popup_now(app: &mut App, id: PopupId) {
 
 fn close_entry(app: &mut App, id: PopupId) -> Result<(), PopupError> {
     let window = id.window();
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return Err(PopupError::UnknownWindow { window });
     };
     let entry = target.popups().entry(id)?;
@@ -597,12 +613,13 @@ fn close_entry(app: &mut App, id: PopupId) -> Result<(), PopupError> {
     if is_modal || is_scrim {
         force_full_paint(app, window);
     }
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         let _ = target.popups_mut().set_state(id, PopupState::Closed);
     }
     let _ = app.remove_node(window, node);
     let removed = {
         let target = app
+            .window_set
             .windows
             .get_mut(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
@@ -616,7 +633,7 @@ fn close_entry(app: &mut App, id: PopupId) -> Result<(), PopupError> {
         removed
     };
     if let Some(parent) = removed.parent
-        && let Some(target) = app.windows.get_mut(&window)
+        && let Some(target) = app.window_set.windows.get_mut(&window)
         && let Ok(parent_entry) = target.popups_mut().entry_mut(parent)
         && parent_entry.child == Some(id)
     {
@@ -624,6 +641,7 @@ fn close_entry(app: &mut App, id: PopupId) -> Result<(), PopupError> {
     }
     if is_scrim && let Some(modal) = scrim_for {
         let still_open = app
+            .window_set
             .windows
             .get(&window)
             .is_some_and(|target| target.popups().entry(modal).is_ok());
@@ -633,6 +651,7 @@ fn close_entry(app: &mut App, id: PopupId) -> Result<(), PopupError> {
     }
     if let Some(scrim) = scrim {
         let still_open = app
+            .window_set
             .windows
             .get(&window)
             .is_some_and(|target| target.popups().entry(scrim).is_ok());
@@ -647,6 +666,7 @@ pub(crate) fn raise_popup(app: &mut App, id: PopupId) -> Result<(), PopupError> 
     let window = id.window();
     {
         let target = app
+            .window_set
             .windows
             .get_mut(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
@@ -669,6 +689,7 @@ pub(crate) fn set_popup_anchor(
     let window = id.window();
     {
         let target = app
+            .window_set
             .windows
             .get_mut(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
@@ -695,6 +716,7 @@ pub(crate) fn request_popup_measure(app: &mut App, id: PopupId) -> Result<(), Po
     let window = id.window();
     {
         let target = app
+            .window_set
             .windows
             .get_mut(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
@@ -710,7 +732,7 @@ pub(crate) fn request_popup_measure(app: &mut App, id: PopupId) -> Result<(), Po
 
 pub(crate) fn popup_rect(app: &App, id: PopupId) -> Option<PopupRect> {
     let window = id.window();
-    let target = app.windows.get(&window)?;
+    let target = app.window_set.windows.get(&window)?;
     let entry = target.popups().entry(id).ok()?;
     let tree = target.tree();
     let bounds = tree.get(entry.node).ok()?.layout().bounds;
@@ -725,13 +747,13 @@ pub(crate) fn popup_rect(app: &App, id: PopupId) -> Option<PopupRect> {
 }
 
 pub(crate) fn popup_anchor_rect(app: &App, id: PopupId) -> Option<LogicalRect> {
-    let target = app.windows.get(&id.window())?;
+    let target = app.window_set.windows.get(&id.window())?;
     let entry = target.popups().entry(id).ok()?;
     crate::popup::anchor::resolve_anchor(target.tree(), entry.anchor).ok()
 }
 
 pub(crate) fn popup_anchor_visible(app: &App, id: PopupId) -> Option<bool> {
-    let target = app.windows.get(&id.window())?;
+    let target = app.window_set.windows.get(&id.window())?;
     let entry = target.popups().entry(id).ok()?;
     Some(crate::popup::anchor::anchor_visible(
         target.tree(),
@@ -740,7 +762,7 @@ pub(crate) fn popup_anchor_visible(app: &App, id: PopupId) -> Option<bool> {
 }
 
 pub(crate) fn popup_stack(app: &App, window: WindowId) -> Option<PopupStackSnapshot> {
-    let target = app.windows.get(&window)?;
+    let target = app.window_set.windows.get(&window)?;
     let popups = target.popups();
     let mut entries = Vec::with_capacity(popups.len());
     for id in popups.order() {
@@ -774,12 +796,12 @@ pub(crate) fn popup_stack(app: &App, window: WindowId) -> Option<PopupStackSnaps
 }
 
 pub(crate) fn popup_pointer(app: &App, window: WindowId) -> Option<LogicalPoint> {
-    app.windows.get(&window)?.pointer_position()
+    app.window_set.windows.get(&window)?.pointer_position()
 }
 
 pub(crate) fn reap_orphan_scrims(app: &mut App, window: WindowId) {
     let orphans: Vec<PopupId> = {
-        let Some(target) = app.windows.get_mut(&window) else {
+        let Some(target) = app.window_set.windows.get_mut(&window) else {
             return;
         };
         let (popups, tree) = target.popups_and_tree();
@@ -822,6 +844,7 @@ pub(crate) fn set_popup_initial_focus(
     let window = id.window();
     let content = {
         let target = app
+            .window_set
             .windows
             .get_mut(&window)
             .ok_or(PopupError::UnknownWindow { window })?;
@@ -848,7 +871,7 @@ pub(crate) fn set_popup_initial_focus(
 }
 
 pub(crate) fn popup_state(app: &App, id: PopupId) -> Option<PopupState> {
-    let target = app.windows.get(&id.window())?;
+    let target = app.window_set.windows.get(&id.window())?;
     target.popups().entry(id).ok().map(|entry| entry.state)
 }
 
@@ -860,7 +883,7 @@ pub(crate) fn set_popup_a11y(
     let window = id.window();
     let mut diagnostic = None;
     {
-        let Some(target) = app.windows.get_mut(&window) else {
+        let Some(target) = app.window_set.windows.get_mut(&window) else {
             return Err(PopupError::UnknownWindow { window });
         };
         let (popups, tree) = target.popups_and_tree();
@@ -896,7 +919,7 @@ fn a11y_active_descendant_in_scope(
 }
 
 pub(crate) fn dismiss_topmost(app: &mut App, window: WindowId, reason: DismissReason) -> bool {
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return false;
     };
     let Some(id) = target.popups().topmost_dismissable() else {

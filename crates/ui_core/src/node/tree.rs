@@ -4,6 +4,7 @@ mod content;
 mod dirty;
 mod image;
 mod layout;
+mod paint;
 mod paint_traits;
 pub mod style;
 mod subscribers;
@@ -22,6 +23,8 @@ use smol_str::SmolStr;
 
 pub(crate) use self::{children::ChildRange, content::ScrollLayerMode, paint_traits::PaintTraits};
 use self::{children::ChildrenArena, content::TextSlot, layout::LayoutStats};
+#[cfg(test)]
+pub(crate) use self::{dirty::DirtyState, paint::PaintState};
 pub(crate) use crate::node::id::NodeSlot;
 #[cfg(test)]
 use crate::text::ShapedLine;
@@ -42,7 +45,7 @@ use crate::{
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, Vec2},
     node::{
         dependency::{BindChannel, ReadCtx},
-        dirty::{DirtyFlags, DirtySet},
+        dirty::DirtyFlags,
         id::{Arena, NodeId},
         image::ImageContent,
         signal::SignalId,
@@ -895,13 +898,7 @@ pub struct NodeTree {
     image_nodes: Vec<NodeId>,
     canvas_nodes: Vec<NodeId>,
     text_nodes: Vec<NodeId>,
-    dirty_bind: DirtySet,
-    dirty_layout: DirtySet,
-    dirty_paint: DirtySet,
-    dirty_a11y: DirtySet,
-    paint_effects: Vec<NodeId>,
-    damage_cleanup: Vec<NodeId>,
-    layout_moved: Vec<NodeId>,
+    dirty: dirty::DirtyState,
     interaction_subscribers: ahash::HashMap<InteractionState, SmallVec<[NodeSlot; 4]>>,
     interaction_subscription: Vec<InteractionSubscription>,
     scroll_containers: Vec<NodeId>,
@@ -920,46 +917,19 @@ pub struct NodeTree {
     geometry_transforms: ahash::HashMap<NodeId, Transform>,
     geometry_chunks: ahash::HashMap<NodeId, SmallVec<[BakedGeometryChunk; 2]>>,
     geometry_bindings: ahash::HashMap<GeometryId, SmallVec<[NodeId; 1]>>,
-    order_tracking: bool,
-    order_splices: usize,
-    order_frame_splices: usize,
-    order_fallback: bool,
-    permutation_marks: Vec<u32>,
-    permutation_epoch: u32,
+    paint: paint::PaintState,
     scroll_slot_of: Vec<u32>,
     cache_invalidations: u32,
     structure_epoch: u32,
-    painted_structure_epoch: u32,
     scroll_reg_epoch: u32,
-    painted_scroll_reg_epoch: u32,
-    force_full_paint: bool,
-    paint_visited: usize,
-    paint_order_rebuilds: u64,
-    paint_order_splice_roots: usize,
-    paint_full_frames: u64,
-    paint_incremental_frames: u64,
-    effect_repaints: u32,
     layers: crate::render::layer::LayerTable,
     scroll_tile_chains: ahash::HashMap<NodeId, SmallVec<[crate::paint::scene::ChainId; 8]>>,
-    dirty_scratch: Vec<NodeId>,
-    paint_tail: SmallVec<[NodeId; 2]>,
-    order_dirty: bool,
-    order_epoch: u32,
     retired_scopes: SmallVec<[(NodeId, ScopeState); 4]>,
     a11y_focus: Option<NodeId>,
     popup_root: Option<NodeId>,
-    computed: Vec<Option<Box<crate::style::computed::ComputedStyle>>>,
-    resolved_epoch: Vec<u32>,
-    style_value_masks: Vec<u16>,
-    subtree_override_counts: Vec<style::SubtreeOverrideCounts>,
-    style_epoch: u32,
-    style_writes: Vec<style::StyleWrite>,
-    style_write_marks: Vec<u32>,
-    style_write_round: u32,
-    style_resolve: style::StyleResolveStats,
+    style: style::StyleState,
     #[cfg(feature = "test-support")]
     scanned: RefCell<ahash::HashSet<NodeId>>,
-    bound_nodes: usize,
 }
 
 impl Default for NodeTree {
@@ -1399,7 +1369,7 @@ impl NodeTree {
     }
     #[must_use]
     pub(crate) fn order_epoch(&self) -> u32 {
-        self.order_epoch
+        self.paint.order_epoch
     }
     pub(crate) fn remove(
         &mut self,
@@ -1587,16 +1557,16 @@ impl NodeTree {
     }
 
     pub(crate) fn mark_order_dirty(&mut self) {
-        self.order_dirty = true;
-        self.order_epoch = self.order_epoch.wrapping_add(1);
+        self.paint.order_dirty = true;
+        self.paint.order_epoch = self.paint.order_epoch.wrapping_add(1);
     }
 
     pub(crate) fn note_order_epoch(&mut self) {
-        self.order_epoch = self.order_epoch.wrapping_add(1);
+        self.paint.order_epoch = self.paint.order_epoch.wrapping_add(1);
     }
 
     pub(crate) fn take_order_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.order_dirty)
+        std::mem::take(&mut self.paint.order_dirty)
     }
 
     pub(crate) fn compute_layout(
@@ -1751,10 +1721,10 @@ impl NodeTree {
         dirty::take_effect_work(self)
     }
     pub(crate) fn note_effect_repaint(&mut self) {
-        self.effect_repaints = self.effect_repaints.saturating_add(1);
+        self.paint.effect_repaints = self.paint.effect_repaints.saturating_add(1);
     }
     pub(crate) fn take_effect_repaints(&mut self) -> usize {
-        usize::try_from(std::mem::take(&mut self.effect_repaints)).unwrap_or(usize::MAX)
+        usize::try_from(std::mem::take(&mut self.paint.effect_repaints)).unwrap_or(usize::MAX)
     }
     pub(crate) fn mark_paint_without_damage(&mut self, node: NodeId) -> bool {
         dirty::mark_paint_without_damage(self, node)
@@ -1783,7 +1753,7 @@ impl NodeTree {
     }
     #[must_use]
     pub(crate) fn style_resolve_stats(&self) -> style::StyleResolveStats {
-        self.style_resolve
+        self.style.resolve
     }
     #[must_use]
     pub(crate) fn effective_visible(&self, node: NodeId) -> bool {
@@ -1892,26 +1862,26 @@ impl NodeTree {
     }
     #[must_use]
     pub(crate) fn has_layout_work(&self) -> bool {
-        !self.dirty_layout.is_empty()
+        !self.dirty.layout.is_empty()
     }
     #[must_use]
     pub(crate) fn has_paint_work(&self) -> bool {
-        !self.dirty_paint.is_empty()
+        !self.dirty.paint.is_empty()
     }
 
     #[must_use]
     pub fn paint_counters(&self) -> PaintCounters {
         PaintCounters {
-            visited_nodes: self.paint_visited,
-            order_rebuilds: self.paint_order_rebuilds,
-            order_splice_roots: self.paint_order_splice_roots,
-            full_frames: self.paint_full_frames,
-            incremental_frames: self.paint_incremental_frames,
+            visited_nodes: self.paint.visited,
+            order_rebuilds: self.paint.order_rebuilds,
+            order_splice_roots: self.paint.order_splice_roots,
+            full_frames: self.paint.full_frames,
+            incremental_frames: self.paint.incremental_frames,
         }
     }
 
     pub(crate) fn take_force_full_paint(&mut self) -> bool {
-        std::mem::take(&mut self.force_full_paint)
+        std::mem::take(&mut self.paint.force_full_paint)
     }
 
     #[must_use]
@@ -1920,45 +1890,41 @@ impl NodeTree {
     }
 
     pub(crate) fn structure_changed(&self) -> bool {
-        self.structure_epoch != self.painted_structure_epoch
+        self.structure_epoch != self.paint.painted_structure_epoch
     }
 
     #[must_use]
     pub(crate) fn scroll_registry_changed(&self) -> bool {
-        self.scroll_reg_epoch != self.painted_scroll_reg_epoch
+        self.scroll_reg_epoch != self.paint.painted_scroll_reg_epoch
     }
 
     pub(crate) fn note_paint_frame(&mut self, full_path: bool, visited: usize) {
-        self.paint_visited = visited;
-        self.painted_structure_epoch = self.structure_epoch;
+        self.paint.visited = visited;
+        self.paint.painted_structure_epoch = self.structure_epoch;
         if full_path {
-            self.paint_full_frames = self.paint_full_frames.saturating_add(1);
-            self.painted_scroll_reg_epoch = self.scroll_reg_epoch;
+            self.paint.full_frames = self.paint.full_frames.saturating_add(1);
+            self.paint.painted_scroll_reg_epoch = self.scroll_reg_epoch;
         } else {
-            self.paint_incremental_frames = self.paint_incremental_frames.saturating_add(1);
+            self.paint.incremental_frames = self.paint.incremental_frames.saturating_add(1);
         }
     }
 
     pub(crate) fn reset_paint_visited(&mut self) {
-        self.paint_visited = 0;
+        self.paint.visited = 0;
     }
 
     pub(crate) fn note_order_rebuild(&mut self) {
-        self.paint_order_rebuilds = self.paint_order_rebuilds.saturating_add(1);
+        self.paint.order_rebuilds = self.paint.order_rebuilds.saturating_add(1);
     }
 
     pub(crate) fn note_order_splice_roots(&mut self, roots: usize) {
-        self.paint_order_splice_roots = roots;
+        self.paint.order_splice_roots = roots;
     }
 
     pub(crate) fn take_paint_work(&mut self) -> Vec<NodeId> {
-        let NodeTree {
-            dirty_scratch,
-            dirty_paint,
-            ..
-        } = self;
-        let mut out = std::mem::take(dirty_scratch);
-        dirty_paint.snapshot_into(&mut out);
+        let NodeTree { dirty, .. } = self;
+        let mut out = std::mem::take(&mut dirty.scratch);
+        dirty.paint.snapshot_into(&mut out);
         #[cfg(feature = "test-support")]
         for node in &out {
             self.note_scanned(*node);
@@ -1967,55 +1933,57 @@ impl NodeTree {
     }
 
     pub(crate) fn begin_order_frame(&mut self) {
-        self.order_tracking = true;
-        self.order_frame_splices = 0;
-        self.order_fallback = false;
+        self.paint.order_tracking = true;
+        self.paint.order_frame_splices = 0;
+        self.paint.order_fallback = false;
     }
 
     pub(crate) fn begin_full_paint(&mut self) {
-        self.order_tracking = false;
+        self.paint.order_tracking = false;
     }
 
     #[must_use]
     pub(crate) fn order_tracking(&self) -> bool {
-        self.order_tracking
+        self.paint.order_tracking
     }
 
     pub(crate) fn suspend_order_tracking(&mut self) {
-        self.order_tracking = false;
+        self.paint.order_tracking = false;
     }
 
     pub(crate) fn note_order_splice(&mut self) {
-        self.order_splices = self.order_splices.saturating_add(1);
-        self.order_frame_splices = self.order_frame_splices.saturating_add(1);
+        self.paint.order_splices = self.paint.order_splices.saturating_add(1);
+        self.paint.order_frame_splices = self.paint.order_frame_splices.saturating_add(1);
     }
 
     pub(crate) fn note_order_emission_splice(&mut self) {
         self.note_order_splice();
-        if self.order_frame_splices >= content::ORDER_SPLICE_LIMIT && self.order_tracking {
+        if self.paint.order_frame_splices >= content::ORDER_SPLICE_LIMIT
+            && self.paint.order_tracking
+        {
             self.suspend_order_tracking();
             self.request_order_fallback();
         }
     }
 
     pub(crate) fn end_order_frame(&mut self) {
-        self.order_tracking = true;
+        self.paint.order_tracking = true;
     }
 
     pub(crate) fn take_order_splices(&mut self) -> usize {
-        std::mem::take(&mut self.order_splices)
+        std::mem::take(&mut self.paint.order_splices)
     }
 
     pub(crate) fn request_order_fallback(&mut self) {
-        self.order_fallback = true;
+        self.paint.order_fallback = true;
     }
 
     pub(crate) fn take_order_fallback(&mut self) -> bool {
-        std::mem::take(&mut self.order_fallback)
+        std::mem::take(&mut self.paint.order_fallback)
     }
 
     pub(crate) fn force_full_paint(&mut self) {
-        self.force_full_paint = true;
+        self.paint.force_full_paint = true;
     }
 
     pub(crate) fn begin_full_scroll_slots(&mut self) {
@@ -2040,7 +2008,7 @@ impl NodeTree {
 
     #[must_use]
     pub(crate) fn has_bind_work(&self) -> bool {
-        !self.dirty_bind.is_empty()
+        !self.dirty.bind.is_empty()
     }
 
     pub(crate) fn take_dirty_bind(&mut self) -> Vec<NodeId> {
@@ -2054,11 +2022,11 @@ impl NodeTree {
     }
     pub(crate) fn recycle(&mut self, mut buffer: Vec<NodeId>) {
         buffer.clear();
-        self.dirty_scratch = buffer;
+        self.dirty.scratch = buffer;
     }
     #[must_use]
     pub(crate) fn has_bound_nodes(&self) -> bool {
-        self.bound_nodes > 0
+        self.style.bound_nodes > 0
     }
     #[cfg(test)]
     #[must_use]
