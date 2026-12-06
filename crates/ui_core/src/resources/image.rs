@@ -346,7 +346,7 @@ fn fit_into(source: (u32, u32), limit: (u32, u32)) -> (u32, u32) {
     (width, height)
 }
 
-fn premultiply(rgba: &[u8]) -> Result<Vec<u8>, DecodeCause> {
+pub(crate) fn premultiply(rgba: &[u8]) -> Result<Vec<u8>, DecodeCause> {
     debug_assert_eq!(rgba.len() % 4, 0, "RGBA8 必须是 4 字节一组");
     let mut out = allocate_zeroed(rgba.len())?;
     for (src, dst) in rgba
@@ -374,6 +374,17 @@ fn allocate_zeroed(len: usize) -> Result<Vec<u8>, DecodeCause> {
     Ok(out)
 }
 
+pub(crate) fn unpremultiply_srgb_channel(color: u8, alpha: u8) -> u8 {
+    match alpha {
+        255 => color,
+        0 => 0,
+        _ => {
+            let value = u32::from(color) * 255;
+            u8::try_from((value + u32::from(alpha) / 2) / u32::from(alpha)).unwrap_or(u8::MAX)
+        }
+    }
+}
+
 fn premultiply_channel(color: u8, alpha: u8) -> u8 {
     match alpha {
         255 => color,
@@ -397,7 +408,7 @@ fn transfer_lut() -> &'static [u8; 1 << 16] {
     })
 }
 
-fn srgb_decode(color: u8) -> f32 {
+pub(crate) fn srgb_decode(color: u8) -> f32 {
     let encoded = f32::from(color) / 255.0;
     if encoded <= 0.040_45 {
         encoded / 12.92
@@ -406,7 +417,7 @@ fn srgb_decode(color: u8) -> f32 {
     }
 }
 
-fn srgb_encode(linear: f32) -> u8 {
+pub(crate) fn srgb_encode(linear: f32) -> u8 {
     let value = linear.clamp(0.0, 1.0);
     let encoded = if value <= 0.003_130_8 {
         value * 12.92

@@ -93,6 +93,9 @@ pub struct WindowGpuBudgetReport {
     pub estimate_bytes: u64,
     pub measured_bytes: Option<u64>,
     pub shared_atlas_bytes: u64,
+    pub image_atlas_bytes: u64,
+    pub glyph_atlas_bytes: u64,
+    pub color_glyph_atlas_bytes: u64,
     pub limit_bytes: u64,
 }
 

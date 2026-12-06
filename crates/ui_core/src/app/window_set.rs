@@ -299,11 +299,23 @@ pub(crate) fn window_gpu_budget_report(app: &App) -> WindowGpuBudgetReport {
     );
     #[cfg(not(any(test, feature = "test-support", feature = "perf-probe")))]
     let measured_bytes = None;
+    let glyph = &app.text_runtime.glyph_atlas;
+    let glyph_atlas_bytes = u64::from(glyph.page_extent())
+        * u64::from(glyph.page_extent())
+        * u64::from(glyph.page_count());
+    let color_glyph_atlas_bytes = u64::from(glyph.color_page_extent())
+        * u64::from(glyph.color_page_extent())
+        * 4
+        * u64::from(glyph.color_page_count());
+    let image_atlas_bytes = app.resources.atlas_bytes();
     WindowGpuBudgetReport {
         windows,
         estimate_bytes,
         measured_bytes,
-        shared_atlas_bytes: crate::window::resources::WINDOW_GPU_SHARED_ATLAS_BYTES,
+        shared_atlas_bytes: image_atlas_bytes + glyph_atlas_bytes + color_glyph_atlas_bytes,
+        image_atlas_bytes,
+        glyph_atlas_bytes,
+        color_glyph_atlas_bytes,
         limit_bytes: app.window_gpu_budget(),
     }
 }

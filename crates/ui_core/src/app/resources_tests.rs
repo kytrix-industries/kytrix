@@ -42,6 +42,32 @@ fn png_rgba(rgba: [u8; 4]) -> Vec<u8> {
     out.into_inner()
 }
 
+fn png_sized(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let pixels: Vec<u8> = std::iter::repeat_n(rgba, (width * height) as usize)
+        .flatten()
+        .collect();
+    let image = image::RgbaImage::from_raw(width, height, pixels).expect("raw");
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("encode png");
+    out.into_inner()
+}
+
+fn tile_content_size(app: &App, image: crate::resources::ResourceImage) -> (u32, u32) {
+    let tile = image
+        .variant_for(
+            app.resources(),
+            crate::math::DeviceSize::new(dp(4096), dp(4096)),
+        )
+        .expect("native tile");
+    let page = app.resources.page_extent() as f32;
+    (
+        ((tile.u1 - tile.u0) * page).round() as u32,
+        ((tile.v1 - tile.v0) * page).round() as u32,
+    )
+}
+
 fn mount_glyph_text(app: &mut App, window: WindowId) {
     let root = app.window(window).expect("window").tree().root();
     let _ = NodeBuilder::text("Ag", crate::text::TextStylePatch::new(px(14.0)))
@@ -74,8 +100,8 @@ fn resources_are_process_level() {
     assert_eq!(app.resources().len(), 1);
     assert_eq!(
         app.resources().page_pixels().expect("page").0,
-        (2048, 2048),
-        "图片页固定最大档（P1-2.7：页尺寸与插入顺序无关）"
+        (512, 512),
+        "首图按内容选择最小档（4x4 → 512²）"
     );
     let second = app.create_window(WindowOptions {
         title: "second".into(),
@@ -365,6 +391,109 @@ fn a_late_renderer_receives_the_current_glyph_page() {
 }
 
 #[test]
+fn four_k_window_budget_uses_lazy_image_page() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let mut app = App::new(rt.handle().clone());
+    let _window = app.create_window(WindowOptions {
+        title: "4k".into(),
+        size: LogicalSize::new(px(3840.0), px(2160.0)),
+        ..WindowOptions::default()
+    });
+    let _ = app.resources.insert(&png()).expect("image");
+    let report = app.window_gpu_budget_report();
+    assert_eq!(report.image_atlas_bytes, 512 * 512 * 4);
+    assert_eq!(
+        report.shared_atlas_bytes,
+        report.image_atlas_bytes + report.glyph_atlas_bytes + report.color_glyph_atlas_bytes
+    );
+    assert!(
+        report.shared_atlas_bytes <= 2 * 1024 * 1024,
+        "4K idle + 一张小图的图集预算应远小于 84MB：{}",
+        report.shared_atlas_bytes
+    );
+    assert!(report.estimate_bytes > report.shared_atlas_bytes);
+    assert!(report.within_budget());
+    println!(
+        "M5-R1 4k budget estimate={} shared_atlas={} image_atlas={} glyph_atlas={} color_glyph_atlas={}",
+        report.estimate_bytes,
+        report.shared_atlas_bytes,
+        report.image_atlas_bytes,
+        report.glyph_atlas_bytes,
+        report.color_glyph_atlas_bytes
+    );
+}
+
+#[test]
+fn image_atlas_grows_for_a_larger_insert_and_preserves_existing_pixels() {
+    let (_rt, mut app, _window) = setup();
+    let small = app.resources.insert(&png()).expect("small insert");
+    assert_eq!(app.resources().page_extent(), 512);
+    let large = app
+        .resources
+        .insert(&png_sized(700, 700, [200, 100, 50, 255]))
+        .expect("large insert");
+    assert_eq!(app.resources().page_extent(), 1024, "700² 需要 1024² 档");
+    assert_eq!(
+        tile_pixel(&app, small),
+        [30, 20, 10, 255],
+        "增长重排后旧 tile 像素必须保持一致"
+    );
+    assert_eq!(tile_pixel(&app, large), [50, 100, 200, 255]);
+    assert_eq!(
+        tile_content_size(&app, small),
+        (4, 4),
+        "升档后 UV 内容尺寸必须保持 4×4，不得按 padded 桶取整"
+    );
+    assert_eq!(tile_content_size(&app, large), (700, 700));
+}
+
+#[test]
+fn image_atlas_grows_after_same_size_pages_are_exhausted() {
+    let (_rt, mut app, _window) = setup();
+    let mut images = Vec::new();
+    for index in 0..5u8 {
+        images.push(
+            app.resources
+                .insert(&png_sized(300, 300, [index + 1, 20, 30, 255]))
+                .expect("insert"),
+        );
+    }
+    assert_eq!(app.resources().page_extent(), 1024, "5 个 300² 图必须升档");
+    for (index, image) in images.into_iter().enumerate() {
+        assert_eq!(
+            tile_pixel(&app, image),
+            [30, 20, u8::try_from(index).expect("index") + 1, 255]
+        );
+        assert_eq!(
+            tile_content_size(&app, image),
+            (300, 300),
+            "多页升档后每个 UV 必须仍是 300×300"
+        );
+    }
+}
+
+#[test]
+fn gpu_budget_report_accounts_actual_image_atlas_bytes() {
+    let (_rt, mut app, _window) = setup();
+    let report = app.window_gpu_budget_report();
+    assert_eq!(report.image_atlas_bytes, 0);
+    assert_eq!(report.glyph_atlas_bytes, 0);
+    let _ = app.resources.insert(&png()).expect("insert");
+    let report = app.window_gpu_budget_report();
+    assert_eq!(report.image_atlas_bytes, 512 * 512 * 4);
+    assert_eq!(
+        report.shared_atlas_bytes,
+        report.image_atlas_bytes + report.glyph_atlas_bytes + report.color_glyph_atlas_bytes
+    );
+    assert!(
+        report.shared_atlas_bytes < 84 * 1_000_000,
+        "小图不再预占 84MB"
+    );
+}
+
+#[test]
 fn image_atlas_page_is_lazy_until_the_first_insert() {
     let (_rt, mut app, _window) = setup();
     assert!(
@@ -373,12 +502,124 @@ fn image_atlas_page_is_lazy_until_the_first_insert() {
     );
     let _ = app.resources.insert(&png()).expect("insert");
     let (page, pixels) = app.resources().page_pixels().expect("page");
+    assert_eq!(page, (512, 512), "首图按内容选择最小档");
+    assert_eq!(pixels.len(), 512 * 512 * 4, "整页 = page² × BGRA8");
+}
+
+#[cfg(windows)]
+#[test]
+fn page_extent_growth_blocked_hides_images_instead_of_stretching() {
+    use crate::{
+        paint::atlas::AtlasKind,
+        render::{AtlasArraySpec, DirtyRects},
+    };
+
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (_rt, mut app, window) = setup();
+    app.window_mut(window)
+        .expect("window")
+        .enable_offscreen_renderer()
+        .expect("offscreen renderer");
+    let _ = app.resources.insert(&png()).expect("small");
+    app.upload_atlas_pages();
+    let _ = app.frame(window).expect("frame").expect("ok");
+    let small_spec = AtlasArraySpec {
+        page: 512,
+        layers: 1,
+    };
     assert_eq!(
-        page,
-        (2048, 2048),
-        "图片页固定最大档（P1-2.7：页尺寸与插入顺序无关）"
+        app.window(window).expect("window").image_array_spec(),
+        Some(small_spec)
     );
-    assert_eq!(pixels.len(), 2048 * 2048 * 4, "整页 = page² × BGRA8");
+    assert!(app.window_mut(window).expect("window").queue_atlas_upload(
+        AtlasKind::Image,
+        0,
+        small_spec,
+        &vec![0u8; 512 * 512 * 4],
+        DirtyRects::full(),
+    ));
+    let _ = app
+        .resources
+        .insert(&png_sized(700, 700, [200, 100, 50, 255]))
+        .expect("large");
+    app.upload_atlas_pages();
+    let target = app.window(window).expect("window");
+    assert_eq!(
+        target.image_array_spec(),
+        Some(small_spec),
+        "被挡的尺寸升档不得提前换数组 spec"
+    );
+    assert_eq!(
+        target.image_drawable_layers(),
+        0,
+        "页尺寸变化被挡时必须隐藏图片，避免旧数组+新 UV 拉伸"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn image_atlas_growth_reuploads_the_new_array_extent() {
+    use crate::{paint::atlas::AtlasKind, render::AtlasArraySpec};
+
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (_rt, mut app, window) = setup();
+    app.window_mut(window)
+        .expect("window")
+        .enable_offscreen_renderer()
+        .expect("offscreen renderer");
+    let _small = app.resources.insert(&png()).expect("small");
+    app.upload_atlas_pages();
+    assert_eq!(
+        app.window(window).expect("window").image_array_spec(),
+        Some(AtlasArraySpec {
+            page: 512,
+            layers: 1
+        })
+    );
+    let _ = app.frame(window).expect("frame").expect("ok");
+    let large = app
+        .resources
+        .insert(&png_sized(700, 700, [200, 100, 50, 255]))
+        .expect("large");
+    for _ in 0..4 {
+        let _ = app.frame(window).expect("frame").expect("ok");
+        app.upload_atlas_pages();
+        if app.window(window).expect("window").image_array_spec()
+            == Some(AtlasArraySpec {
+                page: 1024,
+                layers: 1,
+            })
+        {
+            break;
+        }
+    }
+    let target = app.window(window).expect("window");
+    assert_eq!(
+        target.image_array_spec(),
+        Some(AtlasArraySpec {
+            page: 1024,
+            layers: 1
+        }),
+        "增长后必须重传新 extent 的图片数组"
+    );
+    assert!(target.image_layer_received(0));
+    assert_eq!(target.image_drawable_layers(), 1);
+    let large_tile = large.variant_for(
+        app.resources(),
+        crate::math::DeviceSize::new(crate::math::dp(700), crate::math::dp(700)),
+    );
+    if let Some(tile) = large_tile {
+        let page = app.resources().page_extent() as f32;
+        assert_eq!(
+            (
+                ((tile.u1 - tile.u0) * page).round() as u32,
+                ((tile.v1 - tile.v0) * page).round() as u32
+            ),
+            (700, 700),
+            "升档后 GPU 读取的 UV 内容尺寸必须与源图一致"
+        );
+    }
+    assert!(!target.atlas_rects(AtlasKind::Image, 0).is_empty() || target.image_page_received());
 }
 
 #[cfg(windows)]
@@ -1198,7 +1439,7 @@ fn an_occluded_window_does_not_block_growth_and_resyncs_when_it_returns() {
 
 #[cfg(windows)]
 #[test]
-fn growth_degrades_after_a_window_stops_consuming_uploads() {
+fn growth_resumes_after_a_blocked_window_consumes_uploads() {
     use crate::{
         paint::atlas::AtlasKind,
         render::{AtlasArraySpec, DirtyRects},
@@ -1259,27 +1500,30 @@ fn growth_degrades_after_a_window_stops_consuming_uploads() {
                 page: 16,
                 layers: 1
             }),
-            "阈值之前必须保持 fail-closed（不扩层）"
+            "增长被挡时保持旧 spec（不扩层）"
         );
     }
-    app.upload_atlas_pages();
-    assert_eq!(
-        app.window(first).expect("first").image_array_spec(),
-        Some(AtlasArraySpec {
-            page: 16,
-            layers: 2
-        }),
-        "连续被挡到阈值后必须降级推进（有界兜底）"
+    assert!(
+        app.text_runtime.image_growth_blocked,
+        "连续被挡必须进入显式 blocked 状态"
     );
-    assert_eq!(
-        app.window(second).expect("second").image_array_spec(),
-        None,
-        "降级时长期不消费上传的窗口记账作废（恢复后整组重传）"
-    );
-    assert_eq!(
-        app.window(second).expect("second").image_drawable_layers(),
-        0
-    );
+    let mut advanced = false;
+    for _ in 0..8 {
+        let _ = app.frame(first).expect("frame").expect("ok");
+        let _ = app.frame(second).expect("frame").expect("ok");
+        app.upload_atlas_pages();
+        if app.window(first).expect("first").image_array_spec()
+            == Some(AtlasArraySpec {
+                page: 16,
+                layers: 2,
+            })
+        {
+            advanced = true;
+            break;
+        }
+    }
+    assert!(advanced, "忙窗消费上传后必须恢复并推进整组 spec");
+    assert!(!app.text_runtime.image_growth_blocked);
 }
 
 #[cfg(windows)]
@@ -1376,7 +1620,7 @@ fn closing_a_window_releases_its_owned_resources() {
     assert_eq!(stats.used_pixels, 0);
     assert_eq!(
         stats.used_bytes,
-        2048 * 2048 * 4,
+        512 * 512 * 4,
         "回收后只剩常驻图片页字节（源字节也归还）"
     );
 }

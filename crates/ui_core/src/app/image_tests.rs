@@ -1084,6 +1084,7 @@ fn failed_svg_variant_is_reported_once_and_falls_back() {
         .app
         .insert_svg_for_window(fixture.window, &svg_asset(16.0), intrinsic)
         .expect("svg");
+    fixture.app.resources.set_byte_budget_for_test(1);
     let failing = fixture.mount(|tree, root| {
         NodeBuilder::image(svg.id(), ImageFit::Fill)
             .build(tree, root)
@@ -1098,7 +1099,7 @@ fn failed_svg_variant_is_reported_once_and_falls_back() {
         diagnostics[0],
         crate::resources::ImageDiagnostic::VariantUnavailable {
             cause: crate::resources::DecodeCause::Capacity {
-                cause: crate::resources::CapacityCause::PageFull,
+                cause: crate::resources::CapacityCause::ByteBudget { .. },
                 ..
             },
             ..
@@ -1111,6 +1112,10 @@ fn failed_svg_variant_is_reported_once_and_falls_back() {
         1,
         "同一失败不得每帧重复记录"
     );
+    fixture
+        .app
+        .resources
+        .set_byte_budget_for_test(320 * 1024 * 1024);
 
     let fallback = fixture.mount(|tree, root| {
         NodeBuilder::image(svg.id(), ImageFit::Fill)
@@ -1123,15 +1128,16 @@ fn failed_svg_variant_is_reported_once_and_falls_back() {
         fixture.app.image_diagnostics().is_empty(),
         "变体生成恢复后必须清掉诊断"
     );
-    assert_eq!(
-        variant_targets(&fixture, svg),
-        vec![DeviceSize::new(dp(8), dp(8))],
-        "只有放得下的 8×8 变体"
+    let targets = variant_targets(&fixture, svg);
+    assert!(
+        targets.contains(&DeviceSize::new(dp(8), dp(8)))
+            && targets.contains(&DeviceSize::new(dp(16), dp(16))),
+        "预算恢复后 8/16 变体均可生成：{targets:?}"
     );
     assert_eq!(
         image(&record, failing).image_uv,
-        Some(tile_at(&fixture, svg, 8).uv()),
-        "生成失败的节点回退到最近的可用变体（≤ 目标）"
+        Some(tile_at(&fixture, svg, 16).uv()),
+        "预算恢复后节点使用其 16 目标变体"
     );
     assert_eq!(
         image(&record, fallback).image_uv,

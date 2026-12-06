@@ -27,7 +27,7 @@ pub(crate) struct TextRuntime {
     pub dpi_epochs: ahash::HashMap<WindowId, u32>,
     pub image_dpi_epochs: ahash::HashMap<WindowId, u32>,
     pub image_array_established: Option<crate::render::AtlasArraySpec>,
-    pub image_growth_deferrals: u32,
+    pub image_growth_blocked: bool,
     pub packed: Vec<u8>,
     pub atlas_boundary: crate::text::atlas::AtlasFrameBoundaryPlan,
     #[cfg(feature = "perf-probe")]
@@ -52,7 +52,7 @@ impl TextRuntime {
             dpi_epochs: ahash::HashMap::default(),
             image_dpi_epochs: ahash::HashMap::default(),
             image_array_established: None,
-            image_growth_deferrals: 0,
+            image_growth_blocked: false,
             packed: Vec::new(),
             atlas_boundary: crate::text::atlas::AtlasFrameBoundaryPlan::default(),
             #[cfg(feature = "perf-probe")]
@@ -224,8 +224,6 @@ fn upload_glyph_atlas(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
     }
 }
 
-const IMAGE_GROWTH_DEFER_LIMIT: u32 = 8;
-
 pub(crate) fn upload_image_page(app: &mut App) {
     use crate::{
         paint::atlas::{AtlasKind, MAX_IMAGE_PAGES},
@@ -276,10 +274,10 @@ pub(crate) fn upload_image_page(app: &mut App) {
             .map(|(id, _)| *id)
             .collect();
         if !blocked.is_empty() {
-            app.text_runtime.image_growth_deferrals =
-                app.text_runtime.image_growth_deferrals.saturating_add(1);
-            let degraded = app.text_runtime.image_growth_deferrals >= IMAGE_GROWTH_DEFER_LIMIT;
-            if !degraded {
+            if !app.text_runtime.image_growth_blocked {
+                app.text_runtime.image_growth_blocked = true;
+                let extent_changed = established.is_some_and(|spec| spec.page != target.page)
+                    || established.is_none();
                 for window in app.window_set.windows.values_mut() {
                     if !window.has_renderer() {
                         continue;
@@ -291,7 +289,11 @@ pub(crate) fn upload_image_page(app: &mut App) {
                                 .merge_from(&dirty[usize::from(layer)]);
                         }
                     }
-                    let drawable = window.image_array_spec().map_or(0, |spec| spec.layers);
+                    let drawable = if extent_changed {
+                        0
+                    } else {
+                        window.image_array_spec().map_or(0, |spec| spec.layers)
+                    };
                     window.set_image_drawable_layers(drawable);
                 }
                 for id in blocked {
@@ -300,16 +302,8 @@ pub(crate) fn upload_image_page(app: &mut App) {
                     }
                 }
                 app.dispatcher.wake();
-                return;
             }
-            for window in app.window_set.windows.values_mut() {
-                if (bootstrap || window.atlas_participating())
-                    && !window.atlas_idle(AtlasKind::Image)
-                {
-                    window.mark_atlas_page_stale(AtlasKind::Image);
-                    window.set_image_drawable_layers(0);
-                }
-            }
+            return;
         }
         let mut advanced = false;
         {
@@ -366,7 +360,7 @@ pub(crate) fn upload_image_page(app: &mut App) {
         }
         if advanced {
             app.text_runtime.image_array_established = Some(target);
-            app.text_runtime.image_growth_deferrals = 0;
+            app.text_runtime.image_growth_blocked = false;
         }
         return;
     }

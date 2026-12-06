@@ -13,8 +13,7 @@ pub(crate) const ATLAS_PAGE_STEPS: [u32; 3] = [MIN_ATLAS_PAGE, MIN_ATLAS_PAGE * 
 
 pub(crate) const MAX_RESIDENT_STAGING_BYTES: u64 = 1 << 20;
 
-#[cfg(test)]
-fn next_page(page: u32, max_page: u32) -> Option<u32> {
+pub(crate) fn next_page(page: u32, max_page: u32) -> Option<u32> {
     ATLAS_PAGE_STEPS
         .iter()
         .copied()
@@ -444,10 +443,10 @@ struct PagerPage {
 
 impl ImageAtlasPager {
     pub(crate) fn new() -> Self {
-        Self::with_page_size(MAX_ATLAS_PAGE)
+        Self::with_page_size(MIN_ATLAS_PAGE)
     }
 
-    fn with_page_size(page_size: u32) -> Self {
+    pub(crate) fn with_page_size(page_size: u32) -> Self {
         debug_assert!(page_size > 0, "atlas page must be non-empty");
         Self {
             pages: Vec::with_capacity(usize::from(MAX_IMAGE_PAGES)),
@@ -468,6 +467,20 @@ impl ImageAtlasPager {
 
     pub(crate) fn page_size(&self) -> u32 {
         self.page_size
+    }
+
+    pub(crate) fn required_page_size(content: (u32, u32)) -> Option<u32> {
+        let padded = content.0.checked_add(2)?.max(content.1.checked_add(2)?);
+        ATLAS_PAGE_STEPS
+            .iter()
+            .copied()
+            .find(|step| *step >= padded && *step <= MAX_ATLAS_PAGE)
+    }
+
+    pub(crate) fn next_growth_size(&self, content: (u32, u32)) -> Option<u32> {
+        let required = Self::required_page_size(content)?;
+        let next = next_page(self.page_size, MAX_ATLAS_PAGE)?;
+        Some(next.max(required))
     }
 
     #[cfg(test)]
@@ -495,7 +508,7 @@ impl ImageAtlasPager {
             return false;
         };
         if padded.0 > self.page_size || padded.1 > self.page_size {
-            return false;
+            return true;
         }
         for index in 0..self.pages.len() {
             if self.pages[index].live == 0 {
@@ -517,6 +530,10 @@ impl ImageAtlasPager {
             return None;
         }
         let padded = (width.checked_add(2)?, height.checked_add(2)?);
+        let required = Self::required_page_size(content)?;
+        if self.pages.is_empty() && (padded.0 > self.page_size || padded.1 > self.page_size) {
+            self.page_size = required;
+        }
         if padded.0 > self.page_size || padded.1 > self.page_size {
             return None;
         }

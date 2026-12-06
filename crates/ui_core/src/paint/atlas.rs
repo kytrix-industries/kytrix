@@ -119,14 +119,16 @@ mod tests {
 
     #[test]
     fn max_image_pages_is_an_upper_bound_not_an_array_layer_count() {
-        assert_eq!(MAX_IMAGE_PAGES, 4, "契约上限：4 页 = 约 14.5k 个 32² tile");
-        let per_layer_bytes = 2048u64 * 2048 * 4;
+        assert_eq!(MAX_IMAGE_PAGES, 4, "契约上限：4 页");
+        let max_page_bytes = 2048u64 * 2048 * 4;
+        let min_page_bytes = 512u64 * 512 * 4;
         assert_eq!(
-            per_layer_bytes * u64::from(MAX_IMAGE_PAGES),
+            max_page_bytes * u64::from(MAX_IMAGE_PAGES),
             64 * 1024 * 1024,
-            "旧实现的常驻量：每窗口 4 层 × 16 MiB"
+            "最大档整组常驻量上限 64 MiB"
         );
-        assert_eq!(per_layer_bytes, 16 * 1024 * 1024, "单页/单层 = 16 MiB");
+        assert_eq!(max_page_bytes, 16 * 1024 * 1024, "2048² 最大单页 16 MiB");
+        assert_eq!(min_page_bytes, 1024 * 1024, "512² 懒增长最小页 1 MiB");
     }
 
     #[test]
