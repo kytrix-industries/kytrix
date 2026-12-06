@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     rc::Rc,
 };
 
@@ -501,6 +501,12 @@ struct ListInner {
     disabled: RefCell<BTreeSet<usize>>,
     row_a11y: RefCell<Option<Rc<dyn Fn(&mut ReadCtx<'_>, usize) -> A11yPatch>>>,
     heights: RefCell<RowHeights>,
+    keys: RefCell<Option<Vec<u64>>>,
+    content_index: RefCell<ahash::HashMap<NodeId, usize>>,
+    row_cells: RefCell<ahash::HashMap<NodeId, Rc<Cell<usize>>>>,
+    pending_cells: RefCell<VecDeque<Rc<Cell<usize>>>>,
+    row_generation: Signal<u64>,
+    row_generation_value: Cell<u64>,
     pending_text_measure: Cell<Option<FrameIndex>>,
     geometry: RefCell<Geometry>,
     select_action: Action,
@@ -579,6 +585,12 @@ impl List {
                 disabled: RefCell::new(BTreeSet::new()),
                 row_a11y: RefCell::new(None),
                 heights: RefCell::new(RowHeights::default()),
+                keys: RefCell::new(None),
+                content_index: RefCell::new(ahash::HashMap::default()),
+                row_cells: RefCell::new(ahash::HashMap::default()),
+                pending_cells: RefCell::new(VecDeque::new()),
+                row_generation: app.signal_scoped(scope, 0u64),
+                row_generation_value: Cell::new(0),
                 pending_text_measure: Cell::new(None),
                 geometry: RefCell::new(Geometry::default()),
                 content: Rc::new(content),
@@ -727,7 +739,10 @@ impl List {
         )?;
         let count = self.count(app);
         self.inner.ensure_heights(count);
-        app.set_virtual_items(&list, count, self.row_builder())?;
+        self.inner.content_index.borrow_mut().clear();
+        self.inner.row_cells.borrow_mut().clear();
+        self.inner.pending_cells.borrow_mut().clear();
+        self.apply_items(app, &list, count, false)?;
         let handle = app.scroll_handle(window, viewport);
         {
             let mut geometry = self.inner.geometry.borrow_mut();
@@ -830,11 +845,13 @@ impl List {
 
     #[must_use]
     pub fn mounted_rows(&self, app: &App) -> Vec<(usize, NodeId)> {
-        let geometry = self.inner.geometry.borrow();
-        let (Some(window), Some(viewport)) = (geometry.window, geometry.viewport) else {
-            return Vec::new();
+        let (window, viewport, list) = {
+            let geometry = self.inner.geometry.borrow();
+            let (Some(window), Some(viewport)) = (geometry.window, geometry.viewport) else {
+                return Vec::new();
+            };
+            (window, viewport, geometry.list)
         };
-        drop(geometry);
         let Some(target) = app.window(window) else {
             return Vec::new();
         };
@@ -842,8 +859,13 @@ impl List {
         let mut rows: Vec<(usize, NodeId)> = tree
             .children_ids(viewport)
             .filter_map(|row| {
-                let id = tree.debug_id(row)?;
-                parse_row_index(&self.inner.key, id).map(|index| (index, row))
+                let index = list
+                    .and_then(|list| app.virtual_row_index(&list, row))
+                    .or_else(|| {
+                        tree.debug_id(row)
+                            .and_then(|id| parse_row_index(&self.inner.key, id))
+                    })?;
+                Some((index, row))
             })
             .collect();
         rows.sort_unstable_by_key(|(index, _)| *index);
@@ -880,6 +902,7 @@ impl List {
     }
 
     pub(crate) fn replace_items(&self, app: &mut App, count: usize) -> Result<(), EngineError> {
+        *self.inner.keys.borrow_mut() = None;
         self.inner.ensure_heights(count);
         self.rebuild(app, count, Some(LogicalPx::ZERO))?;
         app.write(&self.inner.selection, Selection::new());
@@ -887,8 +910,31 @@ impl List {
     }
 
     pub fn set_count(&self, app: &mut App, count: usize) -> Result<(), EngineError> {
+        *self.inner.keys.borrow_mut() = None;
         let focused = self.focused_row(app);
         self.replace_count(app, count)?;
+        self.restore_row_focus(app, focused)
+    }
+
+    pub fn set_count_keyed(&self, app: &mut App, keys: &[u64]) -> Result<(), EngineError> {
+        let count = keys.len();
+        let focused = self.focused_row(app);
+        let focused_key = self
+            .inner
+            .keys
+            .borrow()
+            .as_ref()
+            .and_then(|keys| focused.and_then(|index| keys.get(index).copied()));
+        *self.inner.keys.borrow_mut() = Some(keys.to_vec());
+        self.inner.ensure_heights(count);
+        let offset = self.offset(app).unwrap_or(LogicalPx::ZERO);
+        self.rebuild(app, count, Some(offset))?;
+        app.update(&self.inner.selection, |selection| {
+            selection.retain_below(count);
+        });
+        let focused = focused_key
+            .and_then(|key| keys.iter().position(|candidate| *candidate == key))
+            .or(focused.filter(|index| *index < count));
         self.restore_row_focus(app, focused)
     }
 
@@ -979,6 +1025,24 @@ impl List {
         app.scroll_by(&handle, LogicalPoint::new(LogicalPx::ZERO, delta))
     }
 
+    pub fn refresh_row(&self, app: &mut App, index: usize) -> Result<bool, EngineError> {
+        let Some(window) = self.inner.geometry.borrow().window else {
+            return Ok(false);
+        };
+        let Some(row) = self.row_node(app, index) else {
+            return Ok(false);
+        };
+        self.inner.content_index.borrow_mut().remove(&row);
+        let children: Vec<NodeId> = app
+            .window(window)
+            .map_or_else(Vec::new, |target| target.tree().children_ids(row).collect());
+        for child in children {
+            let _ = app.remove_node(window, child);
+        }
+        let populated = self.fill_row_contents(app, window)?;
+        Ok(!populated.is_empty())
+    }
+
     pub fn sync(&self, app: &mut App) -> Result<bool, EngineError> {
         let Some(window) = self.inner.geometry.borrow().window else {
             return Ok(false);
@@ -1046,13 +1110,25 @@ impl List {
         window: WindowId,
     ) -> Result<Vec<usize>, EngineError> {
         let rows = self.mounted_rows(app);
-        let mut populated: Vec<usize> = Vec::new();
-        for &(index, row) in &rows {
-            let needs_content = app
+        let mut stale: Vec<(usize, NodeId)> = Vec::new();
+        {
+            let content_index = self.inner.content_index.borrow();
+            for &(index, row) in &rows {
+                let child_count = app
+                    .window(window)
+                    .map_or(0, |target| target.tree().child_count(row));
+                if child_count == 0 || content_index.get(&row) != Some(&index) {
+                    stale.push((index, row));
+                }
+            }
+        }
+        let mut populated: Vec<usize> = Vec::with_capacity(stale.len());
+        for (index, row) in stale {
+            let existing: Vec<NodeId> = app
                 .window(window)
-                .is_some_and(|target| target.tree().child_count(row) == 0);
-            if !needs_content {
-                continue;
+                .map_or_else(Vec::new, |target| target.tree().children_ids(row).collect());
+            for child in existing {
+                let _ = app.remove_node(window, child);
             }
             let content = self.inner.content.clone();
             let content_id = format_smolstr!("{}:row:{}:content", self.inner.key, index);
@@ -1098,14 +1174,53 @@ impl List {
                     })
                     .build(tree, row)?;
             }
+            self.inner.content_index.borrow_mut().insert(row, index);
             populated.push(index);
         }
+        self.inner
+            .content_index
+            .borrow_mut()
+            .retain(|row, _| rows.iter().any(|(_, mounted)| mounted == row));
         for &(index, row) in &rows {
             if populated.contains(&index) {
                 app.request_node_repaint(window, row)?;
             }
         }
+        self.sync_row_cells(app);
         Ok(populated)
+    }
+
+    fn sync_row_cells(&self, app: &mut App) {
+        let mounted = self.mounted_rows(app);
+        let mut changed = false;
+        let mut cells = self.inner.row_cells.borrow_mut();
+        cells.retain(|row, _| mounted.iter().any(|(_, mounted)| mounted == row));
+        let mut pending = self.inner.pending_cells.borrow_mut();
+        for &(index, row) in &mounted {
+            if let Some(cell) = cells.get(&row) {
+                if cell.get() != index {
+                    cell.set(index);
+                    changed = true;
+                }
+                continue;
+            }
+            let Some(position) = pending.iter().position(|cell| cell.get() == index) else {
+                continue;
+            };
+            let Some(cell) = pending.remove(position) else {
+                continue;
+            };
+            cell.set(index);
+            cells.insert(row, cell);
+        }
+        pending.clear();
+        drop(pending);
+        drop(cells);
+        if changed {
+            let next = self.inner.row_generation_value.get().wrapping_add(1);
+            self.inner.row_generation_value.set(next);
+            app.write(&self.inner.row_generation, next);
+        }
     }
 
     #[must_use]
@@ -1363,6 +1478,13 @@ impl List {
             let row_theme = theme.clone();
             let a11y_inner = inner.clone();
             let disabled = inner.disabled.borrow().contains(&index);
+            let row_cell = Rc::new(Cell::new(index));
+            let style_cell = Rc::clone(&row_cell);
+            inner
+                .pending_cells
+                .borrow_mut()
+                .push_back(Rc::clone(&row_cell));
+            let generation = inner.row_generation;
             let focus = if disabled {
                 FocusBehavior::Never
             } else {
@@ -1373,7 +1495,8 @@ impl List {
                 .style(row_style)
                 .focus(focus)
                 .bind_style(move |cx| {
-                    let selected = cx.read(&selection).contains(index);
+                    let _ = cx.read(&generation);
+                    let selected = cx.read(&selection).contains(style_cell.get());
                     let hovered = cx.hover().within;
                     let focused = cx.focus().focused;
                     let background = if selected || focused {
@@ -1392,6 +1515,8 @@ impl List {
                     }
                 })
                 .bind_a11y(move |cx| {
+                    let _ = cx.read(&generation);
+                    let index = row_cell.get();
                     let mut patch = A11yPatch {
                         selected: Some(cx.read(&selection).contains(index)),
                         pos_in_set: Some(index),
@@ -1408,6 +1533,31 @@ impl List {
                 row = row.on_click(action);
             }
             row
+        }
+    }
+
+    fn apply_items(
+        &self,
+        app: &mut App,
+        list: &VirtualList,
+        count: usize,
+        reset: bool,
+    ) -> Result<(), EngineError> {
+        self.sync_row_cells(app);
+        self.inner.pending_cells.borrow_mut().clear();
+        let keys = self
+            .inner
+            .keys
+            .borrow()
+            .clone()
+            .filter(|keys| keys.len() == count);
+        if let Some(keys) = keys {
+            app.set_virtual_items_keyed(list, count, move |index| keys[index], self.row_builder())
+        } else {
+            if reset {
+                app.set_virtual_items(list, 0, self.row_builder())?;
+            }
+            app.set_virtual_items(list, count, self.row_builder())
         }
     }
 
@@ -1430,9 +1580,14 @@ impl List {
         } else {
             None
         };
+        let keyed = self
+            .inner
+            .keys
+            .borrow()
+            .as_ref()
+            .is_some_and(|keys| keys.len() == count);
         app.batch(|app| {
-            app.set_virtual_items(&list, 0, self.row_builder())?;
-            app.set_virtual_items(&list, count, self.row_builder())?;
+            self.apply_items(app, &list, count, !keyed)?;
             if let Some(heights) = heights.as_deref()
                 && count > 0
             {
@@ -1444,6 +1599,9 @@ impl List {
             Ok(())
         })?;
         app.write(&self.inner.count, count);
+        if !keyed {
+            self.inner.content_index.borrow_mut().clear();
+        }
         if let Some(window) = window {
             let populated = self.fill_row_contents(app, window)?;
             if !populated.is_empty() && self.inner.options.row_height.is_variable() {
@@ -1467,7 +1625,7 @@ impl List {
         let Some(list) = self.inner.geometry.borrow().list else {
             return Ok(());
         };
-        app.set_virtual_items(&list, count, self.row_builder())?;
+        self.apply_items(app, &list, count, false)?;
         let populated = self.fill_row_contents(app, window)?;
         if !populated.is_empty() && self.inner.options.row_height.is_variable() {
             settle_layout(app, window)?;
@@ -1697,7 +1855,11 @@ mod tests {
 
 #[cfg(test)]
 mod ui_tests {
-    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+        rc::Rc,
+    };
 
     use smol_str::{SmolStr, format_smolstr};
     use ui_core::{
@@ -1913,6 +2075,427 @@ mod ui_tests {
         let mut out = Vec::new();
         collect_texts(tree, row, &mut out);
         out
+    }
+
+    fn keyed_harness(rows: usize) -> (Harness, Rc<RefCell<Vec<SmolStr>>>, Rc<Cell<usize>>) {
+        let labels: Rc<RefCell<Vec<SmolStr>>> = Rc::new(RefCell::new(
+            (0..rows)
+                .map(|index| format_smolstr!("row{index}"))
+                .collect(),
+        ));
+        let builds = Rc::new(Cell::new(0usize));
+        let content_labels = Rc::clone(&labels);
+        let content_builds = Rc::clone(&builds);
+        let harness = harness_with(
+            ListOptions::fixed(px(ROW_EXTENT)),
+            0,
+            move |tree, parent, index| {
+                content_builds.set(content_builds.get() + 1);
+                let text = content_labels.borrow()[index].clone();
+                NodeBuilder::text(text, TextStylePatch::new(px(12.0))).build(tree, parent)?;
+                Ok(())
+            },
+        );
+        (harness, labels, builds)
+    }
+
+    fn keyed_indexes(harness: &Harness) -> Vec<usize> {
+        harness
+            .list
+            .mounted_rows(harness.app.app())
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    #[test]
+    fn keyed_reorder_keeps_row_nodes_and_refreshes_moved_content() {
+        let (mut harness, labels, builds) = keyed_harness(40);
+        let keys: Vec<u64> = (0..40u64).map(|index| 1_000 + index).collect();
+        harness
+            .list
+            .set_count_keyed(harness.app.app_mut(), &keys)
+            .expect("keyed count");
+        settle(&mut harness);
+        let window = harness.app.window_id();
+        let before: Vec<(u64, NodeId)> = harness
+            .list
+            .mounted_rows(harness.app.app())
+            .into_iter()
+            .map(|(index, row)| (keys[index], row))
+            .collect();
+        assert!(!before.is_empty(), "keyed list must mount visible rows");
+        let before_node = |key: u64| {
+            before
+                .iter()
+                .find(|(candidate, _)| *candidate == key)
+                .map(|(_, row)| *row)
+                .expect("keyed row")
+        };
+        let key0_row = before_node(1_001);
+        let key1_row = before_node(1_000);
+        labels.borrow_mut().swap(0, 1);
+        let moved_text = labels.borrow()[1].clone();
+        let mut moved_keys = keys;
+        moved_keys.swap(0, 1);
+        let builds_before = builds.get();
+        harness
+            .list
+            .set_count_keyed(harness.app.app_mut(), &moved_keys)
+            .expect("keyed move");
+        settle(&mut harness);
+        assert_eq!(
+            builds.get() - builds_before,
+            2,
+            "只允许重建发生 index 变化的两行内容"
+        );
+        let after: Vec<(u64, NodeId)> = harness
+            .list
+            .mounted_rows(harness.app.app())
+            .into_iter()
+            .map(|(index, row)| (moved_keys[index], row))
+            .collect();
+        let after_node = |key: u64| {
+            after
+                .iter()
+                .find(|(candidate, _)| *candidate == key)
+                .map(|(_, row)| *row)
+                .expect("keyed row")
+        };
+        assert_eq!(after_node(1_001), key0_row, "key1001 移动后 NodeId 稳定");
+        assert_eq!(after_node(1_000), key1_row, "key1000 移动后 NodeId 稳定");
+        assert_eq!(
+            row_texts(harness.app.app(), window, &harness.list, 1),
+            vec![moved_text],
+            "移动行内容必须按新 index 重建，不得陈旧"
+        );
+        for (index, _) in harness.list.mounted_rows(harness.app.app()) {
+            assert_eq!(
+                row_texts(harness.app.app(), window, &harness.list, index),
+                vec![labels.borrow()[index].clone()],
+                "keyed 重排后的每个可见 index 内容必须等于 fresh 数据语义"
+            );
+        }
+    }
+
+    #[test]
+    fn keyed_move_updates_row_a11y_position_and_keeps_node_identity() {
+        let (mut harness, _labels, _builds) = keyed_harness(40);
+        let keys: Vec<u64> = (0..40u64).map(|index| 5_000 + index).collect();
+        harness
+            .list
+            .set_count_keyed(harness.app.app_mut(), &keys)
+            .expect("keyed count");
+        settle(&mut harness);
+        harness.app.enable_a11y_capture();
+        let _ = harness.app.drain().expect("frame");
+        let moved_row = harness.list.row_node(harness.app.app(), 1).expect("row 1");
+        let before = harness.app.a11y().expect("a11y");
+        assert_eq!(
+            before.node_for(moved_row).expect("row a11y").pos_in_set,
+            Some(1)
+        );
+        let mut moved_keys = keys;
+        moved_keys.swap(0, 1);
+        harness
+            .list
+            .set_count_keyed(harness.app.app_mut(), &moved_keys)
+            .expect("keyed move");
+        settle(&mut harness);
+        harness.app.enable_a11y_capture();
+        harness.list.select(harness.app.app_mut(), Some(0));
+        let _ = harness.app.drain().expect("a11y frame");
+        let after = harness.app.a11y().expect("a11y");
+        let node = after.node_for(moved_row).expect("moved row keeps a11y id");
+        assert_eq!(node.pos_in_set, Some(0), "a11y 位置必须随 key 移动更新");
+        assert_eq!(node.size_of_set, Some(40));
+    }
+
+    #[test]
+    fn keyed_selection_remains_index_based_when_keys_move() {
+        let (mut harness, _labels, _builds) = keyed_harness(20);
+        let keys: Vec<u64> = (0..20u64).map(|index| 6_000 + index).collect();
+        harness
+            .list
+            .set_count_keyed(harness.app.app_mut(), &keys)
+            .expect("keyed count");
+        settle(&mut harness);
+        assert!(harness.list.select(harness.app.app_mut(), Some(2)));
+        harness.app.enable_a11y_capture();
+        let _ = harness.app.drain().expect("frame");
+        let row_at_two = harness.list.row_node(harness.app.app(), 2).expect("row 2");
+        let snapshot = harness.app.a11y().expect("a11y");
+        assert_eq!(
+            snapshot.node_for(row_at_two).expect("row a11y").selected,
+            Some(true)
+        );
+        let old_key_row = harness.list.row_node(harness.app.app(), 0).expect("row 0");
+        let mut moved = keys;
+        moved.swap(0, 2);
+        harness
+            .list
+            .set_count_keyed(harness.app.app_mut(), &moved)
+            .expect("keyed move");
+        settle(&mut harness);
+        assert!(
+            harness.list.selection(harness.app.app()).contains(2),
+            "selection 集合保留 index 语义，不随 key 移动"
+        );
+        assert_eq!(
+            harness.list.row_node(harness.app.app(), 2),
+            Some(old_key_row),
+            "移动的 key 行到新 index 后选择器仍在 index 2"
+        );
+    }
+
+    #[test]
+    fn same_index_refresh_keeps_focus_and_row_identity() {
+        let (mut harness, labels, _builds) = keyed_harness(20);
+        let keys: Vec<u64> = (0..20u64).map(|index| 7_000 + index).collect();
+        harness
+            .list
+            .set_count_keyed(harness.app.app_mut(), &keys)
+            .expect("keyed count");
+        settle(&mut harness);
+        let focused = harness
+            .list
+            .focus_row(harness.app.app_mut(), 3)
+            .expect("focus");
+        assert_ne!(focused, RowFocus::Rejected);
+        let row = harness.list.row_node(harness.app.app(), 3).expect("row 3");
+        labels.borrow_mut()[3] = SmolStr::new_static("same-index");
+        assert!(
+            harness
+                .list
+                .refresh_row(harness.app.app_mut(), 3)
+                .expect("refresh")
+        );
+        settle(&mut harness);
+        assert_eq!(
+            harness.list.row_node(harness.app.app(), 3),
+            Some(row),
+            "同 index refresh 不得改变行 NodeId"
+        );
+        assert_eq!(
+            harness.list.focused_row(harness.app.app()),
+            Some(3),
+            "同 index refresh 必须保留焦点"
+        );
+        let window = harness.app.window_id();
+        assert_eq!(
+            row_texts(harness.app.app(), window, &harness.list, 3),
+            vec![SmolStr::new_static("same-index")]
+        );
+    }
+
+    #[test]
+    fn keyed_insert_and_delete_recycle_only_changed_rows() {
+        let (mut harness, labels, builds) = keyed_harness(20);
+        let mut keys: Vec<u64> = (0..20u64).map(|index| 2_000 + index).collect();
+        harness
+            .list
+            .set_count_keyed(harness.app.app_mut(), &keys)
+            .expect("keyed count");
+        settle(&mut harness);
+        let window = harness.app.window_id();
+        let before = harness.list.mounted_rows(harness.app.app());
+        let row_for = |index: usize| {
+            before
+                .iter()
+                .find(|(mounted, _)| *mounted == index)
+                .map(|(_, row)| *row)
+                .expect("row")
+        };
+        let survivor_key = keys[3];
+        let survivor_row = row_for(3);
+        let deleted_row = row_for(2);
+        keys.remove(2);
+        labels.borrow_mut().remove(2);
+        let builds_before = builds.get();
+        harness
+            .list
+            .set_count_keyed(harness.app.app_mut(), &keys)
+            .expect("delete");
+        settle(&mut harness);
+        assert!(
+            harness
+                .app
+                .app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .get(deleted_row)
+                .is_err(),
+            "删除 key 的旧行必须回收"
+        );
+        let survivor_index = keys
+            .iter()
+            .position(|candidate| *candidate == survivor_key)
+            .expect("survivor");
+        let mounted_after = harness.list.mounted_rows(harness.app.app());
+        assert!(
+            mounted_after
+                .iter()
+                .any(|(index, row)| *index == survivor_index && *row == survivor_row),
+            "survivor key NodeId 必须稳定"
+        );
+        assert!(
+            builds.get() - builds_before <= 4,
+            "删除上方行只允许重建因 index 变化的可视行"
+        );
+        let insert_key = 9_999u64;
+        keys.insert(0, insert_key);
+        labels
+            .borrow_mut()
+            .insert(0, SmolStr::new_static("inserted"));
+        harness
+            .list
+            .set_count_keyed(harness.app.app_mut(), &keys)
+            .expect("insert");
+        settle(&mut harness);
+        assert_eq!(
+            row_texts(harness.app.app(), window, &harness.list, 0),
+            vec![SmolStr::new_static("inserted")],
+            "新 key 首行内容必须构建"
+        );
+        let mounted_final = harness.list.mounted_rows(harness.app.app());
+        let final_survivor = keys
+            .iter()
+            .position(|candidate| *candidate == survivor_key)
+            .expect("survivor");
+        assert!(
+            mounted_final
+                .iter()
+                .any(|(index, row)| *index == final_survivor && *row == survivor_row),
+            "插入到锚点上方后 survivor NodeId 稳定"
+        );
+    }
+
+    #[test]
+    fn refresh_row_rebuilds_only_the_requested_row_content() {
+        let (mut harness, labels, builds) = keyed_harness(20);
+        let keys: Vec<u64> = (0..20u64).map(|index| 3_000 + index).collect();
+        harness
+            .list
+            .set_count_keyed(harness.app.app_mut(), &keys)
+            .expect("keyed count");
+        settle(&mut harness);
+        let window = harness.app.window_id();
+        let before_rows = harness.list.mounted_rows(harness.app.app());
+        labels.borrow_mut()[2] = SmolStr::new_static("updated");
+        let builds_before = builds.get();
+        assert!(
+            harness
+                .list
+                .refresh_row(harness.app.app_mut(), 2)
+                .expect("refresh"),
+            "refresh_row 必须重建已挂载行"
+        );
+        settle(&mut harness);
+        assert_eq!(
+            builds.get() - builds_before,
+            1,
+            "单行 refresh 只允许重建该行内容"
+        );
+        assert_eq!(
+            row_texts(harness.app.app(), window, &harness.list, 2),
+            vec![SmolStr::new_static("updated")]
+        );
+        let after_rows = harness.list.mounted_rows(harness.app.app());
+        for (index, row) in before_rows {
+            if index == 2 {
+                continue;
+            }
+            let same = after_rows
+                .iter()
+                .find(|(candidate, _)| *candidate == index)
+                .map(|(_, row)| *row);
+            assert_eq!(same, Some(row), "未刷新行的 NodeId 不得变化");
+        }
+    }
+
+    #[test]
+    fn keyed_window_follows_scroll_and_scroll_to_item() {
+        let (mut harness, labels, _builds) = keyed_harness(400);
+        let keys: Vec<u64> = (0..400u64).map(|index| 4_000 + index).collect();
+        harness
+            .list
+            .set_count_keyed(harness.app.app_mut(), &keys)
+            .expect("keyed count");
+        settle(&mut harness);
+        let first = keyed_indexes(&harness);
+        assert_eq!(first.first().copied(), Some(0));
+        harness
+            .list
+            .scroll_to_item(
+                harness.app.app_mut(),
+                250,
+                ui_core::interaction::ItemAlign::Start,
+            )
+            .expect("scroll to item");
+        settle(&mut harness);
+        let indexes = keyed_indexes(&harness);
+        assert!(indexes.contains(&250), "scroll_to_item 后目标行必须挂载");
+        let window = harness.app.window_id();
+        assert!(indexes.contains(&250), "scroll_to_item 后目标行必须挂载");
+        assert_eq!(
+            row_texts(harness.app.app(), window, &harness.list, 250),
+            vec![labels.borrow()[250].clone()],
+            "滚动窗口内行内容必须匹配 key/index"
+        );
+        let state = harness.list.state(harness.app.app()).expect("state");
+        assert!(
+            state.first <= 250 && 250 < state.last,
+            "目标行必须落在滚动窗口内：{}..{}",
+            state.first,
+            state.last
+        );
+    }
+
+    #[test]
+    fn keyed_large_list_single_key_update_stays_bounded() {
+        let (mut harness, labels, _builds) = keyed_harness(0);
+        let mut keys: Vec<u64> = (0..100_000u64).collect();
+        labels
+            .borrow_mut()
+            .resize(100_000, SmolStr::new_static("row"));
+        let started = std::time::Instant::now();
+        harness
+            .list
+            .set_count_keyed(harness.app.app_mut(), &keys)
+            .expect("large keyed count");
+        let initial_cost = started.elapsed();
+        settle(&mut harness);
+        let mounted_first = harness.list.mounted_rows(harness.app.app());
+        keys.swap(0, 1);
+        let started_update = std::time::Instant::now();
+        harness
+            .list
+            .set_count_keyed(harness.app.app_mut(), &keys)
+            .expect("single key move");
+        settle(&mut harness);
+        let update_cost = started_update.elapsed();
+        let mounted_after = harness.list.mounted_rows(harness.app.app());
+        assert_eq!(
+            mounted_first
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>(),
+            mounted_after
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>(),
+            "100k keyed 更新 window 必须保持常量级"
+        );
+        assert!(
+            update_cost < std::time::Duration::from_millis(100),
+            "100k 单 key 更新必须 O(变化项+窗口)：{update_cost:?}（首建 {:?}）",
+            started.elapsed()
+        );
+        eprintln!(
+            "M3-C2b 100k list keyed initial={initial_cost:?} update={update_cost:?} mounted={}",
+            mounted_after.len()
+        );
     }
 
     #[test]
