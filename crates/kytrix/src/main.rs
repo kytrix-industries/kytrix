@@ -56,7 +56,11 @@ fn main() {
     let shell = match shell::root::Shell::open(&mut app, std::rc::Rc::clone(&composition)) {
         Ok(shell) => shell,
         Err(error) => {
-            log::error!("failed to open the main window: {error}");
+            log::error!(
+                "failed to open the main window ({} / {}): {error}",
+                error.domain(),
+                error.recovery()
+            );
             eprintln!("kytrix: failed to open the main window: {error}");
             std::process::exit(1);
         }
@@ -64,7 +68,11 @@ fn main() {
     #[cfg(feature = "acceptance")]
     let acceptance_window = shell.window_id();
     if let Err(error) = shell::root::Shell::install(&mut app, shell).map(|_| ()) {
-        log::error!("failed to install the application shell: {error}");
+        log::error!(
+            "failed to install the application shell ({} / {}): {error}",
+            error.domain(),
+            error.recovery()
+        );
         eprintln!("kytrix: failed to install the application shell: {error}");
         std::process::exit(1);
     }
@@ -84,7 +92,11 @@ fn main() {
     }
 
     if let Err(error) = result {
-        log::error!("the application event loop failed: {error}");
+        log::error!(
+            "the application event loop failed ({} / {}): {error}",
+            error.domain(),
+            error.recovery()
+        );
         eprintln!("kytrix: the application event loop failed: {error}");
         std::process::exit(1);
     }

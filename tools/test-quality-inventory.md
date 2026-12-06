@@ -27,14 +27,14 @@
 
 | 编号 | 类别 | 出现处 | 其中 src | 其中 examples | 涉及文件 | 高密度文件（单文件 ≥ 20 处） |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 | `cfg(feature = "test-support")` | 551 | 540 | 11 | 83 | 9 |
+| 1 | `cfg(feature = "test-support")` | 556 | 545 | 11 | 84 | 9 |
 | 2 | `cfg(feature = "perf-probe")` | 372 | 364 | 8 | 41 | 5 |
 | 3 | `cfg(feature = "automation")` | 10 | 10 | 0 | 3 | 0 |
 | 4 | `cfg(feature = "hud")` | 74 | 68 | 6 | 18 | 0 |
 | 5 | `include_str!` | 17 | 17 | 0 | 6 | 0 |
 | 6 | `#[ignore]` | 3 | 3 | 0 | 2 | 0 |
-| — | cfg 插桩合计（四个 feature） | 1007 | 982 | 25 | 92 | 18 |
-| — | 全部类别合计 | 1027 | 1002 | 25 | 97 | 18 |
+| — | cfg 插桩合计（四个 feature） | 1012 | 987 | 25 | 93 | 18 |
+| — | 全部类别合计 | 1032 | 1007 | 25 | 98 | 18 |
 
 ## 重点文件
 
@@ -55,8 +55,8 @@
 
 ## 1. `cfg(feature = "test-support")`
 
-- 出现处：551（其中 src 540、examples 11）
-- 涉及文件：83
+- 出现处：556（其中 src 545、examples 11）
+- 涉及文件：84
 - 高密度文件（单文件 ≥ 20 处）：9
 
 ### 分文件计数
@@ -86,6 +86,7 @@
 | `crates/ui_core/examples/demo/scene.rs` | 6 |
 | `crates/ui_core/src/app/multi_window_tests.rs` | 6 |
 | `crates/ui_core/src/window/paint.rs` | 6 |
+| `crates/ui_core/src/error.rs` | 5 |
 | `crates/ui_core/src/render/compose.rs` | 5 |
 | `crates/ui_core/src/text/context.rs` | 5 |
 | `crates/ui_core/src/node/tree/arena.rs` | 4 |
@@ -325,21 +326,26 @@
 - `crates/ui_core/src/app/text_pass.rs:2404`
 - `crates/ui_core/src/app/text_pass.rs:2477`
 - `crates/ui_core/src/app/timer.rs:111`
-- `crates/ui_core/src/app/virtual_list.rs:354`
-- `crates/ui_core/src/app/virtual_list.rs:983`
-- `crates/ui_core/src/app/virtual_list.rs:1305`
-- `crates/ui_core/src/app/virtual_list.rs:1318`
-- `crates/ui_core/src/app/virtual_list.rs:1420`
-- `crates/ui_core/src/app/virtual_list.rs:1430`
-- `crates/ui_core/src/app/virtual_list.rs:1439`
-- `crates/ui_core/src/app/virtual_list.rs:1447`
-- `crates/ui_core/src/app/virtual_list.rs:1563`
-- `crates/ui_core/src/app/virtual_list.rs:1604`
-- `crates/ui_core/src/app/virtual_list.rs:1956`
-- `crates/ui_core/src/app/virtual_list.rs:2036`
-- `crates/ui_core/src/app/virtual_list.rs:2233`
-- `crates/ui_core/src/app/window_set.rs:221`
-- `crates/ui_core/src/app/window_set.rs:228`
+- `crates/ui_core/src/app/virtual_list.rs:387`
+- `crates/ui_core/src/app/virtual_list.rs:977`
+- `crates/ui_core/src/app/virtual_list.rs:1299`
+- `crates/ui_core/src/app/virtual_list.rs:1312`
+- `crates/ui_core/src/app/virtual_list.rs:1414`
+- `crates/ui_core/src/app/virtual_list.rs:1424`
+- `crates/ui_core/src/app/virtual_list.rs:1433`
+- `crates/ui_core/src/app/virtual_list.rs:1441`
+- `crates/ui_core/src/app/virtual_list.rs:1557`
+- `crates/ui_core/src/app/virtual_list.rs:1598`
+- `crates/ui_core/src/app/virtual_list.rs:1950`
+- `crates/ui_core/src/app/virtual_list.rs:2030`
+- `crates/ui_core/src/app/virtual_list.rs:2227`
+- `crates/ui_core/src/app/window_set.rs:246`
+- `crates/ui_core/src/app/window_set.rs:253`
+- `crates/ui_core/src/error.rs:371`
+- `crates/ui_core/src/error.rs:426`
+- `crates/ui_core/src/error.rs:450`
+- `crates/ui_core/src/error.rs:510`
+- `crates/ui_core/src/error.rs:519`
 - `crates/ui_core/src/focus.rs:6`
 - `crates/ui_core/src/interaction.rs:1049`
 - `crates/ui_core/src/lib.rs:24`
@@ -804,9 +810,9 @@
 - `crates/ui_core/src/app/text_pass.rs:1107`
 - `crates/ui_core/src/app/text_pass.rs:1109`
 - `crates/ui_core/src/app/text_pass.rs:1136`
-- `crates/ui_core/src/app/window_set.rs:221`
-- `crates/ui_core/src/app/window_set.rs:228`
-- `crates/ui_core/src/app/window_set.rs:482`
+- `crates/ui_core/src/app/window_set.rs:246`
+- `crates/ui_core/src/app/window_set.rs:253`
+- `crates/ui_core/src/app/window_set.rs:507`
 - `crates/ui_core/src/lib.rs:21`
 - `crates/ui_core/src/paint/instance.rs:413`
 - `crates/ui_core/src/paint/instance.rs:417`
@@ -1211,7 +1217,7 @@
 - `crates/ui_core/src/app/frame.rs:93`
 - `crates/ui_core/src/app/frame.rs:148`
 - `crates/ui_core/src/app/frame.rs:394`
-- `crates/ui_core/src/app/window_set.rs:485`
+- `crates/ui_core/src/app/window_set.rs:510`
 - `crates/ui_core/src/lib.rs:27`
 - `crates/ui_core/src/node/tree.rs:1509`
 - `crates/ui_core/src/render/linux/renderer.rs:22`
