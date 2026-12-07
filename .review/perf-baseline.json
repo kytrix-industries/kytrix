@@ -858,7 +858,7 @@
     "gpu_memory": "platform memory.gpu_memory_source: per-process dedicated/shared/total GPU memory or null with the reason",
     "display_refresh": "platform machine.display.source + run.requested_refresh_hz/measured_refresh_hz: requested value is the engine-measured refresh rounded by a preflight run, not the raw EDID WMI value"
   },
-  "generated_at": "2026-12-05T16:21:43Z",
+  "generated_at": "2026-12-07T06:39:09Z",
   "schema_notes": [
     "this file is the aggregated performance baseline consumed by later gates (M7). Actual structure: schema_version/generated_at/git_head/git_branch/git_dirty/features/merge_machine/platforms/sources/limitations/schema_notes/merge_warnings",
     "merge_machine is the fingerprint of the machine that ran the merge (not a captured platform); captured platform fingerprints live in platforms.<os>.machine",
@@ -894,7 +894,20 @@
     "host/paths are sanitized placeholders (macos-dev, <repo>/...) so the committed baseline carries no usernames",
     "launch method is recorded in run.launch_method; terminal-open fallback stores gui-run.command/rc under the run dir"
   ],
-  "merge_warnings": [],
+  "merge_warnings": [
+    "duplicate phase platform fragment 'windows': windows-base.json replaced by windows.json",
+    "missing phase platform node(s): linux, macos",
+    "duplicate phase platform fragment 'windows': windows-base.json replaced by windows.json",
+    "missing phase platform node(s): linux, macos",
+    "duplicate phase platform fragment 'windows': windows-base.json replaced by windows.json",
+    "missing phase platform node(s): linux, macos",
+    "duplicate phase platform fragment 'windows': windows-base.json replaced by windows.json",
+    "missing phase platform node(s): linux, macos",
+    "duplicate phase platform fragment 'windows': windows-base.json replaced by windows.json",
+    "missing phase platform node(s): linux, macos",
+    "duplicate phase platform fragment 'windows': windows-base.json replaced by windows.json",
+    "missing phase platform node(s): linux, macos"
+  ],
   "phases": {
     "m2": {
       "phase": "m2",
@@ -2522,6 +2535,786 @@
         "batches/drawn_runs/drawn_quads are recorded payload counts (not GPU submission counts); expand_ms is render-thread RenderRequest::expand timing carried via FramePayload/RenderStats.expand_ns, not a UI-thread segment and not part of submit_ns"
       ],
       "merge_warnings": []
+    },
+    "m7": {
+      "phase": "m7",
+      "schema_version": 1,
+      "captured_at": "2026-12-07T06:39:09Z",
+      "git_head": "0de694b79b40b62172455a6bfa3e6259a061bd0b",
+      "git_branch": "refactor/ui-core",
+      "git_dirty": true,
+      "features": [
+        "perf-probe"
+      ],
+      "env_status": {
+        "windows": "ENV-BLOCKED: 120/144Hz p99 (no >=100Hz display; WMI max 59/60) per LD-M7-01; 60Hz present p99/drop tail is DWM/compositor throttling -> ENV-BLOCKED (app cpu/gpu p99 0.274/0.024 and 0.144/0.023 ms); idle wakeups unprivileged null; 4K external counter representative:false; 4K engine 95.92MiB <=100MiB PASS. M7-B fixed final-tree --scenario all 0-frame measurement defect (demo perf begin_warmup primes one content change); all-mode recaptured (animation 445/scroll 451 frames) and gate PASS."
+      },
+      "platforms": {
+        "windows": {
+          "schema_version": 1,
+          "platform": "windows",
+          "status": "ok",
+          "captured_at": "2026-12-07T06:29:11Z",
+          "git_head": "0de694b79b40b62172455a6bfa3e6259a061bd0b",
+          "git_branch": "refactor/ui-core",
+          "git_dirty": true,
+          "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+          "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+          "cargo_profile": "release",
+          "representative": false,
+          "representative_reason": "Windows RTX 5080 desktop is above the PLAN section 7 mid-range reference hardware; use only for same-machine relative baselines (open-decisions OD-2)",
+          "features": [
+            "perf-probe"
+          ],
+          "machine": {
+            "host": "windows-dev",
+            "cpu": "AMD Ryzen 7 9800X3D 8-Core Processor",
+            "gpu": "NVIDIA GeForce RTX 5080",
+            "os": "Microsoft Windows 11 专业版 10.0.26300",
+            "backend": "d3d12",
+            "display": {
+              "width": 3840,
+              "height": 2160,
+              "refresh_hz": 60,
+              "source": "engine measured_refresh_hz via preflight startup run (WMI CurrentRefreshRate=59, measured=60, used=60)"
+            }
+          },
+          "run": {
+            "command": "demo --perf-baseline --scenario all --warmup-s 2 --duration-s 10 --refresh-hz 60 --out .docs/exec/baseline/m7/960-all-run1.json (final tree 0de694b7 + M7-B demo measurement fix)",
+            "scenario": "all",
+            "warmup_s": 2,
+            "duration_s": 10,
+            "wall_s": 60.685,
+            "raw_json": ".docs/exec/baseline/m7/960-all-run1.json",
+            "generated_at": "2026-12-07T06:27:57.927Z",
+            "requested_refresh_hz": 60,
+            "measured_refresh_hz": 60.0,
+            "refresh_source": "engine measured_refresh_hz via preflight startup run (WMI CurrentRefreshRate=59, measured=60, used=60)",
+            "warnings": [],
+            "profile": "release",
+            "features": [
+              "perf-probe"
+            ],
+            "scenarios": {
+              "startup": {
+                "first_committed_frame_ms": 233.3476,
+                "first_presented_frame_ms": 12453.8745,
+                "presented_source": "presented_at",
+                "observed_frames": 1044,
+                "timeout": false,
+                "waited_ms": 234.1654,
+                "checks": 0
+              },
+              "static": {
+                "duration_s": 10.0,
+                "warmup_s": 2.0,
+                "frames": 0,
+                "drives_frames": false,
+                "ticker_armed": false,
+                "expected_frames": null,
+                "presented_frames": 0,
+                "frame_cpu_ms": null,
+                "frame_present_interval_ms": null,
+                "presentation_source": "presented_at",
+                "frame_gpu_ms": null,
+                "frame_upload_cpu_ms": null,
+                "frame_present_cpu_ms": null,
+                "dropped_frames": null,
+                "drop_rate": null,
+                "draw_calls": null,
+                "batches": null,
+                "instances": null,
+                "drawn_runs": null,
+                "drawn_quads": null,
+                "clip_limit_hits": null,
+                "clip_limit_dropped": null,
+                "expand_ms": null,
+                "instance_bytes_uploaded": null,
+                "glyph_run_bytes_uploaded": null,
+                "glyph_quad_bytes_uploaded": null,
+                "geometry_uploaded_bytes": null,
+                "text_pass_ms": null,
+                "text_fanout_ms": null,
+                "text_shape_ms": null,
+                "text_regen_ms": null,
+                "text_upload_ms": null,
+                "text_shaped": null,
+                "text_laid": null,
+                "text_reused": null,
+                "text_rasterized": null,
+                "text_stale": null,
+                "damage_rects_p50": null,
+                "full_blit_frames": 0
+              },
+              "text": {
+                "duration_s": 10.0,
+                "warmup_s": 2.0,
+                "frames": 90,
+                "drives_frames": false,
+                "ticker_armed": false,
+                "expected_frames": null,
+                "presented_frames": 90,
+                "frame_cpu_ms": {
+                  "p50": 0.24919999999999998,
+                  "p95": 0.35442499999999993,
+                  "p99": 0.43383399999999994,
+                  "max": 0.4511
+                },
+                "frame_present_interval_ms": null,
+                "presentation_source": "presented_at",
+                "frame_gpu_ms": {
+                  "p50": 0.011168,
+                  "p95": 0.018616,
+                  "p99": 0.02004576,
+                  "max": 0.020416
+                },
+                "frame_upload_cpu_ms": {
+                  "p50": 0.05015,
+                  "p95": 0.069585,
+                  "p99": 0.08604399999999997,
+                  "max": 0.122
+                },
+                "frame_present_cpu_ms": {
+                  "p50": 0.21814999999999998,
+                  "p95": 0.36975499999999983,
+                  "p99": 0.610895,
+                  "max": 0.6416
+                },
+                "dropped_frames": null,
+                "drop_rate": null,
+                "draw_calls": {
+                  "p50": 10.5,
+                  "p95": 11.0,
+                  "p99": 11.0,
+                  "max": 11.0
+                },
+                "batches": {
+                  "p50": 29.0,
+                  "p95": 29.0,
+                  "p99": 29.0,
+                  "max": 29.0
+                },
+                "instances": {
+                  "p50": 199.0,
+                  "p95": 200.0,
+                  "p99": 200.0,
+                  "max": 200.0
+                },
+                "drawn_runs": {
+                  "p50": 151.0,
+                  "p95": 152.0,
+                  "p99": 152.0,
+                  "max": 152.0
+                },
+                "drawn_quads": {
+                  "p50": 621.5,
+                  "p95": 628.0,
+                  "p99": 629.0,
+                  "max": 629.0
+                },
+                "clip_limit_hits": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "clip_limit_dropped": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "expand_ms": {
+                  "p50": 0.13434999999999997,
+                  "p95": 0.23010999999999995,
+                  "p99": 0.30274499999999993,
+                  "max": 0.38239999999999996
+                },
+                "instance_bytes_uploaded": {
+                  "p50": 24614.0,
+                  "p95": 24784.0,
+                  "p99": 24804.0,
+                  "max": 24804.0
+                },
+                "glyph_run_bytes_uploaded": {
+                  "p50": 6040.0,
+                  "p95": 6080.0,
+                  "p99": 6080.0,
+                  "max": 6080.0
+                },
+                "glyph_quad_bytes_uploaded": {
+                  "p50": 12430.0,
+                  "p95": 12560.0,
+                  "p99": 12580.0,
+                  "max": 12580.0
+                },
+                "geometry_uploaded_bytes": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "text_pass_ms": {
+                  "p50": 0.17009999999999997,
+                  "p95": 0.27291499999999996,
+                  "p99": 0.339675,
+                  "max": 0.35969999999999996
+                },
+                "text_fanout_ms": {
+                  "p50": 0.00019999999999999998,
+                  "p95": 0.0003,
+                  "p99": 0.00042199999999999985,
+                  "max": 0.0006
+                },
+                "text_shape_ms": {
+                  "p50": 0.13965,
+                  "p95": 0.169895,
+                  "p99": 0.18188399999999996,
+                  "max": 0.2125
+                },
+                "text_regen_ms": {
+                  "p50": 0.02175,
+                  "p95": 0.04326499999999999,
+                  "p99": 0.048200999999999994,
+                  "max": 0.056299999999999996
+                },
+                "text_upload_ms": {
+                  "p50": 0.0019,
+                  "p95": 0.09522499999999999,
+                  "p99": 0.11725699999999997,
+                  "max": 0.14279999999999998
+                },
+                "text_shaped": {
+                  "p50": 1.0,
+                  "p95": 1.0,
+                  "p99": 1.0,
+                  "max": 1.0
+                },
+                "text_laid": {
+                  "p50": 1.0,
+                  "p95": 1.0,
+                  "p99": 1.0,
+                  "max": 1.0
+                },
+                "text_reused": {
+                  "p50": 1.0,
+                  "p95": 1.0,
+                  "p99": 1.0,
+                  "max": 1.0
+                },
+                "text_rasterized": {
+                  "p50": 0.0,
+                  "p95": 1.0,
+                  "p99": 1.0,
+                  "max": 1.0
+                },
+                "text_stale": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "damage_rects_p50": 3.0,
+                "full_blit_frames": 0
+              },
+              "animation": {
+                "duration_s": 10.0,
+                "warmup_s": 2.0,
+                "frames": 445,
+                "drives_frames": true,
+                "ticker_armed": true,
+                "expected_frames": 600,
+                "presented_frames": 395,
+                "frame_cpu_ms": {
+                  "p50": 0.0948,
+                  "p95": 0.17990999999999993,
+                  "p99": 0.2738180000000003,
+                  "max": 0.5332
+                },
+                "frame_present_interval_ms": {
+                  "p50": 16.7444,
+                  "p95": 67.765395,
+                  "p99": 79.01743699999999,
+                  "max": 84.5
+                },
+                "presentation_source": "presented_at",
+                "frame_gpu_ms": {
+                  "p50": 0.01376,
+                  "p95": 0.015878399999999994,
+                  "p99": 0.024213120000000005,
+                  "max": 0.034623999999999995
+                },
+                "frame_upload_cpu_ms": {
+                  "p50": 0.0453,
+                  "p95": 0.07847999999999987,
+                  "p99": 0.14396,
+                  "max": 0.2843
+                },
+                "frame_present_cpu_ms": {
+                  "p50": 0.255,
+                  "p95": 0.4009699999999996,
+                  "p99": 0.565704,
+                  "max": 0.6767
+                },
+                "dropped_frames": 98,
+                "drop_rate": 0.24873096446700507,
+                "draw_calls": {
+                  "p50": 13.0,
+                  "p95": 13.0,
+                  "p99": 13.0,
+                  "max": 13.0
+                },
+                "batches": {
+                  "p50": 29.0,
+                  "p95": 29.0,
+                  "p99": 29.0,
+                  "max": 29.0
+                },
+                "instances": {
+                  "p50": 200.0,
+                  "p95": 200.0,
+                  "p99": 200.0,
+                  "max": 200.0
+                },
+                "drawn_runs": {
+                  "p50": 152.0,
+                  "p95": 152.0,
+                  "p99": 152.0,
+                  "max": 152.0
+                },
+                "drawn_quads": {
+                  "p50": 618.0,
+                  "p95": 618.0,
+                  "p99": 618.0,
+                  "max": 618.0
+                },
+                "clip_limit_hits": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "clip_limit_dropped": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "expand_ms": {
+                  "p50": 0.0967,
+                  "p95": 0.16326999999999964,
+                  "p99": 0.29360800000000015,
+                  "max": 0.48769999999999997
+                },
+                "instance_bytes_uploaded": {
+                  "p50": 24584.0,
+                  "p95": 24584.0,
+                  "p99": 24584.0,
+                  "max": 24584.0
+                },
+                "glyph_run_bytes_uploaded": {
+                  "p50": 6080.0,
+                  "p95": 6080.0,
+                  "p99": 6080.0,
+                  "max": 6080.0
+                },
+                "glyph_quad_bytes_uploaded": {
+                  "p50": 12360.0,
+                  "p95": 12360.0,
+                  "p99": 12360.0,
+                  "max": 12360.0
+                },
+                "geometry_uploaded_bytes": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "text_pass_ms": {
+                  "p50": 0.0194,
+                  "p95": 0.037129999999999996,
+                  "p99": 0.08380800000000002,
+                  "max": 0.2311
+                },
+                "text_fanout_ms": {
+                  "p50": 0.00019999999999999998,
+                  "p95": 0.0005,
+                  "p99": 0.0007,
+                  "max": 0.0072
+                },
+                "text_shape_ms": {
+                  "p50": 0.0115,
+                  "p95": 0.022829999999999993,
+                  "p99": 0.05741200000000001,
+                  "max": 0.17329999999999998
+                },
+                "text_regen_ms": {
+                  "p50": 0.0036999999999999997,
+                  "p95": 0.008,
+                  "p99": 0.016836,
+                  "max": 0.0305
+                },
+                "text_upload_ms": {
+                  "p50": 0.0021,
+                  "p95": 0.0038299999999999953,
+                  "p99": 0.008806,
+                  "max": 0.011399999999999999
+                },
+                "text_shaped": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "text_laid": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "text_reused": {
+                  "p50": 1.0,
+                  "p95": 1.0,
+                  "p99": 1.0,
+                  "max": 1.0
+                },
+                "text_rasterized": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "text_stale": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "damage_rects_p50": 4.0,
+                "full_blit_frames": 0
+              },
+              "scroll": {
+                "duration_s": 10.0,
+                "warmup_s": 2.0,
+                "frames": 451,
+                "drives_frames": true,
+                "ticker_armed": true,
+                "expected_frames": 600,
+                "presented_frames": 402,
+                "frame_cpu_ms": {
+                  "p50": 0.0453,
+                  "p95": 0.09157499999999999,
+                  "p99": 0.143695,
+                  "max": 0.20049999999999998
+                },
+                "frame_present_interval_ms": {
+                  "p50": 16.7312,
+                  "p95": 72.48549999999999,
+                  "p99": 78.2042,
+                  "max": 89.8871
+                },
+                "presentation_source": "presented_at",
+                "frame_gpu_ms": {
+                  "p50": 0.013151999999999999,
+                  "p95": 0.016031999999999998,
+                  "p99": 0.022694720000000022,
+                  "max": 0.034688
+                },
+                "frame_upload_cpu_ms": {
+                  "p50": 0.04525,
+                  "p95": 0.097385,
+                  "p99": 0.13957300000000003,
+                  "max": 0.22899999999999998
+                },
+                "frame_present_cpu_ms": {
+                  "p50": 0.23654999999999998,
+                  "p95": 0.42089999999999994,
+                  "p99": 0.5516200000000002,
+                  "max": 0.7914
+                },
+                "dropped_frames": 90,
+                "drop_rate": 0.22443890274314215,
+                "draw_calls": {
+                  "p50": 8.0,
+                  "p95": 8.0,
+                  "p99": 16.0,
+                  "max": 16.0
+                },
+                "batches": {
+                  "p50": 29.0,
+                  "p95": 29.0,
+                  "p99": 29.0,
+                  "max": 29.0
+                },
+                "instances": {
+                  "p50": 200.0,
+                  "p95": 200.0,
+                  "p99": 200.0,
+                  "max": 200.0
+                },
+                "drawn_runs": {
+                  "p50": 152.0,
+                  "p95": 152.0,
+                  "p99": 152.0,
+                  "max": 152.0
+                },
+                "drawn_quads": {
+                  "p50": 618.0,
+                  "p95": 618.0,
+                  "p99": 618.0,
+                  "max": 618.0
+                },
+                "clip_limit_hits": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "clip_limit_dropped": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "expand_ms": {
+                  "p50": 0.09839999999999999,
+                  "p95": 0.17330499999999993,
+                  "p99": 0.24850900000000006,
+                  "max": 0.3288
+                },
+                "instance_bytes_uploaded": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "glyph_run_bytes_uploaded": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "glyph_quad_bytes_uploaded": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "geometry_uploaded_bytes": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "text_pass_ms": {
+                  "p50": 0.0062,
+                  "p95": 0.014284999999999997,
+                  "p99": 0.022386000000000014,
+                  "max": 0.14329999999999998
+                },
+                "text_fanout_ms": {
+                  "p50": 0.00019999999999999998,
+                  "p95": 0.0006,
+                  "p99": 0.0012970000000000026,
+                  "max": 0.0065
+                },
+                "text_shape_ms": {
+                  "p50": 0.0012,
+                  "p95": 0.0031999999999999997,
+                  "p99": 0.004899000000000001,
+                  "max": 0.0089
+                },
+                "text_regen_ms": {
+                  "p50": 0.00039999999999999996,
+                  "p95": 0.0007,
+                  "p99": 0.0012,
+                  "max": 0.005699999999999999
+                },
+                "text_upload_ms": {
+                  "p50": 0.0021,
+                  "p95": 0.004789999999999997,
+                  "p99": 0.007997000000000002,
+                  "max": 0.0115
+                },
+                "text_shaped": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "text_laid": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "text_reused": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "text_rasterized": {
+                  "p50": 0.0,
+                  "p95": 0.0,
+                  "p99": 0.0,
+                  "max": 0.0
+                },
+                "text_stale": null,
+                "damage_rects_p50": 2.0,
+                "full_blit_frames": 0
+              },
+              "idle": {
+                "duration_s": 10.0,
+                "warmup_s": 2.0,
+                "frames": 0,
+                "frames_committed": 0,
+                "drives_frames": false,
+                "ticker_armed": false,
+                "frame_hook_invocations": 0
+              }
+            },
+            "sources": {
+              "frame_cpu_ms": "perf-probe FrameProfile.total_ns",
+              "frame_present_interval_ms": "FramePresentation.presented_at; completed_at when a frame has no presented evidence",
+              "frame_gpu_ms": "perf-probe FrameProfile.gpu_ns",
+              "draw_calls": "perf-probe FrameProfile.draw_calls",
+              "batches": "perf-probe FrameProfile.batches: RenderStats.batches = payload DrawBatch count for the presented frame (recorded batch/payload count that drives draw calls, not a GPU submission count)",
+              "drawn_runs": "perf-probe FrameProfile.drawn_runs: payload.drawn_runs() glyph run count after glyph-run batching (recorded payload count, not a submitted-command count)",
+              "drawn_quads": "perf-probe FrameProfile.drawn_quads: payload.drawn_quads() glyph quad payload count (recorded payload count, not a submitted-command count)",
+              "clip_limit_hits": "FramePayload::clip_limit_hits(): clip table references redirected to the conservative overflow entry when the rebuilt table exceeds MAX_CLIP_ENTRIES",
+              "clip_limit_dropped": "FramePayload::clip_limit_dropped(): original clip table entries truncated when the rebuilt table exceeds MAX_CLIP_ENTRIES",
+              "expand_ms": "render-thread RenderRequest::expand compose cost incl. clip-table rebuild/limit enforcement; timed on the render thread and carried via FramePayload/RenderStats.expand_ns (not a UI-thread segment, not part of submit_ns)",
+              "upload_bytes": "perf-probe FrameProfile.instance_bytes_uploaded/glyph_run_bytes_uploaded/glyph_quad_bytes_uploaded/geometry_uploaded_bytes for the presented frame",
+              "text_pass_ms": "perf-probe FrameProfile.text_ns (text pass total) for the presented frame",
+              "text_fanout_ms": "perf-probe FrameProfile.text_fanout_ns",
+              "text_shape_ms": "perf-probe FrameProfile.text_shape_ns",
+              "text_regen_ms": "perf-probe FrameProfile.text_regen_ns",
+              "text_upload_ms": "perf-probe FrameProfile.text_upload_ns",
+              "text_counts": "perf-probe FrameProfile.text_shaped/text_laid/text_reused/text_rasterized/text_stale counters for the presented frame",
+              "drives_frames": "true only for animation/scroll, which arm the frame ticker during measurement; static/text/idle keep the ticker disarmed and arm no per-frame timer (ticker_armed=false)",
+              "drop_rate": "drop_rate = dropped_frames / (presented_frames - 1), where intervals count = presented_frames - 1 and an interval counts as dropped when it exceeds 1.5x requested_refresh_hz period; dropped_frames/drop_rate are null unless drives_frames (continuous scenarios only)",
+              "expected_frames": "round(duration_s x requested_refresh_hz) when drives_frames, null otherwise; presented_frames counts frames with presentation evidence in the measurement window",
+              "refresh_hz": "requested_refresh_hz is the CLI value used for drop threshold and expected_frames; measured_refresh_hz is the window display refresh used by the frame ticker. They may differ slightly; warnings lists mismatches >= 0.5 Hz, and when measured_refresh_hz is unavailable the ticker falls back to requested_refresh_hz",
+              "startup": "main entry Instant to the earliest observed committed frame: FramePresentation.published_at, or the observation instant when a committed frame is seen before any presentation evidence; first_presented_frame_ms uses the earliest presented_at evidence and falls back to completed_at (presented_source says which); the startup phase arms a timer check at most every 500ms and finishes at most 500ms after the first committed observation; timeout=true means no committed frame was observed within the startup limit and waited_ms then records the timeout wait, otherwise waited_ms is main-entry to first-committed-observation; checks counts startup timer checks",
+              "idle": "idle waits at least duration_s with the frame ticker disarmed and no frame requests; frames_committed/drives_frames=false/ticker_armed=false/frame_hook_invocations are deltas over the measurement window; wake_reason is not exposed by the public API"
+            }
+          },
+          "stability": {
+            "runs": [
+              {
+                "index": 1,
+                "wall_s": 60.685,
+                "startup_first_committed_ms": 233.3476,
+                "animation_frames": 445,
+                "animation_interval_p99_ms": 79.01743699999999,
+                "animation_drop_rate": 0.24873096446700507,
+                "scroll_frames": 451,
+                "scroll_interval_p99_ms": 78.2042,
+                "scroll_drop_rate": 0.22443890274314215
+              },
+              {
+                "index": 2,
+                "wall_s": 60.69,
+                "startup_first_committed_ms": 238.8184,
+                "animation_frames": 478,
+                "animation_interval_p99_ms": 67.419372,
+                "animation_drop_rate": 0.22377622377622378,
+                "scroll_frames": 352,
+                "scroll_interval_p99_ms": 118.81437600000008,
+                "scroll_drop_rate": 0.38869257950530034
+              }
+            ],
+            "animation_interval_p99_delta_pct": -14.6779,
+            "scroll_interval_p99_delta_pct": 51.9284,
+            "animation_frames_delta_pct": 7.4157,
+            "scroll_frames_delta_pct": -21.9512,
+            "notes": "two consecutive release runs on the same machine; >10% deviation is recorded as environment noise in .docs/exec/tasks/M0-01b.md"
+          },
+          "idle_probe": {
+            "wall_s": 12.482,
+            "duration_s": 10,
+            "warmup_s": 2,
+            "window_s": 10.0,
+            "process_cpu_ns": 0,
+            "process_cpu_pct": 0.0,
+            "process_rss_bytes": 106770432,
+            "gpu_dedicated_bytes": 44236800,
+            "gpu_shared_bytes": 29339648,
+            "gpu_total_bytes": 73576448,
+            "gpu_memory_source": "windows: Get-Counter GPU Process Memory(pid_<pid>*)\\Dedicated Usage + Shared Usage summed over instances",
+            "wakeups_per_s": null,
+            "wakeups_source": "windows: no unprivileged per-process wakeup counter (ETW/logman requires admin); in-process idle frames/hooks/deferrals are the wake-activity evidence",
+            "frames_committed": 0,
+            "frame_hook_invocations": 0,
+            "frame_budget_deferrals": null,
+            "ticker_armed": false,
+            "raw_json": "<repo>/target/perf-baseline/20261207T062655Z-0de694b7/idle.json",
+            "raw_samples": "<repo>/target/perf-baseline/20261207T062655Z-0de694b7/idle.samples.csv"
+          },
+          "memory": {
+            "process_rss_bytes": 106770432,
+            "gpu_dedicated_bytes": 44236800,
+            "gpu_shared_bytes": 29339648,
+            "gpu_total_bytes": 73576448,
+            "gpu_memory_source": "windows: Get-Counter GPU Process Memory(pid_<pid>*)\\Dedicated Usage + Shared Usage summed over instances"
+          },
+          "sources": {
+            "frame_ms": "perf-probe FrameProfile.total_ns (cpu), gpu_ns (gpu), FramePresentation.presented_at intervals",
+            "draw_calls": "perf-probe FrameProfile.draw_calls",
+            "drop_rate": "dropped present intervals / (presented_frames - 1), interval > 1.5x requested refresh period",
+            "idle_cpu": "external: Get-Process TotalProcessorTime delta over the last duration_s seconds of a dedicated idle run; raw samples in idle_probe.raw_samples",
+            "wakeups": "unavailable: no unprivileged per-process wakeup counter; idle_probe frame/hook/deferral counters are in-process evidence",
+            "gpu_memory": "windows: Get-Counter GPU Process Memory(pid_<pid>*)\\Dedicated Usage + Shared Usage summed over instances",
+            "startup": "in-process: main entry to first committed frame observation (demo JSON startup section)",
+            "display_refresh": "requested refresh = engine measured_refresh_hz rounded via a preflight startup run; WMI value recorded in machine.display.source"
+          },
+          "limitations": [
+            "non-reference hardware: Windows RTX 5080/4K vs PLAN section 7 mid-range reference machines (open-decisions OD-2)",
+            "perf-probe instrumentation is enabled; absolute numbers are comparable only across runs of the same build/features (OD-1)",
+            "per-process wakeups unavailable without privileged ETW; idle frame/hook/deferral counters are in-process evidence only",
+            "host/paths are sanitized placeholders (windows-dev, <repo>/...) so the committed baseline carries no usernames"
+          ],
+          "m7": {
+            "assembled_at": "2026-12-07T06:39:07Z",
+            "source": "single final-tree --scenario all run (raw) on 0de694b7 after M7-B demo measurement fix",
+            "raw_json": [
+              ".docs/exec/baseline/m7/960-all-run1.json",
+              ".docs/exec/baseline/m7/960-all-run2.json"
+            ],
+            "raw_json_sha256": {
+              "run1": "9333FABE67170A485CE0ED912268C89147C11265BE05FCD04FDFA5DFD871DDE5",
+              "run2": "1A800C86A829BED3D5260ECF7BDAD7F5EF52D0AA557E1D7EDAB2AA0A0688FB41"
+            },
+            "median_baseline": ".docs/exec/baseline/m7/960-all-median-6.json",
+            "median_sha256": "5F1105B40422D603643601158F52A5301FD0FB726EE9CC876705D25FBDD01265",
+            "command": "demo --perf-baseline --scenario all --warmup-s 2 --duration-s 10 --refresh-hz 60 --out .docs/exec/baseline/m7/960-all-run1.json (final tree 0de694b7 + M7-B demo measurement fix)",
+            "source_git_head": "0de694b79b40b62172455a6bfa3e6259a061bd0b",
+            "demo_source_sha256": "A86D73F042AA8DF949A796F2EB67C11874412AF71DD58B1037CAB09D1643EB17",
+            "demo_binary_sha256": "C708471666999E5E78FDBC87702A8872D7670917924416145D425DAE5D737EC2",
+            "capture_provenance": ".docs/exec/baseline/m7/capture-provenance.json",
+            "startup_first_committed_ms": 233.3476,
+            "animation_frames": 445,
+            "scroll_frames": 451,
+            "all_mode_animation_frames": 445,
+            "fix": "begin_warmup primes one animation/scroll content change so the first driven frame commits"
+          }
+        }
+      },
+      "notes": [
+        "phase captures are additive: the root platforms node (M0-01b baseline) was not modified by this merge; phases.<phase>.captured_at is this merge time while each platforms.<os>.captured_at is the actual capture time"
+      ],
+      "schema_notes": [
+        "read phase metrics from phases.<phase>.platforms.<os>.run.scenarios.* exactly like root platforms.<os>.run.scenarios.*; M2 scenario metric blocks add batches/drawn_runs/drawn_quads/clip_limit_hits/clip_limit_dropped/expand_ms/upload bytes",
+        "status=\"ok\" means the capture produced usable metrics; env_status records the environment caveat and may be ENV-BLOCKED (Windows DWM throttling) while status stays ok: read status for data validity and env_status for the caveat",
+        "Ubuntu VM captures can report frames > expected_frames because the session timer delivers more wakes than the requested 60 Hz and there is no vsync-bound drop accounting; expected_frames uses requested_refresh_hz and p50/p99 are arrival spacing for same-machine comparison only",
+        "OD-1 decision: M7 gates use a dedicated --features perf-probe build (PLAN 7.2), no permanent FrameMetrics are added, and M6 keeps perf-probe as the measurement build",
+        "batches/drawn_runs/drawn_quads are recorded payload counts (not GPU submission counts); expand_ms is render-thread RenderRequest::expand timing carried via FramePayload/RenderStats.expand_ns, not a UI-thread segment and not part of submit_ns"
+      ],
+      "merge_warnings": [
+        "duplicate phase platform fragment 'windows': windows-base.json replaced by windows.json",
+        "missing phase platform node(s): linux, macos"
+      ]
     }
   }
 }

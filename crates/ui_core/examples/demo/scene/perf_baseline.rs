@@ -1157,6 +1157,14 @@ impl RunState {
         self.phase_end = now + Duration::from_secs_f64(self.options.warmup_s);
         self.next_text_write = now + TEXT_LOAD_INTERVAL;
         self.last_driven_frame = frame_index(app, self.window);
+        match self.current_scenario() {
+            Some(ScenarioKind::Animation) => {
+                self.animation_step = (self.animation_step + 1) % SWATCH_COUNT;
+                let _ = app.write(&self.active, self.animation_step);
+            }
+            Some(ScenarioKind::Scroll) => self.drive_scroll(app),
+            _ => {}
+        }
     }
 
     fn begin_settle(&mut self, now: Instant) {
