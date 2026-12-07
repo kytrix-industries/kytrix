@@ -31,7 +31,9 @@ use crate::{
     paint::style::Cursor,
     platform::{
         dispatcher::Dispatcher,
-        ime::{CommitVerdict, KeyScopeToken, key_visible, replacement_range},
+        ime::{
+            CommitVerdict, ImeFallback, KeyScopeToken, ime_fallback, key_visible, replacement_range,
+        },
         macos::{a11y::MacA11y, ime::ImeState, menu},
         macos_close::CloseBridge,
         macos_drag::{WindowDragState, drag_region_at},
@@ -116,6 +118,15 @@ define_class!(
             };
             let command_modifiers =
                 modifiers.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META);
+            let fallback = if command_modifiers {
+                None
+            } else {
+                ime_fallback(ime_handled, composing, event.keyCode())
+            };
+            if let Some(fallback) = fallback {
+                self.apply_ime_fallback(fallback);
+                return;
+            }
             if key_visible(ime_handled, composing, command_modifiers) {
                 self.push_event(Event::Input(InputEvent::Key {
                     code: key_code(event.keyCode()),
@@ -436,21 +447,7 @@ define_class!(
                 return;
             }
             let replace = self.relative_replacement_range(range);
-            let verdict = self.ivars().ime.borrow_mut().note_commit(&value);
-            self.ivars().ime.borrow_mut().clear_marked();
-            match verdict {
-                CommitVerdict::Duplicate => {}
-                CommitVerdict::DeliverInScope | CommitVerdict::DeliverOutsideScope => {
-                    self.push_event(Event::Ime(ImeEvent::Commit {
-                        text: smol_str::SmolStr::new(value),
-                        replace,
-                    }));
-                    let emit_end = self.ivars().ime.borrow_mut().note_commit_end();
-                    if emit_end {
-                        self.push_event(Event::Ime(ImeEvent::End));
-                    }
-                }
-            }
+            self.deliver_commit(&value, replace);
         }
 
         #[unsafe(method(doCommandBySelector:))]
@@ -767,6 +764,53 @@ impl GuiView {
             ime.marked_utf16(),
             marked_location,
         )
+    }
+
+    fn deliver_commit(&self, value: &str, replace: Option<std::ops::Range<usize>>) {
+        let verdict = self.ivars().ime.borrow_mut().note_commit(value);
+        self.ivars().ime.borrow_mut().clear_marked();
+        match verdict {
+            CommitVerdict::Duplicate => {}
+            CommitVerdict::DeliverInScope | CommitVerdict::DeliverOutsideScope => {
+                self.push_event(Event::Ime(ImeEvent::Commit {
+                    text: smol_str::SmolStr::new(value),
+                    replace,
+                }));
+                let emit_end = self.ivars().ime.borrow_mut().note_commit_end();
+                if emit_end {
+                    self.push_event(Event::Ime(ImeEvent::End));
+                }
+            }
+        }
+    }
+
+    fn apply_ime_fallback(&self, fallback: ImeFallback) {
+        let text = if fallback == ImeFallback::Commit {
+            let ime = self.ivars().ime.borrow();
+            String::from_utf16_lossy(ime.marked_utf16())
+        } else {
+            String::new()
+        };
+        if let Some(context) = self.inputContext() {
+            context.discardMarkedText();
+        }
+        match fallback {
+            ImeFallback::Cancel => {
+                let emit_end = {
+                    let mut ime = self.ivars().ime.borrow_mut();
+                    ime.clear_marked();
+                    ime.note_end()
+                };
+                if emit_end {
+                    self.push_event(Event::Ime(ImeEvent::End));
+                }
+            }
+            ImeFallback::Commit => {
+                if !text.is_empty() {
+                    self.deliver_commit(&text, None);
+                }
+            }
+        }
     }
 
     fn modifiers(&self) -> Modifiers {
