@@ -9,18 +9,19 @@ use ui_core::{
     node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
     paint::{
         color::Color,
+        primitive::Border,
         style::{Style, StylePatch},
         style_builder::{PaintBuilder, StyleBuilder},
     },
     text::TextStylePatch,
     window::WindowId,
 };
-use ui_kit::{
-    kit::separator::Separator,
-    theme::{handle::ThemeHandle, role::Role},
-};
+use ui_kit::theme::{handle::ThemeHandle, role::Role};
 
-use super::intent::{Intent, IntentQueue};
+use super::{
+    intent::{Intent, IntentQueue},
+    metrics,
+};
 
 pub(crate) fn tree(app: &mut App, window: WindowId) -> Result<&mut NodeTree, EngineError> {
     app.window_mut(window)
@@ -86,6 +87,37 @@ pub(crate) fn themed_box(
         .build(tree(app, window)?, parent)
 }
 
+pub(crate) fn panel(
+    app: &mut App,
+    window: WindowId,
+    parent: NodeId,
+    id: &'static str,
+    style: Style,
+    role: Role,
+    theme: &ThemeHandle,
+) -> Result<NodeId, EngineError> {
+    let initial = color(theme, app, role);
+    let theme = theme.clone();
+    NodeBuilder::boxed()
+        .id(SmolStr::new_static(id))
+        .style(style)
+        .paint(
+            PaintBuilder::new()
+                .background(initial)
+                .rounded(metrics::PANEL_RADIUS)
+                .build(),
+        )
+        .bind_style(move |cx| StylePatch {
+            background: Some(theme.role(cx, role)),
+            border: Some(Border {
+                width: metrics::PANEL_BORDER,
+                color: theme.role(cx, Role::LineDivider),
+            }),
+            ..StylePatch::default()
+        })
+        .build(tree(app, window)?, parent)
+}
+
 pub(crate) fn label(
     app: &mut App,
     window: WindowId,
@@ -133,16 +165,6 @@ pub(crate) fn themed_label(
     .build(tree, parent)
 }
 
-pub(crate) fn separator_horizontal(
-    app: &mut App,
-    window: WindowId,
-    parent: NodeId,
-    theme: &ThemeHandle,
-) -> Result<NodeId, EngineError> {
-    let tree = tree(app, window)?;
-    Separator::horizontal(theme.clone()).build(tree, parent)
-}
-
 pub(crate) fn window_backdrop(
     app: &mut App,
     window: WindowId,
@@ -155,8 +177,10 @@ pub(crate) fn window_backdrop(
         root,
         StyleBuilder::new()
             .relative()
-            .flex_row()
+            .flex_col()
             .size_full()
+            .padding(metrics::PAGE_MARGIN)
+            .gap(metrics::PANEL_GAP)
             .build(),
     )?;
     NodeBuilder::boxed()

@@ -201,6 +201,7 @@ pub(crate) struct NodeSpec {
     paint: Option<PaintSpec>,
     debug_id: Option<SmolStr>,
     action: Option<Action>,
+    secondary: Option<Action>,
     drag: Option<Action>,
     handlers: smallvec::SmallVec<[(Action, crate::event::ActionHandler); 2]>,
     a11y: Option<crate::a11y::A11yOverride>,

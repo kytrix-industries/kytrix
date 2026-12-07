@@ -10,6 +10,8 @@ use ui_core::{
     error::EngineError,
     event::Event,
     math::{LogicalSize, px},
+    node::id::NodeId,
+    paint::style_builder::StyleBuilder,
     window::{Decorations, WindowId, WindowOptions},
 };
 use ui_kit::theme::role::Role;
@@ -17,8 +19,8 @@ use widget::frame::RouteId;
 
 use super::{
     dialogs::{AlertCopy, Dialogs, NameAlert},
+    footer::Footer,
     intent::{Intent, IntentQueue},
-    metrics,
     pages::{Page, Pages},
     title_bar::TitleBar,
     ui,
@@ -26,11 +28,15 @@ use super::{
 };
 use crate::composition::Composition;
 
+pub(crate) const BODY_PANEL: &str = "BODY_PANEL";
+
 pub(crate) struct Shell {
     composition: Rc<Composition>,
     window: WindowId,
     title_bar: TitleBar,
+    body: NodeId,
     pages: Pages,
+    footer: Footer,
     workspaces: Workspaces,
     dialogs: Dialogs,
     intents: Rc<RefCell<IntentQueue>>,
@@ -64,40 +70,36 @@ impl Shell {
             let _ = composition.write_workspaces(app, workspaces.config());
         }
         let intents = ui::intents();
-        let page_column = ui::container(
+        let title_bar = TitleBar::build(app, window, root, &composition, Rc::clone(&intents))?;
+        let body = ui::panel(
             app,
             window,
             root,
-            ui_core::paint::style_builder::StyleBuilder::new()
+            BODY_PANEL,
+            StyleBuilder::new()
                 .flex_col()
                 .flex_1()
                 .min_width_0()
-                .height_full()
-                .build(),
-        )?;
-        ui::container(
-            app,
-            window,
-            page_column,
-            ui_core::paint::style_builder::StyleBuilder::new()
+                .min_height_0()
                 .width_full()
-                .height(metrics::TITLE_BAR_HEIGHT)
-                .flex_none()
+                .overflow_hidden()
                 .build(),
+            Role::SurfaceRaised,
+            &composition.theme,
         )?;
         let pages = Pages::build(
             app,
             window,
-            page_column,
+            body,
             &composition,
             Rc::clone(&intents),
             &workspaces,
         )?;
         let stage_dirty = pages.stage().dirty_flag();
-        let title_bar = TitleBar::build(
+        let footer = Footer::build(
             app,
             window,
-            root,
+            body,
             &composition,
             Rc::clone(&intents),
             &workspaces,
@@ -108,7 +110,9 @@ impl Shell {
             composition,
             window,
             title_bar,
+            body,
             pages,
+            footer,
             workspaces,
             dialogs,
             intents,
@@ -193,8 +197,9 @@ impl Shell {
 
         self.composition.sync_catalog_generation(app);
         self.composition.sync_downloads(app);
-        self.title_bar.sync(app, &self.workspaces)?;
+        self.title_bar.sync(app)?;
         self.pages.sync(app, &self.composition)?;
+        self.footer.sync(app, &self.workspaces)?;
         self.dialogs.sync(app);
         if let Some(reason) = self.pages.take_write_failure() {
             self.report_write_failure(app, reason);
@@ -231,6 +236,10 @@ impl Shell {
             Intent::CloseWindow => self.close(app),
             Intent::ToggleSettings => self.toggle_settings(app)?,
             Intent::SelectWorkspace(name) => self.select_workspace(app, &name)?,
+            Intent::SelectFirstWorkspace => self.select_workspace_at(app, 0)?,
+            Intent::SelectPreviousWorkspace => self.select_workspace_relative(app, -1)?,
+            Intent::SelectNextWorkspace => self.select_workspace_relative(app, 1)?,
+            Intent::SelectLastWorkspace => self.select_workspace_at(app, usize::MAX)?,
             Intent::AddWorkspace => self.ask_add_workspace(app),
             Intent::RenameWorkspace(name) => self.ask_rename_workspace(app, &name),
             Intent::DeleteWorkspace(name) => self.ask_delete_workspace(app, &name),
@@ -269,6 +278,24 @@ impl Shell {
         }
 
         Ok(())
+    }
+
+    fn select_workspace_at(&mut self, app: &mut App, index: usize) -> Result<(), EngineError> {
+        let index = index.min(self.workspaces.count().saturating_sub(1));
+        let Some(name) = self.workspaces.names().nth(index).cloned() else {
+            return Ok(());
+        };
+        self.select_workspace(app, &name)
+    }
+
+    fn select_workspace_relative(
+        &mut self,
+        app: &mut App,
+        delta: isize,
+    ) -> Result<(), EngineError> {
+        let last = self.workspaces.count().saturating_sub(1) as isize;
+        let target = (self.workspaces.active_index() as isize + delta).clamp(0, last);
+        self.select_workspace_at(app, target as usize)
     }
 
     fn create_workspace(&mut self, app: &mut App, name: SmolStr) -> Result<(), EngineError> {
@@ -480,7 +507,9 @@ impl Shell {
         self.persist_stage(app).ok();
         self.dialogs.release(app);
         self.title_bar.release(app);
+        self.footer.release(app);
         self.pages.release(app);
+        let _ = app.remove_node(self.window, self.body);
         app.close_window(self.window);
     }
 }

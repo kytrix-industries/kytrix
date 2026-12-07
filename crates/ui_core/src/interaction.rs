@@ -979,6 +979,7 @@ impl<'a> ActionCtx<'a> {
 
 pub(crate) struct NodeInteraction {
     pub action: Option<Action>,
+    pub secondary: Option<Action>,
     pub drag: Option<Action>,
     pub handlers: SmallVec<[(Action, ActionHandler); 2]>,
     pub focus_delegate: Option<crate::focus::behavior::FocusDelegate>,
@@ -993,6 +994,7 @@ impl NodeInteraction {
     pub(crate) fn new() -> Self {
         Self {
             action: None,
+            secondary: None,
             drag: None,
             handlers: SmallVec::new(),
             focus_delegate: None,

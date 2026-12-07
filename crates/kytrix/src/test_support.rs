@@ -201,6 +201,35 @@ impl Harness {
         });
         self.tick();
     }
+    pub(crate) fn right_click(&mut self, debug_id: &str) {
+        let node = self
+            .node(debug_id)
+            .unwrap_or_else(|| panic!("the window should draw {debug_id}"));
+        let target = self.interactive_descendant(node);
+        let bounds = self
+            .tree()
+            .get(target)
+            .map(|node| node.layout().bounds)
+            .unwrap_or_else(|_| panic!("{debug_id} should have a box"));
+        let centre = LogicalPoint::new(
+            bounds.origin.x + bounds.size.width / 2.0,
+            bounds.origin.y + bounds.size.height / 2.0,
+        );
+        let _ = self.app.inject(InputEvent::PointerDown {
+            position: centre,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+            timestamp: Instant::now(),
+        });
+        let _ = self.app.inject(InputEvent::PointerUp {
+            position: centre,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+            timestamp: Instant::now(),
+        });
+        self.tick();
+        self.tick();
+    }
     pub(crate) fn children_bounds(&self, debug_id: &str) -> Vec<LogicalRect> {
         let Some(node) = self.node(debug_id) else {
             return Vec::new();
@@ -343,12 +372,13 @@ mod tests {
 
     use super::*;
     use crate::shell::{
-        metrics,
-        title_bar::TITLE_BAR_SETTINGS,
-        workspace_menu::{
-            ADD_KEY, WORKSPACE_MENU, WORKSPACE_MENU_ACTIONS, WORKSPACE_MENU_ADD,
-            WORKSPACE_MENU_PANEL, WORKSPACE_MENU_ROW, WORKSPACE_MENU_TRIGGER,
+        footer::{
+            FOOTER, FOOTER_ADD, FOOTER_FIRST, FOOTER_LAST, FOOTER_MENU_PANEL, FOOTER_NEXT,
+            FOOTER_PREVIOUS, FOOTER_STATUS, FOOTER_TABS, WORKSPACE_TAB, menu_entry_id,
         },
+        metrics,
+        root::BODY_PANEL,
+        title_bar::TITLE_BAR_SETTINGS,
     };
     fn command_modifiers() -> Modifiers {
         if cfg!(target_os = "macos") {
@@ -356,25 +386,6 @@ mod tests {
         } else {
             Modifiers::CONTROL
         }
-    }
-    fn row_id(index: usize) -> SmolStr {
-        format_smolstr!("{WORKSPACE_MENU_ROW}_{index}")
-    }
-    fn row_actions_id(index: usize) -> SmolStr {
-        format_smolstr!("{WORKSPACE_MENU_ROW}_{index}_ACTIONS")
-    }
-    fn row_action_id(index: usize, action: &str) -> SmolStr {
-        format_smolstr!("{WORKSPACE_MENU_ACTIONS}_{index}_{action}:interactive")
-    }
-    fn open_workspace_menu(harness: &mut Harness) {
-        harness.click(WORKSPACE_MENU_TRIGGER);
-        harness.tick();
-        assert!(
-            harness.exists(WORKSPACE_MENU_PANEL),
-            "the trigger opens the workspace menu; ids: {:?}",
-            harness.debug_ids()
-        );
-        assert!(harness.exists(WORKSPACE_MENU));
     }
     fn confirm_alert(harness: &mut Harness) {
         harness.settle();
@@ -385,14 +396,19 @@ mod tests {
         harness.click(&ok);
         harness.settle();
     }
-    fn menu_open(harness: &Harness) -> bool {
-        harness
-            .shell
-            .borrow()
-            .title_bar()
-            .workspace_menu()
-            .expect("the title bar owns the workspace menu")
-            .is_open(harness.app.app())
+    fn tab_id(index: usize) -> SmolStr {
+        format_smolstr!("{WORKSPACE_TAB}_{index}")
+    }
+    fn open_tab_menu(harness: &mut Harness, index: usize) {
+        harness.right_click(&tab_id(index));
+        assert!(
+            harness.exists(FOOTER_MENU_PANEL),
+            "the right click opens the workspace tab menu; ids: {:?}",
+            harness.debug_ids()
+        );
+    }
+    fn menu_labels(harness: &Harness) -> Vec<SmolStr> {
+        harness.texts_under(FOOTER_MENU_PANEL)
     }
     fn many_workspaces(count: usize) -> Config {
         let mut config = config();
@@ -429,11 +445,15 @@ mod tests {
         let harness = Harness::new();
         for selector in [
             "TITLE_BAR",
-            WORKSPACE_MENU_TRIGGER,
+            BODY_PANEL,
             "ROOT_PAGE",
             "WORKSPACE_STAGE",
             "PANE_BODY",
             "WIDGET_SURFACE",
+            FOOTER,
+            FOOTER_TABS,
+            FOOTER_ADD,
+            FOOTER_STATUS,
         ] {
             assert!(
                 harness.exists(selector),
@@ -442,28 +462,135 @@ mod tests {
             );
         }
         assert!(
+            harness.exists(&tab_id(0)),
+            "the footer draws the workspace tab"
+        );
+        assert!(
             !harness.exists("SIDEBAR"),
             "the shell no longer draws a sidebar"
         );
-        assert!(harness.node_count() > 0);
-        let menu_open = harness
-            .shell
-            .borrow()
-            .title_bar()
-            .workspace_menu()
-            .expect("the title bar owns the workspace menu")
-            .is_open(harness.app.app());
-        assert!(!menu_open);
         assert!(
-            harness
-                .shell
-                .borrow()
-                .title_bar()
-                .workspace_menu()
-                .expect("the title bar owns the workspace menu")
-                .trigger_node()
-                .is_some()
+            !harness.exists("WORKSPACE_MENU") && !harness.exists("TITLE_BAR_WORKSPACE_MENU"),
+            "the title bar no longer draws a workspace dropdown"
         );
+        assert!(
+            !harness.exists(FOOTER_MENU_PANEL),
+            "the tab menu starts closed"
+        );
+        assert!(harness.node_count() > 0);
+    }
+    #[test]
+    fn the_page_should_leave_two_pixels_around_its_panels() {
+        let harness = Harness::new();
+        let size = harness.window_size();
+        let bar = harness.bounds("TITLE_BAR").expect("the title bar is drawn");
+        assert_eq!(bar.origin, LogicalPoint::new(px(2.0), px(2.0)));
+        assert_eq!(bar.size.width, size.width - px(4.0));
+        assert_eq!(bar.size.height, metrics::TITLE_BAR_HEIGHT);
+        let body = harness.bounds(BODY_PANEL).expect("the body is drawn");
+        assert_eq!(
+            body.origin,
+            LogicalPoint::new(px(2.0), bar.origin.y + bar.size.height + px(2.0))
+        );
+        assert_eq!(body.size.width, size.width - px(4.0));
+        assert_eq!(body.origin.y + body.size.height, size.height - px(2.0));
+    }
+    #[test]
+    fn the_footer_should_place_the_add_button_before_the_tabs_and_status() {
+        let harness = Harness::new();
+        let footer = harness.bounds(FOOTER).expect("the footer is drawn");
+        let body = harness.bounds(BODY_PANEL).expect("the body is drawn");
+        assert_eq!(footer.size.height, metrics::FOOTER_HEIGHT);
+        assert_eq!(
+            footer.origin.y + footer.size.height,
+            body.origin.y + body.size.height
+        );
+        assert_eq!(footer.origin.x, body.origin.x);
+        assert_eq!(footer.size.width, body.size.width);
+        let first = harness.bounds(FOOTER_FIRST).expect("the first button");
+        let previous = harness
+            .bounds(FOOTER_PREVIOUS)
+            .expect("the previous button");
+        let next = harness.bounds(FOOTER_NEXT).expect("the next button");
+        let last = harness.bounds(FOOTER_LAST).expect("the last button");
+        let tabs = harness.bounds(FOOTER_TABS).expect("the tab viewport");
+        let add = harness.bounds(FOOTER_ADD).expect("the add button");
+        let status = harness.bounds(FOOTER_STATUS).expect("the status area");
+        assert!(first.size.width > px(0.0));
+        assert!(first.origin.x < previous.origin.x);
+        assert!(previous.origin.x < next.origin.x);
+        assert!(next.origin.x < last.origin.x);
+        assert!(last.origin.x + last.size.width <= add.origin.x);
+        assert!(add.origin.x + add.size.width <= tabs.origin.x);
+        assert!(tabs.origin.x + tabs.size.width <= status.origin.x);
+        assert!(tabs.size.width > px(0.0));
+        let inner = footer.size.width.value() - metrics::FOOTER_PADDING.value() * 2.0;
+        let expected = px(inner * metrics::STATUS_FRACTION);
+        assert!(
+            (status.size.width - expected).abs() <= px(1.0),
+            "the status area is 30% of the footer: {} vs {expected:?}",
+            status.size.width
+        );
+        assert!(
+            (status.origin.x + status.size.width
+                - (footer.origin.x + footer.size.width - metrics::FOOTER_PADDING))
+                .abs()
+                <= px(1.0),
+            "the status area ends at the footer's right padding"
+        );
+        let tab = harness.bounds(&tab_id(0)).expect("the first tab");
+        assert!(tab.size.width <= metrics::TAB_MAX_WIDTH);
+        assert!(tab.size.height <= metrics::TAB_HEIGHT);
+        let body_node = harness.node(BODY_PANEL).expect("the body node");
+        let children: Vec<SmolStr> = harness
+            .tree()
+            .children_ids(body_node)
+            .filter_map(|child| harness.tree().debug_id(child).map(SmolStr::from))
+            .collect();
+        assert_eq!(
+            children,
+            vec![
+                SmolStr::new_static("ROOT_PAGE"),
+                SmolStr::new_static(FOOTER)
+            ],
+            "the page and the footer share the body without a divider"
+        );
+    }
+    #[test]
+    fn the_footer_buttons_should_show_their_tooltips() {
+        let mut harness = Harness::with_config(two_workspaces());
+        for (selector, label) in [
+            (FOOTER_FIRST, "First"),
+            (FOOTER_PREVIOUS, "Previous"),
+            (FOOTER_NEXT, "Next"),
+            (FOOTER_LAST, "Last"),
+            (FOOTER_ADD, "Add New Workspace"),
+        ] {
+            harness.hover(selector);
+            harness.app.advance(time::Duration::from_millis(700));
+            harness.settle();
+            harness.settle();
+            assert!(
+                harness.texts().iter().any(|text| text.as_str() == label),
+                "{selector} should show `{label}`: {:?}",
+                harness.texts()
+            );
+        }
+    }
+    #[test]
+    fn a_long_workspace_name_should_keep_the_tab_bounded() {
+        let mut config = config();
+        config.workspaces = WorkspacesConfig {
+            entries: vec![WorkspaceConfig {
+                name: SmolStr::new("W".repeat(200)),
+                layout: WorkspaceLayout::single_pane(),
+            }],
+            active: None,
+        };
+        let harness = Harness::with_config(config);
+        let tab = harness.bounds(&tab_id(0)).expect("the tab is drawn");
+        assert_eq!(tab.size.width, metrics::TAB_MAX_WIDTH);
+        assert!(tab.size.height <= metrics::TAB_HEIGHT);
     }
     #[test]
     fn the_title_bar_should_keep_a_drag_region_on_both_sides_of_its_centre() {
@@ -476,9 +603,6 @@ mod tests {
         );
         let bar = harness.bounds("TITLE_BAR").expect("the bar is drawn");
         let centre = harness.bounds("TITLE_BAR_CENTER").expect("the centre");
-        let trigger = harness
-            .bounds(WORKSPACE_MENU_TRIGGER)
-            .expect("the workspace trigger");
         for region in &regions {
             assert!(region.size.width > px(0.0) && region.size.height > px(0.0));
             assert_eq!(region.size.height, bar.size.height);
@@ -488,7 +612,7 @@ mod tests {
                 "the drag region stays inside the bar: {region:?}"
             );
             assert!(
-                !intersects(region, &centre) && !intersects(region, &trigger),
+                !intersects(region, &centre),
                 "the drag region covers no control: {region:?}"
             );
             let settings = harness
@@ -516,39 +640,17 @@ mod tests {
             "the market control is drawn: {:?}",
             markets[0]
         );
+        assert_eq!(
+            markets[0].size.height,
+            ui_kit::kit::size::UnifiedSize::Small.h(),
+            "the 28px title bar only carries small controls"
+        );
         let size = harness.window_size();
         let offset = centre.origin.x + centre.size.width / 2.0 - size.width / 2.0;
         assert!(
             offset.abs() <= px(1.0),
             "the market button is one pixel off the window centre: {offset:?}"
         );
-    }
-    #[test]
-    fn the_workspace_trigger_should_be_two_hundred_and_thirty_pixels_wide() {
-        let harness = Harness::new();
-        let trigger = harness
-            .bounds(WORKSPACE_MENU_TRIGGER)
-            .expect("the workspace trigger is drawn");
-        assert_eq!(trigger.size.width, px(230.0));
-        let size = harness.window_size();
-        if cfg!(target_os = "macos") {
-            let expected_right = size.width - metrics::bar_right_inset();
-            assert!(
-                (trigger.origin.x + trigger.size.width - expected_right).abs() <= px(1.0),
-                "the trigger is the rightmost control: {trigger:?}"
-            );
-        } else {
-            assert_eq!(trigger.origin.x, metrics::bar_inset());
-            let close = harness
-                .bounds("WINDOW_CLOSE")
-                .expect("the close button is drawn");
-            assert!(
-                (close.origin.x + close.size.width - (size.width - metrics::bar_right_inset()))
-                    .abs()
-                    <= px(1.0),
-                "the window buttons keep the right inset: {close:?}"
-            );
-        }
     }
     #[test]
     fn the_settings_button_should_toggle_the_page_area() {
@@ -576,8 +678,7 @@ mod tests {
         let mut harness = Harness::with_config(two_workspaces());
         harness.click(TITLE_BAR_SETTINGS);
         assert!(harness.exists("SETTINGS_PAGE"));
-        open_workspace_menu(&mut harness);
-        harness.click(&row_id(1));
+        harness.click(&tab_id(1));
         assert!(!harness.exists("SETTINGS_PAGE"));
         assert!(stage_visible(&harness));
         assert_eq!(
@@ -586,57 +687,9 @@ mod tests {
         );
     }
     #[test]
-    fn a_language_write_should_rebuild_the_open_workspace_menu() {
-        let mut harness = Harness::new();
-        open_workspace_menu(&mut harness);
-        assert!(
-            harness
-                .texts_under(WORKSPACE_MENU)
-                .iter()
-                .any(|text| text.as_str() == "Add New Workspace"),
-            "the add row starts in English: {:?}",
-            harness.texts_under(WORKSPACE_MENU)
-        );
-        harness
-            .composition
-            .hub
-            .edit(harness.app.app_mut(), |config| {
-                config.language = Language::ZhCn;
-            })
-            .expect("the in-memory store stores the language");
-        harness.tick();
-        harness.settle();
-        assert!(
-            harness
-                .texts_under(WORKSPACE_MENU)
-                .iter()
-                .any(|text| text.as_str() == "新增工作区"),
-            "the open menu follows the language: {:?}",
-            harness.texts_under(WORKSPACE_MENU)
-        );
-        assert!(
-            harness
-                .texts_under(WORKSPACE_MENU_TRIGGER)
-                .iter()
-                .any(|text| text.as_str() == "Workspace 1"),
-            "the trigger keeps naming the stored workspace: {:?}",
-            harness.texts_under(WORKSPACE_MENU_TRIGGER)
-        );
-        assert_eq!(
-            harness.shell.borrow().title_bar().settings_label(),
-            Some("设置"),
-            "the title bar rebuilds its chrome in the new language"
-        );
-    }
-    #[test]
-    fn a_workspace_row_should_switch_the_stage() {
+    fn clicking_a_tab_should_switch_the_workspace() {
         let mut harness = Harness::with_config(two_workspaces());
-        assert_eq!(
-            harness.shell.borrow().workspaces().active_name().as_str(),
-            "one"
-        );
-        open_workspace_menu(&mut harness);
-        harness.click(&row_id(1));
+        harness.click(&tab_id(1));
         assert_eq!(
             harness.shell.borrow().workspaces().active_name().as_str(),
             "two"
@@ -648,297 +701,63 @@ mod tests {
                 .read(|config| config.workspaces.active.clone()),
             Some(SmolStr::new_static("two"))
         );
-        assert!(harness.exists("WORKSPACE_STAGE"));
-        assert!(!menu_open(&harness), "choosing a workspace closes the menu");
-        assert!(
-            harness
-                .texts_under(WORKSPACE_MENU_TRIGGER)
-                .iter()
-                .any(|text| text.as_str() == "two"),
-            "the trigger names the active workspace: {:?}",
-            harness.texts_under(WORKSPACE_MENU_TRIGGER)
-        );
-    }
-    #[test]
-    fn the_workspace_trigger_should_be_clickable_across_its_width() {
-        let mut harness = Harness::new();
-        let wrapper = harness
-            .bounds(WORKSPACE_MENU_TRIGGER)
-            .expect("the workspace trigger is drawn");
-        let point = LogicalPoint::new(
-            wrapper.origin.x + wrapper.size.width - px(2.0),
-            wrapper.origin.y + wrapper.size.height / 2.0,
-        );
-        harness.click_at(point);
-        assert!(
-            harness.exists(WORKSPACE_MENU_PANEL),
-            "the whole 230px trigger is the control"
-        );
-    }
-    #[test]
-    fn cancelling_a_deletion_should_keep_the_workspace() {
-        let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        harness.hover(&row_id(0));
-        harness.click(&row_action_id(0, "DELETE"));
-        harness.settle();
-        let cancel = harness
-            .debug_id_containing(":cancel")
-            .expect("the confirmation offers its cancel button");
-        harness.click(&cancel);
-        harness.settle();
-        assert_eq!(harness.shell.borrow().workspaces().names().count(), 2);
+        harness.click(&tab_id(0));
         assert_eq!(
             harness.shell.borrow().workspaces().active_name().as_str(),
             "one"
         );
     }
     #[test]
-    fn reopening_the_menu_should_keep_its_rows_working() {
-        let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        harness.press_key(KeyCode::Escape, Modifiers::empty());
-        harness.settle();
-        open_workspace_menu(&mut harness);
-        harness.hover(&row_id(1));
-        harness.click(&row_action_id(1, "RENAME"));
-        harness.settle();
-        assert!(
-            harness.debug_id_containing(".ok").is_some(),
-            "renaming works after the menu was rebuilt: {:?}",
-            harness.debug_ids()
-        );
-    }
-    #[test]
-    fn clicking_the_trigger_again_should_close_the_menu() {
-        let mut harness = Harness::new();
-        open_workspace_menu(&mut harness);
-        harness.click(WORKSPACE_MENU_TRIGGER);
-        assert!(!menu_open(&harness), "the trigger toggles the menu");
-        harness.settle();
-        assert!(!harness.exists(WORKSPACE_MENU_PANEL));
-    }
-    #[test]
-    fn escape_should_close_the_menu() {
-        let mut harness = Harness::new();
-        open_workspace_menu(&mut harness);
-        harness.press_key(KeyCode::Escape, Modifiers::empty());
-        assert!(!menu_open(&harness), "escape closes the menu");
-        harness.settle();
-        assert!(!harness.exists(WORKSPACE_MENU_PANEL));
-    }
-    #[test]
-    fn the_menu_panel_should_be_two_hundred_and_thirty_pixels_wide() {
-        let mut harness = Harness::new();
-        open_workspace_menu(&mut harness);
-        let panel = harness
-            .bounds(WORKSPACE_MENU_PANEL)
-            .expect("the panel is drawn");
-        assert_eq!(panel.size.width, px(230.0));
-        let trigger = harness
-            .bounds(WORKSPACE_MENU_TRIGGER)
-            .expect("the trigger is drawn");
-        assert!(
-            (panel.origin.x - trigger.origin.x).abs() <= px(1.0),
-            "the panel starts under its trigger: {panel:?} {trigger:?}"
-        );
-    }
-    #[test]
-    fn a_long_workspace_list_should_scroll_inside_the_menu() {
-        let mut harness = Harness::with_config(many_workspaces(20));
-        open_workspace_menu(&mut harness);
-        assert!(harness.exists(&row_id(0)));
-        assert!(
-            !harness.exists(&row_id(19)),
-            "the menu never mounts the whole list at once"
-        );
-        let panel = harness
-            .bounds(WORKSPACE_MENU_PANEL)
-            .expect("the panel is drawn");
-        assert!(
-            panel.size.height > px(0.0) && panel.size.height <= px(320.0),
-            "the menu keeps a bounded height: {panel:?}"
-        );
-        let row = harness.bounds(&row_id(2)).expect("a visible row");
-        let centre = LogicalPoint::new(
-            row.origin.x + row.size.width / 2.0,
-            row.origin.y + row.size.height / 2.0,
-        );
-        let _ = harness.app.inject(InputEvent::scroll_lines(
-            centre,
-            LogicalPoint::new(px(0.0), px(-4.0)),
-            Modifiers::empty(),
-        ));
-        harness.tick();
-        assert!(
-            !harness.exists(&row_id(0)),
-            "the wheel scrolls the list inside the menu"
-        );
-        assert!(menu_open(&harness), "scrolling keeps the menu open");
-        assert!(
-            harness.exists(&row_id(7)),
-            "later rows mount after scrolling: {:?}",
-            harness.debug_ids()
-        );
-        let panel_after = harness
-            .bounds(WORKSPACE_MENU_PANEL)
-            .expect("the scrolled panel is drawn");
-        assert_eq!(panel_after.size.height, panel.size.height);
-    }
-    #[test]
-    fn opening_the_menu_should_focus_the_first_item() {
-        let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        assert_eq!(
-            harness.focused_id(),
-            Some(format_smolstr!("{ADD_KEY}:interactive")),
-            "the menu takes focus to its first item"
-        );
-    }
-    #[test]
-    fn hovering_a_row_action_should_show_its_tooltip() {
-        let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        harness.hover(&row_id(0));
-        harness.hover(&row_action_id(0, "RENAME"));
-        for _ in 0..20 {
-            harness.app.advance(time::Duration::from_millis(100));
-            harness.tick();
-        }
-        assert!(
-            harness
-                .debug_id_containing(
-                    format_smolstr!("{WORKSPACE_MENU_ACTIONS}_0_RENAME:tooltip:panel").as_str()
-                )
-                .is_some(),
-            "the rename action offers its tooltip: {:?}",
-            harness.debug_ids()
-        );
-    }
-    #[test]
-    fn clicking_the_actions_slot_gap_should_not_choose_a_workspace() {
-        let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        harness.hover(&row_id(1));
-        let actions = harness
-            .bounds(&row_actions_id(1))
-            .expect("the row exposes its action slot");
-        let point = LogicalPoint::new(
-            actions.origin.x + px(1.0),
-            actions.origin.y + actions.size.height / 2.0,
-        );
-        harness.click_at(point);
-        assert!(
-            menu_open(&harness),
-            "the gap is inert instead of choosing a workspace"
-        );
+    fn the_navigation_buttons_should_walk_the_workspaces() {
+        let mut harness = Harness::with_config(many_workspaces(3));
+        harness.click(FOOTER_NEXT);
         assert_eq!(
             harness.shell.borrow().workspaces().active_name().as_str(),
-            "one"
+            "Workspace 2"
         );
-    }
-    #[test]
-    fn a_language_write_should_keep_the_menu_focused() {
-        let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        harness
-            .composition
-            .hub
-            .edit(harness.app.app_mut(), |config| {
-                config.language = Language::ZhCn;
-            })
-            .expect("the in-memory store stores the language");
-        harness.tick();
-        harness.settle();
-        assert_eq!(
-            harness.focused_id(),
-            Some(format_smolstr!("{ADD_KEY}:interactive")),
-            "the rebuilt menu restores focus to its first item"
-        );
-    }
-    #[test]
-    fn reopening_the_menu_while_it_closes_should_rebuild_its_rows() {
-        let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        harness.press_key(KeyCode::Escape, Modifiers::empty());
-        harness.click(WORKSPACE_MENU_TRIGGER);
-        harness.tick();
-        assert!(menu_open(&harness), "the reopened menu is open again");
-        assert!(harness.exists(WORKSPACE_MENU_ADD));
-        assert!(harness.exists(&row_id(0)));
-        assert!(harness.exists(&row_id(1)));
-    }
-    #[test]
-    fn tabbing_out_of_the_menu_should_close_it() {
-        let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        let mut closed = false;
-        for _ in 0..16 {
-            harness.press_key(KeyCode::Tab, Modifiers::empty());
-            if !menu_open(&harness) {
-                closed = true;
-                break;
-            }
-        }
-        assert!(
-            closed,
-            "the menu closes instead of leaving focus behind it: {:?}",
-            harness.focused_id()
-        );
-    }
-    #[test]
-    fn tab_should_reveal_the_focused_rows_actions_and_enter_should_choose() {
-        let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        let mut row_focused = false;
-        let mut seen = Vec::new();
-        for _ in 0..6 {
-            harness.press_key(KeyCode::Tab, Modifiers::empty());
-            let id = harness.focused_id();
-            seen.push(id.clone());
-            if id.is_some_and(|id| id.as_str() == row_id(1).as_str()) {
-                row_focused = true;
-                break;
-            }
-        }
-        assert!(
-            row_focused,
-            "tab reaches the second workspace row: {seen:?}"
-        );
-        assert!(
-            harness
-                .debug_id_containing("WORKSPACE_MENU_ACTIONS_1_RENAME")
-                .is_some(),
-            "the focused row reveals its actions: {:?}",
-            harness.debug_ids()
-        );
-        harness.press_key(KeyCode::Enter, Modifiers::empty());
+        harness.click(FOOTER_LAST);
         assert_eq!(
             harness.shell.borrow().workspaces().active_name().as_str(),
-            "two"
+            "Workspace 3"
         );
-        assert!(!menu_open(&harness));
-    }
-    #[test]
-    fn the_menu_should_offer_the_add_row_then_every_workspace() {
-        let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        assert!(harness.exists(WORKSPACE_MENU_ADD));
-        assert!(harness.exists(&row_id(0)));
-        assert!(harness.exists(&row_id(1)));
-        let add = harness.bounds(WORKSPACE_MENU_ADD).expect("the add row");
-        let first = harness.bounds(&row_id(0)).expect("the first row");
-        assert!(
-            add.origin.y + add.size.height <= first.origin.y,
-            "the add row comes before the workspace list: {add:?} {first:?}"
+        harness.click(FOOTER_PREVIOUS);
+        assert_eq!(
+            harness.shell.borrow().workspaces().active_name().as_str(),
+            "Workspace 2"
+        );
+        harness.click(FOOTER_FIRST);
+        assert_eq!(
+            harness.shell.borrow().workspaces().active_name().as_str(),
+            "Workspace 1"
         );
     }
     #[test]
-    fn the_menu_should_add_a_workspace() {
+    fn the_navigation_buttons_should_stop_at_the_ends() {
+        let mut harness = Harness::with_config(many_workspaces(3));
+        harness.click(FOOTER_FIRST);
+        harness.click(FOOTER_PREVIOUS);
+        assert_eq!(
+            harness.shell.borrow().workspaces().active_name().as_str(),
+            "Workspace 1",
+            "the first workspace has no earlier one"
+        );
+        harness.click(FOOTER_LAST);
+        harness.click(FOOTER_NEXT);
+        harness.click(FOOTER_LAST);
+        assert_eq!(
+            harness.shell.borrow().workspaces().active_name().as_str(),
+            "Workspace 3",
+            "the last workspace has no later one"
+        );
+    }
+    #[test]
+    fn the_add_button_should_create_a_workspace() {
         let mut harness = Harness::new();
-        open_workspace_menu(&mut harness);
-        harness.click(WORKSPACE_MENU_ADD);
-        assert!(!menu_open(&harness), "the menu closes before the alert");
+        harness.click(FOOTER_ADD);
+        assert!(
+            harness.exists("shell.name-alert.root"),
+            "the add button asks for a name"
+        );
         confirm_alert(&mut harness);
         assert_eq!(harness.shell.borrow().workspaces().names().count(), 2);
         assert_eq!(
@@ -952,21 +771,24 @@ mod tests {
                 .read(|config| config.workspaces.entries.len()),
             2
         );
+        assert!(harness.exists(&tab_id(1)), "the new workspace gets a tab");
         assert!(
             harness
                 .texts()
                 .iter()
                 .any(|text| text.as_str() == "Workspace 2"),
-            "the trigger names the new workspace: {:?}",
+            "the tab names the new workspace: {:?}",
             harness.texts()
         );
     }
     #[test]
-    fn the_menu_should_rename_a_workspace() {
+    fn the_tab_menu_should_rename_a_workspace() {
         let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        harness.hover(&row_id(0));
-        harness.click(&row_action_id(0, "RENAME"));
+        open_tab_menu(&mut harness, 0);
+        let labels = menu_labels(&harness);
+        assert!(labels.iter().any(|text| text.as_str() == "Rename"));
+        assert!(labels.iter().any(|text| text.as_str() == "Delete"));
+        harness.click(&menu_entry_id(0));
         harness.tick();
         harness.click("shell.name-alert.root");
         harness.press_key(KeyCode::KeyA, command_modifiers());
@@ -995,16 +817,16 @@ mod tests {
                 .texts()
                 .iter()
                 .any(|text| text.as_str() == "renamed"),
-            "the trigger follows the rename: {:?}",
+            "the tab follows the rename: {:?}",
             harness.texts()
         );
     }
     #[test]
-    fn the_menu_should_delete_a_workspace_after_confirmation() {
+    fn the_tab_menu_should_delete_a_workspace_after_confirmation() {
         let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        harness.hover(&row_id(0));
-        harness.click(&row_action_id(0, "DELETE"));
+        open_tab_menu(&mut harness, 0);
+        harness.click(&menu_entry_id(1));
+        harness.tick();
         confirm_alert(&mut harness);
         let names: Vec<SmolStr> = harness
             .shell
@@ -1015,25 +837,25 @@ mod tests {
             .collect();
         assert_eq!(names, vec![SmolStr::new_static("two")]);
         assert_eq!(
+            harness.shell.borrow().workspaces().active_name().as_str(),
+            "two"
+        );
+        assert_eq!(
             harness
                 .composition
                 .hub
                 .read(|config| config.workspaces.entries.len()),
             1
         );
-        assert_eq!(
-            harness.shell.borrow().workspaces().active_name().as_str(),
-            "two"
-        );
+        assert!(harness.exists(&tab_id(0)));
+        assert!(!harness.exists(&tab_id(1)), "the deleted tab is gone");
     }
     #[test]
-    fn the_menu_should_rename_a_non_active_workspace() {
+    fn the_tab_menu_should_act_on_a_non_active_workspace() {
         let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        harness.hover(&row_id(1));
-        harness.click(&row_action_id(1, "RENAME"));
+        open_tab_menu(&mut harness, 1);
+        harness.click(&menu_entry_id(0));
         harness.tick();
-        assert!(!menu_open(&harness));
         assert_eq!(
             harness.shell.borrow().workspaces().active_name().as_str(),
             "one",
@@ -1054,24 +876,9 @@ mod tests {
             names,
             vec![SmolStr::new_static("one"), SmolStr::new_static("renamed")]
         );
-        assert_eq!(
-            harness.shell.borrow().workspaces().active_name().as_str(),
-            "one"
-        );
-    }
-    #[test]
-    fn the_menu_should_delete_a_non_active_workspace() {
-        let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        harness.hover(&row_id(1));
-        harness.click(&row_action_id(1, "DELETE"));
+        open_tab_menu(&mut harness, 1);
+        harness.click(&menu_entry_id(1));
         harness.tick();
-        assert!(!menu_open(&harness));
-        assert_eq!(
-            harness.shell.borrow().workspaces().active_name().as_str(),
-            "one",
-            "deleting another workspace keeps the active one"
-        );
         confirm_alert(&mut harness);
         let names: Vec<SmolStr> = harness
             .shell
@@ -1083,105 +890,131 @@ mod tests {
         assert_eq!(names, vec![SmolStr::new_static("one")]);
         assert_eq!(
             harness.shell.borrow().workspaces().active_name().as_str(),
-            "one"
+            "one",
+            "deleting another workspace keeps the active one"
         );
     }
     #[test]
-    fn the_last_workspace_should_offer_no_delete_action() {
+    fn the_last_workspace_should_offer_no_delete_entry() {
         let mut harness = Harness::new();
-        open_workspace_menu(&mut harness);
-        harness.hover(&row_id(0));
+        open_tab_menu(&mut harness, 0);
+        let labels = menu_labels(&harness);
+        assert!(labels.iter().any(|text| text.as_str() == "Rename"));
         assert!(
-            !harness
-                .debug_ids()
-                .iter()
-                .any(|id| id.as_str() == "WORKSPACE_MENU_ACTIONS_0_DELETE"),
-            "the only workspace cannot be deleted: {:?}",
-            harness.debug_ids()
+            !labels.iter().any(|text| text.as_str() == "Delete"),
+            "the only workspace cannot be deleted: {labels:?}"
+        );
+        assert!(!harness.exists(&menu_entry_id(1)));
+    }
+    #[test]
+    fn many_tabs_should_keep_the_add_button_visible_and_reveal_the_active_one() {
+        let mut harness = Harness::with_config(many_workspaces(20));
+        harness.settle();
+        let tabs = harness.bounds(FOOTER_TABS).expect("the tab viewport");
+        let add = harness.bounds(FOOTER_ADD).expect("the add button");
+        let status = harness.bounds(FOOTER_STATUS).expect("the status area");
+        assert!(add.size.width > px(0.0));
+        assert!(add.origin.x + add.size.width <= tabs.origin.x);
+        assert!(tabs.origin.x + tabs.size.width <= status.origin.x);
+        let last = harness
+            .bounds(&tab_id(19))
+            .expect("the last tab is laid out");
+        assert!(
+            last.origin.x >= tabs.origin.x + tabs.size.width,
+            "the overflowing tabs are clipped by the strip: {last:?} vs {tabs:?}"
+        );
+        harness.click(FOOTER_LAST);
+        harness.settle();
+        let tabs = harness.bounds(FOOTER_TABS).expect("the tab viewport");
+        let last = harness.bounds(&tab_id(19)).expect("the last tab");
+        assert!(
+            last.origin.x >= tabs.origin.x - px(1.0)
+                && last.origin.x + last.size.width <= tabs.origin.x + tabs.size.width + px(1.0),
+            "the active tab is scrolled into view: {last:?} vs {tabs:?}"
+        );
+        let add = harness.bounds(FOOTER_ADD).expect("the add button");
+        assert!(add.size.width > px(0.0), "the add button stays visible");
+    }
+    #[test]
+    fn a_language_write_should_relabel_the_footer() {
+        let mut harness = Harness::with_config(two_workspaces());
+        let first_before = harness.node(FOOTER_FIRST).expect("the first button");
+        harness
+            .composition
+            .hub
+            .edit(harness.app.app_mut(), |config| {
+                config.language = Language::ZhCn;
+            })
+            .expect("the in-memory store stores the language");
+        harness.tick();
+        harness.settle();
+        let first_after = harness.node(FOOTER_FIRST).expect("the first button");
+        assert_ne!(
+            first_before, first_after,
+            "the footer rebuilds its labels for the new language"
+        );
+        for selector in [FOOTER_FIRST, FOOTER_PREVIOUS, FOOTER_NEXT, FOOTER_LAST] {
+            assert!(harness.exists(selector), "the footer keeps {selector}");
+        }
+        open_tab_menu(&mut harness, 0);
+        let labels = menu_labels(&harness);
+        assert!(labels.iter().any(|text| text.as_str() == "修改名称"));
+        assert!(labels.iter().any(|text| text.as_str() == "删除"));
+        harness.press_key(KeyCode::Escape, Modifiers::empty());
+        harness.settle();
+        assert!(!harness.exists(FOOTER_MENU_PANEL));
+    }
+    #[test]
+    fn the_tab_menu_should_open_upward_from_the_pointer() {
+        let mut harness = Harness::with_config(two_workspaces());
+        let tab = harness.bounds(&tab_id(0)).expect("the tab");
+        let point = LogicalPoint::new(
+            tab.origin.x + tab.size.width / 2.0,
+            tab.origin.y + tab.size.height / 2.0,
+        );
+        harness.right_click(&tab_id(0));
+        assert!(harness.exists(FOOTER_MENU_PANEL));
+        let panel = harness.bounds(FOOTER_MENU_PANEL).expect("the menu panel");
+        assert!(
+            (panel.origin.x - point.x).abs() <= px(1.0),
+            "the menu's left edge sits on the pointer: {panel:?} vs {point:?}"
         );
         assert!(
-            harness
-                .debug_ids()
-                .iter()
-                .any(|id| id.as_str() == "WORKSPACE_MENU_ACTIONS_0_RENAME:interactive"),
-            "renaming stays available: {:?}",
-            harness.debug_ids()
+            (panel.origin.y + panel.size.height - point.y).abs() <= px(1.0),
+            "the menu's bottom edge sits on the pointer: {panel:?} vs {point:?}"
         );
     }
     #[test]
-    fn hovering_a_workspace_row_should_reveal_its_actions() {
+    fn the_tab_menu_should_close_on_an_outside_press() {
         let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        assert!(
-            harness.debug_id_containing("_RENAME").is_none(),
-            "the actions start unmounted: {:?}",
-            harness.debug_ids()
-        );
-        harness.hover(&row_id(0));
-        assert!(
-            harness
-                .debug_id_containing("WORKSPACE_MENU_ACTIONS_0_RENAME")
-                .is_some(),
-            "hovering the row mounts its actions: {:?}",
-            harness.debug_ids()
-        );
-        assert!(
-            harness
-                .debug_id_containing("WORKSPACE_MENU_ACTIONS_1_RENAME")
-                .is_none(),
-            "neighbouring rows stay quiet: {:?}",
-            harness.debug_ids()
-        );
-        assert!(harness.exists(&row_actions_id(0)));
-    }
-    #[test]
-    fn the_workspace_menu_should_close_on_an_outside_press() {
-        let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        let stage = harness
-            .bounds("WORKSPACE_STAGE")
-            .expect("the stage is drawn");
-        let outside = LogicalPoint::new(
-            stage.origin.x + stage.size.width / 2.0,
-            stage.origin.y + stage.size.height / 2.0,
-        );
-        let _ = harness.app.inject(InputEvent::PointerDown {
-            position: outside,
-            button: PointerButton::Primary,
-            modifiers: Modifiers::empty(),
-            timestamp: Instant::now(),
-        });
-        let _ = harness.app.inject(InputEvent::PointerUp {
-            position: outside,
-            button: PointerButton::Primary,
-            modifiers: Modifiers::empty(),
-            timestamp: Instant::now(),
-        });
-        harness.tick();
-        harness.tick();
-        assert!(!menu_open(&harness), "a press outside the menu closes it");
-        assert!(
-            !harness.exists("shell.name-alert.root"),
-            "an outside press must not choose anything"
-        );
+        open_tab_menu(&mut harness, 0);
+        harness.click_at(LogicalPoint::new(px(10.0), px(10.0)));
         harness.settle();
         assert!(
-            !harness.exists(WORKSPACE_MENU_PANEL),
-            "the closed menu releases its panel"
+            !harness.exists(FOOTER_MENU_PANEL),
+            "a press outside the menu closes it"
         );
     }
     #[test]
-    fn an_outside_press_on_another_control_should_replay_that_control() {
+    fn tab_and_enter_should_select_the_focused_workspace() {
         let mut harness = Harness::with_config(two_workspaces());
-        open_workspace_menu(&mut harness);
-        harness.click(TITLE_BAR_SETTINGS);
-        assert!(!menu_open(&harness), "the menu closes on the outside press");
+        let target = tab_id(1);
+        let mut reached = false;
+        for _ in 0..40 {
+            harness.press_key(KeyCode::Tab, Modifiers::empty());
+            if harness.focused_id() == Some(target.clone()) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "tab walks into the workspace tabs");
+        harness.press_key(KeyCode::Enter, Modifiers::empty());
         assert_eq!(
-            harness.shell.borrow().pages().page(),
-            crate::shell::pages::Page::Settings,
-            "the same press reaches the settings button"
+            harness.shell.borrow().workspaces().active_name().as_str(),
+            "two"
         );
     }
+
     #[test]
     fn a_pane_should_mount_a_widget_and_its_header_controls() {
         let harness = Harness::new();
@@ -1499,37 +1332,24 @@ mod tests {
         );
     }
     #[test]
-    fn the_title_bar_should_stay_the_windows_last_content_child() {
-        let mut harness = Harness::new();
-        let child_ids = |harness: &Harness| {
-            let tree = harness.tree();
-            let root = tree.root();
-            tree.children_ids(root)
-                .filter_map(|child| tree.debug_id(child).map(SmolStr::from))
-                .collect::<Vec<_>>()
-        };
-        let before = child_ids(&harness);
-        open_workspace_menu(&mut harness);
-        harness.press_key(KeyCode::Escape, Modifiers::empty());
-        harness.tick();
-        let after = child_ids(&harness);
-        assert_eq!(
-            before, after,
-            "opening and closing the menu does not append the panel to the window root"
-        );
-        let title_bar = after
+    fn the_body_should_follow_the_title_bar() {
+        let harness = Harness::new();
+        let tree = harness.tree();
+        let root = tree.root();
+        let ids: Vec<SmolStr> = tree
+            .children_ids(root)
+            .filter_map(|child| tree.debug_id(child).map(SmolStr::from))
+            .collect();
+        let title = ids
             .iter()
             .position(|id| id.as_str() == "TITLE_BAR")
             .expect("the window draws a title bar");
-        let popup_root = after
+        let body = ids
             .iter()
-            .position(|id| id.as_str() == "popup-root")
-            .expect("the window owns the fixed popup root");
-        assert_eq!(
-            title_bar,
-            popup_root - 1,
-            "the title bar stays the window's last content child: {after:?}"
-        );
+            .position(|id| id.as_str() == BODY_PANEL)
+            .expect("the window draws the body");
+        assert!(title < body, "the title bar comes before the body: {ids:?}");
+        assert!(!ids.iter().any(|id| id.as_str() == "WORKSPACE_MENU"));
     }
     #[test]
     fn the_gallery_confirm_should_replace_the_pane_widget_and_release_the_old_one() {
@@ -1589,59 +1409,5 @@ mod tests {
             "a cancelled page chooses nothing"
         );
         assert_eq!(harness.count("WIDGET_SURFACE"), 1);
-    }
-
-    #[test]
-    fn the_menu_tab_order_skips_the_scroll_chrome() {
-        let mut harness = Harness::with_config(many_workspaces(20));
-        open_workspace_menu(&mut harness);
-        let mut steps = 0;
-        let mut observed = 0;
-        while menu_open(&harness) && steps < 200 {
-            harness.press_key(KeyCode::Tab, Modifiers::empty());
-            steps += 1;
-            if let Some(focused) = harness.focused_id() {
-                observed += 1;
-                assert!(
-                    !focused.contains(":viewport") && !focused.contains(":scrollbar"),
-                    "the menu never stops on the list chrome: {focused:?}"
-                );
-            }
-        }
-
-        assert!(observed > 0, "tab walks through menu controls");
-        assert!(!menu_open(&harness), "tabbing out closes the menu");
-    }
-
-    #[test]
-    fn scrolling_with_a_focused_row_should_keep_the_menu_open() {
-        let mut harness = Harness::with_config(many_workspaces(20));
-        open_workspace_menu(&mut harness);
-        let mut row_focused = false;
-        for _ in 0..8 {
-            harness.press_key(KeyCode::Tab, Modifiers::empty());
-            if harness.focused_id() == Some(row_id(0)) {
-                row_focused = true;
-                break;
-            }
-        }
-        assert!(row_focused, "tab reaches the first workspace row");
-        let row = harness.bounds(&row_id(2)).expect("a visible row");
-        let centre = LogicalPoint::new(
-            row.origin.x + row.size.width / 2.0,
-            row.origin.y + row.size.height / 2.0,
-        );
-        let _ = harness.app.inject(InputEvent::scroll_lines(
-            centre,
-            LogicalPoint::new(px(0.0), px(-4.0)),
-            Modifiers::empty(),
-        ));
-        harness.tick();
-
-        assert!(
-            menu_open(&harness),
-            "the wheel scrolls the list instead of dismissing the menu"
-        );
-        assert!(harness.exists(&row_id(7)));
     }
 }

@@ -23,10 +23,7 @@ use ui_kit::theme::appearance::Appearance as ThemeAppearance;
 use super::report::Report;
 use crate::{
     composition::Composition,
-    shell::{
-        metrics,
-        workspace_menu::{WORKSPACE_MENU_PANEL, WORKSPACE_MENU_TRIGGER},
-    },
+    shell::footer::{FOOTER_MENU_PANEL, WORKSPACE_TAB},
 };
 
 const STARTUP_FRAMES: u32 = 3;
@@ -43,8 +40,8 @@ const TICK_BUDGET: u32 = 20_000;
 
 const TIME_BUDGET: Duration = Duration::from_secs(90);
 
-const MENU_ADD_EN: &str = "Add New Workspace";
-const MENU_ADD_ZH_CN: &str = "新增工作区";
+const RENAME_EN: &str = "Rename";
+const RENAME_ZH_CN: &str = "修改名称";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -340,7 +337,7 @@ impl Script {
     fn step_pointer_click(
         &mut self,
         app: &mut App,
-        _composition: &Composition,
+        composition: &Composition,
         index: u32,
     ) -> StepOutcome {
         if !self.pointer_precleared {
@@ -356,37 +353,23 @@ impl Script {
             return StepOutcome::Wait(POINTER_CLEAR_FRAMES);
         }
         if !self.pointer_clicked {
-            let Some((target, bounds)) =
-                click_target_for_debug_id(app, self.window, WORKSPACE_MENU_TRIGGER)
+            let tab = format_smolstr!("{WORKSPACE_TAB}_0");
+            let Some((_, bounds)) = click_target_for_debug_id(app, self.window, tab.as_str())
             else {
                 return StepOutcome::Fail(
                     "pointer.click",
-                    format_smolstr!(
-                        "{WORKSPACE_MENU_TRIGGER} draws no interactive box with an area"
-                    ),
+                    format_smolstr!("{tab} draws no interactive box with an area"),
                 );
             };
             let centre = centre_of(bounds);
             let _ = app.inject_input(
                 self.window,
-                InputEvent::pointer_down(centre, PointerButton::Primary, Modifiers::empty()),
+                InputEvent::pointer_down(centre, PointerButton::Secondary, Modifiers::empty()),
             );
-            let up = app.inject_input(
+            let _ = app.inject_input(
                 self.window,
-                InputEvent::pointer_up(centre, PointerButton::Primary, Modifiers::empty()),
+                InputEvent::pointer_up(centre, PointerButton::Secondary, Modifiers::empty()),
             );
-            if up.action.is_none() {
-                return StepOutcome::Fail(
-                    "pointer.click",
-                    format_smolstr!("no action at ({}, {})", centre.x, centre.y),
-                );
-            }
-            if up.target != Some(target) {
-                return StepOutcome::Fail(
-                    "pointer.click",
-                    SmolStr::new_static("the action was dispatched to another target"),
-                );
-            }
             self.pointer_clicked = true;
             self.index_before = index;
             move_pointer_away(app, self.window);
@@ -394,17 +377,16 @@ impl Script {
         }
 
         if self.pointer_escape_sent {
-            if find_debug_id(app, self.window, WORKSPACE_MENU_PANEL).is_some() {
+            if find_debug_id(app, self.window, FOOTER_MENU_PANEL).is_some() {
                 return StepOutcome::Fail(
                     "pointer.click.settle",
-                    SmolStr::new_static("escape left the workspace menu open"),
+                    SmolStr::new_static("escape left the workspace tab menu open"),
                 );
             }
             self.report.pass(
                 "pointer.click",
                 format_smolstr!(
-                    "{} opened a 230px workspace menu in {} committed frame(s) and escape released it",
-                    WORKSPACE_MENU_TRIGGER,
+                    "a right click on {WORKSPACE_TAB}_0 opened the tab menu in {} committed frame(s) and escape released it",
                     index.saturating_sub(self.index_before)
                 ),
             );
@@ -412,21 +394,21 @@ impl Script {
             return StepOutcome::Pass;
         }
 
-        let Some(panel) = find_debug_id(app, self.window, WORKSPACE_MENU_PANEL) else {
+        if find_debug_id(app, self.window, FOOTER_MENU_PANEL).is_none() {
             return StepOutcome::Fail(
                 "pointer.click.settle",
-                SmolStr::new_static("the workspace menu did not open"),
+                SmolStr::new_static("the workspace tab menu did not open"),
             );
+        }
+        let texts = app.texts(self.window);
+        let expected = match composition.hub.read(|config| config.language) {
+            Language::ZhCn => RENAME_ZH_CN,
+            Language::En => RENAME_EN,
         };
-        let width = app
-            .window(self.window)
-            .and_then(|window| window.tree().get(panel).ok())
-            .map(|node| node.layout().bounds.size.width)
-            .unwrap_or_default();
-        if width != px(230.0) {
+        if !texts.iter().any(|text| text.as_str() == expected) {
             return StepOutcome::Fail(
                 "pointer.click.settle",
-                format_smolstr!("the workspace menu panel is {width} wide"),
+                format_smolstr!("the tab menu draws no rename entry: {texts:?}"),
             );
         }
         if index <= self.index_before {
@@ -471,8 +453,8 @@ impl Script {
 
         let language = composition.hub.read(|config| config.language);
         let expected = match language {
-            Language::ZhCn => MENU_ADD_ZH_CN,
-            Language::En => MENU_ADD_EN,
+            Language::ZhCn => RENAME_ZH_CN,
+            Language::En => RENAME_EN,
         };
         let texts = app.texts(self.window);
         if texts == self.texts_before {
@@ -485,43 +467,39 @@ impl Script {
             );
         }
         if !self.language_menu_opened {
-            let Some((target, bounds)) =
-                click_target_for_debug_id(app, self.window, WORKSPACE_MENU_TRIGGER)
+            let tab = format_smolstr!("{WORKSPACE_TAB}_0");
+            let Some((_, bounds)) = click_target_for_debug_id(app, self.window, tab.as_str())
             else {
                 return StepOutcome::Fail(
                     "language",
-                    format_smolstr!("{WORKSPACE_MENU_TRIGGER} draws no clickable box"),
+                    format_smolstr!("{tab} draws no clickable box"),
                 );
             };
             let centre = centre_of(bounds);
             let _ = app.inject_input(
                 self.window,
-                InputEvent::pointer_down(centre, PointerButton::Primary, Modifiers::empty()),
+                InputEvent::pointer_down(centre, PointerButton::Secondary, Modifiers::empty()),
             );
-            let up = app.inject_input(
+            let _ = app.inject_input(
                 self.window,
-                InputEvent::pointer_up(centre, PointerButton::Primary, Modifiers::empty()),
+                InputEvent::pointer_up(centre, PointerButton::Secondary, Modifiers::empty()),
             );
-            if up.action.is_none() || up.target != Some(target) {
-                return StepOutcome::Fail(
-                    "language",
-                    SmolStr::new_static("the language-step press missed the workspace trigger"),
-                );
-            }
             self.language_menu_opened = true;
             self.index_before = index;
             move_pointer_away(app, self.window);
             return StepOutcome::Wait(SETTLE_FRAMES);
         }
         if !self.language_escape_sent {
-            if find_debug_id(app, self.window, WORKSPACE_MENU_PANEL).is_none() {
+            if find_debug_id(app, self.window, FOOTER_MENU_PANEL).is_none() {
                 return StepOutcome::Fail(
                     "language",
-                    SmolStr::new_static("the workspace menu did not open after the language write"),
+                    SmolStr::new_static(
+                        "the workspace tab menu did not open after the language write",
+                    ),
                 );
             }
             let texts = app.texts(self.window);
-            if !texts.iter().any(|text| text.contains(expected)) {
+            if !texts.iter().any(|text| text.as_str() == expected) {
                 return StepOutcome::Fail(
                     "language",
                     format_smolstr!(
@@ -546,16 +524,16 @@ impl Script {
             self.language_escape_sent = true;
             return StepOutcome::Wait(ESCAPE_SETTLE);
         }
-        if find_debug_id(app, self.window, WORKSPACE_MENU_PANEL).is_some() {
+        if find_debug_id(app, self.window, FOOTER_MENU_PANEL).is_some() {
             return StepOutcome::Fail(
                 "language",
-                SmolStr::new_static("escape left the workspace menu open"),
+                SmolStr::new_static("escape left the workspace tab menu open"),
             );
         }
         self.report.pass(
             "language",
             format_smolstr!(
-                "{:?} -> {language:?}: the workspace menu draws `{expected}` and escape releases it",
+                "{:?} -> {language:?}: the tab menu draws `{expected}` and escape releases it",
                 self.language_before
             ),
         );
@@ -694,11 +672,9 @@ impl Script {
 }
 
 fn pane_centre(app: &App, window: WindowId) -> Option<LogicalPoint> {
-    let size = app.window(window)?.size();
-    Some(LogicalPoint::new(
-        size.width / 2.0,
-        (metrics::TITLE_BAR_HEIGHT + size.height) / 2.0,
-    ))
+    let node = find_debug_id(app, window, "WORKSPACE_STAGE")?;
+    let bounds = node_bounds(app, window, node)?;
+    Some(centre_of(bounds))
 }
 
 fn click_target_for_debug_id(

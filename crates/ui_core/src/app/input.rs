@@ -737,6 +737,31 @@ pub(crate) fn on_pointer_up(
         return false;
     };
     if !button.is_primary() {
+        if button == PointerButton::Secondary {
+            let resolved = hit.and_then(|result| {
+                app.window_set
+                    .windows
+                    .get(&window)
+                    .and_then(|target| target::secondary_action_target(target.tree(), result.node))
+            });
+            if let Some((node, action)) = resolved {
+                let handled = app.dispatch_action_with_hit(
+                    window,
+                    node,
+                    action.clone(),
+                    ActionSource::Click {
+                        click_count: 1,
+                        button,
+                    },
+                    hit,
+                    modifiers,
+                );
+                if handled {
+                    outcome.action = Some(action);
+                    outcome.target = Some(node);
+                }
+            }
+        }
         return false;
     }
     let Some(press_node) = press.node else {

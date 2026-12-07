@@ -35,6 +35,7 @@ pub struct NodeBuilder {
     paint: Option<PaintSpec>,
     debug_id: Option<SmolStr>,
     action: Option<Action>,
+    secondary: Option<Action>,
     drag: Option<Action>,
     handlers: SmallVec<[(Action, ActionHandler); 2]>,
     a11y: Option<crate::a11y::A11yOverride>,
@@ -65,6 +66,7 @@ impl NodeBuilder {
             paint: None,
             debug_id: None,
             action: None,
+            secondary: None,
             drag: None,
             handlers: SmallVec::new(),
             a11y: None,
@@ -113,6 +115,12 @@ impl NodeBuilder {
     #[must_use]
     pub fn on_click(mut self, action: Action) -> Self {
         self.action = Some(action);
+        self
+    }
+
+    #[must_use]
+    pub fn on_secondary_click(mut self, action: Action) -> Self {
+        self.secondary = Some(action);
         self
     }
 
@@ -337,6 +345,9 @@ impl NodeBuilder {
         }
         if let Some(action) = self.action {
             spec = spec.with_action(action);
+        }
+        if let Some(secondary) = self.secondary {
+            spec = spec.with_secondary(secondary);
         }
         if let Some(drag) = self.drag {
             spec = spec.with_drag(drag);

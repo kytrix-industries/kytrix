@@ -12,7 +12,7 @@ use ui_core::{
 };
 use ui_kit::{
     kit::{button::Button, icon::IconKind, size::UnifiedSizable},
-    theme::handle::ThemeHandle,
+    theme::{handle::ThemeHandle, role::Role},
 };
 use updater_ui::{indicator::UpdateIndicator, updater::Updater};
 
@@ -20,8 +20,6 @@ use super::{
     intent::Intent,
     metrics,
     ui::{self, Intents},
-    workspace_menu::WorkspaceMenu,
-    workspaces::Workspaces,
 };
 use crate::composition::Composition;
 
@@ -55,7 +53,6 @@ pub(crate) struct TitleBar {
     system_buttons: Vec<(SystemButton, Button, NodeId)>,
     market: Option<MarketParticipants>,
     profile: Option<ProfileMenu>,
-    workspace_menu: Option<WorkspaceMenu>,
     updater: Option<Updater>,
     indicator: Option<UpdateIndicator>,
     right_inset: Option<NodeId>,
@@ -70,22 +67,22 @@ impl TitleBar {
         root: NodeId,
         composition: &Composition,
         intents: Intents,
-        workspaces: &Workspaces,
     ) -> Result<Self, EngineError> {
-        let node = ui::named(
+        let node = ui::panel(
             app,
             window,
             root,
             TITLE_BAR,
             StyleBuilder::new()
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .right(px(0.0))
                 .height(metrics::TITLE_BAR_HEIGHT)
+                .flex_none()
                 .flex_row()
                 .items_center()
+                .gap(metrics::CONTROL_GAP)
+                .padding(metrics::TITLE_BAR_PADDING)
                 .build(),
+            Role::SurfaceRaised,
+            &composition.theme,
         )?;
         let left = ui::container(
             app,
@@ -155,7 +152,6 @@ impl TitleBar {
             system_buttons: Vec::new(),
             market: None,
             profile: None,
-            workspace_menu: None,
             updater: None,
             indicator: None,
             right_inset: None,
@@ -176,20 +172,6 @@ impl TitleBar {
                 bar.system_buttons.push((which, button, wrapper));
             }
         }
-        let workspace_parent = if cfg!(target_os = "macos") {
-            bar.right
-        } else {
-            bar.left
-        };
-        let workspace_menu = WorkspaceMenu::build(
-            app,
-            window,
-            workspace_parent,
-            composition,
-            std::rc::Rc::clone(&bar.intents),
-            workspaces,
-        )?;
-        bar.workspace_menu = Some(workspace_menu);
         let right_inset = ui::container(
             app,
             window,
@@ -352,11 +334,7 @@ impl TitleBar {
         Ok((button, wrapper))
     }
 
-    pub(crate) fn sync(
-        &mut self,
-        app: &mut App,
-        workspaces: &Workspaces,
-    ) -> Result<(), EngineError> {
+    pub(crate) fn sync(&mut self, app: &mut App) -> Result<(), EngineError> {
         if app.window(self.window).is_none() {
             return Ok(());
         }
@@ -370,11 +348,6 @@ impl TitleBar {
             && let Err(error) = profile.sync(app)
         {
             log::error!("the account control could not be synchronized: {error}");
-        }
-        if let Some(workspace_menu) = &mut self.workspace_menu
-            && let Err(error) = workspace_menu.sync(app, workspaces)
-        {
-            log::error!("the workspace menu could not be synchronized: {error}");
         }
         if let Some(settings) = &self.settings
             && let Err(error) = settings.sync(app)
@@ -522,9 +495,6 @@ impl TitleBar {
     }
 
     pub(crate) fn release(&mut self, app: &mut App) {
-        if let Some(workspace_menu) = &mut self.workspace_menu {
-            workspace_menu.release(app);
-        }
         if let Some(profile) = &mut self.profile {
             if let Some(node) = profile.trigger_node() {
                 let _ = app.remove_node(self.window, node);
@@ -570,16 +540,6 @@ impl TitleBar {
     #[cfg(test)]
     pub(crate) fn profile(&self) -> Option<&ProfileMenu> {
         self.profile.as_ref()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn workspace_menu(&self) -> Option<&WorkspaceMenu> {
-        self.workspace_menu.as_ref()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn settings_label(&self) -> Option<&str> {
-        self.settings.as_ref()?.a11y_label_text()
     }
 }
 

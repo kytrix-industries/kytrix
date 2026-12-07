@@ -175,7 +175,7 @@ impl IndicatorCore {
             format_smolstr!("{}.indicator", self.key),
         )
         .ghost()
-        .medium()
+        .small()
         .icon(IconKind::ArrowCircleUpFill)
         .a11y_label(label.clone())
         .on_click(move |ctx| updater.open_dialog(ctx.app_mut()));

@@ -57,7 +57,7 @@ const SURFACE_PADDING: f32 = 4.0;
 
 const PANEL_CONTENT_WIDTH: f32 = PANEL_WIDTH - 2.0 * SURFACE_PADDING;
 
-const TRIGGER_ICON_SIZE: f32 = 16.0;
+const TRIGGER_ICON_SIZE: f32 = 12.0;
 
 const MARK_SIZE: LogicalPx = px(14.0);
 
@@ -229,7 +229,7 @@ impl MenuInner {
         let weak = self.self_weak.clone();
         let trigger = Interactive::new(app, theme.clone(), trigger_key)
             .variant(InteractiveVariant::Ghost)
-            .with_unified_size(UnifiedSize::Medium)
+            .with_unified_size(UnifiedSize::Small)
             .a11y_role(A11yRole::Button)
             .a11y_label_signal(self.a11y_label)
             .on_click(move |ctx| {

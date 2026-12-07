@@ -27,6 +27,23 @@ pub(crate) fn action_target(tree: &NodeTree, from: NodeId) -> Option<(NodeId, Ac
 }
 
 #[must_use]
+pub(crate) fn secondary_action_target(tree: &NodeTree, from: NodeId) -> Option<(NodeId, Action)> {
+    let mut cursor = Some(from);
+    while let Some(node) = cursor {
+        if !tree.is_effectively_interactive(node) {
+            return None;
+        }
+        if let Some(slot) = tree.interaction(node)
+            && let Some(action) = slot.secondary.clone()
+        {
+            return Some((node, action));
+        }
+        cursor = tree.parent(node);
+    }
+    None
+}
+
+#[must_use]
 pub(crate) fn drag_target(tree: &NodeTree, from: NodeId) -> Option<(NodeId, Action)> {
     let mut cursor = Some(from);
     while let Some(node) = cursor {

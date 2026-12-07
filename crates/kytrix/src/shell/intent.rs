@@ -10,6 +10,10 @@ pub(crate) enum Intent {
     ToggleSettings,
 
     SelectWorkspace(SmolStr),
+    SelectFirstWorkspace,
+    SelectPreviousWorkspace,
+    SelectNextWorkspace,
+    SelectLastWorkspace,
     AddWorkspace,
     RenameWorkspace(SmolStr),
     DeleteWorkspace(SmolStr),

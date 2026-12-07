@@ -2375,6 +2375,89 @@ fn secondary_button_neither_clicks_nor_takes_focus() {
 }
 
 #[test]
+fn the_secondary_button_dispatches_its_own_action_without_clicking() {
+    let (_rt, mut app, window) = setup();
+    let clicks = Rc::new(Cell::new(0_u32));
+    let menus = Rc::new(Cell::new(0_u32));
+    let button = Rc::new(Cell::new(None::<PointerButton>));
+    let seen_clicks = clicks.clone();
+    app.register_window_action(window, Action::custom("click"), move |_| {
+        seen_clicks.set(seen_clicks.get() + 1);
+    });
+    let seen_menus = menus.clone();
+    let seen_button = button.clone();
+    app.register_window_action(window, Action::custom("menu"), move |ctx| {
+        seen_menus.set(seen_menus.get() + 1);
+        if let ActionSource::Click { button, .. } = ctx.source() {
+            seen_button.set(Some(button));
+        }
+    });
+    let root = root_of(&app, window);
+    let other = NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
+        .focus(FocusBehavior::Tab)
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("mount");
+    NodeBuilder::boxed()
+        .layout_override(LogicalRect::new(px(100.0), px(0.0), px(60.0), px(60.0)))
+        .paint(background())
+        .on_click(Action::custom("click"))
+        .on_secondary_click(Action::custom("menu"))
+        .focus(FocusBehavior::Tab)
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("mount");
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(other)));
+
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_down(
+            LogicalPoint::new(px(120.0), px(20.0)),
+            PointerButton::Secondary,
+            Modifiers::empty(),
+        ),
+    );
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_up(
+            LogicalPoint::new(px(120.0), px(20.0)),
+            PointerButton::Secondary,
+            Modifiers::empty(),
+        ),
+    );
+    assert_eq!(menus.get(), 1, "the secondary button runs its own action");
+    assert_eq!(clicks.get(), 0, "the secondary button never clicks");
+    assert_eq!(button.get(), Some(PointerButton::Secondary));
+    assert_eq!(
+        app.focus(window).node,
+        Some(other),
+        "the secondary button keeps focus"
+    );
+
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_down(
+            LogicalPoint::new(px(120.0), px(20.0)),
+            PointerButton::Primary,
+            Modifiers::empty(),
+        ),
+    );
+    app.dispatch_input(
+        window,
+        InputEvent::pointer_up(
+            LogicalPoint::new(px(120.0), px(20.0)),
+            PointerButton::Primary,
+            Modifiers::empty(),
+        ),
+    );
+    assert_eq!(clicks.get(), 1);
+    assert_eq!(
+        menus.get(),
+        1,
+        "the primary button does not run the menu action"
+    );
+}
+#[test]
 fn hover_transitions_are_observable_and_mark_paint() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);

@@ -191,6 +191,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         paint,
         debug_id,
         action,
+        secondary,
         drag,
         handlers,
         a11y,
@@ -201,6 +202,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
     } = spec;
     let bound = bind_style.is_some() || bind_text.is_some() || bind_a11y.is_some();
     let interaction = (action.is_some()
+        || secondary.is_some()
         || drag.is_some()
         || !handlers.is_empty()
         || focus_scope.is_some()
@@ -208,6 +210,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         .then(|| {
             let mut slot = NodeInteraction::new();
             slot.action = action;
+            slot.secondary = secondary;
             slot.drag = drag;
             slot.handlers = handlers;
             slot.scope = focus_scope.map(|spec| ScopeState {
@@ -910,6 +913,7 @@ impl NodeSpec {
             paint: None,
             debug_id: None,
             action: None,
+            secondary: None,
             drag: None,
             handlers: SmallVec::new(),
             a11y: None,
@@ -950,6 +954,11 @@ impl NodeSpec {
 
     pub(crate) fn with_action(mut self, action: Action) -> Self {
         self.action = Some(action);
+        self
+    }
+
+    pub(crate) fn with_secondary(mut self, action: Action) -> Self {
+        self.secondary = Some(action);
         self
     }
 

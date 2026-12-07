@@ -36,6 +36,8 @@ pub enum IconKind {
     CircleNotch,
     CaretDown,
     CaretLeft,
+    CaretLineLeft,
+    CaretLineRight,
     CaretRight,
     ArrowUp,
     ArrowDown,
@@ -81,7 +83,7 @@ pub enum IconKind {
 }
 
 impl IconKind {
-    pub const COUNT: usize = 55;
+    pub const COUNT: usize = 57;
 
     pub const ALL: [IconKind; Self::COUNT] = [
         IconKind::X,
@@ -97,6 +99,8 @@ impl IconKind {
         IconKind::CircleNotch,
         IconKind::CaretDown,
         IconKind::CaretLeft,
+        IconKind::CaretLineLeft,
+        IconKind::CaretLineRight,
         IconKind::CaretRight,
         IconKind::ArrowUp,
         IconKind::ArrowDown,
@@ -157,6 +161,8 @@ impl IconKind {
             IconKind::CircleNotch => "circle-notch",
             IconKind::CaretDown => "caret-down",
             IconKind::CaretLeft => "caret-left",
+            IconKind::CaretLineLeft => "caret-line-left",
+            IconKind::CaretLineRight => "caret-line-right",
             IconKind::CaretRight => "caret-right",
             IconKind::ArrowUp => "arrow-up",
             IconKind::ArrowDown => "arrow-down",
@@ -242,6 +248,8 @@ svg_table! {
     CircleNotch => "circle-notch",
     CaretDown => "caret-down",
     CaretLeft => "caret-left",
+    CaretLineLeft => "caret-line-left",
+    CaretLineRight => "caret-line-right",
     CaretRight => "caret-right",
     ArrowUp => "arrow-up",
     ArrowDown => "arrow-down",
@@ -460,7 +468,7 @@ mod tests {
         assert_eq!(
             IconKind::ALL.len(),
             IconKind::COUNT,
-            "ALL 必须覆盖全部 55 个变体（少一项意味着某个图标在界面里画不出来）"
+            "ALL 必须覆盖全部 57 个变体（少一项意味着某个图标在界面里画不出来）"
         );
         let mut names: Vec<&'static str> = IconKind::ALL.iter().map(|kind| kind.name()).collect();
         names.sort_unstable();
