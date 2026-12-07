@@ -268,15 +268,15 @@ if [ "$WAKEUPS_COUNT" -gt 0 ]; then
     WAKEUPS_MEAN="$(printf '%s\n' "${WAKEUPS[@]}" | python3 -c 'import sys; values=[float(x) for x in sys.stdin.read().split() if x]; print(round(sum(values)/len(values), 4) if values else "")')"
 fi
 
-python3 - "$IDLE_CSV" "$IDLE_JSON" "$IDLE_DURATION_S" "$LIFETIME_S" "${WAKEUPS_MEAN:-}" "$WAKEUPS_COUNT" "$WAKEUPS_ERROR" "$(placeholder "$IDLE_CSV")" > "$RUN_DIR/idle.probe.json" <<'PY'
+python3 - "$IDLE_CSV" "$IDLE_JSON" "$IDLE_DURATION_S" "$LIFETIME_S" "$WARMUP_S" "${WAKEUPS_MEAN:-}" "$WAKEUPS_COUNT" "$WAKEUPS_ERROR" "$(placeholder "$IDLE_CSV")" > "$RUN_DIR/idle.probe.json" <<'PY'
 import json, sys
 
 csv_path, json_path = sys.argv[1], sys.argv[2]
-duration, lifetime = float(sys.argv[3]), float(sys.argv[4])
+duration, lifetime, warmup = float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
 wakeups_mean = None
 wakeups_count = 0
-wakeups_error = sys.argv[7]
-raw_samples = sys.argv[8]
+wakeups_error = sys.argv[8]
+raw_samples = sys.argv[9]
 rows = []
 with open(csv_path, encoding="utf-8") as handle:
     next(handle)
@@ -287,7 +287,17 @@ with open(csv_path, encoding="utf-8") as handle:
 rows = [row for row in rows if row[2] > 0]
 window_start = max(0.0, lifetime - duration)
 window = [row for row in rows if row[0] >= window_start]
-wakeups_values = [float(row[3]) for row in window if row[3].strip()]
+measure_wakeups = [(row[0], float(row[3])) for row in window if row[3].strip()]
+steady = measure_wakeups
+wakeups_dropped = 0
+steady_start = window_start
+if warmup > 0.0 and steady:
+    steady_start = max(window_start, warmup)
+    steady = [item for item in steady if item[0] >= steady_start]
+    if steady:
+        steady = steady[1:]
+        wakeups_dropped = 1
+wakeups_values = [value for _, value in steady]
 if wakeups_values:
     wakeups_mean = round(sum(wakeups_values) / len(wakeups_values), 4)
     wakeups_count = len(wakeups_values)
@@ -299,7 +309,10 @@ probe = {
     "gpu_memory_source": "macos: no unprivileged per-process GPU memory (ioreg exposes whole-machine IOAccelerator memory only); not measured",
     "wakeups_per_s": wakeups_mean,
     "wakeups_samples": wakeups_count,
-    "wakeups_source": ("macos: sudo -n powermetrics -n 1 -i 500 -s tasks, per-process Wakeups (Intr) for demo averaged ONLY over samples inside the idle measurement window; warmup samples are excluded (raw samples in raw_samples)" if wakeups_mean is not None
+    "wakeups_samples_total": len(measure_wakeups),
+    "wakeups_samples_dropped": wakeups_dropped,
+    "wakeups_window_start_s": round(steady_start, 3),
+    "wakeups_source": ("macos: sudo -n powermetrics -n 1 -i 500 -s tasks, per-process Wakeups (Intr) for demo averaged ONLY over the steady part of the idle measurement window; samples before warmup end are excluded and the first remaining powermetrics interval (straddles warmup) is dropped, raw samples retained in raw_samples" if wakeups_mean is not None
                        else "macos: per-process wakeups unavailable: " + (wakeups_error or "powermetrics returned no demo sample")),
     "frames_committed": None, "frame_hook_invocations": None, "frame_budget_deferrals": None,
     "ticker_armed": None, "raw_json": json_path, "raw_samples": raw_samples,
