@@ -269,8 +269,6 @@ fn animated_bounds(
     scene: &crate::paint::scene::Scene,
     evaluation: &crate::render::motion::MotionEvaluation,
     patched: &crate::render::chain::Palettes,
-    base_scroll: &[[f32; 2]],
-    eval_scroll: &[[f32; 2]],
     scale_factor: f32,
 ) -> Option<crate::math::DeviceRect> {
     if evaluation.translates.is_empty() && evaluation.scales.is_empty() {
@@ -341,21 +339,11 @@ fn animated_bounds(
         if translate.is_none() && animated_scale.is_none() {
             continue;
         }
-        let base_words = crate::render::layer::layer_composite_words(
-            layer,
-            Some(palette),
-            base_scroll,
-            [0, 0],
-            scale_factor,
-        );
+        let base_words =
+            crate::render::layer::layer_composite_words(layer, Some(palette), [0, 0], scale_factor);
         include(layer_world_rect(&base_words));
-        let eval_words = crate::render::layer::layer_composite_words(
-            layer,
-            Some(patched),
-            eval_scroll,
-            [0, 0],
-            scale_factor,
-        );
+        let eval_words =
+            crate::render::layer::layer_composite_words(layer, Some(patched), [0, 0], scale_factor);
         include(layer_world_rect(&eval_words));
     }
     bounds
@@ -433,7 +421,7 @@ pub(crate) fn expand_at(
     payload.set_bounds_reliable(
         sample.evaluation.translates.is_empty() && sample.evaluation.scales.is_empty(),
     );
-    let extras = plan_extras(scene, &sample, &palette, payload.scroll(), scale);
+    let extras = plan_extras(scene, &sample, &palette, scale);
     let plan = apply_extras(scene_base_plan(scene), &extras);
     Ok(crate::render::frame::ExpandedFrame {
         payload,
@@ -446,16 +434,11 @@ struct SceneSample {
     scroll_table: ScrollTable,
     evaluation: crate::render::motion::MotionEvaluation,
     motion_active: bool,
-    base_scroll: Vec<[f32; 2]>,
 }
 
 fn sample_scene(scene: &crate::paint::scene::Scene, at: std::time::Instant) -> SceneSample {
     let scale = scene.meta().scale;
     let scroll_deltas = scene_scroll_deltas(scene);
-    let mut base_scroll_table = ScrollTable::new();
-    base_scroll_table.apply(&scroll_deltas, scale);
-    let mut base_scroll = Vec::new();
-    base_scroll_table.to_payload(scale, &mut base_scroll);
     let mut scroll_table = ScrollTable::new();
     scroll_table.apply(&scroll_deltas, scale);
     let evaluation = scene
@@ -468,7 +451,6 @@ fn sample_scene(scene: &crate::paint::scene::Scene, at: std::time::Instant) -> S
         scroll_table,
         evaluation,
         motion_active,
-        base_scroll,
     }
 }
 
@@ -476,7 +458,6 @@ fn plan_extras(
     scene: &crate::paint::scene::Scene,
     sample: &SceneSample,
     palette: &crate::render::chain::Palettes,
-    scroll_payload: &[[f32; 2]],
     scale: crate::math::DevicePixelRatio,
 ) -> Vec<crate::math::DeviceRect> {
     let mut extras: Vec<crate::math::DeviceRect> = scene
@@ -487,14 +468,7 @@ fn plan_extras(
     if sample.motion_active {
         extras.extend(thumb_damage_rects(scene, &sample.scroll_table, scale));
     }
-    if let Some(bounds) = animated_bounds(
-        scene,
-        &sample.evaluation,
-        palette,
-        &sample.base_scroll,
-        scroll_payload,
-        scale.factor(),
-    ) {
+    if let Some(bounds) = animated_bounds(scene, &sample.evaluation, palette, scale.factor()) {
         extras.push(bounds);
     }
     extras
@@ -517,7 +491,7 @@ pub(crate) fn scene_plan_at(scene: &crate::paint::scene::Scene, at: std::time::I
     );
     let mut scroll_payload = Vec::new();
     sample.scroll_table.to_payload(scale, &mut scroll_payload);
-    let extras = plan_extras(scene, &sample, &palette, &scroll_payload, scale);
+    let extras = plan_extras(scene, &sample, &palette, scale);
     apply_extras(scene_base_plan(scene), &extras)
 }
 
@@ -1511,7 +1485,7 @@ mod expand_animation {
     }
 
     #[test]
-    fn layer_animation_bounds_include_pivot_scroll_and_reflection() {
+    fn layer_animation_bounds_include_pivot_and_reflection() {
         let (_app, scene) = scroll_scene();
         let dpr = scene.meta().scale;
         let (slot, _) = translate_slot_of(&scene);
@@ -1524,7 +1498,6 @@ mod expand_animation {
             pivot: [10.0, 20.0],
             clip: ClipId::NONE,
             target,
-            scroll: 1,
             composite: 1.0,
             alpha_animated: false,
             transform_animated: true,
@@ -1534,12 +1507,9 @@ mod expand_animation {
             bounds: LogicalRect::new(px(0.0), px(0.0), px(100.0), px(50.0)),
             content_epoch: 1,
             structure_epoch: 1,
-            cache: false,
             content: smallvec::SmallVec::new(),
         };
         let scene = scene.with_layers_for_test(Arc::from([layer]));
-        let base_scroll = vec![[0.0f32, 0.0], [0.0, 0.0]];
-        let eval_scroll = vec![[0.0f32, 0.0], [11.0, -5.0]];
         let target_rect = DeviceRect::new(dp(0), dp(0), dp(128), dp(64));
         let mut evaluation = MotionEvaluation::default();
         evaluation.translates.push((slot, [7.0, -3.0]));
@@ -1548,21 +1518,14 @@ mod expand_animation {
             .palette()
             .with_motion(&evaluation, 1)
             .expect("patched palette");
-        let bounds = super::animated_bounds(
-            &scene,
-            &evaluation,
-            &patched,
-            &base_scroll,
-            &eval_scroll,
-            dpr.factor(),
-        )
-        .expect("layer bounds");
-        let tx = 10.0 * (1.0 - 1.25) + 7.0 + 11.0;
-        let ty = 20.0 * (1.0 - 2.0) - 3.0 - 5.0;
+        let bounds = super::animated_bounds(&scene, &evaluation, &patched, dpr.factor())
+            .expect("layer bounds");
+        let tx = 10.0 * (1.0 - 1.25) + 7.0;
+        let ty = 20.0 * (1.0 - 2.0) - 3.0;
         let expected = transformed_rect(target_rect, [1.25, 2.0], [tx, ty]);
         assert!(
             rect_covers(bounds, expected),
-            "layer bbox 必须覆盖 pivot*(1-s)+translate+scroll 的世界矩形 {expected:?}，实际 {bounds:?}"
+            "layer bbox 必须覆盖 pivot*(1-s)+translate 的世界矩形 {expected:?}，实际 {bounds:?}"
         );
 
         let mut reflected = MotionEvaluation::default();
@@ -1572,17 +1535,10 @@ mod expand_animation {
             .palette()
             .with_motion(&reflected, 1)
             .expect("reflected palette");
-        let bounds = super::animated_bounds(
-            &scene,
-            &reflected,
-            &patched,
-            &base_scroll,
-            &eval_scroll,
-            dpr.factor(),
-        )
-        .expect("reflected bounds");
-        let tx = 10.0 * (1.0 - (-1.0)) + 7.0 + 11.0;
-        let ty = 20.0 * (1.0 - 0.5) - 3.0 - 5.0;
+        let bounds = super::animated_bounds(&scene, &reflected, &patched, dpr.factor())
+            .expect("reflected bounds");
+        let tx = 10.0 * (1.0 - (-1.0)) + 7.0;
+        let ty = 20.0 * (1.0 - 0.5) - 3.0;
         let expected = transformed_rect(target_rect, [-1.0, 0.5], [tx, ty]);
         assert!(
             rect_covers(bounds, expected),

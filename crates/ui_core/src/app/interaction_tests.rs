@@ -845,6 +845,10 @@ fn a_one_pixel_scroll_frame_rebuilds_nothing_and_damages_only_the_viewport() {
         record.paint_log.chunks.len()
     );
     assert!(!record.damage_full, "滚动只脏视口，不该退化成整帧");
+    assert_eq!(
+        record.stats.painted_chunks, 0,
+        "纯滚动帧不得发射/重烘焙任何 chunk（0 几何/图集上传）"
+    );
     let padded = crate::math::DeviceRect::new(
         viewport.x0 - 1,
         viewport.y0 - 1,

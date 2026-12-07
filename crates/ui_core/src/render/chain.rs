@@ -19,8 +19,6 @@ pub(crate) const EFFECT_FLAG_LAYER_PASS: u8 = 1 << 1;
 
 pub(crate) const EFFECT_FLAG_PALETTE_SUBTREE: u8 = 1 << 2;
 
-pub(crate) const EFFECT_FLAG_CACHE_GROUP: u8 = 1 << 3;
-
 const NONE: u32 = u32::MAX;
 
 macro_rules! chain_id {
@@ -146,10 +144,6 @@ impl EffectNode {
 
     pub(crate) const fn palette_subtree(self) -> bool {
         self.flags & EFFECT_FLAG_PALETTE_SUBTREE != 0
-    }
-
-    pub(crate) const fn cache_group(self) -> bool {
-        self.flags & EFFECT_FLAG_CACHE_GROUP != 0
     }
 }
 
@@ -343,33 +337,6 @@ impl Palettes {
             return None;
         }
         self.clip_nodes.get(index).copied()
-    }
-
-    pub(crate) fn clip_chain_hash(&self, id: ClipId) -> u64 {
-        use crate::render::layer::{mix_hash, seed_hash};
-        let mut hash = seed_hash();
-        let mut cursor = id;
-        let mut depth = 0u8;
-        while depth < MAX_CHAIN_DEPTH {
-            let Some(node) = self.clip_node(cursor) else {
-                break;
-            };
-            for value in [
-                node.rect.origin.x.value(),
-                node.rect.origin.y.value(),
-                node.rect.size.width.value(),
-                node.rect.size.height.value(),
-            ] {
-                hash = mix_hash(hash, u64::from(value.to_bits()));
-            }
-            for value in node.corner_radius {
-                hash = mix_hash(hash, u64::from(value.to_bits()));
-            }
-            hash = mix_hash(hash, u64::from(node.flags));
-            cursor = node.parent;
-            depth = depth.saturating_add(1);
-        }
-        hash
     }
 
     pub(crate) fn transform_scale(&self, id: TransformId) -> Vec2 {
@@ -884,17 +851,6 @@ impl ChainStore {
         true
     }
 
-    pub(crate) fn clear_palette_subtree(&mut self, id: EffectId) -> bool {
-        let Some(effect) = self.effects.get_mut(id.index(), id.generation()) else {
-            return false;
-        };
-        if effect.flags & EFFECT_FLAG_PALETTE_SUBTREE == 0 {
-            return false;
-        }
-        effect.flags &= !EFFECT_FLAG_PALETTE_SUBTREE;
-        true
-    }
-
     pub(crate) fn set_effect_layer(
         &mut self,
         id: EffectId,
@@ -959,18 +915,6 @@ impl ChainStore {
             return false;
         }
         self.layer_alpha.retain(|entry| *entry != index);
-        true
-    }
-
-    pub(crate) fn set_effect_parent(&mut self, id: EffectId, parent: EffectId) -> bool {
-        let Some(effect) = self.effects.get_mut(id.index(), id.generation()) else {
-            return false;
-        };
-        if effect.parent == parent {
-            return false;
-        }
-        effect.parent = parent;
-        self.dirty = true;
         true
     }
 
@@ -1770,9 +1714,8 @@ mod tests {
 
     use super::{
         CLIP_FLAG_ROUNDED, Chain, ChainId, ChainOwn, ChainStore, Channel, ClipId, ClipItem,
-        ClipNode, EFFECT_FLAG_CACHE_GROUP, EFFECT_FLAG_HAS_CANVAS, EFFECT_FLAG_LAYER_PASS,
-        EffectAlpha, EffectId, EffectNode, MAX_CLIP_DEPTH, ScrollId, ScrollSlot, TransformId,
-        TransformNode,
+        ClipNode, EFFECT_FLAG_HAS_CANVAS, EFFECT_FLAG_LAYER_PASS, EffectAlpha, EffectId,
+        EffectNode, MAX_CLIP_DEPTH, ScrollId, ScrollSlot, TransformId, TransformNode,
     };
     use crate::{
         math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, Vec2, dp, px},
@@ -1820,107 +1763,7 @@ mod tests {
     }
 
     #[test]
-    fn the_chain_layout_matches_the_contract() {
-        assert_eq!(core::mem::size_of::<Chain>(), 32);
-        assert_eq!(core::mem::size_of::<ChainId>(), 8);
-        assert_eq!(core::mem::size_of::<TransformId>(), 8);
-        assert_eq!(core::mem::size_of::<ClipId>(), 8);
-        assert_eq!(core::mem::size_of::<ScrollId>(), 8);
-        assert_eq!(core::mem::size_of::<EffectId>(), 8);
-        assert_eq!(core::mem::size_of::<TransformNode>(), 32);
-        assert_eq!(core::mem::size_of::<ClipNode>(), 44);
-        assert_eq!(core::mem::size_of::<ScrollSlot>(), 24);
-        assert_eq!(core::mem::size_of::<ClipItem>(), 48);
-        assert_eq!(core::mem::size_of::<EffectAlpha>(), 12);
-        assert_eq!(core::mem::size_of::<EffectNode>(), 68);
-    }
-
-    #[test]
-    fn a_cache_group_flag_and_structure_epoch_track_the_content_shape() {
-        let mut store = ChainStore::new();
-        let group = store.alloc_effect(EffectNode::new(
-            EffectId::NONE,
-            1.0,
-            EFFECT_FLAG_CACHE_GROUP,
-        ));
-        assert!(store.effect_node(group).expect("effect").cache_group());
-        assert_eq!(store.effect_node(group).expect("effect").structure_epoch, 0);
-        let bounds = LogicalRect::new(px(0.0), px(0.0), px(40.0), px(30.0));
-        assert!(store.set_effect_content(group, bounds, 2, 3));
-        let node = *store.effect_node(group).expect("effect");
-        assert_eq!(node.structure_epoch, 1);
-        assert_eq!(node.content_epoch, 1);
-        assert!(
-            !store.set_effect_content(group, bounds, 2, 3),
-            "内容不变不发布"
-        );
-        let wider = LogicalRect::new(px(0.0), px(0.0), px(80.0), px(30.0));
-        assert!(store.set_effect_content(group, wider, 2, 3));
-        let node = *store.effect_node(group).expect("effect");
-        assert_eq!(node.structure_epoch, 1, "只有包围盒变不算结构变化");
-        assert_eq!(node.content_epoch, 2);
-        assert!(store.set_effect_content(group, wider, 4, 3));
-        let node = *store.effect_node(group).expect("effect");
-        assert_eq!(node.structure_epoch, 2, "图元数变必须递增结构版本");
-        assert_eq!(node.content_epoch, 3);
-    }
-
-    #[test]
-    fn the_cache_clip_hash_folds_the_whole_ancestor_chain() {
-        let mut store = ChainStore::new();
-        let outer = clip_chain(
-            &mut store,
-            LogicalRect::new(px(0.0), px(0.0), px(50.0), px(50.0)),
-            [0.0; 4],
-        );
-        let outer_clip = store.chain_value(outer).expect("chain").clip;
-        let inner = store.extend_chain(
-            outer,
-            ChainOwn {
-                clip: Some(rect_clip(
-                    outer_clip,
-                    LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0)),
-                    [2.0; 4],
-                )),
-                ..ChainOwn::default()
-            },
-        );
-        let inner_clip = store.chain_value(inner).expect("chain").clip;
-        store.rebuild_palettes(DevicePixelRatio::ONE);
-        let palettes = store.palettes();
-        let inner_hash = palettes.clip_chain_hash(inner_clip);
-        assert_ne!(inner_hash, palettes.clip_chain_hash(outer_clip));
-        assert_ne!(inner_hash, palettes.clip_chain_hash(ClipId::NONE));
-
-        let mut other = ChainStore::new();
-        let outer = clip_chain(
-            &mut other,
-            LogicalRect::new(px(0.0), px(0.0), px(50.0), px(50.0)),
-            [0.0; 4],
-        );
-        let outer_clip = other.chain_value(outer).expect("chain").clip;
-        let inner = other.extend_chain(
-            outer,
-            ChainOwn {
-                clip: Some(rect_clip(
-                    outer_clip,
-                    LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0)),
-                    [2.0; 4],
-                )),
-                ..ChainOwn::default()
-            },
-        );
-        let same_clip = other.chain_value(inner).expect("chain").clip;
-        other.rebuild_palettes(DevicePixelRatio::ONE);
-        assert_eq!(
-            other.palettes().clip_chain_hash(same_clip),
-            inner_hash,
-            "同一条祖先 clip 链必须得到同一个缓存键哈希"
-        );
-    }
-
-    #[test]
-    fn the_cache_transform_scale_accumulates_per_axis_through_the_parent_chain() {
+    fn a_layer_transform_scale_accumulates_per_axis_through_the_parent_chain() {
         let mut store = ChainStore::new();
         let parent = store.extend_chain(
             ChainId::NONE,
@@ -1968,6 +1811,22 @@ mod tests {
             [0.0, 0.0, 1.0, 4.5],
             "设备调色板入口必须逐轴携带 sx/sy"
         );
+    }
+
+    #[test]
+    fn the_chain_layout_matches_the_contract() {
+        assert_eq!(core::mem::size_of::<Chain>(), 32);
+        assert_eq!(core::mem::size_of::<ChainId>(), 8);
+        assert_eq!(core::mem::size_of::<TransformId>(), 8);
+        assert_eq!(core::mem::size_of::<ClipId>(), 8);
+        assert_eq!(core::mem::size_of::<ScrollId>(), 8);
+        assert_eq!(core::mem::size_of::<EffectId>(), 8);
+        assert_eq!(core::mem::size_of::<TransformNode>(), 32);
+        assert_eq!(core::mem::size_of::<ClipNode>(), 44);
+        assert_eq!(core::mem::size_of::<ScrollSlot>(), 24);
+        assert_eq!(core::mem::size_of::<ClipItem>(), 48);
+        assert_eq!(core::mem::size_of::<EffectAlpha>(), 12);
+        assert_eq!(core::mem::size_of::<EffectNode>(), 68);
     }
 
     #[test]

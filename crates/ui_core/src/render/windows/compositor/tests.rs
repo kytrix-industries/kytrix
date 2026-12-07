@@ -128,7 +128,7 @@ fn the_offscreen_submit_leaves_the_render_stats_and_gpu_stage_timings() {
         .submit_buffer(FrameIndex::from_raw(1), buffer, &mut frame, &mut timings)
         .expect("submit");
 
-    let observed = renderer.observed_stats();
+    let observed = renderer.observed_stats;
     assert_eq!(observed, stats, "离屏同步提交必须留下同一帧的 RenderStats");
     assert_eq!(
         observed.frame,
@@ -1574,7 +1574,6 @@ fn the_offscreen_target_alternates_between_full_and_incremental_frames() {
 fn layer_composite_op(alpha: f32) -> LayerOp {
     let bounds = LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0));
     LayerOp {
-        scroll: 0,
         effect: EffectId::new(0, 1),
         base: ChainId::NONE,
         transform: TransformId::NONE,
@@ -1590,7 +1589,6 @@ fn layer_composite_op(alpha: f32) -> LayerOp {
         bounds,
         content_epoch: 0,
         structure_epoch: 0,
-        cache: false,
         content: smallvec::SmallVec::from_vec(vec![crate::render::layer::LayerContent {
             chunk: crate::paint::scene::ChunkId::for_test(0, 1),
             translate: [0.0, 0.0],
@@ -1605,8 +1603,8 @@ fn composite_plan(op: &LayerOp) -> LayerPlan {
         start: 0,
         len: 1,
         bounds: DeviceRect::new(dp(0), dp(0), dp(32), dp(32)),
-        scroll: 0,
         effect: op.effect.index(),
+        scroll: 0,
     }];
     LayerPlan::new(std::slice::from_ref(op), &palette, &ops, &[], 1.0).expect("层图")
 }
@@ -1775,8 +1773,6 @@ fn render_layer_composite(
             op,
             scissor,
             None,
-            &[],
-            &[],
             1.0,
         );
         assert_eq!(draws, 1, "单层必须发一个合成 quad");
@@ -1957,7 +1953,6 @@ fn layered_overlap_scene() -> (ChunkStore, Vec<crate::paint::scene::ChunkId>) {
 fn layer_op_for(chunks: &[crate::paint::scene::ChunkId]) -> LayerOp {
     let bounds = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
     LayerOp {
-        scroll: 0,
         effect: EffectId::new(0, 1),
         base: ChainId::NONE,
         transform: TransformId::NONE,
@@ -1973,7 +1968,6 @@ fn layer_op_for(chunks: &[crate::paint::scene::ChunkId]) -> LayerOp {
         bounds,
         content_epoch: 0,
         structure_epoch: 0,
-        cache: false,
         content: chunks
             .iter()
             .map(|chunk| crate::render::layer::LayerContent {
@@ -2031,6 +2025,10 @@ fn the_layer_pass_draws_content_into_the_target_then_composites_at_half_alpha() 
         "层内容 op 与合成 quad 都必须真的发 draw，实际 {}",
         stats.draw_calls
     );
+    assert!(
+        stats.cache_misses >= 1 && stats.cache_content_draws >= 1,
+        "层 target 首次内容绘制必须计入真实 LayerFrameStats：{stats:?}"
+    );
 }
 
 #[test]
@@ -2087,8 +2085,6 @@ fn a_disabled_layer_pass_leaves_the_main_target_untouched() {
             &op,
             scissor,
             None,
-            &[],
-            &[],
             1.0,
         );
         assert_eq!(draws, 0, "门禁未启用时不得发合成 quad（回退烘焙）");
@@ -2150,7 +2146,6 @@ fn production_layer(
     chunks: &[crate::paint::scene::ChunkId],
 ) -> LayerOp {
     LayerOp {
-        scroll: 0,
         effect,
         base: ChainId::NONE,
         transform: TransformId::NONE,
@@ -2166,7 +2161,6 @@ fn production_layer(
         bounds,
         content_epoch: epoch,
         structure_epoch: 0,
-        cache: false,
         content: chunks
             .iter()
             .map(|chunk| crate::render::layer::LayerContent {
@@ -2653,7 +2647,6 @@ fn nested_layer(
     chunks: &[crate::paint::scene::ChunkId],
 ) -> LayerOp {
     LayerOp {
-        scroll: 0,
         effect,
         base: ChainId::NONE,
         transform: TransformId::NONE,
@@ -2669,7 +2662,6 @@ fn nested_layer(
         bounds,
         content_epoch: 0,
         structure_epoch: 0,
-        cache: false,
         content: chunks
             .iter()
             .map(|chunk| crate::render::layer::LayerContent {

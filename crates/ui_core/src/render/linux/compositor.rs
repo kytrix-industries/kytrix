@@ -666,7 +666,7 @@ impl GpuRenderer {
         }
     }
 
-    #[cfg(any(test, feature = "perf-probe"))]
+    #[cfg(feature = "perf-probe")]
     pub(crate) fn observed_stats(&self) -> RenderStats {
         self.observed_stats
     }
@@ -889,7 +889,7 @@ impl GpuRenderer {
         );
         #[cfg(not(feature = "perf-probe"))]
         let _ = upload;
-        let cache_stats = self.layer_targets.frame_cache_stats();
+        let layer_stats = self.layer_targets.frame_layer_stats();
         Ok((
             RenderStats {
                 draw_calls,
@@ -919,10 +919,10 @@ impl GpuRenderer {
                 #[cfg(feature = "perf-probe")]
                 glyph_quad_bytes_uploaded: upload.glyph_quad_bytes,
                 geometry_uploaded_bytes,
-                cache_hits: cache_stats.hits,
-                cache_misses: cache_stats.misses,
-                cache_content_draws: cache_stats.content_draws,
-                cache_evictions: cache_stats.evictions,
+                cache_hits: layer_stats.hits,
+                cache_misses: layer_stats.misses,
+                cache_content_draws: layer_stats.content_draws,
+                cache_evictions: layer_stats.evictions,
                 #[cfg(feature = "perf-probe")]
                 clip_ops: upload.clips,
                 #[cfg(feature = "perf-probe")]
@@ -2647,11 +2647,7 @@ fn draw_layer_contents(
         let needs_content =
             forced[entry.layer] || layer_targets.needs_content(entry.target, entry.content);
         if !needs_content {
-            if entry.cache.is_some() {
-                layer_targets.note_cache_hit();
-            } else {
-                layer_targets.note_content_reused();
-            }
+            layer_targets.note_content_reused();
             continue;
         }
         let layer = layers.get(entry.layer)?;
@@ -2738,12 +2734,6 @@ fn draw_layer_contents(
             }
             let child_entry = plan.entry(child)?;
             let child_layer = layers.get(child_entry.layer)?;
-            let child_scissor = crate::render::layer::layer_scroll_scissor(
-                payload.scroll_clip(),
-                child_layer.scroll,
-                scissor,
-                view.shift(),
-            )?;
             let sample = layer_targets.sample_set(child_entry.target)?;
             submit_layer_composite(
                 shared,
@@ -2752,8 +2742,8 @@ fn draw_layer_contents(
                 sample,
                 set,
                 root,
-                layer_composite_words(child_layer, palette, payload.scroll(), origin, scale),
-                child_scissor,
+                layer_composite_words(child_layer, palette, origin, scale),
+                scissor,
             );
             bind_main_set(shared, command, pipeline, set);
             draws = draws.saturating_add(1);
@@ -2778,10 +2768,6 @@ fn draw_layer_contents(
         unsafe { shared.raw().cmd_end_render_pass(command) };
         layer_targets.end_content(shared, command, entry.target);
         layer_targets.note_content_drawn(entry.target, entry.content);
-        if entry.cache.is_some() {
-            layer_targets.note_cache_miss();
-            layer_targets.note_cache_content_draw();
-        }
         if let Some(parent) = entry.parent {
             let parent_layer = plan.entry(parent)?.layer;
             forced[parent_layer] = true;
@@ -2800,14 +2786,12 @@ fn draw_root_composite(
     root: RootUniform,
     scissor: [i32; 4],
     palette: Option<&Palettes>,
-    scroll: &[[f32; 2]],
-    scroll_clip: &[[i32; 4]],
     scale: f32,
 ) -> u32 {
     let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer)) else {
         return 0;
     };
-    let bounds = layer_composite_bounds(layer, palette, scroll, scale);
+    let bounds = layer_composite_bounds(layer, palette, scale);
     if bounds[0] >= scissor[2]
         || bounds[1] >= scissor[3]
         || bounds[2] <= scissor[0]
@@ -2815,11 +2799,6 @@ fn draw_root_composite(
     {
         return 0;
     }
-    let Some(narrowed) =
-        crate::render::layer::layer_scroll_scissor(scroll_clip, layer.scroll, scissor, [0, 0])
-    else {
-        return 0;
-    };
     let Some(sample) = layer_targets.sample_set(key) else {
         return 0;
     };
@@ -2830,8 +2809,8 @@ fn draw_root_composite(
         sample,
         set,
         root,
-        layer_composite_words(layer, palette, scroll, [0, 0], scale),
-        narrowed,
+        layer_composite_words(layer, palette, [0, 0], scale),
+        scissor,
     );
     bind_main_set(shared, command, pipeline, set);
     1
@@ -2891,8 +2870,6 @@ fn draw_scene_pass(
                 root,
                 scissor,
                 palette,
-                payload.scroll(),
-                payload.scroll_clip(),
                 scale,
             ));
         }

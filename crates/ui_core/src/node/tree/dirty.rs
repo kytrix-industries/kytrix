@@ -240,31 +240,6 @@ pub(crate) fn invalidate_context(tree: &mut NodeTree, node: NodeId, delta: Logic
     painted
 }
 
-pub(crate) fn mark_screen_baked_subtree(tree: &mut NodeTree, node: NodeId) -> usize {
-    let mut baked: SmallVec<[NodeId; 8]> = SmallVec::new();
-    for candidate in tree.canvas_nodes.iter().copied() {
-        if !baked.contains(&candidate) {
-            baked.push(candidate);
-        }
-    }
-    for nodes in tree.geometry_bindings.values() {
-        for candidate in nodes.iter().copied() {
-            if !baked.contains(&candidate) {
-                baked.push(candidate);
-            }
-        }
-    }
-    let mut touched = 0;
-    for candidate in baked {
-        if (candidate == node || tree.is_ancestor(node, candidate))
-            && tree.touch(candidate, DirtyFlags::PAINT)
-        {
-            touched += 1;
-        }
-    }
-    touched
-}
-
 fn touch_subtree(
     tree: &mut NodeTree,
     node: NodeId,

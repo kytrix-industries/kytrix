@@ -54,10 +54,8 @@ impl WindowResourceReport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LayerPoolReport {
     pub layer_bytes: u64,
-    pub cache_bytes: u64,
     pub total_bytes: u64,
     pub layer_peak_bytes: u64,
-    pub cache_peak_bytes: u64,
     pub total_peak_bytes: u64,
 }
 
@@ -65,23 +63,18 @@ impl LayerPoolReport {
     #[must_use]
     pub const fn within_budget(self) -> bool {
         self.layer_bytes <= LAYER_POOL_LAYER_BUDGET_BYTES
-            && self.cache_bytes <= LAYER_POOL_CACHE_BUDGET_BYTES
-            && self.total_bytes <= LAYER_POOL_LAYER_BUDGET_BYTES + LAYER_POOL_CACHE_BUDGET_BYTES
+            && self.total_bytes <= LAYER_POOL_LAYER_BUDGET_BYTES
     }
 }
 
 pub const LAYER_POOL_LAYER_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
-pub const LAYER_POOL_CACHE_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
-
 impl From<crate::render::layer::PoolMemoryReport> for LayerPoolReport {
     fn from(report: crate::render::layer::PoolMemoryReport) -> Self {
         Self {
             layer_bytes: report.layer_bytes,
-            cache_bytes: report.cache_bytes,
             total_bytes: report.total_bytes,
             layer_peak_bytes: report.layer_peak_bytes,
-            cache_peak_bytes: report.cache_peak_bytes,
             total_peak_bytes: report.total_peak_bytes,
         }
     }

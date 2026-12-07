@@ -118,25 +118,24 @@ impl GeometryRegistry {
         let blit = command
             .blitCommandEncoder()
             .ok_or_else(|| init_error("blitCommandEncoder(geometry)", "returned nil"))?;
-        if plan.vertex_capacity > self.vertex.as_ref().map_or(0, |buffer| buffer.capacity) {
-            if let Err(error) = grow_buffer(
+        if plan.vertex_capacity > self.vertex.as_ref().map_or(0, |buffer| buffer.capacity)
+            && let Err(error) = grow_buffer(
                 device,
                 &blit,
                 &mut self.vertex,
                 plan.vertex_capacity,
                 retired,
-            ) {
-                blit.endEncoding();
-                return Err(error);
-            }
+            )
+        {
+            blit.endEncoding();
+            return Err(error);
         }
-        if plan.index_capacity > self.index.as_ref().map_or(0, |buffer| buffer.capacity) {
-            if let Err(error) =
+        if plan.index_capacity > self.index.as_ref().map_or(0, |buffer| buffer.capacity)
+            && let Err(error) =
                 grow_buffer(device, &blit, &mut self.index, plan.index_capacity, retired)
-            {
-                blit.endEncoding();
-                return Err(error);
-            }
+        {
+            blit.endEncoding();
+            return Err(error);
         }
         let mut uploaded = 0usize;
         if !plan.vertex_uploads.is_empty() || !plan.index_uploads.is_empty() {

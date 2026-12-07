@@ -104,14 +104,13 @@ fn remove_unmounts_subtree() {
 }
 
 #[test]
-fn remove_clears_the_extent_and_baked_screen_bounds_side_tables() {
+fn remove_clears_the_extent_side_tables() {
     let mut tree = NodeTree::new();
     let root = tree.root();
     let node = boxed(&mut tree, root);
     let index = node.index() as usize;
     let rect = LogicalRect::new(px(4.0), px(6.0), px(20.0), px(10.0));
     tree.set_painted_extent(node, crate::paint::extent::PaintedExtent::new(rect));
-    tree.set_baked_screen_bounds(node, rect);
     tree.set_popup_transform(
         node,
         Some(crate::node::tree::PopupTransform {
@@ -131,13 +130,6 @@ fn remove_clears_the_extent_and_baked_screen_bounds_side_tables() {
         Some((0.98, LogicalPoint::new(px(10.0), px(20.0))))
     );
     assert!(tree.painted_extents.get(index).copied().flatten().is_some());
-    assert!(
-        tree.baked_screen_bounds
-            .get(index)
-            .copied()
-            .flatten()
-            .is_some()
-    );
 
     tree.remove(node).expect("卸载成功");
 
@@ -152,14 +144,6 @@ fn remove_clears_the_extent_and_baked_screen_bounds_side_tables() {
     assert!(
         tree.painted_extents.get(index).copied().flatten().is_none(),
         "remove 必须清空 painted_extents"
-    );
-    assert!(
-        tree.baked_screen_bounds
-            .get(index)
-            .copied()
-            .flatten()
-            .is_none(),
-        "remove 必须清空 baked_screen_bounds（与 painted_extents 对称）"
     );
     assert_eq!(
         tree.paint_scales.get(index).copied(),
@@ -183,13 +167,6 @@ fn remove_clears_the_extent_and_baked_screen_bounds_side_tables() {
         "复用槽位不得继承 paint_scales"
     );
     assert!(tree.painted_extents.get(index).copied().flatten().is_none());
-    assert!(
-        tree.baked_screen_bounds
-            .get(index)
-            .copied()
-            .flatten()
-            .is_none()
-    );
 }
 
 #[test]
@@ -322,7 +299,6 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
             .expect("挂载成功");
         let rect = LogicalRect::new(px(round as f32), px(round as f32), px(24.0), px(18.0));
         tree.set_painted_extent(node, PaintedExtent::new(rect));
-        tree.set_baked_screen_bounds(node, rect);
         tree.set_popup_transform(
             node,
             Some(crate::node::tree::PopupTransform {
@@ -377,7 +353,6 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
     let sparse_entries = tree.text_slots.iter().flatten().count()
         + tree.editable_slots.iter().flatten().count()
         + tree.debug_ids.iter().flatten().count()
-        + tree.baked_screen_bounds.iter().flatten().count()
         + tree.painted_extents.iter().flatten().count()
         + tree
             .paint_traits
@@ -432,7 +407,6 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
         ("text_slots", tree.text_slots.capacity()),
         ("editable_slots", tree.editable_slots.capacity()),
         ("debug_ids", tree.debug_ids.capacity()),
-        ("baked_screen_bounds", tree.baked_screen_bounds.capacity()),
         ("painted_extents", tree.painted_extents.capacity()),
         ("paint_traits", tree.paint_traits.capacity()),
         ("a11y_slots", tree.a11y_slots.capacity()),

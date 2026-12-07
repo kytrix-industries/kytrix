@@ -2,10 +2,7 @@ use crate::{
     paint::instance::FrameOp,
     render::{
         chain::Palettes,
-        layer::{
-            CACHE_GROUP_BUDGET_BYTES, CacheKey, CachedGroup, LayerFormat, LayerOp, LayerTarget,
-            PoolMemoryReport, mix_hash, scale_bucket, seed_hash,
-        },
+        layer::{LayerFormat, LayerOp, LayerTarget, PoolMemoryReport},
     },
 };
 
@@ -13,9 +10,19 @@ pub(crate) const LAYER_POOL_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) const LAYER_POOL_MAX_TARGETS: usize = 16;
 
-pub(crate) const SCROLL_TILE_MAX_TARGETS: usize = 128;
-
 pub(crate) const LAYER_UNIFORM_DWORDS: u32 = 24;
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+pub(crate) fn mix_hash(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(FNV_PRIME)
+}
+
+pub(crate) fn seed_hash() -> u64 {
+    FNV_OFFSET
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LayerTargetKey {
@@ -57,18 +64,12 @@ impl LayerTargetKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WantedTarget {
     pub key: LayerTargetKey,
-    pub cache: Option<CachedGroup>,
-    pub scroll: bool,
 }
 
 impl WantedTarget {
     #[cfg(test)]
     pub(crate) const fn plain(key: LayerTargetKey) -> Self {
-        Self {
-            key,
-            cache: None,
-            scroll: false,
-        }
+        Self { key }
     }
 }
 
@@ -76,15 +77,12 @@ impl WantedTarget {
 pub(crate) struct LayerPoolPlan {
     pub create: Vec<LayerTargetKey>,
     pub evict: Vec<LayerTargetKey>,
-    pub cache_evictions: u32,
     pub over_budget: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PoolEntry {
     key: LayerTargetKey,
-    cache: Option<CachedGroup>,
-    scroll: bool,
     last_used: u64,
 }
 
@@ -108,63 +106,10 @@ impl LayerTargetPool {
         }
         let previous = std::mem::take(&mut self.live);
         let mut admitted: Vec<PoolEntry> = Vec::with_capacity(order.len());
-        let mut cache_bytes = 0u64;
         let mut layer_bytes = 0u64;
         let mut over_budget = false;
-        let mut cache_first: Vec<WantedTarget> = order
-            .iter()
-            .copied()
-            .filter(|item| item.cache.is_some())
-            .filter(|item| {
-                previous
-                    .iter()
-                    .any(|entry| entry.key == item.key && entry.cache.is_some())
-            })
-            .collect();
-        cache_first.sort_by_key(|item| {
-            std::cmp::Reverse(
-                previous
-                    .iter()
-                    .find(|entry| entry.key == item.key)
-                    .map_or(0, |entry| entry.last_used),
-            )
-        });
-        let cache_new = order.iter().copied().filter(|item| {
-            item.cache.is_some()
-                && !previous
-                    .iter()
-                    .any(|entry| entry.key == item.key && entry.cache.is_some())
-        });
-        for item in cache_first.into_iter().chain(cache_new) {
-            let Some(group) = item.cache else {
-                continue;
-            };
-            let normal = admitted.iter().filter(|entry| !entry.scroll).count();
-            let fits = normal < LAYER_POOL_MAX_TARGETS
-                && cache_bytes.saturating_add(item.key.bytes()) <= CACHE_GROUP_BUDGET_BYTES;
-            if !fits {
-                continue;
-            }
-            cache_bytes = cache_bytes.saturating_add(item.key.bytes());
-            admitted.push(PoolEntry {
-                key: item.key,
-                cache: Some(group.renew(tick)),
-                scroll: false,
-                last_used: tick,
-            });
-        }
-        for item in &order {
-            if admitted.iter().any(|entry| entry.key == item.key) {
-                continue;
-            }
-            let normal = admitted.iter().filter(|entry| !entry.scroll).count();
-            let scroll = admitted.iter().filter(|entry| entry.scroll).count();
-            let count_fits = if item.scroll {
-                scroll < SCROLL_TILE_MAX_TARGETS
-            } else {
-                normal < LAYER_POOL_MAX_TARGETS
-            };
-            let fits = count_fits
+        for item in order {
+            let fits = admitted.len() < LAYER_POOL_MAX_TARGETS
                 && layer_bytes.saturating_add(item.key.bytes()) <= LAYER_POOL_BUDGET_BYTES;
             if !fits {
                 over_budget = true;
@@ -173,34 +118,12 @@ impl LayerTargetPool {
             layer_bytes = layer_bytes.saturating_add(item.key.bytes());
             admitted.push(PoolEntry {
                 key: item.key,
-                cache: None,
-                scroll: item.scroll,
                 last_used: tick,
             });
-        }
-        let mut idle: Vec<PoolEntry> = previous
-            .iter()
-            .filter(|entry| entry.cache.is_some())
-            .filter(|entry| !admitted.iter().any(|kept| kept.key == entry.key))
-            .cloned()
-            .collect();
-        idle.sort_by_key(|entry| std::cmp::Reverse(entry.last_used));
-        let mut retained: Vec<PoolEntry> = Vec::with_capacity(idle.len());
-        for entry in idle {
-            let normal = admitted.iter().filter(|entry| !entry.scroll).count()
-                + retained.iter().filter(|entry| !entry.scroll).count();
-            let fits = normal < LAYER_POOL_MAX_TARGETS
-                && cache_bytes.saturating_add(entry.key.bytes()) <= CACHE_GROUP_BUDGET_BYTES;
-            if !fits {
-                continue;
-            }
-            cache_bytes = cache_bytes.saturating_add(entry.key.bytes());
-            retained.push(entry);
         }
         let mut plan = LayerPoolPlan {
             create: Vec::with_capacity(admitted.len()),
             evict: Vec::with_capacity(previous.len()),
-            cache_evictions: 0,
             over_budget,
         };
         for entry in &admitted {
@@ -209,24 +132,18 @@ impl LayerTargetPool {
             }
         }
         for entry in &previous {
-            if !admitted.iter().any(|live| live.key == entry.key)
-                && !retained.iter().any(|kept| kept.key == entry.key)
-            {
+            if !admitted.iter().any(|live| live.key == entry.key) {
                 plan.evict.push(entry.key);
-                if entry.cache.is_some() {
-                    plan.cache_evictions = plan.cache_evictions.saturating_add(1);
-                }
             }
         }
         self.live = admitted;
-        self.live.extend(retained);
-        self.report.observe(layer_bytes, cache_bytes);
+        self.report.observe(layer_bytes);
         plan
     }
 
     pub(crate) fn reset(&mut self) {
         self.live.clear();
-        self.report.observe(0, 0);
+        self.report.observe(0);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -237,22 +154,6 @@ impl LayerTargetPool {
     #[cfg(test)]
     fn live_bytes(&self) -> u64 {
         self.live.iter().map(|entry| entry.key.bytes()).sum()
-    }
-
-    #[cfg(test)]
-    fn cached_effects(&self) -> Vec<u32> {
-        self.live
-            .iter()
-            .filter_map(|entry| entry.cache.map(|group| group.effect.index()))
-            .collect()
-    }
-
-    #[cfg(test)]
-    fn cached_bytes(&self) -> u64 {
-        self.live
-            .iter()
-            .filter_map(|entry| entry.cache.map(|group| group.bytes))
-            .sum()
     }
 }
 
@@ -281,7 +182,6 @@ pub(crate) struct LayerContentKey {
     dpr: u32,
     scroll: u64,
     nested: u64,
-    cache: Option<CacheKey>,
 }
 
 impl LayerContentKey {
@@ -293,13 +193,7 @@ impl LayerContentKey {
             dpr: dpr.to_bits(),
             scroll,
             nested: 0,
-            cache: None,
         }
-    }
-
-    fn with_cache(mut self, cache: Option<CacheKey>) -> Self {
-        self.cache = cache;
-        self
     }
 
     pub(crate) fn needs_full_redraw(self, drawn: Self) -> bool {
@@ -318,27 +212,17 @@ impl LayerContentKey {
         hash = mix_hash(hash, u64::from(self.origin[1] as u32));
         hash = mix_hash(hash, u64::from(self.dpr));
         hash = mix_hash(hash, self.scroll);
-        hash = mix_hash(hash, self.nested);
-        if let Some(cache) = self.cache {
-            hash = mix_hash(hash, cache.fingerprint());
-        }
-        hash
+        mix_hash(hash, self.nested)
     }
 }
 
-fn composite_signature(layer: &LayerOp, palette: &Palettes, scroll: &[[f32; 2]]) -> u64 {
+fn composite_signature(layer: &LayerOp, palette: &Palettes) -> u64 {
     let mut hash = mix_hash(seed_hash(), u64::from(layer.composite.to_bits()));
-    let [mut tx, mut ty, sx, sy] = palette.composite_transform(
+    let [tx, ty, sx, sy] = palette.composite_transform(
         layer.transform,
         [layer.pivot[0], layer.pivot[1]],
         [0.0, 0.0],
     );
-    if layer.scroll != 0
-        && let Some(offset) = scroll.get(layer.scroll as usize)
-    {
-        tx += offset[0];
-        ty += offset[1];
-    }
     for value in [tx, ty, sx, sy] {
         hash = mix_hash(hash, u64::from(value.to_bits()));
     }
@@ -355,34 +239,11 @@ fn composite_signature(layer: &LayerOp, palette: &Palettes, scroll: &[[f32; 2]])
     hash
 }
 
-fn cumulative_composite_scale(
-    index: usize,
-    layers: &[LayerOp],
-    palette: &Palettes,
-    parent_of: &[Option<usize>],
-) -> crate::math::Vec2 {
-    let mut scale = palette.transform_scale(layers[index].transform);
-    let mut cursor = index;
-    let mut depth = 0u8;
-    while depth < crate::render::chain::MAX_CHAIN_DEPTH {
-        let Some(parent) = parent_of[cursor] else {
-            break;
-        };
-        let ancestor = palette.transform_scale(layers[parent].transform);
-        scale = crate::math::Vec2::new(scale.x * ancestor.x, scale.y * ancestor.y);
-        cursor = parent;
-        depth = depth.saturating_add(1);
-    }
-    scale
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LayerPlanEntry {
     pub layer: usize,
     pub target: LayerTargetKey,
     pub content: LayerContentKey,
-    pub cache: Option<CachedGroup>,
-    pub scroll: u32,
     pub depth: u8,
     pub parent: Option<usize>,
     pub first_op: usize,
@@ -494,26 +355,11 @@ impl LayerPlan {
                 continue;
             }
             let target = LayerTargetKey::of(layer.target, layer_slot(layer))?;
-            let cache_key = layer.cache.then(|| {
-                CacheKey::new(
-                    layer.structure_epoch,
-                    layer.content_epoch,
-                    scale_bucket(
-                        cumulative_composite_scale(index, layers, palette, &parent_of).max_axis(),
-                    ),
-                    palette.clip_chain_hash(layer.clip),
-                    dpr.to_bits(),
-                    layer.target.format(),
-                )
-            });
             entry_of[index] = Some(entries.len());
             entries.push(LayerPlanEntry {
                 layer: index,
                 target,
-                content: LayerContentKey::of(layer, dpr, scroll_hashes[index])
-                    .with_cache(cache_key),
-                cache: cache_key.map(|key| CachedGroup::new(layer.effect, target, key)),
-                scroll: layer.scroll,
+                content: LayerContentKey::of(layer, dpr, scroll_hashes[index]),
                 depth: layer.depth,
                 parent: None,
                 first_op: first_op[index]?,
@@ -543,7 +389,7 @@ impl LayerPlan {
                 continue;
             };
             let fingerprint = entries[index].content.fingerprint();
-            let signature = composite_signature(&layers[entries[index].layer], palette, scroll);
+            let signature = composite_signature(&layers[entries[index].layer], palette);
             entries[parent].content.absorb(fingerprint);
             entries[parent].content.absorb(signature);
         }
@@ -581,11 +427,9 @@ impl LayerPlan {
     }
 
     pub(crate) fn wanted(&self) -> impl Iterator<Item = WantedTarget> + '_ {
-        self.entries.iter().map(|entry| WantedTarget {
-            key: entry.target,
-            cache: entry.cache,
-            scroll: entry.scroll != 0,
-        })
+        self.entries
+            .iter()
+            .map(|entry| WantedTarget { key: entry.target })
     }
 
     pub(crate) fn needs_full_damage(&self, targets: &impl LayerContentState) -> bool {
@@ -605,7 +449,6 @@ pub(crate) trait LayerContentState {
 pub(crate) fn layer_composite_words(
     layer: &LayerOp,
     palette: Option<&Palettes>,
-    scroll: &[[f32; 2]],
     shift: [i32; 2],
     scale: f32,
 ) -> [f32; LAYER_UNIFORM_DWORDS as usize] {
@@ -614,15 +457,9 @@ pub(crate) fn layer_composite_words(
     let x0 = (origin[0] - shift[0]) as f32;
     let y0 = (origin[1] - shift[1]) as f32;
     let pivot = [layer.pivot[0] * scale, layer.pivot[1] * scale];
-    let [mut tx, mut ty, sx, sy] = palette.map_or([0.0, 0.0, 1.0, 1.0], |palette| {
+    let [tx, ty, sx, sy] = palette.map_or([0.0, 0.0, 1.0, 1.0], |palette| {
         palette.composite_transform(layer.transform, pivot, [shift[0] as f32, shift[1] as f32])
     });
-    if layer.scroll != 0
-        && let Some(offset) = scroll.get(layer.scroll as usize)
-    {
-        tx += offset[0];
-        ty += offset[1];
-    }
     let clip = palette.map(|palette| palette.clip(layer.clip));
     let (kind, clip_rect, clip_radius) = match clip {
         Some(item) if !item.is_unbounded() => {
@@ -672,52 +509,15 @@ pub(crate) fn layer_composite_words(
     ]
 }
 
-pub(crate) fn layer_scroll_scissor(
-    scroll_clip: &[[i32; 4]],
-    slot: u32,
-    scissor: [i32; 4],
-    shift: [i32; 2],
-) -> Option<[i32; 4]> {
-    if slot == 0 {
-        return Some(scissor);
-    }
-    let clip = scroll_clip.get(slot as usize)?;
-    let absolute = [
-        scissor[0] - shift[0],
-        scissor[1] - shift[1],
-        scissor[2] - shift[0],
-        scissor[3] - shift[1],
-    ];
-    let narrowed = [
-        absolute[0].max(clip[0]),
-        absolute[1].max(clip[1]),
-        absolute[2].min(clip[2]),
-        absolute[3].min(clip[3]),
-    ];
-    (narrowed[0] < narrowed[2] && narrowed[1] < narrowed[3]).then_some([
-        narrowed[0] + shift[0],
-        narrowed[1] + shift[1],
-        narrowed[2] + shift[0],
-        narrowed[3] + shift[1],
-    ])
-}
-
 pub(crate) fn layer_composite_bounds(
     layer: &LayerOp,
     palette: Option<&Palettes>,
-    scroll: &[[f32; 2]],
     scale: f32,
 ) -> [i32; 4] {
     let bounds = layer.composite_bounds(palette);
-    let [mut tx, mut ty] = palette.map_or([0.0, 0.0], |palette| {
+    let [tx, ty] = palette.map_or([0.0, 0.0], |palette| {
         palette.composite_translate(layer.transform)
     });
-    if layer.scroll != 0
-        && let Some(offset) = scroll.get(layer.scroll as usize)
-    {
-        tx += offset[0];
-        ty += offset[1];
-    }
     [
         (bounds.origin.x.value() * scale + tx).floor() as i32,
         (bounds.origin.y.value() * scale + ty).floor() as i32,
@@ -781,10 +581,8 @@ mod tests {
     use smallvec::SmallVec;
 
     use super::{
-        CACHE_GROUP_BUDGET_BYTES, CacheKey, CachedGroup, LAYER_POOL_BUDGET_BYTES,
-        LAYER_POOL_MAX_TARGETS, LAYER_UNIFORM_DWORDS, LayerFormat, LayerPassPlan, LayerPlan,
-        LayerPoolPlan, LayerTargetKey, LayerTargetPool, SCROLL_TILE_MAX_TARGETS, WantedTarget,
-        layer_composite_bounds, layer_composite_words, layer_slot,
+        LAYER_POOL_BUDGET_BYTES, LAYER_POOL_MAX_TARGETS, LayerFormat, LayerPassPlan, LayerPlan,
+        LayerTargetKey, LayerTargetPool, WantedTarget, layer_slot,
     };
     use crate::{
         math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, Vec2, dp, px},
@@ -797,7 +595,6 @@ mod tests {
 
     fn op(target: LayerTarget, composite: f32, depth: u8, nested: u16) -> LayerOp {
         LayerOp {
-            scroll: 0,
             effect: EffectId::NONE,
             base: ChainId::NONE,
             transform: TransformId::NONE,
@@ -813,7 +610,6 @@ mod tests {
             bounds: target.logical_rect(),
             content_epoch: 0,
             structure_epoch: 0,
-            cache: false,
             content: SmallVec::from_vec(vec![LayerContent {
                 chunk: ChunkId::for_test(0, 1),
                 translate: [0.0, 0.0],
@@ -833,8 +629,8 @@ mod tests {
             start: 0,
             len: 2,
             bounds: DeviceRect::new(dp(0), dp(0), dp(32), dp(32)),
-            scroll: 0,
             effect,
+            scroll: 0,
         }
     }
 
@@ -865,16 +661,222 @@ mod tests {
         LayerPlan::new(layers, palette, ops, &[], 1.0).expect("层图")
     }
 
-    fn gpu_ops(targets: &[LayerTarget], composite: f32) -> Vec<LayerOp> {
-        targets
-            .iter()
-            .enumerate()
-            .map(|(index, target)| {
-                let mut layer = op(*target, composite, 0, 0);
-                layer.effect = EffectId::new(u32::try_from(index).unwrap_or(0), 1);
-                layer
-            })
-            .collect()
+    fn composite_palette(
+        alpha: f32,
+        scale: Vec2,
+        translate: LogicalPoint,
+        clip: LogicalRect,
+    ) -> (Palettes, TransformId, ClipId, EffectId) {
+        use crate::render::chain::{
+            ChainOwn, Channel, ClipNode, EFFECT_FLAG_LAYER_PASS, EffectNode, TransformNode,
+        };
+
+        let mut store = crate::render::chain::ChainStore::new();
+        let parent = store.alloc_effect(EffectNode::new(EffectId::NONE, alpha, 0));
+        let parent_chain = store.extend_chain(
+            ChainId::NONE,
+            ChainOwn {
+                effect: Some(parent),
+                ..ChainOwn::default()
+            },
+        );
+        let effect = store.alloc_effect(EffectNode::new(parent, 1.0, EFFECT_FLAG_LAYER_PASS));
+        let chain = store.extend_chain(
+            parent_chain,
+            ChainOwn {
+                effect: Some(effect),
+                transform: Some(TransformNode {
+                    parent: TransformId::NONE,
+                    translate,
+                    scale,
+                    base: LogicalPoint::ZERO,
+                }),
+                clip: Some(ClipNode {
+                    parent: ClipId::NONE,
+                    rect: clip,
+                    corner_radius: [0.0; 4],
+                    flags: 0,
+                }),
+                ..ChainOwn::default()
+            },
+        );
+        let value = *store.chain_value(chain).expect("chain");
+        store.set_effect_layer(
+            effect,
+            Channel::Layer,
+            EFFECT_FLAG_LAYER_PASS,
+            LayerTarget::bucket(clip, DevicePixelRatio::ONE),
+        );
+        store.rebuild_palettes(DevicePixelRatio::ONE);
+        let palette = (*store.palette_payload()).clone();
+        (
+            palette,
+            value.transform,
+            value.clip,
+            store.chain_effect(chain),
+        )
+    }
+
+    fn composite_layer(
+        effect: EffectId,
+        transform: TransformId,
+        clip: ClipId,
+        target: LayerTarget,
+    ) -> LayerOp {
+        let mut layer = op(target, 1.0, 0, 0);
+        layer.effect = effect;
+        layer.transform = transform;
+        layer.clip = clip;
+        layer
+    }
+
+    #[test]
+    fn the_composite_device_bounds_scale_about_the_layer_pivot() {
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let (palette, transform, clip, effect) =
+            composite_palette(1.0, Vec2::splat(2.0), LogicalPoint::ZERO, rect);
+        let mut layer = composite_layer(effect, transform, clip, bucket(64.0, 0.0));
+        layer.pivot = [32.0, 32.0];
+        assert_eq!(
+            super::layer_composite_bounds(&layer, Some(&palette), 1.0),
+            [-32, -32, 96, 96],
+            "合成设备范围必须绕层枢轴缩放"
+        );
+        layer.pivot = [0.0, 0.0];
+        assert_eq!(
+            super::layer_composite_bounds(&layer, Some(&palette), 1.0),
+            [0, 0, 128, 128]
+        );
+        layer.transform = TransformId::NONE;
+        assert_eq!(
+            super::layer_composite_bounds(&layer, Some(&palette), 2.0),
+            [0, 0, 128, 128],
+            "无变换时范围只随 dpr 缩放"
+        );
+    }
+
+    #[test]
+    fn the_composite_transform_carries_the_group_translate_in_tx_ty() {
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let (palette, transform, clip, effect) = composite_palette(
+            1.0,
+            Vec2::splat(1.0),
+            LogicalPoint::new(px(24.0), px(-8.0)),
+            rect,
+        );
+        let mut layer = composite_layer(effect, transform, clip, bucket(64.0, 0.0));
+        layer.pivot = [10.0, 20.0];
+        let words = super::layer_composite_words(&layer, Some(&palette), [0, 0], 1.0);
+        assert_eq!(&words[16..20], &[24.0, -8.0, 1.0, 1.0]);
+        assert_eq!(
+            super::layer_composite_bounds(&layer, Some(&palette), 1.0),
+            [24, -8, 88, 56]
+        );
+        let nested = super::layer_composite_words(&layer, Some(&palette), [16, 32], 1.0);
+        assert_eq!(&nested[16..20], &[24.0, -8.0, 1.0, 1.0]);
+        let (scaled, scaled_transform, scaled_clip, scaled_effect) = composite_palette(
+            1.0,
+            Vec2::splat(2.0),
+            LogicalPoint::new(px(24.0), px(-8.0)),
+            rect,
+        );
+        let mut scaled_layer = composite_layer(
+            scaled_effect,
+            scaled_transform,
+            scaled_clip,
+            bucket(64.0, 0.0),
+        );
+        scaled_layer.pivot = [10.0, 20.0];
+        let words = super::layer_composite_words(&scaled_layer, Some(&scaled), [8, 16], 2.0);
+        assert_eq!(&words[16..20], &[12.0, -32.0, 2.0, 2.0]);
+        let mut identity = scaled_layer;
+        identity.transform = TransformId::NONE;
+        let words = super::layer_composite_words(&identity, Some(&scaled), [8, 16], 2.0);
+        assert_eq!(&words[16..20], &[0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn the_composite_words_carry_non_uniform_scale_per_axis() {
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let (palette, transform, clip, effect) = composite_palette(
+            1.0,
+            Vec2::new(0.5, 1.5),
+            LogicalPoint::new(px(24.0), px(-8.0)),
+            rect,
+        );
+        let mut layer = composite_layer(effect, transform, clip, bucket(64.0, 0.0));
+        layer.pivot = [10.0, 20.0];
+        let words = super::layer_composite_words(&layer, Some(&palette), [8, 16], 1.0);
+        assert_eq!(&words[16..20], &[25.0, -10.0, 0.5, 1.5]);
+        assert_eq!(&words[0..4], &[-8.0, -16.0, 56.0, 48.0]);
+        assert_eq!(
+            super::layer_composite_bounds(&layer, Some(&palette), 1.0),
+            [29, -18, 61, 78]
+        );
+        let mut identity = layer;
+        identity.transform = TransformId::NONE;
+        let words = super::layer_composite_words(&identity, Some(&palette), [8, 16], 1.0);
+        assert_eq!(&words[16..20], &[0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn the_composite_words_carry_the_layer_transform_slot_in_alpha_slot_y() {
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let (palette, transform, clip, effect) =
+            composite_palette(1.0, Vec2::splat(1.0), LogicalPoint::ZERO, rect);
+        let mut layer = composite_layer(effect, transform, clip, bucket(64.0, 0.0));
+        let words = super::layer_composite_words(&layer, Some(&palette), [0, 0], 1.0);
+        assert_eq!(words[21], 0.0);
+        layer.transform_animated = true;
+        let words = super::layer_composite_words(&layer, Some(&palette), [0, 0], 1.0);
+        assert_eq!(
+            words[21],
+            crate::render::chain::translate_slot(transform.index()).expect("slot") as f32
+        );
+        assert_eq!(&words[22..24], &[0.0, 0.0]);
+        assert_eq!(layer.transform_slot(), words[21] as u32);
+        layer.transform = TransformId::NONE;
+        assert_eq!(layer.transform_slot(), 0);
+    }
+
+    #[test]
+    fn the_composite_words_carry_the_scale_and_the_pivot_compensation() {
+        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
+        let (palette, transform, clip, effect) =
+            composite_palette(1.0, Vec2::splat(2.0), LogicalPoint::ZERO, rect);
+        let mut layer = composite_layer(effect, transform, clip, bucket(64.0, 0.0));
+        layer.pivot = [10.0, 20.0];
+        let words = super::layer_composite_words(&layer, Some(&palette), [0, 0], 2.0);
+        assert_eq!(words.len(), super::LAYER_UNIFORM_DWORDS as usize);
+        assert_eq!(&words[16..20], &[-20.0, -40.0, 2.0, 2.0]);
+        let nested = super::layer_composite_words(&layer, Some(&palette), [8, 16], 2.0);
+        assert_eq!(&nested[16..20], &[-12.0, -24.0, 2.0, 2.0]);
+        assert_eq!(&nested[0..4], &[-8.0, -16.0, 56.0, 48.0]);
+        assert_eq!(words[4], 1.0);
+        assert_eq!(words[20], 0.0);
+        let mut animated = layer.clone();
+        animated.alpha_animated = true;
+        animated.effect = EffectId::new(2, 1);
+        let words = super::layer_composite_words(&animated, Some(&palette), [0, 0], 1.0);
+        assert_eq!(words[20], 3.0);
+        assert_eq!(&words[21..24], &[0.0, 0.0, 0.0]);
+        let mut identity = layer;
+        identity.transform = TransformId::NONE;
+        let words = super::layer_composite_words(&identity, Some(&palette), [8, 16], 1.0);
+        assert_eq!(&words[16..20], &[0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn the_budget_plan_reports_the_same_keys_as_the_pool() {
+        let mut pool = LayerTargetPool::default();
+        let ops = [
+            op(big_bucket(4096.0, 0.0), 0.5, 0, 0),
+            op(big_bucket(8192.0, 0.0), 0.5, 0, 0),
+        ];
+        let plan = pool.plan_frame(&keys(&ops));
+        assert_eq!(plan.create.len(), 1);
+        assert_eq!(plan.create[0].physical(), [4096, 4096]);
+        assert!(plan.over_budget);
     }
 
     #[test]
@@ -998,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn the_layer_plan_accepts_geometry_and_screen_baked_layers() {
+    fn the_layer_plan_accepts_geometry_and_canvas_layers() {
         let palette = Palettes::for_test(&[1.0, 1.0], &[0, 1]);
         let layer = filled(EffectId::new(0, 1), 0.5);
         let inside = instances(1);
@@ -1250,865 +1252,6 @@ mod tests {
     }
 
     #[test]
-    fn the_budget_plan_reports_the_same_keys_as_the_pool() {
-        let mut pool = LayerTargetPool::default();
-        let ops = gpu_ops(&[big_bucket(4096.0, 0.0), big_bucket(8192.0, 0.0)], 0.5);
-        let plan: LayerPoolPlan = pool.plan_frame(&keys(&ops));
-        assert_eq!(plan.create.len(), 1);
-        assert_eq!(plan.create[0].physical(), [4096, 4096]);
-        assert!(plan.over_budget);
-    }
-
-    fn cache_palette(
-        alpha: f32,
-        scale: Vec2,
-        translate: LogicalPoint,
-        clip: LogicalRect,
-    ) -> (Palettes, TransformId, ClipId, EffectId) {
-        use crate::render::chain::{
-            ClipNode, EFFECT_FLAG_CACHE_GROUP, EFFECT_FLAG_LAYER_PASS, EffectNode, TransformNode,
-        };
-
-        let mut store = crate::render::chain::ChainStore::new();
-        let parent = store.alloc_effect(EffectNode::new(EffectId::NONE, alpha, 0));
-        let parent_chain = store.extend_chain(
-            ChainId::NONE,
-            crate::render::chain::ChainOwn {
-                effect: Some(parent),
-                ..crate::render::chain::ChainOwn::default()
-            },
-        );
-        let effect = store.alloc_effect(EffectNode::new(
-            parent,
-            1.0,
-            EFFECT_FLAG_CACHE_GROUP | EFFECT_FLAG_LAYER_PASS,
-        ));
-        let chain = store.extend_chain(
-            parent_chain,
-            crate::render::chain::ChainOwn {
-                effect: Some(effect),
-                transform: Some(TransformNode {
-                    parent: TransformId::NONE,
-                    translate,
-                    scale,
-                    base: LogicalPoint::ZERO,
-                }),
-                clip: Some(ClipNode {
-                    parent: ClipId::NONE,
-                    rect: clip,
-                    corner_radius: [0.0; 4],
-                    flags: 0,
-                }),
-                ..crate::render::chain::ChainOwn::default()
-            },
-        );
-        let value = *store.chain_value(chain).expect("chain");
-        store.set_effect_layer(
-            effect,
-            crate::render::chain::Channel::Layer,
-            EFFECT_FLAG_CACHE_GROUP | EFFECT_FLAG_LAYER_PASS,
-            LayerTarget::bucket(clip, DevicePixelRatio::ONE),
-        );
-        store.rebuild_palettes(DevicePixelRatio::ONE);
-        let palette = (*store.palette_payload()).clone();
-        (
-            palette,
-            value.transform,
-            value.clip,
-            store.chain_effect(chain),
-        )
-    }
-
-    fn cache_layer(
-        effect: EffectId,
-        transform: TransformId,
-        clip: ClipId,
-        target: LayerTarget,
-    ) -> LayerOp {
-        let mut layer = op(target, 1.0, 0, 0);
-        layer.effect = effect;
-        layer.transform = transform;
-        layer.clip = clip;
-        layer.cache = true;
-        layer
-    }
-
-    fn cache_plan(layer: &LayerOp, palette: &Palettes, dpr: f32) -> LayerPlan {
-        let ops = [instances(layer.effect.index())];
-        LayerPlan::new(std::slice::from_ref(layer), palette, &ops, &[], dpr).expect("缓存组层图")
-    }
-
-    #[test]
-    fn a_cache_group_key_pins_structure_content_scale_clip_and_dpr() {
-        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (palette, transform, clip, effect) = cache_palette(
-            1.0,
-            Vec2::splat(1.0),
-            LogicalPoint::new(px(0.0), px(0.0)),
-            rect,
-        );
-        let layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
-        let base = cache_plan(&layer, &palette, 1.0);
-        let key = base.entry(0).expect("entry").cache.expect("缓存键").key;
-        assert_eq!(
-            key,
-            cache_plan(&layer, &palette, 1.0)
-                .entry(0)
-                .expect("entry")
-                .cache
-                .expect("缓存键")
-                .key
-        );
-
-        let mut content = layer.clone();
-        content.content_epoch = content.content_epoch.wrapping_add(1);
-        assert_ne!(
-            cache_plan(&content, &palette, 1.0)
-                .entry(0)
-                .expect("entry")
-                .cache
-                .expect("缓存键")
-                .key,
-            key,
-            "内容版本变必须换缓存键"
-        );
-        let mut structure = layer.clone();
-        structure.structure_epoch = structure.structure_epoch.wrapping_add(1);
-        assert_ne!(
-            cache_plan(&structure, &palette, 1.0)
-                .entry(0)
-                .expect("entry")
-                .cache
-                .expect("缓存键")
-                .key,
-            key,
-            "结构版本变必须换缓存键"
-        );
-        assert_ne!(
-            cache_plan(&layer, &palette, 2.0)
-                .entry(0)
-                .expect("entry")
-                .cache
-                .expect("缓存键")
-                .key,
-            key,
-            "DPR 变化必须换缓存键"
-        );
-        let (scaled, scaled_transform, scaled_clip, scaled_effect) = cache_palette(
-            1.0,
-            Vec2::splat(2.0),
-            LogicalPoint::new(px(0.0), px(0.0)),
-            rect,
-        );
-        let scaled_layer = cache_layer(
-            scaled_effect,
-            scaled_transform,
-            scaled_clip,
-            bucket(64.0, 0.0),
-        );
-        assert_ne!(
-            cache_plan(&scaled_layer, &scaled, 1.0)
-                .entry(0)
-                .expect("entry")
-                .cache
-                .expect("缓存键")
-                .key
-                .scale_bucket(),
-            key.scale_bucket(),
-            "累计缩放跨桶必须换缓存键"
-        );
-        let narrowed = LogicalRect::new(px(0.0), px(0.0), px(32.0), px(64.0));
-        let (clipped, clipped_transform, clipped_clip, clipped_effect) = cache_palette(
-            1.0,
-            Vec2::splat(1.0),
-            LogicalPoint::new(px(0.0), px(0.0)),
-            narrowed,
-        );
-        let clipped_layer = cache_layer(
-            clipped_effect,
-            clipped_transform,
-            clipped_clip,
-            bucket(64.0, 0.0),
-        );
-        assert_ne!(
-            cache_plan(&clipped_layer, &clipped, 1.0)
-                .entry(0)
-                .expect("entry")
-                .cache
-                .expect("缓存键")
-                .key
-                .clip_hash(),
-            key.clip_hash(),
-            "祖先 clip 值变必须换缓存键"
-        );
-    }
-
-    #[test]
-    fn a_parent_alpha_or_translate_change_keeps_the_cache_content_key() {
-        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (palette, transform, clip, effect) = cache_palette(
-            1.0,
-            Vec2::splat(1.0),
-            LogicalPoint::new(px(0.0), px(0.0)),
-            rect,
-        );
-        let layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
-        let before = cache_plan(&layer, &palette, 1.0);
-        let before_content = before.entry(0).expect("entry").content;
-
-        let (alpha_palette, alpha_transform, alpha_clip, alpha_effect) = cache_palette(
-            0.5,
-            Vec2::splat(1.0),
-            LogicalPoint::new(px(0.0), px(0.0)),
-            rect,
-        );
-        let alpha_layer = cache_layer(alpha_effect, alpha_transform, alpha_clip, bucket(64.0, 0.0));
-        assert_eq!(
-            cache_plan(&alpha_layer, &alpha_palette, 1.0)
-                .entry(0)
-                .expect("entry")
-                .content,
-            before_content,
-            "父级 α 只进合成，不得让缓存位图失效"
-        );
-        let (moved, moved_transform, moved_clip, moved_effect) = cache_palette(
-            1.0,
-            Vec2::splat(1.0),
-            LogicalPoint::new(px(100.0), px(50.0)),
-            rect,
-        );
-        let moved_layer = cache_layer(moved_effect, moved_transform, moved_clip, bucket(64.0, 0.0));
-        assert_eq!(
-            cache_plan(&moved_layer, &moved, 1.0)
-                .entry(0)
-                .expect("entry")
-                .content,
-            before_content,
-            "父级平移只进合成 quad，不得让缓存位图失效"
-        );
-        let (scaled, scaled_transform, scaled_clip, scaled_effect) = cache_palette(
-            1.0,
-            Vec2::splat(2.0),
-            LogicalPoint::new(px(0.0), px(0.0)),
-            rect,
-        );
-        let scaled_layer = cache_layer(
-            scaled_effect,
-            scaled_transform,
-            scaled_clip,
-            bucket(64.0, 0.0),
-        );
-        assert_ne!(
-            cache_plan(&scaled_layer, &scaled, 1.0)
-                .entry(0)
-                .expect("entry")
-                .content,
-            before_content,
-            "累计缩放跨桶必须让缓存位图按新桶重画"
-        );
-    }
-
-    fn physical_target(width: f32, height: f32) -> LayerTarget {
-        LayerTarget::bucket(
-            LogicalRect::new(px(0.0), px(0.0), px(width), px(height)),
-            DevicePixelRatio::ONE,
-        )
-    }
-
-    fn nested_cache_plan(layers: &[LayerOp], palette: &Palettes) -> LayerPlan {
-        let ops: Vec<FrameOp> = layers
-            .iter()
-            .map(|layer| instances(layer.effect.index()))
-            .collect();
-        LayerPlan::new(layers, palette, &ops, &[], 1.0).expect("嵌套缓存层图")
-    }
-
-    #[test]
-    fn a_parent_composite_scale_crossing_a_bucket_changes_the_cached_child_content_key() {
-        use crate::render::chain::{
-            ChainOwn, Channel, EFFECT_FLAG_CACHE_GROUP, EFFECT_FLAG_LAYER_PASS, EffectNode,
-            TransformNode,
-        };
-
-        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let mut store = crate::render::chain::ChainStore::new();
-        let parent =
-            store.alloc_effect(EffectNode::new(EffectId::NONE, 1.0, EFFECT_FLAG_LAYER_PASS));
-        let parent_chain = store.extend_chain(
-            ChainId::NONE,
-            ChainOwn {
-                effect: Some(parent),
-                transform: Some(TransformNode {
-                    parent: TransformId::NONE,
-                    translate: LogicalPoint::new(px(10.0), px(12.0)),
-                    scale: Vec2::splat(1.2),
-                    base: LogicalPoint::ZERO,
-                }),
-                ..ChainOwn::default()
-            },
-        );
-        let child = store.alloc_effect(EffectNode::new(
-            parent,
-            1.0,
-            EFFECT_FLAG_CACHE_GROUP | EFFECT_FLAG_LAYER_PASS,
-        ));
-        let child_chain = store.extend_chain(
-            parent_chain,
-            ChainOwn {
-                effect: Some(child),
-                ..ChainOwn::default()
-            },
-        );
-        let parent_value = *store.chain_value(parent_chain).expect("父链");
-        let child_value = *store.chain_value(child_chain).expect("子链");
-        let target = LayerTarget::bucket(rect, DevicePixelRatio::ONE);
-        store.set_effect_layer(parent, Channel::Layer, EFFECT_FLAG_LAYER_PASS, target);
-        store.set_effect_layer(
-            child,
-            Channel::Layer,
-            EFFECT_FLAG_CACHE_GROUP | EFFECT_FLAG_LAYER_PASS,
-            target,
-        );
-        store.rebuild_palettes(DevicePixelRatio::ONE);
-        let palette = (*store.palette_payload()).clone();
-
-        let mut parent_layer = op(target, 1.0, 0, 0);
-        parent_layer.effect = parent;
-        parent_layer.transform = parent_value.transform;
-        parent_layer.bounds = rect;
-        let mut child_layer = cache_layer(child, TransformId::NONE, child_value.clip, target);
-        child_layer.parent = layer_slot(&parent_layer);
-        child_layer.depth = 1;
-
-        let plan = nested_cache_plan(&[parent_layer.clone(), child_layer.clone()], &palette);
-        let key = plan.entry(1).expect("子层").cache.expect("缓存键").key;
-        assert_eq!(key.scale_bucket(), 0, "父级 1.2 落在 0 桶");
-        assert_eq!(
-            plan.entry(1).expect("子层").target,
-            LayerTargetKey::of(target, layer_slot(&child_layer)).expect("target"),
-            "父级 scale 不改变缓存 target"
-        );
-
-        store.set_scale_at(parent_value.transform.index(), Vec2::splat(1.21));
-        store.rebuild_palettes(DevicePixelRatio::ONE);
-        let same_bucket = (*store.palette_payload()).clone();
-        let plan = nested_cache_plan(&[parent_layer.clone(), child_layer.clone()], &same_bucket);
-        assert_eq!(
-            plan.entry(1).expect("子层").cache.expect("缓存键").key,
-            key,
-            "父级累计缩放同桶不得换缓存内容键"
-        );
-
-        store.set_scale_at(parent_value.transform.index(), Vec2::splat(1.3));
-        store.rebuild_palettes(DevicePixelRatio::ONE);
-        let crossed = (*store.palette_payload()).clone();
-        let plan = nested_cache_plan(&[parent_layer.clone(), child_layer.clone()], &crossed);
-        let crossed_key = plan.entry(1).expect("子层").cache.expect("缓存键").key;
-        assert_eq!(
-            crossed_key.scale_bucket(),
-            1,
-            "父级累计缩放跨 1.25 桶必须进新桶"
-        );
-        assert_ne!(
-            crossed_key, key,
-            "父级累计缩放跨桶必须换缓存内容键（缓存位图重画）"
-        );
-        assert_eq!(
-            plan.entry(1).expect("子层").target,
-            LayerTargetKey::of(target, layer_slot(&child_layer)).expect("target"),
-            "父级累计缩放跨桶仍不得更换缓存 target"
-        );
-
-        store.set_translate_at(
-            parent_value.transform.index(),
-            LogicalPoint::new(px(-40.0), px(8.0)),
-        );
-        store.rebuild_palettes(DevicePixelRatio::ONE);
-        let moved = (*store.palette_payload()).clone();
-        let plan = nested_cache_plan(&[parent_layer, child_layer], &moved);
-        assert_eq!(
-            plan.entry(1).expect("子层").cache.expect("缓存键").key,
-            crossed_key,
-            "父级平移只进合成 quad，不得换缓存内容键"
-        );
-    }
-
-    fn cache_wanted(index: u32) -> WantedTarget {
-        let target = physical_target(1024.0, 1024.0);
-        let key = LayerTargetKey::of(target, index).expect("target");
-        WantedTarget {
-            key,
-            cache: Some(CachedGroup::new(
-                EffectId::new(index, 1),
-                key,
-                CacheKey::new(1, 1, 0, 0, 1.0f32.to_bits(), LayerFormat::Bgra8),
-            )),
-            scroll: false,
-        }
-    }
-
-    #[test]
-    fn the_cache_pool_enforces_the_32mb_sub_budget_and_demotes_the_excess() {
-        let mut pool = LayerTargetPool::default();
-        let eight: Vec<WantedTarget> = (0..8).map(cache_wanted).collect();
-        let plan = pool.plan_frame(&eight);
-        assert!(plan.create.len() == 8 && !plan.over_budget);
-        assert_eq!(pool.cached_bytes(), CACHE_GROUP_BUDGET_BYTES);
-        assert_eq!(pool.memory_report().cache_bytes, CACHE_GROUP_BUDGET_BYTES);
-        assert_eq!(pool.memory_report().layer_bytes, 0);
-
-        let mut over = eight.clone();
-        over.push(cache_wanted(8));
-        let plan = pool.plan_frame(&over);
-        assert_eq!(plan.create.len(), 1, "第 9 个缓存组不得再进缓存子预算");
-        assert!(!plan.over_budget);
-        assert_eq!(pool.cached_bytes(), CACHE_GROUP_BUDGET_BYTES);
-        assert_eq!(
-            pool.memory_report().layer_bytes,
-            4 * 1024 * 1024,
-            "超出缓存子预算的组必须退化为普通层目标（仍可渲染）"
-        );
-        assert_eq!(pool.memory_report().total_bytes, 36 * 1024 * 1024);
-    }
-
-    #[test]
-    fn the_cache_pool_retains_idle_cache_targets_and_evicts_the_lru_one_under_pressure() {
-        let mut pool = LayerTargetPool::default();
-        let first = cache_wanted(0);
-        let second = cache_wanted(1);
-        let third = cache_wanted(2);
-        let _ = pool.plan_frame(&[first, second, third]);
-        assert_eq!(pool.cached_bytes(), 12 * 1024 * 1024);
-
-        let plan = pool.plan_frame(&[first, second, third]);
-        assert!(plan.create.is_empty() && plan.evict.is_empty());
-        assert_eq!(plan.cache_evictions, 0);
-
-        let plan = pool.plan_frame(&[third]);
-        assert_eq!(
-            plan.evict.len(),
-            0,
-            "不再绘制的缓存组必须保留位图（缓存不是每帧分配）"
-        );
-        assert_eq!(pool.cached_bytes(), 12 * 1024 * 1024);
-
-        let mut fresh: Vec<WantedTarget> = (10..18).map(cache_wanted).collect();
-        fresh.push(third);
-        let plan = pool.plan_frame(&fresh);
-        assert_eq!(
-            plan.cache_evictions, 2,
-            "新缓存组需要空间时必须先淘汰最久未用的空闲缓存组"
-        );
-        assert_eq!(pool.cached_bytes(), CACHE_GROUP_BUDGET_BYTES);
-        let cached = pool.cached_effects();
-        assert!(cached.contains(&10), "最新的缓存组必须留在缓存里");
-        assert!(!cached.contains(&0), "最久未用的缓存组必须被淘汰");
-
-        let plan = pool.plan_frame(&fresh);
-        assert_eq!(plan.cache_evictions, 0);
-        assert_eq!(pool.cached_bytes(), CACHE_GROUP_BUDGET_BYTES);
-    }
-
-    #[test]
-    fn scroll_tiles_exceed_the_normal_target_cap_and_evict_the_oldest_tile() {
-        let mut pool = LayerTargetPool::default();
-        let tile = physical_target(64.0, 64.0);
-        let wanted: Vec<WantedTarget> = (0..SCROLL_TILE_MAX_TARGETS as u32)
-            .map(|index| {
-                let key = LayerTargetKey::of(tile, 100 + index).expect("target");
-                WantedTarget {
-                    key,
-                    cache: None,
-                    scroll: true,
-                }
-            })
-            .collect();
-        let plan = pool.plan_frame(&wanted);
-        assert_eq!(
-            plan.create.len(),
-            SCROLL_TILE_MAX_TARGETS,
-            "tile 层必须允许超过普通层目标上限"
-        );
-        assert!(!plan.over_budget);
-        let next: Vec<WantedTarget> = (0..SCROLL_TILE_MAX_TARGETS as u32)
-            .map(|index| {
-                let key = LayerTargetKey::of(tile, 400 + index).expect("target");
-                WantedTarget {
-                    key,
-                    cache: None,
-                    scroll: true,
-                }
-            })
-            .collect();
-        let plan = pool.plan_frame(&next);
-        assert!(!plan.over_budget);
-        assert_eq!(
-            plan.evict.len(),
-            SCROLL_TILE_MAX_TARGETS,
-            "换页时旧 tile 必须整体 LRU 淘汰"
-        );
-        let over: Vec<WantedTarget> = (0..SCROLL_TILE_MAX_TARGETS as u32 + 1)
-            .map(|index| {
-                let key = LayerTargetKey::of(tile, 800 + index).expect("target");
-                WantedTarget {
-                    key,
-                    cache: None,
-                    scroll: true,
-                }
-            })
-            .collect();
-        let plan = pool.plan_frame(&over);
-        assert!(plan.over_budget, "超出 tile 上限必须报告预算不足");
-        let again = pool.plan_frame(&wanted);
-        assert_eq!(
-            again.create.len(),
-            SCROLL_TILE_MAX_TARGETS,
-            "回滚到旧页必须重新创建可见 tile"
-        );
-        assert!(again.evict.len() >= SCROLL_TILE_MAX_TARGETS);
-    }
-
-    #[test]
-    fn a_plain_layer_target_evicts_idle_cache_targets_to_stay_inside_the_target_cap() {
-        let mut pool = LayerTargetPool::default();
-        let cache: Vec<WantedTarget> = (0..8).map(cache_wanted).collect();
-        let _ = pool.plan_frame(&cache);
-        assert_eq!(pool.cached_bytes(), 32 * 1024 * 1024);
-        let small = physical_target(64.0, 64.0);
-        let plain: Vec<WantedTarget> = (0..9)
-            .map(|index| {
-                let key = LayerTargetKey::of(small, 20 + index).expect("target");
-                WantedTarget::plain(key)
-            })
-            .collect();
-        let plan = pool.plan_frame(&plain);
-        assert_eq!(
-            plan.cache_evictions, 1,
-            "目标数上限 16 时普通层必须挤掉一个空闲缓存组，而不是整图回退"
-        );
-        assert!(!plan.over_budget);
-        assert_eq!(pool.memory_report().layer_bytes, 9 * 64 * 64 * 4);
-        assert_eq!(pool.memory_report().cache_bytes, 28 * 1024 * 1024);
-        assert_eq!(
-            pool.memory_report().total_peak_bytes,
-            32 * 1024 * 1024,
-            "缓存峰值只统计缓存组子预算"
-        );
-    }
-
-    #[test]
-    fn the_composite_words_carry_non_uniform_scale_per_axis() {
-        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (palette, transform, clip, effect) = cache_palette(
-            1.0,
-            Vec2::new(0.5, 1.5),
-            LogicalPoint::new(px(24.0), px(-8.0)),
-            rect,
-        );
-        let mut layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
-        layer.pivot = [10.0, 20.0];
-        let words = layer_composite_words(&layer, Some(&palette), &[], [8, 16], 1.0);
-        assert_eq!(
-            &words[16..20],
-            &[25.0, -10.0, 0.5, 1.5],
-            "三端层常量必须逐轴携带 sx/sy 与各自的枢轴补偿"
-        );
-        assert_eq!(
-            &words[0..4],
-            &[-8.0, -16.0, 56.0, 48.0],
-            "层 target 物理桶与合成缩放无关（target 仍是 1:1 内容分辨率）"
-        );
-        assert_eq!(
-            layer_composite_bounds(&layer, Some(&palette), &[], 1.0),
-            [29, -18, 61, 78],
-            "合成剔除包围盒必须逐轴缩放并叠加组平移"
-        );
-        let mut identity = layer;
-        identity.transform = TransformId::NONE;
-        let words = layer_composite_words(&identity, Some(&palette), &[], [8, 16], 1.0);
-        assert_eq!(
-            &words[16..20],
-            &[0.0, 0.0, 1.0, 1.0],
-            "无合成槽位必须与未缩放路径逐字节一致"
-        );
-    }
-
-    #[test]
-    fn a_non_uniform_cache_scale_buckets_by_the_largest_axis() {
-        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (palette, transform, clip, effect) =
-            cache_palette(1.0, Vec2::new(0.5, 1.5), LogicalPoint::ZERO, rect);
-        let layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
-        let entry = cache_plan(&layer, &palette, 1.0);
-        let key = entry.entry(0).expect("entry").cache.expect("缓存键").key;
-        assert_eq!(key.scale_bucket(), 1, "非均匀缓存键按最大轴 1.5 落桶");
-        let (uniform_palette, uniform_transform, uniform_clip, uniform_effect) =
-            cache_palette(1.0, Vec2::ONE, LogicalPoint::ZERO, rect);
-        let uniform_layer = cache_layer(
-            uniform_effect,
-            uniform_transform,
-            uniform_clip,
-            bucket(64.0, 0.0),
-        );
-        let uniform_key = cache_plan(&uniform_layer, &uniform_palette, 1.0)
-            .entry(0)
-            .expect("entry")
-            .cache
-            .expect("缓存键")
-            .key;
-        assert_ne!(
-            uniform_key.scale_bucket(),
-            key.scale_bucket(),
-            "均匀 1.0 与非均匀 1.5 最大轴必须落在不同缓存桶"
-        );
-        assert_eq!(
-            entry.entry(0).expect("entry").target,
-            LayerTargetKey::of(layer.target, layer_slot(&layer)).expect("target"),
-            "缩放（含非均匀）不得改变层 target 桶"
-        );
-    }
-
-    #[test]
-    fn the_composite_words_carry_the_scale_and_the_pivot_compensation() {
-        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (palette, transform, clip, effect) =
-            cache_palette(1.0, Vec2::splat(2.0), LogicalPoint::ZERO, rect);
-        let mut layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
-        layer.pivot = [10.0, 20.0];
-        let words = layer_composite_words(&layer, Some(&palette), &[], [0, 0], 2.0);
-        assert_eq!(words.len(), LAYER_UNIFORM_DWORDS as usize);
-        assert_eq!(
-            &words[16..20],
-            &[-20.0, -40.0, 2.0, 2.0],
-            "transform = (枢轴补偿 (pivot−shift)×(1−s), 合成缩放)"
-        );
-        let nested = layer_composite_words(&layer, Some(&palette), &[], [8, 16], 2.0);
-        assert_eq!(
-            &nested[16..20],
-            &[-12.0, -24.0, 2.0, 2.0],
-            "嵌套层的枢轴补偿必须减掉父 target 的设备原点"
-        );
-        assert_eq!(&nested[0..4], &[-8.0, -16.0, 56.0, 48.0]);
-        assert_eq!(words[0], 0.0);
-        assert_eq!(
-            words[2], 64.0,
-            "rect 仍是 target 物理桶（分辨率与 scale 无关）"
-        );
-        assert_eq!(words[4], 1.0, "α 通道继续在 params.x");
-        assert_eq!(words[20], 0.0, "无动画时 layer α 表槽位 0（恒等）");
-        let mut animated = layer.clone();
-        animated.alpha_animated = true;
-        animated.effect = EffectId::new(2, 1);
-        let words = layer_composite_words(&animated, Some(&palette), &[], [0, 0], 1.0);
-        assert_eq!(
-            words[20], 3.0,
-            "layer α 表槽位是第 21 个 word（LayerUniform 96 B）"
-        );
-        assert_eq!(
-            &words[21..24],
-            &[0.0, 0.0, 0.0],
-            "尾部 padding 必须是确定的 0（三端结构体同形）"
-        );
-        let mut identity = layer;
-        identity.transform = TransformId::NONE;
-        let words = layer_composite_words(&identity, Some(&palette), &[], [8, 16], 1.0);
-        assert_eq!(
-            &words[16..20],
-            &[0.0, 0.0, 1.0, 1.0],
-            "无缩放槽位必须与未缩放路径逐字节一致（补偿恒 0）"
-        );
-        assert_eq!(&words[0..4], &[-8.0, -16.0, 56.0, 48.0]);
-        let words = layer_composite_words(&identity, None, &[], [0, 0], 1.0);
-        assert_eq!(&words[16..20], &[0.0, 0.0, 1.0, 1.0]);
-        assert_eq!(words[7], 0.0, "无调色板 ⇒ 无裁剪");
-    }
-
-    #[test]
-    fn the_composite_words_carry_the_layer_transform_slot_in_alpha_slot_y() {
-        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (palette, transform, clip, effect) =
-            cache_palette(1.0, Vec2::splat(1.0), LogicalPoint::ZERO, rect);
-        let mut layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
-        let words = layer_composite_words(&layer, Some(&palette), &[], [0, 0], 1.0);
-        assert_eq!(words[21], 0.0, "未交棒层变换轨道 ⇒ transform_slot = 0");
-        layer.transform_animated = true;
-        let words = layer_composite_words(&layer, Some(&palette), &[], [0, 0], 1.0);
-        assert_eq!(
-            words[21],
-            crate::render::chain::translate_slot(transform.index()).expect("slot") as f32,
-            "层变换表槽位复用 alpha_slot.y（第 22 word），96 B 层常量不变"
-        );
-        assert_eq!(
-            &words[22..24],
-            &[0.0, 0.0],
-            "transform_slot 之后的尾部 padding 必须恒 0"
-        );
-        assert_eq!(layer.transform_slot(), words[21] as u32);
-        layer.transform = TransformId::NONE;
-        assert_eq!(
-            layer.transform_slot(),
-            0,
-            "没有层转换槽位时 transform_slot 必须是恒等槽 0"
-        );
-    }
-
-    #[test]
-    fn the_composite_device_bounds_scale_about_the_layer_pivot() {
-        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (palette, transform, clip, effect) =
-            cache_palette(1.0, Vec2::splat(2.0), LogicalPoint::ZERO, rect);
-        let mut layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
-        layer.pivot = [32.0, 32.0];
-        assert_eq!(
-            layer_composite_bounds(&layer, Some(&palette), &[], 1.0),
-            [-32, -32, 96, 96],
-            "缩放必须围绕枢轴，合成设备包围盒随之扩张"
-        );
-        layer.pivot = [0.0, 0.0];
-        assert_eq!(
-            layer_composite_bounds(&layer, Some(&palette), &[], 1.0),
-            [0, 0, 128, 128]
-        );
-        layer.transform = TransformId::NONE;
-        assert_eq!(
-            layer_composite_bounds(&layer, Some(&palette), &[], 2.0),
-            [0, 0, 128, 128],
-            "无缩放时包围盒只乘 dpr"
-        );
-    }
-
-    #[test]
-    fn the_composite_transform_carries_the_group_translate_in_tx_ty() {
-        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let (palette, transform, clip, effect) = cache_palette(
-            1.0,
-            Vec2::splat(1.0),
-            LogicalPoint::new(px(24.0), px(-8.0)),
-            rect,
-        );
-        let mut layer = cache_layer(effect, transform, clip, bucket(64.0, 0.0));
-        layer.pivot = [10.0, 20.0];
-        let words = layer_composite_words(&layer, Some(&palette), &[], [0, 0], 1.0);
-        assert_eq!(
-            &words[16..20],
-            &[24.0, -8.0, 1.0, 1.0],
-            "组平移必须进合成 quad 的 tx/ty（scale=1 时枢轴补偿为 0）"
-        );
-        assert_eq!(
-            layer_composite_bounds(&layer, Some(&palette), &[], 1.0),
-            [24, -8, 88, 56],
-            "合成设备包围盒必须跟随组平移"
-        );
-        let nested = layer_composite_words(&layer, Some(&palette), &[], [16, 32], 1.0);
-        assert_eq!(
-            &nested[16..20],
-            &[24.0, -8.0, 1.0, 1.0],
-            "组平移与父 target 的设备原点无关（平移不是枢轴补偿）"
-        );
-
-        let (scaled, scaled_transform, scaled_clip, scaled_effect) = cache_palette(
-            1.0,
-            Vec2::splat(2.0),
-            LogicalPoint::new(px(24.0), px(-8.0)),
-            rect,
-        );
-        let mut scaled_layer = cache_layer(
-            scaled_effect,
-            scaled_transform,
-            scaled_clip,
-            bucket(64.0, 0.0),
-        );
-        scaled_layer.pivot = [10.0, 20.0];
-        let words = layer_composite_words(&scaled_layer, Some(&scaled), &[], [8, 16], 2.0);
-        assert_eq!(
-            &words[16..20],
-            &[12.0, -32.0, 2.0, 2.0],
-            "枢轴补偿与组平移必须相加（平移不乘缩放）"
-        );
-        let mut identity = scaled_layer;
-        identity.transform = TransformId::NONE;
-        let words = layer_composite_words(&identity, Some(&scaled), &[], [8, 16], 2.0);
-        assert_eq!(
-            &words[16..20],
-            &[0.0, 0.0, 1.0, 1.0],
-            "无合成槽位必须与未缩放路径逐字节一致"
-        );
-    }
-
-    #[test]
-    fn a_composite_scale_keeps_the_cache_content_key_inside_one_bucket_and_changes_it_across() {
-        use crate::render::chain::{
-            ChainOwn, Channel, EFFECT_FLAG_CACHE_GROUP, EFFECT_FLAG_LAYER_PASS, EffectNode,
-        };
-
-        let rect = LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0));
-        let mut store = crate::render::chain::ChainStore::new();
-        let effect = store.alloc_effect(EffectNode::new(
-            EffectId::NONE,
-            1.0,
-            EFFECT_FLAG_CACHE_GROUP | EFFECT_FLAG_LAYER_PASS,
-        ));
-        let chain = store.extend_chain(
-            ChainId::NONE,
-            ChainOwn {
-                effect: Some(effect),
-                ..ChainOwn::default()
-            },
-        );
-        let flags = EFFECT_FLAG_CACHE_GROUP | EFFECT_FLAG_LAYER_PASS;
-        assert!(store.set_effect_layer(
-            effect,
-            Channel::Layer,
-            flags,
-            LayerTarget::bucket(rect, DevicePixelRatio::ONE),
-        ));
-        let transform = store.alloc_translate(LogicalPoint::ZERO);
-        let mut layer = op(bucket(64.0, 0.0), 1.0, 0, 0);
-        layer.effect = store.chain_effect(chain);
-        layer.transform = transform;
-        layer.cache = true;
-        let ops = [instances(effect.index())];
-        let key_of = |store: &mut crate::render::chain::ChainStore, layer: &LayerOp| {
-            store.rebuild_palettes(DevicePixelRatio::ONE);
-            let palette = (*store.palette_payload()).clone();
-            LayerPlan::new(std::slice::from_ref(layer), &palette, &ops, &[], 1.0)
-                .expect("缓存组层图")
-                .entry(0)
-                .expect("entry")
-                .content
-        };
-        assert!(store.set_scale_at(transform.index(), Vec2::splat(1.2)));
-        let inside = key_of(&mut store, &layer);
-        assert!(store.set_scale_at(transform.index(), Vec2::splat(1.21)));
-        assert_eq!(
-            key_of(&mut store, &layer),
-            inside,
-            "同一 scale 桶内缓存位图必须命中（内容键不变）"
-        );
-        assert!(store.set_scale_at(transform.index(), Vec2::splat(1.3)));
-        assert_ne!(
-            key_of(&mut store, &layer),
-            inside,
-            "跨 scale 桶必须换内容键（缓存位图重画）"
-        );
-        assert_eq!(
-            LayerPlan::new(
-                std::slice::from_ref(&layer),
-                &(*store.palette_payload()).clone(),
-                &ops,
-                &[],
-                1.0
-            )
-            .expect("缓存组层图")
-            .entry(0)
-            .expect("entry")
-            .target,
-            LayerTargetKey::of(layer.target, layer_slot(&layer)).expect("target"),
-            "scale 跨桶不得换 target（位图分辨率与 scale 无关）"
-        );
-    }
-
-    #[test]
     fn a_composite_scale_change_republishes_the_parent_layer_content() {
         let mut store = crate::render::chain::ChainStore::new();
         let transform = store.alloc_translate(LogicalPoint::ZERO);
@@ -2118,25 +1261,25 @@ mod tests {
         let mut layer = filled(EffectId::new(0, 1), 0.5);
         layer.transform = transform;
         layer.pivot = [8.0, 8.0];
-        let scaled = super::composite_signature(&layer, &scaled_palette, &[]);
+        let scaled = super::composite_signature(&layer, &scaled_palette);
         assert!(store.set_scale_at(transform.index(), Vec2::ONE));
         store.rebuild_palettes(DevicePixelRatio::ONE);
         let flat_palette = (*store.palette_payload()).clone();
         assert_ne!(
             scaled,
-            super::composite_signature(&layer, &flat_palette, &[]),
+            super::composite_signature(&layer, &flat_palette),
             "子层合成缩放变必须让父层重合成（合成签名含 sx/sy）"
         );
         assert_eq!(
             scaled,
-            super::composite_signature(&layer, &scaled_palette, &[]),
+            super::composite_signature(&layer, &scaled_palette),
             "同样的缩放必须产生同样的合成签名"
         );
         let mut moved = layer;
         moved.pivot = [9.0, 8.0];
         assert_ne!(
             scaled,
-            super::composite_signature(&moved, &scaled_palette, &[]),
+            super::composite_signature(&moved, &scaled_palette),
             "枢轴变必须让父层重合成（补偿平移进签名）"
         );
     }

@@ -65,7 +65,6 @@ pub(crate) fn new() -> NodeTree {
         text_slots: vec![None],
         editable_slots: vec![None],
         debug_ids: vec![None],
-        baked_screen_bounds: vec![None],
         painted_extents: vec![None],
         paint_traits: vec![super::PaintTraits::default()],
         layer_upgrades: SmallVec::new(),
@@ -102,11 +101,9 @@ pub(crate) fn new() -> NodeTree {
         geometry_bindings: ahash::HashMap::default(),
         paint: super::paint::PaintState::new(),
         scroll_slot_of: vec![0],
-        cache_invalidations: 0,
         structure_epoch: 0,
         scroll_reg_epoch: 0,
         layers: crate::render::layer::LayerTable::default(),
-        scroll_tile_chains: ahash::HashMap::default(),
         retired_scopes: SmallVec::new(),
         a11y_focus: None,
         popup_root: None,
@@ -328,9 +325,6 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
     if tree.debug_ids.len() < len {
         tree.debug_ids.resize_with(len, || None);
     }
-    if tree.baked_screen_bounds.len() < len {
-        tree.baked_screen_bounds.resize_with(len, || None);
-    }
     if tree.painted_extents.len() < len {
         tree.painted_extents.resize_with(len, || None);
     }
@@ -388,9 +382,6 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
         *slot = None;
     }
     if let Some(slot) = tree.debug_ids.get_mut(index) {
-        *slot = None;
-    }
-    if let Some(slot) = tree.baked_screen_bounds.get_mut(index) {
         *slot = None;
     }
     if let Some(slot) = tree.painted_extents.get_mut(index) {

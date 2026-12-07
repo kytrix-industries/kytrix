@@ -110,8 +110,7 @@ pub struct BatchKey {
 
 pub(crate) type RenderFlags = u32;
 
-pub(crate) const CHUNK_FLAG_SCREEN_BAKED: u32 = 1 << 0;
-pub(crate) const CHUNK_FLAG_HAS_GLYPHS: u32 = 1 << 1;
+pub(crate) const CHUNK_FLAG_HAS_GLYPHS: u32 = 1 << 0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -1283,7 +1282,7 @@ mod scene_snapshot_tests {
             geometry_store::GeometryStore,
             instance::GeometryLookup,
             primitive::{CanvasDraw, GeometryDraw, Path, Primitive, Quad, QuadPaint},
-            scene::{CHUNK_FLAG_SCREEN_BAKED, ChunkId, ChunkStore},
+            scene::{ChunkId, ChunkStore},
         },
         render::{
             chain::Palettes,
@@ -1337,7 +1336,6 @@ mod scene_snapshot_tests {
             pivot: [0.0; 2],
             clip: crate::render::chain::ClipId::NONE,
             target: crate::render::layer::LayerTarget::NONE,
-            scroll: 0,
             composite: 1.0,
             alpha_animated: false,
             transform_animated: false,
@@ -1347,7 +1345,6 @@ mod scene_snapshot_tests {
             bounds: LogicalRect::new(px(0.0), px(0.0), px(64.0), px(64.0)),
             content_epoch: 1,
             structure_epoch: 1,
-            cache: false,
             content: smallvec::SmallVec::new(),
         }
     }
@@ -1421,7 +1418,6 @@ mod scene_snapshot_tests {
         store.set_baked_alpha(first, 0.5);
         store.set_canvas_generation(third, 7);
         store.set_next(first, third);
-        store.set_flags(first, CHUNK_FLAG_SCREEN_BAKED);
         store.set_chunk_translate(first, 5);
         store.set_chunk_effect(first, 9);
         let mut geometry = GeometryStore::new();

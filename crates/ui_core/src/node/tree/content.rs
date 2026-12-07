@@ -19,162 +19,6 @@ use crate::{
     text::TextContent,
 };
 
-pub(crate) const SCROLL_LAYER_TARGET_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
-
-pub(crate) const SCROLL_TILE_HEIGHT: f32 = 512.0;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum ScrollLayerMode {
-    None,
-    Single,
-    Tiled { tiles: u32, tile_height: f32 },
-}
-
-pub(crate) fn scroll_layer_eligible(
-    tree: &NodeTree,
-    node: NodeId,
-    scale: crate::math::DevicePixelRatio,
-) -> bool {
-    scroll_layer_mode(tree, node, scale) != ScrollLayerMode::None
-}
-
-pub(crate) fn scroll_layer_mode(
-    tree: &NodeTree,
-    node: NodeId,
-    scale: crate::math::DevicePixelRatio,
-) -> ScrollLayerMode {
-    let mode = scroll_layer_self_mode(tree, node, scale);
-    if mode == ScrollLayerMode::None {
-        return ScrollLayerMode::None;
-    }
-    let mut cursor = tree.parent(node);
-    while let Some(ancestor) = cursor {
-        if tree.scroll_slot(ancestor).is_some()
-            && scroll_layer_self_mode(tree, ancestor, scale) == ScrollLayerMode::None
-        {
-            return ScrollLayerMode::None;
-        }
-        cursor = tree.parent(ancestor);
-    }
-    mode
-}
-
-fn scroll_layer_self_mode(
-    tree: &NodeTree,
-    node: NodeId,
-    scale: crate::math::DevicePixelRatio,
-) -> ScrollLayerMode {
-    if tree.cache_mode(node) != crate::node::cache::CacheMode::None {
-        return ScrollLayerMode::None;
-    }
-    let Some(slot) = tree.scroll_slot(node) else {
-        return ScrollLayerMode::None;
-    };
-    if slot.content.width.value() <= 0.0 || slot.content.height.value() <= 0.0 {
-        return ScrollLayerMode::None;
-    }
-    let Some(target) = tree.arena.get(node) else {
-        return ScrollLayerMode::None;
-    };
-    if !matches!(target.kind(), NodeKind::Box) || tree.children(node).is_empty() {
-        return ScrollLayerMode::None;
-    }
-    let patch = target.style_patch();
-    if patch.opacity.is_some_and(|value| value != 1.0) || patch.focus_ring.is_some() {
-        return ScrollLayerMode::None;
-    }
-    let patch_paint = patch
-        .background
-        .is_some_and(|color| !color.is_transparent())
-        || patch.border.is_some();
-    let spec_paint = target.paint_spec().is_some_and(|spec| {
-        !spec.background.is_transparent()
-            || spec.border.is_some()
-            || spec.gradient.is_some()
-            || !spec.shadows.is_empty()
-    });
-    if patch_paint || spec_paint {
-        return ScrollLayerMode::None;
-    }
-    if tree.animated_scale_at(node.index() as usize) != crate::math::Vec2::ONE
-        || tree.animated_translate_at(node.index() as usize) != LogicalPoint::ZERO
-        || tree.layer_scale(node).is_some()
-    {
-        return ScrollLayerMode::None;
-    }
-    if let Some(transform) = tree.popup_transform(node)
-        && (transform.paint_scale() != 1.0 || transform.opacity < 1.0)
-    {
-        return ScrollLayerMode::None;
-    }
-    if !tree.subtree_has_screen_baked(node) {
-        return ScrollLayerMode::None;
-    }
-    let viewport = crate::interaction::scroll::viewport(tree, node);
-    let content = LogicalRect::new(
-        viewport.origin.x,
-        viewport.origin.y,
-        slot.content.width,
-        slot.content.height,
-    );
-    if crate::render::layer::LayerTarget::bucket(content, scale).physical_bytes()
-        <= SCROLL_LAYER_TARGET_BUDGET_BYTES
-    {
-        return ScrollLayerMode::Single;
-    }
-    tiled_scroll_layer_mode(tree, node, slot, viewport, scale)
-}
-
-fn tiled_scroll_layer_mode(
-    tree: &NodeTree,
-    node: NodeId,
-    slot: ScrollSlot,
-    viewport: LogicalRect,
-    scale: crate::math::DevicePixelRatio,
-) -> ScrollLayerMode {
-    let tile_height = SCROLL_TILE_HEIGHT;
-    let tiles = (slot.content.height.value() / tile_height).ceil() as u32;
-    if tiles == 0 || tiles as usize > crate::render::layer::SCROLL_TILE_MAX_TARGETS {
-        return ScrollLayerMode::None;
-    }
-    let mut bytes = 0u64;
-    for tile in 0..tiles {
-        let top = tile as f32 * tile_height;
-        let height = (slot.content.height.value() - top).min(tile_height);
-        let rect = LogicalRect::new(
-            viewport.origin.x,
-            px(viewport.origin.y.value() + top),
-            slot.content.width,
-            px(height),
-        );
-        bytes = bytes.saturating_add(
-            crate::render::layer::LayerTarget::bucket(rect, scale).physical_bytes(),
-        );
-    }
-    if bytes > crate::render::layer::LAYER_POOL_BUDGET_BYTES {
-        return ScrollLayerMode::None;
-    }
-    for child in tree.children_ids(node) {
-        let local = tree
-            .subtree_bounds(child)
-            .translate(LogicalPoint::new(-viewport.origin.x, -viewport.origin.y));
-        if local.origin.x.value() < 0.0 || local.origin.y.value() < 0.0 {
-            return ScrollLayerMode::None;
-        }
-        if local.max().x.value() > slot.content.width.value()
-            || local.max().y.value() > slot.content.height.value()
-        {
-            return ScrollLayerMode::None;
-        }
-        let start = (local.origin.y.value() / tile_height).floor() as u32;
-        let end = ((local.max().y.value() - 0.001) / tile_height).floor() as u32;
-        if start != end {
-            return ScrollLayerMode::None;
-        }
-    }
-    ScrollLayerMode::Tiled { tiles, tile_height }
-}
-
 pub(crate) fn text_content(tree: &NodeTree, node: NodeId) -> Option<&TextContent> {
     tree.arena.get(node).and_then(|target| target.kind().text())
 }
@@ -1948,14 +1792,6 @@ pub(crate) fn set_chunk_origin(tree: &mut NodeTree, node: NodeId, origin: Option
     tree.chunk_origins[index] = origin;
 }
 
-pub(crate) fn set_baked_screen_bounds(tree: &mut NodeTree, node: NodeId, bounds: LogicalRect) {
-    let index = node.index() as usize;
-    if tree.baked_screen_bounds.len() <= index {
-        tree.baked_screen_bounds.resize_with(index + 1, || None);
-    }
-    tree.baked_screen_bounds[index] = Some(bounds);
-}
-
 pub(crate) fn painted_extent(tree: &NodeTree, node: NodeId) -> Option<PaintedExtent> {
     tree.painted_extents
         .get(node.index() as usize)
@@ -2123,22 +1959,7 @@ pub(crate) fn paint_state(
     let patch = target.style_patch();
     let display_none = matches!(style.inner().display, taffy::style::Display::None);
     let visible = crate::style::computed::visible_declaration(patch);
-    let needs_screen_bake = matches!(
-        target.kind_tag(),
-        super::NodeKindTag::Geometry | super::NodeKindTag::Canvas
-    );
-    let effective_bake = if needs_screen_bake {
-        screen_offset
-    } else {
-        bake_offset
-    };
-    let current_screen_bounds = needs_screen_bake.then(|| {
-        target
-            .layout
-            .bounds
-            .translate(LogicalPoint::new(-screen_offset.x, -screen_offset.y))
-    });
-    let stored_screen_bounds = tree.baked_screen_bounds.get(index).copied().flatten();
+    let effective_bake = bake_offset;
     let style_alpha = match patch.opacity {
         Some(value) if value.is_nan() => 0.0,
         Some(value) => value.clamp(0.0, 1.0),
@@ -2149,7 +1970,6 @@ pub(crate) fn paint_state(
     let alpha_local = (style_alpha * animated_alpha).clamp(0.0, 1.0);
     let reusable = target.paint_cache()
         && paint_scale_at(tree, index) == paint_scale
-        && stored_screen_bounds == current_screen_bounds
         && (externalized || target.chunk_offset() == effective_bake);
     let clip = match style.clip {
         crate::paint::style::Clip::None => None,
@@ -2188,7 +2008,6 @@ pub(crate) fn paint_state(
         children_range: target.children,
         clip,
         scroll,
-        needs_screen_bake,
         opacity,
         alpha_local,
     })

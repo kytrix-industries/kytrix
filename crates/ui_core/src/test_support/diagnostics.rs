@@ -256,7 +256,6 @@ pub struct LayerDump {
     pub target_origin: [i32; 2],
     pub target_size: [u32; 2],
     pub content: usize,
-    pub cache: bool,
 }
 
 #[must_use]
@@ -278,7 +277,6 @@ pub fn layer_dump(app: &TestApp) -> Vec<LayerDump> {
             target_origin: layer.target.physical_origin(),
             target_size: layer.target.physical_size(),
             content: layer.content.len(),
-            cache: layer.cache,
         })
         .collect()
 }

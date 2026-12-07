@@ -21,7 +21,7 @@ use std::{fmt, sync::Arc};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-pub(crate) use self::{children::ChildRange, content::ScrollLayerMode, paint_traits::PaintTraits};
+pub(crate) use self::{children::ChildRange, paint_traits::PaintTraits};
 use self::{children::ChildrenArena, content::TextSlot, layout::LayoutStats};
 #[cfg(test)]
 pub(crate) use self::{dirty::DirtyState, paint::PaintState};
@@ -815,7 +815,6 @@ pub(crate) struct PaintNodeState {
     pub children_range: ChildRange,
     pub clip: Option<(LogicalRect, [LogicalPx; 4])>,
     pub scroll: Option<LogicalPoint>,
-    pub needs_screen_bake: bool,
     pub opacity: f32,
     pub alpha_local: f32,
 }
@@ -883,7 +882,6 @@ pub struct NodeTree {
     text_slots: Vec<Option<TextSlot>>,
     editable_slots: Vec<Option<Box<EditableText>>>,
     debug_ids: Vec<Option<SmolStr>>,
-    baked_screen_bounds: Vec<Option<LogicalRect>>,
     painted_extents: Vec<Option<PaintedExtent>>,
     paint_traits: Vec<PaintTraits>,
     layer_upgrades: SmallVec<[NodeId; 2]>,
@@ -920,11 +918,9 @@ pub struct NodeTree {
     geometry_bindings: ahash::HashMap<GeometryId, SmallVec<[NodeId; 1]>>,
     paint: paint::PaintState,
     scroll_slot_of: Vec<u32>,
-    cache_invalidations: u32,
     structure_epoch: u32,
     scroll_reg_epoch: u32,
     layers: crate::render::layer::LayerTable,
-    scroll_tile_chains: ahash::HashMap<NodeId, SmallVec<[crate::paint::scene::ChainId; 8]>>,
     retired_scopes: SmallVec<[(NodeId, ScopeState); 4]>,
     a11y_focus: Option<NodeId>,
     popup_root: Option<NodeId>,
@@ -959,10 +955,6 @@ impl NodeTree {
     pub(crate) fn layers(&self) -> &crate::render::layer::LayerTable {
         &self.layers
     }
-    #[must_use]
-    pub(crate) fn has_cache_groups(&self) -> bool {
-        self.layers.has_cache_groups()
-    }
     pub(crate) fn layer_parts(
         &mut self,
     ) -> (
@@ -973,68 +965,11 @@ impl NodeTree {
         (&mut self.layers, &mut self.chains, &self.chunks)
     }
     #[must_use]
-    pub(crate) fn scroll_tile_chain(
-        &self,
-        node: NodeId,
-        index: usize,
-    ) -> Option<crate::paint::scene::ChainId> {
-        self.scroll_tile_chains
-            .get(&node)
-            .and_then(|chains| chains.get(index))
-            .copied()
-    }
-    pub(crate) fn set_scroll_tile_chain(
-        &mut self,
-        node: NodeId,
-        index: usize,
-        chain: crate::paint::scene::ChainId,
-    ) {
-        let chains = self.scroll_tile_chains.entry(node).or_default();
-        if chains.len() <= index {
-            chains.resize(index + 1, crate::paint::scene::ChainId::NONE);
-        }
-        chains[index] = chain;
-    }
-    pub(crate) fn truncate_scroll_tile_chains(
-        &mut self,
-        node: NodeId,
-        len: usize,
-    ) -> SmallVec<[crate::paint::scene::ChainId; 8]> {
-        let Some(chains) = self.scroll_tile_chains.get_mut(&node) else {
-            return SmallVec::new();
-        };
-        if chains.len() <= len {
-            return SmallVec::new();
-        }
-        chains.drain(len..).collect()
-    }
-    pub(crate) fn take_scroll_tile_chains(
-        &mut self,
-        node: NodeId,
-    ) -> SmallVec<[crate::paint::scene::ChainId; 8]> {
-        self.scroll_tile_chains.remove(&node).unwrap_or_default()
-    }
-    #[must_use]
-    pub(crate) fn scroll_tile_nodes(&self) -> Vec<NodeId> {
-        self.scroll_tile_chains.keys().copied().collect()
-    }
-    #[must_use]
     pub(crate) fn paint_traits_at(&self, index: usize) -> &PaintTraits {
         paint_traits::at(self, index)
     }
     pub(crate) fn paint_traits_at_mut(&mut self, index: usize) -> &mut PaintTraits {
         paint_traits::at_mut(self, index)
-    }
-    #[must_use]
-    pub(crate) fn cache_mode(&self, node: NodeId) -> crate::node::cache::CacheMode {
-        paint_traits::cache_mode(self, node)
-    }
-    pub(crate) fn set_cache_mode(
-        &mut self,
-        node: NodeId,
-        mode: crate::node::cache::CacheMode,
-    ) -> bool {
-        paint_traits::set_cache_mode(self, node, mode)
     }
     #[must_use]
     pub(crate) fn animated_opacity_at(&self, index: usize) -> f32 {
@@ -1074,72 +1009,6 @@ impl NodeTree {
     }
     pub(crate) fn set_layer_scale(&mut self, node: NodeId, value: Option<LayerScale>) {
         paint_traits::set_layer_scale(self, node, value);
-    }
-    pub(crate) fn subtree_has_scrolling_chunk(&self, node: NodeId) -> bool {
-        let mut found = false;
-        self.for_each_subtree(node, |candidate| {
-            if found {
-                return;
-            }
-            if self
-                .arena
-                .get(candidate)
-                .and_then(|target| target.interaction())
-                .and_then(|slot| slot.scroll)
-                .is_some()
-            {
-                found = true;
-                return;
-            }
-            for index in 0..self.chunk_count(candidate) {
-                let Some(chunk) = self.chunk_at(candidate, index) else {
-                    break;
-                };
-                if self.chunks.chunk_scroll(chunk) != 0 {
-                    found = true;
-                    return;
-                }
-            }
-        });
-        found
-    }
-    pub(crate) fn invalidate_cache_groups(&mut self, nodes: &[NodeId]) -> usize {
-        let mut bumped: SmallVec<[crate::render::chain::EffectId; 8]> = SmallVec::new();
-        let mut count = 0usize;
-        for node in nodes {
-            if self.layer_scale(*node).is_some() {
-                continue;
-            }
-            let chain = self
-                .render_slots
-                .get(node.index() as usize)
-                .map_or(crate::paint::scene::ChainId::NONE, |slot| slot.chain);
-            let mut cursor = self.chains.chain_effect(chain);
-            let mut depth = 0u8;
-            while depth < crate::render::chain::MAX_CHAIN_DEPTH {
-                let Some(effect) = self.chains.effect_node(cursor).copied() else {
-                    break;
-                };
-                if effect.cache_group() && !bumped.contains(&cursor) {
-                    bumped.push(cursor);
-                    if self.chains.bump_content_epoch(cursor) {
-                        count = count.saturating_add(1);
-                    }
-                }
-                cursor = effect.parent;
-                depth = depth.saturating_add(1);
-            }
-        }
-        self.cache_invalidations = self
-            .cache_invalidations
-            .saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
-        count
-    }
-    pub(crate) fn take_cache_invalidations(&mut self) -> usize {
-        usize::try_from(std::mem::take(&mut self.cache_invalidations)).unwrap_or(usize::MAX)
-    }
-    pub(crate) fn note_cache_invalidation(&mut self) {
-        self.cache_invalidations = self.cache_invalidations.saturating_add(1);
     }
     pub(crate) fn install_popup_root(&mut self) -> NodeId {
         arena::install_popup_root(self)
@@ -1801,40 +1670,6 @@ impl NodeTree {
     }
     pub(crate) fn invalidate_context(&mut self, node: NodeId, delta: LogicalPoint) -> usize {
         dirty::invalidate_context(self, node, delta)
-    }
-    pub(crate) fn mark_screen_baked_subtree(&mut self, node: NodeId) -> usize {
-        dirty::mark_screen_baked_subtree(self, node)
-    }
-    #[must_use]
-    pub(crate) fn has_screen_baked_nodes(&self) -> bool {
-        !self.canvas_nodes.is_empty() || !self.geometry_bindings.is_empty()
-    }
-    #[must_use]
-    pub(crate) fn subtree_has_screen_baked(&self, node: NodeId) -> bool {
-        self.canvas_nodes
-            .iter()
-            .any(|candidate| *candidate == node || self.is_ancestor(node, *candidate))
-            || self.geometry_bindings.values().any(|nodes| {
-                nodes
-                    .iter()
-                    .any(|candidate| *candidate == node || self.is_ancestor(node, *candidate))
-            })
-    }
-    #[must_use]
-    pub(crate) fn scroll_layer_eligible(
-        &self,
-        node: NodeId,
-        scale: crate::math::DevicePixelRatio,
-    ) -> bool {
-        content::scroll_layer_eligible(self, node, scale)
-    }
-    #[must_use]
-    pub(crate) fn scroll_layer_mode(
-        &self,
-        node: NodeId,
-        scale: crate::math::DevicePixelRatio,
-    ) -> content::ScrollLayerMode {
-        content::scroll_layer_mode(self, node, scale)
     }
     pub(crate) fn mark_subtree_a11y(&mut self, node: NodeId) -> usize {
         dirty::mark_subtree_a11y(self, node)
@@ -2531,9 +2366,6 @@ impl NodeTree {
         content::set_chunk_origin(self, node, origin)
     }
 
-    pub(crate) fn set_baked_screen_bounds(&mut self, node: NodeId, bounds: LogicalRect) {
-        content::set_baked_screen_bounds(self, node, bounds)
-    }
     #[must_use]
     pub(crate) fn painted_extent(&self, node: NodeId) -> Option<PaintedExtent> {
         content::painted_extent(self, node)

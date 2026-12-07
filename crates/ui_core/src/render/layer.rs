@@ -8,21 +8,42 @@ use crate::{
     render::chain::{ChainStore, ClipId, EffectId, Palettes, TransformId},
 };
 
-mod cache;
 mod plan;
 
-pub(crate) use cache::{
-    CACHE_GROUP_BUDGET_BYTES, CacheFrameStats, CacheKey, CachedGroup, PoolMemoryReport, mix_hash,
-    scale_bucket, seed_hash,
-};
+#[cfg(test)]
+pub(crate) use plan::LAYER_POOL_BUDGET_BYTES;
 pub(crate) use plan::{
-    DrawScope, DrawView, LAYER_POOL_BUDGET_BYTES, LAYER_POOL_MAX_TARGETS, LAYER_UNIFORM_DWORDS,
-    LayerContentKey, LayerContentState, LayerPassPlan, LayerPlan, LayerTargetKey, LayerTargetPool,
-    SCROLL_TILE_MAX_TARGETS, layer_composite_bounds, layer_composite_words, layer_scroll_scissor,
-    layer_slot,
+    DrawScope, DrawView, LAYER_POOL_MAX_TARGETS, LAYER_UNIFORM_DWORDS, LayerContentKey,
+    LayerContentState, LayerPassPlan, LayerPlan, LayerTargetKey, LayerTargetPool,
+    layer_composite_bounds, layer_composite_words, layer_slot,
 };
 
 pub(crate) const LAYER_BUCKET_SIZE: f32 = 64.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PoolMemoryReport {
+    pub layer_bytes: u64,
+    pub total_bytes: u64,
+    pub layer_peak_bytes: u64,
+    pub total_peak_bytes: u64,
+}
+
+impl PoolMemoryReport {
+    pub(crate) fn observe(&mut self, layer_bytes: u64) {
+        self.layer_bytes = layer_bytes;
+        self.total_bytes = layer_bytes;
+        self.layer_peak_bytes = self.layer_peak_bytes.max(layer_bytes);
+        self.total_peak_bytes = self.total_peak_bytes.max(self.total_bytes);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayerFrameStats {
+    pub hits: u32,
+    pub misses: u32,
+    pub content_draws: u32,
+    pub evictions: u32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -91,6 +112,12 @@ impl LayerTarget {
         self.format
     }
 
+    #[cfg(test)]
+    pub(crate) fn physical_bytes(self) -> u64 {
+        let [width, height] = self.physical_size();
+        u64::from(width) * u64::from(height) * 4
+    }
+
     pub(crate) fn logical_rect(self) -> LogicalRect {
         let origin = self.origin();
         let size = self.size();
@@ -104,17 +131,6 @@ impl LayerTarget {
             (size[0] * dpr).ceil().max(0.0) as u32,
             (size[1] * dpr).ceil().max(0.0) as u32,
         ]
-    }
-
-    pub(crate) const fn bytes_per_pixel(self) -> u64 {
-        match self.format() {
-            LayerFormat::Bgra8 => 4,
-        }
-    }
-
-    pub(crate) fn physical_bytes(self) -> u64 {
-        let [width, height] = self.physical_size();
-        u64::from(width) * u64::from(height) * self.bytes_per_pixel()
     }
 
     pub(crate) fn physical_origin(self) -> [i32; 2] {
@@ -142,7 +158,6 @@ pub(crate) struct LayerOp {
     pub pivot: [f32; 2],
     pub clip: ClipId,
     pub target: LayerTarget,
-    pub scroll: u32,
     pub composite: f32,
     pub alpha_animated: bool,
     pub transform_animated: bool,
@@ -152,7 +167,6 @@ pub(crate) struct LayerOp {
     pub bounds: LogicalRect,
     pub content_epoch: u32,
     pub structure_epoch: u32,
-    pub cache: bool,
     pub content: SmallVec<[LayerContent; 4]>,
 }
 
@@ -269,10 +283,6 @@ impl LayerTable {
         self.ops.is_empty()
     }
 
-    pub(crate) fn has_cache_groups(&self) -> bool {
-        self.ops.iter().any(|op| op.cache)
-    }
-
     #[cfg(feature = "test-support")]
     pub(crate) fn published(&self) -> Arc<[LayerOp]> {
         Arc::clone(&self.published)
@@ -343,7 +353,8 @@ mod tests {
     use smallvec::SmallVec;
 
     use super::{
-        LayerContent, LayerFormat, LayerOp, LayerTable, LayerTarget, layer_clips, rebase_translate,
+        LayerContent, LayerFormat, LayerOp, LayerTable, LayerTarget, PoolMemoryReport, layer_clips,
+        rebase_translate,
     };
     use crate::{
         math::{DevicePixelRatio, LogicalPoint, LogicalRect, Vec2, px},
@@ -360,6 +371,28 @@ mod tests {
 
     fn bounds() -> LogicalRect {
         LogicalRect::new(px(0.0), px(0.0), px(40.0), px(30.0))
+    }
+
+    #[test]
+    fn pool_memory_observe_keeps_bytes_and_peaks() {
+        let mut report = PoolMemoryReport::default();
+        report.observe(64);
+        assert_eq!(
+            (report.layer_bytes, report.total_bytes),
+            (64, 64),
+            "observe updates current bytes"
+        );
+        report.observe(16);
+        assert_eq!(
+            (report.layer_bytes, report.total_bytes),
+            (16, 16),
+            "observe replaces current bytes"
+        );
+        assert_eq!(
+            (report.layer_peak_bytes, report.total_peak_bytes),
+            (64, 64),
+            "peak survives shrink"
+        );
     }
 
     #[test]
@@ -397,7 +430,6 @@ mod tests {
                 effect: Some(effect),
                 transform: Some(transform(8.0, 12.0)),
                 clip: Some(clip(ClipId::NONE, 40.0)),
-                scroll: None,
                 ..ChainOwn::default()
             },
         );
@@ -410,7 +442,6 @@ mod tests {
         let chunk = store.alloc_payload(Arc::from([quad()]), 0, bounds(), bounds());
         let chain = LayerTarget::bucket(bounds(), DevicePixelRatio::ONE);
         LayerOp {
-            scroll: 0,
             effect,
             base,
             transform: TransformId::NONE,
@@ -426,7 +457,6 @@ mod tests {
             bounds: bounds(),
             content_epoch: 0,
             structure_epoch: 0,
-            cache: false,
             content: SmallVec::from_vec(vec![LayerContent {
                 chunk,
                 translate: [0.0, 0.0],

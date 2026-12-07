@@ -348,7 +348,7 @@ impl GpuRenderer {
         }
     }
 
-    #[cfg(any(test, feature = "perf-probe"))]
+    #[cfg(feature = "perf-probe")]
     pub(crate) fn observed_stats(&self) -> crate::render::RenderStats {
         self.observed_stats
     }
@@ -733,7 +733,7 @@ impl GpuRenderer {
             full_blit,
             present_full,
         );
-        let cache_stats = self.layer_targets.frame_cache_stats();
+        let layer_stats = self.layer_targets.frame_layer_stats();
         Ok((
             slot,
             command,
@@ -765,10 +765,10 @@ impl GpuRenderer {
                 #[cfg(feature = "perf-probe")]
                 glyph_quad_bytes_uploaded: upload.glyph_quad_bytes,
                 geometry_uploaded_bytes,
-                cache_hits: cache_stats.hits,
-                cache_misses: cache_stats.misses,
-                cache_content_draws: cache_stats.content_draws,
-                cache_evictions: cache_stats.evictions,
+                cache_hits: layer_stats.hits,
+                cache_misses: layer_stats.misses,
+                cache_content_draws: layer_stats.content_draws,
+                cache_evictions: layer_stats.evictions,
                 #[cfg(feature = "perf-probe")]
                 clip_ops: upload.clips,
                 #[cfg(feature = "perf-probe")]
@@ -1680,9 +1680,7 @@ fn draw_layer_contents(pass: LayerContentPass<'_>) -> Result<u32, EngineError> {
     let mut draws = 0u32;
     for entry in plan.draw_order() {
         if !layer_targets.needs_content(entry.target, entry.content) {
-            if entry.cache.is_some() {
-                layer_targets.note_cache_hit();
-            }
+            layer_targets.note_content_reused();
             continue;
         }
         let layer = layers
@@ -1747,23 +1745,13 @@ fn draw_layer_contents(pass: LayerContentPass<'_>) -> Result<u32, EngineError> {
             let Some(child_layer) = layers.get(child_entry.layer) else {
                 continue;
             };
-            let Some(child_scissor) = crate::render::layer::layer_scroll_scissor(
-                payload.scroll_clip(),
-                child_layer.scroll,
-                scissor,
-                view.shift(),
-            ) else {
-                cursor = boundary;
-                continue;
-            };
             draws = draws.saturating_add(composite_layer(
                 &encoder,
                 bindings,
                 layer_targets,
                 child_layer,
-                payload.scroll(),
                 origin,
-                child_scissor,
+                scissor,
                 palette,
                 scale,
                 root,
@@ -1786,10 +1774,6 @@ fn draw_layer_contents(pass: LayerContentPass<'_>) -> Result<u32, EngineError> {
         }
         encoder.endEncoding();
         layer_targets.note_content_drawn(entry.target, entry.content);
-        if entry.cache.is_some() {
-            layer_targets.note_cache_miss();
-            layer_targets.note_cache_content_draw();
-        }
     }
     Ok(draws)
 }
@@ -1846,8 +1830,7 @@ fn draw_scene(
             let Some(layer) = pass.layers.get(entry.layer) else {
                 continue;
             };
-            let bounds =
-                layer_composite_bounds(layer, pass.palette, pass.payload.scroll(), pass.scale);
+            let bounds = layer_composite_bounds(layer, pass.palette, pass.scale);
             if bounds[0] >= scissor[2]
                 || bounds[1] >= scissor[3]
                 || bounds[2] <= scissor[0]
@@ -1855,22 +1838,13 @@ fn draw_scene(
             {
                 continue;
             }
-            let Some(narrowed) = crate::render::layer::layer_scroll_scissor(
-                pass.payload.scroll_clip(),
-                layer.scroll,
-                scissor,
-                [0, 0],
-            ) else {
-                continue;
-            };
             draws = draws.saturating_add(composite_layer(
                 pass.encoder,
                 pass.bindings,
                 pass.layer_targets,
                 layer,
-                pass.payload.scroll(),
                 [0, 0],
-                narrowed,
+                scissor,
                 pass.palette,
                 pass.scale,
                 root,
@@ -1900,7 +1874,6 @@ fn composite_layer(
     bindings: &PassBindings<'_>,
     layer_targets: &LayerTargets,
     layer: &LayerOp,
-    scroll: &[[f32; 2]],
     shift: [i32; 2],
     scissor: [i32; 4],
     palette: Option<&Palettes>,
@@ -1913,7 +1886,7 @@ fn composite_layer(
     let Some(texture) = layer_targets.texture(key) else {
         return 0;
     };
-    let words = layer_composite_words(layer, palette, scroll, shift, scale);
+    let words = layer_composite_words(layer, palette, shift, scale);
     let mut push = [0.0f32; LAYER_PUSH_BYTES / 4];
     push[..FRAME_UNIFORM_DWORDS].copy_from_slice(&root.words()[..FRAME_UNIFORM_DWORDS]);
     push[FRAME_UNIFORM_DWORDS..].copy_from_slice(&words);

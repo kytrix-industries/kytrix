@@ -972,63 +972,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn scroll_screen_bake_marks_only_canvas_and_geometry() {
-        let mut tree = NodeTree::new();
-        let (root, container, _children) = branch_tree(&mut tree);
-        assert!(
-            !tree.has_screen_baked_nodes(),
-            "无 baked 节点时 O(1) 门必须为 false"
-        );
-        let canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::new(
-            px(0.0),
-            px(0.0),
-            px(10.0),
-            px(10.0),
-        )))
-        .build(&mut tree, container)
-        .expect("Canvas 挂载成功");
-        let geometry = NodeBuilder::geometry(crate::paint::geometry::GeometryId::for_test(3, 1))
-            .build(&mut tree, container)
-            .expect("Geometry 挂载成功");
-        let plain = NodeBuilder::boxed()
-            .style(auto_style())
-            .build(&mut tree, container)
-            .expect("盒子挂载成功");
-        let outside = NodeBuilder::canvas(Canvas::new(LogicalRect::new(
-            px(0.0),
-            px(0.0),
-            px(10.0),
-            px(10.0),
-        )))
-        .build(&mut tree, root)
-        .expect("子树外 Canvas 挂载成功");
-        assert!(tree.has_screen_baked_nodes());
-        tree.clear_all_dirty_for_test();
-
-        assert_eq!(
-            tree.mark_screen_baked_subtree(container),
-            2,
-            "screen-bake 失效只标子树内 Canvas/Geometry 叶子"
-        );
-        assert_eq!(tree.take_paint_work(), vec![canvas, geometry]);
-        assert!(!dirty(&tree, plain).contains(DirtyFlags::PAINT));
-        assert!(!dirty(&tree, container).contains(DirtyFlags::PAINT));
-        assert!(
-            !dirty(&tree, outside).contains(DirtyFlags::PAINT),
-            "子树外的 baked 节点不得被标"
-        );
-
-        tree.clear_all_dirty_for_test();
-        tree.remove(outside).expect("卸载子树外 Canvas");
-        tree.remove(canvas).expect("卸载 Canvas");
-        tree.remove(geometry).expect("卸载 Geometry");
-        assert!(
-            !tree.has_screen_baked_nodes(),
-            "移除全部 baked 节点后 O(1) 门必须回到 false"
-        );
-    }
-
     fn insert_many(count: u32) -> std::time::Duration {
         let mut set = DirtySet::new();
         let start = std::time::Instant::now();

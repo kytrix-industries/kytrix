@@ -150,16 +150,6 @@ impl PersistentPixels {
     pub fn readback(&mut self) -> Result<SnapshotImage, EngineError> {
         readback(&mut self.renderer)
     }
-
-    #[cfg(test)]
-    pub(crate) fn render_stats(&self) -> crate::render::RenderStats {
-        self.renderer.observed_stats()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn layer_pool_report(&self) -> crate::window::resources::LayerPoolReport {
-        crate::window::resources::LayerPoolReport::from(self.renderer.layer_pool_report())
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1613,6 +1603,140 @@ mod tests {
         group
     }
 
+    fn mount_alpha_scroll_canvas(
+        app: &mut TestApp,
+        with_group: bool,
+        offset: f32,
+    ) -> (NodeId, crate::interaction::ScrollHandle) {
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let parent = if with_group {
+            opaque_group(
+                app,
+                LogicalRect::new(px(0.0), px(0.0), px(300.0), px(300.0)),
+                0.5,
+            )
+        } else {
+            root
+        };
+        let viewport = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(50.0))
+                        .top(px(20.0))
+                        .size(px(100.0), px(100.0))
+                        .overflow_hidden()
+                        .build(),
+                )
+                .build(tree, parent)
+                .expect("滚动容器")
+        };
+        let handle = app
+            .app_mut()
+            .make_scroll(
+                window,
+                viewport,
+                crate::interaction::ScrollConfig::default(),
+            )
+            .expect("滚动容器登记");
+        app.app_mut()
+            .set_scroll_content(&handle, LogicalSize::new(px(100.0), px(400.0)))
+            .expect("内容尺寸");
+        app.app_mut()
+            .scroll_to(&handle, LogicalPoint::new(px(0.0), px(offset)))
+            .expect("预设滚动");
+        let local = LogicalRect::new(px(0.0), px(0.0), px(100.0), px(40.0));
+        let canvas = canvas_with_quad(local, local, Color::srgb(0.0, 0.0, 1.0, 1.0));
+        let node = mount_canvas_child(
+            app,
+            viewport,
+            canvas,
+            LogicalRect::new(px(0.0), px(320.0), px(100.0), px(40.0)),
+        );
+        (node, handle)
+    }
+
+    fn count_visible_blue(app: &TestApp) -> usize {
+        let pixels = baseline(app);
+        let mut count = 0;
+        for y in 40..80 {
+            for x in 50..150 {
+                let color = pixel(&pixels, x, y);
+                if color[2] > 200 && color[0] < 200 && color[1] < 200 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn an_alpha_group_scroll_canvas_entering_the_viewport_keeps_its_pixels() {
+        let _guard = gpu_guard();
+        let mut grouped = TestApp::new();
+        backdrop(&mut grouped);
+        let _ = mount_alpha_scroll_canvas(&mut grouped, true, 300.0);
+        let _ = drain(&mut grouped);
+        assert_eq!(
+            published_layers(&grouped).len(),
+            1,
+            "α 祖先组必须成为离屏层"
+        );
+        assert!(
+            scroll_slots(&grouped)
+                .iter()
+                .any(|slot| slot.offset.y.value() > 0.0),
+            "canvas 必须绑定滚动槽位"
+        );
+        assert_eq!(
+            count_visible_blue(&grouped),
+            4000,
+            "首帧预设滚动进入视口的 Canvas 内容必须出现在层目标内"
+        );
+
+        let mut moving = TestApp::new();
+        backdrop(&mut moving);
+        let (_, handle) = mount_alpha_scroll_canvas(&mut moving, true, 0.0);
+        let _ = drain(&mut moving);
+        assert_eq!(count_visible_blue(&moving), 0, "内容在滚动进入视口前不可见");
+        moving
+            .app_mut()
+            .scroll_to(&handle, LogicalPoint::new(px(0.0), px(300.0)))
+            .expect("滚入");
+        let _ = drain(&mut moving);
+        assert_eq!(
+            count_visible_blue(&moving),
+            4000,
+            "内容滚入视口后必须完整绘制"
+        );
+        moving
+            .app_mut()
+            .scroll_to(&handle, LogicalPoint::new(px(0.0), px(100.0)))
+            .expect("滚出");
+        let _ = drain(&mut moving);
+        assert_eq!(count_visible_blue(&moving), 0, "内容滚出视口后必须完全裁掉");
+        moving
+            .app_mut()
+            .scroll_to(&handle, LogicalPoint::new(px(0.0), px(300.0)))
+            .expect("再滚入");
+        let _ = drain(&mut moving);
+        assert_eq!(count_visible_blue(&moving), 4000, "再次滚入后必须完整绘制");
+
+        let mut normal = TestApp::new();
+        backdrop(&mut normal);
+        let _ = mount_alpha_scroll_canvas(&mut normal, false, 300.0);
+        let _ = drain(&mut normal);
+        assert!(published_layers(&normal).is_empty());
+        assert_eq!(
+            count_visible_blue(&normal),
+            4000,
+            "无祖先组的滚动 Canvas 必须完整可见"
+        );
+    }
+
     #[test]
     fn a_layer_group_with_canvas_content_matches_the_baked_alpha_within_one_lsb() {
         let _guard = gpu_guard();
@@ -1638,7 +1762,7 @@ mod tests {
             .expect("canvas chunk");
         assert!(
             layers[0].content.iter().any(|entry| entry.chunk == chunk),
-            "层内容必须包含 screen-baked Canvas chunk"
+            "层内容必须包含 Canvas chunk"
         );
         let layered_pixels = baseline(&layered);
 
@@ -1678,6 +1802,62 @@ mod tests {
     }
 
     #[test]
+    fn a_canvas_layer_group_survives_force_full_and_resize() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let group = opaque_group(
+            &mut app,
+            LogicalRect::new(px(100.0), px(100.0), px(80.0), px(80.0)),
+            0.5,
+        );
+        let local = LogicalRect::new(px(0.0), px(0.0), px(80.0), px(80.0));
+        let canvas = canvas_with_quad(local, local, Color::srgb(1.0, 0.0, 0.0, 1.0));
+        let _ = mount_canvas_child(&mut app, group, canvas, local);
+        let _ = drain(&mut app);
+        assert_eq!(published_layers(&app).len(), 1, "首帧必须建离屏层");
+        let first = baseline(&app);
+        {
+            let window = app.window_id();
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let root = tree.root();
+            tree.force_full_paint();
+            tree.mark_paint(root);
+        }
+        let full = drain(&mut app);
+        assert!(full.rendered, "强制全量帧必须真正提交");
+        assert!(full.damage_full, "force_full 必须触发全量 damage");
+        assert_eq!(
+            published_layers(&app).len(),
+            1,
+            "第二次全量帧复用 chunk 后不得丢失 Layer 通道"
+        );
+        let second = baseline(&app);
+        let diff = compare_pixels(&first, &second, &[]);
+        assert!(diff.span <= 2, "两次全量帧像素必须一致：{diff:?}");
+        {
+            let window = app.window_id();
+            app.app_mut()
+                .window_mut(window)
+                .expect("window")
+                .set_size(crate::math::LogicalSize::new(px(360.0), px(300.0)));
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let root = tree.root();
+            tree.mark_paint(root);
+        }
+        let resized = drain(&mut app);
+        assert!(
+            resized.rendered && resized.damage_full,
+            "resize 必须触发全量帧"
+        );
+        assert_eq!(
+            published_layers(&app).len(),
+            1,
+            "resize 全量帧后 Canvas 组仍必须走 Layer 通道"
+        );
+    }
+
+    #[test]
     fn a_layer_group_with_geometry_content_matches_the_baked_alpha_within_one_lsb() {
         let _guard = gpu_guard();
         let local = LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0));
@@ -1713,7 +1893,7 @@ mod tests {
             .expect("几何 chunk");
         assert!(
             layers[0].content.iter().any(|entry| entry.chunk == chunk),
-            "层内容必须包含 screen-baked Geometry chunk"
+            "层内容必须包含 Geometry chunk"
         );
         let layered_pixels = baseline(&layered);
 
@@ -3335,7 +3515,7 @@ mod tests {
     }
 
     #[test]
-    fn a_popup_scale_on_a_screen_baked_canvas_stays_baked() {
+    fn a_popup_scale_on_a_canvas_stays_consistent() {
         let _guard = gpu_guard();
         let render = |bake: bool| {
             let mut app = TestApp::new();
@@ -3381,7 +3561,7 @@ mod tests {
             let tree = app.app().window(window).expect("窗口").tree();
             assert!(
                 tree.layer_scale(node).is_none(),
-                "screen-baked 节点必须回退逐图元烘焙"
+                "Canvas 节点必须回退逐图元绘制"
             );
             assert!(published_layers(&app).is_empty(), "回退路径不得产层");
             baseline(&app)
@@ -3391,7 +3571,7 @@ mod tests {
         assert_eq!(
             compare_pixels(&baked_off, &baked_on, &[]).span,
             0,
-            "screen-baked 回退路径的像素必须与合成开关无关（现状一致）"
+            "Canvas 回退路径的像素必须与合成开关无关（现状一致）"
         );
         assert_ne!(
             pixel_at(&baked_off, (130, 120)),

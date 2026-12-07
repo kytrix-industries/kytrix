@@ -320,8 +320,6 @@ pub enum EngineError {
 
     #[error("clipboard access failed: {detail}")]
     Clipboard { detail: SmolStr },
-    #[error("cache mode conflict for {node:?}: {detail}")]
-    CacheModeConflict { node: NodeId, detail: SmolStr },
     #[error("node {node:?} is not scrollable (make_scroll / Clip::Bounds required)")]
     NotScrollable { node: NodeId },
     #[error(
@@ -384,7 +382,6 @@ impl EngineError {
             | Self::WindowIcon { .. } => ErrorDomain::Window,
             Self::StaleNode { .. }
             | Self::ScopeOwnershipMismatch { .. }
-            | Self::CacheModeConflict { .. }
             | Self::InvalidMaxSize { .. }
             | Self::NodeSpecInvalid { .. } => ErrorDomain::Node,
             Self::FrameHookInstalled
@@ -456,7 +453,6 @@ impl EngineError {
             | Self::InvalidDpiScale { .. }
             | Self::StaleNode { .. }
             | Self::ScopeOwnershipMismatch { .. }
-            | Self::CacheModeConflict { .. }
             | Self::InvalidMaxSize { .. }
             | Self::NodeSpecInvalid { .. }
             | Self::AnimationLayoutRequiresOptIn { .. }
@@ -706,10 +702,6 @@ mod tests {
             EngineError::Clipboard {
                 detail: SmolStr::new_static("OpenClipboard: 0x80070005"),
             },
-            EngineError::CacheModeConflict {
-                node: NodeId::for_test(22, 1),
-                detail: SmolStr::new_static("the group already caches a different subtree"),
-            },
             EngineError::NotScrollable {
                 node: NodeId::for_test(23, 1),
             },
@@ -763,7 +755,7 @@ mod tests {
         ];
         assert_eq!(
             variants.len(),
-            48,
+            47,
             "a new EngineError variant must be listed here and classified in the domain/recovery table"
         );
         variants
@@ -807,7 +799,6 @@ mod tests {
             | EngineError::WindowIcon { .. } => (Window, Recoverable),
             EngineError::StaleNode { .. }
             | EngineError::ScopeOwnershipMismatch { .. }
-            | EngineError::CacheModeConflict { .. }
             | EngineError::InvalidMaxSize { .. }
             | EngineError::NodeSpecInvalid { .. } => (Node, Recoverable),
             EngineError::AnimationLayoutRequiresOptIn { .. }

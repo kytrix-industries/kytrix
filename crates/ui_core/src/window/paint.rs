@@ -358,13 +358,6 @@ fn sync_scroll_offsets(window: &mut Window) -> bool {
     {
         return false;
     }
-    if !changed.is_empty() && window.tree.has_screen_baked_nodes() {
-        for container in changed.iter().copied() {
-            if !window.tree.scroll_layer_eligible(container, window.scale()) {
-                window.tree.mark_screen_baked_subtree(container);
-            }
-        }
-    }
     for (index, node) in window.scroll_slot_nodes.iter().copied().enumerate() {
         let Some(state) = window.tree.scroll_slot(node) else {
             return false;
@@ -1476,7 +1469,6 @@ mod tests {
                 canvas::Canvas,
                 color::Color,
                 primitive::{Primitive, Quad, QuadPaint},
-                scene::CHUNK_FLAG_SCREEN_BAKED,
                 style::{Clip, Style},
                 style_builder::StyleBuilder,
             },
@@ -1799,11 +1791,6 @@ mod tests {
                     .scene()
                     .chunk_bake(canvas_chunk)
             );
-            assert_ne!(
-                canvas_snapshot.flags & CHUNK_FLAG_SCREEN_BAKED,
-                0,
-                "裁剪 canvas 必须保留 screen-baked 标记"
-            );
 
             app.app_mut()
                 .scroll_to(&inner_scroll, LogicalPoint::new(px(0.0), px(37.0)))
@@ -1881,6 +1868,105 @@ mod tests {
                     .iter()
                     .any(|primitive| matches!(primitive, Primitive::Canvas(_)))),
                 "Scene 快照必须包含 canvas 图元"
+            );
+        }
+
+        #[test]
+        fn a_canvas_layer_group_keeps_its_layer_across_forced_full_frames() {
+            let mut app = TestApp::new();
+            let window = app.window_id();
+            let root = app.app().window(window).expect("窗口").tree().root();
+            let group = {
+                let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+                NodeBuilder::boxed()
+                    .style(scroll_style(LogicalRect::new(
+                        px(0.0),
+                        px(0.0),
+                        px(300.0),
+                        px(300.0),
+                    )))
+                    .paint(white())
+                    .build(tree, root)
+                    .expect("α 组")
+            };
+            {
+                let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+                tree.set_style_patch_for_test(
+                    group,
+                    StylePatch {
+                        opacity: Some(0.5),
+                        ..StylePatch::default()
+                    },
+                );
+            }
+            let viewport = {
+                let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+                NodeBuilder::boxed()
+                    .style(scroll_style(LogicalRect::new(
+                        px(50.0),
+                        px(20.0),
+                        px(100.0),
+                        px(100.0),
+                    )))
+                    .build(tree, group)
+                    .expect("滚动容器")
+            };
+            let handle = app
+                .app_mut()
+                .make_scroll(window, viewport, ScrollConfig::default())
+                .expect("滚动容器登记");
+            app.app_mut()
+                .set_scroll_content(&handle, LogicalSize::new(px(100.0), px(400.0)))
+                .expect("内容尺寸");
+            let _canvas = {
+                let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+                let mut canvas =
+                    Canvas::new(LogicalRect::new(px(0.0), px(0.0), px(100.0), px(40.0)));
+                canvas.push_quad(Quad {
+                    bounds: LogicalRect::new(px(0.0), px(0.0), px(100.0), px(40.0)),
+                    corner_radius: [px(0.0); 4],
+                    paint: QuadPaint::Solid {
+                        fill: Color::srgb(0.0, 0.0, 1.0, 1.0),
+                        border: None,
+                    },
+                });
+                NodeBuilder::canvas(canvas)
+                    .layout_override(LogicalRect::new(px(0.0), px(320.0), px(100.0), px(40.0)))
+                    .build(tree, viewport)
+                    .expect("Canvas")
+            };
+            app.app_mut()
+                .scroll_to(&handle, LogicalPoint::new(px(0.0), px(300.0)))
+                .expect("预设滚动");
+            app.drain().expect("首帧");
+            assert_eq!(
+                app.app()
+                    .window(window)
+                    .expect("窗口")
+                    .tree()
+                    .layers()
+                    .ops()
+                    .len(),
+                1,
+                "首帧 Canvas α 组必须建层"
+            );
+            {
+                let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+                let root = tree.root();
+                tree.force_full_paint();
+                tree.mark_paint(root);
+            }
+            app.drain().expect("强制全量帧");
+            assert_eq!(
+                app.app()
+                    .window(window)
+                    .expect("窗口")
+                    .tree()
+                    .layers()
+                    .ops()
+                    .len(),
+                1,
+                "第二次强制全量帧复用 chunk 后仍必须保留 Layer 通道"
             );
         }
     }

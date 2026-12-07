@@ -467,7 +467,7 @@ impl GpuRenderer {
         }
     }
 
-    #[cfg(any(test, feature = "perf-probe"))]
+    #[cfg(feature = "perf-probe")]
     pub(crate) fn observed_stats(&self) -> RenderStats {
         self.observed_stats
     }
