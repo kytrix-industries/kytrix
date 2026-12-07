@@ -8,6 +8,8 @@ pub(crate) const PANEL_BORDER: LogicalPx = px(1.0);
 
 pub(crate) const PANEL_RADIUS: LogicalPx = px(4.0);
 
+pub(crate) const TITLE_BAR_RADIUS: LogicalPx = px(6.0);
+
 pub(crate) const TITLE_BAR_HEIGHT: LogicalPx = px(30.0);
 
 pub(crate) const TITLE_BAR_PADDING: LogicalPx = px(3.0);

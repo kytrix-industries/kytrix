@@ -87,6 +87,7 @@ impl TitleBar {
                 .gap(metrics::CONTROL_GAP)
                 .padding(metrics::TITLE_BAR_PADDING)
                 .build(),
+            metrics::TITLE_BAR_RADIUS,
             Role::SurfaceRaised,
             &composition.theme,
         )?;

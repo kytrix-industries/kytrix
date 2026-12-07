@@ -21,6 +21,7 @@ use super::{
     dialogs::{AlertCopy, Dialogs, NameAlert},
     footer::Footer,
     intent::{Intent, IntentQueue},
+    metrics,
     pages::{Page, Pages},
     title_bar::TitleBar,
     ui,
@@ -84,6 +85,7 @@ impl Shell {
                 .width_full()
                 .overflow_hidden()
                 .build(),
+            metrics::PANEL_RADIUS,
             Role::SurfaceRaised,
             &composition.theme,
         )?;

@@ -4,7 +4,7 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     app::App,
     error::EngineError,
-    math::{LogicalRect, px},
+    math::{LogicalPx, LogicalRect, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::{
         primitive::Border,
@@ -38,6 +38,8 @@ pub(crate) const PANE_WIDGET_BUTTON: &str = "PANE_WIDGET_BUTTON";
 pub(crate) const PANE_SPLIT_RIGHT: &str = "PANE_SPLIT_RIGHT";
 pub(crate) const PANE_SPLIT_DOWN: &str = "PANE_SPLIT_DOWN";
 pub(crate) const PANE_CLOSE_BUTTON: &str = "PANE_CLOSE_BUTTON";
+
+const PANE_RADIUS: LogicalPx = px(4.0);
 
 pub(crate) struct Pane {
     pub id: PaneId,
@@ -350,7 +352,7 @@ fn build_frame(
         .paint(
             PaintBuilder::new()
                 .background(background)
-                .rounded(px(4.0))
+                .rounded(PANE_RADIUS)
                 .build(),
         )
         .bind_style(move |cx| StylePatch {
@@ -389,7 +391,7 @@ fn build_header_row(
         .paint(
             PaintBuilder::new()
                 .background(background)
-                .rounded(px(4.0))
+                .rounded(PANE_RADIUS)
                 .build(),
         )
         .bind_style(move |cx| StylePatch {

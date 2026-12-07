@@ -93,6 +93,7 @@ pub(crate) fn panel(
     parent: NodeId,
     id: &'static str,
     style: Style,
+    radius: LogicalPx,
     role: Role,
     theme: &ThemeHandle,
 ) -> Result<NodeId, EngineError> {
@@ -104,7 +105,7 @@ pub(crate) fn panel(
         .paint(
             PaintBuilder::new()
                 .background(initial)
-                .rounded(metrics::PANEL_RADIUS)
+                .rounded(radius)
                 .build(),
         )
         .bind_style(move |cx| StylePatch {
