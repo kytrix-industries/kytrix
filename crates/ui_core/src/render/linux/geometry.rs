@@ -7,7 +7,7 @@ use crate::{
         instance::GeometryDrawGpu,
     },
     render::{
-        geometry_upload::{GeometryUploadTracker, staging_layout},
+        geometry_upload::staging_layout,
         linux::{
             device::{GpuBuffer, SharedGpu, init_error},
             memory::MemoryNeed,
@@ -16,111 +16,86 @@ use crate::{
     },
 };
 
-const EVICT_AFTER_FRAMES: u64 = 180;
-
-fn geometry_is_stale(frame: u64, last_used_frame: u64) -> bool {
-    frame.wrapping_sub(last_used_frame) > EVICT_AFTER_FRAMES
-}
-
 pub(crate) struct GeometryEntry {
-    vertex: GpuBuffer,
-    index: GpuBuffer,
+    vertex_offset: u32,
+    index_offset: u32,
     index_count: u32,
     pipeline: GeometryPipeline,
     topology: Topology,
     index_type: vk::IndexType,
     generation: u32,
-    last_used_frame: u64,
 }
 
 impl GeometryEntry {
-    pub(crate) fn vertex(&self) -> vk::Buffer {
-        self.vertex.buffer
-    }
-
-    pub(crate) fn index(&self) -> vk::Buffer {
-        self.index.buffer
-    }
-
     pub(crate) fn index_count(&self) -> u32 {
         self.index_count
     }
-
     pub(crate) fn pipeline(&self) -> GeometryPipeline {
         self.pipeline
     }
-
     pub(crate) fn topology(&self) -> Topology {
         self.topology
     }
-
     pub(crate) fn index_type(&self) -> vk::IndexType {
         self.index_type
     }
-
-    fn handles(&self) -> [GpuResourceHandle; 2] {
-        [self.vertex.handle, self.index.handle]
+    pub(crate) fn vertex_offset(&self) -> u64 {
+        u64::from(self.vertex_offset)
     }
+    pub(crate) fn index_offset(&self) -> u64 {
+        u64::from(self.index_offset)
+    }
+}
+
+struct GeometryArenaBuffer {
+    buffer: GpuBuffer,
+    capacity: u32,
 }
 
 pub(crate) struct GeometryRegistry {
     entries: Vec<Option<GeometryEntry>>,
-    uploads: GeometryUploadTracker,
-    frame: u64,
+    planner: crate::render::geometry_upload::GeometryArenaPlanner,
+    vertex: Option<GeometryArenaBuffer>,
+    index: Option<GeometryArenaBuffer>,
 }
 
 impl GeometryRegistry {
     pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
-            uploads: GeometryUploadTracker::new(),
-            frame: 0,
+            planner: crate::render::geometry_upload::GeometryArenaPlanner::new(),
+            vertex: None,
+            index: None,
         }
     }
-
-    pub(crate) fn begin_frame(&mut self) {
-        self.frame = self.frame.wrapping_add(1);
-    }
-
-    pub(crate) fn retain_recent(&mut self, retired: &mut Vec<GpuResourceHandle>) {
-        let frame = self.frame;
-        for slot in &mut self.entries {
-            let stale = slot
-                .as_ref()
-                .is_some_and(|entry| geometry_is_stale(frame, entry.last_used_frame));
-            if stale && let Some(entry) = slot.take() {
-                retired.extend(entry.handles());
-            }
+    pub(crate) fn begin_frame(&mut self) {}
+    pub(crate) fn release(&mut self, shared: &SharedGpu) {
+        for buffer in [self.vertex.take(), self.index.take()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = shared.release(buffer.buffer.handle);
         }
     }
-
-    pub(crate) fn release(&self, shared: &SharedGpu) {
-        for entry in self.entries.iter().flatten() {
-            for handle in entry.handles() {
-                let _ = shared.release(handle);
-            }
-        }
-    }
-
     pub(crate) fn get(&self, id: GeometryId) -> Option<&GeometryEntry> {
         self.entries
             .get(id.index() as usize)
             .and_then(Option::as_ref)
             .filter(|entry| entry.generation == id.generation())
     }
-
-    pub(crate) fn touch(&mut self, id: GeometryId) {
-        let frame = self.frame;
-        if let Some(entry) = self
-            .entries
-            .get_mut(id.index() as usize)
-            .and_then(Option::as_mut)
-            .filter(|entry| entry.generation == id.generation())
-        {
-            entry.last_used_frame = frame;
-        }
+    pub(crate) fn touch(&mut self, _id: GeometryId) {}
+    pub(crate) fn vertex_buffer(&self) -> vk::Buffer {
+        self.vertex
+            .as_ref()
+            .map(|buffer| buffer.buffer.buffer)
+            .expect("geometry vertex arena")
     }
-
+    pub(crate) fn index_buffer(&self) -> vk::Buffer {
+        self.index
+            .as_ref()
+            .map(|buffer| buffer.buffer.buffer)
+            .expect("geometry index arena")
+    }
     pub(crate) fn prepare(
         &mut self,
         shared: &SharedGpu,
@@ -128,148 +103,155 @@ impl GeometryRegistry {
         geometry_table: &[GeometryDrawGpu],
         retired: &mut Vec<GpuResourceHandle>,
     ) -> Result<usize, EngineError> {
-        let plans = self.uploads.plan(geometry_table);
-        if plans.is_empty() {
+        let result = self.prepare_inner(shared, command, geometry_table, retired);
+        if result.is_err() {
+            self.planner.reset();
+            for buffer in [self.vertex.take(), self.index.take()]
+                .into_iter()
+                .flatten()
+            {
+                retired.push(buffer.buffer.handle);
+            }
+        }
+        result
+    }
+
+    fn prepare_inner(
+        &mut self,
+        shared: &SharedGpu,
+        command: vk::CommandBuffer,
+        geometry_table: &[GeometryDrawGpu],
+        retired: &mut Vec<GpuResourceHandle>,
+    ) -> Result<usize, EngineError> {
+        let plan = self.planner.plan(geometry_table);
+        if plan.vertex_capacity == 0 && plan.index_capacity == 0 {
             return Ok(0);
         }
-        if plans
-            .iter()
-            .any(|plan| plan.snapshot.index_count() == 0 || plan.snapshot.vertex_pages().is_empty())
-        {
-            return Err(EngineError::GeometryRegister {
-                detail: smol_str::SmolStr::new_static(
-                    "geometry snapshot has no CPU data (stale handle or released before upload)",
-                ),
-            });
+        if plan.vertex_capacity > self.vertex.as_ref().map_or(0, |buffer| buffer.capacity) {
+            grow_arena(
+                shared,
+                command,
+                &mut self.vertex,
+                plan.vertex_capacity,
+                retired,
+            )?;
         }
-        for plan in &plans {
-            debug_assert!(plan.snapshot.vertex_stride() > 0);
-            debug_assert!(
-                !plan.vertex.full || plan.vertex.pages.len() == plan.snapshot.vertex_pages().len()
-            );
-            debug_assert!(
-                !plan.index.full || plan.index.pages.len() == plan.snapshot.index_pages().len()
-            );
+        if plan.index_capacity > self.index.as_ref().map_or(0, |buffer| buffer.capacity) {
+            grow_arena(
+                shared,
+                command,
+                &mut self.index,
+                plan.index_capacity,
+                retired,
+            )?;
         }
-        let layout = staging_layout(plans.iter().flat_map(|plan| {
-            plan.vertex
-                .pages
-                .iter()
-                .chain(plan.index.pages.iter())
-                .map(|page| page.bytes.len())
-        }));
-        let staging = staging_buffer(shared, layout.total_bytes.max(4) as u64)?;
-        let Some(staging_pointer) = staging.pointer else {
-            let _ = shared.release(staging.handle);
-            return Err(init_error(
-                "geometry staging",
-                "suballocated staging buffer has no host mapping",
-            ));
-        };
-        let staging_handle = staging.handle;
-        let staging_buffer = staging.buffer;
-        let mut staged_page = 0usize;
         let mut uploaded = 0usize;
-        for plan in &plans {
-            let entry_slot = plan.id.index() as usize;
-            if self.entries.len() <= entry_slot {
-                self.entries.resize_with(entry_slot + 1, || None);
-            }
-            if self.entries[entry_slot]
-                .as_ref()
-                .is_some_and(|entry| entry.generation != plan.id.generation())
-                && let Some(old) = self.entries[entry_slot].take()
-            {
-                retired.extend(old.handles());
-            }
-            let first_sight = self.entries[entry_slot].is_none();
-            if first_sight {
-                let vertex = create_geometry_buffer(shared, plan.vertex.capacity)?;
-                let index = create_geometry_buffer(shared, plan.index.capacity)?;
-                self.entries[entry_slot] = Some(GeometryEntry {
-                    vertex,
-                    index,
-                    index_count: 0,
-                    pipeline: GeometryPipeline::Ui,
-                    topology: Topology::TriangleList,
-                    index_type: index_type(plan.snapshot.index_type()),
-                    generation: plan.id.generation(),
-                    last_used_frame: self.frame,
+        if !plan.vertex_uploads.is_empty() {
+            upload_pages(
+                shared,
+                command,
+                self.vertex.as_ref().expect("geometry vertex arena"),
+                &plan.vertex_uploads,
+                retired,
+                &mut uploaded,
+            )?;
+        }
+        if !plan.index_uploads.is_empty() {
+            upload_pages(
+                shared,
+                command,
+                self.index.as_ref().expect("geometry index arena"),
+                &plan.index_uploads,
+                retired,
+                &mut uploaded,
+            )?;
+        }
+        for placement in &plan.placements {
+            if placement.vertex_stride == 0 || placement.vertex_len == 0 {
+                return Err(EngineError::GeometryRegister {
+                    detail: smol_str::SmolStr::new_static(
+                        "geometry arena placement has an empty vertex range",
+                    ),
                 });
             }
-            let entry = self.entries[entry_slot]
-                .as_mut()
-                .expect("刚刚建好的几何条目");
-            if plan.vertex.realloc && !first_sight {
-                let vertex = create_geometry_buffer(shared, plan.vertex.capacity)?;
-                let old = core::mem::replace(&mut entry.vertex, vertex);
-                retired.push(old.handle);
+            let slot_index = placement.id.index() as usize;
+            if self.entries.len() <= slot_index {
+                self.entries.resize_with(slot_index + 1, || None);
             }
-            if plan.index.realloc && !first_sight {
-                let index = create_geometry_buffer(shared, plan.index.capacity)?;
-                let old = core::mem::replace(&mut entry.index, index);
-                retired.push(old.handle);
-            }
-            let mut vertex_copies: Vec<vk::BufferCopy> = Vec::new();
-            let mut index_copies: Vec<vk::BufferCopy> = Vec::new();
-            for page in &plan.vertex.pages {
-                let src_offset = layout.offsets[staged_page];
-                debug_assert!(layout.fits(staged_page, page.bytes.len()));
-                stage_page(&staging_pointer, src_offset, &page.bytes);
-                staged_page += 1;
-                vertex_copies.push(
-                    vk::BufferCopy::default()
-                        .src_offset(src_offset as u64)
-                        .dst_offset(crate::paint::geometry::GeometrySnapshot::page_offset(
-                            page.page as usize,
-                        ) as u64)
-                        .size(page.bytes.len() as u64),
-                );
-                uploaded += page.bytes.len();
-            }
-            for page in &plan.index.pages {
-                let src_offset = layout.offsets[staged_page];
-                debug_assert!(layout.fits(staged_page, page.bytes.len()));
-                stage_page(&staging_pointer, src_offset, &page.bytes);
-                staged_page += 1;
-                index_copies.push(
-                    vk::BufferCopy::default()
-                        .src_offset(src_offset as u64)
-                        .dst_offset(crate::paint::geometry::GeometrySnapshot::page_offset(
-                            page.page as usize,
-                        ) as u64)
-                        .size(page.bytes.len() as u64),
-                );
-                uploaded += page.bytes.len();
-            }
-            if !vertex_copies.is_empty() {
-                buffers_to_copy(
-                    shared,
-                    command,
-                    &vertex_copies,
-                    entry.vertex.buffer,
-                    staging_buffer,
-                );
-            }
-            if !index_copies.is_empty() {
-                buffers_to_copy(
-                    shared,
-                    command,
-                    &index_copies,
-                    entry.index.buffer,
-                    staging_buffer,
-                );
-            }
-            entry.index_count = plan.snapshot.index_count();
-            entry.pipeline = plan.snapshot.pipeline();
-            entry.topology = plan.snapshot.topology();
-            entry.index_type = index_type(plan.snapshot.index_type());
-            entry.generation = plan.id.generation();
-            entry.last_used_frame = self.frame;
+            self.entries[slot_index] = Some(GeometryEntry {
+                vertex_offset: placement.vertex_offset,
+                index_offset: placement.index_offset,
+                index_count: placement.index_count(),
+                pipeline: placement.pipeline,
+                topology: placement.topology,
+                index_type: index_type(placement.index_type),
+                generation: placement.generation,
+            });
         }
-        retired.push(staging_handle);
         Ok(uploaded)
     }
+}
+
+fn grow_arena(
+    shared: &SharedGpu,
+    command: vk::CommandBuffer,
+    slot: &mut Option<GeometryArenaBuffer>,
+    capacity: u32,
+    retired: &mut Vec<GpuResourceHandle>,
+) -> Result<(), EngineError> {
+    let buffer = create_geometry_buffer(shared, capacity)?;
+    if let Some(old) = slot.take() {
+        let copy = vk::BufferCopy::default()
+            .src_offset(0)
+            .dst_offset(0)
+            .size(u64::from(old.capacity));
+        buffers_to_copy(shared, command, &[copy], buffer.buffer, old.buffer.buffer);
+        retired.push(old.buffer.handle);
+    }
+    *slot = Some(GeometryArenaBuffer { buffer, capacity });
+    Ok(())
+}
+
+fn upload_pages(
+    shared: &SharedGpu,
+    command: vk::CommandBuffer,
+    destination: &GeometryArenaBuffer,
+    pages: &[crate::render::geometry_upload::GeometryPageUpload],
+    retired: &mut Vec<GpuResourceHandle>,
+    uploaded: &mut usize,
+) -> Result<(), EngineError> {
+    let layout = staging_layout(pages.iter().map(|page| page.bytes.len()));
+    let staging = staging_buffer(shared, layout.total_bytes.max(4) as u64)?;
+    let Some(staging_pointer) = staging.pointer else {
+        let _ = shared.release(staging.handle);
+        return Err(init_error(
+            "geometry staging",
+            "suballocated staging buffer has no host mapping",
+        ));
+    };
+    let staging_handle = staging.handle;
+    let mut copies = Vec::with_capacity(pages.len());
+    for (index, page) in pages.iter().enumerate() {
+        let offset = layout.offsets[index];
+        debug_assert!(layout.fits(index, page.bytes.len()));
+        stage_page(&staging_pointer, offset, &page.bytes);
+        copies.push(
+            vk::BufferCopy::default()
+                .src_offset(offset as u64)
+                .dst_offset(u64::from(page.offset))
+                .size(page.bytes.len() as u64),
+        );
+        *uploaded += page.bytes.len();
+    }
+    buffers_to_copy(
+        shared,
+        command,
+        &copies,
+        destination.buffer.buffer,
+        staging.buffer,
+    );
+    retired.push(staging_handle);
+    Ok(())
 }
 
 fn create_geometry_buffer(shared: &SharedGpu, capacity: u32) -> Result<GpuBuffer, EngineError> {
@@ -357,25 +339,8 @@ fn index_type(kind: IndexType) -> vk::IndexType {
 mod tests {
     use ash::vk;
 
-    use super::{EVICT_AFTER_FRAMES, GeometryRegistry, geometry_is_stale};
+    use super::GeometryRegistry;
     use crate::render::linux::device::SharedGpu;
-
-    #[test]
-    fn eviction_boundary_is_exclusive_and_wraps() {
-        assert!(!geometry_is_stale(1_000, 1_000));
-        assert!(!geometry_is_stale(1_000 + EVICT_AFTER_FRAMES, 1_000));
-        assert!(geometry_is_stale(1_001 + EVICT_AFTER_FRAMES, 1_000));
-        assert!(!geometry_is_stale(0, u64::MAX));
-    }
-
-    #[test]
-    fn begin_frame_advances_the_registry_clock() {
-        let mut registry = GeometryRegistry::new();
-        assert_eq!(registry.frame, 0);
-        registry.begin_frame();
-        registry.begin_frame();
-        assert_eq!(registry.frame, 2);
-    }
 
     #[test]
     fn prepare_without_geometry_is_a_noop() {
@@ -503,12 +468,26 @@ mod tests {
         submit_and_wait(&shared, command);
         assert_eq!(uploaded, 36 + 6, "首帧整份上传（真实长度，不含对齐填充）");
         let entry = registry.get(id).expect("几何条目");
-        let vertex_pointer = entry.vertex.pointer.expect("几何缓冲必须可读回");
+        let vertex_buffer = registry.vertex.as_ref().expect("顶点 arena");
+        let vertex_pointer = unsafe {
+            vertex_buffer
+                .buffer
+                .pointer
+                .expect("几何缓冲必须可读回")
+                .add(entry.vertex_offset() as usize)
+        };
         let vertex_bytes = unsafe { std::slice::from_raw_parts(vertex_pointer, 36) };
         assert_eq!(&vertex_bytes[0..12], &[0x11; 12]);
         assert_eq!(&vertex_bytes[12..24], &[0xAB; 12], "增量页必须落到页内偏移");
         assert_eq!(&vertex_bytes[24..36], &[0x33; 12]);
-        let index_pointer = entry.index.pointer.expect("索引缓冲必须可读回");
+        let index_buffer = registry.index.as_ref().expect("索引 arena");
+        let index_pointer = unsafe {
+            index_buffer
+                .buffer
+                .pointer
+                .expect("索引缓冲必须可读回")
+                .add(entry.index_offset() as usize)
+        };
         let index_bytes = unsafe { std::slice::from_raw_parts(index_pointer, 6) };
         assert_eq!(index_bytes, &[0u8, 0, 1, 0, 2, 0]);
         assert!(

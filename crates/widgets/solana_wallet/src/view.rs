@@ -750,7 +750,7 @@ impl SolanaWalletWidget {
             .on_click(move |ctx| {
                 ctx.update(&manage_requests, |requests| *requests += 1);
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         button.build(cx.app_mut(), window, wrapper)?;
 
@@ -2515,7 +2515,7 @@ mod tests {
             "the stand-in says the feed holds nothing"
         );
         assert!(
-            !harness.tree().child_count(empty) == 0,
+            harness.tree().child_count(empty) != 0,
             "the stand-in draws its sentence"
         );
         let list = pane.widget.list.as_ref().expect("the body built the list");
@@ -2621,7 +2621,7 @@ mod tests {
             Some(t_smol!(translate(LanguageCode::ZhCn), "widget.solana_wallet.manage").as_str())
         );
         assert!(
-            harness.app().has_action_handler(
+            harness.app().node_handler_registered(
                 &rebound
                     .action_identity()
                     .expect("the rebuilt control registers a click")
@@ -2678,19 +2678,19 @@ mod tests {
             first_action, second_action,
             "each pane's control is keyed by its own instance"
         );
-        assert!(harness.app().has_action_handler(&first_action));
-        assert!(harness.app().has_action_handler(&second_action));
+        assert!(harness.app().node_handler_registered(&first_action));
+        assert!(harness.app().node_handler_registered(&second_action));
 
         {
             let mut cx = WidgetCx::new(harness.app_mut(), window, &services, scope);
             let _ = first.widget.release_manage_button(&mut cx, true);
         }
         assert!(
-            !harness.app().has_action_handler(&first_action),
+            !harness.app().node_handler_registered(&first_action),
             "the closed pane's handler is unregistered"
         );
         assert!(
-            harness.app().has_action_handler(&second_action),
+            harness.app().node_handler_registered(&second_action),
             "releasing one pane must not unregister another pane's handler"
         );
     }

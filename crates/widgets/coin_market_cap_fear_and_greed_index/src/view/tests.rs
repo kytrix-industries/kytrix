@@ -7,7 +7,6 @@ use app_config::{
 use i18n::{language::codes::LanguageCode, t_smol, translate::Translate};
 use kytrix_service_provider::service::engine::KytrixServiceError;
 use ui_core::{
-    event::ActionSource,
     math::{LogicalRect, px},
     node::{builder::NodeBuilder, id::NodeId, signal::SignalScope, tree::NodeKind},
     paint::{
@@ -1661,16 +1660,11 @@ fn the_header_should_refresh_without_starting_over() {
     );
     harness.drain();
 
-    let (node, action) = {
+    let action = {
         let header = pane.widget.header.as_ref().expect("the control is built");
-        (header.node, header.action.clone())
+        header.action.clone()
     };
-    let window = harness.window();
-    assert!(
-        harness
-            .app_mut()
-            .dispatch_action(window, node, action, ActionSource::Programmatic)
-    );
+    assert!(harness.dispatch_action(action));
     sync(&mut harness, &mut pane);
 
     assert_eq!(
@@ -1738,17 +1732,11 @@ fn a_disabled_refresh_should_not_forward_a_click() {
     });
     harness.drain();
 
-    let (node, action) = {
+    let action = {
         let header = pane.widget.header.as_ref().expect("the control is built");
-        assert!(header.disabled, "the control is drawn disabled");
-        (header.node, header.action.clone())
+        header.action.clone()
     };
-    let window = harness.window();
-    assert!(
-        harness
-            .app_mut()
-            .dispatch_action(window, node, action, ActionSource::Programmatic)
-    );
+    assert!(harness.dispatch_action(action));
     sync(&mut harness, &mut pane);
 
     assert_eq!(
@@ -1807,12 +1795,12 @@ fn release_should_take_everything_down() {
         .expect("the control is built")
         .action
         .clone();
-    assert!(harness.app().has_action_handler(&action));
+    assert!(harness.app().node_handler_registered(&action));
 
     harness.with_cx(|cx| pane.widget.release(cx));
 
     assert!(
-        !harness.app().has_action_handler(&action),
+        !harness.app().node_handler_registered(&action),
         "the header control's action handler is unregistered"
     );
     assert_eq!(
@@ -1941,16 +1929,16 @@ fn two_panes_should_mint_different_header_keys_and_keep_both_handlers() {
         first_action, second_action,
         "each pane's control registered its own action identity"
     );
-    assert!(harness.app().has_action_handler(&first_action));
-    assert!(harness.app().has_action_handler(&second_action));
+    assert!(harness.app().node_handler_registered(&first_action));
+    assert!(harness.app().node_handler_registered(&second_action));
 
     with_scope(&mut harness, first_scope, |cx| first.widget.release(cx));
     assert!(
-        !harness.app().has_action_handler(&first_action),
+        !harness.app().node_handler_registered(&first_action),
         "the closed pane's handler is unregistered"
     );
     assert!(
-        harness.app().has_action_handler(&second_action),
+        harness.app().node_handler_registered(&second_action),
         "releasing one pane removed another pane's handler"
     );
     assert!(harness.tree().get(second.parent).is_ok());

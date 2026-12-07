@@ -38,3 +38,33 @@ pub(crate) fn texts(app: &App, window: WindowId) -> Vec<SmolStr> {
     }
     texts
 }
+macro_rules! automation_methods {
+    () => {
+        #[cfg(feature = "automation")]
+        #[must_use]
+        pub fn frame_index(&self, window: WindowId) -> Option<crate::window::FrameIndex> {
+            automation::frame_index(self, window)
+        }
+
+        #[cfg(feature = "automation")]
+        #[must_use]
+        pub fn painted_primitives(&self, window: WindowId) -> usize {
+            automation::painted_primitives(self, window)
+        }
+
+        #[cfg(feature = "automation")]
+        #[must_use]
+        pub fn texts(&self, window: WindowId) -> Vec<smol_str::SmolStr> {
+            automation::texts(self, window)
+        }
+        #[cfg(feature = "automation")]
+        pub fn inject_input(
+            &mut self,
+            window: WindowId,
+            event: crate::event::InputEvent,
+        ) -> crate::event::InputOutcome {
+            automation::inject_input(self, window, event)
+        }
+    };
+}
+pub(crate) use automation_methods;

@@ -466,14 +466,14 @@ fn a_layer_group_with_geometry_and_rounded_canvas_content_matches_the_baked_alph
             .content
             .iter()
             .any(|entry| entry.chunk == geometry_chunk),
-        "layer content must include the screen-baked Geometry chunk"
+        "layer content must include the Geometry chunk"
     );
     assert!(
         layer
             .content
             .iter()
             .any(|entry| entry.chunk == canvas_chunk),
-        "layer content must include the screen-baked Canvas chunk"
+        "layer content must include the Canvas chunk"
     );
     let Some(layered_pixels) = read_pixels(&layered.app) else {
         return;
@@ -629,7 +629,7 @@ fn a_layer_group_composites_the_alpha_once_for_geometry_and_canvas_content() {
         assert_eq!(
             layer.content.len(),
             2,
-            "each probe layer must own both screen-baked content chunks"
+            "each probe layer must own both Canvas/Geometry chunks"
         );
     }
     let Some(layered_pixels) = read_pixels(&layered) else {

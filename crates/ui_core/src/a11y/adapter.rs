@@ -60,8 +60,6 @@ pub(crate) struct A11yBridge {
     consumer_epoch: A11yConsumerEpoch,
     seen_consumer_epoch: u64,
     subtrees: SmallVec<[NodeId; 2]>,
-    bindings: Vec<NodeId>,
-    binding_set: ahash::HashSet<NodeId>,
     #[cfg(feature = "test-support")]
     a11y_only_frames: usize,
     ids: A11yIds,
@@ -73,9 +71,14 @@ pub(crate) struct A11yBridge {
     queued: ahash::HashSet<NodeId>,
     refresh: SmallVec<[NodeId; 8]>,
     popup: A11yPopupContext,
-    patch_parents: crate::a11y::tree::PatchParentIndex,
-    #[cfg(test)]
-    refresh_deferred: u64,
+    modal_path: SmallVec<[NodeId; 16]>,
+    patch_parents: crate::a11y::tree::PatchParents,
+    seen_structure_epoch: u32,
+    seen_order_epoch: u32,
+    last_caret: Option<(NodeId, usize)>,
+    last_active_descendant: Option<NodeId>,
+    last_focus_live: Option<u64>,
+    urgent: bool,
     tree_info_pending: bool,
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     capture: bool,
@@ -90,8 +93,6 @@ impl A11yBridge {
             consumer_epoch: A11yConsumerEpoch::new(),
             seen_consumer_epoch: 0,
             subtrees: SmallVec::new(),
-            bindings: Vec::new(),
-            binding_set: ahash::HashSet::default(),
             #[cfg(feature = "test-support")]
             a11y_only_frames: 0,
             ids: A11yIds::new(),
@@ -103,9 +104,14 @@ impl A11yBridge {
             queued: ahash::HashSet::default(),
             refresh: SmallVec::new(),
             popup: A11yPopupContext::default(),
-            patch_parents: crate::a11y::tree::PatchParentIndex::default(),
-            #[cfg(test)]
-            refresh_deferred: 0,
+            modal_path: SmallVec::new(),
+            patch_parents: crate::a11y::tree::PatchParents::default(),
+            seen_structure_epoch: 0,
+            seen_order_epoch: 0,
+            last_caret: None,
+            last_active_descendant: None,
+            last_focus_live: None,
+            urgent: false,
             tree_info_pending: false,
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             capture: false,
@@ -139,6 +145,30 @@ impl A11yBridge {
         self.focus_changed(tree, focus)
     }
 
+    pub(crate) fn note_urgent(&mut self) {
+        self.urgent = true;
+    }
+
+    pub(crate) fn urgent_pending(
+        &self,
+        tree: &NodeTree,
+        focus: Option<NodeId>,
+        active_descendant: Option<NodeId>,
+        caret: Option<(NodeId, usize)>,
+    ) -> bool {
+        if self.urgent
+            || self.last_caret != caret
+            || self.last_active_descendant != active_descendant
+        {
+            return true;
+        }
+        let (resolved, _) = resolve_focus(tree, focus);
+        self.last_focus == Some(resolved)
+            && self
+                .last_focus_live
+                .is_some_and(|last| crate::a11y::tree::live_fingerprint(tree, resolved) != last)
+    }
+
     pub(crate) fn backlog(&self) -> bool {
         self.queue_cursor < self.queue.len() || !self.refresh.is_empty()
     }
@@ -147,41 +177,8 @@ impl A11yBridge {
         self.full_pending || self.bounds_epoch != self.seen_bounds_epoch
     }
 
-    #[cfg(test)]
-    pub(crate) fn refresh_backlog(&self) -> usize {
-        self.refresh.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn deferred_refresh(&self) -> u64 {
-        self.refresh_deferred
-    }
-
     pub(crate) fn note_bounds_changed(&mut self) {
         self.bounds_epoch = self.bounds_epoch.wrapping_add(1);
-    }
-
-    pub(crate) fn note_binding_work(&mut self, node: NodeId) -> bool {
-        if self.binding_set.insert(node) {
-            self.bindings.push(node);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn binding_work(&self) -> bool {
-        !self.bindings.is_empty()
-    }
-
-    pub(crate) fn take_bindings(&mut self) -> Vec<NodeId> {
-        self.binding_set.clear();
-        std::mem::take(&mut self.bindings)
-    }
-
-    pub(crate) fn recycle_bindings(&mut self, mut buffer: Vec<NodeId>) {
-        buffer.clear();
-        self.bindings = buffer;
     }
 
     #[cfg(feature = "test-support")]
@@ -234,10 +231,11 @@ impl A11yBridge {
         popup: &A11yPopupContext,
     ) -> Option<A11yTreeSnapshot> {
         let modal_scope_changed = note_changes(&self.popup, popup, tree);
-        self.popup = popup.clone();
         if modal_scope_changed {
-            crate::a11y::tree::mark_modal_scope_changed(tree);
+            crate::a11y::tree::mark_modal_scope_changes(tree, &self.modal_path, popup);
         }
+        self.modal_path = crate::a11y::tree::modal_path_nodes(tree, popup);
+        self.popup = popup.clone();
         let (focus_id, missing) = resolve_focus(tree, focus);
         if let Some(missing) = missing {
             diagnostics.push(A11yDiagnostic::MissingFocusTarget { node: missing });
@@ -251,19 +249,12 @@ impl A11yBridge {
         if !self.pending(tree, focus) {
             return None;
         }
-        let next_patch_parents = crate::a11y::tree::collect_patch_parents(tree);
-        let _ = crate::a11y::tree::note_patch_parent_changes(
-            &self.patch_parents,
-            &next_patch_parents,
-            tree,
-        );
-        self.patch_parents = next_patch_parents;
         self.ids.begin_delivery();
-        self.tables.clear();
         let consumer_epoch = self.consumer_epoch.current();
         let full_run = self.full_pending
             || self.bounds_epoch != self.seen_bounds_epoch
             || consumer_epoch != self.seen_consumer_epoch;
+        let structure_epoch = tree.structure_epoch();
         if full_run {
             self.full_pending = false;
             self.seen_bounds_epoch = self.bounds_epoch;
@@ -275,6 +266,9 @@ impl A11yBridge {
             self.queue_cursor = 0;
             self.refresh.clear();
             self.ids.prune(tree);
+            self.seen_structure_epoch = structure_epoch;
+            self.seen_order_epoch = tree.order_epoch();
+            self.patch_parents = crate::a11y::tree::PatchParents::rebuild(tree);
             let mut dirty = tree.take_a11y();
             for node in dirty.iter().copied() {
                 tree.clear_a11y(node);
@@ -284,9 +278,53 @@ impl A11yBridge {
                 self.queued.insert(node);
                 self.queue.push(node);
             });
-        }
-        if !full_run {
-            self.collect_incremental(tree);
+            if self
+                .queue
+                .iter()
+                .any(|node| tree.virtual_slot(*node).is_some())
+            {
+                self.tables.clear();
+            }
+        } else {
+            let dirty = tree.take_a11y();
+            for node in dirty.iter().copied() {
+                tree.clear_a11y(node);
+            }
+            if structure_epoch != self.seen_structure_epoch {
+                self.seen_structure_epoch = structure_epoch;
+                self.ids.prune(tree);
+            }
+            self.patch_parents.reconcile(tree, &dirty);
+            if tree.order_epoch() != self.seen_order_epoch {
+                self.seen_order_epoch = tree.order_epoch();
+                let parents: SmallVec<[NodeId; 8]> = self.patch_parents.parents().collect();
+                for parent in parents {
+                    tree.mark_a11y(parent);
+                }
+            }
+            self.patch_parents.resort(tree);
+            if dirty.iter().any(|node| tree.virtual_slot(*node).is_some()) {
+                self.tables.clear();
+            }
+            let extra = tree.take_a11y();
+            for node in extra.iter().copied() {
+                tree.clear_a11y(node);
+            }
+            let mut fresh: SmallVec<[NodeId; 32]> = SmallVec::new();
+            fresh.extend(dirty.iter().copied());
+            fresh.extend(extra.iter().copied());
+            tree.recycle(dirty);
+            tree.recycle(extra);
+            let mut subtree_nodes: SmallVec<[NodeId; 16]> = SmallVec::new();
+            for root in std::mem::take(&mut self.subtrees) {
+                collect_subtree(tree, root, &mut subtree_nodes);
+            }
+            fresh.extend(subtree_nodes);
+            for node in fresh {
+                if self.queued.insert(node) {
+                    self.queue.push(node);
+                }
+            }
         }
 
         let mut batch: Vec<NodeId> = Vec::with_capacity(A11Y_BATCH_BUDGET.min(self.queue.len()));
@@ -301,7 +339,7 @@ impl A11yBridge {
             &self.popup,
             Some(focus_id),
             active_descendant,
-            &self.patch_parents,
+            self.patch_parents.index(),
         );
         let mut deferred: SmallVec<[NodeId; 8]> = SmallVec::new();
         for node in std::mem::take(&mut self.refresh) {
@@ -314,10 +352,6 @@ impl A11yBridge {
             if tree.get(node).is_ok() {
                 push(node, &mut batch, &mut batch_set);
             }
-        }
-        #[cfg(test)]
-        {
-            self.refresh_deferred = self.refresh_deferred.saturating_add(deferred.len() as u64);
         }
         let mut ancestors: SmallVec<[NodeId; 16]> = SmallVec::new();
         while batch.len() < A11Y_BATCH_BUDGET && self.queue_cursor < self.queue.len() {
@@ -425,7 +459,6 @@ impl A11yBridge {
             self.queue.clear();
             self.queued.clear();
             self.queue_cursor = 0;
-            self.ids.prune(tree);
             if self.delivered.len() > tree.len().saturating_mul(2) {
                 self.delivered.retain(|node| tree.get(*node).is_ok());
             }
@@ -436,18 +469,16 @@ impl A11yBridge {
         let mut focus_node =
             if let Some(record) = nodes.iter().find(|record| record.engine == focus_id) {
                 record.clone()
-            } else {
-                let mut record = node_a11y_records_with_cache(
-                    tree,
-                    focus_id,
-                    scale,
-                    title,
-                    &mut self.ids,
-                    &mut self.tables,
-                    &build,
-                    diagnostics,
-                )
-                .expect("resolve_focus 已保证焦点节点存活");
+            } else if let Some(mut record) = node_a11y_records_with_cache(
+                tree,
+                focus_id,
+                scale,
+                title,
+                &mut self.ids,
+                &mut self.tables,
+                &build,
+                diagnostics,
+            ) {
                 let before = record.node.children.len();
                 let text_run = record.text_run.as_ref().map(|run| run.id);
                 record.node.children.retain(|child| {
@@ -461,6 +492,19 @@ impl A11yBridge {
                 }
                 focus_text_run = record.text_run;
                 record.node
+            } else {
+                diagnostics.push(A11yDiagnostic::MissingFocusTarget { node: focus_id });
+                node_a11y_records_with_cache(
+                    tree,
+                    tree.root(),
+                    scale,
+                    title,
+                    &mut self.ids,
+                    &mut self.tables,
+                    &build,
+                    diagnostics,
+                )?
+                .node
             };
         apply_caret(&mut focus_node, caret);
         for engine in relation_engines(&self.ids, &focus_node) {
@@ -468,21 +512,19 @@ impl A11yBridge {
                 self.refresh.push(engine);
             }
         }
-        self.delivered.insert(focus_id);
-        self.queued.remove(&focus_id);
+        self.delivered.insert(focus_node.engine);
+        self.queued.remove(&focus_node.engine);
         self.last_focus = Some(focus_id);
-        let root_id = self
-            .ids
-            .stable_of(tree.root())
-            .expect("根节点必然在 id 分配器里（首笔起）");
+        self.last_caret = caret;
+        self.last_active_descendant = active_descendant;
+        self.last_focus_live = Some(crate::a11y::tree::live_fingerprint(tree, focus_id));
+        self.urgent = false;
+        let root_id = self.ids.stable_of(tree.root())?;
         Some(A11yTreeSnapshot {
             full: emit_tree_info,
             root: root_id,
             nodes,
-            focus: self
-                .ids
-                .stable_of(focus_id)
-                .expect("焦点节点刚被 node_a11y 分配 id"),
+            focus: focus_node.id,
             focus_node,
             focus_text_run,
             focus_ancestors,
@@ -493,28 +535,6 @@ impl A11yBridge {
     fn focus_changed(&self, tree: &NodeTree, focus: Option<NodeId>) -> bool {
         let (resolved, _) = resolve_focus(tree, focus);
         self.last_focus != Some(resolved)
-    }
-
-    fn collect_incremental(&mut self, tree: &mut NodeTree) {
-        let mut dirty = tree.take_a11y();
-        let mut fresh: SmallVec<[NodeId; 32]> = SmallVec::new();
-        for node in dirty.iter().copied() {
-            fresh.push(node);
-            tree.clear_a11y(node);
-        }
-        tree.recycle(std::mem::take(&mut dirty));
-        let mut subtree_nodes: SmallVec<[NodeId; 16]> = SmallVec::new();
-        for root in std::mem::take(&mut self.subtrees) {
-            collect_subtree(tree, root, &mut subtree_nodes);
-        }
-        for node in subtree_nodes.drain(..) {
-            fresh.push(node);
-        }
-        for node in fresh {
-            if self.queued.insert(node) {
-                self.queue.push(node);
-            }
-        }
     }
 }
 
@@ -640,6 +660,9 @@ pub(crate) fn to_accesskit(record: &crate::a11y::A11yNode) -> accesskit::Node {
     }
     if let Some(value) = &record.value {
         node.set_value(value.as_str());
+    }
+    if record.role == A11yRole::TextRun && node.value().is_none() {
+        node.set_value("");
     }
     if let Some(description) = &record.description {
         node.set_description(description.as_str());
@@ -833,7 +856,11 @@ mod tests {
         },
         focus::behavior::FocusBehavior,
         math::{DevicePixelRatio, dp, px},
-        node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
+        node::{
+            builder::NodeBuilder,
+            id::NodeId,
+            tree::{HitFocusSkip, NodeTree},
+        },
         paint::style::StylePatch,
         text::TextStylePatch,
     };
@@ -1760,7 +1787,7 @@ mod tests {
         assert_eq!(converted.character_lengths(), &[3, 3, 1, 1]);
     }
     #[test]
-    fn the_refresh_set_is_capped_by_the_batch_budget() {
+    fn an_over_budget_refresh_set_is_delivered_across_batches_without_loss() {
         const EXTRA: usize = 17;
         let mut tree = NodeTree::new();
         let root = tree.root();
@@ -1769,41 +1796,29 @@ mod tests {
             nodes.push(NodeBuilder::boxed().build(&mut tree, root).expect("node"));
         }
         let mut bridge = A11yBridge::new();
-        let mut full_frames = 0usize;
-        while take(&mut bridge, &mut tree, None).is_some() {
-            full_frames += 1;
-            assert!(full_frames < 16, "首笔全树的分批没有收敛");
-        }
-        assert_eq!(bridge.refresh_backlog(), 0, "首笔发完后不得有积压");
+        while take(&mut bridge, &mut tree, None).is_some() {}
         bridge.refresh.extend(nodes.iter().copied());
 
-        let batch = take(&mut bridge, &mut tree, None).expect("增量笔");
-        assert!(
-            batch.nodes.len() <= A11Y_BATCH_BUDGET,
-            "单笔节点数超预算：{} > {A11Y_BATCH_BUDGET}",
-            batch.nodes.len()
-        );
-        assert_eq!(
-            bridge.refresh_backlog(),
-            EXTRA,
-            "超出预算的 {} 条必须留在下一笔（实际 {}）",
-            EXTRA,
-            bridge.refresh_backlog()
-        );
-        assert_eq!(
-            bridge.deferred_refresh(),
-            EXTRA as u64,
-            "推迟条数必须被计数"
-        );
-        assert!(
-            bridge.pending(&tree, None),
-            "还有积压时 pending 必须为真，否则泵不会再发下一笔"
-        );
-
-        let rest = take(&mut bridge, &mut tree, None).expect("尾笔");
-        assert_eq!(rest.nodes.len(), EXTRA, "积压必须被交付，不能丢");
-        assert_eq!(bridge.refresh_backlog(), 0);
-        assert!(!bridge.pending(&tree, None), "清空之后不得再有工作");
+        let mut delivered: ahash::HashSet<NodeId> = ahash::HashSet::default();
+        let mut batches = 0usize;
+        while bridge.pending(&tree, None) {
+            let batch = take(&mut bridge, &mut tree, None).expect("刷新批");
+            assert!(
+                batch.nodes.len() <= A11Y_BATCH_BUDGET,
+                "单笔节点数超预算：{} > {A11Y_BATCH_BUDGET}",
+                batch.nodes.len()
+            );
+            delivered.extend(batch.nodes.iter().map(|record| record.engine));
+            batches += 1;
+            assert!(batches < 16, "超预算刷新集的分批没有收敛");
+        }
+        for node in &nodes {
+            assert!(
+                delivered.contains(node),
+                "超预算的 refresh 节点不得丢失：{node:?}"
+            );
+        }
+        assert!(batches >= 2, "超预算集必须分多笔交付（实际 {batches}）");
     }
     #[cfg(feature = "test-support")]
     #[test]
@@ -2452,5 +2467,789 @@ mod tests {
             "虚拟 TextRun 不得被 caret hint 写 self-referencing 选区"
         );
         assert!(to_accesskit(record).text_selection().is_none());
+    }
+
+    #[test]
+    fn a_container_focus_is_delivered_as_its_nearest_projectable_ancestor() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let panel = NodeBuilder::boxed().build(&mut tree, root).expect("panel");
+        let container = NodeBuilder::boxed()
+            .hit_focus_skip(HitFocusSkip::Container)
+            .focus(FocusBehavior::Tab)
+            .build(&mut tree, panel)
+            .expect("container");
+        let mut bridge = A11yBridge::new();
+
+        let snapshot = take(&mut bridge, &mut tree, Some(container))
+            .expect("不可投影节点获得焦点时 a11y 交付必须继续");
+        assert!(snapshot.full, "首笔必须是全树");
+        assert_eq!(
+            snapshot.focus_node.engine, panel,
+            "不可投影的焦点节点必须上溯到最近的可投影祖先"
+        );
+        assert_eq!(
+            snapshot.focus,
+            snapshot.node_for(panel).expect("panel record").id,
+            "focus 字段必须指向可投影祖先的稳定 id"
+        );
+        assert!(
+            !bridge.focus_pending(&tree, Some(container)),
+            "解析结果不变时不得残留焦点待办"
+        );
+        assert!(!bridge.pending(&tree, Some(container)), "交付后必须无工作");
+    }
+
+    #[test]
+    fn a_container_chain_without_a_projectable_ancestor_falls_back_to_root_focus() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let outer = NodeBuilder::boxed()
+            .hit_focus_skip(HitFocusSkip::Container)
+            .build(&mut tree, root)
+            .expect("outer");
+        let inner = NodeBuilder::boxed()
+            .hit_focus_skip(HitFocusSkip::Container)
+            .focus(FocusBehavior::Tab)
+            .build(&mut tree, outer)
+            .expect("inner");
+        let mut bridge = A11yBridge::new();
+
+        let snapshot = take(&mut bridge, &mut tree, Some(inner))
+            .expect("全链不可投影时必须回退 root 继续交付");
+        assert_eq!(
+            snapshot.focus_node.engine, root,
+            "找不到可投影祖先时必须回退 root"
+        );
+        assert_eq!(
+            snapshot.focus.get(),
+            snapshot.root.get(),
+            "focus 字段必须指向 root 的稳定 id"
+        );
+        assert!(
+            !bridge.pending(&tree, Some(inner)),
+            "全链回退 root 的交付后必须无工作"
+        );
+    }
+
+    #[test]
+    fn a_container_focus_change_is_delivered_on_the_incremental_path() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let panel = NodeBuilder::boxed().build(&mut tree, root).expect("panel");
+        let container = NodeBuilder::boxed()
+            .hit_focus_skip(HitFocusSkip::Container)
+            .focus(FocusBehavior::Tab)
+            .build(&mut tree, panel)
+            .expect("container");
+        let mut bridge = A11yBridge::new();
+        let _ = take(&mut bridge, &mut tree, None).expect("首笔");
+
+        assert!(
+            bridge.focus_pending(&tree, Some(container)),
+            "焦点移到 Container 后解析目标变化，必须待交付"
+        );
+        let patch = take(&mut bridge, &mut tree, Some(container)).expect("增量焦点交付不得 panic");
+        assert!(!patch.full, "仅焦点变化必须走增量路径");
+        assert_eq!(
+            patch.focus_node.engine, panel,
+            "增量笔的焦点记录必须是可投影祖先"
+        );
+        assert_eq!(
+            patch.focus,
+            patch.node_for(panel).expect("panel record").id,
+            "增量笔的 focus 字段必须指向可投影祖先"
+        );
+        let update = to_tree_update(&patch);
+        assert_eq!(
+            update.focus,
+            AkNodeId(patch.focus_node.id.get()),
+            "TreeUpdate 焦点必须是解析后的稳定 id"
+        );
+        assert!(
+            update.nodes.iter().any(|(id, _)| *id == update.focus),
+            "焦点节点必须与 focus 同笔送达"
+        );
+        assert!(
+            !bridge.focus_pending(&tree, Some(container)),
+            "交付后解析结果必须稳定"
+        );
+    }
+
+    fn drain_initial_delivery(bridge: &mut A11yBridge, tree: &mut NodeTree) -> usize {
+        let first = take(bridge, tree, None).expect("首笔");
+        assert!(first.full, "首笔必须全树");
+        let mut batches = 1;
+        while bridge.backlog() {
+            let _ = take(bridge, tree, None).expect("后续批次");
+            batches += 1;
+        }
+        batches
+    }
+
+    fn parent_occurrences(
+        snapshot: &crate::a11y::A11yTreeSnapshot,
+        child: crate::a11y::A11yNodeId,
+    ) -> Vec<NodeId> {
+        snapshot
+            .nodes
+            .iter()
+            .filter(|record| record.children.contains(&child))
+            .map(|record| record.engine)
+            .collect()
+    }
+
+    #[test]
+    fn a11y_parent_recovering_from_a_cycle_is_adopted_incrementally() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let first = NodeBuilder::boxed().build(&mut tree, root).expect("first");
+        let second = NodeBuilder::boxed().build(&mut tree, root).expect("second");
+        let mut bridge = A11yBridge::new();
+        let _ = drain_initial_delivery(&mut bridge, &mut tree);
+        crate::a11y::tree::write_a11y_patch(
+            &mut tree,
+            first,
+            A11yPatch {
+                a11y_parent: Some(second),
+                ..A11yPatch::default()
+            },
+        );
+        let _ = take(&mut bridge, &mut tree, None).expect("first 领养");
+        crate::a11y::tree::write_a11y_patch(
+            &mut tree,
+            second,
+            A11yPatch {
+                a11y_parent: Some(first),
+                ..A11yPatch::default()
+            },
+        );
+        let patch = take(&mut bridge, &mut tree, None).expect("成环交付");
+        for node in [first, second] {
+            assert_eq!(
+                patch.node_for(node).expect("成环节点").parent,
+                Some(patch.node_for(root).expect("root").id),
+                "成环期间双方回退逻辑父"
+            );
+        }
+
+        crate::a11y::tree::write_a11y_patch(&mut tree, second, A11yPatch::default());
+        let patch = take(&mut bridge, &mut tree, None).expect("破环交付");
+        let first_record = patch
+            .node_for(first)
+            .expect("破环后被挂起的被领养节点必须重发（pending retry）");
+        assert_eq!(
+            first_record.parent,
+            Some(
+                patch
+                    .id_for_engine(second)
+                    .expect("恢复后的新父必须同笔重发")
+            ),
+            "成环解除后 a11y_parent 声明必须恢复生效"
+        );
+        assert!(
+            patch
+                .node_for(second)
+                .expect("新父记录")
+                .children
+                .contains(&patch.id_for_engine(first).expect("first id")),
+            "恢复领养后新父 children 必须包含子"
+        );
+    }
+
+    #[test]
+    fn adopted_children_follow_physical_order_not_declaration_order() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let parent = NodeBuilder::boxed().build(&mut tree, root).expect("parent");
+        let first = NodeBuilder::boxed().build(&mut tree, root).expect("first");
+        let second = NodeBuilder::boxed().build(&mut tree, root).expect("second");
+        let mut bridge = A11yBridge::new();
+        let initial = take(&mut bridge, &mut tree, None).expect("全树");
+        let first_id = initial.id_for_engine(first).expect("first id");
+        let second_id = initial.id_for_engine(second).expect("second id");
+        while bridge.backlog() {
+            let _ = take(&mut bridge, &mut tree, None).expect("尾批");
+        }
+        crate::a11y::tree::write_a11y_patch(
+            &mut tree,
+            second,
+            A11yPatch {
+                a11y_parent: Some(parent),
+                ..A11yPatch::default()
+            },
+        );
+        let _ = take(&mut bridge, &mut tree, None).expect("先声明物理后序子");
+        crate::a11y::tree::write_a11y_patch(
+            &mut tree,
+            first,
+            A11yPatch {
+                a11y_parent: Some(parent),
+                ..A11yPatch::default()
+            },
+        );
+        let patch = take(&mut bridge, &mut tree, None).expect("后声明物理前序子");
+        assert_eq!(
+            patch.node_for(parent).expect("父记录").children,
+            vec![first_id, second_id],
+            "adopted children 的 children 顺序必须是物理树序（读屏顺序），不能是声明顺序"
+        );
+    }
+
+    #[test]
+    fn adopted_children_follow_physical_reorder_in_later_deliveries() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let parent = NodeBuilder::boxed().build(&mut tree, root).expect("parent");
+        let first = NodeBuilder::boxed().build(&mut tree, root).expect("first");
+        let second = NodeBuilder::boxed().build(&mut tree, root).expect("second");
+        let mut bridge = A11yBridge::new();
+        let initial = take(&mut bridge, &mut tree, None).expect("全树");
+        let first_id = initial.id_for_engine(first).expect("first id");
+        let second_id = initial.id_for_engine(second).expect("second id");
+        while bridge.backlog() {
+            let _ = take(&mut bridge, &mut tree, None).expect("尾批");
+        }
+        for child in [second, first] {
+            crate::a11y::tree::write_a11y_patch(
+                &mut tree,
+                child,
+                A11yPatch {
+                    a11y_parent: Some(parent),
+                    ..A11yPatch::default()
+                },
+            );
+            let _ = take(&mut bridge, &mut tree, None).expect("领养增量");
+        }
+        tree.reorder_children(root, &[second, first, parent])
+            .expect("物理重排");
+        let patch = take(&mut bridge, &mut tree, None).expect("重排后交付");
+        assert_eq!(
+            patch.node_for(parent).expect("重排后父必须重发").children,
+            vec![second_id, first_id],
+            "adopted children 的读屏顺序必须跟随物理重排"
+        );
+    }
+
+    #[test]
+    fn a_virtual_row_count_change_invalidates_the_collection_semantics() {
+        use crate::{interaction::VirtualSlot, math::px};
+
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let table = NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::Table),
+                ..A11yOverride::default()
+            })
+            .build(&mut tree, root)
+            .expect("table");
+        let list = NodeBuilder::boxed().build(&mut tree, table).expect("list");
+        let viewport = NodeBuilder::boxed()
+            .build(&mut tree, list)
+            .expect("viewport");
+        let mut mounted = Vec::new();
+        for item in 0..2 {
+            mounted.push((
+                item,
+                NodeBuilder::boxed()
+                    .a11y(A11yOverride {
+                        role: Some(A11yRole::Row),
+                        ..A11yOverride::default()
+                    })
+                    .build(&mut tree, viewport)
+                    .expect("row"),
+            ));
+        }
+        let mut slot = VirtualSlot::new(px(20.0), 0);
+        slot.count = 50;
+        slot.mounted = mounted;
+        tree.ensure_interaction(viewport)
+            .expect("viewport interaction")
+            .virtual_list = Some(slot);
+        let mut bridge = A11yBridge::new();
+        let full = take(&mut bridge, &mut tree, None).expect("全树");
+        while bridge.backlog() {
+            let _ = take(&mut bridge, &mut tree, None).expect("尾批");
+        }
+        assert_eq!(
+            full.node_for(table).expect("table").row_count,
+            Some(50),
+            "前置条件：虚拟表行数"
+        );
+
+        tree.ensure_interaction(viewport)
+            .expect("viewport interaction")
+            .virtual_list
+            .as_mut()
+            .expect("virtual list")
+            .count = 51;
+        tree.mark_a11y(viewport);
+        let patch = take(&mut bridge, &mut tree, None).expect("行数变化增量");
+        assert_eq!(
+            patch.node_for(table).expect("表必须重发").row_count,
+            Some(51),
+            "虚拟列表 count 变化必须使集合语义失效（row_count 50→51）"
+        );
+    }
+
+    #[test]
+    fn a_full_delivery_refreshes_virtual_collection_semantics() {
+        use crate::{interaction::VirtualSlot, math::px};
+
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let table = NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::Table),
+                ..A11yOverride::default()
+            })
+            .build(&mut tree, root)
+            .expect("table");
+        let list = NodeBuilder::boxed().build(&mut tree, table).expect("list");
+        let viewport = NodeBuilder::boxed()
+            .build(&mut tree, list)
+            .expect("viewport");
+        let mut mounted = Vec::new();
+        for item in 0..2 {
+            mounted.push((
+                item,
+                NodeBuilder::boxed()
+                    .a11y(A11yOverride {
+                        role: Some(A11yRole::Row),
+                        ..A11yOverride::default()
+                    })
+                    .build(&mut tree, viewport)
+                    .expect("row"),
+            ));
+        }
+        let mut slot = VirtualSlot::new(px(20.0), 0);
+        slot.count = 50;
+        slot.mounted = mounted;
+        tree.ensure_interaction(viewport)
+            .expect("viewport interaction")
+            .virtual_list = Some(slot);
+        let mut bridge = A11yBridge::new();
+        let full = take(&mut bridge, &mut tree, None).expect("全树");
+        while bridge.backlog() {
+            let _ = take(&mut bridge, &mut tree, None).expect("尾批");
+        }
+        assert_eq!(full.node_for(table).expect("table").row_count, Some(50));
+
+        tree.ensure_interaction(viewport)
+            .expect("viewport interaction")
+            .virtual_list
+            .as_mut()
+            .expect("virtual list")
+            .count = 51;
+        tree.mark_a11y(viewport);
+        bridge.full_pending = true;
+        let forced = take(&mut bridge, &mut tree, None).expect("强制全树");
+        assert!(forced.full, "必须走全树交付");
+        assert_eq!(
+            forced.node_for(table).expect("table").row_count,
+            Some(51),
+            "全树交付遇到虚拟容器必须刷新集合语义（同帧 count 50→51）"
+        );
+    }
+
+    #[test]
+    fn a_dynamic_role_change_refreshes_the_parent_collection() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let table = NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::Table),
+                ..A11yOverride::default()
+            })
+            .build(&mut tree, root)
+            .expect("table");
+        let mut rows = Vec::new();
+        for row_index in 0..2 {
+            rows.push(
+                NodeBuilder::boxed()
+                    .a11y(A11yOverride {
+                        role: Some(A11yRole::Row),
+                        row_index: Some(row_index),
+                        ..A11yOverride::default()
+                    })
+                    .build(&mut tree, table)
+                    .expect("row"),
+            );
+        }
+        let mut bridge = A11yBridge::new();
+        let full = take(&mut bridge, &mut tree, None).expect("全树");
+        assert_eq!(full.node_for(table).expect("table").row_count, Some(2));
+
+        crate::a11y::tree::write_a11y_patch(
+            &mut tree,
+            rows[0],
+            A11yPatch {
+                role: Some(A11yRole::Cell),
+                ..A11yPatch::default()
+            },
+        );
+        let patch = take(&mut bridge, &mut tree, None).expect("动态 role 增量");
+        assert!(!patch.full, "动态 role 变化必须走增量");
+        assert_eq!(
+            patch.node_for(rows[0]).expect("改角色的行必须重发").role,
+            A11yRole::Cell
+        );
+        assert_eq!(
+            patch.node_for(table).expect("父集合必须重发").row_count,
+            Some(1),
+            "动态 role 变化必须使父集合语义失效重建（行移出集合）"
+        );
+
+        crate::a11y::tree::write_a11y_patch(&mut tree, rows[0], A11yPatch::default());
+        let patch = take(&mut bridge, &mut tree, None).expect("role 清除增量");
+        assert_eq!(
+            patch.node_for(table).expect("父集合必须重发").row_count,
+            Some(2),
+            "动态 role 清除后父集合必须恢复（行重新计入）"
+        );
+    }
+
+    #[test]
+    fn a_structural_change_prunes_removed_ids_and_refreshes_child_lists() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let table = NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::Table),
+                ..A11yOverride::default()
+            })
+            .build(&mut tree, root)
+            .expect("table");
+        let mut rows = Vec::new();
+        for row_index in 0..3 {
+            rows.push(
+                NodeBuilder::boxed()
+                    .a11y(A11yOverride {
+                        role: Some(A11yRole::Row),
+                        row_index: Some(row_index),
+                        ..A11yOverride::default()
+                    })
+                    .build(&mut tree, table)
+                    .expect("row"),
+            );
+        }
+        let mut bridge = A11yBridge::new();
+        let full = take(&mut bridge, &mut tree, None).expect("全树");
+        let removed = rows[1];
+        let removed_id = full.node_for(removed).expect("removed row").id;
+        let table_before = full.node_for(table).expect("table").clone();
+        assert_eq!(table_before.row_count, Some(3));
+
+        tree.remove(removed).expect("删除表格行");
+        let patch = take(&mut bridge, &mut tree, None).expect("结构变化增量");
+        assert!(!patch.full, "行删除必须走增量");
+        assert!(
+            bridge.stable_of(removed).is_none(),
+            "structure epoch 变化必须 prune 被删节点的稳定 id"
+        );
+        assert!(
+            bridge.engine_of(removed_id).is_none(),
+            "被删节点的 a11y id 不得再解析到引擎节点"
+        );
+        let table_record = patch.node_for(table).expect("表格必须重发");
+        assert_eq!(
+            table_record.row_count,
+            Some(2),
+            "集合语义缓存必须按 structure epoch 失效，row_count 必须更新"
+        );
+        assert!(
+            !table_record.children.contains(&removed_id),
+            "表格 children 必须移除被删行的 id"
+        );
+        assert_eq!(table_record.children.len(), 2);
+
+        let added = NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::Row),
+                row_index: Some(3),
+                ..A11yOverride::default()
+            })
+            .build(&mut tree, table)
+            .expect("新行");
+        let patch = take(&mut bridge, &mut tree, None).expect("新增行增量");
+        let table_record = patch.node_for(table).expect("表格必须重发");
+        assert_eq!(
+            table_record.row_count,
+            Some(3),
+            "新增行后 row_count 必须更新"
+        );
+        assert!(
+            table_record
+                .children
+                .contains(&patch.id_for_engine(added).expect("新行 id")),
+            "表格 children 必须包含新增行"
+        );
+    }
+
+    #[test]
+    fn adopted_children_follow_a11y_parent_patch_changes_incrementally() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let first = NodeBuilder::boxed().build(&mut tree, root).expect("first");
+        let second = NodeBuilder::boxed().build(&mut tree, root).expect("second");
+        let child = NodeBuilder::boxed().build(&mut tree, root).expect("child");
+        let mut bridge = A11yBridge::new();
+        let full = take(&mut bridge, &mut tree, None).expect("全树");
+        assert_eq!(
+            full.node_for(child).expect("child").parent,
+            Some(full.node_for(root).expect("root").id)
+        );
+
+        crate::a11y::tree::write_a11y_patch(
+            &mut tree,
+            child,
+            A11yPatch {
+                a11y_parent: Some(first),
+                ..A11yPatch::default()
+            },
+        );
+        let patch = take(&mut bridge, &mut tree, None).expect("领养增量");
+        assert!(!patch.full, "领养变化必须走增量");
+        let child_id = patch.id_for_engine(child).expect("被领养节点的稳定 id");
+        let child_record = patch.node_for(child).expect("被领养节点必须重发");
+        assert_eq!(
+            child_record.parent,
+            Some(patch.id_for_engine(first).expect("新父必须同笔重发")),
+            "a11y 父必须切换到 patch 声明的节点"
+        );
+        assert!(
+            patch
+                .node_for(first)
+                .expect("新父记录")
+                .children
+                .contains(&child_id),
+            "新父 children 必须包含被领养子（adopted children 索引更新）"
+        );
+        assert_eq!(
+            parent_occurrences(&patch, child_id),
+            vec![first],
+            "被领养子必须只有一个 a11y 父"
+        );
+
+        crate::a11y::tree::write_a11y_patch(
+            &mut tree,
+            child,
+            A11yPatch {
+                a11y_parent: Some(second),
+                ..A11yPatch::default()
+            },
+        );
+        let patch = take(&mut bridge, &mut tree, None).expect("换父增量");
+        let child_record = patch.node_for(child).expect("换父后必须重发");
+        assert_eq!(
+            child_record.parent,
+            Some(patch.id_for_engine(second).expect("第二个父必须同笔重发"))
+        );
+        assert!(
+            patch
+                .node_for(second)
+                .expect("新父记录")
+                .children
+                .contains(&child_id),
+            "换父后新父 children 必须包含子"
+        );
+        assert!(
+            !patch
+                .node_for(first)
+                .expect("旧父记录")
+                .children
+                .contains(&child_id),
+            "换父后旧父 children 必须移除子"
+        );
+        assert_eq!(
+            parent_occurrences(&patch, child_id),
+            vec![second],
+            "换父后仍必须只有一个 a11y 父"
+        );
+    }
+
+    #[test]
+    fn removing_an_adopted_parent_restores_the_logical_parent() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let adopt = NodeBuilder::boxed().build(&mut tree, root).expect("adopt");
+        let child = NodeBuilder::boxed().build(&mut tree, root).expect("child");
+        let mut bridge = A11yBridge::new();
+        let _ = drain_initial_delivery(&mut bridge, &mut tree);
+        crate::a11y::tree::write_a11y_patch(
+            &mut tree,
+            child,
+            A11yPatch {
+                a11y_parent: Some(adopt),
+                ..A11yPatch::default()
+            },
+        );
+        let patch = take(&mut bridge, &mut tree, None).expect("领养");
+        assert_eq!(
+            patch.node_for(child).expect("child").parent,
+            Some(patch.id_for_engine(adopt).expect("adopt"))
+        );
+
+        tree.remove(adopt).expect("删除 a11y 父");
+        let patch = take(&mut bridge, &mut tree, None).expect("父删除增量");
+        let child_record = patch.node_for(child).expect("父删除后被领养节点必须重发");
+        assert_eq!(
+            child_record.parent,
+            Some(patch.node_for(root).expect("root").id),
+            "a11y 父删除后必须回退逻辑父"
+        );
+    }
+
+    #[test]
+    fn a11y_parent_cycles_fall_back_to_the_logical_parent() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let first = NodeBuilder::boxed().build(&mut tree, root).expect("first");
+        let second = NodeBuilder::boxed().build(&mut tree, root).expect("second");
+        let mut bridge = A11yBridge::new();
+        let _ = drain_initial_delivery(&mut bridge, &mut tree);
+        crate::a11y::tree::write_a11y_patch(
+            &mut tree,
+            first,
+            A11yPatch {
+                a11y_parent: Some(second),
+                ..A11yPatch::default()
+            },
+        );
+        let _ = take(&mut bridge, &mut tree, None).expect("first 领养");
+        crate::a11y::tree::write_a11y_patch(
+            &mut tree,
+            second,
+            A11yPatch {
+                a11y_parent: Some(first),
+                ..A11yPatch::default()
+            },
+        );
+        let patch = take(&mut bridge, &mut tree, None).expect("成环增量");
+        for node in [first, second] {
+            assert_eq!(
+                patch.node_for(node).expect("成环节点必须重发").parent,
+                Some(patch.node_for(root).expect("root").id),
+                "a11y_parent 成环必须回退逻辑父，不能产生环"
+            );
+        }
+    }
+
+    #[test]
+    fn reordered_table_rows_are_remapped_in_the_next_delivery() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let table = NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::Table),
+                ..A11yOverride::default()
+            })
+            .build(&mut tree, root)
+            .expect("table");
+        let mut rows = Vec::new();
+        for row_index in 0..2 {
+            rows.push(
+                NodeBuilder::boxed()
+                    .a11y(A11yOverride {
+                        role: Some(A11yRole::Row),
+                        row_index: Some(row_index),
+                        ..A11yOverride::default()
+                    })
+                    .build(&mut tree, table)
+                    .expect("row"),
+            );
+        }
+        let mut bridge = A11yBridge::new();
+        let full = take(&mut bridge, &mut tree, None).expect("全树");
+        let row_ids: Vec<crate::a11y::A11yNodeId> = rows
+            .iter()
+            .map(|row| full.node_for(*row).expect("row").id)
+            .collect();
+        assert_eq!(
+            full.node_for(table).expect("table").children,
+            row_ids,
+            "前置条件：表格 children 顺序为挂载顺序"
+        );
+
+        tree.reorder_children(table, &[rows[1], rows[0]])
+            .expect("重排表格行");
+        let patch = take(&mut bridge, &mut tree, None).expect("重排增量");
+        assert!(!patch.full, "行重排必须走增量");
+        assert_eq!(
+            patch.node_for(table).expect("表格必须重发").children,
+            vec![row_ids[1], row_ids[0]],
+            "重排后 collection 索引必须失效重建，children 顺序跟随新顺序"
+        );
+    }
+
+    #[test]
+    fn a_single_cell_label_change_delivers_only_the_affected_ancestors() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let table = NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                role: Some(A11yRole::Table),
+                ..A11yOverride::default()
+            })
+            .build(&mut tree, root)
+            .expect("table");
+        let mut target = None;
+        for row_index in 0..5000 {
+            let row = NodeBuilder::boxed()
+                .a11y(A11yOverride {
+                    role: Some(A11yRole::Row),
+                    row_index: Some(row_index),
+                    ..A11yOverride::default()
+                })
+                .build(&mut tree, table)
+                .expect("row");
+            for column in 0..8 {
+                let cell = NodeBuilder::boxed()
+                    .a11y(A11yOverride {
+                        role: Some(A11yRole::Cell),
+                        row_index: Some(row_index),
+                        column_index: Some(column),
+                        label: Some(SmolStr::new_static("cell")),
+                        ..A11yOverride::default()
+                    })
+                    .build(&mut tree, row)
+                    .expect("cell");
+                if row_index == 2500 && column == 3 {
+                    target = Some(cell);
+                }
+            }
+        }
+        let target = target.expect("目标 cell");
+        let mut bridge = A11yBridge::new();
+        let batches = drain_initial_delivery(&mut bridge, &mut tree);
+        assert!(batches >= 3, "40k 节点首树必须分批（实际 {batches}）");
+
+        crate::a11y::tree::write_a11y_patch(
+            &mut tree,
+            target,
+            A11yPatch {
+                label: Some(SmolStr::new_static("changed")),
+                ..A11yPatch::default()
+            },
+        );
+        let started = std::time::Instant::now();
+        let patch = take(&mut bridge, &mut tree, None).expect("单格增量");
+        let elapsed = started.elapsed();
+        eprintln!(
+            "single-cell incremental delivery: {:?}, nodes={}",
+            elapsed,
+            patch.nodes.len()
+        );
+        assert!(!patch.full);
+        assert!(
+            patch.nodes.len() <= 32,
+            "单格增量只应重发脏节点+祖先链（实际 {}）",
+            patch.nodes.len()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(10),
+            "单格增量交付不得做全树扫描：{elapsed:?}"
+        );
     }
 }

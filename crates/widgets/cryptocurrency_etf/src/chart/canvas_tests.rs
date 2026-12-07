@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use i18n::language::codes::LanguageCode;
 use ui_core::{
-    math::{DevicePixelRatio, LogicalPoint, LogicalRect, px},
+    math::{DevicePixelRatio, LogicalPoint, LogicalRect, Transform, px},
     node::{builder::NodeBuilder, id::NodeId},
     paint::style_builder::StyleBuilder,
     test_support::record::PrimitiveKind,
@@ -304,6 +304,110 @@ fn a_hover_should_draw_a_crosshair_and_a_tooltip_on_the_canvas() {
 }
 
 #[test]
+fn a_crosshair_should_be_registered_as_a_dashed_geometry_that_follows_the_hover() {
+    let mut harness = harness();
+    assert!(harness.sync());
+    assert_eq!(
+        harness.app.app().geometry().len(),
+        1,
+        "the net-asset line is the only geometry a quiet chart owns"
+    );
+    assert!(
+        geometry_draws(&harness, ChartSegment::Base).is_empty(),
+        "the base segment is quads and text only"
+    );
+    let quiet = geometry_draws(&harness, ChartSegment::Plot);
+    assert_eq!(quiet.len(), 1, "the quiet plot draws the net-asset line");
+    let line = quiet[0].id;
+
+    assert!(harness.chart.point_at(middle_of_plot(&harness)));
+    assert!(harness.sync(), "the hovered frame paints");
+    assert_eq!(
+        harness.app.app().geometry().len(),
+        2,
+        "the crosshair is a geometry of its own beside the line"
+    );
+    let drawn = geometry_draws(&harness, ChartSegment::Plot);
+    assert_eq!(
+        drawn.len(),
+        2,
+        "the plot segment draws the net-asset line and the crosshair"
+    );
+    let clip = segment_clip(ChartSegment::Plot, harness.layout());
+    let expected = Transform::translate(-clip.origin.x, -clip.origin.y);
+    assert!(
+        drawn.iter().all(|draw| draw.transform == expected),
+        "both the line and the crosshair are moved by the segment's own transform"
+    );
+    let crosshair = drawn
+        .iter()
+        .map(|draw| draw.id)
+        .find(|id| *id != line)
+        .expect("the second geometry is the crosshair");
+    assert_ne!(crosshair, line, "the crosshair has an identity of its own");
+
+    let plot = harness.layout().plot;
+    let before = harness.app.app().geometry().len();
+    assert!(
+        harness
+            .chart
+            .point_at(LogicalPoint::new(plot.origin.x + 2.0, plot.origin.y + 4.0))
+    );
+    assert!(harness.sync(), "another day is another crosshair");
+    assert_eq!(
+        harness.app.app().geometry().len(),
+        before,
+        "the crosshair of the frame before it was handed back"
+    );
+    let moved = geometry_draws(&harness, ChartSegment::Plot);
+    assert!(
+        moved.iter().any(|draw| draw.id == line),
+        "the line is not re-registered by a pointer move"
+    );
+    assert!(
+        moved
+            .iter()
+            .any(|draw| draw.id != line && draw.id != crosshair),
+        "the crosshair was rebuilt for the new day"
+    );
+
+    assert!(harness.chart.clear_hover());
+    assert!(harness.sync(), "leaving the plot removes the crosshair");
+    assert_eq!(
+        harness.app.app().geometry().len(),
+        1,
+        "only the line is left"
+    );
+    assert_eq!(
+        geometry_draws(&harness, ChartSegment::Plot)[0].id,
+        line,
+        "the line survived the hover"
+    );
+
+    harness.release();
+    assert_eq!(
+        harness.app.app().geometry().len(),
+        0,
+        "the line and the crosshair are the chart's own"
+    );
+}
+
+fn geometry_draws(
+    harness: &ChartHarness,
+    segment: ChartSegment,
+) -> Vec<ui_core::paint::primitive::GeometryDraw> {
+    harness
+        .segment_canvas(segment)
+        .primitives()
+        .iter()
+        .filter_map(|primitive| match primitive {
+            ui_core::paint::primitive::Primitive::Geometry(draw) => Some(draw.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
 fn a_pointers_height_should_be_kept_at_whole_pixels() {
     let mut harness = harness();
     assert!(harness.sync());
@@ -366,7 +470,7 @@ fn a_font_stack_or_dpi_change_should_not_rewrite_a_charts_canvas() {
     harness
         .app
         .app_mut()
-        .request_repaint(window)
+        .request_frame(window)
         .expect("the host repaints after a font stack change");
     harness.app.drain();
 

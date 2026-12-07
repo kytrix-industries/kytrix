@@ -2204,16 +2204,16 @@ fn two_panes_should_keep_their_own_header_handlers() {
         })
         .expect("the second pane registered its event action");
     assert_ne!(first_action, second_action, "each pane minted its own key");
-    assert!(harness.app().has_action_handler(&first_action));
-    assert!(harness.app().has_action_handler(&second_action));
+    assert!(harness.app().node_handler_registered(&first_action));
+    assert!(harness.app().node_handler_registered(&second_action));
 
     harness.with_cx(|cx| first.widget.release(cx));
     assert!(
-        !harness.app().has_action_handler(&first_action),
+        !harness.app().node_handler_registered(&first_action),
         "the closed pane's handler is unregistered"
     );
     assert!(
-        harness.app().has_action_handler(&second_action),
+        harness.app().node_handler_registered(&second_action),
         "releasing one pane removed another pane's handler"
     );
 }

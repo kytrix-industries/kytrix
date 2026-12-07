@@ -242,7 +242,7 @@ impl Swapchain {
         let present_mode = choose_present_mode(&present_modes).ok_or_else(|| {
             CreateFailure::Fatal(EngineError::UnsupportedGpu {
                 os: "linux",
-                required: "VK_PRESENT_MODE_MAILBOX_KHR on a Wayland surface",
+                required: "VK_PRESENT_MODE_MAILBOX_KHR or VK_PRESENT_MODE_FIFO_KHR on a Wayland surface",
                 actual: smol_str::format_smolstr!("present modes {present_modes:?}"),
             })
         })?;

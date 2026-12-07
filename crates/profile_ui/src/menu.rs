@@ -379,7 +379,7 @@ impl ContentBuild<'_> {
         .on_click(move |ctx| {
             ctx.write(&requests, Some(MenuRequest::CopyAddress));
             let window = ctx.window();
-            let _ = ctx.app_mut().request_repaint(window);
+            let _ = ctx.app_mut().request_frame(window);
         });
         button.build(app, self.window, parent)?;
 
@@ -406,7 +406,7 @@ impl ContentBuild<'_> {
         .on_click(move |ctx| {
             ctx.write(&requests, Some(request));
             let window = ctx.window();
-            let _ = ctx.app_mut().request_repaint(window);
+            let _ = ctx.app_mut().request_frame(window);
         });
         button.build(app, self.window, parent)?;
 

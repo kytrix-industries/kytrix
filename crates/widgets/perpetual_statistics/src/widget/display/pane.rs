@@ -1021,7 +1021,7 @@ where
             "widget.perpetual_statistics.select_instrument",
             move |selection: InstrumentSelection, app: &mut App, window: WindowId| {
                 app.write(&requests, Some(HeaderRequest::Selection(selection)));
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             },
         );
         let window = cx.window();
@@ -1110,7 +1110,7 @@ where
             .on_click(move |ctx| {
                 ctx.update(&requests, |request| *request = Some(HeaderRequest::Refresh));
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         button.build(cx.app_mut(), window, parent)?;
         Ok(button)
@@ -1149,7 +1149,7 @@ where
                     return;
                 };
                 app.write(&requests, Some(HeaderRequest::Timeframe(timeframe)));
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             });
         select
             .set_items(cx.app_mut(), items)

@@ -7,8 +7,8 @@ use crate::{
     error::EngineError,
     render::{
         layer::{
-            CacheFrameStats, LAYER_POOL_MAX_TARGETS, LayerContentKey, LayerContentState,
-            LayerFormat, LayerPassPlan, LayerPlan, LayerTargetKey, LayerTargetPool,
+            LAYER_POOL_MAX_TARGETS, LayerContentKey, LayerContentState, LayerFormat,
+            LayerFrameStats, LayerPassPlan, LayerPlan, LayerTargetKey, LayerTargetPool,
         },
         retire::GpuResourceHandle,
         windows::device::{SharedGpu, init_error_from},
@@ -25,7 +25,7 @@ pub(crate) struct LayerTargets {
     pool: LayerTargetPool,
     active: bool,
     content_draws: u64,
-    cache_frame: CacheFrameStats,
+    layer_frame: LayerFrameStats,
     content_reuses: u64,
 }
 
@@ -73,7 +73,7 @@ impl LayerTargets {
             pool: LayerTargetPool::default(),
             active: false,
             content_draws: 0,
-            cache_frame: CacheFrameStats::default(),
+            layer_frame: LayerFrameStats::default(),
             content_reuses: 0,
         })
     }
@@ -81,27 +81,11 @@ impl LayerTargets {
     pub(crate) const fn active(&self) -> bool {
         self.active
     }
-    pub(crate) fn frame_cache_stats(&self) -> CacheFrameStats {
-        self.cache_frame
+    pub(crate) fn frame_layer_stats(&self) -> LayerFrameStats {
+        self.layer_frame
     }
 
-    pub(crate) fn note_cache_hit(&mut self) {
-        self.cache_frame.hits = self.cache_frame.hits.saturating_add(1);
-    }
-
-    pub(crate) fn note_cache_miss(&mut self) {
-        self.cache_frame.misses = self.cache_frame.misses.saturating_add(1);
-    }
-
-    pub(crate) fn note_cache_content_draw(&mut self) {
-        self.cache_frame.content_draws = self.cache_frame.content_draws.saturating_add(1);
-    }
-
-    pub(crate) fn note_cache_evictions(&mut self, evictions: u32) {
-        self.cache_frame.evictions = self.cache_frame.evictions.saturating_add(evictions);
-    }
-
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn pool_report(&self) -> crate::render::layer::PoolMemoryReport {
         self.pool.memory_report()
     }
@@ -124,10 +108,10 @@ impl LayerTargets {
         plan: &LayerPlan,
     ) -> bool {
         self.recycle(completed);
-        self.cache_frame = CacheFrameStats::default();
+        self.layer_frame = LayerFrameStats::default();
         let wanted = plan.wanted().collect::<Vec<_>>();
         let pool_plan = self.pool.plan_frame(&wanted);
-        self.note_cache_evictions(pool_plan.cache_evictions);
+        self.layer_frame.evictions = u32::try_from(pool_plan.evict.len()).unwrap_or(u32::MAX);
         if !LayerPassPlan::evaluate(&pool_plan).enabled {
             self.release_all(signal);
             return false;
@@ -218,10 +202,13 @@ impl LayerTargets {
         };
         entry.drawn = Some(content);
         self.content_draws = self.content_draws.saturating_add(1);
+        self.layer_frame.misses = self.layer_frame.misses.saturating_add(1);
+        self.layer_frame.content_draws = self.layer_frame.content_draws.saturating_add(1);
     }
 
     pub(crate) fn note_content_reused(&mut self) {
         self.content_reuses = self.content_reuses.saturating_add(1);
+        self.layer_frame.hits = self.layer_frame.hits.saturating_add(1);
     }
 
     pub(crate) fn rtv(
@@ -456,7 +443,6 @@ mod tests {
 
     fn op(target: LayerTarget, composite: f32, depth: u8, nested: u16) -> LayerOp {
         LayerOp {
-            scroll: 0,
             effect: EffectId::NONE,
             base: ChainId::NONE,
             transform: TransformId::NONE,
@@ -472,7 +458,6 @@ mod tests {
             bounds: target.logical_rect(),
             content_epoch: 0,
             structure_epoch: 0,
-            cache: false,
             content: SmallVec::from_vec(vec![LayerContent {
                 chunk: ChunkId::for_test(0, 1),
                 translate: [0.0, 0.0],
@@ -486,8 +471,8 @@ mod tests {
             start: 0,
             len: 2,
             bounds: DeviceRect::new(dp(0), dp(0), dp(32), dp(32)),
-            scroll: 0,
             effect,
+            scroll: 0,
         }
     }
 

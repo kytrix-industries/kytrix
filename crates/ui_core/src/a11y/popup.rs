@@ -53,6 +53,10 @@ impl A11yPopupContext {
         !self.modal_scope.is_empty()
     }
 
+    pub(crate) fn modal_roots(&self) -> &[NodeId] {
+        &self.modal_scope
+    }
+
     pub(crate) fn in_modal_scope(&self, tree: &NodeTree, node: NodeId) -> bool {
         if self.modal_scope.is_empty() {
             return true;

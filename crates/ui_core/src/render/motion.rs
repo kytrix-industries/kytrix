@@ -1,7 +1,4 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 
 use smallvec::SmallVec;
 
@@ -107,152 +104,16 @@ impl MotionTrack {
     }
 }
 
-pub(crate) const SCROLL_SPRING_OMEGA: f32 = 28.0;
-pub(crate) const SCROLL_SPRING_EPSILON: f32 = 0.25;
-pub(crate) const SCROLL_SPRING_MAX: Duration = Duration::from_millis(520);
-pub(crate) const SCROLL_SPRING_MIN: Duration = Duration::from_millis(8);
-pub(crate) const SCROLL_VELOCITY_LIMIT: f32 = 12_000.0;
-
-fn spring_position(from: f32, to: f32, velocity: f32, elapsed: f32) -> f32 {
-    let offset = from - to;
-    if offset == 0.0 {
-        return to;
-    }
-    let slope = velocity + SCROLL_SPRING_OMEGA * offset;
-    let decay = (-SCROLL_SPRING_OMEGA * elapsed).exp();
-    let position = to + (offset + slope * elapsed) * decay;
-    if offset > 0.0 {
-        position.max(to)
-    } else {
-        position.min(to)
-    }
-}
-
-fn spring_velocity(from: f32, to: f32, velocity: f32, elapsed: f32) -> f32 {
-    let offset = from - to;
-    if offset == 0.0 {
-        return 0.0;
-    }
-    let slope = velocity + SCROLL_SPRING_OMEGA * offset;
-    let decay = (-SCROLL_SPRING_OMEGA * elapsed).exp();
-    let speed = (slope - SCROLL_SPRING_OMEGA * (offset + slope * elapsed)) * decay;
-    if offset > 0.0 {
-        speed.min(0.0)
-    } else {
-        speed.max(0.0)
-    }
-}
-
-fn scroll_settle_time(slide: &ScrollSlide) -> Duration {
-    let mut elapsed = 0.0f32;
-    let limit = SCROLL_SPRING_MAX.as_secs_f32();
-    while elapsed < limit {
-        let residual = (0..2)
-            .map(|axis| {
-                (spring_position(
-                    slide.from[axis],
-                    slide.to[axis],
-                    slide.velocity[axis],
-                    elapsed,
-                ) - slide.to[axis])
-                    .abs()
-            })
-            .fold(0.0f32, f32::max);
-        if residual <= SCROLL_SPRING_EPSILON {
-            break;
-        }
-        elapsed += 0.25 / SCROLL_SPRING_OMEGA;
-    }
-    let seconds = elapsed.clamp(
-        SCROLL_SPRING_MIN.as_secs_f32(),
-        SCROLL_SPRING_MAX.as_secs_f32(),
-    );
-    Duration::from_micros((seconds * 1_000_000.0) as u64)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ScrollSlide {
-    pub revision: u64,
-    pub slot: u32,
-    pub from: [f32; 2],
-    pub to: [f32; 2],
-    pub velocity: [f32; 2],
-    pub start: Instant,
-    pub duration: Duration,
-}
-
-impl ScrollSlide {
-    pub(crate) fn new(
-        revision: u64,
-        slot: u32,
-        from: [f32; 2],
-        to: [f32; 2],
-        velocity: [f32; 2],
-        start: Instant,
-    ) -> Self {
-        let mut slide = Self {
-            revision,
-            slot,
-            from,
-            to,
-            velocity: velocity
-                .map(|value| value.clamp(-SCROLL_VELOCITY_LIMIT, SCROLL_VELOCITY_LIMIT)),
-            start,
-            duration: Duration::ZERO,
-        };
-        slide.duration = scroll_settle_time(&slide);
-        slide
-    }
-
-    pub(crate) fn sample_at(&self, now: Instant) -> [f32; 2] {
-        let elapsed = now.saturating_duration_since(self.start).as_secs_f32();
-        if elapsed >= self.duration.as_secs_f32() {
-            return self.to;
-        }
-        [
-            spring_position(self.from[0], self.to[0], self.velocity[0], elapsed),
-            spring_position(self.from[1], self.to[1], self.velocity[1], elapsed),
-        ]
-    }
-
-    pub(crate) fn velocity_at(&self, now: Instant) -> [f32; 2] {
-        let elapsed = now.saturating_duration_since(self.start).as_secs_f32();
-        if elapsed >= self.duration.as_secs_f32() {
-            return [0.0; 2];
-        }
-        [
-            spring_velocity(self.from[0], self.to[0], self.velocity[0], elapsed),
-            spring_velocity(self.from[1], self.to[1], self.velocity[1], elapsed),
-        ]
-    }
-
-    pub(crate) fn finished_at(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.start) >= self.duration
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ScrollHandoff {
-    pub node: crate::node::id::NodeId,
-    pub slide: ScrollSlide,
-}
-
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MotionTable {
     tracks: Arc<[MotionTrack]>,
-    generation: u64,
 }
 
 impl MotionTable {
-    pub(crate) fn new(tracks: Vec<MotionTrack>, generation: u64) -> Self {
+    pub(crate) fn new(tracks: Vec<MotionTrack>) -> Self {
         Self {
             tracks: Arc::from(tracks),
-            generation,
         }
-    }
-
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -270,14 +131,6 @@ impl MotionTable {
                 MotionSample::DevicePair(_) | MotionSample::ScalePair(_) => None,
             }
         })
-    }
-
-    pub(crate) fn finished_at(&self, now: Instant) -> bool {
-        self.tracks.iter().all(|track| track.finished_at(now))
-    }
-
-    pub(crate) fn tracks(&self) -> &[MotionTrack] {
-        &self.tracks
     }
 
     pub(crate) fn evaluate(&self, now: Instant) -> MotionEvaluation {
@@ -393,10 +246,7 @@ impl MotionEvaluation {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{
-        MotionBinding, MotionSample, MotionTable, MotionTrack, MotionValue, SCROLL_SPRING_MAX,
-        ScrollSlide,
-    };
+    use super::{MotionBinding, MotionSample, MotionTable, MotionTrack, MotionValue};
     use crate::interaction::Easing;
 
     fn binding(effect: u32) -> MotionBinding {
@@ -476,7 +326,7 @@ mod tests {
     #[test]
     fn evaluation_scales_every_bound_palette_slot_from_its_base() {
         let start = Instant::now();
-        let table = MotionTable::new(vec![track(1.0, 0.0, start, 100)], 1);
+        let table = MotionTable::new(vec![track(1.0, 0.0, start, 100)]);
         let half = table.evaluate(start + Duration::from_millis(50));
         assert_eq!(half.value_for(3), Some(0.5));
         assert_eq!(
@@ -486,30 +336,26 @@ mod tests {
         );
         assert_eq!(half.linear_up_factor.as_slice(), &[(3, 0.5)]);
         assert!(half.active);
-        assert!(!table.finished_at(start + Duration::from_millis(50)));
     }
 
     #[test]
     fn a_style_alpha_group_keeps_its_base_when_the_divisor_is_the_animation_channel() {
         let start = Instant::now();
-        let table = MotionTable::new(
-            vec![MotionTrack {
-                binding: MotionBinding::Alpha {
-                    effect: 2,
-                    local: 0.25,
-                    divisor: 0.5,
-                    alpha: vec![2].into(),
-                    linear_up: vec![].into(),
-                },
-                value: MotionValue::Scalar { from: 0.5, to: 1.0 },
-                start,
-                curve: crate::interaction::MotionCurve::Tween {
-                    duration: Duration::from_millis(100),
-                    easing: Easing::Linear,
-                },
-            }],
-            3,
-        );
+        let table = MotionTable::new(vec![MotionTrack {
+            binding: MotionBinding::Alpha {
+                effect: 2,
+                local: 0.25,
+                divisor: 0.5,
+                alpha: vec![2].into(),
+                linear_up: vec![].into(),
+            },
+            value: MotionValue::Scalar { from: 0.5, to: 1.0 },
+            start,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            },
+        }]);
         let half = table.evaluate(start + Duration::from_millis(50));
         assert_eq!(half.value_for(2), Some(0.75), "报告值仍是动画通道值");
         assert_eq!(
@@ -557,7 +403,7 @@ mod tests {
                 easing: Easing::Linear,
             },
         };
-        let table = MotionTable::new(vec![outer, inner], 2);
+        let table = MotionTable::new(vec![outer, inner]);
         let half = table.evaluate(start + Duration::from_millis(50));
         assert_eq!(half.value_for(5), Some(0.6));
         assert_eq!(half.value_for(6), Some(0.6));
@@ -572,11 +418,10 @@ mod tests {
     #[test]
     fn a_finished_table_is_inactive_and_pinned_to_the_end_value() {
         let start = Instant::now();
-        let table = MotionTable::new(vec![track(1.0, 0.25, start, 40)], 2);
+        let table = MotionTable::new(vec![track(1.0, 0.25, start, 40)]);
         let done = table.evaluate(start + Duration::from_millis(40));
         assert_eq!(done.value_for(3), Some(0.25));
         assert!(!done.active, "到终点的轨道不再是活动轨道");
-        assert!(table.finished_at(start + Duration::from_millis(41)));
     }
 
     #[test]
@@ -585,16 +430,12 @@ mod tests {
         assert!(table.is_empty());
         assert!(table.value_for(0, Instant::now()).is_none());
         assert!(table.evaluate(Instant::now()).is_empty());
-        assert!(table.finished_at(Instant::now()));
     }
 
     #[test]
     fn a_translate_track_evaluates_to_whole_device_pixels() {
         let start = Instant::now();
-        let table = MotionTable::new(
-            vec![translate_track(4, [0.0, 10.0], [100.0, 30.0], start)],
-            3,
-        );
+        let table = MotionTable::new(vec![translate_track(4, [0.0, 10.0], [100.0, 30.0], start)]);
         let quarter = table.evaluate(start + Duration::from_millis(25));
         assert_eq!(
             quarter.translate_for(4),
@@ -609,14 +450,13 @@ mod tests {
             Some([1.0, 10.0]),
             "子像素结果必须 round 到整设备像素（与 P6b-1 同口径）"
         );
-        assert!(table.finished_at(start + Duration::from_millis(100)));
         assert!(!table.evaluate(start + Duration::from_millis(100)).active);
     }
 
     #[test]
     fn a_scale_track_evaluates_the_curve_without_touching_the_alpha_report() {
         let start = Instant::now();
-        let table = MotionTable::new(vec![scale_track(5, [1.0, 1.0], [2.0, 4.0], start)], 4);
+        let table = MotionTable::new(vec![scale_track(5, [1.0, 1.0], [2.0, 4.0], start)]);
         let quarter = table.evaluate(start + Duration::from_millis(25));
         assert_eq!(
             quarter.scale_for(5),
@@ -627,25 +467,22 @@ mod tests {
         assert_eq!(quarter.alpha_factor.len(), 0, "缩放轨道不得改动 α 槽位");
         assert_eq!(quarter.values.len(), 0, "缩放轨道不得写 α 报告值");
         assert!(quarter.active);
-        assert!(table.finished_at(start + Duration::from_millis(100)));
     }
 
     #[test]
     fn a_scale_track_clamps_spring_overshoot_to_zero_instead_of_going_negative() {
         let start = Instant::now();
         let spring = crate::interaction::Spring::new(220.0, 10.0, 1.0).expect("合法 spring");
-        let table = MotionTable::new(
-            vec![MotionTrack {
-                binding: MotionBinding::Scale { slot: 5 },
-                value: MotionValue::ScalePair {
-                    from: [1.0, 1.0],
-                    to: [0.0, 0.0],
-                },
-                start,
-                curve: crate::interaction::AnimationSpec::spring(spring).curve(),
-            }],
-            1,
-        );
+        let curve = crate::interaction::AnimationSpec::spring(spring).curve();
+        let table = MotionTable::new(vec![MotionTrack {
+            binding: MotionBinding::Scale { slot: 5 },
+            value: MotionValue::ScalePair {
+                from: [1.0, 1.0],
+                to: [0.0, 0.0],
+            },
+            start,
+            curve,
+        }]);
         let settle = spring.settle_duration();
         let mut peak_progress = 0.0f32;
         let mut elapsed = 0u64;
@@ -656,7 +493,7 @@ mod tests {
                 scale[0] >= 0.0 && scale[1] >= 0.0,
                 "过冲不得采样出负 scale：t={elapsed}µs {scale:?}"
             );
-            peak_progress = peak_progress.max(table.tracks()[0].curve.sample(now - start));
+            peak_progress = peak_progress.max(curve.sample(now - start));
             elapsed += 250;
         }
         assert!(
@@ -668,108 +505,5 @@ mod tests {
             Some([0.0, 0.0]),
             "settle 必须精确落在 0（进度收口到 1）"
         );
-    }
-
-    #[test]
-    fn a_scroll_slide_hits_its_endpoints_and_keeps_logical_subpixel_offsets() {
-        let start = Instant::now();
-        let slide = ScrollSlide::new(7, 3, [0.0, 0.0], [0.0, 120.0], [0.0, 0.0], start);
-        assert_eq!(
-            slide.sample_at(start),
-            [0.0, 0.0],
-            "开始前钉在初值（滚动偏移是逻辑 px）"
-        );
-        let quarter = slide.sample_at(start + Duration::from_millis(25))[1];
-        assert!(
-            quarter > 0.0 && quarter < 120.0,
-            "弹簧在四分之一处必须已经离开起点且尚未到达目标：{quarter}"
-        );
-        assert_eq!(
-            slide.sample_at(start + slide.duration),
-            [0.0, 120.0],
-            "终点精确落在目标偏移（不做整像素 round，与既有滚动口径一致）"
-        );
-        assert_eq!(
-            slide.sample_at(start + Duration::from_millis(400)),
-            [0.0, 120.0]
-        );
-        assert!(
-            !slide.finished_at(start + slide.duration - Duration::from_micros(1)),
-            "未到整定时间不得提前报告完成"
-        );
-        assert!(slide.finished_at(start + slide.duration));
-        let mut previous = 0.0;
-        let mut elapsed = 0u64;
-        while elapsed <= slide.duration.as_micros() as u64 {
-            let value = slide.sample_at(start + Duration::from_micros(elapsed))[1];
-            assert!(
-                value >= previous && value <= 120.0,
-                "轨迹必须单调逼近目标、不得越过目标：t={elapsed} value={value}"
-            );
-            previous = value;
-            elapsed += 500;
-        }
-    }
-
-    #[test]
-    fn a_scroll_slide_brakes_with_a_decaying_velocity_and_settles_inside_the_cap() {
-        let start = Instant::now();
-        let slide = ScrollSlide::new(9, 2, [0.0, 0.0], [0.0, 240.0], [0.0, 2_400.0], start);
-        assert!(
-            slide.duration <= SCROLL_SPRING_MAX,
-            "整定时间必须落在上限内：{:?}",
-            slide.duration
-        );
-        assert!(
-            !slide.finished_at(start),
-            "初始速度非零时不得把整定时间压到 0"
-        );
-        let samples: Vec<(u64, f32)> = (0..=32)
-            .map(|step| {
-                let micros = slide.duration.as_micros() as u64 * step / 32;
-                (
-                    micros,
-                    slide.velocity_at(start + Duration::from_micros(micros))[1],
-                )
-            })
-            .collect();
-        let initial = samples[0].1;
-        assert!(
-            initial > 0.0 && initial <= 2_400.0 / 0.5,
-            "起步速度必须来自输入（既不丢输入速度也不放大到失控）：{initial}"
-        );
-        let tail = &samples[samples.len() / 2..];
-        for pair in tail.windows(2) {
-            assert!(
-                pair[1].1 <= pair[0].1 + 1e-3,
-                "后半程必须是单调摩擦衰减：t={} v={} previous={}",
-                pair[1].0,
-                pair[1].1,
-                pair[0].1
-            );
-        }
-        assert_eq!(
-            slide.velocity_at(start + slide.duration)[1],
-            0.0,
-            "整定之后速度为 0"
-        );
-        assert!(
-            slide.velocity_at(start + slide.duration / 2)[1] < initial,
-            "速度必须在到达目标前衰减（否则会撞上目标）"
-        );
-        assert_eq!(slide.sample_at(start + slide.duration)[1], 240.0);
-    }
-
-    #[test]
-    fn a_zero_distance_slide_with_input_velocity_stays_on_the_target() {
-        let start = Instant::now();
-        let slide = ScrollSlide::new(11, 1, [0.0, 40.0], [0.0, 40.0], [0.0, 4_000.0], start);
-        assert_eq!(
-            slide.sample_at(start + Duration::from_millis(1)),
-            [0.0, 40.0],
-            "目标不动时不得因为残留输入速度越过目标"
-        );
-        assert_eq!(slide.sample_at(start + slide.duration), [0.0, 40.0]);
-        assert_eq!(slide.velocity_at(start), [0.0, 0.0]);
     }
 }

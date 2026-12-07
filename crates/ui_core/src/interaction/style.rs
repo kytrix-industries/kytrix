@@ -69,7 +69,7 @@ pub(crate) fn invalidate_hover(tree: &mut NodeTree, previous: &[NodeId], next: &
             readers.push(*target);
         }
     }
-    mark_readers(tree, &readers)
+    mark_readers(tree, &readers, InteractionState::Hover)
 }
 
 pub(crate) fn invalidate_press(tree: &mut NodeTree, previous: &[NodeId], next: &[NodeId]) -> usize {
@@ -79,7 +79,7 @@ pub(crate) fn invalidate_press(tree: &mut NodeTree, previous: &[NodeId], next: &
             readers.push(*node);
         }
     }
-    mark_readers(tree, &readers)
+    mark_readers(tree, &readers, InteractionState::Press)
 }
 
 fn chain_difference(
@@ -116,12 +116,13 @@ fn chain_difference(
     anchors
 }
 
-fn mark_readers(tree: &mut NodeTree, readers: &[NodeId]) -> usize {
+fn mark_readers(tree: &mut NodeTree, readers: &[NodeId], state: InteractionState) -> usize {
+    let mut marked = 0;
     for node in readers {
-        tree.mark_bind(*node);
-        tree.mark_paint(*node);
+        tree.mark_interaction_channels(*node, state);
+        marked += 1;
     }
-    readers.len()
+    marked
 }
 
 #[cfg(test)]

@@ -1,6 +1,5 @@
 pub(crate) mod close;
 pub(crate) mod configure;
-pub(crate) mod cursor;
 pub(crate) mod drag;
 pub(crate) mod frame_gate;
 pub(crate) mod ime;

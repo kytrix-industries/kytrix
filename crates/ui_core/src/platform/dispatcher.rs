@@ -39,8 +39,6 @@ pub(crate) struct Dispatcher {
     thread: AtomicU32,
     #[cfg(windows)]
     modal_loops: AtomicU32,
-    #[cfg(windows)]
-    wake_later_armed: AtomicBool,
 }
 
 impl Dispatcher {
@@ -58,13 +56,33 @@ impl Dispatcher {
             thread: AtomicU32::new(0),
             #[cfg(windows)]
             modal_loops: AtomicU32::new(0),
-            #[cfg(windows)]
-            wake_later_armed: AtomicBool::new(false),
         })
     }
 
     pub(crate) fn attach(&self, hwnd: isize) {
         self.hwnd.store(hwnd, Ordering::Release);
+        if hwnd != 0 && self.frame_pending.load(Ordering::Acquire) && !self.post_wake() {
+            self.frame_pending.store(false, Ordering::Release);
+        }
+    }
+
+    fn post_wake(&self) -> bool {
+        #[cfg(windows)]
+        let thread = self.thread.load(Ordering::Acquire);
+        #[cfg(not(windows))]
+        let thread = 0;
+        (self.post)(self.hwnd.load(Ordering::Acquire), thread)
+    }
+
+    fn wake_target_available(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.hwnd.load(Ordering::Acquire) != 0 || self.thread.load(Ordering::Acquire) != 0
+        }
+        #[cfg(not(windows))]
+        {
+            self.hwnd.load(Ordering::Acquire) != 0
+        }
     }
 
     #[cfg(windows)]
@@ -78,35 +96,20 @@ impl Dispatcher {
     }
 
     pub(crate) fn wake(&self) {
-        if !self.frame_pending.swap(true, Ordering::AcqRel) {
-            #[cfg(windows)]
-            let thread = self.thread.load(Ordering::Acquire);
-            #[cfg(not(windows))]
-            let thread = 0;
-            let _ = (self.post)(self.hwnd.load(Ordering::Acquire), thread);
+        if self.frame_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.post_wake() || !self.wake_target_available() {
+            return;
+        }
+        self.frame_pending.store(false, Ordering::Release);
+        if !self.frame_pending.swap(true, Ordering::AcqRel) && !self.post_wake() {
+            self.frame_pending.store(false, Ordering::Release);
         }
     }
 
     pub(crate) fn take_frame_wake(&self) -> bool {
         self.frame_pending.swap(false, Ordering::AcqRel)
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn wake_later(self: &Arc<Self>, delay: std::time::Duration) {
-        if self.wake_later_armed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let dispatcher = Arc::clone(self);
-        let spawned = std::thread::Builder::new()
-            .name("kytrix-wake-later".to_owned())
-            .spawn(move || {
-                std::thread::sleep(delay);
-                dispatcher.wake_later_armed.store(false, Ordering::Release);
-                dispatcher.wake();
-            });
-        if spawned.is_err() {
-            self.wake_later_armed.store(false, Ordering::Release);
-        }
     }
 
     #[cfg(windows)]
@@ -135,7 +138,7 @@ impl Dispatcher {
         self.modal_loops.load(Ordering::Acquire) > 0
     }
 
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn has_pending_wake(&self) -> bool {
         self.frame_pending.load(Ordering::Acquire)
     }
@@ -200,6 +203,8 @@ mod tests {
 
     static POSTS: AtomicUsize = AtomicUsize::new(0);
 
+    static POST_FAILS: AtomicUsize = AtomicUsize::new(0);
+
     fn lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -208,6 +213,21 @@ mod tests {
     fn counting_post(_hwnd: isize, _thread: u32) -> bool {
         POSTS.fetch_add(1, Ordering::SeqCst);
         true
+    }
+
+    fn flaky_post(_hwnd: isize, _thread: u32) -> bool {
+        POSTS.fetch_add(1, Ordering::SeqCst);
+        let remaining = POST_FAILS.load(Ordering::SeqCst);
+        if remaining == 0 {
+            return true;
+        }
+        POST_FAILS.store(remaining - 1, Ordering::SeqCst);
+        false
+    }
+
+    fn attach_aware_post(hwnd: isize, _thread: u32) -> bool {
+        POSTS.fetch_add(1, Ordering::SeqCst);
+        hwnd != 0
     }
 
     #[test]
@@ -241,48 +261,79 @@ mod tests {
         assert_eq!(POSTS.load(Ordering::SeqCst), 2);
     }
 
-    #[cfg(windows)]
     #[test]
-    fn wake_later_posts_once_after_the_delay_and_coalesces() {
+    fn has_pending_wake_tracks_the_frame_wake_flag() {
         let _guard = lock();
         POSTS.store(0, Ordering::SeqCst);
         let dispatcher = Dispatcher::with_post(counting_post);
+        assert!(!dispatcher.has_pending_wake());
+        dispatcher.wake();
+        assert!(dispatcher.has_pending_wake());
+        assert!(dispatcher.take_frame_wake());
+        assert!(!dispatcher.has_pending_wake());
+    }
+    #[test]
+    fn a_failed_post_with_a_target_rolls_back_and_recovers_on_the_next_wake() {
+        let _guard = lock();
+        POSTS.store(0, Ordering::SeqCst);
+        POST_FAILS.store(0, Ordering::SeqCst);
+        let dispatcher = Dispatcher::with_post(flaky_post);
+        dispatcher.attach(7);
 
-        dispatcher.wake_later(std::time::Duration::from_millis(5));
-        dispatcher.wake_later(std::time::Duration::from_millis(5));
+        POST_FAILS.store(2, Ordering::SeqCst);
+        dispatcher.wake();
+
         assert_eq!(
             POSTS.load(Ordering::SeqCst),
-            0,
-            "延迟唤醒不得在延迟到达前 post"
+            2,
+            "post 失败后必须立即重试一次"
         );
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !dispatcher.has_pending_wake() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
         assert!(
-            dispatcher.has_pending_wake(),
-            "延迟唤醒必须在 2 s 内到达（否则被推迟的帧要等松手才上屏）"
+            !dispatcher.has_pending_wake(),
+            "有投递目标时二次失败必须回滚合并位（否则后续 wake 被永久吞掉）"
         );
+
+        POST_FAILS.store(0, Ordering::SeqCst);
+        dispatcher.wake();
+
         assert_eq!(
             POSTS.load(Ordering::SeqCst),
-            1,
-            "两次挂起必须合并成一次 post"
+            3,
+            "回滚后的下一次 wake 必须重新投递"
         );
+        assert!(dispatcher.take_frame_wake(), "重投成功的唤醒必须可被泵消费");
     }
 
     #[test]
-    fn failed_post_keeps_the_pending_flag() {
-        fn failing_post(_hwnd: isize, _thread: u32) -> bool {
-            false
-        }
-        let dispatcher = Dispatcher::with_post(failing_post);
+    fn a_wake_without_a_target_survives_until_attach_reposts_it() {
+        let _guard = lock();
+        POSTS.store(0, Ordering::SeqCst);
+        let dispatcher = Dispatcher::with_post(attach_aware_post);
 
         dispatcher.wake();
 
+        assert_eq!(
+            POSTS.load(Ordering::SeqCst),
+            1,
+            "目标未就绪时只尝试一次 post"
+        );
         assert!(
-            dispatcher.take_frame_wake(),
-            "post 失败也必须保留待处理状态（drain-then-check 兜住）"
+            dispatcher.has_pending_wake(),
+            "目标未 attach 时合并位必须保留（drain-then-check / attach 重投）"
+        );
+
+        dispatcher.attach(7);
+
+        assert_eq!(POSTS.load(Ordering::SeqCst), 2, "attach 必须重投挂起的唤醒");
+        assert!(dispatcher.take_frame_wake());
+        assert!(!dispatcher.has_pending_wake());
+
+        dispatcher.attach(8);
+
+        assert_eq!(
+            POSTS.load(Ordering::SeqCst),
+            2,
+            "没有挂起唤醒时 attach 不得重投"
         );
     }
 

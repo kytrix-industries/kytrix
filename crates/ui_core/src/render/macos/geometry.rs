@@ -11,106 +11,79 @@ use crate::{
         instance::GeometryDrawGpu,
     },
     render::{
-        geometry_upload::{GeometryUploadTracker, staging_layout},
+        geometry_upload::staging_layout,
         macos::device::{Device, GpuObject, init_error},
         retire::GpuResourceHandle,
     },
 };
 
 pub(crate) struct GeometryEntry {
-    vertex: Retained<ProtocolObject<dyn MTLBuffer>>,
-    index: Retained<ProtocolObject<dyn MTLBuffer>>,
+    vertex_offset: u32,
+    index_offset: u32,
     index_count: u32,
     topology: Topology,
     pipeline: GeometryPipeline,
     index_type: IndexType,
     generation: u32,
-    last_used_frame: u64,
-    storage: [GpuResourceHandle; 2],
 }
 
 impl GeometryEntry {
-    pub(crate) fn vertex(&self) -> &ProtocolObject<dyn MTLBuffer> {
-        &self.vertex
-    }
-
-    pub(crate) fn index(&self) -> &ProtocolObject<dyn MTLBuffer> {
-        &self.index
-    }
-
     pub(crate) fn index_count(&self) -> u32 {
         self.index_count
     }
-
     pub(crate) fn topology(&self) -> Topology {
         self.topology
     }
-
     pub(crate) fn pipeline(&self) -> GeometryPipeline {
         self.pipeline
     }
-
     pub(crate) fn index_type(&self) -> IndexType {
         self.index_type
     }
+    pub(crate) fn vertex_offset(&self) -> usize {
+        self.vertex_offset as usize
+    }
+    pub(crate) fn index_offset(&self) -> usize {
+        self.index_offset as usize
+    }
 }
 
-const EVICT_AFTER_FRAMES: u64 = 180;
-
-fn geometry_is_stale(frame: u64, last_used_frame: u64) -> bool {
-    frame.wrapping_sub(last_used_frame) > EVICT_AFTER_FRAMES
+struct GeometryArenaBuffer {
+    buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    handle: GpuResourceHandle,
+    capacity: u32,
 }
 
 pub(crate) struct GeometryRegistry {
     entries: Vec<Option<GeometryEntry>>,
-    uploads: GeometryUploadTracker,
-    frame: u64,
+    planner: crate::render::geometry_upload::GeometryArenaPlanner,
+    vertex: Option<GeometryArenaBuffer>,
+    index: Option<GeometryArenaBuffer>,
 }
 
 impl GeometryRegistry {
     pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
-            uploads: GeometryUploadTracker::new(),
-            frame: 0,
+            planner: crate::render::geometry_upload::GeometryArenaPlanner::new(),
+            vertex: None,
+            index: None,
         }
     }
-
-    pub(crate) fn begin_frame(&mut self) {
-        self.frame = self.frame.wrapping_add(1);
-    }
-
-    pub(crate) fn retain_recent(&mut self, retired: &mut Vec<GpuResourceHandle>) {
-        let frame = self.frame;
-        for slot in &mut self.entries {
-            let stale = slot
-                .as_ref()
-                .is_some_and(|entry| geometry_is_stale(frame, entry.last_used_frame));
-            if stale && let Some(entry) = slot.take() {
-                retired.extend(entry.storage);
-            }
-        }
-    }
-
+    pub(crate) fn begin_frame(&mut self) {}
     pub(crate) fn get(&self, id: GeometryId) -> Option<&GeometryEntry> {
         self.entries
             .get(id.index() as usize)
             .and_then(Option::as_ref)
             .filter(|entry| entry.generation == id.generation())
     }
-
-    pub(crate) fn touch(&mut self, id: GeometryId) {
-        let frame = self.frame;
-        if let Some(entry) = self
-            .entries
-            .get_mut(id.index() as usize)
-            .and_then(Option::as_mut)
-            .filter(|entry| entry.generation == id.generation())
-        {
-            entry.last_used_frame = frame;
-        }
+    pub(crate) fn touch(&mut self, _id: GeometryId) {}
+    pub(crate) fn vertex_buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        &self.vertex.as_ref().expect("geometry vertex arena").buffer
     }
-
+    pub(crate) fn index_buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        &self.index.as_ref().expect("geometry index arena").buffer
+    }
     pub(crate) fn prepare(
         &mut self,
         device: &mut Device,
@@ -118,139 +91,172 @@ impl GeometryRegistry {
         geometry_table: &[GeometryDrawGpu],
         retired: &mut Vec<GpuResourceHandle>,
     ) -> Result<usize, EngineError> {
-        let plans = self.uploads.plan(geometry_table);
-        if plans.is_empty() {
+        let result = self.prepare_inner(device, command, geometry_table, retired);
+        if result.is_err() {
+            self.planner.reset();
+            for buffer in [self.vertex.take(), self.index.take()]
+                .into_iter()
+                .flatten()
+            {
+                retired.push(buffer.handle);
+            }
+        }
+        result
+    }
+
+    fn prepare_inner(
+        &mut self,
+        device: &mut Device,
+        command: &ProtocolObject<dyn MTLCommandBuffer>,
+        geometry_table: &[GeometryDrawGpu],
+        retired: &mut Vec<GpuResourceHandle>,
+    ) -> Result<usize, EngineError> {
+        let plan = self.planner.plan(geometry_table);
+        if plan.vertex_capacity == 0 && plan.index_capacity == 0 {
             return Ok(0);
         }
-        if plans
-            .iter()
-            .any(|plan| plan.snapshot.index_count() == 0 || plan.snapshot.vertex_pages().is_empty())
-        {
-            return Err(EngineError::GeometryRegister {
-                detail: smol_str::SmolStr::new_static(
-                    "geometry snapshot has no CPU data (stale handle or released before upload)",
-                ),
-            });
-        }
-        for plan in &plans {
-            debug_assert!(plan.snapshot.vertex_stride() > 0);
-            debug_assert!(
-                !plan.vertex.full || plan.vertex.pages.len() == plan.snapshot.vertex_pages().len()
-            );
-            debug_assert!(
-                !plan.index.full || plan.index.pages.len() == plan.snapshot.index_pages().len()
-            );
-        }
-        let layout = staging_layout(plans.iter().flat_map(|plan| {
-            plan.vertex
-                .pages
-                .iter()
-                .chain(plan.index.pages.iter())
-                .map(|page| page.bytes.len())
-        }));
-        let staging = device
-            .raw()
-            .newBufferWithLength_options(
-                layout.total_bytes.max(4),
-                MTLResourceOptions::StorageModeShared,
-            )
-            .ok_or_else(|| init_error("newBufferWithLength_options(geometry staging)", "nil"))?;
-        let staging_handle = device.allocate(GpuObject::Buffer(staging.clone()));
-        retired.push(staging_handle);
         let blit = command
             .blitCommandEncoder()
             .ok_or_else(|| init_error("blitCommandEncoder(geometry)", "returned nil"))?;
-        let mut staged_page = 0usize;
+        if plan.vertex_capacity > self.vertex.as_ref().map_or(0, |buffer| buffer.capacity)
+            && let Err(error) = grow_buffer(
+                device,
+                &blit,
+                &mut self.vertex,
+                plan.vertex_capacity,
+                retired,
+            )
+        {
+            blit.endEncoding();
+            return Err(error);
+        }
+        if plan.index_capacity > self.index.as_ref().map_or(0, |buffer| buffer.capacity)
+            && let Err(error) =
+                grow_buffer(device, &blit, &mut self.index, plan.index_capacity, retired)
+        {
+            blit.endEncoding();
+            return Err(error);
+        }
         let mut uploaded = 0usize;
-        for plan in &plans {
-            let entry_slot = plan.id.index() as usize;
-            if self.entries.len() <= entry_slot {
-                self.entries.resize_with(entry_slot + 1, || None);
+        if !plan.vertex_uploads.is_empty() || !plan.index_uploads.is_empty() {
+            let layout = staging_layout(
+                plan.vertex_uploads
+                    .iter()
+                    .chain(plan.index_uploads.iter())
+                    .map(|page| page.bytes.len()),
+            );
+            let Some(staging) = device.raw().newBufferWithLength_options(
+                layout.total_bytes.max(4),
+                MTLResourceOptions::StorageModeShared,
+            ) else {
+                blit.endEncoding();
+                return Err(init_error(
+                    "newBufferWithLength_options(geometry staging)",
+                    "nil",
+                ));
+            };
+            let staging_handle = device.allocate(GpuObject::Buffer(staging.clone()));
+            retired.push(staging_handle);
+            let mut staged = 0usize;
+            if let Some(vertex) = &self.vertex {
+                for page in &plan.vertex_uploads {
+                    if !layout.fits(staged, page.bytes.len()) {
+                        blit.endEncoding();
+                        return Err(EngineError::GeometryRegister {
+                            detail: smol_str::SmolStr::new_static(
+                                "geometry staging layout overflow",
+                            ),
+                        });
+                    }
+                    copy_page(
+                        &blit,
+                        &staging,
+                        layout.offsets[staged],
+                        &page.bytes,
+                        &vertex.buffer,
+                        page.offset as usize,
+                    );
+                    staged += 1;
+                    uploaded += page.bytes.len();
+                }
             }
-            if self.entries[entry_slot]
-                .as_ref()
-                .is_some_and(|entry| entry.generation != plan.id.generation())
-                && let Some(old) = self.entries[entry_slot].take()
-            {
-                retired.extend(old.storage);
+            if let Some(index) = &self.index {
+                for page in &plan.index_uploads {
+                    if !layout.fits(staged, page.bytes.len()) {
+                        blit.endEncoding();
+                        return Err(EngineError::GeometryRegister {
+                            detail: smol_str::SmolStr::new_static(
+                                "geometry staging layout overflow",
+                            ),
+                        });
+                    }
+                    copy_page(
+                        &blit,
+                        &staging,
+                        layout.offsets[staged],
+                        &page.bytes,
+                        &index.buffer,
+                        page.offset as usize,
+                    );
+                    staged += 1;
+                    uploaded += page.bytes.len();
+                }
             }
-            let first_sight = self.entries[entry_slot].is_none();
-            if first_sight {
-                let vertex = private_buffer(device, plan.vertex.capacity)?;
-                let index = private_buffer(device, plan.index.capacity)?;
-                let vertex_handle = device.allocate(GpuObject::Buffer(vertex.clone()));
-                let index_handle = device.allocate(GpuObject::Buffer(index.clone()));
-                self.entries[entry_slot] = Some(GeometryEntry {
-                    vertex,
-                    index,
-                    index_count: 0,
-                    topology: Topology::TriangleList,
-                    pipeline: GeometryPipeline::Ui,
-                    index_type: plan.snapshot.index_type(),
-                    generation: plan.id.generation(),
-                    last_used_frame: self.frame,
-                    storage: [vertex_handle, index_handle],
-                });
-            }
-            let entry = self.entries[entry_slot]
-                .as_mut()
-                .expect("刚刚建好的几何条目");
-            if plan.vertex.realloc && !first_sight {
-                let vertex = private_buffer(device, plan.vertex.capacity)?;
-                let handle = device.allocate(GpuObject::Buffer(vertex.clone()));
-                let old = core::mem::replace(&mut entry.vertex, vertex);
-                let old_handle = core::mem::replace(&mut entry.storage[0], handle);
-                let _ = old;
-                retired.push(old_handle);
-            }
-            if plan.index.realloc && !first_sight {
-                let index = private_buffer(device, plan.index.capacity)?;
-                let handle = device.allocate(GpuObject::Buffer(index.clone()));
-                let old = core::mem::replace(&mut entry.index, index);
-                let old_handle = core::mem::replace(&mut entry.storage[1], handle);
-                let _ = old;
-                retired.push(old_handle);
-            }
-            for page in &plan.vertex.pages {
-                let offset = layout.offsets[staged_page];
-                debug_assert!(layout.fits(staged_page, page.bytes.len()));
-                copy_page(
-                    &blit,
-                    &staging,
-                    offset,
-                    &page.bytes,
-                    &entry.vertex,
-                    crate::paint::geometry::GeometrySnapshot::page_offset(page.page as usize)
-                        as usize,
-                );
-                staged_page += 1;
-                uploaded += page.bytes.len();
-            }
-            for page in &plan.index.pages {
-                let offset = layout.offsets[staged_page];
-                debug_assert!(layout.fits(staged_page, page.bytes.len()));
-                copy_page(
-                    &blit,
-                    &staging,
-                    offset,
-                    &page.bytes,
-                    &entry.index,
-                    crate::paint::geometry::GeometrySnapshot::page_offset(page.page as usize)
-                        as usize,
-                );
-                staged_page += 1;
-                uploaded += page.bytes.len();
-            }
-            entry.index_count = plan.snapshot.index_count();
-            entry.topology = plan.snapshot.topology();
-            entry.pipeline = plan.snapshot.pipeline();
-            entry.index_type = plan.snapshot.index_type();
-            entry.generation = plan.id.generation();
-            entry.last_used_frame = self.frame;
         }
         blit.endEncoding();
+        for placement in &plan.placements {
+            if placement.vertex_stride == 0 || placement.vertex_len == 0 {
+                return Err(EngineError::GeometryRegister {
+                    detail: smol_str::SmolStr::new_static(
+                        "geometry arena placement has an empty vertex range",
+                    ),
+                });
+            }
+            let slot_index = placement.id.index() as usize;
+            if self.entries.len() <= slot_index {
+                self.entries.resize_with(slot_index + 1, || None);
+            }
+            self.entries[slot_index] = Some(GeometryEntry {
+                vertex_offset: placement.vertex_offset,
+                index_offset: placement.index_offset,
+                index_count: placement.index_count(),
+                topology: placement.topology,
+                pipeline: placement.pipeline,
+                index_type: placement.index_type,
+                generation: placement.generation,
+            });
+        }
         Ok(uploaded)
     }
+}
+
+fn grow_buffer(
+    device: &mut Device,
+    blit: &ProtocolObject<dyn MTLBlitCommandEncoder>,
+    slot: &mut Option<GeometryArenaBuffer>,
+    capacity: u32,
+    retired: &mut Vec<GpuResourceHandle>,
+) -> Result<(), EngineError> {
+    let buffer = private_buffer(device, capacity)?;
+    if let Some(old) = slot.take() {
+        unsafe {
+            blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                &old.buffer,
+                0,
+                &buffer,
+                0,
+                old.capacity as usize,
+            );
+        }
+        retired.push(old.handle);
+    }
+    let handle = device.allocate(GpuObject::Buffer(buffer.clone()));
+    *slot = Some(GeometryArenaBuffer {
+        buffer,
+        handle,
+        capacity,
+    });
+    Ok(())
 }
 
 fn private_buffer(
@@ -299,15 +305,6 @@ fn copy_page(
 
 #[cfg(test)]
 mod tests {
-    use super::{EVICT_AFTER_FRAMES, geometry_is_stale};
-
-    #[test]
-    fn geometry_is_evicted_only_after_the_grace_window() {
-        assert!(!geometry_is_stale(1_000, 1_000));
-        assert!(!geometry_is_stale(1_000 + EVICT_AFTER_FRAMES, 1_000));
-        assert!(geometry_is_stale(1_001 + EVICT_AFTER_FRAMES, 1_000));
-        assert!(!geometry_is_stale(0, u64::MAX));
-    }
 
     #[test]
     fn staging_upload_runs_on_a_real_metal_device() {

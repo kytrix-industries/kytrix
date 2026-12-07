@@ -243,13 +243,9 @@ mod tests {
         assert_eq!(explicit.get(), 1, "空闲轮不得跑 hook");
         assert_eq!(any.get(), 1, "空闲轮不得跑 hook");
 
-        app.request_frame_hook();
+        app.note_frame_hook_trigger_for_test(FrameHookTrigger::Explicit);
         app.run_frame_hook_for_test();
-        assert_eq!(
-            explicit.get(),
-            2,
-            "request_frame_hook 必须唤醒 Explicit 路由"
-        );
+        assert_eq!(explicit.get(), 2, "显式触发必须唤醒 Explicit 路由");
         assert_eq!(input.get(), 0);
 
         app.note_frame_hook_trigger_for_test(FrameHookTrigger::Input);

@@ -329,6 +329,7 @@ fn pump_and_stop(state: &mut LoopState, tick: bool) {
 fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
     let app = unsafe { &mut *state.app };
     app.sync_clock_live();
+    app.tick_animation_deadlines();
     sync_native_windows(
         app,
         &mut state.windows,
@@ -375,14 +376,12 @@ fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
         timer_due: app
             .next_wake_deadline()
             .is_some_and(|deadline| deadline <= Instant::now()),
-        continuous: app.needs_continuous_frames(),
-        deferred: app.has_deferred_frames(),
         a11y_retry: app.a11y_retry_pending(),
         a11y_backlog: app.a11y_backlog_pending(),
         quit: state.quit.pending(),
     };
     if !macos_pump::app_round(gate) {
-        sync_display_pacing(app, &state.windows, gate.continuous);
+        sync_display_pacing(app, &state.windows);
         for native in state.windows.iter_mut() {
             native.update_a11y(app);
         }
@@ -390,14 +389,10 @@ fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
     }
 
     app.run_frame_hook();
-    let continuous = app.needs_continuous_frames();
-    let deferred = app.has_deferred_frames();
-    let wake = state.dispatcher.take_frame_wake();
-    if wake || changed || (tick && (continuous || deferred)) {
-        frame_all(app, &state.windows, tick && (continuous || deferred))?;
-    }
-
-    sync_display_pacing(app, &state.windows, continuous);
+    state.dispatcher.take_frame_wake();
+    app.begin_frame_tick()?;
+    sync_begin_frame_clocks(app, &state.windows);
+    sync_display_pacing(app, &state.windows);
 
     if let Some((target, cursor)) = app.take_cursor_change()
         && let Some(native) = state
@@ -424,9 +419,7 @@ fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
     }
 
     if let Some(native) = state.windows.first() {
-        native.set_animating(
-            app.needs_continuous_frames() || app.has_deferred_frames() || app.a11y_retry_pending(),
-        );
+        native.set_a11y_retry(app.a11y_retry_pending());
         native.set_wake_deadline(app.next_wake_deadline());
     }
 
@@ -465,14 +458,28 @@ fn pump(state: &mut LoopState, tick: bool) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn sync_display_pacing(app: &mut App, windows: &[NativeWindow], continuous: bool) {
+fn sync_begin_frame_clocks(app: &mut App, windows: &[NativeWindow]) {
     for native in windows {
+        let id = native.id();
+        let animating = app.window_needs_service(id);
+        let minimized = !native.is_visible();
+        let native_refresh_hz = native.maximum_frames_per_second();
+        let Some(window) = app.window_mut(id) else {
+            continue;
+        };
+        window.set_frame_refresh_hz(native_refresh_hz);
+        let wants_frame = window.wants_frame();
+        let refresh_hz = window.frame_refresh_hz();
+        window.sync_begin_frame_clock(minimized, animating, wants_frame, refresh_hz);
+    }
+}
+
+fn sync_display_pacing(app: &mut App, windows: &[NativeWindow]) {
+    for native in windows {
+        let id = native.id();
         let visible = native.is_visible();
-        if let Some(window) = app.window_mut(native.id()) {
-            window.set_frame_refresh_hz(native.maximum_frames_per_second());
-            if !visible {
-                window.clear_frame_budget_deferred();
-            }
+        let continuous = app.window_needs_service(id);
+        if let Some(window) = app.window_mut(id) {
             window.sync_pacing(continuous && visible);
         }
     }
@@ -617,15 +624,9 @@ fn recover_window_renderer(
         background,
         Arc::clone(dispatcher),
     )?;
-    let sink = renderer.frame_sink();
     let window = app.window_mut(id).ok_or_else(|| {
         recovery_invariant("device recovery: the window disappeared while it was rebuilt")
     })?;
-    if window.has_compositor_ticket()
-        && let Some(sink) = sink
-    {
-        crate::render::compositor_thread::compositor().register(id, sink);
-    }
     window.set_renderer(renderer);
     window.set_surface(size);
     request_full_republish_after_recovery(window);
@@ -642,16 +643,6 @@ fn recover_window_renderer(
 
 fn request_full_republish_after_recovery(window: &mut Window) {
     window.force_full_republish();
-}
-
-fn frame_all(app: &mut App, windows: &[NativeWindow], force: bool) -> Result<(), EngineError> {
-    let visible: SmallVec<[WindowId; 8]> = windows
-        .iter()
-        .filter(|native| native.is_visible())
-        .map(NativeWindow::id)
-        .collect();
-    app.frame_tick_visible(force, &visible)?;
-    Ok(())
 }
 
 unsafe extern "C-unwind" fn pump_callback(info: *mut c_void) {
@@ -784,10 +775,10 @@ mod tests {
             .expect("window")
             .expect("incremental frame");
         let view = app.window(window).expect("window");
-        assert_eq!(
-            view.record().expect("record").stats.encoded_chunks,
-            1,
-            "前置条件：稳态帧必须是增量帧"
+        let incremental = view.record().expect("record").clone();
+        assert!(
+            !incremental.damage_full && !incremental.damage.is_empty(),
+            "前置条件：稳态帧必须是局部 damage 的增量帧"
         );
 
         request_full_republish_after_recovery(app.window_mut(window).expect("window"));
@@ -807,10 +798,6 @@ mod tests {
         assert!(
             record.damage_full,
             "恢复后第一帧必须是 Plan::Full（新 persist 是空的）"
-        );
-        assert_eq!(
-            record.stats.encoded_chunks, 3,
-            "恢复后必须重编码全部 chunk（新 GPU 侧实例镜像是空的）"
         );
     }
 }

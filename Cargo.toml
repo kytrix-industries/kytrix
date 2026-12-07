@@ -279,6 +279,7 @@ unicode-linebreak = "0.1.5"
 url = "2.5.8"
 uuid = { version = "1.29.2", features = ["v4"] }
 wayland-client = "0.31.15"
+wayland-cursor = "0.31.14"
 wayland-protocols = { version = "0.32.13", features = [
     "client",
     "staging",

@@ -203,27 +203,40 @@ impl ProxyTablePage {
     }
 
     fn register_row_actions(&mut self, app: &mut App) {
-        for action in self.row_actions.drain(..) {
-            app.off_action(&action);
-        }
         let (Some(rows), Some(prefix), Some(request), Some(window)) =
             (self.rows, self.prefix.clone(), self.request, self.window)
         else {
             return;
         };
+        let Some(root) = self.table.as_ref().and_then(Table::outer_node) else {
+            return;
+        };
+        for action in self.row_actions.drain(..) {
+            let _ = app.clear_action_handler(window, root, &action);
+        }
         let count = app.read_with(&rows, |rows| rows.len());
 
         for index in 0..count {
             let action = Action::Custom(format_smolstr!("{prefix}.row.{index}.edit"));
-            app.on_action(action.clone(), move |ctx: &mut ActionCtx<'_>| {
-                open_row(ctx, rows, request, window, index, false);
-            });
+            let _ = app.set_action_handler(
+                window,
+                root,
+                action.clone(),
+                move |ctx: &mut ActionCtx<'_>| {
+                    open_row(ctx, rows, request, window, index, false);
+                },
+            );
             self.row_actions.push(action);
 
             let action = Action::Custom(format_smolstr!("{prefix}.row.{index}.delete"));
-            app.on_action(action.clone(), move |ctx: &mut ActionCtx<'_>| {
-                open_row(ctx, rows, request, window, index, true);
-            });
+            let _ = app.set_action_handler(
+                window,
+                root,
+                action.clone(),
+                move |ctx: &mut ActionCtx<'_>| {
+                    open_row(ctx, rows, request, window, index, true);
+                },
+            );
             self.row_actions.push(action);
         }
     }
@@ -250,7 +263,7 @@ fn open_row(
         ProxyIntent::Edit(name)
     };
     ctx.write(&request, Some(intent));
-    let _ = ctx.app_mut().request_repaint(window);
+    let _ = ctx.app_mut().request_frame(window);
 }
 
 impl PageView for ProxyTablePage {
@@ -324,7 +337,7 @@ impl PageView for ProxyTablePage {
             .label(add_label)
             .on_click(move |ctx: &mut ActionCtx<'_>| {
                 ctx.write(&request, Some(ProxyIntent::Add));
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         add_button.build(app, window, add_holder)?;
         self.add_button = Some(add_button);
@@ -476,9 +489,6 @@ impl PageView for ProxyTablePage {
         }
         if let Some(alert) = self.alert.take() {
             alert.release(app);
-        }
-        for action in self.row_actions.drain(..) {
-            app.off_action(&action);
         }
         if let Some(table) = self.table.take() {
             table.release(app);

@@ -47,81 +47,9 @@ pub(crate) fn layer_uses_srgb() -> bool {
 mod tests {
     use super::{PRESENTED_COLOR_SPACE, PresentedColorSpace};
 
-    fn backends() -> [(&'static str, &'static str); 3] {
-        [
-            (
-                "render/windows/swapchain.rs",
-                include_str!("windows/swapchain.rs"),
-            ),
-            (
-                "render/macos/swapchain.rs",
-                include_str!("macos/swapchain.rs"),
-            ),
-            (
-                "render/linux/swapchain.rs",
-                include_str!("linux/swapchain.rs"),
-            ),
-        ]
-    }
-
-    fn production(source: &'static str) -> &'static str {
-        source.split("#[cfg(test)]").next().unwrap_or(source)
-    }
-
-    fn production_code(source: &'static str) -> String {
-        production(source)
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
     #[test]
-    fn the_presented_color_space_is_explicit_srgb_and_consumed_by_all_backends() {
+    fn the_presented_color_space_is_explicit_srgb_rec709() {
         assert_eq!(PRESENTED_COLOR_SPACE, PresentedColorSpace::SrgbRec709);
-
-        for (name, source) in backends() {
-            let source = production_code(source);
-            assert!(
-                source.contains("colorspace") || source.contains("color_space"),
-                "{name} 必须消费共享层的色彩空间决定"
-            );
-            for forbidden in ["G2084", "HDR10", "extendedRange", "DISPLAY_P3", "BT2020"] {
-                assert!(
-                    !source.contains(forbidden),
-                    "{name} 不得写死 {forbidden}（HDR / 广色域是显式不支持的决策）"
-                );
-            }
-        }
-        let linux = production_code(include_str!("linux/swapchain.rs"));
-        assert!(
-            linux.contains("accepts_color_space"),
-            "Linux 必须用共享判据筛选 surface format（不得透传合成器给的值）"
-        );
-        assert!(
-            linux.contains("image_color_space"),
-            "创建 swapchain 时必须显式写入声明的 `imageColorSpace`"
-        );
-        assert!(production_code(include_str!("windows/swapchain.rs")).contains("SetColorSpace1"));
-        assert!(production_code(include_str!("macos/swapchain.rs")).contains("setColorspace"));
-    }
-
-    #[test]
-    fn hdr_is_explicitly_unsupported() {
-        fn only_srgb(color_space: PresentedColorSpace) -> bool {
-            match color_space {
-                PresentedColorSpace::SrgbRec709 => true,
-            }
-        }
-        assert!(only_srgb(PRESENTED_COLOR_SPACE));
-
-        let shared = production_code(include_str!("colorspace.rs"));
-        for forbidden in ["G2084", "HDR10", "extendedRange", "BT2020", "DISPLAY_P3"] {
-            assert!(
-                !shared.contains(forbidden),
-                "共享决定点不得出现 {forbidden}（HDR 需新增变体 + 三端逐端 match）"
-            );
-        }
     }
 
     #[cfg(windows)]

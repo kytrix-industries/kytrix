@@ -9,7 +9,9 @@ use ui_core::{
         tree::{NodeKind, NodeTree},
     },
     paint::{color::ColorResolver, style_builder::StyleBuilder},
-    test_support::{app::TestApp, probe::Selector, record::PrimitiveKind},
+    test_support::{
+        app::TestApp, diagnostics::dependency_dump, probe::Selector, record::PrimitiveKind,
+    },
     text::{FontStack, InlineBoxPaint, TextAlign, TextContent, TextStylePatch, TextWrap},
 };
 
@@ -511,15 +513,18 @@ fn switching_the_appearance_rebuilds_the_markdown_with_the_new_theme() {
 fn the_markdown_subtree_holds_no_signal_dependency_edges() {
     let (mut app, node) = mount("# Title\n\n**bold**\n\n```rust\nlet x = 1;\n```");
     let window = app.window_id();
-    for child in children(&app, node.root()) {
-        let removed = app
+    let edges = dependency_dump(app.app()).edges;
+    let blocks = children(&app, node.root());
+    for child in blocks {
+        let _ = app
             .app_mut()
-            .window_mut(window)
-            .expect("window")
-            .tree_mut()
-            .remove(child)
+            .remove_node(window, child)
             .expect("remove the markdown subtree");
-        assert!(removed.is_empty(), "the markdown subtree holds no bind_*");
+        assert_eq!(
+            dependency_dump(app.app()).edges,
+            edges,
+            "the markdown subtree holds no bind_*"
+        );
     }
 }
 
@@ -1830,17 +1835,16 @@ fn unknown_inline_tag_names_lose_the_tag_and_keep_the_text() {
 fn the_markdown_root_holds_the_appearance_dependency_edge() {
     let (mut app, node) = mount("# Title");
     let window = app.window_id();
-    let removed = app
-        .app_mut()
-        .window_mut(window)
-        .expect("window")
-        .tree_mut()
-        .remove(node.root())
-        .expect("remove the markdown root");
     assert!(
-        !removed.is_empty(),
+        dependency_dump(app.app()).edges > 0,
         "the root node holds the appearance dependency edge"
     );
+    let outcome = app
+        .app_mut()
+        .remove_node(window, node.root())
+        .expect("remove the markdown root");
+    assert!(outcome.removed_nodes > 0);
+    assert_eq!(dependency_dump(app.app()).edges, 0, "移除后依赖边必须清空");
 }
 
 #[test]

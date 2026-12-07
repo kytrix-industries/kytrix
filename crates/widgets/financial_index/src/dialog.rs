@@ -1181,7 +1181,7 @@ impl SelectorState {
             .label(t_smol!(self.translate, "common.retry"))
             .on_click(move |ctx| {
                 requested.set(true);
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         button.build(cx.app_mut(), window, parent)?;
         self.retry_button = Some(button);
@@ -2481,8 +2481,8 @@ mod tests {
             .action_identity()
             .expect("a click handler");
         assert_ne!(first_action, second_action);
-        assert!(harness.app().has_action_handler(&first_action));
-        assert!(harness.app().has_action_handler(&second_action));
+        assert!(harness.app().node_handler_registered(&first_action));
+        assert!(harness.app().node_handler_registered(&second_action));
         assert_eq!(
             harness.app().modal_scope(harness.window()),
             dialog(&second).popup_node(),
@@ -2492,11 +2492,11 @@ mod tests {
         harness.with_cx(|cx| first.release(cx));
 
         assert!(
-            !harness.app().has_action_handler(&first_action),
+            !harness.app().node_handler_registered(&first_action),
             "the released pane unregistered its own handler"
         );
         assert!(
-            harness.app().has_action_handler(&second_action),
+            harness.app().node_handler_registered(&second_action),
             "releasing one pane removed the other pane's handler"
         );
         assert!(second.is_open(harness.app()));
@@ -2513,7 +2513,7 @@ mod tests {
         );
 
         harness.with_cx(|cx| second.release(cx));
-        assert!(!harness.app().has_action_handler(&second_action));
+        assert!(!harness.app().node_handler_registered(&second_action));
         assert_eq!(popup_count(&harness), 0);
         assert_eq!(
             popup_total(&harness),
@@ -2538,7 +2538,7 @@ mod tests {
                 .expect("a click handler");
             harness.with_cx(|cx| selector.release(cx));
             assert!(
-                !harness.app().has_action_handler(&action),
+                !harness.app().node_handler_registered(&action),
                 "the released dialog unregistered its own confirm action"
             );
             action
@@ -2567,7 +2567,7 @@ mod tests {
             after.slots, settled.slots,
             "a hundred open/release cycles allocated value slots for good"
         );
-        assert!(!harness.app().has_action_handler(&first_action));
+        assert!(!harness.app().node_handler_registered(&first_action));
         assert_eq!(popup_count(&harness), 0);
         assert_eq!(
             popup_total(&harness),
@@ -2587,11 +2587,11 @@ mod tests {
         let track = Action::Custom(format_smolstr!("{}.scrollbar.track", filter.spec.name));
         let drag = Action::Custom(format_smolstr!("{}.scrollbar.drag", filter.spec.name));
         assert!(
-            !harness.app().has_action_handler(&track),
+            !harness.app().node_handler_registered(&track),
             "a single line filter draws no scrollbar track"
         );
         assert!(
-            !harness.app().has_action_handler(&drag),
+            !harness.app().node_handler_registered(&drag),
             "a single line filter draws no scrollbar drag"
         );
         let root = harness.root();

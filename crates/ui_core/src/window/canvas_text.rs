@@ -9,7 +9,6 @@ pub(crate) struct CanvasTextKey {
     pub dpr_bits: u32,
     pub atlas_epoch: u32,
     pub color_atlas_epoch: u32,
-    pub glyph_eviction_epoch: u32,
 }
 
 pub(crate) struct ResolvedCanvasText {

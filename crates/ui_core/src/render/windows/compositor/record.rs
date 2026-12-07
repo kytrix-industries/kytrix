@@ -25,14 +25,14 @@ use crate::{
     paint::{
         atlas::AtlasKind,
         geometry::GeometryPipeline,
-        instance::{FrameOp, GeometryDrawGpu, scroll_offset},
+        instance::{FrameOp, GeometryDrawGpu},
     },
     render::{
         RenderStats,
-        batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
         chain::Palettes,
         compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan},
-        frame::{FramePayload, FrameSlot},
+        damage::MAX_DAMAGE_RECTS,
+        frame::{BatchKind, DrawBatch, FramePayload, FrameSlot},
         layer::{
             DrawScope, DrawView, LAYER_UNIFORM_DWORDS, LayerOp, LayerPlan, LayerTargetKey,
             layer_composite_bounds, layer_composite_words, layer_slot,
@@ -52,6 +52,8 @@ use crate::{
     },
     window::FrameIndex,
 };
+
+const LAYER_PUSH_DWORDS: u32 = 8 + LAYER_UNIFORM_DWORDS;
 
 const ATLAS_REBUILD_DEFER_RETRY: Duration = Duration::from_millis(1);
 
@@ -97,7 +99,6 @@ pub(super) fn prime_detached(
             persist: &renderer.persist,
             upload: &mut renderer.upload,
             geometry_upload: &mut renderer.geometry_upload,
-            mirror: &mut renderer.mirror,
             geometry: &mut renderer.geometry,
             layer_targets: &mut renderer.layer_targets,
             timer: None,
@@ -110,7 +111,6 @@ pub(super) fn prime_detached(
             buckets: &mut buckets,
             palette: &mut renderer.palette,
             layer_ops: &mut renderer.layer_ops,
-            motion: &mut renderer.motion,
             alpha_table: 0,
             layer_alpha_table: 0,
             layer_transform_table: 0,
@@ -257,7 +257,6 @@ fn record_and_submit(
             persist: &renderer.persist,
             upload: &mut renderer.upload,
             geometry_upload: &mut renderer.geometry_upload,
-            mirror: &mut renderer.mirror,
             geometry: &mut renderer.geometry,
             layer_targets: &mut renderer.layer_targets,
             timer: renderer.timer.as_ref(),
@@ -270,7 +269,6 @@ fn record_and_submit(
             buckets: &mut renderer.op_buckets,
             palette: &mut renderer.palette,
             layer_ops: &mut renderer.layer_ops,
-            motion: &mut renderer.motion,
             alpha_table: 0,
             layer_alpha_table: 0,
             layer_transform_table: 0,
@@ -303,7 +301,6 @@ pub(super) fn record(
         InstanceUpload::default()
     } else {
         let written = recorder.upload.write(
-            recorder.mirror,
             recorder.shared,
             recorder.stream,
             slot.signal_value,
@@ -330,7 +327,6 @@ pub(super) fn record(
     recorder.alpha_table = recorder.upload.slot(slot.index).alpha_gpu_va();
     recorder.layer_alpha_table = recorder.alpha_table;
     recorder.layer_transform_table = recorder.alpha_table;
-    let mut motion_retired: Vec<GpuResourceHandle> = Vec::new();
     let srv_heap = recorder.shared.srv_heap();
     if let Some(palette) = payload.palette() {
         *recorder.palette = Some(Arc::clone(palette));
@@ -409,17 +405,12 @@ pub(super) fn record(
         recorder.geometry.begin_frame();
     }
     let mut geometry_uploaded_bytes = 0usize;
+    #[cfg(feature = "perf-probe")]
     let instance_bytes: &[u8] = if recorder.prime {
         &[]
     } else {
-        recorder.mirror.instances().bytes()
+        payload.instance_bytes()
     };
-    let run_bytes: &[u8] = if recorder.prime {
-        &[]
-    } else {
-        recorder.mirror.runs().bytes()
-    };
-    let mut fast_path_draws = FastPathDraws::default();
     #[cfg(feature = "perf-probe")]
     let clip_stats = clip_frame_stats(payload, instance_bytes);
     #[cfg(feature = "perf-probe")]
@@ -435,51 +426,6 @@ pub(super) fn record(
     let present;
     {
         let list = recorder.stream.list(slot);
-        if let (false, Some(motion)) = (recorder.prime, payload.motion()) {
-            let base_palette = recorder.upload.slot(slot.index).palette().clone();
-            let base_alpha = recorder.upload.slot(slot.index).alpha().clone();
-            let base_palette_count = payload
-                .palette()
-                .map_or(0, |palette| palette.device_transforms().len() as u32);
-            let base_alpha_count = payload
-                .palette()
-                .map_or(0, |palette| palette.alpha_table_len());
-            let layer_slots = layers
-                .iter()
-                .map(|layer| layer.alpha_slot())
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1);
-            let inputs = crate::render::windows::motion::MotionInputs {
-                data: motion,
-                base_palette: &base_palette,
-                base_palette_count,
-                base_alpha: &base_alpha,
-                base_alpha_count,
-                layer_slots,
-                layers,
-                scale: recorder.scale,
-                base_epoch: payload.palette().map(|palette| palette.epoch()),
-            };
-            let binding = recorder.motion.prepare(
-                recorder.shared,
-                recorder.pipeline,
-                list,
-                slot,
-                inputs,
-                &mut motion_retired,
-            )?;
-            recorder.shared.srv_heap().write_palette(
-                recorder.shared.raw(),
-                recorder.descriptors.base(),
-                slot.index,
-                &binding.palette,
-                base_palette_count.max(1),
-            );
-            recorder.alpha_table = binding.alpha_va;
-            recorder.layer_alpha_table = binding.layer_alpha_va;
-            recorder.layer_transform_table = binding.layer_transform_va;
-        }
         if let Some(timer) = recorder.timer {
             timer.begin(list, slot.index);
         }
@@ -520,9 +466,6 @@ pub(super) fn record(
                     alpha_table: recorder.alpha_table,
                     layer_alpha_table: recorder.layer_alpha_table,
                     layer_transform_table: recorder.layer_transform_table,
-                    solid_bytes: instance_bytes,
-                    run_bytes,
-                    fast_path_draws: &mut fast_path_draws,
                 },
                 payload,
                 layers,
@@ -581,9 +524,6 @@ pub(super) fn record(
                     root,
                     palette,
                     recorder.scale,
-                    instance_bytes,
-                    run_bytes,
-                    &mut fast_path_draws,
                 )?;
                 transition(
                     list,
@@ -647,9 +587,6 @@ pub(super) fn record(
                     root,
                     palette,
                     recorder.scale,
-                    instance_bytes,
-                    run_bytes,
-                    &mut fast_path_draws,
                 )?;
                 if let Some(swapchain) = recorder.swapchain {
                     let (buffer_index, back) = swapchain.back_buffer()?;
@@ -692,21 +629,39 @@ pub(super) fn record(
                     recorder.layer_alpha_table,
                     recorder.layer_transform_table,
                 );
-                let bounds_reliable = payload.bounds_reliable();
-                if bounds_reliable {
-                    recorder
-                        .buckets
-                        .build(payload.ops(), &damage, payload.scroll());
-                }
-                let buckets = bounds_reliable.then_some(&*recorder.buckets);
-                for rect in damage.as_slice() {
-                    let scissor = RECT {
+                let mut rects = [RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                }; MAX_DAMAGE_RECTS];
+                for (slot, rect) in rects.iter_mut().zip(damage.as_slice()) {
+                    *slot = RECT {
                         left: rect.x0.value(),
                         top: rect.y0.value(),
                         right: rect.x1.value(),
                         bottom: rect.y1.value(),
                     };
-                    unsafe { list.RSSetScissorRects(&[scissor]) };
+                }
+                let rects = &rects[..damage.as_slice().len()];
+                if !rects.is_empty() {
+                    unsafe {
+                        list.ClearRenderTargetView(
+                            recorder.persist.rtv,
+                            &recorder.clear_color,
+                            Some(rects),
+                        )
+                    };
+                }
+                let bounds_reliable = payload.bounds_reliable();
+                if bounds_reliable {
+                    recorder
+                        .buckets
+                        .build(payload.batches(), &damage, payload.scroll());
+                }
+                let buckets = bounds_reliable.then_some(&*recorder.buckets);
+                for scissor in rects {
+                    unsafe { list.RSSetScissorRects(&[*scissor]) };
                     draw_calls = draw_calls.saturating_add(draw_scene_pass(
                         list,
                         recorder.pipeline,
@@ -715,16 +670,13 @@ pub(super) fn record(
                         layers,
                         layer_plan.as_ref(),
                         layer_pass,
-                        scissor,
+                        *scissor,
                         buckets,
                         recorder.geometry,
                         payload,
                         root,
                         palette,
                         recorder.scale,
-                        instance_bytes,
-                        run_bytes,
-                        &mut fast_path_draws,
                     )?);
                 }
                 diagnostics::op_visits(recorder.buckets.visits, recorder.buckets.budget);
@@ -761,11 +713,7 @@ pub(super) fn record(
     for handle in recorder.layer_targets.take_retired() {
         recorder.stream.retire(slot.signal_value, handle);
     }
-    for handle in motion_retired {
-        recorder.stream.retire(slot.signal_value, handle);
-    }
     if !recorder.prime {
-        recorder.geometry.retain_recent(&mut geometry_retired);
         for handle in atlas_retired {
             recorder.stream.retire(slot.signal_value, handle);
         }
@@ -777,17 +725,20 @@ pub(super) fn record(
     #[cfg(not(feature = "perf-probe"))]
     let _ = upload;
 
-    let cache_stats = recorder.layer_targets.frame_cache_stats();
+    let layer_stats = recorder.layer_targets.frame_layer_stats();
     let stats = RenderStats {
         draw_calls,
         instances: payload.drawn_instances() + payload.drawn_runs(),
         glyph_runs: payload.drawn_runs(),
         glyph_quads: payload.drawn_quads(),
-        solid_draws: fast_path_draws.solid,
-        rounded_draws: fast_path_draws.rounded,
-        shadow_draws: fast_path_draws.shadow,
-        clip_interp_draws: fast_path_draws.clip_interp,
-        text_run_draws: fast_path_draws.text_run,
+        #[cfg(feature = "perf-probe")]
+        batches: u32::try_from(payload.batches().len()).unwrap_or(u32::MAX),
+        #[cfg(feature = "perf-probe")]
+        clip_limit_hits: payload.clip_limit_hits(),
+        #[cfg(feature = "perf-probe")]
+        clip_limit_dropped: payload.clip_limit_dropped(),
+        #[cfg(feature = "perf-probe")]
+        expand_ns: payload.expand_ns(),
         #[cfg(feature = "perf-probe")]
         clip_draws: clip_stats.0,
         #[cfg(feature = "perf-probe")]
@@ -803,10 +754,10 @@ pub(super) fn record(
         #[cfg(feature = "perf-probe")]
         glyph_quad_bytes_uploaded: upload.glyph_quad_bytes,
         geometry_uploaded_bytes,
-        cache_hits: cache_stats.hits,
-        cache_misses: cache_stats.misses,
-        cache_content_draws: cache_stats.content_draws,
-        cache_evictions: cache_stats.evictions,
+        cache_hits: layer_stats.hits,
+        cache_misses: layer_stats.misses,
+        cache_content_draws: layer_stats.content_draws,
+        cache_evictions: layer_stats.evictions,
         #[cfg(feature = "perf-probe")]
         clip_ops: upload.clips,
         #[cfg(feature = "perf-probe")]
@@ -822,29 +773,7 @@ pub(super) fn record(
         #[cfg(feature = "perf-probe")]
         frame: None,
     };
-    debug_assert!(
-        stats.solid_draws <= stats.draw_calls,
-        "solid 快路径的 draw 数不得超过总 draw 数"
-    );
-    debug_assert!(
-        stats.rounded_draws <= stats.draw_calls && stats.shadow_draws <= stats.draw_calls,
-        "rounded/shadow 快路径的 draw 数不得超过总 draw 数"
-    );
-    debug_assert!(
-        stats.clip_interp_draws <= stats.draw_calls,
-        "clip 插值器快路径的 draw 数不得超过总 draw 数"
-    );
-    debug_assert!(
-        stats.text_run_draws <= stats.glyph_runs && stats.text_run_draws <= stats.draw_calls,
-        "text run 插值器快路径的 draw 数不得超过字形 run 数与总 draw 数"
-    );
-    Ok(RecordedFrame {
-        stats,
-        present,
-        motion: payload.motion().map(|motion| super::MotionPendingReport {
-            window: motion.window,
-        }),
-    })
+    Ok(RecordedFrame { stats, present })
 }
 
 pub(super) fn bind_frame(
@@ -873,9 +802,9 @@ pub(super) fn bind_frame(
         );
         list.SetGraphicsRootDescriptorTable(1, srv_heap.slot_table(descriptor_base, slot));
         list.SetGraphicsRootDescriptorTable(2, srv_heap.atlas_table(atlas_generation));
-        list.SetGraphicsRootShaderResourceView(5, alpha_table);
-        list.SetGraphicsRootShaderResourceView(6, layer_alpha_table);
-        list.SetGraphicsRootShaderResourceView(7, layer_transform_table);
+        list.SetGraphicsRootShaderResourceView(4, alpha_table);
+        list.SetGraphicsRootShaderResourceView(5, layer_alpha_table);
+        list.SetGraphicsRootShaderResourceView(6, layer_transform_table);
         list.OMSetRenderTargets(1, Some(&rtv), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -891,13 +820,7 @@ pub(super) fn bind_frame(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PsoTag {
     Quad,
-    QuadSolid,
-    QuadRounded,
-    QuadShadow,
-    QuadClip,
-    QuadClipInterp,
     QuadRun,
-    QuadRunInterp,
     Geometry(GeometryPipeline),
 }
 
@@ -908,16 +831,28 @@ fn clip_frame_stats(payload: &FramePayload, bytes: &[u8]) -> (u32, u32, u64, u32
     let mut clip_baked_draws = 0u32;
     let mut clipped_px = 0u64;
     let mut approximate_heads: Vec<u32> = Vec::new();
-    for op in payload.ops() {
-        let FrameOp::Instances { start, len, .. } = *op else {
+    for batch in payload.batches() {
+        if batch.kind != BatchKind::Instances {
+            continue;
+        }
+        let stride = core::mem::size_of::<crate::paint::instance::GpuPrimitive>();
+        let (Some(begin), Some(span)) = (
+            (batch.start as usize).checked_mul(stride),
+            (batch.count as usize).checked_mul(stride),
+        ) else {
             continue;
         };
-        let Some(entries) = crate::render::batch::batch_entries(bytes, start, len) else {
+        let Some(instances) = begin
+            .checked_add(span)
+            .and_then(|end| bytes.get(begin..end))
+        else {
             continue;
         };
         let mut clipped = false;
         let mut baked = false;
-        for primitive in entries {
+        for primitive in instances.chunks_exact(stride) {
+            let primitive =
+                bytemuck::pod_read_unaligned::<crate::paint::instance::GpuPrimitive>(primitive);
             clipped |= primitive.params1[0] != 0.0;
             baked |= primitive.params1[3] > crate::paint::instance::CLIP_SINGLE_ITEM_DEPTH as f32;
             let head = primitive.params1[0] as u32;
@@ -932,7 +867,7 @@ fn clip_frame_stats(payload: &FramePayload, bytes: &[u8]) -> (u32, u32, u64, u32
         if !clipped {
             continue;
         }
-        let bounds = scrolled_bounds(*op, payload.scroll());
+        let bounds = scrolled_batch_bounds(batch, payload.scroll());
         let area = u64::from(bounds.width().value().max(0) as u32)
             .saturating_mul(u64::from(bounds.height().value().max(0) as u32));
         clipped_px = clipped_px.saturating_add(area);
@@ -968,7 +903,7 @@ impl OpBuckets {
         }
     }
 
-    fn build(&mut self, ops: &[FrameOp], damage: &DamageRects, scroll: &[[f32; 2]]) {
+    fn build(&mut self, batches: &[DrawBatch], damage: &DamageRects, scroll: &[[f32; 2]]) {
         let rects = damage.as_slice();
         self.buckets.truncate(rects.len());
         self.buckets
@@ -977,14 +912,14 @@ impl OpBuckets {
         for (slot, rect) in self.buckets.iter_mut().zip(rects) {
             slot.0 = *rect;
             slot.1.clear();
-            for (index, op) in ops.iter().enumerate() {
-                if scrolled_bounds(*op, scroll).overlaps_inclusive(*rect) {
+            for (index, batch) in batches.iter().enumerate() {
+                if scrolled_batch_bounds(batch, scroll).overlaps_inclusive(*rect) {
                     slot.1.push(index as u32);
                 }
             }
             self.visits = self.visits.saturating_add(slot.1.len() as u32);
         }
-        self.budget = (ops.len().saturating_mul(rects.len())) as u32;
+        self.budget = (batches.len().saturating_mul(rects.len())) as u32;
     }
 
     fn hits(&self, scissor: RECT) -> Option<&[u32]> {
@@ -1000,9 +935,12 @@ impl OpBuckets {
     }
 }
 
-fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]]) -> DeviceRect {
-    let offset = scroll_offset(scroll, op);
-    op.bounds().translate(DevicePoint::new(
+fn scrolled_batch_bounds(batch: &DrawBatch, scroll: &[[f32; 2]]) -> DeviceRect {
+    let offset = scroll
+        .get(batch.scroll as usize)
+        .copied()
+        .unwrap_or([0.0, 0.0]);
+    batch.bounds.translate(DevicePoint::new(
         dp(offset[0].round() as i32),
         dp(offset[1].round() as i32),
     ))
@@ -1011,7 +949,6 @@ fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]]) -> DeviceRect {
 pub(super) fn draw_ops(
     list: &ID3D12GraphicsCommandList,
     pipeline: &Pipeline,
-    ops: &[FrameOp],
     buckets: Option<&OpBuckets>,
     geometry: &mut GeometryRegistry,
     payload: &FramePayload,
@@ -1019,17 +956,14 @@ pub(super) fn draw_ops(
     scissor: RECT,
     palette: Option<&crate::render::chain::Palettes>,
     view: DrawView,
-    solid_bytes: &[u8],
-    run_bytes: &[u8],
-    fast_path_draws: &mut FastPathDraws,
 ) -> Result<(u32, u32), EngineError> {
     let mut draw_calls = 0u32;
     let mut visited = 0u32;
-    let gates = fast_path_gates();
     let mut last_pipeline: Option<PsoTag> = None;
     let mut last_topology: Option<i32> = None;
+    let batches = payload.batches();
     let hits = buckets.and_then(|buckets| buckets.hits(scissor));
-    let count = hits.map_or(ops.len(), <[u32]>::len);
+    let count = hits.map_or(batches.len(), <[u32]>::len);
     let shift = view.shift();
     let device_scissor = [
         scissor.left - shift[0],
@@ -1048,13 +982,20 @@ pub(super) fn draw_ops(
             Some(hits) => hits[position],
             None => position as u32,
         };
-        let Some(op) = ops.get(index as usize) else {
+        let Some(batch) = batches.get(index as usize) else {
             continue;
         };
-        if (index as usize) < view.start || (index as usize) >= view.end {
+        if batch.first_op as usize >= view.end
+            || (batch.first_op + batch.op_len) as usize <= view.start
+        {
             continue;
         }
-        let layer_of_op = palette.map_or(0, |palette| palette.layer_of(op.effect()));
+        debug_assert!(
+            batch.first_op as usize >= view.start
+                && (batch.first_op + batch.op_len) as usize <= view.end,
+            "批次不得跨 DrawView 边界"
+        );
+        let layer_of_op = palette.map_or(0, |palette| palette.layer_of(batch.effect));
         match view.scope {
             DrawScope::All => {}
             DrawScope::Unlayered => {
@@ -1069,20 +1010,19 @@ pub(super) fn draw_ops(
             }
         }
         if payload.bounds_reliable()
-            && !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds)
+            && !scrolled_batch_bounds(batch, payload.scroll()).overlaps_inclusive(scissor_bounds)
         {
             continue;
         }
         visited = visited.saturating_add(1);
-        let alpha_index = match op.effect() {
+        let alpha_index = match batch.effect {
             crate::paint::scene::CHUNK_EFFECT_NONE => 0,
             effect => effect.saturating_add(1),
         };
         let alpha_content = matches!(view.scope, DrawScope::Layer(_));
-        match *op {
-            FrameOp::Instances {
-                start, len, scroll, ..
-            } => {
+        match batch.kind {
+            BatchKind::Instances => {
+                let (start, len, scroll) = (batch.start, batch.count, batch.scroll);
                 if len == 0 {
                     continue;
                 }
@@ -1124,28 +1064,10 @@ pub(super) fn draw_ops(
                     };
                     unsafe { list.RSSetScissorRects(&[narrow]) };
                 }
-                let path = QuadPath::select(batch_draw_flags(solid_bytes, start, len), gates);
-                let tag = match path {
-                    QuadPath::Solid => PsoTag::QuadSolid,
-                    QuadPath::Rounded => PsoTag::QuadRounded,
-                    QuadPath::Shadow => PsoTag::QuadShadow,
-                    QuadPath::ClipInterp => PsoTag::QuadClipInterp,
-                    QuadPath::QuadClip => PsoTag::QuadClip,
-                    QuadPath::Uber => PsoTag::Quad,
-                };
                 unsafe {
-                    if last_pipeline != Some(tag) {
-                        match tag {
-                            PsoTag::QuadSolid => list.SetPipelineState(pipeline.quad_solid()),
-                            PsoTag::QuadRounded => list.SetPipelineState(pipeline.quad_rounded()),
-                            PsoTag::QuadShadow => list.SetPipelineState(pipeline.quad_shadow()),
-                            PsoTag::QuadClipInterp => {
-                                list.SetPipelineState(pipeline.quad_clip_interp())
-                            }
-                            PsoTag::QuadClip => list.SetPipelineState(pipeline.quad_clip()),
-                            _ => list.SetPipelineState(pipeline.quad()),
-                        }
-                        last_pipeline = Some(tag);
+                    if last_pipeline != Some(PsoTag::Quad) {
+                        list.SetPipelineState(pipeline.quad());
+                        last_pipeline = Some(PsoTag::Quad);
                     }
                     list.SetGraphicsRoot32BitConstants(
                         0,
@@ -1162,19 +1084,11 @@ pub(super) fn draw_ops(
                 if narrowed.is_some() {
                     unsafe { list.RSSetScissorRects(&[scissor]) };
                 }
-                fast_path_draws.note_quad(path);
                 draw_calls = draw_calls.saturating_add(1);
             }
-            FrameOp::GlyphRun {
-                run,
-                quad_base,
-                quads,
-                scroll,
-                ..
-            } => {
-                if quads == 0 {
-                    continue;
-                }
+            BatchKind::GlyphRun => {
+                let (run, quad_base, quads, scroll) =
+                    (batch.start, batch.quad_base, batch.count, batch.scroll);
                 let base_scroll = payload
                     .scroll()
                     .get(scroll as usize)
@@ -1214,21 +1128,10 @@ pub(super) fn draw_ops(
                     };
                     unsafe { list.RSSetScissorRects(&[narrow]) };
                 }
-                let text_run = gates.text_run && run_is_interp(run_bytes, run).unwrap_or(false);
                 unsafe {
-                    let tag = if text_run {
-                        PsoTag::QuadRunInterp
-                    } else {
-                        PsoTag::QuadRun
-                    };
-                    if last_pipeline != Some(tag) {
-                        match tag {
-                            PsoTag::QuadRunInterp => {
-                                list.SetPipelineState(pipeline.quad_run_interp())
-                            }
-                            _ => list.SetPipelineState(pipeline.quad_run()),
-                        }
-                        last_pipeline = Some(tag);
+                    if last_pipeline != Some(PsoTag::QuadRun) {
+                        list.SetPipelineState(pipeline.quad_run());
+                        last_pipeline = Some(PsoTag::QuadRun);
                     }
                     list.SetGraphicsRoot32BitConstants(
                         0,
@@ -1241,19 +1144,23 @@ pub(super) fn draw_ops(
                         last_topology = Some(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0);
                     }
                 }
-                fast_path_draws.note_text_run(text_run);
                 unsafe { list.DrawInstanced(6 * quads, 1, 0, 0) };
                 if narrowed.is_some() {
                     unsafe { list.RSSetScissorRects(&[scissor]) };
                 }
                 draw_calls = draw_calls.saturating_add(1);
             }
-            FrameOp::Geometry {
-                index: draw_index,
-                clip_index,
-                clip_rect,
-                ..
-            } => {
+            BatchKind::Geometry => {
+                let Some(FrameOp::Geometry {
+                    index: draw_index,
+                    clip_index,
+                    clip_rect,
+                    ..
+                }) = payload.ops().get(batch.start as usize).copied()
+                else {
+                    debug_assert!(false, "geometry 批次必须指向 Geometry op");
+                    continue;
+                };
                 let draw = payload.geometry().get(draw_index as usize).ok_or_else(|| {
                     EngineError::GeometryRegister {
                         detail: smol_str::format_smolstr!(
@@ -1293,8 +1200,10 @@ pub(super) fn draw_ops(
                         list.IASetPrimitiveTopology(entry.topology());
                         last_topology = Some(entry.topology().0);
                     }
-                    list.IASetVertexBuffers(0, Some(&[entry.vertex()]));
-                    list.IASetIndexBuffer(Some(&entry.index()));
+                    let vertex_view = geometry.vertex_view(entry);
+                    let index_view = geometry.index_view(entry);
+                    list.IASetVertexBuffers(0, Some(&[vertex_view]));
+                    list.IASetIndexBuffer(Some(&index_view));
                     list.DrawIndexedInstanced(args.count, 1, args.first_index, args.base_vertex, 0);
                 }
                 draw_calls = draw_calls.saturating_add(1);
@@ -1341,9 +1250,6 @@ pub(super) struct LayerContentPass<'a> {
     pub alpha_table: u64,
     pub layer_alpha_table: u64,
     pub layer_transform_table: u64,
-    pub solid_bytes: &'a [u8],
-    pub run_bytes: &'a [u8],
-    pub fast_path_draws: &'a mut FastPathDraws,
 }
 
 pub(super) fn draw_layer_contents(
@@ -1363,11 +1269,7 @@ pub(super) fn draw_layer_contents(
                 .layer_targets
                 .needs_content(entry.target, entry.content);
         if !needs_content {
-            if entry.cache.is_some() {
-                pass.layer_targets.note_cache_hit();
-            } else {
-                pass.layer_targets.note_content_reused();
-            }
+            pass.layer_targets.note_content_reused();
             continue;
         }
         let layer = layers.get(entry.layer)?;
@@ -1427,7 +1329,6 @@ pub(super) fn draw_layer_contents(
                     draw_ops(
                         pass.list,
                         pass.pipeline,
-                        ops,
                         None,
                         pass.geometry,
                         payload,
@@ -1435,9 +1336,6 @@ pub(super) fn draw_layer_contents(
                         scissor,
                         pass.palette,
                         view.range(cursor, boundary),
-                        pass.solid_bytes,
-                        pass.run_bytes,
-                        &mut *pass.fast_path_draws,
                     )
                     .ok()?
                     .0,
@@ -1445,32 +1343,21 @@ pub(super) fn draw_layer_contents(
             }
             let child_entry = plan.entry(child)?;
             let child_layer = layers.get(child_entry.layer)?;
-            let child_scissor = crate::render::layer::layer_scroll_scissor(
-                payload.scroll_clip(),
-                child_layer.scroll,
-                [scissor.left, scissor.top, scissor.right, scissor.bottom],
-                view.shift(),
-            )?;
             let srv = pass
                 .layer_targets
                 .use_sample(pass.list, pass.shared, child_entry.target)?;
-            let words = layer_composite_words(
-                child_layer,
-                pass.palette,
-                payload.scroll(),
-                origin,
-                pass.scale,
-            );
+            let words = layer_composite_words(child_layer, pass.palette, origin, pass.scale);
             submit_layer_composite(
                 pass.list,
                 pass.pipeline,
                 srv,
+                root,
                 words,
                 RECT {
-                    left: child_scissor[0],
-                    top: child_scissor[1],
-                    right: child_scissor[2],
-                    bottom: child_scissor[3],
+                    left: scissor.left,
+                    top: scissor.top,
+                    right: scissor.right,
+                    bottom: scissor.bottom,
                 },
             );
             draws = draws.saturating_add(1);
@@ -1481,7 +1368,6 @@ pub(super) fn draw_layer_contents(
                 draw_ops(
                     pass.list,
                     pass.pipeline,
-                    ops,
                     None,
                     pass.geometry,
                     payload,
@@ -1489,9 +1375,6 @@ pub(super) fn draw_layer_contents(
                     scissor,
                     pass.palette,
                     view.range(cursor, ops.len()),
-                    pass.solid_bytes,
-                    pass.run_bytes,
-                    &mut *pass.fast_path_draws,
                 )
                 .ok()?
                 .0,
@@ -1499,10 +1382,6 @@ pub(super) fn draw_layer_contents(
         }
         pass.layer_targets
             .note_content_drawn(entry.target, entry.content);
-        if entry.cache.is_some() {
-            pass.layer_targets.note_cache_miss();
-            pass.layer_targets.note_cache_content_draw();
-        }
         if let Some(parent) = entry.parent {
             let parent_layer = plan.entry(parent)?.layer;
             forced[parent_layer] = true;
@@ -1515,15 +1394,19 @@ fn submit_layer_composite(
     list: &ID3D12GraphicsCommandList,
     pipeline: &Pipeline,
     srv: D3D12_GPU_DESCRIPTOR_HANDLE,
+    root: RootUniform,
     words: [f32; LAYER_UNIFORM_DWORDS as usize],
     scissor: RECT,
 ) {
+    let mut push = [0.0f32; LAYER_PUSH_DWORDS as usize];
+    push[..8].copy_from_slice(&root.words()[..8]);
+    push[8..].copy_from_slice(&words);
     unsafe {
         list.SetPipelineState(pipeline.layer());
         list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         list.RSSetScissorRects(&[scissor]);
-        list.SetGraphicsRoot32BitConstants(3, LAYER_UNIFORM_DWORDS, words.as_ptr().cast(), 0);
-        list.SetGraphicsRootDescriptorTable(4, srv);
+        list.SetGraphicsRoot32BitConstants(0, LAYER_PUSH_DWORDS, push.as_ptr().cast(), 0);
+        list.SetGraphicsRootDescriptorTable(3, srv);
         list.DrawInstanced(4, 1, 0, 0);
     }
 }
@@ -1543,9 +1426,6 @@ pub(super) fn draw_scene_pass(
     root: RootUniform,
     palette: Option<&Palettes>,
     scale: f32,
-    solid_bytes: &[u8],
-    run_bytes: &[u8],
-    fast_path_draws: &mut FastPathDraws,
 ) -> Result<u32, EngineError> {
     let view = if layer_pass {
         DrawView::unlayered()
@@ -1563,7 +1443,6 @@ pub(super) fn draw_scene_pass(
                     draw_ops(
                         list,
                         pipeline,
-                        ops,
                         buckets,
                         geometry,
                         payload,
@@ -1571,9 +1450,6 @@ pub(super) fn draw_scene_pass(
                         scissor,
                         palette,
                         view.range(cursor, boundary),
-                        solid_bytes,
-                        run_bytes,
-                        &mut *fast_path_draws,
                     )?
                     .0,
                 );
@@ -1587,11 +1463,10 @@ pub(super) fn draw_scene_pass(
                 pipeline,
                 layer_targets,
                 shared,
+                root,
                 layer,
                 scissor,
                 palette,
-                payload.scroll(),
-                payload.scroll_clip(),
                 scale,
             ));
         }
@@ -1601,7 +1476,6 @@ pub(super) fn draw_scene_pass(
             draw_ops(
                 list,
                 pipeline,
-                ops,
                 buckets,
                 geometry,
                 payload,
@@ -1609,9 +1483,6 @@ pub(super) fn draw_scene_pass(
                 scissor,
                 palette,
                 view.range(cursor, ops.len()),
-                solid_bytes,
-                run_bytes,
-                &mut *fast_path_draws,
             )?
             .0,
         );
@@ -1624,17 +1495,16 @@ pub(super) fn draw_root_composite(
     pipeline: &Pipeline,
     layer_targets: &mut LayerTargets,
     shared: &SharedGpu,
+    root: RootUniform,
     layer: &LayerOp,
     scissor: RECT,
     palette: Option<&Palettes>,
-    scroll: &[[f32; 2]],
-    scroll_clip: &[[i32; 4]],
     scale: f32,
 ) -> u32 {
     let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer)) else {
         return 0;
     };
-    let bounds_px = layer_composite_bounds(layer, palette, scroll, scale);
+    let bounds_px = layer_composite_bounds(layer, palette, scale);
     if bounds_px[0] >= scissor.right
         || bounds_px[1] >= scissor.bottom
         || bounds_px[2] <= scissor.left
@@ -1642,28 +1512,21 @@ pub(super) fn draw_root_composite(
     {
         return 0;
     }
-    let Some(narrowed) = crate::render::layer::layer_scroll_scissor(
-        scroll_clip,
-        layer.scroll,
-        [scissor.left, scissor.top, scissor.right, scissor.bottom],
-        [0, 0],
-    ) else {
-        return 0;
-    };
     let Some(srv) = layer_targets.use_sample(list, shared, key) else {
         return 0;
     };
-    let words = layer_composite_words(layer, palette, scroll, [0, 0], scale);
+    let words = layer_composite_words(layer, palette, [0, 0], scale);
     submit_layer_composite(
         list,
         pipeline,
         srv,
+        root,
         words,
         RECT {
-            left: narrowed[0],
-            top: narrowed[1],
-            right: narrowed[2],
-            bottom: narrowed[3],
+            left: scissor.left,
+            top: scissor.top,
+            right: scissor.right,
+            bottom: scissor.bottom,
         },
     );
     1

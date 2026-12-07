@@ -9,8 +9,6 @@ pub enum FrameClass {
     #[default]
     #[serde(rename = "idle")]
     Idle,
-    #[serde(rename = "deferred")]
-    Deferred,
     #[serde(rename = "a11y")]
     A11y,
     #[serde(rename = "input")]
@@ -31,14 +29,13 @@ impl FrameClass {
     pub(crate) fn rank(self) -> u8 {
         match self {
             Self::Idle => 0,
-            Self::Deferred => 1,
-            Self::A11y => 2,
-            Self::Input => 3,
-            Self::Incremental => 4,
-            Self::Text => 5,
-            Self::Structural => 6,
-            Self::Full => 7,
-            Self::Bulk => 8,
+            Self::A11y => 1,
+            Self::Input => 2,
+            Self::Incremental => 3,
+            Self::Text => 4,
+            Self::Structural => 5,
+            Self::Full => 6,
+            Self::Bulk => 7,
         }
     }
 }
@@ -57,7 +54,6 @@ pub struct AtlasPageProfile {
 pub struct AtlasProfile {
     pub glyph: AtlasPageProfile,
     pub color: AtlasPageProfile,
-    pub eviction_epoch: u32,
     pub total_rasters: usize,
     pub total_evictions: usize,
     pub pages: u32,
@@ -94,10 +90,8 @@ pub struct FrameProfile {
     pub layout_ns: u64,
     pub paint_ns: u64,
     pub order_ns: u64,
-    pub delta_ns: u64,
-    pub absorb_ns: u64,
     pub encode_ns: u64,
-    pub compose_ns: u64,
+    pub expand_ns: u64,
     pub submit_ns: u64,
     pub a11y_ns: u64,
     pub focus_ns: u64,
@@ -107,8 +101,6 @@ pub struct FrameProfile {
     pub trailing_ns: u64,
     pub other_ns: u64,
     pub color_patch_bytes: Option<u64>,
-    pub instance_bytes_patched: Option<u64>,
-    pub instance_reencoded: Option<u64>,
     pub instance_bytes_uploaded: Option<u64>,
     pub effect_updates: Option<u32>,
     pub effect_repaints: Option<u32>,
@@ -116,15 +108,13 @@ pub struct FrameProfile {
     pub cache_hits: Option<u32>,
     pub cache_misses: Option<u32>,
     pub cache_invalidations: Option<u32>,
-    pub fast_path_hits: Option<u32>,
-    pub fast_path_candidates: Option<u32>,
     pub draw_calls: Option<u32>,
+    pub batches: Option<u32>,
     pub instances: Option<u32>,
-    pub solid_draws: Option<u32>,
-    pub rounded_draws: Option<u32>,
-    pub shadow_draws: Option<u32>,
-    pub clip_interp_draws: Option<u32>,
-    pub text_run_draws: Option<u32>,
+    pub drawn_runs: Option<u32>,
+    pub drawn_quads: Option<u32>,
+    pub clip_limit_hits: Option<u32>,
+    pub clip_limit_dropped: Option<u32>,
     pub clip_draws: Option<u32>,
     pub clip_baked_draws: Option<u32>,
     pub clipped_px: Option<u64>,
@@ -139,8 +129,6 @@ pub struct FrameProfile {
     pub paint_order_touched: Option<u32>,
     pub paint_order_released: Option<u32>,
     pub paint_order_rebuild: Option<bool>,
-    pub encoded_chunks: Option<u32>,
-    pub reused_segments: Option<u32>,
     pub text_shaped: Option<u32>,
     pub text_laid: Option<u32>,
     pub text_reused: Option<u32>,
@@ -183,10 +171,8 @@ pub(crate) enum Segment {
     Layout,
     Paint,
     Order,
-    Delta,
-    Absorb,
     Encode,
-    Compose,
+    #[cfg(any(test, feature = "test-support"))]
     Submit,
     A11y,
     Focus,
@@ -203,10 +189,7 @@ impl FrameProfile {
             + self.text_ns
             + self.layout_ns
             + self.paint_ns
-            + self.delta_ns
-            + self.absorb_ns
             + self.encode_ns
-            + self.compose_ns
             + self.submit_ns
             + self.a11y_ns
             + self.focus_ns
@@ -216,21 +199,15 @@ impl FrameProfile {
     }
 }
 
-pub const DEFERRED_FIELDS: &[&str] = &[
-    "color_patch_bytes",
-    "channel_redecided",
-    "fast_path_hits",
-    "fast_path_candidates",
-];
+pub const DEFERRED_FIELDS: &[&str] = &["color_patch_bytes", "channel_redecided"];
 
-pub const ENCODE_SEGMENT_SCOPE: &str =
-    "encode_ns sums App::refresh_styles publish_decision and Window::paint_frame compose_inline";
+pub const ENCODE_SEGMENT_SCOPE: &str = "encode_ns sums App::refresh_styles publish_decision";
 
 pub const A11Y_SEGMENT_SCOPE: &str = "a11y_ns covers the Window::a11y_only_frame predicate in App::frame; a11y_take runs in the platform adapter outside the frame path";
 
-pub const OVERHEAD_SEGMENT_SCOPE: &str = "pre_ns covers the frame prologue from the frame start through Window::begin_frame (timer run_due, animation completions, compositor supervise/take_error, poll_resources, event trim, scroll normalization, focus repair, animation tick, popup tick, needs_frame plus the frame budget gate and begin_frame); paint_prologue_ns covers Window::paint_frame up to the paint pass, focus_ns the later pass_focus repair, settle_ns popup settle, trailing_ns the post-commit tail; other_ns is total_ns minus every top-level segment; order_ns is nested inside paint_ns and commit_ns wraps compose_ns/submit_ns, so both nested segments are excluded from summed_segment_ns to keep the residual non-negative";
+pub const OVERHEAD_SEGMENT_SCOPE: &str = "pre_ns covers the frame prologue from the frame start through Window::begin_frame (timer run_due, animation completions, poll_resources, event trim, scroll normalization, focus repair, animation tick, popup tick, needs_frame plus begin_frame); paint_prologue_ns covers Window::paint_frame up to the paint pass, focus_ns the later pass_focus repair, settle_ns popup settle, trailing_ns the post-commit tail; other_ns is total_ns minus every top-level segment; order_ns is nested inside paint_ns and commit_ns wraps submit_ns, so both nested segments are excluded from summed_segment_ns to keep the residual non-negative";
 
-pub const INPUT_SUBMIT_SCOPE: &str = "input_submit_ns is the S3b input frame submit cost T for a frame that latches at least one input event: input_dispatch_ns (hit test + focus + hover/press/cursor of every latched event, application work excluded) plus styles_ns, text_ns, layout_ns, paint_ns, delta_ns, absorb_ns and encode_ns; input_action_ns is the application work of the latched events (action handler callbacks plus the focus repair that runs inside dispatch) and stays outside T; pre_ns, a11y_ns, focus_ns, paint_prologue_ns, settle_ns, commit_ns (compose/submit/present path), submit_ns and trailing_ns stay outside T, order_ns is nested inside paint_ns, and a frame with input_events == 0 keeps input_submit_ns, input_dispatch_ns, input_action_ns and input_events at zero; frame_class ranks the worst work of the frame, so an input frame that also reshapes text is reported under that higher class while input_submit_ns still measures its T";
+pub const INPUT_SUBMIT_SCOPE: &str = "input_submit_ns is the S3b input frame submit cost T for a frame that latches at least one input event: input_dispatch_ns (hit test + focus + hover/press/cursor of every latched event, application work excluded) plus styles_ns, text_ns, layout_ns, paint_ns and encode_ns; input_action_ns is the application work of the latched events (action handler callbacks plus the focus repair that runs inside dispatch) and stays outside T; pre_ns, a11y_ns, focus_ns, paint_prologue_ns, settle_ns, commit_ns (submit/present path), submit_ns and trailing_ns stay outside T, order_ns is nested inside paint_ns, and a frame with input_events == 0 keeps input_submit_ns, input_dispatch_ns, input_action_ns and input_events at zero; frame_class ranks the worst work of the frame, so an input frame that also reshapes text is reported under that higher class while input_submit_ns still measures its T";
 
 pub const ATLAS_SAMPLE_SCOPE: &str = "FrameProfile.atlas is the most recent sample (at most one sample per 16 frames or per generation change); the sample_* counters are deltas since the previous sample, while total_* and *_epoch are cumulative; perf::probe::request_atlas_snapshot forces the next frame to sample";
 
@@ -318,16 +295,15 @@ mod tests {
             styles_ns: 50,
             paint_ns: 200,
             order_ns: 60,
-            compose_ns: 120,
             submit_ns: 180,
             commit_ns: 400,
             trailing_ns: 30,
             ..FrameProfile::default()
         };
-        assert_eq!(profile.summed_segment_ns(), 100 + 50 + 200 + 120 + 180 + 30);
+        assert_eq!(profile.summed_segment_ns(), 100 + 50 + 200 + 180 + 30);
         assert!(
             profile.summed_segment_ns() <= profile.total_ns,
-            "嵌套段（order 在 paint 内、commit 包 compose/submit）不得重复计入"
+            "嵌套段（order 在 paint 内、commit 包 submit）不得重复计入"
         );
         let naive = profile.summed_segment_ns() + profile.order_ns + profile.commit_ns;
         assert!(
@@ -348,9 +324,6 @@ mod tests {
             input_events: 2,
             text_ns: 400,
             paint_ns: 200,
-            instance_reencoded: Some(3),
-            instance_bytes_patched: Some(384),
-            fast_path_candidates: Some(7),
             draw_calls: Some(2),
             instances: Some(9),
             glyph_runs: Some(4),
@@ -372,10 +345,6 @@ mod tests {
         assert_eq!(json["input_events"], 2);
         assert_eq!(json["text_ns"], 400);
         assert_eq!(json["paint_ns"], 200);
-        assert_eq!(json["instance_reencoded"], 3);
-        assert_eq!(json["instance_bytes_patched"], 384);
-        assert_eq!(json["fast_path_candidates"], 7);
-        assert_eq!(json["fast_path_hits"], serde_json::Value::Null);
         assert_eq!(json["draw_calls"], 2);
         assert_eq!(json["instances"], 9);
         assert_eq!(json["glyph_runs"], 4);
@@ -432,20 +401,12 @@ mod tests {
             serde_json::to_value(FrameProfile::default()).expect("default profile serializes");
         for field in [
             "color_patch_bytes",
-            "instance_bytes_patched",
-            "instance_reencoded",
             "instance_bytes_uploaded",
             "effect_updates",
             "effect_repaints",
             "channel_redecided",
-            "fast_path_hits",
-            "fast_path_candidates",
             "draw_calls",
             "instances",
-            "solid_draws",
-            "rounded_draws",
-            "shadow_draws",
-            "clip_interp_draws",
             "clip_draws",
             "clip_baked_draws",
             "clipped_px",
@@ -482,7 +443,6 @@ mod tests {
     fn the_promoted_frame_classes_serialize_explicitly() {
         for (class, name) in [
             (FrameClass::Idle, "idle"),
-            (FrameClass::Deferred, "deferred"),
             (FrameClass::A11y, "a11y"),
             (FrameClass::Input, "input"),
             (FrameClass::Incremental, "incremental"),
@@ -511,7 +471,6 @@ mod tests {
                     generation: 2,
                 },
                 color: AtlasPageProfile::default(),
-                eviction_epoch: 3,
                 total_rasters: 10,
                 total_evictions: 1,
                 atlas_epoch: 5,
@@ -530,7 +489,6 @@ mod tests {
         assert_eq!(json["atlas"]["glyph"]["used_bytes"], 1_024);
         assert_eq!(json["atlas"]["glyph"]["generation"], 2);
         assert_eq!(json["atlas"]["color"]["tiles"], 0);
-        assert_eq!(json["atlas"]["eviction_epoch"], 3);
         assert_eq!(json["atlas"]["total_rasters"], 10);
         assert_eq!(json["atlas"]["atlas_epoch"], 5);
         assert_eq!(json["atlas"]["page_epoch"], 7);
@@ -553,8 +511,7 @@ mod tests {
 
     #[test]
     fn frame_class_ranks_by_promotion_order() {
-        assert!(FrameClass::Idle.rank() < FrameClass::Deferred.rank());
-        assert!(FrameClass::Deferred.rank() < FrameClass::A11y.rank());
+        assert!(FrameClass::Idle.rank() < FrameClass::A11y.rank());
         assert!(FrameClass::A11y.rank() < FrameClass::Input.rank());
         assert!(FrameClass::Input.rank() < FrameClass::Incremental.rank());
         assert!(FrameClass::Incremental.rank() < FrameClass::Text.rank());

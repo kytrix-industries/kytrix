@@ -3,8 +3,8 @@ use std::{
     ops::ControlFlow,
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -24,11 +24,11 @@ use objc2_quartz_core::{
 };
 use smol_str::{SmolStr, format_smolstr};
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-use crate::render::layer::PoolMemoryReport;
 #[cfg(any(test, feature = "test-support"))]
+use crate::render::layer::PoolMemoryReport;
+#[cfg(test)]
 use crate::render::macos::readback::ReadbackImage;
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::render::timer::FrameTimings;
 #[cfg(feature = "hud")]
 use crate::render::timer::GpuTimerSample;
@@ -57,10 +57,12 @@ use crate::{
         },
         present_evidence::{FeedbackQueue, PacingGate, pacing_work, presentation_instant},
     },
-    window::FrameIndex,
+    window::{FrameIndex, frame_clock::FrameClock},
 };
 
 const MAX_SURFACE_MISMATCHES: u32 = 4;
+
+const DEFAULT_REFRESH_NANOS: u64 = 16_666_667;
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
@@ -201,6 +203,14 @@ impl Renderer {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => gpu.gpu_memory_breakdown(),
+            RenderTarget::Window(window) => window.gpu_memory_breakdown(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn gpu_target_bytes(&self) -> u64 {
         match &self.target {
             RenderTarget::Offscreen(gpu) => gpu.gpu_target_bytes(),
@@ -208,7 +218,7 @@ impl Renderer {
         }
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         match &self.target {
             RenderTarget::Offscreen(gpu) => Some(gpu.layer_pool_report()),
@@ -232,11 +242,39 @@ impl Renderer {
         }
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn attach_clock(&self, clock: FrameClock) {
+        if let RenderTarget::Window(window) = &self.target {
+            window.attach_clock(clock);
+        }
+    }
+
+    pub(crate) fn note_refresh_hz(&self, hz: f32) {
+        if let RenderTarget::Window(window) = &self.target {
+            window.note_refresh_hz(hz);
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        if let RenderTarget::Window(window) = &self.target {
+            window.wake();
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn publish(&mut self, request: FrameRequest) -> RenderStats {
         if self.error.is_some() {
             return RenderStats::default();
         }
+        let request = match &self.target {
+            RenderTarget::Offscreen(_) => match request.expand(Instant::now()) {
+                Ok(request) => request,
+                Err(error) => {
+                    self.error = Some(StickyError::capture(error));
+                    return RenderStats::default();
+                }
+            },
+            RenderTarget::Window(_) => request,
+        };
         match &mut self.target {
             RenderTarget::Offscreen(gpu) => {
                 gpu.set_scale(request.scale);
@@ -362,7 +400,7 @@ impl Renderer {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn render_snapshot(
         &mut self,
         buffer: &crate::paint::instance::InstanceBuffer,
@@ -442,7 +480,11 @@ define_class!(
             update: &CAMetalDisplayLinkUpdate,
         ) {
             let target = update.targetPresentationTimestamp();
-            self.ivars().shared.publish_drawable(update.drawable(), target);
+            let shared = &self.ivars().shared;
+            shared.publish_drawable(update.drawable(), target);
+            if shared.note_begin_frame_at_presentation(target) {
+                shared.notify_ui();
+            }
         }
     }
 );
@@ -454,22 +496,34 @@ impl DisplayLinkDelegate {
     }
 }
 
+fn begin_frame_vsync_at(
+    target: CFTimeInterval,
+    observed: Instant,
+    now_host: CFTimeInterval,
+    period: Duration,
+) -> Instant {
+    presentation_instant(target, observed, now_host)
+        .unwrap_or(observed + period)
+        .checked_sub(period)
+        .unwrap_or(observed)
+}
+
 fn reconcile_pacing(
     continuous: bool,
     gate: &mut PacingGate,
     now: Instant,
-    mut sample: impl FnMut() -> (bool, usize, bool),
+    mut sample: impl FnMut() -> (bool, usize, bool, bool),
     mut apply: impl FnMut(bool),
 ) -> bool {
-    let (pending, in_flight, awaiting_presentation) = sample();
-    let work = pacing_work(continuous, pending, in_flight, awaiting_presentation);
+    let (pending, in_flight, awaiting_presentation, clock_wants) = sample();
+    let work = pacing_work(continuous, pending, in_flight, awaiting_presentation) || clock_wants;
     let paused = gate.update(work, now);
     apply(paused);
     if !paused {
         return false;
     }
-    let (pending, in_flight, awaiting_presentation) = sample();
-    if pacing_work(continuous, pending, in_flight, awaiting_presentation) {
+    let (pending, in_flight, awaiting_presentation, clock_wants) = sample();
+    if pacing_work(continuous, pending, in_flight, awaiting_presentation) || clock_wants {
         gate.note_work(now);
         apply(false);
         false
@@ -493,14 +547,6 @@ impl FrameSink for WindowFrameSink {
         }
         true
     }
-
-    fn is_alive(&self) -> bool {
-        self.shared.alive()
-    }
-
-    fn gpu_motion(&self) -> bool {
-        true
-    }
 }
 
 struct WindowRenderer {
@@ -522,7 +568,7 @@ struct WindowRenderer {
     samples: Vec<GpuTimerSample>,
     #[cfg(feature = "perf-probe")]
     observed_timings: Option<GpuTimings>,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     last_published: Option<(FrameIndex, Instant)>,
 }
 
@@ -555,6 +601,7 @@ impl WindowRenderer {
         };
         let worker = Arc::clone(&shared);
         shared.set_dispatcher(Arc::clone(&dispatcher));
+        shared.note_refresh_hz(target);
         let thread = thread::Builder::new()
             .name("kytrix-metal".to_owned())
             .spawn(move || gpu_loop(gpu, worker, layer_keep_alive))
@@ -580,9 +627,14 @@ impl WindowRenderer {
             samples: Vec::with_capacity(3),
             #[cfg(feature = "perf-probe")]
             observed_timings: None,
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            #[cfg(any(test, feature = "test-support"))]
             last_published: None,
         })
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        self.shared.memory_breakdown()
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
@@ -590,12 +642,12 @@ impl WindowRenderer {
         self.shared.target_bytes()
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         self.shared.layer_pool_report()
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn publish(&mut self, request: FrameRequest) -> RenderStats {
         self.last_published = Some((request.index, request.published_at));
         self.surface = request.surface;
@@ -634,12 +686,25 @@ impl WindowRenderer {
         self.layer_scale = scale;
     }
 
+    fn attach_clock(&self, clock: FrameClock) {
+        self.shared.attach_clock(clock);
+    }
+
+    fn note_refresh_hz(&self, hz: f32) {
+        self.shared.note_refresh_hz(hz);
+    }
+
+    fn wake(&self) {
+        self.shared.wake();
+    }
+
     fn set_frame_rate(&mut self, max_frame_rate: f32) {
         let target = max_frame_rate.max(MIN_FRAME_RATE);
         if (target - self.frame_rate).abs() <= f32::EPSILON {
             return;
         }
         self.frame_rate = target;
+        self.shared.note_refresh_hz(target);
         self.display_link
             .setPreferredFrameRateRange(CAFrameRateRange::new(target, target, target));
     }
@@ -668,6 +733,9 @@ impl WindowRenderer {
                     display_link.setPaused(paused);
                 }
                 shared.set_pacing_paused(paused);
+                if paused {
+                    shared.pause_clock();
+                }
             },
         );
         debug_assert_eq!(
@@ -709,7 +777,7 @@ impl WindowRenderer {
             feedback.samples.len() <= 3,
             "at most three GPU sections per frame"
         );
-        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        #[cfg(any(test, feature = "test-support"))]
         {
             debug_assert!(
                 self.last_published
@@ -788,6 +856,8 @@ struct Shared {
     pacing_paused: AtomicBool,
     in_flight: Arc<InFlight>,
     dispatcher: Mutex<Option<Arc<Dispatcher>>>,
+    clock: OnceLock<FrameClock>,
+    refresh_nanos: AtomicU64,
 }
 
 struct State {
@@ -807,6 +877,8 @@ struct State {
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     target_bytes: u64,
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    memory_breakdown: crate::window::resources::GpuMemoryBreakdown,
+    #[cfg(any(test, feature = "test-support"))]
     layer_pool: Option<PoolMemoryReport>,
 }
 
@@ -829,6 +901,8 @@ impl State {
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: 0,
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            memory_breakdown: crate::window::resources::GpuMemoryBreakdown::zero(),
+            #[cfg(any(test, feature = "test-support"))]
             layer_pool: None,
         }
     }
@@ -858,7 +932,6 @@ enum WaitOutcome {
 struct Completion {
     index: FrameIndex,
     sequence: u64,
-    slot: usize,
     buffer: SendCommandBuffer,
 }
 
@@ -980,6 +1053,49 @@ impl Shared {
             pacing_paused: AtomicBool::new(true),
             in_flight,
             dispatcher: Mutex::new(None),
+            clock: OnceLock::new(),
+            refresh_nanos: AtomicU64::new(DEFAULT_REFRESH_NANOS),
+        }
+    }
+
+    fn attach_clock(&self, clock: FrameClock) {
+        if self.clock.set(clock).is_err() {
+            return;
+        }
+        self.wake();
+    }
+
+    fn note_refresh_hz(&self, hz: f32) {
+        if !hz.is_finite() || hz <= 0.0 {
+            return;
+        }
+        let nanos = (1.0 / f64::from(hz) * 1e9).round();
+        if !(1.0..=1e9).contains(&nanos) {
+            return;
+        }
+        self.refresh_nanos.store(nanos as u64, Ordering::Release);
+    }
+
+    fn refresh_period(&self) -> Duration {
+        Duration::from_nanos(self.refresh_nanos.load(Ordering::Acquire))
+    }
+
+    fn wants_begin_frame(&self) -> bool {
+        self.clock.get().is_some_and(FrameClock::needs_begin_frame)
+    }
+
+    fn note_begin_frame_at_presentation(&self, target: CFTimeInterval) -> bool {
+        let now = Instant::now();
+        let period = self.refresh_period();
+        let vsync_at = begin_frame_vsync_at(target, now, CACurrentMediaTime(), period);
+        self.clock
+            .get()
+            .is_some_and(|clock| clock.note_vsync(vsync_at, period))
+    }
+
+    fn pause_clock(&self) {
+        if let Some(clock) = self.clock.get() {
+            clock.pause();
         }
     }
 
@@ -1021,11 +1137,21 @@ impl Shared {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn note_memory_breakdown(&self, breakdown: crate::window::resources::GpuMemoryBreakdown) {
+        self.lock().memory_breakdown = breakdown;
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        self.lock().memory_breakdown
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     fn note_layer_pool_report(&self, report: PoolMemoryReport) {
         self.lock().layer_pool = Some(report);
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         self.lock().layer_pool
     }
@@ -1123,13 +1249,7 @@ impl Shared {
         self.lock().awaiting_tick = awaiting;
     }
 
-    fn push_completion(
-        &self,
-        index: FrameIndex,
-        sequence: u64,
-        slot: usize,
-        buffer: SendCommandBuffer,
-    ) {
+    fn push_completion(&self, index: FrameIndex, sequence: u64, buffer: SendCommandBuffer) {
         let mut state = self.lock();
         if state.terminated {
             return;
@@ -1137,7 +1257,6 @@ impl Shared {
         state.completions.push_back(Completion {
             index,
             sequence,
-            slot,
             buffer,
         });
         drop(state);
@@ -1216,12 +1335,14 @@ impl Shared {
         self.in_flight.get()
     }
 
-    fn pacing_state(&self) -> (bool, usize, bool) {
+    fn pacing_state(&self) -> (bool, usize, bool, bool) {
+        let clock_wants = self.wants_begin_frame();
         let state = self.lock();
         (
             state.frame.has_pending(),
             self.in_flight.get(),
             state.awaiting_tick.is_some(),
+            clock_wants,
         )
     }
 
@@ -1354,6 +1475,8 @@ fn gpu_loop(mut renderer: GpuRenderer, shared: Arc<Shared>, _keep_alive: SendLay
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     shared.note_target_bytes(renderer.gpu_target_bytes());
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    shared.note_memory_breakdown(renderer.gpu_memory_breakdown());
+    #[cfg(any(test, feature = "test-support"))]
     shared.note_layer_pool_report(renderer.layer_pool_report());
     let mut feedback = FeedbackQueue::new();
     let mut surface = SurfaceMismatch::new();
@@ -1374,6 +1497,8 @@ fn gpu_loop(mut renderer: GpuRenderer, shared: Arc<Shared>, _keep_alive: SendLay
         #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
         shared.note_target_bytes(renderer.gpu_target_bytes());
         #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        shared.note_memory_breakdown(renderer.gpu_memory_breakdown());
+        #[cfg(any(test, feature = "test-support"))]
         shared.note_layer_pool_report(renderer.layer_pool_report());
         let flow = with_frame_pool(|| {
             frame_tick(
@@ -1452,6 +1577,13 @@ fn frame_tick(
         renderer.release_upload_slot();
         return ControlFlow::Continue(());
     };
+    let request = match request.expand(Instant::now()) {
+        Ok(request) => request,
+        Err(error) => {
+            shared.publish_error(error);
+            return ControlFlow::Break(());
+        }
+    };
     if let Some(linear) = shared.take_background() {
         renderer.set_background_color(linear);
     }
@@ -1483,9 +1615,8 @@ fn frame_tick(
     let completed = {
         let shared = Arc::clone(shared);
         let sequence = frame_slot.signal_value;
-        let slot_index = frame_slot.index;
         move |buffer| {
-            shared.push_completion(index, sequence, slot_index, SendCommandBuffer(buffer));
+            shared.push_completion(index, sequence, SendCommandBuffer(buffer));
         }
     };
     match renderer.submit_frame(&request, &update.drawable, &mut frame, completed) {
@@ -1522,12 +1653,6 @@ fn drain_completions(
         let index = completion.index;
         let (sample, advanced) =
             renderer.on_frame_completed(index, completion.sequence, &completion.buffer.0)?;
-        if let Some((window, report)) = renderer.read_motion_report(completion.slot) {
-            crate::render::compositor_thread::compositor().publish_gpu_report(
-                window,
-                crate::render::compositor_thread::MotionReport::from_gpu(&report),
-            );
-        }
         feedback.complete(index, sample);
         if advanced.is_some() {
             *frontier = advanced;
@@ -1545,13 +1670,14 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use objc2_quartz_core::CACurrentMediaTime;
     use smol_str::SmolStr;
 
     use super::{
-        AtlasSlots, InFlight, InjectionGate, JOIN_TIMEOUT, MAX_SURFACE_MISMATCHES, PanicGuard,
-        SHUTDOWN_GRACE, SendCommandBuffer, Shared, StickyError, SurfaceMismatch, SurfaceVerdict,
-        WaitOutcome, join_with_deadline, reconcile_pacing, surface_within_tolerance,
-        with_frame_pool,
+        AtlasSlots, DEFAULT_REFRESH_NANOS, InFlight, InjectionGate, JOIN_TIMEOUT,
+        MAX_SURFACE_MISMATCHES, PanicGuard, SHUTDOWN_GRACE, SendCommandBuffer, Shared, StickyError,
+        SurfaceMismatch, SurfaceVerdict, WaitOutcome, begin_frame_vsync_at, join_with_deadline,
+        reconcile_pacing, surface_within_tolerance, with_frame_pool,
     };
     use crate::{
         error::EngineError,
@@ -1562,9 +1688,9 @@ mod tests {
             DirtyRects,
             compositor::Plan,
             frame::{FrameSink, LatestFrame},
-            present_evidence::PacingGate,
+            present_evidence::{IDLE_GRACE, PacingGate, presentation_instant},
         },
-        window::FrameIndex,
+        window::{FrameIndex, frame_clock::FrameClock},
     };
 
     fn dirty_rects(y0: u32, y1: u32) -> DirtyRects {
@@ -1589,6 +1715,10 @@ mod tests {
     fn request(index: u32, surface: (u32, u32)) -> crate::render::frame::FrameRequest {
         crate::render::frame::FrameRequest {
             index: FrameIndex::from_raw(index),
+            scene: None,
+            present_deadline: None,
+            content_epoch: 0,
+            extra_plan: Plan::Idle,
             payload: crate::render::frame::FramePayload::empty(),
             plan: Plan::Full,
             surface,
@@ -1727,6 +1857,10 @@ mod tests {
         assert!(!frame.has_pending());
         let request = |index: u32, plan: Plan| crate::render::frame::FrameRequest {
             index: crate::window::FrameIndex::from_raw(index),
+            scene: None,
+            present_deadline: None,
+            content_epoch: 0,
+            extra_plan: Plan::Idle,
             payload: crate::render::frame::FramePayload::empty(),
             plan,
             surface: (1, 1),
@@ -1868,9 +2002,9 @@ mod tests {
             || {
                 samples += 1;
                 if samples == 1 {
-                    (false, 0, false)
+                    (false, 0, false, false)
                 } else {
-                    (true, 0, false)
+                    (true, 0, false, false)
                 }
             },
             |_| {},
@@ -1890,7 +2024,7 @@ mod tests {
             Instant::now(),
             || {
                 samples += 1;
-                (false, 0, false)
+                (false, 0, false, false)
             },
             |_| {},
         );
@@ -1908,7 +2042,7 @@ mod tests {
             Instant::now(),
             || {
                 samples += 1;
-                (true, 0, false)
+                (true, 0, false, false)
             },
             |_| {},
         );
@@ -1933,9 +2067,9 @@ mod tests {
                 sample_events.borrow_mut().push("sample");
                 samples += 1;
                 if samples == 1 {
-                    (false, 0, false)
+                    (false, 0, false, false)
                 } else {
-                    (true, 0, false)
+                    (true, 0, false, false)
                 }
             },
             |paused| {
@@ -1952,6 +2086,194 @@ mod tests {
             *events.borrow(),
             vec!["sample", "apply(true)", "sample", "apply(false)"],
             "apply 必须夹在两次采样之间；挪到之后会重新打开丢唤醒窗口"
+        );
+    }
+
+    #[test]
+    fn the_display_link_target_timestamp_becomes_the_begin_frame_present_deadline() {
+        let observed = Instant::now();
+        let now_host = 1_000.0;
+        let period = Duration::from_millis(8);
+        let target = now_host + 0.008;
+        let expected = presentation_instant(target, observed, now_host).expect("target instant");
+        let vsync_at = begin_frame_vsync_at(target, observed, now_host, period);
+        assert_eq!(
+            vsync_at + period,
+            expected,
+            "BeginFrame.present_deadline 必须来自 display link 的目标呈现时刻，不得回落到 now"
+        );
+    }
+
+    #[test]
+    fn an_unusable_target_timestamp_falls_back_to_one_refresh_period_ahead() {
+        let observed = Instant::now();
+        let period = Duration::from_millis(8);
+        for target in [f64::NAN, 0.0, f64::INFINITY, 1_010.0] {
+            assert_eq!(
+                begin_frame_vsync_at(target, observed, 1_000.0, period),
+                observed,
+                "不可信目标时刻必须按 now + period 兜底（vsync 取 now），不得回落到 now 作为 deadline"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clock_request_arms_the_display_link_until_its_begin_frame_is_served() {
+        let shared = Shared::new(Arc::new(InFlight::new()));
+        let clock = FrameClock::default();
+        shared.attach_clock(clock.clone());
+        let mut gate = PacingGate::new();
+        let now = Instant::now();
+        assert!(
+            reconcile_pacing(false, &mut gate, now, || shared.pacing_state(), |_| {}),
+            "空闲且无请求：display link 必须保持暂停"
+        );
+        assert!(clock.request_frame());
+        assert!(
+            !reconcile_pacing(false, &mut gate, now, || shared.pacing_state(), |_| {}),
+            "clock 有 request 时必须 arm display link"
+        );
+        assert!(shared.wants_begin_frame());
+        assert!(shared.note_begin_frame_at_presentation(CACurrentMediaTime() + 0.008));
+        assert!(clock.take_begin_frame().is_some());
+        assert!(!shared.wants_begin_frame(), "请求已被服务");
+        assert!(
+            !reconcile_pacing(
+                false,
+                &mut gate,
+                now + IDLE_GRACE - Duration::from_millis(1),
+                || shared.pacing_state(),
+                |_| {}
+            ),
+            "滞回窗口内仍需显示 link 继续跑"
+        );
+        assert!(
+            reconcile_pacing(
+                false,
+                &mut gate,
+                now + IDLE_GRACE,
+                || shared.pacing_state(),
+                |_| {}
+            ),
+            "请求服务完毕且无其它工作：display link 必须暂停"
+        );
+    }
+
+    #[test]
+    fn a_pending_frame_keeps_the_display_link_armed_after_the_clock_request_is_served() {
+        let shared = Shared::new(Arc::new(InFlight::new()));
+        let clock = FrameClock::default();
+        shared.attach_clock(clock.clone());
+        let mut gate = PacingGate::new();
+        let now = Instant::now();
+        assert!(clock.request_frame());
+        assert!(!reconcile_pacing(
+            false,
+            &mut gate,
+            now,
+            || shared.pacing_state(),
+            |_| {}
+        ));
+        assert!(shared.note_begin_frame_at_presentation(CACurrentMediaTime() + 0.008));
+        assert!(clock.take_begin_frame().is_some());
+        shared.publish_frame(request(1, (64, 64)));
+        assert!(
+            !reconcile_pacing(
+                false,
+                &mut gate,
+                now + IDLE_GRACE,
+                || shared.pacing_state(),
+                |_| {}
+            ),
+            "还有待渲帧时不得暂停 display link（否则帧永远等不到 drawable）"
+        );
+    }
+
+    #[test]
+    fn each_window_clock_arms_only_its_own_display_link() {
+        let first = Shared::new(Arc::new(InFlight::new()));
+        let second = Shared::new(Arc::new(InFlight::new()));
+        let first_clock = FrameClock::default();
+        let second_clock = FrameClock::default();
+        first.attach_clock(first_clock.clone());
+        second.attach_clock(second_clock.clone());
+        assert!(first_clock.request_frame());
+        assert!(first.wants_begin_frame());
+        assert!(
+            !second.wants_begin_frame(),
+            "多窗各自 clock：一个窗口的请求不得 arm 另一个窗口"
+        );
+        assert!(first.note_begin_frame_at_presentation(CACurrentMediaTime() + 0.008));
+        assert!(first_clock.take_begin_frame().is_some());
+        assert!(second_clock.request_frame());
+        assert!(second.note_begin_frame_at_presentation(CACurrentMediaTime() + 0.008));
+        let frame = second_clock
+            .take_begin_frame()
+            .expect("第二窗口自己的 token");
+        assert_eq!(frame.sequence(), 1, "第二个窗口的时钟独立计数");
+    }
+
+    #[test]
+    fn pausing_the_clock_stops_begin_frames_until_it_is_resumed() {
+        let shared = Shared::new(Arc::new(InFlight::new()));
+        let clock = FrameClock::default();
+        shared.attach_clock(clock.clone());
+        assert!(clock.request_frame());
+        shared.pause_clock();
+        assert!(clock.is_paused(), "display link 暂停必须同时暂停 clock");
+        assert!(
+            !shared.note_begin_frame_at_presentation(CACurrentMediaTime() + 0.008),
+            "pause 期间不得产 BeginFrame（最小化/隐藏窗口）"
+        );
+        assert!(
+            reconcile_pacing(
+                false,
+                &mut PacingGate::new(),
+                Instant::now(),
+                || shared.pacing_state(),
+                |_| {}
+            ),
+            "clock pause 后无工作：display link 暂停"
+        );
+        assert!(clock.resume());
+        clock.request_frame();
+        assert!(shared.note_begin_frame_at_presentation(CACurrentMediaTime() + 0.008));
+        assert!(clock.take_begin_frame().is_some(), "resume 后恢复产帧");
+    }
+
+    #[test]
+    fn a_refresh_rate_change_replaces_the_begin_frame_period() {
+        let shared = Shared::new(Arc::new(InFlight::new()));
+        assert_eq!(
+            shared.refresh_period(),
+            Duration::from_nanos(DEFAULT_REFRESH_NANOS)
+        );
+        shared.note_refresh_hz(120.0);
+        let period = shared.refresh_period();
+        assert!(
+            (1.0 / period.as_secs_f64() - 120.0).abs() < 0.01,
+            "刷新率变化必须更新 BeginFrame 周期（实测 {period:?}）"
+        );
+        shared.note_refresh_hz(f32::NAN);
+        assert_eq!(shared.refresh_period(), period, "非法刷新率必须忽略");
+    }
+
+    #[test]
+    fn an_unusable_refresh_hint_cannot_poison_the_begin_frame_period() {
+        let shared = Shared::new(Arc::new(InFlight::new()));
+        let initial = shared.refresh_period();
+        for hz in [f32::NAN, f32::INFINITY, 0.0, -1.0, 1e-30, f32::MAX] {
+            shared.note_refresh_hz(hz);
+            assert_eq!(
+                shared.refresh_period(),
+                initial,
+                "非法/极端刷新率 {hz} 必须忽略而不是 panic 或写入垃圾周期"
+            );
+        }
+        shared.note_refresh_hz(144.0);
+        assert!(
+            (1.0 / shared.refresh_period().as_secs_f64() - 144.0).abs() < 0.01,
+            "合法刷新率必须生效"
         );
     }
 
@@ -2124,7 +2446,7 @@ mod tests {
         let buffer = || SendCommandBuffer(queue.commandBuffer().expect("command buffer"));
         shared.request_shutdown();
         shared.in_flight.preset(2);
-        shared.push_completion(index(1), 1, 0, buffer());
+        shared.push_completion(index(1), 1, buffer());
         let completions = shared.take_completions();
         assert_eq!(
             completions.len(),
@@ -2134,7 +2456,7 @@ mod tests {
         assert_eq!(shared.in_flight(), 1, "drain 必须按完成数减少在飞帧");
 
         shared.mark_terminated();
-        shared.push_completion(index(2), 2, 0, buffer());
+        shared.push_completion(index(2), 2, buffer());
         assert!(
             shared.take_completions().is_empty(),
             "terminated 之后不再入队（消费者已退出，继续入队只会泄漏命令缓冲）"

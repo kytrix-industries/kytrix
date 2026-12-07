@@ -1,8 +1,6 @@
 use std::{cell::Cell, rc::Rc, time::Instant};
 
 use super::{FrameIndex, FrameOutcome, FrameTicket, Window};
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-use crate::render::frame::FrameRequest;
 use crate::{
     error::EngineError,
     layout::LayoutReport,
@@ -10,7 +8,7 @@ use crate::{
     render::{
         backend::Renderer,
         compositor::{Plan, plan},
-        compositor_thread::CompositorTicket,
+        frame::FrameRequest,
     },
 };
 
@@ -77,10 +75,9 @@ impl FrameScheduler {
 }
 
 pub(crate) fn needs_frame(window: &Window, wake: bool) -> bool {
-    wake || window.full_damage_pending
+    wake || window.frame_requested
+        || window.full_damage_pending
         || window.pending_damage.is_some()
-        || window.scroll_slides_dirty()
-        || window.a11y_binding_work()
         || window.tree.has_bind_work()
         || window.tree.has_layout_work()
         || window.tree.has_paint_work()
@@ -94,6 +91,7 @@ pub(crate) fn begin_frame(window: &mut Window) -> Option<FrameTicket> {
         return None;
     }
     let ticket = window.scheduler.begin()?;
+    let _ = window.take_frame_request();
     if let Some(epoch) = window
         .renderer
         .as_ref()
@@ -115,15 +113,19 @@ pub(crate) fn note_reset_epoch(window: &mut Window, epoch: u64) -> bool {
     if !window.resync.observe(epoch) {
         return false;
     }
-    window.delta_builder.force_full();
-    window.full_damage_pending = true;
+    mark_full_republish(window);
+    window.reset_atlas_accounting();
     true
 }
 
 pub(crate) fn force_full_republish(window: &mut Window) {
-    window.delta_builder.force_full();
+    mark_full_republish(window);
+    window.request_full_repaint();
+}
+
+fn mark_full_republish(window: &mut Window) {
+    window.tree.force_full_paint();
     window.full_damage_pending = true;
-    window.request_repaint();
 }
 
 pub(crate) fn layout_if_dirty(window: &mut Window) -> Result<Option<LayoutReport>, EngineError> {
@@ -145,16 +147,12 @@ pub(crate) fn publish_decision(
     report: &PaintReport,
     scroll_pending: bool,
     motion_pending: bool,
-    slides_pending: bool,
 ) -> PublishDecision {
     if motion_pending {
         return PublishDecision::Publish(Plan::Full);
     }
-    let has_pixels = report.rebuilt > 0
-        || report.damage.full
-        || report.damage.rects > 0
-        || scroll_pending
-        || slides_pending;
+    let has_pixels =
+        report.rebuilt > 0 || report.damage.full || report.damage.rects > 0 || scroll_pending;
     if !has_pixels {
         return PublishDecision::NoPixels;
     }
@@ -163,8 +161,7 @@ pub(crate) fn publish_decision(
     let plan = plan(report.damage, window.damage.rects(), frame);
     #[cfg(windows)]
     let plan = surface_change_plan(plan, renderer_surface, window.surface);
-    if scroll_pending || slides_pending || frame_reaches_gpu(plan, renderer_surface, window.surface)
-    {
+    if scroll_pending || frame_reaches_gpu(plan, renderer_surface, window.surface) {
         PublishDecision::Publish(plan)
     } else {
         PublishDecision::NoGpuWork
@@ -183,34 +180,11 @@ pub(crate) fn commit_frame(
     );
     let decision = match window.pending_publish.take() {
         Some(decision) => decision,
-        None => {
-            let scroll_pending = window
-                .pending_delta
-                .as_ref()
-                .is_some_and(|delta| !delta.scroll.is_empty());
-            let motion_pending = window
-                .pending_delta
-                .as_ref()
-                .is_some_and(|delta| delta.motion.is_some());
-            let slides_pending = window.pending_delta.as_ref().is_some_and(|delta| {
-                delta
-                    .scroll_slides
-                    .as_ref()
-                    .is_some_and(|slides| !slides.is_empty())
-            });
-            publish_decision(
-                window,
-                &report,
-                scroll_pending,
-                motion_pending,
-                slides_pending,
-            )
-        }
+        None => publish_decision(window, &report, false, false),
     };
-    let plan = match decision {
+    match decision {
         PublishDecision::NoPixels => {
             window.scheduler.abort(ticket);
-            release_unpublished(window);
             #[cfg(feature = "hud")]
             {
                 window.frame_started_at = None;
@@ -223,7 +197,6 @@ pub(crate) fn commit_frame(
         PublishDecision::NoGpuWork => {
             window.tree.settle_frame();
             window.scheduler.abort(ticket);
-            release_unpublished(window);
             #[cfg(feature = "hud")]
             {
                 window.frame_started_at = None;
@@ -233,14 +206,15 @@ pub(crate) fn commit_frame(
             window.record_idle();
             return FrameOutcome::Idle;
         }
-        PublishDecision::Publish(plan) => plan,
+        PublishDecision::Publish(_) => {}
     };
     #[cfg(feature = "test-support")]
     let frame = window.frame_rect();
     let index = window.scheduler.commit(ticket);
     window.tree.settle_frame();
+    let sink = window.frame_sink();
     if let Some(mut renderer) = window.renderer.take() {
-        let stats = window.submit_gpu(&mut renderer, index, plan);
+        let stats = window.submit_gpu(&mut renderer, index, sink);
         window.renderer = Some(renderer);
         #[cfg(feature = "hud")]
         record_render_stats(window, stats);
@@ -249,19 +223,10 @@ pub(crate) fn commit_frame(
             let _ = stats;
         }
     }
-    window.pending_delta = None;
-    release_unpublished(window);
     #[cfg(feature = "test-support")]
     {
-        if window.renderer.is_none() {
-            window.stats.encoded_chunks = report.encoded_chunks;
-            window.stats.reused_segments = report.reused_segments;
-            window.stats.uploaded_bytes = report.uploaded_bytes;
-            window.stats.instances = report.instances;
-            window.stats.scroll_offset_frames = report.scroll_slots;
-        }
         let stats = std::mem::take(&mut window.stats);
-        let mut record = crate::test_support::record::capture(
+        let record = crate::test_support::record::capture(
             &window.tree,
             &window.resolver,
             report,
@@ -271,122 +236,102 @@ pub(crate) fn commit_frame(
             stats,
             window.tree.scanned_nodes(),
         );
-        record.skipped_by_budget = window.frame_budget_deferrals();
         window.record = Some(record);
     }
     FrameOutcome::Committed(index)
-}
-
-fn release_unpublished(window: &mut Window) {
-    window.pending_payload = None;
 }
 
 pub(crate) fn submit_gpu(
     window: &mut Window,
     renderer: &mut Renderer,
     index: FrameIndex,
-    plan: Plan,
+    sink: Option<std::sync::Arc<dyn crate::render::frame::FrameSink>>,
 ) -> Option<crate::render::RenderStats> {
     let surface = window.surface;
-    if let Plan::Partial(rects) = plan {
-        for rect in rects.as_slice() {
-            debug_assert!(
-                rect.x0 >= 0
-                    && rect.x0 <= rect.x1
-                    && rect.x1 <= surface.0 as i32
-                    && rect.y0 >= 0
-                    && rect.y0 <= rect.y1
-                    && rect.y1 <= surface.1 as i32,
-                "damage rect {rect:?} escapes the surface {surface:?}"
-            );
-        }
-    }
     #[cfg(target_os = "macos")]
     renderer.set_layer_scale(surface, window.scale.factor());
     window.timings.reset(index);
-    if let Some(sink) = renderer.frame_sink()
-        && window.compositor_ticket.is_none()
-    {
-        window.compositor_ticket = Some(CompositorTicket::new(window.id()));
-        crate::render::compositor_thread::compositor().register(window.id(), sink);
-        window.composer = None;
-        window.pending_payload = None;
-    }
-    if window.compositor_ticket.is_some() {
-        if let Some(mut delta) = window.pending_delta.take() {
-            perf_stage!(Compose, {
-                fill_header(&mut delta, window, index, plan, surface);
-                if crate::render::compositor_thread::compositor()
-                    .publish(delta)
-                    .is_err()
-                {
-                    window.request_repaint();
-                }
-            });
+    let Some(scene) = window.pending_scene.take() else {
+        window.request_full_repaint();
+        return None;
+    };
+    window.published_scene = Some(std::sync::Arc::clone(&scene));
+    let present_deadline = window
+        .take_frame_present_deadline()
+        .unwrap_or_else(Instant::now);
+    let request = FrameRequest::from_scene(
+        index,
+        scene,
+        present_deadline,
+        surface,
+        window.scale.factor(),
+        #[cfg(target_os = "linux")]
+        window.size(),
+        #[cfg(target_os = "linux")]
+        window.buffer_scale,
+    );
+    if let Some(sink) = sink {
+        if !sink.submit(request) {
+            window.request_full_repaint();
         }
         renderer.note_published_surface(surface);
-        window.pending_payload = None;
-        #[cfg(feature = "test-support")]
-        {
-            let counters = crate::render::compositor_thread::compositor().counters();
-            window.stats.compositor_inbox_latency = Some(counters.inbox_latency);
-            window.stats.encode_on_compositor = counters.encoded_on_compositor();
-            window.stats.encoded_chunks = counters.encoded_chunks;
-            window.stats.reused_segments = counters.reused_segments;
-            window.stats.scroll_offset_frames =
-                usize::from(counters.encoded_chunks == 0 && counters.frames > 0);
-        }
         return None;
     }
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     {
-        inline_submit(window, renderer, index, surface)
+        Some(perf_stage!(Submit, renderer.publish(request)))
     }
-    #[cfg(not(any(test, feature = "test-support", feature = "perf-probe")))]
+    #[cfg(not(any(test, feature = "test-support")))]
     {
-        let _ = window.pending_payload.take().map(|composed| composed.plan);
+        let _ = request;
         None
     }
 }
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-fn inline_submit(
-    window: &mut Window,
-    renderer: &mut Renderer,
-    index: FrameIndex,
-    surface: (u32, u32),
-) -> Option<crate::render::RenderStats> {
-    let composed = window.pending_payload.take()?;
-    #[cfg(feature = "test-support")]
-    {
-        window.stats.encoded_chunks = composed.stats.encoded_chunks;
-        window.stats.reused_segments = composed.stats.reused_segments;
-        window.stats.instances =
-            (composed.stats.drawn_instances + composed.stats.drawn_runs) as usize;
-        window.stats.scroll_offset_frames = composed.stats.scroll_slots;
-        window.stats.encode_on_compositor = false;
-        window.stats.compositor_inbox_latency = None;
+pub(crate) fn pump_scene_frame(window: &mut Window, now: Instant) {
+    const PUMP_INDEX_BASE: u32 = 0x8000_0000;
+    let scene = window
+        .published_scene
+        .clone()
+        .or_else(|| window.pending_scene.clone());
+    let Some(scene) = scene else {
+        return;
+    };
+    let active = scene.motion().is_some_and(|motion| !motion.is_empty());
+    if !active {
+        return;
     }
-    let payload = composed.payload;
-    #[cfg(feature = "test-support")]
+    let Some(sink) = window.frame_sink() else {
+        return;
+    };
+    let deadline = window.last_present_deadline;
+    if let Some(deadline) = deadline
+        && window.pump_deadline == Some(deadline)
     {
-        window.stats.uploaded_bytes = payload.uploaded_bytes();
+        return;
     }
-    Some(perf_stage!(
-        Submit,
-        renderer.publish(FrameRequest {
-            index,
-            payload,
-            plan: composed.plan,
-            surface,
-            scale: window.scale.factor(),
-            #[cfg(target_os = "linux")]
-            surface_local: window.size(),
-            #[cfg(target_os = "linux")]
-            buffer_scale: window.buffer_scale,
-            published_at: Instant::now(),
-        })
-    ))
+    let deadline = deadline.unwrap_or(now);
+    let index = if window.pump_index >= PUMP_INDEX_BASE {
+        window.pump_index.wrapping_add(1)
+    } else {
+        PUMP_INDEX_BASE
+    };
+    window.pump_index = index;
+    window.pump_deadline = Some(deadline);
+    let request = FrameRequest::from_scene(
+        FrameIndex::from_raw(index),
+        scene,
+        deadline,
+        window.surface,
+        window.scale.factor(),
+        #[cfg(target_os = "linux")]
+        window.size(),
+        #[cfg(target_os = "linux")]
+        window.buffer_scale,
+    );
+    if !sink.submit(request) {
+        window.request_full_repaint();
+    }
 }
 
 #[cfg(feature = "hud")]
@@ -394,25 +339,6 @@ fn record_render_stats(window: &mut Window, stats: Option<crate::render::RenderS
     if let Some(stats) = stats {
         window.render_stats = stats;
     }
-}
-
-fn fill_header(
-    delta: &mut crate::render::delta::SceneDelta,
-    window: &Window,
-    index: FrameIndex,
-    plan: Plan,
-    surface: (u32, u32),
-) {
-    delta.header.index = index;
-    delta.header.plan = plan;
-    delta.header.surface = surface;
-    delta.header.scale = window.scale;
-    #[cfg(target_os = "linux")]
-    {
-        delta.header.surface_local = window.size();
-        delta.header.buffer_scale = window.buffer_scale;
-    }
-    delta.header.published_at = Instant::now();
 }
 
 pub(crate) fn abort_frame(window: &mut Window, ticket: FrameTicket) {
@@ -479,7 +405,6 @@ pub(crate) fn compute_layout(window: &mut Window) -> Result<LayoutReport, Engine
         width: Some(window.options.size.width.value()),
         height: Some(window.options.size.height.value()),
     })?;
-    window.tree.mark_moved_a11y();
     Ok(report)
 }
 
@@ -518,7 +443,7 @@ mod tests {
         app::App,
         math::{LogicalRect, LogicalSize, px},
         node::builder::NodeBuilder,
-        window::{WindowId, WindowOptions},
+        window::{Window, WindowId, WindowOptions},
     };
 
     #[test]
@@ -545,8 +470,7 @@ mod tests {
             "headless 帧必须提交（没有渲染器时 `frame_reaches_gpu` 恒真）"
         );
         let view = app.window(window).expect("window");
-        assert!(view.pending_delta.is_none(), "帧末必须释放 SceneDelta");
-        assert!(view.pending_payload.is_none(), "帧末必须释放载荷");
+        assert!(view.pending_scene().is_some(), "提交帧必须发布不可变 Scene");
     }
 
     #[cfg(feature = "test-support")]
@@ -582,10 +506,10 @@ mod tests {
         }
         let _ = app.frame(window).expect("window").expect("full frame");
         let view = app.window(window).expect("window");
-        assert_eq!(
-            view.record().expect("record").stats.encoded_chunks,
-            3,
-            "首帧必须全量编码"
+        let first = view.record().expect("record").clone();
+        assert!(
+            first.frame.is_some() && first.stats.painted_chunks > 0,
+            "首帧必须整帧绘制全部内容"
         );
         let _ = app
             .window_mut(window)
@@ -597,10 +521,10 @@ mod tests {
             .expect("window")
             .expect("incremental frame");
         let view = app.window(window).expect("window");
-        assert_eq!(
-            view.record().expect("record").stats.encoded_chunks,
-            1,
-            "前置条件：稳态帧是增量（只重编码 1 条 chunk）"
+        let incremental = view.record().expect("record").clone();
+        assert!(
+            !incremental.damage_full && !incremental.damage.is_empty(),
+            "前置条件：稳态帧是增量（只损伤被标脏的一条 chunk）"
         );
         let view = app.window_mut(window).expect("window");
         assert!(
@@ -619,10 +543,6 @@ mod tests {
             record.damage_full,
             "重建后的第一帧必须是 Plan::Full（持久目标也是新的）"
         );
-        assert_eq!(
-            record.stats.encoded_chunks, 3,
-            "重建后的第一帧必须重编码全部 chunk（只发变化 chunk ⇒ 镜像里其余段是 0）"
-        );
         let _ = app
             .window_mut(window)
             .expect("window")
@@ -633,10 +553,10 @@ mod tests {
             .expect("window")
             .expect("incremental frame");
         let view = app.window(window).expect("window");
-        assert_eq!(
-            view.record().expect("record").stats.encoded_chunks,
-            1,
-            "整帧重发只发生一次，之后回到增量"
+        let next = view.record().expect("record").clone();
+        assert!(
+            !next.damage_full && !next.damage.is_empty(),
+            "整帧重发只发生一次，之后恢复为局部 damage 的增量帧"
         );
     }
 
@@ -678,5 +598,251 @@ mod tests {
         );
         let metrics = view.debug_hud_metrics();
         assert_eq!((metrics.draw_calls, metrics.instances), (3, 4));
+    }
+
+    #[cfg(all(windows, feature = "test-support"))]
+    mod paint_plan_tests {
+        use std::sync::{Arc, Mutex, PoisonError};
+
+        use crate::{
+            math::{LogicalRect, px},
+            node::builder::NodeBuilder,
+            paint::{color::Color, style::PaintSpec},
+            render::{
+                compositor::{DamageRects, Plan},
+                frame::{FrameRequest, FrameSink},
+            },
+            test_support::app::TestApp,
+        };
+
+        #[derive(Default)]
+        struct PlanSink {
+            plans: Mutex<Vec<Plan>>,
+        }
+
+        impl PlanSink {
+            fn plans(&self) -> Vec<Plan> {
+                self.plans
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            }
+        }
+
+        impl FrameSink for PlanSink {
+            fn submit(&self, request: FrameRequest) -> bool {
+                let expanded = request
+                    .expand(std::time::Instant::now())
+                    .expect("plan frame must expand");
+                self.plans
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(expanded.plan);
+                true
+            }
+        }
+
+        fn covers(rects: &DamageRects, target: crate::math::DeviceRect) -> bool {
+            rects.as_slice().iter().any(|rect| {
+                rect.x0 <= target.x0
+                    && rect.y0 <= target.y0
+                    && rect.x1 >= target.x1
+                    && rect.y1 >= target.y1
+            })
+        }
+
+        #[test]
+        fn a_paint_frame_submits_its_paint_damage_plan() {
+            let _guard = crate::render::windows::device::gpu_test_lock();
+            let mut app = TestApp::new();
+            let window = app.window_id();
+            app.app_mut()
+                .window_mut(window)
+                .expect("window")
+                .enable_offscreen_renderer()
+                .expect("offscreen renderer");
+            let sink = Arc::new(PlanSink::default());
+            app.app_mut()
+                .window_mut(window)
+                .expect("window")
+                .attach_frame_sink(sink.clone());
+            let root = app.app().window(window).expect("window").tree().root();
+            let node = NodeBuilder::boxed()
+                .layout_override(LogicalRect::new(px(10.0), px(10.0), px(40.0), px(30.0)))
+                .paint(PaintSpec {
+                    background: Color::WHITE,
+                    ..PaintSpec::default()
+                })
+                .build(
+                    app.app_mut().window_mut(window).expect("window").tree_mut(),
+                    root,
+                )
+                .expect("node");
+            let first = app.drain().expect("first frame").clone();
+            assert!(first.rendered, "首帧必须提交");
+            let first_plan = *sink.plans().last().expect("首帧必须提交到 sink");
+            assert!(
+                !matches!(first_plan, Plan::Idle),
+                "首帧不得以 Idle plan 提交：{first_plan:?}"
+            );
+
+            assert!(
+                app.app_mut()
+                    .request_node_repaint(window, node)
+                    .expect("node exists"),
+                "可见节点必须接受重绘请求"
+            );
+            let second = app.drain().expect("paint frame").clone();
+            assert!(second.rendered, "普通 paint 帧必须提交");
+            let plans = sink.plans();
+            let plan = *plans.last().expect("paint frame was submitted");
+            let Plan::Partial(rects) = plan else {
+                panic!("普通 paint 帧的提交 plan 必须是局部 damage，而不是 Idle：{plan:?}");
+            };
+            assert!(
+                !second.damage.is_empty(),
+                "普通 paint 帧必须有 paint damage"
+            );
+            for rect in &second.damage {
+                assert!(
+                    covers(&rects, *rect),
+                    "提交 plan 必须覆盖本帧 paint damage {rect:?}：{rects:?}"
+                );
+            }
+
+            app.invalidate_all_chunks();
+            let third = app.drain().expect("full frame").clone();
+            assert!(third.rendered, "force_full 帧必须提交");
+            assert!(third.damage_full, "force_full 帧必须报告整帧 damage");
+            assert_eq!(
+                sink.plans().last().copied(),
+                Some(Plan::Full),
+                "force_full 帧必须是 Full"
+            );
+        }
+    }
+    #[derive(Default)]
+    struct PumpSink {
+        calls: std::sync::Mutex<Vec<(u32, Option<std::time::Instant>)>>,
+    }
+
+    impl PumpSink {
+        fn calls(&self) -> Vec<(u32, Option<std::time::Instant>)> {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl crate::render::frame::FrameSink for PumpSink {
+        fn submit(&self, request: crate::render::frame::FrameRequest) -> bool {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((request.index.get(), request.present_deadline));
+            true
+        }
+    }
+
+    fn motion_scene() -> crate::paint::scene::Scene {
+        let chunks = crate::paint::scene::ChunkStore::empty();
+        let geometry = crate::paint::geometry_store::GeometryStore::new();
+        let start = std::time::Instant::now();
+        let table =
+            crate::render::motion::MotionTable::new(vec![crate::render::motion::MotionTrack {
+                binding: crate::render::motion::MotionBinding::Translate { slot: 0 },
+                value: crate::render::motion::MotionValue::DevicePair {
+                    from: [0.0, 0.0],
+                    to: [10.0, 10.0],
+                },
+                start,
+                curve: crate::interaction::MotionCurve::Tween {
+                    duration: std::time::Duration::from_millis(100),
+                    easing: crate::interaction::Easing::Linear,
+                },
+            }]);
+        crate::paint::scene::SceneBuilder {
+            chunks: &chunks,
+            geometry: &geometry,
+            scroll: &[],
+            previous: None,
+            palette: None,
+            layers: None,
+            motion: Some(std::sync::Arc::new(table)),
+            scroll_changed: false,
+            thumbs: None,
+            damage: crate::paint::scene::DamagePlan::from_summary(true, &[]),
+            image_layers: 0,
+            content_changed: true,
+            meta: crate::paint::scene::SceneMeta {
+                window: WindowId::for_test(1),
+                index: crate::window::FrameIndex::from_raw(1),
+                surface: (64, 64),
+                scale: crate::math::DevicePixelRatio::ONE,
+                published_at: std::time::Instant::now(),
+            },
+        }
+        .build()
+    }
+
+    #[test]
+    fn the_scene_pump_submits_once_per_begin_frame_with_increasing_reserved_indices() {
+        let mut window = Window::new(WindowId::for_test(9), WindowOptions::default());
+        let sink = std::sync::Arc::new(PumpSink::default());
+        window.attach_frame_sink(sink.clone());
+        window.published_scene = Some(std::sync::Arc::new(motion_scene()));
+        let first = std::time::Instant::now();
+        let second = first + std::time::Duration::from_millis(16);
+        window.set_frame_present_deadline(first);
+        super::pump_scene_frame(&mut window, first);
+        super::pump_scene_frame(&mut window, first);
+        assert_eq!(sink.calls().len(), 1, "同一 BeginFrame 只允许 pump 一帧");
+        window.set_frame_present_deadline(second);
+        super::pump_scene_frame(&mut window, second);
+        let calls = sink.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[0].0 > 0x7FFF_FFFF,
+            "pump 索引必须避开 commit 索引空间"
+        );
+        assert!(calls[1].0 > calls[0].0);
+        assert_eq!(calls[0].1, Some(first));
+        assert_eq!(calls[1].1, Some(second));
+    }
+
+    #[test]
+    fn the_scene_pump_skips_scenes_without_motion_or_slides() {
+        let mut window = Window::new(WindowId::for_test(10), WindowOptions::default());
+        let sink = std::sync::Arc::new(PumpSink::default());
+        window.attach_frame_sink(sink.clone());
+        let chunks = crate::paint::scene::ChunkStore::empty();
+        let geometry = crate::paint::geometry_store::GeometryStore::new();
+        let scene = crate::paint::scene::SceneBuilder {
+            chunks: &chunks,
+            geometry: &geometry,
+            scroll: &[],
+            previous: None,
+            palette: None,
+            layers: None,
+            motion: None,
+            scroll_changed: false,
+            thumbs: None,
+            damage: crate::paint::scene::DamagePlan::from_summary(true, &[]),
+            image_layers: 0,
+            content_changed: true,
+            meta: crate::paint::scene::SceneMeta {
+                window: WindowId::for_test(1),
+                index: crate::window::FrameIndex::from_raw(1),
+                surface: (64, 64),
+                scale: crate::math::DevicePixelRatio::ONE,
+                published_at: std::time::Instant::now(),
+            },
+        }
+        .build();
+        window.published_scene = Some(std::sync::Arc::new(scene));
+        window.set_frame_present_deadline(std::time::Instant::now());
+        super::pump_scene_frame(&mut window, std::time::Instant::now());
+        assert_eq!(sink.calls().len(), 0);
     }
 }

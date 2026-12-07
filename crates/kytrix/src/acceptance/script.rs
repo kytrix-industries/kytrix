@@ -674,7 +674,14 @@ impl Script {
             return;
         }
         self.requested_at = Some(self.last_index);
-        let _ = app.request_repaint(self.window);
+        let Some(window) = app.window(self.window) else {
+            return;
+        };
+        let size = window.size();
+        let _ = app.request_repaint(
+            self.window,
+            LogicalRect::new(px(0.0), px(0.0), size.width, size.height),
+        );
     }
 
     fn stop(&mut self, name: &'static str, detail: SmolStr) {

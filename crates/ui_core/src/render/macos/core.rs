@@ -10,9 +10,8 @@ use std::{
 use ahash::RandomState;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
-    MTLComputePipelineState, MTLDevice, MTLPixelFormat, MTLRenderPipelineState,
-    MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
-    MTLSamplerState,
+    MTLDevice, MTLPixelFormat, MTLRenderPipelineState, MTLSamplerAddressMode, MTLSamplerDescriptor,
+    MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState,
 };
 use smol_str::SmolStr;
 
@@ -20,9 +19,7 @@ use crate::{
     error::EngineError,
     render::macos::{
         device::{D8_REQUIRED, GpuCaps, init_error},
-        pipeline::{
-            BlendMode, PipelineKey, PipelineSet, ShaderSet, build_motion_pipeline, build_pipeline,
-        },
+        pipeline::{BlendMode, PipelineKey, PipelineSet, ShaderSet, build_pipeline},
     },
 };
 
@@ -121,7 +118,6 @@ pub(crate) struct GpuCore {
     shaders: OnceLock<ShaderSet>,
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     pipelines: Mutex<PipelineCache>,
-    motion_kernel: OnceLock<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
     persist_bytes: AtomicU64,
 }
 
@@ -157,7 +153,6 @@ impl GpuCore {
             shaders: OnceLock::new(),
             sampler,
             pipelines: Mutex::new(PipelineCache::new()),
-            motion_kernel: OnceLock::new(),
             persist_bytes: AtomicU64::new(0),
         })
     }
@@ -201,22 +196,6 @@ impl GpuCore {
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, EngineError> {
         let shaders = self.shaders()?;
         build_pipeline(self.device(), shaders, key)
-    }
-
-    pub(crate) fn motion_kernel(
-        &self,
-    ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, EngineError> {
-        if let Some(kernel) = self.motion_kernel.get() {
-            return Ok(kernel.clone());
-        }
-        let shaders = self.shaders()?;
-        let built = build_motion_pipeline(self.device(), shaders)?;
-        let _ = self.motion_kernel.set(built);
-        Ok(self
-            .motion_kernel
-            .get()
-            .expect("the motion compute pipeline was set above")
-            .clone())
     }
 
     fn shaders(&self) -> Result<&ShaderSet, EngineError> {
@@ -320,7 +299,7 @@ struct PipelineCache {
 impl PipelineCache {
     fn new() -> Self {
         Self {
-            entries: HashMap::with_capacity_and_hasher(5, RandomState::new()),
+            entries: HashMap::with_capacity_and_hasher(7, RandomState::new()),
         }
     }
 }
@@ -501,10 +480,7 @@ mod tests {
 
     #[test]
     fn the_pipeline_cache_builds_each_key_once() {
-        use crate::{
-            paint::{atlas::AtlasKind, geometry::GeometryPipeline},
-            render::batch::QuadPath,
-        };
+        use crate::paint::{atlas::AtlasKind, geometry::GeometryPipeline};
 
         let core = GpuCore::shared().expect("metal device");
         let format = MTLPixelFormat::BGRA8Unorm_sRGB;
@@ -513,10 +489,10 @@ mod tests {
             .expect("pipeline set");
         let cached = cached_pipelines(&core);
         assert_eq!(
-            cached, 12,
-            "一套 PSO 是 12 条（uber / solid / rounded / shadow / quad_clip / clip_interp / run / run_interp / layer / ui / image / glyph）"
+            cached, 7,
+            "一套 PSO 是 7 条（quad / run / clear / layer / ui / image / glyph）"
         );
-        assert!(first.distinct_states(), "12 条 PSO 不能是同一个对象");
+        assert!(first.distinct_states(), "7 条 PSO 不能是同一个对象");
         let second = core
             .pipeline_set(format, BlendMode::Premultiplied)
             .expect("pipeline set");
@@ -526,22 +502,17 @@ mod tests {
             "第二次请求不能新增缓存条目"
         );
         assert!(std::ptr::eq(first.quad(), second.quad()), "quad 命中缓存");
-        for path in [
-            QuadPath::Solid,
-            QuadPath::Rounded,
-            QuadPath::Shadow,
-            QuadPath::ClipInterp,
-            QuadPath::QuadClip,
-            QuadPath::Uber,
-        ] {
-            assert!(
-                std::ptr::eq(first.quad_path(path), second.quad_path(path)),
-                "{path:?} 命中缓存"
-            );
-        }
         assert!(
-            std::ptr::eq(first.quad_run_interp(), second.quad_run_interp()),
-            "run 插值器命中缓存"
+            std::ptr::eq(first.clear(), second.clear()),
+            "clear 命中缓存"
+        );
+        assert!(
+            std::ptr::eq(first.quad_run(), second.quad_run()),
+            "run 命中缓存"
+        );
+        assert!(
+            std::ptr::eq(first.layer(), second.layer()),
+            "layer 命中缓存"
         );
         for pipeline in [
             GeometryPipeline::Ui,

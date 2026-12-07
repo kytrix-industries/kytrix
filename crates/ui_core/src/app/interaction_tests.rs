@@ -18,7 +18,7 @@ use crate::{
         scroll::{ScrollSession, SessionKind},
     },
     math::{DeviceRect, LogicalPoint, LogicalRect, LogicalSize, dp, px},
-    node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId, signal::Derived},
+    node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId},
     paint::{
         color::{Color, ColorResolver},
         primitive::Primitive,
@@ -26,7 +26,7 @@ use crate::{
         style_builder::StyleBuilder,
     },
     popup::{
-        Alignment, Anchor, DismissPolicy, FocusPolicy, InitialFocus, PlacementSpec, PopupAnimation,
+        Alignment, Anchor, FocusPolicy, InitialFocus, PlacementSpec, PopupAnimation, PopupClose,
         PopupId, PopupSpec, PopupTier, RestoreFocus, ScrimSpec, Side,
     },
     window::{FrameOutcome, WindowId, WindowOptions},
@@ -279,7 +279,14 @@ fn app_registered_geometry_reaches_the_encoder() {
         .expect("mount geometry");
     frame(&mut app, window);
 
-    let draws = app.window(window).expect("window").encoded_geometry();
+    let scene = app
+        .window(window)
+        .and_then(|window| window.pending_scene())
+        .cloned()
+        .expect("提交 Scene");
+    let now = std::time::Instant::now();
+    let expanded = crate::render::compose::expand_at(&scene, now, now).expect("expand");
+    let draws = expanded.payload.geometry();
     let draw = draws.first().expect("必须编码出一条几何绘制");
     assert_eq!(
         draw.snapshot.vertex_len() as usize,
@@ -314,12 +321,14 @@ fn click_dispatches_the_action_and_marks_only_the_target() {
     let (_rt, mut app, window) = setup();
     let calls = Rc::new(Cell::new(0_u32));
     let seen = calls.clone();
-    app.on_action(Action::custom("hit"), move |_ctx| seen.set(seen.get() + 1));
     let root = root_of(&app, window);
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(10.0), px(10.0), px(80.0), px(40.0)))
         .paint(background())
         .on_click(Action::custom("hit"))
+        .on_action_handler(Action::custom("hit"), move |_ctx| {
+            seen.set(seen.get() + 1);
+        })
         .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
@@ -381,14 +390,14 @@ fn enter_activates_the_focused_node() {
     let seen = calls.clone();
     let source = Rc::new(Cell::new(None::<ActionSource>));
     let seen_source = source.clone();
-    app.on_action(Action::custom("activate"), move |ctx| {
+    app.register_window_action(window, Action::custom("activate"), move |ctx| {
         seen.set(seen.get() + 1);
         seen_source.set(Some(ctx.source()));
     });
     let root = root_of(&app, window);
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(50.0), px(50.0)))
-        .on_action(Action::custom("activate"))
+        .on_click(Action::custom("activate"))
         .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
@@ -428,7 +437,7 @@ fn key_binding_reports_the_key_source() {
     let (_rt, mut app, window) = setup();
     let source = Rc::new(Cell::new(false));
     let seen = source.clone();
-    app.on_action(Action::custom("save"), move |ctx| {
+    app.register_window_action(window, Action::custom("save"), move |ctx| {
         seen.set(matches!(ctx.source(), ActionSource::Key));
     });
     app.bind_key(KeyBinding {
@@ -551,7 +560,7 @@ fn focus_ring_marks_paint() {
     let tree = app.window(window).expect("window").tree();
     let dirty = tree.get(node).expect("node").dirty();
     assert!(dirty.contains(DirtyFlags::PAINT), "有 ring ⇒ PAINT");
-    assert!(!dirty.contains(DirtyFlags::REUSABLE));
+    assert!(!tree.paint_cache(node));
 }
 
 #[test]
@@ -582,8 +591,11 @@ fn focus_ring_only_change_repaints_without_relayout() {
     {
         let tree = app.window(window).expect("window").tree();
         let dirty = tree.get(node).expect("node").dirty();
-        assert!(dirty.contains(DirtyFlags::BIND), "环来自 bind ⇒ BIND");
-        assert!(dirty.contains(DirtyFlags::PAINT), "环变化必须重画");
+        assert!(dirty.intersects(DirtyFlags::BIND), "环来自 bind ⇒ BIND");
+        assert!(
+            !dirty.contains(DirtyFlags::PAINT),
+            "写阶段只登记 BIND，比较结果前不得标 PAINT"
+        );
         assert!(
             !dirty.contains(DirtyFlags::LAYOUT),
             "环不参与布局 ⇒ 不得标 LAYOUT"
@@ -822,10 +834,6 @@ fn a_one_pixel_scroll_frame_rebuilds_nothing_and_damages_only_the_viewport() {
         .expect("window")
         .record()
         .expect("滚动帧必须提交并留下记录");
-    assert_eq!(
-        record.stats.encoded_chunks, 0,
-        "滚动帧不得重编码任何 chunk（偏移在绘制期由 GPU 加上）"
-    );
     assert!(
         record.dirty_nodes.is_empty(),
         "滚动帧不得重建任何 chunk（实际重建 {})",
@@ -837,6 +845,10 @@ fn a_one_pixel_scroll_frame_rebuilds_nothing_and_damages_only_the_viewport() {
         record.paint_log.chunks.len()
     );
     assert!(!record.damage_full, "滚动只脏视口，不该退化成整帧");
+    assert_eq!(
+        record.stats.painted_chunks, 0,
+        "纯滚动帧不得发射/重烘焙任何 chunk（0 几何/图集上传）"
+    );
     let padded = crate::math::DeviceRect::new(
         viewport.x0 - 1,
         viewport.y0 - 1,
@@ -1065,296 +1077,6 @@ fn a_virtual_list_inside_a_page_scroll_stays_visible_after_scrolling_the_page() 
 
 #[cfg(all(windows, feature = "test-support"))]
 #[test]
-fn an_idle_frame_does_not_advance_the_inline_composer() {
-    let (_rt, mut app, window, container, _child) = scrollable_app();
-    app.window_mut(window)
-        .expect("window")
-        .enable_offscreen_renderer()
-        .expect("offscreen renderer");
-    let third = mount_override(
-        &mut app,
-        window,
-        container,
-        LogicalRect::new(px(0.0), px(900.0), px(200.0), px(100.0)),
-    );
-    let handle = app.scroll_handle(window, container).expect("scroll handle");
-    app.set_scroll_content(&handle, LogicalSize::new(px(200.0), px(1100.0)))
-        .expect("content");
-    frame(&mut app, window);
-
-    let patch = StylePatch {
-        background: Some(Color::BLACK),
-        ..StylePatch::default()
-    };
-    assert!(
-        app.window_mut(window)
-            .expect("window")
-            .tree_mut()
-            .set_style_patch(third, patch)
-    );
-    assert!(
-        app.window_mut(window)
-            .expect("window")
-            .tree_mut()
-            .mark_paint(third)
-    );
-    let idle = app
-        .window_mut(window)
-        .expect("window")
-        .paint_frame(
-            &crate::paint::geometry_store::GeometryStore::new(),
-            None,
-            None,
-        )
-        .expect("idle paint");
-    assert_eq!(
-        (idle.damage.rects, idle.damage.full),
-        (0, false),
-        "前置条件：视口外改色必须没有像素 damage（chunk 可以重建，但不会提交）"
-    );
-    assert!(
-        !app.window(window).expect("window").has_pending_payload(),
-        "Idle 帧不能提前合成出已被丢弃的 inline payload"
-    );
-    assert!(
-        app.window(window)
-            .expect("window")
-            .pending_delta()
-            .is_some(),
-        "Idle 帧仍必须保留 SceneDelta"
-    );
-
-    app.scroll_to(&handle, LogicalPoint::new(px(0.0), px(900.0)))
-        .expect("scroll");
-    let scroll = app
-        .window_mut(window)
-        .expect("window")
-        .paint_frame(
-            &crate::paint::geometry_store::GeometryStore::new(),
-            None,
-            None,
-        )
-        .expect("scroll paint");
-    assert!(
-        scroll.uploaded_bytes > 0,
-        "滚动提交帧必须重新编码出 chunk 实例字节，不能沿用 Idle 帧提前推进的编码器状态"
-    );
-    assert!(
-        app.window(window).expect("window").has_pending_payload(),
-        "滚动帧必须产出可发布的 inline payload"
-    );
-}
-
-#[cfg(all(windows, feature = "test-support"))]
-#[test]
-fn consecutive_idle_frames_accumulate_their_scene_deltas() {
-    let (_rt, mut app, window, container, _child) = scrollable_app();
-    app.window_mut(window)
-        .expect("window")
-        .enable_offscreen_renderer()
-        .expect("offscreen renderer");
-    let third = mount_override(
-        &mut app,
-        window,
-        container,
-        LogicalRect::new(px(0.0), px(900.0), px(200.0), px(100.0)),
-    );
-    let fourth = mount_override(
-        &mut app,
-        window,
-        container,
-        LogicalRect::new(px(0.0), px(1000.0), px(200.0), px(100.0)),
-    );
-    let handle = app.scroll_handle(window, container).expect("scroll handle");
-    app.set_scroll_content(&handle, LogicalSize::new(px(200.0), px(1100.0)))
-        .expect("content");
-    frame(&mut app, window);
-    app.window_mut(window).expect("window").detach_composer();
-
-    let mut chunks = Vec::new();
-    for node in [third, fourth] {
-        let patch = StylePatch {
-            background: Some(Color::BLACK),
-            ..StylePatch::default()
-        };
-        assert!(
-            app.window_mut(window)
-                .expect("window")
-                .tree_mut()
-                .set_style_patch(node, patch)
-        );
-        assert!(
-            app.window_mut(window)
-                .expect("window")
-                .tree_mut()
-                .mark_paint(node)
-        );
-        let report = app
-            .window_mut(window)
-            .expect("window")
-            .paint_frame(
-                &crate::paint::geometry_store::GeometryStore::new(),
-                None,
-                None,
-            )
-            .expect("idle paint");
-        assert_eq!(
-            (report.damage.rects, report.damage.full),
-            (0, false),
-            "视口外改色必须没有像素 damage"
-        );
-        chunks.push(
-            app.window(window)
-                .expect("window")
-                .tree()
-                .chunk_of(node)
-                .expect("chunk"),
-        );
-    }
-
-    let pending = app
-        .window(window)
-        .expect("window")
-        .pending_delta()
-        .expect("连续 Idle 帧必须保留 delta");
-    for chunk in &chunks {
-        assert!(
-            pending.chunks.iter().any(|delta| delta.chunk == *chunk),
-            "连续 Idle 帧的 delta 必须累积，不能只保留最后一帧"
-        );
-    }
-    assert_eq!(
-        pending
-            .chunks
-            .iter()
-            .filter(|delta| delta.chunk == chunks[0])
-            .count(),
-        1,
-        "同一 chunk 只能出现一次"
-    );
-
-    app.scroll_to(&handle, LogicalPoint::new(px(0.0), px(900.0)))
-        .expect("scroll");
-    let report = app
-        .window_mut(window)
-        .expect("window")
-        .paint_frame(
-            &crate::paint::geometry_store::GeometryStore::new(),
-            None,
-            None,
-        )
-        .expect("scroll paint");
-    assert!(report.damage.rects > 0, "滚动帧必须产出 damage");
-    let pending = app
-        .window(window)
-        .expect("window")
-        .pending_delta()
-        .expect("滚动帧 delta");
-    for chunk in &chunks {
-        assert!(
-            pending.chunks.iter().any(|delta| delta.chunk == *chunk),
-            "提交帧必须带上前几帧保留的全部 chunk"
-        );
-    }
-}
-
-#[cfg(all(windows, feature = "test-support"))]
-#[test]
-fn a_removed_chunk_survives_an_idle_frame_and_reaches_the_next_commit() {
-    let (_rt, mut app, window, container, _child) = scrollable_app();
-    app.window_mut(window)
-        .expect("window")
-        .enable_offscreen_renderer()
-        .expect("offscreen renderer");
-    let third = mount_override(
-        &mut app,
-        window,
-        container,
-        LogicalRect::new(px(0.0), px(900.0), px(200.0), px(100.0)),
-    );
-    let handle = app.scroll_handle(window, container).expect("scroll handle");
-    app.set_scroll_content(&handle, LogicalSize::new(px(200.0), px(1100.0)))
-        .expect("content");
-    frame(&mut app, window);
-    app.window_mut(window).expect("window").detach_composer();
-
-    let patch = StylePatch {
-        background: Some(Color::BLACK),
-        ..StylePatch::default()
-    };
-    assert!(
-        app.window_mut(window)
-            .expect("window")
-            .tree_mut()
-            .set_style_patch(third, patch)
-    );
-    assert!(
-        app.window_mut(window)
-            .expect("window")
-            .tree_mut()
-            .mark_paint(third)
-    );
-    let idle = app
-        .window_mut(window)
-        .expect("window")
-        .paint_frame(
-            &crate::paint::geometry_store::GeometryStore::new(),
-            None,
-            None,
-        )
-        .expect("idle paint");
-    assert_eq!((idle.damage.rects, idle.damage.full), (0, false));
-    let chunk = app
-        .window(window)
-        .expect("window")
-        .tree()
-        .chunk_of(third)
-        .expect("third chunk");
-    assert!(
-        app.window(window)
-            .expect("window")
-            .pending_delta()
-            .expect("idle delta")
-            .chunks
-            .iter()
-            .any(|delta| delta.chunk == chunk),
-        "前置条件：Idle 帧保留了这个 chunk 的新图元"
-    );
-
-    app.window_mut(window)
-        .expect("window")
-        .tree_mut()
-        .remove(third)
-        .expect("remove");
-    let _ = app
-        .window_mut(window)
-        .expect("window")
-        .paint_frame(
-            &crate::paint::geometry_store::GeometryStore::new(),
-            None,
-            None,
-        )
-        .expect("removal paint");
-    let pending = app
-        .window(window)
-        .expect("window")
-        .pending_delta()
-        .expect("removal delta");
-    assert!(
-        pending.removed.contains(&chunk),
-        "被移除的 chunk 必须留在 delta 的 removed 里，等下一次提交"
-    );
-    assert!(
-        !pending
-            .chunks
-            .iter()
-            .any(|delta| delta.chunk.slot() == chunk.slot()),
-        "同槽的旧代际 chunk 不得与 removed 同时存在（否则会复活）"
-    );
-}
-
-#[cfg(all(windows, feature = "test-support"))]
-#[test]
 fn an_a11y_only_frame_still_runs_after_a_retained_delta() {
     let (_rt, mut app, window, container, _child) = scrollable_app();
     app.window_mut(window)
@@ -1386,7 +1108,6 @@ fn an_a11y_only_frame_still_runs_after_a_retained_delta() {
         .expect("content");
     frame(&mut app, window);
     let _ = app.a11y_take(window);
-    app.window_mut(window).expect("window").detach_composer();
 
     let patch = StylePatch {
         background: Some(Color::BLACK),
@@ -1415,14 +1136,6 @@ fn an_a11y_only_frame_still_runs_after_a_retained_delta() {
         .expect("idle paint");
     assert_eq!((idle.damage.rects, idle.damage.full), (0, false));
     assert!(
-        app.window(window)
-            .expect("window")
-            .pending_delta()
-            .is_some(),
-        "前置条件：Idle 帧必须保留 delta"
-    );
-
-    assert!(
         app.write(&label_signal, smol_str::SmolStr::new_static("新的")),
         "写 a11y 绑定必须失效"
     );
@@ -1445,91 +1158,6 @@ fn an_a11y_only_frame_still_runs_after_a_retained_delta() {
     assert_eq!(
         snapshot.node_for(label).expect("label 节点").label_text(),
         Some("新的")
-    );
-}
-
-#[cfg(all(windows, feature = "test-support"))]
-#[test]
-fn an_idle_frame_keeps_its_scene_delta_for_the_next_scroll_frame() {
-    let (_rt, mut app, window, container, _child) = scrollable_app();
-    app.window_mut(window)
-        .expect("window")
-        .enable_offscreen_renderer()
-        .expect("offscreen renderer");
-    let third = mount_override(
-        &mut app,
-        window,
-        container,
-        LogicalRect::new(px(0.0), px(900.0), px(200.0), px(100.0)),
-    );
-    let handle = app.scroll_handle(window, container).expect("scroll handle");
-    app.set_scroll_content(&handle, LogicalSize::new(px(200.0), px(1100.0)))
-        .expect("content");
-    frame(&mut app, window);
-    app.window_mut(window).expect("window").detach_composer();
-
-    let patch = StylePatch {
-        background: Some(Color::BLACK),
-        ..StylePatch::default()
-    };
-    assert!(
-        app.window_mut(window)
-            .expect("window")
-            .tree_mut()
-            .set_style_patch(third, patch)
-    );
-    assert!(
-        app.window_mut(window)
-            .expect("window")
-            .tree_mut()
-            .mark_paint(third)
-    );
-    let outcome = frame(&mut app, window);
-    assert_eq!(
-        outcome,
-        FrameOutcome::Idle,
-        "视口外节点的 damage 被裁空必须退回 Idle"
-    );
-    let chunk = app
-        .window(window)
-        .expect("window")
-        .tree()
-        .chunk_of(third)
-        .expect("third row chunk");
-    let pending = app
-        .window(window)
-        .expect("window")
-        .pending_delta()
-        .expect("Idle 帧必须保留已构建的 SceneDelta");
-    assert!(
-        pending.chunks.iter().any(|delta| delta.chunk == chunk),
-        "保留的 delta 必须包含第三行的新图元"
-    );
-
-    app.scroll_to(&handle, LogicalPoint::new(px(0.0), px(900.0)))
-        .expect("scroll");
-    let report = app
-        .window_mut(window)
-        .expect("window")
-        .paint_frame(
-            &crate::paint::geometry_store::GeometryStore::new(),
-            None,
-            None,
-        )
-        .expect("scroll paint");
-    assert!(report.damage.rects > 0, "滚动帧必须产出视口 damage");
-    let pending = app
-        .window(window)
-        .expect("window")
-        .pending_delta()
-        .expect("滚动帧必须产出待发布 delta");
-    assert!(
-        pending.chunks.iter().any(|delta| delta.chunk == chunk),
-        "滚动帧的 delta 必须合并 Idle 帧保留的第三行 chunk"
-    );
-    assert!(
-        !pending.scroll.is_empty(),
-        "滚动帧的 delta 必须带上滚动偏移"
     );
 }
 
@@ -1960,10 +1588,7 @@ fn dismiss_action_closes_the_topmost_popup_including_explicit() {
     let (_rt, mut app, window) = setup();
     frame(&mut app, window);
     let mut spec = at_point(0.0, 0.0);
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Manual;
     let id = open_box(&mut app, window, spec, (20.0, 20.0));
     let root = root_of(&app, window);
 
@@ -1981,7 +1606,7 @@ fn drag_streams_deltas_and_suppresses_the_click() {
     let (_rt, mut app, window) = setup();
     let phases = Rc::new(Cell::new(Vec::<DragPhase>::new()));
     let seen = phases.clone();
-    app.on_action(Action::custom("split"), move |ctx| {
+    app.register_window_action(window, Action::custom("split"), move |ctx| {
         if let ActionSource::Drag { phase, .. } = ctx.source() {
             let mut list = seen.take();
             list.push(phase);
@@ -2309,13 +1934,13 @@ fn key_modifiers_reach_the_handler() {
     let (_rt, mut app, window) = setup();
     let seen = Rc::new(Cell::new(Modifiers::empty()));
     let slot = seen.clone();
-    app.on_action(Action::custom("activate"), move |ctx| {
+    app.register_window_action(window, Action::custom("activate"), move |ctx| {
         slot.set(ctx.modifiers());
     });
     let root = root_of(&app, window);
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
-        .on_action(Action::custom("activate"))
+        .on_click(Action::custom("activate"))
         .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
@@ -2451,7 +2076,7 @@ fn pointer_cancel_ends_the_drag_without_committing_a_click() {
         .on_drag(Action::custom("split"))
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
-    app.on_action(Action::custom("split"), move |ctx| {
+    app.register_window_action(window, Action::custom("split"), move |ctx| {
         if let ActionSource::Drag { phase, .. } = ctx.source() {
             seen.borrow_mut().push(phase);
         }
@@ -2498,7 +2123,7 @@ fn second_pointer_down_during_drag_is_ignored() {
         .on_drag(Action::custom("split"))
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
-    app.on_action(Action::custom("split"), |_ctx| {});
+    app.register_window_action(window, Action::custom("split"), |_ctx| {});
     frame(&mut app, window);
 
     app.dispatch_input(
@@ -2532,7 +2157,9 @@ fn moving_past_the_drag_threshold_suppresses_the_click() {
     let (_rt, mut app, window) = setup();
     let clicks = Rc::new(Cell::new(0_u32));
     let seen = clicks.clone();
-    app.on_action(Action::custom("hit"), move |_ctx| seen.set(seen.get() + 1));
+    app.register_window_action(window, Action::custom("hit"), move |_ctx| {
+        seen.set(seen.get() + 1)
+    });
     let root = root_of(&app, window);
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(10.0), px(10.0), px(100.0), px(100.0)))
@@ -2604,7 +2231,7 @@ fn ime_enabled_is_per_window_and_cleared_with_the_window() {
     app.set_ime_enabled(other, false);
     assert!(app.close_window(other));
     assert!(
-        !app.ime_disabled.contains(&other),
+        !app.input_state.ime_disabled.contains(&other),
         "关窗必须清掉 IME 旁表，否则 create/close 循环无界增长"
     );
     let third = app.create_window(WindowOptions::default());
@@ -2616,7 +2243,9 @@ fn auto_repeat_neither_fires_bindings_nor_activation() {
     let (_rt, mut app, window) = setup();
     let calls = Rc::new(Cell::new(0_u32));
     let seen = calls.clone();
-    app.on_action(Action::custom("save"), move |_ctx| seen.set(seen.get() + 1));
+    app.register_window_action(window, Action::custom("save"), move |_ctx| {
+        seen.set(seen.get() + 1)
+    });
     app.bind_key(KeyBinding {
         key: KeyCode::KeyS,
         modifiers: Modifiers::CONTROL,
@@ -2643,13 +2272,13 @@ fn auto_repeat_neither_fires_bindings_nor_activation() {
 
     let activations = Rc::new(Cell::new(0_u32));
     let seen = activations.clone();
-    app.on_action(Action::custom("activate"), move |_ctx| {
+    app.register_window_action(window, Action::custom("activate"), move |_ctx| {
         seen.set(seen.get() + 1)
     });
     let root = root_of(&app, window);
     let node = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)))
-        .on_action(Action::custom("activate"))
+        .on_click(Action::custom("activate"))
         .focus(FocusBehavior::Tab)
         .build(app.window_mut(window).expect("window").tree_mut(), root)
         .expect("mount");
@@ -2680,7 +2309,7 @@ fn secondary_button_neither_clicks_nor_takes_focus() {
     let seen = clicks.clone();
     let button_source = Rc::new(Cell::new(None::<PointerButton>));
     let source_slot = button_source.clone();
-    app.on_action(Action::custom("hit"), move |ctx| {
+    app.register_window_action(window, Action::custom("hit"), move |ctx| {
         seen.set(seen.get() + 1);
         if let ActionSource::Click { button, .. } = ctx.source() {
             source_slot.set(Some(button));
@@ -2838,7 +2467,7 @@ fn a_press_below_the_drag_threshold_is_a_click() {
     let (_rt, mut app, window) = setup();
     let phases = Rc::new(Cell::new(Vec::<DragPhase>::new()));
     let seen = phases.clone();
-    app.on_action(Action::custom("split"), move |ctx| {
+    app.register_window_action(window, Action::custom("split"), move |ctx| {
         if let ActionSource::Drag { phase, .. } = ctx.source() {
             let mut list = seen.take();
             list.push(phase);
@@ -2847,7 +2476,7 @@ fn a_press_below_the_drag_threshold_is_a_click() {
     });
     let hits = Rc::new(Cell::new(0_u32));
     let seen = hits.clone();
-    app.on_action(Action::custom("click"), move |_ctx| {
+    app.register_window_action(window, Action::custom("click"), move |_ctx| {
         seen.set(seen.get() + 1)
     });
     let root = root_of(&app, window);
@@ -2896,7 +2525,7 @@ fn the_drag_start_waits_for_the_threshold_and_carries_the_real_delta() {
     let (_rt, mut app, window) = setup();
     let starts = Rc::new(Cell::new(Vec::<f32>::new()));
     let seen = starts.clone();
-    app.on_action(Action::custom("split"), move |ctx| {
+    app.register_window_action(window, Action::custom("split"), move |ctx| {
         if let ActionSource::Drag { phase, delta } = ctx.source()
             && phase == DragPhase::Start
         {
@@ -3038,7 +2667,7 @@ fn key_up_lands_and_arrow_keys_scroll_the_focused_container() {
 
     let intercepted = Rc::new(Cell::new(0_u32));
     let seen = intercepted.clone();
-    app.on_action(Action::custom("intercept"), move |_ctx| {
+    app.register_window_action(window, Action::custom("intercept"), move |_ctx| {
         seen.set(seen.get() + 1)
     });
     app.bind_key(KeyBinding {
@@ -3570,7 +3199,7 @@ fn a_modal_opened_without_any_focus_fills_the_first_focusable_node() {
     let (_rt, mut app, window) = setup();
     let activations = Rc::new(Cell::new(0_u32));
     let seen = activations.clone();
-    app.on_action(Action::custom("modal.ok"), move |_ctx| {
+    app.register_window_action(window, Action::custom("modal.ok"), move |_ctx| {
         seen.set(seen.get() + 1);
     });
     let root = root_of(&app, window);
@@ -3606,10 +3235,7 @@ fn a_modal_opened_without_any_focus_fills_the_first_focusable_node() {
         restore: RestoreFocus::Opener,
         initial: InitialFocus::FirstFocusable,
     };
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Modal { dismissible: true };
     let _modal = app
         .open_popup(
             window,
@@ -3653,11 +3279,11 @@ fn enter_cannot_activate_a_background_button_behind_a_modal() {
     let background_hits = Rc::new(Cell::new(0_u32));
     let modal_hits = Rc::new(Cell::new(0_u32));
     let seen_background = background_hits.clone();
-    app.on_action(Action::custom("background"), move |_ctx| {
+    app.register_window_action(window, Action::custom("background"), move |_ctx| {
         seen_background.set(seen_background.get() + 1);
     });
     let seen_modal = modal_hits.clone();
-    app.on_action(Action::custom("modal.ok"), move |_ctx| {
+    app.register_window_action(window, Action::custom("modal.ok"), move |_ctx| {
         seen_modal.set(seen_modal.get() + 1);
     });
 
@@ -3679,10 +3305,7 @@ fn enter_cannot_activate_a_background_button_behind_a_modal() {
         restore: RestoreFocus::Opener,
         initial: InitialFocus::FirstFocusable,
     };
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Modal { dismissible: true };
     spec.opener = Some(background);
     let modal = app
         .open_popup(
@@ -3814,7 +3437,7 @@ fn only_the_primary_button_drives_drag_sessions() {
     let (_rt, mut app, window) = setup();
     let phases = Rc::new(Cell::new(Vec::<DragPhase>::new()));
     let seen = phases.clone();
-    app.on_action(Action::custom("grip"), move |ctx| {
+    app.register_window_action(window, Action::custom("grip"), move |ctx| {
         if let ActionSource::Drag { phase, .. } = ctx.source() {
             let mut list = seen.take();
             list.push(phase);
@@ -5212,10 +4835,7 @@ fn wheel_outside_modal_scope_is_dropped() {
         restore: RestoreFocus::Previous,
         initial: InitialFocus::Container,
     };
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Modal { dismissible: true };
     let _modal = open_box(&mut app, window, spec, (80.0, 60.0));
     frame(&mut app, window);
 
@@ -5271,10 +4891,7 @@ fn modal_overlay_lifecycle_clears_scroll_sequence() {
         restore: RestoreFocus::Previous,
         initial: InitialFocus::Container,
     };
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Modal { dismissible: true };
     let modal = open_box(&mut app, window, spec, (200.0, 150.0));
     assert!(
         scroll_session_of(&app, window).is_none(),
@@ -5334,10 +4951,7 @@ fn closing_a_modal_clears_a_session_targeting_its_background() {
         restore: RestoreFocus::Previous,
         initial: InitialFocus::Container,
     };
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Modal { dismissible: true };
     let modal = open_box(&mut app, window, spec, (200.0, 150.0));
     app.window_mut(window)
         .expect("window")
@@ -5375,10 +4989,7 @@ fn wheel_on_a_modal_scrim_is_dropped() {
         restore: RestoreFocus::Previous,
         initial: InitialFocus::Container,
     };
-    spec.dismiss = DismissPolicy::Explicit {
-        outside: false,
-        escape: true,
-    };
+    spec.close = PopupClose::Modal { dismissible: true };
     spec.scrim = Some(ScrimSpec::default());
     let _modal = open_box(&mut app, window, spec, (100.0, 80.0));
     frame(&mut app, window);
@@ -6638,7 +6249,7 @@ fn hover_rebinds_only_the_nodes_that_read_hover() {
     );
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND),
+        dirty.intersects(DirtyFlags::BIND),
         "读者必须重算 bind：{dirty:?}"
     );
     assert!(dirty.contains(DirtyFlags::PAINT), "读者必须重绘：{dirty:?}");
@@ -6661,7 +6272,7 @@ fn hover_rebinds_only_the_nodes_that_read_hover() {
     );
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "离开链上的读者必须重算并重绘：{dirty:?}"
     );
     assert!(!dirty_of(&app, window, plain).intersects(DirtyFlags::BIND | DirtyFlags::PAINT));
@@ -6730,7 +6341,7 @@ fn unmounting_a_hover_subscriber_leaves_no_ghost_mark() {
             .get(reused)
             .expect("reused")
             .dirty()
-            .contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+            .has_bind_and(DirtyFlags::PAINT),
         "幽灵订阅会让 hover 变化标到复用槽位（反向门禁）"
     );
 }
@@ -6789,7 +6400,7 @@ fn press_rebinds_only_the_nodes_that_read_press() {
     );
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "按下必须重算读 press 的节点：{dirty:?}"
     );
     assert!(!dirty_of(&app, window, plain).intersects(DirtyFlags::BIND | DirtyFlags::PAINT));
@@ -6806,7 +6417,7 @@ fn press_rebinds_only_the_nodes_that_read_press() {
     );
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "抬起必须重算读 press 的节点：{dirty:?}"
     );
     assert!(!dirty_of(&app, window, plain).intersects(DirtyFlags::BIND | DirtyFlags::PAINT));
@@ -6846,7 +6457,7 @@ fn pointer_leave_clears_the_press_readers() {
     );
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "指针离开窗口必须重算 press 读者：{dirty:?}"
     );
     frame(&mut app, window);
@@ -6891,7 +6502,7 @@ fn hover_contains_reports_the_composite_control_chain() {
     assert_eq!(app.hovered(window), Some(cell), "前置：命中格是 hover 目标");
     let dirty = dirty_of(&app, window, part);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "复合控件的部件必须按祖先链成员重算：{dirty:?}"
     );
     frame(&mut app, window);
@@ -7110,12 +6721,12 @@ fn the_old_target_loses_hovered_when_the_pointer_moves_onto_its_child() {
     );
     let parent_dirty = dirty_of(&app, window, parent);
     assert!(
-        parent_dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        parent_dirty.has_bind_and(DirtyFlags::PAINT),
         "链上保持成员的旧目标必须被标脏：{parent_dirty:?}"
     );
     let child_dirty = dirty_of(&app, window, child);
     assert!(
-        child_dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        child_dirty.has_bind_and(DirtyFlags::PAINT),
         "新目标必须被标脏：{child_dirty:?}"
     );
     frame(&mut app, window);
@@ -7167,7 +6778,7 @@ fn hover_moving_between_siblings_invalidates_both_sides() {
     for (node, label) in [(first, "离开"), (second, "进入")] {
         let dirty = dirty_of(&app, window, node);
         assert!(
-            dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+            dirty.has_bind_and(DirtyFlags::PAINT),
             "{label}侧的悬停读者必须重算：{dirty:?}"
         );
     }
@@ -7180,17 +6791,16 @@ fn hover_moving_between_siblings_invalidates_both_sides() {
 }
 
 #[test]
-fn a_derived_hover_reader_is_invalidated_and_rebound() {
+fn a_hover_reader_is_invalidated_and_rebound() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
-    let hovered: Derived<bool> = app.derived(|cx| cx.hover().within);
     let node = mount_style_probe(
         &mut app,
         window,
         root,
         LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
-        move |cx| StylePatch {
-            background: (*cx.read_derived(&hovered).expect("无环")).then_some(Color::WHITE),
+        |cx| StylePatch {
+            background: cx.hover().within.then_some(Color::WHITE),
             ..StylePatch::default()
         },
     );
@@ -7200,7 +6810,7 @@ fn a_derived_hover_reader_is_invalidated_and_rebound() {
             .expect("window")
             .tree()
             .subscribed_to(node, crate::interaction::InteractionState::Hover),
-        "derived 里读 hover 必须传播到读它的节点"
+        "bind 里读 hover 必须把节点登记为悬停订阅者"
     );
     clear_dirty(&mut app, window);
 
@@ -7210,8 +6820,8 @@ fn a_derived_hover_reader_is_invalidated_and_rebound() {
     );
     let dirty = dirty_of(&app, window, node);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
-        "derived 读 hover 的节点必须随 hover 变化重算：{dirty:?}"
+        dirty.has_bind_and(DirtyFlags::PAINT),
+        "读 hover 的节点必须随 hover 变化重算：{dirty:?}"
     );
     frame(&mut app, window);
     assert_eq!(
@@ -7226,25 +6836,24 @@ fn a_derived_hover_reader_is_invalidated_and_rebound() {
     );
     let dirty = dirty_of(&app, window, node);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
-        "离开悬停同样必须让 derived 读者重算：{dirty:?}"
+        dirty.has_bind_and(DirtyFlags::PAINT),
+        "离开悬停同样必须让 hover 读者重算：{dirty:?}"
     );
     frame(&mut app, window);
     assert_eq!(style_patch_of(&app, window, node).background, None);
 }
 
 #[test]
-fn a_derived_press_reader_is_invalidated_and_rebound() {
+fn a_press_reader_is_invalidated_and_rebound() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
-    let pressed: Derived<bool> = app.derived(|cx| cx.pressed().within);
     let node = mount_style_probe(
         &mut app,
         window,
         root,
         LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
-        move |cx| StylePatch {
-            background: (*cx.read_derived(&pressed).expect("无环")).then_some(Color::WHITE),
+        |cx| StylePatch {
+            background: cx.pressed().within.then_some(Color::WHITE),
             ..StylePatch::default()
         },
     );
@@ -7254,7 +6863,7 @@ fn a_derived_press_reader_is_invalidated_and_rebound() {
             .expect("window")
             .tree()
             .subscribed_to(node, crate::interaction::InteractionState::Press),
-        "derived 里读 press 必须传播到读它的节点"
+        "bind 里读 press 必须把节点登记为按压订阅者"
     );
     clear_dirty(&mut app, window);
 
@@ -7264,8 +6873,8 @@ fn a_derived_press_reader_is_invalidated_and_rebound() {
     );
     let dirty = dirty_of(&app, window, node);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
-        "derived 读 press 的节点必须随按下重算：{dirty:?}"
+        dirty.has_bind_and(DirtyFlags::PAINT),
+        "读 press 的节点必须随按下重算：{dirty:?}"
     );
     frame(&mut app, window);
     assert_eq!(
@@ -7280,8 +6889,8 @@ fn a_derived_press_reader_is_invalidated_and_rebound() {
     );
     let dirty = dirty_of(&app, window, node);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
-        "抬起同样必须让 derived 读者重算：{dirty:?}"
+        dirty.has_bind_and(DirtyFlags::PAINT),
+        "抬起同样必须让 press 读者重算：{dirty:?}"
     );
     frame(&mut app, window);
     assert_eq!(style_patch_of(&app, window, node).background, None);
@@ -7321,7 +6930,7 @@ fn removing_a_pressed_subtree_recomputes_the_surviving_press_readers() {
     app.remove_node(window, child).expect("删除按下的子树");
     let dirty = dirty_of(&app, window, parent);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "删除按下子树后存活祖先必须重算 press：{dirty:?}"
     );
     frame(&mut app, window);
@@ -7359,7 +6968,7 @@ fn a_pointer_cancel_clears_the_press_readers() {
     );
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "取消指针会话必须重算 press 读者：{dirty:?}"
     );
     frame(&mut app, window);
@@ -7392,7 +7001,7 @@ fn losing_window_focus_clears_the_press_readers() {
     app.window_focus_lost(window);
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "窗口失活必须重算 press 读者：{dirty:?}"
     );
     frame(&mut app, window);
@@ -7422,6 +7031,7 @@ fn a_press_consumed_by_a_modal_popup_clears_the_press_readers() {
     );
     let mut spec = at_point(200.0, 100.0);
     spec.tier = PopupTier::Modal;
+    spec.close = PopupClose::Modal { dismissible: true };
     spec.focus = FocusPolicy::Trap {
         restore: RestoreFocus::Previous,
         initial: InitialFocus::Container,
@@ -7436,7 +7046,7 @@ fn a_press_consumed_by_a_modal_popup_clears_the_press_readers() {
     );
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "弹层吞掉按下后必须清除 press 读者：{dirty:?}"
     );
     frame(&mut app, window);
@@ -7471,7 +7081,7 @@ fn ending_a_local_drag_session_clears_the_press_readers() {
         .expect("本地拖拽窗口控制");
     let dirty = dirty_of(&app, window, reader);
     assert!(
-        dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        dirty.has_bind_and(DirtyFlags::PAINT),
         "Linux 本地拖拽开始必须清除 press 读者：{dirty:?}"
     );
     frame(&mut app, window);

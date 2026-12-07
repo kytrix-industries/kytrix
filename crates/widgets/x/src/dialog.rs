@@ -256,7 +256,6 @@ struct DialogComponents {
     alert: Option<Dialog>,
     filter: Option<InputNode>,
     query: Option<InputNode>,
-    query_submit: Option<Action>,
     accounts: Option<List>,
     results: Option<List>,
     spinner: Option<Spinner>,
@@ -283,7 +282,6 @@ struct DialogState {
     alert: Option<Dialog>,
     filter: Option<InputNode>,
     query: Option<InputNode>,
-    query_submit: Option<Action>,
     accounts: Option<List>,
     results: Option<List>,
     spinner: Option<Spinner>,
@@ -409,7 +407,6 @@ impl DialogState {
             alert: None,
             filter: None,
             query: None,
-            query_submit: None,
             accounts: None,
             results: None,
             spinner: None,
@@ -825,7 +822,7 @@ impl DialogState {
                         }
                         ctx.write(&page, DialogPage::Add);
                         let window = ctx.window();
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                     });
                 button.build(app, window, parent)?;
                 self.add_account = Some(button);
@@ -851,7 +848,7 @@ impl DialogState {
                         }
                         ctx.update(&reload, |requests| *requests += 1);
                         let window = ctx.window();
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                     });
                 button.build(app, window, parent)?;
                 self.refresh = Some(button);
@@ -868,7 +865,7 @@ impl DialogState {
                     .on_click(move |ctx| {
                         ctx.write(&page, DialogPage::Monitored);
                         let window = ctx.window();
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                     });
                 button.build(app, window, parent)?;
                 self.back = Some(button);
@@ -917,7 +914,7 @@ impl DialogState {
                     .on_click(move |ctx| {
                         dialog.close(ctx.app_mut());
                         let window = ctx.window();
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                     });
                 button.build(app, window, parent)?;
                 self.close = Some(button);
@@ -932,7 +929,7 @@ impl DialogState {
                     .on_click(move |ctx| {
                         ctx.update(&reload, |requests| *requests += 1);
                         let window = ctx.window();
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                     });
                 button.build(app, window, parent)?;
                 self.retry = Some(button);
@@ -1167,7 +1164,7 @@ impl DialogState {
                         if let Some(x_user_id) = x_user_id {
                             ctx.write(&delete_request, Some(x_user_id));
                             let window = ctx.window();
-                            let _ = ctx.app_mut().request_repaint(window);
+                            let _ = ctx.app_mut().request_frame(window);
                         }
                     });
                 button.build(cx.app_mut(), window, slot)?;
@@ -1256,7 +1253,7 @@ impl DialogState {
                         if let Some(username) = username {
                             ctx.write(&add_request, Some(username));
                             let window = ctx.window();
-                            let _ = ctx.app_mut().request_repaint(window);
+                            let _ = ctx.app_mut().request_frame(window);
                         }
                     });
                 button.build(cx.app_mut(), window, slot)?;
@@ -1798,7 +1795,7 @@ impl DialogState {
         let submit_slot = Rc::new(RefCell::new(None::<InputNode>));
         {
             let slot = Rc::clone(&submit_slot);
-            app.on_action(submit.clone(), move |ctx| {
+            app.set_action_handler(window, root, submit.clone(), move |ctx| {
                 let Some(input) = slot.borrow().clone() else {
                     return;
                 };
@@ -1811,9 +1808,8 @@ impl DialogState {
                     &submit_searching,
                     &submit_search_request,
                 );
-            });
+            })?;
         }
-        self.query_submit = Some(submit.clone());
         let spec = Arc::new(InputSpec {
             name: self.keys.query.clone(),
             label: Some(t_smol!(translate, "widget.x.search_placeholder")),
@@ -2137,7 +2133,6 @@ impl DialogState {
             alert: self.alert.take(),
             filter: self.filter.take(),
             query: self.query.take(),
-            query_submit: self.query_submit.take(),
             accounts: self.accounts.take(),
             results: self.results.take(),
             spinner: self.spinner.take(),
@@ -2225,7 +2220,7 @@ fn offer_search(
     };
     ctx.write(search_request, Some(query));
     let window = ctx.window();
-    let _ = ctx.app_mut().request_repaint(window);
+    let _ = ctx.app_mut().request_frame(window);
 }
 
 fn report_text(notice: &SelectionNotice, translate: &Translate) -> (SmolStr, SmolStr) {
@@ -3040,9 +3035,7 @@ fn release_components(app: &mut App, components: DialogComponents) {
     if let Some(input) = components.query {
         input.release(app);
     }
-    if let Some(action) = components.query_submit {
-        app.off_action(&action);
-    }
+
     if let Some(list) = components.accounts {
         list.release(app);
     }

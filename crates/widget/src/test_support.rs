@@ -488,14 +488,19 @@ impl WidgetTestApp {
             .strip_suffix(":interactive")
             .expect("a kit control's node id ends with its interactive suffix");
         let action = Action::Custom(smol_str::format_smolstr!("{key}.click"));
-        let window = self.window;
-
         assert!(
-            self.app
-                .app_mut()
-                .dispatch_action(window, node, action, ActionSource::Programmatic),
+            self.dispatch_action(action),
             "the recovery control is registered"
         );
+    }
+
+    pub fn dispatch_action(&mut self, action: Action) -> bool {
+        let Some(node) = self.app().action_target_node(self.window, &action) else {
+            return false;
+        };
+        self.app
+            .app_mut()
+            .dispatch_action(self.window, node, action, ActionSource::Programmatic)
     }
 
     #[must_use]
@@ -1136,7 +1141,7 @@ mod tests {
         let window = harness.window();
         harness.services().runtime.spawn(async move {
             handle.send(move |app| {
-                app.request_repaint(window)
+                app.request_frame(window)
                     .expect("the host's window is alive");
             });
         });

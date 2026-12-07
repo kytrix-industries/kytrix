@@ -13,15 +13,6 @@ use crate::{
     window::FrameIndex,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DeltaRecord {
-    pub full: bool,
-    pub order_some: bool,
-    pub chunks: usize,
-    pub removed: usize,
-    pub scroll: usize,
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameRecord {
     pub frame_index: FrameIndex,
@@ -30,12 +21,10 @@ pub struct FrameRecord {
     pub stats: FrameStats,
     pub damage: Vec<DeviceRect>,
     pub damage_full: bool,
-    pub delta: DeltaRecord,
     pub dirty_nodes: Vec<NodeId>,
     pub scanned_nodes: usize,
     pub repainted: bool,
     pub a11y_only: bool,
-    pub skipped_by_budget: u64,
     pub paint_log: PaintLog,
     pub a11y: Option<crate::a11y::A11yTreeSnapshot>,
     pub presented_latency: Option<std::time::Duration>,
@@ -47,7 +36,6 @@ pub struct RenderedFrame {
     pub quads: Vec<QuadRecord>,
     pub primitives: Vec<PrimitiveRecord>,
     pub canvases: Vec<CanvasRecord>,
-    pub reused_chunks: Vec<ChunkId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -115,19 +103,7 @@ pub struct FrameStats {
     pub text_layout: Option<crate::text::TextLayoutReport>,
     pub layout: Option<crate::layout::LayoutReport>,
     pub painted_chunks: usize,
-    pub reused_chunks: usize,
     pub primitives: usize,
-    pub instances: usize,
-    pub encoded_chunks: usize,
-    pub reused_segments: usize,
-    pub uploaded_bytes: usize,
-    pub geometry_encoded_chunks: usize,
-    pub geometry_uploaded_bytes: usize,
-    pub compositor_inbox_latency: Option<std::time::Duration>,
-    pub encode_on_compositor: bool,
-    pub scroll_offset_frames: usize,
-    pub popup_settle_rounds: usize,
-    pub popup_unsettled: bool,
     pub popup_opening: bool,
     pub popup_closing: bool,
     pub popup_animation_records: usize,
@@ -145,12 +121,10 @@ impl FrameRecord {
             stats,
             damage: Vec::new(),
             damage_full: false,
-            delta: DeltaRecord::default(),
             dirty_nodes: Vec::new(),
             scanned_nodes: 0,
             repainted: false,
             a11y_only: false,
-            skipped_by_budget: 0,
             paint_log: PaintLog::default(),
             a11y: None,
             presented_latency: None,
@@ -184,12 +158,9 @@ pub(crate) fn capture(
             stack.extend(tree.children_ids(node).rev());
         }
     }
-    let mut reused_chunks = Vec::new();
     let mut dirty_nodes = Vec::new();
     for entry in &report.log.chunks {
-        if entry.outcome == ChunkOutcome::Reused {
-            reused_chunks.push(entry.chunk);
-        } else {
+        if entry.outcome != ChunkOutcome::Reused {
             dirty_nodes.push(entry.node);
         }
     }
@@ -242,17 +213,14 @@ pub(crate) fn capture(
             quads,
             primitives,
             canvases,
-            reused_chunks,
         }),
         stats,
         damage,
         damage_full: report.damage.full,
-        delta: report.delta,
         dirty_nodes,
         scanned_nodes,
         repainted: true,
         a11y_only: false,
-        skipped_by_budget: 0,
         paint_log: report.log,
         a11y: None,
         presented_latency: None,
@@ -483,12 +451,17 @@ mod tests {
             .expect("提交帧必须有记录")
             .clone();
         assert!(
-            first.stats.encoded_chunks >= 64,
-            "首帧必须编码全部 chunk：{}",
-            first.stats.encoded_chunks
+            first.frame.is_some() && first.stats.painted_chunks >= 64,
+            "首帧必须整帧绘制全部 chunk（painted={}）",
+            first.stats.painted_chunks
         );
-        assert_eq!(first.stats.reused_segments, 0);
 
+        let first_scene = app
+            .window(window)
+            .expect("窗口存在")
+            .pending_scene()
+            .expect("首帧必须发布 Scene")
+            .content_epoch();
         assert!(app.write(&value, 255), "值变化必须失效");
         assert!(matches!(
             app.frame(window).expect("窗口存在").expect("增量帧"),
@@ -500,17 +473,23 @@ mod tests {
             .record()
             .expect("提交帧必须有记录")
             .clone();
-        assert_eq!(
-            second.stats.encoded_chunks, 1,
-            "只有脏 chunk 被重编码（其余 {} 条整段复用）",
-            second.stats.reused_segments
+        assert!(
+            !second.damage_full,
+            "内容不变的样式帧必须是局部 damage 的增量帧"
         );
         assert!(
-            second.stats.reused_segments >= 64,
-            "静态 chunk 的实例段必须整段复用：{}",
-            second.stats.reused_segments
+            !second.damage.is_empty(),
+            "绑定值变化必须损伤对应 chunk 的屏幕范围"
         );
-        assert_eq!(second.stats.uploaded_bytes, 128);
+        let second_scene = app
+            .window(window)
+            .expect("窗口存在")
+            .pending_scene()
+            .expect("增量帧必须发布 Scene");
+        assert!(
+            second_scene.content_epoch() > first_scene,
+            "内容声明变化必须递增 content_epoch（DM1-08 上传门控依据）"
+        );
     }
 
     #[test]

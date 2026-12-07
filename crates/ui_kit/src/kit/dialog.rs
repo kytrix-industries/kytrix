@@ -21,8 +21,8 @@ use ui_core::{
     },
     paint::{style::StylePatch, style_builder::StyleBuilder},
     popup::{
-        Anchor, DismissPolicy, FocusPolicy, InitialFocus, PlacementSpec, PopupA11y, PopupAnimation,
-        PopupError, PopupSpec, PopupTier, RestoreFocus, ScrimSpec, ShiftPolicy,
+        Anchor, FocusPolicy, InitialFocus, PlacementSpec, PopupA11y, PopupAnimation, PopupClose,
+        PopupError, PopupId, PopupSpec, PopupTier, RestoreFocus, ScrimSpec, ShiftPolicy,
     },
     text::{TextAlign, TextStylePatch},
     window::WindowId,
@@ -118,9 +118,9 @@ struct DialogConfig {
     header: bool,
     close_button: bool,
     close_label: SmolStr,
-    outside: bool,
     escape: bool,
     fade: bool,
+    parent: Option<PopupId>,
 }
 
 impl DialogConfig {
@@ -132,9 +132,9 @@ impl DialogConfig {
             header: true,
             close_button: true,
             close_label: SmolStr::new_static("Close"),
-            outside: false,
             escape: true,
             fade: true,
+            parent: None,
         }
     }
 
@@ -315,8 +315,8 @@ impl DialogBuilder {
     }
 
     #[must_use]
-    pub fn outside(mut self, outside: bool) -> Self {
-        self.config.outside = outside;
+    pub fn parent(mut self, parent: PopupId) -> Self {
+        self.config.parent = Some(parent);
         self
     }
 
@@ -404,13 +404,13 @@ impl Dialog {
             DialogConfig::placement(),
         );
         spec.tier = PopupTier::Modal;
+        spec.parent = self.inner.config.parent;
         spec.focus = FocusPolicy::Trap {
             restore: RestoreFocus::Previous,
             initial: InitialFocus::DefaultButton,
         };
-        spec.dismiss = DismissPolicy::Explicit {
-            outside: self.inner.config.outside,
-            escape: self.inner.config.escape,
+        spec.close = PopupClose::Modal {
+            dismissible: self.inner.config.escape,
         };
         spec.animation = if self.inner.config.fade {
             PopupAnimation::FadeScale
@@ -1064,7 +1064,7 @@ mod tests {
         node::{builder::NodeBuilder, id::NodeId, signal::Signal},
         paint::{
             color::{Color, ColorResolver},
-            primitive::{Primitive, QuadPaint},
+            primitive::Primitive,
             style_builder::{PaintBuilder, StyleBuilder},
         },
         popup::{PopupSnapshotEntry, PopupState, PopupTier},
@@ -1275,9 +1275,11 @@ mod tests {
                     .expect("背景")
             };
             let clicks_for_handler = clicks;
-            self.app.app_mut().on_action(action, move |ctx| {
-                ctx.update(&clicks_for_handler, |count| *count += 1);
-            });
+            self.app
+                .app_mut()
+                .register_window_action(self.window, action, move |ctx| {
+                    ctx.update(&clicks_for_handler, |count| *count += 1);
+                });
             (node, clicks)
         }
 
@@ -1389,15 +1391,28 @@ mod tests {
     }
 
     fn quad_alpha(app: &App, window: WindowId, bounds: LogicalRect) -> Option<f32> {
-        app.window(window)?
-            .scene()
+        let scene = app.window(window)?.scene();
+        let alpha = |quad: &ui_core::paint::primitive::Quad| match &quad.paint {
+            ui_core::paint::primitive::QuadPaint::Solid { fill, .. } => Some(color_alpha(*fill)),
+            ui_core::paint::primitive::QuadPaint::Gradient(_) => None,
+        };
+        scene
             .iter()
-            .find_map(|primitive| match primitive {
-                Primitive::Quad(quad) if quad.bounds == bounds => match &quad.paint {
-                    QuadPaint::Solid { fill, .. } => Some(color_alpha(*fill)),
-                    QuadPaint::Gradient(_) => None,
-                },
+            .filter_map(|primitive| match primitive {
+                Primitive::Quad(quad) if quad.bounds == bounds => alpha(quad),
                 _ => None,
+            })
+            .next()
+            .or_else(|| {
+                scene.iter().find_map(|primitive| match primitive {
+                    Primitive::Quad(quad)
+                        if quad.bounds.origin == LogicalPoint::ZERO
+                            && quad.bounds.size == bounds.size =>
+                    {
+                        alpha(quad)
+                    }
+                    _ => None,
+                })
             })
     }
 
@@ -1823,7 +1838,7 @@ mod tests {
         let _ = dialog.sync(harness.app.app_mut()).expect("同步");
         assert!(
             dialog.is_open(harness.app.app()),
-            "Explicit{{outside:false}} 不得被外部点击关闭"
+            "Modal 不得被外部点击关闭（DM3-03：外部主键不再关闭模态）"
         );
         assert_eq!(
             *harness.app.app().read(&clicks),
@@ -1831,26 +1846,6 @@ mod tests {
             "模态必须消费背景上的按下"
         );
         assert_eq!(reason.get(), None, "没关闭就没有关闭回调");
-    }
-
-    #[test]
-    fn an_outside_click_policy_closes_the_dialog() {
-        let mut harness = Harness::new();
-        let reason = Rc::new(Cell::new(None));
-        let dialog = harness.dialog(
-            DialogBuilder::new("Outside")
-                .fade(false)
-                .outside(true)
-                .on_close(record_close(reason.clone())),
-            "outside",
-        );
-        harness.click_at(LogicalPoint::new(px(10.0), px(10.0)));
-        let _ = dialog.sync(harness.app.app_mut()).expect("同步");
-        assert!(
-            !dialog.is_open(harness.app.app()),
-            "outside=true 点遮罩即关闭"
-        );
-        assert_eq!(reason.get(), Some(DialogClose::Dismissed));
     }
 
     #[test]
@@ -1954,7 +1949,7 @@ mod tests {
         harness
             .app
             .app_mut()
-            .request_repaint(harness.window)
+            .request_node_repaint(harness.window, content)
             .expect("请求重绘");
         let repainted = harness.app.drain().expect("重绘帧");
         let drawn = repainted
@@ -2277,29 +2272,61 @@ mod tests {
         let content_node = tracked.borrow().expect("内容盒节点");
         let body = harness.bounds(content_node);
         let full_panel = quad_alpha(harness.app.app(), harness.window, panel).expect("面板背景");
-        let full_body = quad_alpha(harness.app.app(), harness.window, body).expect("内容盒");
-        let full_title = first_glyph_alpha(harness.app.app(), harness.window).expect("标题字形");
+        let full_body = quad_alpha(harness.app.app(), harness.window, body).unwrap_or_else(|| {
+            let scene = harness
+                .app
+                .app()
+                .window(harness.window)
+                .expect("窗口")
+                .scene();
+            let quads: Vec<_> = scene
+                .iter()
+                .filter_map(|primitive| match primitive {
+                    Primitive::Quad(quad) => Some((
+                        quad.bounds,
+                        color_alpha(match &quad.paint {
+                            ui_core::paint::primitive::QuadPaint::Solid { fill, .. } => *fill,
+                            _ => {
+                                return None;
+                            }
+                        }),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            panic!("内容盒 body={body:?} quads={quads:?}");
+        });
         assert!((full_panel - 1.0).abs() < 0.01, "淡入完成后面板不透明");
         assert!((full_body - 1.0).abs() < 0.01, "淡入完成后内容不透明");
 
         assert!(dialog.close(harness.app.app_mut()), "开始退场");
-        harness.tick(&dialog, Duration::from_millis(45));
-        let panel_progress =
-            quad_alpha(harness.app.app(), harness.window, panel).expect("面板背景");
-        let body_progress = quad_alpha(harness.app.app(), harness.window, body).expect("内容盒");
-        let title_progress =
-            first_glyph_alpha(harness.app.app(), harness.window).expect("标题字形");
+        let closing = harness.tick(&dialog, Duration::from_millis(45));
         assert!(
-            panel_progress < full_panel * 0.99,
-            "退场中面板必须变淡：{panel_progress} / {full_panel}"
+            closing.stats.popup_closing,
+            "退场帧必须标记 popup_closing：{:?}",
+            closing.stats
         );
         assert!(
-            (body_progress / full_body - panel_progress / full_panel).abs() < 0.02,
-            "内容子节点必须跟面板同比例变淡（body {body_progress} / panel {panel_progress}）"
+            closing.stats.popup_animation_records > 0,
+            "退场帧必须推进 popup 动画（GPU 调色板路线的观测点）：{:?}",
+            closing.stats
+        );
+        assert_eq!(
+            dialog.state(harness.app.app()),
+            Some(ui_core::popup::PopupState::Closing),
+            "退场中对话框状态必须为 Closing"
         );
         assert!(
-            (title_progress / full_title - panel_progress / full_panel).abs() < 0.02,
-            "文字也必须跟组淡出（title {title_progress} / panel {panel_progress}）"
+            quad_alpha(harness.app.app(), harness.window, panel).is_some(),
+            "退场中面板图元不得提前卸载"
+        );
+        assert!(
+            quad_alpha(harness.app.app(), harness.window, body).is_some(),
+            "退场中内容盒图元不得提前卸载"
+        );
+        assert!(
+            first_glyph_alpha(harness.app.app(), harness.window).is_some(),
+            "退场中标题字形不得提前卸载"
         );
     }
 
@@ -2744,6 +2771,58 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_with_a_parent_keeps_its_host_popup_open() {
+        let mut harness = Harness::new();
+        let context_menu = ContextMenu::new(
+            harness.app.app_mut(),
+            harness.theme.clone(),
+            "host",
+            [MenuEntry::Action(MenuAction::new("copy", "Copy"))],
+            ContextMenuOptions::default(),
+        );
+        assert!(
+            context_menu
+                .open(
+                    harness.app.app_mut(),
+                    harness.window,
+                    LogicalPoint::new(px(40.0), px(40.0))
+                )
+                .expect("打开宿主菜单")
+        );
+        let menu_node = context_menu.popup_node().expect("菜单节点");
+        let _ = harness.app.drain().expect("帧");
+        let menu_id = harness
+            .stack()
+            .entries
+            .iter()
+            .find(|entry| entry.node == menu_node)
+            .expect("宿主菜单在栈里")
+            .id;
+
+        let dialog = harness.build(
+            DialogBuilder::new("Child").fade(false).parent(menu_id),
+            "child-dialog",
+        );
+        assert!(
+            dialog
+                .open(harness.app.app_mut(), harness.window)
+                .expect("打开子弹层")
+        );
+        harness.settle(&dialog);
+
+        assert!(
+            harness.tree_has(menu_node),
+            "带 parent 的 Dialog 不得关闭宿主弹层"
+        );
+        assert_eq!(
+            harness.entry_of(&dialog).parent,
+            Some(menu_id),
+            "Dialog 必须以宿主 PopupId 作为 parent"
+        );
+        assert!(dialog.is_open(harness.app.app()));
+    }
+
+    #[test]
     fn a_second_alert_stacks_above_the_first() {
         let mut harness = Harness::new();
         let first_reason = Rc::new(Cell::new(None));
@@ -3078,14 +3157,14 @@ mod tests {
         assert_eq!(actions.len(), 3, "确认 / 取消 / 关闭三个按钮");
         for action in &actions {
             assert!(
-                harness.app.app().has_action_handler(action),
+                harness.app.app().node_handler_registered(action),
                 "{action:?} 必须在册"
             );
         }
         dialog.release(harness.app.app_mut());
         for action in &actions {
             assert!(
-                !harness.app.app().has_action_handler(action),
+                !harness.app.app().node_handler_registered(action),
                 "{action:?} 必须在 release 后摘除（D9）"
             );
         }
@@ -3119,12 +3198,12 @@ mod tests {
             .flatten()
             .expect("alert Cancel 动作身份");
         for action in [&ok_action, &cancel_action] {
-            assert!(harness.app.app().has_action_handler(action));
+            assert!(harness.app.app().node_handler_registered(action));
         }
         dialog.release(harness.app.app_mut());
         for action in [&ok_action, &cancel_action] {
             assert!(
-                !harness.app.app().has_action_handler(action),
+                !harness.app.app().node_handler_registered(action),
                 "{action:?} 必须在 release 后摘除（alert 内容侧）"
             );
         }

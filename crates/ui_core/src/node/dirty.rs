@@ -5,23 +5,24 @@ use crate::node::{id::NodeId, tree::Node};
 
 bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct DirtyFlags: u16 {
-        const BIND = 0b0000_0000_0000_0001;
-        const LAYOUT = 0b0000_0000_0000_0010;
-        const PAINT = 0b0000_0000_0000_0100;
-        const TEXT = 0b0000_0000_0000_1000;
-        const TEXT_LAYOUT = 0b0000_0000_0001_0000;
-        const A11Y = 0b0000_0000_0010_0000;
-        const STYLE = 0b0000_0000_0100_0000;
-        const STRUCTURE = 0b0000_0000_1000_0000;
-        const CHILD_ORDER = 0b0000_0001_0000_0000;
-        const EFFECT_FX = 0b0000_0010_0000_0000;
-        const SCROLL_FX = 0b0000_0100_0000_0000;
-        const TRANSFORM_FX = 0b0000_1000_0000_0000;
-        const CANVAS = 0b0001_0000_0000_0000;
-        const RASTER_PENDING = 0b0010_0000_0000_0000;
-        const REUSABLE = 0b0100_0000_0000_0000;
-        const SETTLE = 0b1000_0000_0000_0000;
+    pub struct DirtyFlags: u8 {
+        const BIND_STYLE = 0b00_0001;
+        const BIND_TEXT = 0b00_0010;
+        const BIND_A11Y = 0b00_0100;
+        const LAYOUT = 0b00_1000;
+        const PAINT = 0b01_0000;
+        const A11Y = 0b10_0000;
+    }
+}
+
+impl DirtyFlags {
+    pub(crate) const BIND: Self = Self::BIND_STYLE
+        .union(Self::BIND_TEXT)
+        .union(Self::BIND_A11Y);
+
+    #[cfg(test)]
+    pub(crate) fn has_bind_and(self, other: Self) -> bool {
+        self.intersects(Self::BIND) && self.contains(other)
     }
 }
 
@@ -211,6 +212,7 @@ mod tests {
             color::Color,
             style::{Clip, Style, StylePatch},
         },
+        text::TextStylePatch,
     };
 
     fn style_with(width: Dimension, height: Dimension) -> Style {
@@ -242,24 +244,18 @@ mod tests {
 
     #[test]
     fn dirty_flag_bit_values() {
-        assert_eq!(DirtyFlags::BIND.bits(), 0b0000_0000_0000_0001);
-        assert_eq!(DirtyFlags::LAYOUT.bits(), 0b0000_0000_0000_0010);
-        assert_eq!(DirtyFlags::PAINT.bits(), 0b0000_0000_0000_0100);
-        assert_eq!(DirtyFlags::TEXT.bits(), 0b0000_0000_0000_1000);
-        assert_eq!(DirtyFlags::TEXT_LAYOUT.bits(), 0b0000_0000_0001_0000);
-        assert_eq!(DirtyFlags::A11Y.bits(), 0b0000_0000_0010_0000);
-        assert_eq!(DirtyFlags::STYLE.bits(), 0b0000_0000_0100_0000);
-        assert_eq!(DirtyFlags::STRUCTURE.bits(), 0b0000_0000_1000_0000);
-        assert_eq!(DirtyFlags::CHILD_ORDER.bits(), 0b0000_0001_0000_0000);
-        assert_eq!(DirtyFlags::EFFECT_FX.bits(), 0b0000_0010_0000_0000);
-        assert_eq!(DirtyFlags::SCROLL_FX.bits(), 0b0000_0100_0000_0000);
-        assert_eq!(DirtyFlags::TRANSFORM_FX.bits(), 0b0000_1000_0000_0000);
-        assert_eq!(DirtyFlags::CANVAS.bits(), 0b0001_0000_0000_0000);
-        assert_eq!(DirtyFlags::RASTER_PENDING.bits(), 0b0010_0000_0000_0000);
-        assert_eq!(DirtyFlags::REUSABLE.bits(), 0b0100_0000_0000_0000);
-        assert_eq!(DirtyFlags::SETTLE.bits(), 0b1000_0000_0000_0000);
-        assert_eq!(DirtyFlags::all().bits(), u16::MAX);
-        assert_eq!(size_of::<DirtyFlags>(), 2, "u16 位表恰为 2 B");
+        assert_eq!(DirtyFlags::BIND_STYLE.bits(), 0b00_0001);
+        assert_eq!(DirtyFlags::BIND_TEXT.bits(), 0b00_0010);
+        assert_eq!(DirtyFlags::BIND_A11Y.bits(), 0b00_0100);
+        assert_eq!(DirtyFlags::LAYOUT.bits(), 0b00_1000);
+        assert_eq!(DirtyFlags::PAINT.bits(), 0b01_0000);
+        assert_eq!(DirtyFlags::A11Y.bits(), 0b10_0000);
+        assert_eq!(
+            DirtyFlags::BIND.bits(),
+            (DirtyFlags::BIND_STYLE | DirtyFlags::BIND_TEXT | DirtyFlags::BIND_A11Y).bits()
+        );
+        assert_eq!(DirtyFlags::all().bits(), 0b11_1111);
+        assert_eq!(size_of::<DirtyFlags>(), 1, "u8 位表恰为 1 B");
     }
 
     #[test]
@@ -362,8 +358,8 @@ mod tests {
         assert!(flags.contains(DirtyFlags::LAYOUT));
         assert!(flags.contains(DirtyFlags::PAINT));
         assert!(flags.contains(DirtyFlags::A11Y));
-        assert!(!flags.contains(DirtyFlags::REUSABLE));
-        assert!(!flags.contains(DirtyFlags::BIND));
+        assert!(!tree.get(node).expect("节点存在").paint_cache());
+        assert!(!flags.intersects(DirtyFlags::BIND));
     }
 
     #[test]
@@ -381,14 +377,14 @@ mod tests {
     }
 
     #[test]
-    fn mark_paint_clears_reusable() {
+    fn mark_paint_clears_paint_cache() {
         let mut tree = NodeTree::new();
         let (_, _, child) = chain(&mut tree);
-        tree.set_dirty_for_test(child, DirtyFlags::REUSABLE);
+        tree.set_paint_cache_for_test(child, true);
 
         assert!(tree.mark_paint(child));
 
-        assert!(!dirty(&tree, child).contains(DirtyFlags::REUSABLE));
+        assert!(!tree.get(child).expect("节点存在").paint_cache());
         assert!(dirty(&tree, child).contains(DirtyFlags::PAINT));
     }
 
@@ -640,7 +636,7 @@ mod tests {
                 bounds: LogicalRect::new(px(2.0), px(3.0), px(10.0), px(10.0)),
             },
         );
-        tree.set_dirty_for_test(child, DirtyFlags::REUSABLE);
+        tree.set_paint_cache_for_test(child, true);
         let before = tree.get(child).expect("存在").damage();
 
         assert!(tree.mark_a11y(child));
@@ -652,8 +648,8 @@ mod tests {
             "A11Y 不得累积 damage"
         );
         assert!(
-            dirty(&tree, child).contains(DirtyFlags::REUSABLE),
-            "A11Y 不得清 REUSABLE（像素没变）"
+            tree.get(child).expect("存在").paint_cache(),
+            "A11Y 不得清 paint 缓存（像素没变）"
         );
     }
 
@@ -661,18 +657,19 @@ mod tests {
     fn mark_bind_does_not_touch_paint() {
         let mut tree = NodeTree::new();
         let (_, _, child) = chain(&mut tree);
-        tree.set_dirty_for_test(child, DirtyFlags::REUSABLE);
+        tree.clear_all_dirty_for_test();
+        tree.set_paint_cache_for_test(child, true);
 
         assert!(tree.mark_bind(child));
 
-        assert!(dirty(&tree, child).contains(DirtyFlags::BIND));
+        assert!(dirty(&tree, child).intersects(DirtyFlags::BIND));
         assert!(
             !dirty(&tree, child).contains(DirtyFlags::PAINT),
             "BIND 不是绘制请求"
         );
         assert!(
-            dirty(&tree, child).contains(DirtyFlags::REUSABLE),
-            "BIND 不清 REUSABLE"
+            tree.get(child).expect("节点存在").paint_cache(),
+            "BIND 不清 paint 缓存"
         );
     }
 
@@ -975,63 +972,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn scroll_screen_bake_marks_only_canvas_and_geometry() {
-        let mut tree = NodeTree::new();
-        let (root, container, _children) = branch_tree(&mut tree);
-        assert!(
-            !tree.has_screen_baked_nodes(),
-            "无 baked 节点时 O(1) 门必须为 false"
-        );
-        let canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::new(
-            px(0.0),
-            px(0.0),
-            px(10.0),
-            px(10.0),
-        )))
-        .build(&mut tree, container)
-        .expect("Canvas 挂载成功");
-        let geometry = NodeBuilder::geometry(crate::paint::geometry::GeometryId::for_test(3, 1))
-            .build(&mut tree, container)
-            .expect("Geometry 挂载成功");
-        let plain = NodeBuilder::boxed()
-            .style(auto_style())
-            .build(&mut tree, container)
-            .expect("盒子挂载成功");
-        let outside = NodeBuilder::canvas(Canvas::new(LogicalRect::new(
-            px(0.0),
-            px(0.0),
-            px(10.0),
-            px(10.0),
-        )))
-        .build(&mut tree, root)
-        .expect("子树外 Canvas 挂载成功");
-        assert!(tree.has_screen_baked_nodes());
-        tree.clear_all_dirty_for_test();
-
-        assert_eq!(
-            tree.mark_screen_baked_subtree(container),
-            2,
-            "screen-bake 失效只标子树内 Canvas/Geometry 叶子"
-        );
-        assert_eq!(tree.take_paint_work(), vec![canvas, geometry]);
-        assert!(!dirty(&tree, plain).contains(DirtyFlags::PAINT));
-        assert!(!dirty(&tree, container).contains(DirtyFlags::PAINT));
-        assert!(
-            !dirty(&tree, outside).contains(DirtyFlags::PAINT),
-            "子树外的 baked 节点不得被标"
-        );
-
-        tree.clear_all_dirty_for_test();
-        tree.remove(outside).expect("卸载子树外 Canvas");
-        tree.remove(canvas).expect("卸载 Canvas");
-        tree.remove(geometry).expect("卸载 Geometry");
-        assert!(
-            !tree.has_screen_baked_nodes(),
-            "移除全部 baked 节点后 O(1) 门必须回到 false"
-        );
-    }
-
     fn insert_many(count: u32) -> std::time::Duration {
         let mut set = DirtySet::new();
         let start = std::time::Instant::now();
@@ -1112,7 +1052,7 @@ mod tests {
         }
 
         let _ = tree.take_dirty_bind();
-        let _ = tree.take_settle();
+        let _ = tree.take_damage_cleanup();
         let _ = tree.take_a11y();
         let _ = tree.take_paint_work();
         let all = tree.dfs_ids();
@@ -1121,15 +1061,18 @@ mod tests {
             tree.clear_paint(*id);
             tree.clear_a11y(*id);
         }
-        let _ = tree.take_settle();
+        let _ = tree.take_damage_cleanup();
         assert!(tree.take_paint_work().is_empty(), "paint 表必须归零");
         assert!(tree.take_dirty_bind().is_empty(), "bind 表必须归零");
         assert!(tree.take_a11y().is_empty(), "a11y 表必须归零");
-        assert!(tree.take_settle().is_empty(), "settle 表必须归零");
+        assert!(
+            tree.take_damage_cleanup().is_empty(),
+            "damage 清理表必须归零"
+        );
         for id in &all {
             let flags = dirty(&tree, *id);
             assert!(!flags.contains(DirtyFlags::PAINT), "paint 位必须归零");
-            assert!(!flags.contains(DirtyFlags::BIND), "bind 位必须归零");
+            assert!(!flags.intersects(DirtyFlags::BIND), "bind 位必须归零");
             assert!(!flags.contains(DirtyFlags::A11Y), "a11y 位必须归零");
         }
     }
@@ -1171,5 +1114,144 @@ mod tests {
 
         tree.remove(first).expect("卸载成功");
         assert!(tree.order_matches_tree(), "卸载后的绘制序必须一致");
+    }
+
+    fn background_patch(color: Color) -> StylePatch {
+        StylePatch {
+            background: Some(color),
+            ..StylePatch::default()
+        }
+    }
+
+    #[test]
+    fn a_color_only_patch_marks_paint_without_layout_or_a11y() {
+        let mut tree = NodeTree::new();
+        let (_root, _container, children) = branch_tree(&mut tree);
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.set_style_patch(children[1], background_patch(Color::WHITE)));
+
+        assert_eq!(
+            tree.take_paint_work(),
+            vec![children[1]],
+            "颜色变化只重建该节点的 chunk"
+        );
+        assert!(!tree.has_layout_work(), "颜色不影响布局");
+        assert!(tree.take_a11y().is_empty(), "颜色不影响语义树");
+    }
+
+    #[test]
+    fn an_equal_patch_is_not_rewritten_or_marked() {
+        let mut tree = NodeTree::new();
+        let (_root, _container, children) = branch_tree(&mut tree);
+        let target = children[1];
+        assert!(tree.set_style_patch(target, background_patch(Color::WHITE)));
+        tree.clear_all_dirty_for_test();
+
+        assert!(
+            tree.set_style_patch(target, background_patch(Color::WHITE)),
+            "等值写入仍视为成功应用"
+        );
+
+        assert!(tree.take_paint_work().is_empty(), "等值补丁不得标 PAINT");
+        assert!(!tree.has_layout_work(), "等值补丁不得标 LAYOUT");
+        assert!(tree.take_a11y().is_empty(), "等值补丁不得标 A11Y");
+    }
+
+    #[test]
+    fn a_visibility_patch_marks_subtree_paint_and_a11y() {
+        let mut tree = NodeTree::new();
+        let (_root, container, _children) = branch_tree(&mut tree);
+        let ids = subtree_ids(&tree, container);
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.set_style_patch(
+            container,
+            StylePatch {
+                visible: Some(false),
+                ..StylePatch::default()
+            }
+        ));
+
+        assert_eq!(
+            tree.take_paint_work(),
+            vec![container],
+            "隐藏只需容器自身重画（子树 chunk 由 paint 惰性清除）"
+        );
+        assert!(!tree.has_layout_work(), "可见性不影响布局");
+        assert_eq!(
+            tree.take_a11y(),
+            ids,
+            "可见性变化必须把整棵子树的语义节点标脏"
+        );
+    }
+
+    #[test]
+    fn an_enabled_patch_marks_a11y_without_paint() {
+        let mut tree = NodeTree::new();
+        let (_root, container, _children) = branch_tree(&mut tree);
+        let ids = subtree_ids(&tree, container);
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.set_style_patch(
+            container,
+            StylePatch {
+                enabled: Some(false),
+                ..StylePatch::default()
+            }
+        ));
+
+        assert!(tree.take_paint_work().is_empty(), "enabled 不影响像素");
+        assert!(!tree.has_layout_work(), "enabled 不影响布局");
+        assert_eq!(
+            tree.take_a11y(),
+            ids,
+            "enabled 变化必须把整棵子树的语义节点标脏"
+        );
+    }
+
+    #[test]
+    fn a_text_metric_patch_marks_text_consumers_after_computed_comparison() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let container = NodeBuilder::boxed()
+            .style(auto_style())
+            .build(&mut tree, root)
+            .expect("容器挂载成功");
+        let text = NodeBuilder::text("abc", TextStylePatch::new(px(14.0)))
+            .build(&mut tree, container)
+            .expect("文本挂载成功");
+        let _ = tree.resolve_styles();
+        tree.clear_all_dirty_for_test();
+
+        assert!(tree.set_style_patch(
+            container,
+            StylePatch {
+                text: TextStylePatch::new(px(20.0)),
+                ..StylePatch::default()
+            }
+        ));
+        assert!(
+            !dirty(&tree, container).contains(DirtyFlags::PAINT),
+            "声明继承字号不直接重绘声明节点（等 computed 比较）"
+        );
+
+        let stats = tree.resolve_styles();
+        assert!(stats.text_marked > 0, "computed 比较必须标文本消费者");
+        assert!(tree.text_dirty_len() > 0, "文本消费者必须重新整形");
+        assert!(tree.text_layout_dirty_len() > 0, "文本消费者必须重新排版");
+        assert!(
+            dirty(&tree, text).contains(DirtyFlags::PAINT),
+            "字形颜色/度量变化必须重画文本节点"
+        );
+        assert_eq!(
+            tree.take_a11y(),
+            vec![text],
+            "文本度量变化只标实际消费该样式的文本节点"
+        );
+        assert!(
+            !tree.has_layout_work(),
+            "布局等文本重新测量出宽度变化后再标（set_text_shaped 精确比较）"
+        );
     }
 }

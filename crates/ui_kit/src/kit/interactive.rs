@@ -99,7 +99,7 @@ struct InteractiveInner {
     previous: Signal<InteractiveState>,
     mix: Transient<f32>,
     geometry: RefCell<Geometry>,
-    registered: RefCell<Option<Action>>,
+    built_action: RefCell<Option<Action>>,
     watched: RefCell<Vec<NodeId>>,
 }
 
@@ -127,7 +127,7 @@ impl Interactive {
                 previous: app.signal_scoped(scope, InteractiveState::Normal),
                 mix: app.transient_scoped(scope, 1.0),
                 geometry: RefCell::new(Geometry::default()),
-                registered: RefCell::new(None),
+                built_action: RefCell::new(None),
                 watched: RefCell::new(Vec::new()),
             }),
             variant: InteractiveVariant::default(),
@@ -280,6 +280,10 @@ impl Interactive {
 
     #[must_use]
     pub fn action_identity(&self) -> Option<Action> {
+        self.click_action()
+    }
+
+    fn click_action(&self) -> Option<Action> {
         self.action.clone().or_else(|| {
             self.callback
                 .as_ref()
@@ -358,23 +362,8 @@ impl Interactive {
         app.write(&inner.previous, initial);
         app.write_transient(&inner.mix, 1.0);
 
-        let action = self.action.clone().or_else(|| {
-            self.callback
-                .as_ref()
-                .map(|_| Action::Custom(format_smolstr!("{}{CLICK_ACTION_SUFFIX}", inner.key)))
-        });
-        if let (Some(callback), Some(action)) = (self.callback.clone(), action.clone()) {
-            let disabled = inner.disabled;
-            let loading = inner.loading;
-            app.on_action(action.clone(), move |ctx| {
-                let off = *ctx.read(&disabled) || *ctx.read(&loading);
-                if off {
-                    return;
-                }
-                callback(ctx);
-            });
-            *inner.registered.borrow_mut() = Some(action);
-        }
+        let action = self.click_action();
+        *inner.built_action.borrow_mut() = action.clone();
 
         let theme = inner.theme.clone();
         let variant = self.variant;
@@ -480,7 +469,18 @@ impl Interactive {
                 ..A11yOverride::default()
             });
         if let Some(action) = action {
-            builder = builder.on_click(action);
+            builder = builder.on_click(action.clone());
+            if let Some(callback) = self.callback.clone() {
+                let disabled = inner.disabled;
+                let loading = inner.loading;
+                builder = builder.on_action_handler(action, move |ctx| {
+                    let off = *ctx.read(&disabled) || *ctx.read(&loading);
+                    if off {
+                        return;
+                    }
+                    callback(ctx);
+                });
+            }
         }
         let node = {
             let tree = app
@@ -586,10 +586,16 @@ impl Interactive {
     }
 
     pub fn release(&self, app: &mut App) -> usize {
-        if let Some(action) = self.inner.registered.borrow_mut().take() {
-            app.off_action(&action);
+        let geometry = std::mem::take(&mut *self.inner.geometry.borrow_mut());
+        let action = self
+            .inner
+            .built_action
+            .borrow_mut()
+            .take()
+            .or_else(|| self.click_action());
+        if let (Some(window), Some(node), Some(action)) = (geometry.window, geometry.node, action) {
+            let _ = app.clear_action_handler(window, node, &action);
         }
-        *self.inner.geometry.borrow_mut() = Geometry::default();
         app.release_scope(self.inner.scope)
     }
 }

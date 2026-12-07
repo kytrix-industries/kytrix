@@ -10,7 +10,7 @@ use crate::{
         visible::FocusStyle,
     },
     math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, px},
-    node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId, signal::Derived},
+    node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId},
     paint::{
         color::Color,
         style::{FocusRing, StylePatch},
@@ -720,6 +720,65 @@ fn popup_close_from_mouse_keeps_hidden() {
 }
 
 #[test]
+fn escape_closing_an_auto_popup_restores_the_opener_ring() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let trigger = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    click(&mut app, window, LogicalPoint::new(px(40.0), px(30.0)));
+    assert_eq!(app.focus(window).node, Some(trigger));
+    assert!(!visible(&app, window), "鼠标聚焦不画环");
+    let mut spec = PopupSpec::new(Anchor::Node { node: trigger }, PlacementSpec::default());
+    spec.focus = FocusPolicy::Take {
+        restore: RestoreFocus::Opener,
+    };
+    spec.opener = Some(trigger);
+    spec.animation = PopupAnimation::None;
+    let slot = Rc::new(Cell::new(None));
+    let authored = slot.clone();
+    let id = app
+        .open_popup(
+            window,
+            spec,
+            move |app, window, content| {
+                let button = NodeBuilder::boxed()
+                    .layout_override(LogicalRect::new(px(0.0), px(0.0), px(120.0), px(40.0)))
+                    .on_click(Action::custom("focus.test.escape.popup"))
+                    .focus(FocusBehavior::Tab)
+                    .build(app.window_mut(window).expect("window").tree_mut(), content)?;
+                authored.set(Some(button));
+                Ok(())
+            },
+            None,
+        )
+        .expect("popup");
+    frame(&mut app, window);
+    let popup_button = slot.get().expect("popup button");
+    assert_eq!(app.focus(window).node, Some(popup_button), "弹层接管焦点");
+
+    press_key(&mut app, window, KeyCode::Escape, Modifiers::empty());
+
+    assert!(app.popup_rect(id).is_none(), "Esc 必须关闭 Auto 弹层");
+    assert_eq!(
+        app.focus(window).node,
+        Some(trigger),
+        "关闭后焦点必须还原到 opener"
+    );
+    assert!(visible(&app, window), "Esc 键盘事件后还原的焦点环必须可见");
+    frame(&mut app, window);
+    let rings = ring_quads(&app, window);
+    assert!(
+        rings.iter().any(|(node, _)| *node == trigger),
+        "关闭后必须画出 opener 的焦点环：{rings:?}"
+    );
+}
+
+#[test]
 fn modal_scope_blocks_outside_focus_and_the_background_is_not_focusable() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
@@ -1164,6 +1223,45 @@ fn focus_change_paints_old_and_new_ring_hosts() {
 }
 
 #[test]
+fn clearing_focus_repaints_the_old_ring_host_and_erases_the_ring() {
+    let (_rt, mut app, window) = setup();
+    let root = root_of(&app, window);
+    let button = mount_ringed_button(
+        &mut app,
+        window,
+        root,
+        LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    assert!(app.set_focus(window, Some(button)));
+    frame(&mut app, window);
+    assert!(
+        ring_quads(&app, window)
+            .iter()
+            .any(|(node, _)| *node == button),
+        "前置：聚焦帧必须画出焦点环"
+    );
+    app.window_mut(window)
+        .expect("window")
+        .tree_mut()
+        .clear_all_dirty_for_test();
+
+    assert!(app.set_focus(window, None));
+
+    assert_eq!(app.focus(window).node, None, "清空焦点后不得有焦点目标");
+    assert!(
+        dirty(&app, window, button).contains(DirtyFlags::PAINT),
+        "清空焦点必须重画旧环宿主（擦掉旧环）"
+    );
+    frame(&mut app, window);
+    assert!(
+        ring_quads(&app, window).is_empty(),
+        "清空焦点后的帧不得残留焦点环：{:?}",
+        ring_quads(&app, window)
+    );
+}
+
+#[test]
 fn ring_host_ancestor_is_painted_for_a_focused_descendant() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
@@ -1270,11 +1368,11 @@ fn reads_focus_nodes_are_rebound_on_focus_change() {
     assert!(app.set_focus(window, Some(child)));
 
     assert!(
-        dirty(&app, window, reader).contains(DirtyFlags::BIND),
+        dirty(&app, window, reader).intersects(DirtyFlags::BIND),
         "读过焦点的新目标祖先链必须标 BIND"
     );
     assert!(
-        !dirty(&app, window, plain).contains(DirtyFlags::BIND),
+        !dirty(&app, window, plain).intersects(DirtyFlags::BIND),
         "不读焦点的节点不得被焦点变化打搅"
     );
 }
@@ -1668,7 +1766,7 @@ fn visible_flip_recomputes_sibling_focus_readers() {
     press_key(&mut app, window, KeyCode::KeyA, Modifiers::empty());
 
     assert!(
-        dirty(&app, window, reader).contains(DirtyFlags::BIND),
+        dirty(&app, window, reader).intersects(DirtyFlags::BIND),
         "visible 翻转必须让窗口内所有读焦点的节点重算 BIND"
     );
     assert!(
@@ -1683,16 +1781,15 @@ fn visible_flip_recomputes_sibling_focus_readers() {
 }
 
 #[test]
-fn derived_focus_reads_are_rebound_on_focus_change() {
+fn focus_reads_are_rebound_on_focus_change() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
-    let derived: Derived<bool> = app.derived(|cx| cx.focus().visible);
     let button = NodeBuilder::boxed()
         .layout_override(LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)))
-        .on_click(Action::custom("focus.test.derived"))
+        .on_click(Action::custom("focus.test.direct"))
         .focus(FocusBehavior::Tab)
-        .bind_style(move |cx| StylePatch {
-            focus_ring: (*cx.read_derived(&derived).expect("无环")).then(ring),
+        .bind_style(|cx| StylePatch {
+            focus_ring: cx.focus().visible.then(ring),
             ..StylePatch::default()
         })
         .build(app.window_mut(window).expect("window").tree_mut(), root)
@@ -1700,14 +1797,14 @@ fn derived_focus_reads_are_rebound_on_focus_change() {
     frame(&mut app, window);
     assert!(
         ring_quads(&app, window).is_empty(),
-        "无焦点时 derived 驱动的条件环不得出现"
+        "无焦点时读焦点的条件环不得出现"
     );
     assert!(
         app.window(window)
             .expect("window")
             .tree()
             .subscribed_to(button, crate::interaction::InteractionState::Focus),
-        "derived 里读焦点必须传播到读它的节点"
+        "bind 里读焦点必须把节点登记为焦点订阅者"
     );
     app.window_mut(window)
         .expect("window")
@@ -1717,14 +1814,14 @@ fn derived_focus_reads_are_rebound_on_focus_change() {
     press_key(&mut app, window, KeyCode::Tab, Modifiers::empty());
 
     assert!(
-        dirty(&app, window, button).contains(DirtyFlags::BIND),
-        "读过 derived 的节点必须重算"
+        dirty(&app, window, button).intersects(DirtyFlags::BIND),
+        "读焦点的节点必须在焦点变化后重算"
     );
     frame(&mut app, window);
     let rings = ring_quads(&app, window);
     assert!(
         rings.iter().any(|(node, _)| *node == button),
-        "derived 把焦点状态带回样式时必须重绘：{rings:?}"
+        "焦点状态变化必须重绘条件环：{rings:?}"
     );
 }
 
@@ -1787,7 +1884,7 @@ fn focus_change_marks_only_focus_subscribers() {
     let tree = app.window(window).expect("window").tree();
     let subscriber_dirty = tree.get(subscriber).expect("subscriber").dirty();
     assert!(
-        subscriber_dirty.contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+        subscriber_dirty.has_bind_and(DirtyFlags::PAINT),
         "订阅者必须 BIND+PAINT：{subscriber_dirty:?}"
     );
     assert!(
@@ -1894,7 +1991,7 @@ fn unmounting_a_focus_subscriber_leaves_no_ghost_mark() {
             .get(reused)
             .expect("reused")
             .dirty()
-            .contains(DirtyFlags::BIND | DirtyFlags::PAINT),
+            .has_bind_and(DirtyFlags::PAINT),
         "幽灵订阅会让焦点变化标到复用槽位（反向门禁）"
     );
 }
@@ -1958,7 +2055,7 @@ fn a11y_bind_focus_reads_are_rebound_on_focus_change() {
 
     assert_eq!(app.focus(window).node, Some(button));
     assert!(
-        dirty(&app, window, shell).contains(DirtyFlags::BIND),
+        dirty(&app, window, shell).intersects(DirtyFlags::BIND),
         "焦点变化必须让读焦点的 a11y bind 重算"
     );
     frame(&mut app, window);
@@ -2127,7 +2224,7 @@ fn window_activation_does_not_rebind_focus_readers() {
         "失活必须重画环宿主（擦掉环）"
     );
     assert!(
-        !dirty(&app, window, reader).contains(DirtyFlags::BIND),
+        !dirty(&app, window, reader).intersects(DirtyFlags::BIND),
         "窗口态不进 FocusStyle ⇒ 失活不得重算读焦点的样式"
     );
     assert!(
@@ -2146,7 +2243,7 @@ fn window_activation_does_not_rebind_focus_readers() {
         "重新激活必须重画环宿主"
     );
     assert!(
-        !dirty(&app, window, reader).contains(DirtyFlags::BIND),
+        !dirty(&app, window, reader).intersects(DirtyFlags::BIND),
         "重新激活同样不得重算读焦点的样式"
     );
 }

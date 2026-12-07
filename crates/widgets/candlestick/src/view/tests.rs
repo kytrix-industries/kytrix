@@ -1742,8 +1742,10 @@ fn advancing_the_clock_should_fire_the_armed_countdown() {
     pane.draw(&mut harness);
     assert!(pane.widget.countdown_timer.is_some());
 
+    let requests = harness.frame_requests();
+    harness.advance(Duration::from_millis(1_100));
     assert!(
-        harness.advance(Duration::from_millis(1_100)),
+        harness.frame_requests() > requests,
         "the timer's callback asks for the frame that presents its write"
     );
     pane.frame(&mut harness);
@@ -2188,7 +2190,7 @@ fn the_header_should_offer_the_instrument_control_and_the_settings_button() {
 
     let key = format_smolstr!("candlestick.header.instrument@{}.click", pane.scope.index());
     assert!(
-        !harness.app().has_action_handler(&Action::Custom(key)),
+        !harness.app().node_handler_registered(&Action::Custom(key)),
         "the instrument control is dead until a route is loaded"
     );
 }
@@ -2203,7 +2205,7 @@ fn the_settings_button_should_be_dead_until_the_market_is_loaded() {
 
     let key = format_smolstr!("candlestick.header.settings@{}.click", pane.scope.index());
     assert!(
-        !harness.app().has_action_handler(&Action::Custom(key)),
+        !harness.app().node_handler_registered(&Action::Custom(key)),
         "a control whose market is not loaded draws disabled and registers no handler"
     );
 

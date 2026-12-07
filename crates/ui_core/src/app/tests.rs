@@ -9,7 +9,7 @@ use crate::{
         dependency::ReadCtx,
         dirty::DirtyFlags,
         id::NodeId,
-        signal::{Derived, Signal, SignalId},
+        signal::{Signal, SignalId},
     },
     paint::style::StylePatch,
     window::{FrameOutcome, WindowId, WindowOptions},
@@ -521,36 +521,6 @@ fn dpi_change_rerasterizes_text_only() {
 }
 
 #[test]
-fn digit_fast_path_hit_rate_is_observable() {
-    let (_rt, mut app, window, _node) = text_app("1,234.56", None);
-    let report = refresh(&mut app, window);
-    if report.fast_path_shaped == 0 {
-        eprintln!("skip: the host font rejects the digit fast path");
-        assert_eq!(report.fast_path_queries, 1, "验证降级也计入候选分母");
-        assert_eq!(report.fast_path_ineligible, 0);
-    } else {
-        assert_eq!(report.fast_path_queries, 1);
-        assert_eq!(report.fast_path_shaped, 1);
-        assert_eq!(report.fast_path_ineligible, 0);
-        assert!(app.digit_fast_path_enabled());
-    }
-
-    let (_rt2, mut app2, window2, _node2) = text_app("frame a", None);
-    let report2 = refresh(&mut app2, window2);
-    assert_eq!(report2.fast_path_queries, 1, "字母文本必须计入候选分母");
-    assert_eq!(report2.fast_path_shaped, 0);
-    assert_eq!(report2.fast_path_ineligible, 1);
-
-    let (_rt3, mut app3, window3, _node3) = text_app("1,234.56", None);
-    app3.set_digit_fast_path(false);
-    assert!(!app3.digit_fast_path_enabled());
-    let report3 = refresh(&mut app3, window3);
-    assert_eq!(report3.fast_path_queries, 0);
-    assert_eq!(report3.fast_path_shaped, 0);
-    assert_eq!(report3.fast_path_ineligible, 0);
-}
-
-#[test]
 fn text_diagnostics_start_empty_for_supported_text() {
     let (_rt, mut app, window, _node) = text_app("ascii only", None);
     let _ = refresh(&mut app, window);
@@ -588,8 +558,7 @@ fn deps(app: &App, window: WindowId, node: NodeId) -> Vec<SignalId> {
     app.window(window)
         .expect("窗口存在")
         .tree()
-        .deps(node)
-        .expect("节点存在")
+        .channel_deps_all(node)
         .to_vec()
 }
 
@@ -606,7 +575,6 @@ fn new_app_has_no_windows() {
 
     assert_eq!(app.windows().count(), 0);
     assert!(app.window(WindowId::for_test(0)).is_none());
-    assert!(app.eval_stack_is_empty_for_test());
     let joined = app.runtime_handle().spawn(async { 7u8 });
     drop(joined);
 }
@@ -635,36 +603,53 @@ fn write_only_reaches_the_owning_window() {
 
     assert!(app.write(&signal, 1));
 
-    assert!(flags(&app, window_a, node_a).contains(DirtyFlags::PAINT));
+    assert!(flags(&app, window_a, node_a).intersects(DirtyFlags::BIND));
     assert!(
-        !flags(&app, window_b, node_b).contains(DirtyFlags::PAINT),
+        !flags(&app, window_b, node_b).intersects(DirtyFlags::BIND),
         "不得命中另一个窗口的同号节点"
     );
 }
 
 #[test]
-fn write_marks_layout_when_patch_affects_layout() {
+fn write_marks_only_bind_and_the_comparison_marks_paint() {
+    use crate::paint::color::Color;
+
     let (_rt, mut app) = new_app();
-    let signal: Signal<u32> = app.signal(0);
+    let channel: Signal<u32> = app.signal(0);
     let window = app.create_window(WindowOptions::default());
     let node = node_with(&mut app, window, move |cx: &mut ReadCtx<'_>| StylePatch {
-        affects_layout: true,
-        opacity: Some(*cx.read(&signal) as f32),
+        background: Some(Color::from_rgba8([*cx.read(&channel) as u8, 0, 0, 255])),
         ..StylePatch::default()
     });
     app.refresh_styles(window).expect("窗口存在");
     clear_dirty(&mut app, window);
 
-    assert!(app.write(&signal, 1));
+    assert!(app.write(&channel, 1));
+    let written = flags(&app, window, node);
+    assert!(written.intersects(DirtyFlags::BIND), "写只登记 BIND");
+    assert!(
+        !written.contains(DirtyFlags::PAINT),
+        "写阶段不得直接标 PAINT（比较结果前不知道是否真的变了）"
+    );
+    assert!(!written.contains(DirtyFlags::LAYOUT));
+    assert!(!written.contains(DirtyFlags::A11Y));
+    assert!(
+        !root_flags(&app, window).intersects(DirtyFlags::BIND),
+        "BIND 不得冒泡到祖先"
+    );
 
+    app.refresh_styles(window).expect("窗口存在");
+    let compared = flags(&app, window, node);
     assert!(
-        flags(&app, window, node).contains(DirtyFlags::LAYOUT),
-        "affects_layout → 标 LAYOUT 而非只标 PAINT"
+        !compared.intersects(DirtyFlags::BIND),
+        "求值后 BIND 必须清空"
     );
     assert!(
-        root_flags(&app, window).contains(DirtyFlags::LAYOUT),
-        "必须冒泡"
+        compared.contains(DirtyFlags::PAINT),
+        "比较出结果变化后才标 PAINT"
     );
+    assert!(!compared.contains(DirtyFlags::LAYOUT));
+    assert!(!compared.contains(DirtyFlags::A11Y));
 }
 
 #[test]
@@ -767,34 +752,71 @@ fn refresh_styles_is_idempotent() {
 }
 
 #[test]
-fn refresh_styles_escalates_layout_when_patch_affects_layout() {
+fn inherited_text_metric_change_relayouts_and_same_value_stays_idle() {
     let (_rt, mut app) = new_app();
-    let resized: Signal<bool> = app.signal(false);
+    let size: Signal<u32> = app.signal(14);
     let window = app.create_window(WindowOptions::default());
-    let node = node_with(&mut app, window, move |cx: &mut ReadCtx<'_>| StylePatch {
-        affects_layout: *cx.read(&resized),
-        ..StylePatch::default()
-    });
+    let container = {
+        let w = app.window_mut(window).expect("窗口存在");
+        let root = w.tree().root();
+        NodeBuilder::boxed()
+            .style(text_style(Some(400.0)))
+            .bind_style(move |cx: &mut ReadCtx<'_>| StylePatch {
+                text: crate::text::TextStylePatch::new(px(*cx.read(&size) as f32)),
+                ..StylePatch::default()
+            })
+            .build(w.tree_mut(), root)
+            .expect("挂载成功")
+    };
+    let label = {
+        let w = app.window_mut(window).expect("窗口存在");
+        NodeBuilder::text("WWWWWWWW", crate::text::TextStylePatch::default())
+            .build(w.tree_mut(), container)
+            .expect("挂载成功")
+    };
+    let first = app.frame(window).expect("窗口存在").expect("首帧成功");
+    assert!(matches!(first, FrameOutcome::Committed(_)));
+    let width_before = app
+        .window(window)
+        .expect("窗口存在")
+        .tree()
+        .get(label)
+        .expect("文本节点存在")
+        .layout()
+        .bounds
+        .size
+        .width;
 
-    let quiet = app.refresh_styles(window).expect("窗口存在");
-    assert_eq!(quiet.evaluated, 1);
-    assert!(quiet.layout_dirty, "新建节点本身带 LAYOUT");
-
-    clear_dirty(&mut app, window);
-    assert!(app.write(&resized, true));
-    let escalate = app.refresh_styles(window).expect("窗口存在");
-    assert!(escalate.layout_dirty, "false → true 必须升级");
-    assert!(flags(&app, window, node).contains(DirtyFlags::LAYOUT));
-    assert!(root_flags(&app, window).contains(DirtyFlags::LAYOUT));
-
-    clear_dirty(&mut app, window);
-    assert!(app.write(&resized, false));
-    let settle = app.refresh_styles(window).expect("窗口存在");
+    assert!(app.write(&size, 24));
+    let second = app.frame(window).expect("窗口存在").expect("帧成功");
     assert!(
-        settle.layout_dirty,
-        "true → false 也必须升级（旧值声明过尺寸会变）"
+        matches!(second, FrameOutcome::Committed(_)),
+        "继承字号变化必须重新测量并重排（实际 {second:?}）"
     );
-    assert!(flags(&app, window, node).contains(DirtyFlags::LAYOUT));
+    let width_after = app
+        .window(window)
+        .expect("窗口存在")
+        .tree()
+        .get(label)
+        .expect("文本节点存在")
+        .layout()
+        .bounds
+        .size
+        .width;
+    assert!(
+        width_after > width_before * 1.3,
+        "继承字号 14→24 必须增大文本测量宽度：{width_before} → {width_after}"
+    );
+
+    assert!(
+        app.update(&size, |value| *value = 24),
+        "update 没有等值短路"
+    );
+    let idle = app.frame(window).expect("窗口存在").expect("帧成功");
+    assert!(
+        matches!(idle, FrameOutcome::Idle),
+        "同值重算结果不得产生像素帧（实际 {idle:?}）"
+    );
 }
 
 #[test]
@@ -924,65 +946,6 @@ fn refresh_styles_marks_a11y_on_enabled_change() {
 }
 
 #[test]
-fn eval_guard_pops_on_panic_and_the_derived_closure_is_restored() {
-    let (_rt, mut app) = new_app();
-    let attempts = Rc::new(Cell::new(0u32));
-    let counter = Rc::clone(&attempts);
-    let flaky: Derived<f32> = app.derived(move |_cx| -> f32 {
-        counter.set(counter.get() + 1);
-        if counter.get() == 1 {
-            panic!("派生闭包第一次求值炸了")
-        }
-        7.0
-    });
-    let window = app.create_window(WindowOptions::default());
-    let doomed = node_with(&mut app, window, move |cx: &mut ReadCtx<'_>| StylePatch {
-        opacity: Some(cx.read_derived(&flaky).map(|v| *v).unwrap_or(0.0)),
-        ..StylePatch::default()
-    });
-    let survivor = node_with(&mut app, window, move |cx: &mut ReadCtx<'_>| StylePatch {
-        opacity: Some(cx.read_derived(&flaky).map(|v| *v).unwrap_or(0.0)),
-        ..StylePatch::default()
-    });
-
-    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let _ = app.refresh_styles(window);
-    }));
-    assert!(outcome.is_err(), "闭包 panic 必须向上传播");
-    assert!(
-        app.eval_stack_is_empty_for_test(),
-        "EvalGuard::drop 必须在 panic 展开时出栈"
-    );
-
-    let report = app.refresh_styles(window).expect("窗口仍在");
-    assert_eq!(
-        report.evaluated, 1,
-        "panic 的那个节点闭包已丢（跳过），另一个节点仍被求值"
-    );
-    assert_eq!(attempts.get(), 2, "第二次求值必须真的重跑派生闭包");
-    let opacity = app
-        .window(window)
-        .expect("窗口存在")
-        .tree()
-        .get(survivor)
-        .expect("存在")
-        .style_patch()
-        .opacity;
-    assert_eq!(
-        opacity,
-        Some(7.0),
-        "闭包被放回 ⇒ 重试成功并写回真实值；旧实现返回 CyclicDerived 后这里会是 Some(0.0)"
-    );
-    assert!(
-        app.window(window)
-            .expect("窗口存在")
-            .tree()
-            .get(doomed)
-            .is_ok()
-    );
-}
-
-#[test]
 fn write_isolates_sibling_nodes() {
     let (_rt, mut app) = new_app();
     let signal_a: Signal<u32> = app.signal(0);
@@ -997,14 +960,15 @@ fn write_isolates_sibling_nodes() {
         ..StylePatch::default()
     });
     app.refresh_styles(window).expect("窗口存在");
+    clear_dirty(&mut app, window);
     let before = flags(&app, window, node_b);
     let _ = app.take_wake_request();
 
     assert!(app.write(&signal_a, 1));
 
     assert!(
-        flags(&app, window, node_a).contains(DirtyFlags::PAINT),
-        "读者必须被标脏"
+        flags(&app, window, node_a).intersects(DirtyFlags::BIND),
+        "读者必须被登记 BIND"
     );
     assert_eq!(
         flags(&app, window, node_b),
@@ -1012,23 +976,6 @@ fn write_isolates_sibling_nodes() {
         "非读者（含 REUSABLE）必须完全不变"
     );
     assert!(app.take_wake_request(), "有节点变脏 ⇒ 必须请求唤醒");
-}
-
-#[test]
-fn write_only_derived_does_not_wake() {
-    let (_rt, mut app) = new_app();
-    let signal: Signal<u32> = app.signal(1);
-    let derived: Derived<u32> = app.derived(move |cx| *cx.read(&signal) * 2);
-    let window = app.create_window(WindowOptions::default());
-
-    assert!(app.write(&signal, 2));
-    assert!(!app.take_wake_request(), "只有派生失效 → 不唤醒");
-
-    let report = app.refresh_styles(window).expect("窗口存在");
-    assert_eq!(report.evaluated, 0, "没有节点读该派生");
-    assert!(!report.wake_requested);
-    assert!(app.write(&signal, 3));
-    let _ = derived;
 }
 
 #[test]
@@ -1211,6 +1158,7 @@ fn edit_menu_availability_requires_a_binding_with_a_handler() {
     };
 
     let (_rt, mut app) = new_app();
+    let window = app.create_window(WindowOptions::default());
     let nothing_bound = app.edit_menu_availability(true);
     assert!(!nothing_bound.allows(MenuCommand::Copy));
 
@@ -1225,7 +1173,7 @@ fn edit_menu_availability_requires_a_binding_with_a_handler() {
         "只有绑定、没有处理器 ⇒ 必须置灰"
     );
 
-    app.on_action(copy, |_ctx| {});
+    app.register_window_action(window, copy, |_ctx| {});
     let available = app.edit_menu_availability(true);
     assert!(available.allows(MenuCommand::Copy), "绑定 + 处理器 ⇒ 启用");
     assert!(
@@ -1360,8 +1308,8 @@ fn write_marks_across_windows() {
 
     assert!(app.write(&signal, 9));
 
-    assert!(flags(&app, window_a, node_a).contains(DirtyFlags::PAINT));
-    assert!(flags(&app, window_b, node_b).contains(DirtyFlags::PAINT));
+    assert!(flags(&app, window_a, node_a).intersects(DirtyFlags::BIND));
+    assert!(flags(&app, window_b, node_b).intersects(DirtyFlags::BIND));
     assert!(app.take_wake_request());
 }
 
@@ -1598,12 +1546,12 @@ fn close_window_forgets_both_dpi_epochs() {
     let _ = refresh(&mut app, window);
     let _ = app.frame(window).expect("窗口存在").expect("帧成功");
     assert!(
-        app.image_dpi_epochs.contains_key(&window),
+        app.text_runtime.image_dpi_epochs.contains_key(&window),
         "首帧必须登记图片 scale epoch（否则下面的清理断言是空断言）"
     );
     assert!(app.close_window(window));
     assert!(
-        !app.image_dpi_epochs.contains_key(&window),
+        !app.text_runtime.image_dpi_epochs.contains_key(&window),
         "关窗必须清 image_dpi_epochs（create/close 循环下否则无界增长）"
     );
     assert!(!app.close_window(window), "second close is a no-op");
@@ -1870,14 +1818,16 @@ fn a_handler_registered_from_inside_a_handler_survives() {
     let first = Rc::clone(&first_hits);
     let second = Rc::clone(&second_hits);
     let registered = action.clone();
-    app.on_action(action.clone(), move |ctx| {
+    app.set_action_handler(window, node, action.clone(), move |ctx| {
         first.set(first.get() + 1);
         let second = Rc::clone(&second);
-        let registered = registered.clone();
-        ctx.app_mut().on_action(registered, move |_ctx| {
-            second.set(second.get() + 1);
-        });
-    });
+        ctx.app_mut()
+            .set_action_handler(window, node, registered.clone(), move |_ctx| {
+                second.set(second.get() + 1);
+            })
+            .expect("节点存活");
+    })
+    .expect("node alive");
 
     assert!(app.dispatch_action(window, node, action.clone(), ActionSource::Programmatic));
     assert_eq!(first_hits.get(), 1);
@@ -1896,7 +1846,7 @@ fn a_panicking_handler_is_not_lost() {
     let action = Action::custom("explode");
     let hits = Rc::new(Cell::new(0u32));
     let counter = Rc::clone(&hits);
-    app.on_action(action.clone(), move |_ctx| {
+    app.register_window_action(window, action.clone(), move |_ctx| {
         counter.set(counter.get() + 1);
         panic!("动作处理器炸了");
     });
@@ -2193,4 +2143,367 @@ fn ime_cursor_area_includes_ancestor_popup_transform_offsets() {
     );
     assert_eq!(shifted.origin.x, base.origin.x);
     assert_eq!(shifted.size, base.size);
+}
+
+#[test]
+fn alignment_only_change_relayouts_only_the_changed_node() {
+    let (_rt, mut app) = new_app();
+    let window = app.create_window(WindowOptions::default());
+    let (changed, sibling) = {
+        let w = app.window_mut(window).expect("窗口存在");
+        let root = w.tree().root();
+        let changed = NodeBuilder::text(
+            "hello world",
+            crate::text::TextStylePatch::new(px(16.0)).with_alignment(crate::text::TextAlign::Left),
+        )
+        .style(text_style(Some(120.0)))
+        .build(w.tree_mut(), root)
+        .expect("变更节点");
+        let sibling = NodeBuilder::text(
+            "hello world",
+            crate::text::TextStylePatch::new(px(16.0)).with_alignment(crate::text::TextAlign::Left),
+        )
+        .style(text_style(Some(120.0)))
+        .build(w.tree_mut(), root)
+        .expect("sibling");
+        (changed, sibling)
+    };
+    refresh(&mut app, window);
+    layout(&mut app, window);
+    let initial = text_layout(&mut app, window);
+    assert_eq!(
+        initial.laid + initial.reused,
+        2,
+        "前置：两个节点都必须完成一次布局"
+    );
+    let sibling_layout = std::sync::Arc::clone(
+        &app.window(window)
+            .expect("窗口存在")
+            .tree()
+            .text_slot(sibling)
+            .expect("sibling slot")
+            .block()
+            .expect("sibling block")
+            .layouts()[0],
+    );
+
+    set_text(
+        &mut app,
+        window,
+        changed,
+        "hello world",
+        crate::text::TextStylePatch::new(px(16.0)).with_alignment(crate::text::TextAlign::Center),
+    );
+    let pass = refresh(&mut app, window);
+    assert_eq!(pass.shaped, 0, "alignment 不进 ShapeKey，必须复用 shaped");
+    let laid = text_layout(&mut app, window);
+    assert_eq!(laid.laid, 1, "alignment-only 必须只重排变更节点");
+
+    let tree = app.window(window).expect("窗口存在").tree();
+    assert!(
+        std::sync::Arc::ptr_eq(
+            &sibling_layout,
+            &tree
+                .text_slot(sibling)
+                .expect("sibling")
+                .block()
+                .expect("block")
+                .layouts()[0]
+        ),
+        "未变更节点的段落布局必须原样保留"
+    );
+    let centered = tree.text_caret_rect(changed, 0).expect("居中 caret");
+    let left = tree.text_caret_rect(sibling, 0).expect("左对齐 caret");
+    assert!(
+        centered.origin.x > left.origin.x + px(10.0),
+        "居中节点的 caret 必须相对左对齐右移：{centered:?} vs {left:?}"
+    );
+    assert_eq!(
+        tree.text_byte_index_at(
+            changed,
+            crate::math::LogicalPoint::new(
+                centered.origin.x + px(1.0),
+                centered.origin.y + px(1.0)
+            )
+        )
+        .expect("居中命中"),
+        0
+    );
+}
+
+#[test]
+fn marking_text_dirty_with_the_same_alignment_reuses_the_layout() {
+    let (_rt, mut app, window, _node) = text_app("hello", Some(120.0));
+    refresh(&mut app, window);
+    layout(&mut app, window);
+    assert_eq!(text_layout(&mut app, window).laid, 1);
+
+    app.window_mut(window)
+        .expect("窗口存在")
+        .tree_mut()
+        .mark_all_text_dirty();
+    let pass = refresh(&mut app, window);
+    assert_eq!(pass.shaped, 0);
+    assert_eq!(pass.skipped, 1);
+    let laid = text_layout(&mut app, window);
+    assert_eq!(laid.laid, 0, "同值 alignment update 不得重排");
+    assert_eq!(laid.reused, 1);
+}
+
+#[test]
+fn shared_shaped_run_keeps_each_nodes_alignment_geometry() {
+    let (_rt, mut app) = new_app();
+    let window = app.create_window(WindowOptions::default());
+    let (left, centered) = {
+        let w = app.window_mut(window).expect("窗口存在");
+        let root = w.tree().root();
+        let left = NodeBuilder::text(
+            "hello",
+            crate::text::TextStylePatch::new(px(16.0)).with_alignment(crate::text::TextAlign::Left),
+        )
+        .style(text_style(Some(200.0)))
+        .build(w.tree_mut(), root)
+        .expect("左对齐节点");
+        let centered = NodeBuilder::text(
+            "hello",
+            crate::text::TextStylePatch::new(px(16.0))
+                .with_alignment(crate::text::TextAlign::Center),
+        )
+        .style(text_style(Some(200.0)))
+        .build(w.tree_mut(), root)
+        .expect("居中节点");
+        (left, centered)
+    };
+    refresh(&mut app, window);
+    layout(&mut app, window);
+    text_layout(&mut app, window);
+
+    let tree = app.window(window).expect("窗口存在").tree();
+    assert_eq!(
+        app.text_runtime.text.shape_count(),
+        1,
+        "前置：alignment 不进 ShapeKey，两个节点必须共享同一 shaped 快照"
+    );
+    let _ = tree;
+    let left_caret = tree.text_caret_rect(left, 0).expect("左 caret");
+    let centered_caret = tree.text_caret_rect(centered, 0).expect("中 caret");
+    assert!(
+        centered_caret.origin.x > left_caret.origin.x + px(20.0),
+        "共享 run 必须按每个节点自己的 alignment 取几何：{left_caret:?} vs {centered_caret:?}"
+    );
+    let left_selection = tree.text_selection_rects(left, 0, 2).expect("左选区");
+    let centered_selection = tree.text_selection_rects(centered, 0, 2).expect("中选区");
+    assert!(left_selection[0].origin.x < centered_selection[0].origin.x);
+    assert_eq!(
+        tree.text_byte_index_at(
+            centered,
+            crate::math::LogicalPoint::new(
+                centered_caret.origin.x + px(1.0),
+                centered_caret.origin.y + px(1.0)
+            )
+        )
+        .expect("中 hit"),
+        0
+    );
+}
+
+#[cfg(all(feature = "perf-probe", feature = "test-support"))]
+#[test]
+fn dense_digit_text_pipeline_median_cost() {
+    fn median(samples: &mut [std::time::Duration]) -> std::time::Duration {
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    }
+
+    let (_rt, mut app) = new_app();
+    let window = app.create_window(WindowOptions::default());
+    let nodes: Vec<NodeId> = {
+        let w = app.window_mut(window).expect("窗口存在");
+        let root = w.tree().root();
+        (0..50)
+            .map(|_| {
+                NodeBuilder::text("1234567890.55", crate::text::TextStylePatch::new(px(14.0)))
+                    .style(text_style(Some(200.0)))
+                    .build(w.tree_mut(), root)
+                    .expect("挂载数字文本")
+            })
+            .collect()
+    };
+    refresh(&mut app, window);
+    layout(&mut app, window);
+    let _ = text_layout(&mut app, window);
+
+    let mut static_samples = Vec::with_capacity(40);
+    for _ in 0..40 {
+        let start = std::time::Instant::now();
+        refresh(&mut app, window);
+        layout(&mut app, window);
+        let _ = text_layout(&mut app, window);
+        static_samples.push(start.elapsed());
+    }
+
+    let mut single_samples = Vec::with_capacity(40);
+    for round in 0..40u32 {
+        let node = nodes[round as usize % nodes.len()];
+        {
+            let tree = app.window_mut(window).expect("窗口存在").tree_mut();
+            let mut content = tree.text_content(node).expect("文本").clone();
+            content.text = smol_str::format_smolstr!("123456789{}.55", round);
+            content.style = crate::text::TextStylePatch::new(px(14.0));
+            tree.set_text_content(node, content);
+        }
+        let start = std::time::Instant::now();
+        refresh(&mut app, window);
+        layout(&mut app, window);
+        let _ = text_layout(&mut app, window);
+        single_samples.push(start.elapsed());
+    }
+
+    let mut all_samples = Vec::with_capacity(40);
+    for round in 0..40u32 {
+        {
+            let tree = app.window_mut(window).expect("窗口存在").tree_mut();
+            for (index, node) in nodes.iter().enumerate() {
+                let text = smol_str::format_smolstr!("{}{}.55", round, index);
+                let style = crate::text::TextStylePatch::new(px(14.0));
+                let mut content = tree.text_content(*node).expect("文本").clone();
+                content.text = text;
+                content.style = style;
+                tree.set_text_content(*node, content);
+            }
+        }
+        let start = std::time::Instant::now();
+        refresh(&mut app, window);
+        layout(&mut app, window);
+        let _ = text_layout(&mut app, window);
+        all_samples.push(start.elapsed());
+    }
+
+    let static_median = median(&mut static_samples);
+    let single_median = median(&mut single_samples);
+    let all_median = median(&mut all_samples);
+    eprintln!(
+        "M404A_PERF static_ns={} single_edit_ns={} all_edit_ns={} rounds={}",
+        static_median.as_nanos(),
+        single_median.as_nanos(),
+        all_median.as_nanos(),
+        all_samples.len()
+    );
+
+    let mut static_frame_samples = Vec::with_capacity(40);
+    for _ in 0..40 {
+        app.wake();
+        let start = std::time::Instant::now();
+        let _ = app.frame(window).expect("窗口存在").expect("帧");
+        static_frame_samples.push(start.elapsed());
+    }
+
+    let mut single_frame_samples = Vec::with_capacity(40);
+    for round in 0..40u32 {
+        let node = nodes[round as usize % nodes.len()];
+        {
+            let tree = app.window_mut(window).expect("窗口存在").tree_mut();
+            let mut content = tree.text_content(node).expect("文本").clone();
+            content.text = smol_str::format_smolstr!("987654321{}.55", round);
+            content.style = crate::text::TextStylePatch::new(px(14.0));
+            tree.set_text_content(node, content);
+        }
+        app.wake();
+        let start = std::time::Instant::now();
+        let _ = app.frame(window).expect("窗口存在").expect("帧");
+        single_frame_samples.push(start.elapsed());
+    }
+
+    let static_frame_median = median(&mut static_frame_samples);
+    let single_frame_median = median(&mut single_frame_samples);
+    eprintln!(
+        "M404A_PERF_FRAME static_ns={} single_edit_ns={}",
+        static_frame_median.as_nanos(),
+        single_frame_median.as_nanos()
+    );
+}
+
+#[test]
+fn paragraph_model_attaches_to_text_slots_and_partitions_lines() {
+    let (_rt, mut app, window, node) = text_app("one two\nthree four", Some(60.0));
+    refresh(&mut app, window);
+    layout(&mut app, window);
+    let laid = text_layout(&mut app, window);
+    assert!(laid.laid > 0, "前置：文本必须完成布局");
+    let tree = app.window(window).expect("窗口存在").tree();
+    let block = tree.text_block(node).expect("布局后必须挂接段落模型");
+    assert_eq!(block.paragraph_count(), 2, "按 hard break 切两段");
+    assert_eq!(
+        block.layouts().len(),
+        block.paragraph_count(),
+        "每个段落都必须持有独立布局单元"
+    );
+    let mut next = 0usize;
+    for (index, layout) in block.layouts().iter().enumerate() {
+        let bytes = block.paragraph_bytes(index).expect("段字节");
+        assert!(!bytes.is_empty());
+        assert_eq!(block.paragraphs()[index].text, bytes);
+        assert_eq!(
+            block.paragraph_content_range(index).expect("content").start,
+            bytes.start,
+            "段落内容必须从段起点开始"
+        );
+        assert_eq!(
+            block.paragraph_line_count(index),
+            layout
+                .line_count()
+                .max(usize::from(!layout.layout().text.is_empty())),
+            "段落视图行数必须与独立布局一致"
+        );
+        next += layout.line_count();
+    }
+    assert_eq!(next, block.line_count(), "段落行必须覆盖整块布局的行");
+    assert_eq!(
+        tree.text_paragraphs(node)
+            .expect("TextSlot 必须保存段落列表")
+            .len(),
+        block.paragraph_count()
+    );
+    assert_eq!(tree.text_paragraph_at_byte(node, 0), Some(0));
+    assert_eq!(
+        tree.text_paragraphs_for_edit(node, 0..block.paragraph_bytes(1).expect("段1").start),
+        Some(0..1)
+    );
+}
+
+#[test]
+fn paragraph_layouts_survive_the_text_cache_hit_path() {
+    let (_rt, mut app, window, node) = text_app("one two\nthree four", Some(60.0));
+    refresh(&mut app, window);
+    layout(&mut app, window);
+    text_layout(&mut app, window);
+    let first = {
+        let tree = app.window(window).expect("窗口存在").tree();
+        let block = tree.text_block(node).expect("block");
+        block
+            .layouts()
+            .iter()
+            .map(|paragraph| std::sync::Arc::as_ptr(paragraph) as usize)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(first.len(), 2, "前置：段落模型至少两段");
+    app.window_mut(window)
+        .expect("窗口存在")
+        .tree_mut()
+        .mark_text_layout_dirty(node);
+    let report = text_layout(&mut app, window);
+    assert!(report.reused > 0, "同键重排必须走 TextCache 命中路径");
+    let tree = app.window(window).expect("窗口存在").tree();
+    let block = tree.text_block(node).expect("命中后必须保留 block");
+    assert_eq!(block.layouts().len(), 2);
+    let second = block
+        .layouts()
+        .iter()
+        .map(|paragraph| std::sync::Arc::as_ptr(paragraph) as usize)
+        .collect::<Vec<_>>();
+    assert_eq!(first, second, "命中路径必须复用同一段落布局 Arc");
+    assert_eq!(
+        tree.text_paragraphs(node).expect("TextSlot 段落列表").len(),
+        2
+    );
 }

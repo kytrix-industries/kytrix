@@ -1,7 +1,7 @@
 use super::{LayerScale, NodeTree, PopupTransform};
 use crate::{
     math::{LogicalPoint, Vec2},
-    node::{cache::CacheMode, id::NodeId},
+    node::id::NodeId,
     paint::color::Color,
 };
 
@@ -44,14 +44,12 @@ impl Default for PaintTraits {
 }
 
 impl PaintTraits {
-    pub(crate) const CACHE: u16 = 1 << 0;
     pub(crate) const ANIM_SCALE: u16 = 1 << 1;
     pub(crate) const ANIM_TRANSLATE: u16 = 1 << 2;
     pub(crate) const ANIM_FILL: u16 = 1 << 3;
     pub(crate) const LAYER_SCALE: u16 = 1 << 4;
     pub(crate) const POPUP: u16 = 1 << 5;
-    pub(crate) const VISUAL: u16 =
-        Self::CACHE | Self::ANIM_SCALE | Self::ANIM_TRANSLATE | Self::LAYER_SCALE;
+    pub(crate) const VISUAL: u16 = Self::ANIM_SCALE | Self::ANIM_TRANSLATE | Self::LAYER_SCALE;
 
     #[must_use]
     pub(crate) fn flags(&self) -> u16 {
@@ -67,11 +65,6 @@ impl PaintTraits {
     #[must_use]
     pub(crate) fn is_default(&self) -> bool {
         self.flags == 0 && self.animated_opacity == 1.0
-    }
-
-    #[must_use]
-    pub(crate) fn cache_bitmap(&self) -> bool {
-        self.flags & Self::CACHE != 0
     }
 
     #[must_use]
@@ -116,15 +109,6 @@ impl PaintTraits {
             return None;
         }
         self.extra.as_deref().and_then(|extra| extra.popup)
-    }
-
-    fn set_cache_bitmap(&mut self, bitmap: bool) {
-        if bitmap {
-            self.flags |= Self::CACHE;
-        } else {
-            self.flags &= !Self::CACHE;
-            self.prune();
-        }
     }
 
     fn set_animated_scale(&mut self, scale: Vec2) {
@@ -239,26 +223,6 @@ pub(crate) fn at_mut(tree: &mut NodeTree, index: usize) -> &mut PaintTraits {
             .resize_with(index + 1, PaintTraits::default);
     }
     &mut tree.paint_traits[index]
-}
-
-#[must_use]
-pub(crate) fn cache_mode(tree: &NodeTree, node: NodeId) -> CacheMode {
-    if at(tree, node.index() as usize).cache_bitmap() {
-        CacheMode::Bitmap
-    } else {
-        CacheMode::None
-    }
-}
-
-pub(crate) fn set_cache_mode(tree: &mut NodeTree, node: NodeId, mode: CacheMode) -> bool {
-    let bitmap = mode.is_bitmap();
-    let traits = at_mut(tree, node.index() as usize);
-    if traits.cache_bitmap() == bitmap {
-        return false;
-    }
-    traits.set_cache_bitmap(bitmap);
-    tree.force_full_paint = true;
-    true
 }
 
 #[must_use]

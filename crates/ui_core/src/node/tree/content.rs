@@ -12,169 +12,12 @@ use crate::{
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, px},
     node::{
         dependency::ReadCtx,
-        dirty::DirtyFlags,
         id::{NodeId, NodeSlot},
         signal::SignalId,
     },
     paint::{extent::PaintedExtent, geometry::GeometryId, scene::ChunkId, style::StylePatch},
-    text::{TextContent, shape::ShapedText},
+    text::TextContent,
 };
-
-pub(crate) const SCROLL_LAYER_TARGET_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
-
-pub(crate) const SCROLL_TILE_HEIGHT: f32 = 512.0;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum ScrollLayerMode {
-    None,
-    Single,
-    Tiled { tiles: u32, tile_height: f32 },
-}
-
-pub(crate) fn scroll_layer_eligible(
-    tree: &NodeTree,
-    node: NodeId,
-    scale: crate::math::DevicePixelRatio,
-) -> bool {
-    scroll_layer_mode(tree, node, scale) != ScrollLayerMode::None
-}
-
-pub(crate) fn scroll_layer_mode(
-    tree: &NodeTree,
-    node: NodeId,
-    scale: crate::math::DevicePixelRatio,
-) -> ScrollLayerMode {
-    let mode = scroll_layer_self_mode(tree, node, scale);
-    if mode == ScrollLayerMode::None {
-        return ScrollLayerMode::None;
-    }
-    let mut cursor = tree.parent(node);
-    while let Some(ancestor) = cursor {
-        if tree.scroll_slot(ancestor).is_some()
-            && scroll_layer_self_mode(tree, ancestor, scale) == ScrollLayerMode::None
-        {
-            return ScrollLayerMode::None;
-        }
-        cursor = tree.parent(ancestor);
-    }
-    mode
-}
-
-fn scroll_layer_self_mode(
-    tree: &NodeTree,
-    node: NodeId,
-    scale: crate::math::DevicePixelRatio,
-) -> ScrollLayerMode {
-    if tree.cache_mode(node) != crate::node::cache::CacheMode::None {
-        return ScrollLayerMode::None;
-    }
-    let Some(slot) = tree.scroll_slot(node) else {
-        return ScrollLayerMode::None;
-    };
-    if slot.content.width.value() <= 0.0 || slot.content.height.value() <= 0.0 {
-        return ScrollLayerMode::None;
-    }
-    let Some(target) = tree.arena.get(node) else {
-        return ScrollLayerMode::None;
-    };
-    if !matches!(target.kind(), NodeKind::Box) || tree.children(node).is_empty() {
-        return ScrollLayerMode::None;
-    }
-    let patch = target.style_patch();
-    if patch.opacity.is_some_and(|value| value != 1.0) || patch.focus_ring.is_some() {
-        return ScrollLayerMode::None;
-    }
-    let patch_paint = patch
-        .background
-        .is_some_and(|color| !color.is_transparent())
-        || patch.border.is_some();
-    let spec_paint = target.paint_spec().is_some_and(|spec| {
-        !spec.background.is_transparent()
-            || spec.border.is_some()
-            || spec.gradient.is_some()
-            || !spec.shadows.is_empty()
-    });
-    if patch_paint || spec_paint {
-        return ScrollLayerMode::None;
-    }
-    if tree.animated_scale_at(node.index() as usize) != crate::math::Vec2::ONE
-        || tree.animated_translate_at(node.index() as usize) != LogicalPoint::ZERO
-        || tree.layer_scale(node).is_some()
-    {
-        return ScrollLayerMode::None;
-    }
-    if let Some(transform) = tree.popup_transform(node)
-        && (transform.paint_scale() != 1.0 || transform.opacity < 1.0)
-    {
-        return ScrollLayerMode::None;
-    }
-    if !tree.subtree_has_screen_baked(node) {
-        return ScrollLayerMode::None;
-    }
-    let viewport = crate::interaction::scroll::viewport(tree, node);
-    let content = LogicalRect::new(
-        viewport.origin.x,
-        viewport.origin.y,
-        slot.content.width,
-        slot.content.height,
-    );
-    if crate::render::layer::LayerTarget::bucket(content, scale).physical_bytes()
-        <= SCROLL_LAYER_TARGET_BUDGET_BYTES
-    {
-        return ScrollLayerMode::Single;
-    }
-    tiled_scroll_layer_mode(tree, node, slot, viewport, scale)
-}
-
-fn tiled_scroll_layer_mode(
-    tree: &NodeTree,
-    node: NodeId,
-    slot: ScrollSlot,
-    viewport: LogicalRect,
-    scale: crate::math::DevicePixelRatio,
-) -> ScrollLayerMode {
-    let tile_height = SCROLL_TILE_HEIGHT;
-    let tiles = (slot.content.height.value() / tile_height).ceil() as u32;
-    if tiles == 0 || tiles as usize > crate::render::layer::SCROLL_TILE_MAX_TARGETS {
-        return ScrollLayerMode::None;
-    }
-    let mut bytes = 0u64;
-    for tile in 0..tiles {
-        let top = tile as f32 * tile_height;
-        let height = (slot.content.height.value() - top).min(tile_height);
-        let rect = LogicalRect::new(
-            viewport.origin.x,
-            px(viewport.origin.y.value() + top),
-            slot.content.width,
-            px(height),
-        );
-        bytes = bytes.saturating_add(
-            crate::render::layer::LayerTarget::bucket(rect, scale).physical_bytes(),
-        );
-    }
-    if bytes > crate::render::layer::LAYER_POOL_BUDGET_BYTES {
-        return ScrollLayerMode::None;
-    }
-    for child in tree.children_ids(node) {
-        let local = tree
-            .subtree_bounds(child)
-            .translate(LogicalPoint::new(-viewport.origin.x, -viewport.origin.y));
-        if local.origin.x.value() < 0.0 || local.origin.y.value() < 0.0 {
-            return ScrollLayerMode::None;
-        }
-        if local.max().x.value() > slot.content.width.value()
-            || local.max().y.value() > slot.content.height.value()
-        {
-            return ScrollLayerMode::None;
-        }
-        let start = (local.origin.y.value() / tile_height).floor() as u32;
-        let end = ((local.max().y.value() - 0.001) / tile_height).floor() as u32;
-        if start != end {
-            return ScrollLayerMode::None;
-        }
-    }
-    ScrollLayerMode::Tiled { tiles, tile_height }
-}
 
 pub(crate) fn text_content(tree: &NodeTree, node: NodeId) -> Option<&TextContent> {
     tree.arena.get(node).and_then(|target| target.kind().text())
@@ -256,6 +99,24 @@ pub(crate) fn set_text_content(tree: &mut NodeTree, node: NodeId, content: TextC
     }
 }
 
+pub(crate) fn mark_text_dirty_subtree(tree: &mut NodeTree, root: NodeId) -> usize {
+    let mut stack = vec![root];
+    let mut marked = 0usize;
+    while let Some(current) = stack.pop() {
+        if tree
+            .arena
+            .get(current)
+            .is_some_and(|target| target.kind_tag().is_text())
+        {
+            tree.mark_text_dirty(current);
+            marked += 1;
+        }
+        let children: Vec<NodeId> = tree.children_ids(current).collect();
+        stack.extend(children);
+    }
+    marked
+}
+
 pub(crate) fn mark_text_dirty(tree: &mut NodeTree, node: NodeId) {
     tree.text_dirty.push(node);
 }
@@ -277,11 +138,19 @@ pub(crate) fn text_node_memory_per_node(tree: &NodeTree) -> f64 {
     let mut bytes = 0usize;
     for node in nodes {
         let slot = tree.text_slot(*node).expect("text slot");
+        let block_bytes = slot.block.as_ref().map_or(0, |_block| {
+            std::mem::size_of::<crate::text::block::TextBlock>()
+        });
+        let paragraph_bytes = slot
+            .block
+            .as_ref()
+            .map_or(0, |block| block.approx_paragraph_bytes());
         bytes += std::mem::size_of::<TextSlot>()
             + std::mem::size_of::<crate::text::ResolvedTextStyle>()
             + std::mem::size_of::<crate::text::keys::LayoutKey>()
             + 5 * std::mem::size_of::<usize>()
-            + slot.runs_capacity() * std::mem::size_of::<crate::text::RunHeader>();
+            + block_bytes
+            + paragraph_bytes;
     }
     bytes as f64 / nodes.len() as f64
 }
@@ -362,16 +231,18 @@ pub(crate) fn invalidate_text_generations(tree: &mut NodeTree) -> usize {
     invalidated
 }
 
-pub(crate) fn set_text_shaped(
+pub(crate) fn install_text_block(
     tree: &mut NodeTree,
     node: NodeId,
-    shaped: std::sync::Arc<crate::text::shape::ShapedText>,
+    block: std::sync::Arc<crate::text::block::TextBlock>,
+    shaped: Option<std::sync::Arc<crate::text::shape::ShapedText>>,
     layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
     explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
     dpi_epoch: u32,
     measured: LogicalSize,
 ) -> bool {
     let editable = tree.editable(node).is_some();
+    let mut measure_slot: Option<std::sync::Arc<crate::text::block::TextBlockMeasure>> = None;
     let Some(target) = tree.arena.get_mut(node) else {
         return false;
     };
@@ -380,12 +251,24 @@ pub(crate) fn set_text_shaped(
     let size_changed = !fixed_layout
         && (previous.width.value().to_bits() != measured.width.value().to_bits()
             || previous.height.value().to_bits() != measured.height.value().to_bits());
-    let layout = std::sync::Arc::new(crate::text::shape::GlyphLayout::unlaid(shaped));
-    let measure_layout = std::sync::Arc::clone(&layout);
-    target.set_measure(if editable {
-        Box::new(move |known, available| measure_layout.shaped().measure_editable(known, available))
+    target.set_measure(if let Some(shaped) = shaped.clone() {
+        Box::new(move |known, available| {
+            if editable {
+                shaped.measure_editable(known, available)
+            } else {
+                shaped.measure(known, available)
+            }
+        })
     } else {
-        Box::new(move |known, available| measure_layout.shaped().measure(known, available))
+        let measure = crate::text::block::TextBlockMeasure::from_block(&block);
+        let weak = std::sync::Arc::downgrade(&measure);
+        measure_slot = Some(measure);
+        Box::new(move |known, available| {
+            let Some(measure) = weak.upgrade() else {
+                return LogicalSize::ZERO;
+            };
+            measure.measure(known, available, editable)
+        })
     });
     target.set_text_measured_size(measured);
 
@@ -394,9 +277,10 @@ pub(crate) fn set_text_shaped(
         tree.text_slots.resize_with(index + 1, || None);
     }
     let fresh = TextSlot {
-        layout,
+        block: Some(block),
+        shaped,
+        measure: measure_slot,
         layout_key,
-        runs: SmallVec::new(),
         explicit_style,
         laid_width_bits: 0,
         dpi_epoch,
@@ -411,11 +295,70 @@ pub(crate) fn set_text_shaped(
     tree.mark_text_layout_dirty(node);
 
     tree.invalidate_caches_upwards(node);
-    if size_changed {
+    let _ = if size_changed {
         tree.mark_layout(node)
     } else {
         tree.mark_paint(node)
+    };
+    true
+}
+
+pub(crate) fn refresh_text_measure(
+    tree: &mut NodeTree,
+    node: NodeId,
+    block: &std::sync::Arc<crate::text::block::TextBlock>,
+) -> bool {
+    let Some(slot) = tree.text_slot_mut(node) else {
+        return false;
+    };
+    let Some(measure) = slot.measure.as_ref() else {
+        return false;
+    };
+    measure.sync_full(block);
+    true
+}
+
+pub(crate) fn reload_text_block_in_place(
+    tree: &mut NodeTree,
+    node: NodeId,
+    block: std::sync::Arc<crate::text::block::TextBlock>,
+    layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
+    explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
+    dpi_epoch: u32,
+    measured: LogicalSize,
+    edited_paragraph: usize,
+) -> bool {
+    if let Some(measure) = tree.text_slot(node).and_then(|slot| slot.measure.clone()) {
+        measure.sync_edit(&block, edited_paragraph);
     }
+    let Some(target) = tree.arena.get_mut(node) else {
+        return false;
+    };
+    let fixed_layout = target.layout_override().is_some();
+    let previous = target.text_measured_size();
+    let size_changed = !fixed_layout
+        && (previous.width.value().to_bits() != measured.width.value().to_bits()
+            || previous.height.value().to_bits() != measured.height.value().to_bits());
+    target.set_text_measured_size(measured);
+    let Some(slot) = tree.text_slot_mut(node) else {
+        return false;
+    };
+    slot.block = Some(block);
+    slot.layout_key = layout_key;
+    slot.explicit_style = explicit_style;
+    slot.dpi_epoch = dpi_epoch;
+    slot.laid_width_bits = 0;
+    slot.generation = 0;
+    slot.color_generation = 0;
+    slot.flags = 0;
+    tree.mark_text_layout_dirty(node);
+    tree.invalidate_caches_upwards(node);
+    let _ = if size_changed {
+        tree.mark_layout(node)
+    } else {
+        tree.mark_paint(node)
+    };
+    true
 }
 
 #[cfg(test)]
@@ -582,6 +525,51 @@ fn test_runs(line: &crate::text::ShapedLine) -> SmallVec<[crate::text::RunHeader
 }
 
 #[cfg(test)]
+fn test_block_from_line(
+    text: smol_str::SmolStr,
+    line: &crate::text::ShapedLine,
+    width: LogicalPx,
+    generation: u32,
+    color_generation: u32,
+) -> std::sync::Arc<crate::text::block::TextBlock> {
+    use crate::{
+        math::px,
+        text::{
+            ResolvedTextStyle, TextStylePatch,
+            block::{BlockBuilder, ParagraphPaint, test_paragraph_layout_from_parts},
+        },
+    };
+    let style: ResolvedTextStyle = TextStylePatch::new(px(16.0)).resolved();
+    let shaped = std::sync::Arc::new(crate::text::shape::ShapedText::blank_for_text_test(
+        text.clone(),
+        style.clone(),
+    ));
+    let layout = std::sync::Arc::new(test_layout(std::sync::Arc::clone(&shaped), line));
+    let fallback = line
+        .lines
+        .first()
+        .map_or(px(20.0), |shaped_line| shaped_line.line_height);
+    let paragraph = test_paragraph_layout_from_parts(layout, shaped, fallback);
+    let mut builder = BlockBuilder::new(
+        text.clone(),
+        width,
+        style.alignment,
+        1,
+        style.size * style.line_height.unwrap_or(1.0),
+    );
+    builder.push(
+        paragraph,
+        0..text.len(),
+        Some(ParagraphPaint::new(
+            test_runs(line),
+            generation,
+            color_generation,
+        )),
+    );
+    builder.finish()
+}
+
+#[cfg(test)]
 fn install_test_slot(
     tree: &mut NodeTree,
     node: NodeId,
@@ -596,24 +584,32 @@ fn install_test_slot(
         width,
         &crate::text::ResolvedTextStyle::resolve(&content.style),
     ));
-    let layout = std::sync::Arc::new(test_layout(std::sync::Arc::clone(&shaped), line));
-    let closure = std::sync::Arc::clone(&shaped);
+    let block = test_block_from_line(
+        content.text.clone(),
+        line,
+        width,
+        generation,
+        line.color_atlas_generation,
+    );
     let editable = tree.editable(node).is_some();
+    let measure_block = std::sync::Arc::clone(&block);
     if let Some(target) = tree.arena.get_mut(node) {
         target.set_measure(if editable {
-            Box::new(move |known, available| closure.measure_editable(known, available))
+            Box::new(move |known, available| measure_block.measure_editable(known, available))
         } else {
-            Box::new(move |known, available| closure.measure(known, available))
+            Box::new(move |known, available| measure_block.measure(known, available))
         });
     }
+    let _ = shaped;
     let index = node.index() as usize;
     if tree.text_slots.len() <= index {
         tree.text_slots.resize_with(index + 1, || None);
     }
     let fresh = TextSlot {
-        layout,
+        block: Some(block),
+        shaped: None,
+        measure: None,
         layout_key,
-        runs: test_runs(line),
         explicit_style: test_explicit_style(content, line),
         laid_width_bits: width.value().to_bits(),
         dpi_epoch: 1,
@@ -648,11 +644,18 @@ pub(crate) fn set_text_line(
     let Some(slot) = tree.text_slots.get_mut(index).and_then(Option::as_mut) else {
         return false;
     };
-    slot.layout = std::sync::Arc::new(test_layout(
-        std::sync::Arc::clone(slot.layout.shaped()),
+    let Some(block) = slot.block.as_ref() else {
+        return false;
+    };
+    let text = block.text().into();
+    let rebuilt = test_block_from_line(
+        text,
         &line,
-    ));
-    slot.runs = test_runs(&line);
+        width,
+        line.atlas_generation,
+        line.color_atlas_generation,
+    );
+    slot.block = Some(rebuilt);
     slot.laid_width_bits = width.value().to_bits();
     slot.generation = line.atlas_generation;
     slot.color_generation = line.color_atlas_generation;
@@ -663,55 +666,168 @@ pub(crate) fn set_text_line(
 
 #[cfg(test)]
 pub(crate) fn text_line(tree: &NodeTree, node: NodeId) -> Option<crate::text::ShapedLine> {
+    use crate::text::shape::LayoutItem;
     let slot = tree.text_slot(node)?;
     if !slot.laid() {
         return None;
     }
-    let layout = slot.layout();
-    let mut runs = slot.runs().iter();
-    let mut lines = Vec::with_capacity(layout.lines.len());
-    for line in &layout.lines {
-        let mut items = Vec::with_capacity(line.items.len());
-        for item in &line.items {
-            match item {
-                crate::text::shape::LayoutItem::GlyphRun(run) => {
-                    let header = runs.next()?;
-                    items.push(crate::text::ShapedTextItem::GlyphRun(
-                        crate::text::ShapedGlyphRun::new(
-                            header
-                                .color
-                                .or(slot.explicit_style().explicit_color)
-                                .unwrap_or(crate::paint::color::Color::BLACK),
-                            run.text_range.clone(),
-                            std::sync::Arc::clone(&header.quads),
-                        ),
-                    ));
-                }
-                crate::text::shape::LayoutItem::InlineBox(inline) => {
-                    items.push(crate::text::ShapedTextItem::InlineBox(*inline));
+    let block = slot.block.as_ref()?;
+    if let Some((layout, runs)) = block.whole_painted() {
+        let mut runs = runs.iter();
+        let mut lines = Vec::with_capacity(layout.lines.len());
+        for line in &layout.lines {
+            let mut items = Vec::with_capacity(line.items.len());
+            for item in &line.items {
+                match item {
+                    LayoutItem::GlyphRun(run) => {
+                        let header = runs.next()?;
+                        items.push(crate::text::ShapedTextItem::GlyphRun(
+                            crate::text::ShapedGlyphRun::new(
+                                header
+                                    .color
+                                    .or(slot.explicit_style().explicit_color)
+                                    .unwrap_or(crate::paint::color::Color::BLACK),
+                                run.text_range.clone(),
+                                std::sync::Arc::clone(&header.quads),
+                            ),
+                        ));
+                    }
+                    LayoutItem::InlineBox(inline) => {
+                        items.push(crate::text::ShapedTextItem::InlineBox(*inline));
+                    }
                 }
             }
+            lines.push(crate::text::ShapedTextLine {
+                text_range: line.text_range.clone(),
+                baseline: line.baseline,
+                line_top: line.line_top,
+                line_height: line.line_height,
+                advance: line.advance,
+                items,
+                decorations: line.decoration_quads(slot.explicit_style(), None),
+                backgrounds: line.background_quads(slot.explicit_style()),
+            });
         }
-        lines.push(crate::text::ShapedTextLine {
-            text_range: line.text_range.clone(),
-            baseline: line.baseline,
-            line_top: line.line_top,
-            line_height: line.line_height,
-            advance: line.advance,
-            items,
-            decorations: line.decoration_quads(slot.explicit_style(), None),
-            backgrounds: line.background_quads(slot.explicit_style()),
+        return Some(crate::text::ShapedLine {
+            text: block.text().into(),
+            lines,
+            width: layout.width,
+            height: layout.height,
+            first_baseline: layout.first_baseline,
+            atlas_generation: slot.generation(),
+            color_atlas_generation: slot.color_generation(),
+            font_stack_version: layout.font_stack_version,
+            scale: crate::math::DevicePixelRatio::ONE,
         });
     }
+    let mut lines = Vec::with_capacity(block.line_count());
+    for (index, paragraph) in block.paragraphs().iter().enumerate() {
+        let local = block.layouts()[index].layout();
+        if local.lines.is_empty() {
+            let line_height = block.paragraph_height(index);
+            let baseline = block.layouts()[index]
+                .empty_metrics()
+                .map_or(paragraph.top + line_height, |metrics| {
+                    paragraph.top + metrics.first_baseline.unwrap_or(line_height)
+                });
+            lines.push(crate::text::ShapedTextLine {
+                text_range: paragraph.text.start..paragraph.text.start,
+                baseline,
+                line_top: paragraph.top,
+                line_height,
+                advance: crate::math::LogicalPx::ZERO,
+                items: Vec::new(),
+                decorations: Vec::new(),
+                backgrounds: Vec::new(),
+            });
+            continue;
+        }
+        let mut runs = block
+            .paint(index)
+            .map(|paint| paint.runs.iter())
+            .into_iter()
+            .flatten();
+        for line in &local.lines {
+            let mut items = Vec::with_capacity(line.items.len());
+            for item in &line.items {
+                match item {
+                    LayoutItem::GlyphRun(run) => {
+                        let header = runs.next()?;
+                        let quads: Vec<crate::paint::primitive::GlyphQuad> = header
+                            .quads
+                            .iter()
+                            .map(|quad| crate::paint::primitive::GlyphQuad {
+                                y: quad.y + paragraph.top.value(),
+                                ..*quad
+                            })
+                            .collect();
+                        items.push(crate::text::ShapedTextItem::GlyphRun(
+                            crate::text::ShapedGlyphRun::new(
+                                header
+                                    .color
+                                    .or(slot.explicit_style().explicit_color)
+                                    .unwrap_or(crate::paint::color::Color::BLACK),
+                                run.text_range.start + paragraph.text.start
+                                    ..run.text_range.end + paragraph.text.start,
+                                quads.into(),
+                            ),
+                        ));
+                    }
+                    LayoutItem::InlineBox(inline) => {
+                        items.push(crate::text::ShapedTextItem::InlineBox(
+                            crate::text::ShapedInlineBox {
+                                rect: inline.rect.translate(crate::math::LogicalPoint::new(
+                                    crate::math::LogicalPx::ZERO,
+                                    paragraph.top,
+                                )),
+                                ..*inline
+                            },
+                        ));
+                    }
+                }
+            }
+            let line_top = line.line_top + paragraph.top;
+            let baseline = line.baseline + paragraph.top;
+            let offset =
+                crate::math::LogicalPoint::new(crate::math::LogicalPx::ZERO, paragraph.top);
+            let decorations = line
+                .decoration_quads(slot.explicit_style(), None)
+                .into_iter()
+                .map(|quad| crate::text::ShapedQuad {
+                    rect: quad.rect.translate(offset),
+                    ..quad
+                })
+                .collect();
+            let backgrounds = line
+                .background_quads(slot.explicit_style())
+                .into_iter()
+                .map(|quad| crate::text::ShapedQuad {
+                    rect: quad.rect.translate(offset),
+                    ..quad
+                })
+                .collect();
+            lines.push(crate::text::ShapedTextLine {
+                text_range: line.text_range.start + paragraph.text.start
+                    ..line.text_range.end + paragraph.text.start,
+                baseline,
+                line_top,
+                line_height: line.line_height,
+                advance: line.advance,
+                items,
+                decorations,
+                backgrounds,
+            });
+        }
+    }
     Some(crate::text::ShapedLine {
-        text: layout.text.clone(),
+        text: block.text().into(),
         lines,
-        width: layout.width,
-        height: layout.height,
-        first_baseline: layout.first_baseline,
+        width: block.width(),
+        height: block.height(),
+        first_baseline: block.first_baseline(),
         atlas_generation: slot.generation(),
         color_atlas_generation: slot.color_generation(),
-        font_stack_version: layout.font_stack_version,
+        font_stack_version: block.font_stack_version(),
         scale: crate::math::DevicePixelRatio::ONE,
     })
 }
@@ -730,20 +846,16 @@ pub(crate) fn refresh_text_style(
     let Some(slot) = tree.text_slot(node) else {
         return false;
     };
-    let mut colors = Vec::with_capacity(slot.runs.len());
-    for line in &slot.layout.lines {
-        for item in &line.items {
-            if let crate::text::shape::LayoutItem::GlyphRun(run) = item {
-                colors.push(explicit_style.explicit_run_color(&run.text_range));
-            }
-        }
-    }
+    let recolored = slot
+        .block
+        .as_ref()
+        .map(|block| block.recolor_runs(&explicit_style));
     let Some(slot) = tree.text_slot_mut(node) else {
         return false;
     };
     slot.explicit_style = explicit_style;
-    for (header, color) in slot.runs.iter_mut().zip(colors) {
-        header.color = color;
+    if let Some(block) = recolored {
+        slot.block = Some(block);
     }
     tree.mark_paint(node);
     true
@@ -768,6 +880,49 @@ pub(crate) fn text_slot_mut(tree: &mut NodeTree, node: NodeId) -> Option<&mut Te
         .and_then(Option::as_mut)
 }
 
+fn text_laid_block<'a>(
+    tree: &'a NodeTree,
+    node: NodeId,
+    content: &TextContent,
+) -> Result<
+    (
+        &'a TextSlot,
+        &'a std::sync::Arc<crate::text::block::TextBlock>,
+    ),
+    EngineError,
+> {
+    let slot = tree.text_slot(node).ok_or_else(|| EngineError::TextShape {
+        node,
+        detail: SmolStr::new_static("text has not been shaped yet"),
+    })?;
+    let block = slot.block.as_ref().ok_or_else(|| EngineError::TextShape {
+        node,
+        detail: SmolStr::new_static("text has not been laid out yet"),
+    })?;
+    if tree.text_dirty_pending(node) || block.text() != content.text.as_str() {
+        return Err(EngineError::TextShape {
+            node,
+            detail: SmolStr::new_static(
+                "text content/style changed since the last shape; wait for the text pass",
+            ),
+        });
+    }
+    let expected_width =
+        expected_layout_width(tree, node).ok_or_else(|| EngineError::TextShape {
+            node,
+            detail: SmolStr::new_static("text has not been laid out yet"),
+        })?;
+    if slot.laid_width_bits() != expected_width.value().to_bits() {
+        return Err(EngineError::TextShape {
+            node,
+            detail: SmolStr::new_static(
+                "text layout width changed since the last text pass; wait for the text pass",
+            ),
+        });
+    }
+    Ok((slot, block))
+}
+
 pub(crate) fn text_selection_rects(
     tree: &NodeTree,
     node: NodeId,
@@ -783,15 +938,11 @@ pub(crate) fn text_selection_rects(
             detail: SmolStr::new_static("node is not a text node"),
         });
     }
-    let Some(slot) = tree.text_slot(node) else {
-        return Err(EngineError::TextShape {
-            node,
-            detail: SmolStr::new_static("text has not been shaped yet"),
-        });
+    let Some(content) = tree.text_content(node) else {
+        return Err(EngineError::StaleNode { node });
     };
-    let shaped = slot.layout().shaped();
-    let width = expected_layout_width(tree, shaped, node);
-    Ok(shaped.selection_rects(width, shaped.style().alignment, anchor, focus))
+    let (_, block) = text_laid_block(tree, node, content)?;
+    Ok(block.selection_rects(anchor, focus))
 }
 
 pub(crate) fn text_caret_rect(
@@ -808,28 +959,11 @@ pub(crate) fn text_caret_rect(
             detail: SmolStr::new_static("node is not a text node"),
         });
     }
-    let Some(slot) = tree.text_slot(node) else {
-        return Err(EngineError::TextShape {
-            node,
-            detail: SmolStr::new_static("text has not been shaped yet"),
-        });
-    };
-    let shaped = slot.layout().shaped();
     let Some(content) = tree.text_content(node) else {
         return Err(EngineError::StaleNode { node });
     };
+    let (slot, block) = text_laid_block(tree, node, content)?;
     let text = content.text.as_str();
-    if shaped.text() != text
-        || !shaped.same_shaping_inputs(&crate::text::ResolvedTextStyle::resolve(&content.style))
-        || shaped.inline_boxes() != content.inline_boxes.as_ref()
-    {
-        return Err(EngineError::TextShape {
-            node,
-            detail: SmolStr::new_static(
-                "text content/style changed since the last shape; wait for the text pass",
-            ),
-        });
-    }
     if byte_index > text.len() {
         return Err(EngineError::TextShape {
             node,
@@ -842,44 +976,34 @@ pub(crate) fn text_caret_rect(
             detail: SmolStr::new_static("byte index is not a char boundary"),
         });
     }
-    let expected_width = expected_layout_width(tree, shaped, node);
-    if slot.laid_width_bits() != expected_width.value().to_bits() {
-        return Err(EngineError::TextShape {
-            node,
-            detail: SmolStr::new_static(
-                "text layout width changed since the last text pass; wait for the text pass",
-            ),
-        });
-    }
 
-    let mut rect = shaped.caret_rect(expected_width, shaped.style().alignment, byte_index);
+    let mut rect = block.caret_rect(byte_index);
     if rect.size.width <= LogicalPx::ZERO {
         rect.size.width = px(1.0);
     }
     if rect.size.height <= LogicalPx::ZERO {
-        let style_size = shaped.style().size.max(px(1.0));
-        let line_height = shaped.style().line_height.unwrap_or(1.0).max(0.0);
+        let style_size = slot.explicit_style().size.max(px(1.0));
+        let line_height = slot.explicit_style().line_height.unwrap_or(1.0).max(0.0);
         rect.size.height = (style_size * line_height).max(px(1.0));
     }
     Ok(rect)
 }
 
-pub(crate) fn expected_layout_width(
-    tree: &NodeTree,
-    shaped: &ShapedText,
-    node: NodeId,
-) -> LogicalPx {
+pub(crate) fn expected_layout_width(tree: &NodeTree, node: NodeId) -> Option<LogicalPx> {
+    let slot = tree.text_slot(node)?;
+    let block = slot.block.as_ref()?;
     let width = tree.text_content_width(node);
     if width > LogicalPx::ZERO {
-        width
+        Some(width)
     } else {
-        shaped.max_content_size().width
+        Some(block.max_content_width())
     }
 }
 
 pub(crate) fn laid_width(tree: &NodeTree, node: NodeId) -> Option<LogicalPx> {
     let slot = tree.text_slot(node)?;
-    let width = expected_layout_width(tree, slot.layout().shaped(), node);
+    let _block = slot.block.as_ref()?;
+    let width = expected_layout_width(tree, node)?;
     (slot.laid_width_bits() == width.value().to_bits()).then_some(width)
 }
 
@@ -894,25 +1018,83 @@ pub(crate) fn text_byte_index_at(
     if !target.kind_tag().is_text() {
         return Err(EngineError::StaleNode { node });
     }
-    let Some(slot) = tree.text_slot(node) else {
-        return Err(EngineError::StaleNode { node });
-    };
     let Some(content) = tree.text_content(node) else {
         return Err(EngineError::StaleNode { node });
     };
-    let shaped = slot.layout().shaped();
-    if !slot.laid()
-        || shaped.text() != content.text.as_str()
-        || !shaped.same_shaping_inputs(&crate::text::ResolvedTextStyle::resolve(&content.style))
-        || shaped.inline_boxes() != content.inline_boxes.as_ref()
-    {
+    let (slot, block) =
+        text_laid_block(tree, node, content).map_err(|_| EngineError::StaleNode { node })?;
+    if !slot.laid() {
         return Err(EngineError::StaleNode { node });
     }
-    let width = expected_layout_width(tree, shaped, node);
-    if slot.laid_width_bits() != width.value().to_bits() {
-        return Err(EngineError::StaleNode { node });
-    }
-    Ok(shaped.byte_index_at(width, shaped.style().alignment, local_point))
+    Ok(block.byte_index_at(local_point))
+}
+
+#[cfg(test)]
+pub(crate) fn text_paragraphs(
+    tree: &NodeTree,
+    node: NodeId,
+) -> Option<&[std::sync::Arc<crate::text::block::ParagraphLayout>]> {
+    Some(tree.text_block(node)?.layouts())
+}
+
+pub(crate) fn note_text_edit_range(
+    tree: &mut NodeTree,
+    node: NodeId,
+    range: core::ops::Range<usize>,
+) {
+    tree.text_edit_ranges.insert(node, range);
+}
+
+pub(crate) fn take_text_edit_range(
+    tree: &mut NodeTree,
+    node: NodeId,
+) -> Option<core::ops::Range<usize>> {
+    tree.text_edit_ranges.remove(&node)
+}
+
+#[cfg(test)]
+#[must_use]
+pub(crate) fn text_edit_range(tree: &NodeTree, node: NodeId) -> Option<&core::ops::Range<usize>> {
+    tree.text_edit_ranges.get(&node)
+}
+
+pub(crate) fn text_block(
+    tree: &NodeTree,
+    node: NodeId,
+) -> Option<&std::sync::Arc<crate::text::block::TextBlock>> {
+    tree.text_slot(node)?.block()
+}
+
+pub(crate) fn set_text_block(
+    tree: &mut NodeTree,
+    node: NodeId,
+    block: std::sync::Arc<crate::text::block::TextBlock>,
+) -> bool {
+    let Some(slot) = tree.text_slot_mut(node) else {
+        return false;
+    };
+    slot.block = Some(block);
+    true
+}
+
+pub(crate) fn text_paragraph_at_byte(tree: &NodeTree, node: NodeId, byte: usize) -> Option<usize> {
+    text_block(tree, node)?.paragraph_at_byte(byte)
+}
+
+pub(crate) fn text_paragraph_bytes(
+    tree: &NodeTree,
+    node: NodeId,
+    index: usize,
+) -> Option<core::ops::Range<usize>> {
+    text_block(tree, node)?.paragraph_bytes(index)
+}
+
+pub(crate) fn text_paragraphs_for_edit(
+    tree: &NodeTree,
+    node: NodeId,
+    range: core::ops::Range<usize>,
+) -> Option<core::ops::Range<usize>> {
+    Some(text_block(tree, node)?.paragraph_for_edit(range))
 }
 
 pub(crate) fn invalidate_text_line(tree: &mut NodeTree, node: NodeId) -> bool {
@@ -1559,8 +1741,7 @@ pub(crate) fn mark_geometry_updated(tree: &mut NodeTree, geometry: GeometryId) -
         if is_canvas {
             tree.mark_paint(node);
         } else {
-            tree.dirty_paint.insert(node);
-            tree.dirty_settle.insert(node);
+            tree.mark_paint_keep_cache(node);
         }
         touched += 1;
     }
@@ -1609,14 +1790,6 @@ pub(crate) fn set_chunk_origin(tree: &mut NodeTree, node: NodeId, origin: Option
         tree.chunk_origins.resize_with(index + 1, || None);
     }
     tree.chunk_origins[index] = origin;
-}
-
-pub(crate) fn set_baked_screen_bounds(tree: &mut NodeTree, node: NodeId, bounds: LogicalRect) {
-    let index = node.index() as usize;
-    if tree.baked_screen_bounds.len() <= index {
-        tree.baked_screen_bounds.resize_with(index + 1, || None);
-    }
-    tree.baked_screen_bounds[index] = Some(bounds);
 }
 
 pub(crate) fn painted_extent(tree: &NodeTree, node: NodeId) -> Option<PaintedExtent> {
@@ -1786,22 +1959,7 @@ pub(crate) fn paint_state(
     let patch = target.style_patch();
     let display_none = matches!(style.inner().display, taffy::style::Display::None);
     let visible = crate::style::computed::visible_declaration(patch);
-    let needs_screen_bake = matches!(
-        target.kind_tag(),
-        super::NodeKindTag::Geometry | super::NodeKindTag::Canvas
-    );
-    let effective_bake = if needs_screen_bake {
-        screen_offset
-    } else {
-        bake_offset
-    };
-    let current_screen_bounds = needs_screen_bake.then(|| {
-        target
-            .layout
-            .bounds
-            .translate(LogicalPoint::new(-screen_offset.x, -screen_offset.y))
-    });
-    let stored_screen_bounds = tree.baked_screen_bounds.get(index).copied().flatten();
+    let effective_bake = bake_offset;
     let style_alpha = match patch.opacity {
         Some(value) if value.is_nan() => 0.0,
         Some(value) => value.clamp(0.0, 1.0),
@@ -1810,9 +1968,8 @@ pub(crate) fn paint_state(
     let animated_alpha = animated_opacity;
     let opacity = inherited_opacity * style_alpha * animated_alpha;
     let alpha_local = (style_alpha * animated_alpha).clamp(0.0, 1.0);
-    let reusable = target.dirty.contains(DirtyFlags::REUSABLE)
+    let reusable = target.paint_cache()
         && paint_scale_at(tree, index) == paint_scale
-        && stored_screen_bounds == current_screen_bounds
         && (externalized || target.chunk_offset() == effective_bake);
     let clip = match style.clip {
         crate::paint::style::Clip::None => None,
@@ -1851,7 +2008,6 @@ pub(crate) fn paint_state(
         children_range: target.children,
         clip,
         scroll,
-        needs_screen_bake,
         opacity,
         alpha_local,
     })
@@ -1889,6 +2045,10 @@ pub(crate) fn try_mark_effect_fx(tree: &mut NodeTree, node: NodeId) -> bool {
     if current.alpha_local <= 0.0 {
         return false;
     }
+    let layer_bounds = current.channel.is_layer() && !current.target.is_none();
+    if !layer_bounds && current.content_bounds_local.is_empty() {
+        return false;
+    }
     let Some(next) = local_alpha(tree, node) else {
         return false;
     };
@@ -1917,7 +2077,7 @@ fn paint_scale_at(tree: &NodeTree, index: usize) -> (f32, LogicalPoint) {
 
 pub(crate) fn set_reusable(tree: &mut NodeTree, node: NodeId) {
     if let Some(target) = tree.arena.get_mut(node) {
-        target.dirty.insert(DirtyFlags::REUSABLE);
+        target.set_paint_cache(true);
     }
 }
 
@@ -1929,7 +2089,7 @@ pub(crate) fn force_repaint_all(tree: &mut NodeTree) {
     for id in ids {
         let _ = tree.mark_paint(id);
         if let Some(target) = tree.arena.get_mut(id) {
-            target.dirty.remove(DirtyFlags::REUSABLE);
+            target.set_paint_cache(false);
         }
     }
 }
@@ -1987,13 +2147,6 @@ pub(crate) fn set_a11y_patch(
     true
 }
 
-pub(crate) fn has_a11y_bind(tree: &NodeTree, node: NodeId) -> bool {
-    tree.a11y_slots
-        .get(node.index() as usize)
-        .and_then(|slot| slot.as_ref())
-        .is_some_and(|slot| slot.bind.is_some())
-}
-
 pub(crate) fn take_bind_style(
     tree: &mut NodeTree,
     node: NodeId,
@@ -2015,9 +2168,14 @@ pub(crate) fn put_bind_style(
     }
 }
 
-pub(crate) fn set_deps(tree: &mut NodeTree, node: NodeId, deps: SmallVec<[SignalId; 8]>) -> bool {
+pub(crate) fn set_channel_deps(
+    tree: &mut NodeTree,
+    node: NodeId,
+    channel: crate::node::dependency::BindChannel,
+    deps: SmallVec<[SignalId; 8]>,
+) -> bool {
     match tree.arena.get_mut(node) {
-        Some(target) => target.set_deps(deps),
+        Some(target) => target.set_channel_deps(channel, deps),
         None => return false,
     }
     true
@@ -2027,18 +2185,27 @@ pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePat
     let Some(target) = tree.arena.get(node) else {
         return false;
     };
-    let previous_override = super::style::SubtreeOverrideCounts::of(target.style_patch());
-    let previous_opacity = target.style_patch().opacity.map(f32::to_bits);
-    let previous_visible = crate::style::computed::visible_declaration(target.style_patch());
+    if *target.style_patch() == patch {
+        return true;
+    }
+    let previous = target.style_patch().clone();
+    let previous_override = super::style::SubtreeOverrideCounts::of(&previous);
+    let previous_opacity = previous.opacity.map(f32::to_bits);
+    let previous_visible = crate::style::computed::visible_declaration(&previous);
+    let previous_enabled = crate::style::computed::enabled_declaration(&previous);
+    let repaint = previous.background != patch.background
+        || previous.border != patch.border
+        || previous.focus_ring != patch.focus_ring;
     let value_mask = patch.value_declarations();
     let declares = !value_mask.is_empty() || !patch.inherit.is_empty();
     let inherited_changed = if declares || !tree.style_value_mask(node).is_empty() {
-        !patch.inherited_changed(target.style_patch()).is_empty()
+        !patch.inherited_changed(&previous).is_empty()
     } else {
         false
     };
     let next_opacity = patch.opacity.map(f32::to_bits);
     let next_visible = crate::style::computed::visible_declaration(&patch);
+    let next_enabled = crate::style::computed::enabled_declaration(&patch);
     if inherited_changed {
         super::style::note_write(tree, node);
     }
@@ -2048,6 +2215,12 @@ pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePat
     }
     super::style::set_value_mask(tree, node, value_mask);
     super::style::note_override_declaration_change(tree, node, previous_override);
+    if repaint {
+        tree.mark_paint(node);
+    }
+    if previous_visible != next_visible || previous_enabled != next_enabled {
+        tree.mark_subtree_a11y(node);
+    }
     let opacity_changed = previous_opacity != next_opacity;
     let visibility_needs_repaint = previous_visible != next_visible && next_visible != Some(false);
     if opacity_changed || visibility_needs_repaint {
@@ -2062,12 +2235,6 @@ pub(crate) fn set_style_patch(tree: &mut NodeTree, node: NodeId, patch: StylePat
         tree.mark_paint(node);
     }
     true
-}
-
-pub(crate) fn has_visual_bind(tree: &NodeTree, node: NodeId) -> bool {
-    tree.arena
-        .get(node)
-        .is_some_and(|target| target.bind_style().is_some() || target.text_bind().is_some())
 }
 
 pub(crate) fn interaction(tree: &NodeTree, node: NodeId) -> Option<&NodeInteraction> {
@@ -2215,9 +2382,10 @@ impl Default for TextDirtyQueue {
 }
 
 pub(crate) struct TextSlot {
-    pub layout: std::sync::Arc<crate::text::shape::GlyphLayout>,
+    pub block: Option<std::sync::Arc<crate::text::block::TextBlock>>,
+    pub shaped: Option<std::sync::Arc<crate::text::shape::ShapedText>>,
+    pub measure: Option<std::sync::Arc<crate::text::block::TextBlockMeasure>>,
     pub layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
-    pub runs: SmallVec<[crate::text::RunHeader; 1]>,
     pub explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
     pub laid_width_bits: u32,
     pub dpi_epoch: u32,
@@ -2231,21 +2399,12 @@ impl TextSlot {
         self.laid_width_bits != 0
     }
 
-    pub(crate) fn layout(&self) -> &crate::text::shape::GlyphLayout {
-        &self.layout
+    pub(crate) fn block(&self) -> Option<&std::sync::Arc<crate::text::block::TextBlock>> {
+        self.block.as_ref()
     }
 
     pub(crate) fn layout_key(&self) -> &crate::text::keys::LayoutKey {
         &self.layout_key
-    }
-
-    pub(crate) fn runs(&self) -> &[crate::text::RunHeader] {
-        self.runs.as_slice()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn runs_capacity(&self) -> usize {
-        self.runs.capacity()
     }
 
     pub(crate) fn explicit_style(&self) -> &crate::text::ResolvedTextStyle {
@@ -2272,30 +2431,18 @@ impl TextSlot {
         self.flags & RASTER_PENDING != 0
     }
 
-    pub(crate) fn reload_laid_layout(
+    pub(crate) fn reload_laid_block(
         &mut self,
-        layout: std::sync::Arc<crate::text::shape::GlyphLayout>,
-        runs: SmallVec<[crate::text::RunHeader; 1]>,
+        block: std::sync::Arc<crate::text::block::TextBlock>,
+        layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
         explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
         laid_width: LogicalPx,
         generation: u32,
         color_generation: u32,
     ) {
-        self.layout = layout;
-        self.runs = runs;
+        self.block = Some(block);
+        self.layout_key = layout_key;
         self.explicit_style = explicit_style;
-        self.laid_width_bits = laid_width.value().to_bits();
-        self.generation = generation;
-        self.color_generation = color_generation;
-        self.flags = 0;
-    }
-
-    pub(crate) fn refresh_generation(
-        &mut self,
-        laid_width: LogicalPx,
-        generation: u32,
-        color_generation: u32,
-    ) {
         self.laid_width_bits = laid_width.value().to_bits();
         self.generation = generation;
         self.color_generation = color_generation;
@@ -2304,32 +2451,34 @@ impl TextSlot {
 
     pub(crate) fn mark_raster_pending(
         &mut self,
-        layout: std::sync::Arc<crate::text::shape::GlyphLayout>,
-        runs: SmallVec<[crate::text::RunHeader; 1]>,
+        block: std::sync::Arc<crate::text::block::TextBlock>,
+        layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
         explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
         laid_width: LogicalPx,
         generation: u32,
         color_generation: u32,
     ) {
-        self.layout = layout;
-        self.runs = runs;
-        self.explicit_style = explicit_style;
-        self.laid_width_bits = laid_width.value().to_bits();
-        self.generation = generation;
-        self.color_generation = color_generation;
+        self.reload_laid_block(
+            block,
+            layout_key,
+            explicit_style,
+            laid_width,
+            generation,
+            color_generation,
+        );
         self.flags = RASTER_PENDING;
     }
 }
 
 pub(crate) const RASTER_PENDING: u8 = 1;
 
-const _: () = assert!(std::mem::size_of::<TextSlot>() <= 104);
+const _: () = assert!(std::mem::size_of::<TextSlot>() <= 96);
 
 #[cfg(test)]
 mod tests {
-    use super::{TextDirtyQueue, TextSlot};
+    use super::{TextDirtyQueue, TextSlot, test_block_from_line};
     use crate::{
-        math::{LogicalSize, px},
+        math::{LogicalPx, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
         text::{TextContent, TextStylePatch},
     };
@@ -2399,8 +2548,8 @@ mod tests {
             std::mem::size_of::<crate::text::shape::LayoutLine>(),
         );
         assert!(
-            std::mem::size_of::<TextSlot>() <= 104,
-            "TextSlot 必须 ≤104 B（实际 {}）",
+            std::mem::size_of::<TextSlot>() <= 96,
+            "TextSlot 必须 ≤96 B（实际 {}）",
             std::mem::size_of::<TextSlot>()
         );
         assert_eq!(std::mem::size_of::<crate::text::RunHeader>(), 40);
@@ -2424,23 +2573,35 @@ mod tests {
             crate::node::builder::NodeBuilder::text("slot state", TextStylePatch::new(px(16.0)))
                 .build(&mut tree, root)
                 .expect("挂载成功");
-        let shaped = std::sync::Arc::new(crate::text::shape::ShapedText::blank_for_text_test(
-            smol_str::SmolStr::new_static("slot state"),
-            crate::text::ResolvedTextStyle::resolve(&TextStylePatch::new(px(16.0))),
-        ));
-        let key = crate::text::keys::ShapeKey::new(
-            &TextContent::new("slot state", TextStylePatch::new(px(16.0))),
-            1,
+        let content = TextContent::new("slot state", TextStylePatch::new(px(16.0)));
+        let block = test_block_from_line(
+            content.text.clone(),
+            &crate::text::ShapedLine {
+                text: content.text.clone(),
+                lines: Vec::new(),
+                width: LogicalPx::ZERO,
+                height: LogicalPx::ZERO,
+                first_baseline: None,
+                atlas_generation: 0,
+                color_atlas_generation: 0,
+                font_stack_version: 1,
+                scale: crate::math::DevicePixelRatio::ONE,
+            },
+            px(100.0),
+            0,
+            0,
         );
+        let key = crate::text::keys::ShapeKey::new(&content, 1);
         let layout_key = std::sync::Arc::new(crate::text::keys::LayoutKey::new(
             key,
             px(100.0),
             &crate::text::ResolvedTextStyle::resolve(&TextStylePatch::new(px(16.0))),
         ));
         let style = crate::text::ResolvedTextStyle::new(&TextStylePatch::new(px(16.0)), &[]);
-        assert!(tree.set_text_shaped(
+        assert!(tree.install_text_block(
             node,
-            shaped,
+            block,
+            None,
             layout_key,
             std::sync::Arc::new(style),
             1,
@@ -2448,7 +2609,6 @@ mod tests {
         ));
         let slot = tree.text_slot(node).expect("文本槽");
         assert!(!slot.laid(), "注入形状后仍处于未布局状态");
-        assert!(slot.layout().lines.is_empty(), "未布局的占位布局没有行");
-        assert!(slot.runs().is_empty(), "未布局时没有 run");
+        assert!(slot.block().is_some(), "形状后必须有段落模型");
     }
 }

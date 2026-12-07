@@ -2,7 +2,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     a11y::A11yTextSelection,
-    math::{DevicePixelRatio, PhysicalPx, px},
+    math::{DevicePixelRatio, PhysicalPx},
     node::{id::NodeId, tree::NodeTree},
     text::TextDirection,
 };
@@ -68,30 +68,31 @@ pub(crate) fn character_metrics(
         return None;
     }
     let slot = tree.text_slot(node)?;
-    let shaped = slot.layout().shaped();
-    let style = shaped.style();
+    let style = slot.explicit_style();
+    let block = tree.text_block(node)?;
     let direction_is_ltr = match style.direction {
         TextDirection::Ltr => true,
         TextDirection::Rtl => false,
-        TextDirection::Auto => shaped.has_only_ltr_runs(),
+        TextDirection::Auto => block.has_only_ltr_runs(),
     };
     if !direction_is_ltr {
         return None;
     }
     tree.text_caret_rect(node, 0).ok()?;
-    let width = px(f32::from_bits(slot.laid_width_bits()));
-    let alignment = style.alignment;
+    if block.line_count() != 1 || block.paragraph_count() != 1 {
+        return None;
+    }
     let content_x = tree.content_offset(node).x;
 
-    let first_y = shaped.caret_rect(width, alignment, 0).min().y;
+    let first_y = block.caret_rect(0).min().y;
     let mut positions = Vec::with_capacity(lengths.len());
     let mut byte = 0usize;
     for len in lengths {
-        let rect = shaped.caret_rect(width, alignment, byte);
+        let rect = block.caret_rect(byte);
         positions.push(scale.to_physical(content_x + rect.min().x));
         byte += usize::from(*len);
     }
-    let end = shaped.caret_rect(width, alignment, byte);
+    let end = block.caret_rect(byte);
     if end.min().y != first_y {
         return None;
     }

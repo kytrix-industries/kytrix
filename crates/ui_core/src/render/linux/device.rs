@@ -401,11 +401,6 @@ fn select_device(
                 facts.surface_format =
                     choose_surface_format(&formats, crate::render::colorspace::accepts_color_space)
                         .is_some();
-                let modes = unsafe {
-                    surface_fn.get_physical_device_surface_present_modes(physical, surface)
-                }
-                .unwrap_or_default();
-                facts.present_mode = plan::choose_present_mode(&modes).is_some();
                 if let Ok(capabilities) = unsafe {
                     surface_fn.get_physical_device_surface_capabilities(physical, surface)
                 } {

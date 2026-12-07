@@ -351,6 +351,20 @@ impl WidgetView for XWidget {
             )
             .build(cx.tree_mut(), parent)?;
         self.body_root = Some(root);
+        if let Some(action) = self.media_retry_action.clone() {
+            let retry_hits = self.hits.clone();
+            let retry_request = self.media_retry;
+            let window = cx.window();
+            cx.app_mut()
+                .set_action_handler(window, root, action, move |ctx| {
+                    let url = retry_hits.failed.borrow().get(&ctx.target()).cloned();
+                    let Some(url) = url else {
+                        return;
+                    };
+                    ctx.write(&retry_request, Some(url));
+                    let _ = ctx.app_mut().request_frame(window);
+                })?;
+        }
         self.icons = Some(register_row_icons(cx)?);
         self.list = Some(self.make_list(cx, root)?);
         self.sync_empty_state(cx)?;
@@ -494,9 +508,6 @@ impl WidgetView for XWidget {
         self.binding = None;
         self.pending.clear();
         let _ = self.release_manage_button(cx, false);
-        if let Some(action) = self.media_retry_action.take() {
-            let _ = cx.app_mut().off_action(&action);
-        }
         if let Some(mut dialog) = self.dialog.take() {
             dialog.release(cx);
         }
@@ -534,18 +545,6 @@ impl XWidget {
         let hits = RowHits::default();
         let media_retry = cx.signal(None::<SmolStr>);
         let media_retry_action = Action::Custom(cx.unique_key("x.feed.retry_media"));
-        let retry_hits = hits.clone();
-        let retry_request = media_retry;
-        let window = cx.window();
-        cx.app_mut()
-            .on_action(media_retry_action.clone(), move |ctx| {
-                let url = retry_hits.failed.borrow().get(&ctx.node()).cloned();
-                let Some(url) = url else {
-                    return;
-                };
-                ctx.write(&retry_request, Some(url));
-                let _ = ctx.app_mut().request_repaint(window);
-            });
 
         Self {
             binding,
@@ -1038,7 +1037,7 @@ impl XWidget {
             button = button.on_click(move |ctx| {
                 ctx.update(&requests, |requests| *requests += 1);
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         } else {
             button = button.disabled(true);
@@ -2163,7 +2162,7 @@ fn build_media_tile(
         });
     if matches!(state, Some(MediaState::Failed)) {
         tile = tile
-            .on_action(context.retry.clone())
+            .on_click(context.retry.clone())
             .focus(FocusBehavior::Tab);
     }
     let tile = tile.build(tree, parent)?;

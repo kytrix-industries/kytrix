@@ -61,6 +61,7 @@ pub(crate) struct StampedEvent {
     pub event: PlatformEvent,
     pub ticks_ms: u32,
     pub scale: DevicePixelRatio,
+    pub modifiers: Modifiers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -209,10 +210,12 @@ pub(crate) fn translate(
         WM_CLOSE => Some(PlatformEvent::Close),
         _ => None,
     };
+    let modifiers = state.modifiers();
     event.map(|event| StampedEvent {
         event,
         ticks_ms: context.ticks_ms,
         scale: context.scale,
+        modifiers,
     })
 }
 
@@ -1079,6 +1082,92 @@ mod tests {
             &mut state,
         );
         assert_eq!(state.modifiers(), Modifiers::empty());
+    }
+
+    #[test]
+    fn stamped_events_capture_the_live_modifier_state() {
+        let mut state = TranslateState::default();
+        let ctrl_down = translate(
+            WM_KEYDOWN,
+            0x11,
+            key_lparam(0x1D, false, false),
+            context(),
+            &mut state,
+        )
+        .expect("ctrl down");
+        let pointer_down = translate(WM_LBUTTONDOWN, 0, lparam(5, 6), context(), &mut state)
+            .expect("pointer down");
+        let pointer_up =
+            translate(WM_LBUTTONUP, 0, lparam(5, 6), context(), &mut state).expect("pointer up");
+        let c_down = translate(
+            WM_KEYDOWN,
+            0x43,
+            key_lparam(0x2E, false, false),
+            context(),
+            &mut state,
+        )
+        .expect("c down");
+        let c_up = translate(
+            WM_KEYUP,
+            0x43,
+            key_lparam_full(0x2E, false, true, true, false),
+            context(),
+            &mut state,
+        )
+        .expect("c up");
+        let ctrl_up = translate(
+            WM_KEYUP,
+            0x11,
+            key_lparam_full(0x1D, false, true, true, false),
+            context(),
+            &mut state,
+        )
+        .expect("ctrl up");
+
+        assert_eq!(ctrl_down.modifiers, Modifiers::CONTROL);
+        assert_eq!(pointer_down.modifiers, Modifiers::CONTROL);
+        assert_eq!(pointer_up.modifiers, Modifiers::CONTROL);
+        assert_eq!(c_down.modifiers, Modifiers::CONTROL);
+        assert_eq!(c_up.modifiers, Modifiers::CONTROL);
+        assert_eq!(
+            ctrl_up.modifiers,
+            Modifiers::empty(),
+            "松开 Ctrl 的消息本身交付时修饰键已清空"
+        );
+        assert_eq!(state.modifiers(), Modifiers::empty());
+    }
+
+    #[test]
+    fn system_key_events_snapshot_the_alt_context() {
+        let mut state = TranslateState::default();
+        let alt_down = translate(
+            WM_SYSKEYDOWN,
+            0x12,
+            key_lparam_full(0x38, false, false, false, true),
+            context(),
+            &mut state,
+        )
+        .expect("alt down");
+        let letter = translate(
+            WM_SYSKEYDOWN,
+            0x46,
+            key_lparam_full(0x21, false, false, false, true),
+            context(),
+            &mut state,
+        )
+        .expect("alt+f");
+        let alt_up = translate(
+            WM_SYSKEYUP,
+            0x12,
+            key_lparam_full(0x38, false, true, true, true),
+            context(),
+            &mut state,
+        )
+        .expect("alt up");
+
+        assert_eq!(alt_down.modifiers, Modifiers::ALT);
+        assert_eq!(letter.modifiers, Modifiers::ALT);
+        assert_eq!(alt_up.modifiers, Modifiers::empty());
     }
 
     #[test]

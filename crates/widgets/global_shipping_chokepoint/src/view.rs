@@ -736,7 +736,7 @@ impl GlobalShippingChokepointWidget {
                     return;
                 };
                 app.write(&requests, Some(HeaderRequest::Filter(filter)));
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             });
         select
             .set_items(cx.app_mut(), self.filter_items(&translate))

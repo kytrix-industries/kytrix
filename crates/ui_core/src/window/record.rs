@@ -37,21 +37,10 @@ pub(crate) fn record(window: &Window) -> Option<&FrameRecord> {
 
 #[cfg(feature = "test-support")]
 pub(crate) fn record_idle(window: &mut Window) {
-    let mut record = FrameRecord::idle(
+    let record = FrameRecord::idle(
         FrameIndex(window.scheduler.committed()),
         std::mem::take(&mut window.stats),
     );
-    record.skipped_by_budget = window.frame_budget_deferrals();
-    window.record = Some(record);
-}
-
-#[cfg(feature = "test-support")]
-pub(crate) fn record_budget_deferred(window: &mut Window) {
-    let mut record = FrameRecord::idle(
-        FrameIndex(window.scheduler.committed()),
-        std::mem::take(&mut window.stats),
-    );
-    record.skipped_by_budget = window.frame_budget_deferrals();
     window.record = Some(record);
 }
 
@@ -92,11 +81,6 @@ pub(crate) fn set_popup_frame_work(
     window.stats.popup_opening = tick.opening;
     window.stats.popup_closing = tick.closing;
     window.stats.popup_animation_records = tick.records;
-}
-
-#[cfg(feature = "test-support")]
-pub(crate) fn set_popup_settle_rounds(window: &mut Window, rounds: usize) {
-    window.stats.popup_settle_rounds = window.stats.popup_settle_rounds.saturating_add(rounds);
 }
 
 #[cfg(feature = "hud")]

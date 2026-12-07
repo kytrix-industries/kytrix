@@ -827,7 +827,7 @@ mod tests {
             .expect("mount");
         let hits = Rc::new(Cell::new(0));
         let counter = Rc::clone(&hits);
-        app.on_action(Action::custom("press"), move |_ctx| {
+        app.register_window_action(window, Action::custom("press"), move |_ctx| {
             counter.set(counter.get() + 1);
         });
 
@@ -916,7 +916,7 @@ mod tests {
     #[test]
     fn a11y_actions_outside_the_modal_scope_are_rejected() {
         use crate::popup::{
-            Anchor, DismissPolicy, FocusPolicy, InitialFocus, PlacementSpec, PopupAnimation,
+            Anchor, FocusPolicy, InitialFocus, PlacementSpec, PopupAnimation, PopupClose,
             PopupSpec, PopupTier, RestoreFocus,
         };
 
@@ -971,10 +971,7 @@ mod tests {
             restore: RestoreFocus::Opener,
             initial: InitialFocus::Container,
         };
-        spec.dismiss = DismissPolicy::Explicit {
-            outside: false,
-            escape: true,
-        };
+        spec.close = PopupClose::Modal { dismissible: true };
         spec.animation = PopupAnimation::None;
         let _modal = app
             .open_popup(
@@ -1059,7 +1056,7 @@ mod tests {
 
         let hits = Rc::new(Cell::new(0));
         let counter = Rc::clone(&hits);
-        app.on_action(Action::custom("press"), move |_ctx| {
+        app.register_window_action(window, Action::custom("press"), move |_ctx| {
             counter.set(counter.get() + 1);
         });
         dispatch(
@@ -1761,7 +1758,7 @@ mod tests {
         );
         let hits = Rc::new(Cell::new(0));
         let counter = Rc::clone(&hits);
-        app.on_action(Action::custom("buy"), move |_ctx| {
+        app.register_window_action(window, Action::custom("buy"), move |_ctx| {
             counter.set(counter.get() + 1);
         });
         dispatch_request(&mut app, window, AkAction::Click, child, None);
@@ -1805,7 +1802,7 @@ mod tests {
             .expect("mount");
         let hits = Rc::new(Cell::new(0));
         let counter = Rc::clone(&hits);
-        app.on_action(Action::custom("buy"), move |_ctx| {
+        app.register_window_action(window, Action::custom("buy"), move |_ctx| {
             counter.set(counter.get() + 1);
         });
         app.window_mut(window)

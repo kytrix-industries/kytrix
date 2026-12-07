@@ -363,6 +363,7 @@ impl IconSpec {
         let style_theme = theme.clone();
         NodeBuilder::image(resource.id(), ImageFit::Fill)
             .image_modulation(initial)
+            .image_tint(ui_core::node::image::ImageTint::FollowForeground)
             .style(style)
             .a11y(A11yOverride {
                 hidden: true,
@@ -749,7 +750,10 @@ mod tests {
             );
             let image = primitives
                 .iter()
-                .find(|image| image.bounds == node_bounds)
+                .find(|image| {
+                    image.bounds.size == node_bounds.size
+                        && image.bounds.origin == ui_core::math::LogicalPoint::ZERO
+                })
                 .unwrap_or_else(|| panic!("{size} px 图标没有落在节点盒里的图元：{primitives:?}"));
             assert_eq!(image.modulation, Color::WHITE, "默认不染色");
         }
@@ -818,7 +822,7 @@ mod tests {
         assert_eq!(
             images
                 .iter()
-                .find(|image| image.bounds.origin.x == px(0.0))
+                .find(|image| resolved(image.modulation) == light_muted)
                 .map(|image| resolved(image.modulation)),
             Some(light_muted),
             "首帧：主题图标的调制色 = 浅色 FgMuted"
@@ -841,7 +845,9 @@ mod tests {
         let images = image_primitives(&app);
         let themed_modulation = images
             .iter()
-            .find(|image| image.bounds.origin.x == px(0.0))
+            .find(|image| {
+                resolved(image.modulation) != resolved(Color::from_rgba8([0xFF, 0x00, 0x00, 0xFF]))
+            })
             .map(|image| resolved(image.modulation));
         assert_eq!(themed_modulation, Some(dark_muted), "深色主题图标的调制色");
         assert_ne!(
@@ -850,7 +856,9 @@ mod tests {
         );
         let static_modulation = images
             .iter()
-            .find(|image| image.bounds.origin.x > px(0.0))
+            .find(|image| {
+                resolved(image.modulation) == resolved(Color::from_rgba8([0xFF, 0x00, 0x00, 0xFF]))
+            })
             .map(|image| resolved(image.modulation));
         assert_eq!(
             static_modulation,

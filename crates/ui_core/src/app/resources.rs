@@ -32,7 +32,7 @@ pub(crate) fn poll_resources(app: &mut App) {
     app.note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::Resource);
     apply_resource_results(app, &results);
     app.pending_resource_results.extend(results);
-    app.request_frame();
+    app.wake();
 }
 
 pub(crate) fn apply_resource_results(
@@ -48,7 +48,7 @@ pub(crate) fn apply_resource_results(
     if resolved.is_empty() {
         return 0;
     }
-    let App { windows, .. } = app;
+    let windows = &mut app.window_set.windows;
     let mut count = 0;
     for window in windows.values_mut() {
         let scale = window.scale();
@@ -59,11 +59,13 @@ pub(crate) fn apply_resource_results(
 
 pub(crate) fn refresh_images(app: &mut App, window: WindowId) -> usize {
     let App {
-        windows,
+        window_set,
         resources,
-        image_dpi_epochs,
+        text_runtime,
         ..
     } = app;
+    let windows = &mut window_set.windows;
+    let image_dpi_epochs = &mut text_runtime.image_dpi_epochs;
     let Some(target) = windows.get_mut(&window) else {
         return 0;
     };
@@ -85,8 +87,11 @@ pub(crate) fn refresh_images(app: &mut App, window: WindowId) -> usize {
 pub(crate) fn prepare_image_variants(app: &mut App, window: WindowId) -> usize {
     let report = {
         let App {
-            windows, resources, ..
+            window_set,
+            resources,
+            ..
         } = app;
+        let windows = &mut window_set.windows;
         let Some(target) = windows.get_mut(&window) else {
             return 0;
         };
@@ -108,7 +113,7 @@ pub(crate) fn prepare_image_variants(app: &mut App, window: WindowId) -> usize {
             continue;
         }
         app.clear_image_diagnostic(resource);
-        for candidate in app.windows.values_mut() {
+        for candidate in app.window_set.windows.values_mut() {
             candidate
                 .tree_mut()
                 .invalidate_images_with_resource(resource);
@@ -124,7 +129,7 @@ pub(crate) fn prepare_image_variant(
     target: LogicalSize,
     fit: ImageFit,
 ) -> Option<crate::paint::atlas::AtlasTile> {
-    let dpr = app.windows.get(&window)?.scale();
+    let dpr = app.window_set.windows.get(&window)?.scale();
     let live = app.resources.image(image.id())?;
     let intrinsic = live.intrinsic(dpr);
     let bounds = LogicalRect::new(
@@ -150,21 +155,24 @@ pub(crate) fn unload_resource(app: &mut App, id: crate::resources::ResourceId) -
     if !app.resources.unload(id) {
         return false;
     }
-    let App { windows, .. } = app;
+    let windows = &mut app.window_set.windows;
     let mut invalidated = 0;
     for window in windows.values_mut() {
         invalidated += window.tree_mut().invalidate_images_with_resource(id);
     }
     if invalidated > 0 {
-        app.request_frame();
+        app.wake();
     }
     true
 }
 
 pub(crate) fn invalidate_dead_images(app: &mut App) -> usize {
     let App {
-        windows, resources, ..
+        window_set,
+        resources,
+        ..
     } = app;
+    let windows = &mut window_set.windows;
     let mut invalidated = 0;
     for window in windows.values_mut() {
         invalidated += window.tree_mut().invalidate_dead_images(resources);
@@ -177,7 +185,7 @@ pub(crate) fn insert_bitmap_for_window(
     window: WindowId,
     bytes: &[u8],
 ) -> Result<ResourceImage, EngineError> {
-    match app.windows.get(&window) {
+    match app.window_set.windows.get(&window) {
         Some(_) => app.resources.insert_owned(window, bytes),
         None => Err(EngineError::UnknownWindow { window }),
     }
@@ -189,7 +197,7 @@ pub(crate) fn insert_svg_for_window(
     bytes: &[u8],
     intrinsic: LogicalSize,
 ) -> Result<ResourceImage, EngineError> {
-    match app.windows.get(&window) {
+    match app.window_set.windows.get(&window) {
         Some(_) => app.resources.insert_owned_svg(window, bytes, intrinsic),
         None => Err(EngineError::UnknownWindow { window }),
     }
@@ -200,7 +208,7 @@ pub(crate) fn insert_bitmap_async_for_window(
     window: WindowId,
     bytes: Bytes,
 ) -> Result<PendingResource, EngineError> {
-    match app.windows.get(&window) {
+    match app.window_set.windows.get(&window) {
         Some(_) => Ok(app.resources.insert_owned_async(window, bytes)),
         None => Err(EngineError::UnknownWindow { window }),
     }
@@ -212,7 +220,7 @@ pub(crate) fn insert_svg_async_for_window(
     bytes: Bytes,
     intrinsic: LogicalSize,
 ) -> Result<PendingResource, EngineError> {
-    match app.windows.get(&window) {
+    match app.window_set.windows.get(&window) {
         Some(_) => app
             .resources
             .insert_owned_svg_async(window, bytes, intrinsic),
@@ -238,7 +246,7 @@ pub(crate) fn dispatcher(app: &App) -> Arc<Dispatcher> {
 
 #[must_use]
 pub(crate) fn drain_events(app: &mut App) -> Vec<(WindowId, Event)> {
-    app.events.drain()
+    app.input_state.events.drain()
 }
 
 pub(crate) fn dispatch(app: &mut App, window: WindowId, event: Event) {
@@ -264,7 +272,7 @@ pub(crate) fn dispatch(app: &mut App, window: WindowId, event: Event) {
         Event::WindowFocusChanged { active } => app.apply_window_focus(window, *active),
         _ => {}
     }
-    app.events.push(window, event);
+    app.input_state.events.push(window, event);
 }
 
 #[cfg(test)]
@@ -326,14 +334,14 @@ pub(crate) fn runtime_handle(app: &App) -> &tokio::runtime::Handle {
 
 pub(crate) fn poll_renderers(app: &mut App) -> Result<(), EngineError> {
     let mut ready: Vec<crate::window::WindowId> = Vec::new();
-    for (id, window) in app.windows.iter_mut() {
+    for (id, window) in app.window_set.windows.iter_mut() {
         if window.poll_window_resources() {
             ready.push(*id);
         }
         window.poll_renderer()?;
     }
     for id in ready {
-        app.request_repaint(id)?;
+        super::invalidate::request_full_repaint(app, id)?;
     }
     Ok(())
 }

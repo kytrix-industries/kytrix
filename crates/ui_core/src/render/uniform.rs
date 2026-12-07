@@ -81,6 +81,12 @@ impl RootUniform {
         self
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_clear_color(mut self, color: [f32; 4]) -> Self {
+        self.words[16..20].copy_from_slice(&color);
+        self
+    }
+
     pub(crate) fn words(&self) -> &[f32; ROOT_UNIFORM_DWORDS] {
         &self.words
     }

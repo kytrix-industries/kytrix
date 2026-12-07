@@ -883,6 +883,11 @@ fn a_narrow_window_clamps_the_selector_dialog_and_keeps_the_footer_reachable() {
         "the filter starts inside the clamped panel: {filter_bounds:?} in {panel_bounds:?}"
     );
 
+    assert_eq!(
+        harness.app().focus(harness.window()).node,
+        harness.find(&format_smolstr!("{key}:filter.text")),
+        "the clamped dialog opens with the filter focused"
+    );
     click_node(&mut harness, &format_smolstr!("{key}:filter.root"));
     harness.settle(2);
     assert_eq!(
@@ -1313,7 +1318,7 @@ fn two_panes_confirm_their_own_selector_and_release_only_their_own_handlers() {
         for suffix in [":ok.click", ":cancel.click"] {
             let action = ui_core::event::Action::Custom(format_smolstr!("{key}{suffix}"));
             assert!(
-                !harness.app().has_action_handler(&action),
+                !harness.app().node_handler_registered(&action),
                 "{key}{suffix} is reclaimed when the dialog finishes"
             );
         }
@@ -1321,7 +1326,7 @@ fn two_panes_confirm_their_own_selector_and_release_only_their_own_handlers() {
         assert!(
             !harness
                 .app()
-                .has_action_handler(&ui_core::event::Action::Custom(format_smolstr!(
+                .node_handler_registered(&ui_core::event::Action::Custom(format_smolstr!(
                     "{list}.select"
                 ))),
             "the list's selection action is reclaimed"
@@ -1330,7 +1335,7 @@ fn two_panes_confirm_their_own_selector_and_release_only_their_own_handlers() {
         assert!(
             !harness
                 .app()
-                .has_action_handler(&ui_core::event::Action::Custom(format_smolstr!(
+                .node_handler_registered(&ui_core::event::Action::Custom(format_smolstr!(
                     "{venues}.up"
                 ))),
             "the venue tree's arrow action is reclaimed"
@@ -1339,7 +1344,7 @@ fn two_panes_confirm_their_own_selector_and_release_only_their_own_handlers() {
         assert!(
             !harness
                 .app()
-                .has_action_handler(&ui_core::event::Action::Custom(format_smolstr!(
+                .node_handler_registered(&ui_core::event::Action::Custom(format_smolstr!(
                     "ui_kit.input.{filter}.click"
                 ))),
             "the filter input's click action is reclaimed"
@@ -1500,6 +1505,11 @@ fn the_filter_takes_its_own_text_and_leaves_every_other_event_queued() {
     ));
     harness.settle(4);
     let key = selector_key(&harness);
+    assert_eq!(
+        harness.app().focus(harness.window()).node,
+        harness.find(&format_smolstr!("{key}:filter.text")),
+        "without a selectable listing the filter takes the initial focus"
+    );
     click_selector(&mut harness, ":filter.root");
     harness.settle(2);
     assert_eq!(
@@ -1556,5 +1566,52 @@ fn the_filter_takes_its_own_text_and_leaves_every_other_event_queued() {
             ui_core::event::Event::Input(ui_core::event::InputEvent::Text { .. })
         )),
         "a closed dialog takes nothing: the text stays with the application"
+    );
+}
+
+#[test]
+fn a_valid_selection_keeps_the_confirm_button_initial_focus_and_enter_confirms() {
+    let spot_route = test_support::spot_route();
+    let catalog = catalog_with(
+        &spot_route,
+        vec![test_support::entry(
+            &spot_route,
+            spot("BTC", "USDT"),
+            "BTCUSDT",
+        )],
+    );
+    let mut harness = Harness::with_catalog(catalog);
+    let confirmed = Rc::new(RefCell::new(Vec::new()));
+    assert!(open_confirming(
+        &mut harness,
+        Some(selection(&spot_route, "BTCUSDT")),
+        filters(InstrumentKindFilter::Spot, CapabilityId::Candlesticks),
+        Rc::clone(&confirmed),
+    ));
+    harness.settle(4);
+    let key = selector_key(&harness);
+    assert_eq!(
+        harness.app().focus(harness.window()).node,
+        harness.find(&format_smolstr!("{key}:ok:interactive")),
+        "an available confirm keeps the default-button initial focus"
+    );
+
+    harness.pump(ui_core::event::Event::Input(
+        ui_core::event::InputEvent::key_down(
+            ui_core::event::KeyCode::Enter,
+            ui_core::event::Modifiers::empty(),
+        ),
+    ));
+    harness.pump(ui_core::event::Event::Input(
+        ui_core::event::InputEvent::key_up(
+            ui_core::event::KeyCode::Enter,
+            ui_core::event::Modifiers::empty(),
+        ),
+    ));
+    harness.settle(2);
+    assert_eq!(
+        confirmed.borrow().as_slice(),
+        [selection(&spot_route, "BTCUSDT")],
+        "Enter on the default confirm button confirms the selection"
     );
 }

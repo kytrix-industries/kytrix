@@ -23,8 +23,7 @@ use crate::{
         geometry::{GeometryId, GeometryPipeline, IndexType, Topology},
     },
     render::{
-        frame::MAX_FRAMES_IN_FLIGHT, layer::LAYER_UNIFORM_DWORDS, retire::GpuResourceHandle,
-        windows::device::init_error_from,
+        frame::MAX_FRAMES_IN_FLIGHT, retire::GpuResourceHandle, windows::device::init_error_from,
     },
 };
 
@@ -35,38 +34,15 @@ const WINDOW_SRVS: u32 = SLOT_SRVS * SLOT_COUNT + LAYER_SRVS;
 const ATLAS_SRVS: u32 = 3;
 pub(crate) const ATLAS_GENERATIONS: u8 = 2;
 const ATLAS_DESCRIPTORS: u32 = ATLAS_SRVS * ATLAS_GENERATIONS as u32;
+
+const ROOT_PUSH_DWORDS: u32 = 32;
 const SRV_HEAP_CAPACITY: u32 = 2048;
 pub(crate) const MAX_WINDOWS: u32 = (SRV_HEAP_CAPACITY - ATLAS_DESCRIPTORS) / WINDOW_SRVS;
 
 const QUAD_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.vs.dxil"));
 const QUAD_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad.ps.dxil"));
-const QUAD_SOLID_VS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_solid.vs.dxil"));
-const QUAD_SOLID_PS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_solid.ps.dxil"));
-const QUAD_CLIP_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_clip.ps.dxil"));
-const QUAD_CLIP_INTERP_VS: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/shaders/quad_clip_interp.vs.dxil"
-));
-const QUAD_CLIP_INTERP_PS: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/shaders/quad_clip_interp.ps.dxil"
-));
-const QUAD_ROUNDED_VS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_rounded.vs.dxil"));
-const QUAD_ROUNDED_PS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_rounded.ps.dxil"));
-const QUAD_SHADOW_VS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_shadow.vs.dxil"));
-const QUAD_SHADOW_PS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_shadow.ps.dxil"));
 const QUAD_RUN_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.vs.dxil"));
 const QUAD_RUN_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run.ps.dxil"));
-const QUAD_RUN_INTERP_VS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run_interp.vs.dxil"));
-const QUAD_RUN_INTERP_PS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shaders/quad_run_interp.ps.dxil"));
 const LAYER_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/layer.vs.dxil"));
 const LAYER_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/layer.ps.dxil"));
 const GEOMETRY_VS_UI: &[u8] =
@@ -85,7 +61,6 @@ const GEOMETRY_PS_GLYPH: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/shaders/geometry.ps_textured_glyph.dxil"
 ));
-const MOTION_CS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders/motion.cs.dxil"));
 
 fn shader(bytes: &'static [u8], name: &'static str) -> Result<&'static [u8], EngineError> {
     if bytes.starts_with(b"DXBC") {
@@ -100,16 +75,8 @@ fn shader(bytes: &'static [u8], name: &'static str) -> Result<&'static [u8], Eng
 
 pub(crate) struct Pipeline {
     root_signature: ID3D12RootSignature,
-    motion_root_signature: ID3D12RootSignature,
-    motion_compute: ID3D12PipelineState,
     quad: ID3D12PipelineState,
-    quad_solid: ID3D12PipelineState,
-    quad_rounded: ID3D12PipelineState,
-    quad_shadow: ID3D12PipelineState,
-    quad_clip: ID3D12PipelineState,
-    quad_clip_interp: ID3D12PipelineState,
     quad_run: ID3D12PipelineState,
-    quad_run_interp: ID3D12PipelineState,
     layer: ID3D12PipelineState,
     geometry_ui: ID3D12PipelineState,
     geometry_image: ID3D12PipelineState,
@@ -120,19 +87,10 @@ impl Pipeline {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Self, EngineError> {
         let quad_vs = shader(QUAD_VS, "quad.vs.dxil")?;
         let quad_ps = shader(QUAD_PS, "quad.ps.dxil")?;
-        let quad_solid_vs = shader(QUAD_SOLID_VS, "quad_solid.vs.dxil")?;
-        let quad_solid_ps = shader(QUAD_SOLID_PS, "quad_solid.ps.dxil")?;
-        let quad_clip_ps = shader(QUAD_CLIP_PS, "quad_clip.ps.dxil")?;
-        let quad_clip_interp_vs = shader(QUAD_CLIP_INTERP_VS, "quad_clip_interp.vs.dxil")?;
-        let quad_clip_interp_ps = shader(QUAD_CLIP_INTERP_PS, "quad_clip_interp.ps.dxil")?;
-        let quad_rounded_vs = shader(QUAD_ROUNDED_VS, "quad_rounded.vs.dxil")?;
-        let quad_rounded_ps = shader(QUAD_ROUNDED_PS, "quad_rounded.ps.dxil")?;
-        let quad_shadow_vs = shader(QUAD_SHADOW_VS, "quad_shadow.vs.dxil")?;
-        let quad_shadow_ps = shader(QUAD_SHADOW_PS, "quad_shadow.ps.dxil")?;
+
         let quad_run_vs = shader(QUAD_RUN_VS, "quad_run.vs.dxil")?;
         let quad_run_ps = shader(QUAD_RUN_PS, "quad_run.ps.dxil")?;
-        let quad_run_interp_vs = shader(QUAD_RUN_INTERP_VS, "quad_run_interp.vs.dxil")?;
-        let quad_run_interp_ps = shader(QUAD_RUN_INTERP_PS, "quad_run_interp.ps.dxil")?;
+
         let layer_vs = shader(LAYER_VS, "layer.vs.dxil")?;
         let layer_ps = shader(LAYER_PS, "layer.ps.dxil")?;
         let geometry_vs_ui = shader(GEOMETRY_VS_UI, "geometry.vs_ui.dxil")?;
@@ -140,12 +98,7 @@ impl Pipeline {
         let geometry_ps_ui = shader(GEOMETRY_PS_UI, "geometry.ps_ui.dxil")?;
         let geometry_ps_image = shader(GEOMETRY_PS_IMAGE, "geometry.ps_textured_image.dxil")?;
         let geometry_ps_glyph = shader(GEOMETRY_PS_GLYPH, "geometry.ps_textured_glyph.dxil")?;
-        let motion_cs = shader(MOTION_CS, "motion.cs.dxil")?;
-
         let root_signature = unsafe { build_root_signature(device) }?;
-        let motion_root_signature = unsafe { build_motion_root_signature(device) }?;
-        let motion_compute =
-            unsafe { create_compute_pipeline_state(device, &motion_root_signature, motion_cs) }?;
 
         let quad = unsafe {
             create_pipeline_state(
@@ -163,66 +116,6 @@ impl Pipeline {
                 &root_signature,
                 quad_run_vs,
                 quad_run_ps,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                None,
-            )
-        }?;
-        let quad_run_interp = unsafe {
-            create_pipeline_state(
-                device,
-                &root_signature,
-                quad_run_interp_vs,
-                quad_run_interp_ps,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                None,
-            )
-        }?;
-        let quad_solid = unsafe {
-            create_pipeline_state(
-                device,
-                &root_signature,
-                quad_solid_vs,
-                quad_solid_ps,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                None,
-            )
-        }?;
-        let quad_rounded = unsafe {
-            create_pipeline_state(
-                device,
-                &root_signature,
-                quad_rounded_vs,
-                quad_rounded_ps,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                None,
-            )
-        }?;
-        let quad_shadow = unsafe {
-            create_pipeline_state(
-                device,
-                &root_signature,
-                quad_shadow_vs,
-                quad_shadow_ps,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                None,
-            )
-        }?;
-        let quad_clip = unsafe {
-            create_pipeline_state(
-                device,
-                &root_signature,
-                quad_vs,
-                quad_clip_ps,
-                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                None,
-            )
-        }?;
-        let quad_clip_interp = unsafe {
-            create_pipeline_state(
-                device,
-                &root_signature,
-                quad_clip_interp_vs,
-                quad_clip_interp_ps,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 None,
             )
@@ -278,16 +171,8 @@ impl Pipeline {
 
         Ok(Self {
             root_signature,
-            motion_root_signature,
-            motion_compute,
             quad,
-            quad_solid,
-            quad_rounded,
-            quad_shadow,
-            quad_clip,
-            quad_clip_interp,
             quad_run,
-            quad_run_interp,
             layer,
             geometry_ui,
             geometry_image,
@@ -299,44 +184,12 @@ impl Pipeline {
         &self.root_signature
     }
 
-    pub(crate) fn motion_root_signature(&self) -> &ID3D12RootSignature {
-        &self.motion_root_signature
-    }
-
-    pub(crate) fn motion_compute(&self) -> &ID3D12PipelineState {
-        &self.motion_compute
-    }
-
     pub(crate) fn quad(&self) -> &ID3D12PipelineState {
         &self.quad
     }
 
-    pub(crate) fn quad_solid(&self) -> &ID3D12PipelineState {
-        &self.quad_solid
-    }
-
-    pub(crate) fn quad_rounded(&self) -> &ID3D12PipelineState {
-        &self.quad_rounded
-    }
-
-    pub(crate) fn quad_shadow(&self) -> &ID3D12PipelineState {
-        &self.quad_shadow
-    }
-
-    pub(crate) fn quad_clip(&self) -> &ID3D12PipelineState {
-        &self.quad_clip
-    }
-
-    pub(crate) fn quad_clip_interp(&self) -> &ID3D12PipelineState {
-        &self.quad_clip_interp
-    }
-
     pub(crate) fn quad_run(&self) -> &ID3D12PipelineState {
         &self.quad_run
-    }
-
-    pub(crate) fn quad_run_interp(&self) -> &ID3D12PipelineState {
-        &self.quad_run_interp
     }
 
     pub(crate) fn layer(&self) -> &ID3D12PipelineState {
@@ -451,25 +304,6 @@ impl SrvHeap {
             device.CreateShaderResourceView(clips, Some(&clips_srv), self.cpu_handle(first + 1));
             device.CreateShaderResourceView(runs, Some(&runs_srv), self.cpu_handle(first + 2));
             device.CreateShaderResourceView(quads, Some(&quads_srv), self.cpu_handle(first + 3));
-            device.CreateShaderResourceView(
-                palette,
-                Some(&palette_srv),
-                self.cpu_handle(first + 4),
-            );
-        }
-    }
-
-    pub(crate) fn write_palette(
-        &self,
-        device: &ID3D12Device,
-        window_base: u32,
-        slot: usize,
-        palette: &ID3D12Resource,
-        count: u32,
-    ) {
-        let palette_srv = buffer_srv(count.max(1), 16);
-        let first = window_base + slot as u32 * SLOT_SRVS;
-        unsafe {
             device.CreateShaderResourceView(
                 palette,
                 Some(&palette_srv),
@@ -643,13 +477,13 @@ unsafe fn build_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignat
         },
     ];
 
-    let mut parameters = [D3D12_ROOT_PARAMETER::default(); 8];
+    let mut parameters = [D3D12_ROOT_PARAMETER::default(); 7];
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     parameters[0].Anonymous = D3D12_ROOT_PARAMETER_0 {
         Constants: D3D12_ROOT_CONSTANTS {
             ShaderRegister: 0,
             RegisterSpace: 0,
-            Num32BitValues: 28,
+            Num32BitValues: ROOT_PUSH_DWORDS,
         },
     };
     parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -669,27 +503,26 @@ unsafe fn build_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignat
         },
     };
     parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     parameters[3].Anonymous = D3D12_ROOT_PARAMETER_0 {
-        Constants: D3D12_ROOT_CONSTANTS {
-            ShaderRegister: 1,
-            RegisterSpace: 0,
-            Num32BitValues: LAYER_UNIFORM_DWORDS,
-        },
-    };
-    parameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    parameters[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    parameters[4].Anonymous = D3D12_ROOT_PARAMETER_0 {
         DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
             NumDescriptorRanges: 1,
             pDescriptorRanges: &ranges[2],
+        },
+    };
+    parameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    parameters[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    parameters[4].Anonymous = D3D12_ROOT_PARAMETER_0 {
+        Descriptor: D3D12_ROOT_DESCRIPTOR {
+            ShaderRegister: 9,
+            RegisterSpace: 0,
         },
     };
     parameters[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     parameters[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     parameters[5].Anonymous = D3D12_ROOT_PARAMETER_0 {
         Descriptor: D3D12_ROOT_DESCRIPTOR {
-            ShaderRegister: 9,
+            ShaderRegister: 10,
             RegisterSpace: 0,
         },
     };
@@ -697,19 +530,11 @@ unsafe fn build_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignat
     parameters[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     parameters[6].Anonymous = D3D12_ROOT_PARAMETER_0 {
         Descriptor: D3D12_ROOT_DESCRIPTOR {
-            ShaderRegister: 10,
-            RegisterSpace: 0,
-        },
-    };
-    parameters[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    parameters[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-    parameters[7].Anonymous = D3D12_ROOT_PARAMETER_0 {
-        Descriptor: D3D12_ROOT_DESCRIPTOR {
             ShaderRegister: 11,
             RegisterSpace: 0,
         },
     };
-    parameters[7].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    parameters[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     let sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
@@ -836,124 +661,20 @@ unsafe fn create_pipeline_state(
     state
 }
 
-fn root_descriptor_parameter(
-    parameter: &mut D3D12_ROOT_PARAMETER,
-    kind: D3D12_ROOT_PARAMETER_TYPE,
-    register: u32,
-) {
-    parameter.ParameterType = kind;
-    parameter.Anonymous = D3D12_ROOT_PARAMETER_0 {
-        Descriptor: D3D12_ROOT_DESCRIPTOR {
-            ShaderRegister: register,
-            RegisterSpace: 0,
-        },
-    };
-    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-}
-
-unsafe fn build_motion_root_signature(
-    device: &ID3D12Device,
-) -> Result<ID3D12RootSignature, EngineError> {
-    let mut parameters = [D3D12_ROOT_PARAMETER::default(); 12];
-    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[0].Anonymous = D3D12_ROOT_PARAMETER_0 {
-        Constants: D3D12_ROOT_CONSTANTS {
-            ShaderRegister: 0,
-            RegisterSpace: 0,
-            Num32BitValues: 16,
-        },
-    };
-    parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    for (index, register) in [0u32, 1, 2, 3, 4].into_iter().enumerate() {
-        root_descriptor_parameter(
-            &mut parameters[index + 1],
-            D3D12_ROOT_PARAMETER_TYPE_SRV,
-            register,
-        );
-    }
-    for (index, register) in [0u32, 1, 2, 3, 4].into_iter().enumerate() {
-        root_descriptor_parameter(
-            &mut parameters[index + 6],
-            D3D12_ROOT_PARAMETER_TYPE_UAV,
-            register,
-        );
-    }
-    root_descriptor_parameter(&mut parameters[11], D3D12_ROOT_PARAMETER_TYPE_UAV, 5);
-    let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: parameters.len() as u32,
-        pParameters: parameters.as_ptr(),
-        NumStaticSamplers: 0,
-        pStaticSamplers: std::ptr::null(),
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-    };
-    let mut blob: Option<ID3DBlob> = None;
-    let mut error_blob: Option<ID3DBlob> = None;
-    unsafe {
-        D3D12SerializeRootSignature(
-            &desc,
-            D3D_ROOT_SIGNATURE_VERSION_1_0,
-            &mut blob,
-            Some(&mut error_blob),
-        )
-    }
-    .map_err(|error| init_error_from("D3D12SerializeRootSignature(motion)", error))?;
-    let blob = blob.ok_or_else(|| EngineError::AppInit {
-        detail: smol_str::SmolStr::new_static(
-            "d3d12 motion SerializeRootSignature returned no blob",
-        ),
-    })?;
-    let bytes = unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
-    };
-    let _ = error_blob;
-    unsafe { device.CreateRootSignature(0, bytes) }
-        .map_err(|error| init_error_from("CreateRootSignature(motion)", error))
-}
-
-unsafe fn create_compute_pipeline_state(
-    device: &ID3D12Device,
-    root_signature: &ID3D12RootSignature,
-    compute: &'static [u8],
-) -> Result<ID3D12PipelineState, EngineError> {
-    let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        pRootSignature: ManuallyDrop::new(Some(root_signature.clone())),
-        CS: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: compute.as_ptr().cast(),
-            BytecodeLength: compute.len(),
-        },
-        ..D3D12_COMPUTE_PIPELINE_STATE_DESC::default()
-    };
-    let state = unsafe { device.CreateComputePipelineState(&desc) }
-        .map_err(|error| init_error_from("CreateComputePipelineState(motion)", error));
-    unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
-    state
-}
-
 pub(crate) struct GeometryEntry {
-    vertex: ID3D12Resource,
-    vertex_view: D3D12_VERTEX_BUFFER_VIEW,
-    index: ID3D12Resource,
-    index_view: D3D12_INDEX_BUFFER_VIEW,
+    vertex_offset: u32,
+    vertex_len: u32,
+    vertex_stride: u32,
+    index_offset: u32,
+    index_len: u32,
+    index_type: IndexType,
     index_count: u32,
     topology: D3D_PRIMITIVE_TOPOLOGY,
     pipeline: GeometryPipeline,
     generation: u32,
-    revision: u64,
-    vertex_state: D3D12_RESOURCE_STATES,
-    index_state: D3D12_RESOURCE_STATES,
-    last_used_frame: u64,
-    storage: [GpuResourceHandle; 2],
 }
 
 impl GeometryEntry {
-    pub(crate) fn vertex(&self) -> D3D12_VERTEX_BUFFER_VIEW {
-        self.vertex_view
-    }
-
-    pub(crate) fn index(&self) -> D3D12_INDEX_BUFFER_VIEW {
-        self.index_view
-    }
-
     pub(crate) fn index_count(&self) -> u32 {
         self.index_count
     }
@@ -965,54 +686,40 @@ impl GeometryEntry {
     pub(crate) fn pipeline(&self) -> GeometryPipeline {
         self.pipeline
     }
-
-    pub(crate) fn storage(&self) -> [GpuResourceHandle; 2] {
-        self.storage
-    }
 }
 
-const EVICT_AFTER_FRAMES: u64 = 180;
-
-fn geometry_is_stale(frame: u64, last_used_frame: u64) -> bool {
-    frame.wrapping_sub(last_used_frame) > EVICT_AFTER_FRAMES
+struct GeometryArenaBuffer {
+    resource: ID3D12Resource,
+    handle: GpuResourceHandle,
+    capacity: u32,
+    state: D3D12_RESOURCE_STATES,
 }
 
 pub(crate) struct GeometryRegistry {
     entries: Vec<Option<GeometryEntry>>,
-    uploads: crate::render::geometry_upload::GeometryUploadTracker,
-    frame: u64,
+    planner: crate::render::geometry_upload::GeometryArenaPlanner,
+    vertex: Option<GeometryArenaBuffer>,
+    index: Option<GeometryArenaBuffer>,
 }
 
 impl GeometryRegistry {
     pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
-            uploads: crate::render::geometry_upload::GeometryUploadTracker::new(),
-            frame: 0,
+            planner: crate::render::geometry_upload::GeometryArenaPlanner::new(),
+            vertex: None,
+            index: None,
         }
     }
 
-    pub(crate) fn begin_frame(&mut self) {
-        self.frame = self.frame.wrapping_add(1);
-    }
+    pub(crate) fn begin_frame(&mut self) {}
 
-    pub(crate) fn retain_recent(&mut self, retired: &mut Vec<GpuResourceHandle>) {
-        let frame = self.frame;
-        for slot in &mut self.entries {
-            let stale = slot
-                .as_ref()
-                .is_some_and(|entry| geometry_is_stale(frame, entry.last_used_frame));
-            if stale && let Some(entry) = slot.take() {
-                retired.extend(entry.storage());
-            }
-        }
-    }
-
-    pub(crate) fn release(&self, shared: &super::device::SharedGpu) {
-        for entry in self.entries.iter().flatten() {
-            for handle in entry.storage() {
-                let _ = shared.release(handle);
-            }
+    pub(crate) fn release(&mut self, shared: &super::device::SharedGpu) {
+        for buffer in [self.vertex.take(), self.index.take()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = shared.release(buffer.handle);
         }
     }
 
@@ -1023,16 +730,24 @@ impl GeometryRegistry {
             .filter(|entry| entry.generation == id.generation())
     }
 
-    pub(crate) fn touch(&mut self, id: GeometryId) {
-        let frame = self.frame;
-        if let Some(entry) = self
-            .entries
-            .get_mut(id.index() as usize)
-            .and_then(Option::as_mut)
-            .filter(|entry| entry.generation == id.generation())
-        {
-            entry.last_used_frame = frame;
-        }
+    pub(crate) fn touch(&mut self, _id: GeometryId) {}
+
+    pub(crate) fn vertex_view(&self, entry: &GeometryEntry) -> D3D12_VERTEX_BUFFER_VIEW {
+        vertex_view(
+            &self.vertex.as_ref().expect("geometry arena").resource,
+            entry.vertex_offset,
+            entry.vertex_len,
+            entry.vertex_stride,
+        )
+    }
+
+    pub(crate) fn index_view(&self, entry: &GeometryEntry) -> D3D12_INDEX_BUFFER_VIEW {
+        index_view(
+            &self.index.as_ref().expect("geometry arena").resource,
+            entry.index_offset,
+            entry.index_len,
+            index_format(entry.index_type),
+        )
     }
 
     pub(crate) fn prepare(
@@ -1044,189 +759,215 @@ impl GeometryRegistry {
         slot: usize,
         retired: &mut Vec<GpuResourceHandle>,
     ) -> Result<usize, EngineError> {
-        staging.begin(slot);
-        let plans = self.uploads.plan(geometry_table);
-        let mut uploaded = 0usize;
-        for plan in &plans {
-            uploaded += self.apply_plan(shared, list, staging, slot, plan, retired)?;
+        let result = self.prepare_inner(shared, list, staging, geometry_table, slot, retired);
+        if result.is_err() {
+            self.planner.reset();
+            for buffer in [self.vertex.take(), self.index.take()]
+                .into_iter()
+                .flatten()
+            {
+                retired.push(buffer.handle);
+            }
         }
-        Ok(uploaded)
+        result
     }
 
-    fn apply_plan(
+    fn prepare_inner(
         &mut self,
         shared: &super::device::SharedGpu,
         list: &ID3D12GraphicsCommandList,
         staging: &mut super::compositor::GeometryUploadArena,
+        geometry_table: &[crate::paint::instance::GeometryDrawGpu],
         slot: usize,
-        plan: &crate::render::geometry_upload::GeometryUploadPlan,
         retired: &mut Vec<GpuResourceHandle>,
     ) -> Result<usize, EngineError> {
-        let snapshot = &plan.snapshot;
-        debug_assert!(
-            !plan.vertex.full || plan.vertex.pages.len() == snapshot.vertex_pages().len(),
-            "full vertex plan must upload every page"
-        );
-        debug_assert!(
-            !plan.index.full || plan.index.pages.len() == snapshot.index_pages().len(),
-            "full index plan must upload every page"
-        );
-        if snapshot.index_count() == 0 || snapshot.vertex_pages().is_empty() {
-            return Err(EngineError::GeometryRegister {
-                detail: smol_str::format_smolstr!(
-                    "geometry {}:{} has no CPU data (stale handle or released before upload)",
-                    plan.id.index(),
-                    plan.id.generation()
-                ),
-            });
+        staging.begin(slot);
+        let plan = self.planner.plan(geometry_table);
+        if plan.vertex_capacity == 0 && plan.index_capacity == 0 {
+            return Ok(0);
         }
-        let entry_slot = plan.id.index() as usize;
-        if self.entries.len() <= entry_slot {
-            self.entries.resize_with(entry_slot + 1, || None);
+        if plan.vertex_capacity > self.vertex.as_ref().map_or(0, |buffer| buffer.capacity) {
+            Self::grow_arena(
+                shared,
+                list,
+                &mut self.vertex,
+                plan.vertex_capacity,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                retired,
+            )?;
         }
-        if self.entries[entry_slot]
-            .as_ref()
-            .is_some_and(|entry| entry.generation != plan.id.generation())
-            && let Some(old) = self.entries[entry_slot].take()
-        {
-            retired.extend(old.storage());
-        }
-        let first_sight = self.entries[entry_slot].is_none();
-        if first_sight {
-            let vertex = create_geometry_buffer(shared, plan.vertex.capacity)?;
-            let index = create_geometry_buffer(shared, plan.index.capacity)?;
-            let vertex_handle = shared.allocate(vertex.clone());
-            let index_handle = shared.allocate(index.clone());
-            self.entries[entry_slot] = Some(GeometryEntry {
-                vertex_view: vertex_view(&vertex, 0, snapshot.vertex_stride()),
-                index_view: index_view(&index, 0, index_format(snapshot.index_type())),
-                vertex,
-                index,
-                index_count: 0,
-                topology: D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-                pipeline: GeometryPipeline::Ui,
-                generation: plan.id.generation(),
-                revision: 0,
-                vertex_state: D3D12_RESOURCE_STATE_COPY_DEST,
-                index_state: D3D12_RESOURCE_STATE_COPY_DEST,
-                last_used_frame: self.frame,
-                storage: [vertex_handle, index_handle],
-            });
-        }
-        let entry = self.entries[entry_slot]
-            .as_mut()
-            .expect("刚刚建好的几何条目");
-        if plan.vertex.realloc && !first_sight {
-            let vertex = create_geometry_buffer(shared, plan.vertex.capacity)?;
-            let handle = shared.allocate(vertex.clone());
-            let old = core::mem::replace(&mut entry.vertex, vertex);
-            let old_handle = core::mem::replace(&mut entry.storage[0], handle);
-            entry.vertex_state = D3D12_RESOURCE_STATE_COPY_DEST;
-            let _ = old;
-            retired.push(old_handle);
-        }
-        if plan.index.realloc && !first_sight {
-            let index = create_geometry_buffer(shared, plan.index.capacity)?;
-            let handle = shared.allocate(index.clone());
-            let old = core::mem::replace(&mut entry.index, index);
-            let old_handle = core::mem::replace(&mut entry.storage[1], handle);
-            entry.index_state = D3D12_RESOURCE_STATE_COPY_DEST;
-            let _ = old;
-            retired.push(old_handle);
+        if plan.index_capacity > self.index.as_ref().map_or(0, |buffer| buffer.capacity) {
+            Self::grow_arena(
+                shared,
+                list,
+                &mut self.index,
+                plan.index_capacity,
+                D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                retired,
+            )?;
         }
         let mut uploaded = 0usize;
-        if !plan.vertex.pages.is_empty() {
-            if entry.vertex_state != D3D12_RESOURCE_STATE_COPY_DEST {
-                transition_buffer(
-                    list,
-                    &entry.vertex,
-                    entry.vertex_state,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                );
-                entry.vertex_state = D3D12_RESOURCE_STATE_COPY_DEST;
-            }
-            for page in &plan.vertex.pages {
-                let offset =
-                    crate::paint::geometry::GeometrySnapshot::page_offset(page.page as usize);
-                let (staging_resource, staging_offset) =
-                    staging.stage(shared, slot, &page.bytes, retired)?;
-                unsafe {
-                    list.CopyBufferRegion(
-                        &entry.vertex,
-                        u64::from(offset),
-                        staging_resource,
-                        u64::from(staging_offset),
-                        u64::from(page.bytes.len() as u32),
-                    );
-                }
-                uploaded += page.bytes.len();
-            }
+        if !plan.vertex_uploads.is_empty() {
+            Self::upload_pages(
+                shared,
+                list,
+                staging,
+                slot,
+                &mut self.vertex,
+                &plan.vertex_uploads,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                &mut uploaded,
+                retired,
+            )?;
         }
-        if !plan.index.pages.is_empty() {
-            if entry.index_state != D3D12_RESOURCE_STATE_COPY_DEST {
-                transition_buffer(
-                    list,
-                    &entry.index,
-                    entry.index_state,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                );
-                entry.index_state = D3D12_RESOURCE_STATE_COPY_DEST;
-            }
-            for page in &plan.index.pages {
-                let offset =
-                    crate::paint::geometry::GeometrySnapshot::page_offset(page.page as usize);
-                let (staging_resource, staging_offset) =
-                    staging.stage(shared, slot, &page.bytes, retired)?;
-                unsafe {
-                    list.CopyBufferRegion(
-                        &entry.index,
-                        u64::from(offset),
-                        staging_resource,
-                        u64::from(staging_offset),
-                        u64::from(page.bytes.len() as u32),
-                    );
-                }
-                uploaded += page.bytes.len();
-            }
+        if !plan.index_uploads.is_empty() {
+            Self::upload_pages(
+                shared,
+                list,
+                staging,
+                slot,
+                &mut self.index,
+                &plan.index_uploads,
+                D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                &mut uploaded,
+                retired,
+            )?;
         }
-        if entry.vertex_state != D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER {
+        if let Some(vertex) = &mut self.vertex
+            && vertex.state != D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+        {
             transition_buffer(
                 list,
-                &entry.vertex,
-                entry.vertex_state,
+                &vertex.resource,
+                vertex.state,
                 D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
             );
-            entry.vertex_state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+            vertex.state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
         }
-        if entry.index_state != D3D12_RESOURCE_STATE_INDEX_BUFFER {
+        if let Some(index) = &mut self.index
+            && index.state != D3D12_RESOURCE_STATE_INDEX_BUFFER
+        {
             transition_buffer(
                 list,
-                &entry.index,
-                entry.index_state,
+                &index.resource,
+                index.state,
                 D3D12_RESOURCE_STATE_INDEX_BUFFER,
             );
-            entry.index_state = D3D12_RESOURCE_STATE_INDEX_BUFFER;
+            index.state = D3D12_RESOURCE_STATE_INDEX_BUFFER;
         }
-        entry.vertex_view = vertex_view(
-            &entry.vertex,
-            snapshot.vertex_len(),
-            snapshot.vertex_stride(),
-        );
-        entry.index_view = index_view(
-            &entry.index,
-            snapshot.index_len(),
-            index_format(snapshot.index_type()),
-        );
-        entry.index_count = snapshot.index_count();
-        entry.topology = match snapshot.topology() {
-            Topology::TriangleList => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-            Topology::TriangleStrip => D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-        };
-        entry.pipeline = snapshot.pipeline();
-        entry.revision = snapshot.revision();
-        entry.generation = plan.id.generation();
-        entry.last_used_frame = self.frame;
+        for placement in &plan.placements {
+            let slot_index = placement.id.index() as usize;
+            if self.entries.len() <= slot_index {
+                self.entries.resize_with(slot_index + 1, || None);
+            }
+            self.entries[slot_index] = Some(GeometryEntry {
+                vertex_offset: placement.vertex_offset,
+                vertex_len: placement.vertex_len,
+                vertex_stride: placement.vertex_stride,
+                index_offset: placement.index_offset,
+                index_len: placement.index_len,
+                index_type: placement.index_type,
+                index_count: placement.index_count(),
+                topology: match placement.topology {
+                    Topology::TriangleList => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                    Topology::TriangleStrip => D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+                },
+                pipeline: placement.pipeline,
+                generation: placement.generation,
+            });
+        }
         Ok(uploaded)
+    }
+
+    fn grow_arena(
+        shared: &super::device::SharedGpu,
+        list: &ID3D12GraphicsCommandList,
+        slot: &mut Option<GeometryArenaBuffer>,
+        capacity: u32,
+        final_state: D3D12_RESOURCE_STATES,
+        retired: &mut Vec<GpuResourceHandle>,
+    ) -> Result<(), EngineError> {
+        let resource = create_geometry_buffer(shared, capacity)?;
+        let handle = shared.allocate(resource.clone());
+        let mut buffer = GeometryArenaBuffer {
+            resource,
+            handle,
+            capacity,
+            state: D3D12_RESOURCE_STATE_COMMON,
+        };
+        if let Some(old) = slot.take() {
+            transition_buffer(
+                list,
+                &old.resource,
+                old.state,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            transition_buffer(
+                list,
+                &buffer.resource,
+                buffer.state,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            unsafe {
+                list.CopyBufferRegion(
+                    &buffer.resource,
+                    0,
+                    &old.resource,
+                    0,
+                    u64::from(old.capacity),
+                );
+            }
+            retired.push(old.handle);
+            buffer.state = D3D12_RESOURCE_STATE_COPY_DEST;
+        }
+        if buffer.state != final_state {
+            transition_buffer(list, &buffer.resource, buffer.state, final_state);
+            buffer.state = final_state;
+        }
+        *slot = Some(buffer);
+        Ok(())
+    }
+
+    fn upload_pages(
+        shared: &super::device::SharedGpu,
+        list: &ID3D12GraphicsCommandList,
+        staging: &mut super::compositor::GeometryUploadArena,
+        slot: usize,
+        buffer: &mut Option<GeometryArenaBuffer>,
+        pages: &[crate::render::geometry_upload::GeometryPageUpload],
+        final_state: D3D12_RESOURCE_STATES,
+        uploaded: &mut usize,
+        retired: &mut Vec<GpuResourceHandle>,
+    ) -> Result<(), EngineError> {
+        let Some(buffer) = buffer else {
+            return Ok(());
+        };
+        if buffer.state != D3D12_RESOURCE_STATE_COPY_DEST {
+            transition_buffer(
+                list,
+                &buffer.resource,
+                buffer.state,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            buffer.state = D3D12_RESOURCE_STATE_COPY_DEST;
+        }
+        for page in pages {
+            let (staging_resource, staging_offset) =
+                staging.stage(shared, slot, &page.bytes, retired)?;
+            unsafe {
+                list.CopyBufferRegion(
+                    &buffer.resource,
+                    u64::from(page.offset),
+                    staging_resource,
+                    u64::from(staging_offset),
+                    u64::from(page.bytes.len() as u32),
+                );
+            }
+            *uploaded += page.bytes.len();
+        }
+        transition_buffer(list, &buffer.resource, buffer.state, final_state);
+        buffer.state = final_state;
+        Ok(())
     }
 }
 
@@ -1273,19 +1014,29 @@ fn create_geometry_buffer(
     })
 }
 
-fn vertex_view(resource: &ID3D12Resource, len: u32, stride: u32) -> D3D12_VERTEX_BUFFER_VIEW {
+fn vertex_view(
+    resource: &ID3D12Resource,
+    offset: u32,
+    len: u32,
+    stride: u32,
+) -> D3D12_VERTEX_BUFFER_VIEW {
     let location = unsafe { resource.GetGPUVirtualAddress() };
     D3D12_VERTEX_BUFFER_VIEW {
-        BufferLocation: location,
+        BufferLocation: location + u64::from(offset),
         SizeInBytes: len,
         StrideInBytes: stride,
     }
 }
 
-fn index_view(resource: &ID3D12Resource, len: u32, format: DXGI_FORMAT) -> D3D12_INDEX_BUFFER_VIEW {
+fn index_view(
+    resource: &ID3D12Resource,
+    offset: u32,
+    len: u32,
+    format: DXGI_FORMAT,
+) -> D3D12_INDEX_BUFFER_VIEW {
     let location = unsafe { resource.GetGPUVirtualAddress() };
     D3D12_INDEX_BUFFER_VIEW {
-        BufferLocation: location,
+        BufferLocation: location + u64::from(offset),
         SizeInBytes: len,
         Format: format,
     }
@@ -1343,25 +1094,11 @@ mod tests {
         let pipeline = Pipeline::new(device.raw()).expect("pipeline");
         let _ = pipeline.root_signature();
         let _ = pipeline.quad();
-        let _ = pipeline.quad_solid();
-        let _ = pipeline.quad_rounded();
-        let _ = pipeline.quad_shadow();
-        let _ = pipeline.quad_clip();
-        let _ = pipeline.quad_clip_interp();
+
         let _ = pipeline.quad_run();
-        let _ = pipeline.quad_run_interp();
+
         let _ = pipeline.layer();
         let _ = pipeline.geometry(GeometryPipeline::Ui);
-    }
-
-    #[test]
-    fn geometry_is_evicted_only_after_the_grace_window() {
-        use super::{EVICT_AFTER_FRAMES, geometry_is_stale};
-
-        assert!(!geometry_is_stale(1_000, 1_000));
-        assert!(!geometry_is_stale(1_000 + EVICT_AFTER_FRAMES, 1_000));
-        assert!(geometry_is_stale(1_001 + EVICT_AFTER_FRAMES, 1_000));
-        assert!(!geometry_is_stale(0, u64::MAX));
     }
 
     #[test]
@@ -1491,8 +1228,9 @@ mod tests {
         assert_eq!(first, full_pages_bytes, "首帧整份上传");
         let entry = registry.get(id).expect("条目已就绪");
         assert_eq!(entry.index_count(), 3);
-        assert_eq!(entry.vertex().StrideInBytes, 12);
-        assert_eq!(entry.storage().len(), 2);
+        let view = registry.vertex_view(entry);
+        assert_eq!(view.StrideInBytes, 12);
+        assert_eq!(registry.index_view(entry).SizeInBytes, 6);
 
         let second = {
             let slot = stream.acquire_slot();
@@ -1545,16 +1283,170 @@ mod tests {
             "只上传被触碰的页：{third} B"
         );
 
-        let retired_before = retired.len();
-        for _ in 0..=super::EVICT_AFTER_FRAMES {
+        let second_vertices = vec![0x55u8; 36];
+        let second_indices = [0u8, 0, 1, 0, 2, 0];
+        let second_id = store
+            .insert(crate::paint::geometry::GeometryDesc {
+                vertex_bytes: bytes::Bytes::from(second_vertices),
+                index_bytes: bytes::Bytes::from(second_indices.to_vec()),
+                vertex_stride: GeometryPipeline::Ui.vertex_stride(),
+                index_type: IndexType::U16,
+                topology: Topology::TriangleList,
+                bounds: crate::math::LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0)),
+                pipeline: GeometryPipeline::Ui,
+            })
+            .expect("second geometry");
+        let first_snapshot = store.snapshot_arc(id).expect("first snapshot");
+        let second_snapshot = store.snapshot_arc(second_id).expect("second snapshot");
+        let growth_uploaded = {
+            let slot = stream.acquire_slot();
+            assert!(stream.wait_slot_fence(slot.wait_value).is_ok());
+            stream.reset_slot(slot).expect("reset");
             registry.begin_frame();
-        }
-        registry.retain_recent(&mut retired);
-        assert!(registry.get(id).is_none(), "长期未绘制的几何条目必须被驱逐");
-        assert!(
-            retired.len() > retired_before,
-            "驱逐必须交还顶点/索引缓冲句柄（此前只测了谓词）"
+            let list = stream.list(slot);
+            let uploaded = registry
+                .prepare(
+                    &shared,
+                    list,
+                    &mut staging,
+                    &[
+                        crate::paint::instance::GeometryDrawGpu {
+                            id,
+                            range: 0..3,
+                            transform: crate::math::Transform::IDENTITY,
+                            color: [1.0; 4],
+                            snapshot: first_snapshot,
+                        },
+                        crate::paint::instance::GeometryDrawGpu {
+                            id: second_id,
+                            range: 0..3,
+                            transform: crate::math::Transform::IDENTITY,
+                            color: [1.0; 4],
+                            snapshot: second_snapshot,
+                        },
+                    ],
+                    slot.index,
+                    &mut retired,
+                )
+                .expect("grow prepare");
+            stream.submit(slot).expect("submit");
+            let _ = stream.wait_slot_fence(slot.signal_value);
+            uploaded
+        };
+        assert_eq!(growth_uploaded, 42, "只上传第二份几何");
+        assert_eq!(
+            registry.vertex.as_ref().expect("vertex arena").capacity,
+            8192,
+            "第二份几何必须扩容同一共享 vertex buffer"
         );
+        assert_eq!(registry.index.as_ref().expect("index arena").capacity, 8192);
+        let first_entry = registry.get(id).expect("first entry");
+        let second_entry = registry.get(second_id).expect("second entry");
+        assert_eq!(first_entry.vertex_offset, 0);
+        assert_eq!(second_entry.vertex_offset, 4096);
+        assert_eq!(
+            registry.vertex_view(second_entry).BufferLocation
+                - registry.vertex_view(first_entry).BufferLocation,
+            4096,
+            "两份几何必须在同一 buffer 的不同 offset"
+        );
+
+        let vertex_arena = registry.vertex.as_ref().expect("vertex arena");
+        let vertex_resource = vertex_arena.resource.clone();
+        let vertex_state = vertex_arena.state;
+        let readback = {
+            use windows::Win32::Graphics::{
+                Direct3D12::{
+                    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK,
+                    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+                    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                },
+                Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 8192,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..D3D12_RESOURCE_DESC::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                CPUPageProperty:
+                    windows::Win32::Graphics::Direct3D12::D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                MemoryPoolPreference:
+                    windows::Win32::Graphics::Direct3D12::D3D12_MEMORY_POOL_UNKNOWN,
+                CreationNodeMask: 1,
+                VisibleNodeMask: 1,
+            };
+            let mut out: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = None;
+            unsafe {
+                shared
+                    .raw()
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut out,
+                    )
+                    .expect("readback resource");
+            }
+            out.expect("readback")
+        };
+        let readback_handle = shared.allocate(readback.clone());
+        {
+            let slot = stream.acquire_slot();
+            assert!(stream.wait_slot_fence(slot.wait_value).is_ok());
+            stream.reset_slot(slot).expect("reset");
+            let list = stream.list(slot);
+            super::transition_buffer(
+                list,
+                &vertex_resource,
+                vertex_state,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            unsafe {
+                list.CopyBufferRegion(&readback, 0, &vertex_resource, 0, 8192);
+            }
+            super::transition_buffer(
+                list,
+                &vertex_resource,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+            );
+            stream.submit(slot).expect("submit readback");
+            let _ = stream.wait_slot_fence(slot.signal_value);
+        }
+        let mut pointer: *mut core::ffi::c_void = std::ptr::null_mut();
+        let range = windows::Win32::Graphics::Direct3D12::D3D12_RANGE { Begin: 0, End: 0 };
+        unsafe {
+            readback
+                .Map(0, Some(&range), Some(core::ptr::addr_of_mut!(pointer)))
+                .expect("map readback");
+            let bytes = std::slice::from_raw_parts(pointer.cast::<u8>(), 36);
+            assert_eq!(
+                &bytes[0..12],
+                &[7u8; 12],
+                "升档复制必须保留第一份几何的更新后顶点"
+            );
+            assert_eq!(
+                &bytes[12..24],
+                &[0, 0, 0, 66, 0, 0, 0, 0, 0, 0, 128, 191],
+                "升档复制必须保留第一份几何的旧顶点"
+            );
+            assert_eq!(&bytes[24..36], &[0, 0, 0, 0, 0, 0, 0, 66, 0, 0, 128, 191]);
+            readback.Unmap(0, None);
+        }
+        let _ = shared.release(readback_handle);
 
         let _ = stream.wait_idle();
         let _ = stream.release_completed();

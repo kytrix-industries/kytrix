@@ -1,11 +1,37 @@
-use smallvec::SmallVec;
+use std::time::Instant;
 
 use super::{A11Y_DIAGNOSTIC_CAPACITY, A11Y_THROTTLE, App};
 use crate::{
-    node::dependency::{Owner, ReadCtx, ReadTracker},
     platform::dispatcher::Dispatcher,
     window::{Window, WindowId},
 };
+
+pub(crate) struct A11yState {
+    pub delivered: ahash::HashMap<WindowId, Instant>,
+    pub delivered_round: bool,
+    pub handlers: ahash::HashMap<
+        crate::a11y::A11yAction,
+        Box<dyn FnMut(&mut crate::a11y::A11yActionCtx<'_>)>,
+    >,
+    pub diagnostics: Vec<crate::a11y::A11yDiagnostic>,
+}
+
+impl A11yState {
+    pub(crate) fn new() -> Self {
+        Self {
+            delivered: ahash::HashMap::default(),
+            delivered_round: false,
+            handlers: ahash::HashMap::default(),
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+impl Default for A11yState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub(crate) fn on_a11y_action(
     app: &mut App,
@@ -17,38 +43,38 @@ pub(crate) fn on_a11y_action(
     {
         return false;
     }
-    app.a11y_handlers.insert(action, Box::new(handler));
+    app.a11y_state.handlers.insert(action, Box::new(handler));
     true
 }
 
 pub(crate) fn off_a11y_action(app: &mut App, action: crate::a11y::A11yAction) -> bool {
-    app.a11y_handlers.remove(&action).is_some()
+    app.a11y_state.handlers.remove(&action).is_some()
 }
 
 #[must_use]
 pub(crate) fn a11y_diagnostics(app: &App) -> &[crate::a11y::A11yDiagnostic] {
-    &app.a11y_diagnostics
+    &app.a11y_state.diagnostics
 }
 
 pub(crate) fn a11y_note(app: &mut App, diagnostic: crate::a11y::A11yDiagnostic) {
-    if app.a11y_diagnostics.contains(&diagnostic) {
+    if app.a11y_state.diagnostics.contains(&diagnostic) {
         return;
     }
-    if app.a11y_diagnostics.len() >= A11Y_DIAGNOSTIC_CAPACITY {
-        app.a11y_diagnostics.remove(0);
+    if app.a11y_state.diagnostics.len() >= A11Y_DIAGNOSTIC_CAPACITY {
+        app.a11y_state.diagnostics.remove(0);
     }
-    app.a11y_diagnostics.push(diagnostic);
+    app.a11y_state.diagnostics.push(diagnostic);
 }
 
 pub(crate) fn a11y_has_handler(app: &App, action: crate::a11y::A11yAction) -> bool {
-    app.a11y_handlers.contains_key(&action)
+    app.a11y_state.handlers.contains_key(&action)
 }
 
 pub(crate) fn a11y_take_handler(
     app: &mut App,
     action: crate::a11y::A11yAction,
 ) -> Option<Box<dyn FnMut(&mut crate::a11y::A11yActionCtx<'_>)>> {
-    app.a11y_handlers.remove(&action)
+    app.a11y_state.handlers.remove(&action)
 }
 
 pub(crate) fn a11y_put_handler(
@@ -56,44 +82,53 @@ pub(crate) fn a11y_put_handler(
     action: crate::a11y::A11yAction,
     handler: Box<dyn FnMut(&mut crate::a11y::A11yActionCtx<'_>)>,
 ) {
-    app.a11y_handlers.insert(action, handler);
+    app.a11y_state.handlers.insert(action, handler);
 }
 
 #[must_use]
 pub(crate) fn a11y_pending(app: &App, window: WindowId) -> bool {
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return false;
     };
     if !target.a11y_pending() {
         return false;
     }
     target.a11y_focus_pending()
+        || target.a11y_urgent_pending()
         || target.a11y_consumer_epoch_pending()
         || target.a11y_rebuild_pending()
         || target.a11y_backlog_pending()
         || app
-            .a11y_delivered
+            .a11y_state
+            .delivered
             .get(&window)
             .is_none_or(|last| app.clock.saturating_duration_since(*last) >= A11Y_THROTTLE)
 }
 
 #[must_use]
 pub(crate) fn a11y_backlog_pending(app: &App) -> bool {
-    app.windows.values().any(Window::a11y_backlog_pending)
+    app.window_set
+        .windows
+        .values()
+        .any(Window::a11y_backlog_pending)
 }
 
 pub(crate) fn wake_for_a11y_backlog(app: &mut App, dispatcher: &Dispatcher) {
-    let delivered = std::mem::take(&mut app.a11y_delivered_round);
+    let delivered = std::mem::take(&mut app.a11y_state.delivered_round);
     if delivered && app.a11y_backlog_pending() {
         dispatcher.wake();
     }
 }
 
 pub(crate) fn a11y_retry_pending(app: &App) -> bool {
-    app.windows.keys().any(|window| {
-        app.windows.get(window).is_some_and(Window::a11y_pending)
+    app.window_set.windows.keys().any(|window| {
+        app.window_set
+            .windows
+            .get(window)
+            .is_some_and(Window::a11y_pending)
             && app
-                .a11y_delivered
+                .a11y_state
+                .delivered
                 .get(window)
                 .is_some_and(|last| app.clock.saturating_duration_since(*last) < A11Y_THROTTLE)
     })
@@ -104,21 +139,24 @@ pub(crate) fn window_a11y_epoch(
     app: &App,
     window: WindowId,
 ) -> Option<crate::a11y::adapter::A11yConsumerEpoch> {
-    app.windows.get(&window).map(Window::a11y_consumer_epoch)
+    app.window_set
+        .windows
+        .get(&window)
+        .map(Window::a11y_consumer_epoch)
 }
 
 pub(crate) fn a11y_take(app: &mut App, window: WindowId) -> Option<crate::a11y::A11yTreeSnapshot> {
     let mut diagnostics = Vec::new();
     let snapshot = {
-        let App { windows, .. } = app;
+        let windows = &mut app.window_set.windows;
         windows.get_mut(&window)?.a11y_take(&mut diagnostics)
     };
     for diagnostic in diagnostics {
         app.a11y_note(diagnostic);
     }
     if snapshot.is_some() {
-        app.a11y_delivered.insert(window, app.clock);
-        app.a11y_delivered_round = true;
+        app.a11y_state.delivered.insert(window, app.clock);
+        app.a11y_state.delivered_round = true;
     }
     snapshot
 }
@@ -129,109 +167,28 @@ pub(crate) fn set_a11y_patch(
     node: crate::node::id::NodeId,
     patch: crate::a11y::A11yPatch,
 ) -> Result<(), crate::error::EngineError> {
-    {
-        let Some(target) = app.windows.get_mut(&window) else {
+    let live = patch.value.is_some() || patch.selection.is_some() || patch.focused.is_some();
+    let changed = {
+        let Some(target) = app.window_set.windows.get_mut(&window) else {
             return Err(crate::error::EngineError::UnknownWindow { window });
         };
         let tree = target.tree_mut();
         tree.get(node)?;
-        crate::a11y::tree::write_a11y_patch(tree, node, patch);
-    }
-    app.request_frame();
-    Ok(())
-}
-
-pub(crate) fn refresh_a11y_bindings(app: &mut App, window: WindowId) {
-    if !app
-        .windows
-        .get(&window)
-        .is_some_and(Window::a11y_binding_work)
-    {
-        return;
-    }
-    let App {
-        store,
-        graph,
-        windows,
-        eval_stack,
-        ..
-    } = app;
-    debug_assert!(eval_stack.is_empty(), "上一帧的派生求值栈泄漏");
-    eval_stack.clear();
-    let Some(target) = windows.get_mut(&window) else {
-        return;
+        crate::a11y::tree::write_a11y_patch(tree, node, patch)
     };
-    let nodes = target.a11y_take_bindings();
-    let focus_target = target.effective_focus();
-    let focus_visible = target.focus_record().visible();
-    let hover_target = target.pointer().hovered;
-    let press_target = target.press_style_target();
-    let tree = target.tree_mut();
-    let hover_chain = crate::interaction::style::chain(tree, hover_target);
-    let press_chain = crate::interaction::style::chain(tree, press_target);
-    let mut follow_up = false;
-    for node in nodes.iter().copied() {
-        if tree.get(node).is_err() {
-            continue;
-        }
-        let Some(bind) = tree.take_bind_a11y(node) else {
-            let ghost_deps = tree.deps(node).unwrap_or(&[]);
-            graph.replace_deps(Owner::Node { window, node }, ghost_deps, &[]);
-            tree.set_deps(node, SmallVec::new());
-            continue;
-        };
-        let (values, derived) = store.split();
-        let mut tracker = ReadTracker::new();
-        let focus = crate::focus::visible::style(tree, node, focus_target, focus_visible);
-        let interaction = crate::interaction::style::InteractionStyle {
-            hover: crate::interaction::style::hover(&hover_chain, node),
-            press: crate::interaction::style::press(&press_chain, node),
-            hover_chain: &hover_chain,
-        };
-        let (value, owner) = {
-            let mut ctx = ReadCtx::new(
-                values,
-                focus,
-                interaction,
-                derived,
-                graph,
-                &mut tracker,
-                &mut *eval_stack,
-                Owner::Node { window, node },
-            );
-            (bind(&mut ctx), ctx.owner())
-        };
-        let old_deps = tree.deps(node).unwrap_or(&[]);
-        graph.replace_deps(owner, old_deps, tracker.as_slice());
-        tree.set_interaction_subscription(
-            node,
-            crate::interaction::InteractionSubscription::new(
-                tracker.reads_focus(),
-                tracker.reads_hover(),
-                tracker.reads_pressed(),
-            ),
-        );
-        follow_up |= tracker.wake_requested();
-        for ancestor in tracker.hover_ancestors() {
-            debug_assert!(
-                *ancestor == node || tree.is_ancestor(*ancestor, node),
-                "hover_contains 的查询节点必须是读取节点的自身或祖先"
-            );
-        }
-        tree.set_deps(node, tracker.into_inner());
-        let _ = crate::a11y::tree::write_a11y_patch(tree, node, value);
-        tree.put_bind_a11y(node, bind);
+    if changed
+        && live
+        && let Some(target) = app.window_set.windows.get_mut(&window)
+    {
+        target.a11y_note_urgent();
     }
-    target.a11y_recycle_bindings(nodes);
-    if follow_up {
-        app.note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::AppDirty);
-        app.request_frame();
-    }
+    app.wake();
+    Ok(())
 }
 
 #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
 pub(crate) fn set_a11y_capture(app: &mut App, window: WindowId, on: bool) {
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.set_a11y_capture(on);
     }
 }
@@ -242,7 +199,7 @@ pub(crate) fn attach_a11y(
     window: WindowId,
     snapshot: crate::a11y::A11yTreeSnapshot,
 ) {
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.attach_a11y(snapshot);
     }
 }
@@ -254,12 +211,16 @@ mod tests {
     use crate::{
         a11y::{A11yDiagnostic, A11yOverride, A11yPatch, A11yRole},
         app::App,
+        focus::behavior::FocusBehavior,
         math::{LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId, signal::Signal},
         paint::{
             color::Color,
             style::{PaintSpec, StylePatch},
         },
+        test_support::app::TestApp,
+        text::TextStylePatch,
+        text_edit::EditableSpec,
         window::{FrameOutcome, WindowId, WindowOptions},
     };
 
@@ -326,13 +287,27 @@ mod tests {
         let before = app.window(window).expect("window").frame_index();
 
         app.write(&label_signal, SmolStr::new_static("新的"));
+        let dirty = app
+            .window(window)
+            .expect("window")
+            .tree()
+            .get(label)
+            .expect("label")
+            .dirty();
         assert!(
-            app.window(window).expect("window").a11y_binding_work(),
-            "写 a11y 绑定后必须登记待重算（不得走像素通道）"
+            dirty.contains(crate::node::dirty::DirtyFlags::BIND_A11Y),
+            "写只登记 a11y 通道的 BIND，A11Y 由求值后的结果比较决定"
         );
         assert!(
-            app.window(window).expect("window").a11y_pending(),
-            "写 a11y 绑定后必须有待投递的 a11y 工作（限流只管投递时机，不管 patch 重算）"
+            !dirty.intersects(
+                crate::node::dirty::DirtyFlags::BIND_STYLE
+                    | crate::node::dirty::DirtyFlags::BIND_TEXT
+            ),
+            "仅 a11y bind 的写不得标样式/文本通道：{dirty:?}"
+        );
+        assert!(
+            !app.window(window).expect("window").a11y_pending(),
+            "比较前不得直接产生 A11Y 工作（否则同值写也会标脏）"
         );
 
         let outcome = app.frame(window).expect("window").expect("a11y-only frame");
@@ -356,7 +331,6 @@ mod tests {
         assert!(record.frame.is_none(), "不得产生 RenderedFrame");
         assert!(record.damage.is_empty(), "a11y-only 帧不得产生 damage");
         assert_eq!(record.stats.painted_chunks, 0, "不得重建任何 chunk");
-        assert_eq!(record.stats.encoded_chunks, 0, "不得重编码任何 chunk");
         assert!(
             record.paint_log.chunks.is_empty(),
             "paint pass 不得访问任何 chunk（实际 {:?}）",
@@ -577,5 +551,233 @@ mod tests {
             app.window_a11y_epoch(WindowId::for_test(999)).is_none(),
             "不存在的窗口返回 None（平台建窗路径据此跳过）"
         );
+    }
+
+    #[test]
+    fn display_none_subtree_leaves_the_a11y_projection_and_repairs_focus() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut app = App::new(runtime.handle().clone());
+        let window = app.create_window(WindowOptions {
+            title: SmolStr::new_static("a11y-hidden"),
+            size: LogicalSize::new(px(320.0), px(240.0)),
+            ..WindowOptions::default()
+        });
+        let root = app.window(window).expect("window").tree().root();
+        let node = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(10.0), px(10.0), px(80.0), px(30.0)))
+            .focus(crate::focus::behavior::FocusBehavior::Programmatic)
+            .paint(white())
+            .bind_a11y(|_cx| A11yPatch {
+                label: Some(SmolStr::new_static("按钮")),
+                ..A11yPatch::default()
+            })
+            .build(app.window_mut(window).expect("window").tree_mut(), root)
+            .expect("焦点节点");
+        let first = app.frame(window).expect("window").expect("首帧");
+        assert!(
+            matches!(first, FrameOutcome::Committed(_)),
+            "首帧必须提交（实际 {first:?}）"
+        );
+        let _ = app.a11y_take(window).expect("首笔 a11y 交付");
+        assert!(app.set_focus(window, Some(node)), "前置：节点可聚焦");
+        let _ = app.frame(window).expect("window").expect("焦点帧");
+        let _ = app.a11y_take(window);
+
+        let mut hidden = app
+            .window(window)
+            .expect("window")
+            .tree()
+            .get(node)
+            .expect("节点")
+            .style()
+            .clone();
+        hidden.display(taffy::style::Display::None);
+        app.window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_style(node, hidden)
+            .expect("节点");
+        let _ = app.frame(window).expect("window").expect("隐藏帧");
+        assert_ne!(
+            app.focus(window).node,
+            Some(node),
+            "display:none 后焦点必须从隐藏节点修复离开"
+        );
+        let snapshot = app.a11y_take(window).expect("语义变化必须交付 a11y");
+        assert!(
+            snapshot.node_for(node).is_none_or(|record| record.hidden),
+            "display:none 节点不得出现在可见语义树"
+        );
+
+        let mut shown = app
+            .window(window)
+            .expect("window")
+            .tree()
+            .get(node)
+            .expect("节点")
+            .style()
+            .clone();
+        shown.display(taffy::style::Display::Flex);
+        app.window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_style(node, shown)
+            .expect("节点");
+        let _ = app.frame(window).expect("window").expect("显示帧");
+        let snapshot = app.a11y_take(window).expect("恢复显示必须交付 a11y");
+        let record = snapshot.node_for(node).expect("恢复后节点回到 a11y 树");
+        assert!(!record.hidden, "恢复显示后节点不得再标记 hidden");
+    }
+
+    fn throttle_fixture() -> (TestApp, NodeId, NodeId) {
+        let mut app = TestApp::new();
+        app.enable_a11y_capture();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let label = NodeBuilder::boxed()
+            .a11y(A11yOverride {
+                label: Some(SmolStr::new_static("价格")),
+                ..A11yOverride::default()
+            })
+            .layout_override(LogicalRect::new(px(0.0), px(140.0), px(80.0), px(20.0)))
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                root,
+            )
+            .expect("label");
+        let input = NodeBuilder::editable_text(EditableSpec {
+            role: A11yRole::TextInput,
+            label: SmolStr::new_static("搜索"),
+            placeholder: SmolStr::new_static(""),
+            multiline: false,
+            masked: false,
+            readonly: false,
+            max_length: None,
+            submit: None,
+            text_style: TextStylePatch::new(px(16.0)),
+            caret_color: Color::BLACK,
+            selection_color: Color::BLACK,
+            placeholder_color: Some(Color::BLACK),
+            composition_color: Color::BLACK,
+        })
+        .layout_override(LogicalRect::new(px(0.0), px(0.0), px(160.0), px(24.0)))
+        .build(
+            app.app_mut().window_mut(window).expect("window").tree_mut(),
+            root,
+        )
+        .expect("input");
+        assert!(
+            app.app_mut().set_focus(window, Some(input)),
+            "可编辑输入必须可聚焦"
+        );
+        let _ = app.drain().expect("seed");
+        (app, input, label)
+    }
+
+    #[test]
+    fn focus_changes_bypass_the_a11y_throttle() {
+        let (mut app, _input, _label) = throttle_fixture();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let button = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(200.0), px(60.0), px(20.0)))
+            .focus(FocusBehavior::Tab)
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                root,
+            )
+            .expect("button");
+        let _ = app.drain().expect("settle");
+        assert!(!app.app().a11y_pending(window));
+        assert!(app.app_mut().set_focus(window, Some(button)));
+        assert!(
+            app.app().a11y_pending(window),
+            "焦点变化必须绕过节流立即投递"
+        );
+        let _ = app.drain().expect("focus delivery");
+        assert!(!app.app().a11y_pending(window), "交付后不得残留待办");
+    }
+
+    #[test]
+    fn focused_text_value_and_selection_changes_bypass_the_a11y_throttle() {
+        let (mut app, input, label) = throttle_fixture();
+        let window = app.window_id();
+        assert!(
+            !app.app().a11y_pending(window),
+            "首笔交付后的节流窗口内不得有普通待办"
+        );
+
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .mark_a11y(label);
+        assert!(
+            !app.app().a11y_pending(window),
+            "普通结构变更必须继续受 100ms 节流（省电目标不变）"
+        );
+
+        assert!(crate::text_edit::set_value(app.app_mut(), window, input, "abc").expect("value"));
+        assert!(
+            app.app().a11y_pending(window),
+            "焦点文本的值变化必须绕过节流立即投递"
+        );
+        let _ = app.drain().expect("value delivery");
+        assert_eq!(
+            app.a11y()
+                .expect("snapshot")
+                .node_for(input)
+                .expect("input a11y")
+                .value
+                .as_deref(),
+            Some("abc")
+        );
+        assert!(!app.app().a11y_pending(window), "交付后不得残留待办");
+
+        assert!(
+            crate::text_edit::set_selection(app.app_mut(), window, input, 1, 3).expect("selection")
+        );
+        assert!(
+            app.app().a11y_pending(window),
+            "光标/选中变化必须绕过节流立即投递"
+        );
+        let _ = app.drain().expect("selection delivery");
+        assert!(!app.app().a11y_pending(window), "交付后不得残留待办");
+    }
+
+    #[test]
+    fn an_a11y_value_patch_bypasses_the_throttle_without_a_focus_change() {
+        let (mut app, _input, label) = throttle_fixture();
+        let window = app.window_id();
+        assert!(!app.app().a11y_pending(window));
+
+        app.app_mut()
+            .set_a11y_patch(
+                window,
+                label,
+                A11yPatch {
+                    value: Some(SmolStr::new_static("42")),
+                    ..A11yPatch::default()
+                },
+            )
+            .expect("value patch");
+        assert!(
+            app.app().a11y_pending(window),
+            "非焦点节点的值变化必须绕过节流立即投递"
+        );
+        let _ = app.drain().expect("value delivery");
+        assert_eq!(
+            app.a11y()
+                .expect("snapshot")
+                .node_for(label)
+                .expect("label a11y")
+                .value
+                .as_deref(),
+            Some("42")
+        );
+        assert!(!app.app().a11y_pending(window), "交付后不得残留待办");
     }
 }

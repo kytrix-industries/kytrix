@@ -225,7 +225,7 @@ fn task_state(tree: &NodeTree, item: NodeId) -> Option<bool> {
         if tree.debug_id(child) == Some("MARKDOWN_LIST_MARKER")
             && let NodeKind::Box = tree.get(child).ok()?.kind()
         {
-            let checked = !tree.child_count(child) == 0;
+            let checked = tree.child_count(child) > 0;
             return Some(checked);
         }
     }

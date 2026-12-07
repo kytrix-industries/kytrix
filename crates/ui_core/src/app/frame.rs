@@ -4,8 +4,6 @@ use super::App;
 #[cfg(feature = "hud")]
 use crate::debug_hud;
 #[cfg(feature = "test-support")]
-use crate::test_support::record::ChunkOutcome;
-#[cfg(feature = "test-support")]
 use crate::test_support::record::FrameStats;
 use crate::{
     error::EngineError,
@@ -22,42 +20,63 @@ pub(crate) fn request_frame(app: &mut App) {
     app.dispatcher.wake();
 }
 
-pub(crate) fn frame(
-    app: &mut App,
-    window: WindowId,
-    forced: bool,
-) -> Option<Result<FrameOutcome, EngineError>> {
+pub(crate) fn frame(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, EngineError>> {
+    app.text_runtime.begin_frame();
+    app.text_runtime.atlas_fanout = 0;
+    let in_screen: ahash::HashSet<crate::paint::atlas::AtlasPageKey> = app
+        .window_set
+        .windows
+        .values()
+        .filter_map(|target| target.published_scene())
+        .flat_map(|scene| scene.atlas_pages().iter().copied())
+        .collect();
+    app.text_runtime.plan_atlas_frame_boundary(&in_screen);
+    if app.text_runtime.atlas_boundary.evicted.is_some() {
+        app.repaint_text_if_atlas_changed();
+        app.wake();
+    }
     if let Some(error) = app
+        .window_set
         .windows
         .get_mut(&window)
         .and_then(Window::take_resource_error)
     {
         return Some(Err(error));
     }
-    let target = app.windows.get(&window)?;
+    let target = app.window_set.windows.get(&window)?;
     if !target.renderer_ready() {
         return Some(Ok(FrameOutcome::Idle));
     }
     perf_frame_begin!(window);
-    app.atlas_fanout = 0;
-    let outcome = frame_impl(app, window, forced);
+    let outcome = frame_impl(app, window);
+
+    let committed = matches!(
+        outcome.as_ref(),
+        Some(Ok(crate::window::FrameOutcome::Committed(_)))
+    );
+
+    if !committed && let Some(target) = app.window_set.windows.get_mut(&window) {
+        target.pump_scene_frame(app.clock);
+    }
     #[cfg(feature = "perf-probe")]
     {
         let committed = matches!(outcome.as_ref(), Some(Ok(FrameOutcome::Committed(_))));
         let profile = crate::perf::finish(committed, app.window(window));
         if let Some(mut profile) = profile {
             let sample = crate::perf::atlas_sample_due(
-                app.glyph_atlas.atlas_epoch(),
-                app.glyph_atlas.color_atlas_epoch(),
+                app.text_runtime.glyph_atlas.atlas_epoch(),
+                app.text_runtime.glyph_atlas.color_atlas_epoch(),
             )
-            .then(|| app.glyph_atlas.snapshot());
+            .then(|| app.text_runtime.glyph_atlas.snapshot());
             crate::perf::attach_atlas(&mut profile, sample.as_ref());
             let bumps = app
+                .text_runtime
                 .glyph_atlas
                 .epoch_bumps()
-                .wrapping_sub(app.atlas_epoch_bumps_seen);
-            app.atlas_epoch_bumps_seen = app.glyph_atlas.epoch_bumps();
-            profile.atlas_fanout = Some(u32::try_from(app.atlas_fanout).unwrap_or(u32::MAX));
+                .wrapping_sub(app.text_runtime.atlas_epoch_bumps_seen);
+            app.text_runtime.atlas_epoch_bumps_seen = app.text_runtime.glyph_atlas.epoch_bumps();
+            profile.atlas_fanout =
+                Some(u32::try_from(app.text_runtime.atlas_fanout).unwrap_or(u32::MAX));
             profile.atlas_epoch_bumps = Some(bumps);
             if let Some(target) = app.window_mut(window) {
                 profile.resubmitted_chunks = Some(target.take_resubmitted_chunks());
@@ -68,70 +87,29 @@ pub(crate) fn frame(
     outcome
 }
 
-fn frame_impl(
-    app: &mut App,
-    window: WindowId,
-    forced: bool,
-) -> Option<Result<FrameOutcome, EngineError>> {
+fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, EngineError>> {
     let frame_started = Instant::now();
     #[cfg(feature = "perf-probe")]
     let mut perf_cursor = frame_started;
     super::timer::run_due(app);
-    let ui_handoff = app.animations.iter().any(|slot| slot.handoff.is_some());
-    let scroll_handoff = app
-        .windows
-        .get(&window)
-        .is_some_and(|target| !target.scroll_handoffs().is_empty());
-    let compositor = crate::render::compositor_thread::compositor();
-    let queued = compositor.take_motion_completion(window);
-    let motion_completed = queued
-        || ((ui_handoff || scroll_handoff)
-            && compositor
-                .motion_report(window)
-                .is_some_and(|report| report.done));
+    let ui_handoff = app
+        .animation_state
+        .animations
+        .iter()
+        .any(|slot| slot.handoff.is_some());
+    let now = app.clock;
     if ui_handoff {
-        super::animation::sync_compositor_motion(app, motion_completed);
+        super::animation::sync_handoff_completions(app, window, now);
         super::animation::catch_up_handoffs_on_scale_change(app, window);
         super::animation::sync_motion_visual(app, window);
     }
-    super::scroll_motion::sync_completion(app, window, motion_completed);
-    super::scroll_motion::sync_visual(app, window);
+    super::scroll::advance_momentum(app, window, now);
     super::animation::dispatch_completions(app);
-    if !app.compositor_waker_installed
-        && app
-            .windows
-            .get(&window)
-            .is_some_and(Window::compositor_owns_frames)
-    {
-        app.install_compositor_waker();
-        app.compositor_waker_installed = true;
-    }
-    if !app.windows.contains_key(&window) {
+    if !app.window_set.windows.contains_key(&window) {
         return None;
     }
-    match crate::render::compositor_thread::compositor().supervise() {
-        Ok(false) => {}
-        Ok(true) => {
-            let windows: Vec<WindowId> = app.windows.keys().copied().collect();
-            for target in windows {
-                if let Some(target) = app.windows.get_mut(&target) {
-                    target.force_full_republish();
-                }
-            }
-        }
-        Err(error) => {
-            note_idle_cpu(app, window, frame_started.elapsed());
-            app.record_idle(window);
-            return Some(Err(error));
-        }
-    }
-    if let Some(error) = crate::render::compositor_thread::compositor().take_error() {
-        note_idle_cpu(app, window, frame_started.elapsed());
-        app.record_idle(window);
-        return Some(Err(error));
-    }
     app.poll_resources();
-    app.events.trim();
+    app.input_state.events.trim();
     #[cfg(feature = "hud")]
     app.prepare_debug_hud(window);
     app.normalize_scroll_offsets(window);
@@ -140,13 +118,17 @@ fn frame_impl(
     app.tick_animations(window);
     let popup_tick = crate::popup::animation::tick(app, window);
     note_popup_frame_work(app, window, popup_tick);
-    let (has_text, has_canvas) = app.windows.get(&window).map_or((false, false), |target| {
-        let tree = target.tree();
-        (
-            !tree.text_nodes().is_empty(),
-            !tree.canvas_nodes().is_empty() || !target.canvas_text().is_empty(),
-        )
-    });
+    let (has_text, has_canvas) =
+        app.window_set
+            .windows
+            .get(&window)
+            .map_or((false, false), |target| {
+                let tree = target.tree();
+                (
+                    !tree.text_nodes().is_empty(),
+                    !tree.canvas_nodes().is_empty() || !target.canvas_text().is_empty(),
+                )
+            });
     if has_text || has_canvas {
         perf_stage!(Text, {
             perf_guard!(TextFanout);
@@ -154,41 +136,30 @@ fn frame_impl(
         });
     }
     let needs_frame = app
+        .window_set
         .windows
         .get(&window)
         .is_some_and(|candidate| candidate.needs_frame(wake));
     if !needs_frame {
-        if let Some(target) = app.windows.get_mut(&window) {
+        if let Some(target) = app.window_set.windows.get_mut(&window) {
             let _ = target.take_input_frame_pending();
         }
         note_idle_cpu(app, window, frame_started.elapsed());
         app.record_idle(window);
         return Some(Ok(FrameOutcome::Idle));
     }
-    let now = Instant::now();
     let input_pending = app
+        .window_set
         .windows
         .get_mut(&window)
         .is_some_and(Window::take_input_frame_pending);
-    let admits = app.windows.get(&window).is_none_or(|candidate| {
-        candidate.frame_budget_admits(now, forced)
-            || (input_pending && candidate.frame_budget_admits_input(now))
-    });
-    if !admits {
-        #[cfg(feature = "perf-probe")]
-        crate::perf::note_idle_reason(crate::perf::IdleReason::Deferred);
-        if let Some(target) = app.windows.get_mut(&window) {
-            target.note_frame_budget_deferred();
-        }
-        note_idle_cpu(app, window, frame_started.elapsed());
-        record_budget_deferred(app, window);
-        return Some(Ok(FrameOutcome::Idle));
-    }
-    if let Some(target) = app.windows.get_mut(&window) {
-        target.note_frame_start(now);
-    }
-    let Some(ticket) = app.windows.get_mut(&window).and_then(Window::begin_frame) else {
-        if input_pending && let Some(target) = app.windows.get_mut(&window) {
+    let Some(ticket) = app
+        .window_set
+        .windows
+        .get_mut(&window)
+        .and_then(Window::begin_frame)
+    else {
+        if input_pending && let Some(target) = app.window_set.windows.get_mut(&window) {
             target.note_input_frame_pending();
         }
         return Some(Ok(FrameOutcome::Idle));
@@ -210,7 +181,8 @@ fn frame_impl(
     perf_stage!(Styles, super::inherit::resolve(app, window));
     if perf_stage!(
         A11y,
-        app.windows
+        app.window_set
+            .windows
             .get(&window)
             .is_some_and(Window::a11y_only_frame)
     ) && !crate::text_edit::reveal_pending(app, window)
@@ -220,15 +192,16 @@ fn frame_impl(
         crate::text_edit::sync_ime_cursor_area(app, window);
         app.abort_frame(window, ticket);
         #[cfg(feature = "test-support")]
-        if let Some(target) = app.windows.get_mut(&window) {
+        if let Some(target) = app.window_set.windows.get_mut(&window) {
             target.record_a11y_only_frame();
         }
         if app
+            .window_set
             .windows
             .get(&window)
             .is_some_and(|target| target.canvas_text_pending_frames() > 0)
         {
-            app.request_frame();
+            app.wake();
         }
         return Some(Ok(FrameOutcome::Idle));
     }
@@ -251,7 +224,10 @@ fn frame_impl(
     app.refresh_images(window);
     let mut layout = match perf_stage!(
         Layout,
-        app.windows.get_mut(&window).map(Window::layout_if_dirty)
+        app.window_set
+            .windows
+            .get_mut(&window)
+            .map(Window::layout_if_dirty)
     ) {
         Some(Ok(report)) => report,
         Some(Err(error)) => {
@@ -283,9 +259,9 @@ fn frame_impl(
     perf_stage!(Layout, app.rewindow_virtuals(window));
     let clamped = perf_stage!(Layout, app.clamp_scroll_offsets(window));
     if clamped {
-        app.request_frame();
+        app.wake();
     }
-    let mut resolution = if has_canvas {
+    let resolution = if has_canvas {
         match perf_stage!(Text, app.resolve_canvas_text(window)) {
             Some(Ok(report)) => report,
             Some(Err(error)) => {
@@ -300,41 +276,12 @@ fn frame_impl(
     } else {
         super::canvas_text::CanvasTextReport::default()
     };
-    let mut resolve_rounds = 0usize;
-    while resolution.evicted && resolve_rounds < super::text_pass::MAX_LAYOUT_TEXT_PASSES {
-        text_layout = {
-            perf_guard!(TextRegen);
-            match perf_stage!(Text, app.layout_text(window)) {
-                Some(Ok(report)) => report,
-                Some(Err(error)) => {
-                    app.abort_frame(window, ticket);
-                    return Some(Err(error));
-                }
-                None => {
-                    app.abort_frame(window, ticket);
-                    return None;
-                }
-            }
-        };
-        resolution = match perf_stage!(Text, app.resolve_canvas_text(window)) {
-            Some(Ok(report)) => report,
-            Some(Err(error)) => {
-                app.abort_frame(window, ticket);
-                return Some(Err(error));
-            }
-            None => {
-                app.abort_frame(window, ticket);
-                return None;
-            }
-        };
-        resolve_rounds += 1;
+    if resolution.pending {
+        app.wake();
     }
-    if resolution.evicted || resolution.pending {
-        app.request_frame();
-    }
-    let settle = match perf_stage!(
+    let placement = match perf_stage!(
         Settle,
-        crate::popup::settle::settle(app, window, layout.is_some())
+        crate::popup::place::place(app, window, layout.is_some())
     ) {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -342,17 +289,15 @@ fn frame_impl(
             return Some(Err(error));
         }
     };
-    let settlement = match settle {
-        Some(settlement) => settlement,
-        None => crate::popup::SettleOutcome {
-            rounds: 0,
+    let placement = match placement {
+        Some(placement) => placement,
+        None => crate::popup::PlacementOutcome {
             layout: None,
             text_layout: None,
-            unsettled: false,
         },
     };
-    merge_layout_report(&mut layout, settlement.layout);
-    merge_text_layout_report(&mut text_layout, settlement.text_layout);
+    merge_layout_report(&mut layout, placement.layout);
+    merge_text_layout_report(&mut text_layout, placement.text_layout);
     #[cfg(feature = "perf-probe")]
     crate::perf::note_text_work(
         text.shaped,
@@ -381,12 +326,14 @@ fn frame_impl(
     });
     let painted = {
         let App {
-            windows,
+            window_set,
             geometry,
-            glyph_atlas,
+            text_runtime,
             resources,
             ..
         } = app;
+        let windows = &mut window_set.windows;
+        let glyph_atlas = &mut text_runtime.glyph_atlas;
         let atlases = crate::window::canvas_text::GlyphAtlases {
             mono_epoch: glyph_atlas.atlas_epoch(),
             color_epoch: glyph_atlas.color_atlas_epoch(),
@@ -406,16 +353,9 @@ fn frame_impl(
             return None;
         }
     };
-    if app
-        .windows
-        .get_mut(&window)
-        .is_some_and(Window::take_scroll_handoffs_stale)
-    {
-        super::scroll_motion::catch_up_all(app, window, false);
-    }
     #[cfg(feature = "test-support")]
     {
-        let Some(target) = app.windows.get(&window) else {
+        let Some(target) = app.window_set.windows.get(&window) else {
             app.abort_frame(window, ticket);
             return None;
         };
@@ -425,31 +365,14 @@ fn frame_impl(
             text_layout: Some(text_layout),
             layout,
             painted_chunks: paint.rebuilt,
-            reused_chunks: paint
-                .log
-                .chunks
-                .iter()
-                .filter(|entry| entry.outcome == ChunkOutcome::Reused)
-                .count(),
             primitives: target.scene().primitive_count(),
-            instances: paint.instances,
-            encoded_chunks: paint.encoded_chunks,
-            reused_segments: paint.reused_segments,
-            uploaded_bytes: paint.uploaded_bytes,
-            geometry_encoded_chunks: paint.geometry_encoded_chunks,
-            geometry_uploaded_bytes: paint.geometry_uploaded_bytes,
-            compositor_inbox_latency: None,
-            encode_on_compositor: false,
-            scroll_offset_frames: 0,
-            popup_settle_rounds: settlement.rounds,
-            popup_unsettled: settlement.unsettled,
             popup_opening: popup_tick.opening,
             popup_closing: popup_tick.closing,
             popup_animation_records: popup_tick.records,
             frame_cpu: Some(frame_started.elapsed()),
             a11y_only_frames: target.a11y_only_frames(),
         };
-        let Some(target) = app.windows.get_mut(&window) else {
+        let Some(target) = app.window_set.windows.get_mut(&window) else {
             app.abort_frame(window, ticket);
             return None;
         };
@@ -459,14 +382,14 @@ fn frame_impl(
     {
         let _ = (&styles, &text, &text_layout, &layout, popup_tick);
     }
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         app.abort_frame(window, ticket);
         return None;
     };
     let stale_text = core::mem::take(&mut paint.stale_text);
     let unresolved_canvas_text = paint.unresolved_canvas_text;
     if !paint.skipped_inline_images.is_empty() {
-        app.text.push_diagnostics(
+        app.text_runtime.text.push_diagnostics(
             paint
                 .skipped_inline_images
                 .iter()
@@ -485,7 +408,7 @@ fn frame_impl(
     }
     if !stale_text.is_empty() {
         let requested = {
-            let target = app.windows.get_mut(&window)?;
+            let target = app.window_set.windows.get_mut(&window)?;
             let tree = target.tree_mut();
             let mut requested = false;
             for node in stale_text {
@@ -494,52 +417,93 @@ fn frame_impl(
             requested
         };
         if requested {
-            app.request_frame();
+            app.wake();
         }
     }
     if unresolved_canvas_text > 0 {
-        app.text
-            .push_diagnostics(vec![crate::text::TextDiagnostic::CanvasTextUnresolved {
+        app.text_runtime.text.push_diagnostics(vec![
+            crate::text::TextDiagnostic::CanvasTextUnresolved {
                 recipes: unresolved_canvas_text,
-            }]);
+            },
+        ]);
         let follow_up = app
+            .window_set
             .windows
             .get_mut(&window)
             .is_some_and(Window::note_canvas_text_skip);
         if follow_up {
-            app.request_frame();
+            app.wake();
         }
-    } else if let Some(target) = app.windows.get_mut(&window) {
+    } else if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.reset_canvas_text_skip();
     }
-    let glyph_pages = app.glyph_atlas.page_count();
+    let glyph_pages = app.text_runtime.glyph_atlas.page_count();
     let glyph_spec = (glyph_pages > 0).then(|| crate::render::AtlasArraySpec {
-        page: app.glyph_atlas.page_extent(),
+        page: app.text_runtime.glyph_atlas.page_extent(),
         layers: u32::from(glyph_pages),
     });
-    let color_glyph_spec = (app.glyph_atlas.color_page_count() > 0
-        && app.glyph_atlas.has_color_records())
+    let color_glyph_spec = (app.text_runtime.glyph_atlas.color_page_count() > 0
+        && app.text_runtime.glyph_atlas.has_color_records())
     .then(|| crate::render::AtlasArraySpec {
-        page: app.glyph_atlas.color_page_extent(),
-        layers: u32::from(app.glyph_atlas.color_page_count()),
+        page: app.text_runtime.glyph_atlas.color_page_extent(),
+        layers: u32::from(app.text_runtime.glyph_atlas.color_page_count()),
     });
     let image_pages = app.resources.page_count();
     let image_spec = (image_pages > 0).then(|| crate::render::AtlasArraySpec {
         page: app.resources.page_extent(),
         layers: u32::try_from(image_pages).expect("image atlas page count fits u32"),
     });
-    let deferred = app.windows.get(&window).is_some_and(|target| {
+    let glyph_content: Option<Vec<u64>> = glyph_spec.map(|spec| {
+        (0..spec.layers as u16)
+            .map(|layer| {
+                app.text_runtime
+                    .glyph_atlas
+                    .device_page(crate::paint::atlas::AtlasKind::Glyph, layer)
+                    .map_or(0, |page| page.content_epoch)
+            })
+            .collect()
+    });
+    let color_glyph_content: Option<Vec<u64>> = color_glyph_spec.map(|spec| {
+        (0..spec.layers as u16)
+            .map(|layer| {
+                app.text_runtime
+                    .glyph_atlas
+                    .device_page(crate::paint::atlas::AtlasKind::ColorGlyph, layer)
+                    .map_or(0, |page| page.content_epoch)
+            })
+            .collect()
+    });
+    let deferred = app.window_set.windows.get(&window).is_some_and(|target| {
         use crate::paint::atlas::AtlasKind;
         target.has_renderer()
             && (target.atlas_rects_pending()
                 || glyph_spec.is_some_and(|spec| {
                     !target.atlas_page_matches(AtlasKind::Glyph, spec)
-                        || (0..spec.layers as u16).any(|layer| !target.glyph_layer_received(layer))
+                        || (0..spec.layers as u16).any(|layer| {
+                            target.glyph_layer_needs_upload(
+                                AtlasKind::Glyph,
+                                layer,
+                                glyph_content
+                                    .as_ref()
+                                    .and_then(|content| content.get(usize::from(layer)))
+                                    .copied()
+                                    .unwrap_or(0),
+                            )
+                        })
                 })
                 || color_glyph_spec.is_some_and(|spec| {
                     !target.atlas_page_matches(AtlasKind::ColorGlyph, spec)
-                        || (0..spec.layers as u16)
-                            .any(|layer| !target.color_glyph_layer_received(layer))
+                        || (0..spec.layers as u16).any(|layer| {
+                            target.glyph_layer_needs_upload(
+                                AtlasKind::ColorGlyph,
+                                layer,
+                                color_glyph_content
+                                    .as_ref()
+                                    .and_then(|content| content.get(usize::from(layer)))
+                                    .copied()
+                                    .unwrap_or(0),
+                            )
+                        })
                 })
                 || image_spec.is_some_and(|spec| {
                     !target.atlas_page_matches(AtlasKind::Image, spec)
@@ -548,16 +512,17 @@ fn frame_impl(
     });
     if deferred {
         let retry = app
+            .window_set
             .windows
             .get_mut(&window)
             .is_some_and(Window::note_atlas_deferral);
         if retry {
-            if let Some(target) = app.windows.get_mut(&window) {
-                target.request_repaint();
+            if let Some(target) = app.window_set.windows.get_mut(&window) {
+                target.request_full_repaint();
             }
             app.dispatcher.wake();
         }
-    } else if let Some(target) = app.windows.get_mut(&window) {
+    } else if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.reset_atlas_deferrals();
     }
     #[cfg(feature = "perf-probe")]
@@ -616,24 +581,15 @@ fn merge_text_layout_report(
 }
 
 pub(crate) fn abort_frame(app: &mut App, window: WindowId, ticket: FrameTicket) {
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.abort_frame(ticket);
     }
 }
 
 pub(crate) fn record_idle(app: &mut App, window: WindowId) {
     #[cfg(feature = "test-support")]
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.record_idle();
-    }
-    #[cfg(not(feature = "test-support"))]
-    let _ = (app, window);
-}
-
-pub(crate) fn record_budget_deferred(app: &mut App, window: WindowId) {
-    #[cfg(feature = "test-support")]
-    if let Some(target) = app.windows.get_mut(&window) {
-        target.record_budget_deferred();
     }
     #[cfg(not(feature = "test-support"))]
     let _ = (app, window);
@@ -641,7 +597,7 @@ pub(crate) fn record_budget_deferred(app: &mut App, window: WindowId) {
 
 fn note_idle_cpu(app: &mut App, window: WindowId, cpu: std::time::Duration) {
     #[cfg(feature = "test-support")]
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.set_frame_cpu(cpu);
     }
     #[cfg(not(feature = "test-support"))]
@@ -654,241 +610,11 @@ fn note_popup_frame_work(
     tick: crate::popup::animation::PopupAnimationTick,
 ) {
     #[cfg(feature = "test-support")]
-    if let Some(target) = app.windows.get_mut(&window) {
+    if let Some(target) = app.window_set.windows.get_mut(&window) {
         target.set_popup_frame_work(tick);
     }
     #[cfg(not(feature = "test-support"))]
     let _ = (app, window, tick);
-}
-
-#[cfg(all(test, feature = "test-support"))]
-mod tests {
-    use std::time::Duration;
-
-    use crate::{
-        app::App,
-        event::{InputEvent, Modifiers},
-        math::{LogicalPoint, LogicalRect, LogicalSize, px},
-        node::builder::NodeBuilder,
-        paint::style::{PaintSpec, StylePatch},
-        window::{FrameOutcome, WindowOptions},
-    };
-
-    fn app_with_bound_node() -> (
-        App,
-        crate::window::WindowId,
-        crate::node::signal::Signal<u8>,
-    ) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("current-thread runtime");
-        let mut app = App::new(runtime.handle().clone());
-        let window = app.create_window(WindowOptions {
-            title: smol_str::SmolStr::new_static("frame budget"),
-            size: LogicalSize::new(px(400.0), px(300.0)),
-            ..WindowOptions::default()
-        });
-        let root = app.window(window).expect("窗口存在").tree().root();
-        let value = app.signal(0u8);
-        let source = value;
-        let _node = NodeBuilder::boxed()
-            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0)))
-            .paint(PaintSpec {
-                background: crate::paint::color::Color::WHITE,
-                ..PaintSpec::default()
-            })
-            .bind_style(move |cx| StylePatch {
-                opacity: Some(f32::from(*cx.read(&source)) / 255.0),
-                ..StylePatch::default()
-            })
-            .build(app.window_mut(window).expect("窗口存在").tree_mut(), root)
-            .expect("绑定节点");
-        (app, window, value)
-    }
-
-    fn committed(outcome: Option<Result<FrameOutcome, crate::error::EngineError>>) -> bool {
-        matches!(outcome, Some(Ok(FrameOutcome::Committed(_))))
-    }
-
-    #[test]
-    fn a_second_request_inside_one_refresh_period_is_deferred_then_resumed() {
-        let (mut app, window, value) = app_with_bound_node();
-        app.window_mut(window)
-            .expect("窗口存在")
-            .set_frame_budget_test_interval(Duration::from_millis(200));
-
-        assert!(app.write(&value, 255));
-        assert!(committed(app.frame(window)), "首帧必须提交");
-        let first_index = app.window(window).expect("窗口存在").frame_index();
-        assert_eq!(app.frame_budget_deferrals(window), 0);
-
-        assert!(app.write(&value, 128));
-        let deferred = app.frame(window);
-        assert!(
-            matches!(deferred, Some(Ok(FrameOutcome::Idle))),
-            "同一 refresh 周期内的第二次请求必须被推迟"
-        );
-        assert_eq!(
-            app.window(window).expect("窗口存在").frame_index(),
-            first_index,
-            "推迟不递增 FrameIndex（不是提交帧）"
-        );
-        assert_eq!(app.frame_budget_deferrals(window), 1, "推迟计数必须可观测");
-        let record = app
-            .window(window)
-            .expect("窗口存在")
-            .record()
-            .expect("推迟也必须有帧记录")
-            .clone();
-        assert_eq!(record.skipped_by_budget, 1);
-        assert!(!record.rendered, "推迟记录不是提交帧");
-
-        {
-            let forced = app.frame_forced(window);
-            assert!(committed(forced), "force 通道必须绕过帧预算门禁");
-            assert!(
-                app.window(window).expect("窗口存在").frame_index() > first_index,
-                "force 帧必须真正提交"
-            );
-        }
-        assert!(app.write(&value, 64));
-        assert!(matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))));
-
-        std::thread::sleep(Duration::from_millis(220));
-        assert!(
-            committed(app.frame(window)),
-            "下一拍必须把被推迟的状态补上（不是丢帧）"
-        );
-
-        let before = app.frame_budget_deferrals(window);
-        assert!(matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))));
-        assert_eq!(
-            app.frame_budget_deferrals(window),
-            before,
-            "空闲帧不是预算推迟，不得虚增计数"
-        );
-    }
-
-    #[test]
-    fn a_pending_input_frame_bypasses_the_frame_budget_only_after_half_a_refresh_period() {
-        let (mut app, window, value) = app_with_bound_node();
-        app.window_mut(window)
-            .expect("窗口存在")
-            .set_frame_budget_test_interval(Duration::from_millis(200));
-
-        assert!(app.write(&value, 255));
-        assert!(committed(app.frame(window)), "首帧必须提交");
-        assert_eq!(app.frame_budget_deferrals(window), 0);
-
-        assert!(app.write(&value, 128));
-        app.dispatch_input_tracked_for_test(
-            window,
-            InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
-        );
-        app.request_frame_hook();
-        assert!(
-            matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))),
-            "刷新周期前半段的输入帧也不得绕过 pacing"
-        );
-        assert_eq!(app.frame_budget_deferrals(window), 1);
-
-        std::thread::sleep(Duration::from_millis(110));
-        assert!(app.write(&value, 64));
-        app.dispatch_input_tracked_for_test(
-            window,
-            InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
-        );
-        app.request_frame_hook();
-        assert!(
-            committed(app.frame(window)),
-            "过了半个刷新周期的输入帧必须绕过 pacing，不必等满一个周期"
-        );
-        assert_eq!(
-            app.frame_budget_deferrals(window),
-            1,
-            "绕过帧不得计一次推迟"
-        );
-
-        assert!(app.write(&value, 32));
-        app.request_frame_hook();
-        assert!(
-            matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))),
-            "没有输入的脏帧仍必须等满 budget"
-        );
-        assert_eq!(app.frame_budget_deferrals(window), 2);
-    }
-
-    #[test]
-    fn an_input_storm_cannot_bypass_pacing_more_than_once_per_half_period() {
-        let (mut app, window, value) = app_with_bound_node();
-        app.window_mut(window)
-            .expect("窗口存在")
-            .set_frame_budget_test_interval(Duration::from_millis(200));
-
-        assert!(app.write(&value, 255));
-        assert!(committed(app.frame(window)), "首帧必须提交");
-        let settled = app.window(window).expect("窗口存在").frame_index();
-        let storm_started = std::time::Instant::now();
-        for round in 0..16u8 {
-            assert!(app.write(&value, 128 + round));
-            app.dispatch_input_tracked_for_test(
-                window,
-                InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
-            );
-            app.request_frame_hook();
-            assert!(
-                matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))),
-                "输入风暴期间每个事件都出帧 ⇒ 绕过无上限饱和"
-            );
-        }
-        assert_eq!(
-            app.frame_budget_deferrals(window),
-            16,
-            "风暴里的每一帧都必须计入 pacing 推迟"
-        );
-        assert_eq!(
-            app.window(window).expect("窗口存在").frame_index(),
-            settled,
-            "风暴期间不得提交任何帧"
-        );
-        assert!(
-            storm_started.elapsed() < Duration::from_millis(200),
-            "输入风暴必须被限速，而不是逐事件构建整帧"
-        );
-
-        std::thread::sleep(Duration::from_millis(110));
-        assert!(app.write(&value, 1));
-        app.dispatch_input_tracked_for_test(
-            window,
-            InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
-        );
-        app.request_frame_hook();
-        assert!(committed(app.frame(window)), "半个刷新周期后允许一次输入帧");
-        for round in 0..16u8 {
-            assert!(app.write(&value, 64 + round));
-            app.dispatch_input_tracked_for_test(
-                window,
-                InputEvent::pointer_move(LogicalPoint::new(px(5.0), px(5.0)), Modifiers::empty()),
-            );
-            app.request_frame_hook();
-            assert!(matches!(app.frame(window), Some(Ok(FrameOutcome::Idle))));
-        }
-        assert_eq!(app.frame_budget_deferrals(window), 32);
-    }
-
-    #[test]
-    fn an_unknown_refresh_rate_leaves_the_frame_path_ungated() {
-        let (mut app, window, value) = app_with_bound_node();
-        assert_eq!(app.frame_refresh_hz(window), None);
-        assert!(app.write(&value, 255));
-        assert!(committed(app.frame(window)));
-        assert!(app.write(&value, 128));
-        assert!(
-            committed(app.frame(window)),
-            "刷新率未知时不得卡帧（退回唤醒即出帧）"
-        );
-        assert_eq!(app.frame_budget_deferrals(window), 0);
-    }
 }
 
 #[cfg(all(test, feature = "perf-probe"))]

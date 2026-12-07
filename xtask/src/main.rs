@@ -1,4 +1,5 @@
 mod bump;
+mod test_inventory;
 
 use std::{io, path::PathBuf, process::ExitCode};
 
@@ -27,6 +28,11 @@ fn run_cli(args: Vec<String>) -> Result<ExitCode, CliError> {
             Ok(ExitCode::SUCCESS)
         }
 
+        "test-inventory" => {
+            run_test_inventory(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+
         command => Err(CliError::UnknownCommand(command.to_owned())),
     }
 }
@@ -41,6 +47,38 @@ fn run_bump(mut args: impl Iterator<Item = String>) -> Result<(), CliError> {
     let root = repository_root()?;
     let outcome = run(&root, kind)?;
     print_outcome(&outcome);
+
+    Ok(())
+}
+
+fn inventory_mode(
+    mut args: impl Iterator<Item = String>,
+) -> Result<test_inventory::InventoryMode, CliError> {
+    let mode = match args.next().as_deref() {
+        None => test_inventory::InventoryMode::Write,
+        Some("--check") => test_inventory::InventoryMode::Check,
+        Some(flag) => return Err(CliError::UnexpectedArgument(flag.to_owned())),
+    };
+    if let Some(extra) = args.next() {
+        return Err(CliError::UnexpectedArgument(extra));
+    }
+    Ok(mode)
+}
+
+fn run_test_inventory(args: impl Iterator<Item = String>) -> Result<(), CliError> {
+    let mode = inventory_mode(args)?;
+    let root = repository_root()?;
+    let outcome = test_inventory::run(&root, mode)?;
+    let inventory = test_inventory::INVENTORY_PATH;
+    let details = format!(
+        "{} locations in {} scanned files",
+        outcome.locations, outcome.scanned_files
+    );
+
+    match mode {
+        test_inventory::InventoryMode::Write => println!("wrote {inventory} ({details})"),
+        test_inventory::InventoryMode::Check => println!("{inventory} is up to date ({details})"),
+    }
 
     Ok(())
 }
@@ -75,19 +113,25 @@ fn print_usage() {
     println!(concat!(
         "Usage:\n",
         "  cargo xtask bump-version <major|minor|patch>\n",
+        "  cargo xtask test-inventory [--check]\n",
         "\n",
         "bump-version bumps [workspace.package] version in Cargo.toml and the top-level\n",
         "version in Packager.toml, and creates release_notes/vX.Y.Z/en.md and zh-CN.md\n",
         "when the version directory is missing. A version directory that already exists\n",
-        "must hold both files.\n"
+        "must hold both files.\n",
+        "\n",
+        "test-inventory scans crates/ui_core/src and crates/ui_core/examples for feature\n",
+        "gates, include_str! uses and #[ignore] attributes, then writes\n",
+        "tools/test-quality-inventory.md. --check regenerates the inventory in memory\n",
+        "and fails when the checked-in file differs.\n"
     ));
 }
 
 #[derive(Debug, Error)]
 enum CliError {
-    #[error("missing subcommand; expected `bump-version`")]
+    #[error("missing subcommand; expected `bump-version` or `test-inventory`")]
     MissingCommand,
-    #[error("unknown subcommand `{0}`; expected `bump-version`")]
+    #[error("unknown subcommand `{0}`; expected `bump-version` or `test-inventory`")]
     UnknownCommand(String),
     #[error("missing bump kind; expected major, minor, or patch")]
     MissingKind,
@@ -99,4 +143,58 @@ enum CliError {
     CurrentDirectory(#[source] io::Error),
     #[error(transparent)]
     Bump(#[from] bump::BumpError),
+    #[error(transparent)]
+    Inventory(#[from] test_inventory::InventoryError),
+}
+
+#[cfg(test)]
+mod tests {
+    use test_inventory::InventoryMode;
+
+    use super::*;
+
+    #[test]
+    fn missing_and_unknown_subcommands_are_reported() {
+        assert!(matches!(run_cli(Vec::new()), Err(CliError::MissingCommand)));
+        assert!(matches!(
+            run_cli(vec!["nope".to_owned()]),
+            Err(CliError::UnknownCommand(command)) if command == "nope"
+        ));
+    }
+
+    #[test]
+    fn inventory_mode_defaults_to_writing() {
+        assert_eq!(
+            inventory_mode(std::iter::empty()).expect("default inventory mode"),
+            InventoryMode::Write
+        );
+    }
+
+    #[test]
+    fn inventory_check_flag_is_parsed() {
+        assert_eq!(
+            inventory_mode(["--check".to_owned()].into_iter()).expect("check inventory mode"),
+            InventoryMode::Check
+        );
+    }
+
+    #[test]
+    fn inventory_unknown_and_duplicate_arguments_are_reported() {
+        assert!(matches!(
+            inventory_mode(["--bogus".to_owned()].into_iter()),
+            Err(CliError::UnexpectedArgument(argument)) if argument == "--bogus"
+        ));
+        assert!(matches!(
+            inventory_mode(["--check".to_owned(), "--check".to_owned()].into_iter()),
+            Err(CliError::UnexpectedArgument(argument)) if argument == "--check"
+        ));
+    }
+
+    #[test]
+    fn the_test_inventory_subcommand_rejects_unknown_flags_before_touching_the_filesystem() {
+        assert!(matches!(
+            run_cli(vec!["test-inventory".to_owned(), "--bogus".to_owned()]),
+            Err(CliError::UnexpectedArgument(argument)) if argument == "--bogus"
+        ));
+    }
 }

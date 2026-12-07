@@ -6,7 +6,6 @@ use smol_str::{SmolStr, format_smolstr};
 use super::{
     FontStack, FontStackStatus, ResolvedTextStyle, TextContent, TextDiagnostic,
     cache::{ShapeCache, ShapeKey},
-    fast_path::{DigitFastPath, FastPathStats},
     shape::{self, EllipsisGlyphs, ShapedText},
 };
 use crate::paint::color::ColorBrush;
@@ -29,7 +28,6 @@ pub(crate) struct TextContext {
     family_list: parley::FontFamily<'static>,
     custom_family_lists: ahash::HashMap<SmolStr, parley::FontFamily<'static>>,
     cache: ShapeCache,
-    fast: DigitFastPath,
     ellipsis: ahash::HashMap<u64, Rc<EllipsisGlyphs>>,
     font_stack_status: Option<FontStackStatus>,
     stack_resolutions: u32,
@@ -50,7 +48,6 @@ impl TextContext {
             font_stack_version: 1,
             custom_family_lists: ahash::HashMap::default(),
             cache: ShapeCache::new(),
-            fast: DigitFastPath::new(),
             ellipsis: ahash::HashMap::default(),
             font_stack_status: None,
             stack_resolutions: 0,
@@ -79,7 +76,6 @@ impl TextContext {
         self.custom_family_lists.clear();
         self.font_stack_status = None;
         self.cache.clear();
-        self.fast.reset();
         self.ellipsis.clear();
         self.clear_diagnostics();
         self.font_epoch = self.font_epoch.wrapping_add(1);
@@ -93,28 +89,11 @@ impl TextContext {
         self.custom_family_lists.clear();
         self.font_stack_status = None;
         self.cache.clear();
-        self.fast.reset();
         self.ellipsis.clear();
         self.clear_diagnostics();
         self.font_epoch = self.font_epoch.wrapping_add(1);
         self.font_stack_version = self.font_stack_version.wrapping_add(1);
         self.font_stack_version
-    }
-
-    pub(crate) fn set_digit_fast_path(&mut self, enabled: bool) {
-        if self.fast.enabled() == enabled {
-            return;
-        }
-        self.fast.set_enabled(enabled);
-        self.cache.clear();
-    }
-
-    pub(crate) fn digit_fast_path_enabled(&self) -> bool {
-        self.fast.enabled()
-    }
-
-    pub(crate) fn take_fast_path_stats(&mut self) -> FastPathStats {
-        self.fast.take_stats()
     }
 
     fn family_for(&mut self, custom: Option<&SmolStr>) -> parley::FontFamily<'static> {
@@ -134,27 +113,8 @@ impl TextContext {
     }
 
     pub(crate) fn shape_cached(&mut self, content: &TextContent) -> (Arc<ShapedText>, bool) {
-        self.shape_cached_impl(content, true)
-    }
-
-    pub(crate) fn shape_cached_editable(
-        &mut self,
-        content: &TextContent,
-    ) -> (Arc<ShapedText>, bool) {
-        self.shape_cached_impl(content, false)
-    }
-
-    fn shape_cached_impl(
-        &mut self,
-        content: &TextContent,
-        allow_fast_path: bool,
-    ) -> (Arc<ShapedText>, bool) {
         let style = ResolvedTextStyle::resolve(&content.style);
-        let key = if allow_fast_path {
-            ShapeKey::new(content, self.font_stack_version)
-        } else {
-            ShapeKey::parley_only(content, self.font_stack_version)
-        };
+        let key = ShapeKey::new(content, self.font_stack_version);
         if let Some(hit) = self.cache.get(&key)
             && hit.text() == content.text
             && hit.same_shaping_inputs(&style)
@@ -165,31 +125,6 @@ impl TextContext {
         }
         self.ensure_stack_status();
         let family = self.family_for(style.family());
-        let font_identity = self.font_identity(style.family());
-        if allow_fast_path
-            && content.inline_boxes.is_empty()
-            && content.runs().is_empty()
-            && content.normalized_runs() == 0
-            && style.decorations().is_empty()
-            && style.background().is_none()
-            && let Some(simple) = self.fast.try_shape(
-                &mut self.font_cx,
-                &mut self.layout_cx,
-                &family,
-                font_identity,
-                &content.text,
-                &style,
-            )
-        {
-            let shaped = Arc::new(ShapedText::simple(
-                content,
-                &style,
-                simple,
-                self.font_stack_version,
-            ));
-            self.cache.insert(key, Arc::clone(&shaped));
-            return (shaped, false);
-        }
         let run_families: Vec<(core::ops::Range<usize>, parley::FontFamily<'static>)> = content
             .runs()
             .iter()
@@ -224,15 +159,6 @@ impl TextContext {
     #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn clear_shape_cache(&mut self) {
         self.cache.clear();
-    }
-
-    fn font_identity(&self, custom: Option<&SmolStr>) -> u64 {
-        use core::hash::{Hash, Hasher};
-
-        let mut hasher = ahash::AHasher::default();
-        self.font_stack_version.hash(&mut hasher);
-        custom.hash(&mut hasher);
-        hasher.finish()
     }
 
     pub(crate) fn ellipsis_for(&mut self, style: &ResolvedTextStyle) -> Option<Rc<EllipsisGlyphs>> {
@@ -377,10 +303,7 @@ mod tests {
     use super::TextContext;
     use crate::{
         math::px,
-        text::{
-            FontStack, FontStackStatus, TextAlign, TextContent, TextDiagnostic, TextStylePatch,
-            TextWrap,
-        },
+        text::{FontStack, FontStackStatus, TextContent, TextDiagnostic, TextStylePatch},
     };
 
     fn content(text: &str) -> TextContent {
@@ -492,113 +415,6 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&first, &second));
         assert!(std::sync::Arc::ptr_eq(&first, &third));
         assert_eq!(context.cached_shapes(), 1);
-    }
-
-    #[test]
-    fn break_word_numbers_bypass_the_fast_path_and_wrap() {
-        let mut context = TextContext::new();
-        if context.family_count() == 0 {
-            eprintln!("skip: no system fonts");
-            return;
-        }
-        let content = TextContent::new(
-            "1234567890",
-            TextStylePatch::new(px(12.0)).with_wrap(TextWrap::BreakWord),
-        );
-        let (shaped, _) = context.shape_cached(&content);
-        assert!(
-            !shaped.is_simple(),
-            "BreakWord 数字文本在窄宽下必须能折行：不得命中单行快速路径"
-        );
-        let metrics = shaped.line_metrics(px(30.0), TextAlign::Start);
-        assert!(
-            metrics.line_count > 1,
-            "窄宽 BreakWord 数字串必须折成多行：{metrics:?}"
-        );
-
-        let no_wrap = TextContent::new(
-            "1234567890",
-            TextStylePatch::new(px(12.0)).with_wrap(TextWrap::NoWrap),
-        );
-        let (shaped, _) = context.shape_cached(&no_wrap);
-        assert!(
-            shaped.is_simple(),
-            "NoWrap 数字文本仍走单行快速路径（既有行为不变）"
-        );
-    }
-
-    #[test]
-    fn decorated_or_highlighted_numbers_bypass_the_fast_path() {
-        use crate::{paint::color::Color, text::TextBackground};
-
-        let mut context = TextContext::new();
-        if context.family_count() == 0 {
-            eprintln!("skip: no system fonts");
-            return;
-        }
-        let highlight = TextBackground {
-            color: Color::WHITE,
-            corner_radius: px(2.0),
-            padding_x: px(2.0),
-        };
-        let base = TextStylePatch::new(px(12.0)).with_wrap(TextWrap::NoWrap);
-        let plain = TextContent::new("1234567890", base.clone());
-        let highlighted = TextContent::new("1234567890", base.clone().with_background(highlight));
-        let underlined = TextContent::new("1234567890", base.clone().with_underline(px(1.0), None));
-
-        let (plain_shaped, plain_hit) = context.shape_cached(&plain);
-        assert!(!plain_hit);
-        assert!(plain_shaped.is_simple(), "无装饰的数字文本仍走单行快速路径");
-
-        let invisible = TextContent::new(
-            "1234567890",
-            base.with_background(TextBackground {
-                color: Color::TRANSPARENT,
-                ..highlight
-            }),
-        );
-        let (invisible_shaped, invisible_hit) = context.shape_cached(&invisible);
-        assert!(
-            invisible_hit,
-            "不可见背景必须归一化为 None（与无背景共享键与判据）"
-        );
-        assert!(
-            invisible_shaped.is_simple(),
-            "不可见背景不得禁用数字单行快速路径"
-        );
-
-        let (highlighted_shaped, highlighted_hit) = context.shape_cached(&highlighted);
-        assert!(!highlighted_hit, "背景必须进入形状缓存键");
-        assert!(
-            !highlighted_shaped.is_simple(),
-            "带背景的文本必须走完整 shaping（快速路径不产背景几何）"
-        );
-        let (highlighted_again, highlighted_again_hit) = context.shape_cached(&highlighted);
-        assert!(
-            highlighted_again_hit,
-            "同一带背景样式第二次必须命中形状缓存（键与判据必须同构）"
-        );
-        assert!(std::sync::Arc::ptr_eq(
-            &highlighted_shaped,
-            &highlighted_again
-        ));
-
-        let (underlined_shaped, underlined_hit) = context.shape_cached(&underlined);
-        assert!(!underlined_hit, "装饰必须进入形状缓存键");
-        assert!(
-            !underlined_shaped.is_simple(),
-            "带装饰的文本必须走完整 shaping（快速路径不产装饰几何）"
-        );
-        let (underlined_again, underlined_again_hit) = context.shape_cached(&underlined);
-        assert!(
-            underlined_again_hit,
-            "同一装饰集合第二次必须命中形状缓存（键与判据必须同构）"
-        );
-        assert!(std::sync::Arc::ptr_eq(
-            &underlined_shaped,
-            &underlined_again
-        ));
-        assert_eq!(context.cached_shapes(), 3);
     }
 
     #[test]
@@ -839,26 +655,5 @@ mod tests {
             "重压 + 去重不能产生第二条：{:?}",
             context.diagnostics()
         );
-    }
-
-    #[test]
-    fn digit_fast_path_switch_clears_the_cache() {
-        let mut context = TextContext::new();
-        if context.family_count() == 0 {
-            eprintln!("skip: no system fonts");
-            return;
-        }
-        assert!(context.digit_fast_path_enabled());
-        let _ = context.shape_cached(&content("1,234.56"));
-        assert_eq!(context.cached_shapes(), 1);
-
-        context.set_digit_fast_path(false);
-        assert!(!context.digit_fast_path_enabled());
-        assert_eq!(context.cached_shapes(), 0, "切换开关必须清缓存");
-
-        context.set_digit_fast_path(true);
-        assert!(context.digit_fast_path_enabled());
-        let _ = context.shape_cached(&content("1,234.56"));
-        assert_eq!(context.cached_shapes(), 1);
     }
 }

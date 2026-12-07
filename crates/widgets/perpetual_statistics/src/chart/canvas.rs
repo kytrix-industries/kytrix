@@ -22,8 +22,8 @@ use widget::cx::WidgetCx;
 use super::{
     axes::{AxisScale, ChartLayout, nearest_index},
     paint::{
-        ChartSegment, Frame, Hover, Measurements, Prepared, SEGMENT_COUNT, Tooltip,
-        line_geometry_mesh, measure, paint, segment_clip,
+        ChartSegment, CrosshairKey, Frame, Hover, Measurements, Prepared, SEGMENT_COUNT, Tooltip,
+        crosshair_geometry, line_geometry_mesh, measure, paint, segment_clip,
     },
     palette::SeriesLabel,
     text::ChartTextCache,
@@ -52,6 +52,12 @@ struct ChartCache {
     painted: Option<PaintedKey>,
     text: ChartTextCache,
     meshes: [Option<GeometryId>; 2],
+    crosshair: Option<CrosshairSlot>,
+}
+
+struct CrosshairSlot {
+    key: CrosshairKey,
+    geometry: Option<GeometryId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +65,7 @@ struct PaintedKey {
     cache: CacheKey,
     hover: Option<Hover>,
     meshes: [Option<GeometryId>; 2],
+    crosshair: Option<GeometryId>,
     appearance: Appearance,
 }
 
@@ -327,10 +334,12 @@ impl<D: ChartData> Chart<D> {
             self.cache.prepared = Some((key, measurements, prepared));
         }
 
+        let crosshair = self.ensure_crosshair(cx);
         let painted = PaintedKey {
             cache: key,
             hover: self.hover,
             meshes: self.cache.meshes,
+            crosshair,
             appearance,
         };
         if self.cache.painted == Some(painted) {
@@ -360,6 +369,7 @@ impl<D: ChartData> Chart<D> {
             self.hover,
             tooltip.as_ref(),
             &self.cache.meshes,
+            crosshair,
         );
         let mut changed = false;
         for (segment, canvas) in segments {
@@ -378,6 +388,40 @@ impl<D: ChartData> Chart<D> {
         }
         self.cache.painted = Some(painted);
         Ok(changed)
+    }
+
+    fn ensure_crosshair(&mut self, cx: &mut WidgetCx<'_>) -> Option<GeometryId> {
+        let desired = match (self.hover, self.cache.layout, self.cache.prepared.as_ref()) {
+            (Some(hover), Some(layout), Some((_, _, prepared))) => {
+                let point_count = prepared.point_count();
+                (hover.index < point_count).then_some(CrosshairKey {
+                    plot: layout.plot,
+                    point_count,
+                    index: hover.index,
+                })
+            }
+            _ => None,
+        };
+        if self.cache.crosshair.as_ref().map(|slot| slot.key) == desired {
+            return self.cache.crosshair.as_ref().and_then(|slot| slot.geometry);
+        }
+        if let Some(slot) = self.cache.crosshair.take()
+            && let Some(geometry) = slot.geometry
+        {
+            cx.app_mut().geometry_mut().release(geometry);
+        }
+        let key = desired?;
+        let geometry = crosshair_geometry(key).and_then(|desc| {
+            match cx.app_mut().geometry_mut().insert(desc) {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    log::warn!("the statistics chart could not register its crosshair: {error}");
+                    None
+                }
+            }
+        });
+        self.cache.crosshair = Some(CrosshairSlot { key, geometry });
+        geometry
     }
 
     fn replace_meshes(&mut self, cx: &mut WidgetCx<'_>, prepared: &Prepared) {
@@ -408,6 +452,11 @@ impl<D: ChartData> Chart<D> {
     pub(crate) fn release(&mut self, cx: &mut WidgetCx<'_>) {
         for mesh in self.cache.meshes.iter_mut().filter_map(Option::take) {
             cx.app_mut().geometry_mut().release(mesh);
+        }
+        if let Some(slot) = self.cache.crosshair.take()
+            && let Some(crosshair) = slot.geometry
+        {
+            cx.app_mut().geometry_mut().release(crosshair);
         }
         if let Some(node) = self.node.take()
             && cx.tree().get(node).is_ok()

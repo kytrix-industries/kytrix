@@ -136,23 +136,18 @@ impl MarkdownNode {
         let Some(window) = self.root.window() else {
             return false;
         };
-        let Some(target) = app.window_mut(window) else {
-            return false;
-        };
-        let tree = target.tree_mut();
-        let Ok(children) = tree
-            .get(self.root)
-            .map(|_| tree.children_ids(self.root).collect::<Vec<_>>())
-        else {
-            return false;
+        let children: Vec<NodeId> = {
+            let Some(target) = app.window(window) else {
+                return false;
+            };
+            let tree = target.tree();
+            if tree.get(self.root).is_err() {
+                return false;
+            }
+            tree.children_ids(self.root).collect()
         };
         for child in children {
-            if let Ok(removed) = tree.remove(child) {
-                debug_assert!(
-                    removed.is_empty(),
-                    "markdown 子树不得挂 bind_*：重建会留下未释放的依赖边"
-                );
-            }
+            let _ = app.remove_node(window, child);
         }
         if self.build(app, appearance).is_err() {
             return false;

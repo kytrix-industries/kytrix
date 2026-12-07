@@ -1095,7 +1095,7 @@ impl WatchListWidget {
         let confirm: Rc<dyn Fn(InstrumentSelection, &mut App, WindowId)> =
             Rc::new(move |selection, app, window| {
                 app.write(&requests, Some(selection));
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             });
         let button = Button::new(cx.app_mut(), self.theme.clone(), key)
             .primary()
@@ -1284,7 +1284,7 @@ fn sync_controls_for(
                 .on_click(move |ctx| {
                     ctx.write(&requests, Some(request.clone()));
                     let window = ctx.window();
-                    let _ = ctx.app_mut().request_repaint(window);
+                    let _ = ctx.app_mut().request_frame(window);
                 });
             button.build(cx.app_mut(), context.window, slot)?;
             buttons.push(button);
@@ -1304,7 +1304,7 @@ fn sync_controls_for(
             .on_click(move |ctx| {
                 ctx.write(&requests, Some(request.clone()));
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         button.build(cx.app_mut(), context.window, slot)?;
         buttons.push(button);

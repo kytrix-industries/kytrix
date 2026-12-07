@@ -243,7 +243,6 @@ struct DeleteButton {
 struct DialogComponents {
     dialog: Option<Dialog>,
     input: Option<InputNode>,
-    submit: Option<Action>,
     list: Option<List>,
     add: Option<Button>,
     close: Option<Button>,
@@ -336,26 +335,6 @@ impl DialogState {
         list.set_initial_count(cx.app_mut(), 0);
         self.shown_addresses = Some(0);
         self.list = Some(list);
-
-        let addresses = self.addresses;
-        let limit = self.limit;
-        let add_request = self.add_request;
-        let refusal = self.refusal;
-        let input_slot = Rc::clone(&self.input_slot);
-        cx.app_mut().on_action(self.submit.clone(), move |ctx| {
-            let Some(input) = input_slot.borrow().clone() else {
-                return;
-            };
-            let text = input.value(ctx.app_mut());
-            offer_typed_address(
-                ctx,
-                text.as_str(),
-                &addresses,
-                &limit,
-                &add_request,
-                &refusal,
-            );
-        });
     }
 
     fn build_dialog(inner: &Weak<RefCell<DialogState>>, cx: &mut WidgetCx<'_>) -> Dialog {
@@ -499,7 +478,7 @@ impl DialogState {
                     .on_click(move |ctx| {
                         dialog.close(ctx.app_mut());
                         let window = ctx.window();
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                     });
                 button.build(app, window, parent)?;
                 self.close = Some(button);
@@ -646,7 +625,7 @@ impl DialogState {
                     if let Some(address) = address {
                         ctx.write(&delete_request, Some(address));
                         let window = ctx.window();
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                     }
                 });
             button.build(cx.app_mut(), window, slot)?;
@@ -896,6 +875,25 @@ impl DialogState {
         })?;
         self.close_parent = Some(close_holder);
         self.build_button(app, window, close_holder, DialogButtonKind::Close)?;
+        let addresses = self.addresses;
+        let limit = self.limit;
+        let add_request = self.add_request;
+        let refusal = self.refusal;
+        let input_slot = Rc::clone(&self.input_slot);
+        app.set_action_handler(window, body, self.submit.clone(), move |ctx| {
+            let Some(input) = input_slot.borrow().clone() else {
+                return;
+            };
+            let text = input.value(ctx.app_mut());
+            offer_typed_address(
+                ctx,
+                text.as_str(),
+                &addresses,
+                &limit,
+                &add_request,
+                &refusal,
+            );
+        })?;
         Ok(())
     }
 
@@ -997,7 +995,6 @@ impl DialogState {
         DialogComponents {
             dialog: self.dialog.take(),
             input: self.input.take(),
-            submit: Some(self.submit.clone()),
             list: self.list.take(),
             add: self.add.take(),
             close: self.close.take(),
@@ -1069,12 +1066,12 @@ fn offer_typed_address(
             ctx.write(refusal, None);
             ctx.write(add_request, Some(address));
             let window = ctx.window();
-            let _ = ctx.app_mut().request_repaint(window);
+            let _ = ctx.app_mut().request_frame(window);
         }
         TypedAddress::Refused(reason) => {
             ctx.write(refusal, Some(reason));
             let window = ctx.window();
-            let _ = ctx.app_mut().request_repaint(window);
+            let _ = ctx.app_mut().request_frame(window);
         }
     }
 }
@@ -1188,9 +1185,7 @@ fn release_components(app: &mut App, components: DialogComponents) {
     if let Some(input) = components.input {
         input.release(app);
     }
-    if let Some(action) = components.submit {
-        app.off_action(&action);
-    }
+
     if let Some(list) = components.list {
         list.release(app);
     }
@@ -1758,7 +1753,7 @@ mod tests {
         );
         let submit = dialog.test_submit_action();
         assert!(
-            harness.app().has_action_handler(&submit),
+            harness.app().node_handler_registered(&submit),
             "the address field's submit action is registered"
         );
         let opened_slots = harness.signal_slot_stats().slots;
@@ -1784,7 +1779,7 @@ mod tests {
             "releasing the dialog reclaims its values"
         );
         assert!(
-            !harness.app().has_action_handler(&submit),
+            !harness.app().node_handler_registered(&submit),
             "releasing the dialog unregisters the address field's submit action"
         );
         assert_eq!(

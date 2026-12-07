@@ -4,11 +4,95 @@ use super::{Node, NodeTree};
 use crate::{
     interaction::InteractionState,
     math::LogicalPoint,
-    node::{dirty::DirtyFlags, id::NodeId},
+    node::{
+        dirty::{DirtyFlags, DirtySet},
+        id::NodeId,
+    },
 };
+
+pub(crate) struct DirtyState {
+    pub bind: DirtySet,
+    pub layout: DirtySet,
+    pub paint: DirtySet,
+    pub a11y: DirtySet,
+    pub paint_effects: Vec<NodeId>,
+    pub damage_cleanup: Vec<NodeId>,
+    pub layout_moved: Vec<NodeId>,
+    pub scratch: Vec<NodeId>,
+}
+
+impl DirtyState {
+    pub(crate) fn new() -> Self {
+        Self {
+            bind: DirtySet::new(),
+            layout: DirtySet::new(),
+            paint: DirtySet::new(),
+            a11y: DirtySet::new(),
+            paint_effects: Vec::new(),
+            damage_cleanup: Vec::new(),
+            layout_moved: Vec::new(),
+            scratch: Vec::new(),
+        }
+    }
+}
+
+impl Default for DirtyState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub(crate) fn mark_bind(tree: &mut NodeTree, node: NodeId) -> bool {
     tree.touch(node, DirtyFlags::BIND)
+}
+
+pub(crate) fn mark_bind_channel(
+    tree: &mut NodeTree,
+    node: NodeId,
+    channel: crate::node::dependency::BindChannel,
+) -> bool {
+    tree.touch(node, channel.bind_flag())
+}
+
+pub(crate) fn mark_interaction_channels(
+    tree: &mut NodeTree,
+    node: NodeId,
+    state: InteractionState,
+) -> usize {
+    let interactions = tree.channel_interactions(node);
+    let mut marked = 0;
+    for (index, subscription) in interactions.into_iter().enumerate() {
+        if !subscription.contains(state) {
+            continue;
+        }
+        let channel = crate::node::dependency::BindChannel::ALL[index];
+        let mut flags = channel.bind_flag();
+        if channel != crate::node::dependency::BindChannel::A11y {
+            flags |= DirtyFlags::PAINT;
+        }
+        if tree.touch(node, flags) {
+            marked += 1;
+        }
+    }
+    marked
+}
+
+pub(crate) fn mark_interaction_subscribers(tree: &mut NodeTree, state: InteractionState) -> usize {
+    let slots: SmallVec<[crate::node::id::NodeSlot; 8]> = tree
+        .interaction_subscribers(state)
+        .iter()
+        .copied()
+        .collect();
+    let mut marked = 0;
+    for slot in slots {
+        let Some(node) = tree.id_at(slot) else {
+            continue;
+        };
+        if mark_interaction_channels(tree, node, state) > 0 {
+            marked += 1;
+        }
+    }
+    marked
 }
 
 pub(crate) fn mark_paint(tree: &mut NodeTree, node: NodeId) -> bool {
@@ -16,48 +100,59 @@ pub(crate) fn mark_paint(tree: &mut NodeTree, node: NodeId) -> bool {
 }
 
 pub(crate) fn mark_effect_fx(tree: &mut NodeTree, node: NodeId) -> bool {
-    let NodeTree {
-        arena,
-        dirty_effect,
-        ..
-    } = tree;
+    let NodeTree { arena, dirty, .. } = tree;
     let Some(target) = arena.get_mut(node) else {
         return false;
     };
-    target.dirty.insert(DirtyFlags::EFFECT_FX);
-    dirty_effect.insert(node);
+    if target.effect_intent() {
+        return false;
+    }
+    target.set_effect_intent(true);
+    dirty.paint_effects.push(node);
     true
 }
 
-pub(crate) fn clear_effect(tree: &mut NodeTree, node: NodeId) -> bool {
+pub(crate) fn clear_effect_fx(tree: &mut NodeTree, node: NodeId) -> bool {
     let present = match tree.arena.get_mut(node) {
         Some(target) => {
-            target.dirty.remove(DirtyFlags::EFFECT_FX);
-            true
+            let present = target.effect_intent();
+            target.set_effect_intent(false);
+            present
         }
         None => false,
     };
-    tree.dirty_effect.remove(node);
+    if present {
+        tree.dirty
+            .paint_effects
+            .retain(|candidate| *candidate != node);
+    }
     present
 }
 
 pub(crate) fn has_effect_work(tree: &NodeTree) -> bool {
-    !tree.dirty_effect.is_empty()
+    !tree.dirty.paint_effects.is_empty()
 }
 
 pub(crate) fn take_effect_work(tree: &mut NodeTree) -> Vec<NodeId> {
-    let NodeTree {
-        dirty_scratch,
-        dirty_effect,
-        ..
-    } = tree;
-    let mut out = std::mem::take(dirty_scratch);
-    dirty_effect.take_into(&mut out);
+    let NodeTree { dirty, .. } = tree;
+    let mut out = std::mem::take(&mut dirty.scratch);
+    out.extend(dirty.paint_effects.iter().copied());
+    dirty.paint_effects.clear();
     out
 }
 
 pub(crate) fn mark_paint_without_damage(tree: &mut NodeTree, node: NodeId) -> bool {
     touch_without_damage(tree, node, DirtyFlags::PAINT)
+}
+
+pub(crate) fn mark_paint_keep_cache(tree: &mut NodeTree, node: NodeId) -> bool {
+    let Some(target) = tree.arena.get_mut(node) else {
+        return false;
+    };
+    target.dirty.insert(DirtyFlags::PAINT);
+    tree.dirty.paint.insert(node);
+    schedule_damage_cleanup(tree, node);
+    true
 }
 
 pub(crate) fn mark_layout(tree: &mut NodeTree, node: NodeId) -> bool {
@@ -91,35 +186,42 @@ pub(crate) fn mark_structure(tree: &mut NodeTree, node: NodeId) -> bool {
     true
 }
 
-fn touch_without_damage(tree: &mut NodeTree, node: NodeId, flags: DirtyFlags) -> bool {
-    let NodeTree {
-        arena,
-        dirty_bind,
-        dirty_layout,
-        dirty_paint,
-        dirty_a11y,
-        dirty_settle,
-        ..
-    } = tree;
-    let Some(target) = arena.get_mut(node) else {
-        return false;
+pub(crate) fn schedule_damage_cleanup(tree: &mut NodeTree, node: NodeId) {
+    let Some(target) = tree.arena.get_mut(node) else {
+        return;
     };
-    target.dirty.insert(flags);
+    if target.damage_cleanup_queued() {
+        return;
+    }
+    target.set_damage_cleanup_queued(true);
+    tree.dirty.damage_cleanup.push(node);
+}
+
+fn touch_without_damage(tree: &mut NodeTree, node: NodeId, flags: DirtyFlags) -> bool {
+    {
+        let NodeTree { arena, dirty, .. } = tree;
+        let Some(target) = arena.get_mut(node) else {
+            return false;
+        };
+        target.dirty.insert(flags);
+        if flags.intersects(DirtyFlags::BIND) {
+            dirty.bind.insert(node);
+        }
+        if flags.contains(DirtyFlags::LAYOUT) {
+            dirty.layout.insert(node);
+        }
+        if flags.contains(DirtyFlags::PAINT) {
+            dirty.paint.insert(node);
+        }
+        if flags.contains(DirtyFlags::A11Y) {
+            dirty.a11y.insert(node);
+        }
+        if flags.intersects(DirtyFlags::LAYOUT | DirtyFlags::PAINT) {
+            target.set_paint_cache(false);
+        }
+    }
     if flags.intersects(DirtyFlags::LAYOUT | DirtyFlags::PAINT) {
-        target.dirty.remove(DirtyFlags::REUSABLE);
-        dirty_settle.insert(node);
-    }
-    if flags.contains(DirtyFlags::BIND) {
-        dirty_bind.insert(node);
-    }
-    if flags.contains(DirtyFlags::LAYOUT) {
-        dirty_layout.insert(node);
-    }
-    if flags.contains(DirtyFlags::PAINT) {
-        dirty_paint.insert(node);
-    }
-    if flags.contains(DirtyFlags::A11Y) {
-        dirty_a11y.insert(node);
+        schedule_damage_cleanup(tree, node);
     }
     true
 }
@@ -136,31 +238,6 @@ pub(crate) fn invalidate_context(tree: &mut NodeTree, node: NodeId, delta: Logic
         target.set_damage(target.damage().union(damage));
     }
     painted
-}
-
-pub(crate) fn mark_screen_baked_subtree(tree: &mut NodeTree, node: NodeId) -> usize {
-    let mut baked: SmallVec<[NodeId; 8]> = SmallVec::new();
-    for candidate in tree.canvas_nodes.iter().copied() {
-        if !baked.contains(&candidate) {
-            baked.push(candidate);
-        }
-    }
-    for nodes in tree.geometry_bindings.values() {
-        for candidate in nodes.iter().copied() {
-            if !baked.contains(&candidate) {
-                baked.push(candidate);
-            }
-        }
-    }
-    let mut touched = 0;
-    for candidate in baked {
-        if (candidate == node || tree.is_ancestor(node, candidate))
-            && tree.touch(candidate, DirtyFlags::PAINT)
-        {
-            touched += 1;
-        }
-    }
-    touched
 }
 
 fn touch_subtree(
@@ -211,24 +288,6 @@ pub(crate) fn mark_subtree_a11y(tree: &mut NodeTree, node: NodeId) -> usize {
     touched
 }
 
-pub(crate) fn mark_interaction_subscribers(tree: &mut NodeTree, state: InteractionState) -> usize {
-    let slots: SmallVec<[crate::node::id::NodeSlot; 8]> = tree
-        .interaction_subscribers(state)
-        .iter()
-        .copied()
-        .collect();
-    let mut marked = 0;
-    for slot in slots {
-        let Some(node) = tree.id_at(slot) else {
-            continue;
-        };
-        if tree.touch(node, DirtyFlags::BIND | DirtyFlags::PAINT) {
-            marked += 1;
-        }
-    }
-    marked
-}
-
 pub(crate) fn clear_bind(tree: &mut NodeTree, node: NodeId) -> bool {
     let present = match tree.arena.get_mut(node) {
         Some(target) => {
@@ -237,7 +296,7 @@ pub(crate) fn clear_bind(tree: &mut NodeTree, node: NodeId) -> bool {
         }
         None => false,
     };
-    tree.dirty_bind.remove(node);
+    tree.dirty.bind.remove(node);
     present
 }
 
@@ -249,18 +308,8 @@ pub(crate) fn clear_paint(tree: &mut NodeTree, node: NodeId) -> bool {
         }
         None => false,
     };
-    tree.dirty_paint.remove(node);
+    tree.dirty.paint.remove(node);
     present
-}
-
-pub(crate) fn mark_moved_a11y(tree: &mut NodeTree) -> usize {
-    let moved = tree.take_moved();
-    let count = moved.len();
-    for node in moved.iter().copied() {
-        let _ = tree.touch(node, DirtyFlags::A11Y);
-    }
-    tree.recycle(moved);
-    count
 }
 
 pub(crate) fn clear_a11y(tree: &mut NodeTree, node: NodeId) -> bool {
@@ -271,46 +320,63 @@ pub(crate) fn clear_a11y(tree: &mut NodeTree, node: NodeId) -> bool {
         }
         None => false,
     };
-    tree.dirty_a11y.remove(node);
+    tree.dirty.a11y.remove(node);
     present
 }
 
 pub(crate) fn a11y_dirty(tree: &NodeTree) -> usize {
-    tree.dirty_a11y.len()
+    tree.dirty.a11y.len()
 }
 
 pub(crate) fn touch(tree: &mut NodeTree, node: NodeId, flags: DirtyFlags) -> bool {
-    let NodeTree {
-        arena,
-        dirty_bind,
-        dirty_layout,
-        dirty_paint,
-        dirty_a11y,
-        dirty_settle,
-        ..
-    } = tree;
-    let Some(target) = arena.get_mut(node) else {
-        return false;
-    };
-    target.dirty.insert(flags);
+    {
+        let NodeTree { arena, dirty, .. } = tree;
+        let Some(target) = arena.get_mut(node) else {
+            return false;
+        };
+        target.dirty.insert(flags);
+        if flags.intersects(DirtyFlags::BIND) {
+            dirty.bind.insert(node);
+        }
+        if flags.contains(DirtyFlags::LAYOUT) {
+            dirty.layout.insert(node);
+        }
+        if flags.contains(DirtyFlags::PAINT) {
+            dirty.paint.insert(node);
+        }
+        if flags.contains(DirtyFlags::A11Y) {
+            dirty.a11y.insert(node);
+        }
+        if flags.intersects(DirtyFlags::LAYOUT | DirtyFlags::PAINT) {
+            target.set_paint_cache(false);
+            target.accumulate_damage();
+        }
+    }
     if flags.intersects(DirtyFlags::LAYOUT | DirtyFlags::PAINT) {
-        target.dirty.remove(DirtyFlags::REUSABLE);
-        target.accumulate_damage();
-        dirty_settle.insert(node);
-    }
-    if flags.contains(DirtyFlags::BIND) {
-        dirty_bind.insert(node);
-    }
-    if flags.contains(DirtyFlags::LAYOUT) {
-        dirty_layout.insert(node);
-    }
-    if flags.contains(DirtyFlags::PAINT) {
-        dirty_paint.insert(node);
-    }
-    if flags.contains(DirtyFlags::A11Y) {
-        dirty_a11y.insert(node);
+        schedule_damage_cleanup(tree, node);
     }
     true
+}
+
+pub(crate) fn clear_layout_subtree(tree: &mut NodeTree, root: NodeId) -> usize {
+    if tree.dirty.layout.is_empty()
+        && tree
+            .arena
+            .get(root)
+            .is_some_and(|target| !target.dirty().contains(DirtyFlags::LAYOUT))
+    {
+        return 0;
+    }
+    let mut ids: Vec<NodeId> = Vec::new();
+    tree.for_each_subtree(root, |id| ids.push(id));
+    let cleared = ids.len();
+    for id in ids {
+        if let Some(target) = tree.arena.get_mut(id) {
+            target.dirty.remove(DirtyFlags::LAYOUT);
+        }
+        tree.dirty.layout.remove(id);
+    }
+    cleared
 }
 
 pub(crate) fn touch_layout_only(tree: &mut NodeTree, node: NodeId) -> bool {
@@ -318,7 +384,7 @@ pub(crate) fn touch_layout_only(tree: &mut NodeTree, node: NodeId) -> bool {
         return false;
     };
     target.dirty.insert(DirtyFlags::LAYOUT);
-    tree.dirty_layout.insert(node);
+    tree.dirty.layout.insert(node);
     true
 }
 
@@ -327,8 +393,8 @@ pub(crate) fn mark_translate_change(tree: &mut NodeTree, node: NodeId) -> bool {
         return false;
     };
     target.dirty.insert(DirtyFlags::PAINT);
-    tree.dirty_paint.insert(node);
-    tree.dirty_settle.insert(node);
+    tree.dirty.paint.insert(node);
+    schedule_damage_cleanup(tree, node);
     true
 }
 
@@ -346,28 +412,9 @@ pub(crate) fn note_damage(
 }
 
 pub(crate) fn take_dirty_bind(tree: &mut NodeTree) -> Vec<NodeId> {
-    let NodeTree {
-        dirty_scratch,
-        dirty_bind,
-        ..
-    } = tree;
-    let mut out = std::mem::take(dirty_scratch);
-    dirty_bind.snapshot_into(&mut out);
-    #[cfg(feature = "test-support")]
-    for node in &out {
-        tree.note_scanned(*node);
-    }
-    out
-}
-
-pub(crate) fn take_settle(tree: &mut NodeTree) -> Vec<NodeId> {
-    let NodeTree {
-        dirty_scratch,
-        dirty_settle,
-        ..
-    } = tree;
-    let mut out = std::mem::take(dirty_scratch);
-    dirty_settle.take_into(&mut out);
+    let NodeTree { dirty, .. } = tree;
+    let mut out = std::mem::take(&mut dirty.scratch);
+    dirty.bind.snapshot_into(&mut out);
     #[cfg(feature = "test-support")]
     for node in &out {
         tree.note_scanned(*node);
@@ -376,13 +423,9 @@ pub(crate) fn take_settle(tree: &mut NodeTree) -> Vec<NodeId> {
 }
 
 pub(crate) fn take_a11y(tree: &mut NodeTree) -> Vec<NodeId> {
-    let NodeTree {
-        dirty_scratch,
-        dirty_a11y,
-        ..
-    } = tree;
-    let mut out = std::mem::take(dirty_scratch);
-    dirty_a11y.take_into(&mut out);
+    let NodeTree { dirty, .. } = tree;
+    let mut out = std::mem::take(&mut dirty.scratch);
+    dirty.a11y.take_into(&mut out);
     #[cfg(feature = "test-support")]
     for node in &out {
         tree.note_scanned(*node);
@@ -390,14 +433,8 @@ pub(crate) fn take_a11y(tree: &mut NodeTree) -> Vec<NodeId> {
     out
 }
 
-pub(crate) fn take_moved(tree: &mut NodeTree) -> Vec<NodeId> {
-    let NodeTree {
-        dirty_scratch,
-        moved_nodes,
-        ..
-    } = tree;
-    let mut out = std::mem::take(dirty_scratch);
-    moved_nodes.take_into(&mut out);
+pub(crate) fn take_damage_cleanup(tree: &mut NodeTree) -> Vec<NodeId> {
+    let out = std::mem::take(&mut tree.dirty.damage_cleanup);
     #[cfg(feature = "test-support")]
     for node in &out {
         tree.note_scanned(*node);
@@ -412,6 +449,9 @@ pub(crate) fn clear_all_dirty_for_test(tree: &mut NodeTree) {
     for id in ids {
         if let Some(target) = tree.arena.get_mut(id) {
             target.dirty = DirtyFlags::empty();
+            target.set_paint_cache(false);
+            target.set_effect_intent(false);
+            target.set_damage_cleanup_queued(false);
         }
     }
     clear_sets(tree);
@@ -431,29 +471,26 @@ pub(crate) fn set_dirty_for_test(tree: &mut NodeTree, node: NodeId, flags: Dirty
 
 #[cfg(test)]
 fn clear_sets(tree: &mut NodeTree) {
-    tree.dirty_bind.clear();
-    tree.dirty_layout.clear();
-    tree.dirty_paint.clear();
-    tree.dirty_a11y.clear();
-    tree.dirty_settle.clear();
-    tree.moved_nodes.clear();
+    tree.dirty.bind.clear();
+    tree.dirty.layout.clear();
+    tree.dirty.paint.clear();
+    tree.dirty.a11y.clear();
+    tree.dirty.damage_cleanup.clear();
+    tree.dirty.paint_effects.clear();
 }
 
 #[cfg(test)]
 fn sync_set(tree: &mut NodeTree, node: NodeId, flags: DirtyFlags) {
-    if flags.contains(DirtyFlags::BIND) {
-        tree.dirty_bind.insert(node);
+    if flags.intersects(DirtyFlags::BIND) {
+        tree.dirty.bind.insert(node);
     }
     if flags.contains(DirtyFlags::LAYOUT) {
-        tree.dirty_layout.insert(node);
+        tree.dirty.layout.insert(node);
     }
     if flags.contains(DirtyFlags::PAINT) {
-        tree.dirty_paint.insert(node);
+        tree.dirty.paint.insert(node);
     }
     if flags.contains(DirtyFlags::A11Y) {
-        tree.dirty_a11y.insert(node);
-    }
-    if flags.intersects(DirtyFlags::LAYOUT | DirtyFlags::PAINT) {
-        tree.dirty_settle.insert(node);
+        tree.dirty.a11y.insert(node);
     }
 }

@@ -79,17 +79,17 @@ fn press(app: &mut App, window: WindowId, code: KeyCode) {
 }
 
 fn scoped_bindings(app: &App) -> usize {
-    app.scoped_bindings.len()
+    app.input_state.scoped_bindings.len()
 }
 
 fn set_focus(app: &mut App, window: WindowId, node: NodeId) {
     assert!(app.set_focus(window, Some(node)), "节点必须可聚焦");
 }
 
-fn hit_counter(app: &mut App, action: &Action) -> Rc<Cell<u32>> {
+fn hit_counter(app: &mut App, window: WindowId, action: &Action) -> Rc<Cell<u32>> {
     let hits = Rc::new(Cell::new(0));
     let counter = hits.clone();
-    app.on_action(action.clone(), move |_ctx| {
+    app.register_window_action(window, action.clone(), move |_ctx| {
         counter.set(counter.get() + 1);
     });
     hits
@@ -105,8 +105,8 @@ fn a_scoped_binding_consumes_only_while_the_focus_is_in_its_subtree() {
 
     let scoped = Action::custom("scoped");
     let global = Action::custom("global");
-    let scoped_hits = hit_counter(&mut app, &scoped);
-    let global_hits = hit_counter(&mut app, &global);
+    let scoped_hits = hit_counter(&mut app, window, &scoped);
+    let global_hits = hit_counter(&mut app, window, &global);
     app.bind_key_scoped(window, scope, binding(KeyCode::ArrowDown, scoped.clone()))
         .expect("scope 节点存在");
     app.bind_key(binding(KeyCode::ArrowDown, global.clone()));
@@ -145,7 +145,7 @@ fn a_scoped_binding_without_a_handler_does_not_swallow_the_key() {
     assert_eq!(outcome.action, None, "没有 handler 的命中不消费按键");
 
     let global = Action::custom("global");
-    let hits = hit_counter(&mut app, &global);
+    let hits = hit_counter(&mut app, window, &global);
     app.bind_key(binding(KeyCode::ArrowDown, global.clone()));
     let outcome = app.dispatch_input(
         window,
@@ -195,7 +195,7 @@ fn a_scoped_binding_without_a_handler_falls_back_to_default_key_scroll() {
         "必须回落默认方向键滚动（一行 = line_height 48）"
     );
 
-    let hits = hit_counter(&mut app, &action);
+    let hits = hit_counter(&mut app, window, &action);
     let outcome = app.dispatch_input(
         window,
         InputEvent::key_down(KeyCode::ArrowDown, Modifiers::empty()),
@@ -219,7 +219,7 @@ fn scoped_key_registration_resolution_and_unbinding_do_not_request_frames() {
     settle(&mut app, window);
 
     let action = Action::custom("counted");
-    let hits = hit_counter(&mut app, &action);
+    let hits = hit_counter(&mut app, window, &action);
     app.bind_key_scoped(window, scope, binding(KeyCode::ArrowDown, action.clone()))
         .expect("bind");
     assert!(!app.take_wake_request(), "注册 scoped 绑定不得请求帧");
@@ -268,8 +268,8 @@ fn nested_scopes_resolve_from_the_inside_out() {
 
     let inner_action = Action::custom("inner");
     let outer_action = Action::custom("outer");
-    let inner_hits = hit_counter(&mut app, &inner_action);
-    let outer_hits = hit_counter(&mut app, &outer_action);
+    let inner_hits = hit_counter(&mut app, window, &inner_action);
+    let outer_hits = hit_counter(&mut app, window, &outer_action);
     app.bind_key_scoped(window, inner, binding(KeyCode::ArrowDown, inner_action))
         .expect("inner bind");
     app.bind_key_scoped(window, outer, binding(KeyCode::ArrowDown, outer_action))
@@ -285,10 +285,15 @@ fn nested_scopes_resolve_from_the_inside_out() {
     assert_eq!(inner_hits.get(), 1);
     assert_eq!(outer_hits.get(), 1);
 
-    app.off_action(&Action::custom("inner"));
+    app.bind_key_scoped(
+        window,
+        inner,
+        binding(KeyCode::ArrowDown, Action::custom("unhandled")),
+    )
+    .expect("inner bind");
     set_focus(&mut app, window, deepest);
     press(&mut app, window, KeyCode::ArrowDown);
-    assert_eq!(inner_hits.get(), 1, "handler 已摘除");
+    assert_eq!(inner_hits.get(), 1, "没有 handler 的 action 不得命中");
     assert_eq!(outer_hits.get(), 2, "内层不处理时由外层接管");
 }
 
@@ -302,8 +307,8 @@ fn rebinding_the_same_scope_key_replaces_instead_of_growing() {
 
     let first = Action::custom("first");
     let second = Action::custom("second");
-    let first_hits = hit_counter(&mut app, &first);
-    let second_hits = hit_counter(&mut app, &second);
+    let first_hits = hit_counter(&mut app, window, &first);
+    let second_hits = hit_counter(&mut app, window, &second);
     app.bind_key_scoped(window, scope, binding(KeyCode::ArrowDown, first.clone()))
         .expect("bind 1");
     app.bind_key_scoped(window, scope, binding(KeyCode::ArrowDown, second.clone()))
@@ -327,8 +332,8 @@ fn unbind_key_scoped_removes_exactly_one_binding() {
 
     let down = Action::custom("down");
     let up = Action::custom("up");
-    let down_hits = hit_counter(&mut app, &down);
-    let up_hits = hit_counter(&mut app, &up);
+    let down_hits = hit_counter(&mut app, window, &down);
+    let up_hits = hit_counter(&mut app, window, &up);
     app.bind_key_scoped(window, scope, binding(KeyCode::ArrowDown, down.clone()))
         .expect("bind down");
     app.bind_key_scoped(window, scope, binding(KeyCode::ArrowUp, up.clone()))
@@ -415,7 +420,7 @@ fn removing_a_scope_subtree_clears_its_bindings_and_keeps_the_ancestors() {
     let hits = {
         let hits = Rc::new(Cell::new(0));
         let counter = hits.clone();
-        app.on_action(Action::custom("outer"), move |_ctx| {
+        app.register_window_action(window, Action::custom("outer"), move |_ctx| {
             counter.set(counter.get() + 1);
         });
         hits
@@ -529,12 +534,12 @@ fn releasing_a_scope_reclaims_scoped_transients_and_cancels_their_animations() {
         animation(Duration::from_millis(100)),
     )
     .expect("color animation");
-    assert_eq!(app.animations.len(), 3);
+    assert_eq!(app.animation_state.animations.len(), 3);
 
     assert_eq!(app.release_scope(scope), 3, "信号 1 + 瞬态值 2");
     assert_eq!(scoped_bindings(&app), 0, "无关的表不受影响");
     assert_eq!(
-        app.animations.len(),
+        app.animation_state.animations.len(),
         1,
         "引用已释放瞬态值的动画必须同批取消"
     );

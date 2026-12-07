@@ -76,7 +76,7 @@ impl FrameTimings {
         self.frame
     }
 
-    #[cfg(feature = "perf-probe")]
+    #[cfg(all(feature = "perf-probe", any(test, feature = "test-support")))]
     pub(crate) fn gpu_timings(&self) -> Option<GpuTimings> {
         GpuTimings::from_samples(self.frame, &self.samples)
     }

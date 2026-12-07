@@ -102,6 +102,7 @@ fn the_panel_builds_syncs_and_releases_cleanly() {
         !harness.with_cx(|cx| panel.sync(cx, &config).expect("steady sync")),
         "a steady sync does no work"
     );
+    harness.drain();
     let requests = harness.frame_requests();
     harness.drain();
     assert_eq!(
@@ -468,9 +469,7 @@ fn a_line_row_should_delete_the_line_it_belongs_to() {
     harness.drain();
 
     let index = harness.with_cx(|cx| cx.scope().index());
-    let delete = harness
-        .find_by_debug_prefix(root, "TEST_PANEL_DELETE_LINE_MA_1")
-        .expect("MA's second line can be removed");
+    let delete = node(&harness, root, "line.MA.1.delete", index);
     assert!(
         click(
             &mut harness,

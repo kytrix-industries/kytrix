@@ -6,6 +6,8 @@ mod chrome;
 mod cjk;
 mod focus;
 mod ime;
+#[cfg(feature = "perf-probe")]
+pub mod perf_baseline;
 mod resources;
 mod swatch;
 #[cfg(all(test, feature = "test-support"))]
@@ -16,6 +18,8 @@ use focus::FocusView;
 use ime::ImeField;
 #[cfg(all(test, feature = "test-support"))]
 use smol_str::SmolStr;
+#[cfg(feature = "perf-probe")]
+use ui_core::interaction::ScrollHandle;
 use ui_core::{
     app::App,
     event::{Event, InputEvent, KeyCode, KeyState},
@@ -217,20 +221,25 @@ pub struct Scene {
     input_focused: Signal<bool>,
     ime: Signal<ImeField>,
     a11y: Signal<A11yState>,
-    swatches: Vec<NodeId>,
     focus_targets: Vec<(NodeId, &'static str)>,
     ime_field: NodeId,
     ime_text: NodeId,
     slider: NodeId,
+    #[cfg(feature = "perf-probe")]
+    scroll: Option<ScrollHandle>,
     #[cfg(target_os = "linux")]
     chrome: chrome::Chrome,
 }
 
 impl Scene {
     pub fn open(app: &mut App) -> Self {
+        Self::open_sized(app, window_size())
+    }
+
+    pub fn open_sized(app: &mut App, size: ui_core::math::LogicalSize) -> Self {
         let window = app.create_window(WindowOptions {
             title: TITLE.into(),
-            size: window_size(),
+            size,
             background: color(BG_RGBA),
             ..WindowOptions::default()
         });
@@ -335,7 +344,9 @@ impl Scene {
             "⑥ 图片与滚动",
             "demo.card.resources",
         );
-        resources::build(app, window, resources_card);
+        let resource_scroll = resources::build(app, window, resources_card);
+        #[cfg(not(feature = "perf-probe"))]
+        let _ = resource_scroll;
 
         #[cfg(target_os = "linux")]
         let chrome = chrome::build(app, window, root);
@@ -359,35 +370,37 @@ impl Scene {
             input_focused,
             ime,
             a11y,
-            swatches,
             focus_targets,
             ime_field,
             ime_text,
             slider: controls.slider,
+            #[cfg(feature = "perf-probe")]
+            scroll: resource_scroll,
             #[cfg(target_os = "linux")]
             chrome,
         }
     }
 
     pub fn install(app: &mut App, scene: Self) {
-        swatch::install(app, &scene);
-        a11y::install(app, &scene);
-        #[cfg(target_os = "linux")]
-        chrome::install(app, &scene);
-        if let Some((first, _)) = scene.focus_targets.first().copied() {
-            let _ = app.set_focus(scene.window, Some(first));
-            let _ = app.write(
-                &scene.focus,
-                FocusView::resolve(Some(first), &scene.focus_targets),
-            );
-            let _ = app.write(&scene.input_focused, first == scene.ime_field);
-        }
+        scene.wire(app);
         #[cfg(feature = "hud")]
         {
             let _ = app.set_debug_hud(scene.window, true);
         }
         let mut hook = scene;
         app.on_frame(move |app| hook.tick(app));
+    }
+
+    pub(crate) fn wire(&self, app: &mut App) {
+        a11y::install(app, self);
+        if let Some((first, _)) = self.focus_targets.first().copied() {
+            let _ = app.set_focus(self.window, Some(first));
+            let _ = app.write(
+                &self.focus,
+                FocusView::resolve(Some(first), &self.focus_targets),
+            );
+            let _ = app.write(&self.input_focused, first == self.ime_field);
+        }
     }
 
     pub fn preview(&self, app: &mut App) {

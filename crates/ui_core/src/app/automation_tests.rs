@@ -44,7 +44,7 @@ fn injected_input_should_take_the_platform_path() {
     let (_runtime, mut app, window) = setup();
     let calls = Rc::new(Cell::new(0_u32));
     let seen = Rc::clone(&calls);
-    app.on_action(Action::custom("automation.hit"), move |_ctx| {
+    app.register_window_action(window, Action::custom("automation.hit"), move |_ctx| {
         seen.set(seen.get() + 1);
     });
     let root = app.window(window).expect("window").tree().root();
@@ -132,7 +132,11 @@ fn the_frame_cursor_should_be_the_committed_one() {
     frame(&mut app, window);
     let first = app.frame_index(window).expect("alive").get();
 
-    app.request_repaint(window).expect("the window is alive");
+    app.request_repaint(
+        window,
+        LogicalRect::new(px(0.0), px(0.0), px(16.0), px(16.0)),
+    )
+    .expect("the window is alive");
     frame(&mut app, window);
     let second = app.frame_index(window).expect("alive").get();
 

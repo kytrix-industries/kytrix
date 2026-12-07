@@ -188,5 +188,5 @@ pub(crate) fn intents() -> Intents {
 pub(crate) fn report(ctx: &mut ActionCtx<'_>, queue: &Intents, intent: Intent) {
     queue.borrow_mut().push(intent);
     let window = ctx.window();
-    let _ = ctx.app_mut().request_repaint(window);
+    let _ = ctx.app_mut().request_frame(window);
 }

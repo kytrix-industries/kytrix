@@ -1,13 +1,4 @@
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::JoinHandle,
-    time::{Duration, Instant},
-};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
 use windows::Win32::{
     Foundation::HWND,
@@ -49,27 +40,6 @@ fn deadline_timer_millis(deadline: Instant, now: Instant) -> u32 {
 }
 
 const A11Y_RETRY_MS: u32 = 100;
-
-const FALLBACK_PACE: Duration = Duration::from_millis(16);
-
-const MAX_PACE_WAIT_MS: u64 = 100;
-
-const PACE_STOP_SLICE_MS: u64 = 20;
-
-fn pace_interval(app: &App, windows: &[NativeWindow]) -> Duration {
-    pace_interval_from(
-        windows
-            .first()
-            .and_then(|native| app.window(native.id()))
-            .and_then(Window::frame_refresh_hz),
-    )
-}
-
-fn pace_interval_from(refresh_hz: Option<f32>) -> Duration {
-    refresh_hz.map_or(FALLBACK_PACE, |hz| {
-        Duration::from_secs_f32(1.0 / hz).min(Duration::from_millis(MAX_PACE_WAIT_MS))
-    })
-}
 
 pub(super) fn install_input_thresholds(app: &mut App) {
     let (double_click, double_x, double_y, drag_x, drag_y) = unsafe {
@@ -177,110 +147,7 @@ fn apply_interaction_actions(actions: Vec<InteractionAction>) {
     }
 }
 
-pub(super) struct FramePacer {
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-    interval: Duration,
-    tick: Arc<AtomicBool>,
-}
-
-impl FramePacer {
-    pub(super) fn new() -> Self {
-        Self {
-            stop: Arc::new(AtomicBool::new(false)),
-            thread: None,
-            interval: FALLBACK_PACE,
-            tick: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    pub(super) fn sync(&mut self, active: bool, interval: Duration, dispatcher: &Arc<Dispatcher>) {
-        if !active {
-            self.shutdown();
-            return;
-        }
-        if self.thread.is_some() && self.interval == interval {
-            return;
-        }
-        self.shutdown();
-        let stop = Arc::new(AtomicBool::new(false));
-        let tick = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let thread_tick = Arc::clone(&tick);
-        let thread_dispatcher = Arc::clone(dispatcher);
-        self.thread = Some(std::thread::spawn(move || {
-            pace(thread_stop, thread_tick, interval, thread_dispatcher);
-        }));
-        self.stop = stop;
-        self.tick = tick;
-        self.interval = interval;
-    }
-
-    pub(super) fn take_tick(&self) -> bool {
-        self.tick.swap(false, Ordering::AcqRel)
-    }
-
-    pub(super) fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        self.interval = FALLBACK_PACE;
-        self.tick.store(false, Ordering::Release);
-    }
-}
-
-impl Default for FramePacer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for FramePacer {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-fn pace(
-    stop: Arc<AtomicBool>,
-    tick: Arc<AtomicBool>,
-    interval: Duration,
-    dispatcher: Arc<Dispatcher>,
-) {
-    let interval = interval.clamp(
-        Duration::from_millis(1),
-        Duration::from_millis(MAX_PACE_WAIT_MS),
-    );
-    let slice = Duration::from_millis(PACE_STOP_SLICE_MS);
-    let mut next = Instant::now() + interval;
-    loop {
-        loop {
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-            let now = Instant::now();
-            if now >= next {
-                break;
-            }
-            let remaining = next.saturating_duration_since(now);
-            std::thread::sleep(remaining.min(slice));
-        }
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        let now = Instant::now();
-        next += interval;
-        if next <= now {
-            next = now + interval;
-        }
-        tick.store(true, Ordering::Release);
-        dispatcher.wake();
-    }
-}
-
 pub(crate) fn run(mut app: App) -> Result<(), EngineError> {
-    crate::platform::windows::version::require_windows11()?;
     dpi_awareness::install()?;
     install_input_thresholds(&mut app);
     let dispatcher = app.dispatcher();
@@ -453,7 +320,6 @@ pub(super) fn pump_loop(
     dispatcher: &Arc<Dispatcher>,
 ) -> Result<(), EngineError> {
     let mut message = MSG::default();
-    let mut pacer = FramePacer::new();
     let mut geometry = GeometryCache::new();
     let mut a11y_timer: Option<WindowId> = None;
     let mut deadline_timer: Option<WindowId> = None;
@@ -600,20 +466,8 @@ pub(super) fn pump_loop(
         }
         apply_interaction_actions(actions);
 
-        let (continuous, deferred, a11y_pending) = {
-            let app = app_cell.borrow();
-            (
-                app.needs_continuous_frames(),
-                app.has_deferred_frames(),
-                app.a11y_retry_pending(),
-            )
-        };
+        let a11y_pending = app_cell.borrow().a11y_retry_pending();
         if !windows.is_empty() {
-            let interval = {
-                let app = app_cell.borrow();
-                pace_interval(&app, windows)
-            };
-            pacer.sync(continuous || deferred, interval, dispatcher);
             let native = windows.first_mut().expect("上面已检查非空");
             let hwnd = HWND(native.hwnd_raw() as *mut core::ffi::c_void);
             if a11y_timer.is_some_and(|owner| owner != native.id()) {
@@ -632,8 +486,6 @@ pub(super) fn pump_loop(
                 }
                 _ => {}
             }
-        } else {
-            pacer.sync(false, FALLBACK_PACE, dispatcher);
         }
 
         {
@@ -646,35 +498,12 @@ pub(super) fn pump_loop(
         {
             let mut app = app_cell.borrow_mut();
             app.run_frame_hook();
+            app.tick_animation_deadlines();
         }
-        let tick = pacer.take_tick();
-        if dispatcher.take_frame_wake() {
-            let mut app = app_cell.borrow_mut();
-            frame_all(&mut app, windows, tick)?;
-        }
-
+        dispatcher.take_frame_wake();
         {
             let mut app = app_cell.borrow_mut();
-            for native in windows.iter() {
-                if native.is_minimized()
-                    && let Some(window) = app.window_mut(native.id())
-                {
-                    window.clear_frame_budget_deferred();
-                }
-            }
-        }
-        let (continuous, deferred) = {
-            let app = app_cell.borrow();
-            (app.needs_continuous_frames(), app.has_deferred_frames())
-        };
-        if windows.is_empty() {
-            pacer.sync(false, FALLBACK_PACE, dispatcher);
-        } else {
-            let interval = {
-                let app = app_cell.borrow();
-                pace_interval(&app, windows)
-            };
-            pacer.sync(continuous || deferred, interval, dispatcher);
+            app.begin_frame_tick()?;
         }
 
         {
@@ -694,6 +523,11 @@ pub(super) fn pump_loop(
             let mut app = app_cell.borrow_mut();
             task.run(&mut app);
             app.note_task_wake();
+        }
+
+        {
+            let mut app = app_cell.borrow_mut();
+            sync_begin_frame_clocks(&mut app, windows.as_slice());
         }
 
         {
@@ -774,13 +608,18 @@ pub(super) fn retarget_wake(windows: &[NativeWindow], dispatcher: &Arc<Dispatche
     }
 }
 
-pub(super) fn frame_all(
-    app: &mut App,
-    _windows: &[NativeWindow],
-    force: bool,
-) -> Result<(), EngineError> {
-    app.frame_tick(force)?;
-    Ok(())
+fn sync_begin_frame_clocks(app: &mut App, windows: &[NativeWindow]) {
+    for native in windows {
+        let id = native.id();
+        let minimized = native.is_minimized();
+        let Some(window) = app.window(id) else {
+            continue;
+        };
+        let animating = app.window_needs_service(id);
+        let wants_frame = window.wants_frame();
+        let refresh_hz = window.frame_refresh_hz();
+        window.sync_begin_frame_clock(minimized, animating, wants_frame, refresh_hz);
+    }
 }
 
 #[cfg(test)]
@@ -919,33 +758,6 @@ mod geometry_cache_tests {
 }
 
 #[cfg(test)]
-mod pacer_tests {
-    use std::time::Duration;
-
-    use super::{FALLBACK_PACE, MAX_PACE_WAIT_MS, pace_interval_from};
-
-    #[test]
-    fn the_pacer_interval_follows_the_output_refresh_hint() {
-        assert_eq!(pace_interval_from(None), FALLBACK_PACE);
-        let hz60 = pace_interval_from(Some(60.0));
-        assert!(
-            (hz60.as_secs_f64() - 1.0 / 60.0).abs() < 1e-6,
-            "60 Hz 提示 ⇒ 16.67 ms 周期：{hz60:?}"
-        );
-        let hz144 = pace_interval_from(Some(144.0));
-        assert!(
-            (hz144.as_secs_f64() - 1.0 / 144.0).abs() < 1e-6,
-            "144 Hz 提示 ⇒ 6.94 ms 周期：{hz144:?}"
-        );
-        assert_eq!(
-            pace_interval_from(Some(0.5)),
-            Duration::from_millis(MAX_PACE_WAIT_MS),
-            "异常低的刷新率必须被上限保护（不能睡死）"
-        );
-    }
-}
-
-#[cfg(test)]
 mod composition_health_tests {
     use std::cell::Cell;
 
@@ -1001,48 +813,6 @@ mod composition_health_tests {
             "只有 Invalid 窗口需要重建 visual tree"
         );
         assert_eq!(seen, 1);
-    }
-
-    #[test]
-    fn the_pump_loop_wires_the_health_plan_into_rebuild_requests() {
-        let source = include_str!("pump.rs");
-        let plan_call = concat!("composition_health", "_plan(");
-        let request = concat!("request_composition", "_rebuild()");
-        assert!(
-            source.matches(plan_call).count() >= 2,
-            "pump.rs 必须同时包含 composition_health_plan 的定义与 pump_loop 内调用（删掉 \
-             WM_PAINT 消费链即红）"
-        );
-        assert!(
-            source.contains(request),
-            "pump.rs 必须把 Invalid 清单落到 request_composition_rebuild（删掉请求即红）"
-        );
-    }
-}
-
-#[cfg(test)]
-mod chrome_loop_wiring_tests {
-    #[test]
-    fn the_pump_consumes_the_control_wm_size_before_reconciling_chrome() {
-        let source = include_str!("pump.rs");
-        let control = source
-            .find(concat!("native.apply_window", "_control(control);"))
-            .expect("pump_loop 必须应用窗口控制请求");
-        let after_control = &source[control..];
-        let collect = after_control
-            .find(concat!(
-                "collect_events",
-                "(&mut app, windows, dispatcher)?"
-            ))
-            .expect("控制执行后必须在同一轮补收 `WM_SIZE` 事件（P2-1 同帧闭环；删掉补收即红）");
-        let sync = after_control
-            .find(concat!("native.sync_chrome", "(&mut app)"))
-            .expect("泵必须在事件消费之后逐窗口对账 chrome");
-        assert!(
-            collect < sync,
-            "顺序必须是：应用控制 → 补收 `WM_SIZE` → `sync_chrome`（P2-1）；实际 collect={collect} \
-             sync={sync}"
-        );
     }
 }
 

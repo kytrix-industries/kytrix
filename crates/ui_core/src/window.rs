@@ -2,7 +2,8 @@ mod a11y;
 pub(crate) mod canvas_text;
 mod focus;
 mod frame;
-mod frame_budget;
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+pub(crate) mod frame_clock;
 mod paint;
 pub(crate) mod record;
 pub mod resources;
@@ -21,7 +22,7 @@ use std::{
 use bytes::Bytes;
 use smol_str::SmolStr;
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 use self::resources::WindowResourceReport;
 use self::{
     canvas_text::ResolvedCanvasText,
@@ -30,7 +31,7 @@ use self::{
     surface::covering_surface,
 };
 #[cfg(feature = "test-support")]
-use crate::paint::instance::InstanceBuffer;
+use crate::paint::color::ColorResolver;
 #[cfg(any(target_os = "linux", test))]
 use crate::render::present_evidence::clamp_presented_at;
 #[cfg(feature = "test-support")]
@@ -44,18 +45,17 @@ use crate::{
     node::{id::NodeId, tree::NodeTree},
     paint::{
         atlas::{AtlasKind, MAX_GLYPH_PAGES, MAX_IMAGE_PAGES},
-        color::{Color, ColorResolver},
+        color::Color,
         pass::PaintReport,
         scene::ChunkStore,
     },
     popup::PopupStack,
-    render::{
-        backend::Renderer, compose::WindowComposer, compositor::Plan, damage::DamageAccumulator,
-        delta::SceneDelta, timer::FrameTimings,
-    },
+    render::{backend::Renderer, damage::DamageAccumulator, timer::FrameTimings},
 };
 
 pub(crate) const MAX_WINDOW_ID: u32 = crate::node::id::MAX_WINDOW_TAG;
+const MIN_REFRESH_HZ: f32 = 24.0;
+const MAX_REFRESH_HZ: f32 = 480.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WindowId(u32);
@@ -187,12 +187,6 @@ impl FrameIndex {
         self.0
     }
 
-    pub(crate) const fn at_least_one(value: u32) -> Self {
-        assert!(value >= 1, "FrameIndex 0 从未提交");
-        Self(value)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) const fn from_raw(value: u32) -> Self {
         debug_assert!(value >= 1, "FrameIndex 0 从未提交");
         Self(value)
@@ -277,39 +271,38 @@ pub struct Window {
     scroll_epoch: u64,
     canvas_text_pending_frames: u8,
     canvas_text_skip_frames: u8,
-    frame_budget: frame_budget::FrameBudget,
+    refresh_hz: Option<f32>,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+    frame_clock: frame_clock::FrameClock,
     input_frame_pending: bool,
+    frame_present_deadline: Option<std::time::Instant>,
+    last_present_deadline: Option<std::time::Instant>,
+    pump_index: u32,
+    pump_deadline: Option<std::time::Instant>,
     scheduler: FrameScheduler,
-    composer: Option<WindowComposer>,
-    pending_delta: Option<SceneDelta>,
-    pending_payload: Option<crate::render::compose::ComposedFrame>,
     pending_publish: Option<crate::window::frame::PublishDecision>,
+    pending_scene: Option<std::sync::Arc<crate::paint::scene::Scene>>,
+    published_scene: Option<std::sync::Arc<crate::paint::scene::Scene>>,
     motion: Option<std::sync::Arc<crate::render::motion::MotionTable>>,
-    motion_generation: u64,
     motion_scale: f32,
-    delta_builder: crate::render::delta::DeltaBuilder,
     scroll_slots: Vec<crate::render::delta::ScrollSlotPaint>,
     scroll_slot_nodes: Vec<crate::node::id::NodeId>,
-    scroll_handoffs: Vec<crate::render::motion::ScrollHandoff>,
     scroll_thumbs: Vec<(crate::node::id::NodeId, crate::node::id::NodeId)>,
-    scroll_slides_dirty: bool,
-    scroll_handoffs_stale: bool,
     resync: crate::render::frame::ResyncGate,
-    compositor_ticket: Option<crate::render::compositor_thread::CompositorTicket>,
+    #[cfg(any(test, feature = "test-support"))]
+    test_frame_sink: Option<std::sync::Arc<dyn crate::render::frame::FrameSink>>,
     damage: DamageAccumulator,
+    #[cfg(feature = "test-support")]
     resolver: ColorResolver,
     renderer: Option<Renderer>,
     resources: WindowResources,
     resource_worker: Option<resources::ResourceReceiver>,
     resource_error: Option<EngineError>,
     presentation: VecDeque<FramePresentation>,
-    glyph_array: Option<crate::render::AtlasArraySpec>,
-    glyph_layers_received: [bool; MAX_GLYPH_PAGES as usize],
-    color_glyph_array: Option<crate::render::AtlasArraySpec>,
-    color_glyph_layers_received: [bool; MAX_GLYPH_PAGES as usize],
-    image_page_received: Option<crate::render::AtlasArraySpec>,
-    image_layers_received: [bool; MAX_IMAGE_PAGES as usize],
+    gpu_atlas: crate::render::atlas::WindowAtlasPages,
     image_drawable_layers: u32,
+    #[cfg(test)]
+    atlas_upload_bytes: u64,
     #[cfg(test)]
     atlas_participating_override: Option<bool>,
     #[cfg(all(test, windows))]
@@ -321,6 +314,7 @@ pub struct Window {
     canvas_text: ahash::HashMap<NodeId, ResolvedCanvasText>,
     timings: FrameTimings,
     full_damage_pending: bool,
+    frame_requested: bool,
     #[cfg(feature = "perf-probe")]
     pending_resubmit_chunks: u32,
     #[cfg(feature = "test-support")]
@@ -383,39 +377,38 @@ impl Window {
             buffer_scale: 1,
             dpi_epoch: 0,
             scroll_epoch: 0,
-            frame_budget: frame_budget::FrameBudget::default(),
+            refresh_hz: None,
+            #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+            frame_clock: frame_clock::FrameClock::default(),
             input_frame_pending: false,
+            frame_present_deadline: None,
+            last_present_deadline: None,
+            pump_index: 0,
+            pump_deadline: None,
             scheduler: FrameScheduler::new(),
-            composer: Some(WindowComposer::new()),
-            pending_delta: None,
-            pending_payload: None,
             pending_publish: None,
+            pending_scene: None,
+            published_scene: None,
             motion: None,
-            motion_generation: 0,
             motion_scale: 1.0,
-            delta_builder: crate::render::delta::DeltaBuilder::new(),
             scroll_slots: Vec::new(),
             scroll_slot_nodes: Vec::new(),
-            scroll_handoffs: Vec::new(),
             scroll_thumbs: Vec::new(),
-            scroll_slides_dirty: false,
-            scroll_handoffs_stale: false,
             resync: crate::render::frame::ResyncGate::default(),
-            compositor_ticket: None,
+            #[cfg(any(test, feature = "test-support"))]
+            test_frame_sink: None,
             damage: DamageAccumulator::new(scale),
+            #[cfg(feature = "test-support")]
             resolver: ColorResolver,
             renderer: None,
             resources: WindowResources::new(initial_size, scale),
             resource_worker: None,
             resource_error: None,
             presentation: VecDeque::with_capacity(FRAME_PRESENTATION_HISTORY),
-            glyph_array: None,
-            glyph_layers_received: [false; MAX_GLYPH_PAGES as usize],
-            color_glyph_array: None,
-            color_glyph_layers_received: [false; MAX_GLYPH_PAGES as usize],
-            image_page_received: None,
-            image_layers_received: [false; MAX_IMAGE_PAGES as usize],
+            gpu_atlas: crate::render::atlas::WindowAtlasPages::default(),
             image_drawable_layers: u32::MAX,
+            #[cfg(test)]
+            atlas_upload_bytes: 0,
             #[cfg(test)]
             atlas_participating_override: None,
             #[cfg(all(test, windows))]
@@ -429,6 +422,7 @@ impl Window {
             canvas_text_skip_frames: 0,
             timings: FrameTimings::new(),
             full_damage_pending: false,
+            frame_requested: false,
             #[cfg(feature = "perf-probe")]
             pending_resubmit_chunks: 0,
             #[cfg(feature = "test-support")]
@@ -602,10 +596,8 @@ impl Window {
 
     #[must_use]
     pub(crate) fn press_style_target(&self) -> Option<crate::node::id::NodeId> {
-        self.pointer
-            .press
-            .filter(|press| press.button.is_primary())
-            .and_then(|press| press.node)
+        let press = self.pointer.press.as_ref()?;
+        press.button.is_primary().then_some(press.node).flatten()
     }
 
     #[must_use]
@@ -624,6 +616,13 @@ impl Window {
     #[must_use]
     pub(crate) fn a11y_focus_pending(&self) -> bool {
         a11y::a11y_focus_pending(self)
+    }
+    #[must_use]
+    pub(crate) fn a11y_urgent_pending(&self) -> bool {
+        a11y::a11y_urgent_pending(self)
+    }
+    pub(crate) fn a11y_note_urgent(&mut self) {
+        a11y::a11y_note_urgent(self);
     }
     #[must_use]
     pub(crate) fn a11y_consumer_epoch(&self) -> crate::a11y::adapter::A11yConsumerEpoch {
@@ -659,19 +658,6 @@ impl Window {
     pub(crate) fn a11y_force_full(&mut self) {
         a11y::a11y_force_full(self);
     }
-    pub(crate) fn a11y_note_binding(&mut self, node: crate::node::id::NodeId) -> bool {
-        a11y::a11y_note_binding(self, node)
-    }
-    #[must_use]
-    pub(crate) fn a11y_binding_work(&self) -> bool {
-        a11y::a11y_binding_work(self)
-    }
-    pub(crate) fn a11y_take_bindings(&mut self) -> Vec<crate::node::id::NodeId> {
-        a11y::a11y_take_bindings(self)
-    }
-    pub(crate) fn a11y_recycle_bindings(&mut self, buffer: Vec<crate::node::id::NodeId>) {
-        a11y::a11y_recycle_bindings(self, buffer)
-    }
     #[must_use]
     pub(crate) fn a11y_only_frame(&self) -> bool {
         a11y::a11y_only_frame(self)
@@ -695,17 +681,12 @@ impl Window {
     }
 
     pub(crate) fn set_frame_refresh_hz(&mut self, hz: f32) {
-        self.frame_budget.set_refresh_hz(hz);
+        self.refresh_hz =
+            (hz.is_finite() && (MIN_REFRESH_HZ..=MAX_REFRESH_HZ).contains(&hz)).then_some(hz);
     }
     #[must_use]
     pub(crate) fn frame_refresh_hz(&self) -> Option<f32> {
-        self.frame_budget.refresh_hz()
-    }
-    pub(crate) fn frame_budget_admits(&self, now: std::time::Instant, forced: bool) -> bool {
-        self.frame_budget.admits(now, forced)
-    }
-    pub(crate) fn frame_budget_admits_input(&self, now: std::time::Instant) -> bool {
-        self.frame_budget.admits_input(now)
+        self.refresh_hz
     }
     pub(crate) fn note_input_frame_pending(&mut self) {
         self.input_frame_pending = true;
@@ -713,31 +694,41 @@ impl Window {
     pub(crate) fn take_input_frame_pending(&mut self) -> bool {
         core::mem::take(&mut self.input_frame_pending)
     }
-    pub(crate) fn note_frame_start(&mut self, now: std::time::Instant) {
-        self.frame_budget.note_start(now);
+    #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+    pub(crate) fn frame_clock(&self) -> &frame_clock::FrameClock {
+        &self.frame_clock
     }
-    pub(crate) fn note_frame_budget_deferred(&mut self) -> bool {
-        self.frame_budget.note_deferred()
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn sync_begin_frame_clock(
+        &self,
+        minimized: bool,
+        animating: bool,
+        wants_frame: bool,
+        refresh_hz: Option<f32>,
+    ) {
+        if let Some(hz) = refresh_hz
+            && let Some(renderer) = self.renderer.as_ref()
+        {
+            renderer.note_refresh_hz(hz);
+        }
+        if minimized {
+            if self.frame_clock.pause() {
+                self.wake_renderer();
+            }
+            return;
+        }
+        let resumed = self.frame_clock.resume();
+        let animating_changed = self.frame_clock.set_animating(animating);
+        let requested = wants_frame && self.frame_clock.request_frame();
+        if resumed || requested || (animating_changed && animating) {
+            self.wake_renderer();
+        }
     }
-    #[must_use]
-    pub(crate) fn frame_budget_deferred(&self) -> bool {
-        self.frame_budget.is_deferred()
-    }
-    pub(crate) fn clear_frame_budget_deferred(&mut self) {
-        self.frame_budget.clear_deferred();
-    }
-    #[cfg(target_os = "linux")]
-    #[must_use]
-    pub(crate) fn frame_budget_deadline(&self) -> Option<std::time::Instant> {
-        self.frame_budget.deadline()
-    }
-    #[must_use]
-    pub(crate) fn frame_budget_deferrals(&self) -> u64 {
-        self.frame_budget.deferrals()
-    }
-    #[cfg(all(test, feature = "test-support"))]
-    pub(crate) fn set_frame_budget_test_interval(&mut self, interval: std::time::Duration) {
-        self.frame_budget.set_test_interval(Some(interval));
+    #[cfg(any(windows, target_os = "macos"))]
+    fn wake_renderer(&self) {
+        if let Some(renderer) = self.renderer.as_ref() {
+            renderer.wake();
+        }
     }
     pub(crate) fn begin_frame(&mut self) -> Option<FrameTicket> {
         frame::begin_frame(self)
@@ -759,9 +750,9 @@ impl Window {
         &mut self,
         renderer: &mut Renderer,
         index: FrameIndex,
-        plan: Plan,
+        sink: Option<std::sync::Arc<dyn crate::render::frame::FrameSink>>,
     ) -> Option<crate::render::RenderStats> {
-        frame::submit_gpu(self, renderer, index, plan)
+        frame::submit_gpu(self, renderer, index, sink)
     }
     pub(crate) fn abort_frame(&mut self, ticket: FrameTicket) {
         frame::abort_frame(self, ticket)
@@ -854,14 +845,41 @@ impl Window {
     fn needs_node_repaint(&self) -> bool {
         paint::needs_node_repaint(self)
     }
-    #[cfg(feature = "test-support")]
-    pub fn detach_composer(&mut self) {
-        self.composer = None;
-        self.pending_payload = None;
+
+    #[must_use]
+    pub(crate) fn frame_sink(&self) -> Option<std::sync::Arc<dyn crate::render::frame::FrameSink>> {
+        if let Some(sink) = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.frame_sink())
+        {
+            return Some(sink);
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.test_frame_sink.clone()
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            None
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn frames_via_sink(&self) -> bool {
+        self.frame_sink().is_some()
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn attach_frame_sink(
+        &mut self,
+        sink: std::sync::Arc<dyn crate::render::frame::FrameSink>,
+    ) {
+        self.test_frame_sink = Some(sink);
     }
 
     pub(crate) fn set_motion(&mut self, table: std::sync::Arc<crate::render::motion::MotionTable>) {
-        self.motion_generation = table.generation();
         self.motion_scale = self.scale().factor();
         self.motion = Some(table);
     }
@@ -871,121 +889,43 @@ impl Window {
         self.motion_scale != self.scale().factor()
     }
 
-    #[must_use]
-    pub(crate) fn motion_generation(&self) -> u64 {
-        self.motion_generation
-    }
-
     pub(crate) fn take_motion(
         &mut self,
     ) -> Option<std::sync::Arc<crate::render::motion::MotionTable>> {
         self.motion.take()
     }
 
-    #[must_use]
-    pub(crate) fn compositor_owns_frames(&self) -> bool {
-        self.compositor_ticket.is_some()
+    pub(crate) fn set_frame_present_deadline(&mut self, deadline: std::time::Instant) {
+        self.last_present_deadline = Some(deadline);
+        self.frame_present_deadline = Some(deadline);
     }
 
-    #[cfg(all(test, windows))]
-    pub(crate) fn attach_compositor_sink(
-        &mut self,
-        sink: std::sync::Arc<dyn crate::render::frame::FrameSink>,
-    ) {
-        if self.compositor_ticket.is_some() {
-            return;
-        }
-        self.compositor_ticket = Some(crate::render::compositor_thread::CompositorTicket::new(
-            self.id,
-        ));
-        crate::render::compositor_thread::compositor().register(self.id, sink);
-        self.composer = None;
-        self.pending_payload = None;
+    pub(crate) fn take_frame_present_deadline(&mut self) -> Option<std::time::Instant> {
+        self.frame_present_deadline.take()
     }
 
-    #[cfg(feature = "test-support")]
-    #[must_use]
-    pub(crate) fn instance_buffer(&self) -> Option<&InstanceBuffer> {
-        paint::instance_buffer(self)
+    pub(crate) fn pump_scene_frame(&mut self, now: std::time::Instant) {
+        frame::pump_scene_frame(self, now);
     }
+
     #[must_use]
     pub fn scene(&self) -> &ChunkStore {
         paint::scene(self)
     }
-    #[cfg(all(windows, test, feature = "test-support"))]
     #[must_use]
-    pub(crate) fn pending_delta(&self) -> Option<&crate::render::delta::SceneDelta> {
-        self.pending_delta.as_ref()
-    }
-    #[cfg(all(windows, test, feature = "test-support"))]
-    #[must_use]
-    pub(crate) fn has_pending_payload(&self) -> bool {
-        self.pending_payload.is_some()
-    }
-    #[cfg(test)]
-    pub(crate) fn encoded_geometry(&self) -> &[crate::paint::instance::GeometryDrawGpu] {
-        paint::encoded_geometry(self)
-    }
     #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn pending_scene(&self) -> Option<&std::sync::Arc<crate::paint::scene::Scene>> {
+        self.pending_scene.as_ref()
+    }
+
+    pub(crate) fn published_scene(&self) -> Option<&std::sync::Arc<crate::paint::scene::Scene>> {
+        self.published_scene.as_ref()
+    }
+
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn scroll_slots(&self) -> &[crate::render::delta::ScrollSlotPaint] {
         &self.scroll_slots
-    }
-    #[must_use]
-    pub(crate) fn scroll_slot_nodes(&self) -> &[crate::node::id::NodeId] {
-        &self.scroll_slot_nodes
-    }
-    #[must_use]
-    pub(crate) fn scroll_handoffs(&self) -> &[crate::render::motion::ScrollHandoff] {
-        &self.scroll_handoffs
-    }
-    #[must_use]
-    pub(crate) fn scroll_handoff(&self, node: crate::node::id::NodeId) -> bool {
-        self.scroll_handoffs
-            .iter()
-            .any(|handoff| handoff.node == node)
-    }
-    #[must_use]
-    pub(crate) fn scroll_slot_has_nested(&self, slot: u32) -> bool {
-        let Some(container) = slot
-            .checked_sub(1)
-            .and_then(|index| self.scroll_slot_nodes.get(index as usize))
-            .copied()
-        else {
-            return false;
-        };
-        self.scroll_slot_nodes
-            .iter()
-            .copied()
-            .any(|other| other != container && self.tree.is_ancestor(container, other))
-    }
-    pub(crate) fn replace_scroll_handoff(&mut self, handoff: crate::render::motion::ScrollHandoff) {
-        match self
-            .scroll_handoffs
-            .iter_mut()
-            .find(|active| active.slide.slot == handoff.slide.slot)
-        {
-            Some(active) => *active = handoff,
-            None => self.scroll_handoffs.push(handoff),
-        }
-    }
-    pub(crate) fn remove_scroll_handoff(&mut self, node: crate::node::id::NodeId) -> bool {
-        let before = self.scroll_handoffs.len();
-        self.scroll_handoffs.retain(|handoff| handoff.node != node);
-        self.scroll_handoffs.len() != before
-    }
-    pub(crate) fn note_scroll_slides(&mut self) {
-        self.scroll_slides_dirty = true;
-    }
-    #[must_use]
-    pub(crate) fn scroll_slides_dirty(&self) -> bool {
-        self.scroll_slides_dirty
-    }
-    pub(crate) fn clear_scroll_slides_dirty(&mut self) {
-        self.scroll_slides_dirty = false;
-    }
-    pub(crate) fn note_scroll_handoffs_stale(&mut self) {
-        self.scroll_handoffs_stale = true;
     }
     pub(crate) fn set_scroll_thumb(
         &mut self,
@@ -1006,14 +946,22 @@ impl Window {
             self.scroll_thumbs.push((container, thumb));
         }
     }
-    pub(crate) fn take_scroll_handoffs_stale(&mut self) -> bool {
-        std::mem::take(&mut self.scroll_handoffs_stale)
-    }
     pub(crate) fn request_damage(&mut self, rect: LogicalRect) {
         paint::request_damage(self, rect)
     }
-    pub(crate) fn request_repaint(&mut self) {
-        paint::request_repaint(self)
+    pub(crate) fn request_full_repaint(&mut self) {
+        paint::request_full_repaint(self)
+    }
+    pub(crate) fn note_frame_request(&mut self) {
+        self.frame_requested = true;
+    }
+    pub(crate) fn take_frame_request(&mut self) -> bool {
+        std::mem::take(&mut self.frame_requested)
+    }
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn frame_requested(&self) -> bool {
+        self.frame_requested
     }
 
     #[cfg(target_os = "windows")]
@@ -1056,21 +1004,28 @@ impl Window {
     pub(crate) fn has_renderer(&self) -> bool {
         surface::has_renderer(self)
     }
+    #[cfg(test)]
     pub(crate) fn glyph_layer_received(&self, layer: u16) -> bool {
         surface::glyph_layer_received(self, AtlasKind::Glyph, layer)
     }
-    pub(crate) fn color_glyph_layer_received(&self, layer: u16) -> bool {
-        surface::glyph_layer_received(self, AtlasKind::ColorGlyph, layer)
+    pub(crate) fn glyph_layer_needs_upload(
+        &self,
+        kind: AtlasKind,
+        layer: u16,
+        content: u64,
+    ) -> bool {
+        surface::glyph_layer_needs_upload(self, kind, layer, content)
     }
-    pub(crate) fn mark_glyph_layer_received(&mut self, kind: AtlasKind, layer: u16) {
-        surface::mark_glyph_layer_received(self, kind, layer)
+
+    pub(crate) fn mark_glyph_layer_content(&mut self, kind: AtlasKind, layer: u16, content: u64) {
+        surface::mark_glyph_layer_content(self, kind, layer, content)
     }
     #[cfg(test)]
     pub(crate) fn image_page_received(&self) -> bool {
         surface::image_page_received(self)
     }
     pub(crate) fn image_array_spec(&self) -> Option<crate::render::AtlasArraySpec> {
-        self.image_page_received
+        surface::image_array_spec(self)
     }
     pub(crate) fn image_layer_received(&self, layer: u16) -> bool {
         surface::image_layer_received(self, layer)
@@ -1079,6 +1034,22 @@ impl Window {
     pub(crate) fn image_drawable_layers(&self) -> u32 {
         self.image_drawable_layers
     }
+    #[cfg(test)]
+    pub(crate) fn add_atlas_upload_bytes(&mut self, bytes: u64) {
+        self.atlas_upload_bytes = self.atlas_upload_bytes.saturating_add(bytes);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn atlas_upload_bytes(&self) -> u64 {
+        self.atlas_upload_bytes
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn note_reset_epoch_for_test(&mut self, epoch: u64) -> bool {
+        frame::note_reset_epoch(self, epoch)
+    }
+
     pub(crate) fn set_image_drawable_layers(&mut self, layers: u32) {
         self.image_drawable_layers = layers;
     }
@@ -1119,6 +1090,9 @@ impl Window {
     }
     pub(crate) fn mark_atlas_page_stale(&mut self, kind: AtlasKind) {
         surface::mark_atlas_page_stale(self, kind)
+    }
+    pub(crate) fn reset_atlas_accounting(&mut self) {
+        surface::reset_atlas_accounting(self);
     }
     pub(crate) fn atlas_rects(&self, kind: AtlasKind, layer: u16) -> &crate::render::DirtyRects {
         surface::atlas_rects(self, kind, layer)
@@ -1195,10 +1169,6 @@ impl Window {
     pub(crate) fn take_renderer(&mut self) -> Option<Renderer> {
         surface::take_renderer(self)
     }
-    #[cfg(target_os = "macos")]
-    pub(crate) fn has_compositor_ticket(&self) -> bool {
-        surface::has_compositor_ticket(self)
-    }
     pub(crate) fn poll_renderer(&mut self) -> Result<(), EngineError> {
         surface::poll_renderer(self)
     }
@@ -1223,7 +1193,7 @@ impl Window {
     pub fn offscreen_gpu_adapter_warp(&self) -> Option<bool> {
         self.renderer.as_ref()?.offscreen_adapter_warp()
     }
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn request_offscreen_resources(
         &mut self,
         backend: resources::OffscreenBackend,
@@ -1233,12 +1203,12 @@ impl Window {
     pub(crate) fn poll_window_resources(&mut self) -> bool {
         resources::poll(self)
     }
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn window_resources(&self) -> WindowResourceReport {
         resources::submit_state(self)
     }
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn layer_pool_report(&self) -> Option<crate::window::resources::LayerPoolReport> {
         resources::window_layer_pool_report(self)
@@ -1253,6 +1223,13 @@ impl Window {
     pub(crate) fn renderer_ready(&self) -> bool {
         self.renderer.as_ref().is_none_or(Renderer::resources_ready)
     }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn renderer_gpu_memory_breakdown(
+        &self,
+    ) -> Option<crate::window::resources::GpuMemoryBreakdown> {
+        self.renderer.as_ref().map(Renderer::gpu_memory_breakdown)
+    }
     pub(crate) fn wants_frame(&self) -> bool {
         if self.resource_error.is_some() {
             return true;
@@ -1262,13 +1239,6 @@ impl Window {
     #[must_use]
     pub(crate) fn input_frame_pending(&self) -> bool {
         self.input_frame_pending
-    }
-    #[must_use]
-    pub(crate) fn frame_budget_next(&self) -> Option<Instant> {
-        self.frame_budget.next_allowed()
-    }
-    pub(crate) fn note_window_schedule_deferral(&mut self) {
-        self.note_frame_budget_deferred();
     }
     pub(crate) fn attach_renderer(&mut self, renderer: Renderer, worker_thread: bool) {
         surface::attach_renderer(self, renderer, worker_thread)
@@ -1290,12 +1260,12 @@ impl Window {
         surface::frame_rect(self)
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn device_pixel_ratio(&self) -> DevicePixelRatio {
         self.scale
     }
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_device_pixel_ratio(&mut self, dpr: DevicePixelRatio) {
         scale::set_scale(self, dpr)
     }
@@ -1478,10 +1448,6 @@ impl Window {
         record::record_idle(self)
     }
     #[cfg(feature = "test-support")]
-    pub(crate) fn record_budget_deferred(&mut self) {
-        record::record_budget_deferred(self)
-    }
-    #[cfg(feature = "test-support")]
     pub(crate) fn attach_a11y(&mut self, snapshot: crate::a11y::A11yTreeSnapshot) {
         record::attach_a11y(self, snapshot)
     }
@@ -1501,9 +1467,6 @@ impl Window {
         record::set_popup_frame_work(self, tick)
     }
     #[cfg(feature = "test-support")]
-    pub(crate) fn set_popup_settle_rounds(&mut self, rounds: usize) {
-        record::set_popup_settle_rounds(self, rounds)
-    }
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn frame_stats(&self) -> Option<&FrameStats> {

@@ -610,7 +610,7 @@ mod tests {
             .trim_end_matches(":interactive")
             .to_owned();
         let action = ui_core::event::Action::Custom(smol_str::format_smolstr!("{key}.click"));
-        assert!(!harness.app_mut().has_action_handler(&action));
+        assert!(!harness.app_mut().node_handler_registered(&action));
         assert_eq!(retries.get(), 0);
     }
 

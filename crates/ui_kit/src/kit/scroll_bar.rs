@@ -195,10 +195,14 @@ impl ScrollBar {
                 .bottom(inset)
                 .height(thickness),
         };
+        let track_handler = self.clone();
         let track = NodeBuilder::boxed()
             .id(format_smolstr!("{}:track", inner.key))
             .style(track_style.build())
             .on_click(inner.track_action.clone())
+            .on_action_handler(inner.track_action.clone(), move |ctx| {
+                track_handler.on_track_click(ctx);
+            })
             .build(tree, parent)?;
         let initial = match inner.axis {
             ScrollbarAxis::Vertical => LogicalRect::new(
@@ -218,6 +222,7 @@ impl ScrollBar {
         let observed = Rc::clone(inner);
         let scrollable = inner.scrollable;
         let fade = inner.fade;
+        let drag_handler = self.clone();
         let thumb = NodeBuilder::boxed()
             .id(format_smolstr!("{}:thumb", inner.key))
             .layout_override(initial)
@@ -227,7 +232,11 @@ impl ScrollBar {
                     .build(),
             )
             .on_click(inner.thumb_action.clone())
+            .on_action_handler(inner.thumb_action.clone(), move |_ctx| {})
             .on_drag(inner.drag_action.clone())
+            .on_action_handler(inner.drag_action.clone(), move |ctx| {
+                drag_handler.on_thumb_drag(ctx);
+            })
             .bind_style(move |cx| {
                 let active = cx.hover_contains(track);
                 if observed.observed_hover.replace(active) != active {
@@ -278,32 +287,31 @@ impl ScrollBar {
             geometry.window = Some(window);
             geometry.handle = Some(handle);
         }
-        let track = self.clone();
-        app.on_action(self.inner.track_action.clone(), move |ctx| {
-            track.on_track_click(ctx);
-        });
-        app.on_action(self.inner.thumb_action.clone(), move |_ctx| {});
-        let drag = self.clone();
-        app.on_action(self.inner.drag_action.clone(), move |ctx| {
-            drag.on_thumb_drag(ctx);
-        });
         Ok(())
     }
 
     pub fn release(&self, app: &mut App) -> usize {
-        let (window, track, handle) = {
+        let (window, track, thumb, handle) = {
             let geometry = self.inner.geometry.borrow();
-            (geometry.window, geometry.track, geometry.handle)
+            (
+                geometry.window,
+                geometry.track,
+                geometry.thumb,
+                geometry.handle,
+            )
         };
+        let window = window.or_else(|| track.and_then(NodeId::window));
         if let (Some(window), Some(track)) = (window, track) {
             detach_proxy(app, window, track);
+            let _ = app.clear_action_handler(window, track, &self.inner.track_action);
+        }
+        if let (Some(window), Some(thumb)) = (window, thumb) {
+            let _ = app.clear_action_handler(window, thumb, &self.inner.thumb_action);
+            let _ = app.clear_action_handler(window, thumb, &self.inner.drag_action);
         }
         if let (Some(window), Some(handle)) = (window, handle) {
             let _ = app.set_scroll_thumb(window, handle.node(), None);
         }
-        app.off_action(&self.inner.track_action);
-        app.off_action(&self.inner.thumb_action);
-        app.off_action(&self.inner.drag_action);
         app.release_scope(self.inner.scope)
     }
 
@@ -828,13 +836,13 @@ mod ui_tests {
 
     use ui_core::{
         error::EngineError,
-        event::{Action, InputEvent, Modifiers, PointerButton},
+        event::{Action, ActionSource, InputEvent, Modifiers, PointerButton},
         focus::behavior::FocusBehavior,
         interaction::{ScrollAxes, ScrollConfig, ScrollHandle},
         math::{LogicalPoint, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId},
         paint::{style::StylePatch, style_builder::StyleBuilder},
-        test_support::app::TestApp,
+        test_support::{app::TestApp, diagnostics::dependency_dump},
     };
 
     use super::{ScrollBar, ScrollbarAxis, ScrollbarMode, ScrollbarOptions};
@@ -1108,15 +1116,18 @@ mod ui_tests {
         let _ = harness.app.drain().expect("frame");
         let _ = harness.bar.sync(harness.app.app_mut()).expect("sync");
         let window = harness.app.window_id();
+        let edges_before = dependency_dump(harness.app.app()).edges;
         let removed = harness
             .app
             .app_mut()
-            .window_mut(window)
-            .expect("window")
-            .tree_mut()
-            .remove(harness.container)
+            .remove_node(window, harness.container)
             .expect("remove container");
-        assert!(!removed.is_empty());
+        assert!(removed.removed_nodes > 0);
+        let edges_after = dependency_dump(harness.app.app()).edges;
+        assert!(
+            edges_after < edges_before,
+            "子树依赖边必须由 remove 内部消化（{edges_before} -> {edges_after}）"
+        );
         let released = harness.bar.release(harness.app.app_mut());
         assert!(
             released >= 3,
@@ -1268,7 +1279,7 @@ mod ui_tests {
         ];
         for action in &actions {
             assert!(
-                harness.app.app().has_action_handler(action),
+                harness.app.app().node_handler_registered(action),
                 "attach 必须注册轨道 / 滑块 / 拖拽 handler"
             );
         }
@@ -1297,10 +1308,28 @@ mod ui_tests {
         );
 
         assert!(harness.bar.release(harness.app.app_mut()) > 0);
+        let window = harness.app.window_id();
+        let (track_node, thumb_node) = harness.bar.nodes();
+        let track_node = track_node.expect("track node");
+        let thumb_node = thumb_node.expect("thumb node");
+        assert!(
+            harness.app.probe().bounds(track_node).is_some()
+                && harness.app.probe().bounds(thumb_node).is_some(),
+            "release 不得删除滚动条节点"
+        );
         for action in &actions {
             assert!(
-                !harness.app.app().has_action_handler(action),
-                "release 必须摘掉滚动条 handler"
+                !harness.app.app().node_handler_registered(action),
+                "release 后节点仍存活时滚动条 handler 必须已摘除"
+            );
+            assert!(
+                !harness.app.app_mut().dispatch_action(
+                    window,
+                    track_node,
+                    action.clone(),
+                    ActionSource::Programmatic,
+                ),
+                "release 后派发 {action:?} 不得再命中滚动条 handler"
             );
         }
 

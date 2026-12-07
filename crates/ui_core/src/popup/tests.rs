@@ -9,8 +9,8 @@ use crate::{
         tree::{HitFocusSkip, NodeTree},
     },
     popup::{
-        Anchor, DismissPolicy, FocusPolicy, MAX_POPUP_DEPTH, MAX_POPUP_ENTRIES, PlacementSpec,
-        PopupA11y, PopupAnimation, PopupDirty, PopupEntry, PopupError, PopupId, PopupStack,
+        Anchor, FocusPolicy, MAX_POPUP_DEPTH, MAX_POPUP_ENTRIES, PlacementSpec, PopupA11y,
+        PopupAnimation, PopupClose, PopupDirty, PopupEntry, PopupError, PopupId, PopupStack,
         PopupState, PopupTier,
     },
     window::WindowId,
@@ -18,13 +18,18 @@ use crate::{
 #[cfg(feature = "test-support")]
 use crate::{
     app::App,
-    event::Action,
+    event::{Action, InputEvent, KeyCode, Modifiers, PointerButton},
+    focus::behavior::FocusBehavior,
     math::LogicalSize,
     paint::color::Color,
     paint::style::{Clip, PaintSpec},
     paint::style_builder::StyleBuilder,
-    popup::{DismissOutcome, DismissReason, InitialFocus, PopupSpec, RestoreFocus, ScrimSpec},
+    popup::{
+        DismissOutcome, DismissReason, InitialFocus, PlacementInput, PopupSpec, RestoreFocus,
+        ScrimSpec, Side,
+    },
     test_support::app::TestApp,
+    window::WindowOptions,
 };
 
 fn test_window() -> WindowId {
@@ -68,7 +73,7 @@ fn push_popup(
             state: PopupState::Open,
             anchor: test_anchor(),
             placement: PlacementSpec::default(),
-            dismiss: DismissPolicy::default(),
+            close: PopupClose::Auto,
             focus: FocusPolicy::None,
             opener: None,
             pointer_transparent: false,
@@ -248,7 +253,7 @@ fn the_stack_limit_is_enforced() {
         state: PopupState::Open,
         anchor: test_anchor(),
         placement: PlacementSpec::default(),
-        dismiss: DismissPolicy::default(),
+        close: PopupClose::Auto,
         focus: FocusPolicy::None,
         opener: None,
         pointer_transparent: false,
@@ -309,7 +314,7 @@ fn sync_rects_reads_the_layout_and_hit_rects() {
             state: PopupState::Open,
             anchor: test_anchor(),
             placement: PlacementSpec::default(),
-            dismiss: DismissPolicy::default(),
+            close: PopupClose::Auto,
             focus: FocusPolicy::None,
             opener: None,
             pointer_transparent: false,
@@ -536,7 +541,7 @@ fn popup_content_auto_sizes_to_its_children() {
     assert_eq!(
         rect.hit.origin,
         LogicalPoint::new(px(10.0), px(34.0)),
-        "settle 必须按锚点 + gap 放置"
+        "定位必须按锚点 + gap 放置"
     );
     assert_eq!(rect.hit.size, LogicalSize::new(px(120.0), px(80.0)));
     assert_eq!(rect.a11y, rect.hit);
@@ -1113,6 +1118,47 @@ fn opening_a_new_auto_root_closes_the_previous_auto_chain() {
 
 #[cfg(feature = "test-support")]
 #[test]
+fn a_modal_child_keeps_its_parent_chain_open_but_still_replaces_a_hint() {
+    let mut app = TestApp::new();
+    let panel = open_popup(&mut app, PopupTier::Auto, None, (100.0, 40.0));
+    let hint = open_popup(&mut app, PopupTier::Hint, None, (40.0, 20.0));
+    let alert = open_popup(&mut app, PopupTier::Modal, Some(panel), (80.0, 30.0));
+    let window = app.window_id();
+
+    let snapshot = app.app().popup_stack(window).expect("snapshot");
+    let ids: Vec<PopupId> = snapshot.entries.iter().map(|entry| entry.id).collect();
+    assert_eq!(ids, vec![panel, alert], "Modal 子弹层不得替换它的父链祖先");
+    assert!(
+        ids.iter().all(|id| *id != hint),
+        "父链之外的 Hint 仍按规则关闭"
+    );
+    assert_eq!(
+        snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.id == alert)
+            .expect("alert")
+            .parent,
+        Some(panel)
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_modal_without_a_parent_still_replaces_the_auto_root() {
+    let mut app = TestApp::new();
+    let auto = open_popup(&mut app, PopupTier::Auto, None, (100.0, 40.0));
+    let modal = open_popup(&mut app, PopupTier::Modal, None, (60.0, 30.0));
+    let window = app.window_id();
+
+    let snapshot = app.app().popup_stack(window).expect("snapshot");
+    let ids: Vec<PopupId> = snapshot.entries.iter().map(|entry| entry.id).collect();
+    assert_eq!(ids, vec![modal], "无父链的 Modal 仍替换 Auto 根");
+    assert!(ids.iter().all(|id| *id != auto));
+}
+
+#[cfg(feature = "test-support")]
+#[test]
 fn hint_popups_do_not_replace_auto_roots() {
     let mut app = TestApp::new();
     let auto = open_popup(&mut app, PopupTier::Auto, None, (100.0, 40.0));
@@ -1650,7 +1696,11 @@ fn a_panel_shadow_is_painted_outside_the_popup_content_bounds() {
             _ => None,
         })
         .expect("面板 shadow 图元必须存在");
-    assert_eq!(shadow.rect, rect(8.0, 32.0, 124.0, 84.0));
+    assert_eq!(
+        shadow.rect,
+        rect(8.0, 32.0, 124.0, 84.0),
+        "定位后的 chunk 图元必须在窗口坐标"
+    );
     assert_eq!(shadow.blur, px(24.0));
     assert_eq!(shadow.offset, LogicalPoint::new(px(0.0), px(6.0)));
     let tree = app.app().window(window).expect("window").tree();
@@ -1665,5 +1715,794 @@ fn a_panel_shadow_is_painted_outside_the_popup_content_bounds() {
     assert!(
         !clipped_by_content,
         "popup 内容根不得出现在祖先 clip 链里（E-03）"
+    );
+}
+
+#[cfg(feature = "test-support")]
+fn open_policy_popup(
+    app: &mut TestApp,
+    tier: PopupTier,
+    close: PopupClose,
+    focus: FocusPolicy,
+    opener: Option<NodeId>,
+    size: (f32, f32),
+) -> PopupId {
+    let window = app.window_id();
+    let mut spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
+    spec.tier = tier;
+    spec.close = close;
+    spec.focus = focus;
+    spec.opener = opener;
+    spec.animation = PopupAnimation::None;
+    app.app_mut()
+        .open_popup(
+            window,
+            spec,
+            |app, window, node| {
+                NodeBuilder::boxed()
+                    .style(StyleBuilder::new().size(px(size.0), px(size.1)).build())
+                    .paint(PaintSpec {
+                        background: Color::WHITE,
+                        ..PaintSpec::default()
+                    })
+                    .focus(FocusBehavior::Tab)
+                    .build(app.window_mut(window).expect("window").tree_mut(), node)?;
+                Ok(())
+            },
+            None,
+        )
+        .expect("open popup")
+}
+
+#[cfg(feature = "test-support")]
+fn press_outside(app: &mut TestApp, position: LogicalPoint) {
+    app.inject(InputEvent::pointer_down(
+        position,
+        PointerButton::Primary,
+        Modifiers::empty(),
+    ));
+    app.inject(InputEvent::pointer_up(
+        position,
+        PointerButton::Primary,
+        Modifiers::empty(),
+    ));
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn auto_popups_close_on_an_outside_press() {
+    let mut app = TestApp::new();
+    let id = open_policy_popup(
+        &mut app,
+        PopupTier::Auto,
+        PopupClose::Auto,
+        FocusPolicy::None,
+        None,
+        (120.0, 80.0),
+    );
+    app.drain().expect("open frame");
+
+    press_outside(&mut app, LogicalPoint::new(px(350.0), px(260.0)));
+    app.drain().expect("close frame");
+
+    assert!(
+        app.app().popup_rect(id).is_none(),
+        "Auto 弹层必须在外部主键按下时关闭"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn manual_popups_ignore_an_outside_press_but_close_on_escape() {
+    let mut app = TestApp::new();
+    let id = open_policy_popup(
+        &mut app,
+        PopupTier::Auto,
+        PopupClose::Manual,
+        FocusPolicy::None,
+        None,
+        (120.0, 80.0),
+    );
+    app.drain().expect("open frame");
+
+    press_outside(&mut app, LogicalPoint::new(px(350.0), px(260.0)));
+    app.drain().expect("outside frame");
+    assert!(
+        app.app().popup_rect(id).is_some(),
+        "Manual 弹层不得被外部按下关闭"
+    );
+
+    app.inject(InputEvent::key_down(KeyCode::Escape, Modifiers::empty()));
+    app.drain().expect("escape frame");
+    assert!(
+        app.app().popup_rect(id).is_none(),
+        "Manual 弹层必须被 Escape 显式关闭"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn modal_popups_ignore_an_outside_press_and_close_only_explicitly() {
+    let mut app = TestApp::new();
+    let id = open_policy_popup(
+        &mut app,
+        PopupTier::Modal,
+        PopupClose::Modal { dismissible: true },
+        FocusPolicy::None,
+        None,
+        (120.0, 80.0),
+    );
+    app.drain().expect("open frame");
+
+    press_outside(&mut app, LogicalPoint::new(px(350.0), px(260.0)));
+    app.drain().expect("outside frame");
+    assert!(
+        app.app().popup_rect(id).is_some(),
+        "Modal 弹层不得走 outside 关闭"
+    );
+
+    app.app_mut().close_popup(id).expect("programmatic close");
+    assert!(
+        app.app().popup_rect(id).is_none(),
+        "程序关闭必须对 Modal 生效"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn closing_an_auto_popup_restores_focus_to_its_opener() {
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    let root = window_root(&app);
+    let opener = NodeBuilder::boxed()
+        .on_click(Action::custom("open"))
+        .focus(FocusBehavior::Tab)
+        .build(
+            app.app_mut().window_mut(window).expect("window").tree_mut(),
+            root,
+        )
+        .expect("opener");
+    app.drain().expect("initial frame");
+    assert!(app.app_mut().set_focus(window, Some(opener)));
+
+    let id = open_policy_popup(
+        &mut app,
+        PopupTier::Auto,
+        PopupClose::Auto,
+        FocusPolicy::Take {
+            restore: RestoreFocus::Opener,
+        },
+        Some(opener),
+        (120.0, 80.0),
+    );
+    app.drain().expect("open frame");
+    assert_ne!(
+        app.app().focus(window).node,
+        Some(opener),
+        "打开弹层后焦点必须进入浮层"
+    );
+
+    press_outside(&mut app, LogicalPoint::new(px(350.0), px(260.0)));
+    app.drain().expect("close frame");
+
+    assert!(app.app().popup_rect(id).is_none());
+    assert_eq!(
+        app.app().focus(window).node,
+        Some(opener),
+        "关闭后焦点必须回到触发节点"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_single_placement_pass_matches_the_solver_prediction() {
+    let mut app = TestApp::new();
+    let id = open_policy_popup(
+        &mut app,
+        PopupTier::Auto,
+        PopupClose::Auto,
+        FocusPolicy::None,
+        None,
+        (120.0, 80.0),
+    );
+    app.drain().expect("open frame");
+    let placed = app.app().popup_rect(id).expect("popup rect");
+    let window = app.window_id();
+    let viewport = app.app().window(window).expect("window").size();
+    let predicted = crate::popup::placement::solve_placement(PlacementInput {
+        anchor: rect(10.0, 10.0, 100.0, 20.0),
+        size: placed.hit.size,
+        viewport,
+        avoid: None,
+        spec: PlacementSpec::default(),
+    })
+    .expect("solve placement");
+    assert!((placed.hit.origin.x.value() - predicted.rect.origin.x.value()).abs() <= 0.5);
+    assert!((placed.hit.origin.y.value() - predicted.rect.origin.y.value()).abs() <= 0.5);
+    assert!(
+        !app.drain().expect("idle frame").rendered,
+        "打开后的下一帧必须是 Idle：不得再有定位重试帧"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_popup_near_the_viewport_edge_flips_and_clamps_to_the_prediction() {
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    let viewport = app.app().window(window).expect("window").size();
+    let anchor = LogicalRect::new(
+        px(300.0),
+        px(viewport.height.value() - 40.0),
+        px(50.0),
+        px(30.0),
+    );
+    let mut spec = PopupSpec::new(Anchor::WindowRect(anchor), PlacementSpec::default());
+    spec.tier = PopupTier::Auto;
+    spec.animation = PopupAnimation::None;
+    let id = app
+        .app_mut()
+        .open_popup(
+            window,
+            spec,
+            |app, window, node| {
+                NodeBuilder::boxed()
+                    .style(StyleBuilder::new().size(px(120.0), px(80.0)).build())
+                    .paint(PaintSpec {
+                        background: Color::WHITE,
+                        ..PaintSpec::default()
+                    })
+                    .build(app.window_mut(window).expect("window").tree_mut(), node)?;
+                Ok(())
+            },
+            None,
+        )
+        .expect("open");
+    app.drain().expect("open frame");
+    let placed = app.app().popup_rect(id).expect("popup rect").hit;
+    let predicted = crate::popup::placement::solve_placement(PlacementInput {
+        anchor,
+        size: placed.size,
+        viewport,
+        avoid: None,
+        spec: PlacementSpec::default(),
+    })
+    .expect("solve placement");
+    assert_eq!(predicted.side, Side::Top, "底部放不下时必须翻到上方");
+    assert!((placed.origin.x.value() - predicted.rect.origin.x.value()).abs() <= 0.5);
+    assert!((placed.origin.y.value() - predicted.rect.origin.y.value()).abs() <= 0.5);
+    assert!(placed.origin.x.value() >= 4.0);
+    assert!(placed.max().x.value() <= viewport.width.value() - 4.0 + 0.5);
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn moving_the_anchor_repositions_without_retry_frames() {
+    let mut app = TestApp::new();
+    let id = open_policy_popup(
+        &mut app,
+        PopupTier::Auto,
+        PopupClose::Auto,
+        FocusPolicy::None,
+        None,
+        (120.0, 80.0),
+    );
+    app.drain().expect("open frame");
+    let before = app.app().popup_rect(id).expect("rect");
+
+    app.app_mut()
+        .set_popup_anchor(id, Anchor::WindowRect(rect(160.0, 120.0, 50.0, 30.0)))
+        .expect("set anchor");
+    app.drain().expect("reposition frame");
+
+    let after = app.app().popup_rect(id).expect("rect");
+    assert_ne!(after.hit.origin, before.hit.origin, "定位必须跟随锚点");
+    assert_eq!(after.hit.size, before.hit.size, "定位不得改变内容尺寸");
+    assert!(
+        !app.drain().expect("idle frame").rendered,
+        "定位完成后不得再请求定位重试帧"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn an_auto_popup_with_a_focus_trap_still_closes_on_an_outside_press() {
+    let mut app = TestApp::new();
+    let id = open_policy_popup(
+        &mut app,
+        PopupTier::Auto,
+        PopupClose::Auto,
+        FocusPolicy::Trap {
+            restore: RestoreFocus::Previous,
+            initial: InitialFocus::FirstFocusable,
+        },
+        None,
+        (120.0, 80.0),
+    );
+    app.drain().expect("open frame");
+
+    press_outside(&mut app, LogicalPoint::new(px(350.0), px(260.0)));
+    app.drain().expect("close frame");
+
+    assert!(
+        app.app().popup_rect(id).is_none(),
+        "Auto 关闭态不因焦点陷阱退化为 Modal"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_modal_popup_honours_the_dismissible_switch_for_escape() {
+    let mut app = TestApp::new();
+    let blocked = open_policy_popup(
+        &mut app,
+        PopupTier::Modal,
+        PopupClose::Modal { dismissible: false },
+        FocusPolicy::None,
+        None,
+        (120.0, 80.0),
+    );
+    app.drain().expect("open frame");
+    app.inject(InputEvent::key_down(KeyCode::Escape, Modifiers::empty()));
+    app.drain().expect("escape frame");
+    assert!(
+        app.app().popup_rect(blocked).is_some(),
+        "dismissible=false 的 Modal 不得被 Escape 关闭"
+    );
+
+    let mut app = TestApp::new();
+    let dismissible = open_policy_popup(
+        &mut app,
+        PopupTier::Modal,
+        PopupClose::Modal { dismissible: true },
+        FocusPolicy::None,
+        None,
+        (120.0, 80.0),
+    );
+    app.drain().expect("open frame");
+    app.inject(InputEvent::key_down(KeyCode::Escape, Modifiers::empty()));
+    app.drain().expect("escape frame");
+    assert!(
+        app.app().popup_rect(dismissible).is_none(),
+        "dismissible=true 的 Modal 必须被 Escape 关闭"
+    );
+}
+
+#[cfg(feature = "test-support")]
+fn open_configured_popup(app: &mut TestApp, mut spec: PopupSpec, size: (f32, f32)) -> PopupId {
+    let window = app.window_id();
+    spec.animation = PopupAnimation::None;
+    app.app_mut()
+        .open_popup(
+            window,
+            spec,
+            |app, window, node| {
+                NodeBuilder::boxed()
+                    .style(StyleBuilder::new().size(px(size.0), px(size.1)).build())
+                    .paint(PaintSpec {
+                        background: Color::WHITE,
+                        ..PaintSpec::default()
+                    })
+                    .focus(FocusBehavior::Tab)
+                    .build(app.window_mut(window).expect("window").tree_mut(), node)?;
+                Ok(())
+            },
+            None,
+        )
+        .expect("open popup")
+}
+
+#[cfg(feature = "test-support")]
+fn open_popup_on_anchor(
+    app: &mut TestApp,
+    anchor: NodeId,
+    tier: PopupTier,
+    close: PopupClose,
+    size: (f32, f32),
+) -> PopupId {
+    let mut spec = PopupSpec::new(Anchor::Node { node: anchor }, PlacementSpec::default());
+    spec.tier = tier;
+    spec.close = close;
+    spec.focus = FocusPolicy::None;
+    open_configured_popup(app, spec, size)
+}
+
+#[cfg(feature = "test-support")]
+fn mount_anchor(app: &mut TestApp) -> (NodeId, LogicalRect) {
+    let root = window_root(app);
+    let rect = rect(10.0, 10.0, 100.0, 20.0);
+    let anchor = build_painted(
+        app,
+        root,
+        StyleBuilder::new()
+            .absolute()
+            .left(rect.origin.x)
+            .top(rect.origin.y)
+            .size(rect.size.width, rect.size.height)
+            .build(),
+    );
+    (anchor, rect)
+}
+
+#[cfg(feature = "test-support")]
+fn mount_clickable_background(app: &mut TestApp) -> std::rc::Rc<std::cell::Cell<u32>> {
+    let window = app.window_id();
+    let root = window_root(app);
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+    let seen = std::rc::Rc::clone(&calls);
+    NodeBuilder::boxed()
+        .style(StyleBuilder::new().size(px(800.0), px(600.0)).build())
+        .paint(PaintSpec {
+            background: Color::WHITE,
+            ..PaintSpec::default()
+        })
+        .on_click(Action::custom("background"))
+        .on_action_handler(
+            Action::custom("background"),
+            move |_ctx: &mut crate::interaction::ActionCtx<'_>| {
+                seen.set(seen.get() + 1);
+            },
+        )
+        .build(
+            app.app_mut().window_mut(window).expect("window").tree_mut(),
+            root,
+        )
+        .expect("background");
+    calls
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_parented_popup_avoids_the_parent_panel_not_the_child_size() {
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    let viewport = app.app().window(window).expect("window").size();
+    let mut parent_spec = PopupSpec::new(
+        Anchor::WindowRect(rect(100.0, 10.0, 100.0, 20.0)),
+        PlacementSpec::default(),
+    );
+    parent_spec.focus = FocusPolicy::None;
+    let parent = open_configured_popup(&mut app, parent_spec, (200.0, 100.0));
+    app.drain().expect("parent frame");
+    let parent_rect = app.app().popup_rect(parent).expect("parent rect").hit;
+
+    let child_anchor = rect(100.0, 60.0, 20.0, 20.0);
+    let mut child_spec = PopupSpec::new(Anchor::WindowRect(child_anchor), PlacementSpec::submenu());
+    child_spec.parent = Some(parent);
+    child_spec.focus = FocusPolicy::None;
+    let child = open_configured_popup(&mut app, child_spec, (120.0, 60.0));
+    app.drain().expect("child frame");
+    let child_rect = app.app().popup_rect(child).expect("child rect").hit;
+
+    let predicted = crate::popup::placement::solve_placement(PlacementInput {
+        anchor: child_anchor,
+        size: child_rect.size,
+        viewport,
+        avoid: Some(parent_rect),
+        spec: PlacementSpec::submenu(),
+    })
+    .expect("solve placement");
+    assert!(
+        (child_rect.origin.x.value() - 304.0).abs() <= 0.5,
+        "子菜单必须从父面板右缘 + gap 开始（父 x=100 宽 200 gap 4）：{:?}",
+        child_rect
+    );
+    assert!(
+        (child_rect.origin.x.value() - predicted.rect.origin.x.value()).abs() <= 0.5
+            && (child_rect.origin.y.value() - predicted.rect.origin.y.value()).abs() <= 0.5,
+        "实际定位必须与 solver 预测一致：{child_rect:?} vs {:?}",
+        predicted.rect
+    );
+    assert!(
+        !child_rect.intersects(parent_rect),
+        "子菜单不得覆盖父面板：{child_rect:?} vs {parent_rect:?}"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_parented_popup_flips_left_when_the_right_side_would_cover_the_parent() {
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    let viewport = app.app().window(window).expect("window").size();
+    let mut parent_spec = PopupSpec::new(
+        Anchor::WindowRect(rect(250.0, 10.0, 10.0, 20.0)),
+        PlacementSpec::default(),
+    );
+    parent_spec.focus = FocusPolicy::None;
+    let parent = open_configured_popup(&mut app, parent_spec, (500.0, 100.0));
+    app.drain().expect("parent frame");
+    let parent_rect = app.app().popup_rect(parent).expect("parent rect").hit;
+
+    let child_anchor = rect(250.0, 60.0, 10.0, 20.0);
+    let mut child_spec = PopupSpec::new(Anchor::WindowRect(child_anchor), PlacementSpec::submenu());
+    child_spec.parent = Some(parent);
+    child_spec.focus = FocusPolicy::None;
+    let child = open_configured_popup(&mut app, child_spec, (120.0, 60.0));
+    app.drain().expect("child frame");
+    let child_rect = app.app().popup_rect(child).expect("child rect").hit;
+
+    let predicted = crate::popup::placement::solve_placement(PlacementInput {
+        anchor: child_anchor,
+        size: child_rect.size,
+        viewport,
+        avoid: Some(parent_rect),
+        spec: PlacementSpec::submenu(),
+    })
+    .expect("solve placement");
+    assert_eq!(predicted.side, Side::Left, "右缘放不下时必须翻到父面板左侧");
+    assert!(
+        (child_rect.origin.x.value() - predicted.rect.origin.x.value()).abs() <= 0.5
+            && (child_rect.origin.y.value() - predicted.rect.origin.y.value()).abs() <= 0.5,
+        "翻面后实际定位必须与 solver 预测一致：{child_rect:?} vs {:?}",
+        predicted.rect
+    );
+    assert!(
+        !child_rect.intersects(parent_rect),
+        "翻左后不得覆盖父面板：{child_rect:?} vs {parent_rect:?}"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_parented_popup_wider_than_its_parent_still_starts_at_the_panel_edge() {
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    let viewport = app.app().window(window).expect("window").size();
+    let mut parent_spec = PopupSpec::new(
+        Anchor::WindowRect(rect(100.0, 10.0, 100.0, 20.0)),
+        PlacementSpec::default(),
+    );
+    parent_spec.focus = FocusPolicy::None;
+    let parent = open_configured_popup(&mut app, parent_spec, (200.0, 100.0));
+    app.drain().expect("parent frame");
+    let parent_rect = app.app().popup_rect(parent).expect("parent rect").hit;
+
+    let child_anchor = rect(100.0, 60.0, 20.0, 20.0);
+    let mut child_spec = PopupSpec::new(Anchor::WindowRect(child_anchor), PlacementSpec::submenu());
+    child_spec.parent = Some(parent);
+    child_spec.focus = FocusPolicy::None;
+    let child = open_configured_popup(&mut app, child_spec, (300.0, 60.0));
+    app.drain().expect("child frame");
+    let child_rect = app.app().popup_rect(child).expect("child rect").hit;
+
+    let predicted = crate::popup::placement::solve_placement(PlacementInput {
+        anchor: child_anchor,
+        size: child_rect.size,
+        viewport,
+        avoid: Some(parent_rect),
+        spec: PlacementSpec::submenu(),
+    })
+    .expect("solve placement");
+    assert!(
+        (child_rect.origin.x.value() - 304.0).abs() <= 0.5,
+        "宽于父面板的子菜单仍须从父面板右缘 + gap 开始：{:?}",
+        child_rect
+    );
+    assert!(
+        (child_rect.origin.x.value() - predicted.rect.origin.x.value()).abs() <= 0.5
+            && (child_rect.origin.y.value() - predicted.rect.origin.y.value()).abs() <= 0.5,
+        "实际定位必须与 solver 预测一致：{child_rect:?} vs {:?}",
+        predicted.rect
+    );
+    assert!(
+        !child_rect.intersects(parent_rect),
+        "子菜单不得覆盖父面板：{child_rect:?} vs {parent_rect:?}"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_constrained_popup_keeps_the_post_constraint_size_without_a_resize_diagnostic() {
+    let mut app = TestApp::with_options(WindowOptions {
+        size: LogicalSize::new(px(400.0), px(300.0)),
+        ..WindowOptions::default()
+    });
+    let window = app.window_id();
+    let mut spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
+    spec.tier = PopupTier::Auto;
+    spec.focus = FocusPolicy::None;
+    let id = open_configured_popup(&mut app, spec, (600.0, 500.0));
+    app.drain().expect("open frame");
+
+    let placed = app.app().popup_rect(id).expect("popup rect").hit;
+    let available_width = 400.0 - 8.0;
+    let available_height = 300.0 - 8.0;
+    assert!(
+        (placed.size.width.value() - available_width).abs() <= 0.5
+            && (placed.size.height.value() - available_height).abs() <= 0.5,
+        "受限弹层必须按 viewport margin 内接尺寸布局：{:?}",
+        placed.size
+    );
+    let snapshot = app.app().popup_stack(window).expect("snapshot");
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.id == id)
+        .expect("entry");
+    assert_eq!(
+        entry.constrained_size, None,
+        "已知语义变化：首帧布局前已写入 max-size，D1 不再产生旧 settle 的 constrained_size"
+    );
+    assert!(
+        !app.app()
+            .popup_diagnostics(window)
+            .iter()
+            .any(|diagnostic| matches!(diagnostic, crate::popup::PopupDiagnostic::Resized { .. })),
+        "已知语义变化：首帧受限时不再产生旧 settle 的 Resized 诊断"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn auto_popups_close_when_their_anchor_node_is_removed() {
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    let (anchor, _) = mount_anchor(&mut app);
+    app.drain().expect("initial frame");
+    let id = open_popup_on_anchor(
+        &mut app,
+        anchor,
+        PopupTier::Auto,
+        PopupClose::Auto,
+        (120.0, 80.0),
+    );
+    app.drain().expect("open frame");
+
+    app.app_mut()
+        .remove_node(window, anchor)
+        .expect("remove anchor");
+    app.drain().expect("frame after anchor loss");
+
+    assert!(
+        app.app().popup_rect(id).is_none(),
+        "Auto 弹层必须随 anchor 节点消失关闭"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn manual_and_modal_popups_survive_an_anchor_node_loss() {
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    let (anchor, _) = mount_anchor(&mut app);
+    app.drain().expect("initial frame");
+    let manual = open_popup_on_anchor(
+        &mut app,
+        anchor,
+        PopupTier::Auto,
+        PopupClose::Manual,
+        (120.0, 80.0),
+    );
+    let modal = open_popup_on_anchor(
+        &mut app,
+        anchor,
+        PopupTier::Modal,
+        PopupClose::Modal { dismissible: true },
+        (100.0, 60.0),
+    );
+    app.drain().expect("open frame");
+
+    app.app_mut()
+        .remove_node(window, anchor)
+        .expect("remove anchor");
+    app.drain().expect("frame after anchor loss");
+
+    assert!(
+        app.app().popup_rect(manual).is_some(),
+        "Manual 弹层不得因 anchor 丢失关闭"
+    );
+    assert!(
+        app.app().popup_rect(modal).is_some(),
+        "Modal 弹层不得因 anchor 丢失关闭"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn window_deactivation_closes_auto_roots_but_keeps_manual_and_modal() {
+    let mut app = TestApp::new();
+    let window = app.window_id();
+    let mut modal_spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
+    modal_spec.tier = PopupTier::Modal;
+    modal_spec.close = PopupClose::Modal { dismissible: true };
+    modal_spec.focus = FocusPolicy::None;
+    let modal = open_configured_popup(&mut app, modal_spec, (100.0, 60.0));
+    let mut manual_spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
+    manual_spec.close = PopupClose::Manual;
+    manual_spec.focus = FocusPolicy::None;
+    let manual = open_configured_popup(&mut app, manual_spec, (110.0, 70.0));
+    let mut auto_spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
+    auto_spec.focus = FocusPolicy::None;
+    let auto = open_configured_popup(&mut app, auto_spec, (120.0, 80.0));
+    app.drain().expect("open frame");
+
+    app.app_mut().window_focus_lost(window);
+    app.drain().expect("focus lost frame");
+
+    assert!(
+        app.app().popup_rect(auto).is_none(),
+        "窗口失活必须关闭 parentless Auto 弹层"
+    );
+    assert!(
+        app.app().popup_rect(manual).is_some(),
+        "窗口失活不得关闭 Manual 弹层"
+    );
+    assert!(
+        app.app().popup_rect(modal).is_some(),
+        "窗口失活不得关闭 Modal 弹层"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn closing_a_parent_closes_a_manual_child_chain() {
+    let mut app = TestApp::new();
+    let parent = open_configured_popup(
+        &mut app,
+        PopupSpec::new(test_anchor(), PlacementSpec::default()),
+        (140.0, 90.0),
+    );
+    app.drain().expect("parent frame");
+    let mut child_spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
+    child_spec.parent = Some(parent);
+    child_spec.close = PopupClose::Manual;
+    child_spec.focus = FocusPolicy::None;
+    let child = open_configured_popup(&mut app, child_spec, (90.0, 50.0));
+    app.drain().expect("child frame");
+
+    app.app_mut().close_popup(parent).expect("close parent");
+
+    assert!(
+        app.app().popup_rect(parent).is_none() && app.app().popup_rect(child).is_none(),
+        "父链关闭必须级联关闭 Manual 子弹层"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn an_auto_popup_replays_the_outside_press_to_the_background() {
+    let mut app = TestApp::new();
+    let background = mount_clickable_background(&mut app);
+    app.drain().expect("initial frame");
+    let mut spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
+    spec.focus = FocusPolicy::None;
+    let id = open_configured_popup(&mut app, spec, (120.0, 80.0));
+    app.drain().expect("open frame");
+
+    press_outside(&mut app, LogicalPoint::new(px(700.0), px(500.0)));
+    app.drain().expect("close frame");
+
+    assert!(app.app().popup_rect(id).is_none(), "Auto 弹层必须关闭");
+    assert_eq!(
+        background.get(),
+        1,
+        "Auto 的 outside 事件必须继续命中背景（Replay）"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn a_manual_popup_routes_the_outside_press_to_the_background() {
+    let mut app = TestApp::new();
+    let background = mount_clickable_background(&mut app);
+    app.drain().expect("initial frame");
+    let mut spec = PopupSpec::new(test_anchor(), PlacementSpec::default());
+    spec.close = PopupClose::Manual;
+    spec.focus = FocusPolicy::None;
+    let id = open_configured_popup(&mut app, spec, (120.0, 80.0));
+    app.drain().expect("open frame");
+
+    press_outside(&mut app, LogicalPoint::new(px(700.0), px(500.0)));
+    app.drain().expect("outside frame");
+
+    assert!(
+        app.app().popup_rect(id).is_some(),
+        "Manual 弹层不得被 outside 关闭"
+    );
+    assert_eq!(
+        background.get(),
+        1,
+        "Manual 的 outside 事件必须照常路由到背景"
     );
 }

@@ -4,7 +4,6 @@ pub(crate) mod core;
 pub(crate) mod device;
 pub(crate) mod geometry;
 pub(crate) mod layer;
-pub(crate) mod motion;
 pub(crate) mod pipeline;
 pub(crate) mod present;
 pub(crate) mod queue;

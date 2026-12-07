@@ -583,23 +583,13 @@ impl PopupStack {
                 if entry.opener != Some(current) || entry.tier != PopupTier::Auto {
                     continue;
                 }
-                if matches!(
-                    entry.state,
-                    PopupState::Closing | PopupState::DismissPending
-                ) {
+                if matches!(entry.state, PopupState::Closing) {
                     return Some(id);
                 }
             }
             cursor = tree.parent(current);
         }
         None
-    }
-
-    pub(crate) fn hint_topmost(&self) -> Option<PopupId> {
-        self.order().iter().rev().copied().find(|id| {
-            self.entry(*id)
-                .is_ok_and(|entry| entry.tier == PopupTier::Hint && entry.state.is_dismissable())
-        })
     }
 
     #[must_use]

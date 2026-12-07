@@ -266,7 +266,7 @@ fn tick_depth(app: &mut App, state: Rc<DepthTickerState>) {
     let span = *app.read(&state.span);
     let next = depth_animation_progress_after(progress, span, DEPTH_ANIMATION_TICK);
     app.write(&state.progress, next);
-    let _ = app.request_repaint(state.window);
+    let _ = app.request_frame(state.window);
     if !depth_is_active(next, span) {
         state.ticking.set(false);
         return;
@@ -832,11 +832,8 @@ impl OrderBookWidget {
                 build_row(tree, parent, row, side, book, row_theme.clone(), font_size)
             },
         );
-        let count = match side {
-            RowSide::Ask => self.grouped.as_ref().map_or(0, |book| book.asks.len()),
-            RowSide::Bid => self.grouped.as_ref().map_or(0, |book| book.bids.len()),
-        };
-        list.set_initial_count(cx.app_mut(), count);
+        let keys = side_level_keys(self.grouped.as_deref(), side);
+        list.set_count_keyed(cx.app_mut(), &keys)?;
         let window = cx.window();
         list.mount(cx.app_mut(), window, area)?;
         match side {
@@ -1042,18 +1039,16 @@ impl OrderBookWidget {
         let published = PublishedBook {
             book: self.grouped.clone(),
         };
-        let (ask_count, bid_count) = self
-            .grouped
-            .as_ref()
-            .map_or((0, 0), |book| (book.asks.len(), book.bids.len()));
         let direction = published.direction_against(self.previous_mid_price);
         let changed = cx.write(&self.book, published);
         cx.write(&self.mid_direction, direction);
+        let ask_keys = side_level_keys(self.grouped.as_deref(), RowSide::Ask);
+        let bid_keys = side_level_keys(self.grouped.as_deref(), RowSide::Bid);
         if let Some(list) = self.ask_list.as_ref() {
-            list.set_count(cx.app_mut(), ask_count)?;
+            list.set_count_keyed(cx.app_mut(), &ask_keys)?;
         }
         if let Some(list) = self.bid_list.as_ref() {
-            list.set_count(cx.app_mut(), bid_count)?;
+            list.set_count_keyed(cx.app_mut(), &bid_keys)?;
         }
         if changed {
             cx.request_frame()?;
@@ -1887,7 +1882,7 @@ fn hand_over_selection(
     window: WindowId,
 ) {
     app.write(&requests, Some(selection));
-    let _ = app.request_repaint(window);
+    let _ = app.request_frame(window);
 }
 
 fn hand_over_header_request(
@@ -1897,7 +1892,7 @@ fn hand_over_header_request(
     window: WindowId,
 ) {
     app.write(&requests, Some(request));
-    let _ = app.request_repaint(window);
+    let _ = app.request_frame(window);
 }
 
 fn aligned_text(size: LogicalPx) -> TextStylePatch {
@@ -1910,6 +1905,25 @@ fn bold_text(size: LogicalPx) -> TextStylePatch {
     let mut style = TextStylePatch::new(size);
     style.weight = Some(700);
     style
+}
+
+fn level_key(price: Price) -> u64 {
+    let inner = price.inner();
+    let high = (inner >> 64) as u64;
+    (inner as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(high)
+}
+
+fn side_level_keys(book: Option<&GroupedBook>, side: RowSide) -> Vec<u64> {
+    let Some(book) = book else {
+        return Vec::new();
+    };
+    let levels = match side {
+        RowSide::Ask => book.asks.as_ref(),
+        RowSide::Bid => book.bids.as_ref(),
+    };
+    levels.iter().map(|level| level_key(level.price)).collect()
 }
 
 fn build_row(

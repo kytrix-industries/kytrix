@@ -24,7 +24,7 @@ fn new_window_has_root_and_empty_scene() {
 
     assert_eq!(window.id(), WindowId::for_test(1));
     assert_eq!(window.tree().len(), 2, "初始只有 root 与 popup root");
-    assert_eq!(window.scene().len(), 0);
+    assert_eq!(window.scene().slot_count(), 0);
     assert!(window.scene().is_empty());
     assert_eq!(window.device_pixel_ratio(), DevicePixelRatio::ONE);
 }
@@ -34,7 +34,7 @@ fn scene_starts_without_chunks() {
     let window = window();
     let scene = window.scene();
 
-    assert_eq!(scene.len(), 0);
+    assert_eq!(scene.slot_count(), 0);
     assert!(scene.order().is_empty());
     assert_eq!(scene.primitive_count(), 0);
     assert!(scene.is_empty());
@@ -1189,16 +1189,11 @@ fn text_byte_index_at_round_trips_with_caret_rect() {
 }
 
 #[test]
-fn text_byte_index_at_round_trips_the_numeric_fast_path() {
+fn text_byte_index_at_round_trips_numeric_text() {
     let (_rt, mut app, window, node) = text_window("1234567890", 200.0);
-    let report = app
-        .refresh_text(window)
+    app.refresh_text(window)
         .expect("窗口存在")
         .expect("文本 pass");
-    assert!(
-        report.fast_path_shaped >= 1,
-        "fixture 必须命中数字快速路径（报告：{report:?}）"
-    );
     commit_frame(&mut app, window);
     let window_ref = app.window(window).expect("窗口存在");
 
@@ -1448,8 +1443,8 @@ fn assert_stale_byte_index_at(app: &App, window: WindowId, node: NodeId) {
     );
 }
 
-fn commit_frame_after_repaint(app: &mut App, window: WindowId) {
-    app.request_repaint(window).expect("窗口存在");
+fn commit_frame_after_repaint(app: &mut App, window: WindowId, node: NodeId) {
+    app.request_node_repaint(window, node).expect("窗口存在");
     commit_frame(app, window);
 }
 
@@ -1467,7 +1462,7 @@ fn text_byte_index_at_rejects_text_changed_after_the_text_pass() {
     }
     assert_stale_byte_index_at(&app, window, node);
 
-    commit_frame_after_repaint(&mut app, window);
+    commit_frame_after_repaint(&mut app, window, node);
     let index = app
         .window(window)
         .expect("窗口存在")
@@ -1492,7 +1487,7 @@ fn text_byte_index_at_rejects_style_changed_after_the_text_pass() {
     }
     assert_stale_byte_index_at(&app, window, node);
 
-    commit_frame_after_repaint(&mut app, window);
+    commit_frame_after_repaint(&mut app, window, node);
     assert!(
         app.window(window)
             .expect("窗口存在")
@@ -1526,7 +1521,7 @@ fn text_byte_index_at_rejects_inline_boxes_changed_after_the_text_pass() {
     }
     assert_stale_byte_index_at(&app, window, node);
 
-    commit_frame_after_repaint(&mut app, window);
+    commit_frame_after_repaint(&mut app, window, node);
     assert!(
         app.window(window)
             .expect("窗口存在")
@@ -1550,7 +1545,7 @@ fn text_byte_index_at_rejects_layout_width_changed_after_the_text_pass() {
     }
     assert_stale_byte_index_at(&app, window, node);
 
-    commit_frame_after_repaint(&mut app, window);
+    commit_frame_after_repaint(&mut app, window, node);
     assert!(
         app.window(window)
             .expect("窗口存在")
@@ -1561,21 +1556,16 @@ fn text_byte_index_at_rejects_layout_width_changed_after_the_text_pass() {
 }
 
 #[test]
-fn text_byte_index_at_guards_the_numeric_fast_path_alignment_offset() {
+fn text_byte_index_at_guards_alignment_offset() {
     for alignment in [TextAlign::Center, TextAlign::Right] {
         let (_rt, mut app, window, node) = text_window_with_style(
             "1234567890",
             200.0,
             TextStylePatch::new(px(16.0)).with_alignment(alignment),
         );
-        let report = app
-            .refresh_text(window)
+        app.refresh_text(window)
             .expect("窗口存在")
             .expect("文本 pass");
-        assert!(
-            report.fast_path_shaped >= 1,
-            "{alignment:?} fixture 必须命中数字快速路径（报告：{report:?}）"
-        );
         commit_frame(&mut app, window);
         let window_ref = app.window(window).expect("窗口存在");
         let bounds = window_ref.tree().get(node).expect("节点").layout().bounds;
@@ -1583,7 +1573,7 @@ fn text_byte_index_at_guards_the_numeric_fast_path_alignment_offset() {
         let caret = window_ref.text_caret_rect(node, 0).expect("caret");
         assert!(
             caret.origin.x - bounds.origin.x - content_offset.x > px(1.0),
-            "{alignment:?} 的快速路径对齐偏移必须非零（否则本用例测不到 offset）"
+            "{alignment:?} 的对齐偏移必须非零（否则本用例测不到 offset）"
         );
 
         let last = if matches!(alignment, TextAlign::Right) {

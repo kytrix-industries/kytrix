@@ -267,7 +267,7 @@ impl PageView for TranslationPage {
             let host = self.host.clone();
             let downloads = self.downloads.clone();
             let slot = Rc::clone(&directory_slot);
-            app.on_action(commit.clone(), move |ctx| {
+            app.set_window_action_handler(window, commit.clone(), move |ctx| {
                 let Some(input) = slot.borrow().clone() else {
                     return;
                 };
@@ -284,7 +284,7 @@ impl PageView for TranslationPage {
                     PathBuf::from(text.as_str()),
                 );
                 rejected.set(!accepted);
-            });
+            })?;
         }
         self.commit = Some(commit);
 
@@ -564,7 +564,7 @@ impl PageView for TranslationPage {
         }
 
         if changed {
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
         }
 
         Ok(())
@@ -583,8 +583,10 @@ impl PageView for TranslationPage {
         if let Some(mut table) = self.table.take() {
             table.release(app);
         }
-        if let Some(action) = self.commit.take() {
-            app.off_action(&action);
+        if let Some(action) = self.commit.take()
+            && let Some(window) = self.window
+        {
+            let _ = app.clear_window_action_handler(window, &action);
         }
         self.model_items.clear();
         self.model_has_directory = None;

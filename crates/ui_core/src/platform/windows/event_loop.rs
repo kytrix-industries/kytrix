@@ -178,6 +178,7 @@ impl WndProcState {
             event,
             ticks_ms,
             scale: self.scale,
+            modifiers: self.translate.modifiers(),
         });
     }
 
@@ -252,10 +253,6 @@ impl WndProcState {
 
     pub(crate) fn note_ime_reasserted(&mut self, applied: ImeApplied) {
         self.translate.ime_mut().note_reasserted(applied);
-    }
-
-    pub(crate) fn modifiers(&self) -> crate::event::Modifiers {
-        self.translate.modifiers()
     }
 
     pub(crate) fn reset_transient_input(&mut self) {

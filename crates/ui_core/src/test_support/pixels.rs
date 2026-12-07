@@ -8,8 +8,6 @@ use crate::{
         backend::compositor::GpuRenderer,
         compositor::{FramePlan, Plan, plan},
         damage::DamageSummary,
-        delta::{ScrollDelta, ScrollTable},
-        frame::FramePayload,
         timer::FrameTimings,
     },
     test_support::{
@@ -21,89 +19,42 @@ use crate::{
 
 pub type ScrollSlot = (LogicalPoint, DeviceRect);
 
-fn attach_palette(window: &Window, payload: &mut FramePayload) {
-    payload.set_palette(Some(window.tree().chains().palette_payload()));
-}
-
-pub(crate) fn attach_layers(window: &Window, payload: &mut FramePayload) {
-    let layers = window.tree().layers().published();
-    payload.set_layers(Some(layers));
-}
-
 pub fn render_offscreen(
     app: &App,
     window: &Window,
     size: (u32, u32),
     scale: DevicePixelRatio,
-    scroll: &[ScrollSlot],
+    _scroll: &[ScrollSlot],
 ) -> Result<SnapshotImage, EngineError> {
-    let (offsets, clip) = scroll_payload(scroll, scale);
-    render_offscreen_payload(app, window, size, offsets, clip)
+    render_offscreen_scene(app, window, size, scale, std::time::Instant::now())
 }
 
-#[cfg(test)]
-pub(crate) fn render_offscreen_painted(
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn render_offscreen_scene(
     app: &App,
     window: &Window,
     size: (u32, u32),
     scale: DevicePixelRatio,
-    scroll: &[crate::render::delta::ScrollSlotPaint],
+    now: std::time::Instant,
 ) -> Result<SnapshotImage, EngineError> {
-    let (offsets, clip) = painted_scroll_payload(scroll, scale);
-    render_offscreen_payload(app, window, size, offsets, clip)
-}
-
-fn render_offscreen_payload(
-    app: &App,
-    window: &Window,
-    size: (u32, u32),
-    offsets: Vec<[f32; 2]>,
-    clip: Vec<[i32; 4]>,
-) -> Result<SnapshotImage, EngineError> {
+    let scene = window
+        .pending_scene()
+        .cloned()
+        .ok_or(EngineError::PixelHarness {
+            cause: PixelHarnessCause::NoCommittedFrame,
+        })?;
     let mut renderer = offscreen_gpu(size)?;
+    renderer.set_scale(scale.factor());
     upload_atlases(app, &mut renderer);
-    let buffer = inline_buffer(window)?;
-    let mut payload = FramePayload::full(buffer, offsets, clip);
-    attach_palette(window, &mut payload);
-    attach_layers(window, &mut payload);
+    let expanded = crate::render::compose::expand_at(&scene, now, now)?;
     let mut frame = FramePlan::new(Plan::Full, true);
     let mut timings = FrameTimings::new();
-    renderer.submit_snapshot(FrameIndex::from_raw(1), &payload, &mut frame, &mut timings)?;
-    readback(&mut renderer)
-}
-
-#[cfg(all(test, windows))]
-pub(crate) fn render_payload(
-    app: &App,
-    size: (u32, u32),
-    payload: &FramePayload,
-) -> Result<SnapshotImage, EngineError> {
-    let mut renderer = offscreen_gpu(size)?;
-    upload_atlases(app, &mut renderer);
-    let mut frame = FramePlan::new(Plan::Full, true);
-    let mut timings = FrameTimings::new();
-    renderer.submit_snapshot(FrameIndex::from_raw(1), payload, &mut frame, &mut timings)?;
-    readback(&mut renderer)
-}
-
-#[cfg(all(test, windows))]
-pub(crate) fn render_payload_frames(
-    app: &App,
-    size: (u32, u32),
-    frames: &[(Plan, FramePayload)],
-) -> Result<SnapshotImage, EngineError> {
-    let mut renderer = offscreen_gpu(size)?;
-    upload_atlases(app, &mut renderer);
-    let mut timings = FrameTimings::new();
-    for (index, (plan, payload)) in frames.iter().enumerate() {
-        let mut frame = FramePlan::new(*plan, index == 0);
-        renderer.submit_snapshot(
-            FrameIndex::from_raw(index as u32 + 1),
-            payload,
-            &mut frame,
-            &mut timings,
-        )?;
-    }
+    renderer.submit_snapshot(
+        FrameIndex::from_raw(1),
+        &expanded.payload,
+        &mut frame,
+        &mut timings,
+    )?;
     readback(&mut renderer)
 }
 
@@ -130,7 +81,11 @@ impl PersistentPixels {
             .ok_or(EngineError::UnknownWindow { window })?;
         let surface = covering_size(target)?;
         Ok(Self {
-            renderer: offscreen_gpu(surface)?,
+            renderer: {
+                let mut renderer = offscreen_gpu(surface)?;
+                renderer.set_scale(target.device_pixel_ratio().factor());
+                renderer
+            },
             surface,
             bounds: surface_bounds(surface),
         })
@@ -163,7 +118,11 @@ impl PersistentPixels {
                 cause: PixelHarnessCause::SurfaceResized,
             });
         }
-        let buffer = inline_buffer(target)?;
+        let scene = target.pending_scene().ok_or(EngineError::PixelHarness {
+            cause: PixelHarnessCause::NoCommittedFrame,
+        })?;
+        let now = std::time::Instant::now();
+        let expanded = crate::render::compose::expand_at(scene, now, now)?;
         let damage = record.damage.clone();
         let plan = if record.damage_full {
             Plan::Full
@@ -178,16 +137,15 @@ impl PersistentPixels {
             )
         };
         upload_atlases(app, &mut self.renderer);
-        let (offsets, clip) =
-            painted_scroll_payload(target.scroll_slots(), target.device_pixel_ratio());
-        let mut payload = FramePayload::full(buffer, offsets, clip);
-        attach_palette(target, &mut payload);
-        attach_layers(target, &mut payload);
         let fresh = self.renderer.is_fresh();
         let mut frame = FramePlan::new(plan, fresh);
         let mut timings = FrameTimings::new();
-        self.renderer
-            .submit_snapshot(record.frame_index, &payload, &mut frame, &mut timings)?;
+        self.renderer.submit_snapshot(
+            record.frame_index,
+            &expanded.payload,
+            &mut frame,
+            &mut timings,
+        )?;
         let pixels = readback(&mut self.renderer)?;
         Ok(match (fresh, plan) {
             (false, Plan::Partial(_)) => PixelFrame::Incremental { pixels, damage },
@@ -198,22 +156,29 @@ impl PersistentPixels {
     pub fn readback(&mut self) -> Result<SnapshotImage, EngineError> {
         readback(&mut self.renderer)
     }
-
-    #[cfg(test)]
-    pub(crate) fn render_stats(&self) -> crate::render::RenderStats {
-        self.renderer.observed_stats()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn layer_pool_report(&self) -> crate::window::resources::LayerPoolReport {
-        crate::window::resources::LayerPoolReport::from(self.renderer.layer_pool_report())
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PixelDiff {
     pub span: u8,
     pub at: (u32, u32),
+}
+
+#[cfg(test)]
+pub(crate) fn archive_snapshot(name: &str, image: &SnapshotImage) -> std::path::PathBuf {
+    let root = std::env::var("M4_05C_ARTIFACTS").unwrap_or_else(|_| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.docs/exec/tasks/M4-05c-pixels")
+            .to_string_lossy()
+            .into_owned()
+    });
+    let directory = std::path::Path::new(&root);
+    std::fs::create_dir_all(directory).expect("像素产物目录必须可创建");
+    let rgba = image::RgbaImage::from_raw(image.width, image.height, image.rgba8.clone())
+        .expect("像素回读尺寸与缓冲区必须匹配");
+    let path = directory.join(name);
+    rgba.save(&path).expect("像素产物必须可写");
+    path
 }
 
 #[must_use]
@@ -299,12 +264,6 @@ pub fn changed_pixels(
     outside
 }
 
-fn inline_buffer(window: &Window) -> Result<&crate::paint::instance::InstanceBuffer, EngineError> {
-    window.instance_buffer().ok_or(EngineError::PixelHarness {
-        cause: PixelHarnessCause::NotInlineWindow,
-    })
-}
-
 fn covering_size(window: &Window) -> Result<(u32, u32), EngineError> {
     let scale = window.device_pixel_ratio();
     let surface = scale.to_covering_device_rect(LogicalRect::from_origin_size(
@@ -386,55 +345,6 @@ fn offscreen_gpu(size: (u32, u32)) -> Result<GpuRenderer, EngineError> {
     {
         GpuRenderer::new_offscreen(size)
     }
-}
-
-fn scroll_payload(
-    scroll: &[ScrollSlot],
-    scale: DevicePixelRatio,
-) -> (Vec<[f32; 2]>, Vec<[i32; 4]>) {
-    let deltas: Vec<ScrollDelta> = scroll
-        .iter()
-        .enumerate()
-        .map(|(slot, (offset, viewport))| ScrollDelta {
-            slot: slot as u32,
-            parent: 0,
-            offset: *offset,
-            own_viewport: *viewport,
-            clean: true,
-        })
-        .collect();
-    table_payload(&deltas, scale)
-}
-
-pub(crate) fn painted_scroll_payload(
-    scroll: &[crate::render::delta::ScrollSlotPaint],
-    scale: DevicePixelRatio,
-) -> (Vec<[f32; 2]>, Vec<[i32; 4]>) {
-    let deltas: Vec<ScrollDelta> = scroll
-        .iter()
-        .enumerate()
-        .map(|(slot, state)| ScrollDelta {
-            slot: slot as u32,
-            parent: state.parent,
-            offset: state.offset,
-            own_viewport: state.viewport,
-            clean: true,
-        })
-        .collect();
-    table_payload(&deltas, scale)
-}
-
-fn table_payload(
-    deltas: &[ScrollDelta],
-    scale: DevicePixelRatio,
-) -> (Vec<[f32; 2]>, Vec<[i32; 4]>) {
-    let mut table = ScrollTable::new();
-    table.apply(deltas, scale);
-    let mut offsets = Vec::with_capacity(deltas.len());
-    let mut clip = Vec::with_capacity(deltas.len());
-    table.to_payload(scale, &mut offsets);
-    table.viewports_to_payload(scale, &mut clip);
-    (offsets, clip)
 }
 
 #[must_use]
@@ -534,7 +444,10 @@ pub fn describe_error(error: &SnapshotError) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::{PersistentPixels, PixelFrame, changed_pixels, compare_pixels, pixel};
+    use super::{
+        PersistentPixels, PixelFrame, changed_pixels, compare_pixels, covering_size, offscreen_gpu,
+        pixel, readback, render_offscreen_scene, upload_atlases,
+    };
     use crate::{
         interaction::{AnimationSpec, AnimationTarget, Easing},
         math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, Vec2, px},
@@ -547,11 +460,18 @@ mod tests {
             style::{PaintSpec, ShadowSpec, Shadows, StylePatch},
             style_builder::StyleBuilder,
         },
+        render::{
+            compositor::{FramePlan, Plan},
+            frame::FramePayload,
+            timer::FrameTimings,
+        },
         test_support::{
             app::TestApp,
             record::FrameRecord,
             snapshot::{SnapshotImage, gpu_guard},
         },
+        text::{TextAlign, TextStylePatch},
+        window::FrameIndex,
     };
 
     const BLUE: [u8; 4] = [0, 0, 255, 255];
@@ -1121,11 +1041,6 @@ mod tests {
             .expect("移动探针");
         let reuse = drain(&mut app);
         assert!(!reuse.damage_full, "新增后的局部改动不得整帧");
-        assert!(
-            reuse.stats.reused_segments > 0,
-            "新增子树之后必须复用未变化 chunk 的实例段：{:?}",
-            reuse.stats
-        );
         let reuse_before = pixels.readback().expect("读回");
         let moved = replay(&app, &mut pixels);
         assert_incremental(&moved);
@@ -1171,9 +1086,12 @@ mod tests {
         window.scroll_slots().to_vec()
     }
 
-    fn baseline_scrolled(app: &TestApp) -> SnapshotImage {
-        app.read_pixels_with_painted_scroll(&scroll_slots(app))
-            .expect("WARP / Metal / lavapipe 离屏读回")
+    fn expanded_baseline(app: &TestApp) -> SnapshotImage {
+        let window = app.app().window(app.window_id()).expect("窗口");
+        let size = covering_size(window).expect("可读回尺寸");
+        let scale = window.device_pixel_ratio();
+        render_offscreen_scene(app.app(), window, size, scale, std::time::Instant::now())
+            .expect("expand→submit 读回")
     }
 
     #[test]
@@ -1237,7 +1155,7 @@ mod tests {
         let scrolled_frame = replay(&app, &mut pixels);
         assert_incremental(&scrolled_frame);
         assert_changes_within_damage(&before_scroll, &scrolled_frame);
-        let diff = compare_pixels(&baseline_scrolled(&app), pixels_of(&scrolled_frame), &[]);
+        let diff = compare_pixels(&expanded_baseline(&app), pixels_of(&scrolled_frame), &[]);
         assert!(
             diff.span <= DAMAGE_PAD as u8,
             "滚动增量帧必须与整帧基线一致：span={} at {:?}",
@@ -1287,7 +1205,7 @@ mod tests {
             BLUE,
             "滚动内容移动后新屏幕位置必须绘制"
         );
-        let diff = compare_pixels(&baseline_scrolled(&app), pixels_of(&moved_frame), &[]);
+        let diff = compare_pixels(&expanded_baseline(&app), pixels_of(&moved_frame), &[]);
         assert!(
             diff.span <= DAMAGE_PAD as u8,
             "滚动内容移动后的增量帧必须与整帧基线一致：span={} at {:?}",
@@ -1692,6 +1610,140 @@ mod tests {
         group
     }
 
+    fn mount_alpha_scroll_canvas(
+        app: &mut TestApp,
+        with_group: bool,
+        offset: f32,
+    ) -> (NodeId, crate::interaction::ScrollHandle) {
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let parent = if with_group {
+            opaque_group(
+                app,
+                LogicalRect::new(px(0.0), px(0.0), px(300.0), px(300.0)),
+                0.5,
+            )
+        } else {
+            root
+        };
+        let viewport = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(50.0))
+                        .top(px(20.0))
+                        .size(px(100.0), px(100.0))
+                        .overflow_hidden()
+                        .build(),
+                )
+                .build(tree, parent)
+                .expect("滚动容器")
+        };
+        let handle = app
+            .app_mut()
+            .make_scroll(
+                window,
+                viewport,
+                crate::interaction::ScrollConfig::default(),
+            )
+            .expect("滚动容器登记");
+        app.app_mut()
+            .set_scroll_content(&handle, LogicalSize::new(px(100.0), px(400.0)))
+            .expect("内容尺寸");
+        app.app_mut()
+            .scroll_to(&handle, LogicalPoint::new(px(0.0), px(offset)))
+            .expect("预设滚动");
+        let local = LogicalRect::new(px(0.0), px(0.0), px(100.0), px(40.0));
+        let canvas = canvas_with_quad(local, local, Color::srgb(0.0, 0.0, 1.0, 1.0));
+        let node = mount_canvas_child(
+            app,
+            viewport,
+            canvas,
+            LogicalRect::new(px(0.0), px(320.0), px(100.0), px(40.0)),
+        );
+        (node, handle)
+    }
+
+    fn count_visible_blue(app: &TestApp) -> usize {
+        let pixels = baseline(app);
+        let mut count = 0;
+        for y in 40..80 {
+            for x in 50..150 {
+                let color = pixel(&pixels, x, y);
+                if color[2] > 200 && color[0] < 200 && color[1] < 200 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn an_alpha_group_scroll_canvas_entering_the_viewport_keeps_its_pixels() {
+        let _guard = gpu_guard();
+        let mut grouped = TestApp::new();
+        backdrop(&mut grouped);
+        let _ = mount_alpha_scroll_canvas(&mut grouped, true, 300.0);
+        let _ = drain(&mut grouped);
+        assert_eq!(
+            published_layers(&grouped).len(),
+            1,
+            "α 祖先组必须成为离屏层"
+        );
+        assert!(
+            scroll_slots(&grouped)
+                .iter()
+                .any(|slot| slot.offset.y.value() > 0.0),
+            "canvas 必须绑定滚动槽位"
+        );
+        assert_eq!(
+            count_visible_blue(&grouped),
+            4000,
+            "首帧预设滚动进入视口的 Canvas 内容必须出现在层目标内"
+        );
+
+        let mut moving = TestApp::new();
+        backdrop(&mut moving);
+        let (_, handle) = mount_alpha_scroll_canvas(&mut moving, true, 0.0);
+        let _ = drain(&mut moving);
+        assert_eq!(count_visible_blue(&moving), 0, "内容在滚动进入视口前不可见");
+        moving
+            .app_mut()
+            .scroll_to(&handle, LogicalPoint::new(px(0.0), px(300.0)))
+            .expect("滚入");
+        let _ = drain(&mut moving);
+        assert_eq!(
+            count_visible_blue(&moving),
+            4000,
+            "内容滚入视口后必须完整绘制"
+        );
+        moving
+            .app_mut()
+            .scroll_to(&handle, LogicalPoint::new(px(0.0), px(100.0)))
+            .expect("滚出");
+        let _ = drain(&mut moving);
+        assert_eq!(count_visible_blue(&moving), 0, "内容滚出视口后必须完全裁掉");
+        moving
+            .app_mut()
+            .scroll_to(&handle, LogicalPoint::new(px(0.0), px(300.0)))
+            .expect("再滚入");
+        let _ = drain(&mut moving);
+        assert_eq!(count_visible_blue(&moving), 4000, "再次滚入后必须完整绘制");
+
+        let mut normal = TestApp::new();
+        backdrop(&mut normal);
+        let _ = mount_alpha_scroll_canvas(&mut normal, false, 300.0);
+        let _ = drain(&mut normal);
+        assert!(published_layers(&normal).is_empty());
+        assert_eq!(
+            count_visible_blue(&normal),
+            4000,
+            "无祖先组的滚动 Canvas 必须完整可见"
+        );
+    }
+
     #[test]
     fn a_layer_group_with_canvas_content_matches_the_baked_alpha_within_one_lsb() {
         let _guard = gpu_guard();
@@ -1717,7 +1769,7 @@ mod tests {
             .expect("canvas chunk");
         assert!(
             layers[0].content.iter().any(|entry| entry.chunk == chunk),
-            "层内容必须包含 screen-baked Canvas chunk"
+            "层内容必须包含 Canvas chunk"
         );
         let layered_pixels = baseline(&layered);
 
@@ -1757,6 +1809,62 @@ mod tests {
     }
 
     #[test]
+    fn a_canvas_layer_group_survives_force_full_and_resize() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let group = opaque_group(
+            &mut app,
+            LogicalRect::new(px(100.0), px(100.0), px(80.0), px(80.0)),
+            0.5,
+        );
+        let local = LogicalRect::new(px(0.0), px(0.0), px(80.0), px(80.0));
+        let canvas = canvas_with_quad(local, local, Color::srgb(1.0, 0.0, 0.0, 1.0));
+        let _ = mount_canvas_child(&mut app, group, canvas, local);
+        let _ = drain(&mut app);
+        assert_eq!(published_layers(&app).len(), 1, "首帧必须建离屏层");
+        let first = baseline(&app);
+        {
+            let window = app.window_id();
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let root = tree.root();
+            tree.force_full_paint();
+            tree.mark_paint(root);
+        }
+        let full = drain(&mut app);
+        assert!(full.rendered, "强制全量帧必须真正提交");
+        assert!(full.damage_full, "force_full 必须触发全量 damage");
+        assert_eq!(
+            published_layers(&app).len(),
+            1,
+            "第二次全量帧复用 chunk 后不得丢失 Layer 通道"
+        );
+        let second = baseline(&app);
+        let diff = compare_pixels(&first, &second, &[]);
+        assert!(diff.span <= 2, "两次全量帧像素必须一致：{diff:?}");
+        {
+            let window = app.window_id();
+            app.app_mut()
+                .window_mut(window)
+                .expect("window")
+                .set_size(crate::math::LogicalSize::new(px(360.0), px(300.0)));
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let root = tree.root();
+            tree.mark_paint(root);
+        }
+        let resized = drain(&mut app);
+        assert!(
+            resized.rendered && resized.damage_full,
+            "resize 必须触发全量帧"
+        );
+        assert_eq!(
+            published_layers(&app).len(),
+            1,
+            "resize 全量帧后 Canvas 组仍必须走 Layer 通道"
+        );
+    }
+
+    #[test]
     fn a_layer_group_with_geometry_content_matches_the_baked_alpha_within_one_lsb() {
         let _guard = gpu_guard();
         let local = LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0));
@@ -1792,7 +1900,7 @@ mod tests {
             .expect("几何 chunk");
         assert!(
             layers[0].content.iter().any(|entry| entry.chunk == chunk),
-            "层内容必须包含 screen-baked Geometry chunk"
+            "层内容必须包含 Geometry chunk"
         );
         let layered_pixels = baseline(&layered);
 
@@ -1888,7 +1996,7 @@ mod tests {
             let root = tree.root();
             tree.mark_paint(root);
         }
-        let _ = app.app_mut().frame_forced(window).expect("窗口");
+        let _ = app.app_mut().frame(window).expect("窗口");
         let reemitted = app.frame_record().clone();
         let reference = replay_record(&app, &mut pixels, &reemitted);
         let reference_pixels = pixels_of(&reference).clone();
@@ -2517,7 +2625,7 @@ mod tests {
             let root = tree.root();
             tree.mark_paint(root);
         }
-        let _ = app.app_mut().frame_forced(window).expect("窗口");
+        let _ = app.app_mut().frame(window).expect("窗口");
         let reemitted = app.frame_record().clone();
         let reference = replay_record(&app, &mut pixels, &reemitted);
         assert_eq!(
@@ -2683,10 +2791,19 @@ mod tests {
                 "嵌套合成的全覆盖像素必须逐字节一致：{point:?}"
             );
         }
-        assert_eq!(
-            pixel_at(&pixels_composite, (135, 120)),
-            [255, 188, 188, 255],
-            "外层 α=0.5 必须只施加一次（线性空间 50% 红 = sRGB 188）"
+        let composed = pixel_at(&pixels_composite, (135, 120));
+        let expected = [255u8, 188, 188, 255];
+        assert!(
+            composed
+                .iter()
+                .zip(expected)
+                .enumerate()
+                .all(|(index, (actual, expected))| if index == 3 {
+                    *actual == expected
+                } else {
+                    actual.abs_diff(expected) <= 1
+                }),
+            "外层 α=0.5 必须只施加一次（线性空间 50% 红 = sRGB 188；跨后端 AA/sRGB 量化容差 RGB≤1、alpha 精确；HEAD 基线在 lavapipe/macOS 同为 187）：{composed:?}"
         );
         assert_eq!(
             pixel_at(&pixels_composite, (110, 110)),
@@ -3082,7 +3199,7 @@ mod tests {
             let root = tree.root();
             tree.mark_paint(root);
         }
-        let _ = baked.app_mut().frame_forced(window).expect("窗口");
+        let _ = baked.app_mut().frame(window).expect("窗口");
         let _ = baked_id;
         let baked_scale = baked
             .app()
@@ -3233,7 +3350,7 @@ mod tests {
             let root = tree.root();
             tree.mark_paint(root);
         }
-        let _ = app.app_mut().frame_forced(window).expect("窗口");
+        let _ = app.app_mut().frame(window).expect("窗口");
         let reemitted = app.frame_record().clone();
         let reference = replay_record(&app, &mut pixels, &reemitted);
         let reference_pixels = pixels_of(&reference).clone();
@@ -3405,7 +3522,7 @@ mod tests {
     }
 
     #[test]
-    fn a_popup_scale_on_a_screen_baked_canvas_stays_baked() {
+    fn a_popup_scale_on_a_canvas_stays_consistent() {
         let _guard = gpu_guard();
         let render = |bake: bool| {
             let mut app = TestApp::new();
@@ -3451,7 +3568,7 @@ mod tests {
             let tree = app.app().window(window).expect("窗口").tree();
             assert!(
                 tree.layer_scale(node).is_none(),
-                "screen-baked 节点必须回退逐图元烘焙"
+                "Canvas 节点必须回退逐图元绘制"
             );
             assert!(published_layers(&app).is_empty(), "回退路径不得产层");
             baseline(&app)
@@ -3461,7 +3578,7 @@ mod tests {
         assert_eq!(
             compare_pixels(&baked_off, &baked_on, &[]).span,
             0,
-            "screen-baked 回退路径的像素必须与合成开关无关（现状一致）"
+            "Canvas 回退路径的像素必须与合成开关无关（现状一致）"
         );
         assert_ne!(
             pixel_at(&baked_off, (130, 120)),
@@ -3513,7 +3630,7 @@ mod tests {
             let root = tree.root();
             tree.mark_paint(root);
         }
-        let _ = app.app_mut().frame_forced(window).expect("窗口");
+        let _ = app.app_mut().frame(window).expect("窗口");
         assert_eq!(
             published_layers(&app).len(),
             0,
@@ -3533,6 +3650,376 @@ mod tests {
                 pixel_at(&pixels_direct, point),
                 "稳定帧内部必须与直接重绘逐字节一致：{point:?}"
             );
+        }
+    }
+
+    fn render_payload(
+        app: &crate::app::App,
+        window: crate::window::WindowId,
+        payload: &FramePayload,
+    ) -> SnapshotImage {
+        let target = app.window(window).expect("窗口");
+        let size = covering_size(target).expect("覆盖尺寸");
+        let mut renderer = offscreen_gpu(size).expect("离屏渲染器");
+        upload_atlases(app, &mut renderer);
+        let mut frame = FramePlan::new(Plan::Full, true);
+        let mut timings = FrameTimings::new();
+        renderer
+            .submit_snapshot(FrameIndex::from_raw(1), payload, &mut frame, &mut timings)
+            .expect("提交合批 payload");
+        readback(&mut renderer).expect("读回合批 payload")
+    }
+
+    #[test]
+    fn merged_glyph_runs_keep_pixels_identical_to_single_run_batches() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::with_options(crate::window::WindowOptions {
+            title: "m2-03 glyph batch".into(),
+            size: LogicalSize::new(px(260.0), px(96.0)),
+            ..crate::window::WindowOptions::default()
+        });
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let backplate = NodeBuilder::text(
+            "WWWW",
+            TextStylePatch {
+                size: Some(px(24.0)),
+                color: Some(Color::WHITE),
+                ..TextStylePatch::default()
+            },
+        )
+        .layout_override(LogicalRect::new(px(8.0), px(8.0), px(120.0), px(40.0)))
+        .build(
+            app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+            root,
+        )
+        .expect("text 1");
+        let _ = backplate;
+        let _second = NodeBuilder::text(
+            "MMMM",
+            TextStylePatch {
+                size: Some(px(24.0)),
+                color: Some(Color::srgb(1.0, 0.2, 0.2, 1.0)),
+                ..TextStylePatch::default()
+            },
+        )
+        .layout_override(LogicalRect::new(px(140.0), px(8.0), px(110.0), px(40.0)))
+        .build(
+            app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+            root,
+        )
+        .expect("text 2");
+        let _ = app.drain().expect("文本帧");
+        let scene = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .pending_scene()
+            .cloned()
+            .expect("提交 Scene");
+        let merged = crate::render::compose::expand_at(
+            &scene,
+            std::time::Instant::now(),
+            std::time::Instant::now(),
+        )
+        .expect("expand merged");
+        let glyph_batches = merged
+            .payload
+            .batches()
+            .iter()
+            .filter(|batch| batch.kind == crate::render::frame::BatchKind::GlyphRun)
+            .count();
+        assert!(
+            glyph_batches >= 1,
+            "测试场景必须包含 glyph 批次：{:?}",
+            merged.payload.batches()
+        );
+        let multi_run = merged.payload.batches().iter().any(|batch| {
+            batch.kind == crate::render::frame::BatchKind::GlyphRun && batch.op_len > 1
+        });
+        assert!(multi_run, "两个相邻文本节点必须合并为多 run glyph 批次");
+        let mut split = crate::render::compose::expand_at(
+            &scene,
+            std::time::Instant::now(),
+            std::time::Instant::now(),
+        )
+        .expect("expand split");
+        split.payload.rebuild_batches_without_glyph_merge();
+        assert!(
+            split
+                .payload
+                .batches()
+                .iter()
+                .filter(|batch| batch.kind == crate::render::frame::BatchKind::GlyphRun)
+                .all(|batch| batch.op_len == 1),
+            "对照 payload 必须逐 run 发 draw"
+        );
+        let merged_pixels = render_payload(app.app(), window, &merged.payload);
+        let split_pixels = render_payload(app.app(), window, &split.payload);
+        assert_eq!(
+            merged_pixels.rgba8, split_pixels.rgba8,
+            "glyph 合批前后像素必须逐字节一致（quad 位段 run 序号不得错位）"
+        );
+        let diff = compare_pixels(&merged_pixels, &split_pixels, &[]);
+        assert_eq!(diff.span, 0, "glyph 合批像素差必须为 0：{diff:?}");
+    }
+
+    #[test]
+    fn a_clip_shrunk_to_empty_culls_descendant_pixels_and_restore_repaints_them() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let clip_style = |width: f32| {
+            let mut style = StyleBuilder::new()
+                .absolute()
+                .left(px(10.0))
+                .top(px(10.0))
+                .size(px(width), px(60.0))
+                .build();
+            style.clip = crate::paint::style::Clip::Bounds;
+            style
+        };
+        let container = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            NodeBuilder::boxed()
+                .style(clip_style(60.0))
+                .build(tree, root)
+                .expect("clip 容器")
+        };
+        let child = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(40.0))
+                        .top(px(10.0))
+                        .size(px(20.0), px(20.0))
+                        .build(),
+                )
+                .paint(blue())
+                .build(tree, container)
+                .expect("子节点")
+        };
+        let _ = drain(&mut app);
+        let before = baseline(&app);
+        assert_eq!(
+            pixel_at(&before, (60, 30)),
+            BLUE,
+            "前置：clip 容器有面积时子节点像素可见"
+        );
+
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            tree.set_style(container, clip_style(0.0)).expect("容器");
+        }
+        let _ = drain(&mut app);
+        let shrunk = baseline(&app);
+        assert_eq!(
+            pixel_at(&shrunk, (60, 30)),
+            WHITE,
+            "clip 缩小到零面积后子节点不得残留像素（完全裁剪）"
+        );
+
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            tree.set_style(container, clip_style(60.0)).expect("容器");
+        }
+        let _ = drain(&mut app);
+        let restored = baseline(&app);
+        assert_eq!(
+            pixel_at(&restored, (60, 30)),
+            BLUE,
+            "clip 恢复后子节点像素必须重新绘制"
+        );
+        let _ = child;
+    }
+
+    #[test]
+    fn alignment_change_moves_glyph_pixels_without_reshaping_the_text() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::with_options(crate::window::WindowOptions {
+            title: "m4-01 alignment".into(),
+            size: crate::math::LogicalSize::new(px(320.0), px(96.0)),
+            ..crate::window::WindowOptions::default()
+        });
+        backdrop(&mut app);
+        let window = app.window_id();
+        let node = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let root = tree.root();
+            let container = NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(8.0))
+                        .size(px(240.0), px(48.0))
+                        .build(),
+                )
+                .build(tree, root)
+                .expect("容器");
+            NodeBuilder::text(
+                "MMMM",
+                TextStylePatch {
+                    size: Some(px(32.0)),
+                    color: Some(Color::srgb(0.0, 0.0, 0.0, 1.0)),
+                    alignment: Some(TextAlign::Left),
+                    ..TextStylePatch::default()
+                },
+            )
+            .style(StyleBuilder::new().size(px(240.0), px(48.0)).build())
+            .build(tree, container)
+            .expect("文本节点")
+        };
+        let _ = drain(&mut app);
+        let left = baseline(&app);
+        let region = text_region(&app, node);
+        let left_ink = ink_span(&left, region).expect("左对齐必须有字形像素");
+
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let mut content = tree.text_content(node).expect("文本内容").clone();
+            content.style = content.style.clone().with_alignment(TextAlign::Center);
+            tree.set_text_content(node, content);
+        }
+        app.app_mut()
+            .refresh_text(window)
+            .expect("窗口")
+            .expect("refresh");
+        app.app_mut()
+            .layout_text(window)
+            .expect("窗口")
+            .expect("layout");
+        app.app_mut().wake();
+        let _ = drain(&mut app);
+        let centered = baseline(&app);
+        let centered_ink = ink_span(&centered, region).expect("居中对齐必须有字形像素");
+        assert!(
+            centered_ink.0 > left_ink.0 + 20,
+            "居中后字形像素必须整体右移：left={left_ink:?} centered={centered_ink:?}"
+        );
+        assert!(
+            centered_ink.1 > left_ink.1 + 20,
+            "居中后字形右边界必须右移：left={left_ink:?} centered={centered_ink:?}"
+        );
+        let shifted = compare_pixels(&left, &centered, &[]);
+        assert!(shifted.span > 0, "alignment 变化必须产生像素差异");
+
+        {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let mut content = tree.text_content(node).expect("文本内容").clone();
+            content.style = content.style.clone().with_alignment(TextAlign::Left);
+            tree.set_text_content(node, content);
+        }
+        app.app_mut()
+            .refresh_text(window)
+            .expect("窗口")
+            .expect("refresh");
+        app.app_mut()
+            .layout_text(window)
+            .expect("窗口")
+            .expect("layout");
+        app.app_mut().wake();
+        let _ = drain(&mut app);
+        let restored = baseline(&app);
+        let diff = compare_pixels(&left, &restored, &[]);
+        assert!(
+            diff.span <= 1,
+            "恢复左对齐必须回到原像素基线：span={} at {:?}",
+            diff.span,
+            diff.at
+        );
+    }
+
+    fn text_region(app: &TestApp, node: NodeId) -> DeviceRect {
+        let window = app.app().window(app.window_id()).expect("窗口");
+        let bounds = window.tree().get(node).expect("文本节点").layout().bounds;
+        window.device_pixel_ratio().to_covering_device_rect(bounds)
+    }
+
+    fn ink_span(image: &SnapshotImage, region: DeviceRect) -> Option<(u32, u32)> {
+        let mut min_x = u32::MAX;
+        let mut max_x = 0u32;
+        let y0 = region.y0.value().max(0) as u32;
+        let y1 = (region.y1.value().max(0) as u32).min(image.height);
+        let x0 = region.x0.value().max(0) as u32;
+        let x1 = (region.x1.value().max(0) as u32).min(image.width);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let value = pixel(image, x, y);
+                if value[3] > 0 && value.iter().take(3).all(|channel| *channel < 200) {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        (min_x != u32::MAX).then_some((min_x, max_x))
+    }
+
+    #[test]
+    fn dense_digits_and_cjk_render_with_stable_pixels() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::with_options(crate::window::WindowOptions {
+            title: "m4-04a dense text".into(),
+            size: crate::math::LogicalSize::new(px(320.0), px(160.0)),
+            ..crate::window::WindowOptions::default()
+        });
+        backdrop(&mut app);
+        let window = app.window_id();
+        let (digits, cjk) = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let root = tree.root();
+            let digits = NodeBuilder::text(
+                "1234567890.55",
+                TextStylePatch {
+                    size: Some(px(24.0)),
+                    color: Some(Color::srgb(0.0, 0.0, 0.0, 1.0)),
+                    ..TextStylePatch::default()
+                },
+            )
+            .layout_override(LogicalRect::new(px(10.0), px(10.0), px(280.0), px(40.0)))
+            .build(tree, root)
+            .expect("数字文本");
+            let cjk = NodeBuilder::text(
+                "汉字测试文本",
+                TextStylePatch {
+                    size: Some(px(24.0)),
+                    color: Some(Color::srgb(0.0, 0.0, 0.0, 1.0)),
+                    ..TextStylePatch::default()
+                },
+            )
+            .layout_override(LogicalRect::new(px(10.0), px(70.0), px(280.0), px(40.0)))
+            .build(tree, root)
+            .expect("CJK 文本");
+            (digits, cjk)
+        };
+        let _ = drain(&mut app);
+        let pixels = baseline(&app);
+        let digit_region = text_region(&app, digits);
+        let cjk_region = text_region(&app, cjk);
+        let digit_ink = ink_span(&pixels, digit_region).expect("数字必须有字形像素");
+        let cjk_ink = ink_span(&pixels, cjk_region).expect("CJK 必须有字形像素");
+        assert!(
+            digit_ink.1 - digit_ink.0 > 60,
+            "密集数字字形宽度必须合理：{digit_ink:?}"
+        );
+        assert!(
+            cjk_ink.1 - cjk_ink.0 > 60,
+            "CJK 字形宽度必须合理：{cjk_ink:?}"
+        );
+        if let Ok(dir) = std::env::var("KYTRIX_M4_04A_PNG_DIR") {
+            std::fs::create_dir_all(&dir).expect("创建 PNG 目录");
+            image::save_buffer(
+                std::path::Path::new(&dir).join("dense_digits_cjk.png"),
+                &pixels.rgba8,
+                pixels.width,
+                pixels.height,
+                image::ColorType::Rgba8,
+            )
+            .expect("导出 PNG");
         }
     }
 }

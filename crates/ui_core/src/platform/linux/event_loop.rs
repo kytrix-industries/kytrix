@@ -18,13 +18,21 @@ use crate::{
             surface::{self, WaylandState},
             wake,
         },
-        wayland::{close, drag},
+        wayland::{close, configure::ack_configure_immediately, drag},
     },
     render::backend::Renderer,
     window::{WindowControl, WindowId},
 };
 
-const FRAME_TICK: Duration = Duration::from_millis(16);
+const DEFAULT_REFRESH_PERIOD: Duration = Duration::from_nanos(16_666_667);
+const A11Y_RETRY_INTERVAL: Duration = Duration::from_millis(16);
+
+fn refresh_period(hz: Option<f32>) -> Duration {
+    hz.filter(|hz| hz.is_finite() && *hz > 0.0)
+        .map_or(DEFAULT_REFRESH_PERIOD, |hz| {
+            Duration::from_secs_f64(1.0 / f64::from(hz))
+        })
+}
 
 struct WindowA11y {
     id: WindowId,
@@ -83,6 +91,7 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
         dispatcher.wake();
         loop {
             sync_windows(&mut app, &mut state, &mut a11ys, &mut mirrors, &dispatcher)?;
+            let _ = dispatcher.take_frame_wake();
             if app.windows().next().is_none() {
                 return Ok(());
             }
@@ -128,9 +137,6 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
                 if let Some(hz) = state.refresh_hz(index) {
                     window.set_frame_refresh_hz(hz);
                 }
-                if !state.is_visible(index) {
-                    window.clear_frame_budget_deferred();
-                }
                 if window.set_state(state.window_state(index)) {
                     dispatcher.wake();
                 }
@@ -150,7 +156,6 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
                 state.set_cursor_shape(window, cursor);
             }
             let _ = app.take_capture_requests();
-            state.degrade_text_input_if_silent(Instant::now());
             for pending in state.clipboard_mut().take_pending_sends() {
                 let _ = register_pending_send(&loop_handle, pending);
             }
@@ -172,6 +177,7 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
 
             app.sync_clock_live();
             app.run_frame_hook();
+            app.tick_animation_deadlines();
             if let Some((window, control)) = app.take_window_control()
                 && let Some(index) = state.window_index(window)
             {
@@ -186,61 +192,55 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
             if state.take_redraw() {
                 dispatcher.wake();
             }
-            let frame_windows: Vec<(usize, WindowId)> = (0..state.window_count())
-                .map(|index| (index, state.window_id(index)))
-                .filter(|(index, id)| {
-                    state.is_visible(*index)
-                        && app.window(*id).is_some_and(|window| window.has_renderer())
-                })
-                .collect();
-            if frame_windows
-                .iter()
-                .any(|(index, _)| state.frame_ready(*index))
-            {
-                let wake = dispatcher.take_frame_wake();
-                if wake || app.has_deferred_frames() {
-                    let ready: Vec<(usize, WindowId)> = frame_windows
-                        .into_iter()
-                        .filter(|(index, _)| state.frame_ready(*index))
-                        .collect();
-                    let before: Vec<crate::window::FrameIndex> = ready
-                        .iter()
-                        .map(|(_, id)| {
-                            app.window(*id)
-                                .expect("frame window must exist")
-                                .frame_index()
-                        })
-                        .collect();
-                    for (index, _) in &ready {
-                        state.request_frame(*index);
-                    }
-                    let ids: Vec<WindowId> = ready.iter().map(|(_, id)| *id).collect();
-                    app.frame_tick_visible(false, &ids)?;
-                    for ((index, id), before) in ready.into_iter().zip(before) {
-                        let committed = app
-                            .window(id)
-                            .is_some_and(|window| window.frame_index() > before);
-                        if committed {
-                            state.ack_pending_configure(index);
-                            continue;
-                        }
-                        let budget_deferred = app
-                            .window(id)
-                            .is_some_and(crate::window::Window::frame_budget_deferred);
-                        if budget_deferred {
-                            continue;
-                        }
-                        state.note_frame_not_committed(index);
-                        state.ack_pending_configure(index);
-                    }
-                }
-            }
+            let mut frame_windows: Vec<(usize, WindowId, crate::window::FrameIndex, bool, bool)> =
+                Vec::with_capacity(state.window_count());
+            let mut armed = false;
             for index in 0..state.window_count() {
                 let id = state.window_id(index);
-                let renders = state.is_visible(index)
-                    && app.window(id).is_some_and(|window| window.has_renderer());
-                if !renders {
-                    state.ack_pending_configure(index);
+                let Some(window) = app.window(id) else {
+                    continue;
+                };
+                state.transfer_pending_configure(index);
+                let renders = state.is_visible(index) && window.has_renderer();
+                let mut scheduled = false;
+                if renders {
+                    let clock = window.frame_clock();
+                    clock.resume();
+                    clock.set_animating(app.window_needs_service(id));
+                    if window.wants_frame() {
+                        clock.request_frame();
+                    }
+                    let callback_at = state.take_frame_callback_at(index);
+                    if clock.needs_begin_frame() && state.frame_ready(index) {
+                        state.request_frame(index);
+                        let vsync_at = callback_at.unwrap_or_else(Instant::now);
+                        clock.note_vsync(vsync_at, refresh_period(state.refresh_hz(index)));
+                        armed = true;
+                        scheduled = true;
+                    }
+                } else {
+                    window.frame_clock().pause();
+                }
+                frame_windows.push((index, id, window.frame_index(), scheduled, renders));
+            }
+            if armed {
+                state.flush()?;
+            }
+            app.begin_frame_tick()?;
+            for (index, id, before, scheduled, renders) in frame_windows {
+                let committed = app
+                    .window(id)
+                    .is_some_and(|window| window.frame_index() > before);
+                if scheduled && !committed {
+                    state.note_frame_not_committed(index);
+                }
+                if ack_configure_immediately(
+                    renders,
+                    scheduled,
+                    committed,
+                    state.frame_ready(index),
+                ) {
+                    state.ack_pending_configure(index)?;
                 }
             }
             for task in dispatcher.drain_tasks() {
@@ -269,24 +269,12 @@ pub(crate) fn run(app: App) -> Result<(), EngineError> {
             }
             app.wake_for_a11y_backlog(dispatcher.as_ref());
 
-            if app.needs_continuous_frames() {
-                dispatcher.wake();
-            }
-            let timeout = if app.needs_continuous_frames() {
-                FRAME_TICK
+            let timeout = if app.a11y_retry_pending() {
+                surface::IDLE_TIMEOUT.min(A11Y_RETRY_INTERVAL)
             } else {
                 surface::IDLE_TIMEOUT
             };
-            let timeout = if app.a11y_retry_pending() {
-                timeout.min(FRAME_TICK)
-            } else {
-                timeout
-            };
             let timeout = match state.next_key_repeat_in(Instant::now()) {
-                Some(due) => timeout.min(due),
-                None => timeout,
-            };
-            let timeout = match state.next_ime_degrade_in(Instant::now()) {
                 Some(due) => timeout.min(due),
                 None => timeout,
             };
@@ -387,6 +375,7 @@ fn sync_windows(
         let viewport = state.take_viewport(index);
         let surface = state.surface_clone(index);
         let presentation = state.presentation_handle(index);
+        let configure_ack = state.configure_ack(index);
         let Some(background) = app.window(id).map(|window| window.options().background) else {
             continue;
         };
@@ -399,6 +388,7 @@ fn sync_windows(
             surface,
             presentation,
             Arc::clone(dispatcher),
+            configure_ack,
         )?;
         let Some(window) = app.window_mut(id) else {
             continue;

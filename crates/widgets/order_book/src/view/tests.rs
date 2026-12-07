@@ -1013,6 +1013,108 @@ fn a_retry_after_a_failure_should_keep_the_ladder() {
 }
 
 #[test]
+fn same_index_quantity_updates_refresh_bound_cells_without_remounting_rows() {
+    let mut fixture = pane(true);
+    fixture.accept(snapshot(
+        1,
+        &[("101", "1"), ("102", "2"), ("103", "3")],
+        &[("100", "1")],
+    ));
+    fixture.draw();
+    let before: Vec<NodeId> = {
+        let list = fixture.widget.ask_list.as_ref().expect("ask list");
+        list.mounted_rows(fixture.app())
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect()
+    };
+    fixture.accept(snapshot(
+        2,
+        &[("101", "4"), ("102", "6"), ("103", "7")],
+        &[("100", "1")],
+    ));
+    fixture.sync();
+    fixture.drain();
+    let list = fixture.widget.ask_list.as_ref().expect("ask list");
+    let after: Vec<NodeId> = list
+        .mounted_rows(fixture.app())
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect();
+    assert_eq!(after, before, "同 index 数据更新不得重建行");
+    assert_eq!(fixture.row_text(RowSide::Ask, 0, 1), "4");
+    assert_eq!(fixture.row_text(RowSide::Ask, 1, 1), "6");
+    assert_eq!(fixture.row_text(RowSide::Ask, 2, 1), "7");
+}
+
+#[test]
+fn the_keyed_ladder_keeps_rows_for_surviving_prices_and_refreshes_content() {
+    let mut fixture = pane(true);
+    fixture.accept(snapshot(
+        1,
+        &[("101", "1"), ("102", "2"), ("103", "3")],
+        &[("100", "1")],
+    ));
+    fixture.draw();
+    let before: Vec<(String, NodeId)> = fixture
+        .widget
+        .ask_list
+        .as_ref()
+        .expect("ask list")
+        .mounted_rows(fixture.app())
+        .into_iter()
+        .map(|(index, row)| (fixture.row_text(RowSide::Ask, index, 0), row))
+        .collect();
+    assert_eq!(
+        before
+            .iter()
+            .map(|(price, _)| price.as_str())
+            .collect::<Vec<_>>(),
+        vec!["101", "102", "103"]
+    );
+    let surviving: Vec<(String, NodeId)> = before
+        .iter()
+        .filter(|(price, _)| price != "101")
+        .cloned()
+        .collect();
+    fixture.accept(snapshot(2, &[("102", "5"), ("103", "3")], &[("100", "1")]));
+    fixture.sync();
+    fixture.drain();
+    let list = fixture.widget.ask_list.as_ref().expect("ask list");
+    let after = list.mounted_rows(fixture.app());
+    for (price, old_row) in surviving {
+        let index = after
+            .iter()
+            .find(|(index, row)| {
+                fixture.row_text(RowSide::Ask, *index, 0) == price || {
+                    let _ = row;
+                    false
+                }
+            })
+            .map(|(index, _)| *index)
+            .unwrap_or_else(|| panic!("price {price} must stay mounted"));
+        assert_eq!(
+            after
+                .iter()
+                .find(|(candidate, _)| *candidate == index)
+                .map(|(_, row)| *row),
+            Some(old_row),
+            "surviving price {price} must keep its row NodeId"
+        );
+    }
+    assert_eq!(
+        fixture.row_text(RowSide::Ask, 0, 0),
+        "102",
+        "the ladder starts at the new best ask"
+    );
+    assert_eq!(
+        fixture.row_text(RowSide::Ask, 0, 1),
+        "5",
+        "moved row content must be rebuilt for its new index"
+    );
+}
+
+#[test]
 fn a_directory_generation_change_should_reload_the_book() {
     let mut fixture = pane(true);
     let reduce_motion = fixture.harness.services().reduce_motion;
@@ -1906,7 +2008,7 @@ fn the_header_should_offer_the_instrument_control_and_the_drawing_controls() {
             Action::Custom(format_smolstr!("{key}.trigger"))
         };
         assert!(
-            fixture.harness.app().has_action_handler(&action),
+            fixture.harness.app().node_handler_registered(&action),
             "the header control registers its handler: {suffix}"
         );
     }
@@ -2100,7 +2202,7 @@ fn the_drawing_pickers_should_be_rebuilt_in_the_language_showing_now() {
         fixture
             .harness
             .app()
-            .has_action_handler(&Action::Custom(format_smolstr!("{price_key}.trigger"))),
+            .node_handler_registered(&Action::Custom(format_smolstr!("{price_key}.trigger"))),
         "the rebuilt picker registers its handler again"
     );
 }
@@ -2128,7 +2230,7 @@ fn two_panes_should_not_share_a_single_component_key() {
     ];
     for action in &first_actions {
         assert!(
-            fixture.harness.app().has_action_handler(action),
+            fixture.harness.app().node_handler_registered(action),
             "the first pane registers every header control: {action:?}"
         );
     }
@@ -2222,7 +2324,7 @@ fn two_panes_should_not_share_a_single_component_key() {
     assert_ne!(first_node, peer_node, "and builds its own control");
     for action in &peer_actions {
         assert!(
-            fixture.harness.app().has_action_handler(action),
+            fixture.harness.app().node_handler_registered(action),
             "the second pane's control is live beside the first: {action:?}"
         );
     }
@@ -2230,13 +2332,13 @@ fn two_panes_should_not_share_a_single_component_key() {
     fixture.with_cx(|widget, cx| widget.release(cx));
     for action in &first_actions {
         assert!(
-            !fixture.harness.app().has_action_handler(action),
+            !fixture.harness.app().node_handler_registered(action),
             "the released pane takes its own component down: {action:?}"
         );
     }
     for action in &peer_actions {
         assert!(
-            fixture.harness.app().has_action_handler(action),
+            fixture.harness.app().node_handler_registered(action),
             "and leaves the other pane's component alone: {action:?}"
         );
     }

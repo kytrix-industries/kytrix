@@ -409,7 +409,6 @@ pub struct StylePatch {
     pub focus_ring: Option<FocusRing>,
     pub text: TextStylePatch,
     pub inherit: FieldMask,
-    pub affects_layout: bool,
 }
 
 impl StylePatch {
@@ -916,7 +915,6 @@ mod tests {
         assert!(patch.pointer_events.is_none());
         assert!(patch.cursor.is_none());
         assert!(patch.focus_ring.is_none());
-        assert!(!patch.affects_layout, "affects_layout 默认必须是 false");
         assert_eq!(patch, StylePatch::default());
     }
 

@@ -231,6 +231,22 @@ jobs:
             || { echo "Packager.toml does not contain version = \"$VERSION\" after the rewrite"; exit 1; }
           echo "Packager.toml version $VERSION"
 
+      - name: Cache pinned shader toolchain
+        uses: actions/cache@v4
+        with:
+          path: target/shader-toolchain
+          key: shader-toolchain-2026.23.1-${{ matrix.job }}
+
+      - name: Install pinned shader toolchain (windows)
+        if: startsWith(matrix.os, 'windows')
+        shell: pwsh
+        run: ./tools/install-shader-toolchain.ps1
+
+      - name: Install pinned shader toolchain (macos/linux)
+        if: ${{ !startsWith(matrix.os, 'windows') }}
+        shell: bash
+        run: bash tools/install-shader-toolchain.sh
+
       - name: Build
         shell: bash
         env:

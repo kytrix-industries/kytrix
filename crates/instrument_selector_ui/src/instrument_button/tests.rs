@@ -333,7 +333,7 @@ fn releasing_the_control_should_reclaim_its_component() {
             .expect("the control builds")
         };
         assert!(
-            harness.app().has_action_handler(&action),
+            harness.app().node_handler_registered(&action),
             "cycle {cycle}: a live control registers the click it carries"
         );
 
@@ -345,7 +345,7 @@ fn releasing_the_control_should_reclaim_its_component() {
         handle.release(harness.app_mut());
 
         assert!(
-            !harness.app().has_action_handler(&action),
+            !harness.app().node_handler_registered(&action),
             "cycle {cycle}: release unregisters the click the control registered"
         );
         assert_eq!(

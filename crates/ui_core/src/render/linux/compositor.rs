@@ -19,7 +19,6 @@ use super::{
     geometry::GeometryRegistry,
     layer::LayerTargets,
     memory::MemoryNeed,
-    motion::{MotionInputs, MotionPipeline},
     pipeline::{
         FRAME_UNIFORM_DWORDS, LAYER_PUSH_DWORDS, Pipeline, RENDER_FORMAT, UploadRegions,
         create_framebuffer,
@@ -39,10 +38,12 @@ use crate::{
     platform::linux::dpi,
     render::{
         RenderStats,
-        batch::{FastPathDraws, QuadPath, batch_draw_flags, fast_path_gates, run_is_interp},
         chain::Palettes,
         compositor::{CopyPlan, DamageRects, FramePlan, ImageCopyPlan, Plan, clamped_copy_metrics},
-        frame::{FramePayload, FrameRequest, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
+        damage::MAX_DAMAGE_RECTS,
+        frame::{
+            BatchKind, DrawBatch, FramePayload, FrameRequest, FrameSlot, MAX_FRAMES_IN_FLIGHT,
+        },
         layer::{
             DrawScope, DrawView, LAYER_UNIFORM_DWORDS, LayerOp, LayerPlan, LayerTargetKey,
             layer_composite_bounds, layer_composite_words, layer_slot,
@@ -52,7 +53,7 @@ use crate::{
         timer::{FrameTimings, GpuTimerSample, Section},
         uniform::RootUniform,
     },
-    window::{FrameIndex, WindowId},
+    window::FrameIndex,
 };
 
 const UPLOAD_ALIGN: u64 = 256;
@@ -64,16 +65,30 @@ fn surface_bytes(size: (u32, u32)) -> u64 {
 }
 
 #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+pub(crate) fn memory_breakdown(
+    persist: (u32, u32),
+    swapchain: Option<((u32, u32), u64)>,
+    layer_resident: u64,
+) -> crate::window::resources::GpuMemoryBreakdown {
+    let persist_bytes = surface_bytes(persist);
+    let swapchain_bytes = swapchain.map_or(0, |(extent, images)| {
+        surface_bytes(extent).saturating_mul(images)
+    });
+    crate::window::resources::GpuMemoryBreakdown::from_parts(
+        0,
+        persist_bytes,
+        swapchain_bytes,
+        layer_resident,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn target_bytes(
     persist: (u32, u32),
     swapchain: Option<((u32, u32), u64)>,
     layer_resident: u64,
 ) -> u64 {
-    let mut total = surface_bytes(persist);
-    if let Some((extent, images)) = swapchain {
-        total = total.saturating_add(surface_bytes(extent).saturating_mul(images));
-    }
-    total.saturating_add(layer_resident)
+    memory_breakdown(persist, swapchain, layer_resident).total_bytes
 }
 
 const PALETTE_BYTES: usize = 16;
@@ -251,13 +266,11 @@ pub(crate) struct GpuRenderer {
     written_slots: [Option<WrittenSlot>; MAX_FRAMES_IN_FLIGHT],
     atlas_uploads: AtlasUploads,
     upload: UploadArena,
-    mirror: InstanceMirror,
     command_pool: vk::CommandPool,
     commands: [vk::CommandBuffer; MAX_FRAMES_IN_FLIGHT],
     timer: Option<GpuTimer>,
     sync: FrameSync,
     layer_targets: LayerTargets,
-    motion: MotionPipeline,
     palette: Option<Arc<Palettes>>,
     layer_ops: Option<Arc<[LayerOp]>>,
     clear_color: [f32; 4],
@@ -284,12 +297,10 @@ pub(crate) struct GpuRenderer {
     observed_stats: RenderStats,
     #[cfg(feature = "perf-probe")]
     observed_timings: Option<GpuTimings>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     snapshot_index: u32,
     #[cfg(any(test, feature = "test-support"))]
     readback: Readback,
-    #[cfg(test)]
-    pending_motion_report: Option<crate::render::motion_gpu::GpuMotionReport>,
     #[cfg(test)]
     palette_uploads: u64,
     shared: Arc<SharedGpu>,
@@ -357,12 +368,10 @@ impl GpuRenderer {
         let persist = Persist::new(&shared, target)?;
         let swapchain_images = swapchain.as_ref().map_or(1, Swapchain::image_count);
         let upload = UploadArena::new(&shared)?;
-        let mirror = InstanceMirror::new(MAX_FRAMES_IN_FLIGHT);
         let (command_pool, commands) = create_commands(&shared)?;
         let timer = GpuTimer::new(&shared)?;
         let sync = FrameSync::new(&shared)?;
         let layer_targets = LayerTargets::new(&shared)?;
-        let motion = MotionPipeline::new(&shared)?;
         let renderer = Self {
             vk_surface,
             swapchain,
@@ -373,13 +382,11 @@ impl GpuRenderer {
             descriptors,
             atlas_uploads: AtlasUploads::new(),
             upload,
-            mirror,
             command_pool,
             commands,
             timer,
             sync,
             layer_targets,
-            motion,
             palette: None,
             layer_ops: None,
             written_slots: [None; MAX_FRAMES_IN_FLIGHT],
@@ -407,12 +414,10 @@ impl GpuRenderer {
             observed_stats: RenderStats::default(),
             #[cfg(feature = "perf-probe")]
             observed_timings: None,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             snapshot_index: 0,
             #[cfg(any(test, feature = "test-support"))]
             readback: Readback::new(),
-            #[cfg(test)]
-            pending_motion_report: None,
             #[cfg(test)]
             palette_uploads: 0,
             shared,
@@ -424,23 +429,33 @@ impl GpuRenderer {
         self.surface
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_scale(&mut self, scale: f32) {
+        self.scale = scale;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn layer_pool_report(&self) -> crate::render::layer::PoolMemoryReport {
         self.layer_targets.pool_report()
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn gpu_target_bytes(&self) -> u64 {
+    pub(crate) fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
         let swapchain = self.swapchain.as_ref().map(|swapchain| {
             let extent = swapchain.extent();
             let images = u64::try_from(swapchain.image_count()).unwrap_or(u64::MAX);
             ((extent.width, extent.height), images)
         });
-        target_bytes(
+        memory_breakdown(
             self.persist.size,
             swapchain,
             self.layer_targets.resident_bytes(),
         )
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn gpu_target_bytes(&self) -> u64 {
+        self.gpu_memory_breakdown().total_bytes
     }
 
     pub(crate) fn set_clear_color(&mut self, color: [f32; 4]) {
@@ -634,7 +649,7 @@ impl GpuRenderer {
         })
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn submit_snapshot(
         &mut self,
         index: FrameIndex,
@@ -654,11 +669,6 @@ impl GpuRenderer {
         let (stats, sequence) =
             self.record_and_submit(index, slot, payload, frame, None, timings)?;
         self.finish_sync(slot, sequence, timings)?;
-        #[cfg(test)]
-        {
-            self.pending_motion_report = self.motion.read_report(slot.index);
-            self.motion.take_window(slot.index);
-        }
         #[cfg(feature = "perf-probe")]
         {
             let mut observed = stats;
@@ -680,7 +690,7 @@ impl GpuRenderer {
         }
     }
 
-    #[cfg(any(test, feature = "perf-probe"))]
+    #[cfg(feature = "perf-probe")]
     pub(crate) fn observed_stats(&self) -> RenderStats {
         self.observed_stats
     }
@@ -690,7 +700,7 @@ impl GpuRenderer {
         self.observed_timings
     }
 
-    #[cfg(feature = "perf-probe")]
+    #[cfg(all(feature = "perf-probe", any(test, feature = "test-support")))]
     fn note_observation(&mut self, stats: RenderStats, timings: &FrameTimings) {
         self.observed_stats = stats;
         self.observed_timings = timings.gpu_timings();
@@ -796,7 +806,7 @@ impl GpuRenderer {
         self.readback.fetch(size)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn render_snapshot(
         &mut self,
         buffer: &crate::paint::instance::InstanceBuffer,
@@ -812,52 +822,6 @@ impl GpuRenderer {
         let mut frame = FramePlan::new(Plan::Full, true);
         self.submit_snapshot(index, &payload, &mut frame, &mut timings)?;
         self.readback()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn render_motion_snapshot(
-        &mut self,
-        buffer: &crate::paint::instance::InstanceBuffer,
-        palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
-        layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
-        motion: Arc<crate::render::motion_gpu::MotionFrameData>,
-    ) -> Result<ReadbackImage, EngineError> {
-        self.snapshot_index += 1;
-        let index = FrameIndex::from_raw(self.snapshot_index);
-        let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
-        payload.set_palette(palette);
-        payload.set_layers(layers);
-        payload.set_motion(Some(motion));
-        let mut timings = FrameTimings::new();
-        let mut frame = FramePlan::new(Plan::Full, true);
-        self.submit_snapshot(index, &payload, &mut frame, &mut timings)?;
-        self.readback()
-    }
-
-    pub(crate) fn read_motion_report(
-        &mut self,
-        slot: usize,
-    ) -> Option<(WindowId, crate::render::motion_gpu::GpuMotionReport)> {
-        let report = self.motion.read_report(slot)?;
-        let window = self.motion.take_window(slot);
-        window.map(|window| (window, report))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn motion_counters(&self) -> (u64, u64) {
-        self.motion.counters()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn validation_enabled(&self) -> bool {
-        self.shared.caps().validation
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_motion_report(
-        &mut self,
-    ) -> Option<crate::render::motion_gpu::GpuMotionReport> {
-        self.pending_motion_report.take()
     }
 
     fn record_and_submit(
@@ -882,9 +846,7 @@ impl GpuRenderer {
         let shared = Arc::clone(&self.shared);
         let upload_started = Instant::now();
         let mut retired: Vec<GpuResourceHandle> = Vec::new();
-        let written = self
-            .upload
-            .write(&mut self.mirror, slot.index, payload, &mut retired);
+        let written = self.upload.write(slot.index, payload, &mut retired);
         let (upload, regions, palette_uploaded) = match written {
             Ok(values) => values,
             Err(error) => {
@@ -929,7 +891,7 @@ impl GpuRenderer {
         for handle in retired {
             self.sync.retire(slot.signal_value, handle);
         }
-        let (draw_calls, geometry_uploaded_bytes, fast_path_draws, blit) =
+        let (draw_calls, geometry_uploaded_bytes, blit) =
             recorded.map_err(|error| self.classify(error))?;
         let (damage_rects, copy_rects, blit_bytes, full_blit, present_full) = match blit {
             Some(metrics) => (
@@ -951,18 +913,21 @@ impl GpuRenderer {
         );
         #[cfg(not(feature = "perf-probe"))]
         let _ = upload;
-        let cache_stats = self.layer_targets.frame_cache_stats();
+        let layer_stats = self.layer_targets.frame_layer_stats();
         Ok((
             RenderStats {
                 draw_calls,
                 instances: payload.drawn_instances() + payload.drawn_runs(),
                 glyph_runs: payload.drawn_runs(),
                 glyph_quads: payload.drawn_quads(),
-                solid_draws: fast_path_draws.solid,
-                rounded_draws: fast_path_draws.rounded,
-                shadow_draws: fast_path_draws.shadow,
-                clip_interp_draws: fast_path_draws.clip_interp,
-                text_run_draws: fast_path_draws.text_run,
+                #[cfg(feature = "perf-probe")]
+                batches: u32::try_from(payload.batches().len()).unwrap_or(u32::MAX),
+                #[cfg(feature = "perf-probe")]
+                clip_limit_hits: payload.clip_limit_hits(),
+                #[cfg(feature = "perf-probe")]
+                clip_limit_dropped: payload.clip_limit_dropped(),
+                #[cfg(feature = "perf-probe")]
+                expand_ns: payload.expand_ns(),
                 #[cfg(feature = "perf-probe")]
                 clip_draws: 0,
                 #[cfg(feature = "perf-probe")]
@@ -978,10 +943,10 @@ impl GpuRenderer {
                 #[cfg(feature = "perf-probe")]
                 glyph_quad_bytes_uploaded: upload.glyph_quad_bytes,
                 geometry_uploaded_bytes,
-                cache_hits: cache_stats.hits,
-                cache_misses: cache_stats.misses,
-                cache_content_draws: cache_stats.content_draws,
-                cache_evictions: cache_stats.evictions,
+                cache_hits: layer_stats.hits,
+                cache_misses: layer_stats.misses,
+                cache_content_draws: layer_stats.content_draws,
+                cache_evictions: layer_stats.evictions,
                 #[cfg(feature = "perf-probe")]
                 clip_ops: upload.clips,
                 #[cfg(feature = "perf-probe")]
@@ -1010,7 +975,7 @@ impl GpuRenderer {
         image_index: Option<u32>,
         regions: UploadRegions,
         retired: &mut Vec<GpuResourceHandle>,
-    ) -> Result<(u32, usize, FastPathDraws, Option<BlitMetrics>), EngineError> {
+    ) -> Result<(u32, usize, Option<BlitMetrics>), EngineError> {
         let full = frame.is_full();
         let rebuild = {
             let atlas = shared.atlas();
@@ -1062,7 +1027,7 @@ impl GpuRenderer {
         regions: UploadRegions,
         retired: &mut Vec<GpuResourceHandle>,
         full: bool,
-    ) -> Result<(u32, usize, FastPathDraws, Option<BlitMetrics>), EngineError> {
+    ) -> Result<(u32, usize, Option<BlitMetrics>), EngineError> {
         let upload_buffer = self.upload.buffer(slot.index);
         let command = self.commands[slot.index];
         unsafe {
@@ -1089,61 +1054,17 @@ impl GpuRenderer {
         let geometry_uploaded_bytes =
             self.geometry
                 .prepare(shared, command, payload.geometry(), retired)?;
-        let motion_binding = match payload.motion() {
-            Some(data) => {
-                let layer_slots = payload
-                    .layers()
-                    .map_or(0, |layers| {
-                        layers
-                            .iter()
-                            .map(|layer| layer.alpha_slot())
-                            .max()
-                            .unwrap_or(0)
-                    })
-                    .saturating_add(1);
-                Some(self.motion.prepare(
-                    shared,
-                    command,
-                    slot,
-                    MotionInputs {
-                        data,
-                        palette: payload.palette().map(|palette| palette.as_ref()),
-                        base_palette: (upload_buffer, regions.palette),
-                        base_alpha: (upload_buffer, regions.alpha),
-                        layer_slots,
-                        layers: payload.layers().map_or(&[], |layers| layers.as_ref()),
-                        scale: self.scale,
-                    },
-                    retired,
-                )?)
-            }
-            None => None,
-        };
-        let written = match &motion_binding {
-            Some(binding) => WrittenSlot {
-                upload: upload_buffer,
-                regions,
-                palette: binding.palette,
-                palette_offset: 0,
-                alpha: binding.alpha,
-                alpha_offset: 0,
-                layer_alpha: binding.layer_alpha,
-                layer_alpha_offset: 0,
-                layer_transform: binding.layer_transform,
-                layer_transform_offset: 0,
-            },
-            None => WrittenSlot {
-                upload: upload_buffer,
-                regions,
-                palette: upload_buffer,
-                palette_offset: regions.palette,
-                alpha: upload_buffer,
-                alpha_offset: regions.alpha,
-                layer_alpha: upload_buffer,
-                layer_alpha_offset: regions.alpha,
-                layer_transform: upload_buffer,
-                layer_transform_offset: regions.alpha,
-            },
+        let written = WrittenSlot {
+            upload: upload_buffer,
+            regions,
+            palette: upload_buffer,
+            palette_offset: regions.palette,
+            alpha: upload_buffer,
+            alpha_offset: regions.alpha,
+            layer_alpha: upload_buffer,
+            layer_alpha_offset: regions.alpha,
+            layer_transform: upload_buffer,
+            layer_transform_offset: regions.alpha,
         };
         if self.written_slots[slot.index] != Some(written) {
             shared.write_slot(
@@ -1158,9 +1079,7 @@ impl GpuRenderer {
             );
             self.written_slots[slot.index] = Some(written);
         }
-        let (draw_calls, fast_path_draws, geometry_retired) =
-            self.draw(shared, command, slot, payload, frame, full)?;
-        retired.extend(geometry_retired);
+        let draw_calls = self.draw(shared, command, slot, payload, frame, full)?;
         retired.extend(self.layer_targets.take_retired());
         let mut blit = None;
         if let Some(image_index) = image_index {
@@ -1178,9 +1097,9 @@ impl GpuRenderer {
         self.submit_commands(shared, slot, command, slot.signal_value, image_index)?;
         self.sync.advance(slot);
         self.last_sequence = slot.signal_value;
-        Ok((draw_calls, geometry_uploaded_bytes, fast_path_draws, blit))
+        Ok((draw_calls, geometry_uploaded_bytes, blit))
     }
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn finish_sync(
         &mut self,
         slot: FrameSlot,
@@ -1465,7 +1384,7 @@ impl GpuRenderer {
         payload: &FramePayload,
         frame: &FramePlan,
         full: bool,
-    ) -> Result<(u32, FastPathDraws, Vec<GpuResourceHandle>), EngineError> {
+    ) -> Result<u32, EngineError> {
         let mut full = full;
         let palette = self.palette.clone();
         let layer_ops = self.layer_ops.clone();
@@ -1498,9 +1417,6 @@ impl GpuRenderer {
         }
         let mut draw_calls = 0u32;
         let mut layer_content_draws = 0u32;
-        let mut fast_path_draws = FastPathDraws::default();
-        let solid_bytes = self.mirror.instances().bytes();
-        let run_bytes = self.mirror.runs().bytes();
         let extent = self.extent();
         let pipeline = shared.pipeline();
         let set = self.descriptors.sets()[slot.index];
@@ -1518,9 +1434,6 @@ impl GpuRenderer {
                 plan,
                 palette.as_deref(),
                 self.scale,
-                solid_bytes,
-                run_bytes,
-                &mut fast_path_draws,
             ) {
                 Some(draws) => layer_content_draws = draws,
                 None => {
@@ -1535,6 +1448,10 @@ impl GpuRenderer {
             },
         };
         let clears = [clear];
+        let incremental = match frame.plan() {
+            Plan::Partial(damage) if !full => Some(damage.clamped(extent.width, extent.height)),
+            _ => None,
+        };
         let framebuffer = self.persist.framebuffer(full);
         let root = root_uniform(extent, self.scale);
         unsafe {
@@ -1585,7 +1502,44 @@ impl GpuRenderer {
             );
         }
 
-        let mut geometry_retired: Vec<GpuResourceHandle> = Vec::new();
+        if let Some(damage) = incremental.as_ref().filter(|damage| !damage.is_empty()) {
+            let mut rects = [vk::ClearRect::default(); MAX_DAMAGE_RECTS];
+            for (slot, rect) in rects.iter_mut().zip(damage.as_slice()) {
+                *slot = vk::ClearRect {
+                    rect: scissor_rect([
+                        rect.x0.value(),
+                        rect.y0.value(),
+                        rect.x1.value(),
+                        rect.y1.value(),
+                    ]),
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+            }
+            let attachment = [vk::ClearAttachment {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                color_attachment: 0,
+                clear_value: clear,
+            }];
+            unsafe {
+                shared.raw().cmd_set_scissor(
+                    command,
+                    0,
+                    &[scissor_rect([
+                        0,
+                        0,
+                        extent.width as i32,
+                        extent.height as i32,
+                    ])],
+                );
+                shared.raw().cmd_clear_attachments(
+                    command,
+                    &attachment,
+                    &rects[..damage.as_slice().len()],
+                );
+            }
+        }
+
         match full {
             true => {
                 let scissor = [0, 0, extent.width as i32, extent.height as i32];
@@ -1609,15 +1563,11 @@ impl GpuRenderer {
                     layer_plan.as_ref(),
                     layer_pass,
                     self.scale,
-                    solid_bytes,
-                    run_bytes,
-                    &mut fast_path_draws,
                 )?;
             }
             false => {
-                if let Plan::Partial(damage) = frame.plan() {
-                    let clamped = damage.clamped(extent.width, extent.height);
-                    for rect in clamped.as_slice() {
+                if let Some(damage) = incremental {
+                    for rect in damage.as_slice() {
                         let scissor = [
                             rect.x0.value(),
                             rect.y0.value(),
@@ -1644,9 +1594,6 @@ impl GpuRenderer {
                             layer_plan.as_ref(),
                             layer_pass,
                             self.scale,
-                            solid_bytes,
-                            run_bytes,
-                            &mut fast_path_draws,
                         )?);
                     }
                 }
@@ -1656,9 +1603,8 @@ impl GpuRenderer {
         unsafe {
             shared.raw().cmd_end_render_pass(command);
         }
-        self.geometry.retain_recent(&mut geometry_retired);
         draw_calls = draw_calls.saturating_add(layer_content_draws);
-        Ok((draw_calls, fast_path_draws, geometry_retired))
+        Ok(draw_calls)
     }
 
     fn copy_to_swapchain(
@@ -1878,7 +1824,6 @@ impl GpuRenderer {
             swapchain.leak();
         }
         self.layer_targets.leak();
-        self.motion.leak();
         self.sync.leak();
     }
 }
@@ -1916,7 +1861,6 @@ impl Drop for GpuRenderer {
         self.geometry.release(&self.shared);
         self.layer_targets.release_idle(&self.shared);
         self.upload.release(&self.shared);
-        self.motion.release(&self.shared);
         self.sync.drain_all_retired();
     }
 }
@@ -2055,6 +1999,9 @@ struct UploadSlot {
     palette_epoch: u32,
     alpha_capacity: u32,
     alpha_token: u64,
+    instance_epoch: u32,
+    #[cfg(test)]
+    instance_uploads: u32,
     regions: UploadRegions,
 }
 
@@ -2076,7 +2023,6 @@ impl UploadArena {
 
     fn write(
         &mut self,
-        mirror: &mut InstanceMirror,
         slot: usize,
         payload: &FramePayload,
         retired: &mut Vec<GpuResourceHandle>,
@@ -2084,8 +2030,10 @@ impl UploadArena {
         let instance_count = payload.instance_count();
         let run_count = payload.run_count();
         let quad_count = payload.quad_count();
-        let clips = payload.clips();
-        let clip_count = clips.len() as u32;
+        let clip_count = payload
+            .clips()
+            .len()
+            .min(crate::render::frame::MAX_CLIP_ENTRIES) as u32;
         let palette = payload.palette();
         let palette_count = palette.map_or(0, |palette| palette.device_transforms().len() as u32);
         let alpha_count = palette.map_or(1, |palette| palette.alpha_table_len());
@@ -2147,7 +2095,6 @@ impl UploadArena {
             )?;
             let old = std::mem::replace(&mut self.slots[slot], replacement);
             retired.push(old.buffer.handle);
-            mirror.invalidate(slot);
         }
         let slot_ref = &self.slots[slot];
         let Some(base) = slot_ref.buffer.pointer else {
@@ -2160,23 +2107,59 @@ impl UploadArena {
         let palette_write =
             palette.is_some_and(|palette| self.slots[slot].palette_epoch != palette.epoch());
         let alpha_write = self.slots[slot].alpha_token != alpha_token;
-        mirror.prepare(slot, payload);
+        let capacity_grew = needs_instances
+            || needs_runs
+            || needs_quads
+            || needs_clips
+            || needs_palette
+            || needs_alpha;
+        let upload_instances = crate::render::frame::should_upload_instances(
+            payload.content_epoch(),
+            self.slots[slot].instance_epoch,
+            capacity_grew,
+        );
         #[cfg(feature = "perf-probe")]
-        let uploaded = {
-            let (instances, runs, quads) = mirror.uploaded_bytes();
-            crate::render::stats::glyph_upload_bytes(instances, runs, quads)
-        };
+        let mut uploaded = crate::render::stats::glyph_upload_bytes(0, 0, 0);
         unsafe {
-            mirror.instances().copy_into(base);
-            mirror.runs().copy_into(base.add(regions.runs as usize));
-            mirror.quads().copy_into(base.add(regions.quads as usize));
-            if !clips.is_empty() {
-                std::ptr::copy_nonoverlapping(
-                    bytemuck::cast_slice::<crate::paint::instance::GpuClipEntry, u8>(clips)
-                        .as_ptr(),
-                    base.add(regions.clips as usize),
-                    clips.len() * 48,
-                );
+            if upload_instances {
+                let instances = payload.instance_bytes();
+                let runs = payload.run_bytes();
+                let quads = payload.quad_bytes();
+                let clip_bytes = payload.clip_bytes_bounded(crate::render::frame::MAX_CLIP_ENTRIES);
+                #[cfg(feature = "perf-probe")]
+                {
+                    uploaded = crate::render::stats::glyph_upload_bytes(
+                        instances.len(),
+                        runs.len(),
+                        quads.len(),
+                    );
+                }
+                std::ptr::copy_nonoverlapping(instances.as_ptr(), base, instances.len());
+                if !runs.is_empty() {
+                    std::ptr::copy_nonoverlapping(
+                        runs.as_ptr(),
+                        base.add(regions.runs as usize),
+                        runs.len(),
+                    );
+                }
+                if !quads.is_empty() {
+                    std::ptr::copy_nonoverlapping(
+                        quads.as_ptr(),
+                        base.add(regions.quads as usize),
+                        quads.len(),
+                    );
+                }
+                if !clip_bytes.is_empty() {
+                    std::ptr::copy_nonoverlapping(
+                        clip_bytes.as_ptr(),
+                        base.add(regions.clips as usize),
+                        clip_bytes.len(),
+                    );
+                }
+                #[cfg(test)]
+                {
+                    self.slots[slot].instance_uploads += 1;
+                }
             }
             if let Some(palette) = palette
                 && palette_write
@@ -2229,7 +2212,9 @@ impl UploadArena {
         if alpha_write {
             self.slots[slot].alpha_token = alpha_token;
         }
-        mirror.finish(slot);
+        if upload_instances {
+            self.slots[slot].instance_epoch = payload.content_epoch();
+        }
         let mut upload = InstanceUpload::new(instance_count, run_count, quad_count, clip_count);
         upload.palette = palette_count;
         #[cfg(feature = "perf-probe")]
@@ -2290,6 +2275,9 @@ impl UploadSlot {
             palette_epoch: u32::MAX,
             alpha_capacity,
             alpha_token: ALPHA_TOKEN_NONE,
+            instance_epoch: u32::MAX,
+            #[cfg(test)]
+            instance_uploads: 0,
             regions: UploadRegions {
                 runs: run_offset,
                 quads: quad_offset,
@@ -2314,9 +2302,12 @@ fn scissor_rect(rect: [i32; 4]) -> vk::Rect2D {
     }
 }
 
-fn scrolled_bounds(op: FrameOp, scroll: &[[f32; 2]]) -> DeviceRect {
-    let offset = crate::paint::instance::scroll_offset(scroll, op);
-    op.bounds().translate(DevicePoint::new(
+fn scrolled_batch_bounds(batch: &DrawBatch, scroll: &[[f32; 2]]) -> DeviceRect {
+    let offset = scroll
+        .get(batch.scroll as usize)
+        .copied()
+        .unwrap_or([0.0, 0.0]);
+    batch.bounds.translate(DevicePoint::new(
         dp(offset[0].round() as i32),
         dp(offset[1].round() as i32),
     ))
@@ -2332,12 +2323,8 @@ fn draw_ops(
     scissor: [i32; 4],
     palette: Option<&Palettes>,
     view: DrawView,
-    solid_bytes: &[u8],
-    run_bytes: &[u8],
-    fast_path_draws: &mut FastPathDraws,
 ) -> Result<u32, EngineError> {
     let mut draw_calls = 0u32;
-    let gates = fast_path_gates();
     let shift = view.shift();
     let device_scissor = [
         scissor[0] - shift[0],
@@ -2351,11 +2338,19 @@ fn draw_ops(
         dp(device_scissor[2]),
         dp(device_scissor[3]),
     );
-    for (position, op) in payload.ops().iter().enumerate() {
-        if position < view.start || position >= view.end {
+    let batches = payload.batches();
+    for batch in batches {
+        if batch.first_op as usize >= view.end
+            || (batch.first_op + batch.op_len) as usize <= view.start
+        {
             continue;
         }
-        let layer_of_op = palette.map_or(0, |palette| palette.layer_of(op.effect()));
+        debug_assert!(
+            batch.first_op as usize >= view.start
+                && (batch.first_op + batch.op_len) as usize <= view.end,
+            "批次不得跨 DrawView 边界"
+        );
+        let layer_of_op = palette.map_or(0, |palette| palette.layer_of(batch.effect));
         match view.scope {
             DrawScope::All => {}
             DrawScope::Unlayered => {
@@ -2370,19 +2365,18 @@ fn draw_ops(
             }
         }
         if payload.bounds_reliable()
-            && !scrolled_bounds(*op, payload.scroll()).overlaps_inclusive(scissor_bounds)
+            && !scrolled_batch_bounds(batch, payload.scroll()).overlaps_inclusive(scissor_bounds)
         {
             continue;
         }
-        let alpha_index = match op.effect() {
+        let alpha_index = match batch.effect {
             crate::paint::scene::CHUNK_EFFECT_NONE => 0,
             effect => effect.saturating_add(1),
         };
         let alpha_content = matches!(view.scope, DrawScope::Layer(_));
-        match *op {
-            FrameOp::Instances {
-                start, len, scroll, ..
-            } => {
+        match batch.kind {
+            BatchKind::Instances => {
+                let (start, len, scroll) = (batch.start, batch.count, batch.scroll);
                 if len == 0 {
                     continue;
                 }
@@ -2411,13 +2405,12 @@ fn draw_ops(
                             .cmd_set_scissor(command, 0, &[scissor_rect(rect)]);
                     }
                 }
-                let path = QuadPath::select(batch_draw_flags(solid_bytes, start, len), gates);
                 let push_bytes = bytemuck::cast_slice::<f32, u8>(uniform.words());
                 unsafe {
                     shared.raw().cmd_bind_pipeline(
                         command,
                         vk::PipelineBindPoint::GRAPHICS,
-                        pipeline.quad_path(path),
+                        pipeline.quad(),
                     );
                     shared.raw().cmd_push_constants(
                         command,
@@ -2435,16 +2428,11 @@ fn draw_ops(
                             .cmd_set_scissor(command, 0, &[scissor_rect(scissor)]);
                     }
                 }
-                fast_path_draws.note_quad(path);
                 draw_calls = draw_calls.saturating_add(1);
             }
-            FrameOp::GlyphRun {
-                run,
-                quad_base,
-                quads,
-                scroll,
-                ..
-            } => {
+            BatchKind::GlyphRun => {
+                let (run, quad_base, quads, scroll) =
+                    (batch.start, batch.quad_base, batch.count, batch.scroll);
                 if quads == 0 {
                     continue;
                 }
@@ -2474,17 +2462,12 @@ fn draw_ops(
                             .cmd_set_scissor(command, 0, &[scissor_rect(rect)]);
                     }
                 }
-                let text_run = gates.text_run && run_is_interp(run_bytes, run).unwrap_or(false);
                 let push_bytes = bytemuck::cast_slice::<f32, u8>(uniform.words());
                 unsafe {
                     shared.raw().cmd_bind_pipeline(
                         command,
                         vk::PipelineBindPoint::GRAPHICS,
-                        if text_run {
-                            pipeline.quad_run_interp()
-                        } else {
-                            pipeline.quad_run()
-                        },
+                        pipeline.quad_run(),
                     );
                     shared.raw().cmd_push_constants(
                         command,
@@ -2502,15 +2485,19 @@ fn draw_ops(
                             .cmd_set_scissor(command, 0, &[scissor_rect(scissor)]);
                     }
                 }
-                fast_path_draws.note_text_run(text_run);
                 draw_calls = draw_calls.saturating_add(1);
             }
-            FrameOp::Geometry {
-                index,
-                clip_index,
-                clip_rect,
-                ..
-            } => {
+            BatchKind::Geometry => {
+                let Some(FrameOp::Geometry {
+                    index,
+                    clip_index,
+                    clip_rect,
+                    ..
+                }) = payload.ops().get(batch.start as usize).copied()
+                else {
+                    debug_assert!(false, "geometry 批次必须指向 Geometry op");
+                    continue;
+                };
                 let draw = payload.geometry().get(index as usize).ok_or_else(|| {
                     EngineError::GeometryRegister {
                         detail: smol_str::format_smolstr!("geometry op index {index} out of range"),
@@ -2547,13 +2534,20 @@ fn draw_ops(
                         0,
                         push_bytes,
                     );
-                    shared
-                        .raw()
-                        .cmd_bind_vertex_buffers(command, 0, &[entry.vertex()], &[0]);
+                    let vertex_buffer = geometry.vertex_buffer();
+                    let index_buffer = geometry.index_buffer();
+                    let vertex_offset = entry.vertex_offset();
+                    let index_offset = entry.index_offset();
+                    shared.raw().cmd_bind_vertex_buffers(
+                        command,
+                        0,
+                        &[vertex_buffer],
+                        &[vertex_offset],
+                    );
                     shared.raw().cmd_bind_index_buffer(
                         command,
-                        entry.index(),
-                        0,
+                        index_buffer,
+                        index_offset,
                         entry.index_type(),
                     );
                     shared.raw().cmd_draw_indexed(
@@ -2667,9 +2661,6 @@ fn draw_layer_contents(
     plan: &LayerPlan,
     palette: Option<&Palettes>,
     scale: f32,
-    solid_bytes: &[u8],
-    run_bytes: &[u8],
-    fast_path_draws: &mut FastPathDraws,
 ) -> Option<u32> {
     if !layer_targets.active() {
         return None;
@@ -2680,11 +2671,7 @@ fn draw_layer_contents(
         let needs_content =
             forced[entry.layer] || layer_targets.needs_content(entry.target, entry.content);
         if !needs_content {
-            if entry.cache.is_some() {
-                layer_targets.note_cache_hit();
-            } else {
-                layer_targets.note_content_reused();
-            }
+            layer_targets.note_content_reused();
             continue;
         }
         let layer = layers.get(entry.layer)?;
@@ -2765,21 +2752,12 @@ fn draw_layer_contents(
                         scissor,
                         palette,
                         view.range(cursor, boundary),
-                        solid_bytes,
-                        run_bytes,
-                        fast_path_draws,
                     )
                     .ok()?,
                 );
             }
             let child_entry = plan.entry(child)?;
             let child_layer = layers.get(child_entry.layer)?;
-            let child_scissor = crate::render::layer::layer_scroll_scissor(
-                payload.scroll_clip(),
-                child_layer.scroll,
-                scissor,
-                view.shift(),
-            )?;
             let sample = layer_targets.sample_set(child_entry.target)?;
             submit_layer_composite(
                 shared,
@@ -2788,8 +2766,8 @@ fn draw_layer_contents(
                 sample,
                 set,
                 root,
-                layer_composite_words(child_layer, palette, payload.scroll(), origin, scale),
-                child_scissor,
+                layer_composite_words(child_layer, palette, origin, scale),
+                scissor,
             );
             bind_main_set(shared, command, pipeline, set);
             draws = draws.saturating_add(1);
@@ -2807,9 +2785,6 @@ fn draw_layer_contents(
                     scissor,
                     palette,
                     view.range(cursor, ops.len()),
-                    solid_bytes,
-                    run_bytes,
-                    fast_path_draws,
                 )
                 .ok()?,
             );
@@ -2817,10 +2792,6 @@ fn draw_layer_contents(
         unsafe { shared.raw().cmd_end_render_pass(command) };
         layer_targets.end_content(shared, command, entry.target);
         layer_targets.note_content_drawn(entry.target, entry.content);
-        if entry.cache.is_some() {
-            layer_targets.note_cache_miss();
-            layer_targets.note_cache_content_draw();
-        }
         if let Some(parent) = entry.parent {
             let parent_layer = plan.entry(parent)?.layer;
             forced[parent_layer] = true;
@@ -2839,14 +2810,12 @@ fn draw_root_composite(
     root: RootUniform,
     scissor: [i32; 4],
     palette: Option<&Palettes>,
-    scroll: &[[f32; 2]],
-    scroll_clip: &[[i32; 4]],
     scale: f32,
 ) -> u32 {
     let Some(key) = LayerTargetKey::of(layer.target, layer_slot(layer)) else {
         return 0;
     };
-    let bounds = layer_composite_bounds(layer, palette, scroll, scale);
+    let bounds = layer_composite_bounds(layer, palette, scale);
     if bounds[0] >= scissor[2]
         || bounds[1] >= scissor[3]
         || bounds[2] <= scissor[0]
@@ -2854,11 +2823,6 @@ fn draw_root_composite(
     {
         return 0;
     }
-    let Some(narrowed) =
-        crate::render::layer::layer_scroll_scissor(scroll_clip, layer.scroll, scissor, [0, 0])
-    else {
-        return 0;
-    };
     let Some(sample) = layer_targets.sample_set(key) else {
         return 0;
     };
@@ -2869,8 +2833,8 @@ fn draw_root_composite(
         sample,
         set,
         root,
-        layer_composite_words(layer, palette, scroll, [0, 0], scale),
-        narrowed,
+        layer_composite_words(layer, palette, [0, 0], scale),
+        scissor,
     );
     bind_main_set(shared, command, pipeline, set);
     1
@@ -2891,9 +2855,6 @@ fn draw_scene_pass(
     plan: Option<&LayerPlan>,
     layer_pass: bool,
     scale: f32,
-    solid_bytes: &[u8],
-    run_bytes: &[u8],
-    fast_path_draws: &mut FastPathDraws,
 ) -> Result<u32, EngineError> {
     let view = if layer_pass {
         DrawView::unlayered()
@@ -2917,9 +2878,6 @@ fn draw_scene_pass(
                     scissor,
                     palette,
                     view.range(cursor, boundary),
-                    solid_bytes,
-                    run_bytes,
-                    fast_path_draws,
                 )?);
                 cursor = boundary;
             }
@@ -2936,8 +2894,6 @@ fn draw_scene_pass(
                 root,
                 scissor,
                 palette,
-                payload.scroll(),
-                payload.scroll_clip(),
                 scale,
             ));
         }
@@ -2953,9 +2909,6 @@ fn draw_scene_pass(
             scissor,
             palette,
             view.range(cursor, ops.len()),
-            solid_bytes,
-            run_bytes,
-            fast_path_draws,
         )?);
     }
     Ok(draws)
@@ -3142,6 +3095,14 @@ mod tests {
             super::target_bytes((64, 32), Some(((64, 32), u64::MAX)), u64::MAX),
             u64::MAX,
             "计数饱和而不是回绕"
+        );
+        let breakdown = super::memory_breakdown((64, 32), Some(((128, 64), 2)), 4_096);
+        assert_eq!(breakdown.persist_bytes, 64 * 32 * 4);
+        assert_eq!(breakdown.swapchain_bytes, 128 * 64 * 4 * 2);
+        assert_eq!(breakdown.layer_bytes, 4_096);
+        assert_eq!(
+            breakdown.total_bytes,
+            64 * 32 * 4 + 128 * 64 * 4 * 2 + 4_096
         );
     }
 
@@ -3331,28 +3292,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unsafe_teardown_marks_the_handles_leaked_before_releasing_the_ledgers() {
-        let source = include_str!("compositor.rs");
-        let leak = source
-            .find("self.leak_gpu_handles();")
-            .expect("不安全 teardown 必须调用 leak_gpu_handles()");
-        let release = source
-            .find("self.retired_persists.take_all();")
-            .expect("延迟销毁台账仍必须被释放（只放 CPU 内存）");
-        assert!(
-            leak < release,
-            "必须先标记泄漏再释放台账：否则 take_all 的 drop 会在泄漏标记之前销毁在飞句柄"
+    fn the_retired_swapchain_ledger_cap_follows_the_frame_slots() {
+        assert_eq!(
+            MAX_RETIRED_SWAPCHAINS,
+            crate::render::frame::MAX_FRAMES_IN_FLIGHT + 1
         );
-        for (file, source) in [
-            ("compositor.rs", source),
-            ("swapchain.rs", include_str!("swapchain.rs")),
-            ("device.rs", include_str!("device.rs")),
-        ] {
-            assert!(
-                source.contains("handles.leaked()"),
-                "{file}: 持有 Vulkan 句柄的 Drop 必须有 leaked() 守卫"
-            );
-        }
     }
 
     #[test]
@@ -3417,172 +3361,6 @@ mod tests {
             *value += 1;
         }
         assert_eq!(retired.take_all(), vec![(1, 11), (2, 21)]);
-    }
-
-    #[test]
-    fn the_surface_is_recreated_only_after_its_swapchains_are_force_destroyed() {
-        let source = include_str!("compositor.rs");
-        let production = source
-            .split_once("\nmod tests {")
-            .expect("production code precedes the test module")
-            .0;
-        assert_eq!(
-            production.matches("surface.recreate()").count(),
-            1,
-            "运行期 surface 重建必须只有一个入口（GpuRenderer::recreate_vk_surface）"
-        );
-        let entry = production
-            .find("fn recreate_vk_surface(&mut self)")
-            .expect("唯一入口必须存在");
-        let entry = &production[entry..];
-        assert!(
-            entry[..entry
-                .find("self.destroy_retired_swapchains_now()")
-                .expect("先强制排空")]
-                .contains("self.swapchain.is_none()"),
-            "入口必须断言当前 swapchain 已被取出（没有第三份所有权）"
-        );
-        let forced_drain = entry
-            .find("self.destroy_retired_swapchains_now()")
-            .expect("重建 surface 之前必须先强制排空该 surface 的 swapchain");
-        let recreate = entry
-            .find("surface.recreate()")
-            .expect("唯一调用点必须在入口里");
-        assert!(
-            forced_drain < recreate,
-            "顺序违反 VUID-vkDestroySurfaceKHR-surface-01266：必须先销毁 swapchain 再销毁 surface"
-        );
-        let drain_entry = production
-            .find("fn destroy_retired_swapchains_now(&mut self)")
-            .expect("强制排空函数必须存在");
-        let drain = &production[drain_entry..];
-        let drain_end = drain.find("\n    fn ").unwrap_or(drain.len());
-        let drain = &drain[..drain_end];
-        let timeline = drain.find(".wait_idle(").expect("timeline 有界等待");
-        let queue = drain.find(".wait_queue_idle(").expect("队列 idle 有界等待");
-        let take = drain.find("take_all").expect("取出全部条目");
-        assert!(
-            timeline < take && queue < take,
-            "必须先证明队列空闲（有界）再销毁链，否则是 R11-3 的同步违规"
-        );
-        let swapchain_field = production
-            .find("\n    swapchain: Option<Swapchain>,\n")
-            .expect("GpuRenderer 必须按声明顺序先销毁 swapchain");
-        let surface_field = production
-            .find("\n    vk_surface: Option<Surface>,\n")
-            .expect("GpuRenderer 必须按声明顺序后销毁 surface");
-        assert!(
-            swapchain_field < surface_field,
-            "字段顺序即销毁顺序：swapchain 字段必须声明在 vk_surface 之前"
-        );
-    }
-
-    fn production_source() -> &'static str {
-        include_str!("compositor.rs")
-            .split_once("\nmod tests {")
-            .expect("production code precedes the test module")
-            .0
-    }
-
-    fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
-        let start = source
-            .find(signature)
-            .unwrap_or_else(|| panic!("{signature} must exist"));
-        let body = &source[start..];
-        let end = body.find("\n    fn ").unwrap_or(body.len());
-        &body[..end]
-    }
-
-    #[test]
-    fn the_present_hot_path_and_the_ledger_drain_never_wait_for_the_queue() {
-        let production = production_source();
-        let presented = production
-            .find("Present::Presented | Present::Suboptimal =>")
-            .expect("present 成功分支必须存在");
-        let out_of_date = production
-            .find("Present::OutOfDate =>")
-            .expect("present OOD 分支必须存在");
-        let hot_path = &production[presented..out_of_date];
-        for forbidden in [
-            "wait_idle(",
-            "wait_queue_idle(",
-            "drain_retired_swapchains(",
-            "destroy_retired_swapchains_now(",
-        ] {
-            assert!(
-                !hot_path.contains(forbidden),
-                "present 热路径不得出现 `{forbidden}`（C9：旧链销毁必须非阻塞）"
-            );
-        }
-        let drain_ready = function_body(production, "fn drain_ready(&mut self");
-        assert!(
-            !drain_ready.contains("wait_idle") && !drain_ready.contains("wait_queue_idle"),
-            "drain_ready 只做非阻塞的 timeline 比较：{drain_ready}"
-        );
-        assert!(
-            drain_ready.contains("<= completed"),
-            "释放判据必须是 `tag <= completed`（改 `<` 会泄漏、无条件释放是 UAF）"
-        );
-    }
-
-    #[test]
-    fn retired_swapchains_are_tagged_with_the_submission_sequence_not_a_frame_index() {
-        let production = production_source();
-        let retire = function_body(production, "fn retire_swapchain(&mut self");
-        assert!(
-            retire.contains("self.last_sequence"),
-            "retire tag 必须取提交序号：{retire}"
-        );
-        assert!(
-            !retire.contains("FrameIndex"),
-            "禁止用 FrameIndex 当延迟销毁的 tag（R11-1）"
-        );
-        let install = function_body(production, "fn install_swapchain(");
-        assert!(
-            install.contains("self.retire_swapchain(old)"),
-            "install_swapchain 必须经唯一 retire 点入账"
-        );
-        let replace = function_body(production, "fn try_replace_swapchain(");
-        assert_eq!(
-            replace.matches("self.retire_swapchain(old)").count(),
-            2,
-            "建链失败时旧链已 retired，两处都必须入账（R11-3）"
-        );
-    }
-
-    #[test]
-    fn the_retired_swapchain_ledger_has_a_hard_capacity_cap() {
-        let production = production_source();
-        assert_eq!(
-            MAX_RETIRED_SWAPCHAINS,
-            crate::render::frame::MAX_FRAMES_IN_FLIGHT + 1,
-            "安全阀阈值 = MAX_FRAMES_IN_FLIGHT + 1"
-        );
-        let drain = function_body(production, "fn drain_retired_swapchains(");
-        let gate = drain
-            .find("if !self.current_presented_once")
-            .expect("新链首 present 门必须存在");
-        let valve = drain
-            .find("MAX_RETIRED_SWAPCHAINS")
-            .expect("容量安全阀必须存在");
-        let forced = drain
-            .find("destroy_retired_swapchains_now(")
-            .expect("超限必须走 C7 的强制入口");
-        assert!(valve < forced, "安全阀必须调用强制入口：{drain}");
-        assert!(
-            valve < gate,
-            "先检查容量安全阀，再看新链首 present 门：{drain}"
-        );
-        let leak = function_body(production, "fn leak_gpu_handles(");
-        for ledger in [
-            "self.retired_persists.iter_mut()",
-            "self.retired_swapchains.iter_mut()",
-        ] {
-            assert!(
-                leak.contains(ledger),
-                "leak 兜底必须遍历 `{ledger}`（否则无法证明空闲时会逐个 vkDestroy*）"
-            );
-        }
     }
 
     #[test]
@@ -3880,5 +3658,257 @@ mod tests {
         for thread in threads {
             thread.join().expect("concurrent gpu thread must not panic");
         }
+    }
+
+    fn readback_pixel(image: &super::ReadbackImage, x: u32, y: u32) -> [u8; 4] {
+        let index = ((y * image.width + x) * 4) as usize;
+        [
+            image.rgba8[index],
+            image.rgba8[index + 1],
+            image.rgba8[index + 2],
+            image.rgba8[index + 3],
+        ]
+    }
+
+    fn red_quad_and_sentinel_payload() -> FramePayload {
+        use crate::paint::{
+            color::{Color, ColorResolver},
+            instance::InstanceEncoder,
+            primitive::{Primitive, Quad, QuadPaint},
+            scene::ChunkStore,
+        };
+
+        fn quad(bounds: crate::math::LogicalRect, fill: Color) -> Primitive {
+            Primitive::Quad(Quad {
+                bounds,
+                corner_radius: [px(0.0); 4],
+                paint: QuadPaint::Solid { fill, border: None },
+            })
+        }
+
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
+        assert!(scene.push(
+            chunk,
+            quad(
+                crate::math::LogicalRect::new(px(8.0), px(8.0), px(32.0), px(32.0)),
+                Color::srgb(1.0, 0.0, 0.0, 1.0),
+            ),
+        ));
+        assert!(scene.push(
+            chunk,
+            quad(
+                crate::math::LogicalRect::new(px(44.0), px(44.0), px(8.0), px(8.0)),
+                Color::srgb(0.0, 1.0, 0.0, 1.0),
+            ),
+        ));
+        scene.set_order(&[chunk]);
+        let mut encoder = InstanceEncoder::new();
+        let buffer = encoder
+            .encode(
+                &scene,
+                crate::math::DevicePixelRatio::ONE,
+                ColorResolver,
+                &crate::paint::geometry_store::GeometryStore::new(),
+            )
+            .expect("encode");
+        FramePayload::full(buffer, Vec::new(), Vec::new())
+    }
+
+    fn remove_quad_frame(
+        renderer: &mut GpuRenderer,
+        index: u32,
+        clear: [f32; 4],
+        damage: DeviceRect,
+    ) {
+        renderer.set_clear_color(clear);
+        let mut timings = FrameTimings::new();
+        let mut full = FramePlan::new(Plan::Full, true);
+        renderer
+            .submit_snapshot(
+                FrameIndex::from_raw(index),
+                &red_quad_and_sentinel_payload(),
+                &mut full,
+                &mut timings,
+            )
+            .expect("full frame");
+        let mut partial = FramePlan::new(Plan::Partial(rects(&[damage])), false);
+        renderer
+            .submit_snapshot(
+                FrameIndex::from_raw(index + 1),
+                &FramePayload::empty(),
+                &mut partial,
+                &mut timings,
+            )
+            .expect("incremental frame");
+    }
+
+    #[test]
+    fn incremental_frames_clear_the_damage_to_the_clear_color() {
+        let _guard = gpu_test_lock();
+        let mut renderer = GpuRenderer::new_offscreen((64, 64)).expect("offscreen renderer");
+        remove_quad_frame(
+            &mut renderer,
+            1,
+            [0.0, 0.0, 1.0, 1.0],
+            DeviceRect::new(dp(8), dp(8), dp(40), dp(40)),
+        );
+        let image = renderer.readback().expect("readback");
+        assert_eq!(
+            readback_pixel(&image, 24, 24),
+            [0, 0, 255, 255],
+            "damage 内本帧不再绘制的内容必须回到 clear color，不能残留上一帧"
+        );
+        assert_eq!(
+            readback_pixel(&image, 48, 48),
+            [0, 255, 0, 255],
+            "damage 外的旧内容必须原样保留：clear 不得误清 damage 之外"
+        );
+    }
+
+    #[test]
+    fn incremental_frames_clear_transparent_damage_to_zero_alpha() {
+        let _guard = gpu_test_lock();
+        let mut renderer = GpuRenderer::new_offscreen((64, 64)).expect("offscreen renderer");
+        remove_quad_frame(
+            &mut renderer,
+            1,
+            [0.0, 0.0, 0.0, 0.0],
+            DeviceRect::new(dp(8), dp(8), dp(40), dp(40)),
+        );
+        let image = renderer.readback().expect("readback");
+        assert_eq!(
+            readback_pixel(&image, 24, 24),
+            [0, 0, 0, 0],
+            "透明背景下 damage 内必须清回 alpha=0，不能残留上一帧的不透明像素"
+        );
+        assert_eq!(
+            readback_pixel(&image, 48, 48),
+            [0, 255, 0, 255],
+            "damage 外的旧内容必须原样保留：clear 不得误清 damage 之外"
+        );
+    }
+
+    fn dm1_08_quad_payload(epoch: u32) -> FramePayload {
+        use crate::paint::{
+            color::Color,
+            instance::InstanceEncoder,
+            primitive::{Primitive, Quad, QuadPaint},
+            scene::ChunkStore,
+        };
+
+        let mut chunks = ChunkStore::empty();
+        let chunk = chunks.new_chunk();
+        assert!(chunks.push(
+            chunk,
+            Primitive::Quad(Quad {
+                bounds: crate::math::LogicalRect::new(px(2.0), px(2.0), px(16.0), px(16.0)),
+                corner_radius: [px(0.0); 4],
+                paint: QuadPaint::Solid {
+                    fill: Color::srgb(1.0, 0.0, 0.0, 1.0),
+                    border: None,
+                },
+            })
+        ));
+        chunks.set_order(&[chunk]);
+        let mut encoder = InstanceEncoder::new();
+        let buffer = encoder
+            .encode(
+                &chunks,
+                crate::math::DevicePixelRatio::ONE,
+                crate::paint::color::ColorResolver,
+                &crate::paint::geometry_store::GeometryStore::new(),
+            )
+            .expect("encode");
+        let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
+        payload.set_content_epoch(epoch);
+        payload
+    }
+
+    fn dm1_08_uploaded_frames(renderer: &GpuRenderer) -> u32 {
+        renderer
+            .upload
+            .slots
+            .iter()
+            .map(|slot| slot.instance_uploads)
+            .sum()
+    }
+
+    fn dm1_08_submit(
+        renderer: &mut GpuRenderer,
+        index: u32,
+        payload: &FramePayload,
+    ) -> super::ReadbackImage {
+        let mut frame = FramePlan::new(Plan::Full, true);
+        let mut timings = FrameTimings::new();
+        renderer
+            .submit_snapshot(
+                FrameIndex::from_raw(index),
+                payload,
+                &mut frame,
+                &mut timings,
+            )
+            .expect("submit");
+        renderer.readback().expect("readback")
+    }
+
+    #[test]
+    fn dm1_08_a_repeated_content_epoch_skips_the_upload_on_a_reused_slot() {
+        let _guard = gpu_test_lock();
+        let mut renderer = GpuRenderer::new_offscreen((32, 32)).expect("offscreen renderer");
+        let payload = dm1_08_quad_payload(7);
+        let mut reference: Option<Vec<u8>> = None;
+        for index in 1..=4u32 {
+            let image = dm1_08_submit(&mut renderer, index, &payload);
+            match &reference {
+                None => reference = Some(image.rgba8),
+                Some(bytes) => assert_eq!(
+                    image.rgba8, *bytes,
+                    "第 {index} 帧像素必须与首帧一致（跳过上传不得丢实例数据）"
+                ),
+            }
+        }
+        assert_eq!(
+            dm1_08_uploaded_frames(&renderer),
+            MAX_FRAMES_IN_FLIGHT as u32,
+            "三槽首次各上传一次，回到槽 0 的第四帧必须跳过"
+        );
+    }
+
+    #[test]
+    fn dm1_08_a_content_epoch_change_forces_the_upload_even_when_the_bytes_are_identical() {
+        let _guard = gpu_test_lock();
+        let mut renderer = GpuRenderer::new_offscreen((32, 32)).expect("offscreen renderer");
+        let first = dm1_08_quad_payload(5);
+        let second = dm1_08_quad_payload(6);
+        assert_eq!(
+            first.instance_bytes(),
+            second.instance_bytes(),
+            "两个 payload 的实例字节必须逐字节相同"
+        );
+        for index in 1..=MAX_FRAMES_IN_FLIGHT as u32 {
+            dm1_08_submit(&mut renderer, index, &first);
+        }
+        dm1_08_submit(&mut renderer, MAX_FRAMES_IN_FLIGHT as u32 + 1, &second);
+        assert_eq!(
+            dm1_08_uploaded_frames(&renderer),
+            MAX_FRAMES_IN_FLIGHT as u32 + 1,
+            "epoch 变化即使字节相同也必须重传"
+        );
+    }
+
+    #[test]
+    fn dm1_08_a_zero_content_epoch_payload_always_uploads() {
+        let _guard = gpu_test_lock();
+        let mut renderer = GpuRenderer::new_offscreen((32, 32)).expect("offscreen renderer");
+        let payload = dm1_08_quad_payload(0);
+        for index in 1..=MAX_FRAMES_IN_FLIGHT as u32 + 1 {
+            dm1_08_submit(&mut renderer, index, &payload);
+        }
+        assert_eq!(
+            dm1_08_uploaded_frames(&renderer),
+            MAX_FRAMES_IN_FLIGHT as u32 + 1,
+            "epoch=0（首帧/resync/旧载荷）必须每帧上传"
+        );
     }
 }

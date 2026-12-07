@@ -746,7 +746,7 @@ impl PentagonPizzaIndexWidget {
             .on_click(move |ctx| {
                 ctx.update(&requests, |requests| *requests += 1);
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         button.build(cx.app_mut(), window, root)?;
 
@@ -2199,22 +2199,22 @@ mod tests {
         let first_action = Action::Custom(format_smolstr!("{first_key}.click"));
         let second_action = Action::Custom(format_smolstr!("{second_key}.click"));
         assert!(
-            harness.app().has_action_handler(&first_action),
+            harness.app().node_handler_registered(&first_action),
             "the first pane's control has a click handler"
         );
         assert!(
-            harness.app().has_action_handler(&second_action),
+            harness.app().node_handler_registered(&second_action),
             "building the second pane did not take the first pane's handler"
         );
 
         first.release(harness.app_mut());
 
         assert!(
-            !harness.app().has_action_handler(&first_action),
+            !harness.app().node_handler_registered(&first_action),
             "releasing the first pane took its own handler"
         );
         assert!(
-            harness.app().has_action_handler(&second_action),
+            harness.app().node_handler_registered(&second_action),
             "and left the second pane's handler alone"
         );
         assert_ne!(
@@ -2458,7 +2458,7 @@ mod tests {
         );
         assert!(pane.widget.body_root.is_none());
         assert!(
-            !harness.app().has_action_handler(&action),
+            !harness.app().node_handler_registered(&action),
             "the control's handler was removed with its scope"
         );
         assert!(

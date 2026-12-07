@@ -21,8 +21,8 @@ use super::{
     axes::{ChartLayout, nearest_index},
     data::{Metrics, PreparedData},
     paint::{
-        CacheKey, ChartSegment, Hover, PreparedFrame, SEGMENT_COUNT, line_geometry, measure, paint,
-        prepare, segment_clip,
+        CacheKey, ChartSegment, CrosshairKey, Hover, PreparedFrame, SEGMENT_COUNT,
+        crosshair_geometry, line_geometry, measure, paint, prepare, segment_clip,
     },
     palette::LINE_WIDTH,
     text::ChartTextCache,
@@ -44,6 +44,12 @@ struct ChartCache {
     painted: Option<PaintedKey>,
     text: ChartTextCache,
     line: Option<GeometryId>,
+    crosshair: Option<CrosshairSlot>,
+}
+
+struct CrosshairSlot {
+    key: CrosshairKey,
+    geometry: Option<GeometryId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,6 +57,7 @@ struct PaintedKey {
     cache: CacheKey,
     hover: Option<Hover>,
     line: Option<GeometryId>,
+    crosshair: Option<GeometryId>,
     appearance: Appearance,
 }
 
@@ -256,10 +263,12 @@ impl CryptocurrencyEtfChart {
             self.cache.prepared = Some((key, prepared));
         }
 
+        let crosshair = self.ensure_crosshair(cx);
         let painted = PaintedKey {
             cache: key,
             hover: self.hover,
             line: self.cache.line,
+            crosshair,
             appearance,
         };
         if self.cache.painted == Some(painted) {
@@ -282,6 +291,7 @@ impl CryptocurrencyEtfChart {
             colors,
             &mut self.cache.text,
             line,
+            crosshair,
         );
         let mut changed = false;
         for (segment, canvas) in segments {
@@ -300,6 +310,39 @@ impl CryptocurrencyEtfChart {
         }
         self.cache.painted = Some(painted);
         Ok(changed)
+    }
+
+    fn ensure_crosshair(&mut self, cx: &mut WidgetCx<'_>) -> Option<GeometryId> {
+        let desired = match (self.hover, self.cache.layout) {
+            (Some(hover), Some(layout)) if hover.index < self.data.points.len() => {
+                Some(CrosshairKey {
+                    plot: layout.plot,
+                    point_count: self.data.points.len(),
+                    index: hover.index,
+                })
+            }
+            _ => None,
+        };
+        if self.cache.crosshair.as_ref().map(|slot| slot.key) == desired {
+            return self.cache.crosshair.as_ref().and_then(|slot| slot.geometry);
+        }
+        if let Some(slot) = self.cache.crosshair.take()
+            && let Some(geometry) = slot.geometry
+        {
+            cx.app_mut().geometry_mut().release(geometry);
+        }
+        let key = desired?;
+        let geometry = crosshair_geometry(key).and_then(|desc| {
+            match cx.app_mut().geometry_mut().insert(desc) {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    log::warn!("the ETF chart could not register its crosshair: {error}");
+                    None
+                }
+            }
+        });
+        self.cache.crosshair = Some(CrosshairSlot { key, geometry });
+        geometry
     }
 
     fn replace_line(&mut self, cx: &mut WidgetCx<'_>, prepared: &PreparedFrame) {
@@ -323,6 +366,11 @@ impl CryptocurrencyEtfChart {
     pub(crate) fn release(&mut self, cx: &mut WidgetCx<'_>) {
         if let Some(line) = self.cache.line.take() {
             cx.app_mut().geometry_mut().release(line);
+        }
+        if let Some(slot) = self.cache.crosshair.take()
+            && let Some(crosshair) = slot.geometry
+        {
+            cx.app_mut().geometry_mut().release(crosshair);
         }
         if let Some(node) = self.node.take()
             && cx.tree().get(node).is_ok()

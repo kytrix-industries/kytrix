@@ -2,6 +2,7 @@ pub mod atlas;
 pub mod canvas;
 pub mod color;
 pub mod geometry;
+pub mod geometry_builder;
 pub mod geometry_store;
 
 pub(crate) mod extent;

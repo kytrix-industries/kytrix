@@ -4,6 +4,7 @@ mod content;
 mod dirty;
 mod image;
 mod layout;
+mod paint;
 mod paint_traits;
 pub mod style;
 mod subscribers;
@@ -20,8 +21,10 @@ use std::{fmt, sync::Arc};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
 
-pub(crate) use self::{children::ChildRange, content::ScrollLayerMode, paint_traits::PaintTraits};
+pub(crate) use self::{children::ChildRange, paint_traits::PaintTraits};
 use self::{children::ChildrenArena, content::TextSlot, layout::LayoutStats};
+#[cfg(test)]
+pub(crate) use self::{dirty::DirtyState, paint::PaintState};
 pub(crate) use crate::node::id::NodeSlot;
 #[cfg(test)]
 use crate::text::ShapedLine;
@@ -41,8 +44,8 @@ use crate::{
     },
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, Vec2},
     node::{
-        dependency::ReadCtx,
-        dirty::{DirtyFlags, DirtySet},
+        dependency::{BindChannel, ReadCtx},
+        dirty::DirtyFlags,
         id::{Arena, NodeId},
         image::ImageContent,
         signal::SignalId,
@@ -199,6 +202,7 @@ pub(crate) struct NodeSpec {
     debug_id: Option<SmolStr>,
     action: Option<Action>,
     drag: Option<Action>,
+    handlers: smallvec::SmallVec<[(Action, crate::event::ActionHandler); 2]>,
     a11y: Option<crate::a11y::A11yOverride>,
     bind_a11y: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> crate::a11y::A11yPatch>>,
     focus: FocusBehavior,
@@ -231,7 +235,6 @@ static EMPTY_STYLE_PATCH: StylePatch = StylePatch {
         extras: None,
     },
     inherit: crate::style::computed::FieldMask::empty(),
-    affects_layout: false,
 };
 
 std::thread_local! {
@@ -297,9 +300,35 @@ struct NodeAux {
     text_content_width: LogicalPx,
     canvas_generation: u32,
     damage: LogicalRect,
-    deps: Option<Box<SmallVec<[SignalId; 8]>>>,
+    deps: Option<Box<BindDeps>>,
+    channel_interactions: [InteractionSubscription; 3],
     interaction: Option<Box<NodeInteraction>>,
     chunk_offset: LogicalPoint,
+}
+
+#[derive(Default)]
+pub(crate) struct BindDeps {
+    style: SmallVec<[SignalId; 8]>,
+    text: SmallVec<[SignalId; 8]>,
+    a11y: SmallVec<[SignalId; 8]>,
+}
+
+impl BindDeps {
+    pub(crate) fn channel(&self, channel: BindChannel) -> &[SignalId] {
+        match channel {
+            BindChannel::Style => &self.style,
+            BindChannel::Text => &self.text,
+            BindChannel::A11y => &self.a11y,
+        }
+    }
+
+    pub(crate) fn set(&mut self, channel: BindChannel, deps: SmallVec<[SignalId; 8]>) {
+        match channel {
+            BindChannel::Style => self.style = deps,
+            BindChannel::Text => self.text = deps,
+            BindChannel::A11y => self.a11y = deps,
+        }
+    }
 }
 
 impl Default for NodeAux {
@@ -319,6 +348,7 @@ impl Default for NodeAux {
             canvas_generation: 0,
             damage: LogicalRect::default(),
             deps: None,
+            channel_interactions: [InteractionSubscription::EMPTY; 3],
             interaction: None,
             chunk_offset: LogicalPoint::ZERO,
         }
@@ -364,6 +394,9 @@ pub struct Node {
     children: ChildRange,
     kind: NodeKindTag,
     dirty: DirtyFlags,
+    paint_cache: bool,
+    effect_intent: bool,
+    cleanup_queued: bool,
     laid_out_epoch: u32,
     layout: LayoutBox,
     local: LogicalRect,
@@ -392,7 +425,10 @@ impl fmt::Debug for Node {
             .field("local_border", &self.local_border())
             .field("laid_out_epoch", &self.laid_out_epoch)
             .field("damage", &self.damage())
-            .field("deps", &self.deps())
+            .field(
+                "bind_deps",
+                &self.aux().and_then(|aux| aux.deps.as_deref()).is_some(),
+            )
             .field("dirty", &self.dirty)
             .field("interaction", &self.interaction())
             .field("chunk_offset", &self.chunk_offset())
@@ -508,6 +544,33 @@ impl Node {
     #[must_use]
     pub fn dirty(&self) -> DirtyFlags {
         self.dirty
+    }
+
+    #[must_use]
+    pub(crate) fn paint_cache(&self) -> bool {
+        self.paint_cache
+    }
+
+    pub(crate) fn set_paint_cache(&mut self, reusable: bool) {
+        self.paint_cache = reusable;
+    }
+
+    #[must_use]
+    pub(crate) fn effect_intent(&self) -> bool {
+        self.effect_intent
+    }
+
+    pub(crate) fn set_effect_intent(&mut self, intent: bool) {
+        self.effect_intent = intent;
+    }
+
+    #[must_use]
+    pub(crate) fn damage_cleanup_queued(&self) -> bool {
+        self.cleanup_queued
+    }
+
+    pub(crate) fn set_damage_cleanup_queued(&mut self, queued: bool) {
+        self.cleanup_queued = queued;
     }
 
     #[must_use]
@@ -653,31 +716,56 @@ impl Node {
     }
 
     #[must_use]
-    pub(crate) fn deps(&self) -> Option<&[SignalId]> {
-        self.aux()
-            .and_then(|aux| aux.deps.as_deref())
-            .map(SmallVec::as_slice)
+    pub(crate) fn channel_deps(&self, channel: BindChannel) -> Option<&[SignalId]> {
+        let deps = self.aux().and_then(|aux| aux.deps.as_deref())?;
+        let slice = deps.channel(channel);
+        (!slice.is_empty()).then_some(slice)
     }
 
-    pub(crate) fn set_deps(&mut self, deps: SmallVec<[SignalId; 8]>) {
+    pub(crate) fn set_channel_deps(&mut self, channel: BindChannel, deps: SmallVec<[SignalId; 8]>) {
         if deps.is_empty() && self.aux().is_none() {
             return;
         }
         let aux = self.aux_mut();
         match &mut aux.deps {
-            Some(existing) => {
-                existing.clear();
-                existing.extend_from_slice(&deps);
+            Some(existing) => existing.set(channel, deps),
+            None => {
+                let mut bind_deps = BindDeps::default();
+                bind_deps.set(channel, deps);
+                aux.deps = Some(Box::new(bind_deps));
             }
-            None => aux.deps = Some(Box::new(deps)),
         }
     }
 
-    pub(crate) fn take_deps(self) -> Option<SmallVec<[SignalId; 8]>> {
+    pub(crate) fn take_raw_deps(self) -> Option<BindDeps> {
         self.cold
             .and_then(|cold| cold.aux)
             .and_then(|aux| aux.deps)
             .map(|deps| *deps)
+    }
+
+    #[must_use]
+    pub(crate) fn channel_interactions(&self) -> [InteractionSubscription; 3] {
+        self.aux()
+            .map_or([InteractionSubscription::EMPTY; 3], |aux| {
+                aux.channel_interactions
+            })
+    }
+
+    pub(crate) fn set_channel_interaction(
+        &mut self,
+        channel: BindChannel,
+        subscription: InteractionSubscription,
+    ) {
+        self.aux_mut().channel_interactions[channel.index()] = subscription;
+    }
+
+    #[must_use]
+    pub(crate) fn interaction_union(&self) -> InteractionSubscription {
+        self.channel_interactions().into_iter().fold(
+            InteractionSubscription::EMPTY,
+            InteractionSubscription::union,
+        )
     }
 
     #[must_use]
@@ -727,7 +815,6 @@ pub(crate) struct PaintNodeState {
     pub children_range: ChildRange,
     pub clip: Option<(LogicalRect, [LogicalPx; 4])>,
     pub scroll: Option<LogicalPoint>,
-    pub needs_screen_bake: bool,
     pub opacity: f32,
     pub alpha_local: f32,
 }
@@ -795,7 +882,6 @@ pub struct NodeTree {
     text_slots: Vec<Option<TextSlot>>,
     editable_slots: Vec<Option<Box<EditableText>>>,
     debug_ids: Vec<Option<SmolStr>>,
-    baked_screen_bounds: Vec<Option<LogicalRect>>,
     painted_extents: Vec<Option<PaintedExtent>>,
     paint_traits: Vec<PaintTraits>,
     layer_upgrades: SmallVec<[NodeId; 2]>,
@@ -810,19 +896,17 @@ pub struct NodeTree {
     image_nodes: Vec<NodeId>,
     canvas_nodes: Vec<NodeId>,
     text_nodes: Vec<NodeId>,
-    dirty_bind: DirtySet,
-    dirty_layout: DirtySet,
-    dirty_paint: DirtySet,
-    dirty_effect: DirtySet,
-    dirty_a11y: DirtySet,
-    dirty_settle: DirtySet,
-    moved_nodes: DirtySet,
+    dirty: dirty::DirtyState,
     interaction_subscribers: ahash::HashMap<InteractionState, SmallVec<[NodeSlot; 4]>>,
     interaction_subscription: Vec<InteractionSubscription>,
     scroll_containers: Vec<NodeId>,
     virtual_containers: Vec<NodeId>,
+    virtual_keys: ahash::HashMap<NodeId, Vec<u64>>,
+    #[cfg(any(test, feature = "test-support"))]
+    virtual_rewindow_calls: usize,
     text_dirty: content::TextDirtyQueue,
     text_layout_dirty: content::TextDirtyQueue,
+    text_edit_ranges: ahash::HashMap<NodeId, core::ops::Range<usize>>,
     removed_chunks: Vec<ChunkId>,
     hoisted: ahash::HashMap<NodeId, SmallVec<[NodeId; 2]>>,
     layout_epoch: u32,
@@ -832,46 +916,17 @@ pub struct NodeTree {
     geometry_transforms: ahash::HashMap<NodeId, Transform>,
     geometry_chunks: ahash::HashMap<NodeId, SmallVec<[BakedGeometryChunk; 2]>>,
     geometry_bindings: ahash::HashMap<GeometryId, SmallVec<[NodeId; 1]>>,
-    order_tracking: bool,
-    order_splices: usize,
-    order_frame_splices: usize,
-    order_fallback: bool,
-    permutation_marks: Vec<u32>,
-    permutation_epoch: u32,
+    paint: paint::PaintState,
     scroll_slot_of: Vec<u32>,
-    cache_invalidations: u32,
     structure_epoch: u32,
-    painted_structure_epoch: u32,
     scroll_reg_epoch: u32,
-    painted_scroll_reg_epoch: u32,
-    force_full_paint: bool,
-    paint_visited: usize,
-    paint_order_rebuilds: u64,
-    paint_order_splice_roots: usize,
-    paint_full_frames: u64,
-    paint_incremental_frames: u64,
-    effect_repaints: u32,
     layers: crate::render::layer::LayerTable,
-    scroll_tile_chains: ahash::HashMap<NodeId, SmallVec<[crate::paint::scene::ChainId; 8]>>,
-    dirty_scratch: Vec<NodeId>,
-    paint_tail: SmallVec<[NodeId; 2]>,
-    order_dirty: bool,
-    order_epoch: u32,
     retired_scopes: SmallVec<[(NodeId, ScopeState); 4]>,
     a11y_focus: Option<NodeId>,
     popup_root: Option<NodeId>,
-    computed: Vec<Option<Box<crate::style::computed::ComputedStyle>>>,
-    resolved_epoch: Vec<u32>,
-    style_value_masks: Vec<u16>,
-    subtree_override_counts: Vec<style::SubtreeOverrideCounts>,
-    style_epoch: u32,
-    style_writes: Vec<style::StyleWrite>,
-    style_write_marks: Vec<u32>,
-    style_write_round: u32,
-    style_resolve: style::StyleResolveStats,
+    style: style::StyleState,
     #[cfg(feature = "test-support")]
     scanned: RefCell<ahash::HashSet<NodeId>>,
-    bound_nodes: usize,
 }
 
 impl Default for NodeTree {
@@ -900,10 +955,6 @@ impl NodeTree {
     pub(crate) fn layers(&self) -> &crate::render::layer::LayerTable {
         &self.layers
     }
-    #[must_use]
-    pub(crate) fn has_cache_groups(&self) -> bool {
-        self.layers.has_cache_groups()
-    }
     pub(crate) fn layer_parts(
         &mut self,
     ) -> (
@@ -914,68 +965,11 @@ impl NodeTree {
         (&mut self.layers, &mut self.chains, &self.chunks)
     }
     #[must_use]
-    pub(crate) fn scroll_tile_chain(
-        &self,
-        node: NodeId,
-        index: usize,
-    ) -> Option<crate::paint::scene::ChainId> {
-        self.scroll_tile_chains
-            .get(&node)
-            .and_then(|chains| chains.get(index))
-            .copied()
-    }
-    pub(crate) fn set_scroll_tile_chain(
-        &mut self,
-        node: NodeId,
-        index: usize,
-        chain: crate::paint::scene::ChainId,
-    ) {
-        let chains = self.scroll_tile_chains.entry(node).or_default();
-        if chains.len() <= index {
-            chains.resize(index + 1, crate::paint::scene::ChainId::NONE);
-        }
-        chains[index] = chain;
-    }
-    pub(crate) fn truncate_scroll_tile_chains(
-        &mut self,
-        node: NodeId,
-        len: usize,
-    ) -> SmallVec<[crate::paint::scene::ChainId; 8]> {
-        let Some(chains) = self.scroll_tile_chains.get_mut(&node) else {
-            return SmallVec::new();
-        };
-        if chains.len() <= len {
-            return SmallVec::new();
-        }
-        chains.drain(len..).collect()
-    }
-    pub(crate) fn take_scroll_tile_chains(
-        &mut self,
-        node: NodeId,
-    ) -> SmallVec<[crate::paint::scene::ChainId; 8]> {
-        self.scroll_tile_chains.remove(&node).unwrap_or_default()
-    }
-    #[must_use]
-    pub(crate) fn scroll_tile_nodes(&self) -> Vec<NodeId> {
-        self.scroll_tile_chains.keys().copied().collect()
-    }
-    #[must_use]
     pub(crate) fn paint_traits_at(&self, index: usize) -> &PaintTraits {
         paint_traits::at(self, index)
     }
     pub(crate) fn paint_traits_at_mut(&mut self, index: usize) -> &mut PaintTraits {
         paint_traits::at_mut(self, index)
-    }
-    #[must_use]
-    pub(crate) fn cache_mode(&self, node: NodeId) -> crate::node::cache::CacheMode {
-        paint_traits::cache_mode(self, node)
-    }
-    pub(crate) fn set_cache_mode(
-        &mut self,
-        node: NodeId,
-        mode: crate::node::cache::CacheMode,
-    ) -> bool {
-        paint_traits::set_cache_mode(self, node, mode)
     }
     #[must_use]
     pub(crate) fn animated_opacity_at(&self, index: usize) -> f32 {
@@ -1015,72 +1009,6 @@ impl NodeTree {
     }
     pub(crate) fn set_layer_scale(&mut self, node: NodeId, value: Option<LayerScale>) {
         paint_traits::set_layer_scale(self, node, value);
-    }
-    pub(crate) fn subtree_has_scrolling_chunk(&self, node: NodeId) -> bool {
-        let mut found = false;
-        self.for_each_subtree(node, |candidate| {
-            if found {
-                return;
-            }
-            if self
-                .arena
-                .get(candidate)
-                .and_then(|target| target.interaction())
-                .and_then(|slot| slot.scroll)
-                .is_some()
-            {
-                found = true;
-                return;
-            }
-            for index in 0..self.chunk_count(candidate) {
-                let Some(chunk) = self.chunk_at(candidate, index) else {
-                    break;
-                };
-                if self.chunks.chunk_scroll(chunk) != 0 {
-                    found = true;
-                    return;
-                }
-            }
-        });
-        found
-    }
-    pub(crate) fn invalidate_cache_groups(&mut self, nodes: &[NodeId]) -> usize {
-        let mut bumped: SmallVec<[crate::render::chain::EffectId; 8]> = SmallVec::new();
-        let mut count = 0usize;
-        for node in nodes {
-            if self.layer_scale(*node).is_some() {
-                continue;
-            }
-            let chain = self
-                .render_slots
-                .get(node.index() as usize)
-                .map_or(crate::paint::scene::ChainId::NONE, |slot| slot.chain);
-            let mut cursor = self.chains.chain_effect(chain);
-            let mut depth = 0u8;
-            while depth < crate::render::chain::MAX_CHAIN_DEPTH {
-                let Some(effect) = self.chains.effect_node(cursor).copied() else {
-                    break;
-                };
-                if effect.cache_group() && !bumped.contains(&cursor) {
-                    bumped.push(cursor);
-                    if self.chains.bump_content_epoch(cursor) {
-                        count = count.saturating_add(1);
-                    }
-                }
-                cursor = effect.parent;
-                depth = depth.saturating_add(1);
-            }
-        }
-        self.cache_invalidations = self
-            .cache_invalidations
-            .saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
-        count
-    }
-    pub(crate) fn take_cache_invalidations(&mut self) -> usize {
-        usize::try_from(std::mem::take(&mut self.cache_invalidations)).unwrap_or(usize::MAX)
-    }
-    pub(crate) fn note_cache_invalidation(&mut self) {
-        self.cache_invalidations = self.cache_invalidations.saturating_add(1);
     }
     pub(crate) fn install_popup_root(&mut self) -> NodeId {
         arena::install_popup_root(self)
@@ -1131,13 +1059,6 @@ impl NodeTree {
     #[must_use]
     pub(crate) fn subscribed_to(&self, node: NodeId, state: InteractionState) -> bool {
         subscribers::subscribed_to(self, node, state)
-    }
-    pub(crate) fn set_interaction_subscription(
-        &mut self,
-        node: NodeId,
-        subscription: InteractionSubscription,
-    ) {
-        subscribers::note(self, node, subscription);
     }
     #[must_use]
     pub(crate) fn interaction_subscribers(&self, state: InteractionState) -> &[NodeSlot] {
@@ -1318,12 +1239,19 @@ impl NodeTree {
     }
     #[must_use]
     pub(crate) fn order_epoch(&self) -> u32 {
-        self.order_epoch
+        self.paint.order_epoch
     }
-    pub fn remove(
+    pub(crate) fn remove(
         &mut self,
         node: NodeId,
-    ) -> Result<Vec<(NodeId, SmallVec<[SignalId; 8]>)>, EngineError> {
+    ) -> Result<
+        Vec<(
+            NodeId,
+            crate::node::dependency::BindChannel,
+            SmallVec<[SignalId; 8]>,
+        )>,
+        EngineError,
+    > {
         let removed = arena::remove(self, node)?;
         if self
             .a11y_focus
@@ -1396,6 +1324,26 @@ impl NodeTree {
     #[must_use]
     pub(crate) fn virtual_containers(&self) -> &[NodeId] {
         &self.virtual_containers
+    }
+    #[must_use]
+    pub(crate) fn virtual_keys(&self, node: NodeId) -> Option<&[u64]> {
+        self.virtual_keys.get(&node).map(Vec::as_slice)
+    }
+    pub(crate) fn set_virtual_keys(&mut self, node: NodeId, keys: Vec<u64>) {
+        if keys.is_empty() {
+            self.virtual_keys.remove(&node);
+        } else {
+            self.virtual_keys.insert(node, keys);
+        }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn note_virtual_rewindow(&mut self) {
+        self.virtual_rewindow_calls = self.virtual_rewindow_calls.saturating_add(1);
+    }
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn virtual_rewindow_calls(&self) -> usize {
+        self.virtual_rewindow_calls
     }
 
     #[cfg(feature = "hud")]
@@ -1479,16 +1427,16 @@ impl NodeTree {
     }
 
     pub(crate) fn mark_order_dirty(&mut self) {
-        self.order_dirty = true;
-        self.order_epoch = self.order_epoch.wrapping_add(1);
+        self.paint.order_dirty = true;
+        self.paint.order_epoch = self.paint.order_epoch.wrapping_add(1);
     }
 
     pub(crate) fn note_order_epoch(&mut self) {
-        self.order_epoch = self.order_epoch.wrapping_add(1);
+        self.paint.order_epoch = self.paint.order_epoch.wrapping_add(1);
     }
 
     pub(crate) fn take_order_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.order_dirty)
+        std::mem::take(&mut self.paint.order_dirty)
     }
 
     pub(crate) fn compute_layout(
@@ -1612,6 +1560,20 @@ impl NodeTree {
     pub(crate) fn mark_bind(&mut self, node: NodeId) -> bool {
         dirty::mark_bind(self, node)
     }
+    pub(crate) fn mark_bind_channel(
+        &mut self,
+        node: NodeId,
+        channel: crate::node::dependency::BindChannel,
+    ) -> bool {
+        dirty::mark_bind_channel(self, node, channel)
+    }
+    pub(crate) fn mark_interaction_channels(
+        &mut self,
+        node: NodeId,
+        state: InteractionState,
+    ) -> usize {
+        dirty::mark_interaction_channels(self, node, state)
+    }
     pub(crate) fn mark_paint(&mut self, node: NodeId) -> bool {
         dirty::mark_paint(self, node)
     }
@@ -1619,7 +1581,7 @@ impl NodeTree {
         content::try_mark_effect_fx(self, node)
     }
     pub(crate) fn clear_effect(&mut self, node: NodeId) -> bool {
-        dirty::clear_effect(self, node)
+        dirty::clear_effect_fx(self, node)
     }
     #[must_use]
     pub(crate) fn has_effect_work(&self) -> bool {
@@ -1629,13 +1591,16 @@ impl NodeTree {
         dirty::take_effect_work(self)
     }
     pub(crate) fn note_effect_repaint(&mut self) {
-        self.effect_repaints = self.effect_repaints.saturating_add(1);
+        self.paint.effect_repaints = self.paint.effect_repaints.saturating_add(1);
     }
     pub(crate) fn take_effect_repaints(&mut self) -> usize {
-        usize::try_from(std::mem::take(&mut self.effect_repaints)).unwrap_or(usize::MAX)
+        usize::try_from(std::mem::take(&mut self.paint.effect_repaints)).unwrap_or(usize::MAX)
     }
     pub(crate) fn mark_paint_without_damage(&mut self, node: NodeId) -> bool {
         dirty::mark_paint_without_damage(self, node)
+    }
+    pub(crate) fn mark_paint_keep_cache(&mut self, node: NodeId) -> bool {
+        dirty::mark_paint_keep_cache(self, node)
     }
     pub(crate) fn mark_translate_change(&mut self, node: NodeId) -> bool {
         dirty::mark_translate_change(self, node)
@@ -1658,7 +1623,7 @@ impl NodeTree {
     }
     #[must_use]
     pub(crate) fn style_resolve_stats(&self) -> style::StyleResolveStats {
-        self.style_resolve
+        self.style.resolve
     }
     #[must_use]
     pub(crate) fn effective_visible(&self, node: NodeId) -> bool {
@@ -1706,40 +1671,6 @@ impl NodeTree {
     pub(crate) fn invalidate_context(&mut self, node: NodeId, delta: LogicalPoint) -> usize {
         dirty::invalidate_context(self, node, delta)
     }
-    pub(crate) fn mark_screen_baked_subtree(&mut self, node: NodeId) -> usize {
-        dirty::mark_screen_baked_subtree(self, node)
-    }
-    #[must_use]
-    pub(crate) fn has_screen_baked_nodes(&self) -> bool {
-        !self.canvas_nodes.is_empty() || !self.geometry_bindings.is_empty()
-    }
-    #[must_use]
-    pub(crate) fn subtree_has_screen_baked(&self, node: NodeId) -> bool {
-        self.canvas_nodes
-            .iter()
-            .any(|candidate| *candidate == node || self.is_ancestor(node, *candidate))
-            || self.geometry_bindings.values().any(|nodes| {
-                nodes
-                    .iter()
-                    .any(|candidate| *candidate == node || self.is_ancestor(node, *candidate))
-            })
-    }
-    #[must_use]
-    pub(crate) fn scroll_layer_eligible(
-        &self,
-        node: NodeId,
-        scale: crate::math::DevicePixelRatio,
-    ) -> bool {
-        content::scroll_layer_eligible(self, node, scale)
-    }
-    #[must_use]
-    pub(crate) fn scroll_layer_mode(
-        &self,
-        node: NodeId,
-        scale: crate::math::DevicePixelRatio,
-    ) -> content::ScrollLayerMode {
-        content::scroll_layer_mode(self, node, scale)
-    }
     pub(crate) fn mark_subtree_a11y(&mut self, node: NodeId) -> usize {
         dirty::mark_subtree_a11y(self, node)
     }
@@ -1751,9 +1682,6 @@ impl NodeTree {
     }
     pub(crate) fn clear_paint(&mut self, node: NodeId) -> bool {
         dirty::clear_paint(self, node)
-    }
-    pub(crate) fn mark_moved_a11y(&mut self) -> usize {
-        dirty::mark_moved_a11y(self)
     }
     pub(crate) fn clear_a11y(&mut self, node: NodeId) -> bool {
         dirty::clear_a11y(self, node)
@@ -1770,26 +1698,26 @@ impl NodeTree {
     }
     #[must_use]
     pub(crate) fn has_layout_work(&self) -> bool {
-        !self.dirty_layout.is_empty()
+        !self.dirty.layout.is_empty()
     }
     #[must_use]
     pub(crate) fn has_paint_work(&self) -> bool {
-        !self.dirty_paint.is_empty()
+        !self.dirty.paint.is_empty()
     }
 
     #[must_use]
     pub fn paint_counters(&self) -> PaintCounters {
         PaintCounters {
-            visited_nodes: self.paint_visited,
-            order_rebuilds: self.paint_order_rebuilds,
-            order_splice_roots: self.paint_order_splice_roots,
-            full_frames: self.paint_full_frames,
-            incremental_frames: self.paint_incremental_frames,
+            visited_nodes: self.paint.visited,
+            order_rebuilds: self.paint.order_rebuilds,
+            order_splice_roots: self.paint.order_splice_roots,
+            full_frames: self.paint.full_frames,
+            incremental_frames: self.paint.incremental_frames,
         }
     }
 
     pub(crate) fn take_force_full_paint(&mut self) -> bool {
-        std::mem::take(&mut self.force_full_paint)
+        std::mem::take(&mut self.paint.force_full_paint)
     }
 
     #[must_use]
@@ -1798,45 +1726,41 @@ impl NodeTree {
     }
 
     pub(crate) fn structure_changed(&self) -> bool {
-        self.structure_epoch != self.painted_structure_epoch
+        self.structure_epoch != self.paint.painted_structure_epoch
     }
 
     #[must_use]
     pub(crate) fn scroll_registry_changed(&self) -> bool {
-        self.scroll_reg_epoch != self.painted_scroll_reg_epoch
+        self.scroll_reg_epoch != self.paint.painted_scroll_reg_epoch
     }
 
     pub(crate) fn note_paint_frame(&mut self, full_path: bool, visited: usize) {
-        self.paint_visited = visited;
-        self.painted_structure_epoch = self.structure_epoch;
+        self.paint.visited = visited;
+        self.paint.painted_structure_epoch = self.structure_epoch;
         if full_path {
-            self.paint_full_frames = self.paint_full_frames.saturating_add(1);
-            self.painted_scroll_reg_epoch = self.scroll_reg_epoch;
+            self.paint.full_frames = self.paint.full_frames.saturating_add(1);
+            self.paint.painted_scroll_reg_epoch = self.scroll_reg_epoch;
         } else {
-            self.paint_incremental_frames = self.paint_incremental_frames.saturating_add(1);
+            self.paint.incremental_frames = self.paint.incremental_frames.saturating_add(1);
         }
     }
 
     pub(crate) fn reset_paint_visited(&mut self) {
-        self.paint_visited = 0;
+        self.paint.visited = 0;
     }
 
     pub(crate) fn note_order_rebuild(&mut self) {
-        self.paint_order_rebuilds = self.paint_order_rebuilds.saturating_add(1);
+        self.paint.order_rebuilds = self.paint.order_rebuilds.saturating_add(1);
     }
 
     pub(crate) fn note_order_splice_roots(&mut self, roots: usize) {
-        self.paint_order_splice_roots = roots;
+        self.paint.order_splice_roots = roots;
     }
 
     pub(crate) fn take_paint_work(&mut self) -> Vec<NodeId> {
-        let NodeTree {
-            dirty_scratch,
-            dirty_paint,
-            ..
-        } = self;
-        let mut out = std::mem::take(dirty_scratch);
-        dirty_paint.snapshot_into(&mut out);
+        let NodeTree { dirty, .. } = self;
+        let mut out = std::mem::take(&mut dirty.scratch);
+        dirty.paint.snapshot_into(&mut out);
         #[cfg(feature = "test-support")]
         for node in &out {
             self.note_scanned(*node);
@@ -1844,66 +1768,58 @@ impl NodeTree {
         out
     }
 
-    pub(crate) fn paint_work_snapshot(&mut self) -> &[NodeId] {
-        let NodeTree {
-            dirty_scratch,
-            dirty_paint,
-            ..
-        } = self;
-        dirty_paint.snapshot_into(dirty_scratch);
-        dirty_scratch
-    }
-
     pub(crate) fn begin_order_frame(&mut self) {
-        self.order_tracking = true;
-        self.order_frame_splices = 0;
-        self.order_fallback = false;
+        self.paint.order_tracking = true;
+        self.paint.order_frame_splices = 0;
+        self.paint.order_fallback = false;
     }
 
     pub(crate) fn begin_full_paint(&mut self) {
-        self.order_tracking = false;
+        self.paint.order_tracking = false;
     }
 
     #[must_use]
     pub(crate) fn order_tracking(&self) -> bool {
-        self.order_tracking
+        self.paint.order_tracking
     }
 
     pub(crate) fn suspend_order_tracking(&mut self) {
-        self.order_tracking = false;
+        self.paint.order_tracking = false;
     }
 
     pub(crate) fn note_order_splice(&mut self) {
-        self.order_splices = self.order_splices.saturating_add(1);
-        self.order_frame_splices = self.order_frame_splices.saturating_add(1);
+        self.paint.order_splices = self.paint.order_splices.saturating_add(1);
+        self.paint.order_frame_splices = self.paint.order_frame_splices.saturating_add(1);
     }
 
     pub(crate) fn note_order_emission_splice(&mut self) {
         self.note_order_splice();
-        if self.order_frame_splices >= content::ORDER_SPLICE_LIMIT && self.order_tracking {
+        if self.paint.order_frame_splices >= content::ORDER_SPLICE_LIMIT
+            && self.paint.order_tracking
+        {
             self.suspend_order_tracking();
             self.request_order_fallback();
         }
     }
 
     pub(crate) fn end_order_frame(&mut self) {
-        self.order_tracking = true;
+        self.paint.order_tracking = true;
     }
 
     pub(crate) fn take_order_splices(&mut self) -> usize {
-        std::mem::take(&mut self.order_splices)
+        std::mem::take(&mut self.paint.order_splices)
     }
 
     pub(crate) fn request_order_fallback(&mut self) {
-        self.order_fallback = true;
+        self.paint.order_fallback = true;
     }
 
     pub(crate) fn take_order_fallback(&mut self) -> bool {
-        std::mem::take(&mut self.order_fallback)
+        std::mem::take(&mut self.paint.order_fallback)
     }
 
     pub(crate) fn force_full_paint(&mut self) {
-        self.force_full_paint = true;
+        self.paint.force_full_paint = true;
     }
 
     pub(crate) fn begin_full_scroll_slots(&mut self) {
@@ -1928,28 +1844,30 @@ impl NodeTree {
 
     #[must_use]
     pub(crate) fn has_bind_work(&self) -> bool {
-        !self.dirty_bind.is_empty()
+        !self.dirty.bind.is_empty()
     }
 
     pub(crate) fn take_dirty_bind(&mut self) -> Vec<NodeId> {
         dirty::take_dirty_bind(self)
     }
-    pub(crate) fn take_settle(&mut self) -> Vec<NodeId> {
-        dirty::take_settle(self)
+    pub(crate) fn take_damage_cleanup(&mut self) -> Vec<NodeId> {
+        dirty::take_damage_cleanup(self)
     }
     pub(crate) fn take_a11y(&mut self) -> Vec<NodeId> {
         dirty::take_a11y(self)
     }
-    pub(crate) fn take_moved(&mut self) -> Vec<NodeId> {
-        dirty::take_moved(self)
-    }
     pub(crate) fn recycle(&mut self, mut buffer: Vec<NodeId>) {
         buffer.clear();
-        self.dirty_scratch = buffer;
+        self.dirty.scratch = buffer;
     }
     #[must_use]
     pub(crate) fn has_bound_nodes(&self) -> bool {
-        self.bound_nodes > 0
+        self.style.bound_nodes > 0
+    }
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn paint_cache(&self, node: NodeId) -> bool {
+        self.arena.get(node).is_some_and(Node::paint_cache)
     }
     #[cfg(test)]
     pub(crate) fn clear_all_dirty_for_test(&mut self) {
@@ -1958,6 +1876,16 @@ impl NodeTree {
     #[cfg(test)]
     pub(crate) fn set_dirty_for_test(&mut self, node: NodeId, flags: DirtyFlags) -> bool {
         dirty::set_dirty_for_test(self, node, flags)
+    }
+    #[cfg(test)]
+    pub(crate) fn set_paint_cache_for_test(&mut self, node: NodeId, reusable: bool) -> bool {
+        match self.arena.get_mut(node) {
+            Some(target) => {
+                target.set_paint_cache(reusable);
+                true
+            }
+            None => false,
+        }
     }
     #[cfg(feature = "test-support")]
     pub(crate) fn note_scanned(&self, node: NodeId) {
@@ -2061,6 +1989,9 @@ impl NodeTree {
     fn mark_text_dirty(&mut self, node: NodeId) {
         content::mark_text_dirty(self, node)
     }
+    pub(crate) fn mark_text_dirty_subtree(&mut self, node: NodeId) -> usize {
+        content::mark_text_dirty_subtree(self, node)
+    }
     pub(crate) fn take_text_dirty(&mut self, out: &mut Vec<NodeId>) {
         content::take_text_dirty(self, out)
     }
@@ -2087,18 +2018,20 @@ impl NodeTree {
     pub(crate) fn mark_canvas_nodes_paint(&mut self) -> usize {
         content::mark_canvas_nodes_paint(self)
     }
-    pub(crate) fn set_text_shaped(
+    pub(crate) fn install_text_block(
         &mut self,
         node: NodeId,
-        shaped: std::sync::Arc<crate::text::shape::ShapedText>,
+        block: std::sync::Arc<crate::text::block::TextBlock>,
+        shaped: Option<std::sync::Arc<crate::text::shape::ShapedText>>,
         layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
         explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
         dpi_epoch: u32,
         measured: LogicalSize,
     ) -> bool {
-        content::set_text_shaped(
+        content::install_text_block(
             self,
             node,
+            block,
             shaped,
             layout_key,
             explicit_style,
@@ -2156,14 +2089,101 @@ impl NodeTree {
     pub(crate) fn editable_mut(&mut self, node: NodeId) -> Option<&mut EditableText> {
         content::editable_mut(self, node)
     }
+    pub(crate) fn note_text_edit_range(&mut self, node: NodeId, range: core::ops::Range<usize>) {
+        content::note_text_edit_range(self, node, range);
+    }
+
+    pub(crate) fn take_text_edit_range(&mut self, node: NodeId) -> Option<core::ops::Range<usize>> {
+        content::take_text_edit_range(self, node)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn text_edit_range(&self, node: NodeId) -> Option<&core::ops::Range<usize>> {
+        content::text_edit_range(self, node)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn text_paragraphs(
+        &self,
+        node: NodeId,
+    ) -> Option<&[std::sync::Arc<crate::text::block::ParagraphLayout>]> {
+        content::text_paragraphs(self, node)
+    }
+
+    pub(crate) fn refresh_text_measure(
+        &mut self,
+        node: NodeId,
+        block: &std::sync::Arc<crate::text::block::TextBlock>,
+    ) -> bool {
+        content::refresh_text_measure(self, node, block)
+    }
+
+    pub(crate) fn reload_text_block_in_place(
+        &mut self,
+        node: NodeId,
+        block: std::sync::Arc<crate::text::block::TextBlock>,
+        layout_key: std::sync::Arc<crate::text::keys::LayoutKey>,
+        explicit_style: std::sync::Arc<crate::text::ResolvedTextStyle>,
+        dpi_epoch: u32,
+        measured: LogicalSize,
+        edited_paragraph: usize,
+    ) -> bool {
+        content::reload_text_block_in_place(
+            self,
+            node,
+            block,
+            layout_key,
+            explicit_style,
+            dpi_epoch,
+            measured,
+            edited_paragraph,
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn text_block(
+        &self,
+        node: NodeId,
+    ) -> Option<&std::sync::Arc<crate::text::block::TextBlock>> {
+        content::text_block(self, node)
+    }
+
+    pub(crate) fn set_text_block(
+        &mut self,
+        node: NodeId,
+        block: std::sync::Arc<crate::text::block::TextBlock>,
+    ) -> bool {
+        content::set_text_block(self, node, block)
+    }
+
+    #[must_use]
+    pub(crate) fn text_paragraph_at_byte(&self, node: NodeId, byte: usize) -> Option<usize> {
+        content::text_paragraph_at_byte(self, node, byte)
+    }
+
+    #[must_use]
+    pub(crate) fn text_paragraph_bytes(
+        &self,
+        node: NodeId,
+        index: usize,
+    ) -> Option<core::ops::Range<usize>> {
+        content::text_paragraph_bytes(self, node, index)
+    }
+
+    #[must_use]
+    pub(crate) fn text_paragraphs_for_edit(
+        &self,
+        node: NodeId,
+        range: core::ops::Range<usize>,
+    ) -> Option<core::ops::Range<usize>> {
+        content::text_paragraphs_for_edit(self, node, range)
+    }
+
     #[must_use]
     pub(crate) fn text_layout_width(&self, node: NodeId) -> Option<LogicalPx> {
-        let slot = self.text_slot(node)?;
-        Some(content::expected_layout_width(
-            self,
-            slot.layout().shaped(),
-            node,
-        ))
+        content::expected_layout_width(self, node)
     }
     #[must_use]
     pub(crate) fn text_laid_width(&self, node: NodeId) -> Option<LogicalPx> {
@@ -2346,9 +2366,6 @@ impl NodeTree {
         content::set_chunk_origin(self, node, origin)
     }
 
-    pub(crate) fn set_baked_screen_bounds(&mut self, node: NodeId, bounds: LogicalRect) {
-        content::set_baked_screen_bounds(self, node, bounds)
-    }
     #[must_use]
     pub(crate) fn painted_extent(&self, node: NodeId) -> Option<PaintedExtent> {
         content::painted_extent(self, node)
@@ -2436,9 +2453,6 @@ impl NodeTree {
     pub(crate) fn set_a11y_patch(&mut self, node: NodeId, patch: crate::a11y::A11yPatch) -> bool {
         content::set_a11y_patch(self, node, patch)
     }
-    pub(crate) fn has_a11y_bind(&self, node: NodeId) -> bool {
-        content::has_a11y_bind(self, node)
-    }
     pub(crate) fn take_bind_style(
         &mut self,
         node: NodeId,
@@ -2452,17 +2466,58 @@ impl NodeTree {
     ) -> bool {
         content::put_bind_style(self, node, bind_style)
     }
-    pub(crate) fn deps(&self, node: NodeId) -> Option<&[SignalId]> {
-        self.arena.get(node).and_then(Node::deps)
+    pub(crate) fn channel_deps(&self, node: NodeId, channel: BindChannel) -> Option<&[SignalId]> {
+        self.arena
+            .get(node)
+            .and_then(|target| target.channel_deps(channel))
     }
-    pub(crate) fn set_deps(&mut self, node: NodeId, deps: SmallVec<[SignalId; 8]>) -> bool {
-        content::set_deps(self, node, deps)
+    pub(crate) fn set_channel_deps(
+        &mut self,
+        node: NodeId,
+        channel: BindChannel,
+        deps: SmallVec<[SignalId; 8]>,
+    ) -> bool {
+        content::set_channel_deps(self, node, channel, deps)
+    }
+    #[cfg(test)]
+    pub(crate) fn channel_deps_all(&self, node: NodeId) -> SmallVec<[SignalId; 8]> {
+        let mut out = SmallVec::new();
+        for channel in BindChannel::ALL {
+            if let Some(deps) = self.channel_deps(node, channel) {
+                for signal in deps {
+                    if !out.contains(signal) {
+                        out.push(*signal);
+                    }
+                }
+            }
+        }
+        out
+    }
+    pub(crate) fn set_channel_interaction(
+        &mut self,
+        node: NodeId,
+        channel: BindChannel,
+        subscription: InteractionSubscription,
+    ) -> InteractionSubscription {
+        let union = match self.arena.get_mut(node) {
+            Some(target) => {
+                target.set_channel_interaction(channel, subscription);
+                target.interaction_union()
+            }
+            None => InteractionSubscription::EMPTY,
+        };
+        subscribers::note(self, node, union);
+        union
+    }
+    #[must_use]
+    pub(crate) fn channel_interactions(&self, node: NodeId) -> [InteractionSubscription; 3] {
+        self.arena.get(node).map_or(
+            [InteractionSubscription::EMPTY; 3],
+            Node::channel_interactions,
+        )
     }
     pub(crate) fn set_style_patch(&mut self, node: NodeId, patch: StylePatch) -> bool {
         content::set_style_patch(self, node, patch)
-    }
-    pub(crate) fn has_visual_bind(&self, node: NodeId) -> bool {
-        content::has_visual_bind(self, node)
     }
     #[must_use]
     pub(crate) fn interaction(&self, node: NodeId) -> Option<&NodeInteraction> {
@@ -2470,6 +2525,50 @@ impl NodeTree {
     }
     pub(crate) fn ensure_interaction(&mut self, node: NodeId) -> Option<&mut NodeInteraction> {
         content::ensure_interaction(self, node)
+    }
+    pub(crate) fn take_action_handler(
+        &mut self,
+        node: NodeId,
+        action: &Action,
+    ) -> Option<crate::event::ActionHandler> {
+        self.arena
+            .get_mut(node)
+            .and_then(Node::interaction_mut)
+            .and_then(|interaction| interaction.take_handler(action))
+    }
+    pub(crate) fn restore_action_handler(
+        &mut self,
+        node: NodeId,
+        action: Action,
+        handler: crate::event::ActionHandler,
+    ) {
+        if let Some(interaction) = self.arena.get_mut(node).and_then(Node::interaction_mut) {
+            interaction.restore_handler(action, handler);
+        }
+    }
+    pub(crate) fn set_action_handler(
+        &mut self,
+        node: NodeId,
+        action: Action,
+        handler: crate::event::ActionHandler,
+    ) -> bool {
+        let Some(interaction) = self.ensure_interaction(node) else {
+            return false;
+        };
+        interaction.set_handler(action, handler);
+        true
+    }
+    pub(crate) fn clear_action_handler(&mut self, node: NodeId, action: &Action) -> bool {
+        let Some(interaction) = self.ensure_interaction(node) else {
+            return false;
+        };
+        interaction.clear_handler(action)
+    }
+    #[cfg(any(target_os = "macos", test, feature = "test-support"))]
+    #[must_use]
+    pub(crate) fn handles_action(&self, node: NodeId, action: &Action) -> bool {
+        self.interaction(node)
+            .is_some_and(|interaction| interaction.has_handler(action))
     }
     #[must_use]
     #[cfg(test)]

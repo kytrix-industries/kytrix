@@ -323,9 +323,9 @@ impl SettingsPage {
             let id = page.id();
             let action = self.sidebar_action(&id);
             let selection = self.selection;
-            app.on_action(action.clone(), move |ctx| {
+            app.set_window_action_handler(self.window, action.clone(), move |ctx| {
                 ctx.write(&selection, Some(id.clone()));
-            });
+            })?;
             self.sidebar_actions.push(action);
         }
         Ok(())
@@ -621,7 +621,7 @@ impl SettingsPage {
             list.release(app);
         }
         for action in self.sidebar_actions.drain(..) {
-            app.off_action(&action);
+            let _ = app.clear_window_action_handler(self.window, &action);
         }
         if let Some(input) = self.search_input.take() {
             input.release(app);

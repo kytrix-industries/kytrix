@@ -263,19 +263,31 @@ fn slider(app: &mut App, window: WindowId, panel: NodeId, state: Signal<A11yStat
 
 pub(crate) fn install(app: &mut App, scene: &super::Scene) {
     let state = scene.a11y;
+    let root = app
+        .window(scene.window)
+        .expect("demo 窗口存在")
+        .tree()
+        .root();
     for (index, action) in RADIO_ACTIONS.iter().enumerate() {
         let index = u8::try_from(index).expect("两个选项的下标必然适合 u8");
-        app.on_action(Action::custom(action), move |ctx| {
+        app.set_action_handler(scene.window, root, Action::custom(action), move |ctx| {
             let mut next = (*ctx.read(&state)).clone();
             next.select_radio(index, RADIOS[usize::from(index)]);
             ctx.write(&state, next);
-        });
+        })
+        .expect("demo 根节点存在");
     }
-    app.on_action(Action::custom("a11y.slider.next"), move |ctx| {
-        let mut next = (*ctx.read(&state)).clone();
-        next.next_scale();
-        ctx.write(&state, next);
-    });
+    app.set_action_handler(
+        scene.window,
+        root,
+        Action::custom("a11y.slider.next"),
+        move |ctx| {
+            let mut next = (*ctx.read(&state)).clone();
+            next.next_scale();
+            ctx.write(&state, next);
+        },
+    )
+    .expect("demo 根节点存在");
 
     let value_state = scene.a11y;
     let ime = scene.ime;

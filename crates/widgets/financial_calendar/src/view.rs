@@ -220,7 +220,7 @@ impl Countdown {
     fn tick(self: &Rc<Self>, app: &mut App) {
         *self.timer.borrow_mut() = None;
         if self.write_label(app) {
-            let _ = app.request_repaint(self.window);
+            let _ = app.request_frame(self.window);
         }
         self.arm(app);
     }
@@ -889,7 +889,7 @@ impl FinancialCalendarWidget {
                     *request = Some(HeaderRequest::Reset);
                 });
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         reset = reset.disabled(disabled || filter.is_all());
         let reset_wrapper = NodeBuilder::boxed()
@@ -942,7 +942,7 @@ impl FinancialCalendarWidget {
                 let chosen = chosen.last().cloned();
                 let request = request(chosen);
                 app.write(&requests, Some(request));
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             },
         );
         select.mount(cx.app_mut(), window, wrapper)?;
@@ -986,7 +986,7 @@ impl FinancialCalendarWidget {
                     *request = Some(HeaderRequest::Refresh);
                 });
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         refresh = refresh.disabled(disabled);
         refresh.build(cx.app_mut(), window, wrapper)?;
@@ -2976,7 +2976,7 @@ mod tests {
         build_body(&mut harness, &mut pane);
         let sort = Action::Custom(format_smolstr!("{}.sort", table(&pane).key()));
         assert!(
-            harness.app().has_action_handler(&sort),
+            harness.app().node_handler_registered(&sort),
             "the mounted table registers its handler"
         );
 
@@ -2987,7 +2987,7 @@ mod tests {
             "release drops the widget's table"
         );
         assert!(
-            !harness.app().has_action_handler(&sort),
+            !harness.app().node_handler_registered(&sort),
             "a table left un-released keeps its handler registered"
         );
     }
@@ -3520,6 +3520,7 @@ mod tests {
             countdown_label(&harness, &pane).is_none(),
             "and clears the label"
         );
+        harness.advance(COUNTDOWN_TICK * 4);
         let frames = harness.frame_requests();
         harness.advance(COUNTDOWN_TICK * 4);
         assert_eq!(
@@ -3527,6 +3528,7 @@ mod tests {
             frames,
             "a released pane's timer never fires"
         );
+        assert!(!timer_armed(&pane), "the timer stays cancelled");
     }
 
     #[test]

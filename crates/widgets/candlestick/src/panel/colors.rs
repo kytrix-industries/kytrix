@@ -132,7 +132,7 @@ impl FieldPicker {
                     color,
                 }),
             );
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
         });
         picker.build(cx.app_mut(), window, parent)?;
         Ok(Self { picker })

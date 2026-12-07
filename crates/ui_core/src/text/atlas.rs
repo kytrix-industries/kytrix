@@ -18,6 +18,7 @@ pub(crate) struct GlyphKey {
     ppem_q: u32,
     subpixel_x: u8,
     variation: u64,
+    hinting: bool,
 }
 
 pub(crate) const PPEM_KEY_QUANTIZATION: f32 = 64.0;
@@ -77,6 +78,7 @@ pub(crate) struct GlyphRequest<'a> {
     pub ppem: f32,
     pub subpixel_x: u8,
     pub variation: &'a crate::text::raster::GlyphVariation,
+    pub hinting: bool,
 }
 
 impl GlyphRequest<'_> {
@@ -87,6 +89,7 @@ impl GlyphRequest<'_> {
             ppem_q: ppem_key(self.ppem),
             subpixel_x: self.subpixel_x,
             variation: crate::text::raster::GlyphVariation::hash(self.variation),
+            hinting: self.hinting,
         }
     }
 }
@@ -156,7 +159,6 @@ pub(crate) struct GlyphAtlasSnapshot {
     pub glyph_used_bytes: usize,
     pub glyph_tiles: usize,
     pub glyph_generation: u32,
-    pub eviction_epoch: u32,
     pub total_rasters: usize,
     pub total_evictions: usize,
     pub color_page: (u32, u32),
@@ -191,11 +193,34 @@ struct GlyphPage {
     allocator: AtlasAllocator,
     page_epoch: u32,
     last_used_pass: u32,
+    last_used_frame: u64,
+    content_epoch: u64,
     ppem_q: u32,
     fresh: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeviceAtlasPage {
+    pub handle: GlyphPageRef,
+    pub extent: u32,
+    pub content_epoch: u64,
+    pub last_used_frame: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AtlasFrameBoundaryPlan {
+    pub frame: u64,
+    pub demand: bool,
+    pub over_watermark: bool,
+    pub candidates: Vec<GlyphPageRef>,
+    pub evicted: Option<GlyphPageRef>,
+}
+
+pub(crate) const ATLAS_BOUNDARY_RECORD_WATERMARK: usize = 4096;
+
+pub(crate) const ATLAS_EVICTION_MIN_AGE_FRAMES: u64 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct GlyphPageRef {
     pub atlas: AtlasKind,
     pub page: u16,
@@ -217,8 +242,9 @@ pub(crate) struct GlyphAtlasPages {
     color_atlas_epoch: u32,
     page_epoch_seq: u32,
     epoch_bumps: u32,
-    evicted: u32,
-    eviction_epoch: u32,
+    frame_serial: u64,
+    next_content_epoch: u64,
+    demand: bool,
     stats: GlyphAtlasStats,
     consecutive_soft_fail_passes: u32,
     consecutive_color_soft_fail_passes: u32,
@@ -252,8 +278,9 @@ impl GlyphAtlasPages {
             color_atlas_epoch: 0,
             page_epoch_seq: 0,
             epoch_bumps: 0,
-            evicted: 0,
-            eviction_epoch: 0,
+            frame_serial: 0,
+            next_content_epoch: 1,
+            demand: false,
             stats: GlyphAtlasStats::default(),
             consecutive_soft_fail_passes: 0,
             consecutive_color_soft_fail_passes: 0,
@@ -268,6 +295,132 @@ impl GlyphAtlasPages {
 
     pub(crate) fn begin_pass(&mut self) {
         self.pass = self.pass.wrapping_add(1);
+    }
+
+    pub(crate) fn begin_next_frame(&mut self) -> u64 {
+        self.frame_serial = self.frame_serial.wrapping_add(1);
+        self.frame_serial
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn frame_serial(&self) -> u64 {
+        self.frame_serial
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_page_for_test(&mut self, kind: AtlasKind, ppem_q: u32) {
+        self.open_page(kind, ppem_q);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_eviction_for_test(&mut self) {
+        self.demand = true;
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn demand_pending_for_test(&self) -> bool {
+        self.demand
+    }
+
+    #[must_use]
+    pub(crate) fn device_page(&self, kind: AtlasKind, page: u16) -> Option<DeviceAtlasPage> {
+        let slot = self.page_slots(kind).get(usize::from(page))?;
+        Some(DeviceAtlasPage {
+            handle: GlyphPageRef {
+                atlas: kind,
+                page,
+                epoch: slot.page_epoch,
+            },
+            extent: self.extent(kind),
+            content_epoch: slot.content_epoch,
+            last_used_frame: slot.last_used_frame,
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn protected_pages(
+        &self,
+        keys: &ahash::HashSet<crate::paint::atlas::AtlasPageKey>,
+    ) -> ahash::HashSet<(AtlasKind, u16)> {
+        keys.iter().map(|key| (key.kind(), key.page())).collect()
+    }
+
+    #[must_use]
+    pub(crate) fn frame_boundary_candidates(
+        &self,
+        protected: &ahash::HashSet<(AtlasKind, u16)>,
+    ) -> Vec<GlyphPageRef> {
+        let mut candidates: Vec<(u64, GlyphPageRef)> = self
+            .mono
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                (slot.last_used_frame + ATLAS_EVICTION_MIN_AGE_FRAMES <= self.frame_serial)
+                    .then_some((
+                        slot.last_used_frame,
+                        GlyphPageRef {
+                            atlas: AtlasKind::Glyph,
+                            page: u16::try_from(index).unwrap_or(u16::MAX),
+                            epoch: slot.page_epoch,
+                        },
+                    ))
+            })
+            .chain(self.color.iter().enumerate().filter_map(|(index, slot)| {
+                (slot.last_used_frame + ATLAS_EVICTION_MIN_AGE_FRAMES <= self.frame_serial)
+                    .then_some((
+                        slot.last_used_frame,
+                        GlyphPageRef {
+                            atlas: AtlasKind::ColorGlyph,
+                            page: u16::try_from(index).unwrap_or(u16::MAX),
+                            epoch: slot.page_epoch,
+                        },
+                    ))
+            }))
+            .filter(|(_, page)| !protected.contains(&(page.atlas, page.page)))
+            .collect();
+        candidates.sort_unstable_by_key(|(last_used, _)| *last_used);
+        candidates.into_iter().map(|(_, page)| page).collect()
+    }
+
+    pub(crate) fn plan_frame_boundary(
+        &mut self,
+        protected: &ahash::HashSet<(AtlasKind, u16)>,
+    ) -> AtlasFrameBoundaryPlan {
+        let demand = core::mem::take(&mut self.demand);
+        let over_watermark = self.records.len() > ATLAS_BOUNDARY_RECORD_WATERMARK;
+        let candidates = if demand || over_watermark {
+            self.frame_boundary_candidates(protected)
+        } else {
+            Vec::new()
+        };
+        AtlasFrameBoundaryPlan {
+            frame: self.frame_serial,
+            demand,
+            over_watermark,
+            candidates,
+            evicted: None,
+        }
+    }
+
+    pub(crate) fn apply_frame_boundary(&mut self, plan: &mut AtlasFrameBoundaryPlan) {
+        if plan.evicted.is_some() {
+            return;
+        }
+        let Some(page) = plan.candidates.first().copied() else {
+            return;
+        };
+        if self.evict_page(page.atlas, page.page) {
+            plan.evicted = Some(page);
+        }
+    }
+
+    fn touch_page(&mut self, kind: AtlasKind, page: u16) {
+        let frame_serial = self.frame_serial;
+        if let Some(slot) = self.pages(kind).get_mut(usize::from(page)) {
+            slot.last_used_frame = frame_serial;
+        }
     }
 
     pub(crate) fn atlas_epoch(&self) -> u32 {
@@ -314,6 +467,7 @@ impl GlyphAtlasPages {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn take_page_dirty(&mut self, page: u16) -> Option<crate::render::DirtyRects> {
         let slot = self.mono.get_mut(usize::from(page))?;
         let fresh = core::mem::take(&mut slot.fresh);
@@ -324,6 +478,7 @@ impl GlyphAtlasPages {
         Some(rects)
     }
 
+    #[cfg(test)]
     pub(crate) fn take_color_page_dirty(&mut self, page: u16) -> Option<crate::render::DirtyRects> {
         let slot = self.color.get_mut(usize::from(page))?;
         let fresh = core::mem::take(&mut slot.fresh);
@@ -354,61 +509,6 @@ impl GlyphAtlasPages {
         }
     }
 
-    pub(crate) fn write_rows(
-        &self,
-        page: u16,
-        buffer: &mut [u8],
-        width: u32,
-        rects: &crate::render::DirtyRects,
-    ) {
-        write_records_rows(
-            buffer,
-            width,
-            rects,
-            self.records
-                .values()
-                .filter(|record| record.tile.atlas == AtlasKind::Glyph && record.tile.page == page),
-            1,
-        );
-    }
-
-    pub(crate) fn write_color_rows(
-        &self,
-        page: u16,
-        buffer: &mut [u8],
-        width: u32,
-        rects: &crate::render::DirtyRects,
-    ) {
-        for record in self
-            .records
-            .values()
-            .filter(|record| record.tile.atlas == AtlasKind::ColorGlyph && record.tile.page == page)
-        {
-            let origin_y = record.origin.1 as i32;
-            for rect in rects.rects() {
-                let start = rect
-                    .y0
-                    .value()
-                    .max(origin_y - 1)
-                    .min(origin_y + record.height as i32 + 1);
-                let end = rect
-                    .y1
-                    .value()
-                    .max(origin_y - 1)
-                    .min(origin_y + record.height as i32 + 1);
-                if start < end {
-                    write_color_record_rows(
-                        buffer,
-                        width,
-                        record,
-                        start - origin_y,
-                        end - origin_y,
-                    );
-                }
-            }
-        }
-    }
-
     pub(crate) fn dirty_span_count(&self) -> usize {
         self.mono
             .iter()
@@ -429,8 +529,6 @@ impl GlyphAtlasPages {
         self.color.clear();
         self.bump_epoch(AtlasKind::Glyph);
         self.bump_epoch(AtlasKind::ColorGlyph);
-        self.evicted = self.evicted.wrapping_add(1);
-        self.eviction_epoch = self.eviction_epoch.wrapping_add(1);
     }
 
     pub(crate) fn note_soft_fail(
@@ -460,18 +558,6 @@ impl GlyphAtlasPages {
             skipped_color,
             AtlasKind::ColorGlyph,
         )
-    }
-
-    pub(crate) fn take_evicted(&mut self) -> u32 {
-        core::mem::take(&mut self.evicted)
-    }
-
-    pub(crate) fn discard_pending_evictions(&mut self) {
-        self.evicted = 0;
-    }
-
-    pub(crate) fn eviction_epoch(&self) -> u32 {
-        self.eviction_epoch
     }
 
     pub(crate) fn lookup(
@@ -514,6 +600,7 @@ impl GlyphAtlasPages {
             }
         }
         if let Some(tile) = hit {
+            self.touch_page(tile.tile.atlas, tile.tile.page);
             self.stats.hits += 1;
             return Ok(GlyphLookup::Hit(tile));
         }
@@ -546,6 +633,7 @@ impl GlyphAtlasPages {
             if let Some(found) = self.records.get_mut(&key) {
                 found.last_used_pass = pass;
             }
+            self.touch_page(tile.tile.atlas, tile.tile.page);
             self.stats.hits += 1;
             return Ok(Some(tile));
         }
@@ -555,12 +643,13 @@ impl GlyphAtlasPages {
             self.frame.misses += 1;
             self.totals.misses = self.totals.misses.saturating_add(1);
         }
-        let Some(image) = raster.rasterize(
+        let Some(image) = raster.rasterize_with_hinting(
             request.font,
             request.glyph,
             request.ppem,
             request.subpixel_x,
             request.variation,
+            request.hinting,
         ) else {
             self.missing.insert(key);
             return Ok(None);
@@ -588,6 +677,7 @@ impl GlyphAtlasPages {
             AtlasKind::Glyph
         };
         let Some(allocation) = self.allocate(kind, (width, height), ppem_key(request.ppem)) else {
+            self.demand = true;
             if image.color {
                 self.stats.skipped_color += 1;
             } else {
@@ -656,16 +746,6 @@ impl GlyphAtlasPages {
         }
         if may_open {
             self.open_page(kind, ppem_q);
-            if let Some(allocation) = self.try_allocate_on(kind, content, Some(ppem_q)) {
-                return Some(allocation);
-            }
-            if let Some(allocation) = self.try_allocate_on(kind, content, None) {
-                return Some(allocation);
-            }
-        }
-        let mut attempts = usize::from(self.page_count_of(kind)) + 1;
-        while attempts > 0 && self.evict_lru_page(kind) {
-            attempts -= 1;
             if let Some(allocation) = self.try_allocate_on(kind, content, Some(ppem_q)) {
                 return Some(allocation);
             }
@@ -743,6 +823,9 @@ impl GlyphAtlasPages {
         let page = u16::try_from(self.pages(kind).len()).unwrap_or(u16::MAX);
         let page_epoch = self.page_epoch_seq.wrapping_add(1);
         let pass = self.pass;
+        let frame_serial = self.frame_serial;
+        let content_epoch = self.next_content_epoch;
+        self.next_content_epoch = self.next_content_epoch.wrapping_add(1);
         let mut allocator = AtlasAllocator::with_page(kind, (extent, extent));
         allocator.set_page_index(page);
         self.page_epoch_seq = page_epoch;
@@ -750,6 +833,8 @@ impl GlyphAtlasPages {
             allocator,
             page_epoch,
             last_used_pass: pass,
+            last_used_frame: frame_serial,
+            content_epoch,
             ppem_q,
             fresh: true,
         });
@@ -767,6 +852,9 @@ impl GlyphAtlasPages {
         requested: Option<u32>,
     ) -> Option<Allocation> {
         let pass = self.pass;
+        let frame_serial = self.frame_serial;
+        let content_epoch = self.next_content_epoch;
+        self.next_content_epoch = self.next_content_epoch.wrapping_add(1);
         let pages = self.pages(kind);
         for (index, slot) in pages.iter_mut().enumerate() {
             if let Some(ppem_q) = requested
@@ -779,6 +867,8 @@ impl GlyphAtlasPages {
                 continue;
             };
             slot.last_used_pass = pass;
+            slot.last_used_frame = frame_serial;
+            slot.content_epoch = content_epoch;
             allocation.tile.page = u16::try_from(index).unwrap_or(u16::MAX);
             return Some(allocation);
         }
@@ -803,9 +893,13 @@ impl GlyphAtlasPages {
         self.bump_epoch(kind);
         self.stats.rebuilds += 1;
         if !tiles_move {
+            let mut content_epoch = self.next_content_epoch;
             for slot in self.pages(kind) {
                 slot.fresh = true;
+                slot.content_epoch = content_epoch;
+                content_epoch = content_epoch.wrapping_add(1);
             }
+            self.next_content_epoch = content_epoch;
             return;
         }
         let evicted = self.evict_records(kind, None);
@@ -849,8 +943,6 @@ impl GlyphAtlasPages {
             return;
         }
         self.stats.evictions += evicted;
-        self.evicted = self.evicted.wrapping_add(evicted as u32);
-        self.eviction_epoch = self.eviction_epoch.wrapping_add(evicted as u32);
         #[cfg(any(test, feature = "perf-probe"))]
         {
             self.frame.evictions += evicted;
@@ -867,42 +959,21 @@ impl GlyphAtlasPages {
         allocator.set_page_index(page);
         let page_epoch = self.page_epoch_seq.wrapping_add(1);
         self.page_epoch_seq = page_epoch;
+        let content_epoch = self.next_content_epoch;
+        self.next_content_epoch = self.next_content_epoch.wrapping_add(1);
+        let frame_serial = self.frame_serial;
         let pass = self.pass;
         let slot = &mut self.pages(kind)[index];
         slot.allocator = allocator;
         slot.page_epoch = page_epoch;
         slot.last_used_pass = pass;
+        slot.last_used_frame = frame_serial;
+        slot.content_epoch = content_epoch;
         slot.ppem_q = ppem_q;
         slot.fresh = true;
         self.bump_epoch(kind);
     }
 
-    fn evict_lru_page(&mut self, kind: AtlasKind) -> bool {
-        let pass = self.pass;
-        if self.page_slots(kind).is_empty() {
-            return false;
-        }
-        let index = {
-            let pages = self.page_slots(kind);
-            let mut candidates: Vec<(u32, usize)> = pages
-                .iter()
-                .enumerate()
-                .map(|(index, slot)| (slot.last_used_pass, index))
-                .collect();
-            candidates.sort_unstable_by_key(|(last_used, _)| *last_used);
-            candidates
-                .iter()
-                .find(|(last_used, _)| *last_used < pass)
-                .map(|(_, index)| *index)
-        };
-        let Some(index) = index else {
-            return false;
-        };
-        self.rebuild_page(kind, index, 0);
-        true
-    }
-
-    #[cfg(any(test, feature = "perf-probe"))]
     pub(crate) fn evict_page(&mut self, kind: AtlasKind, page: u16) -> bool {
         let index = usize::from(page);
         let Some(slot) = self.page_slots(kind).get(index) else {
@@ -980,7 +1051,6 @@ impl GlyphAtlasPages {
             glyph_used_bytes,
             glyph_tiles,
             glyph_generation: self.atlas_epoch,
-            eviction_epoch: self.eviction_epoch,
             total_rasters: self.totals.rasters,
             total_evictions: self.totals.evictions,
             color_page: color_extent,
@@ -1087,41 +1157,6 @@ fn page_bytes(page: (u32, u32), kind: AtlasKind) -> usize {
     page.0 as usize * page.1 as usize * texel_bytes(kind) as usize
 }
 
-fn write_records_rows<'a>(
-    page: &mut [u8],
-    page_width: u32,
-    rects: &crate::render::DirtyRects,
-    records: impl Iterator<Item = &'a GlyphRecord>,
-    texel: u32,
-) {
-    for record in records {
-        let record_y0 = record.origin.1;
-        let record_y1 = record_y0 + record.height;
-        for rect in rects.rects() {
-            let start = rect
-                .y0
-                .max(DevicePx::new(record_y0 as i32))
-                .value()
-                .min(record_y1 as i32);
-            let end = rect
-                .y1
-                .max(DevicePx::new(record_y0 as i32))
-                .value()
-                .min(record_y1 as i32);
-            if start < end {
-                write_record_rows(
-                    page,
-                    page_width,
-                    record,
-                    (start - record_y0 as i32) as u32,
-                    (end - record_y0 as i32) as u32,
-                    texel,
-                );
-            }
-        }
-    }
-}
-
 fn write_record_rows(
     page: &mut [u8],
     page_width: u32,
@@ -1191,7 +1226,7 @@ mod tests {
     };
     use crate::{
         paint::atlas::{AtlasKind, MAX_GLYPH_PAGES},
-        render::{AtlasAllocator, DirtyRects},
+        render::AtlasAllocator,
         text::raster::{FontKey, GlyphRasterizer, GlyphVariation, probe_emoji_font, probe_font},
     };
 
@@ -1279,6 +1314,7 @@ mod tests {
                     ppem,
                     subpixel_x: 0,
                     variation: &variation,
+                    hinting: false,
                 },
             )
             .expect("glyph fill must not fail")
@@ -1302,6 +1338,7 @@ mod tests {
                     ppem,
                     subpixel_x,
                     variation: &variation,
+                    hinting: false,
                 },
             )
             .expect("glyph fill must not fail")
@@ -1324,6 +1361,7 @@ mod tests {
                     ppem,
                     subpixel_x: 0,
                     variation: &variation,
+                    hinting: false,
                 },
             )
             .expect("glyph lookup must not fail")
@@ -1412,11 +1450,12 @@ mod tests {
             ppem_q: 0,
             subpixel_x: 0,
             variation: 0,
+            hinting: false,
         };
         pages.records.insert(key, record);
         pages.color_records = 1;
         let mut page = full_page(width);
-        pages.write_color_rows(0, &mut page, width, &DirtyRects::full());
+        pages.write_color_page(0, &mut page, width);
 
         assert_eq!(page_pixel(&page, width, x0 - 1, y0 - 1), [10, 20, 30, 255]);
         assert_eq!(page_pixel(&page, width, x0 + 2, y0 - 1), [40, 50, 60, 255]);
@@ -1497,7 +1536,6 @@ mod tests {
         assert_eq!(empty.glyph_generation, 0);
         assert_eq!(empty.page_count, 0);
         assert_eq!(empty.atlas_epoch, 0);
-        assert_eq!(empty.eviction_epoch, 0);
         assert_eq!(empty.total_rasters, 0);
         assert_eq!(empty.total_evictions, 0);
         assert_eq!(empty.total_fanout, 0);
@@ -1666,6 +1704,7 @@ mod tests {
         let mut raster = GlyphRasterizer::new();
         let first_key = GlyphKey {
             variation: 0,
+            hinting: false,
             font: FontKey::of(&font, raster.font_epoch()),
             glyph: 36,
             ppem_q: ppem_key(16.0),
@@ -1674,6 +1713,7 @@ mod tests {
         raster.set_font_epoch(raster.font_epoch() + 1);
         let second_key = GlyphKey {
             variation: 0,
+            hinting: false,
             font: FontKey::of(&font, raster.font_epoch()),
             glyph: 36,
             ppem_q: ppem_key(16.0),
@@ -1814,12 +1854,10 @@ mod tests {
             })
             .collect();
 
-        pages.begin_pass();
-        for id in &ids {
-            if fill_glyph(&mut pages, &mut raster, &font, *id, 20.0).is_some() {
-                break;
-            }
-        }
+        assert!(
+            pages.evict_page(AtlasKind::Glyph, 0),
+            "帧边界淘汰必须重建候选页"
+        );
         assert!(
             pages.atlas_epoch() > epoch_before,
             "淘汰页必须 bump App 级 epoch"
@@ -2190,5 +2228,191 @@ mod tests {
         pages.begin_pass();
         fill_until_pages(&mut pages, &mut raster, &font, &ids, 16.0, 4);
         assert!(pages.page_count() <= 2, "页数必须遵守上限");
+    }
+
+    #[test]
+    fn frame_serial_tracks_page_use_and_content_epoch() {
+        let mut pages = GlyphAtlasPages::with_pages(64, 2);
+        pages.begin_next_frame();
+        assert_eq!(pages.frame_serial(), 1);
+        pages.begin_pass();
+        pages.open_page(AtlasKind::Glyph, 0);
+        let page = pages.device_page(AtlasKind::Glyph, 0).expect("page 0");
+        assert_eq!(page.last_used_frame, 1);
+        assert!(page.content_epoch > 0);
+        let before = page.content_epoch;
+        let _ = pages
+            .try_allocate_on(AtlasKind::Glyph, (8, 8), None)
+            .expect("allocation");
+        let after = pages
+            .device_page(AtlasKind::Glyph, 0)
+            .expect("page 0")
+            .content_epoch;
+        assert_ne!(after, before, "页内容变化必须推进 content epoch");
+        pages.begin_next_frame();
+        let _ = pages
+            .try_allocate_on(AtlasKind::Glyph, (8, 8), None)
+            .expect("allocation");
+        assert_eq!(
+            pages
+                .device_page(AtlasKind::Glyph, 0)
+                .expect("page 0")
+                .last_used_frame,
+            2,
+            "新帧的使用必须刷新 last_used_frame"
+        );
+    }
+
+    #[test]
+    fn frame_boundary_plan_protects_in_screen_pages_and_executes_once() {
+        let mut pages = GlyphAtlasPages::with_pages(64, 2);
+        pages.begin_next_frame();
+        pages.begin_pass();
+        pages.open_page(AtlasKind::Glyph, 0);
+        let page = pages.device_page(AtlasKind::Glyph, 0).expect("page 0");
+        pages.begin_next_frame();
+        pages.begin_next_frame();
+        let empty = ahash::HashSet::default();
+        let candidates = pages.frame_boundary_candidates(&empty);
+        assert_eq!(candidates, vec![page.handle], "旧页应成为候选");
+        let mut protected = ahash::HashSet::default();
+        protected.insert((AtlasKind::Glyph, 0));
+        assert!(
+            pages.frame_boundary_candidates(&protected).is_empty(),
+            "在屏页必须受保护"
+        );
+        pages.demand = true;
+        let plan = pages.plan_frame_boundary(&protected);
+        assert!(plan.demand);
+        assert!(plan.candidates.is_empty());
+        pages.demand = true;
+        let mut plan = pages.plan_frame_boundary(&empty);
+        assert_eq!(plan.candidates, vec![page.handle]);
+        pages.apply_frame_boundary(&mut plan);
+        assert_eq!(plan.evicted, Some(page.handle));
+        let evicted_epoch = pages
+            .page_epoch_of(AtlasKind::Glyph, 0)
+            .expect("evicted page");
+        pages.apply_frame_boundary(&mut plan);
+        assert_eq!(
+            pages.page_epoch_of(AtlasKind::Glyph, 0),
+            Some(evicted_epoch),
+            "同一计划只能执行一次淘汰"
+        );
+    }
+
+    #[test]
+    fn frame_boundary_candidates_are_lru_and_skip_hot_pages() {
+        let mut pages = GlyphAtlasPages::with_pages(64, 4);
+        pages.begin_next_frame();
+        pages.begin_pass();
+        for _ in 0..3 {
+            pages.open_page(AtlasKind::Glyph, 0);
+        }
+        pages.mono[0].last_used_frame = 1;
+        pages.mono[1].last_used_frame = 2;
+        pages.mono[2].last_used_frame = 4;
+        for _ in 0..4 {
+            pages.begin_next_frame();
+        }
+        let empty = ahash::HashSet::default();
+        let candidates = pages.frame_boundary_candidates(&empty);
+        assert_eq!(
+            candidates,
+            vec![
+                pages
+                    .device_page(AtlasKind::Glyph, 0)
+                    .expect("page 0")
+                    .handle,
+                pages
+                    .device_page(AtlasKind::Glyph, 1)
+                    .expect("page 1")
+                    .handle,
+            ],
+            "候选必须按 last_used_frame 从旧到新，热页不进入候选"
+        );
+        let mut protected = ahash::HashSet::default();
+        protected.insert((AtlasKind::Glyph, 0));
+        assert_eq!(
+            pages.frame_boundary_candidates(&protected),
+            vec![
+                pages
+                    .device_page(AtlasKind::Glyph, 1)
+                    .expect("page 1")
+                    .handle
+            ],
+            "在屏页从候选移除"
+        );
+    }
+
+    #[test]
+    fn a_failed_allocation_does_not_evict_inside_the_frame() {
+        let mut pages = GlyphAtlasPages::with_pages(16, 1);
+        pages.block_growth();
+        pages.begin_next_frame();
+        pages.begin_pass();
+        pages.open_page(AtlasKind::Glyph, 0);
+        let epoch = pages.page_epoch_of(AtlasKind::Glyph, 0);
+        assert!(
+            pages.allocate(AtlasKind::Glyph, (64, 64), 0).is_none(),
+            "过大内容必须分配失败"
+        );
+        assert_eq!(
+            pages.page_epoch_of(AtlasKind::Glyph, 0),
+            epoch,
+            "帧内分配失败不得就地淘汰页"
+        );
+    }
+
+    #[test]
+    fn over_watermark_plans_eviction_without_demand() {
+        use crate::paint::atlas::AtlasTile;
+
+        let mut pages = GlyphAtlasPages::with_pages(64, 2);
+        pages.begin_next_frame();
+        pages.begin_pass();
+        pages.open_page(AtlasKind::Glyph, 0);
+        let font = parley::FontData::new(parley::fontique::Blob::from(Vec::new()), 0);
+        let font_key = FontKey::of(&font, 1);
+        for glyph in 0..=super::ATLAS_BOUNDARY_RECORD_WATERMARK as u32 {
+            pages.records.insert(
+                GlyphKey {
+                    font: font_key,
+                    glyph,
+                    ppem_q: 0,
+                    subpixel_x: 0,
+                    variation: 0,
+                    hinting: false,
+                },
+                GlyphRecord {
+                    tile: AtlasTile {
+                        atlas: AtlasKind::Glyph,
+                        page: 0,
+                        u0: 0.0,
+                        v0: 0.0,
+                        u1: 0.0,
+                        v1: 0.0,
+                        generation: 0,
+                        slot: 0,
+                        slot_epoch: 0,
+                    },
+                    left: 0,
+                    top: 0,
+                    width: 0,
+                    height: 0,
+                    origin: (0, 0),
+                    data: Box::new([]),
+                    color_monochrome: false,
+                    last_used_pass: 0,
+                },
+            );
+        }
+        pages.begin_next_frame();
+        pages.begin_next_frame();
+        let empty = ahash::HashSet::default();
+        let plan = pages.plan_frame_boundary(&empty);
+        assert!(!plan.demand);
+        assert!(plan.over_watermark, "记录数超水位必须触发边界淘汰计划");
+        assert_eq!(plan.candidates.len(), 1);
     }
 }

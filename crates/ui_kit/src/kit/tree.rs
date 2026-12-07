@@ -545,9 +545,10 @@ impl Tree {
                 },
             )?;
             let tree = self.clone();
-            app.on_action(action, move |ctx| {
+            app.set_action_handler(window, viewport, action, move |ctx| {
                 tree.on_key(ctx, key);
-            });
+            })
+            .map_err(|_| EngineError::StaleNode { node: viewport })?;
         }
         Ok(())
     }
@@ -557,9 +558,9 @@ impl Tree {
             (*self.inner.window.borrow(), self.inner.list.viewport_node())
         {
             app.unbind_scope_keys(window, viewport);
-        }
-        for action in [&self.inner.actions.left, &self.inner.actions.right] {
-            app.off_action(action);
+            for action in [&self.inner.actions.left, &self.inner.actions.right] {
+                let _ = app.clear_action_handler(window, viewport, action);
+            }
         }
         self.inner.list.release(app) + app.release_scope(self.inner.scope)
     }
@@ -1054,7 +1055,7 @@ mod ui_tests {
     use super::{Tree, TreeItem, TreeOptions};
     use crate::{
         kit::test_support::{
-            A11yUpdates, a11y_id, a11y_of, assert_single_parent_per_node, frame_a11y, full_a11y,
+            A11yUpdates, a11y_of, assert_single_parent_per_node, frame_a11y, full_a11y,
         },
         theme::{appearance::Appearance, handle::ThemeHandle, resolved::Theme, role::Role},
     };
@@ -1623,7 +1624,7 @@ mod ui_tests {
         settle(&mut harness);
         let snapshot = full_a11y(&mut harness.app);
         assert_single_parent_per_node(&snapshot);
-        let outer_id = a11y_id(&snapshot, outer);
+        let outer_id = a11y_of(&snapshot, outer).id;
         let row0 = harness
             .tree
             .list()
@@ -1879,7 +1880,7 @@ mod ui_tests {
         ];
         for action in &actions {
             assert!(
-                harness.app.app().has_action_handler(action),
+                harness.app.app().node_handler_registered(action),
                 "attach 必须注册树的左右键 handler"
             );
         }
@@ -1896,16 +1897,32 @@ mod ui_tests {
             "释放前方向键/点击正常"
         );
 
+        let row_point = {
+            let node = harness
+                .tree
+                .list()
+                .row_node(harness.app.app(), 1)
+                .expect("row 1");
+            let bounds = harness.app.probe().bounds(node).expect("row bounds");
+            ui_core::math::LogicalPoint::new(
+                bounds.origin.x + bounds.size.width / 2.0,
+                bounds.origin.y + bounds.size.height / 2.0,
+            )
+        };
         assert!(harness.tree.release(harness.app.app_mut()) >= 6);
         assert_eq!(
             harness.app.app().scoped_key_binding_count(window, viewport),
             0,
             "release 必须解绑全部 8 条 scoped 绑定（节点未卸载，自动清理不会触发）"
         );
+        assert!(
+            harness.app.probe().bounds(viewport).is_some(),
+            "release 不得删除树节点"
+        );
         for action in &actions {
             assert!(
-                !harness.app.app().has_action_handler(action),
-                "release 必须摘掉方向键 handler"
+                !harness.app.app().node_handler_registered(action),
+                "release 后节点仍存活时方向键 handler 必须已摘除"
             );
         }
 
@@ -1914,12 +1931,20 @@ mod ui_tests {
             key_outcome.action, None,
             "释放后重放方向键不得命中已解绑的 scoped 绑定"
         );
-        let click_outcome = click_row(&mut harness, 1);
+        let _ = harness.app.inject(InputEvent::pointer_down(
+            row_point,
+            PointerButton::Primary,
+            Modifiers::empty(),
+        ));
+        let click_outcome = harness.app.inject(InputEvent::pointer_up(
+            row_point,
+            PointerButton::Primary,
+            Modifiers::empty(),
+        ));
         assert_eq!(
             click_outcome.action, None,
-            "释放后重放点击不得命中已摘除的行选择 handler"
+            "释放后重放点击不得命中已回收的行选择 handler"
         );
-        assert!(harness.tree.list().row_node(harness.app.app(), 1).is_some());
     }
 
     fn resolved(color: ui_core::paint::color::Color) -> [f32; 4] {

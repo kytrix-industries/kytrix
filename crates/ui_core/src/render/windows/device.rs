@@ -12,36 +12,29 @@ use std::{
 
 use smol_str::SmolStr;
 use windows::{
-    Win32::{
-        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
-        Graphics::{
-            Direct3D::{
-                D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0,
-                D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2,
-            },
-            Direct3D12::*,
-            Dxgi::{
-                Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
-                *,
-            },
+    Win32::Graphics::{
+        Direct3D::{
+            D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0,
+            D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2,
         },
-        System::Threading::{CreateEventW, WaitForSingleObject},
+        Direct3D12::*,
+        Dxgi::*,
     },
     core::{HRESULT, Interface},
 };
 
 use super::{
-    atlas::{SharedAtlas, row_pitch_for},
+    atlas::SharedAtlas,
     debug,
     hresult::{is_device_removal, removal_reason_label},
-    queue::{FENCE_TIMEOUT_MS, StreamWatermark},
+    queue::StreamWatermark,
 };
 use crate::{
     error::EngineError,
     paint::atlas::AtlasKind,
     render::{
         AtlasArraySpec, AtlasPageRequest,
-        atlas::{AtlasRebuilt, texel_bytes},
+        atlas::AtlasRebuilt,
         retire::GpuResourceHandle,
         windows::pipeline::{ATLAS_GENERATIONS, DescriptorArena, MAX_WINDOWS, Pipeline, SrvHeap},
     },
@@ -440,9 +433,7 @@ impl SharedGpu {
             });
         }
         cell.recoveries.push_back(now);
-        let snapshot = stale.atlas().shadow_snapshot();
         let gpu = Arc::new(Self::create(Device::new()?)?);
-        gpu.restore_atlas(&snapshot)?;
         cell.current = Some(Arc::downgrade(&gpu));
         cell.generation += 1;
         Ok(gpu)
@@ -691,145 +682,6 @@ impl SharedGpu {
         Ok(AtlasRebuildOutcome::Applied)
     }
 
-    fn restore_atlas(
-        &self,
-        snapshot: &[Option<crate::render::windows::atlas::ShadowAtlasSnapshot>; 3],
-    ) -> Result<(), EngineError> {
-        let mut atlas = self.atlas.write().unwrap_or_else(PoisonError::into_inner);
-        for kind in crate::paint::atlas::ATLAS_KINDS {
-            let index = kind.index() as usize;
-            let Some(snapshot) = snapshot[index].as_ref() else {
-                continue;
-            };
-            let page = snapshot.page();
-            if page <= 1 {
-                continue;
-            }
-            let layers =
-                u32::try_from(snapshot.layers().len()).expect("atlas shadow layer count fits u32");
-            if layers == 0 {
-                continue;
-            }
-            let row_bytes = page as usize * texel_bytes(kind) as usize;
-            if snapshot
-                .layers()
-                .iter()
-                .flatten()
-                .any(|pixels| pixels.len() != row_bytes * page as usize)
-            {
-                continue;
-            }
-            let spec = crate::render::AtlasArraySpec { page, layers };
-            atlas.recreate(self.raw(), kind, spec)?;
-            for generation in 0..ATLAS_GENERATIONS {
-                self.srv_heap.write_atlas(
-                    self.raw(),
-                    generation,
-                    kind,
-                    atlas.texture(kind),
-                    atlas.layers(kind),
-                );
-            }
-            self.atlas_pages[index].store(page, Ordering::Release);
-            let texture = atlas.texture(kind).clone();
-            for (layer, pixels) in snapshot.layers().iter().enumerate() {
-                let Some(pixels) = pixels else {
-                    continue;
-                };
-                let layer = u16::try_from(layer).expect("atlas array layer fits u16");
-                self.upload_atlas_page_now(&texture, kind, page, layer, pixels)?;
-            }
-        }
-        self.atlas_switch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retired_textures = [Vec::new(), Vec::new()];
-        self.atlas_generation.store(0, Ordering::Release);
-        Ok(())
-    }
-
-    fn upload_atlas_page_now(
-        &self,
-        texture: &ID3D12Resource,
-        kind: AtlasKind,
-        page: u32,
-        layer: u16,
-        pixels: &[u8],
-    ) -> Result<(), EngineError> {
-        let row_bytes = page as usize * texel_bytes(kind) as usize;
-        let row_pitch = row_pitch_for(kind, page);
-        let staging = create_staging(self.raw(), u64::from(row_pitch) * u64::from(page))?;
-        let mut pointer: *mut c_void = std::ptr::null_mut();
-        unsafe { staging.Map(0, None, Some(&mut pointer)) }
-            .map_err(|error| init_error_from("Map(atlas restore)", error))?;
-        for row in 0..page as usize {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    pixels.as_ptr().add(row * row_bytes),
-                    pointer.cast::<u8>().add(row * row_pitch as usize),
-                    row_bytes,
-                );
-            }
-        }
-        unsafe { staging.Unmap(0, None) };
-
-        let allocator: ID3D12CommandAllocator = unsafe {
-            self.raw
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-        }
-        .map_err(|error| init_error_from("CreateCommandAllocator(atlas restore)", error))?;
-        let list: ID3D12GraphicsCommandList = unsafe {
-            self.raw
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
-        }
-        .map_err(|error| init_error_from("CreateCommandList(atlas restore)", error))?;
-        super::atlas::transition(
-            &list,
-            texture,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-        );
-        super::atlas::copy_page(&list, texture, &staging, kind, page, layer, row_pitch);
-        super::atlas::transition(
-            &list,
-            texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-        );
-        unsafe { list.Close() }.map_err(|error| init_error_from("Close(atlas restore)", error))?;
-        let command_list: ID3D12CommandList = list
-            .cast()
-            .map_err(|error| init_error_from("cast ID3D12CommandList", error))?;
-        unsafe { self.queue.ExecuteCommandLists(&[Some(command_list)]) };
-        let fence: ID3D12Fence = unsafe { self.raw.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
-            .map_err(|error| init_error_from("CreateFence(atlas restore)", error))?;
-        unsafe { self.queue.Signal(&fence, 1) }
-            .map_err(|error| init_error_from("Signal(atlas restore)", error))?;
-        let event: HANDLE = unsafe { CreateEventW(None, false, false, None) }
-            .map_err(|error| init_error_from("CreateEventW(atlas restore)", error))?;
-        let armed = unsafe { fence.SetEventOnCompletion(1, event) };
-        if let Err(error) = armed {
-            unsafe {
-                let _ = CloseHandle(event);
-            }
-            return Err(init_error_from(
-                "SetEventOnCompletion(atlas restore)",
-                error,
-            ));
-        }
-        let wait = unsafe { WaitForSingleObject(event, FENCE_TIMEOUT_MS) };
-        unsafe {
-            let _ = CloseHandle(event);
-        }
-        if wait != WAIT_OBJECT_0 {
-            return match self.note_failure() {
-                Some(sticky) => Err(sticky),
-                None => Ok(()),
-            };
-        }
-        Ok(())
-    }
-
     fn device_lock(&self) -> MutexGuard<'_, Device> {
         self.device.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1071,45 +923,6 @@ fn check_feature<T>(device: &ID3D12Device, feature: D3D12_FEATURE, data: &mut T,
             size as u32,
         );
     }
-}
-
-fn create_staging(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource, EngineError> {
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: bytes.max(4),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: DXGI_FORMAT_UNKNOWN,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..D3D12_RESOURCE_DESC::default()
-    };
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_UPLOAD,
-        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-        MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
-        CreationNodeMask: 1,
-        VisibleNodeMask: 1,
-    };
-    let mut out: Option<ID3D12Resource> = None;
-    unsafe {
-        device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            &desc,
-            D3D12_RESOURCE_STATE_GENERIC_READ,
-            None,
-            &mut out,
-        )
-    }
-    .map_err(|error| init_error_from("CreateCommittedResource(staging)", error))?;
-    out.ok_or_else(|| EngineError::AppInit {
-        detail: SmolStr::new_static("d3d12 staging buffer missing"),
-    })
 }
 
 struct ResourceTable {

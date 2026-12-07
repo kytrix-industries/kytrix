@@ -1,12 +1,48 @@
 use super::App;
-use crate::{error::EngineError, node::id::NodeId, window::WindowId};
+use crate::{
+    error::EngineError,
+    math::{LogicalPx, LogicalRect},
+    node::id::NodeId,
+    window::WindowId,
+};
 
-pub(crate) fn request_repaint(app: &mut App, window: WindowId) -> Result<(), EngineError> {
-    let Some(target) = app.windows.get_mut(&window) else {
+pub(crate) fn request_frame(app: &mut App, window: WindowId) -> Result<(), EngineError> {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return Err(EngineError::UnknownWindow { window });
     };
-    target.request_repaint();
-    app.request_frame();
+    target.note_frame_request();
+    app.wake();
+    Ok(())
+}
+
+pub(crate) fn request_repaint(
+    app: &mut App,
+    window: WindowId,
+    damage: LogicalRect,
+) -> Result<(), EngineError> {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
+        return Err(EngineError::UnknownWindow { window });
+    };
+    if !damage.is_convertible() {
+        return Ok(());
+    }
+    let size = target.size();
+    let frame = LogicalRect::new(LogicalPx::ZERO, LogicalPx::ZERO, size.width, size.height);
+    let damage = damage.intersect(frame);
+    if damage.is_empty() {
+        return Ok(());
+    }
+    target.request_damage(damage);
+    app.wake();
+    Ok(())
+}
+
+pub(crate) fn request_full_repaint(app: &mut App, window: WindowId) -> Result<(), EngineError> {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
+        return Err(EngineError::UnknownWindow { window });
+    };
+    target.request_full_repaint();
+    app.wake();
     Ok(())
 }
 
@@ -15,7 +51,7 @@ pub(crate) fn request_node_repaint(
     window: WindowId,
     node: NodeId,
 ) -> Result<bool, EngineError> {
-    let Some(target) = app.windows.get_mut(&window) else {
+    let Some(target) = app.window_set.windows.get_mut(&window) else {
         return Err(EngineError::UnknownWindow { window });
     };
     let tree = target.tree_mut();
@@ -26,6 +62,6 @@ pub(crate) fn request_node_repaint(
         return Ok(false);
     }
     tree.mark_subtree_paint(node);
-    app.request_frame();
+    app.wake();
     Ok(true)
 }

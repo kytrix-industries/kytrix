@@ -26,9 +26,9 @@ use windows::Win32::{
             SetWindowLongPtrW, WINDOW_EX_STYLE, WM_APP, WM_CAPTURECHANGED, WM_DISPLAYCHANGE,
             WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_CHAR,
             WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
-            WM_INPUTLANGCHANGE, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOVE, WM_NCHITTEST,
-            WM_PAINT, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW,
-            WS_OVERLAPPEDWINDOW,
+            WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            WM_MOUSEMOVE, WM_MOVE, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_SETTINGCHANGE,
+            WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
         },
     },
 };
@@ -36,7 +36,7 @@ use windows::Win32::{
 use super::super::{WndProcState, pump::A11Y_TIMER_ID, wndproc};
 use crate::{
     app::App,
-    event::ImeEvent,
+    event::{ImeEvent, Modifiers},
     math::{DevicePixelRatio, DeviceSize, LogicalRect, LogicalSize, dp, px},
     platform::{
         dispatcher::{Dispatcher, UserTask, WM_APP_COMPOSITION_WAKE, WM_APP_FRAME_WAKE},
@@ -160,6 +160,59 @@ fn encoded_client(width: u16, height: u16) -> isize {
 
 fn encoded_point(x: i32, y: i32) -> isize {
     ((((y as u32) << 16) | (x as u32 & 0xFFFF)) as i32) as isize
+}
+
+fn send_mouse(hwnd: HWND, msg: u32, x: i32, y: i32) {
+    unsafe {
+        SendMessageW(
+            hwnd,
+            msg,
+            Some(WPARAM(0)),
+            Some(LPARAM(encoded_point(x, y))),
+        );
+    }
+}
+
+fn key_lparam(scancode: u16, down: bool) -> isize {
+    let mut raw = 1u32 | (u32::from(scancode) << 16);
+    if !down {
+        raw |= (1 << 30) | (1 << 31);
+    }
+    raw as isize
+}
+
+fn sys_key_lparam(scancode: u16, down: bool) -> isize {
+    ((key_lparam(scancode, down) as u32) | (1 << 29)) as isize
+}
+
+fn send_key(hwnd: HWND, msg: u32, vk: u16, scancode: u16) {
+    let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+    let raw = if matches!(msg, WM_SYSKEYDOWN | WM_SYSKEYUP) {
+        sys_key_lparam(scancode, down)
+    } else {
+        key_lparam(scancode, down)
+    };
+    unsafe {
+        SendMessageW(hwnd, msg, Some(WPARAM(usize::from(vk))), Some(LPARAM(raw)));
+    }
+}
+
+fn pointer_and_key_modifier_log(raw: &mut WndProcState) -> Vec<(&'static str, Modifiers)> {
+    raw.take_events()
+        .iter()
+        .filter_map(|stamped| match &stamped.event {
+            PlatformEvent::Key { .. } => Some(("key", stamped.modifiers)),
+            PlatformEvent::Pointer {
+                kind: crate::platform::event::PointerKind::Down(_),
+                ..
+            } => Some(("down", stamped.modifiers)),
+            PlatformEvent::Pointer {
+                kind: crate::platform::event::PointerKind::Up(_),
+                ..
+            } => Some(("up", stamped.modifiers)),
+            _ => None,
+        })
+        .collect()
 }
 
 fn hit_test(hwnd: HWND, scale: DevicePixelRatio, client_origin: POINT, x: f32, y: f32) -> u32 {
@@ -1313,7 +1366,7 @@ fn a_modal_loop_wake_runs_tasks_and_frames_inside_the_wndproc() {
     let task_ran = Arc::new(AtomicBool::new(false));
     let task_flag = Arc::clone(&task_ran);
     dispatcher.push(UserTask::new(move |app| {
-        app.window_mut(id).expect("窗口存在").request_repaint();
+        app.window_mut(id).expect("窗口存在").request_full_repaint();
         task_flag.store(true, Ordering::Release);
     }));
     let before = app.borrow().window(id).expect("窗口存在").frame_index();
@@ -1376,7 +1429,7 @@ fn a_frame_wake_outside_the_modal_loop_stays_for_the_pump() {
     let task_ran = Arc::new(AtomicBool::new(false));
     let task_flag = Arc::clone(&task_ran);
     dispatcher.push(UserTask::new(move |app| {
-        app.window_mut(id).expect("窗口存在").request_repaint();
+        app.window_mut(id).expect("窗口存在").request_full_repaint();
         task_flag.store(true, Ordering::Release);
     }));
     let before = app.borrow().window(id).expect("窗口存在").frame_index();
@@ -1799,6 +1852,121 @@ fn wm_size_marks_chrome_dirty_for_the_next_sync() {
     assert!(
         !unsafe { (*state).take_chrome_dirty() },
         "取走即清：同一条 WM_SIZE 只允许触发一次对账"
+    );
+    destroy_hidden_window(hwnd, state);
+    let _ = class_name;
+}
+
+#[test]
+fn one_batch_keeps_the_modifier_snapshot_of_each_message() {
+    let _runtime = runtime();
+    let dispatcher = Dispatcher::new();
+    let (hwnd, state, class_name) = hidden_window("KytrixWndProcModifierSnapshots", dispatcher);
+    let raw = unsafe { &mut *state };
+    let _ = raw.take_events();
+
+    send_key(hwnd, WM_KEYDOWN, 0x11, 0x1D);
+    send_mouse(hwnd, WM_LBUTTONDOWN, 10, 12);
+    send_mouse(hwnd, WM_LBUTTONUP, 10, 12);
+    send_key(hwnd, WM_KEYDOWN, 0x43, 0x2E);
+    send_key(hwnd, WM_KEYUP, 0x43, 0x2E);
+    send_key(hwnd, WM_KEYUP, 0x11, 0x1D);
+
+    assert_eq!(
+        pointer_and_key_modifier_log(raw),
+        vec![
+            ("key", Modifiers::CONTROL),
+            ("down", Modifiers::CONTROL),
+            ("up", Modifiers::CONTROL),
+            ("key", Modifiers::CONTROL),
+            ("key", Modifiers::CONTROL),
+            ("key", Modifiers::empty()),
+        ],
+        "同批消息必须各带各的修饰键快照；Ctrl↑ 之后的收集期状态不得回填到更早的事件"
+    );
+    assert_eq!(raw.translate.modifiers(), Modifiers::empty());
+    destroy_hidden_window(hwnd, state);
+    let _ = class_name;
+}
+
+#[test]
+fn losing_focus_clears_modifiers_for_later_snapshots() {
+    let _runtime = runtime();
+    let dispatcher = Dispatcher::new();
+    let (hwnd, state, class_name) = hidden_window("KytrixWndProcModifierFocusLoss", dispatcher);
+    let raw = unsafe { &mut *state };
+    let _ = raw.take_events();
+
+    send_key(hwnd, WM_KEYDOWN, 0x11, 0x1D);
+    unsafe {
+        SendMessageW(hwnd, WM_KILLFOCUS, None, None);
+    }
+    send_mouse(hwnd, WM_MOUSEMOVE, 20, 20);
+    send_key(hwnd, WM_KEYDOWN, 0x43, 0x2E);
+
+    let events = raw.take_events();
+    let focus_lost = events
+        .iter()
+        .position(|stamped| matches!(stamped.event, PlatformEvent::Focus(false)))
+        .expect("失焦必须派发 Focus(false)");
+    let ctrl_down = events[..focus_lost]
+        .iter()
+        .find(|stamped| matches!(stamped.event, PlatformEvent::Key { .. }))
+        .expect("Ctrl 按下必须派发 Key");
+    assert_eq!(ctrl_down.modifiers, Modifiers::CONTROL);
+    assert_eq!(
+        events[focus_lost].modifiers,
+        Modifiers::empty(),
+        "失焦消息本身已清空瞬时修饰键"
+    );
+    assert!(
+        events[focus_lost + 1..]
+            .iter()
+            .all(|stamped| stamped.modifiers == Modifiers::empty()),
+        "失焦后的事件快照不得再带卡住的 Ctrl：实际 {:?}",
+        events[focus_lost + 1..]
+            .iter()
+            .map(|stamped| (&stamped.event, stamped.modifiers))
+            .collect::<Vec<_>>()
+    );
+    destroy_hidden_window(hwnd, state);
+    let _ = class_name;
+}
+
+#[test]
+fn ime_messages_snapshot_the_live_modifiers_during_composition() {
+    let _runtime = runtime();
+    let dispatcher = Dispatcher::new();
+    let (hwnd, state, class_name) = hidden_window("KytrixWndProcModifierIme", dispatcher);
+    let raw = unsafe { &mut *state };
+    let _ = raw.take_events();
+
+    send_key(hwnd, WM_KEYDOWN, 0x10, 0x2A);
+    unsafe {
+        SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, None, None);
+        SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, None, None);
+    }
+    send_key(hwnd, WM_KEYUP, 0x10, 0x2A);
+
+    let relevant: Vec<(&'static str, Modifiers)> = raw
+        .take_events()
+        .iter()
+        .filter_map(|stamped| match &stamped.event {
+            PlatformEvent::Key { .. } => Some(("key", stamped.modifiers)),
+            PlatformEvent::Ime(ImeEvent::Start) => Some(("start", stamped.modifiers)),
+            PlatformEvent::Ime(ImeEvent::End) => Some(("end", stamped.modifiers)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        relevant,
+        vec![
+            ("key", Modifiers::SHIFT),
+            ("start", Modifiers::SHIFT),
+            ("end", Modifiers::SHIFT),
+            ("key", Modifiers::empty()),
+        ],
+        "IME 组合期的事件与键盘事件必须共用各自消息时刻的修饰键快照"
     );
     destroy_hidden_window(hwnd, state);
     let _ = class_name;

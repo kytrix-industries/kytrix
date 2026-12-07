@@ -2,7 +2,7 @@ use smol_str::SmolStr;
 use ui_core::{
     a11y::{A11yOverride, A11yRole},
     app::App,
-    interaction::ScrollConfig,
+    interaction::{ScrollConfig, ScrollHandle},
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId, image::ImageFit},
     paint::{
@@ -45,7 +45,7 @@ const ROW_COUNT: usize = 20;
 
 const ROW_HEIGHT: LogicalPx = px(24.0);
 
-pub(crate) fn build(app: &mut App, window: WindowId, panel: NodeId) {
+pub(crate) fn build(app: &mut App, window: WindowId, panel: NodeId) -> Option<ScrollHandle> {
     let icon = app
         .insert_bitmap_for_window(window, &ICON_PNG)
         .expect("内嵌 16x16 PNG 必须可解码");
@@ -108,7 +108,10 @@ pub(crate) fn build(app: &mut App, window: WindowId, panel: NodeId) {
             .build(card::tree(app, window), scroll)
             .expect("滚动行挂载");
     }
-    if let Ok(handle) = app.make_scroll(window, scroll, ScrollConfig::default()) {
+    let handle = app
+        .make_scroll(window, scroll, ScrollConfig::default())
+        .ok();
+    if let Some(handle) = handle {
         let _ = app.set_scroll_content(
             &handle,
             LogicalSize::new(width, ROW_HEIGHT * ROW_COUNT as f32),
@@ -122,4 +125,5 @@ pub(crate) fn build(app: &mut App, window: WindowId, panel: NodeId) {
         "滚轮滚动（20 行，276×126 视口）",
         text_style(px(11.0), 400, DIM_RGBA),
     );
+    handle
 }

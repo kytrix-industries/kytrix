@@ -15,7 +15,7 @@ use crate::{
 
 #[must_use]
 pub(crate) fn focus_state(app: &App, window: WindowId) -> FocusState {
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return FocusState::default();
     };
     let record = target.focus_record();
@@ -26,18 +26,17 @@ pub(crate) fn focus_state(app: &App, window: WindowId) -> FocusState {
     }
 }
 
-pub(crate) fn invalidate_derived_focus_readers(app: &mut App) {
-    app.store.mark_focus_readers_dirty();
-}
-
 #[must_use]
 pub(crate) fn focus_scope(app: &App, window: WindowId) -> Option<NodeId> {
-    app.windows.get(&window).and_then(scope::topmost_trap)
+    app.window_set
+        .windows
+        .get(&window)
+        .and_then(scope::topmost_trap)
 }
 
 #[must_use]
 pub(crate) fn in_input_scope(app: &App, window: WindowId, node: NodeId) -> bool {
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return false;
     };
     match scope::topmost_trap(target) {
@@ -48,20 +47,22 @@ pub(crate) fn in_input_scope(app: &App, window: WindowId, node: NodeId) -> bool 
 
 #[must_use]
 pub(crate) fn scope_active(app: &App, window: WindowId) -> bool {
-    app.windows
+    app.window_set
+        .windows
         .get(&window)
         .is_some_and(|target| scope::topmost_trap(target).is_some())
 }
 
 #[must_use]
 pub(crate) fn hovered(app: &App, window: WindowId) -> Option<NodeId> {
-    let target = app.windows.get(&window)?;
+    let target = app.window_set.windows.get(&window)?;
     let node = target.pointer().hovered?;
     in_input_scope(app, window, node).then_some(node)
 }
 
 fn focusable_target(app: &App, window: WindowId, node: NodeId) -> bool {
-    app.windows
+    app.window_set
+        .windows
         .get(&window)
         .is_some_and(|target| traversal::focusable(target, node))
 }
@@ -73,7 +74,7 @@ pub(crate) fn set_focus_with_options(
     origin: FocusOrigin,
     opts: FocusOptions,
 ) -> bool {
-    if !app.windows.contains_key(&window) {
+    if !app.window_set.windows.contains_key(&window) {
         return false;
     }
     if node.is_some_and(|node| !focusable_target(app, window, node)) {
@@ -102,7 +103,7 @@ pub(crate) fn focus_with(
 }
 
 pub(crate) fn set_active_descendant(app: &mut App, window: WindowId, node: Option<NodeId>) -> bool {
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return false;
     };
     if let Some(node) = node
@@ -115,6 +116,7 @@ pub(crate) fn set_active_descendant(app: &mut App, window: WindowId, node: Optio
 
 pub(crate) fn set_scope_active_descendant(app: &mut App, window: WindowId, scope: NodeId) -> bool {
     let alive = app
+        .window_set
         .windows
         .get(&window)
         .is_some_and(|target| target.tree().get(scope).is_ok());
@@ -136,7 +138,7 @@ fn active_descendant_allowed(window: &Window, node: NodeId) -> bool {
 }
 
 fn write_active_descendant(app: &mut App, window: WindowId, next: Option<NodeId>) -> bool {
-    let Some(target) = app.windows.get(&window) else {
+    let Some(target) = app.window_set.windows.get(&window) else {
         return false;
     };
     let record = *target.focus_record();
@@ -145,7 +147,7 @@ fn write_active_descendant(app: &mut App, window: WindowId, next: Option<NodeId>
     }
     let previous_painted = target.paint_target();
     let focus_node = target.effective_focus();
-    let Some(window_state) = app.windows.get_mut(&window) else {
+    let Some(window_state) = app.window_set.windows.get_mut(&window) else {
         return false;
     };
     window_state.focus_record_mut().set_active_descendant(next);
@@ -179,7 +181,6 @@ fn write_active_descendant(app: &mut App, window: WindowId, next: Option<NodeId>
             window_state.request_damage(damage);
         }
     }
-    invalidate_derived_focus_readers(app);
     if let Some(node) = next {
         crate::focus::reveal::apply(app, window, node);
     }
@@ -194,14 +195,14 @@ fn write_active_descendant(app: &mut App, window: WindowId, next: Option<NodeId>
             visible,
         },
     );
-    app.request_frame();
+    app.wake();
     true
 }
 
 pub(crate) fn focus_next(app: &mut App, window: WindowId) -> Option<NodeId> {
     crate::focus::repair::repair(app, window);
     let next = {
-        let target = app.windows.get_mut(&window)?;
+        let target = app.window_set.windows.get_mut(&window)?;
         let containment = scope::topmost_trap(target);
         let from = target.effective_focus();
         traversal::step(target, from, Direction::Forward, containment)
@@ -222,7 +223,7 @@ pub(crate) fn focus_next(app: &mut App, window: WindowId) -> Option<NodeId> {
 pub(crate) fn focus_prev(app: &mut App, window: WindowId) -> Option<NodeId> {
     crate::focus::repair::repair(app, window);
     let next = {
-        let target = app.windows.get_mut(&window)?;
+        let target = app.window_set.windows.get_mut(&window)?;
         let containment = scope::topmost_trap(target);
         let from = target.effective_focus();
         traversal::step(target, from, Direction::Backward, containment)
@@ -247,7 +248,7 @@ pub(crate) fn set_ime_cursor_area(
     byte_index: usize,
 ) -> Result<(), EngineError> {
     let changed = {
-        let Some(target) = app.windows.get_mut(&window) else {
+        let Some(target) = app.window_set.windows.get_mut(&window) else {
             return Err(EngineError::UnknownWindow { window });
         };
         let Some(slot) = target.tree().get(node).ok() else {
@@ -269,6 +270,7 @@ pub(crate) fn set_ime_cursor_area(
 
 pub(crate) fn clear_ime_cursor_area(app: &mut App, window: WindowId) {
     let changed = app
+        .window_set
         .windows
         .get_mut(&window)
         .is_some_and(Window::clear_ime_cursor_request);
@@ -278,13 +280,13 @@ pub(crate) fn clear_ime_cursor_area(app: &mut App, window: WindowId) {
 }
 
 pub(crate) fn set_ime_enabled(app: &mut App, window: WindowId, enabled: bool) -> bool {
-    if !app.windows.contains_key(&window) {
+    if !app.window_set.windows.contains_key(&window) {
         return false;
     }
     let changed = if enabled {
-        app.ime_disabled.remove(&window)
+        app.input_state.ime_disabled.remove(&window)
     } else {
-        app.ime_disabled.insert(window)
+        app.input_state.ime_disabled.insert(window)
     };
     if changed {
         app.dispatcher.wake();
@@ -296,12 +298,13 @@ pub(crate) fn ime_cursor_area(
     app: &App,
     window: WindowId,
 ) -> Result<Option<LogicalRect>, EngineError> {
-    app.windows
+    app.window_set
+        .windows
         .get(&window)
         .ok_or(EngineError::UnknownWindow { window })?
         .ime_cursor_area()
 }
 
 pub(crate) fn ime_enabled(app: &App, window: WindowId) -> bool {
-    !app.ime_disabled.contains(&window)
+    !app.input_state.ime_disabled.contains(&window)
 }

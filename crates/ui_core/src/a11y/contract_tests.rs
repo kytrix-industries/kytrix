@@ -4,13 +4,15 @@ use smol_str::SmolStr;
 
 use crate::{
     a11y::{
-        A11yCustomAction, A11yDiagnostic, A11yNodeId, A11yOverride, A11yRole, A11yTreeSnapshot,
+        A11yCustomAction, A11yDiagnostic, A11yNodeId, A11yOverride, A11yPatch, A11yRole,
+        A11yTreeSnapshot,
         adapter::{to_accesskit, to_tree_update},
     },
     app::App,
     event::{Event, ImeEvent},
+    focus::behavior::FocusBehavior,
     math::px,
-    node::{builder::NodeBuilder, id::NodeId},
+    node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::HitFocusSkip},
     paint::color::Color,
     text::TextStylePatch,
     text_edit::EditableSpec,
@@ -23,6 +25,24 @@ impl TreeChangeHandler for NoopChanges {
     fn node_added(&mut self, _node: &NodeRef) {}
 
     fn node_updated(&mut self, _old_node: &NodeRef, _new_node: &NodeRef) {}
+
+    fn focus_moved(&mut self, _old_node: Option<&NodeRef>, _new_node: Option<&NodeRef>) {}
+
+    fn node_removed(&mut self, _node: &NodeRef) {}
+}
+
+struct TextValueProbe;
+
+impl TreeChangeHandler for TextValueProbe {
+    fn node_added(&mut self, _node: &NodeRef) {}
+
+    fn node_updated(&mut self, old_node: &NodeRef, new_node: &NodeRef) {
+        for node in [old_node, new_node] {
+            if node.supports_text_ranges() {
+                let _ = node.value();
+            }
+        }
+    }
 
     fn focus_moved(&mut self, _old_node: Option<&NodeRef>, _new_node: Option<&NodeRef>) {}
 
@@ -76,6 +96,40 @@ fn frame(app: &mut App, window: WindowId) {
     app.frame(window).expect("window").expect("frame");
 }
 
+fn text_input_with_display_text(
+    app: &mut App,
+    window: WindowId,
+    initial: &'static str,
+) -> (NodeId, Signal<SmolStr>) {
+    let root = app.window(window).expect("window").tree().root();
+    let input = NodeBuilder::boxed()
+        .a11y(A11yOverride {
+            role: Some(A11yRole::TextInput),
+            label: Some(SmolStr::new_static("输入法测试输入框")),
+            ..A11yOverride::default()
+        })
+        .focus(FocusBehavior::Tab)
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("input");
+    let text = app.signal(SmolStr::new_static(initial));
+    let source = text;
+    NodeBuilder::text(SmolStr::default(), TextStylePatch::new(px(17.0)))
+        .bind_text(move |cx| cx.read(&source).clone())
+        .a11y(A11yOverride {
+            hidden: true,
+            ..A11yOverride::default()
+        })
+        .layout_override(crate::math::LogicalRect::new(
+            px(14.0),
+            px(12.0),
+            px(516.0),
+            px(30.0),
+        ))
+        .build(app.window_mut(window).expect("window").tree_mut(), input)
+        .expect("display text");
+    (input, text)
+}
+
 fn full_tree(app: &mut App, window: WindowId) -> (A11yTreeSnapshot, Tree) {
     frame(app, window);
     let snapshot = app.a11y_take(window).expect("first a11y delivery");
@@ -89,6 +143,41 @@ fn incremental(app: &mut App, window: WindowId, tree: &mut Tree) -> A11yTreeSnap
     let snapshot = app.a11y_take(window).expect("incremental a11y delivery");
     tree.update_and_process_changes(to_tree_update(&snapshot), &mut NoopChanges);
     snapshot
+}
+
+fn incremental_with_text_value_probe(
+    app: &mut App,
+    window: WindowId,
+    tree: &mut Tree,
+) -> A11yTreeSnapshot {
+    frame(app, window);
+    let snapshot = app.a11y_take(window).expect("incremental a11y delivery");
+    tree.update_and_process_changes(to_tree_update(&snapshot), &mut TextValueProbe);
+    snapshot
+}
+
+fn assert_consumer_text_invariant(state: &TreeState) {
+    let mut stack = vec![state.root()];
+    while let Some(node) = stack.pop() {
+        if node.role() == accesskit::Role::TextRun {
+            assert!(
+                node.data().value().is_some(),
+                "TextRun {:?} 必须携带 value（consumer traverse_text 无条件 unwrap）",
+                node.id()
+            );
+        }
+        if node.supports_text_ranges() {
+            let _ = node.value();
+        }
+        stack.extend(node.children());
+    }
+}
+
+fn input_consumer_value(tree: &Tree, snapshot: &A11yTreeSnapshot, input: NodeId) -> String {
+    let id = snapshot.id_for_engine(input).expect("input a11y id");
+    node_ref(tree.state(), id)
+        .value()
+        .expect("UIA 文本路径不得 panic")
 }
 
 fn node_ref<'a>(state: &'a TreeState, id: A11yNodeId) -> NodeRef<'a> {
@@ -781,4 +870,222 @@ fn the_plaintext_scan_covers_custom_action_labels() {
     }
     let (snapshot, _tree) = full_tree(&mut app, window);
     assert_no_plaintext(&snapshot, "s3cret");
+}
+
+#[test]
+fn a_container_focus_resolves_before_the_public_a11y_delivery() {
+    let (_runtime, mut app, window) = new_app();
+    let root = app.window(window).expect("window").tree().root();
+    let panel = NodeBuilder::boxed()
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("panel");
+    let container = NodeBuilder::boxed()
+        .hit_focus_skip(HitFocusSkip::Container)
+        .focus(FocusBehavior::Tab)
+        .build(app.window_mut(window).expect("window").tree_mut(), panel)
+        .expect("container");
+    assert!(
+        app.set_focus(window, Some(container)),
+        "Container 节点必须能通过公开 API 获得焦点"
+    );
+
+    let (snapshot, tree) = full_tree(&mut app, window);
+    assert_eq!(
+        snapshot.focus_node().engine,
+        panel,
+        "a11y 交付的焦点必须是最近的可投影祖先"
+    );
+    let state = tree.state();
+    let focused = state.focus().expect("TreeUpdate 焦点必须可解析");
+    assert_eq!(
+        focused.id(),
+        node_ref(state, snapshot.focus()).id(),
+        "consumer 解析到的焦点必须与快照的焦点记录一致"
+    );
+}
+
+#[test]
+fn an_early_full_delivery_before_the_style_pass_does_not_break_the_next_update() {
+    let (_runtime, mut app, window) = new_app();
+    let (input, _text) = text_input_with_display_text(&mut app, window, "");
+    assert!(app.set_focus(window, Some(input)));
+
+    let first = app.a11y_take(window).expect("首笔全树交付");
+    assert!(first.full, "首笔必须全树");
+    let mut tree = Tree::new(to_tree_update(&first), true);
+
+    frame(&mut app, window);
+    let second = app.a11y_take(window).expect("样式计算后的增量交付");
+    tree.update_and_process_changes(to_tree_update(&second), &mut TextValueProbe);
+    assert_consumer_text_invariant(tree.state());
+    assert_eq!(input_consumer_value(&tree, &second, input), "");
+}
+
+#[test]
+fn an_empty_text_run_never_breaks_the_consumer_value_path() {
+    let (_runtime, mut app, window) = new_app();
+    let (input, _text) = text_input_with_display_text(&mut app, window, "");
+    assert!(app.set_focus(window, Some(input)));
+
+    let (snapshot, tree) = full_tree(&mut app, window);
+    let id = snapshot.id_for_engine(input).expect("input a11y");
+    let input_node = node_ref(tree.state(), id);
+    assert!(
+        input_node.supports_text_ranges(),
+        "前置条件：输入框必须投影文本范围"
+    );
+    assert_consumer_text_invariant(tree.state());
+    assert_eq!(
+        input_consumer_value(&tree, &snapshot, input),
+        "",
+        "空 TextRun 的 value 必须是空串而不是缺失"
+    );
+}
+
+#[test]
+fn a_non_empty_text_run_reaches_the_consumer_value() {
+    let (_runtime, mut app, window) = new_app();
+    let (input, text) = text_input_with_display_text(&mut app, window, "你好，Kytrix");
+    assert!(app.set_focus(window, Some(input)));
+
+    let (snapshot, mut tree) = full_tree(&mut app, window);
+    assert_eq!(
+        input_consumer_value(&tree, &snapshot, input),
+        "你好，Kytrix"
+    );
+
+    app.write(&text, SmolStr::new_static("更新后的文本"));
+    let snapshot = incremental_with_text_value_probe(&mut app, window, &mut tree);
+    assert_consumer_text_invariant(tree.state());
+    assert_eq!(
+        input_consumer_value(&tree, &snapshot, input),
+        "更新后的文本"
+    );
+}
+
+#[test]
+fn focus_switches_keep_the_consumer_value_path_healthy() {
+    let (_runtime, mut app, window) = new_app();
+    let (input, _text) = text_input_with_display_text(&mut app, window, "");
+    let root = app.window(window).expect("window").tree().root();
+    let button = NodeBuilder::boxed()
+        .focus(FocusBehavior::Tab)
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("button");
+    assert!(app.set_focus(window, Some(input)));
+
+    let (snapshot, mut tree) = full_tree(&mut app, window);
+    assert_eq!(input_consumer_value(&tree, &snapshot, input), "");
+
+    assert!(app.set_focus(window, Some(button)));
+    let snapshot = incremental_with_text_value_probe(&mut app, window, &mut tree);
+    assert_consumer_text_invariant(tree.state());
+    assert_eq!(input_consumer_value(&tree, &snapshot, input), "");
+
+    assert!(app.set_focus(window, Some(input)));
+    let snapshot = incremental_with_text_value_probe(&mut app, window, &mut tree);
+    assert_consumer_text_invariant(tree.state());
+    assert_eq!(input_consumer_value(&tree, &snapshot, input), "");
+}
+
+#[test]
+fn incremental_text_run_updates_keep_the_consumer_value_path_healthy() {
+    let (_runtime, mut app, window) = new_app();
+    let (input, text) = text_input_with_display_text(&mut app, window, "");
+    assert!(app.set_focus(window, Some(input)));
+
+    let (snapshot, mut tree) = full_tree(&mut app, window);
+    assert_eq!(input_consumer_value(&tree, &snapshot, input), "");
+
+    app.write(&text, SmolStr::new_static("增量文本"));
+    let snapshot = incremental_with_text_value_probe(&mut app, window, &mut tree);
+    assert_consumer_text_invariant(tree.state());
+    assert_eq!(input_consumer_value(&tree, &snapshot, input), "增量文本");
+
+    app.write(&text, SmolStr::default());
+    let snapshot = incremental_with_text_value_probe(&mut app, window, &mut tree);
+    assert_consumer_text_invariant(tree.state());
+    assert_eq!(input_consumer_value(&tree, &snapshot, input), "");
+}
+
+#[test]
+fn every_text_run_source_carries_a_consumer_value() {
+    let (_runtime, mut app, window) = new_app();
+    let root = app.window(window).expect("window").tree().root();
+    let override_run = NodeBuilder::boxed()
+        .a11y(A11yOverride {
+            role: Some(A11yRole::TextRun),
+            ..A11yOverride::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("override text run");
+    let label = NodeBuilder::boxed()
+        .a11y(A11yOverride {
+            role: Some(A11yRole::Label),
+            ..A11yOverride::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("label");
+    let label_run = NodeBuilder::boxed()
+        .a11y(A11yOverride {
+            role: Some(A11yRole::TextRun),
+            ..A11yOverride::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), label)
+        .expect("label text run");
+    let input = NodeBuilder::boxed()
+        .a11y(A11yOverride {
+            role: Some(A11yRole::TextInput),
+            label: Some(SmolStr::new_static("输入框")),
+            ..A11yOverride::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("input");
+    NodeBuilder::text(SmolStr::default(), TextStylePatch::new(px(16.0)))
+        .a11y(A11yOverride {
+            hidden: true,
+            ..A11yOverride::default()
+        })
+        .build(app.window_mut(window).expect("window").tree_mut(), input)
+        .expect("derived text run");
+
+    let (snapshot, mut tree) = full_tree(&mut app, window);
+    assert_consumer_text_invariant(tree.state());
+    for engine in [override_run, label_run] {
+        let id = snapshot.id_for_engine(engine).expect("text run a11y");
+        let node = node_ref(tree.state(), id);
+        assert_eq!(node.role(), accesskit::Role::TextRun);
+        assert!(
+            node.data().value().is_some(),
+            "TextRun 来源必须携带 consumer value"
+        );
+        assert_eq!(node.value().expect("UIA write_value 不得 panic"), "");
+    }
+    let label_id = snapshot.id_for_engine(label).expect("label a11y");
+    let label_node = node_ref(tree.state(), label_id);
+    assert!(
+        label_node.supports_text_ranges(),
+        "Label + 空 TextRun 子节点必须投影文本范围"
+    );
+    assert_eq!(label_node.value().expect("UIA write_value 不得 panic"), "");
+
+    app.set_a11y_patch(
+        window,
+        label,
+        A11yPatch {
+            description: Some(SmolStr::new_static("更新")),
+            ..A11yPatch::default()
+        },
+    )
+    .expect("label a11y patch");
+    let second = incremental_with_text_value_probe(&mut app, window, &mut tree);
+    assert!(second.node_for(label).is_some(), "增量笔必须重发 Label");
+    assert_consumer_text_invariant(tree.state());
+    let label_node = node_ref(tree.state(), label_id);
+    assert_eq!(
+        label_node
+            .value()
+            .expect("增量后 UIA write_value 不得 panic"),
+        ""
+    );
 }

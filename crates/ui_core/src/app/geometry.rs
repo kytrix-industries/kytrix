@@ -15,7 +15,7 @@ pub(crate) fn update_vertices(
 ) -> Result<GeometryUpdate, EngineError> {
     let update = app.geometry.update_vertices(id, range, bytes)?;
     if mark_bound_nodes(app, id, update.damaged) {
-        app.request_frame();
+        app.wake();
     }
     Ok(update)
 }
@@ -28,7 +28,7 @@ pub(crate) fn update_indices(
 ) -> Result<GeometryUpdate, EngineError> {
     let update = app.geometry.update_indices(id, range, bytes)?;
     if mark_bound_nodes(app, id, update.damaged) {
-        app.request_frame();
+        app.wake();
     }
     Ok(update)
 }
@@ -41,7 +41,7 @@ pub(crate) fn truncate(
 ) -> Result<GeometryUpdate, EngineError> {
     let update = app.geometry.truncate(id, vertices, indices)?;
     if mark_bound_nodes(app, id, update.damaged) {
-        app.request_frame();
+        app.wake();
     }
     Ok(update)
 }
@@ -51,7 +51,7 @@ fn mark_bound_nodes(app: &mut App, geometry: GeometryId, damaged: LogicalRect) -
         return false;
     }
     let mut marked = false;
-    for window in app.windows.values_mut() {
+    for window in app.window_set.windows.values_mut() {
         marked |= window.tree_mut().mark_geometry_updated(geometry) > 0;
     }
     marked
@@ -66,8 +66,11 @@ pub(crate) fn set_geometry_transform(
     transform: Transform,
 ) -> Result<(), EngineError> {
     let App {
-        windows, geometry, ..
+        window_set,
+        geometry,
+        ..
     } = app;
+    let windows = &mut window_set.windows;
     let target = windows
         .get_mut(&window)
         .ok_or(EngineError::UnknownWindow { window })?;
@@ -186,11 +189,31 @@ mod tests {
         app: &TestApp,
         window: crate::window::WindowId,
     ) -> Option<crate::math::DeviceRect> {
-        let payload = app.app().window(window)?.instance_buffer()?;
-        payload.ops().iter().find_map(|op| match op {
+        let scene = app.app().window(window)?.pending_scene()?.clone();
+        let now = std::time::Instant::now();
+        let expanded = crate::render::compose::expand_at(&scene, now, now).ok()?;
+        expanded.payload.ops().iter().find_map(|op| match op {
             FrameOp::Geometry { bounds, .. } => Some(*bounds),
             FrameOp::Instances { .. } | FrameOp::GlyphRun { .. } => None,
         })
+    }
+
+    fn scene_order_len(app: &TestApp) -> usize {
+        app.app()
+            .window(app.window_id())
+            .and_then(|window| window.pending_scene())
+            .map_or(0, |scene| scene.order().len())
+    }
+
+    fn expanded_frame(app: &TestApp) -> crate::render::frame::ExpandedFrame {
+        let scene = app
+            .app()
+            .window(app.window_id())
+            .and_then(|window| window.pending_scene())
+            .cloned()
+            .expect("提交 Scene");
+        let now = std::time::Instant::now();
+        crate::render::compose::expand_at(&scene, now, now).expect("expand 帧")
     }
 
     #[test]
@@ -273,6 +296,47 @@ mod tests {
         );
         app.drain().expect("回退帧");
         assert_eq!(painted_transform(&app, window), Some(Transform::IDENTITY));
+    }
+
+    #[test]
+    fn scale_transform_damage_covers_the_scaled_and_original_extents() {
+        let mut app = TestApp::new();
+        let id = register(&mut app);
+        let node = mount(&mut app, id);
+        let window = app.window_id();
+        let scaled = Transform::scale(2.0, 2.0);
+        app.app_mut()
+            .set_geometry_transform(window, node, scaled)
+            .expect("缩放变换");
+        let damage = app
+            .app()
+            .window(window)
+            .expect("窗口存在")
+            .tree()
+            .get(node)
+            .expect("节点存在")
+            .damage();
+        assert!(
+            damage.max().x >= px(40.0) && damage.max().y >= px(20.0),
+            "缩放后的新可见范围必须并入 damage：{damage:?}"
+        );
+
+        app.drain().expect("缩放帧");
+        app.app_mut()
+            .set_geometry_transform(window, node, Transform::IDENTITY)
+            .expect("回退缩放");
+        let restore = app
+            .app()
+            .window(window)
+            .expect("窗口存在")
+            .tree()
+            .get(node)
+            .expect("节点存在")
+            .damage();
+        assert!(
+            restore.max().x >= px(40.0) && restore.max().y >= px(20.0),
+            "回退时缩放后的旧像素也必须重画：{restore:?}"
+        );
     }
 
     #[test]
@@ -367,14 +431,17 @@ mod tests {
             .expect("注册几何")
     }
 
-    fn chunk_versions(app: &TestApp, node: crate::node::id::NodeId) -> Vec<u32> {
+    fn chunk_versions(
+        app: &TestApp,
+        node: crate::node::id::NodeId,
+    ) -> Vec<Option<std::sync::Arc<[crate::paint::primitive::Primitive]>>> {
         let window = app.window_id();
         let window_state = app.app().window(window).expect("窗口存在");
         let tree = window_state.tree();
         (0..tree.chunk_count(node))
             .map(|chunk| {
                 let chunk = tree.chunk_at(node, chunk).expect("块 chunk");
-                window_state.scene().chunk_state(chunk).expect("chunk").0
+                window_state.scene().chunk_payload(chunk)
             })
             .collect()
     }
@@ -431,25 +498,22 @@ mod tests {
             .update_geometry_vertices(id, 0..12, &vertex(100.0, 100.0))
             .expect("顶点 range 更新");
         assert!(!update.damaged.is_empty(), "受影响块必须给出 damage 范围");
-        let (stats, order_some, damage, damage_full) = {
+        let (damage, damage_full, painted_chunks) = {
             let record = app.drain().expect("更新帧");
             (
-                record.stats,
-                record.delta.order_some,
                 record.damage.clone(),
                 record.damage_full,
+                record.stats.painted_chunks,
             )
         };
 
         let after = chunk_versions(&app, node);
-        assert!(
-            after[0] > before[0],
-            "块 0 的 chunk 必须重建：before={before:?} after={after:?}"
+        assert_eq!(painted_chunks, 1, "只有受影响块重画（块 0）");
+        assert_eq!(
+            after[0], before[0],
+            "几何内容变化不改 chunk 图元载荷（重建由 painted_chunks 断言）"
         );
         assert_eq!(after[1], before[1], "块 1 的 chunk 不得被触碰");
-        assert_eq!(stats.encoded_chunks, 1, "只重编码一条块 chunk");
-        assert_eq!(stats.geometry_encoded_chunks, 1, "只重编码一块几何");
-        assert!(!order_some, "块版本更新不得重排绘制序");
         assert!(!damage_full, "damage 不得退化为整帧");
         assert!(
             damage_hits(&damage, 100.0, 100.0),
@@ -472,21 +536,20 @@ mod tests {
         let before = chunk_versions(&app, node);
 
         append_triangle(&mut app, id, 100.0, 100.0);
-        let (stats, order_some, damage) = {
+        let order_before = scene_order_len(&app);
+        let damage = {
             let record = app.drain().expect("追加帧");
-            (record.stats, record.delta.order_some, record.damage.clone())
+            record.damage.clone()
         };
+        let order_after = scene_order_len(&app);
 
         let after = chunk_versions(&app, node);
         assert_eq!(after[0], before[0], "前面块 chunk 不得重建（追加只动尾块）");
         assert!(
-            after[1] > before[1],
+            after[1] != before[1],
             "尾块 chunk 必须重建：before={before:?} after={after:?}"
         );
-        assert_eq!(stats.encoded_chunks, 1);
-        assert_eq!(stats.geometry_encoded_chunks, 1);
-        assert_eq!(stats.uploaded_bytes, 0, "几何追加不上传实例字节");
-        assert!(!order_some, "尾块增长不改变绘制序成员");
+        assert_eq!(order_after, order_before, "尾块增长不改变 Scene 绘制序成员");
         assert!(
             damage_hits(&damage, 100.0, 100.0),
             "新三角形必须进 damage：{damage:?}"
@@ -502,20 +565,20 @@ mod tests {
         let before = chunk_versions(&app, node);
 
         append_triangle(&mut app, id, 100.0, 100.0);
-        let (stats, order_some) = {
-            let record = app.drain().expect("跨块追加帧");
-            (record.stats, record.delta.order_some)
-        };
+        let order_before = scene_order_len(&app);
+        let _ = app.drain().expect("跨块追加帧");
+        let order_after = scene_order_len(&app);
         let after = chunk_versions(&app, node);
         assert_eq!(after.len(), 2, "满块后追加必须新建块 chunk");
         assert_eq!(after[0], before[0], "旧块 chunk 不动");
-        assert_eq!(stats.encoded_chunks, 1);
-        assert_eq!(stats.geometry_encoded_chunks, 1);
-        assert!(order_some, "新 chunk ⇒ 绘制序成员变化，delta 必须带新序");
+        assert_eq!(
+            order_after,
+            order_before + 1,
+            "新 chunk ⇒ Scene 绘制序必须包含新成员"
+        );
 
         let idle = app.drain().expect("后续帧");
         assert!(!idle.rendered, "顺序已发布后的无变化帧必须空闲");
-        assert_eq!(idle.stats.encoded_chunks, 0);
     }
 
     #[test]
@@ -538,8 +601,6 @@ mod tests {
         assert!(update.damaged.is_empty(), "没有块引用新顶点 ⇒ damaged 为空");
         let record = app.drain().expect("空闲帧");
         assert!(!record.rendered, "无可见变化 ⇒ 帧必须退化 Idle");
-        assert_eq!(record.stats.encoded_chunks, 0);
-        assert_eq!(record.stats.geometry_encoded_chunks, 0);
     }
 
     #[test]
@@ -674,7 +735,6 @@ mod tests {
     #[test]
     fn canvas_referencing_geometry_is_marked_when_the_geometry_data_updates() {
         let mut app = TestApp::new();
-        let window = app.window_id();
         let id = register_long(&mut app, 4);
         let node = mount_canvas(&mut app, &[id]);
         let _ = app.drain().expect("首帧");
@@ -705,12 +765,10 @@ mod tests {
             "Canvas 重建必须把它的内容范围并入 damage：{:?}",
             record.damage
         );
-        let encoded = app
-            .app()
-            .window(window)
-            .expect("窗口存在")
-            .encoded_geometry();
-        let draw = encoded
+        let expanded = expanded_frame(&app);
+        let draw = expanded
+            .payload
+            .geometry()
             .iter()
             .find(|draw| draw.id == id)
             .expect("Canvas 内几何必须被编码成几何 op");
@@ -826,19 +884,24 @@ mod tests {
             "截断必须自动请求一帧"
         );
 
-        let record = app.drain().expect("截断帧");
+        let order_before = scene_order_len(&app);
+        let damage = {
+            let record = app.drain().expect("截断帧");
+            record.damage.clone()
+        };
+        let order_after = scene_order_len(&app);
         assert!(
-            record.delta.order_some,
-            "释放了一条有图元的块 chunk ⇒ 绘制序必须重新发布"
+            order_after < order_before,
+            "释放带图元的块 chunk ⇒ Scene 绘制序必须收缩（{order_before} -> {order_after}）"
         );
         assert!(
             damage_hits(
-                &record.damage,
+                &damage,
                 removed.origin.x.value() + 1.0,
                 removed.origin.y.value() + 0.5
             ),
             "被移除块的旧位置必须进帧 damage：removed={removed:?} damage={:?}",
-            record.damage
+            damage
         );
         assert_eq!(
             app.app()
@@ -859,12 +922,19 @@ mod tests {
         assert_eq!(app.app().frame_requests(), requests, "no-op 不请求帧");
 
         append_triangle(&mut app, id, 100.0, 100.0);
-        let record = app.drain().expect("追加帧");
-        assert!(record.delta.order_some, "新建块 chunk ⇒ 绘制序必须重新发布");
+        let order_before = scene_order_len(&app);
+        let damage = {
+            let record = app.drain().expect("追加帧");
+            record.damage.clone()
+        };
+        let order_after = scene_order_len(&app);
         assert!(
-            damage_hits(&record.damage, 100.0, 100.0),
-            "追加的三角形必须进 damage：{:?}",
-            record.damage
+            order_after > order_before,
+            "新建块 chunk ⇒ Scene 绘制序必须重新发布"
+        );
+        assert!(
+            damage_hits(&damage, 100.0, 100.0),
+            "追加的三角形必须进 damage：{damage:?}"
         );
         assert_eq!(
             app.app()
@@ -877,7 +947,6 @@ mod tests {
         );
         let idle = app.drain().expect("后续帧");
         assert!(!idle.rendered, "顺序已发布后的无变化帧必须空闲");
-        assert_eq!(idle.stats.encoded_chunks, 0);
     }
 
     #[test]
@@ -924,10 +993,11 @@ mod tests {
             1,
             "0 块时仍保留一条承载装饰的 chunk"
         );
+        let empty_draws = expanded_frame(&app);
         assert!(
-            window_state.encoded_geometry().is_empty(),
+            empty_draws.payload.geometry().is_empty(),
             "0 块时不得发射几何 op：{:?}",
-            window_state.encoded_geometry()
+            empty_draws.payload.geometry()
         );
 
         append_triangle(&mut app, id, 100.0, 100.0);
@@ -944,8 +1014,9 @@ mod tests {
             1,
             "0 块上追加一个三角形后仍是 1 条块 chunk"
         );
+        let restored_draws = expanded_frame(&app);
         assert!(
-            !window_state.encoded_geometry().is_empty(),
+            !restored_draws.payload.geometry().is_empty(),
             "追加后必须恢复几何 op"
         );
     }
@@ -953,15 +1024,12 @@ mod tests {
     #[test]
     fn truncating_geometry_reencodes_the_canvas_that_references_it() {
         let mut app = TestApp::new();
-        let window = app.window_id();
         let id = register_long(&mut app, 4096 + 10);
         let node = mount_canvas(&mut app, &[id]);
         let _ = app.drain().expect("首帧");
-        let ops_before = app
-            .app()
-            .window(window)
-            .expect("窗口存在")
-            .encoded_geometry()
+        let ops_before = expanded_frame(&app)
+            .payload
+            .geometry()
             .iter()
             .filter(|draw| draw.id == id)
             .count();
@@ -984,11 +1052,10 @@ mod tests {
         );
 
         let _ = app.drain().expect("截断帧");
-        let ops: Vec<_> = app
-            .app()
-            .window(window)
-            .expect("窗口存在")
-            .encoded_geometry()
+        let expanded = expanded_frame(&app);
+        let ops: Vec<_> = expanded
+            .payload
+            .geometry()
             .iter()
             .filter(|draw| draw.id == id)
             .cloned()
@@ -1012,11 +1079,9 @@ mod tests {
         let node = mount_canvas(&mut app, &[id]);
         let _ = app.drain().expect("首帧");
         let ranges = |app: &TestApp| -> Vec<std::ops::Range<u32>> {
-            let window = app.window_id();
-            app.app()
-                .window(window)
-                .expect("窗口存在")
-                .encoded_geometry()
+            expanded_frame(app)
+                .payload
+                .geometry()
                 .iter()
                 .filter(|draw| draw.id == id)
                 .map(|draw| draw.range.clone())

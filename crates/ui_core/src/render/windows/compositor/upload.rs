@@ -13,10 +13,10 @@ use crate::{
     error::EngineError,
     paint::{
         atlas::AtlasKind,
-        instance::{GLYPH_QUAD_BYTES, GLYPH_RUN_BYTES, GpuClipEntry},
+        instance::{GLYPH_QUAD_BYTES, GLYPH_RUN_BYTES},
     },
     render::{
-        frame::{FramePayload, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
+        frame::{FramePayload, MAX_FRAMES_IN_FLIGHT},
         retire::GpuResourceHandle,
         stats::InstanceUpload,
         windows::{
@@ -97,6 +97,9 @@ pub(super) fn create_arena(shared: &SharedGpu) -> Result<UploadArena, EngineErro
             alpha_capacity: 64,
             alpha_ptr,
             alpha_epoch: ALPHA_EPOCH_NONE,
+            instance_epoch: u32::MAX,
+            #[cfg(test)]
+            instance_uploads: 0,
         });
     }
     Ok(UploadArena { slots })
@@ -209,7 +212,6 @@ impl GeometryUploadArena {
 
 pub(super) fn write_uploads(
     arena: &mut UploadArena,
-    mirror: &mut InstanceMirror,
     shared: &SharedGpu,
     stream: &mut CommandStream,
     sequence: u64,
@@ -217,10 +219,13 @@ pub(super) fn write_uploads(
     payload: &FramePayload,
 ) -> Result<InstanceUpload, EngineError> {
     let instance_count = payload.instance_count();
-    let clips = payload.clips();
-    let clip_count = clips.len() as u32;
+    let clip_count = payload
+        .clips()
+        .len()
+        .min(crate::render::frame::MAX_CLIP_ENTRIES) as u32;
     let run_count = payload.run_count();
     let quad_count = payload.quad_count();
+    let mut capacity_grew = false;
     let needs_instances = instance_count > arena.slots[slot].instance_capacity;
     if needs_instances {
         let capacity = instance_count.next_power_of_two().max(256);
@@ -233,7 +238,7 @@ pub(super) fn write_uploads(
         arena.slots[slot].instance_capacity = capacity;
         arena.slots[slot].instance_ptr = pointer;
         stream.retire(sequence, old);
-        mirror.invalidate(slot);
+        capacity_grew = true;
     }
     let needs_clips = clip_count > arena.slots[slot].clip_capacity;
     if needs_clips {
@@ -247,6 +252,7 @@ pub(super) fn write_uploads(
         arena.slots[slot].clip_capacity = capacity;
         arena.slots[slot].clip_ptr = pointer;
         stream.retire(sequence, old);
+        capacity_grew = true;
     }
     if run_count > arena.slots[slot].run_capacity {
         let capacity = run_count.next_power_of_two().max(16);
@@ -259,7 +265,7 @@ pub(super) fn write_uploads(
         arena.slots[slot].run_capacity = capacity;
         arena.slots[slot].run_ptr = pointer;
         stream.retire(sequence, old);
-        mirror.invalidate(slot);
+        capacity_grew = true;
     }
     if quad_count > arena.slots[slot].quad_capacity {
         let capacity = quad_count.next_power_of_two().max(64);
@@ -272,7 +278,7 @@ pub(super) fn write_uploads(
         arena.slots[slot].quad_capacity = capacity;
         arena.slots[slot].quad_ptr = pointer;
         stream.retire(sequence, old);
-        mirror.invalidate(slot);
+        capacity_grew = true;
     }
 
     let palette = payload.palette();
@@ -364,23 +370,53 @@ pub(super) fn write_uploads(
         }
     }
 
-    mirror.prepare(slot, payload);
+    let upload_instances = crate::render::frame::should_upload_instances(
+        payload.content_epoch(),
+        arena.slots[slot].instance_epoch,
+        capacity_grew,
+    );
     #[cfg(feature = "perf-probe")]
-    let uploaded = {
-        let (instances, runs, quads) = mirror.uploaded_bytes();
-        crate::render::stats::glyph_upload_bytes(instances, runs, quads)
-    };
-    mirror.instances().copy_into(arena.slots[slot].instance_ptr);
-    mirror.runs().copy_into(arena.slots[slot].run_ptr);
-    mirror.quads().copy_into(arena.slots[slot].quad_ptr);
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            bytemuck::cast_slice::<GpuClipEntry, u8>(clips).as_ptr(),
-            arena.slots[slot].clip_ptr,
-            clip_count as usize * 48,
-        );
+    let mut uploaded = crate::render::stats::glyph_upload_bytes(0, 0, 0);
+    if upload_instances {
+        let instances = payload.instance_bytes();
+        let runs = payload.run_bytes();
+        let quads = payload.quad_bytes();
+        let clips = payload.clip_bytes_bounded(crate::render::frame::MAX_CLIP_ENTRIES);
+        #[cfg(feature = "perf-probe")]
+        {
+            uploaded =
+                crate::render::stats::glyph_upload_bytes(instances.len(), runs.len(), quads.len());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                instances.as_ptr(),
+                arena.slots[slot].instance_ptr,
+                instances.len(),
+            );
+            if !runs.is_empty() {
+                std::ptr::copy_nonoverlapping(runs.as_ptr(), arena.slots[slot].run_ptr, runs.len());
+            }
+            if !quads.is_empty() {
+                std::ptr::copy_nonoverlapping(
+                    quads.as_ptr(),
+                    arena.slots[slot].quad_ptr,
+                    quads.len(),
+                );
+            }
+            if !clips.is_empty() {
+                std::ptr::copy_nonoverlapping(
+                    clips.as_ptr(),
+                    arena.slots[slot].clip_ptr,
+                    clips.len(),
+                );
+            }
+        }
+        #[cfg(test)]
+        {
+            arena.slots[slot].instance_uploads += 1;
+        }
+        arena.slots[slot].instance_epoch = payload.content_epoch();
     }
-    mirror.finish(slot);
     let mut upload = InstanceUpload::new(instance_count, run_count, quad_count, clip_count);
     upload.palette = palette_count;
     #[cfg(feature = "perf-probe")]

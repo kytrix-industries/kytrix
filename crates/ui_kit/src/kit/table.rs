@@ -448,13 +448,15 @@ impl Table {
     }
 
     pub fn release(&self, app: &mut App) -> usize {
-        app.off_action(&self.inner.sort_action);
-        let (window, header) = {
+        let (window, header, header_row) = {
             let geometry = self.inner.geometry.borrow();
-            (geometry.window, geometry.header)
+            (geometry.window, geometry.header, geometry.header_row)
         };
         if let (Some(window), Some(header)) = (window, header) {
             detach_proxy(app, window, header);
+        }
+        if let (Some(window), Some(header_row)) = (window, header_row) {
+            let _ = app.clear_action_handler(window, header_row, &self.inner.sort_action);
         }
         let bars = self.inner.vbar.release(app) + self.inner.hbar.release(app);
         bars + self.inner.list.release(app) + app.release_scope(self.inner.scope)
@@ -571,6 +573,7 @@ impl Table {
             .style(header_content_style.build())
             .build(tree, header)?;
         let header_row_count = inner.list.count_signal();
+        let sort_handler = self.clone();
         let header_row = NodeBuilder::boxed()
             .id(format_smolstr!("{}:header:row", inner.key))
             .style(
@@ -580,6 +583,9 @@ impl Table {
                     .height(inner.header_height)
                     .build(),
             )
+            .on_action_handler(inner.sort_action.clone(), move |ctx| {
+                sort_handler.on_header_click(ctx);
+            })
             .a11y(A11yOverride {
                 role: Some(A11yRole::Row),
                 ..A11yOverride::default()
@@ -829,10 +835,6 @@ impl Table {
             geometry.header = Some(header);
             geometry.list_handle = app.scroll_handle(window, viewport);
         }
-        let table = self.clone();
-        app.on_action(self.inner.sort_action.clone(), move |ctx| {
-            table.on_header_click(ctx);
-        });
         Ok(())
     }
 
@@ -901,7 +903,7 @@ impl Table {
         tree.set_style(header_content, style)?;
         self.inner.sticky_x.set(x);
         self.inner.header_width.set(width);
-        app.request_repaint(window)?;
+        let _ = app.request_node_repaint(window, header_content)?;
         Ok(true)
     }
 
@@ -956,7 +958,7 @@ impl Table {
 
     fn on_header_click(&self, ctx: &mut ActionCtx<'_>) {
         let window = ctx.window();
-        let node = ctx.node();
+        let node = ctx.target();
         let Some(id) = ctx
             .app_mut()
             .window(window)
@@ -1328,7 +1330,7 @@ mod tests {
         mount(&mut app, &table);
         let sort_action = table.inner.sort_action.clone();
         assert!(
-            app.app().has_action_handler(&sort_action),
+            app.app().node_handler_registered(&sort_action),
             "attach 必须注册排序 handler"
         );
         let header = table.header_node(app.app(), 0).expect("header cell");
@@ -1343,8 +1345,12 @@ mod tests {
 
         assert!(table.release(app.app_mut()) > 0);
         assert!(
-            !app.app().has_action_handler(&sort_action),
-            "release 必须摘掉排序 handler"
+            app.probe().bounds(header).is_some(),
+            "release 不得删除表格节点"
+        );
+        assert!(
+            !app.app().node_handler_registered(&sort_action),
+            "release 后节点仍存活时排序 handler 必须已摘除"
         );
         let click1 = click_outcome(&mut app, point);
         assert_eq!(click1.action, None, "释放后重放点击不得再命中排序 handler");

@@ -14,10 +14,7 @@ pub const DEFAULT_MAX_WINDOWS_PER_TICK: u32 = 2;
 pub const DEFAULT_WINDOW_GPU_BUDGET_BYTES: u64 = 1_024 * 1_000_000;
 pub const WINDOW_GPU_TARGET_BUDGET_BYTES: u64 = 322_000_000;
 pub const WINDOW_GPU_SHARED_ATLAS_BYTES: u64 = 84 * 1_000_000;
-pub const WINDOW_GPU_POOL_BYTES: u64 = 96 * 1_000_000;
-pub const WINDOW_GPU_MIRROR_BYTES: u64 = 3_840_000;
-pub const WINDOW_GPU_STAGING_BYTES: u64 = 6_000_000;
-pub const SWAPCHAIN_BUFFERS_PER_WINDOW: u64 = 3;
+pub const SWAPCHAIN_BUFFERS_PER_WINDOW: u64 = 2;
 pub const SURFACES_PER_WINDOW: u64 = SWAPCHAIN_BUFFERS_PER_WINDOW + 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,10 +51,8 @@ impl WindowResourceReport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LayerPoolReport {
     pub layer_bytes: u64,
-    pub cache_bytes: u64,
     pub total_bytes: u64,
     pub layer_peak_bytes: u64,
-    pub cache_peak_bytes: u64,
     pub total_peak_bytes: u64,
 }
 
@@ -65,25 +60,88 @@ impl LayerPoolReport {
     #[must_use]
     pub const fn within_budget(self) -> bool {
         self.layer_bytes <= LAYER_POOL_LAYER_BUDGET_BYTES
-            && self.cache_bytes <= LAYER_POOL_CACHE_BUDGET_BYTES
-            && self.total_bytes <= LAYER_POOL_LAYER_BUDGET_BYTES + LAYER_POOL_CACHE_BUDGET_BYTES
+            && self.total_bytes <= LAYER_POOL_LAYER_BUDGET_BYTES
     }
 }
 
 pub const LAYER_POOL_LAYER_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
-pub const LAYER_POOL_CACHE_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
-
 impl From<crate::render::layer::PoolMemoryReport> for LayerPoolReport {
     fn from(report: crate::render::layer::PoolMemoryReport) -> Self {
         Self {
             layer_bytes: report.layer_bytes,
-            cache_bytes: report.cache_bytes,
             total_bytes: report.total_bytes,
             layer_peak_bytes: report.layer_peak_bytes,
-            cache_peak_bytes: report.cache_peak_bytes,
             total_peak_bytes: report.total_peak_bytes,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuMemoryBreakdown {
+    pub surface_bytes: u64,
+    pub persist_bytes: u64,
+    pub swapchain_bytes: u64,
+    pub atlas_bytes: u64,
+    pub glyph_bytes: u64,
+    pub layer_bytes: u64,
+    pub other_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl GpuMemoryBreakdown {
+    #[must_use]
+    pub const fn zero() -> Self {
+        Self {
+            surface_bytes: 0,
+            persist_bytes: 0,
+            swapchain_bytes: 0,
+            atlas_bytes: 0,
+            glyph_bytes: 0,
+            layer_bytes: 0,
+            other_bytes: 0,
+            total_bytes: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn from_parts(
+        surface_bytes: u64,
+        persist_bytes: u64,
+        swapchain_bytes: u64,
+        layer_bytes: u64,
+    ) -> Self {
+        let mut report = Self {
+            surface_bytes,
+            persist_bytes,
+            swapchain_bytes,
+            layer_bytes,
+            ..Self::default()
+        };
+        report.refresh_total();
+        report
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.surface_bytes = self.surface_bytes.saturating_add(other.surface_bytes);
+        self.persist_bytes = self.persist_bytes.saturating_add(other.persist_bytes);
+        self.swapchain_bytes = self.swapchain_bytes.saturating_add(other.swapchain_bytes);
+        self.atlas_bytes = self.atlas_bytes.saturating_add(other.atlas_bytes);
+        self.glyph_bytes = self.glyph_bytes.saturating_add(other.glyph_bytes);
+        self.layer_bytes = self.layer_bytes.saturating_add(other.layer_bytes);
+        self.other_bytes = self.other_bytes.saturating_add(other.other_bytes);
+        self.refresh_total();
+    }
+
+    pub fn refresh_total(&mut self) {
+        self.total_bytes = self
+            .surface_bytes
+            .saturating_add(self.persist_bytes)
+            .saturating_add(self.swapchain_bytes)
+            .saturating_add(self.atlas_bytes)
+            .saturating_add(self.glyph_bytes)
+            .saturating_add(self.layer_bytes)
+            .saturating_add(self.other_bytes);
     }
 }
 
@@ -92,7 +150,11 @@ pub struct WindowGpuBudgetReport {
     pub windows: u32,
     pub estimate_bytes: u64,
     pub measured_bytes: Option<u64>,
+    pub breakdown: GpuMemoryBreakdown,
     pub shared_atlas_bytes: u64,
+    pub image_atlas_bytes: u64,
+    pub glyph_atlas_bytes: u64,
+    pub color_glyph_atlas_bytes: u64,
     pub limit_bytes: u64,
 }
 
@@ -108,11 +170,7 @@ pub(crate) fn window_gpu_estimate_bytes(size: LogicalSize, scale: DevicePixelRat
 }
 
 pub(crate) fn surface_estimate_bytes(surface: (u32, u32)) -> u64 {
-    let surface_bytes = u64::from(surface.0) * u64::from(surface.1) * 4 * SURFACES_PER_WINDOW;
-    surface_bytes
-        .saturating_add(WINDOW_GPU_MIRROR_BYTES)
-        .saturating_add(WINDOW_GPU_STAGING_BYTES)
-        .saturating_add(WINDOW_GPU_POOL_BYTES)
+    u64::from(surface.0) * u64::from(surface.1) * 4 * SURFACES_PER_WINDOW
 }
 
 #[derive(Debug)]
@@ -172,7 +230,7 @@ impl WindowResources {
         self.state = WindowResourceState::Failed;
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn report(&self, gpu_target_bytes: u64) -> WindowResourceReport {
         WindowResourceReport {
             state: self.state,
@@ -189,15 +247,16 @@ fn elapsed_ns(started: Instant, finished: Instant) -> u64 {
     u64::try_from(finished.saturating_duration_since(started).as_nanos()).unwrap_or(u64::MAX)
 }
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OffscreenBackend {
     Hardware,
     Warp,
 }
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 impl OffscreenBackend {
+    #[cfg(any(test, feature = "test-support"))]
     fn create(self, size: (u32, u32)) -> Result<Renderer, EngineError> {
         match self {
             Self::Hardware => Renderer::new_offscreen(size),
@@ -277,7 +336,7 @@ impl WindowSchedule {
     }
 }
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn request_offscreen(
     window: &mut Window,
     backend: OffscreenBackend,
@@ -353,7 +412,7 @@ pub(crate) fn window_gpu_target_bytes(window: &Window) -> u64 {
         .map_or(0, Renderer::gpu_target_bytes)
 }
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn window_layer_pool_report(window: &Window) -> Option<LayerPoolReport> {
     window
         .renderer
@@ -362,7 +421,7 @@ pub(crate) fn window_layer_pool_report(window: &Window) -> Option<LayerPoolRepor
         .map(LayerPoolReport::from)
 }
 
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn submit_state(window: &Window) -> WindowResourceReport {
     window.resources.report(window_gpu_target_bytes(window))
 }
@@ -372,14 +431,36 @@ pub(crate) type ResourceReceiver = Receiver<Result<Renderer, EngineError>>;
 #[cfg(test)]
 mod tests {
     use super::{
-        SURFACES_PER_WINDOW, WINDOW_GPU_MIRROR_BYTES, WINDOW_GPU_POOL_BYTES,
-        WINDOW_GPU_STAGING_BYTES, WINDOW_GPU_TARGET_BUDGET_BYTES, WindowResources,
-        surface_estimate_bytes, window_gpu_estimate_bytes,
+        GpuMemoryBreakdown, SURFACES_PER_WINDOW, SWAPCHAIN_BUFFERS_PER_WINDOW,
+        WINDOW_GPU_TARGET_BUDGET_BYTES, WindowResources, surface_estimate_bytes,
+        window_gpu_estimate_bytes,
     };
     use crate::{
         math::{DevicePixelRatio, LogicalSize, px},
         window::{Window, WindowId, WindowOptions},
     };
+
+    #[test]
+    fn four_k_and_1440p_breakdown_separate_persist_and_swapchain() {
+        assert_eq!(SWAPCHAIN_BUFFERS_PER_WINDOW, 2);
+        let four_k = u64::from(3840u32) * u64::from(2160u32) * 4;
+        let report =
+            GpuMemoryBreakdown::from_parts(0, four_k, four_k * SWAPCHAIN_BUFFERS_PER_WINDOW, 0);
+        assert_eq!(report.persist_bytes, 33_177_600);
+        assert_eq!(report.swapchain_bytes, 66_355_200);
+        assert_eq!(report.total_bytes, 99_532_800, "4K persist+2 buffer 分账");
+        assert_eq!(
+            report.atlas_bytes + report.glyph_bytes + report.other_bytes,
+            0
+        );
+        let qhd = u64::from(2560u32) * u64::from(1440u32) * 4;
+        let report = GpuMemoryBreakdown::from_parts(0, qhd, qhd * SWAPCHAIN_BUFFERS_PER_WINDOW, 0);
+        assert_eq!(report.persist_bytes, 14_745_600);
+        assert_eq!(
+            report.total_bytes, 44_236_800,
+            "1440p persist+2 buffer 分账"
+        );
+    }
 
     #[test]
     fn the_per_window_target_budget_is_an_independent_design_ceiling() {
@@ -403,13 +484,12 @@ mod tests {
         let base = window_gpu_estimate_bytes(size_4k, DevicePixelRatio::ONE);
         let dpr2 =
             window_gpu_estimate_bytes(size_4k, DevicePixelRatio::new(2.0).expect("positive scale"));
-        let fixed = WINDOW_GPU_MIRROR_BYTES + WINDOW_GPU_STAGING_BYTES + WINDOW_GPU_POOL_BYTES;
         assert_eq!(
-            base - fixed,
+            base,
             u64::from(3840u32) * u64::from(2160u32) * 4 * SURFACES_PER_WINDOW
         );
         assert_eq!(
-            dpr2 - fixed,
+            dpr2,
             u64::from(7680u32) * u64::from(4320u32) * 4 * SURFACES_PER_WINDOW,
             "DPR 2 的窗口表面字节必须是 DPR 1 的 4 倍"
         );

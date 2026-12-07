@@ -54,9 +54,7 @@ pub(crate) fn choose_extent(
 }
 
 pub(crate) fn choose_image_count(min_image_count: u32, max_image_count: u32) -> u32 {
-    let wanted = min_image_count
-        .saturating_add(1)
-        .max(MAX_FRAMES_IN_FLIGHT as u32);
+    let wanted = min_image_count.max(MAX_FRAMES_IN_FLIGHT as u32);
     match max_image_count {
         0 => wanted,
         max => wanted.clamp(min_image_count, max.max(min_image_count)),
@@ -76,9 +74,10 @@ pub(crate) fn choose_surface_format(
 pub(crate) fn choose_present_mode(
     modes: &[ash::vk::PresentModeKHR],
 ) -> Option<ash::vk::PresentModeKHR> {
-    modes
-        .contains(&ash::vk::PresentModeKHR::MAILBOX)
-        .then_some(ash::vk::PresentModeKHR::MAILBOX)
+    use ash::vk::PresentModeKHR;
+    [PresentModeKHR::MAILBOX, PresentModeKHR::FIFO]
+        .into_iter()
+        .find(|candidate| modes.contains(candidate))
 }
 
 pub(crate) fn choose_composite_alpha(
@@ -109,7 +108,6 @@ pub(crate) struct DeviceFacts {
     pub surface_queue: bool,
     pub swapchain_extension: bool,
     pub surface_format: bool,
-    pub present_mode: bool,
     pub usage: bool,
     pub extent: bool,
 }
@@ -130,7 +128,6 @@ pub(crate) enum DeviceRejection {
     NoSurfaceQueue,
     MissingSwapchainExtension,
     UnsupportedSurfaceFormat,
-    MissingPresentMode,
     UnsupportedUsage,
     DegenerateExtent,
 }
@@ -157,9 +154,6 @@ impl DeviceRejection {
             Self::MissingSwapchainExtension => SmolStr::new_static("VK_KHR_swapchain missing"),
             Self::UnsupportedSurfaceFormat => {
                 SmolStr::new_static("surface lacks B8G8R8A8_SRGB + SRGB_NONLINEAR")
-            }
-            Self::MissingPresentMode => {
-                SmolStr::new_static("surface lacks VK_PRESENT_MODE_MAILBOX_KHR")
             }
             Self::UnsupportedUsage => {
                 SmolStr::new_static("surface lacks COLOR_ATTACHMENT | TRANSFER_DST")
@@ -195,9 +189,6 @@ pub(crate) fn score_device(facts: &DeviceFacts, window_path: bool) -> Result<u32
         }
         if !facts.surface_format {
             return Err(DeviceRejection::UnsupportedSurfaceFormat);
-        }
-        if !facts.present_mode {
-            return Err(DeviceRejection::MissingPresentMode);
         }
         if !facts.usage {
             return Err(DeviceRejection::UnsupportedUsage);
@@ -422,16 +413,16 @@ mod tests {
 
     #[test]
     fn the_image_count_never_drops_below_the_minimum_or_the_frame_slots() {
-        assert_eq!(choose_image_count(2, 0), 3);
-        assert_eq!(choose_image_count(3, 0), 4);
+        assert_eq!(choose_image_count(2, 0), 2);
+        assert_eq!(choose_image_count(3, 0), 3);
         assert_eq!(
             choose_image_count(2, 2),
             2,
             "max=2 时必须夹回 2（3 会被驱动判 VUID）"
         );
         assert_eq!(choose_image_count(4, 3), 4, "max < min：仍必须满足 min");
-        assert_eq!(choose_image_count(0, 0), 3, "至少 MAX_FRAMES_IN_FLIGHT");
-        assert_eq!(choose_image_count(3, 8), 4);
+        assert_eq!(choose_image_count(0, 0), 2, "至少 MAX_FRAMES_IN_FLIGHT");
+        assert_eq!(choose_image_count(3, 8), 3);
         for (min, max) in [(0, 0), (1, 1), (2, 2), (2, 3), (4, 3), (5, 5), (1, 9)] {
             let count = choose_image_count(min, max);
             assert!(count >= min.max(1), "min={min} max={max} count={count}");
@@ -472,12 +463,30 @@ mod tests {
     }
 
     #[test]
-    fn mailbox_is_the_only_accepted_present_mode() {
+    fn mailbox_is_preferred_and_fifo_is_the_fallback() {
         assert_eq!(
             choose_present_mode(&[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX]),
             Some(vk::PresentModeKHR::MAILBOX)
         );
-        assert_eq!(choose_present_mode(&[vk::PresentModeKHR::FIFO]), None);
+        assert_eq!(
+            choose_present_mode(&[vk::PresentModeKHR::FIFO]),
+            Some(vk::PresentModeKHR::FIFO),
+            "只有 FIFO 的合成器（无 MAILBOX）必须可启动"
+        );
+        assert_eq!(
+            choose_present_mode(&[
+                vk::PresentModeKHR::IMMEDIATE,
+                vk::PresentModeKHR::FIFO_RELAXED,
+                vk::PresentModeKHR::FIFO
+            ]),
+            Some(vk::PresentModeKHR::FIFO),
+            "MAILBOX 缺失时回退 FIFO，不得使用即时模式"
+        );
+        assert_eq!(
+            choose_present_mode(&[vk::PresentModeKHR::IMMEDIATE]),
+            None,
+            "连 FIFO 都不支持说明表面不可用"
+        );
     }
 
     #[test]
@@ -513,7 +522,6 @@ mod tests {
             surface_queue: true,
             swapchain_extension: true,
             surface_format: true,
-            present_mode: true,
             usage: true,
             extent: true,
         }
@@ -540,12 +548,6 @@ mod tests {
         assert_eq!(
             score_device(&discrete, true),
             Err(DeviceRejection::NoSurfaceQueue)
-        );
-        let mut discrete = windowed_facts(vk::PhysicalDeviceType::DISCRETE_GPU);
-        discrete.present_mode = false;
-        assert_eq!(
-            score_device(&discrete, true),
-            Err(DeviceRejection::MissingPresentMode)
         );
         let mut discrete = windowed_facts(vk::PhysicalDeviceType::DISCRETE_GPU);
         discrete.usage = false;
@@ -589,7 +591,6 @@ mod tests {
         facts.surface_queue = false;
         facts.swapchain_extension = false;
         facts.surface_format = false;
-        facts.present_mode = false;
         facts.usage = false;
         facts.extent = false;
         assert!(
@@ -641,7 +642,6 @@ mod tests {
             DeviceRejection::NoSurfaceQueue,
             DeviceRejection::MissingSwapchainExtension,
             DeviceRejection::UnsupportedSurfaceFormat,
-            DeviceRejection::MissingPresentMode,
             DeviceRejection::UnsupportedUsage,
             DeviceRejection::DegenerateExtent,
         ] {

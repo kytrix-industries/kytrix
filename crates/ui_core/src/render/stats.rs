@@ -1,6 +1,3 @@
-#[cfg(all(test, feature = "perf-probe"))]
-use std::ops::Range;
-
 #[cfg(feature = "perf-probe")]
 use crate::window::FrameIndex;
 
@@ -20,11 +17,14 @@ pub(crate) struct RenderStats {
     pub instances: u32,
     pub glyph_runs: u32,
     pub glyph_quads: u32,
-    pub solid_draws: u32,
-    pub rounded_draws: u32,
-    pub shadow_draws: u32,
-    pub clip_interp_draws: u32,
-    pub text_run_draws: u32,
+    #[cfg(feature = "perf-probe")]
+    pub batches: u32,
+    #[cfg(feature = "perf-probe")]
+    pub clip_limit_hits: u32,
+    #[cfg(feature = "perf-probe")]
+    pub clip_limit_dropped: u32,
+    #[cfg(feature = "perf-probe")]
+    pub expand_ns: u64,
     #[cfg(feature = "perf-probe")]
     pub clip_draws: u32,
     #[cfg(feature = "perf-probe")]
@@ -120,19 +120,6 @@ pub(crate) fn glyph_upload_bytes(instances: usize, runs: usize, quads: usize) ->
     }
 }
 
-#[cfg(feature = "perf-probe")]
-#[cfg(test)]
-pub(crate) fn uploaded_bytes(full: bool, instances: u32, writes: &[Range<u32>]) -> usize {
-    let count = instances as usize;
-    if full {
-        return count * 128;
-    }
-    writes
-        .iter()
-        .map(|range| (range.end - range.start) as usize * 128)
-        .sum()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{InstanceUpload, RenderStats};
@@ -173,7 +160,6 @@ mod tests {
         assert_eq!(stats.instances, 0);
         assert_eq!(stats.glyph_runs, 0);
         assert_eq!(stats.glyph_quads, 0);
-        assert_eq!(stats.solid_draws, 0);
         assert_eq!(stats.geometry_uploaded_bytes, 0);
         assert_eq!(stats, RenderStats::default());
     }
@@ -201,18 +187,6 @@ mod tests {
         assert_eq!(upload.instance_bytes, 1_424);
         assert_eq!(upload.glyph_run_bytes, 96);
         assert_eq!(upload.glyph_quad_bytes, 48);
-    }
-
-    #[cfg(feature = "perf-probe")]
-    #[test]
-    fn a_full_upload_counts_every_instance_slot() {
-        assert_eq!(super::uploaded_bytes(true, 10, &[]), 1_280);
-        assert_eq!(
-            super::uploaded_bytes(false, 10, &[0..2, 5..7]),
-            512,
-            "增量上传只计实际拷贝的区间"
-        );
-        assert_eq!(super::uploaded_bytes(false, 10, &[]), 0);
     }
 
     #[test]

@@ -2,8 +2,6 @@ use std::ops::Range;
 
 use crate::{interaction::VirtualSlot, math::LogicalPx};
 
-pub(crate) const MAX_HOLD_ROWS: usize = 4096;
-
 #[must_use]
 pub(crate) fn visible_range(
     offset: LogicalPx,
@@ -63,23 +61,6 @@ pub(crate) fn visible_window(
         Some(_) => visible_range_extents(offset, viewport, slot.prefix(), slot.overscan),
         None => visible_range(offset, viewport, slot.extent, slot.count, slot.overscan),
     }
-}
-
-#[must_use]
-pub(crate) fn hold_window(
-    slot: &VirtualSlot,
-    from: LogicalPx,
-    to: LogicalPx,
-    viewport: LogicalPx,
-) -> Option<(usize, usize)> {
-    let low = from.min(to);
-    let high = from.max(to);
-    let first = visible_window(slot, low, viewport).start;
-    let last = visible_window(slot, high, viewport).end;
-    if last <= first || last - first > MAX_HOLD_ROWS {
-        return None;
-    }
-    Some((first, last))
 }
 
 #[must_use]

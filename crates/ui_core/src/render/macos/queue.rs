@@ -10,7 +10,7 @@ use std::{
 use block2::RcBlock;
 use dispatch2::{DispatchRetained, DispatchSemaphore, DispatchTime};
 use objc2::{rc::Retained, runtime::ProtocolObject};
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 use objc2_metal::MTLCommandBufferStatus;
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDevice};
 
@@ -171,7 +171,7 @@ impl Queue {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn submit_blocking(
         &mut self,
         index: FrameIndex,
@@ -245,7 +245,7 @@ impl Queue {
         }
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn finish(
         &mut self,
         index: FrameIndex,

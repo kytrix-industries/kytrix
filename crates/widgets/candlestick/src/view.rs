@@ -1184,7 +1184,7 @@ impl CandlestickWidget {
         let window = cx.window();
         match cx.app_mut().after_scoped(window, scope, delay, move |app| {
             app.write(&wake, Some(current_timestamp_millis()));
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
         }) {
             Ok(id) => self.countdown_timer = Some(id),
             Err(error) => {
@@ -1679,7 +1679,7 @@ impl CandlestickWidget {
             "widget.candlestick.select_instrument",
             move |selection: InstrumentSelection, app: &mut App, window: WindowId| {
                 app.write(&requests, Some(selection));
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             },
         );
         let window = cx.window();
@@ -1728,7 +1728,7 @@ impl CandlestickWidget {
                 let window = action.window();
                 let app = action.app_mut();
                 app.write(&requests, Some(HeaderRequest::ToggleSettings));
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             });
         }
         settings.build(cx.app_mut(), window, row)?;
@@ -1788,7 +1788,7 @@ impl CandlestickWidget {
                     return;
                 };
                 app.write(&requests, Some(HeaderRequest::Adjustment(adjustment)));
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             });
         select
             .set_items(cx.app_mut(), items)
@@ -1842,7 +1842,7 @@ impl CandlestickWidget {
                     return;
                 };
                 app.write(&requests, Some(HeaderRequest::Timeframe(timeframe)));
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             });
         select
             .set_items(cx.app_mut(), items)

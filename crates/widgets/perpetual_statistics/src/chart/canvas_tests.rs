@@ -498,6 +498,100 @@ fn another_appearance_should_repaint_the_canvas() {
 }
 
 #[test]
+fn a_crosshair_should_be_a_geometry_beside_the_lines_and_leave_with_the_pointer() {
+    let mut harness = ChartHarness::new(3);
+    assert!(harness.sync());
+    assert!(
+        geometry_draws(&harness, ChartSegment::Base).is_empty(),
+        "the base segment is quads and text only"
+    );
+    let lines: Vec<ui_core::paint::geometry::GeometryId> =
+        geometry_draws(&harness, ChartSegment::Plot)
+            .iter()
+            .map(|draw| draw.id)
+            .collect();
+    assert_eq!(
+        harness.app.app().geometry().len(),
+        2,
+        "an interest chart owns the two series lines"
+    );
+    assert_eq!(lines.len(), 2);
+
+    assert!(harness.chart.point_at(middle_of_plot(&harness)));
+    assert!(harness.sync(), "the hovered frame paints");
+    assert_eq!(
+        harness.app.app().geometry().len(),
+        3,
+        "the crosshair is a geometry of its own beside the two lines"
+    );
+    let drawn = geometry_draws(&harness, ChartSegment::Plot);
+    assert_eq!(drawn.len(), 3);
+    let clip = segment_clip(ChartSegment::Plot, harness.layout());
+    let expected = ui_core::math::Transform::translate(-clip.origin.x, -clip.origin.y);
+    assert!(
+        drawn.iter().all(|draw| draw.transform == expected),
+        "every plot geometry is moved by the segment's own transform"
+    );
+    let crosshair = drawn
+        .iter()
+        .map(|draw| draw.id)
+        .find(|id| !lines.contains(id))
+        .expect("the third geometry is the crosshair");
+
+    let plot = harness.layout().plot;
+    assert!(
+        harness
+            .chart
+            .point_at(LogicalPoint::new(plot.origin.x + 2.0, plot.origin.y + 4.0))
+    );
+    assert!(harness.sync(), "another interval is another crosshair");
+    assert_eq!(harness.app.app().geometry().len(), 3);
+    let moved = geometry_draws(&harness, ChartSegment::Plot);
+    assert!(
+        lines
+            .iter()
+            .all(|line| moved.iter().any(|draw| draw.id == *line)),
+        "a pointer move does not re-register the series lines"
+    );
+    assert!(
+        moved
+            .iter()
+            .any(|draw| !lines.contains(&draw.id) && draw.id != crosshair),
+        "the crosshair was rebuilt for the new interval"
+    );
+
+    assert!(harness.chart.clear_hover());
+    assert!(harness.sync(), "leaving the plot removes the crosshair");
+    assert_eq!(
+        harness.app.app().geometry().len(),
+        2,
+        "the two lines are left"
+    );
+
+    harness.release();
+    assert_eq!(
+        harness.app.app().geometry().len(),
+        0,
+        "the lines and the crosshair are the chart's own"
+    );
+}
+
+fn geometry_draws(
+    harness: &ChartHarness,
+    segment: ChartSegment,
+) -> Vec<ui_core::paint::primitive::GeometryDraw> {
+    harness
+        .segment_canvas(segment)
+        .primitives()
+        .iter()
+        .filter_map(|primitive| match primitive {
+            Primitive::Geometry(draw) => Some(draw.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
 fn another_window_should_hand_the_previous_meshes_back() {
     let mut harness = ChartHarness::new(3);
     assert!(harness.sync());

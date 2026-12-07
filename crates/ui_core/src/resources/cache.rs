@@ -53,6 +53,7 @@ pub(crate) struct Variant {
     pub pixels: u64,
     pub tile: AtlasTile,
     pub alloc: etagere::AllocId,
+    pub content: DeviceRect,
     pub padded: DeviceRect,
     pub last_used: u64,
     pub pinned_frame: u64,

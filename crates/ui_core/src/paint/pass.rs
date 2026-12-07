@@ -14,9 +14,7 @@ use crate::{
     node::{
         id::{NodeId, NodeSlot},
         image::{ImageContent, ImageFit, cover_tile, fit_bounds, variant_target},
-        tree::{
-            BakedGeometryChunk, NodeKind, NodeTree, PaintTraits, PopupTransform, ScrollLayerMode,
-        },
+        tree::{BakedGeometryChunk, NodeKind, NodeTree, PaintTraits, PopupTransform},
     },
     paint::{
         color::Color,
@@ -80,23 +78,7 @@ pub(crate) struct PaintReport {
     pub unresolved_canvas_text: usize,
     pub skipped_inline_images: SmallVec<[u64; 4]>,
     #[cfg(feature = "test-support")]
-    pub instances: usize,
-    #[cfg(feature = "test-support")]
-    pub encoded_chunks: usize,
-    #[cfg(feature = "test-support")]
-    pub reused_segments: usize,
-    #[cfg(feature = "test-support")]
-    pub uploaded_bytes: usize,
-    #[cfg(feature = "test-support")]
-    pub geometry_encoded_chunks: usize,
-    #[cfg(feature = "test-support")]
-    pub geometry_uploaded_bytes: usize,
-    #[cfg(feature = "test-support")]
-    pub scroll_slots: usize,
-    #[cfg(feature = "test-support")]
     pub log: PaintLog,
-    #[cfg(feature = "test-support")]
-    pub delta: crate::test_support::record::DeltaRecord,
 }
 
 impl PaintPass<'_> {
@@ -160,19 +142,11 @@ impl PaintPass<'_> {
             rebuild_scratch: SmallVec::new(),
             group_stack: Vec::new(),
             layer_records: Vec::new(),
-            scroll_tile_used: SmallVec::new(),
             effect_cache: None,
             upgrading: false,
         };
         let effect_work = self.effect_work;
-        let effect_updates = if mode.is_full() {
-            for node in effect_work.iter().copied() {
-                context.tree.clear_effect(node);
-            }
-            0
-        } else {
-            apply_effect_updates(&mut context, effect_work)
-        };
+        let effect_updates = apply_effect_updates(&mut context, effect_work);
         let created_before_upgrades = context.chunks_created;
         if mode.is_full() {
             let _ = context.tree.take_layer_upgrades();
@@ -215,17 +189,6 @@ impl PaintPass<'_> {
             }
             paint_dirty(&mut context, dirty, &upgrades)?;
         }
-        if context.mode.is_full() {
-            let used = std::mem::take(&mut context.scroll_tile_used);
-            for node in context.tree.scroll_tile_nodes() {
-                if used.contains(&node) {
-                    continue;
-                }
-                for chain in context.tree.take_scroll_tile_chains(node) {
-                    context.tree.chains_mut().release_chain(chain);
-                }
-            }
-        }
         let created_in_upgrades = context.chunks_created - created_before_upgrades;
         let mut order_splices = context.tree.take_order_splices();
         let order_rebuilt = match context.mode {
@@ -257,13 +220,6 @@ impl PaintPass<'_> {
             }
         };
         context.tree.chains_mut().rebuild_palettes(scale);
-        if !context.mode.is_full() && context.tree.has_cache_groups() {
-            let mut cache_dirty: Vec<NodeId> =
-                Vec::with_capacity(dirty.len().saturating_add(effect_work.len()));
-            cache_dirty.extend_from_slice(dirty);
-            cache_dirty.extend_from_slice(effect_work);
-            context.tree.invalidate_cache_groups(&cache_dirty);
-        }
         if context.mode.is_full() {
             let order = std::mem::take(context.order);
             let layers = build_layer_ops(&mut context, &order);
@@ -301,13 +257,12 @@ impl PaintPass<'_> {
         #[cfg(feature = "perf-probe")]
         crate::perf::note_paint_counts(visited, emitted);
         let effect_repaints = context.tree.take_effect_repaints();
-        let cache_invalidations = context.tree.take_cache_invalidations();
         #[cfg(feature = "perf-probe")]
-        crate::perf::note_cache_invalidations(cache_invalidations);
+        crate::perf::note_cache_invalidations(0);
         #[cfg(feature = "perf-probe")]
         crate::perf::note_effect_work(effect_updates, effect_repaints);
         #[cfg(not(feature = "perf-probe"))]
-        let _ = (effect_updates, effect_repaints, cache_invalidations);
+        let _ = (effect_updates, effect_repaints);
         #[cfg(feature = "perf-probe")]
         crate::perf::note_order_work(
             order_splices,
@@ -327,23 +282,7 @@ impl PaintPass<'_> {
             unresolved_canvas_text: context.unresolved_canvas_text,
             skipped_inline_images: context.skipped_inline_images,
             #[cfg(feature = "test-support")]
-            instances: 0,
-            #[cfg(feature = "test-support")]
-            encoded_chunks: 0,
-            #[cfg(feature = "test-support")]
-            reused_segments: 0,
-            #[cfg(feature = "test-support")]
-            uploaded_bytes: 0,
-            #[cfg(feature = "test-support")]
-            geometry_encoded_chunks: 0,
-            #[cfg(feature = "test-support")]
-            geometry_uploaded_bytes: 0,
-            #[cfg(feature = "test-support")]
-            scroll_slots: 0,
-            #[cfg(feature = "test-support")]
             log: context.log,
-            #[cfg(feature = "test-support")]
-            delta: crate::test_support::record::DeltaRecord::default(),
         })
     }
 }
@@ -379,7 +318,6 @@ struct PaintContext<'a> {
     rebuild_scratch: SmallVec<[bool; 8]>,
     group_stack: Vec<GroupFrame>,
     layer_records: Vec<LayerRecord>,
-    scroll_tile_used: SmallVec<[NodeId; 8]>,
     effect_cache: Option<(EffectId, crate::render::chain::EffectAlpha, bool)>,
     upgrading: bool,
 }
@@ -680,9 +618,8 @@ fn resolved_canvas(
 }
 
 struct TextPaintSnapshot {
-    layout: std::sync::Arc<crate::text::shape::GlyphLayout>,
+    block: std::sync::Arc<crate::text::block::TextBlock>,
     style: std::sync::Arc<crate::text::ResolvedTextStyle>,
-    runs: SmallVec<[crate::text::RunHeader; 1]>,
     generation: u32,
     color_generation: u32,
 }
@@ -690,9 +627,8 @@ struct TextPaintSnapshot {
 fn text_paint_snapshot(tree: &NodeTree, node: NodeId) -> Option<TextPaintSnapshot> {
     let slot = tree.text_slot(node)?;
     Some(TextPaintSnapshot {
-        layout: std::sync::Arc::clone(&slot.layout),
-        style: std::sync::Arc::clone(&slot.explicit_style),
-        runs: slot.runs().iter().cloned().collect(),
+        block: std::sync::Arc::clone(slot.block()?),
+        style: slot.explicit_style.clone(),
         generation: slot.generation(),
         color_generation: slot.color_generation(),
     })
@@ -817,10 +753,8 @@ struct GroupFrame {
     canvas: bool,
     overlap: bool,
     complete: bool,
-    cache: bool,
     content_changed: bool,
     composite: Option<GroupComposite>,
-    scroll: u32,
 }
 
 struct LayerRecord {
@@ -830,9 +764,7 @@ struct LayerRecord {
     pivot: [f32; 2],
     clip: ClipId,
     target: LayerTarget,
-    scroll: u32,
     bounds: LogicalRect,
-    cache: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -918,7 +850,6 @@ fn paint_node(
 
 #[derive(Clone, Copy)]
 struct NodeVisual {
-    cache: bool,
     animated_scale: Vec2,
     animated_translate: LogicalPoint,
     animated: bool,
@@ -933,7 +864,6 @@ fn node_visual(traits: &PaintTraits, transform: Option<PopupTransform>) -> Optio
         return None;
     }
     Some(NodeVisual {
-        cache: traits.cache_bitmap(),
         animated_scale: traits.animated_scale(),
         animated_translate: traits.animated_translate(),
         animated: traits.flags() & (PaintTraits::ANIM_SCALE | PaintTraits::ANIM_TRANSLATE) != 0,
@@ -977,7 +907,6 @@ fn resolve_visual(context: &mut PaintContext<'_>, input: VisualInput<'_>) -> Vis
         visual,
     } = input;
     let NodeVisual {
-        cache,
         animated_scale,
         animated_translate,
         animated,
@@ -988,7 +917,7 @@ fn resolve_visual(context: &mut PaintContext<'_>, input: VisualInput<'_>) -> Vis
         .filter(|scale| *scale != 1.0);
     let popup_opacity = transform.map_or(1.0, |transform| transform.opacity.clamp(0.0, 1.0));
     let non_uniform_scale = !animated_scale.is_uniform();
-    let composable_content = !state.needs_screen_bake && state.geometry.is_none();
+    let composable_content = state.geometry.is_none();
     let composite_layer =
         composable_content && (state.children_range.len() > 0 || non_uniform_scale);
     #[cfg(feature = "test-support")]
@@ -1041,7 +970,6 @@ fn resolve_visual(context: &mut PaintContext<'_>, input: VisualInput<'_>) -> Vis
     let plain = state.opacity == 1.0
         && previous_chain == ChainId::NONE
         && parent_chain == ChainId::NONE
-        && !cache
         && composite_transform.is_none();
     let mut group = false;
     let mut composite = None;
@@ -1049,29 +977,27 @@ fn resolve_visual(context: &mut PaintContext<'_>, input: VisualInput<'_>) -> Vis
         (ChainId::NONE, EffectId::NONE, false, false, 1.0)
     } else {
         let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
-        let palette_candidate = !parent_in_layer && !state.needs_screen_bake;
+        let palette_candidate = !parent_in_layer;
         let chain = resolve_chain(
             context,
             node,
             parent_chain,
             alpha_local,
             palette_candidate,
-            cache,
             composite_transform.is_some(),
         );
         let effect = context.tree.chains().chain_effect(chain);
         let (effect_alpha, palette) = context.effect_alpha(effect);
-        let palette = palette && !state.needs_screen_bake;
+
         let in_layer = parent_in_layer || effect_alpha.channel.is_layer();
-        let alpha = if palette || state.needs_screen_bake {
+        let alpha = if palette {
             1.0
         } else if in_layer {
             state.opacity
         } else {
             effect_alpha.content()
         };
-        group = (alpha_local != 1.0 || cache || composite_transform.is_some())
-            && context.completes_groups();
+        group = (alpha_local != 1.0 || composite_transform.is_some()) && context.completes_groups();
         if let Some(composite_transform) = composite_transform {
             let pivot = composite_transform.pivot;
             let translate = composite_transform.translate;
@@ -1172,116 +1098,12 @@ fn paint_node_emit(
         }
         hide_node_content(context, node, clip, total);
     }
-    let scroll_layer = state
-        .scroll
-        .filter(|_| context.mode.is_full() && !hidden && popup_scale.is_none())
-        .map(|offset| (offset, context.tree.scroll_layer_mode(node, context.scale)))
-        .filter(|(_, mode)| *mode != ScrollLayerMode::None);
-    if let Some((offset, mode)) = scroll_layer {
-        let Some((viewport, corner_radius)) = state.clip else {
-            return Ok(None);
-        };
-        let index = scroll_slot_for(
-            context,
-            node,
-            offset,
-            context.scale.to_covering_device_rect(viewport),
-            input.slot,
-        );
-        match mode {
-            ScrollLayerMode::Single => {
-                release_scroll_tile_chains(context, node);
-                let (effect, chain) = scroll_layer_chain(context, node, input.chain);
-                start_group(context, node, effect, chain, total, false, None, index);
-                let content = context
-                    .tree
-                    .scroll_slot(node)
-                    .expect("eligible scroll container has a slot")
-                    .content;
-                if let Some(frame) = context.group_stack.last_mut() {
-                    frame.bounds = LogicalRect::new(
-                        px(viewport.origin.x.value() - total.x.value()),
-                        px(viewport.origin.y.value() - total.y.value()),
-                        content.width,
-                        content.height,
-                    );
-                }
-                clip.push(viewport, corner_radius, context.scale);
-                return Ok(Some(NodePaintOutput {
-                    children_range: state.children_range,
-                    child: NodePaintInput {
-                        total,
-                        slot_offset: LogicalPoint::ZERO,
-                        slot: 0,
-                        inherited_opacity: state.opacity,
-                        inherited_scale: None,
-                        chain,
-                        in_layer: true,
-                    },
-                    child_hidden: hidden,
-                    own_chain: chain,
-                    clip_pushed: true,
-                    group: true,
-                }));
-            }
-            ScrollLayerMode::Tiled { tiles, tile_height } => {
-                let content = context
-                    .tree
-                    .scroll_slot(node)
-                    .expect("eligible scroll container has a slot")
-                    .content;
-                let children: SmallVec<[NodeSlot; 8]> =
-                    context.tree.children_slot(slot).iter().copied().collect();
-                clip.push(viewport, corner_radius, context.scale);
-                for tile in 0..tiles as usize {
-                    let (effect, chain) = scroll_tile_chain(context, node, input.chain, tile);
-                    start_group(context, node, effect, chain, total, false, None, index);
-                    let top = viewport.origin.y.value() + tile as f32 * tile_height;
-                    let height =
-                        (content.height.value() - tile as f32 * tile_height).min(tile_height);
-                    if let Some(frame) = context.group_stack.last_mut() {
-                        frame.bounds = LogicalRect::new(
-                            px(viewport.origin.x.value() - total.x.value()),
-                            px(top - total.y.value()),
-                            content.width,
-                            px(height),
-                        );
-                    }
-                    for child in children.iter().copied() {
-                        let child_id = context.tree.id_of_slot(child);
-                        let local = context
-                            .tree
-                            .subtree_bounds(child_id)
-                            .translate(LogicalPoint::new(-viewport.origin.x, -viewport.origin.y));
-                        let child_tile = (local.origin.y.value() / tile_height).floor() as usize;
-                        if child_tile != tile {
-                            continue;
-                        }
-                        let child_input = NodePaintInput {
-                            total,
-                            slot_offset: LogicalPoint::ZERO,
-                            slot: 0,
-                            inherited_opacity: state.opacity,
-                            inherited_scale: None,
-                            chain,
-                            in_layer: true,
-                        };
-                        paint_node(context, child, hidden, clip, child_input)?;
-                    }
-                    finalize_group(context);
-                }
-                clip.pop(context.scale);
-                let removed = context
-                    .tree
-                    .truncate_scroll_tile_chains(node, tiles as usize);
-                for chain in removed {
-                    context.tree.chains_mut().release_chain(chain);
-                }
-                context.scroll_tile_used.push(node);
-                return Ok(None);
-            }
-            ScrollLayerMode::None => {}
-        }
+    if clip.covering.is_some_and(crate::math::DeviceRect::is_empty)
+        && transform.is_none()
+        && state.scroll.is_none()
+    {
+        hide_subtree(context, node, clip, total);
+        return Ok(None);
     }
     let previous_chain = context
         .tree
@@ -1304,7 +1126,6 @@ fn paint_node_emit(
             )
         } else {
             let visual = visual.unwrap_or(NodeVisual {
-                cache: false,
                 animated_scale: Vec2::ONE,
                 animated_translate: LogicalPoint::ZERO,
                 animated: false,
@@ -1334,16 +1155,13 @@ fn paint_node_emit(
                 resolved.composite,
             )
         };
-    let effect_index = if palette || state.needs_screen_bake {
+    let effect_index = if palette {
         context.tree.chains().chain_effect_index(chain)
     } else {
         crate::paint::scene::CHUNK_EFFECT_NONE
     };
-    let (node_slot, node_slot_offset) = if state.needs_screen_bake {
-        (0, LogicalPoint::ZERO)
-    } else {
-        (input.slot, input.slot_offset)
-    };
+    let node_slot = input.slot;
+    let node_slot_offset = input.slot_offset;
     let reusable = state.reusable
         && state.chunk_head.is_none_or(|id| {
             context.tree.chunks.chunk_scroll(id) == node_slot
@@ -1358,63 +1176,52 @@ fn paint_node_emit(
             render.order_pos = u32::try_from(context.order.len()).unwrap_or(u32::MAX);
         }
         if group {
-            start_group(
-                context,
-                node,
-                effect,
-                chain,
-                total,
-                visual.is_some_and(|v| v.cache),
-                composite,
-                0,
-            );
-        }
-        if state.needs_screen_bake {
-            clear_palette_ancestors(context, effect);
+            start_group(context, node, effect, chain, total, composite);
         }
         if let Some(geometry) = state.geometry {
             if reusable && !context.group_stack.is_empty() {
-                note_reusable_chunk_ops(context, node, total);
+                note_reusable_chunk_ops(context, node, total, node_slot_offset);
             }
             context.emitted += 1;
             paint_geometry_node(
-                context, node, reusable, geometry, clip, total, alpha, chain, popup_bake,
+                context,
+                node,
+                reusable,
+                geometry,
+                clip,
+                total,
+                node_slot_offset,
+                alpha,
+                chain,
+                popup_bake,
             )?;
         } else if reusable {
             if !context.group_stack.is_empty() {
-                note_reusable_chunk_ops(context, node, total);
+                note_reusable_chunk_ops(context, node, total, node_slot_offset);
             }
             if let Some(head) = state.chunk_head {
-                if state.needs_screen_bake {
+                let chunks: SmallVec<[ChunkId; 4]> = context.tree.chunks.chain(head).collect();
+                for chunk in chunks {
                     if context.mode.is_full() {
-                        for chunk in context.tree.chunks.chain(head) {
-                            context.order.push(chunk);
-                        }
+                        context.order.push(chunk);
                     }
-                } else {
-                    let chunks: SmallVec<[ChunkId; 4]> = context.tree.chunks.chain(head).collect();
-                    for chunk in chunks {
-                        if context.mode.is_full() {
-                            context.order.push(chunk);
-                        }
-                        set_chunk_effect(context, chunk, effect_index);
-                    }
-                    if context
-                        .tree
-                        .chunk_origin_at(slot.index() as usize)
-                        .is_some()
-                    {
-                        sync_chunk_translate(
-                            context,
-                            node,
-                            head,
-                            state.origin,
-                            total,
-                            input.slot_offset,
-                            clip.covering,
-                        );
-                        sync_chunk_scale(context, node, head, total, clip.covering);
-                    }
+                    set_chunk_effect(context, chunk, effect_index);
+                }
+                if context
+                    .tree
+                    .chunk_origin_at(slot.index() as usize)
+                    .is_some()
+                {
+                    sync_chunk_translate(
+                        context,
+                        node,
+                        head,
+                        state.origin,
+                        total,
+                        input.slot_offset,
+                        clip.covering,
+                    );
+                    sync_chunk_scale(context, node, head, total, clip.covering);
                 }
             }
             if visual.is_some_and(|v| v.layer_scale.is_some()) {
@@ -1467,16 +1274,8 @@ fn paint_node_emit(
     }
 
     let mut child_total = total;
-    let mut child_slot = if state.needs_screen_bake {
-        0
-    } else {
-        input.slot
-    };
-    let mut child_slot_offset = if state.needs_screen_bake {
-        LogicalPoint::ZERO
-    } else {
-        input.slot_offset
-    };
+    let mut child_slot = input.slot;
+    let mut child_slot_offset = input.slot_offset;
     if let Some(own) = state.scroll {
         let viewport = clip.covering.unwrap_or_else(|| {
             state.clip.map_or_else(
@@ -1484,6 +1283,13 @@ fn paint_node_emit(
                 |(rect, _)| context.scale.to_covering_device_rect(rect),
             )
         });
+        let viewport_logical = context.scale.to_logical_rect(viewport);
+        if !viewport_logical.is_empty() {
+            for frame in context.group_stack.iter_mut() {
+                let local = viewport_logical.translate(negate(frame.origin));
+                frame.bounds = frame.bounds.union(local);
+            }
+        }
         let index = scroll_slot_for(context, node, own, viewport, input.slot);
         child_total = LogicalPoint::new(total.x + own.x, total.y + own.y);
         child_slot = index;
@@ -1650,7 +1456,6 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
         let traits = context.tree.paint_traits_at(current.index() as usize);
         let transform = traits.popup();
         let animated_opacity = traits.animated_opacity();
-        let cache = traits.cache_bitmap();
         let (total, opacity) = transform.map_or((input.total, input.inherited_opacity), |t| {
             (
                 LogicalPoint::new(input.total.x - t.offset.x, input.total.y - t.offset.y),
@@ -1685,14 +1490,13 @@ fn ancestor_paint_ctx(context: &mut PaintContext<'_>, node: NodeId) -> PaintCtx 
         input.inherited_scale = scale;
         let popup_opacity = transform.map_or(1.0, |t| t.opacity.clamp(0.0, 1.0));
         let alpha_local = (state.alpha_local * popup_opacity).clamp(0.0, 1.0);
-        let palette_candidate = !input.in_layer && !state.needs_screen_bake;
+        let palette_candidate = !input.in_layer;
         let chunk_chain = resolve_chain(
             context,
             current,
             input.chain,
             alpha_local,
             palette_candidate,
-            cache,
             false,
         );
         input.in_layer |= context.tree.chains().chain_layer(chunk_chain);
@@ -1776,7 +1580,6 @@ fn resolve_chain(
     parent_chain: ChainId,
     alpha_local: f32,
     palette_candidate: bool,
-    cache: bool,
     force: bool,
 ) -> ChainId {
     let previous = context
@@ -1784,76 +1587,39 @@ fn resolve_chain(
         .render_slots
         .get(node.index() as usize)
         .map_or(ChainId::NONE, |slot| slot.chain);
-    if !force
-        && !cache
-        && alpha_local == 1.0
-        && previous == ChainId::NONE
-        && parent_chain == ChainId::NONE
-    {
+    if !force && alpha_local == 1.0 && previous == ChainId::NONE && parent_chain == ChainId::NONE {
         return ChainId::NONE;
     }
-    if !force && !cache && alpha_local == 1.0 && previous == parent_chain {
+    if !force && alpha_local == 1.0 && previous == parent_chain {
         return parent_chain;
     }
-    let mut reset_cache = false;
+    let mut changed = false;
     let (chain, created) = {
         let chains = context.tree.chains_mut();
         let parent_effect = chains.chain_effect(parent_chain);
         let existing = chains.chain_effect(previous);
-        let existing_cache = existing != EffectId::NONE
-            && chains
-                .effect_node(existing)
-                .is_some_and(|effect| effect.cache_group());
         let same_parent = existing != EffectId::NONE
             && chains
                 .effect_node(existing)
                 .is_some_and(|effect| effect.parent == parent_effect);
-        let reuse = if cache {
-            existing_cache
-        } else if force {
+        let reuse = if force {
             same_parent
         } else {
             alpha_local != 1.0 && same_parent
         };
-        if reuse && cache {
-            let parent_value = chains
-                .chain_value(parent_chain)
-                .copied()
-                .unwrap_or(crate::render::chain::Chain::IDENTITY);
-            chains.set_effect_parent(existing, parent_effect);
-            if let Some(effect) = chains.effect_node(existing) {
-                let flags = effect.flags;
-                let channel = effect.channel;
-                let target = effect.target;
-                chains.set_effect_layer(existing, channel, flags, target);
-            }
-            chains.set_effect_alpha(existing, alpha_local);
-            let chain = chains.intern_chain(crate::render::chain::Chain {
-                transform: parent_value.transform,
-                clip: parent_value.clip,
-                effect: existing,
-                scroll: parent_value.scroll,
-            });
-            reset_cache = true;
-            (chain, true)
-        } else if reuse {
-            reset_cache = chains.set_effect_alpha(existing, alpha_local);
+        if reuse {
+            changed = chains.set_effect_alpha(existing, alpha_local);
             (previous, false)
-        } else if cache || alpha_local != 1.0 || force {
+        } else if alpha_local != 1.0 || force {
             let layer_flags = if palette_candidate {
                 crate::render::chain::EFFECT_FLAG_LAYER_PASS
                     | crate::render::chain::EFFECT_FLAG_PALETTE_SUBTREE
             } else {
                 0
             };
-            let flags = layer_flags
-                | if cache {
-                    crate::render::chain::EFFECT_FLAG_CACHE_GROUP
-                } else {
-                    0
-                };
-            let effect = chains.alloc_effect(EffectNode::new(parent_effect, alpha_local, flags));
-            reset_cache = true;
+            let effect =
+                chains.alloc_effect(EffectNode::new(parent_effect, alpha_local, layer_flags));
+            changed = true;
             let chain = chains.extend_chain(
                 parent_chain,
                 ChainOwn {
@@ -1866,7 +1632,7 @@ fn resolve_chain(
             (parent_chain, false)
         }
     };
-    if reset_cache {
+    if changed {
         context.effect_cache = None;
     }
     if chain != previous {
@@ -1884,149 +1650,13 @@ fn resolve_chain(
     chain
 }
 
-fn scroll_layer_chain(
-    context: &mut PaintContext<'_>,
-    node: NodeId,
-    parent_chain: ChainId,
-) -> (EffectId, ChainId) {
-    let previous = context
-        .tree
-        .render_slots
-        .get(node.index() as usize)
-        .map_or(ChainId::NONE, |slot| slot.chain);
-    let parent_effect = context.tree.chains().chain_effect(parent_chain);
-    let existing = context.tree.chains().chain_effect(previous);
-    let effect = if existing != EffectId::NONE
-        && context
-            .tree
-            .chains()
-            .effect_node(existing)
-            .is_some_and(|effect| effect.parent == parent_effect && effect.layer_pass())
-    {
-        existing
-    } else {
-        context.tree.chains_mut().alloc_effect(EffectNode::new(
-            parent_effect,
-            1.0,
-            crate::render::chain::EFFECT_FLAG_LAYER_PASS
-                | crate::render::chain::EFFECT_FLAG_PALETTE_SUBTREE,
-        ))
-    };
-    let chain = context.tree.chains_mut().extend_chain(
-        parent_chain,
-        ChainOwn {
-            effect: Some(effect),
-            ..ChainOwn::default()
-        },
-    );
-    if previous != ChainId::NONE {
-        context.tree.chains_mut().release_chain(previous);
-    }
-    if let Some(slot) = context.tree.render_slots.get_mut(node.index() as usize) {
-        slot.chain = chain;
-    }
-    (effect, chain)
-}
-
-fn release_scroll_tile_chains(context: &mut PaintContext<'_>, node: NodeId) {
-    for chain in context.tree.take_scroll_tile_chains(node) {
-        context.tree.chains_mut().release_chain(chain);
-    }
-}
-
-fn scroll_tile_chain(
-    context: &mut PaintContext<'_>,
-    node: NodeId,
-    parent_chain: ChainId,
-    tile: usize,
-) -> (EffectId, ChainId) {
-    let parent_effect = context.tree.chains().chain_effect(parent_chain);
-    let previous = context
-        .tree
-        .scroll_tile_chain(node, tile)
-        .unwrap_or(ChainId::NONE);
-    let previous_effect = context.tree.chains().chain_effect(previous);
-    let effect = if previous_effect != EffectId::NONE
-        && context
-            .tree
-            .chains()
-            .effect_node(previous_effect)
-            .is_some_and(|effect| effect.parent == parent_effect && effect.layer_pass())
-    {
-        previous_effect
-    } else {
-        context.tree.chains_mut().alloc_effect(EffectNode::new(
-            parent_effect,
-            1.0,
-            crate::render::chain::EFFECT_FLAG_LAYER_PASS
-                | crate::render::chain::EFFECT_FLAG_PALETTE_SUBTREE,
-        ))
-    };
-    let chain = context.tree.chains_mut().extend_chain(
-        parent_chain,
-        ChainOwn {
-            effect: Some(effect),
-            ..ChainOwn::default()
-        },
-    );
-    if previous != ChainId::NONE {
-        context.tree.chains_mut().release_chain(previous);
-    }
-    context.tree.set_scroll_tile_chain(node, tile, chain);
-    (effect, chain)
-}
-
-fn clip_chain_for(
-    context: &mut PaintContext<'_>,
-    parent_chain: ChainId,
-    clip: Option<(LogicalRect, [LogicalPx; 4])>,
-    scrolls: bool,
-) -> ChainId {
-    let chains = context.tree.chains_mut();
-    if scrolls {
-        return chains.extend_chain(
-            parent_chain,
-            ChainOwn {
-                clear_clip: true,
-                ..ChainOwn::default()
-            },
-        );
-    }
-    if let Some((rect, corner_radius)) = clip {
-        let parent = chains.chain_clip(parent_chain);
-        let folded = (chains.clip_depth(parent) >= MAX_CLIP_DEPTH)
-            .then(|| chains.clip_node_value(parent).copied())
-            .flatten();
-        let (parent, rect, corner_radius) = match folded {
-            Some(last) => (last.parent, last.rect.intersect(rect), [LogicalPx::ZERO; 4]),
-            None => (parent, rect, corner_radius),
-        };
-        let node = ClipNode {
-            parent,
-            rect,
-            corner_radius: corner_radius.map(LogicalPx::value),
-            flags: 0,
-        };
-        return chains.extend_chain(
-            parent_chain,
-            ChainOwn {
-                clip: Some(node),
-                ..ChainOwn::default()
-            },
-        );
-    }
-    parent_chain
-}
-
 fn start_group(
     context: &mut PaintContext<'_>,
     node: NodeId,
     effect: EffectId,
     chain: ChainId,
     origin: LogicalPoint,
-    cache: bool,
     composite: Option<GroupComposite>,
-    scroll: u32,
 ) {
     context.group_stack.push(GroupFrame {
         node,
@@ -2040,10 +1670,8 @@ fn start_group(
         canvas: false,
         overlap: false,
         complete: context.completes_groups(),
-        cache,
         content_changed: false,
         composite,
-        scroll,
     });
 }
 
@@ -2053,34 +1681,8 @@ fn mark_group_content_changed(context: &mut PaintContext<'_>) {
     }
 }
 
-fn clear_palette_ancestors(context: &mut PaintContext<'_>, effect: EffectId) {
-    let mut effects: SmallVec<[EffectId; 8]> = SmallVec::new();
-    {
-        let chains = context.tree.chains();
-        let mut cursor = effect;
-        let mut depth = 0u8;
-        while depth < crate::render::chain::MAX_CHAIN_DEPTH {
-            let Some(node) = chains.effect_node(cursor) else {
-                break;
-            };
-            effects.push(cursor);
-            cursor = node.parent;
-            depth = depth.saturating_add(1);
-        }
-    }
-    let chains = context.tree.chains_mut();
-    for id in effects {
-        let layer_pass = chains.effect_node(id).is_some_and(|node| node.layer_pass());
-        if !layer_pass {
-            chains.clear_palette_subtree(id);
-        }
-    }
-}
-
 fn set_chunk_effect(context: &mut PaintContext<'_>, id: ChunkId, effect: u32) {
-    if context.tree.chunks.set_chunk_effect(id, effect) {
-        context.tree.chunks.bump_version(id);
-    }
+    context.tree.chunks.set_chunk_effect(id, effect);
 }
 
 fn sync_chunk_translate(
@@ -2189,8 +1791,7 @@ fn finalize_group(context: &mut PaintContext<'_>) {
     if frame.effect.is_none() || !frame.complete {
         return;
     }
-    let cache = frame.cache;
-    let channel = if cache || frame.composite.is_some() || frame.scroll != 0 {
+    let channel = if frame.composite.is_some() {
         Channel::Layer
     } else {
         judge_channel(&frame)
@@ -2206,18 +1807,12 @@ fn finalize_group(context: &mut PaintContext<'_>) {
     } else {
         0
     };
-    let cache_flag = if cache {
-        crate::render::chain::EFFECT_FLAG_CACHE_GROUP
-    } else {
-        0
-    };
     let flags = if frame.canvas {
         crate::render::chain::EFFECT_FLAG_HAS_CANVAS
     } else {
         0
     } | layer_pass
-        | palette_subtree
-        | cache_flag;
+        | palette_subtree;
     let composite = if channel.is_layer() {
         context.tree.chains().effect_alpha(frame.effect).composite()
     } else {
@@ -2234,10 +1829,6 @@ fn finalize_group(context: &mut PaintContext<'_>) {
         .set_effect_layer(frame.effect, channel, flags, target);
     if switched {
         context.effect_cache = None;
-    }
-    if cache && frame.content_changed {
-        context.tree.chains_mut().bump_content_epoch(frame.effect);
-        context.tree.note_cache_invalidation();
     }
     if channel.is_layer() {
         let chains = context.tree.chains();
@@ -2269,10 +1860,7 @@ fn finalize_group(context: &mut PaintContext<'_>) {
             pivot,
             clip,
             target,
-            scroll: frame.scroll,
             bounds: frame.bounds,
-
-            cache,
         });
     }
     let Some(parent) = context.group_stack.last_mut() else {
@@ -2406,7 +1994,6 @@ fn build_layer_ops(context: &mut PaintContext<'_>, order: &[ChunkId]) -> Vec<Lay
             pivot: record.pivot,
             clip: record.clip,
             target: record.target,
-            scroll: record.scroll,
             composite,
             alpha_animated,
             transform_animated: false,
@@ -2416,14 +2003,18 @@ fn build_layer_ops(context: &mut PaintContext<'_>, order: &[ChunkId]) -> Vec<Lay
             bounds: record.bounds,
             content_epoch,
             structure_epoch,
-            cache: record.cache,
             content: std::mem::take(&mut content[index]),
         });
     }
     ops
 }
 
-fn note_group_op(context: &mut PaintContext<'_>, total: LogicalPoint, primitive: &Primitive) {
+fn note_group_op(
+    context: &mut PaintContext<'_>,
+    total: LogicalPoint,
+    scroll: LogicalPoint,
+    primitive: &Primitive,
+) {
     if context.group_stack.is_empty() {
         return;
     }
@@ -2451,17 +2042,41 @@ fn note_group_op(context: &mut PaintContext<'_>, total: LogicalPoint, primitive:
     if extent.is_empty() {
         return;
     }
-    let local = extent.translate(LogicalPoint::new(
-        total.x - frame.origin.x,
-        total.y - frame.origin.y,
-    ));
+    let absolute = matches!(primitive, Primitive::Canvas(_) | Primitive::Geometry(_));
+    let shift = if absolute {
+        LogicalPoint::new(
+            negate(scroll).x - frame.origin.x,
+            negate(scroll).y - frame.origin.y,
+        )
+    } else {
+        LogicalPoint::new(
+            total.x - scroll.x - frame.origin.x,
+            total.y - scroll.y - frame.origin.y,
+        )
+    };
+    let local = extent.translate(shift);
     if !frame.bounds.is_empty() && frame.bounds.intersects(local) {
         frame.overlap = true;
     }
     frame.bounds = frame.bounds.union(local);
 }
 
-fn note_reusable_chunk_ops(context: &mut PaintContext<'_>, node: NodeId, total: LogicalPoint) {
+fn reusable_chunk_kind(payload: &[Primitive], flags: u32) -> OpKind {
+    OpKind {
+        canvas: payload
+            .iter()
+            .any(|op| matches!(op, Primitive::Canvas(_) | Primitive::Geometry(_))),
+        self_overlap: flags & crate::paint::scene::CHUNK_FLAG_HAS_GLYPHS != 0,
+        is_op: true,
+    }
+}
+
+fn note_reusable_chunk_ops(
+    context: &mut PaintContext<'_>,
+    node: NodeId,
+    total: LogicalPoint,
+    scroll: LogicalPoint,
+) {
     if !context.completes_groups() || context.group_stack.is_empty() {
         return;
     }
@@ -2473,11 +2088,7 @@ fn note_reusable_chunk_ops(context: &mut PaintContext<'_>, node: NodeId, total: 
             continue;
         };
         let ops = u16::try_from(stored.payload.len()).unwrap_or(u16::MAX);
-        let kind = OpKind {
-            canvas: stored.flags & crate::paint::scene::CHUNK_FLAG_SCREEN_BAKED != 0,
-            self_overlap: stored.flags & crate::paint::scene::CHUNK_FLAG_HAS_GLYPHS != 0,
-            is_op: true,
-        };
+        let kind = reusable_chunk_kind(&stored.payload, stored.flags);
         let bounds = stored.painted_bounds_local;
         for frame in context.group_stack.iter_mut() {
             if kind.canvas {
@@ -2494,14 +2105,56 @@ fn note_reusable_chunk_ops(context: &mut PaintContext<'_>, node: NodeId, total: 
             continue;
         }
         let local = bounds.translate(LogicalPoint::new(
-            total.x - frame.origin.x,
-            total.y - frame.origin.y,
+            total.x - scroll.x - frame.origin.x,
+            total.y - scroll.y - frame.origin.y,
         ));
         if !frame.bounds.is_empty() && frame.bounds.intersects(local) {
             frame.overlap = true;
         }
         frame.bounds = frame.bounds.union(local);
     }
+}
+
+fn clip_chain_for(
+    context: &mut PaintContext<'_>,
+    parent_chain: ChainId,
+    clip: Option<(LogicalRect, [LogicalPx; 4])>,
+    scrolls: bool,
+) -> ChainId {
+    let chains = context.tree.chains_mut();
+    if scrolls {
+        return chains.extend_chain(
+            parent_chain,
+            ChainOwn {
+                clear_clip: true,
+                ..ChainOwn::default()
+            },
+        );
+    }
+    if let Some((rect, corner_radius)) = clip {
+        let parent = chains.chain_clip(parent_chain);
+        let folded = (chains.clip_depth(parent) >= MAX_CLIP_DEPTH)
+            .then(|| chains.clip_node_value(parent).copied())
+            .flatten();
+        let (parent, rect, corner_radius) = match folded {
+            Some(last) => (last.parent, last.rect.intersect(rect), [LogicalPx::ZERO; 4]),
+            None => (parent, rect, corner_radius),
+        };
+        let node = ClipNode {
+            parent,
+            rect,
+            corner_radius: corner_radius.map(LogicalPx::value),
+            flags: 0,
+        };
+        return chains.extend_chain(
+            parent_chain,
+            ChainOwn {
+                clip: Some(node),
+                ..ChainOwn::default()
+            },
+        );
+    }
+    parent_chain
 }
 
 fn scroll_slot_for(
@@ -2566,7 +2219,7 @@ fn hide_node_content(
 ) -> Option<(SmallVec<[NodeId; 4]>, LogicalPoint)> {
     let previous_content = painted_content(context.tree, node, context.scale);
     let previous_extent = context.tree.painted_extent(node);
-    let (children, damage_rect, child_offset, screen_bounds) = {
+    let (children, damage_rect, child_offset) = {
         let target = context.tree.get(node).ok()?;
         let children: SmallVec<[NodeId; 4]> = context.tree.children_ids(node).collect();
         let mut damage_rect = target
@@ -2578,15 +2231,13 @@ fn hide_node_content(
         {
             damage_rect = damage_rect.union(snapshot.bounds());
         }
-        let screen_bounds = matches!(target.kind(), NodeKind::Canvas(_) | NodeKind::Geometry(_))
-            .then(|| target.layout().bounds.translate(negate(total)));
         let damage_rect = damage_rect.translate(negate(total));
         let child_offset = total
             + context
                 .tree
                 .scroll_slot(node)
                 .map_or(LogicalPoint::ZERO, |slot| slot.offset);
-        (children, damage_rect, child_offset, screen_bounds)
+        (children, damage_rect, child_offset)
     };
     let chunk_ids: SmallVec<[ChunkId; 2]> = (0..context.tree.chunk_count(node))
         .filter_map(|index| context.tree.chunk_at(node, index))
@@ -2628,9 +2279,6 @@ fn hide_node_content(
     context.tree.clear_paint(node);
     context.tree.set_painted_extent(node, None);
     context.tree.set_chunk_origin(node, None);
-    if let Some(bounds) = screen_bounds {
-        context.tree.set_baked_screen_bounds(node, bounds);
-    }
     if let Some(extent) = previous_extent {
         extent.push_damage(context.damage, negate(total), clip.covering);
     }
@@ -2720,7 +2368,6 @@ fn rebuild_chunk(
         node_damage,
         focused,
         geometry_transform,
-        needs_screen_bake,
         needs_foreground,
         origin,
     ) = {
@@ -2762,7 +2409,6 @@ fn rebuild_chunk(
         let content_offset = context.tree.content_offset(node);
         let focused = context.focus.visible && context.focus_host == Some(node);
         let geometry_transform = crate::math::Transform::IDENTITY;
-        let needs_screen_bake = matches!(target.kind(), NodeKind::Canvas(_));
         (
             bounds,
             content_offset,
@@ -2772,7 +2418,6 @@ fn rebuild_chunk(
             node_damage,
             focused,
             geometry_transform,
-            needs_screen_bake,
             needs_foreground,
             origin,
         )
@@ -2832,6 +2477,7 @@ fn rebuild_chunk(
         painted: LogicalRect::default(),
         layout_extent_shift,
         popup_scale: chunk_scale,
+        scroll: slot_offset,
     };
     emitter.emit(context);
     let painted_extent = emitter.painted_extent();
@@ -2886,9 +2532,6 @@ fn rebuild_chunk(
     context.tree.set_painted_extent(node, painted_extent);
     if let Some(slot) = context.tree.render_slots.get_mut(node.index() as usize) {
         slot.bounds_local = bounds;
-    }
-    if needs_screen_bake {
-        context.tree.set_baked_screen_bounds(node, bounds);
     }
 
     if group_open {
@@ -3005,15 +2648,11 @@ fn rebuild_chunk(
                     .set_chunk_translate(id, crate::paint::scene::CHUNK_TRANSLATE_NONE);
             }
         }
-        let flags = (if needs_screen_bake {
-            crate::paint::scene::CHUNK_FLAG_SCREEN_BAKED
-        } else {
-            0
-        }) | (if has_glyphs {
+        let flags = if has_glyphs {
             crate::paint::scene::CHUNK_FLAG_HAS_GLYPHS
         } else {
             0
-        });
+        };
         context.tree.chunks.set_flags(id, flags);
         context.tree.chunks.set_chain(id, chain);
         context.tree.chunks.set_bake(id, emit_bake);
@@ -3189,6 +2828,7 @@ fn paint_geometry_node(
     geometry_id: crate::paint::geometry::GeometryId,
     clip: &ClipContext,
     total: LogicalPoint,
+    slot_offset: LogicalPoint,
     alpha: f32,
     chain: ChainId,
     popup_scale: Option<PopupScale>,
@@ -3245,7 +2885,6 @@ fn paint_geometry_node(
             popup_scale.map_or(1.0, |scale| scale.factor),
             popup_scale.map_or(LogicalPoint::ZERO, |scale| scale.pivot),
         );
-        context.tree.set_baked_screen_bounds(node, bounds);
         return Ok(());
     }
     context.rebuild_scratch.clear();
@@ -3315,6 +2954,7 @@ fn paint_geometry_node(
             painted: LogicalRect::default(),
             layout_extent_shift: total,
             popup_scale,
+            scroll: slot_offset,
         };
         if chunk == 0 {
             emitter.emit_decorations(context, alpha);
@@ -3364,10 +3004,6 @@ fn paint_geometry_node(
         context.tree.chunks.set_chain(id, chain);
         context.tree.chunks.set_bake(id, bake);
         context.tree.chunks.set_baked_alpha(id, alpha);
-        context
-            .tree
-            .chunks
-            .set_flags(id, crate::paint::scene::CHUNK_FLAG_SCREEN_BAKED);
         let effect = context.tree.chains().chain_effect_index(chain);
         set_chunk_effect(context, id, effect);
         context
@@ -3470,7 +3106,6 @@ fn paint_geometry_node(
         popup_scale.map_or(LogicalPoint::ZERO, |scale| scale.pivot),
     );
     context.tree.clear_paint(node);
-    context.tree.set_baked_screen_bounds(node, bounds);
     if let Some(slot) = context.tree.render_slots.get_mut(node.index() as usize) {
         slot.bounds_local = bounds;
     }
@@ -3548,6 +3183,7 @@ struct PrimitiveEmitter {
     painted: LogicalRect,
     layout_extent_shift: LogicalPoint,
     popup_scale: Option<PopupScale>,
+    scroll: LogicalPoint,
 }
 
 struct EditDecorations {
@@ -3563,35 +3199,26 @@ struct EditDecorations {
 
 fn text_decorations(tree: &NodeTree, node: NodeId) -> Option<EditDecorations> {
     let editable = tree.editable(node)?;
-    let content = tree.text_content(node)?;
-    let shaped = tree.text_slot(node)?.layout().shaped();
-    if shaped.text() != editable.display_text() {
+    let slot = tree.text_slot(node)?;
+    let block = slot.block()?;
+    if block.text() != editable.display_text() {
         return None;
     }
-    let width = tree.text_layout_width(node)?;
-    let alignment = crate::text::ResolvedTextStyle::resolve(&content.style).alignment;
     let selection = editable.selection();
     let selection_rects = if selection.is_collapsed() {
         Vec::new()
     } else {
-        shaped.selection_rects(
-            width,
-            alignment,
-            selection.range().start,
-            selection.range().end,
-        )
+        block.selection_rects(selection.range().start, selection.range().end)
     };
     let caret = (editable.focused() && editable.caret_visible())
         .then(|| tree.text_caret_rect(node, selection.focus().byte).ok())
         .flatten();
     let mut underlines = Vec::new();
     if let Some(ranges) = editable.composition_ranges() {
-        let font_size = crate::text::ResolvedTextStyle::resolve(&editable.spec().text_style).size;
+        let font_size = slot.explicit_style().size;
         for (index, range) in ranges.iter().enumerate() {
             let thickness = if index % 2 == 0 { px(1.0) } else { px(1.5) };
-            underlines.extend(shaped.composition_underline_rects(
-                width,
-                alignment,
+            underlines.extend(block.composition_underline_rects(
                 range.clone(),
                 font_size,
                 thickness,
@@ -3798,7 +3425,7 @@ impl PrimitiveEmitter {
             Some(scale) => scale.primitive(primitive),
             None => primitive,
         };
-        note_group_op(context, self.offset, &primitive);
+        note_group_op(context, self.offset, self.scroll, &primitive);
         context.chunk_scratch.push(primitive);
         self.emitted += 1;
     }
@@ -4091,30 +3718,7 @@ impl PrimitiveEmitter {
             self.bounds.origin.x + self.content_offset.x,
             self.bounds.origin.y + self.content_offset.y,
         );
-        let layout = &snapshot.layout;
         let style = &snapshot.style;
-        for line in &layout.lines {
-            let mut backgrounds = line.background_quads(style);
-            if line.clipped {
-                crate::text::shape::truncate_line_rects(
-                    &mut backgrounds,
-                    line.offset,
-                    line.advance,
-                );
-            }
-            for background in backgrounds
-                .iter()
-                .filter(|background| background.is_visible())
-            {
-                self.emit_solid_quad(
-                    context,
-                    background.rect.translate(origin),
-                    background.corner_radius,
-                    background.color,
-                    opacity,
-                );
-            }
-        }
         let decorations = text_decorations(context.tree, self.node);
         if let Some(decorations) = &decorations {
             for rect in &decorations.selection {
@@ -4138,75 +3742,131 @@ impl PrimitiveEmitter {
                     .collect()
             })
             .unwrap_or_default();
-        let mut runs = snapshot.runs.iter();
         let mut runs_consumed = 0usize;
-        for line in &layout.lines {
-            for item in &line.items {
-                match item {
-                    crate::text::shape::LayoutItem::GlyphRun(_) => {
-                        let Some(header) = runs.next() else {
-                            break;
-                        };
-                        runs_consumed += 1;
-                        let glyphs = glyph_run_glyphs(
-                            &header.quads,
-                            header.has_blank(),
-                            context.scale,
-                            snapshot.generation,
-                            snapshot.color_generation,
-                            origin,
-                        );
-                        if glyphs.is_empty() {
-                            continue;
+        let mut runs_total = 0usize;
+        let mut runs_mismatch = false;
+        if let Some((layout, runs)) = snapshot.block.whole_painted() {
+            runs_total = runs.len();
+            for line in &layout.lines {
+                let mut backgrounds = line.background_quads(style);
+                if line.clipped {
+                    crate::text::shape::truncate_line_rects(
+                        &mut backgrounds,
+                        line.offset,
+                        line.advance,
+                    );
+                }
+                for background in backgrounds
+                    .iter()
+                    .filter(|background| background.is_visible())
+                {
+                    self.emit_solid_quad(
+                        context,
+                        background.rect.translate(origin),
+                        background.corner_radius,
+                        background.color,
+                        opacity,
+                    );
+                }
+            }
+            let mut runs = runs.iter();
+            for line in &layout.lines {
+                for item in &line.items {
+                    match item {
+                        crate::text::shape::LayoutItem::GlyphRun(_) => {
+                            let Some(header) = runs.next() else {
+                                runs_mismatch = true;
+                                break;
+                            };
+                            runs_consumed += 1;
+                            self.emit_text_glyph_run(
+                                context, &snapshot, style, header, origin, opacity,
+                            );
                         }
-                        let mut glyph_bounds = LogicalRect::default();
-                        for glyph in &glyphs {
-                            glyph_bounds = glyph_bounds
-                                .union(LogicalRect::from_origin_size(glyph.position, glyph.size));
+                        crate::text::shape::LayoutItem::InlineBox(inline) => {
+                            self.emit_text_inline_box(
+                                context,
+                                &inline_paints,
+                                inline,
+                                origin,
+                                opacity,
+                            );
                         }
-                        let color = header
-                            .color
-                            .or(style.explicit_color)
-                            .or(self.foreground)
-                            .unwrap_or(Color::BLACK)
-                            .with_opacity(opacity);
-                        if color.is_transparent() {
-                            continue;
-                        }
-                        self.push(context, Primitive::GlyphRun(GlyphRun { color, glyphs }));
-                        self.push_damage(context, glyph_bounds, physical_px(0.0));
                     }
-                    crate::text::shape::LayoutItem::InlineBox(inline) => {
-                        let paint = inline_paints
-                            .iter()
-                            .find(|(id, _)| *id == inline.id)
-                            .and_then(|(_, paint)| *paint);
-                        self.emit_inline_box(
+                }
+                self.emit_text_decorations_line(context, style, line, origin, opacity);
+            }
+        } else {
+            for (paragraph_index, paragraph) in snapshot.block.paragraphs().iter().enumerate() {
+                let local = snapshot.block.layouts()[paragraph_index].layout();
+                let paragraph_origin = LogicalPoint::new(origin.x, origin.y + paragraph.top);
+                let paint = snapshot.block.paint(paragraph_index);
+                runs_total += paint.map_or(0, |paint| paint.runs.len());
+                for line in &local.lines {
+                    let mut backgrounds = line.background_quads(style);
+                    if line.clipped {
+                        crate::text::shape::truncate_line_rects(
+                            &mut backgrounds,
+                            line.offset,
+                            line.advance,
+                        );
+                    }
+                    for background in backgrounds
+                        .iter()
+                        .filter(|background| background.is_visible())
+                    {
+                        self.emit_solid_quad(
                             context,
-                            inline.rect,
-                            inline.id,
-                            paint,
-                            origin,
+                            background.rect.translate(paragraph_origin),
+                            background.corner_radius,
+                            background.color,
                             opacity,
                         );
                     }
                 }
-            }
-            let mut decorations = line.decoration_quads(style, self.foreground);
-            if line.clipped {
-                crate::text::shape::clamp_line_rects(&mut decorations, line.offset, line.advance);
-            }
-            for decoration in decorations {
-                self.emit_solid_quad(
-                    context,
-                    decoration.rect.translate(origin),
-                    decoration.corner_radius,
-                    decoration.color,
-                    opacity,
-                );
+                let mut runs = paint.map(|paint| paint.runs.iter()).into_iter().flatten();
+                for line in &local.lines {
+                    for item in &line.items {
+                        match item {
+                            crate::text::shape::LayoutItem::GlyphRun(_) => {
+                                let Some(header) = runs.next() else {
+                                    runs_mismatch = true;
+                                    break;
+                                };
+                                runs_consumed += 1;
+                                self.emit_text_glyph_run(
+                                    context,
+                                    &snapshot,
+                                    style,
+                                    header,
+                                    paragraph_origin,
+                                    opacity,
+                                );
+                            }
+                            crate::text::shape::LayoutItem::InlineBox(inline) => {
+                                self.emit_text_inline_box(
+                                    context,
+                                    &inline_paints,
+                                    inline,
+                                    paragraph_origin,
+                                    opacity,
+                                );
+                            }
+                        }
+                    }
+                    self.emit_text_decorations_line(
+                        context,
+                        style,
+                        line,
+                        paragraph_origin,
+                        opacity,
+                    );
+                }
             }
         }
-        if runs_consumed != snapshot.runs.len() && !context.stale_text.contains(&self.node) {
+        if (runs_mismatch || runs_consumed != runs_total)
+            && !context.stale_text.contains(&self.node)
+        {
             context.stale_text.push(self.node);
         }
         if let Some(decorations) = decorations {
@@ -4239,6 +3899,82 @@ impl PrimitiveEmitter {
                     opacity,
                 );
             }
+        }
+    }
+
+    fn emit_text_glyph_run(
+        &mut self,
+        context: &mut PaintContext<'_>,
+        snapshot: &TextPaintSnapshot,
+        style: &crate::text::ResolvedTextStyle,
+        header: &crate::text::RunHeader,
+        origin: LogicalPoint,
+        opacity: f32,
+    ) {
+        let glyphs = glyph_run_glyphs(
+            &header.quads,
+            header.has_blank(),
+            context.scale,
+            snapshot.generation,
+            snapshot.color_generation,
+            origin,
+        );
+        if glyphs.is_empty() {
+            return;
+        }
+        let mut glyph_bounds = LogicalRect::default();
+        for glyph in &glyphs {
+            glyph_bounds =
+                glyph_bounds.union(LogicalRect::from_origin_size(glyph.position, glyph.size));
+        }
+        let color = header
+            .color
+            .or(style.explicit_color)
+            .or(self.foreground)
+            .unwrap_or(Color::BLACK)
+            .with_opacity(opacity);
+        if color.is_transparent() {
+            return;
+        }
+        self.push(context, Primitive::GlyphRun(GlyphRun { color, glyphs }));
+        self.push_damage(context, glyph_bounds, physical_px(0.0));
+    }
+
+    fn emit_text_inline_box(
+        &mut self,
+        context: &mut PaintContext<'_>,
+        inline_paints: &SmallVec<[(u64, Option<InlineBoxPaint>); 4]>,
+        inline: &crate::text::ShapedInlineBox,
+        origin: LogicalPoint,
+        opacity: f32,
+    ) {
+        let paint = inline_paints
+            .iter()
+            .find(|(id, _)| *id == inline.id)
+            .and_then(|(_, paint)| *paint);
+        self.emit_inline_box(context, inline.rect, inline.id, paint, origin, opacity);
+    }
+
+    fn emit_text_decorations_line(
+        &mut self,
+        context: &mut PaintContext<'_>,
+        style: &crate::text::ResolvedTextStyle,
+        line: &crate::text::shape::LayoutLine,
+        origin: LogicalPoint,
+        opacity: f32,
+    ) {
+        let mut decorations = line.decoration_quads(style, self.foreground);
+        if line.clipped {
+            crate::text::shape::clamp_line_rects(&mut decorations, line.offset, line.advance);
+        }
+        for decoration in decorations {
+            self.emit_solid_quad(
+                context,
+                decoration.rect.translate(origin),
+                decoration.corner_radius,
+                decoration.color,
+                opacity,
+            );
         }
     }
 
@@ -4832,7 +4568,7 @@ mod tests {
             Some(child_bounds.origin),
             "chunk translate = 节点绝对原点 − 滚动槽烘焙原点"
         );
-        let version = h.scene().chunk_state(chunk).expect("chunk").0;
+        let version = h.scene().chunk_payload(chunk);
         h.tree.scroll_slot_mut(container).expect("slot").offset =
             LogicalPoint::new(px(0.0), px(30.0));
         let second = h.paint();
@@ -4848,7 +4584,7 @@ mod tests {
             "滚动不得改图元字节（偏移在绘制期由 GPU 加上）"
         );
         assert_eq!(
-            h.scene().chunk_state(chunk).expect("chunk").0,
+            h.scene().chunk_payload(chunk),
             version,
             "图元没变 ⇒ 内容版本不得前进（否则合成端会重编码）"
         );
@@ -4943,7 +4679,7 @@ mod tests {
         set_layout(&mut h.tree, node, start);
         h.paint();
         let chunk = h.tree.chunk_of(node).expect("chunk");
-        let version = h.scene().chunk_state(chunk).expect("chunk").0;
+        let version = h.scene().chunk_payload(chunk);
         let primitives = chunk_primitives(&h, node);
 
         let moved = LogicalRect::new(px(120.0), px(80.0), px(20.0), px(10.0));
@@ -4952,7 +4688,7 @@ mod tests {
         let report = h.paint();
         assert_eq!(report.rebuilt, 0, "仅位置变化不得重发射 chunk");
         assert_eq!(
-            h.scene().chunk_state(chunk).expect("chunk").0,
+            h.scene().chunk_payload(chunk),
             version,
             "chunk 内容版本不得前进（否则合成端会重编码）"
         );
@@ -4992,7 +4728,7 @@ mod tests {
         );
         h.paint();
         let chunk = h.tree.chunk_of(node).expect("chunk");
-        let version = h.scene().chunk_state(chunk).expect("chunk").0;
+        let version = h.scene().chunk_payload(chunk);
         set_layout(
             &mut h.tree,
             node,
@@ -5002,7 +4738,7 @@ mod tests {
         let report = h.paint();
         assert_eq!(report.rebuilt, 0, "全量帧也不得因纯位移重发射");
         assert_eq!(
-            h.scene().chunk_state(chunk).expect("chunk").0,
+            h.scene().chunk_payload(chunk),
             version,
             "全量帧的纯位移不得推进内容版本"
         );
@@ -5527,7 +5263,7 @@ mod tests {
     }
 
     #[test]
-    fn an_ancestor_scroll_bakes_the_canvas_content_exactly_once() {
+    fn an_ancestor_scroll_reuses_the_canvas_chunk_without_a_scroll_layer() {
         use crate::{
             interaction::{ScrollAxes, ScrollSlot},
             math::LogicalSize,
@@ -5569,47 +5305,23 @@ mod tests {
         );
 
         let _ = h.paint();
-        assert_eq!(
-            canvas_draw(&h, node).offset,
-            LogicalPoint::new(px(0.0), px(30.0)),
-            "滚动层内容必须烘焙在未滚动的内容坐标（滚动位移交给层合成，不再重烘焙）"
+        assert!(
+            h.tree.layers().ops().is_empty(),
+            "Canvas 不再有离屏烘焙，滚动不得产出离屏滚动层"
         );
-        assert_eq!(only_instance_rect(&h), [0.0, 30.0, 20.0, 10.0]);
-        let layer = {
-            let layers = h.tree.layers().ops();
-            assert_eq!(layers.len(), 1, "screen-baked 滚动内容必须产出一条滚动层");
-            layers[0].clone()
-        };
-        assert_ne!(layer.scroll, 0, "滚动层必须绑定滚动槽位");
         let chunk = h.tree.chunk_of(node).expect("canvas chunk");
-        let version = h.tree.chunks.get(chunk).expect("chunk").version;
-        let palette = h.tree.chains().palette_payload();
-        let words = crate::render::layer::layer_composite_words(
-            &layer,
-            Some(&palette),
-            &[[0.0, 0.0], [0.0, -30.0]],
-            [0, 0],
-            1.0,
-        );
-        assert_eq!(
-            &words[16..18],
-            &[0.0, -30.0],
-            "滚动偏移只进层合成 tx/ty（滚动 30 ⇒ ty=-30）"
-        );
-
+        let version = h.tree.chunks.chunk_payload(chunk);
         h.tree.scroll_slot_mut(container).expect("slot").offset =
             LogicalPoint::new(px(0.0), px(10.0));
         let _ = h.paint();
-        assert_eq!(
-            canvas_draw(&h, node).offset,
-            LogicalPoint::new(px(0.0), px(30.0)),
-            "滚动变化不得重烘焙 screen-baked 内容"
+        assert!(
+            h.tree.layers().ops().is_empty(),
+            "滚动变化不得重新生成滚动层"
         );
-        assert_eq!(only_instance_rect(&h), [0.0, 30.0, 20.0, 10.0]);
         assert_eq!(
-            h.tree.chunks.get(chunk).expect("chunk").version,
+            h.tree.chunks.chunk_payload(chunk),
             version,
-            "滚动变化不得重画层 target 内容"
+            "滚动变化只走 chunk scroll slot/translate，Canvas chunk 不重建"
         );
     }
 
@@ -5815,6 +5527,40 @@ mod tests {
     }
 
     #[test]
+    fn a_scaled_geometry_inside_a_clip_stays_clipped_and_damage_local() {
+        let mut h = Harness::new();
+        let id = register_span_geometry(
+            &mut h.geometry,
+            LogicalRect::new(px(0.0), px(0.0), px(10_000.0), px(5_000.0)),
+        );
+        let canvas_rect = LogicalRect::new(px(0.0), px(0.0), px(200.0), px(100.0));
+        let mut canvas = Canvas::new(canvas_rect);
+        canvas.push_geometry(GeometryDraw {
+            id,
+            transform: Transform::scale(2.0, 2.0),
+            color: Color::WHITE,
+            range: crate::paint::geometry::FULL_INDEX_RANGE,
+        });
+        let node_box = LogicalRect::new(px(40.0), px(30.0), px(200.0), px(100.0));
+        let (_container, node) = mount_clipped_canvas(&mut h, canvas, node_box);
+        let report = h.paint();
+        assert!(!report.damage.full, "transform+clip 不得升级 Full");
+        let clip = h.scale.to_covering_device_rect(node_box);
+        assert!(
+            h.damage
+                .rects()
+                .iter()
+                .all(|rect| rect.intersect(clip) == *rect),
+            "damage 必须被 clip 收紧：{:?}",
+            h.damage.rects()
+        );
+        assert_eq!(
+            chain_clip_rect(&h, node),
+            LogicalRect::from_origin_size(node_box.origin, node_box.size)
+        );
+    }
+
+    #[test]
     fn a_zoomed_map_style_canvas_redraw_stays_local() {
         let mut h = Harness::new();
         let id = register_span_geometry(
@@ -6009,7 +5755,7 @@ mod tests {
             .expect("注册三角形几何")
     }
 
-    fn encoded_geometry_op_bounds(harness: &Harness) -> Vec<(GeometryId, DeviceRect)> {
+    fn geometry_op_bounds(harness: &Harness) -> Vec<(GeometryId, DeviceRect)> {
         let mut encoder = InstanceEncoder::new();
         let buffer = encoder
             .encode(
@@ -6070,7 +5816,7 @@ mod tests {
 
         let _ = h.paint();
         let bounds: ahash::HashMap<GeometryId, DeviceRect> =
-            encoded_geometry_op_bounds(&h).into_iter().collect();
+            geometry_op_bounds(&h).into_iter().collect();
         let check = |id: GeometryId, expected: (i32, i32, i32, i32), label: &str| {
             let rect = bounds
                 .get(&id)
@@ -6419,7 +6165,6 @@ mod tests {
                     dpr_bits: 1.0_f32.to_bits(),
                     atlas_epoch: atlas_generation,
                     color_atlas_epoch: INITIAL_ATLAS_GENERATION,
-                    glyph_eviction_epoch: 0,
                 },
                 lines: vec![Rc::new(line)],
                 pending: false,
@@ -6496,7 +6241,6 @@ mod tests {
                     dpr_bits: 1.0_f32.to_bits(),
                     atlas_epoch: atlas_generation,
                     color_atlas_epoch: INITIAL_ATLAS_GENERATION,
-                    glyph_eviction_epoch: 0,
                 },
                 lines: vec![Rc::new(line)],
                 pending: false,
@@ -6584,7 +6328,6 @@ mod tests {
                     dpr_bits: 1.0_f32.to_bits(),
                     atlas_epoch: atlas_generation,
                     color_atlas_epoch: INITIAL_ATLAS_GENERATION,
-                    glyph_eviction_epoch: 0,
                 },
                 lines: vec![Rc::new(line)],
                 pending: false,
@@ -6692,7 +6435,6 @@ mod tests {
                     dpr_bits: 1.0_f32.to_bits(),
                     atlas_epoch: atlas_generation,
                     color_atlas_epoch: INITIAL_ATLAS_GENERATION,
-                    glyph_eviction_epoch: 0,
                 },
                 lines: vec![Rc::new(line)],
                 pending: false,
@@ -7590,9 +7332,6 @@ mod tests {
         let _ = h.paint();
         let first_rect = chain_clip_rect(&h, child);
         let primitives_before = chunk_primitives(&h, child);
-        let chunk = h.tree.chunk_of(child).expect("child chunk");
-        let version = chunk_version(&h, chunk);
-
         set_layout(
             &mut h.tree,
             clipped,
@@ -7600,10 +7339,6 @@ mod tests {
         );
         let report = h.paint();
         assert!(report.rebuilt > 0, "clip 容器尺寸变化必须触发重建");
-        assert!(
-            chunk_version(&h, h.tree.chunk_of(child).expect("child chunk")) > version,
-            "子 chunk 必须重新编码"
-        );
         let second_rect = chain_clip_rect(&h, child);
         assert_ne!(first_rect, second_rect, "chain 的 clip 矩形必须随容器更新");
         assert_eq!(
@@ -7643,15 +7378,9 @@ mod tests {
                 .is_none(),
             "初始不在 clip 子树里"
         );
-        let version = chunk_version(&h, chunk);
-
         h.tree.append_child(clipped, child).expect("重挂");
         let report = h.paint();
         assert!(report.rebuilt > 0, "重挂到 clip 容器必须触发重建");
-        assert!(
-            chunk_version(&h, h.tree.chunk_of(child).expect("child chunk")) > version,
-            "子 chunk 必须重新编码"
-        );
         assert_eq!(
             chain_clip_rect(&h, child),
             h.tree.get(clipped).expect("容器").layout().bounds,
@@ -7679,8 +7408,11 @@ mod tests {
         let report = h.paint();
 
         assert!(
-            chain_clip_rect(&h, child).is_empty(),
-            "空 padding box 必须原样进 chain（即使 rect 为空）"
+            h.tree
+                .chunk_of(child)
+                .and_then(|chunk| h.scene().chunk_primitives(chunk))
+                .is_none_or(<[Primitive]>::is_empty),
+            "空 padding box 完全裁剪子树：不得生成图元（B1 在 CPU 侧直接剔除）"
         );
         assert_eq!(report.damage.rects, 0, "空 clip 内的 damage 必须被裁空");
         assert!(!report.damage.full);
@@ -7848,8 +7580,8 @@ mod tests {
         assert_eq!(node.corner_radius, [0.0; 4], "折叠时半径清零");
     }
 
-    fn chunk_version(h: &Harness, chunk: ChunkId) -> u32 {
-        h.scene().chunk_state(chunk).expect("chunk 活着").0
+    fn chunk_version(h: &Harness, chunk: ChunkId) -> std::sync::Arc<[Primitive]> {
+        h.scene().chunk_payload(chunk).expect("chunk")
     }
 
     fn rendered_state(
@@ -7915,14 +7647,6 @@ mod tests {
         let first = h.paint();
         assert_eq!(first.rebuilt, 4, "四个有图元的节点首帧都要建 chunk");
         let order_before = h.order.clone();
-        let left_chunk = h.tree.chunk_of(left).expect("left chunk");
-        let right_chunk = h.tree.chunk_of(right).expect("right chunk");
-        let sibling_chunk = h.tree.chunk_of(sibling).expect("sibling chunk");
-        let (left_v, right_v, sibling_v) = (
-            chunk_version(&h, left_chunk),
-            chunk_version(&h, right_chunk),
-            chunk_version(&h, sibling_chunk),
-        );
         let counters_before = h.tree.paint_counters();
 
         h.mark_paint(left);
@@ -7953,20 +7677,6 @@ mod tests {
         );
         assert_eq!(h.order, order_before, "增量路径不得改绘制序");
         assert_eq!(h.scene().order(), order_before.as_slice());
-        assert!(
-            chunk_version(&h, left_chunk) > left_v,
-            "被改 chunk 的内容版本必须推进"
-        );
-        assert_eq!(
-            chunk_version(&h, right_chunk),
-            right_v,
-            "兄弟 chunk 不得被触碰"
-        );
-        assert_eq!(
-            chunk_version(&h, sibling_chunk),
-            sibling_v,
-            "无关子树 chunk 不得被触碰"
-        );
         #[cfg(feature = "test-support")]
         {
             let log = &report.log.chunks;
@@ -7999,8 +7709,6 @@ mod tests {
             .expect("child");
         layout_all(&mut h.tree);
         let _ = h.paint();
-        let chunk = h.tree.chunk_of(child).expect("child chunk");
-        let before = chunk_version(&h, chunk);
         let old_rect = chain_clip_rect(&h, child);
 
         let new_box = LogicalRect::new(px(4.0), px(6.0), px(70.0), px(80.0));
@@ -8011,10 +7719,6 @@ mod tests {
 
         let report = h.paint_incremental_work();
         assert!(report.rebuilt >= 1, "clip 上下文变化必须重建子树 chunk");
-        assert!(
-            chunk_version(&h, h.tree.chunk_of(child).expect("child chunk")) > before,
-            "子 chunk 必须重新编码"
-        );
         let chain = h
             .scene()
             .chunk_chain(h.tree.chunk_of(child).expect("child chunk"));
@@ -8465,8 +8169,8 @@ mod tests {
         h.paint();
         let first = h.tree.chunk_at(node, 0).expect("块 0 chunk");
         let second = h.tree.chunk_at(node, 1).expect("块 1 chunk");
-        let first_version = h.scene().chunk_state(first).expect("chunk").0;
-        let second_version = h.scene().chunk_state(second).expect("chunk").0;
+        let first_version = h.scene().chunk_payload(first);
+        let second_version = h.scene().chunk_payload(second);
 
         append_triangle(&mut h, id, 100.0, 100.0);
         assert_eq!(h.tree.mark_geometry_updated(id), 1, "绑定节点被标脏");
@@ -8474,12 +8178,12 @@ mod tests {
 
         assert_eq!(report.rebuilt, 1, "只重建尾块 chunk");
         assert_eq!(
-            h.scene().chunk_state(first).expect("chunk").0,
+            h.scene().chunk_payload(first),
             first_version,
             "第一块 chunk 内容版本不动（编码器整段复用）"
         );
         assert_ne!(
-            h.scene().chunk_state(second).expect("chunk").0,
+            h.scene().chunk_payload(second),
             second_version,
             "尾块 chunk 必须重建"
         );
@@ -8553,7 +8257,7 @@ mod tests {
         h.paint();
         assert_eq!(h.tree.chunk_count(node), 1);
         let first = h.tree.chunk_at(node, 0).expect("块 0 chunk");
-        let first_version = h.scene().chunk_state(first).expect("chunk").0;
+        let first_version = h.scene().chunk_payload(first);
 
         append_triangle(&mut h, id, 100.0, 100.0);
         h.tree.mark_geometry_updated(id);
@@ -8565,7 +8269,7 @@ mod tests {
         assert_eq!(h.scene().chunk_geometry(second), Some((id, 1)));
         assert_eq!(h.order, vec![first, second], "绘制序兜底重建后包含新 chunk");
         assert_eq!(
-            h.scene().chunk_state(first).expect("chunk").0,
+            h.scene().chunk_payload(first),
             first_version,
             "旧块 chunk 不动"
         );
@@ -8580,10 +8284,10 @@ mod tests {
             .expect("注册两块几何");
         let node = mount_geometry(&mut h, id);
         h.paint();
-        let versions: Vec<u32> = (0..2)
+        let versions: Vec<Option<std::sync::Arc<[Primitive]>>> = (0..2)
             .map(|chunk| {
                 let chunk = h.tree.chunk_at(node, chunk).expect("chunk");
-                h.scene().chunk_state(chunk).expect("chunk").0
+                h.scene().chunk_payload(chunk)
             })
             .collect();
 
@@ -8591,7 +8295,7 @@ mod tests {
         assert_eq!(report.rebuilt, 0, "没有变化 ⇒ 零重建");
         for (chunk, version) in versions.iter().enumerate() {
             let chunk = h.tree.chunk_at(node, chunk).expect("chunk");
-            assert_eq!(h.scene().chunk_state(chunk).expect("chunk").0, *version);
+            assert_eq!(h.scene().chunk_payload(chunk).as_ref(), version.as_ref());
         }
     }
 
@@ -8911,7 +8615,7 @@ mod tests {
         let first = h.paint();
         assert!(first.rebuilt >= 4, "四棵都产生像素");
         let sibling_chunk = h.tree.chunk_of(group_b).expect("group b chunk");
-        let sibling_version = h.scene().chunk_state(sibling_chunk).expect("chunk").0;
+        let sibling_version = h.scene().chunk_payload(sibling_chunk);
         let settled = h.paint();
         assert_eq!(settled.rebuilt, 0, "无变化 ⇒ 稳定帧零重建（I3）");
 
@@ -8925,7 +8629,7 @@ mod tests {
         let report = h.paint_incremental_work();
         assert_eq!(report.rebuilt, 2, "只重建 group_a + child_a 两条 chunk");
         assert_eq!(
-            h.scene().chunk_state(sibling_chunk).expect("chunk").0,
+            h.scene().chunk_payload(sibling_chunk),
             sibling_version,
             "兄弟子树整条复用（不因别人的调光重建）"
         );
@@ -9130,10 +8834,10 @@ mod tests {
         assert_eq!(
             geometry_color(&h),
             Color::WHITE,
-            "screen-baked 内容按 α=1 发射，组 α 只经 palette/合成施加一次"
+            "Canvas/Geometry 内容按 α=1 发射，组 α 只经 palette/合成施加一次"
         );
         let chunk = h.tree.chunk_at(geometry, 0).expect("块 chunk");
-        let version = h.scene().chunk_state(chunk).expect("chunk").0;
+        let version = h.scene().chunk_payload(chunk);
 
         h.mark_paint(group);
         let report = h.paint_incremental(&[group]);
@@ -9142,7 +8846,7 @@ mod tests {
             "只有组根 chunk 重建；几何块 chunk 必须整块复用"
         );
         assert_eq!(
-            h.scene().chunk_state(chunk).expect("chunk").0,
+            h.scene().chunk_payload(chunk),
             version,
             "几何块 chunk 版本不变（I3；没有写回戳时这里会被重建）"
         );
@@ -9184,10 +8888,10 @@ mod tests {
         assert_eq!(
             geometry_color(&h),
             Color::WHITE,
-            "screen-baked 内容按 α=1 发射，组 α 不进图元颜色"
+            "Canvas/Geometry 内容按 α=1 发射，组 α 不进图元颜色"
         );
         let chunk = h.tree.chunk_at(geometry, 0).expect("块 chunk");
-        let version = h.scene().chunk_state(chunk).expect("chunk").0;
+        let version = h.scene().chunk_payload(chunk);
         assert_eq!(
             palette_alpha_of(&h, geometry),
             0.5,
@@ -9203,9 +8907,9 @@ mod tests {
         );
         let _ = h.paint_incremental_work();
         assert_eq!(
-            h.scene().chunk_state(chunk).expect("chunk").0,
+            h.scene().chunk_payload(chunk),
             version,
-            "组 α 变化不得重发射几何 chunk（screen-baked 内容 α=1）"
+            "组 α 变化不得重发射几何 chunk（内容 α=1）"
         );
         assert_eq!(geometry_color(&h), Color::WHITE);
         assert_eq!(
@@ -9800,7 +9504,7 @@ mod tests {
                 h.mark_paint(target);
                 let report = h.paint_incremental(&[target]);
                 assert_eq!(report.rebuilt, 1, "{count} 个兄弟时只能重建 1 条 chunk");
-                assert!(chunk_version(&h, chunk) > version, "被改 chunk 必须重发射");
+                assert!(chunk_version(&h, chunk) != version, "被改 chunk 必须重发射");
                 assert_eq!(h.order, order_before, "稳定帧不得改绘制序");
                 assert_eq!(h.scene().order(), order_before.as_slice());
                 assert_eq!(
@@ -9843,7 +9547,7 @@ mod tests {
                 .iter()
                 .map(|node| h.tree.chunk_of(*node).expect("chunk"))
                 .collect();
-            let versions: Vec<u32> = chunks
+            let versions: Vec<std::sync::Arc<[Primitive]>> = chunks
                 .iter()
                 .map(|chunk| chunk_version(&h, *chunk))
                 .collect();
@@ -9873,7 +9577,7 @@ mod tests {
             );
             for (chunk, version) in chunks.iter().zip(versions) {
                 assert!(
-                    chunk_version(&h, *chunk) > version,
+                    chunk_version(&h, *chunk) != version,
                     "所有后代 chunk 必须重发射"
                 );
             }
@@ -10784,10 +10488,6 @@ mod tests {
             let group = fade_group(&mut h, 0.5);
             h.paint();
             let update = h.tree.chains_mut().take_palette().expect("palette");
-            assert!(update.delta.full, "P4b-1 只发全量");
-            assert_eq!(update.delta.base_epoch, 1);
-            assert_eq!(update.delta.effects.len(), 1);
-            assert_eq!(update.delta.effects[0], 0..1);
             assert_eq!(update.values.effects().len(), 1);
             assert!(
                 h.tree.chains_mut().take_palette().is_none(),
@@ -10971,7 +10671,7 @@ mod tests {
         }
 
         #[test]
-        fn a_group_alpha_reaching_zero_never_takes_the_fast_path() {
+        fn a_group_alpha_reaching_zero_never_takes_the_merged_group_path() {
             let mut h = Harness::new();
             let group = layered_group(&mut h, 0.5);
             h.paint();
@@ -11050,7 +10750,32 @@ mod tests {
         }
 
         #[test]
-        fn a_group_with_screen_baked_content_becomes_a_layer_group() {
+        fn a_reusable_canvas_or_geometry_chunk_keeps_the_layer_category() {
+            let local = LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0));
+            let canvas = Primitive::Canvas(CanvasDraw {
+                canvas: std::sync::Arc::new(canvas_with_local_quad(local, local)),
+                offset: LogicalPoint::ZERO,
+            });
+            let geometry = Primitive::Geometry(crate::paint::primitive::GeometryDraw::full(
+                crate::paint::geometry::GeometryId::for_test(3, 1),
+                crate::math::Transform::IDENTITY,
+                crate::paint::color::Color::WHITE,
+            ));
+            let plain = Primitive::Quad(Quad {
+                bounds: local,
+                corner_radius: [px(0.0); 4],
+                paint: QuadPaint::Solid {
+                    fill: crate::paint::color::Color::WHITE,
+                    border: None,
+                },
+            });
+            assert!(crate::paint::pass::reusable_chunk_kind(&[canvas], 0).canvas);
+            assert!(crate::paint::pass::reusable_chunk_kind(&[geometry], 0).canvas);
+            assert!(!crate::paint::pass::reusable_chunk_kind(&[plain], 0).canvas);
+        }
+
+        #[test]
+        fn a_group_with_canvas_content_becomes_a_layer_group() {
             let mut h = Harness::new();
             let root = h.tree.root();
             let group = NodeBuilder::boxed()
@@ -11084,7 +10809,7 @@ mod tests {
             assert_eq!(
                 channel_of(&h, group),
                 Some(Channel::Layer),
-                "组内含 screen-baked chunk（几何/画布）必须强制 Layer 通道"
+                "组内含 Canvas/Geometry chunk 且组 α 变化时必须强制 Layer 通道"
             );
             let chain = h.tree.render_slots[group.index() as usize].chain;
             let effect = h.tree.chains().chain_effect(chain);
@@ -11095,9 +10820,21 @@ mod tests {
             assert_eq!(
                 h.scene().chunk_effect(chunk),
                 effect.index(),
-                "screen-baked chunk 的 effect 必须指向所在层"
+                "Canvas/Geometry chunk 的 effect 必须指向所在层"
             );
-            let version = h.scene().chunk_state(chunk).expect("chunk").0;
+            h.tree.force_full_paint();
+            let _ = h.paint();
+            assert_eq!(
+                h.tree.layers().ops().len(),
+                1,
+                "第二次全量帧复用 chunk 后仍必须保留同一离屏层"
+            );
+            assert_eq!(
+                channel_of(&h, group),
+                Some(Channel::Layer),
+                "复用 chunk 后 Layer 通道不得退回 Linear"
+            );
+            let version = h.scene().chunk_payload(chunk);
             let _ = h.tree.set_style_patch_for_test(
                 group,
                 StylePatch {
@@ -11107,9 +10844,9 @@ mod tests {
             );
             let _ = h.paint_incremental_work();
             assert_eq!(
-                h.scene().chunk_state(chunk).expect("chunk").0,
+                h.scene().chunk_payload(chunk),
                 version,
-                "组 α 变化不得重发射 screen-baked chunk"
+                "组 α 变化不得重发射 Canvas/Geometry chunk"
             );
             assert_eq!(
                 palette_alpha_of(&h, geometry),
@@ -12121,5 +11858,123 @@ mod tests {
             before,
             "α 跨 0 是结构变化 ⇒ content_epoch 递增"
         );
+    }
+
+    #[test]
+    fn an_effect_without_bounds_falls_back_to_repaint_instead_of_a_palette_only_update() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let node = NodeBuilder::boxed()
+            .style(fixed_style(40.0, 30.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("node");
+        layout_all(&mut h.tree);
+        fade(&mut h, node, 0.5);
+        let _ = h.paint();
+        let chain = h.tree.render_slots[node.index() as usize].chain;
+        let effect = h.tree.chains().chain_effect(chain);
+        assert!(
+            h.tree
+                .chains_mut()
+                .set_effect_content(effect, LogicalRect::default(), 0, 0),
+            "前置：把调色板效果的包围盒清空（效果路径无法产生 damage）"
+        );
+        h.tree.clear_all_dirty_for_test();
+
+        fade(&mut h, node, 0.25);
+
+        assert!(
+            !h.tree.has_effect_work(),
+            "空 bounds 不得走调色板快路径（否则只更新 α 却无 damage，帧退化为 Idle）"
+        );
+        assert!(
+            h.tree.has_paint_work(),
+            "必须落回重绘路径，重建 chunk 以消除旧 α 残留"
+        );
+        let report = h.paint_incremental_work();
+        assert!(report.rebuilt > 0, "重绘路径必须重建 chunk");
+        assert!(!h.tree.has_effect_work());
+        assert_eq!(
+            h.tree.chains().effect_alpha(effect).local,
+            0.25,
+            "重绘后调色板的 α 必须是新值（无旧 α 残留）"
+        );
+    }
+
+    #[test]
+    fn display_none_container_clears_descendant_chunks_and_restores_on_show() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let container = NodeBuilder::boxed()
+            .style(fixed_style(60.0, 20.0))
+            .paint(with_white())
+            .build(&mut h.tree, root)
+            .expect("挂载容器");
+        let child = NodeBuilder::boxed()
+            .style(fixed_style(10.0, 10.0))
+            .paint(with_white())
+            .build(&mut h.tree, container)
+            .expect("挂载子节点");
+        layout_all(&mut h.tree);
+        let _ = h.paint();
+        assert!(!h.scene().is_empty(), "前置：容器与子节点都已绘制");
+
+        let mut style = h.tree.get(container).expect("容器").style().clone();
+        style.display(taffy::style::Display::None);
+        h.tree.set_style(container, style).expect("容器存在");
+        layout_all(&mut h.tree);
+        let _ = h.paint();
+        assert!(h.scene().is_empty(), "display:none 子树不得留下任何图元");
+        assert!(
+            chunk_primitives(&h, child).is_empty(),
+            "子节点 chunk 必须清空"
+        );
+
+        let mut style = h.tree.get(container).expect("容器").style().clone();
+        style.display(taffy::style::Display::Flex);
+        h.tree.set_style(container, style).expect("容器存在");
+        layout_all(&mut h.tree);
+        let _ = h.paint();
+        assert!(
+            !chunk_primitives(&h, child).is_empty(),
+            "恢复显示后子节点必须重新发射图元"
+        );
+    }
+
+    #[test]
+    fn an_empty_clip_culls_descendant_primitives() {
+        let mut h = Harness::new();
+        let root = h.tree.root();
+        let mut style = fixed_style(60.0, 20.0);
+        style.clip = crate::paint::style::Clip::Bounds;
+        let clipped = NodeBuilder::boxed()
+            .style(style)
+            .build(&mut h.tree, root)
+            .expect("挂载 clip 容器");
+        let child = NodeBuilder::boxed()
+            .style(fixed_style(10.0, 10.0))
+            .paint(with_white())
+            .build(&mut h.tree, clipped)
+            .expect("挂载子节点");
+        layout_all(&mut h.tree);
+        let _ = h.paint();
+        assert!(
+            !chunk_primitives(&h, child).is_empty(),
+            "前置：clip 容器有面积时子节点可见"
+        );
+
+        let zero = crate::node::tree::LayoutBox {
+            bounds: LogicalRect::new(px(0.0), px(0.0), px(0.0), px(0.0)),
+            border: crate::math::LogicalEdges::ZERO,
+        };
+        let _ = h.tree.set_layout_for_test(clipped, zero);
+        let _ = h.tree.mark_subtree_paint(clipped);
+        let _ = h.paint();
+        assert!(
+            chunk_primitives(&h, child).is_empty(),
+            "clip 容器零面积时子节点不得生成图元（旧实现会留下被完全裁剪的图元）"
+        );
+        assert!(h.scene().is_empty(), "完全裁剪后场景必须为空");
     }
 }

@@ -1,257 +1,134 @@
 use std::{
-    mem::size_of,
-    ops::Range,
     sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
+
 #[cfg(target_os = "linux")]
 use crate::math::LogicalSize;
 use crate::{
+    math::DeviceRect,
     paint::instance::{
-        FrameOp, GLYPH_QUAD_BYTES, GLYPH_RUN_BYTES, GeometryDrawGpu, GpuClipEntry, GpuPrimitive,
+        FrameOp, GeometryDrawGpu, GpuClipEntry, GpuGlyphQuad, GpuGlyphRun, GpuPrimitive,
         InstanceBuffer,
     },
     render::{chain::Palettes, compositor::Plan, stats::RenderStats, timer::GpuTimerSample},
     window::FrameIndex,
 };
 
-const INSTANCE_BYTES: usize = size_of::<GpuPrimitive>();
+pub(crate) const MAX_CLIP_ENTRIES: usize = 2048;
 
-#[derive(Clone)]
-pub(crate) struct InstanceChunk {
-    start: u32,
-    bytes: Arc<[u8]>,
-    stride: usize,
+const CLIP_KIND_RECT: u32 = 1;
+
+const CONSERVATIVE_CLIP_RECT: [f32; 4] = [-1.0e7, -1.0e7, 2.0e7, 2.0e7];
+
+const GLYPH_QUAD_RUN_SHIFT: u32 = 25;
+
+const GLYPH_QUAD_RUN_MASK: u32 = 0x7F;
+
+const MAX_RUNS_PER_GLYPH_BATCH: u32 = 0x7F;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchKind {
+    Instances,
+    GlyphRun,
+    Geometry,
 }
 
-impl InstanceChunk {
-    pub(crate) fn range(&self) -> Range<u32> {
-        self.start..self.start + (self.bytes.len() / self.stride) as u32
-    }
-
-    #[cfg(all(test, windows))]
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DrawBatch {
+    pub first_op: u32,
+    pub op_len: u32,
+    pub kind: BatchKind,
+    pub start: u32,
+    pub count: u32,
+    pub quad_base: u32,
+    pub scroll: u32,
+    pub effect: u32,
+    pub bounds: DeviceRect,
 }
 
 pub(crate) struct FramePayload {
-    chunks: Vec<InstanceChunk>,
-    run_chunks: Vec<InstanceChunk>,
-    quad_chunks: Vec<InstanceChunk>,
+    instances: Bytes,
+    runs: Bytes,
+    quads: Bytes,
     instance_count: u32,
     drawn_instances: u32,
     run_count: u32,
     drawn_runs: u32,
     quad_count: u32,
     drawn_quads: u32,
-    ops: std::sync::Arc<[FrameOp]>,
+    ops: Vec<FrameOp>,
     clips: Vec<GpuClipEntry>,
     geometry: Vec<GeometryDrawGpu>,
     scroll: Vec<[f32; 2]>,
     scroll_clip: Vec<[i32; 4]>,
     palette: Option<Arc<Palettes>>,
     layers: Option<Arc<[crate::render::layer::LayerOp]>>,
-    motion: Option<Arc<crate::render::motion_gpu::MotionFrameData>>,
     bounds_reliable: bool,
+    content_epoch: u32,
+    clip_limit_hits: u32,
+    clip_limit_dropped: u32,
+    batches: Vec<DrawBatch>,
+    #[cfg(feature = "perf-probe")]
+    expand_ns: u64,
 }
 
 impl FramePayload {
-    pub(crate) fn from_buffer_delta(
-        buffer: &mut InstanceBuffer,
-        scroll: Vec<[f32; 2]>,
-        scroll_clip: Vec<[i32; 4]>,
-    ) -> Self {
-        let mut buffers = pool_lock().pop().unwrap_or_default();
-        buffers.chunks.clear();
-        buffers.run_chunks.clear();
-        buffers.quad_chunks.clear();
-        let instance_count = buffer.instance_count();
-        let ranges = buffer.changes().len();
-        for index in 0..ranges {
-            let range = buffer.changes()[index].clone();
-            let bytes = &buffer.as_bytes()
-                [range.start as usize * INSTANCE_BYTES..range.end as usize * INSTANCE_BYTES];
-            buffers.chunks.push(InstanceChunk {
-                start: range.start,
-                bytes: Arc::from(bytes),
-                stride: INSTANCE_BYTES,
-            });
-        }
-        let run_count = buffer.run_count();
-        if run_count > 0 {
-            let run_ranges = buffer.changes_runs().len();
-            for index in 0..run_ranges {
-                let range = buffer.changes_runs()[index].clone();
-                let bytes = &buffer.runs_as_bytes()
-                    [range.start as usize * GLYPH_RUN_BYTES..range.end as usize * GLYPH_RUN_BYTES];
-                buffers.run_chunks.push(InstanceChunk {
-                    start: range.start,
-                    bytes: Arc::from(bytes),
-                    stride: GLYPH_RUN_BYTES,
-                });
-            }
-        }
-        let quad_count = buffer.quad_count();
-        if quad_count > 0 {
-            let quad_ranges = buffer.changes_quads().len();
-            for index in 0..quad_ranges {
-                let range = buffer.changes_quads()[index].clone();
-                let bytes = &buffer.quads_as_bytes()[range.start as usize * GLYPH_QUAD_BYTES
-                    ..range.end as usize * GLYPH_QUAD_BYTES];
-                buffers.quad_chunks.push(InstanceChunk {
-                    start: range.start,
-                    bytes: Arc::from(bytes),
-                    stride: GLYPH_QUAD_BYTES,
-                });
-            }
-        }
-        buffer.clear_changes();
-        buffers.ops = buffer.ops_shared();
-        buffers.clips.clear();
-        buffer.write_clips_gpu(&mut buffers.clips);
-        buffers.geometry.clear();
-        buffers.geometry.extend_from_slice(buffer.geometry());
-        buffers.scroll = scroll;
-        buffers.scroll_clip = scroll_clip;
-        let drawn_instances = buffer.len() as u32;
-        let drawn_runs = buffer.run_len() as u32;
-        let drawn_quads = buffer.quad_len() as u32;
-
-        Self {
-            chunks: buffers.chunks,
-            run_chunks: buffers.run_chunks,
-            quad_chunks: buffers.quad_chunks,
-            instance_count,
-            drawn_instances,
-            run_count,
-            drawn_runs,
-            quad_count,
-            drawn_quads,
-            ops: buffers.ops,
-            clips: buffers.clips,
-            geometry: buffers.geometry,
-            scroll: buffers.scroll,
-            scroll_clip: buffers.scroll_clip,
-            palette: None,
-            layers: None,
-            motion: None,
-            bounds_reliable: true,
-        }
-    }
-
     pub(crate) fn full(
         buffer: &InstanceBuffer,
         scroll: Vec<[f32; 2]>,
         scroll_clip: Vec<[i32; 4]>,
     ) -> Self {
         let mut buffers = pool_lock().pop().unwrap_or_default();
-        buffers.chunks.clear();
-        let instance_count = buffer.instance_count();
-        if instance_count > 0 {
-            buffers.chunks.push(InstanceChunk {
-                start: 0,
-                bytes: Arc::from(buffer.as_bytes()),
-                stride: INSTANCE_BYTES,
-            });
-        }
-        buffers.run_chunks.clear();
-        let run_count = buffer.run_count();
-        if run_count > 0 {
-            buffers.run_chunks.push(InstanceChunk {
-                start: 0,
-                bytes: Arc::from(buffer.runs_as_bytes()),
-                stride: GLYPH_RUN_BYTES,
-            });
-        }
-        buffers.quad_chunks.clear();
-        let quad_count = buffer.quad_count();
-        if quad_count > 0 {
-            buffers.quad_chunks.push(InstanceChunk {
-                start: 0,
-                bytes: Arc::from(buffer.quads_as_bytes()),
-                stride: GLYPH_QUAD_BYTES,
-            });
-        }
-        buffers.ops = buffer.ops_shared();
+        buffers.ops.clear();
+        buffers.ops.extend_from_slice(buffer.ops());
         buffers.clips.clear();
         buffer.write_clips_gpu(&mut buffers.clips);
         buffers.geometry.clear();
         buffers.geometry.extend_from_slice(buffer.geometry());
         buffers.scroll = scroll;
         buffers.scroll_clip = scroll_clip;
-        let drawn_instances = buffer.len() as u32;
-        let drawn_runs = buffer.run_len() as u32;
-        let drawn_quads = buffer.quad_len() as u32;
+        let PayloadBuffers {
+            ops,
+            clips,
+            geometry,
+            scroll,
+            scroll_clip,
+        } = buffers;
 
-        Self {
-            chunks: buffers.chunks,
-            run_chunks: buffers.run_chunks,
-            quad_chunks: buffers.quad_chunks,
-            instance_count,
-            drawn_instances,
-            run_count,
-            drawn_runs,
-            quad_count,
-            drawn_quads,
-            ops: buffers.ops,
-            clips: buffers.clips,
-            geometry: buffers.geometry,
-            scroll: buffers.scroll,
-            scroll_clip: buffers.scroll_clip,
+        let mut payload = Self {
+            instances: Bytes::copy_from_slice(buffer.as_bytes()),
+            runs: Bytes::copy_from_slice(buffer.runs_as_bytes()),
+            quads: Bytes::copy_from_slice(buffer.quads_as_bytes()),
+            instance_count: buffer.instance_count(),
+            drawn_instances: buffer.len() as u32,
+            run_count: buffer.run_count(),
+            drawn_runs: buffer.run_len() as u32,
+            quad_count: buffer.quad_count(),
+            drawn_quads: buffer.quad_len() as u32,
+            ops,
+            clips,
+            geometry,
+            scroll,
+            scroll_clip,
             palette: None,
             layers: None,
-            motion: None,
             bounds_reliable: true,
-        }
-    }
-
-    pub(crate) fn absorb(&mut self, mut dropped: Self) {
-        absorb_chunks(&mut self.chunks, &mut dropped.chunks, self.instance_count);
-        absorb_chunks(
-            &mut self.run_chunks,
-            &mut dropped.run_chunks,
-            self.run_count,
-        );
-        absorb_chunks(
-            &mut self.quad_chunks,
-            &mut dropped.quad_chunks,
-            self.quad_count,
-        );
-        {
-            if self.palette.is_none() {
-                self.palette = dropped.palette.take();
-            }
-            if self.layers.is_none() {
-                self.layers = dropped.layers.take();
-            }
-            if self.motion.is_none() {
-                self.motion = dropped.motion.take();
-            }
-        }
-        self.bounds_reliable &= dropped.bounds_reliable;
+            content_epoch: 0,
+            clip_limit_hits: 0,
+            clip_limit_dropped: 0,
+            batches: Vec::new(),
+            #[cfg(feature = "perf-probe")]
+            expand_ns: 0,
+        };
+        payload.build_batches();
+        payload
     }
 
     pub(crate) fn set_palette(&mut self, palette: Option<Arc<Palettes>>) {
         self.palette = palette;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn absorb_ref(&mut self, dropped: &Self) {
-        absorb_chunks_ref(&mut self.chunks, &dropped.chunks, self.instance_count);
-        absorb_chunks_ref(&mut self.run_chunks, &dropped.run_chunks, self.run_count);
-        absorb_chunks_ref(&mut self.quad_chunks, &dropped.quad_chunks, self.quad_count);
-        if self.palette.is_none() {
-            self.palette = dropped.palette.clone();
-        }
-        if self.layers.is_none() {
-            self.layers = dropped.layers.clone();
-        }
-        if self.motion.is_none() {
-            self.motion = dropped.motion.clone();
-        }
-        self.bounds_reliable &= dropped.bounds_reliable;
     }
 
     pub(crate) fn set_bounds_reliable(&mut self, reliable: bool) {
@@ -260,6 +137,14 @@ impl FramePayload {
 
     pub(crate) fn bounds_reliable(&self) -> bool {
         self.bounds_reliable
+    }
+
+    pub(crate) fn content_epoch(&self) -> u32 {
+        self.content_epoch
+    }
+
+    pub(crate) fn set_content_epoch(&mut self, epoch: u32) {
+        self.content_epoch = epoch;
     }
 
     pub(crate) fn palette(&self) -> Option<&Arc<Palettes>> {
@@ -274,27 +159,26 @@ impl FramePayload {
         self.layers.as_ref()
     }
 
-    pub(crate) fn set_motion(
-        &mut self,
-        motion: Option<Arc<crate::render::motion_gpu::MotionFrameData>>,
-    ) {
-        self.motion = motion;
+    pub(crate) fn instance_bytes(&self) -> &[u8] {
+        &self.instances
     }
 
-    pub(crate) fn motion(&self) -> Option<&Arc<crate::render::motion_gpu::MotionFrameData>> {
-        self.motion.as_ref()
+    pub(crate) fn run_bytes(&self) -> &[u8] {
+        &self.runs
     }
 
-    pub(crate) fn chunks(&self) -> &[InstanceChunk] {
-        &self.chunks
+    pub(crate) fn quad_bytes(&self) -> &[u8] {
+        &self.quads
     }
 
-    pub(crate) fn run_chunks(&self) -> &[InstanceChunk] {
-        &self.run_chunks
+    #[cfg(test)]
+    pub(crate) fn clip_bytes(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.clips)
     }
 
-    pub(crate) fn quad_chunks(&self) -> &[InstanceChunk] {
-        &self.quad_chunks
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn instance_primitives(&self) -> &[GpuPrimitive] {
+        bytemuck::cast_slice(&self.instances)
     }
 
     pub(crate) fn instance_count(&self) -> u32 {
@@ -341,95 +225,239 @@ impl FramePayload {
         &self.scroll_clip
     }
 
-    #[cfg(feature = "test-support")]
-    pub(crate) fn uploaded_bytes(&self) -> usize {
-        self.chunks
-            .iter()
-            .chain(&self.run_chunks)
-            .chain(&self.quad_chunks)
-            .map(|chunk| chunk.bytes.len())
-            .sum::<usize>()
-    }
-
-    #[cfg(any(windows, test))]
     pub(crate) fn empty() -> Self {
         Self {
-            chunks: Vec::new(),
-            run_chunks: Vec::new(),
-            quad_chunks: Vec::new(),
+            instances: Bytes::new(),
+            runs: Bytes::new(),
+            quads: Bytes::new(),
             instance_count: 0,
             drawn_instances: 0,
             run_count: 0,
             drawn_runs: 0,
             quad_count: 0,
             drawn_quads: 0,
-            ops: std::sync::Arc::from([]),
+            ops: Vec::new(),
             clips: Vec::new(),
             geometry: Vec::new(),
             scroll: Vec::new(),
             scroll_clip: Vec::new(),
             palette: None,
             layers: None,
-            motion: None,
             bounds_reliable: true,
+            content_epoch: 0,
+            clip_limit_hits: 0,
+            clip_limit_dropped: 0,
+            batches: Vec::new(),
+            #[cfg(feature = "perf-probe")]
+            expand_ns: 0,
         }
+    }
+
+    fn build_batches(&mut self) {
+        self.build_batches_impl(true);
+    }
+
+    fn build_batches_impl(&mut self, merge_glyph_runs: bool) {
+        self.batches.clear();
+        self.batches.reserve(self.ops.len());
+        for (position, op) in self.ops.iter().enumerate() {
+            if let Some(last) = self.batches.last_mut()
+                && last.merge(*op, merge_glyph_runs)
+            {
+                continue;
+            }
+            let batch = DrawBatch::of(position as u32, *op);
+            self.batches.push(batch);
+        }
+        debug_assert_eq!(
+            self.batches.iter().map(|batch| batch.op_len).sum::<u32>(),
+            self.ops.len() as u32,
+            "批次必须连续覆盖全部 op"
+        );
+        self.pack_glyph_run_ordinals();
+    }
+
+    fn pack_glyph_run_ordinals(&mut self) {
+        if self.quads.is_empty()
+            || !self
+                .batches
+                .iter()
+                .any(|batch| batch.kind == BatchKind::GlyphRun && batch.op_len > 1)
+        {
+            return;
+        }
+        let stride = std::mem::size_of::<GpuGlyphQuad>();
+        debug_assert_eq!(
+            self.quads.len(),
+            self.quad_count as usize * stride,
+            "glyph quad 字节必须与 quad 数一致"
+        );
+        let mut quads: Vec<GpuGlyphQuad> = self
+            .quads
+            .chunks_exact(stride)
+            .map(bytemuck::pod_read_unaligned::<GpuGlyphQuad>)
+            .collect();
+        for batch in &self.batches {
+            if batch.kind != BatchKind::GlyphRun || batch.op_len < 2 {
+                continue;
+            }
+            let range = batch.first_op as usize..(batch.first_op + batch.op_len) as usize;
+            for (ordinal, op) in self.ops[range].iter().enumerate() {
+                let FrameOp::GlyphRun {
+                    quad_base,
+                    quads: quad_count,
+                    ..
+                } = *op
+                else {
+                    continue;
+                };
+                let start = quad_base as usize;
+                let end = start + quad_count as usize;
+                debug_assert!(end <= quads.len());
+                for quad in &mut quads[start..end] {
+                    quad.wh_page_flags = (quad.wh_page_flags
+                        & !(GLYPH_QUAD_RUN_MASK << GLYPH_QUAD_RUN_SHIFT))
+                        | ((ordinal as u32 & GLYPH_QUAD_RUN_MASK) << GLYPH_QUAD_RUN_SHIFT);
+                }
+            }
+        }
+        self.quads = Bytes::copy_from_slice(bytemuck::cast_slice(&quads));
+    }
+
+    pub(crate) fn batches(&self) -> &[DrawBatch] {
+        &self.batches
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebuild_batches_without_glyph_merge(&mut self) {
+        self.build_batches_impl(false);
+        let stride = std::mem::size_of::<GpuGlyphQuad>();
+        let mut quads: Vec<GpuGlyphQuad> = self
+            .quads
+            .chunks_exact(stride)
+            .map(bytemuck::pod_read_unaligned::<GpuGlyphQuad>)
+            .collect();
+        for quad in &mut quads {
+            quad.wh_page_flags &= !(GLYPH_QUAD_RUN_MASK << GLYPH_QUAD_RUN_SHIFT);
+        }
+        self.quads = Bytes::copy_from_slice(bytemuck::cast_slice(&quads));
+    }
+
+    pub(crate) fn clip_limit_hits(&self) -> u32 {
+        self.clip_limit_hits
+    }
+
+    pub(crate) fn clip_limit_dropped(&self) -> u32 {
+        self.clip_limit_dropped
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn expand_ns(&self) -> u64 {
+        self.expand_ns
+    }
+
+    #[cfg(feature = "perf-probe")]
+    pub(crate) fn set_expand_ns(&mut self, expand_ns: u64) {
+        self.expand_ns = expand_ns;
+    }
+
+    pub(crate) fn clip_bytes_bounded(&self, max_entries: usize) -> &[u8] {
+        let count = self.clips.len().min(max_entries);
+        bytemuck::cast_slice(&self.clips[..count])
+    }
+
+    pub(crate) fn enforce_clip_limit(&mut self, max_entries: usize) -> u32 {
+        assert!(max_entries >= 2, "clip 表至少保留哨兵与溢出项");
+        if self.clips.len() <= max_entries {
+            debug_assert!(!self.clips.is_empty(), "clip 表必须包含哨兵项");
+            return 0;
+        }
+        let overflow = max_entries - 1;
+        let dropped = self.clips.len() - max_entries;
+        self.clips.truncate(overflow);
+        self.clips.push(GpuClipEntry {
+            rect: CONSERVATIVE_CLIP_RECT,
+            corner_radius: [0.0; 4],
+            meta: [0, CLIP_KIND_RECT, 0, 0],
+        });
+        let redirected = |index: u32| -> bool { index != 0 && (index as usize) >= overflow };
+        let remap = |index: u32| -> u32 {
+            if redirected(index) {
+                overflow as u32
+            } else {
+                index
+            }
+        };
+        let mut hits = 0u32;
+        let instance_size = std::mem::size_of::<GpuPrimitive>();
+        let mut instances: Vec<GpuPrimitive> = self
+            .instances
+            .chunks_exact(instance_size)
+            .map(bytemuck::pod_read_unaligned::<GpuPrimitive>)
+            .collect();
+        for instance in &mut instances {
+            let index = instance.params1[0] as u32;
+            if redirected(index) {
+                hits = hits.saturating_add(1);
+                instance.params1[0] = remap(index) as f32;
+            }
+        }
+        self.instances = Bytes::copy_from_slice(bytemuck::cast_slice(&instances));
+        let run_size = std::mem::size_of::<GpuGlyphRun>();
+        let mut runs: Vec<GpuGlyphRun> = self
+            .runs
+            .chunks_exact(run_size)
+            .map(bytemuck::pod_read_unaligned::<GpuGlyphRun>)
+            .collect();
+        for run in &mut runs {
+            let index = run.meta[0] & crate::paint::instance::GLYPH_RUN_META_CLIP_INDEX_MASK;
+            if redirected(index) {
+                hits = hits.saturating_add(1);
+                run.meta[0] = (run.meta[0]
+                    & !crate::paint::instance::GLYPH_RUN_META_CLIP_INDEX_MASK)
+                    | remap(index);
+            }
+        }
+        self.runs = Bytes::copy_from_slice(bytemuck::cast_slice(&runs));
+        for op in &mut self.ops {
+            let FrameOp::Geometry { clip_index, .. } = op else {
+                continue;
+            };
+            if redirected(*clip_index) {
+                hits = hits.saturating_add(1);
+                *clip_index = remap(*clip_index);
+            }
+        }
+        debug_assert!(self.clips.len() <= max_entries);
+        self.clip_limit_hits = self.clip_limit_hits.saturating_add(hits);
+        self.clip_limit_dropped = self
+            .clip_limit_dropped
+            .saturating_add(u32::try_from(dropped).unwrap_or(u32::MAX));
+        hits
     }
 }
 
-fn absorb_chunks(kept: &mut Vec<InstanceChunk>, dropped: &mut Vec<InstanceChunk>, count: u32) {
-    let dropped_chunks = std::mem::take(dropped);
-    if dropped_chunks.is_empty() {
-        return;
-    }
-    let mut result: Vec<InstanceChunk> = Vec::with_capacity(dropped_chunks.len());
-    let exhaustive = dropped_chunks.len().saturating_mul(kept.len()) <= 4096;
-    for older in dropped_chunks {
-        let range = older.range();
-        if range.end > count {
-            continue;
-        }
-        let covered = exhaustive
-            && kept
-                .iter()
-                .any(|newer| newer.range().start <= range.start && range.end <= newer.range().end);
-        if !covered {
-            result.push(older);
-        }
-    }
-    result.append(kept);
-    *kept = result;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(all(test, feature = "perf-probe"))]
+pub(crate) struct ExpandStats {
+    pub instance_count: u32,
+    pub drawn_instances: u32,
+    pub drawn_runs: u32,
+    pub drawn_quads: u32,
+    pub clip_entries: usize,
+    pub scroll_slots: usize,
+    pub ops: usize,
 }
 
-#[cfg(test)]
-fn absorb_chunks_ref(kept: &mut Vec<InstanceChunk>, dropped: &[InstanceChunk], count: u32) {
-    if dropped.is_empty() {
-        return;
-    }
-    let mut result: Vec<InstanceChunk> = Vec::with_capacity(dropped.len());
-    let exhaustive = dropped.len().saturating_mul(kept.len()) <= 4096;
-    for older in dropped {
-        let range = older.range();
-        if range.end > count {
-            continue;
-        }
-        let covered = exhaustive
-            && kept
-                .iter()
-                .any(|newer| newer.range().start <= range.start && range.end <= newer.range().end);
-        if !covered {
-            result.push(older.clone());
-        }
-    }
-    result.append(kept);
-    *kept = result;
+pub(crate) struct ExpandedFrame {
+    pub payload: FramePayload,
+    pub plan: Plan,
+    pub content_epoch: u32,
 }
 
 #[derive(Default)]
 struct PayloadBuffers {
-    chunks: Vec<InstanceChunk>,
-    run_chunks: Vec<InstanceChunk>,
-    quad_chunks: Vec<InstanceChunk>,
-    ops: std::sync::Arc<[FrameOp]>,
+    ops: Vec<FrameOp>,
     clips: Vec<GpuClipEntry>,
     geometry: Vec<GeometryDrawGpu>,
     scroll: Vec<[f32; 2]>,
@@ -451,10 +479,7 @@ fn pool_lock() -> std::sync::MutexGuard<'static, Vec<PayloadBuffers>> {
 
 impl Drop for FramePayload {
     fn drop(&mut self) {
-        if self.chunks.capacity() == 0
-            && self.run_chunks.capacity() == 0
-            && self.quad_chunks.capacity() == 0
-            && self.ops.is_empty()
+        if self.ops.capacity() == 0
             && self.clips.capacity() == 0
             && self.geometry.capacity() == 0
             && self.scroll.capacity() == 0
@@ -467,10 +492,7 @@ impl Drop for FramePayload {
             return;
         }
         pool.push(PayloadBuffers {
-            chunks: std::mem::take(&mut self.chunks),
-            run_chunks: std::mem::take(&mut self.run_chunks),
-            quad_chunks: std::mem::take(&mut self.quad_chunks),
-            ops: std::mem::replace(&mut self.ops, std::sync::Arc::from([])),
+            ops: std::mem::take(&mut self.ops),
             clips: std::mem::take(&mut self.clips),
             geometry: std::mem::take(&mut self.geometry),
             scroll: std::mem::take(&mut self.scroll),
@@ -481,8 +503,12 @@ impl Drop for FramePayload {
 
 pub(crate) struct FrameRequest {
     pub index: FrameIndex,
+    pub scene: Option<Arc<crate::paint::scene::Scene>>,
+    pub present_deadline: Option<Instant>,
+    pub content_epoch: u32,
     pub payload: FramePayload,
     pub plan: Plan,
+    pub extra_plan: Plan,
     pub surface: (u32, u32),
     pub scale: f32,
     #[cfg(target_os = "linux")]
@@ -493,36 +519,81 @@ pub(crate) struct FrameRequest {
 }
 
 impl FrameRequest {
-    pub(crate) fn from_header(
-        header: crate::render::delta::FrameHeader,
-        payload: FramePayload,
+    pub(crate) fn from_scene(
+        index: FrameIndex,
+        scene: Arc<crate::paint::scene::Scene>,
+        present_deadline: Instant,
+        surface: (u32, u32),
+        scale: f32,
+        #[cfg(target_os = "linux")] surface_local: LogicalSize,
+        #[cfg(target_os = "linux")] buffer_scale: i32,
     ) -> Self {
         Self {
-            index: header.index,
-            payload,
-            plan: header.plan,
-            surface: header.surface,
-            scale: header.scale.factor(),
+            index,
+            content_epoch: scene.content_epoch(),
+            scene: Some(scene),
+            present_deadline: Some(present_deadline),
+            payload: FramePayload::empty(),
+            plan: Plan::Idle,
+            extra_plan: Plan::Idle,
+            surface,
+            scale,
             #[cfg(target_os = "linux")]
-            surface_local: header.surface_local,
+            surface_local,
             #[cfg(target_os = "linux")]
-            buffer_scale: header.buffer_scale,
-            published_at: header.published_at,
+            buffer_scale,
+            published_at: Instant::now(),
         }
     }
+
+    pub(crate) fn expand(mut self, now: Instant) -> Result<Self, crate::error::EngineError> {
+        let Some(scene) = self.scene.take() else {
+            return Ok(self);
+        };
+        let deadline = self.present_deadline.take().unwrap_or(now);
+        #[cfg(feature = "perf-probe")]
+        let expand_started = Instant::now();
+        let expanded = crate::render::compose::expand_at(&scene, now, deadline)?;
+        self.payload = expanded.payload;
+        #[cfg(feature = "perf-probe")]
+        self.payload
+            .set_expand_ns(u64::try_from(expand_started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        self.plan = expanded.plan.merge(self.extra_plan);
+        self.extra_plan = Plan::Idle;
+        self.content_epoch = expanded.content_epoch;
+        self.payload.set_content_epoch(expanded.content_epoch);
+        Ok(self)
+    }
+
+    pub(crate) fn merge_dropped(mut self, dropped: Self) -> Self {
+        let at = dropped.present_deadline.unwrap_or_else(Instant::now);
+        let dropped_plan = match dropped.scene.as_ref() {
+            Some(scene) => crate::render::compose::scene_plan_at(scene, at),
+            None => dropped.plan,
+        }
+        .merge(dropped.extra_plan);
+        if self.scene.is_some() {
+            self.extra_plan = self.extra_plan.merge(dropped_plan);
+        } else {
+            self.plan = dropped_plan.merge(self.plan);
+        }
+        self
+    }
+}
+
+pub(crate) fn should_upload_instances(
+    payload_epoch: u32,
+    slot_epoch: u32,
+    capacity_grew: bool,
+) -> bool {
+    capacity_grew || payload_epoch == 0 || payload_epoch != slot_epoch
 }
 
 pub(crate) trait FrameSink: Send + Sync {
     fn submit(&self, request: FrameRequest) -> bool;
 
-    fn is_alive(&self) -> bool;
-
     fn reset_epoch(&self) -> u64 {
         0
-    }
-
-    fn gpu_motion(&self) -> bool {
-        false
     }
 }
 
@@ -556,10 +627,7 @@ impl LatestFrame {
             self.pending = Some(request);
             return;
         };
-        let mut next = request;
-        next.plan = previous.plan.merge(next.plan);
-        next.payload.absorb(previous.payload);
-        self.pending = Some(next);
+        self.pending = Some(request.merge_dropped(previous));
     }
 
     pub(crate) fn take(&mut self) -> Option<FrameRequest> {
@@ -592,266 +660,7 @@ impl ResyncGate {
     }
 }
 
-const MAX_PENDING_RANGES: usize = 128;
-
-pub(crate) struct InstanceMirror {
-    instances: ArenaMirror,
-    runs: ArenaMirror,
-    quads: ArenaMirror,
-}
-
-impl InstanceMirror {
-    pub(crate) fn new(slots: usize) -> Self {
-        Self {
-            instances: ArenaMirror::new(slots, INSTANCE_BYTES),
-            runs: ArenaMirror::new(slots, GLYPH_RUN_BYTES),
-            quads: ArenaMirror::new(slots, GLYPH_QUAD_BYTES),
-        }
-    }
-
-    pub(crate) fn invalidate(&mut self, slot: usize) {
-        self.instances.invalidate(slot);
-        self.runs.invalidate(slot);
-        self.quads.invalidate(slot);
-    }
-
-    pub(crate) fn prepare(&mut self, slot: usize, payload: &FramePayload) -> bool {
-        let instances_full =
-            self.instances
-                .prepare(slot, payload.instance_count(), payload.chunks());
-        self.runs
-            .prepare(slot, payload.run_count(), payload.run_chunks());
-        self.quads
-            .prepare(slot, payload.quad_count(), payload.quad_chunks());
-        instances_full
-    }
-
-    pub(crate) fn instances(&self) -> &ArenaMirror {
-        &self.instances
-    }
-
-    pub(crate) fn runs(&self) -> &ArenaMirror {
-        &self.runs
-    }
-
-    pub(crate) fn quads(&self) -> &ArenaMirror {
-        &self.quads
-    }
-
-    pub(crate) fn finish(&mut self, slot: usize) {
-        self.instances.finish(slot);
-        self.runs.finish(slot);
-        self.quads.finish(slot);
-    }
-
-    #[cfg(feature = "perf-probe")]
-    pub(crate) fn uploaded_bytes(&self) -> (usize, usize, usize) {
-        (
-            self.instances.uploaded_bytes(),
-            self.runs.uploaded_bytes(),
-            self.quads.uploaded_bytes(),
-        )
-    }
-}
-
-pub(crate) struct ArenaMirror {
-    stride: usize,
-    bytes: Vec<u8>,
-    slots: Vec<SlotMirror>,
-    writes: Vec<Range<u32>>,
-    last_full: bool,
-    payload_ranges: Vec<Range<u32>>,
-}
-
-struct SlotMirror {
-    needs_full: bool,
-    pending: Vec<Range<u32>>,
-}
-
-impl ArenaMirror {
-    fn new(slots: usize, stride: usize) -> Self {
-        Self {
-            stride,
-            bytes: Vec::new(),
-            slots: (0..slots)
-                .map(|_| SlotMirror {
-                    needs_full: true,
-                    pending: Vec::new(),
-                })
-                .collect(),
-            writes: Vec::new(),
-            last_full: false,
-            payload_ranges: Vec::new(),
-        }
-    }
-
-    pub(crate) fn invalidate(&mut self, slot: usize) {
-        let state = &mut self.slots[slot];
-        state.needs_full = true;
-        state.pending.clear();
-    }
-
-    fn prepare(&mut self, slot: usize, count: u32, chunks: &[InstanceChunk]) -> bool {
-        let Self {
-            stride,
-            bytes,
-            slots,
-            writes,
-            last_full,
-            payload_ranges,
-        } = self;
-        let needed = count as usize * *stride;
-        if bytes.len() < needed {
-            bytes.resize(needed, 0);
-        } else {
-            bytes.truncate(needed);
-        }
-        payload_ranges.clear();
-        for chunk in chunks {
-            let range = chunk.range();
-            let start = range.start as usize * *stride;
-            let end = start + chunk.bytes.len();
-            assert!(end <= bytes.len(), "payload chunk escapes its arena");
-            bytes[start..end].copy_from_slice(&chunk.bytes);
-            payload_ranges.push(range);
-        }
-        normalize_ranges(payload_ranges);
-        for state in slots.iter_mut() {
-            state
-                .pending
-                .retain(|range| range.start < count && range.end <= count);
-        }
-        writes.clear();
-        *last_full = false;
-        let state = &mut slots[slot];
-        let outstanding: u32 = state
-            .pending
-            .iter()
-            .map(|range| range.end - range.start)
-            .sum();
-        if state.needs_full || outstanding.saturating_mul(2) >= count {
-            *last_full = true;
-            return true;
-        }
-        writes.extend(state.pending.iter().cloned());
-        writes.extend(payload_ranges.iter().cloned());
-        normalize_ranges(writes);
-        let written: u32 = writes.iter().map(|range| range.end - range.start).sum();
-        if written.saturating_mul(2) >= count {
-            *last_full = true;
-        }
-        *last_full
-    }
-
-    #[cfg(test)]
-    pub(crate) fn writes(&self) -> &[Range<u32>] {
-        &self.writes
-    }
-
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    pub(crate) fn copy_into(&self, destination: *mut u8) {
-        if self.bytes.is_empty() {
-            return;
-        }
-        unsafe {
-            if self.last_full {
-                std::ptr::copy_nonoverlapping(self.bytes.as_ptr(), destination, self.bytes.len());
-                return;
-            }
-            for range in &self.writes {
-                let start = range.start as usize * self.stride;
-                let end = range.end as usize * self.stride;
-                if end > start {
-                    std::ptr::copy_nonoverlapping(
-                        self.bytes.as_ptr().add(start),
-                        destination.add(start),
-                        end - start,
-                    );
-                }
-            }
-        }
-    }
-
-    #[cfg(feature = "perf-probe")]
-    pub(crate) fn uploaded_bytes(&self) -> usize {
-        if self.last_full {
-            return self.bytes.len();
-        }
-        self.writes
-            .iter()
-            .map(|range| (range.end - range.start) as usize * self.stride)
-            .sum()
-    }
-
-    fn finish(&mut self, slot: usize) {
-        let Self {
-            slots,
-            last_full,
-            payload_ranges,
-            writes,
-            ..
-        } = self;
-        for (index, state) in slots.iter_mut().enumerate() {
-            if index == slot {
-                state.needs_full = false;
-                state.pending.clear();
-                continue;
-            }
-            for range in payload_ranges.iter() {
-                push_range(&mut state.pending, range.clone());
-            }
-            if state.pending.len() > MAX_PENDING_RANGES {
-                state.needs_full = true;
-                state.pending.clear();
-            }
-        }
-        writes.clear();
-        *last_full = false;
-    }
-}
-
-fn push_range(ranges: &mut Vec<Range<u32>>, range: Range<u32>) {
-    if range.is_empty() {
-        return;
-    }
-    let mut start = range.start;
-    let mut end = range.end;
-    let mut index = 0usize;
-    while index < ranges.len() {
-        let current = &ranges[index];
-        if current.end < start || current.start > end {
-            index += 1;
-            continue;
-        }
-        start = start.min(current.start);
-        end = end.max(current.end);
-        ranges.remove(index);
-    }
-    ranges.push(start..end);
-}
-
-fn normalize_ranges(ranges: &mut Vec<Range<u32>>) {
-    ranges.sort_unstable_by_key(|range| range.start);
-    let mut out = 0usize;
-    for read in 0..ranges.len() {
-        let range = ranges[read].clone();
-        if out > 0 {
-            let last = &mut ranges[out - 1];
-            if range.start <= last.end {
-                last.end = last.end.max(range.end);
-                continue;
-            }
-        }
-        ranges[out] = range;
-        out += 1;
-    }
-    ranges.truncate(out);
-}
-
-pub(crate) const MAX_FRAMES_IN_FLIGHT: usize = 3;
+pub(crate) const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FrameSlot {
@@ -905,6 +714,106 @@ impl InFlightRing {
     }
 }
 
+impl DrawBatch {
+    fn of(position: u32, op: FrameOp) -> Self {
+        let bounds = op.bounds();
+        match op {
+            FrameOp::Instances {
+                start,
+                len,
+                scroll,
+                effect,
+                ..
+            } => Self {
+                first_op: position,
+                op_len: 1,
+                kind: BatchKind::Instances,
+                start,
+                count: len,
+                quad_base: 0,
+                scroll,
+                effect,
+                bounds,
+            },
+            FrameOp::GlyphRun {
+                run,
+                quad_base,
+                quads,
+                scroll,
+                effect,
+                ..
+            } => Self {
+                first_op: position,
+                op_len: 1,
+                kind: BatchKind::GlyphRun,
+                start: run,
+                count: quads,
+                quad_base,
+                scroll,
+                effect,
+                bounds,
+            },
+            FrameOp::Geometry { effect, .. } => Self {
+                first_op: position,
+                op_len: 1,
+                kind: BatchKind::Geometry,
+                start: position,
+                count: 1,
+                quad_base: 0,
+                scroll: 0,
+                effect,
+                bounds,
+            },
+        }
+    }
+
+    fn merge(&mut self, op: FrameOp, merge_glyph_runs: bool) -> bool {
+        match (self.kind, op) {
+            (
+                BatchKind::Instances,
+                FrameOp::Instances {
+                    start,
+                    len,
+                    bounds,
+                    scroll,
+                    effect,
+                },
+            ) if self.scroll == scroll
+                && self.effect == effect
+                && self.start.saturating_add(self.count) == start =>
+            {
+                self.count = self.count.saturating_add(len);
+                self.op_len += 1;
+                self.bounds = self.bounds.union(bounds);
+                true
+            }
+            (
+                BatchKind::GlyphRun,
+                FrameOp::GlyphRun {
+                    run,
+                    quad_base,
+                    quads,
+                    bounds,
+                    scroll,
+                    effect,
+                },
+            ) if merge_glyph_runs
+                && self.scroll == scroll
+                && self.effect == effect
+                && self.op_len < MAX_RUNS_PER_GLYPH_BATCH
+                && self.start.saturating_add(self.op_len) == run
+                && self.quad_base.saturating_add(self.count) == quad_base =>
+            {
+                self.count = self.count.saturating_add(quads);
+                self.op_len += 1;
+                self.bounds = self.bounds.union(bounds);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -913,14 +822,14 @@ mod tests {
     };
 
     use super::{
-        FrameFeedback, FramePayload, FrameRequest, FrameSlot, InFlightRing, InstanceChunk,
-        InstanceMirror, LatestFrame, MAX_FRAMES_IN_FLIGHT, ResyncGate, pool_lock,
+        FrameFeedback, FramePayload, FrameRequest, FrameSlot, InFlightRing, LatestFrame,
+        MAX_FRAMES_IN_FLIGHT, ResyncGate, pool_lock,
     };
-    #[cfg(target_os = "linux")]
-    use crate::math::px;
     use crate::{
-        math::{DeviceRect, dp},
-        paint::instance::InstanceEncoder,
+        math::{DeviceRect, dp, px},
+        paint::instance::{
+            FrameOp, GpuClipEntry, GpuGlyphQuad, GpuGlyphRun, GpuPrimitive, InstanceEncoder,
+        },
         render::{
             compositor::{DamageRects, Plan},
             stats::RenderStats,
@@ -959,14 +868,14 @@ mod tests {
         let mut pool = pool_lock();
         let before = pool.len();
         let mut seeded = super::PayloadBuffers::default();
-        seeded.chunks.reserve(4096);
+        seeded.ops.reserve(4096);
         pool.push(seeded);
         assert_eq!(pool.len(), before + 1, "入池必须成功");
         let taken = pool.pop().expect("刚种下的缓冲必须能取回");
         assert!(
-            taken.chunks.capacity() >= 4096,
+            taken.ops.capacity() >= 4096,
             "池必须保留容量（capacity={}）",
-            taken.chunks.capacity()
+            taken.ops.capacity()
         );
         drop(taken);
         drop(pool);
@@ -974,6 +883,7 @@ mod tests {
         let encoder = InstanceEncoder::new();
         let payload = FramePayload::full(encoder.buffer(), Vec::new(), Vec::new());
         assert_eq!(payload.instance_count(), 0);
+        assert!(payload.instance_bytes().is_empty());
         drop(payload);
     }
 
@@ -988,6 +898,10 @@ mod tests {
     fn request(index: u32, plan: Plan) -> FrameRequest {
         FrameRequest {
             index: FrameIndex::from_raw(index),
+            scene: None,
+            present_deadline: None,
+            content_epoch: 0,
+            extra_plan: Plan::Idle,
             payload: FramePayload::empty(),
             plan,
             surface: (64, 64),
@@ -1003,7 +917,7 @@ mod tests {
     #[test]
     fn peek_matches_the_next_acquire() {
         let mut ring = InFlightRing::new();
-        for expected in [0, 1, 2, 0] {
+        for expected in [0, 1, 0, 1] {
             let peeked = ring.peek();
             assert_eq!(peeked.index, expected, "peek 不得推进轮转");
             let acquired = ring.acquire();
@@ -1020,8 +934,8 @@ mod tests {
     fn slots_cycle_through_the_ring() {
         let mut ring = InFlightRing::new();
         let slots: Vec<usize> = (0..7).map(|_| ring.acquire().index).collect();
-        assert_eq!(slots, vec![0, 1, 2, 0, 1, 2, 0]);
-        assert_eq!(MAX_FRAMES_IN_FLIGHT, 3);
+        assert_eq!(slots, vec![0, 1, 0, 1, 0, 1, 0]);
+        assert_eq!(MAX_FRAMES_IN_FLIGHT, 2);
     }
 
     #[test]
@@ -1045,8 +959,8 @@ mod tests {
         ring.advance(third);
 
         let fourth = ring.acquire();
-        assert_eq!(fourth.index, 0);
-        assert_eq!(fourth.wait_value, first.signal_value);
+        assert_eq!(fourth.index, 1);
+        assert_eq!(fourth.wait_value, second.signal_value);
         assert_eq!(fourth.signal_value, 4);
     }
 
@@ -1117,12 +1031,12 @@ mod tests {
             signal_value: 41,
         });
         let third = ring.acquire();
-        assert_eq!(third.index, 2);
-        assert_eq!(third.wait_value, 0);
+        assert_eq!(third.index, 0);
+        assert_eq!(third.wait_value, first.signal_value);
         ring.advance(third);
         let fourth = ring.acquire();
-        assert_eq!(fourth.index, 0);
-        assert_eq!(fourth.wait_value, first.signal_value);
+        assert_eq!(fourth.index, 1);
+        assert_eq!(fourth.wait_value, 41);
     }
 
     #[test]
@@ -1138,16 +1052,15 @@ mod tests {
             let frame = frame.take().expect("pending frame");
             assert_eq!(frame.index.get(), value, "被覆盖的序号必须被丢弃");
             let slot = ring.acquire();
-            let recent = &submitted[submitted.len().saturating_sub(2)..];
-            assert!(
-                !recent.contains(&slot.index),
-                "slot {} reused within three acquisitions (recent: {recent:?})",
-                slot.index
+            assert_ne!(
+                submitted.last().copied(),
+                Some(slot.index),
+                "同一个 in-flight slot 不得连续复用"
             );
             submitted.push(slot.index);
             ring.advance(slot);
         }
-        assert_eq!(submitted, vec![0, 1, 2, 0]);
+        assert_eq!(submitted, vec![0, 1, 0, 1]);
     }
 
     #[test]
@@ -1251,202 +1164,6 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_frame_keeps_the_palette_of_the_older_one() {
-        let older_palette = Arc::new(crate::render::chain::Palettes::default());
-        let newer_palette = Arc::new(crate::render::chain::Palettes::default());
-        let mut older = FramePayload::empty();
-        older.set_palette(Some(Arc::clone(&older_palette)));
-        let mut newer = FramePayload::empty();
-        newer.absorb(older);
-        assert!(
-            newer
-                .palette()
-                .is_some_and(|palette| Arc::ptr_eq(palette, &older_palette)),
-            "被吸收帧的 palette 不得丢失"
-        );
-
-        let mut fresh = FramePayload::empty();
-        fresh.set_palette(Some(Arc::clone(&newer_palette)));
-        let mut dropped = FramePayload::empty();
-        dropped.set_palette(Some(Arc::clone(&older_palette)));
-        fresh.absorb(dropped);
-        assert!(
-            fresh
-                .palette()
-                .is_some_and(|palette| Arc::ptr_eq(palette, &newer_palette)),
-            "新帧自己的 palette 优先"
-        );
-    }
-
-    fn manual_payload(chunks: &[(u32, &[u8])], count: u32) -> FramePayload {
-        FramePayload {
-            chunks: chunks
-                .iter()
-                .map(|(start, bytes)| InstanceChunk {
-                    start: *start,
-                    bytes: Arc::from(*bytes),
-                    stride: super::INSTANCE_BYTES,
-                })
-                .collect(),
-            run_chunks: Vec::new(),
-            quad_chunks: Vec::new(),
-            instance_count: count,
-            drawn_instances: count,
-            run_count: 0,
-            drawn_runs: 0,
-            quad_count: 0,
-            drawn_quads: 0,
-            ops: std::sync::Arc::from([]),
-            clips: Vec::new(),
-            geometry: Vec::new(),
-            scroll: Vec::new(),
-            scroll_clip: Vec::new(),
-            palette: None,
-            layers: None,
-            motion: None,
-            bounds_reliable: true,
-        }
-    }
-
-    fn apply_mirror(mirror: &InstanceMirror, full: bool, target: &mut [u8]) {
-        if full {
-            target.copy_from_slice(&mirror.instances().bytes()[..target.len()]);
-            return;
-        }
-        for range in mirror.instances().writes() {
-            let start = range.start as usize * 128;
-            let end = range.end as usize * 128;
-            target[start..end].copy_from_slice(&mirror.instances().bytes()[start..end]);
-        }
-    }
-
-    #[test]
-    fn a_replaced_frame_absorbs_its_instance_chunks() {
-        let mut newer = manual_payload(&[(0, &[9u8; 128])], 8);
-        let older = manual_payload(&[(2, &[7u8; 256])], 8);
-        newer.absorb(older);
-        let starts: Vec<u32> = newer.chunks.iter().map(|chunk| chunk.start).collect();
-        assert_eq!(
-            starts,
-            vec![2, 0],
-            "应用顺序必须是「旧块在前、新块在后」（重叠时新块覆盖）"
-        );
-    }
-
-    #[test]
-    fn absorb_drops_chunks_fully_covered_by_newer_bytes() {
-        let mut newer = manual_payload(&[(0, &[2u8; 512])], 8);
-        let older = manual_payload(&[(1, &[1u8; 256])], 8);
-        newer.absorb(older);
-        assert_eq!(
-            newer.chunks.len(),
-            1,
-            "被覆盖的旧块必须丢掉：{:?}",
-            newer
-                .chunks
-                .iter()
-                .map(InstanceChunk::range)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(newer.chunks[0].start, 0);
-    }
-
-    #[test]
-    fn a_dropped_frame_never_contributes_bytes_outside_a_smaller_arena() {
-        let older = manual_payload(&[(0, &[7u8; 12 * 128])], 12);
-        let mut newer = manual_payload(&[(0, &[9u8; 5 * 128])], 5);
-        newer.absorb(older);
-        let ranges: Vec<std::ops::Range<u32>> =
-            newer.chunks().iter().map(InstanceChunk::range).collect();
-        assert!(
-            ranges
-                .iter()
-                .all(|range| range.end <= newer.instance_count()),
-            "合并后的块必须落在实例环内（块 {ranges:?}，环 0..{}）",
-            newer.instance_count()
-        );
-        let mut mirror = InstanceMirror::new(1);
-        assert!(mirror.prepare(0, &newer), "合并后的载荷必须整块写进镜像");
-        assert!(
-            mirror.instances().bytes().iter().all(|byte| *byte == 9),
-            "镜像里只允许出现新帧的字节"
-        );
-    }
-
-    #[test]
-    fn replacing_a_pending_frame_merges_its_instance_chunks() {
-        let mut slot = LatestFrame::new();
-        let mut first = request(1, Plan::Full);
-        first.payload = manual_payload(&[(4, &[1u8; 128])], 8);
-        slot.publish(first);
-        let mut second = request(2, partial(&[DeviceRect::new(dp(0), dp(0), dp(8), dp(8))]));
-        second.payload = manual_payload(&[(0, &[2u8; 128])], 8);
-        slot.publish(second);
-
-        let frame = slot.take().expect("latest frame");
-        assert_eq!(frame.index.get(), 2, "新序号胜出");
-        let starts: Vec<u32> = frame.payload.chunks().iter().map(|c| c.start).collect();
-        assert_eq!(starts, vec![4, 0], "旧帧的实例块必须并进新帧");
-    }
-
-    #[test]
-    fn the_instance_mirror_converges_every_slot_after_rotation() {
-        let mut mirror = InstanceMirror::new(3);
-        let first = manual_payload(&[(0, &[1u8; 16 * 128])], 16);
-        assert!(mirror.prepare(0, &first), "从未写过的槽必须整块写");
-        let mut gpu = [
-            vec![0u8; 16 * 128],
-            vec![0u8; 16 * 128],
-            vec![0u8; 16 * 128],
-        ];
-        apply_mirror(&mirror, true, &mut gpu[0]);
-        mirror.finish(0);
-        assert_eq!(gpu[0], mirror.instances().bytes(), "槽 0 与镜像一致");
-
-        let second = manual_payload(&[(3, &[2u8; 128])], 16);
-        assert!(mirror.prepare(1, &second));
-        apply_mirror(&mirror, true, &mut gpu[1]);
-        mirror.finish(1);
-        assert_eq!(gpu[1], mirror.instances().bytes());
-
-        let third = manual_payload(&[(0, &[3u8; 128])], 16);
-        assert!(!mirror.prepare(0, &third), "欠账 + 本帧变化不足以整块写");
-        let writes: Vec<std::ops::Range<u32>> = mirror.instances().writes().to_vec();
-        assert_eq!(writes, vec![0..1, 3..4], "只写「欠账 ∪ 本帧变化」的区间");
-        apply_mirror(&mirror, false, &mut gpu[0]);
-        mirror.finish(0);
-        assert_eq!(
-            gpu[0],
-            mirror.instances().bytes(),
-            "增量补写之后槽 0 与镜像一致"
-        );
-
-        let fourth = manual_payload(&[(8, &[4u8; 128])], 16);
-        assert!(mirror.prepare(2, &fourth));
-        apply_mirror(&mirror, true, &mut gpu[2]);
-        mirror.finish(2);
-        assert_eq!(gpu[2], mirror.instances().bytes());
-        assert_eq!(mirror.instances().bytes()[0], 3);
-        assert_eq!(mirror.instances().bytes()[128 * 3], 2);
-        assert_eq!(mirror.instances().bytes()[128 * 8], 4);
-        assert_eq!(mirror.instances().bytes()[128 * 5], 1);
-    }
-
-    #[test]
-    fn an_invalidated_slot_is_rewritten_in_full() {
-        let mut mirror = InstanceMirror::new(1);
-        let first = manual_payload(&[(0, &[5u8; 4 * 128])], 4);
-        assert!(mirror.prepare(0, &first));
-        mirror.finish(0);
-        let idle = manual_payload(&[], 4);
-        assert!(!mirror.prepare(0, &idle));
-        mirror.finish(0);
-        mirror.invalidate(0);
-        assert!(mirror.prepare(0, &idle), "重构过的槽必须整块重写");
-        mirror.finish(0);
-    }
-
-    #[test]
     fn the_resync_gate_reports_a_rebuild_only_once() {
         let mut gate = ResyncGate::default();
         assert!(!gate.observe(0), "首次观察只记录代际（首帧本来就全量）");
@@ -1462,5 +1179,635 @@ mod tests {
         let mut stateless = ResyncGate::default();
         assert!(!stateless.observe(0));
         assert!(!stateless.observe(0));
+    }
+    #[test]
+    fn dm1_08_instance_upload_skips_only_when_the_slot_holds_the_same_content_epoch() {
+        use super::should_upload_instances;
+        assert!(
+            should_upload_instances(7, 6, false),
+            "内容 epoch 变化必须重传"
+        );
+        assert!(
+            !should_upload_instances(7, 7, false),
+            "同 slot 同 epoch 必须跳过实例上传"
+        );
+        assert!(
+            should_upload_instances(7, 7, true),
+            "槽容量重建/失效后必须重传"
+        );
+        assert!(
+            should_upload_instances(0, 0, false),
+            "旧 delta 载荷无内容 epoch，必须上传"
+        );
+        assert!(
+            should_upload_instances(9, 9, true),
+            "复用轮转槽在重建后不得误跳过"
+        );
+    }
+    fn damage_rect(x0: f32, y0: f32, x1: f32, y1: f32) -> DeviceRect {
+        DeviceRect {
+            x0: dp(x0 as i32),
+            y0: dp(y0 as i32),
+            x1: dp(x1 as i32),
+            y1: dp(y1 as i32),
+        }
+    }
+
+    fn scene_with_quad() -> Arc<crate::paint::scene::Scene> {
+        let mut chunks = crate::paint::scene::ChunkStore::empty();
+        let chunk = chunks.new_chunk();
+        assert!(chunks.push(
+            chunk,
+            crate::paint::primitive::Primitive::Quad(crate::paint::primitive::Quad {
+                bounds: crate::math::LogicalRect::new(px(4.0), px(4.0), px(16.0), px(16.0)),
+                corner_radius: [px(0.0); 4],
+                paint: crate::paint::primitive::QuadPaint::Solid {
+                    fill: crate::paint::color::Color::WHITE,
+                    border: None,
+                },
+            })
+        ));
+        chunks.set_order(&[chunk]);
+        let geometry = crate::paint::geometry_store::GeometryStore::new();
+        let damage = crate::paint::scene::DamagePlan::from_summary(
+            false,
+            &[damage_rect(4.0, 4.0, 20.0, 20.0)],
+        );
+        Arc::new(
+            crate::paint::scene::SceneBuilder {
+                chunks: &chunks,
+                geometry: &geometry,
+                scroll: &[],
+                previous: None,
+                palette: None,
+                layers: None,
+                motion: None,
+                scroll_changed: false,
+                thumbs: None,
+                damage,
+                image_layers: 0,
+                content_changed: true,
+                meta: crate::paint::scene::SceneMeta {
+                    window: crate::window::WindowId::for_test(1),
+                    index: FrameIndex::from_raw(1),
+                    surface: (64, 64),
+                    scale: crate::math::DevicePixelRatio::ONE,
+                    published_at: Instant::now(),
+                },
+            }
+            .build(),
+        )
+    }
+
+    #[test]
+    fn dm1_08_expanding_the_same_scene_twice_is_byte_stable_for_the_same_content_epoch() {
+        use crate::paint::instance::{GLYPH_QUAD_BYTES, GLYPH_RUN_BYTES};
+
+        let scene = scene_with_quad();
+        let first = scene_request(Arc::clone(&scene), 1)
+            .expand(Instant::now())
+            .expect("expand");
+        let second = scene_request(Arc::clone(&scene), 2)
+            .expand(Instant::now())
+            .expect("expand");
+        assert_eq!(
+            first.content_epoch, second.content_epoch,
+            "同一 Scene 的内容代际必须相同"
+        );
+        assert!(
+            first.payload.instance_count() > 0,
+            "场景必须产出实例才能验证字节稳定性"
+        );
+        assert_eq!(
+            first.payload.instance_bytes(),
+            second.payload.instance_bytes(),
+            "同 epoch 的实例字节必须逐字节一致（DM1-08 跳过上传的前提）"
+        );
+        assert_eq!(
+            first.payload.instance_primitives().len(),
+            first.payload.instance_count() as usize,
+            "实例的 GPU 布局必须与实例数一致"
+        );
+        assert_eq!(
+            first.payload.run_bytes(),
+            second.payload.run_bytes(),
+            "同 epoch 的 glyph run 字节必须逐字节一致"
+        );
+        assert_eq!(
+            first.payload.quad_bytes(),
+            second.payload.quad_bytes(),
+            "同 epoch 的 glyph quad 字节必须逐字节一致"
+        );
+        assert_eq!(
+            first.payload.clip_bytes(),
+            second.payload.clip_bytes(),
+            "同 epoch 的 clip 表字节必须逐字节一致"
+        );
+        assert!(
+            !first.payload.clip_bytes().is_empty(),
+            "clip 表至少包含 0 号 sentinel"
+        );
+        assert_eq!(
+            first.payload.instance_bytes().len(),
+            first.payload.instance_count() as usize * 128,
+            "实例字节必须与实例数按 128 B/实例对齐"
+        );
+        assert_eq!(
+            first.payload.run_bytes().len(),
+            first.payload.run_count() as usize * GLYPH_RUN_BYTES,
+            "glyph run 字节必须与 run 数按 GPU 布局对齐"
+        );
+        assert_eq!(
+            first.payload.quad_bytes().len(),
+            first.payload.quad_count() as usize * GLYPH_QUAD_BYTES,
+            "glyph quad 字节必须与 quad 数按 GPU 布局对齐"
+        );
+        assert_eq!(
+            first.payload.clip_bytes().len(),
+            first.payload.clips().len() * 48,
+            "clip 字节必须与 clip 条目数按 48 B/条对齐"
+        );
+    }
+
+    fn scene_with_damage(rect: DeviceRect) -> Arc<crate::paint::scene::Scene> {
+        let chunks = crate::paint::scene::ChunkStore::empty();
+        let geometry = crate::paint::geometry_store::GeometryStore::new();
+        let damage = crate::paint::scene::DamagePlan::from_summary(false, &[rect]);
+        Arc::new(
+            crate::paint::scene::SceneBuilder {
+                chunks: &chunks,
+                geometry: &geometry,
+                scroll: &[],
+                previous: None,
+                palette: None,
+                layers: None,
+                motion: None,
+                scroll_changed: false,
+                thumbs: None,
+                damage,
+                image_layers: 0,
+                content_changed: true,
+                meta: crate::paint::scene::SceneMeta {
+                    window: crate::window::WindowId::for_test(1),
+                    index: FrameIndex::from_raw(1),
+                    surface: (64, 64),
+                    scale: crate::math::DevicePixelRatio::ONE,
+                    published_at: Instant::now(),
+                },
+            }
+            .build(),
+        )
+    }
+
+    fn scene_request(scene: Arc<crate::paint::scene::Scene>, index: u32) -> FrameRequest {
+        let deadline = Instant::now();
+        FrameRequest::from_scene(
+            FrameIndex::from_raw(index),
+            scene,
+            deadline,
+            (64, 64),
+            1.0,
+            #[cfg(target_os = "linux")]
+            crate::math::LogicalSize::new(px(64.0), px(64.0)),
+            #[cfg(target_os = "linux")]
+            1,
+        )
+    }
+
+    fn partial_rects(plan: Plan) -> Vec<DeviceRect> {
+        match plan {
+            Plan::Partial(rects) => rects.as_slice().to_vec(),
+            Plan::Idle => Vec::new(),
+            Plan::Full => panic!("期望 Partial plan"),
+        }
+    }
+
+    fn scene_with_scroll(
+        rect: DeviceRect,
+        viewport: DeviceRect,
+    ) -> Arc<crate::paint::scene::Scene> {
+        let chunks = crate::paint::scene::ChunkStore::empty();
+        let geometry = crate::paint::geometry_store::GeometryStore::new();
+        let damage = crate::paint::scene::DamagePlan::from_summary(false, &[rect]);
+        let scroll = [crate::render::delta::ScrollSlotPaint {
+            offset: crate::math::LogicalPoint::ZERO,
+            viewport,
+            parent: 0,
+        }];
+        Arc::new(
+            crate::paint::scene::SceneBuilder {
+                chunks: &chunks,
+                geometry: &geometry,
+                scroll: &scroll,
+                previous: None,
+                palette: None,
+                layers: None,
+                motion: None,
+                scroll_changed: false,
+                thumbs: None,
+                damage,
+                image_layers: 0,
+                content_changed: true,
+                meta: crate::paint::scene::SceneMeta {
+                    window: crate::window::WindowId::for_test(1),
+                    index: FrameIndex::from_raw(1),
+                    surface: (64, 64),
+                    scale: crate::math::DevicePixelRatio::ONE,
+                    published_at: Instant::now(),
+                },
+            }
+            .build(),
+        )
+    }
+
+    #[test]
+    fn replacing_a_scrolled_scene_merges_the_dropped_scroll_extras() {
+        let viewport = damage_rect(8.0, 8.0, 40.0, 40.0);
+        let dropped = scene_with_scroll(damage_rect(10.0, 10.0, 20.0, 20.0), viewport);
+        let kept = scene_with_damage(damage_rect(40.0, 40.0, 50.0, 50.0));
+        let mut latest = LatestFrame::new();
+        latest.publish(scene_request(dropped, 1));
+        latest.publish(scene_request(Arc::clone(&kept), 2));
+        let expanded = latest
+            .take()
+            .expect("帧")
+            .expand(Instant::now())
+            .expect("expand");
+        let rects = partial_rects(expanded.plan);
+        assert!(rects.contains(&damage_rect(10.0, 10.0, 20.0, 20.0)));
+        assert!(rects.contains(&damage_rect(40.0, 40.0, 50.0, 50.0)));
+        assert!(
+            rects.contains(&viewport),
+            "被替换的未展开 Scene 必须把 scroll viewport 额外 damage 并入下一帧：{rects:?}"
+        );
+    }
+
+    #[test]
+    fn replacing_scene_requests_merges_the_dropped_damage_into_the_next_expand() {
+        let dropped = scene_with_damage(damage_rect(10.0, 10.0, 20.0, 20.0));
+        let kept = scene_with_damage(damage_rect(40.0, 40.0, 50.0, 50.0));
+        let mut latest = LatestFrame::new();
+        latest.publish(scene_request(Arc::clone(&dropped), 1));
+        latest.publish(scene_request(Arc::clone(&kept), 2));
+        let expanded = latest
+            .take()
+            .expect("帧")
+            .expand(Instant::now())
+            .expect("expand");
+        let rects = partial_rects(expanded.plan);
+        assert!(rects.contains(&damage_rect(10.0, 10.0, 20.0, 20.0)));
+        assert!(rects.contains(&damage_rect(40.0, 40.0, 50.0, 50.0)));
+        assert!(expanded.scene.is_none());
+    }
+
+    #[test]
+    fn chained_scene_replacements_keep_every_dropped_damage_rect() {
+        let first = scene_with_damage(damage_rect(4.0, 4.0, 8.0, 8.0));
+        let second = scene_with_damage(damage_rect(20.0, 4.0, 24.0, 8.0));
+        let third = scene_with_damage(damage_rect(40.0, 40.0, 48.0, 48.0));
+        let mut latest = LatestFrame::new();
+        latest.publish(scene_request(Arc::clone(&first), 1));
+        latest.publish(scene_request(Arc::clone(&second), 2));
+        latest.publish(scene_request(Arc::clone(&third), 3));
+        let expanded = latest
+            .take()
+            .expect("帧")
+            .expand(Instant::now())
+            .expect("expand");
+        let rects = partial_rects(expanded.plan);
+        assert!(rects.contains(&damage_rect(4.0, 4.0, 8.0, 8.0)));
+        assert!(rects.contains(&damage_rect(20.0, 4.0, 24.0, 8.0)));
+        assert!(rects.contains(&damage_rect(40.0, 40.0, 48.0, 48.0)));
+    }
+
+    #[test]
+    fn an_expanded_replaced_frame_merges_its_plan_into_the_next_scene_expand() {
+        let older = scene_request(scene_with_damage(damage_rect(6.0, 6.0, 12.0, 12.0)), 1)
+            .expand(Instant::now())
+            .expect("older expand");
+        let newer = scene_request(scene_with_damage(damage_rect(30.0, 30.0, 36.0, 36.0)), 2);
+        let expanded = newer
+            .merge_dropped(older)
+            .expand(Instant::now())
+            .expect("expand");
+        let rects = partial_rects(expanded.plan);
+        assert!(rects.contains(&damage_rect(6.0, 6.0, 12.0, 12.0)));
+        assert!(rects.contains(&damage_rect(30.0, 30.0, 36.0, 36.0)));
+    }
+
+    fn clip_entry(rect: [f32; 4]) -> GpuClipEntry {
+        GpuClipEntry {
+            rect,
+            corner_radius: [0.0; 4],
+            meta: [0, 1, 0, 0],
+        }
+    }
+
+    fn zero_instance(clip_index: f32) -> GpuPrimitive {
+        GpuPrimitive {
+            bounds: [0.0; 4],
+            corner_radius: [0.0; 4],
+            color0: [0.0; 4],
+            color1: [0.0; 4],
+            params0: [0.0; 4],
+            params1: [clip_index, 0.0, 0.0, 0.0],
+            uv: [0.0; 4],
+            clip_rect: [0.0; 4],
+        }
+    }
+
+    #[test]
+    fn clip_overflow_is_collapsed_to_one_conservative_entry_and_remapped() {
+        let mut payload = FramePayload::empty();
+        payload.clips = (0..8).map(|index| clip_entry([index as f32; 4])).collect();
+        payload.instances = bytes::Bytes::from(
+            bytemuck::cast_slice(&[
+                zero_instance(1.0),
+                zero_instance(3.0),
+                zero_instance(9.0),
+                zero_instance(0.0),
+            ])
+            .to_vec(),
+        );
+        payload.instance_count = 4;
+        payload.drawn_instances = 4;
+        payload.runs = bytes::Bytes::from(
+            bytemuck::cast_slice(&[GpuGlyphRun {
+                color: [1.0; 4],
+                clip_rect: [0.0; 4],
+                meta: [
+                    6 | (3 << crate::paint::instance::GLYPH_RUN_META_CLIP_DEPTH_SHIFT),
+                    2,
+                ],
+            }])
+            .to_vec(),
+        );
+        payload.run_count = 1;
+        payload.drawn_runs = 1;
+        payload.ops = vec![FrameOp::Geometry {
+            index: 0,
+            clip_index: 9,
+            clip_rect: [0; 4],
+            bounds: damage_rect(0.0, 0.0, 1.0, 1.0),
+            effect: 0,
+        }];
+        let max = 4;
+        let hits = payload.enforce_clip_limit(max);
+        assert_eq!(
+            hits, 4,
+            "边界项(3)、超限实例(9)、glyph run(6) 与几何(9) 都必须被计为重定向"
+        );
+        assert_eq!(payload.clip_limit_hits(), hits);
+        assert_eq!(
+            payload.clip_limit_dropped(),
+            4,
+            "8 条表截断到 4 条 ⇒ 丢弃 4 条"
+        );
+        assert_eq!(payload.clips().len(), max);
+        let overflow = max - 1;
+        let conservative = &payload.clips()[overflow];
+        assert_eq!(conservative.meta, [0, 1, 0, 0], "溢出项是根矩形 clip");
+        assert_eq!(
+            conservative.rect,
+            super::CONSERVATIVE_CLIP_RECT,
+            "溢出项必须保守放大而不是裁剪内容"
+        );
+        let instances = bytemuck::cast_slice::<u8, GpuPrimitive>(payload.instance_bytes());
+        assert_eq!(instances[0].params1[0], 1.0, "上限内引用保持不变");
+        assert_eq!(
+            instances[1].params1[0], overflow as f32,
+            "边界索引 == max-1 的原始条目被保守项替换，引用同样重定向并计数"
+        );
+        assert_eq!(
+            instances[2].params1[0], overflow as f32,
+            "超限引用折叠到溢出项"
+        );
+        assert_eq!(instances[3].params1[0], 0.0, "哨兵引用保持不变");
+        let runs = bytemuck::cast_slice::<u8, GpuGlyphRun>(payload.run_bytes());
+        assert_eq!(
+            runs[0].meta[0] & crate::paint::instance::GLYPH_RUN_META_CLIP_INDEX_MASK,
+            overflow as u32,
+            "glyph run 的 clip 引用同样折叠"
+        );
+        assert_eq!(
+            runs[0].meta[0] >> crate::paint::instance::GLYPH_RUN_META_CLIP_DEPTH_SHIFT,
+            3,
+            "折叠只改索引，不改变链深字段"
+        );
+        let FrameOp::Geometry { clip_index, .. } = payload.ops()[0] else {
+            panic!("必须是几何 op")
+        };
+        assert_eq!(clip_index, overflow as u32);
+        for instance in bytemuck::cast_slice::<u8, GpuPrimitive>(payload.instance_bytes()) {
+            assert!((instance.params1[0] as usize) < payload.clips().len());
+        }
+        assert_eq!(payload.enforce_clip_limit(max), 0, "第二次执行必须幂等");
+        assert_eq!(payload.clip_limit_hits(), hits);
+        assert_eq!(payload.clip_limit_dropped(), 4, "截断计数同样幂等");
+    }
+
+    #[test]
+    fn a_clip_table_within_the_limit_is_left_untouched() {
+        let mut payload = FramePayload::empty();
+        payload.clips = (0..3).map(|index| clip_entry([index as f32; 4])).collect();
+        let before = payload.clip_bytes().to_vec();
+        payload.instances =
+            bytes::Bytes::from(bytemuck::cast_slice(&[zero_instance(2.0)]).to_vec());
+        payload.instance_count = 1;
+        payload.drawn_instances = 1;
+        assert_eq!(payload.enforce_clip_limit(super::MAX_CLIP_ENTRIES), 0);
+        assert_eq!(payload.clip_limit_hits(), 0);
+        assert_eq!(payload.clip_limit_dropped(), 0);
+        assert_eq!(payload.clips().len(), 3);
+        assert_eq!(payload.clip_bytes(), before.as_slice());
+        let instances = bytemuck::cast_slice::<u8, GpuPrimitive>(payload.instance_bytes());
+        assert_eq!(instances[0].params1[0], 2.0);
+    }
+
+    fn batch_instance_op(start: u32, len: u32, effect: u32) -> FrameOp {
+        FrameOp::Instances {
+            start,
+            len,
+            bounds: damage_rect(start as f32, 0.0, (start + len) as f32, 1.0),
+            scroll: 0,
+            effect,
+        }
+    }
+
+    fn batch_glyph_op(run: u32, quad_base: u32, quads: u32, effect: u32) -> FrameOp {
+        FrameOp::GlyphRun {
+            run,
+            quad_base,
+            quads,
+            bounds: damage_rect(0.0, 0.0, 1.0, 1.0),
+            scroll: 0,
+            effect,
+        }
+    }
+
+    fn payload_with_ops(ops: Vec<FrameOp>) -> FramePayload {
+        let mut payload = FramePayload::empty();
+        payload.ops = ops;
+        payload
+    }
+
+    #[test]
+    fn continuous_instance_ops_merge_into_one_batch_across_the_old_cap() {
+        let mut payload = payload_with_ops(vec![
+            batch_instance_op(0, 64, 0),
+            batch_instance_op(64, 64, 0),
+            batch_instance_op(128, 2, 0),
+        ]);
+        payload.instance_count = 130;
+        payload.drawn_instances = 130;
+        payload.build_batches();
+        assert_eq!(
+            payload.batches().len(),
+            1,
+            "连续同 scroll/effect 的实例必须合并"
+        );
+        let batch = payload.batches()[0];
+        assert_eq!(batch.kind, super::BatchKind::Instances);
+        assert_eq!((batch.first_op, batch.op_len), (0, 3));
+        assert_eq!((batch.start, batch.count), (0, 130));
+    }
+
+    #[test]
+    fn effect_changes_and_geometry_ops_split_instance_batches() {
+        let mut payload = payload_with_ops(vec![
+            batch_instance_op(0, 2, 0),
+            batch_instance_op(2, 2, 0),
+            batch_instance_op(4, 2, 7),
+            FrameOp::Geometry {
+                index: 0,
+                clip_index: 0,
+                clip_rect: [0; 4],
+                bounds: damage_rect(0.0, 0.0, 1.0, 1.0),
+                effect: 0,
+            },
+            batch_instance_op(6, 2, 7),
+        ]);
+        payload.instance_count = 8;
+        payload.drawn_instances = 8;
+        payload.build_batches();
+        let kinds: Vec<_> = payload
+            .batches()
+            .iter()
+            .map(|batch| (batch.kind, batch.first_op, batch.op_len))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (super::BatchKind::Instances, 0, 2),
+                (super::BatchKind::Instances, 2, 1),
+                (super::BatchKind::Geometry, 3, 1),
+                (super::BatchKind::Instances, 4, 1),
+            ],
+            "跨 effect/几何 op 必须切批"
+        );
+    }
+
+    fn zero_glyph_quads(count: u32) -> bytes::Bytes {
+        let quads = vec![
+            GpuGlyphQuad {
+                x: 0.0,
+                y: 0.0,
+                uv: [0; 4],
+                wh_page_flags: 0,
+            };
+            count as usize
+        ];
+        bytes::Bytes::copy_from_slice(bytemuck::cast_slice(&quads))
+    }
+
+    fn quad_run_ordinals(payload: &FramePayload) -> Vec<u32> {
+        bytemuck::cast_slice::<u8, GpuGlyphQuad>(payload.quad_bytes())
+            .iter()
+            .map(|quad| (quad.wh_page_flags >> 25) & 0x7F)
+            .collect()
+    }
+
+    #[test]
+    fn contiguous_glyph_runs_merge_and_pack_batch_ordinals() {
+        let mut payload = payload_with_ops(vec![
+            batch_glyph_op(0, 0, 2, 0),
+            batch_glyph_op(1, 2, 3, 0),
+            batch_glyph_op(2, 5, 1, 0),
+        ]);
+        payload.quads = zero_glyph_quads(6);
+        payload.quad_count = 6;
+        payload.run_count = 3;
+        payload.drawn_runs = 3;
+        payload.build_batches();
+        assert_eq!(
+            payload.batches().len(),
+            1,
+            "连续同 scroll/effect 的 run 必须合并"
+        );
+        let batch = payload.batches()[0];
+        assert_eq!(batch.kind, super::BatchKind::GlyphRun);
+        assert_eq!((batch.first_op, batch.op_len), (0, 3));
+        assert_eq!((batch.start, batch.quad_base, batch.count), (0, 0, 6));
+        assert_eq!(
+            quad_run_ordinals(&payload),
+            vec![0, 0, 1, 1, 1, 2],
+            "每个 quad 必须携带批内 run 序号"
+        );
+    }
+
+    #[test]
+    fn glyph_run_gaps_and_effect_changes_split_glyph_batches() {
+        let mut payload = payload_with_ops(vec![
+            batch_glyph_op(0, 0, 1, 0),
+            batch_glyph_op(1, 2, 1, 0),
+            batch_glyph_op(2, 3, 1, 9),
+            batch_glyph_op(3, 4, 1, 9),
+        ]);
+        payload.quads = zero_glyph_quads(5);
+        payload.quad_count = 5;
+        payload.run_count = 4;
+        payload.drawn_runs = 4;
+        payload.build_batches();
+        let layout: Vec<_> = payload
+            .batches()
+            .iter()
+            .map(|batch| (batch.first_op, batch.op_len))
+            .collect();
+        assert_eq!(
+            layout,
+            vec![(0, 1), (1, 1), (2, 2)],
+            "quad 不连续或 effect 变化时不得合并"
+        );
+        assert_eq!(quad_run_ordinals(&payload), vec![0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn glyph_batches_never_exceed_the_seven_bit_run_budget() {
+        let ops = (0..130u32)
+            .map(|run| batch_glyph_op(run, run, 1, 0))
+            .collect();
+        let mut payload = payload_with_ops(ops);
+        payload.quads = zero_glyph_quads(130);
+        payload.quad_count = 130;
+        payload.run_count = 130;
+        payload.drawn_runs = 130;
+        payload.build_batches();
+        let lengths: Vec<_> = payload.batches().iter().map(|batch| batch.op_len).collect();
+        assert_eq!(lengths, vec![127, 3], "每批最多 127 个 run");
+        for (batch_index, batch) in payload.batches().iter().enumerate() {
+            assert!(batch.op_len <= 127);
+            let range = batch.first_op as usize..(batch.first_op + batch.op_len) as usize;
+            let expected: Vec<u32> = (0..batch.op_len).collect();
+            let start = payload.ops()[range].first().map_or(0, |op| match op {
+                FrameOp::GlyphRun { quad_base, .. } => *quad_base as usize,
+                _ => 0,
+            });
+            let end = start + batch.count as usize;
+            let ordinals: Vec<u32> = quad_run_ordinals(&payload)[start..end].to_vec();
+            assert_eq!(
+                ordinals, expected,
+                "批 {batch_index} 内序号必须连续从 0 开始"
+            );
+        }
     }
 }

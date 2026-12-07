@@ -51,9 +51,11 @@ fn schedule_tick(
 
 impl Run {
     pub(crate) fn record_engine_error(&self, error: &EngineError) {
-        self.script
-            .borrow_mut()
-            .abandon(format_smolstr!("the event loop failed: {error}"));
+        self.script.borrow_mut().abandon(format_smolstr!(
+            "the event loop failed ({} / {}): {error}",
+            error.domain(),
+            error.recovery()
+        ));
     }
 
     pub(crate) fn finish(self) -> bool {

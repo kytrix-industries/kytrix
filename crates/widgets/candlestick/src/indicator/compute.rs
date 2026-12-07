@@ -19,7 +19,7 @@ pub(crate) enum LineShape {
     Histogram,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ValueRange {
     pub lowest: f64,
     pub highest: f64,

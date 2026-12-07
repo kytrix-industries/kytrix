@@ -1100,7 +1100,7 @@ impl CoinMarketCapFearAndGreedIndexWidget {
             .on_click(move |ctx| {
                 ctx.update(&requests, |count| *count += 1);
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         button.build(cx.app_mut(), window, node)?;
         self.header = Some(HeaderControl {

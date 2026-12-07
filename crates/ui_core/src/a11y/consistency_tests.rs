@@ -5,8 +5,13 @@ use crate::{
     app::App,
     event::Action,
     focus::behavior::{FocusBehavior, FocusDelegate},
+    interaction::{ItemAlign, VirtualListConfig},
+    math::px,
     node::{builder::NodeBuilder, id::NodeId},
-    paint::style::StylePatch,
+    paint::{
+        style::{Clip, StylePatch},
+        style_builder::StyleBuilder,
+    },
     test_support::app::TestApp,
     window::WindowId,
 };
@@ -207,4 +212,116 @@ fn every_a11y_focus_target_is_accepted_by_the_focus_system() {
             "a11y 宣告可聚焦的 {node:?} 必须被焦点系统接受"
         );
     }
+}
+
+fn mounted_row(app: &TestApp, window: WindowId, list: NodeId, item_index: usize) -> Option<NodeId> {
+    app.app()
+        .window(window)
+        .expect("window")
+        .tree()
+        .virtual_slot(list)?
+        .mounted
+        .iter()
+        .find(|(index, _)| *index == item_index)
+        .map(|(_, row)| *row)
+}
+
+#[test]
+fn keyed_virtual_rows_keep_their_a11y_ids_when_scrolled_out_and_back() {
+    let mut app = TestApp::new();
+    app.enable_a11y_capture();
+    let window = window(&app);
+    let root = app.app().window(window).expect("window").tree().root();
+    let mut style = StyleBuilder::new()
+        .relative()
+        .size(px(100.0), px(80.0))
+        .build();
+    style.clip = Clip::Bounds;
+    let container = NodeBuilder::boxed()
+        .style(style)
+        .build(
+            app.app_mut().window_mut(window).expect("window").tree_mut(),
+            root,
+        )
+        .expect("container");
+    {
+        let node = app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .get(container)
+            .expect("container node");
+        assert_eq!(node.clip(), Clip::Bounds, "前置条件：虚拟列表容器需要 clip");
+        assert_eq!(
+            node.style().inner().position,
+            taffy::style::Position::Relative,
+            "前置条件：虚拟列表容器需要 relative"
+        );
+    }
+    let list = app
+        .app_mut()
+        .make_virtual_list(
+            window,
+            container,
+            VirtualListConfig {
+                extent: px(20.0),
+                extents: None,
+                overscan: 0,
+                content_width: None,
+            },
+        )
+        .expect("virtual list");
+    app.app_mut()
+        .set_virtual_items_keyed(
+            &list,
+            100,
+            |index| index as u64,
+            |index| {
+                NodeBuilder::boxed()
+                    .a11y(A11yOverride {
+                        role: Some(A11yRole::ListBoxOption),
+                        label: Some(smol_str::format_smolstr!("row {index}")),
+                        ..A11yOverride::default()
+                    })
+                    .id("row")
+            },
+        )
+        .expect("items");
+    let _ = app.drain().expect("seed");
+
+    let first_row = mounted_row(&app, window, container, 0).expect("row 0 mounted");
+    let first_id = app
+        .a11y()
+        .expect("seed snapshot")
+        .node_for(first_row)
+        .expect("row 0 a11y")
+        .id;
+
+    app.app_mut()
+        .scroll_to_item(&list, 60, ItemAlign::Start)
+        .expect("scroll away");
+    let _ = app.drain().expect("scroll frame");
+    assert!(
+        mounted_row(&app, window, container, 0).is_none(),
+        "item 0 必须被回收出窗口（前置条件）"
+    );
+
+    app.app_mut()
+        .scroll_to_item(&list, 0, ItemAlign::Start)
+        .expect("scroll back");
+    let _ = app.drain().expect("back frame");
+    let back_row = mounted_row(&app, window, container, 0).expect("row 0 re-mounted");
+    assert_ne!(back_row, first_row, "回收后应重新构建行引擎节点");
+    let back_id = app
+        .a11y()
+        .expect("back snapshot")
+        .node_for(back_row)
+        .expect("row 0 a11y after re-mount")
+        .id;
+    assert_eq!(
+        back_id, first_id,
+        "item key 相同的行滚出再滚回必须拿回同一 a11y id（读屏不得重复朗读）"
+    );
+    app.assert_a11y_contract();
 }

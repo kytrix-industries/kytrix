@@ -143,6 +143,29 @@ pub(crate) const fn key_visible(
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImeFallback {
+    Commit,
+    Cancel,
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const fn ime_fallback(
+    ime_handled: bool,
+    composing: bool,
+    key_code: u16,
+) -> Option<ImeFallback> {
+    if !ime_handled || !composing {
+        return None;
+    }
+    match key_code {
+        36 | 76 => Some(ImeFallback::Commit),
+        53 => Some(ImeFallback::Cancel),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Default)]
 pub(crate) struct ImeCompositionEnd {
     pending: bool,
@@ -227,8 +250,8 @@ impl ImeCommitScope {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClauseRanges, NS_NOT_FOUND, clause_ranges, highlight_runs, key_visible, preedit_carets,
-        preedit_clauses, replacement_range,
+        ClauseRanges, ImeFallback, NS_NOT_FOUND, clause_ranges, highlight_runs, ime_fallback,
+        key_visible, preedit_carets, preedit_clauses, replacement_range,
     };
 
     const PLAIN: u8 = 0x00;
@@ -468,6 +491,32 @@ mod tests {
     #[test]
     fn an_ordinary_key_is_visible() {
         assert!(key_visible(false, false, false));
+    }
+
+    #[test]
+    fn a_composing_return_requests_the_ime_commit_fallback() {
+        assert_eq!(ime_fallback(true, true, 36), Some(ImeFallback::Commit));
+        assert_eq!(ime_fallback(true, true, 76), Some(ImeFallback::Commit));
+    }
+
+    #[test]
+    fn a_composing_escape_requests_the_ime_cancel_fallback() {
+        assert_eq!(ime_fallback(true, true, 53), Some(ImeFallback::Cancel));
+    }
+
+    #[test]
+    fn the_fallback_needs_both_the_ime_handling_the_key_and_a_composition() {
+        assert_eq!(ime_fallback(false, true, 36), None);
+        assert_eq!(ime_fallback(false, true, 53), None);
+        assert_eq!(ime_fallback(true, false, 36), None);
+        assert_eq!(ime_fallback(true, false, 53), None);
+    }
+
+    #[test]
+    fn other_keys_never_trigger_the_fallback() {
+        for key_code in [0, 48, 49, 51, 123, 124, 125, 126] {
+            assert_eq!(ime_fallback(true, true, key_code), None);
+        }
     }
 }
 

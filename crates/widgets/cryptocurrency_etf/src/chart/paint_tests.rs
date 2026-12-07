@@ -7,9 +7,12 @@ use ui_core::{
 use ui_kit::theme::{appearance::Appearance, resolved::Theme};
 
 use super::{
-    axes::{ChartLayout, marker_bounds, value_y},
+    axes::{ChartLayout, marker_bounds, point_x, value_y},
     data::PreparedData,
-    paint::{CacheKey, Hover, line_geometry, measure, prepare, tooltip_lines},
+    paint::{
+        CacheKey, CrosshairKey, Hover, crosshair_geometry, line_geometry, measure, prepare,
+        tooltip_lines,
+    },
     palette::LINE_WIDTH,
     test_support::{bounds, english, layout, prepared, prepared_all},
     text::ChartTextCache,
@@ -224,28 +227,54 @@ fn a_tooltips_flow_should_colour_the_amount_and_not_the_caption() {
     assert_eq!(lines[1][1].0, "-$500.00M");
 }
 
+fn coverage(desc: &ui_core::paint::geometry::GeometryDesc) -> Vec<f32> {
+    desc.vertex_bytes
+        .as_chunks::<4>()
+        .0
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|values| f32::from_ne_bytes(values[2]))
+        .collect()
+}
+
 #[test]
-fn the_line_mesh_should_cover_every_segment_and_joint() {
+fn the_line_mesh_should_cover_every_segment_and_joint_with_aa_edges() {
     let points = [
         Some(LogicalPoint::new(px(0.0), px(0.0))),
         Some(LogicalPoint::new(px(10.0), px(10.0))),
         Some(LogicalPoint::new(px(20.0), px(0.0))),
     ];
     let desc = line_geometry(&points, LINE_WIDTH).expect("a line of three points has a mesh");
-    eprintln!(
-        "vertices={} indices={} bounds={:?}",
-        desc.vertex_bytes.len(),
-        desc.index_bytes.len(),
-        desc.bounds
-    );
 
     assert_eq!(desc.vertex_stride, GeometryPipeline::Ui.vertex_stride());
     assert_eq!(desc.index_type, IndexType::U32);
     assert_eq!(desc.topology, Topology::TriangleList);
-    assert_eq!(desc.vertex_bytes.len(), 5 * 4 * 12);
-    assert_eq!(desc.index_bytes.len(), 5 * 6 * 4);
+    assert_eq!(
+        desc.vertex_bytes.len(),
+        47 * 12,
+        "two AA stroke segments (16 vertices each) and one joint per point (5 vertices)"
+    );
+    assert_eq!(
+        desc.index_bytes.len() / 4,
+        2 * 30 + 3 * 12,
+        "two stroked segments and a filled joint at every point"
+    );
+    let coverage = coverage(&desc);
+    assert!(
+        coverage.contains(&0.0),
+        "the stroke boundary must carry edge coverage"
+    );
+    assert!(
+        coverage.contains(&-1.0),
+        "the stroke interior must be fully covered"
+    );
     assert!(desc.bounds.size.width >= px(20.0), "{:?}", desc.bounds);
-    assert!(desc.bounds.size.height >= px(10.0), "{:?}", desc.bounds);
+    assert!(
+        desc.bounds.size.height > px(10.0),
+        "the AA fringe reaches past the line's own points: {:?}",
+        desc.bounds
+    );
 }
 
 #[test]
@@ -257,13 +286,64 @@ fn the_line_mesh_should_break_where_a_day_is_not_a_reading() {
     ];
     let desc = line_geometry(&points, LINE_WIDTH).expect("two runs of one point each");
 
-    assert_eq!(desc.vertex_bytes.len(), 2 * 4 * 12);
+    assert_eq!(
+        desc.vertex_bytes.len(),
+        2 * 5 * 12,
+        "a one-point run is a joint rather than a ribbon"
+    );
+    assert_eq!(desc.index_bytes.len() / 4, 2 * 12);
 }
 
 #[test]
 fn no_readings_should_have_no_line_mesh_at_all() {
     assert!(line_geometry(&[], LINE_WIDTH).is_none());
     assert!(line_geometry(&[None, None], LINE_WIDTH).is_none());
+}
+
+#[test]
+fn a_crosshair_should_be_a_dashed_aa_stroke_from_the_top_of_the_plot_to_its_bottom() {
+    let plot = LogicalRect::new(px(10.0), px(20.0), px(100.0), px(300.0));
+    let key = CrosshairKey {
+        plot,
+        point_count: 10,
+        index: 3,
+    };
+    let desc = crosshair_geometry(key).expect("a laid-out plot has a crosshair");
+
+    let runs = 43;
+    assert_eq!(
+        desc.index_bytes.len() / 4,
+        runs * 30,
+        "a 300 px plot at the four on / seven period dash draws {runs} dashes"
+    );
+    let coverage = coverage(&desc);
+    assert!(coverage.contains(&0.0) && coverage.contains(&-1.0));
+    assert_eq!(
+        desc.bounds.size.height,
+        px(298.0),
+        "the dash pattern stops two pixels short of the bottom of a 300 px plot"
+    );
+    assert_eq!(
+        desc.bounds.size.width,
+        px(3.0),
+        "a one pixel stroke plus a one pixel AA fringe on each side"
+    );
+    let center_x = point_x(plot, 10, 3) + px(0.5);
+    assert_eq!(
+        desc.bounds.origin.x + desc.bounds.size.width / 2.0,
+        center_x,
+        "the dash is centred on the point the pointer snapped to"
+    );
+    assert_eq!(desc.bounds.origin.y, plot.origin.y);
+    assert!(
+        crosshair_geometry(CrosshairKey {
+            plot: LogicalRect::new(px(0.0), px(0.0), px(10.0), px(0.0)),
+            point_count: 10,
+            index: 3,
+        })
+        .is_none(),
+        "a plot with no height has no crosshair"
+    );
 }
 
 #[test]

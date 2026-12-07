@@ -19,10 +19,14 @@ use crate::{
     math::{DevicePoint, dp},
     platform::{
         dispatcher::{WM_APP_COMPOSITION_WAKE, WM_APP_FRAME_WAKE},
-        event::{PlatformEvent, StampedEvent, hiword_signed, loword_signed, translate},
+        event::{PlatformEvent, hiword_signed, loword_signed, translate},
         windows::{composition, dark_mode, dpi, ime},
     },
 };
+
+fn pumps_modal_tick(msg: u32) -> bool {
+    msg == WM_APP_FRAME_WAKE || msg == WM_APP_COMPOSITION_WAKE
+}
 
 pub(crate) extern "system" fn wndproc(
     hwnd: HWND,
@@ -227,12 +231,7 @@ pub(crate) extern "system" fn wndproc(
             if msg == WM_KILLFOCUS {
                 let ticks = message_ticks();
                 if let Some(end) = (*state).translate.ime_mut().finish_composition() {
-                    let scale = (*state).scale();
-                    (*state).push_stamped_event(StampedEvent {
-                        event: PlatformEvent::Ime(end),
-                        ticks_ms: ticks,
-                        scale,
-                    });
+                    (*state).push_stamped(PlatformEvent::Ime(end), ticks);
                     (*state).wake();
                 }
             }
@@ -246,19 +245,22 @@ pub(crate) extern "system" fn wndproc(
             }
         }
 
-        if msg == WM_APP_FRAME_WAKE {
-            if (*state).dispatcher().in_modal_loop()
-                && let Some(step) = (*state).modal_tick_step()
-                && let Some(error) = step.run()
-            {
-                let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WndProcState;
-                if !state.is_null() {
-                    (*state).note_pending_error(error);
+        if pumps_modal_tick(msg) {
+            if (*state).dispatcher().in_modal_loop() {
+                let error = if msg == WM_APP_FRAME_WAKE {
+                    (*state).modal_tick_step().and_then(|step| step.run())
+                } else {
+                    (*state)
+                        .modal_tick_step()
+                        .and_then(|step| step.run_tokens())
+                };
+                if let Some(error) = error {
+                    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WndProcState;
+                    if !state.is_null() {
+                        (*state).note_pending_error(error);
+                    }
                 }
             }
-            return LRESULT(0);
-        }
-        if msg == WM_APP_COMPOSITION_WAKE {
             return LRESULT(0);
         }
         if msg == WM_TIMER {
@@ -311,22 +313,17 @@ pub(crate) extern "system" fn wndproc(
                 (*state).note_ime_applied(applied);
             }
             if !outcome.events.is_empty() {
-                let scale = (*state).scale();
                 for event in outcome.events {
-                    (*state).push_stamped_event(StampedEvent {
-                        event: PlatformEvent::Ime(event),
-                        ticks_ms: ticks,
-                        scale,
-                    });
+                    (*state).push_stamped(PlatformEvent::Ime(event), ticks);
                 }
                 (*state).wake();
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
-        let stamped = if msg == WM_SETTINGCHANGE {
+        if msg == WM_SETTINGCHANGE {
             (*state).refresh_wheel_lines();
-            appearance_dark(lparam_value).map(|dark| {
+            if let Some(dark) = appearance_dark(lparam_value) {
                 let applied = dark_mode::set_titlebar(hwnd, dark);
                 #[cfg(test)]
                 {
@@ -334,22 +331,20 @@ pub(crate) extern "system" fn wndproc(
                 }
                 #[cfg(not(test))]
                 let _ = applied;
-                StampedEvent {
-                    event: PlatformEvent::Appearance(dark),
-                    ticks_ms: ticks,
-                    scale: (*state).scale(),
-                }
-            })
-        } else {
-            let context = (*state).context(ticks);
-            translate(
-                msg,
-                wparam_value,
-                lparam_value,
-                context,
-                &mut (*state).translate,
-            )
-        };
+                (*state).push_stamped(PlatformEvent::Appearance(dark), ticks);
+                (*state).wake();
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        let context = (*state).context(ticks);
+        let stamped = translate(
+            msg,
+            wparam_value,
+            lparam_value,
+            context,
+            &mut (*state).translate,
+        );
 
         if let Some(stamped) = stamped {
             if (*state).suppress_move && matches!(stamped.event, PlatformEvent::Moved { .. }) {
@@ -435,4 +430,22 @@ pub(super) fn appearance_dark(lparam: isize) -> Option<bool> {
 
 pub(super) fn encode_point(x: i32, y: i32) -> isize {
     ((((y as u32) << 16) | (x as u32 & 0xFFFF)) as i32) as isize
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::WM_PAINT;
+
+    use super::pumps_modal_tick;
+    use crate::platform::dispatcher::{WM_APP_COMPOSITION_WAKE, WM_APP_FRAME_WAKE};
+
+    #[test]
+    fn both_wake_messages_pump_the_modal_tick() {
+        assert!(pumps_modal_tick(WM_APP_FRAME_WAKE));
+        assert!(
+            pumps_modal_tick(WM_APP_COMPOSITION_WAKE),
+            "renderer token 唤醒必须与 FRAME_WAKE 走同一模态 tick 路径"
+        );
+        assert!(!pumps_modal_tick(WM_PAINT));
+    }
 }

@@ -363,10 +363,11 @@ impl GalleryCore {
         let focus_search = self.keys.action("focus-search");
         let row = self.keys.action("row");
         let search_submit = self.keys.action("search-submit");
+        let window = self.window;
 
         {
             let handler = Weak::clone(weak);
-            app.on_action(search_submit.clone(), move |ctx| {
+            app.set_window_action_handler(window, search_submit.clone(), move |ctx| {
                 let Some(core) = handler.upgrade() else {
                     return;
                 };
@@ -379,17 +380,17 @@ impl GalleryCore {
                 };
                 let mut core = core.borrow_mut();
                 core.emit(WidgetGalleryEvent::Confirm(widget));
-            });
+            })?;
             let handler = Weak::clone(weak);
-            app.on_action(cancel.clone(), move |_ctx| {
+            app.set_window_action_handler(window, cancel.clone(), move |_ctx| {
                 let Some(core) = handler.upgrade() else {
                     return;
                 };
                 let mut core = core.borrow_mut();
                 core.emit(WidgetGalleryEvent::Cancel);
-            });
+            })?;
             let handler = Weak::clone(weak);
-            app.on_action(confirm.clone(), move |ctx| {
+            app.set_window_action_handler(window, confirm.clone(), move |ctx| {
                 let Some(core) = handler.upgrade() else {
                     return;
                 };
@@ -402,9 +403,9 @@ impl GalleryCore {
                 };
                 let mut core = core.borrow_mut();
                 core.emit(WidgetGalleryEvent::Confirm(widget));
-            });
+            })?;
             let handler = Weak::clone(weak);
-            app.on_action(focus_search.clone(), move |ctx| {
+            app.set_window_action_handler(window, focus_search.clone(), move |ctx| {
                 let Some(core) = handler.upgrade() else {
                     return;
                 };
@@ -417,13 +418,13 @@ impl GalleryCore {
                     (core.window, input)
                 };
                 ctx.app_mut().set_focus(window, Some(input));
-            });
+            })?;
             let handler = Weak::clone(weak);
-            app.on_action(row.clone(), move |ctx| {
+            app.set_window_action_handler(window, row.clone(), move |ctx| {
                 let Some(core) = handler.upgrade() else {
                     return;
                 };
-                let node = ctx.node();
+                let node = ctx.target();
                 let (widget, window, input) = {
                     let core = core.borrow();
                     let widget = core.rows_by_node.get(&node).cloned();
@@ -440,7 +441,7 @@ impl GalleryCore {
                 if let Some(input) = input {
                     ctx.app_mut().set_focus(window, Some(input));
                 }
-            });
+            })?;
         }
 
         let bindings = [
@@ -529,7 +530,7 @@ impl GalleryCore {
                             core.toggle_filter(category);
                             core.chrome.as_ref().map(|chrome| chrome.input.editable)
                         };
-                        let _ = ctx.app_mut().request_repaint(window);
+                        let _ = ctx.app_mut().request_frame(window);
                         if let Some(input) = input {
                             ctx.app_mut().set_focus(window, Some(input));
                         }
@@ -929,7 +930,7 @@ impl WidgetGallery {
         }
         let actions = std::mem::take(&mut core.actions);
         for action in &actions {
-            app.off_action(action);
+            let _ = app.clear_window_action_handler(core.window, action);
         }
         core.release(app)
     }

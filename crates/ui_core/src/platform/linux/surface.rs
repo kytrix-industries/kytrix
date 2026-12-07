@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use smol_str::SmolStr;
 use wayland_client::{
@@ -55,7 +58,7 @@ use crate::{
             window,
         },
         wayland::{
-            configure::{AckAction, ConfigureLatch},
+            configure::{AckAction, ConfigureAck, ConfigureLatch},
             frame_gate::{CallbackToken, FrameGate},
             ime::ImeState,
             input, owner,
@@ -165,6 +168,8 @@ struct WindowSurface {
     close_requested: bool,
     frame_gate: FrameGate,
     frame_callback: Option<(ObjectId, CallbackToken)>,
+    frame_callback_at: Option<Instant>,
+    ack: Arc<ConfigureAck>,
     presented_order: PresentedOrder,
     presentation_inbox: PresentationInbox,
 }
@@ -276,6 +281,7 @@ impl WaylandState {
             data_device_manager,
             queue_handle.clone(),
         );
+        let cursor = CursorManager::new(cursor_shape_manager, shm, connection.clone());
         let mut state = Self {
             windows: Vec::new(),
             active: 0,
@@ -294,7 +300,7 @@ impl WaylandState {
             pointer: None,
             _data_device: data_device,
             text_input,
-            cursor: CursorManager::new(cursor_shape_manager, shm),
+            cursor,
             text_input_route: TextInputRoute::default(),
             outputs: Vec::with_capacity(2),
             clipboard,
@@ -374,6 +380,14 @@ impl WaylandState {
         };
         let uses_viewport = viewport.is_some();
         let minimum = options.min_size.unwrap_or(window::MIN_SIZE_LOGICAL);
+        let ack = Arc::new(ConfigureAck::new({
+            let xdg_surface = xdg_surface.clone();
+            let connection = self.connection.clone();
+            move |serial| {
+                xdg_surface.ack_configure(serial);
+                flush_connection(&connection)
+            }
+        }));
         self.windows.push(WindowSurface {
             id,
             surface,
@@ -408,6 +422,8 @@ impl WaylandState {
             close_requested: false,
             frame_gate: FrameGate::new(),
             frame_callback: None,
+            frame_callback_at: None,
+            ack,
             presented_order: PresentedOrder::new(),
             presentation_inbox: PresentationInbox::new(),
         });
@@ -839,8 +855,34 @@ impl WaylandState {
         self.windows[index].frame_gate.is_ready()
     }
 
+    pub(crate) fn take_frame_callback_at(&mut self, index: usize) -> Option<Instant> {
+        self.windows[index].frame_callback_at.take()
+    }
+
     pub(crate) fn note_frame_not_committed(&mut self, index: usize) {
         self.windows[index].frame_gate.note_not_committed();
+    }
+
+    pub(crate) fn configure_ack(&self, index: usize) -> Arc<ConfigureAck> {
+        Arc::clone(&self.windows[index].ack)
+    }
+
+    pub(crate) fn transfer_pending_configure(&mut self, index: usize) {
+        let Some(serial) = self.windows[index].configure.take_pending() else {
+            return;
+        };
+        self.windows[index].ack.note_pending(serial);
+    }
+
+    pub(crate) fn ack_pending_configure(&mut self, index: usize) -> Result<(), EngineError> {
+        if let Some(serial) = self.windows[index].configure.take_pending() {
+            self.windows[index].ack.note_pending(serial);
+        }
+        self.windows[index].ack.ack_pending()
+    }
+
+    pub(crate) fn flush(&self) -> Result<(), EngineError> {
+        flush_connection(&self.connection)
     }
 
     pub(crate) fn presentation_handle(&mut self, index: usize) -> Option<PresentationHandle> {
@@ -905,17 +947,10 @@ impl WaylandState {
             .note(data.frame(), outcome);
     }
 
-    pub(crate) fn ack_pending_configure(&mut self, index: usize) -> bool {
-        let Some(serial) = self.windows[index].configure.on_frame_published() else {
-            return false;
-        };
-        self.windows[index].xdg_surface.ack_configure(serial);
-        true
-    }
-
     fn sync_frame_gate_visibility(&mut self, index: usize) {
         if !self.is_visible(index) {
             self.windows[index].frame_gate.force_idle();
+            self.windows[index].frame_callback_at = None;
         }
     }
 
@@ -940,7 +975,7 @@ impl WaylandState {
             return;
         }
         let previous = self.text_input_route.focus();
-        let change = self.text_input_route.reconcile(Instant::now());
+        let change = self.text_input_route.reconcile();
         self.apply_ime_change(previous, change, emit_end);
     }
 
@@ -1071,23 +1106,6 @@ impl WaylandState {
         self.flush_ime_state(focus as usize, &text_input);
     }
 
-    pub(crate) fn degrade_text_input_if_silent(&mut self, now: Instant) -> bool {
-        if !self.text_input_route.should_degrade(now) {
-            return false;
-        }
-        if let Some(index) = self.text_input_route.focus()
-            && let Some(window) = self.windows.get_mut(index as usize)
-        {
-            window.ime.reset();
-        }
-        self.redraw = true;
-        true
-    }
-
-    pub(crate) fn next_ime_degrade_in(&self, now: Instant) -> Option<Duration> {
-        self.text_input_route.next_degrade_in(now)
-    }
-
     pub(crate) fn set_cursor_shape(&mut self, window: crate::window::WindowId, cursor: Cursor) {
         let Some(index) = self.window_index(window) else {
             return;
@@ -1147,20 +1165,11 @@ impl WaylandState {
                 }),
             ));
         }
-        let ime_takes_text = self.text_input_route.takes_text();
-        if should_emit_text(state, repeat, ime_takes_text, composing)
-            && !text_input::text_blocked_by_modifiers(self.modifiers)
+        if let Some(text) =
+            keyboard_text(xkb_state, keycode, state, repeat, composing, self.modifiers)
         {
-            let text = xkb_state.key_get_utf8(keycode);
-            if !text.is_empty() && text.chars().all(|c| !c.is_control()) {
-                self.events.push((
-                    window,
-                    Event::Input(InputEvent::Text {
-                        text: SmolStr::new(text),
-                        timestamp,
-                    }),
-                ));
-            }
+            self.events
+                .push((window, Event::Input(InputEvent::Text { text, timestamp })));
         }
     }
 
@@ -1261,6 +1270,26 @@ impl WaylandState {
     }
 }
 
+fn keyboard_text(
+    xkb_state: &mut xkb::State,
+    keycode: xkb::Keycode,
+    state: KeyState,
+    repeat: bool,
+    composing: bool,
+    modifiers: Modifiers,
+) -> Option<SmolStr> {
+    if !should_emit_text(state, repeat, false, composing)
+        || text_input::text_blocked_by_modifiers(modifiers)
+    {
+        return None;
+    }
+    let text = xkb_state.key_get_utf8(keycode);
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(SmolStr::new(text))
+}
+
 fn classify_backend_error(error: &wayland_client::backend::WaylandError) -> WaylandErrorKind {
     match error {
         wayland_client::backend::WaylandError::Io(io) => WaylandErrorKind::from_io_error(io),
@@ -1279,6 +1308,21 @@ fn classify_dispatch_error(error: &wayland_client::DispatchError) -> WaylandErro
     match error {
         wayland_client::DispatchError::BadMessage { .. } => WaylandErrorKind::Protocol,
         wayland_client::DispatchError::Backend(backend) => classify_backend_error(backend),
+    }
+}
+
+fn flush_connection(connection: &Connection) -> Result<(), EngineError> {
+    match connection.flush() {
+        Ok(()) => Ok(()),
+        Err(wayland_client::backend::WaylandError::Io(error))
+            if error.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(EngineError::Wayland {
+            kind: classify_backend_error(&error),
+            detail: smol_str::format_smolstr!("flush: {error}"),
+        }),
     }
 }
 
@@ -1511,6 +1555,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for WaylandState {
             }
             let token = *token;
             state.windows[index].frame_callback = None;
+            state.windows[index].frame_callback_at = Some(Instant::now());
             state.windows[index].frame_gate.on_callback(token);
             if !state.windows[index].mapped {
                 state.windows[index].mapped = true;
@@ -1550,7 +1595,10 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for WaylandState {
                 return;
             };
             match state.windows[index].configure.on_surface_configure(serial) {
-                AckAction::AckNow => xdg_surface.ack_configure(serial),
+                AckAction::AckNow => {
+                    state.windows[index].ack.clear_pending();
+                    xdg_surface.ack_configure(serial);
+                }
                 AckAction::Defer => {}
             }
         }
@@ -1949,7 +1997,6 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
                 cursor_begin,
                 cursor_end,
             } => {
-                state.text_input_route.note_im_event();
                 if let Some(index) = state.text_input_route.focus() {
                     state.windows[index as usize]
                         .ime
@@ -1957,13 +2004,9 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
                 }
             }
             zwp_text_input_v3::Event::CommitString { text } => {
-                state.text_input_route.note_im_event();
                 if let Some(index) = state.text_input_route.focus() {
                     state.windows[index as usize].ime.note_commit(text);
                 }
-            }
-            zwp_text_input_v3::Event::DeleteSurroundingText { .. } => {
-                state.text_input_route.note_im_event();
             }
             zwp_text_input_v3::Event::Done { serial } => {
                 let matches = state.text_input_route.settle(serial);
@@ -2291,6 +2334,8 @@ fn key_code(evdev: u32) -> KeyCode {
 
 #[cfg(test)]
 mod tests {
+    use xkbcommon::xkb;
+
     use super::{
         KeyRepeat, choose_integer_scale, key_code, pointer_scroll_event, refresh_hz_from_millihz,
         scroll_event,
@@ -2388,7 +2433,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wl_output_mode_refresh_becomes_a_frame_budget_hint() {
+    fn a_wl_output_mode_refresh_becomes_a_refresh_hint() {
         assert_eq!(refresh_hz_from_millihz(60_000), Some(60.0));
         assert_eq!(refresh_hz_from_millihz(120_000), Some(120.0));
         assert_eq!(refresh_hz_from_millihz(143_981), Some(143.981));
@@ -2444,16 +2489,136 @@ mod tests {
         assert_eq!(phase, ScrollPhase::Update);
     }
 
-    #[test]
-    fn repeated_key_down_still_emits_text_on_the_xkb_fallback() {
-        use crate::event::{KeyState, should_emit_text};
+    fn us_xkb_state() -> xkb::State {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "",
+            "us",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("us 键盘布局必须可编译");
+        xkb::State::new(&keymap)
+    }
 
-        assert!(should_emit_text(KeyState::Down, false, false, false));
-        assert!(
-            should_emit_text(KeyState::Down, true, false, false),
-            "合成重复必须继续产生文本（P0 回归）"
+    fn focused_text_input_route() -> crate::platform::wayland::text_input::TextInputRoute {
+        let mut route = crate::platform::wayland::text_input::TextInputRoute::default();
+        route.add_window();
+        route.set_policy(0, true, true);
+        route.focus_in(0);
+        assert!(route.reconcile().enable);
+        assert_eq!(route.focus(), Some(0), "前置：text-input 已聚焦/启用");
+        route
+    }
+
+    #[test]
+    fn a_focused_text_input_still_emits_keyboard_text_on_the_translate_key_path() {
+        use crate::{event::KeyState, platform::wayland::ime::ImeState};
+
+        let _route = focused_text_input_route();
+        let ime = ImeState::new();
+        let mut xkb_state = us_xkb_state();
+        let text = super::keyboard_text(
+            &mut xkb_state,
+            xkb::Keycode::new(10),
+            KeyState::Down,
+            false,
+            ime.composing(),
+            Modifiers::empty(),
         );
-        assert!(!should_emit_text(KeyState::Down, true, true, false));
+        assert_eq!(
+            text.as_deref(),
+            Some("1"),
+            "text-input 聚焦但没有 preedit ⇒ translate_key 路径必须产出键盘 Text（P-03）"
+        );
+        let repeated = super::keyboard_text(
+            &mut xkb_state,
+            xkb::Keycode::new(19),
+            KeyState::Down,
+            true,
+            ime.composing(),
+            Modifiers::empty(),
+        );
+        assert_eq!(
+            repeated.as_deref(),
+            Some("0"),
+            "按键自动重复必须继续产生文本（P0 回归）"
+        );
+        assert_eq!(
+            super::keyboard_text(
+                &mut xkb_state,
+                xkb::Keycode::new(10),
+                KeyState::Up,
+                false,
+                ime.composing(),
+                Modifiers::empty(),
+            ),
+            None,
+            "key up 不得产生文本"
+        );
+    }
+
+    #[test]
+    fn a_composing_ime_suppresses_keyboard_text_on_the_translate_key_path() {
+        use crate::{
+            event::{ImeEvent, KeyState},
+            platform::wayland::ime::ImeState,
+        };
+
+        let _route = focused_text_input_route();
+        let mut ime = ImeState::new();
+        ime.note_preedit(Some("ni".to_owned()), 2, 2);
+        let preedit = ime.take_events();
+        assert!(
+            matches!(preedit.as_slice(), [ImeEvent::Preedit { .. }]),
+            "组合期只产生 preedit"
+        );
+        let mut xkb_state = us_xkb_state();
+        assert!(
+            ime.composing(),
+            "前置：preedit 已进入组合态（text-input 聚焦）"
+        );
+        assert_eq!(
+            super::keyboard_text(
+                &mut xkb_state,
+                xkb::Keycode::new(10),
+                KeyState::Down,
+                false,
+                ime.composing(),
+                Modifiers::empty(),
+            ),
+            None,
+            "preedit 组合进行中 ⇒ translate_key 路径必须抑制键盘 Text（避免与 IM 重复）"
+        );
+
+        ime.note_preedit(None, -1, -1);
+        ime.note_commit(Some("你".to_owned()));
+        let committed = ime.take_events();
+        assert_eq!(
+            committed
+                .iter()
+                .filter(|event| matches!(event, ImeEvent::Commit { .. }))
+                .count(),
+            1,
+            "提交只投递一次"
+        );
+        assert!(!ime.composing());
+        assert_eq!(
+            super::keyboard_text(
+                &mut xkb_state,
+                xkb::Keycode::new(10),
+                KeyState::Down,
+                false,
+                ime.composing(),
+                Modifiers::empty(),
+            )
+            .as_deref(),
+            Some("1"),
+            "提交结束组合后 translate_key 路径恢复透传"
+        );
     }
 
     #[test]

@@ -948,7 +948,7 @@ impl FinancialIndexWidget {
         let app = cx.app_mut();
         match app.after(window, FLASH_TICK, move |app| {
             fired.set(true);
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
         }) {
             Ok(timer) => self.flash_timer = Some(timer),
             Err(error) => log::warn!("the financial index flash could not be timed: {error}"),
@@ -976,7 +976,7 @@ impl FinancialIndexWidget {
                 let on_confirm = Rc::new(
                     move |app: &mut App, selection: Vec<SelectedFinancialIndex>| {
                         app.write(&confirmed, Some(selection));
-                        let _ = app.request_repaint(window);
+                        let _ = app.request_frame(window);
                     },
                 );
                 match IndexSelector::open(cx, &self.config.selection, on_confirm) {
@@ -1217,7 +1217,7 @@ impl FinancialIndexWidget {
             .on_click(move |ctx| {
                 let _ = ctx.write(&requests, Some(HeaderRequest::Choose));
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         choose = choose.disabled(disabled);
         choose.build(cx.app_mut(), window, wrapper)?;
@@ -1279,7 +1279,7 @@ impl FinancialIndexWidget {
             .on_click(move |ctx| {
                 let _ = ctx.write(&requests, Some(HeaderRequest::Mode(mode)));
                 let window = ctx.window();
-                let _ = ctx.app_mut().request_repaint(window);
+                let _ = ctx.app_mut().request_frame(window);
             });
         button.build(cx.app_mut(), window, wrapper)?;
         Ok(ModeControl { wrapper, button })
@@ -4032,13 +4032,13 @@ mod tests {
             .expect("the control registers an action");
 
         assert_ne!(first_action, second_action, "two panes choose two keys");
-        assert!(harness.app().has_action_handler(&first_action));
-        assert!(harness.app().has_action_handler(&second_action));
+        assert!(harness.app().node_handler_registered(&first_action));
+        assert!(harness.app().node_handler_registered(&second_action));
 
         drive(&mut harness, &mut first, |widget, cx| widget.release(cx));
-        assert!(!harness.app().has_action_handler(&first_action));
+        assert!(!harness.app().node_handler_registered(&first_action));
         assert!(
-            harness.app().has_action_handler(&second_action),
+            harness.app().node_handler_registered(&second_action),
             "releasing one pane removed another pane's handler"
         );
     }
@@ -4065,8 +4065,8 @@ mod tests {
             .as_ref()
             .and_then(|right| right.table.button.action_identity())
             .expect("the table half registers an action");
-        assert!(harness.app().has_action_handler(&choose_action));
-        assert!(harness.app().has_action_handler(&mode_action));
+        assert!(harness.app().node_handler_registered(&choose_action));
+        assert!(harness.app().node_handler_registered(&mode_action));
 
         drive(&mut harness, &mut pane, |widget, cx| widget.release(cx));
 
@@ -4081,10 +4081,10 @@ mod tests {
         assert!(pane.widget.flash_timer.is_none());
         assert!(pane.widget.selector.is_none());
         assert!(
-            !harness.app().has_action_handler(&choose_action),
+            !harness.app().node_handler_registered(&choose_action),
             "the released pane left its header handler behind"
         );
-        assert!(!harness.app().has_action_handler(&mode_action));
+        assert!(!harness.app().node_handler_registered(&mode_action));
         assert_eq!(popup_count(&harness), 0);
         assert_eq!(
             popup_total(&harness),

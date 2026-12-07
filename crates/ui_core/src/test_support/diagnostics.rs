@@ -135,34 +135,47 @@ pub fn frame_dump(app: &TestApp) -> FrameDump {
         .app()
         .window(app.window_id())
         .expect("TestApp's window must exist");
-    let Some(buffer) = window.instance_buffer() else {
-        panic!("frame_dump requires an inline (headless) window");
+    let record = window.record();
+    let viewport =
+        window
+            .device_pixel_ratio()
+            .to_covering_device_rect(LogicalRect::from_origin_size(
+                LogicalPoint::ZERO,
+                window.size(),
+            ));
+    let mut dump = FrameDump {
+        frame_index: record.map_or(0, |record| record.frame_index.get()),
+        viewport,
+        scale: window.device_pixel_ratio().factor(),
+        damage: record.map_or_else(Vec::new, |record| record.damage.clone()),
+        instances: Vec::new(),
+        ops: Vec::new(),
+        clips: Vec::new(),
     };
-    let palette = window.tree().chains().palette_payload();
-    let mut instances: Vec<InstanceDump> = Vec::new();
-    for op in buffer.ops() {
+    let Some(scene) = window.pending_scene().cloned() else {
+        return dump;
+    };
+    let now = std::time::Instant::now();
+    let expanded = crate::render::compose::expand_at(&scene, now, now).expect("frame_dump expand");
+    let payload = &expanded.payload;
+    let Some(palette) = payload.palette() else {
+        return dump;
+    };
+    let primitives = payload.instance_primitives();
+    for op in payload.ops() {
         let FrameOp::Instances { start, len, .. } = *op else {
             continue;
         };
         for index in start..start.saturating_add(len) {
-            if let Some(instance) = buffer.instances().get(index as usize) {
+            if let Some(instance) = primitives.get(index as usize) {
                 let transform = palette.slot_transform(instance.params1[1] as u32);
-                instances.push(instance_dump(instance, transform));
+                dump.instances.push(instance_dump(instance, transform));
             }
         }
     }
-    let record = window.record();
-    FrameDump {
-        frame_index: record.map_or(0, |record| record.frame_index.get()),
-        viewport: window.device_pixel_ratio().to_covering_device_rect(
-            LogicalRect::from_origin_size(LogicalPoint::ZERO, window.size()),
-        ),
-        scale: window.device_pixel_ratio().factor(),
-        damage: record.map_or_else(Vec::new, |record| record.damage.clone()),
-        instances,
-        ops: buffer.ops().iter().map(op_dump).collect(),
-        clips: buffer.clips().iter().map(clip_dump).collect(),
-    }
+    dump.ops = payload.ops().iter().map(op_dump).collect();
+    dump.clips = payload.clips().iter().map(clip_entry_dump).collect();
+    dump
 }
 
 fn instance_dump(instance: &GpuPrimitive, transform: [f32; 4]) -> InstanceDump {
@@ -216,8 +229,7 @@ fn op_dump(op: &FrameOp) -> OpDump {
     }
 }
 
-fn clip_dump(chain: &crate::paint::instance::ClipChain) -> ClipDump {
-    let entry = chain.gpu_entry();
+fn clip_entry_dump(entry: &crate::paint::instance::GpuClipEntry) -> ClipDump {
     let parent = entry.meta[0];
     ClipDump {
         rect: entry.rect,
@@ -244,7 +256,6 @@ pub struct LayerDump {
     pub target_origin: [i32; 2],
     pub target_size: [u32; 2],
     pub content: usize,
-    pub cache: bool,
 }
 
 #[must_use]
@@ -266,7 +277,6 @@ pub fn layer_dump(app: &TestApp) -> Vec<LayerDump> {
             target_origin: layer.target.physical_origin(),
             target_size: layer.target.physical_size(),
             content: layer.content.len(),
-            cache: layer.cache,
         })
         .collect()
 }
@@ -297,9 +307,10 @@ pub struct SignalDump {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DependencyOwnerDump {
-    Node { window: WindowId, node: NodeId },
-    Derived(crate::node::signal::DerivedId),
+pub struct DependencyOwnerDump {
+    pub window: WindowId,
+    pub node: NodeId,
+    pub channel: crate::node::dependency::BindChannel,
 }
 
 #[must_use]
@@ -310,20 +321,19 @@ pub fn dependency_dump(app: &App) -> DependencyGraphDump {
         .map(|(signal, owners)| {
             let mut owners: Vec<DependencyOwnerDump> = owners
                 .iter()
-                .map(|owner| match *owner {
-                    crate::node::dependency::Owner::Node { window, node } => {
-                        DependencyOwnerDump::Node { window, node }
-                    }
-                    crate::node::dependency::Owner::Derived(derived) => {
-                        DependencyOwnerDump::Derived(derived)
-                    }
+                .map(|owner| DependencyOwnerDump {
+                    window: owner.window,
+                    node: owner.node,
+                    channel: owner.channel,
                 })
                 .collect();
-            owners.sort_by_key(|owner| match owner {
-                DependencyOwnerDump::Node { window, node } => {
-                    (0u8, window.to_bits(), node.index(), node.generation())
-                }
-                DependencyOwnerDump::Derived(derived) => (1u8, derived.index(), 0, 0),
+            owners.sort_by_key(|owner| {
+                (
+                    owner.window.to_bits(),
+                    owner.node.index(),
+                    owner.node.generation(),
+                    owner.channel.index(),
+                )
             });
             SignalDump {
                 signal: *signal,
@@ -355,14 +365,17 @@ impl fmt::Display for DependencyGraphDump {
                 signal.owners.len()
             )?;
             for owner in &signal.owners {
-                match owner {
-                    DependencyOwnerDump::Node { window, node } => {
-                        writeln!(f, "    node w{} n{}", window.to_bits(), node.index())?;
+                writeln!(
+                    f,
+                    "    node w{} n{} {}",
+                    owner.window.to_bits(),
+                    owner.node.index(),
+                    match owner.channel {
+                        crate::node::dependency::BindChannel::Style => "style",
+                        crate::node::dependency::BindChannel::Text => "text",
+                        crate::node::dependency::BindChannel::A11y => "a11y",
                     }
-                    DependencyOwnerDump::Derived(derived) => {
-                        writeln!(f, "    derived {}", derived.index())?;
-                    }
-                }
+                )?;
             }
         }
         Ok(())
@@ -532,8 +545,8 @@ pub fn metal_gpu_core_generation() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        A11yNodeDump, A11yTreeDump, DamageOverlay, DependencyGraphDump, DependencyOwnerDump,
-        FrameDump, InstanceDump, OpDump, a11y_dump, dependency_dump, frame_dump,
+        A11yNodeDump, A11yTreeDump, DamageOverlay, DependencyGraphDump, FrameDump, InstanceDump,
+        OpDump, a11y_dump, dependency_dump, frame_dump,
     };
     use crate::{
         a11y::{A11yAction, A11yNodeId, A11yRole},
@@ -588,7 +601,7 @@ mod tests {
         let record = app.frame_record();
 
         assert_eq!(dump.frame_index, record.frame_index.get());
-        assert_eq!(dump.instances.len(), record.stats.instances);
+        assert_eq!(dump.instances.len(), 3, "3 个 box 必须导出 3 个实例");
         assert_eq!(dump.damage, record.damage);
         assert!(dump.instances.iter().all(|instance| instance.kind == 0));
     }
@@ -619,7 +632,7 @@ mod tests {
         assert_eq!(dump.frame_index, 0, "无提交帧 ⇒ 帧号 0");
         assert!(dump.damage.is_empty());
         assert!(dump.instances.is_empty());
-        assert_eq!(dump.clips.len(), 1, "clip 表恒有哨兵项 0");
+        assert!(dump.clips.is_empty(), "无提交 Scene ⇒ 无 clip 表");
         assert!(dump.to_string().starts_with("frame 0 "));
     }
 
@@ -773,11 +786,14 @@ mod tests {
         assert_eq!(dump.edges, 1, "{dump:?}");
         assert_eq!(dump.signals.len(), 1);
         assert_eq!(dump.signals[0].signal.index(), signal.id().index());
-        assert!(matches!(
-            dump.signals[0].owners[0],
-            DependencyOwnerDump::Node { .. }
-        ));
+        assert_eq!(dump.signals[0].owners.len(), 1);
+        assert_eq!(dump.signals[0].owners[0].window, window);
+        assert_eq!(
+            dump.signals[0].owners[0].channel,
+            crate::node::dependency::BindChannel::Style
+        );
         assert!(dump.to_string().contains("node w"));
+        assert!(dump.to_string().contains("style"));
     }
 
     #[test]
@@ -856,12 +872,10 @@ mod tests {
                 DeviceRect::new(dp(0), dp(0), dp(4), dp(4)),
             ],
             damage_full: false,
-            delta: crate::test_support::record::DeltaRecord::default(),
             scanned_nodes: 0,
             dirty_nodes: Vec::new(),
             repainted: true,
             a11y_only: false,
-            skipped_by_budget: 0,
             paint_log: crate::test_support::record::PaintLog::default(),
             a11y: None,
             presented_latency: None,

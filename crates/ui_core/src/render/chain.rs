@@ -1,4 +1,4 @@
-use std::{ops::Range, sync::Arc};
+use std::sync::Arc;
 
 use smallvec::SmallVec;
 
@@ -18,8 +18,6 @@ pub(crate) const EFFECT_FLAG_HAS_CANVAS: u8 = 1 << 0;
 pub(crate) const EFFECT_FLAG_LAYER_PASS: u8 = 1 << 1;
 
 pub(crate) const EFFECT_FLAG_PALETTE_SUBTREE: u8 = 1 << 2;
-
-pub(crate) const EFFECT_FLAG_CACHE_GROUP: u8 = 1 << 3;
 
 const NONE: u32 = u32::MAX;
 
@@ -146,10 +144,6 @@ impl EffectNode {
 
     pub(crate) const fn palette_subtree(self) -> bool {
         self.flags & EFFECT_FLAG_PALETTE_SUBTREE != 0
-    }
-
-    pub(crate) const fn cache_group(self) -> bool {
-        self.flags & EFFECT_FLAG_CACHE_GROUP != 0
     }
 }
 
@@ -343,33 +337,6 @@ impl Palettes {
             return None;
         }
         self.clip_nodes.get(index).copied()
-    }
-
-    pub(crate) fn clip_chain_hash(&self, id: ClipId) -> u64 {
-        use crate::render::layer::{mix_hash, seed_hash};
-        let mut hash = seed_hash();
-        let mut cursor = id;
-        let mut depth = 0u8;
-        while depth < MAX_CHAIN_DEPTH {
-            let Some(node) = self.clip_node(cursor) else {
-                break;
-            };
-            for value in [
-                node.rect.origin.x.value(),
-                node.rect.origin.y.value(),
-                node.rect.size.width.value(),
-                node.rect.size.height.value(),
-            ] {
-                hash = mix_hash(hash, u64::from(value.to_bits()));
-            }
-            for value in node.corner_radius {
-                hash = mix_hash(hash, u64::from(value.to_bits()));
-            }
-            hash = mix_hash(hash, u64::from(node.flags));
-            cursor = node.parent;
-            depth = depth.saturating_add(1);
-        }
-        hash
     }
 
     pub(crate) fn transform_scale(&self, id: TransformId) -> Vec2 {
@@ -585,38 +552,6 @@ impl Palettes {
 #[derive(Clone, Debug)]
 pub(crate) struct PaletteUpdate {
     pub values: Arc<Palettes>,
-    pub delta: PaletteDelta,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PaletteDelta {
-    pub base_epoch: u32,
-    pub buffer: u8,
-    pub transforms: SmallVec<[Range<u32>; 4]>,
-    pub clips: SmallVec<[Range<u32>; 4]>,
-    pub effects: SmallVec<[Range<u32>; 4]>,
-    pub full: bool,
-}
-
-impl PaletteDelta {
-    pub(crate) fn snapshot(epoch: u32, palettes: &Palettes) -> Self {
-        Self {
-            base_epoch: epoch,
-            buffer: 0,
-            transforms: full_range(palettes.transforms.len()),
-            clips: full_range(palettes.clips.len()),
-            effects: full_range(palettes.effects.len()),
-            full: true,
-        }
-    }
-}
-
-fn full_range(len: usize) -> SmallVec<[Range<u32>; 4]> {
-    let mut ranges = SmallVec::new();
-    if len > 0 {
-        ranges.push(0..len as u32);
-    }
-    ranges
 }
 
 pub(crate) fn translate_slot(translate: u32) -> Option<u32> {
@@ -916,17 +851,6 @@ impl ChainStore {
         true
     }
 
-    pub(crate) fn clear_palette_subtree(&mut self, id: EffectId) -> bool {
-        let Some(effect) = self.effects.get_mut(id.index(), id.generation()) else {
-            return false;
-        };
-        if effect.flags & EFFECT_FLAG_PALETTE_SUBTREE == 0 {
-            return false;
-        }
-        effect.flags &= !EFFECT_FLAG_PALETTE_SUBTREE;
-        true
-    }
-
     pub(crate) fn set_effect_layer(
         &mut self,
         id: EffectId,
@@ -991,18 +915,6 @@ impl ChainStore {
             return false;
         }
         self.layer_alpha.retain(|entry| *entry != index);
-        true
-    }
-
-    pub(crate) fn set_effect_parent(&mut self, id: EffectId, parent: EffectId) -> bool {
-        let Some(effect) = self.effects.get_mut(id.index(), id.generation()) else {
-            return false;
-        };
-        if effect.parent == parent {
-            return false;
-        }
-        effect.parent = parent;
-        self.dirty = true;
         true
     }
 
@@ -1607,7 +1519,6 @@ impl ChainStore {
             self.palettes.transform_epoch = self.transform_epoch;
             self.pending = Some(PaletteUpdate {
                 values: Arc::new(self.palettes.clone()),
-                delta: PaletteDelta::snapshot(self.epoch, &self.palettes),
             });
             return true;
         }
@@ -1674,7 +1585,6 @@ impl ChainStore {
         self.dirty = false;
         self.pending = Some(PaletteUpdate {
             values: Arc::new(self.palettes.clone()),
-            delta: PaletteDelta::snapshot(self.epoch, &self.palettes),
         });
         true
     }
@@ -1804,9 +1714,8 @@ mod tests {
 
     use super::{
         CLIP_FLAG_ROUNDED, Chain, ChainId, ChainOwn, ChainStore, Channel, ClipId, ClipItem,
-        ClipNode, EFFECT_FLAG_CACHE_GROUP, EFFECT_FLAG_HAS_CANVAS, EFFECT_FLAG_LAYER_PASS,
-        EffectAlpha, EffectId, EffectNode, MAX_CLIP_DEPTH, PaletteDelta, ScrollId, ScrollSlot,
-        TransformId, TransformNode,
+        ClipNode, EFFECT_FLAG_HAS_CANVAS, EFFECT_FLAG_LAYER_PASS, EffectAlpha, EffectId,
+        EffectNode, MAX_CLIP_DEPTH, ScrollId, ScrollSlot, TransformId, TransformNode,
     };
     use crate::{
         math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, Vec2, dp, px},
@@ -1854,107 +1763,7 @@ mod tests {
     }
 
     #[test]
-    fn the_chain_layout_matches_the_contract() {
-        assert_eq!(core::mem::size_of::<Chain>(), 32);
-        assert_eq!(core::mem::size_of::<ChainId>(), 8);
-        assert_eq!(core::mem::size_of::<TransformId>(), 8);
-        assert_eq!(core::mem::size_of::<ClipId>(), 8);
-        assert_eq!(core::mem::size_of::<ScrollId>(), 8);
-        assert_eq!(core::mem::size_of::<EffectId>(), 8);
-        assert_eq!(core::mem::size_of::<TransformNode>(), 32);
-        assert_eq!(core::mem::size_of::<ClipNode>(), 44);
-        assert_eq!(core::mem::size_of::<ScrollSlot>(), 24);
-        assert_eq!(core::mem::size_of::<ClipItem>(), 48);
-        assert_eq!(core::mem::size_of::<EffectAlpha>(), 12);
-        assert_eq!(core::mem::size_of::<EffectNode>(), 68);
-    }
-
-    #[test]
-    fn a_cache_group_flag_and_structure_epoch_track_the_content_shape() {
-        let mut store = ChainStore::new();
-        let group = store.alloc_effect(EffectNode::new(
-            EffectId::NONE,
-            1.0,
-            EFFECT_FLAG_CACHE_GROUP,
-        ));
-        assert!(store.effect_node(group).expect("effect").cache_group());
-        assert_eq!(store.effect_node(group).expect("effect").structure_epoch, 0);
-        let bounds = LogicalRect::new(px(0.0), px(0.0), px(40.0), px(30.0));
-        assert!(store.set_effect_content(group, bounds, 2, 3));
-        let node = *store.effect_node(group).expect("effect");
-        assert_eq!(node.structure_epoch, 1);
-        assert_eq!(node.content_epoch, 1);
-        assert!(
-            !store.set_effect_content(group, bounds, 2, 3),
-            "内容不变不发布"
-        );
-        let wider = LogicalRect::new(px(0.0), px(0.0), px(80.0), px(30.0));
-        assert!(store.set_effect_content(group, wider, 2, 3));
-        let node = *store.effect_node(group).expect("effect");
-        assert_eq!(node.structure_epoch, 1, "只有包围盒变不算结构变化");
-        assert_eq!(node.content_epoch, 2);
-        assert!(store.set_effect_content(group, wider, 4, 3));
-        let node = *store.effect_node(group).expect("effect");
-        assert_eq!(node.structure_epoch, 2, "图元数变必须递增结构版本");
-        assert_eq!(node.content_epoch, 3);
-    }
-
-    #[test]
-    fn the_cache_clip_hash_folds_the_whole_ancestor_chain() {
-        let mut store = ChainStore::new();
-        let outer = clip_chain(
-            &mut store,
-            LogicalRect::new(px(0.0), px(0.0), px(50.0), px(50.0)),
-            [0.0; 4],
-        );
-        let outer_clip = store.chain_value(outer).expect("chain").clip;
-        let inner = store.extend_chain(
-            outer,
-            ChainOwn {
-                clip: Some(rect_clip(
-                    outer_clip,
-                    LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0)),
-                    [2.0; 4],
-                )),
-                ..ChainOwn::default()
-            },
-        );
-        let inner_clip = store.chain_value(inner).expect("chain").clip;
-        store.rebuild_palettes(DevicePixelRatio::ONE);
-        let palettes = store.palettes();
-        let inner_hash = palettes.clip_chain_hash(inner_clip);
-        assert_ne!(inner_hash, palettes.clip_chain_hash(outer_clip));
-        assert_ne!(inner_hash, palettes.clip_chain_hash(ClipId::NONE));
-
-        let mut other = ChainStore::new();
-        let outer = clip_chain(
-            &mut other,
-            LogicalRect::new(px(0.0), px(0.0), px(50.0), px(50.0)),
-            [0.0; 4],
-        );
-        let outer_clip = other.chain_value(outer).expect("chain").clip;
-        let inner = other.extend_chain(
-            outer,
-            ChainOwn {
-                clip: Some(rect_clip(
-                    outer_clip,
-                    LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0)),
-                    [2.0; 4],
-                )),
-                ..ChainOwn::default()
-            },
-        );
-        let same_clip = other.chain_value(inner).expect("chain").clip;
-        other.rebuild_palettes(DevicePixelRatio::ONE);
-        assert_eq!(
-            other.palettes().clip_chain_hash(same_clip),
-            inner_hash,
-            "同一条祖先 clip 链必须得到同一个缓存键哈希"
-        );
-    }
-
-    #[test]
-    fn the_cache_transform_scale_accumulates_per_axis_through_the_parent_chain() {
+    fn a_layer_transform_scale_accumulates_per_axis_through_the_parent_chain() {
         let mut store = ChainStore::new();
         let parent = store.extend_chain(
             ChainId::NONE,
@@ -2002,6 +1811,22 @@ mod tests {
             [0.0, 0.0, 1.0, 4.5],
             "设备调色板入口必须逐轴携带 sx/sy"
         );
+    }
+
+    #[test]
+    fn the_chain_layout_matches_the_contract() {
+        assert_eq!(core::mem::size_of::<Chain>(), 32);
+        assert_eq!(core::mem::size_of::<ChainId>(), 8);
+        assert_eq!(core::mem::size_of::<TransformId>(), 8);
+        assert_eq!(core::mem::size_of::<ClipId>(), 8);
+        assert_eq!(core::mem::size_of::<ScrollId>(), 8);
+        assert_eq!(core::mem::size_of::<EffectId>(), 8);
+        assert_eq!(core::mem::size_of::<TransformNode>(), 32);
+        assert_eq!(core::mem::size_of::<ClipNode>(), 44);
+        assert_eq!(core::mem::size_of::<ScrollSlot>(), 24);
+        assert_eq!(core::mem::size_of::<ClipItem>(), 48);
+        assert_eq!(core::mem::size_of::<EffectAlpha>(), 12);
+        assert_eq!(core::mem::size_of::<EffectNode>(), 68);
     }
 
     #[test]
@@ -2444,33 +2269,6 @@ mod tests {
     }
 
     #[test]
-    fn the_palette_delta_snapshot_covers_every_entry() {
-        let mut store = ChainStore::new();
-        let _ = store.extend_chain(
-            ChainId::NONE,
-            ChainOwn {
-                effect: None,
-                transform: Some(translate(TransformId::NONE, 0.0, 0.0)),
-                clip: Some(rect_clip(
-                    ClipId::NONE,
-                    LogicalRect::new(px(0.0), px(0.0), px(4.0), px(4.0)),
-                    [0.0; 4],
-                )),
-                scroll: None,
-                ..ChainOwn::default()
-            },
-        );
-        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
-        let delta = PaletteDelta::snapshot(store.epoch(), store.palettes());
-        assert!(delta.full);
-        assert_eq!(delta.transforms.len(), 1);
-        assert_eq!(delta.transforms[0], 0..1);
-        assert_eq!(delta.clips.len(), 1);
-        assert_eq!(delta.clips[0], 0..1);
-        assert_eq!(delta.base_epoch, 1);
-    }
-
-    #[test]
     fn rebuilding_palettes_is_skipped_without_changes() {
         let mut store = ChainStore::new();
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
@@ -2762,9 +2560,6 @@ mod tests {
         let (_group, _chain) = group_chain(&mut store, ChainId::NONE, 0.5);
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
         let update = store.take_palette().expect("palette");
-        assert!(update.delta.full);
-        assert_eq!(update.delta.effects.len(), 1);
-        assert_eq!(update.delta.effects[0], 0..1);
         assert_eq!(update.values.effects().len(), 1);
         assert_eq!(update.values.effect(EffectId::new(0, 1)).local, 0.5);
         assert_eq!(update.values.effect(EffectId::NONE).content(), 1.0);
@@ -2775,7 +2570,7 @@ mod tests {
         let mut store = ChainStore::new();
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
         let update = store.take_palette().expect("palette");
-        assert!(update.delta.effects.is_empty());
+        assert!(update.values.effects().is_empty());
         assert_eq!(store.effect_alpha_content(EffectId::NONE), 1.0);
         assert_eq!(store.effect_channel(EffectId::NONE), None);
     }
@@ -2915,21 +2710,18 @@ mod motion_binding_tests {
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
         let binding = store.motion_binding(outer.index(), 0.5).expect("binding");
         let start = Instant::now();
-        let table = MotionTable::new(
-            vec![MotionTrack {
-                binding,
-                value: MotionValue::Scalar {
-                    from: 0.5,
-                    to: 0.25,
-                },
-                start,
-                curve: crate::interaction::MotionCurve::Tween {
-                    duration: Duration::from_millis(1),
-                    easing: Easing::Linear,
-                },
-            }],
-            7,
-        );
+        let table = MotionTable::new(vec![MotionTrack {
+            binding,
+            value: MotionValue::Scalar {
+                from: 0.5,
+                to: 0.25,
+            },
+            start,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(1),
+                easing: Easing::Linear,
+            },
+        }]);
         let evaluation = table.evaluate(start + Duration::from_millis(1));
         let patched = store
             .palettes()
@@ -2980,18 +2772,15 @@ mod motion_binding_tests {
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
         let binding = store.motion_binding(outer.index(), 0.5).expect("binding");
         let start = Instant::now();
-        let table = MotionTable::new(
-            vec![MotionTrack {
-                binding,
-                value: MotionValue::Scalar { from: 0.5, to: 1.0 },
-                start,
-                curve: crate::interaction::MotionCurve::Tween {
-                    duration: Duration::from_millis(100),
-                    easing: Easing::Linear,
-                },
-            }],
-            9,
-        );
+        let table = MotionTable::new(vec![MotionTrack {
+            binding,
+            value: MotionValue::Scalar { from: 0.5, to: 1.0 },
+            start,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            },
+        }]);
         let evaluation = table.evaluate(start + Duration::from_millis(50));
         let patched = store
             .palettes()
@@ -3054,13 +2843,10 @@ mod motion_binding_tests {
                 easing: Easing::Linear,
             },
         };
-        let table = MotionTable::new(
-            vec![
-                track(outer_binding, 0.8, 0.4),
-                track(inner_binding, 0.8, 0.4),
-            ],
-            11,
-        );
+        let table = MotionTable::new(vec![
+            track(outer_binding, 0.8, 0.4),
+            track(inner_binding, 0.8, 0.4),
+        ]);
         let evaluation = table.evaluate(start + Duration::from_millis(50));
         let patched = store
             .palettes()

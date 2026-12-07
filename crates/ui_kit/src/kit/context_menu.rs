@@ -7,10 +7,7 @@ use ui_core::{
     event::{Action, KeyBinding, KeyCode, Modifiers},
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::id::NodeId,
-    popup::{
-        Alignment, Anchor, DismissReason, OutsidePress, PlacementSpec, PopupError, ShiftPolicy,
-        Side,
-    },
+    popup::{Alignment, Anchor, DismissReason, PlacementSpec, PopupError, ShiftPolicy, Side},
     window::WindowId,
 };
 
@@ -33,7 +30,6 @@ pub struct ContextMenuOptions {
     pub max_height: LogicalPx,
     pub anchor: MenuAnchor,
     pub label: Option<SmolStr>,
-    pub outside_press: OutsidePress,
 }
 
 impl Default for ContextMenuOptions {
@@ -44,7 +40,6 @@ impl Default for ContextMenuOptions {
             max_height: px(320.0),
             anchor: MenuAnchor::TopLeft,
             label: None,
-            outside_press: OutsidePress::Replay,
         }
     }
 }
@@ -73,12 +68,6 @@ impl ContextMenuOptions {
         self.label = Some(label.into());
         self
     }
-
-    #[must_use]
-    pub fn outside_press(mut self, outside_press: OutsidePress) -> Self {
-        self.outside_press = outside_press;
-        self
-    }
 }
 
 #[derive(Clone)]
@@ -90,7 +79,6 @@ struct ContextMenuInner {
     key: SmolStr,
     menu: RefCell<Menu>,
     on_item_click: RefCell<Option<Rc<dyn Fn(&mut App, SmolStr, Option<MenuCheckState>)>>>,
-    trigger_action: RefCell<Option<Action>>,
 }
 
 impl ContextMenu {
@@ -114,7 +102,6 @@ impl ContextMenu {
             key,
             menu: RefCell::new(menu),
             on_item_click: RefCell::new(None),
-            trigger_action: RefCell::new(None),
         });
         let context_menu = Self { inner };
         context_menu.install_handlers();
@@ -197,21 +184,14 @@ impl ContextMenu {
         window: WindowId,
         trigger: NodeId,
     ) -> Result<(), EngineError> {
-        if let Some(previous) = self.inner.trigger_action.borrow_mut().take() {
-            app.off_action(&previous);
-        }
         let action = Action::Custom(format_smolstr!("{}.trigger", self.inner.key));
         let this = self.clone();
-        app.on_action(action.clone(), move |ctx| {
+        app.set_action_handler(window, trigger, action.clone(), move |ctx| {
             let node = ctx.node();
             let window = ctx.window();
             let app = ctx.app_mut();
             let _ = this.open_on(app, window, node);
-        });
-        self.inner
-            .trigger_action
-            .borrow_mut()
-            .replace(action.clone());
+        })?;
         for (key, modifiers) in [
             (KeyCode::F10, Modifiers::SHIFT),
             (KeyCode::ContextMenu, Modifiers::empty()),
@@ -256,9 +236,6 @@ impl ContextMenu {
     }
 
     pub fn release(&self, app: &mut App) -> usize {
-        if let Some(action) = self.inner.trigger_action.borrow_mut().take() {
-            app.off_action(&action);
-        }
         self.inner.menu.borrow().release(app)
     }
 
@@ -305,7 +282,7 @@ fn menu_options(options: &ContextMenuOptions) -> MenuOptions {
         max_height: options.max_height,
         placement,
         label: options.label.clone(),
-        outside_press: options.outside_press,
+
         ..MenuOptions::default()
     }
 }
@@ -364,7 +341,8 @@ mod tests {
             let theme = ThemeHandle::new(app.app_mut(), Appearance::Light);
             let clicks = Rc::new(Cell::new(0));
             let sink = clicks.clone();
-            app.app_mut().on_action(
+            app.app_mut().register_window_action(
+                window,
                 Action::Custom(SmolStr::new_static("background.click")),
                 move |_| sink.set(sink.get() + 1),
             );
@@ -923,7 +901,10 @@ mod tests {
             .tree()
             .root();
         let action = Action::Custom(SmolStr::new_static("context.trigger.click"));
-        harness.app.app_mut().on_action(action.clone(), move |_| {});
+        harness
+            .app
+            .app_mut()
+            .register_window_action(harness.window, action.clone(), move |_| {});
         NodeBuilder::boxed()
             .id(id)
             .focus(FocusBehavior::Tab)
@@ -1048,19 +1029,16 @@ mod tests {
     }
 
     #[test]
-    fn a_consuming_context_menu_swallows_the_outside_press() {
+    fn an_outside_press_closes_the_context_menu_and_replays_to_the_page() {
         let mut harness = Harness::new();
-        let menu = harness.menu(ContextMenuOptions {
-            outside_press: ui_core::popup::OutsidePress::Consume,
-            ..options()
-        });
+        let menu = harness.menu(options());
         harness.open(&menu, LogicalPoint::new(px(300.0), px(200.0)));
         harness.click(&menu, LogicalPoint::new(px(640.0), px(520.0)));
         assert!(!menu.is_open(harness.app.app()), "外部按下关闭菜单");
         assert_eq!(
             harness.background_clicks.get(),
-            0,
-            "显式 Consume 不再把按下 replay 给背景"
+            1,
+            "Auto 的 outside 事件必须继续命中背景（Replay）"
         );
     }
 
@@ -1087,13 +1065,10 @@ mod tests {
                 root,
             )
             .expect("临时节点");
-        harness
+        let _ = harness
             .app
             .app_mut()
-            .window_mut(harness.window)
-            .expect("窗口")
-            .tree_mut()
-            .remove(gone)
+            .remove_node(harness.window, gone)
             .expect("移除临时节点");
         let menu = harness.menu_with(
             vec![MenuEntry::Action(MenuAction::new("copy", "复制"))],

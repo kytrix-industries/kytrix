@@ -25,13 +25,10 @@ pub(crate) fn apply(
     if let Some(node) = change.next {
         crate::focus::reveal::apply(app, window, node);
     }
-    if change.node_changed || change.visible_changed {
-        crate::app::focus::invalidate_derived_focus_readers(app);
-    }
     if change.node_changed {
         emit_focus_changed(app, window, &change, origin);
     }
-    app.request_frame();
+    app.wake();
     true
 }
 
@@ -40,8 +37,7 @@ pub(crate) fn refresh_visible(app: &mut App, window: WindowId) {
         return;
     };
     write_state(app, window, &change);
-    crate::app::focus::invalidate_derived_focus_readers(app);
-    app.request_frame();
+    app.wake();
 }
 
 pub(crate) fn note_window_active(app: &mut App, window: WindowId) {
@@ -54,7 +50,7 @@ pub(crate) fn note_window_active(app: &mut App, window: WindowId) {
         return;
     }
     state.request_damage(damage);
-    app.request_frame();
+    app.wake();
 }
 
 struct StateChange {
@@ -194,10 +190,7 @@ pub(crate) fn mark_reads_focus_chain(tree: &mut NodeTree, node: Option<NodeId>) 
             return;
         }
         let parent = tree.parent(current);
-        if tree.subscribed_to(current, crate::interaction::InteractionState::Focus) {
-            tree.mark_bind(current);
-            tree.mark_paint(current);
-        }
+        tree.mark_interaction_channels(current, crate::interaction::InteractionState::Focus);
         cursor = parent;
     }
 }

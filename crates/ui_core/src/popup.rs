@@ -1,8 +1,8 @@
 pub(crate) mod anchor;
 pub(crate) mod animation;
 pub(crate) mod dismiss;
+pub(crate) mod place;
 pub mod placement;
-pub(crate) mod settle;
 mod stack;
 #[cfg(test)]
 mod tests;
@@ -16,7 +16,7 @@ use crate::{
     a11y::A11yRole,
     app::App,
     error::EngineError,
-    math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize},
+    math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::id::NodeId,
     window::WindowId,
 };
@@ -76,7 +76,6 @@ pub enum PopupTier {
 pub enum PopupState {
     Opening,
     Open,
-    DismissPending,
     Closing,
     Closed,
 }
@@ -107,56 +106,10 @@ impl PopupDirty {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutsidePress {
-    Consume,
-    Replay,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EscapePolicy {
-    CloseTopmost,
-    Ignore,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DismissPolicy {
-    Chain {
-        outside: OutsidePress,
-        escape: EscapePolicy,
-        anchor_lost: bool,
-        focus_lost: bool,
-    },
-    Explicit {
-        outside: bool,
-        escape: bool,
-    },
-    Hint {
-        escape: bool,
-    },
-}
-
-impl DismissPolicy {
-    #[must_use]
-    pub fn escape(self) -> EscapePolicy {
-        match self {
-            Self::Chain { escape, .. } => escape,
-            Self::Explicit { escape: true, .. } => EscapePolicy::CloseTopmost,
-            Self::Explicit { escape: false, .. } => EscapePolicy::Ignore,
-            Self::Hint { escape: true } => EscapePolicy::CloseTopmost,
-            Self::Hint { escape: false } => EscapePolicy::Ignore,
-        }
-    }
-}
-
-impl Default for DismissPolicy {
-    fn default() -> Self {
-        Self::Chain {
-            outside: OutsidePress::Replay,
-            escape: EscapePolicy::CloseTopmost,
-            anchor_lost: true,
-            focus_lost: true,
-        }
-    }
+pub enum PopupClose {
+    Auto,
+    Manual,
+    Modal { dismissible: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,7 +195,7 @@ pub struct PopupSpec {
     pub tier: PopupTier,
     pub anchor: Anchor,
     pub placement: PlacementSpec,
-    pub dismiss: DismissPolicy,
+    pub close: PopupClose,
     pub focus: FocusPolicy,
     pub opener: Option<NodeId>,
     pub pointer_transparent: bool,
@@ -259,7 +212,7 @@ impl PopupSpec {
             tier: PopupTier::Auto,
             anchor,
             placement,
-            dismiss: DismissPolicy::default(),
+            close: PopupClose::Auto,
             focus: FocusPolicy::Take {
                 restore: RestoreFocus::Opener,
             },
@@ -431,6 +384,17 @@ pub struct PlacementResult {
     pub resized: bool,
 }
 
+pub(crate) fn max_size_for(
+    entry: &PopupEntry,
+    viewport: LogicalSize,
+) -> crate::node::tree::MaxSize {
+    let margin = entry.placement.viewport_margin;
+    crate::node::tree::MaxSize {
+        width: Some(px((viewport.width.value() - 2.0 * margin.value()).max(0.0))),
+        height: Some(px((viewport.height.value() - 2.0 * margin.value()).max(0.0))),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PopupError {
     #[error("popup stack window {window:?} does not exist")]
@@ -507,7 +471,7 @@ pub struct PopupEntry {
     pub state: PopupState,
     pub anchor: Anchor,
     pub placement: PlacementSpec,
-    pub dismiss: DismissPolicy,
+    pub close: PopupClose,
     pub focus: FocusPolicy,
     pub opener: Option<NodeId>,
     pub pointer_transparent: bool,
@@ -589,14 +553,11 @@ pub(crate) const POPUP_SCALE_FROM: f32 = 0.98;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PopupDiagnostic {
-    Unsettled { id: PopupId },
     AnchorLost { id: PopupId },
     Resized { id: PopupId, size: LogicalSize },
 }
 
-pub(crate) struct SettleOutcome {
-    pub rounds: usize,
+pub(crate) struct PlacementOutcome {
     pub layout: Option<crate::layout::LayoutReport>,
     pub text_layout: Option<crate::text::TextLayoutReport>,
-    pub unsettled: bool,
 }

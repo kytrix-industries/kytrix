@@ -13,13 +13,9 @@ use smol_str::{SmolStr, format_smolstr};
 use wayland_client::protocol::wl_surface;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 
-#[cfg(feature = "test-support")]
-use crate::paint::instance::InstanceBuffer;
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::render::layer::PoolMemoryReport;
-#[cfg(feature = "test-support")]
-use crate::render::linux::readback::ReadbackImage;
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::render::timer::FrameTimings;
 #[cfg(feature = "perf-probe")]
 use crate::render::timer::GpuTimings;
@@ -31,7 +27,10 @@ use crate::{
         atlas::{AtlasKind, MAX_GLYPH_PAGES, MAX_IMAGE_PAGES},
         color::Color,
     },
-    platform::{dispatcher::Dispatcher, linux::presentation::PresentationHandle},
+    platform::{
+        dispatcher::Dispatcher, linux::presentation::PresentationHandle,
+        wayland::configure::ConfigureAck,
+    },
     render::{
         DirtyRects, RenderStats,
         color::background_linear,
@@ -75,6 +74,7 @@ impl Renderer {
         surface: wl_surface::WlSurface,
         presentation: Option<PresentationHandle>,
         dispatcher: Arc<Dispatcher>,
+        configure_ack: Arc<ConfigureAck>,
     ) -> Result<Self, EngineError> {
         let gpu = GpuRenderer::new_for_surface(
             display,
@@ -85,7 +85,13 @@ impl Renderer {
             surface,
         )?;
         Ok(Self {
-            target: RenderTarget::Window(WindowRenderer::new(gpu, size, presentation, dispatcher)?),
+            target: RenderTarget::Window(WindowRenderer::new(
+                gpu,
+                size,
+                presentation,
+                dispatcher,
+                configure_ack,
+            )?),
             error: None,
         })
     }
@@ -102,6 +108,14 @@ impl Renderer {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => gpu.gpu_memory_breakdown(),
+            RenderTarget::Window(window) => window.gpu_memory_breakdown(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn gpu_target_bytes(&self) -> u64 {
         match &self.target {
             RenderTarget::Offscreen(gpu) => gpu.gpu_target_bytes(),
@@ -109,7 +123,7 @@ impl Renderer {
         }
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         match &self.target {
             RenderTarget::Offscreen(gpu) => Some(gpu.layer_pool_report()),
@@ -128,15 +142,26 @@ impl Renderer {
             RenderTarget::Offscreen(_) => None,
             RenderTarget::Window(window) => Some(Arc::new(WindowFrameSink {
                 shared: Arc::clone(&window.shared),
+                configure_ack: Arc::clone(&window.configure_ack),
             })),
         }
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn publish(&mut self, request: FrameRequest) -> RenderStats {
         if self.error.is_some() {
             return RenderStats::default();
         }
+        let request = match &self.target {
+            RenderTarget::Offscreen(_) => match request.expand(Instant::now()) {
+                Ok(request) => request,
+                Err(error) => {
+                    self.error = Some(StickyError::capture(error));
+                    return RenderStats::default();
+                }
+            },
+            RenderTarget::Window(_) => request,
+        };
         match &mut self.target {
             RenderTarget::Offscreen(gpu) => {
                 if gpu.surface() != request.surface
@@ -243,23 +268,6 @@ impl Renderer {
             RenderTarget::Window(window) => window.observed_timings,
         }
     }
-
-    #[cfg(feature = "test-support")]
-    pub(crate) fn render_snapshot(
-        &mut self,
-        buffer: &InstanceBuffer,
-        palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
-        layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
-    ) -> Result<ReadbackImage, EngineError> {
-        match &mut self.target {
-            RenderTarget::Offscreen(gpu) => gpu.render_snapshot(buffer, palette, layers),
-            RenderTarget::Window(_) => Err(EngineError::AppInit {
-                detail: SmolStr::new_static(
-                    "render_snapshot requires an offscreen renderer (window renderer is threaded)",
-                ),
-            }),
-        }
-    }
 }
 
 enum StickyError {
@@ -303,6 +311,7 @@ impl StickyError {
 
 struct WindowFrameSink {
     shared: Arc<Shared>,
+    configure_ack: Arc<ConfigureAck>,
 }
 
 impl FrameSink for WindowFrameSink {
@@ -310,15 +319,11 @@ impl FrameSink for WindowFrameSink {
         if !self.shared.alive() {
             return false;
         }
+        if let Err(error) = self.configure_ack.ack_pending() {
+            self.shared.publish_error(error);
+            return false;
+        }
         self.shared.publish_frame(request);
-        true
-    }
-
-    fn is_alive(&self) -> bool {
-        self.shared.alive()
-    }
-
-    fn gpu_motion(&self) -> bool {
         true
     }
 }
@@ -327,12 +332,13 @@ struct WindowRenderer {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     surface: (u32, u32),
+    configure_ack: Arc<ConfigureAck>,
     stats: RenderStats,
     #[cfg(feature = "hud")]
     samples: Vec<GpuTimerSample>,
     #[cfg(feature = "perf-probe")]
     observed_timings: Option<GpuTimings>,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     last_published: Option<(FrameIndex, Instant)>,
 }
 
@@ -342,6 +348,7 @@ impl WindowRenderer {
         size: (u32, u32),
         presentation: Option<PresentationHandle>,
         dispatcher: Arc<Dispatcher>,
+        configure_ack: Arc<ConfigureAck>,
     ) -> Result<Self, EngineError> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::new()),
@@ -360,14 +367,20 @@ impl WindowRenderer {
             shared,
             thread: Some(thread),
             surface: (size.0.max(1), size.1.max(1)),
+            configure_ack,
             stats: RenderStats::default(),
             #[cfg(feature = "hud")]
             samples: Vec::with_capacity(3),
             #[cfg(feature = "perf-probe")]
             observed_timings: None,
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            #[cfg(any(test, feature = "test-support"))]
             last_published: None,
         })
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        self.shared.memory_breakdown()
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
@@ -375,12 +388,12 @@ impl WindowRenderer {
         self.shared.target_bytes()
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         self.shared.layer_pool_report()
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn publish(&mut self, request: FrameRequest) -> RenderStats {
         self.last_published = Some((request.index, request.published_at));
         self.surface = request.surface;
@@ -438,7 +451,7 @@ impl WindowRenderer {
             feedback.samples.len() <= 3,
             "at most three GPU sections per frame"
         );
-        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        #[cfg(any(test, feature = "test-support"))]
         {
             debug_assert!(
                 self.last_published
@@ -516,6 +529,8 @@ struct State {
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     target_bytes: u64,
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    memory_breakdown: crate::window::resources::GpuMemoryBreakdown,
+    #[cfg(any(test, feature = "test-support"))]
     layer_pool: Option<PoolMemoryReport>,
 }
 
@@ -532,6 +547,8 @@ impl State {
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: 0,
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            memory_breakdown: crate::window::resources::GpuMemoryBreakdown::zero(),
+            #[cfg(any(test, feature = "test-support"))]
             layer_pool: None,
         }
     }
@@ -635,11 +652,21 @@ impl Shared {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn note_memory_breakdown(&self, breakdown: crate::window::resources::GpuMemoryBreakdown) {
+        self.lock().memory_breakdown = breakdown;
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        self.lock().memory_breakdown
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     fn note_layer_pool_report(&self, report: PoolMemoryReport) {
         self.lock().layer_pool = Some(report);
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         self.lock().layer_pool
     }
@@ -820,18 +847,16 @@ fn run_gpu_loop(
     loop {
         if let Some(next) = shared.take_frame() {
             pending = Some(match pending.take() {
-                None => next,
-                Some(older) => {
-                    let mut newer = next;
-                    newer.plan = older.plan.merge(newer.plan);
-                    newer
-                }
+                None => next.expand(Instant::now())?,
+                Some(older) => next.merge_dropped(older).expand(Instant::now())?,
             });
         }
         drain_completed(renderer, shared, submitted)?;
         #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
         shared.note_target_bytes(renderer.gpu_target_bytes());
         #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        shared.note_memory_breakdown(renderer.gpu_memory_breakdown());
+        #[cfg(any(test, feature = "test-support"))]
         shared.note_layer_pool_report(renderer.layer_pool_report());
         if shared.shutdown_requested() {
             return Ok(());
@@ -931,12 +956,6 @@ fn drain_completed(
             latency: completed_at.saturating_duration_since(frame.published_at),
             presented_at: None,
         });
-        if let Some((window, report)) = renderer.read_motion_report(frame.slot) {
-            crate::render::compositor_thread::compositor().publish_gpu_report(
-                window,
-                crate::render::compositor_thread::MotionReport::from_gpu(&report),
-            );
-        }
     }
     Ok(())
 }
@@ -973,7 +992,11 @@ mod tests {
         error::EngineError,
         math::{dp, px},
         paint::atlas::AtlasKind,
-        render::{DirtyRects, RenderStats, compositor::Plan, frame::LatestFrame},
+        render::{
+            DirtyRects, RenderStats,
+            compositor::Plan,
+            frame::{FrameSink, LatestFrame},
+        },
         window::FrameIndex,
     };
 
@@ -1001,17 +1024,84 @@ mod tests {
         })
     }
 
-    #[test]
-    fn the_window_frame_sink_requests_gpu_motion() {
-        use crate::render::frame::FrameSink;
+    fn frame_request(index: u32) -> crate::render::frame::FrameRequest {
+        crate::render::frame::FrameRequest {
+            index: crate::window::FrameIndex::from_raw(index),
+            scene: None,
+            present_deadline: None,
+            content_epoch: 0,
+            extra_plan: Plan::Idle,
+            payload: crate::render::frame::FramePayload::empty(),
+            plan: Plan::Full,
+            surface: (1, 1),
+            scale: 1.0,
+            surface_local: crate::math::LogicalSize::new(px(1.0), px(1.0)),
+            buffer_scale: 1,
+            published_at: Instant::now(),
+        }
+    }
 
+    #[test]
+    fn the_frame_sink_acks_a_pending_configure_before_publishing() {
+        let shared = test_shared();
+        let weak = Arc::downgrade(&shared);
+        let ack = Arc::new(super::ConfigureAck::new(move |serial| {
+            assert_eq!(serial, 3);
+            let shared = weak.upgrade().expect("shared is alive");
+            assert!(
+                !shared.lock().frame.has_pending(),
+                "ack_configure 必须在帧交给 GPU 线程（queue_present commit）之前完成"
+            );
+            Ok(())
+        }));
+        ack.note_pending(3);
         let sink = super::WindowFrameSink {
-            shared: test_shared(),
+            shared: Arc::clone(&shared),
+            configure_ack: ack,
         };
+        assert!(sink.submit(frame_request(1)));
         assert!(
-            sink.gpu_motion(),
-            "Linux 窗口必须以 GPU 求值动画轨道上报（否则合成线程会退回 CPU evaluate）"
+            shared.lock().frame.has_pending(),
+            "ack 之后帧必须照常发布给 GPU 线程"
         );
+    }
+
+    #[test]
+    fn a_frame_without_a_pending_configure_publishes_directly() {
+        let shared = test_shared();
+        let ack = Arc::new(super::ConfigureAck::new(|_| {
+            panic!("没有 pending configure 时不得 ack_configure")
+        }));
+        let sink = super::WindowFrameSink {
+            shared: Arc::clone(&shared),
+            configure_ack: ack,
+        };
+        assert!(sink.submit(frame_request(2)));
+        assert!(shared.lock().frame.has_pending());
+    }
+
+    #[test]
+    fn a_failed_configure_ack_drops_the_frame_and_reports_the_error() {
+        let shared = test_shared();
+        let ack = Arc::new(super::ConfigureAck::new(|_| {
+            Err(EngineError::AppInit {
+                detail: SmolStr::new_static("ack_configure failed"),
+            })
+        }));
+        ack.note_pending(4);
+        let sink = super::WindowFrameSink {
+            shared: Arc::clone(&shared),
+            configure_ack: ack,
+        };
+        assert!(!sink.submit(frame_request(3)));
+        assert!(
+            !shared.lock().frame.has_pending(),
+            "ack 失败时不得把帧交给 GPU 线程去 commit"
+        );
+        match shared.take_error().expect("ack 错误必须上报") {
+            EngineError::AppInit { detail } => assert_eq!(detail, "ack_configure failed"),
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]
@@ -1192,6 +1282,10 @@ mod tests {
         assert!(!frame.has_pending());
         let request = |index: u32, plan: Plan| crate::render::frame::FrameRequest {
             index: crate::window::FrameIndex::from_raw(index),
+            scene: None,
+            present_deadline: None,
+            content_epoch: 0,
+            extra_plan: Plan::Idle,
             payload: crate::render::frame::FramePayload::empty(),
             plan,
             surface: (1, 1),

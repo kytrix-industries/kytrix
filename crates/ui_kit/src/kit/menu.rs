@@ -19,9 +19,9 @@ use ui_core::{
     },
     paint::{style::StylePatch, style_builder::StyleBuilder},
     popup::{
-        Alignment, Anchor, DismissOutcome, DismissPolicy, DismissReason, EscapePolicy, FocusPolicy,
-        HasPopup, OutsidePress, PlacementSpec, PopupA11y, PopupAnimation, PopupDismiss, PopupError,
-        PopupId, PopupSpec, PopupState, PopupTier, RestoreFocus, Side,
+        Alignment, Anchor, DismissOutcome, DismissReason, FocusPolicy, HasPopup, PlacementSpec,
+        PopupA11y, PopupAnimation, PopupClose, PopupDismiss, PopupError, PopupId, PopupSpec,
+        PopupState, PopupTier, RestoreFocus, Side,
     },
     resources::ResourceId,
     text::{TextStylePatch, TextWrap},
@@ -51,13 +51,8 @@ const MENU_ROLES: PanelRoles = PanelRoles {
     row: A11yRole::MenuItem,
 };
 
-fn menu_dismiss(outside: OutsidePress) -> DismissPolicy {
-    DismissPolicy::Chain {
-        outside,
-        escape: EscapePolicy::CloseTopmost,
-        anchor_lost: true,
-        focus_lost: true,
-    }
+fn menu_close() -> PopupClose {
+    PopupClose::Auto
 }
 const TYPEAHEAD_KEYS: [(KeyCode, char); 36] = [
     (KeyCode::KeyA, 'a'),
@@ -163,7 +158,7 @@ pub(crate) struct ItemPanelOptions {
     pub max_height: LogicalPx,
     pub row_height: LogicalPx,
     pub placement: PlacementSpec,
-    pub dismiss: DismissPolicy,
+    pub close: PopupClose,
     pub tier: PopupTier,
     pub roles: PanelRoles,
     pub label: Option<SmolStr>,
@@ -362,7 +357,6 @@ impl ItemPanel {
                 panel.activate(app, index);
             }
         });
-        panel.register_row_action(app);
         panel
     }
 
@@ -493,7 +487,7 @@ impl ItemPanel {
         let mut spec = PopupSpec::new(request.anchor, self.inner.options.placement.clone());
         spec.parent = request.parent;
         spec.tier = self.inner.options.tier;
-        spec.dismiss = self.inner.options.dismiss;
+        spec.close = self.inner.options.close;
         spec.focus = request.focus;
         spec.opener = request.opener;
         spec.animation = PopupAnimation::FadeSlide;
@@ -596,6 +590,7 @@ impl ItemPanel {
             let _ = self.inner.panel.close_now(app);
             return Err(error);
         }
+        self.attach_handlers(app, window, surface);
         if bind_panel_keys {
             self.bind_panel_keys(app, window, surface)
                 .map_err(|source| PopupError::ContentBuild {
@@ -862,21 +857,6 @@ impl ItemPanel {
     }
 
     pub(crate) fn release(&self, app: &mut App) -> usize {
-        for action in [
-            &self.inner.actions.up,
-            &self.inner.actions.down,
-            &self.inner.actions.home,
-            &self.inner.actions.end,
-            &self.inner.actions.activate,
-            &self.inner.actions.row,
-            &self.inner.actions.tab_next,
-            &self.inner.actions.tab_prev,
-        ] {
-            app.off_action(action);
-        }
-        for (_, action) in &self.inner.typeahead_actions {
-            app.off_action(action);
-        }
         self.clear_typeahead(app);
         self.inner.panel.release(app);
         self.inner.list.release(app)
@@ -895,58 +875,92 @@ impl ItemPanel {
         None
     }
 
-    fn register_row_action(&self, app: &mut App) {
-        for (action, step) in [
-            (self.inner.actions.up.clone(), -1isize),
-            (self.inner.actions.down.clone(), 1isize),
-        ] {
-            let this = self.clone();
-            app.on_action(action, move |ctx| {
-                this.move_highlight(ctx.app_mut(), step);
+    fn attach_handlers(&self, app: &mut App, window: WindowId, surface: NodeId) {
+        let this = self.clone();
+        let _ =
+            app.set_action_handler(window, surface, self.inner.actions.up.clone(), move |ctx| {
+                this.move_highlight(ctx.app_mut(), -1);
             });
-        }
-        for (action, last) in [
-            (self.inner.actions.home.clone(), false),
-            (self.inner.actions.end.clone(), true),
-        ] {
-            let this = self.clone();
-            app.on_action(action, move |ctx| {
-                this.jump_highlight(ctx.app_mut(), last);
-            });
-        }
         let this = self.clone();
-        app.on_action(self.inner.actions.activate.clone(), move |ctx| {
-            let source = ctx.source();
-            if source.is_pointer() && ctx.hit().is_some() {
-                return;
-            }
-            if (source.is_keyboard() || ctx.hit().is_none())
-                && let Some(index) = this.highlighted(ctx.app_mut())
-            {
-                this.activate(ctx.app_mut(), index);
-            }
-        });
+        let _ = app.set_action_handler(
+            window,
+            surface,
+            self.inner.actions.down.clone(),
+            move |ctx| {
+                this.move_highlight(ctx.app_mut(), 1);
+            },
+        );
         let this = self.clone();
-        app.on_action(self.inner.actions.row.clone(), move |ctx| {
-            let window = ctx.window();
-            let node = ctx.hit().map_or_else(|| ctx.node(), |hit| hit.node);
-            let app = ctx.app_mut();
-            let Some(index) = this.row_at_node(app, window, node) else {
-                return;
-            };
-            this.activate(app, index);
-        });
+        let _ = app.set_action_handler(
+            window,
+            surface,
+            self.inner.actions.home.clone(),
+            move |ctx| {
+                this.jump_highlight(ctx.app_mut(), false);
+            },
+        );
         let this = self.clone();
-        app.on_action(self.inner.actions.tab_next.clone(), move |ctx| {
-            this.tab_out(ctx.app_mut(), true);
-        });
+        let _ = app.set_action_handler(
+            window,
+            surface,
+            self.inner.actions.end.clone(),
+            move |ctx| {
+                this.jump_highlight(ctx.app_mut(), true);
+            },
+        );
         let this = self.clone();
-        app.on_action(self.inner.actions.tab_prev.clone(), move |ctx| {
-            this.tab_out(ctx.app_mut(), false);
-        });
+        let _ = app.set_action_handler(
+            window,
+            surface,
+            self.inner.actions.activate.clone(),
+            move |ctx| {
+                let source = ctx.source();
+                if source.is_pointer() && ctx.hit().is_some() {
+                    return;
+                }
+                if (source.is_keyboard() || ctx.hit().is_none())
+                    && let Some(index) = this.highlighted(ctx.app_mut())
+                {
+                    this.activate(ctx.app_mut(), index);
+                }
+            },
+        );
+        let this = self.clone();
+        let _ = app.set_action_handler(
+            window,
+            surface,
+            self.inner.actions.row.clone(),
+            move |ctx| {
+                let window = ctx.window();
+                let node = ctx.hit().map_or_else(|| ctx.target(), |hit| hit.node);
+                let app = ctx.app_mut();
+                let Some(index) = this.row_at_node(app, window, node) else {
+                    return;
+                };
+                this.activate(app, index);
+            },
+        );
+        let this = self.clone();
+        let _ = app.set_action_handler(
+            window,
+            surface,
+            self.inner.actions.tab_next.clone(),
+            move |ctx| {
+                this.tab_out(ctx.app_mut(), true);
+            },
+        );
+        let this = self.clone();
+        let _ = app.set_action_handler(
+            window,
+            surface,
+            self.inner.actions.tab_prev.clone(),
+            move |ctx| {
+                this.tab_out(ctx.app_mut(), false);
+            },
+        );
         for (character, action) in self.inner.typeahead_actions.clone() {
             let this = self.clone();
-            app.on_action(action, move |ctx| {
+            let _ = app.set_action_handler(window, surface, action, move |ctx| {
                 this.typeahead(ctx.app_mut(), character);
             });
         }
@@ -1203,7 +1217,6 @@ pub struct MenuOptions {
     pub placement: PlacementSpec,
     pub label: Option<SmolStr>,
     pub timings: HoverTimings,
-    pub outside_press: OutsidePress,
 }
 
 impl Default for MenuOptions {
@@ -1220,7 +1233,6 @@ impl Default for MenuOptions {
             },
             label: None,
             timings: HoverTimings::default(),
-            outside_press: OutsidePress::Replay,
         }
     }
 }
@@ -1247,12 +1259,6 @@ impl MenuOptions {
     #[must_use]
     pub fn timings(mut self, timings: HoverTimings) -> Self {
         self.timings = timings;
-        self
-    }
-
-    #[must_use]
-    pub fn outside_press(mut self, outside_press: OutsidePress) -> Self {
-        self.outside_press = outside_press;
         self
     }
 }
@@ -1357,7 +1363,6 @@ struct MenuInner {
     close_timer: Cell<Option<TimerId>>,
     closing_root: Cell<Option<LevelId>>,
     typeahead_timer: Cell<Option<TimerId>>,
-    trigger_action: RefCell<Option<Action>>,
     opener: Cell<Option<NodeId>>,
     trigger_over: Cell<bool>,
     last_hovered: Cell<Option<usize>>,
@@ -1430,7 +1435,7 @@ impl Menu {
                 max_height: options.max_height,
                 row_height: options.size.h(),
                 placement: options.placement.clone(),
-                dismiss: menu_dismiss(options.outside_press),
+                close: menu_close(),
                 tier: PopupTier::Auto,
                 roles: MENU_ROLES,
                 label: options.label.clone(),
@@ -1458,7 +1463,6 @@ impl Menu {
             close_timer: Cell::new(None),
             closing_root: Cell::new(None),
             typeahead_timer: Cell::new(None),
-            trigger_action: RefCell::new(None),
             opener: Cell::new(None),
             trigger_over: Cell::new(false),
             last_hovered: Cell::new(None),
@@ -1492,7 +1496,7 @@ impl Menu {
         });
         let menu = Self { inner };
         menu.install_content(app);
-        menu.install_handlers(app);
+        menu.install_handlers();
         menu
     }
 
@@ -1647,6 +1651,9 @@ impl Menu {
             return Err(error);
         }
         if opened {
+            if let Some(surface) = self.inner.panel.surface_node() {
+                self.attach_key_handlers(app, window, surface);
+            }
             let rect = self.popup_rect(app);
             self.chain().confirm_open(level, rect, source);
             if let Some(pointer) = app.popup_pointer(window) {
@@ -1720,18 +1727,14 @@ impl Menu {
         window: WindowId,
         trigger: NodeId,
     ) -> Result<(), EngineError> {
-        if let Some(previous) = self.inner.trigger_action.borrow_mut().take() {
-            app.off_action(&previous);
-        }
         let action = Action::Custom(format_smolstr!("{}.trigger", self.inner.key));
         let this = self.clone();
-        app.on_action(action.clone(), move |ctx| {
+        app.set_action_handler(window, trigger, action.clone(), move |ctx| {
             let anchor = Anchor::Node { node: ctx.node() };
             let window = ctx.window();
             let app = ctx.app_mut();
             let _ = this.open(app, window, anchor);
-        });
-        self.inner.trigger_action.replace(Some(action.clone()));
+        })?;
         app.bind_key_scoped(
             window,
             trigger,
@@ -1786,7 +1789,7 @@ impl Menu {
             Some(PopupState::Opening | PopupState::Open) => {
                 changed |= self.reconcile_chain(app);
             }
-            Some(PopupState::DismissPending | PopupState::Closing) => {
+            Some(PopupState::Closing) => {
                 self.cancel_pending_opens(app);
                 if let Some(level) = self.level() {
                     self.chain().mark_closing(level);
@@ -1854,23 +1857,6 @@ impl Menu {
     pub fn release(&self, app: &mut App) -> usize {
         self.close_submenus(app);
         self.cancel_timers(app);
-        app.off_action(&self.inner.right_action);
-        app.off_action(&self.inner.left_action);
-        app.off_action(&self.inner.up_action);
-        app.off_action(&self.inner.down_action);
-        app.off_action(&self.inner.home_action);
-        app.off_action(&self.inner.end_action);
-        app.off_action(&self.inner.surface_action);
-        app.off_action(&self.inner.tab_next_action);
-        app.off_action(&self.inner.tab_prev_action);
-        app.off_action(&self.inner.page_up_action);
-        app.off_action(&self.inner.page_down_action);
-        for (_, action) in self.inner.typeahead_actions.borrow().iter() {
-            app.off_action(action);
-        }
-        if let Some(action) = self.inner.trigger_action.borrow_mut().take() {
-            app.off_action(&action);
-        }
         let mut released = self.inner.panel.release(app);
         let submenus: Vec<Menu> = self
             .inner
@@ -2091,7 +2077,7 @@ impl Menu {
 
         let timer = app.after(window, delay, move |app| {
             if chain.clear_grace(child) {
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             }
         })?;
         self.inner.grace_timer.set(Some(timer));
@@ -2254,7 +2240,7 @@ impl Menu {
         if let Some(parent_menu) = self.inner.sink.owner(parent) {
             parent_menu.close_submenu_row(app, row);
         }
-        let _ = app.request_repaint(window);
+        let _ = app.request_frame(window);
     }
 
     fn open_submenu_at(&self, app: &App, row: usize) -> Option<Menu> {
@@ -2845,7 +2831,7 @@ impl Menu {
         );
     }
 
-    fn install_handlers(&self, app: &mut App) {
+    fn install_handlers(&self) {
         let weak = Rc::downgrade(&self.inner);
         self.inner.panel.on_dismiss(move |app, dismiss| {
             let Some(inner) = weak.upgrade() else {
@@ -2882,16 +2868,15 @@ impl Menu {
             }
             this.fire_close(app, reason);
         });
-        self.register_key_actions(app);
     }
 
-    fn register_key_actions(&self, app: &mut App) {
+    fn attach_key_handlers(&self, app: &mut App, window: WindowId, surface: NodeId) {
         for (action, step) in [
             (self.inner.up_action.clone(), -1isize),
             (self.inner.down_action.clone(), 1isize),
         ] {
             let this = self.clone();
-            app.on_action(action, move |ctx| {
+            let _ = app.set_action_handler(window, surface, action, move |ctx| {
                 let app = ctx.app_mut();
                 let target = this.keyboard_target(app);
                 target.inner.panel.move_highlight(app, step);
@@ -2903,7 +2888,7 @@ impl Menu {
             (self.inner.end_action.clone(), true),
         ] {
             let this = self.clone();
-            app.on_action(action, move |ctx| {
+            let _ = app.set_action_handler(window, surface, action, move |ctx| {
                 let app = ctx.app_mut();
                 let target = this.keyboard_target(app);
                 target.inner.panel.jump_highlight(app, last);
@@ -2915,7 +2900,7 @@ impl Menu {
             (self.inner.page_down_action.clone(), 1isize),
         ] {
             let this = self.clone();
-            app.on_action(action, move |ctx| {
+            let _ = app.set_action_handler(window, surface, action, move |ctx| {
                 let app = ctx.app_mut();
                 let target = this.keyboard_target(app);
                 target.page_highlight(app, direction);
@@ -2923,42 +2908,67 @@ impl Menu {
             });
         }
         let this = self.clone();
-        app.on_action(self.inner.surface_action.clone(), move |ctx| {
-            let window = ctx.window();
-            let app = ctx.app_mut();
-            let target = this.keyboard_target(app);
-            let keep_open =
-                target.highlighted_checkable(app) && app.key_down(window, KeyCode::Space);
-            target.key_activate(app, keep_open);
-        });
+        let _ = app.set_action_handler(
+            window,
+            surface,
+            self.inner.surface_action.clone(),
+            move |ctx| {
+                let window = ctx.window();
+                let app = ctx.app_mut();
+                let target = this.keyboard_target(app);
+                let keep_open =
+                    target.highlighted_checkable(app) && app.key_down(window, KeyCode::Space);
+                target.key_activate(app, keep_open);
+            },
+        );
         let this = self.clone();
-        app.on_action(self.inner.right_action.clone(), move |ctx| {
-            let app = ctx.app_mut();
-            let target = this.keyboard_target(app);
-            target.key_open_submenu(app);
-        });
+        let _ = app.set_action_handler(
+            window,
+            surface,
+            self.inner.right_action.clone(),
+            move |ctx| {
+                let app = ctx.app_mut();
+                let target = this.keyboard_target(app);
+                target.key_open_submenu(app);
+            },
+        );
         let this = self.clone();
-        app.on_action(self.inner.left_action.clone(), move |ctx| {
-            let app = ctx.app_mut();
-            let target = this.keyboard_target(app);
-            target.close_to_parent(app);
-        });
+        let _ = app.set_action_handler(
+            window,
+            surface,
+            self.inner.left_action.clone(),
+            move |ctx| {
+                let app = ctx.app_mut();
+                let target = this.keyboard_target(app);
+                target.close_to_parent(app);
+            },
+        );
         let this = self.clone();
-        app.on_action(self.inner.tab_next_action.clone(), move |ctx| {
-            let app = ctx.app_mut();
-            let target = this.keyboard_target(app);
-            target.tab_out(app, true);
-        });
+        let _ = app.set_action_handler(
+            window,
+            surface,
+            self.inner.tab_next_action.clone(),
+            move |ctx| {
+                let app = ctx.app_mut();
+                let target = this.keyboard_target(app);
+                target.tab_out(app, true);
+            },
+        );
         let this = self.clone();
-        app.on_action(self.inner.tab_prev_action.clone(), move |ctx| {
-            let app = ctx.app_mut();
-            let target = this.keyboard_target(app);
-            target.tab_out(app, false);
-        });
+        let _ = app.set_action_handler(
+            window,
+            surface,
+            self.inner.tab_prev_action.clone(),
+            move |ctx| {
+                let app = ctx.app_mut();
+                let target = this.keyboard_target(app);
+                target.tab_out(app, false);
+            },
+        );
         for (character, action) in self.inner.typeahead_actions.borrow().iter() {
             let character = *character;
             let this = self.clone();
-            app.on_action(action.clone(), move |ctx| {
+            let _ = app.set_action_handler(window, surface, action.clone(), move |ctx| {
                 let app = ctx.app_mut();
                 let target = this.keyboard_target(app);
                 target.typeahead(app, character);
@@ -3018,7 +3028,7 @@ impl Menu {
             parent.set_active_row(app, Some(row));
             parent.focus(app);
         }
-        let _ = app.request_repaint(window);
+        let _ = app.request_frame(window);
     }
 
     fn fire_close(&self, app: &mut App, reason: DismissReason) {
@@ -3410,9 +3420,7 @@ mod tests {
         math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId},
         paint::style_builder::StyleBuilder,
-        popup::{
-            Anchor, DismissReason, HasPopup, OutsidePress, PopupId, PopupSnapshotEntry, PopupState,
-        },
+        popup::{Anchor, DismissReason, HasPopup, PopupId, PopupSnapshotEntry, PopupState},
         test_support::{app::TestApp, record::FrameRecord},
         window::{WindowId, WindowOptions},
     };
@@ -3465,7 +3473,8 @@ mod tests {
                 .expect("锚点");
             let clicks = Rc::new(Cell::new(0));
             let sink = clicks.clone();
-            app.app_mut().on_action(
+            app.app_mut().register_window_action(
+                window,
                 Action::Custom(SmolStr::new_static("background.click")),
                 move |_| sink.set(sink.get() + 1),
             );
@@ -4610,7 +4619,7 @@ mod tests {
         harness
             .app
             .app_mut()
-            .request_repaint(harness.window)
+            .request_node_repaint(harness.window, active)
             .expect("请求重绘");
         let repainted = harness.drain(&menu);
         let drawn = repainted
@@ -4675,7 +4684,7 @@ mod tests {
         harness
             .app
             .app_mut()
-            .request_repaint(harness.window)
+            .request_node_repaint(harness.window, surface)
             .expect("请求重绘");
         let repainted = harness.drain(&menu);
         let drawn = repainted
@@ -5104,7 +5113,10 @@ mod tests {
             .tree()
             .root();
         let action = Action::Custom(format_smolstr!("{id}.click"));
-        harness.app.app_mut().on_action(action.clone(), move |_| {});
+        harness
+            .app
+            .app_mut()
+            .register_window_action(harness.window, action.clone(), move |_| {});
         NodeBuilder::boxed()
             .id(id)
             .focus(FocusBehavior::Tab)
@@ -5861,32 +5873,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_consuming_menu_does_not_replay_an_outside_press() {
-        let mut harness = Harness::new();
-        let menu = harness.menu(
-            tall_submenu_entries(),
-            MenuOptions {
-                outside_press: OutsidePress::Consume,
-                ..options()
-            },
-        );
-        harness.open(&menu);
-        harness.hover_row_of(&menu, "menu:panel", 1);
-        harness.advance(&menu, Duration::from_millis(220));
-        assert_eq!(harness.stack().len(), 2);
-        let background_clicks = harness.background_clicks.get();
-        harness.click(&menu, LogicalPoint::new(px(640.0), px(520.0)));
-        harness.settle(&menu);
-        assert!(!menu.is_open(harness.app.app()));
-        assert!(harness.stack().is_empty());
-        assert_eq!(
-            harness.background_clicks.get() - background_clicks,
-            0,
-            "显式 Consume 不重放外部按下"
-        );
-    }
-
     fn checked_state(menu: &Menu, id: &str) -> Option<bool> {
         menu.inner
             .entries
@@ -6498,13 +6484,10 @@ mod tests {
                 root,
             )
             .expect("临时节点");
-        harness
+        let _ = harness
             .app
             .app_mut()
-            .window_mut(harness.window)
-            .expect("窗口")
-            .tree_mut()
-            .remove(gone)
+            .remove_node(harness.window, gone)
             .expect("移除临时节点");
         let failed = menu.open(
             harness.app.app_mut(),

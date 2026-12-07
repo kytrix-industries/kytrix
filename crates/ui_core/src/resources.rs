@@ -10,7 +10,7 @@ use tokio::sync::{
 
 use crate::{
     error::EngineError,
-    math::{DevicePixelRatio, DeviceSize, LogicalPx, LogicalSize, dp},
+    math::{DevicePixelRatio, DeviceRect, DeviceSize, LogicalPx, LogicalSize, dp},
     node::id::{Arena, ArenaKey},
     paint::atlas::{AtlasKind, AtlasTile},
     platform::dispatcher::Dispatcher,
@@ -592,6 +592,11 @@ impl ResourceCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_byte_budget_for_test(&mut self, bytes: u64) {
+        self.byte_budget = bytes;
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_page_for_test(page: (u32, u32)) -> Self {
         Self::for_test(page, DEFAULT_BYTE_BUDGET, None)
     }
@@ -970,8 +975,11 @@ impl ResourceCache {
     }
 
     fn admit_variant(&mut self, width: u32, height: u32) -> Result<u64, DecodeCause> {
-        let (page_width, page_height) = self.page_dimensions();
-        let page_bytes = u64::from(page_width) * u64::from(page_height) * 4;
+        let page_width = self.pager.page_size();
+        let page_size = ImageAtlasPager::required_page_size((width, height))
+            .unwrap_or(page_width)
+            .max(self.pager.page_size());
+        let page_bytes = u64::from(page_size) * u64::from(page_size) * 4;
         let estimated_content = (width.min(MAX_TILE_DIM), height.min(MAX_TILE_DIM));
         let pending_page_bytes = if self.pager.would_open_new_page(estimated_content) {
             page_bytes
@@ -1252,8 +1260,11 @@ impl ResourceCache {
         height: u32,
         source_len: usize,
     ) -> Result<u64, DecodeCause> {
-        let (page_width, page_height) = self.page_dimensions();
-        let page_bytes = u64::from(page_width) * u64::from(page_height) * 4;
+        let page_width = self.pager.page_size();
+        let page_size = ImageAtlasPager::required_page_size((width, height))
+            .unwrap_or(page_width)
+            .max(self.pager.page_size());
+        let page_bytes = u64::from(page_size) * u64::from(page_size) * 4;
         let estimated_content = (width.min(MAX_TILE_DIM), height.min(MAX_TILE_DIM));
         let pending_page_bytes = if self.pager.would_open_new_page(estimated_content) {
             page_bytes
@@ -1284,6 +1295,111 @@ impl ResourceCache {
         self.reserved_decode_bytes = self.reserved_decode_bytes.saturating_sub(reservation);
     }
 
+    fn grow_image_atlas(&mut self, content: (u32, u32)) -> bool {
+        let Some(next_size) = self.pager.next_growth_size(content) else {
+            return false;
+        };
+        let old_size = self.pager.page_size();
+        let old_buffers = std::mem::take(&mut self.page_buffers);
+        let old_pager =
+            std::mem::replace(&mut self.pager, ImageAtlasPager::with_page_size(next_size));
+        let mut new_buffers: Vec<Option<Page>> = Vec::new();
+        let mut moves = Vec::new();
+        let mut failed = false;
+        let entry_count = self.entries.len();
+        for index in 0..entry_count {
+            let Some(id) = self
+                .entries
+                .key_at(u32::try_from(index).unwrap_or(u32::MAX))
+            else {
+                continue;
+            };
+            let Some(entry) = self.entries.get(id) else {
+                continue;
+            };
+            for (variant_index, variant) in entry.variants.iter().enumerate() {
+                let width = u32::try_from(variant.content.width().value()).unwrap_or_default();
+                let height = u32::try_from(variant.content.height().value()).unwrap_or_default();
+                let Some(allocation) = self.pager.allocate((width, height)) else {
+                    failed = true;
+                    break;
+                };
+                let page = usize::from(allocation.tile.page);
+                if new_buffers.len() <= page {
+                    new_buffers.resize_with(page + 1, || None);
+                }
+                if new_buffers[page].is_none() {
+                    match Page::new(next_size, next_size) {
+                        Ok(buffer) => new_buffers[page] = Some(buffer),
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                let Some(buffer) = new_buffers[page].as_mut() else {
+                    failed = true;
+                    break;
+                };
+                buffer.clear_rect(allocation.padded);
+                let Some(old_page) = old_buffers
+                    .get(usize::from(variant.tile.page))
+                    .and_then(Option::as_ref)
+                else {
+                    failed = true;
+                    break;
+                };
+                let stride = old_size as usize * 4;
+                let start = variant.content.y0.value().max(0) as usize * stride
+                    + variant.content.x0.value().max(0) as usize * 4;
+                let Some(source) = old_page.bytes().get(start..) else {
+                    failed = true;
+                    break;
+                };
+                buffer.write(allocation.content, source, stride);
+                moves.push((id, variant_index, allocation));
+            }
+            if failed {
+                break;
+            }
+        }
+        if !failed {
+            let page_bytes = u64::from(next_size) * u64::from(next_size) * 4;
+            let used = page_bytes * self.pager.page_count() as u64 + self.source_bytes;
+            if used > self.byte_budget {
+                failed = true;
+            }
+        }
+        if failed {
+            self.pager = old_pager;
+            self.page_buffers = old_buffers;
+            return false;
+        }
+        for (id, variant_index, allocation) in moves {
+            if let Some(entry) = self.entries.get_mut(id)
+                && let Some(variant) = entry.variants.get_mut(variant_index)
+            {
+                variant.tile = allocation.tile;
+                variant.alloc = allocation.id;
+                variant.content = allocation.content;
+                variant.padded = allocation.padded;
+            }
+        }
+        for page in 0..self.pager.page_count() {
+            let rect = DeviceRect::new(
+                dp(0),
+                dp(0),
+                dp(i32::try_from(next_size).unwrap_or(i32::MAX)),
+                dp(i32::try_from(next_size).unwrap_or(i32::MAX)),
+            );
+            self.pager
+                .mark_written(u16::try_from(page).unwrap_or(u16::MAX), rect);
+        }
+        self.page_generations = vec![1; self.pager.page_count()];
+        self.page_buffers = new_buffers;
+        true
+    }
+
     fn place_variant(
         &mut self,
         decoded: &DecodedImage,
@@ -1291,7 +1407,12 @@ impl ResourceCache {
         count_capacity: bool,
     ) -> Result<Variant, DecodeCause> {
         let (width, height) = (decoded.width, decoded.height);
-        let Some(allocation) = self.pager.allocate((width, height)) else {
+        let allocation = self.pager.allocate((width, height)).or_else(|| {
+            self.grow_image_atlas((width, height))
+                .then(|| self.pager.allocate((width, height)))
+                .flatten()
+        });
+        let Some(allocation) = allocation else {
             if count_capacity {
                 self.capacity_errors = self.capacity_errors.saturating_add(1);
             }
@@ -1347,6 +1468,7 @@ impl ResourceCache {
             pixels,
             tile: allocation.tile,
             alloc: allocation.id,
+            content: allocation.content,
             padded: allocation.padded,
             last_used: self.next_epoch(),
             pinned_frame: self.frame_epoch,
@@ -1422,6 +1544,11 @@ impl ResourceCache {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub(crate) fn atlas_bytes(&self) -> u64 {
+        let (width, height) = self.page_dimensions();
+        u64::from(width) * u64::from(height) * 4 * self.pager.page_count() as u64
     }
 
     pub(crate) fn page_count(&self) -> usize {
@@ -1947,67 +2074,35 @@ mod tests {
         assert_eq!(cache.len(), 2);
     }
 
-    fn fill_until_capacity(cache: &mut ResourceCache) -> (Vec<ResourceImage>, DecodeCause) {
-        let mut images = Vec::new();
-        let mut value = 1u8;
-        loop {
-            let bytes = png(
-                6,
-                6,
-                [value, value.wrapping_mul(3), value.wrapping_mul(5), 255],
-            );
-            match cache.insert(&bytes) {
-                Ok(image) => {
-                    images.push(image);
-                    value = value.wrapping_add(1);
-                }
-                Err(error) => return (images, decode_cause(error)),
-            }
-        }
+    #[test]
+    fn image_atlas_growth_failure_keeps_old_page_and_variants() {
+        let mut cache = ResourceCache::with_page_for_test((16, 16));
+        let first = cache
+            .insert(&png(14, 14, [10, 20, 30, 255]))
+            .expect("first");
+        cache.set_byte_budget_for_test(cache.used_bytes() + 1);
+        assert!(
+            !cache.grow_image_atlas((700, 700)),
+            "增长页字节超预算必须回滚"
+        );
+        assert_eq!(cache.page_extent(), 16, "增长失败不得改变页尺寸");
+        assert_eq!(tile_pixel(&cache, first), [30, 20, 10, 255]);
     }
 
     #[test]
-    fn insert_reports_capacity_with_sizes() {
-        let mut cache = ResourceCache::with_page_for_test((8, 8));
-        let (images, error) = fill_until_capacity(&mut cache);
-        assert!(!images.is_empty());
-        assert_eq!(
-            cache.stats().pages,
-            usize::from(MAX_IMAGE_PAGES),
-            "容量失败前必须真的把每一页都用上"
-        );
-        assert_eq!(
-            error,
-            DecodeCause::Capacity {
-                width: 6,
-                height: 6,
-                page: (8, 8),
-                cause: CapacityCause::PageFull,
-            }
-        );
-        assert_eq!(cache.len(), images.len(), "容量失败不改变既有条目");
-        assert_eq!(cache.stats().capacity_errors, 1, "容量失败要计数");
-    }
-
-    #[test]
-    fn image_atlas_grows_to_multiple_pages() {
-        let mut cache = ResourceCache::with_page_for_test((8, 8));
-        let (images, _error) = fill_until_capacity(&mut cache);
-        let mut pages: Vec<u16> = images
-            .iter()
-            .map(|image| {
-                image
-                    .variant_for(&cache, target(1))
-                    .expect("native tile")
-                    .page
-            })
-            .collect();
-        pages.sort_unstable();
-        pages.dedup();
-        assert_eq!(pages, (0..MAX_IMAGE_PAGES).collect::<Vec<_>>());
-        let stats = cache.stats();
-        assert_eq!(stats.pages, usize::from(MAX_IMAGE_PAGES));
-        assert_eq!(stats.tiles, images.len());
+    fn image_atlas_grows_page_size_and_keeps_existing_variants() {
+        let mut cache = ResourceCache::with_page_for_test((64, 64));
+        let small = cache
+            .insert(&png(40, 40, [10, 20, 30, 255]))
+            .expect("small");
+        assert_eq!(cache.page_extent(), 64);
+        let large = cache
+            .insert(&png(700, 700, [200, 100, 50, 255]))
+            .expect("large");
+        assert_eq!(cache.page_extent(), 1024, "700² 需要 1024² 档");
+        assert_eq!(tile_pixel(&cache, small), [30, 20, 10, 255]);
+        assert_eq!(tile_pixel(&cache, large), [50, 100, 200, 255]);
+        assert!(cache.stats().pages <= usize::from(MAX_IMAGE_PAGES));
     }
 
     #[test]
@@ -2483,12 +2578,13 @@ mod tests {
         let image = cache.insert_svg(&svg(16.0), intrinsic(16.0)).expect("svg");
         assert!(created(ensure(&mut cache, image, target(8))));
         let fallback = image.variant_for(&cache, target(8)).expect("8 tile");
-        let cause = failed_cause(ensure(&mut cache, image, target(16))).expect("16 放不进 16 页");
+        cache.byte_budget = cache.used_bytes().saturating_sub(1);
+        let cause = failed_cause(ensure(&mut cache, image, target(16))).expect("预算不足");
         assert!(
             matches!(
                 cause,
                 DecodeCause::Capacity {
-                    cause: CapacityCause::PageFull,
+                    cause: CapacityCause::ByteBudget { .. },
                     ..
                 }
             ),

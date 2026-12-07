@@ -52,6 +52,10 @@ impl ModalTick {
     pub(crate) fn run(self) -> Option<EngineError> {
         self.driver.modal_tick(&self.dispatcher)
     }
+
+    pub(crate) fn run_tokens(self) -> Option<EngineError> {
+        self.driver.modal_tick_tokens(&self.dispatcher)
+    }
 }
 
 pub(crate) struct ResizeFrameDriver {
@@ -76,6 +80,8 @@ impl ResizeFrameDriver {
     pub(crate) fn frame(&self, scale: DevicePixelRatio, client: (u32, u32)) -> Option<EngineError> {
         let app = self.app.upgrade()?;
         let mut app = app.try_borrow_mut().ok()?;
+        app.sync_clock_live();
+        app.tick_animation_deadlines();
         if let Err(error) = app.poll_renderers() {
             return Some(error);
         }
@@ -100,7 +106,7 @@ impl ResizeFrameDriver {
                 return Some(error);
             }
         }
-        match app.frame_forced(self.window) {
+        match app.frame(self.window) {
             Some(Ok(_)) | None => None,
             Some(Err(error)) => Some(error),
         }
@@ -112,6 +118,8 @@ impl ResizeFrameDriver {
         if !dispatcher.take_frame_wake() {
             return None;
         }
+        app.sync_clock_live();
+        app.tick_animation_deadlines();
         if let Err(error) = app.poll_renderers() {
             return Some(error);
         }
@@ -126,11 +134,21 @@ impl ResizeFrameDriver {
                 Some(Err(error)) => return Some(error),
             }
         }
-        if app.has_deferred_frames() {
-            dispatcher.wake_later(DEFERRED_WAKE_RETRY);
-        }
         None
     }
-}
 
-const DEFERRED_WAKE_RETRY: std::time::Duration = std::time::Duration::from_millis(4);
+    pub(crate) fn modal_tick_tokens(&self, dispatcher: &Arc<Dispatcher>) -> Option<EngineError> {
+        let app = self.app.upgrade()?;
+        let mut app = app.try_borrow_mut().ok()?;
+        app.sync_clock_live();
+        app.tick_animation_deadlines();
+        if let Err(error) = app.poll_renderers() {
+            return Some(error);
+        }
+        for task in dispatcher.drain_tasks() {
+            task.run(&mut app);
+        }
+        app.run_frame_hook();
+        app.begin_frame_tick().err()
+    }
+}

@@ -1,0 +1,3 @@
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.29s
+     Running `E:\kytrix-target-b2only\debug\xtask.exe test-inventory`
+wrote tools/test-quality-inventory.md (1039 locations in 322 scanned files)

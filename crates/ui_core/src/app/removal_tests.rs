@@ -98,7 +98,7 @@ fn timer_count(app: &App) -> usize {
 }
 
 fn animation_count(app: &App) -> usize {
-    app.animations.len()
+    app.animation_state.animations.len()
 }
 
 fn settle(app: &mut App, window: WindowId) {
@@ -113,6 +113,22 @@ fn settle(app: &mut App, window: WindowId) {
 
 fn press(app: &mut App, window: WindowId, code: KeyCode) {
     app.dispatch_input(window, InputEvent::key_down(code, Modifiers::empty()));
+}
+
+fn registered_handler_actions(app: &App, window: WindowId) -> Vec<Action> {
+    let tree = app.window(window).expect("window").tree();
+    let mut actions = Vec::new();
+    tree.for_each_dfs(|node| {
+        if let Some(interaction) = tree.interaction(node) {
+            actions.extend(
+                interaction
+                    .handlers
+                    .iter()
+                    .map(|(action, _)| action.clone()),
+            );
+        }
+    });
+    actions
 }
 
 #[test]
@@ -227,6 +243,7 @@ fn removing_a_subtree_cleans_bindings_timers_and_animations_with_counts() {
     assert_eq!(timer_count(&app), 1, "只取消子树 scope 的定时器");
     assert_eq!(animation_count(&app), 2);
     let shared_slot = app
+        .animation_state
         .animations
         .iter()
         .find(|slot| slot.id == shared_id.generation())
@@ -276,7 +293,7 @@ fn animations_that_only_drive_surviving_nodes_are_untouched() {
     assert_eq!(outcome.animations, 0);
     assert_eq!(animation_count(&app), 1);
     assert!(
-        app.animations.iter().any(|slot| {
+        app.animation_state.animations.iter().any(|slot| {
             slot.id == id.generation()
                 && matches!(
                     &slot.track,
@@ -467,7 +484,7 @@ fn removal_errors_are_strongly_typed_and_side_effect_free() {
     )
     .expect("animate");
     let before = (
-        app.scoped_bindings.len(),
+        app.input_state.scoped_bindings.len(),
         timer_count(&app),
         animation_count(&app),
         app.window(window).expect("window").tree().len(),
@@ -489,7 +506,7 @@ fn removal_errors_are_strongly_typed_and_side_effect_free() {
     );
 
     let after = (
-        app.scoped_bindings.len(),
+        app.input_state.scoped_bindings.len(),
         timer_count(&app),
         animation_count(&app),
         app.window(window).expect("window").tree().len(),
@@ -576,36 +593,95 @@ fn action_handlers_and_global_bindings_are_application_owned() {
     let scoped_action = Action::custom("scoped");
     let scoped_hits = Rc::new(Cell::new(0u32));
     let sink = Rc::clone(&scoped_hits);
-    app.on_action(scoped_action.clone(), move |_ctx| {
+    app.set_action_handler(window, node, scoped_action.clone(), move |_ctx| {
         sink.set(sink.get() + 1);
-    });
-    app.bind_key_scoped(window, node, binding(KeyCode::ArrowDown, scoped_action))
-        .expect("bind scoped");
+    })
+    .expect("节点存在");
+    app.bind_key_scoped(
+        window,
+        node,
+        binding(KeyCode::ArrowDown, scoped_action.clone()),
+    )
+    .expect("bind scoped");
     assert!(app.set_focus(window, Some(node)));
     press(&mut app, window, KeyCode::ArrowDown);
     assert_eq!(scoped_hits.get(), 1, "前置条件：scoped 绑定命中");
 
     let action = Action::custom("activate");
-    app.on_action(action.clone(), |_ctx| {});
+    app.register_window_action(window, action.clone(), |_ctx| {});
     app.bind_key(KeyBinding {
         key: KeyCode::KeyS,
         modifiers: Modifiers::CONTROL,
         action: action.clone(),
     });
-    let global_bindings = app.bindings.len();
-    assert!(app.has_action_handler(&action));
+    let global_bindings = app.input_state.bindings.len();
+    assert!(app.node_handler_registered(&action));
 
     let outcome = app.remove_node(window, node).expect("remove node");
     assert_eq!(outcome.scoped_key_bindings, 1);
     assert!(
-        app.has_action_handler(&action),
-        "全局 Action handler 必须保留（引擎无法归属到子树）"
+        app.node_handler_registered(&action),
+        "窗口根节点上的 Action handler 必须保留（应用所有）"
     );
-    assert_eq!(app.bindings.len(), global_bindings, "全局键绑定保留");
-    assert_eq!(app.scoped_bindings.len(), 0, "scoped 绑定清空");
+    assert!(
+        !app.node_handler_registered(&scoped_action),
+        "节点释放后其 handler 随之回收：整棵树不得残留该 Action"
+    );
+    assert_eq!(
+        app.input_state.bindings.len(),
+        global_bindings,
+        "全局键绑定保留"
+    );
+    assert_eq!(app.input_state.scoped_bindings.len(), 0, "scoped 绑定清空");
     press(&mut app, window, KeyCode::ArrowDown);
     assert_eq!(scoped_hits.get(), 1, "被卸载 scope 的绑定不得再命中");
-    assert!(app.off_action(&action), "调用方仍可显式摘除 handler");
+}
+
+#[test]
+fn removing_an_ancestor_reclaims_every_handler_in_the_subtree() {
+    let (_rt, mut app, window) = setup();
+    let root = root(&app, window);
+    let parent = mount_box(&mut app, window, root);
+    let child = mount_box(&mut app, window, parent);
+    let grandchild = mount_box(&mut app, window, child);
+    let survivor = mount_box(&mut app, window, root);
+    let removed = [
+        (parent, Action::custom("parent")),
+        (child, Action::custom("child")),
+        (grandchild, Action::custom("grandchild")),
+    ];
+    for (node, action) in &removed {
+        app.set_action_handler(window, *node, action.clone(), |_ctx| {})
+            .expect("节点存在");
+    }
+    let survivor_action = Action::custom("survivor");
+    app.set_action_handler(window, survivor, survivor_action.clone(), |_ctx| {})
+        .expect("节点存在");
+    assert_eq!(
+        registered_handler_actions(&app, window).len(),
+        4,
+        "前置条件：兄弟节点与子树各自挂了 handler"
+    );
+
+    let outcome = app.remove_node(window, parent).expect("remove subtree");
+    assert_eq!(outcome.removed_nodes, 3, "删除祖先回收整棵子树");
+
+    let remaining = registered_handler_actions(&app, window);
+    assert_eq!(
+        remaining,
+        vec![survivor_action.clone()],
+        "整棵树只剩存活兄弟节点的 handler"
+    );
+    for (_, action) in &removed {
+        assert!(
+            !app.node_handler_registered(action),
+            "被删子树的 {action:?} handler 不得残留"
+        );
+    }
+    assert!(
+        app.node_handler_registered(&survivor_action),
+        "存活节点的 handler 不得被连带回收"
+    );
 }
 
 #[test]
@@ -661,7 +737,7 @@ fn thousand_node_lifecycles_keep_every_table_flat() {
         assert_eq!(outcome.released_values, VALUES_PER_SCOPE, "第 {cycle} 轮");
 
         app.run_frame_hook();
-        assert_eq!(app.scoped_bindings.len(), 0, "第 {cycle} 轮");
+        assert_eq!(app.input_state.scoped_bindings.len(), 0, "第 {cycle} 轮");
         assert_eq!(timer_count(&app), 0, "第 {cycle} 轮");
         assert_eq!(animation_count(&app), 0, "第 {cycle} 轮");
         assert_eq!(
@@ -710,12 +786,16 @@ fn close_window_path_is_unchanged() {
         animation(Duration::from_millis(100)),
     )
     .expect("animate");
-    assert_eq!(app.scoped_bindings.len(), 1);
+    assert_eq!(app.input_state.scoped_bindings.len(), 1);
     assert_eq!(timer_count(&app), 1);
     assert_eq!(animation_count(&app), 1);
 
     assert!(app.close_window(window), "关窗成功");
-    assert_eq!(app.scoped_bindings.len(), 0, "关窗清空该窗口的 scoped 绑定");
+    assert_eq!(
+        app.input_state.scoped_bindings.len(),
+        0,
+        "关窗清空该窗口的 scoped 绑定"
+    );
     assert_eq!(timer_count(&app), 0, "关窗取消该窗口的定时器");
     assert_eq!(animation_count(&app), 0, "关窗丢弃该窗口的动画槽");
     assert_eq!(app.next_wake_deadline(), None);
@@ -844,11 +924,13 @@ fn removing_a_hovered_subtree_derives_a_leave_event() {
     let _ = app.drain_events();
     assert_eq!(app.hovered(window), Some(inner), "前置条件：inner 被悬停");
     assert_eq!(
-        app.windows
+        app.window_set
+            .windows
             .get(&window)
             .expect("window")
             .pointer()
             .press
+            .as_ref()
             .and_then(|press| press.node),
         Some(inner),
         "前置条件：press 指向 inner"
@@ -864,7 +946,12 @@ fn removing_a_hovered_subtree_derives_a_leave_event() {
     assert_eq!(outcome.removed_nodes, 2, "outer + inner");
 
     assert_eq!(app.hovered(window), None, "被卸载的悬停必须结束");
-    let pointer = app.windows.get(&window).expect("window").pointer();
+    let pointer = app
+        .window_set
+        .windows
+        .get(&window)
+        .expect("window")
+        .pointer();
     assert!(pointer.hovered.is_none(), "死句柄不得留在悬停槽里");
     assert!(pointer.press.is_none(), "落在被删子树的按压记录必须清掉");
     assert!(pointer.last_hit.is_none(), "落在被删子树的命中记录必须清掉");
@@ -894,7 +981,7 @@ fn removing_a_hovered_subtree_derives_a_leave_event() {
             .get(keep)
             .expect("keep")
             .dirty()
-            .contains(DirtyFlags::BIND),
+            .intersects(DirtyFlags::BIND),
         "存活祖先失去 :hover ⇒ 必须标 BIND 重算 bind_style"
     );
 
@@ -1279,7 +1366,6 @@ fn inserting_a_shadowed_subtree_paints_incrementally() {
 
     let record = latest_record(&app, window);
     assert!(!record.damage_full, "插入子树不得整帧");
-    assert_eq!(record.delta.removed, 0, "插入帧不得报告移除");
     assert!(
         record.dirty_nodes.contains(&panel),
         "新子树必须重建 chunk：{:?}",
@@ -1338,12 +1424,16 @@ fn removing_a_painted_subtree_stays_incremental_and_reports_delta_removed() {
     frame_once(&mut app, window);
     let extent = painted_extent(&app, window, panel);
 
+    let order_before = scene_order_len(&app, window);
     app.remove_node(window, panel).expect("remove panel");
     frame_once(&mut app, window);
+    let order_after = scene_order_len(&app, window);
     let record = latest_record(&app, window);
     assert!(!record.damage_full, "删除子树不得整帧");
-    assert_eq!(record.delta.removed, 1, "删除帧必须报告一条 chunk 释放");
-    assert!(!record.delta.full, "删除帧的 delta 不得退化为 full");
+    assert!(
+        order_after < order_before,
+        "删除子树必须释放 Scene 绘制序成员（{order_before} -> {order_after}）"
+    );
     assert_damage_covers_extent(&app, window, &record.damage, extent, "被删面板旧");
 
     app.window_mut(window)
@@ -1354,11 +1444,6 @@ fn removing_a_painted_subtree_stays_incremental_and_reports_delta_removed() {
     frame_once(&mut app, window);
     let reuse = latest_record(&app, window);
     assert!(!reuse.damage_full, "删除后的局部改动不得整帧");
-    assert!(
-        reuse.stats.reused_segments > 0,
-        "删除之后未变化 chunk 的实例段必须继续复用：{:?}",
-        reuse.stats
-    );
 }
 
 #[test]
@@ -1598,7 +1683,6 @@ fn adding_and_removing_scrolled_content_stays_incremental() {
         full_frames,
         "滚动容器内删除不得触发全量遍历"
     );
-    assert_eq!(removed.delta.removed, 1, "删除行必须报告 chunk 释放");
     assert_damage_covers_extent(&app, window, &removed.damage, extent, "滚动容器内旧行");
 }
 
@@ -1650,7 +1734,6 @@ fn removing_a_scrolled_container_child_damages_its_screen_position() {
     frame_once(&mut app, window);
     let removed = latest_record(&app, window);
     assert!(!removed.damage_full, "删除滚动容器直接子节点不得整帧");
-    assert_eq!(removed.delta.removed, 1, "删除行必须报告 chunk 释放");
     assert_damage_covers_extent(
         &app,
         window,
@@ -1658,6 +1741,12 @@ fn removing_a_scrolled_container_child_damages_its_screen_position() {
         screen_extent,
         "滚动容器直接子节点的屏幕位置",
     );
+}
+
+fn scene_order_len(app: &App, window: WindowId) -> usize {
+    app.window(window)
+        .and_then(|window| window.pending_scene())
+        .map_or(0, |scene| scene.order().len())
 }
 
 fn assert_scroll_table(
@@ -1737,7 +1826,6 @@ fn a_virtual_list_keeps_its_scroll_table_consistent_across_item_churn_and_popups
     frame_once(&mut app, window);
     let scrolled = latest_record(&app, window);
     assert!(!scrolled.damage_full, "虚拟列表滚动不得整帧");
-    assert_eq!(scrolled.delta.scroll, 1, "滚动帧必须携带槽位增量");
     assert_scroll_table(
         &app,
         window,
@@ -1750,10 +1838,6 @@ fn a_virtual_list_keeps_its_scroll_table_consistent_across_item_churn_and_popups
     frame_once(&mut app, window);
     let grown = latest_record(&app, window);
     assert!(!grown.damage_full, "虚拟列表增行不得整帧");
-    assert_eq!(
-        grown.delta.scroll, 0,
-        "增行不得发布滚动表增量（否则说明槽位被错误重映射）"
-    );
     assert_scroll_table(
         &app,
         window,
@@ -1766,7 +1850,6 @@ fn a_virtual_list_keeps_its_scroll_table_consistent_across_item_churn_and_popups
     frame_once(&mut app, window);
     let shrunk = latest_record(&app, window);
     assert!(!shrunk.damage_full, "虚拟列表减行不得整帧");
-    assert_eq!(shrunk.delta.scroll, 0, "减行不得发布滚动表增量");
     assert_scroll_table(
         &app,
         window,
@@ -1785,7 +1868,6 @@ fn a_virtual_list_keeps_its_scroll_table_consistent_across_item_churn_and_popups
     frame_once(&mut app, window);
     let opened = latest_record(&app, window);
     assert!(!opened.damage_full, "虚拟列表存在时打开 popup 不得整帧");
-    assert_eq!(opened.delta.scroll, 0, "popup 开启不得改变滚动槽位表");
     assert_scroll_table(
         &app,
         window,
@@ -1797,7 +1879,6 @@ fn a_virtual_list_keeps_its_scroll_table_consistent_across_item_churn_and_popups
     frame_once(&mut app, window);
     let closed = latest_record(&app, window);
     assert!(!closed.damage_full, "虚拟列表存在时关闭 popup 不得整帧");
-    assert_eq!(closed.delta.scroll, 0, "popup 关闭不得改变滚动槽位表");
     assert_scroll_table(
         &app,
         window,
@@ -1931,5 +2012,63 @@ fn standalone_geometry_structural_changes_escalate_to_full_damage() {
     assert!(
         latest_record(&app, window).damage_full,
         "I6 边界：删除独立 Geometry 节点仍升级为整帧 damage"
+    );
+}
+
+#[test]
+fn removing_a_pointer_captured_subtree_cancels_capture_without_panicking() {
+    let (_rt, mut app, window) = setup();
+    let root = root(&app, window);
+    let parent = mount_box(&mut app, window, root);
+    let child = mount_box(&mut app, window, parent);
+    assert!(app.capture_pointer(window, child), "前置：捕获成功");
+    assert_eq!(app.pointer_captured(window), Some(child));
+
+    let outcome = app.remove_node(window, parent).expect("删除被捕获子树");
+    assert!(outcome.removed_nodes >= 2, "被删除子树必须整体回收");
+    assert!(
+        app.window(window)
+            .expect("window")
+            .pointer()
+            .capture
+            .is_none(),
+        "删除被捕获子树必须从窗口指针状态里清掉捕获（不经过滤）"
+    );
+    assert_eq!(app.pointer_captured(window), None);
+    assert!(!app.capture_pointer(window, child), "陈旧节点不得重新捕获");
+    frame_once(&mut app, window);
+}
+
+#[test]
+fn stale_handles_after_removal_are_typed_and_never_panic() {
+    let (_rt, mut app, window) = setup();
+    let root = root(&app, window);
+    let node = mount_box(&mut app, window, root);
+    app.remove_node(window, node).expect("删除节点");
+
+    assert!(matches!(
+        app.request_node_repaint(window, node),
+        Err(EngineError::StaleNode { node: reported }) if reported == node
+    ));
+    assert!(matches!(
+        app.remove_node(window, node),
+        Err(EngineError::StaleNode { node: reported }) if reported == node
+    ));
+    let scope = app.signal_scope();
+    assert!(matches!(
+        app.remove_node_with_scope(window, node, scope),
+        Err(EngineError::StaleNode { node: reported }) if reported == node
+    ));
+    assert!(
+        !app.set_focus(window, Some(node)),
+        "陈旧句柄的焦点请求必须被拒绝"
+    );
+    assert!(!app.capture_pointer(window, node), "陈旧句柄不得捕获指针");
+    assert_eq!(app.pointer_captured(window), None);
+    frame_once(&mut app, window);
+    assert!(
+        app.a11y_take(window)
+            .is_none_or(|snapshot| snapshot.node_for(node).is_none()),
+        "移除后的节点不得残留在 a11y 快照"
     );
 }

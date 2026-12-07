@@ -27,7 +27,7 @@ pub(crate) fn invalidate_layout(tree: &mut NodeTree, node: NodeId) -> bool {
     let reusable = tree
         .arena
         .get(node)
-        .is_some_and(|target| target.dirty.contains(DirtyFlags::REUSABLE));
+        .is_some_and(|target| target.paint_cache());
     if !tree.touch(
         node,
         DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
@@ -35,7 +35,7 @@ pub(crate) fn invalidate_layout(tree: &mut NodeTree, node: NodeId) -> bool {
         return false;
     }
     if reusable && let Some(target) = tree.arena.get_mut(node) {
-        target.dirty.insert(DirtyFlags::REUSABLE);
+        target.set_paint_cache(true);
     }
     tree.bubble_layout(node);
     tree.invalidate_caches_upwards(node);
@@ -272,7 +272,7 @@ pub(crate) fn set_local_layout(tree: &mut NodeTree, slot: NodeSlot, layout: &taf
         target.dirty.remove(DirtyFlags::LAYOUT);
     }
     let node = tree.id_of_slot(slot);
-    tree.dirty_layout.remove(node);
+    tree.dirty.layout.remove(node);
     if width_changed {
         tree.mark_text_layout_dirty(node);
     }
@@ -333,6 +333,7 @@ pub(crate) fn take_invalid_measure(tree: &mut NodeTree) -> Option<EngineError> {
 }
 
 pub(crate) fn absolutize(tree: &mut NodeTree) {
+    tree.dirty.layout_moved.clear();
     let epoch = tree.layout_epoch;
     tree.place_subtree(tree.root, LogicalPoint::ZERO, epoch, true, false);
     expand_hoisted_ancestors(tree);
@@ -363,13 +364,12 @@ pub(crate) fn place_subtree(
     let abs = LogicalRect::from_origin_size(reference + local.origin, local.size);
     let old = target.layout;
     let child_count = tree.child_count(node);
+    let clips_children = target.style().clip != crate::paint::style::Clip::None;
     let changed = abs != old.bounds;
+    let clip_resized = clips_children && changed && old.bounds.size != abs.size;
     let fresh = target.laid_out_epoch == epoch;
     if hidden {
-        if let Some(target) = tree.arena.get_mut(node) {
-            target.dirty.remove(DirtyFlags::LAYOUT);
-        }
-        tree.dirty_layout.remove(node);
+        super::dirty::clear_layout_subtree(tree, node);
     }
     if !force && !fresh && !changed {
         return;
@@ -392,7 +392,7 @@ pub(crate) fn place_subtree(
             && tree
                 .arena
                 .get(node)
-                .is_some_and(|target| target.dirty.contains(DirtyFlags::REUSABLE));
+                .is_some_and(|target| target.paint_cache());
         if let Some(target) = tree.arena.get_mut(node) {
             target.set_damage(target.damage().union(old.bounds).union(painted));
             target.layout = LayoutBox {
@@ -400,11 +400,12 @@ pub(crate) fn place_subtree(
                 border: target.local_border(),
             };
             if !translate_only {
-                target.dirty.remove(DirtyFlags::REUSABLE);
+                target.set_paint_cache(false);
             }
         }
-        tree.moved_nodes.insert(node);
-        tree.dirty_settle.insert(node);
+        super::dirty::schedule_damage_cleanup(tree, node);
+        tree.dirty.layout_moved.push(node);
+        let _ = tree.touch(node, DirtyFlags::A11Y);
         if translate_only {
             tree.mark_translate_change(node);
         } else {
@@ -412,6 +413,9 @@ pub(crate) fn place_subtree(
         }
     } else if fresh && let Some(target) = tree.arena.get_mut(node) {
         target.layout.border = target.local_border();
+    }
+    if clip_resized {
+        let _ = tree.mark_subtree_paint(node);
     }
 
     let hoisted: SmallVec<[NodeId; 2]> = if tree.hoisted.is_empty() {
@@ -462,11 +466,10 @@ fn store_subtree_bounds(tree: &mut NodeTree, node: NodeId, bounds: LogicalRect) 
 }
 
 fn expand_hoisted_ancestors(tree: &mut NodeTree) {
-    if tree.moved_nodes.is_empty() {
+    if tree.dirty.layout_moved.is_empty() {
         return;
     }
-    let mut moved = std::mem::take(&mut tree.dirty_scratch);
-    tree.moved_nodes.snapshot_into(&mut moved);
+    let moved = std::mem::take(&mut tree.dirty.layout_moved);
 
     let mut ancestors: Vec<(u32, NodeId)> = Vec::new();
     let mut seen: ahash::HashSet<NodeId> = ahash::HashSet::default();
@@ -609,11 +612,12 @@ pub(crate) fn invalidate_caches_upwards(tree: &mut NodeTree, node: NodeId) {
 }
 
 pub(crate) fn settle_frame(tree: &mut NodeTree) {
-    let ids = tree.take_settle();
+    let ids = tree.take_damage_cleanup();
     for id in &ids {
         if let Some(target) = tree.arena.get_mut(*id) {
             target.set_damage(LogicalRect::default());
-            target.dirty.insert(DirtyFlags::REUSABLE);
+            target.set_paint_cache(true);
+            target.set_damage_cleanup_queued(false);
         }
     }
     tree.recycle(ids);
@@ -828,5 +832,115 @@ mod tests {
             !tree.has_layout_work(),
             "同一份覆盖矩形再写一次不得请求布局"
         );
+    }
+
+    #[test]
+    fn hiding_a_subtree_clears_descendants_pending_layout() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let parent = add(&mut tree, root, fixed(100.0, 100.0));
+        let child = add(&mut tree, parent, fixed(40.0, 40.0));
+        let grandchild = add(&mut tree, child, fixed(10.0, 10.0));
+        layout(&mut tree);
+        assert!(!bounds(&tree, grandchild).is_empty());
+
+        let mut hidden = tree.get(parent).expect("父节点存在").style().clone();
+        hidden.display(taffy::style::Display::None);
+        tree.set_style(parent, hidden).expect("节点存在");
+        layout(&mut tree);
+
+        tree.set_style(grandchild, fixed(20.0, 20.0))
+            .expect("节点存在");
+        assert!(tree.has_layout_work(), "前置：隐藏子树内有布局请求");
+        layout(&mut tree);
+        assert!(
+            !tree.has_layout_work(),
+            "隐藏子树必须整棵清 LAYOUT，不得留下待布局工作"
+        );
+        assert!(bounds(&tree, child).is_empty());
+        assert!(bounds(&tree, grandchild).is_empty());
+
+        let mut shown = tree.get(parent).expect("父节点存在").style().clone();
+        shown.display(taffy::style::Display::Flex);
+        tree.set_style(parent, shown).expect("节点存在");
+        layout(&mut tree);
+        assert!(!bounds(&tree, child).is_empty(), "恢复显示后必须重新布局");
+    }
+
+    #[test]
+    fn repeated_display_toggles_leave_no_layout_work() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let parent = add(&mut tree, root, fixed(120.0, 80.0));
+        let child = add(&mut tree, parent, fixed(30.0, 20.0));
+        layout(&mut tree);
+
+        for round in 0..10 {
+            let mut hidden = tree.get(parent).expect("父节点存在").style().clone();
+            hidden.display(taffy::style::Display::None);
+            tree.set_style(parent, hidden).expect("节点存在");
+            layout(&mut tree);
+            assert!(
+                !tree.has_layout_work(),
+                "第 {round} 次隐藏后不得残留 LAYOUT"
+            );
+            assert!(bounds(&tree, child).is_empty());
+
+            let mut shown = tree.get(parent).expect("父节点存在").style().clone();
+            shown.display(taffy::style::Display::Flex);
+            tree.set_style(parent, shown).expect("节点存在");
+            layout(&mut tree);
+            assert!(
+                !tree.has_layout_work(),
+                "第 {round} 次显示后不得残留 LAYOUT"
+            );
+            assert!(
+                !bounds(&tree, child).is_empty(),
+                "第 {round} 次显示后子节点必须恢复布局"
+            );
+        }
+    }
+
+    #[test]
+    fn a_display_none_subtree_skips_measure() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let parent = add(&mut tree, root, fixed(120.0, 80.0));
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let counter = std::rc::Rc::clone(&calls);
+        let measured = NodeBuilder::boxed()
+            .measure(Box::new(move |_known, _available| {
+                counter.set(counter.get() + 1);
+                crate::math::LogicalSize::new(px(24.0), px(16.0))
+            }))
+            .build(&mut tree, parent)
+            .expect("测量节点");
+        layout(&mut tree);
+        let measured_once = calls.get();
+        assert!(measured_once > 0, "前置：可见时测量必须执行");
+
+        let mut hidden = tree.get(parent).expect("父节点存在").style().clone();
+        hidden.display(taffy::style::Display::None);
+        tree.set_style(parent, hidden).expect("节点存在");
+        layout(&mut tree);
+        let hidden_calls = calls.get();
+        assert!(tree.invalidate_layout(parent));
+        layout(&mut tree);
+        assert_eq!(
+            calls.get(),
+            hidden_calls,
+            "display:none 子树不得执行 measure"
+        );
+
+        let mut shown = tree.get(parent).expect("父节点存在").style().clone();
+        shown.display(taffy::style::Display::Flex);
+        tree.set_style(parent, shown).expect("节点存在");
+        layout(&mut tree);
+        assert!(
+            calls.get() > hidden_calls,
+            "恢复显示后测量必须重新执行（{hidden_calls} -> {}）",
+            calls.get()
+        );
+        let _ = measured;
     }
 }

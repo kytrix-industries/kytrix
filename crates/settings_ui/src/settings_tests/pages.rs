@@ -398,7 +398,7 @@ fn switching_pages_should_release_the_controls_of_the_page_left() {
     harness.settle(1);
     let data_format = trigger_action(&select_key("data-format", "offset"));
     assert!(
-        harness.app().has_action_handler(&data_format),
+        harness.app().node_handler_registered(&data_format),
         "the data-format select should be wired while its page is drawn"
     );
 
@@ -406,18 +406,18 @@ fn switching_pages_should_release_the_controls_of_the_page_left() {
     harness.settle(1);
     let configure = trigger_action(&select_key("configure", "proxy.default-line"));
     assert!(
-        harness.app().has_action_handler(&configure),
+        harness.app().node_handler_registered(&configure),
         "the configure select should be wired while its page is drawn"
     );
     assert!(
-        !harness.app().has_action_handler(&data_format),
+        !harness.app().node_handler_registered(&data_format),
         "leaving the data formatting page should release its select"
     );
 
     harness.select_page("about");
     harness.settle(1);
     assert!(
-        !harness.app().has_action_handler(&configure),
+        !harness.app().node_handler_registered(&configure),
         "leaving the configure page should release the selects it built"
     );
 }

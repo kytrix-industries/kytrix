@@ -119,7 +119,7 @@ pub(crate) fn signal() -> bool {
     true
 }
 
-pub(crate) fn set_animating(active: bool, interval: f64) {
+pub(crate) fn set_a11y_retry(active: bool, interval: f64) {
     let Some(guard) = lock() else {
         return;
     };

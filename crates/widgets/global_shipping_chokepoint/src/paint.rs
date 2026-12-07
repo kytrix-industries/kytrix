@@ -1,8 +1,12 @@
 use std::ops::Range;
 
 use ui_core::{
-    math::{LogicalRect, px},
-    paint::color::Color,
+    math::{LogicalPoint, LogicalRect, px},
+    paint::{
+        color::Color,
+        geometry::GeometryDesc,
+        geometry_builder::{GeometryBatch, StrokeStyle, stroke_polyline},
+    },
 };
 
 use crate::{
@@ -314,16 +318,13 @@ fn push_dashes(
     }
 }
 
-pub(super) struct ShipPaths {
-    pub types: [Mesh; SHIP_TYPE_COUNT],
-}
-
-pub(super) fn ship_meshes(
+pub(super) fn ship_geometries(
     vessels: &[Vessel],
     projection: Projection,
     origin: [f32; 2],
-) -> ShipPaths {
-    let mut builders: [MeshBuilder; SHIP_TYPE_COUNT] = std::array::from_fn(|_| MeshBuilder::new());
+) -> [Option<GeometryDesc>; SHIP_TYPE_COUNT] {
+    let mut batches: [GeometryBatch; SHIP_TYPE_COUNT] =
+        std::array::from_fn(|_| GeometryBatch::new());
     let zoom =
         ((projection.zoom - model::MIN_ZOOM) / (model::MAX_ZOOM - model::MIN_ZOOM)).clamp(0.0, 1.0);
     let length = MARKER_LENGTH_NEAR + (MARKER_LENGTH_FAR - MARKER_LENGTH_NEAR) * zoom;
@@ -333,15 +334,20 @@ pub(super) fn ship_meshes(
         if !projection.near_screen(position, length) {
             continue;
         }
-        let mesh = &mut builders[vessel.ship_type.index()];
+        let batch = &mut batches[vessel.ship_type.index()];
         if vessel.ship_type == ShipType::Unknown {
-            push_disc(
-                mesh,
-                position,
-                UNKNOWN_VESSEL_RADIUS,
-                ROUND_SEGMENTS,
-                origin,
-            );
+            let mut hull = Vec::with_capacity(ROUND_SEGMENTS);
+            for segment in 0..ROUND_SEGMENTS {
+                let angle = segment as f32 / ROUND_SEGMENTS as f32 * std::f32::consts::TAU;
+                hull.push(logical_point(
+                    origin,
+                    [
+                        position[0] + angle.cos() * UNKNOWN_VESSEL_RADIUS,
+                        position[1] + angle.sin() * UNKNOWN_VESSEL_RADIUS,
+                    ],
+                ));
+            }
+            batch.fill_polygon(&hull);
             continue;
         }
         let radians = vessel.facing().to_radians();
@@ -366,112 +372,92 @@ pub(super) fn ship_meshes(
             base[0] - normal[0] * half_width,
             base[1] - normal[1] * half_width,
         ];
-        mesh.push_triangle([
-            canvas_point(origin, tip),
-            canvas_point(origin, left),
-            canvas_point(origin, right),
+        batch.fill_polygon(&[
+            logical_point(origin, tip),
+            logical_point(origin, left),
+            logical_point(origin, right),
         ]);
     }
 
-    ShipPaths {
-        types: builders.map(MeshBuilder::finish),
-    }
+    batches.map(GeometryBatch::build)
 }
 
-fn push_disc(
-    mesh: &mut MeshBuilder,
-    center: [f32; 2],
-    radius: f32,
-    segments: usize,
-    origin: [f32; 2],
-) {
-    let hub = canvas_point(origin, center);
-    for segment in 0..segments {
-        let first = segment as f32 / segments as f32 * std::f32::consts::TAU;
-        let second = (segment + 1) as f32 / segments as f32 * std::f32::consts::TAU;
-        let a = canvas_point(
-            origin,
-            [
-                center[0] + first.cos() * radius,
-                center[1] + first.sin() * radius,
-            ],
-        );
-        let b = canvas_point(
-            origin,
-            [
-                center[0] + second.cos() * radius,
-                center[1] + second.sin() * radius,
-            ],
-        );
-        mesh.push_triangle([hub, a, b]);
-    }
-}
-
-pub(super) fn ring_mesh(center: [f32; 2], origin: [f32; 2]) -> Mesh {
-    let mut mesh = MeshBuilder::with_capacity(RING_SEGMENTS * 6, RING_SEGMENTS * 6);
-    let at = |angle: f32, radius: f32| {
-        canvas_point(
+pub(super) fn ring_geometry(center: [f32; 2], origin: [f32; 2]) -> Option<GeometryDesc> {
+    let radius = (HOVER_RING_INNER + HOVER_RING_OUTER) / 2.0;
+    let mut points = Vec::with_capacity(RING_SEGMENTS + 1);
+    for segment in 0..=RING_SEGMENTS {
+        let angle = segment as f32 / RING_SEGMENTS as f32 * std::f32::consts::TAU;
+        points.push(logical_point(
             origin,
             [
                 center[0] + angle.cos() * radius,
                 center[1] + angle.sin() * radius,
             ],
-        )
-    };
-    for segment in 0..RING_SEGMENTS {
-        let first = segment as f32 / RING_SEGMENTS as f32 * std::f32::consts::TAU;
-        let second = (segment + 1) as f32 / RING_SEGMENTS as f32 * std::f32::consts::TAU;
-        let inner_first = at(first, HOVER_RING_INNER);
-        let inner_second = at(second, HOVER_RING_INNER);
-        let outer_first = at(first, HOVER_RING_OUTER);
-        let outer_second = at(second, HOVER_RING_OUTER);
-        mesh.push_triangle([inner_first, outer_first, outer_second]);
-        mesh.push_triangle([inner_first, outer_second, inner_second]);
+        ));
     }
-    mesh.finish()
+    let style = StrokeStyle {
+        width: px(HOVER_RING_OUTER - HOVER_RING_INNER),
+        dashes: None,
+        phase: px(0.0),
+    };
+    stroke_polyline(&points, &style, 1.0)
+}
+
+fn logical_point(origin: [f32; 2], canvas: [f32; 2]) -> LogicalPoint {
+    let [x, y] = canvas_point(origin, canvas);
+    LogicalPoint::new(px(x), px(y))
 }
 
 fn canvas_point(origin: [f32; 2], canvas: [f32; 2]) -> [f32; 2] {
     [origin[0] + canvas[0], origin[1] + canvas[1]]
 }
 
+pub(super) enum MapLayer {
+    Mesh(Mesh),
+    Geometry(GeometryDesc),
+}
+
 pub(super) struct MapLayers {
     pub borders: Mesh,
     pub roads: [Mesh; 2],
-    pub ships: ShipPaths,
+    pub ships: [Option<GeometryDesc>; SHIP_TYPE_COUNT],
 }
 
-pub(super) fn in_paint_order(layers: MapLayers, colors: MapColors) -> Vec<(Mesh, Color)> {
+pub(super) fn in_paint_order(layers: MapLayers, colors: MapColors) -> Vec<(MapLayer, Color)> {
     let MapLayers {
         borders,
         roads: [motorway, primary],
         ships,
     } = layers;
-    let mut types = ships.types.map(Some);
+    let mut types = ships;
     let mut painted = Vec::with_capacity(3 + SHIP_TYPE_COUNT);
 
-    push_layer(&mut painted, borders, colors.map_border);
-    push_layer(&mut painted, motorway, colors.road);
-    push_layer(&mut painted, primary, colors.road_minor);
+    push_layer(&mut painted, MapLayer::Mesh(borders), colors.map_border);
+    push_layer(&mut painted, MapLayer::Mesh(motorway), colors.road);
+    push_layer(&mut painted, MapLayer::Mesh(primary), colors.road_minor);
 
     let unknown = ShipType::Unknown;
-    if let Some(mesh) = types[unknown.index()].take() {
-        push_layer(&mut painted, mesh, colors.ships[unknown.index()]);
+    if let Some(ships) = types[unknown.index()].take() {
+        painted.push((MapLayer::Geometry(ships), colors.ships[unknown.index()]));
     }
     for ship_type in SHIP_TYPES {
         if ship_type == unknown {
             continue;
         }
-        if let Some(mesh) = types[ship_type.index()].take() {
-            push_layer(&mut painted, mesh, colors.ships[ship_type.index()]);
+        if let Some(ships) = types[ship_type.index()].take() {
+            painted.push((MapLayer::Geometry(ships), colors.ships[ship_type.index()]));
         }
     }
     painted
 }
 
-fn push_layer(layers: &mut Vec<(Mesh, Color)>, mesh: Mesh, color: Color) {
-    if !mesh.is_empty() {
-        layers.push((mesh, color));
+fn push_layer(layers: &mut Vec<(MapLayer, Color)>, layer: MapLayer, color: Color) {
+    let empty = match &layer {
+        MapLayer::Mesh(mesh) => mesh.is_empty(),
+        MapLayer::Geometry(_) => false,
+    };
+    if !empty {
+        layers.push((layer, color));
     }
 }
 
@@ -485,9 +471,7 @@ pub(super) fn frame_meshes(
         return MapLayers {
             borders: Mesh::default(),
             roads: [Mesh::default(), Mesh::default()],
-            ships: ShipPaths {
-                types: std::array::from_fn(|_| Mesh::default()),
-            },
+            ships: std::array::from_fn(|_| None),
         };
     }
 
@@ -509,7 +493,7 @@ pub(super) fn frame_meshes(
     MapLayers {
         borders,
         roads,
-        ships: ship_meshes(vessels, projection, origin),
+        ships: ship_geometries(vessels, projection, origin),
     }
 }
 
@@ -570,6 +554,99 @@ mod tests {
                 "{what}: vertex {index}",
             );
         }
+    }
+
+    fn geometry_triangles(desc: &GeometryDesc) -> usize {
+        assert_eq!(
+            desc.index_bytes.len() % 12,
+            0,
+            "every geometry is a triangle list",
+        );
+        desc.index_bytes.len() / 12
+    }
+
+    fn geometry_vertex_count(desc: &GeometryDesc) -> usize {
+        desc.vertex_bytes.len() / 12
+    }
+
+    fn geometry_vertices(desc: &GeometryDesc) -> Vec<[f32; 2]> {
+        desc.vertex_bytes
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|vertex| {
+                [
+                    f32::from_ne_bytes(vertex[0..4].try_into().expect("an x coordinate")),
+                    f32::from_ne_bytes(vertex[4..8].try_into().expect("a y coordinate")),
+                ]
+            })
+            .collect()
+    }
+
+    fn geometry_coverage(desc: &GeometryDesc) -> Vec<f32> {
+        desc.vertex_bytes
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|vertex| f32::from_ne_bytes(vertex[8..12].try_into().expect("a coverage")))
+            .collect()
+    }
+
+    fn layer_triangles(layer: &MapLayer) -> usize {
+        match layer {
+            MapLayer::Mesh(mesh) => triangles(mesh),
+            MapLayer::Geometry(desc) => geometry_triangles(desc),
+        }
+    }
+
+    fn assert_same_geometry_desc(actual: &GeometryDesc, expected: &GeometryDesc, what: &str) {
+        assert_eq!(
+            actual.index_bytes, expected.index_bytes,
+            "{what}: the same triangle list",
+        );
+        let actual_vertices = geometry_vertices(actual);
+        let expected_vertices = geometry_vertices(expected);
+        assert_eq!(
+            actual_vertices.len(),
+            expected_vertices.len(),
+            "{what}: the same number of vertices",
+        );
+        assert_eq!(actual.bounds, expected.bounds, "{what}: the same box");
+        for index in [0, expected_vertices.len() / 2, expected_vertices.len() - 1] {
+            assert_eq!(
+                actual_vertices[index], expected_vertices[index],
+                "{what}: vertex {index}",
+            );
+        }
+    }
+
+    fn assert_geometry_offset(
+        moved: &GeometryDesc,
+        plain: &GeometryDesc,
+        origin: [f32; 2],
+        what: &str,
+    ) {
+        let moved_vertices = geometry_vertices(moved);
+        let plain_vertices = geometry_vertices(plain);
+        assert_eq!(
+            moved_vertices.len(),
+            plain_vertices.len(),
+            "{what}: the same vertices",
+        );
+        for (shifted, base) in moved_vertices.iter().zip(&plain_vertices) {
+            assert_close(shifted[0], base[0] + origin[0], what);
+            assert_close(shifted[1], base[1] + origin[1], what);
+        }
+        assert_close(
+            f32::from(moved.bounds.origin.x),
+            f32::from(plain.bounds.origin.x + origin[0]),
+            what,
+        );
+        assert_close(
+            f32::from(moved.bounds.origin.y),
+            f32::from(plain.bounds.origin.y + origin[1]),
+            what,
+        );
     }
 
     #[test]
@@ -645,36 +722,43 @@ mod tests {
             cog: 0,
             heading: 0,
         };
-        let ships = ship_meshes(&[vessel], projection, origin);
-        let moved = &ships.types[ShipType::Tanker.index()];
-        let at_origin = ship_meshes(&[vessel], projection, [0.0, 0.0]);
-        offset_is_exact(
+        let ships = ship_geometries(&[vessel], projection, origin);
+        let moved = ships[ShipType::Tanker.index()]
+            .as_ref()
+            .expect("a tanker marker");
+        let at_origin = ship_geometries(&[vessel], projection, [0.0, 0.0]);
+        assert_geometry_offset(
             moved,
-            &at_origin.types[ShipType::Tanker.index()],
+            at_origin[ShipType::Tanker.index()]
+                .as_ref()
+                .expect("a tanker marker"),
+            origin,
             "the markers keep the canvas box's corner",
         );
+        let marker = geometry_vertices(moved);
         assert_close(
-            moved.vertices[0][0],
+            marker[0][0],
             origin[0] + centre[0],
             "the marker's tip keeps the canvas box's x",
         );
         assert_close(
-            moved.vertices[0][1],
+            marker[0][1],
             origin[1] + centre[1] - MARKER_LENGTH_NEAR / 2.0,
             "the marker points north from its hull inside the canvas box",
         );
 
-        let ring = ring_mesh(centre, origin);
-        offset_is_exact(&ring, &ring_mesh(centre, [0.0, 0.0]), "the ring");
-        assert_close(
-            ring.vertices[0][0],
-            origin[0] + centre[0] + HOVER_RING_INNER,
-            "the ring keeps the canvas box's x",
-        );
-        assert_close(
-            ring.vertices[0][1],
-            origin[1] + centre[1],
-            "the ring keeps the canvas box's y",
+        let ring = ring_geometry(centre, origin).expect("a hover ring");
+        let ring_at_origin = ring_geometry(centre, [0.0, 0.0]).expect("a hover ring");
+        assert_geometry_offset(&ring, &ring_at_origin, origin, "the ring");
+        let ring_vertices = geometry_vertices(&ring);
+        let middle = [origin[0] + centre[0], origin[1] + centre[1]];
+        let distance = ((ring_vertices[0][0] - middle[0]).powi(2)
+            + (ring_vertices[0][1] - middle[1]).powi(2))
+        .sqrt();
+        let centreline = (HOVER_RING_INNER + HOVER_RING_OUTER) / 2.0;
+        assert!(
+            (centreline - 2.0..=centreline + 2.0).contains(&distance),
+            "the ring's first vertex is on its stroke band, not at {distance}"
         );
     }
 
@@ -723,7 +807,7 @@ mod tests {
         let cells = model::visible_cells(visible);
         let filter = model::road_filter(projection.metres_per_pixel(), projection.zoom);
         let roads = road_meshes(&scene.roads, projection, origin, cells, filter);
-        let ships = ship_meshes(&vessels, projection, origin);
+        let ships = ship_geometries(&vessels, projection, origin);
         assert_same_geometry(
             &layers.borders,
             &border_mesh(&scene.borders, projection, origin, cells, BORDER_DASH),
@@ -732,9 +816,13 @@ mod tests {
         assert_same_geometry(&layers.roads[0], &roads[0], "the motorways");
         assert_same_geometry(&layers.roads[1], &roads[1], "the primary roads");
         for ship_type in SHIP_TYPES {
-            assert_same_geometry(
-                &layers.ships.types[ship_type.index()],
-                &ships.types[ship_type.index()],
+            assert_same_geometry_desc(
+                layers.ships[ship_type.index()]
+                    .as_ref()
+                    .expect("a vessel of this type is in frame"),
+                ships[ship_type.index()]
+                    .as_ref()
+                    .expect("a vessel of this type is in frame"),
                 "a ship type mesh",
             );
         }
@@ -763,11 +851,13 @@ mod tests {
             "the empty primary mesh is skipped: the borders, one road copy and every vessel type",
         );
         assert!(
-            !painted[0].0.is_empty() && !painted[1].0.is_empty(),
+            layer_triangles(&painted[0].0) > 0 && layer_triangles(&painted[1].0) > 0,
             "the base map has geometry at the fitted zoom",
         );
         assert!(
-            painted[2..].iter().all(|(mesh, _)| !mesh.is_empty()),
+            painted[2..]
+                .iter()
+                .all(|(layer, _)| layer_triangles(layer) > 0),
             "every vessel mesh has a vessel",
         );
     }
@@ -897,8 +987,8 @@ mod tests {
             "and no roads",
         );
         assert!(
-            layers.ships.types.iter().all(|mesh| !mesh.is_empty()),
-            "every vessel mesh has a vessel",
+            layers.ships.iter().all(Option::is_some),
+            "every vessel type has its own geometry",
         );
     }
 
@@ -912,7 +1002,7 @@ mod tests {
         assert!(layers.borders.is_empty(), "no borders");
         assert!(layers.roads.iter().all(Mesh::is_empty), "no roads");
         assert!(
-            layers.ships.types.iter().all(Mesh::is_empty),
+            layers.ships.iter().all(Option::is_none),
             "and no vessels, even though the picture has some",
         );
     }
@@ -957,32 +1047,48 @@ mod tests {
             heading: 0,
         };
 
-        let ships = ship_meshes(
+        let ships = ship_geometries(
             &[vessel(ShipType::Tanker, 0), vessel(ShipType::Unknown, 0)],
             projection,
             origin,
         );
-        let north = &ships.types[ShipType::Tanker.index()];
-        assert_eq!(triangles(north), 1, "a typed vessel is one triangle");
+        let north = ships[ShipType::Tanker.index()]
+            .as_ref()
+            .expect("a tanker marker");
+        assert_eq!(
+            geometry_triangles(north),
+            3,
+            "a typed vessel is a triangle fanned from its centre"
+        );
+        let north_vertices = geometry_vertices(north);
+        assert_eq!(north_vertices.len(), 4, "three corners and a centre");
+        let coverage = geometry_coverage(north);
+        assert!(
+            coverage.contains(&0.0) && coverage.contains(&-1.0),
+            "a vessel marker is an AA polygon"
+        );
         assert_close(
-            north.vertices[0][1],
+            north_vertices[0][1],
             origin[1] + centre[1] - MARKER_LENGTH_NEAR / 2.0,
             "a north-facing marker's tip is half its length above its hull",
         );
 
-        let east = ship_meshes(&[vessel(ShipType::Tanker, 900)], projection, origin);
-        let east = &east.types[ShipType::Tanker.index()];
+        let east = ship_geometries(&[vessel(ShipType::Tanker, 900)], projection, origin);
+        let east = east[ShipType::Tanker.index()]
+            .as_ref()
+            .expect("a tanker marker");
+        let east_vertices = geometry_vertices(east);
         assert_close(
-            east.vertices[0][0],
+            east_vertices[0][0],
             origin[0] + centre[0] + MARKER_LENGTH_NEAR / 2.0,
             "an east-facing marker's tip is half its length east of its hull",
         );
         assert_close(
-            east.vertices[0][1],
+            east_vertices[0][1],
             origin[1] + centre[1],
             "and it points along the parallel",
         );
-        let [left, right] = [east.vertices[1], east.vertices[2]];
+        let [left, right] = [east_vertices[1], east_vertices[2]];
         let width = ((left[0] - right[0]).powi(2) + (left[1] - right[1]).powi(2)).sqrt();
         assert_close(
             width,
@@ -990,8 +1096,14 @@ mod tests {
             "the hull is drawn at the marker's width ratio",
         );
 
-        let dot = &ships.types[ShipType::Unknown.index()];
-        assert_eq!(triangles(dot), ROUND_SEGMENTS, "the dot is a fan of six");
+        let dot = ships[ShipType::Unknown.index()]
+            .as_ref()
+            .expect("an unknown vessel dot");
+        assert_eq!(
+            geometry_triangles(dot),
+            ROUND_SEGMENTS,
+            "the dot is a fan of six"
+        );
         let dot_bounds = dot.bounds;
         assert_close(
             f32::from(dot_bounds.size.width),
@@ -1012,11 +1124,13 @@ mod tests {
             .clamped(viewport),
             viewport,
         );
-        let grown = ship_meshes(&[vessel(ShipType::Tanker, 0)], close, origin);
-        let tip = grown.types[ShipType::Tanker.index()].vertices[0];
-        let base = (grown.types[ShipType::Tanker.index()].vertices[1][1]
-            + grown.types[ShipType::Tanker.index()].vertices[2][1])
-            / 2.0;
+        let grown = ship_geometries(&[vessel(ShipType::Tanker, 0)], close, origin);
+        let grown = grown[ShipType::Tanker.index()]
+            .as_ref()
+            .expect("a tanker marker");
+        let grown_vertices = geometry_vertices(grown);
+        let tip = grown_vertices[0];
+        let base = (grown_vertices[1][1] + grown_vertices[2][1]) / 2.0;
         assert_close(
             base - tip[1],
             MARKER_LENGTH_FAR,
@@ -1025,29 +1139,38 @@ mod tests {
     }
 
     #[test]
-    fn the_hover_ring_is_an_annulus_of_twenty_four_quads() {
+    fn the_hover_ring_is_a_twenty_four_segment_aa_stroke() {
         let centre = [100.0, 80.0];
         let origin = [7.0, 11.0];
-        let ring = ring_mesh(centre, origin);
+        let ring = ring_geometry(centre, origin).expect("a hover ring");
 
         assert_eq!(
-            triangles(&ring),
-            RING_SEGMENTS * 2,
-            "two triangles per segment"
+            geometry_triangles(&ring),
+            RING_SEGMENTS * 10,
+            "ten triangles per AA stroke segment"
         );
         let middle = [origin[0] + centre[0], origin[1] + centre[1]];
-        for vertex in &ring.vertices {
+        let centreline = (HOVER_RING_INNER + HOVER_RING_OUTER) / 2.0;
+        let fringe = (HOVER_RING_OUTER - HOVER_RING_INNER) / 2.0 + 1.0;
+        let coverage = geometry_coverage(&ring);
+        assert!(
+            coverage.contains(&0.0)
+                && coverage.contains(&-1.0)
+                && coverage.iter().any(|value| *value > 0.0),
+            "the ring is an AA stroke with an edge, an interior and a fringe"
+        );
+        for vertex in geometry_vertices(&ring) {
             let distance =
                 ((vertex[0] - middle[0]).powi(2) + (vertex[1] - middle[1]).powi(2)).sqrt();
             assert!(
-                (HOVER_RING_INNER - 1e-3..=HOVER_RING_OUTER + 1e-3).contains(&distance),
-                "every ring vertex is on one of the two radii, not at {distance}",
+                (centreline - fringe - 1e-3..=centreline + fringe + 1e-3).contains(&distance),
+                "every ring vertex is on the stroke band or its AA fringe, not at {distance}",
             );
         }
-        assert_close(
-            f32::from(ring.bounds.size.width),
-            HOVER_RING_OUTER * 2.0,
-            "the ring is as wide as its outer diameter",
+        assert!(
+            (f32::from(ring.bounds.size.width) - (centreline + fringe) * 2.0).abs() < 0.1,
+            "the ring is as wide as its outer diameter plus the AA fringe: {:?}",
+            ring.bounds,
         );
     }
 
@@ -1252,11 +1375,11 @@ mod tests {
 
     const FITTED_FRAME_LAND_TRIANGLES: usize = 5_733;
 
-    const FITTED_FRAME_TYPICAL_TRIANGLES: usize = 23_175;
+    const FITTED_FRAME_TYPICAL_TRIANGLES: usize = 28_207;
 
     const FITTED_FRAME_TYPICAL_TARGET_TRIANGLES: usize = 131_072 / 3;
 
-    const REFERENCE_FRAME_2_8_TRIANGLES: usize = 31_790;
+    const REFERENCE_FRAME_2_8_TRIANGLES: usize = 31_982;
 
     const REFERENCE_FRAME_2_8_LAND_TRIANGLES: usize = 7_122;
 
@@ -1269,10 +1392,19 @@ mod tests {
         roads_primary: usize,
         ships: usize,
         ring: usize,
+        vertices: usize,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct LayerVertexCounts {
+        borders: usize,
+        roads: usize,
+        ships: usize,
+        ring: usize,
     }
 
     impl LayerTriangles {
-        fn of(layers: &MapLayers, ring: &Mesh, filter: RoadFilter) -> Self {
+        fn of(layers: &MapLayers, ring: Option<&GeometryDesc>, filter: RoadFilter) -> Self {
             let [class_zero, primary] = &layers.roads;
             let (roads_coarse, roads_middle, roads_fine) = match filter {
                 RoadFilter::CoarseCopy => (triangles(class_zero), 0, 0),
@@ -1283,14 +1415,32 @@ mod tests {
                     (0, 0, triangles(class_zero))
                 }
             };
+            let ships = layers
+                .ships
+                .iter()
+                .flatten()
+                .map(geometry_triangles)
+                .sum::<usize>();
+            let vertices = LayerVertexCounts {
+                borders: layers.borders.vertices.len(),
+                roads: class_zero.vertices.len() + primary.vertices.len(),
+                ships: layers
+                    .ships
+                    .iter()
+                    .flatten()
+                    .map(geometry_vertex_count)
+                    .sum(),
+                ring: ring.map_or(0, geometry_vertex_count),
+            };
             Self {
                 borders: triangles(&layers.borders),
                 roads_coarse,
                 roads_middle,
                 roads_fine,
                 roads_primary: triangles(primary),
-                ships: layers.ships.types.iter().map(triangles).sum::<usize>(),
-                ring: triangles(ring),
+                ships,
+                ring: ring.map_or(0, geometry_triangles),
+                vertices: vertices.borders + vertices.roads + vertices.ships + vertices.ring,
             }
         }
 
@@ -1311,7 +1461,7 @@ mod tests {
         fn describe(self) -> String {
             format!(
                 "borders {}, roads {} (coarse {}, middle {}, fine {}, primary {}), \
-                 ships {}, ring {} = {} triangles",
+                 ships {}, ring {} = {} triangles / {} vertices",
                 self.borders,
                 self.roads(),
                 self.roads_coarse,
@@ -1321,6 +1471,7 @@ mod tests {
                 self.ships,
                 self.ring,
                 self.total(),
+                self.vertices,
             )
         }
     }
@@ -1442,43 +1593,44 @@ mod tests {
     fn the_visible_triangle_budget_is_under_the_frame_budget() {
         let scene = scene::scene().expect("the checked-in asset parses");
         let origin = [0.0, 0.0];
-        let ring = ring_mesh([100.0, 100.0], origin);
-        let no_ring = Mesh::default();
+        let ring = ring_geometry([100.0, 100.0], origin);
+        let no_ring: Option<GeometryDesc> = None;
         let at = |viewport: [f32; 2], zoom: f32, center: [f32; 2]| {
             Projection::new(Camera { center, zoom }.clamped(viewport), viewport)
         };
-        let breakdown = |projection: Projection, vessels: &[Vessel], ring: &Mesh| {
-            let layers = frame_meshes(Some(scene), projection, origin, vessels);
-            LayerTriangles::of(
-                &layers,
-                ring,
-                model::road_filter(projection.metres_per_pixel(), projection.zoom),
-            )
-        };
+        let breakdown =
+            |projection: Projection, vessels: &[Vessel], ring: Option<&GeometryDesc>| {
+                let layers = frame_meshes(Some(scene), projection, origin, vessels);
+                LayerTriangles::of(
+                    &layers,
+                    ring,
+                    model::road_filter(projection.metres_per_pixel(), projection.zoom),
+                )
+            };
 
         let fitted_projection = at(DESIGN_VIEWPORT, model::MIN_ZOOM, Camera::default().center);
-        let fitted = breakdown(fitted_projection, &[], &no_ring);
+        let fitted = breakdown(fitted_projection, &[], no_ring.as_ref());
         let typical = breakdown(
             fitted_projection,
             &a_typical_picture(fitted_projection),
-            &no_ring,
+            no_ring.as_ref(),
         );
         let reference_projection = at(DESIGN_VIEWPORT, 2.8, Camera::default().center);
         let reference = breakdown(
             reference_projection,
             &a_full_picture(reference_projection),
-            &ring,
+            ring.as_ref(),
         );
         let wide_viewport = [1_600.0, 866.0];
         let wide_switch = Projection::new(Camera::default(), wide_viewport).metres_per_pixel()
             / model::ROAD_COARSE_METRES_PER_PIXEL;
         let wide_at = |zoom: f32| {
             let projection = at(wide_viewport, zoom, Camera::default().center);
-            breakdown(projection, &a_full_picture(projection), &ring)
+            breakdown(projection, &a_full_picture(projection), ring.as_ref())
         };
         let at_zoom = |zoom: f32| {
             let projection = at(DESIGN_VIEWPORT, zoom, Camera::default().center);
-            breakdown(projection, &a_full_picture(projection), &ring)
+            breakdown(projection, &a_full_picture(projection), ring.as_ref())
         };
         println!("1× fitted frame, no vessels: {}", fitted.describe());
         println!(
@@ -1523,7 +1675,7 @@ mod tests {
             breakdown(
                 wide_2048_projection,
                 &a_full_picture(wide_2048_projection),
-                &ring
+                ring.as_ref()
             )
             .describe()
         );
@@ -1531,7 +1683,7 @@ mod tests {
             let projection = at(wide_2048_viewport, zoom, Camera::default().center);
             println!(
                 "2,048 pane at {zoom}× over the middle, full picture: {}",
-                breakdown(projection, &a_full_picture(projection), &ring).describe()
+                breakdown(projection, &a_full_picture(projection), ring.as_ref()).describe()
             );
         }
         assert_eq!(
@@ -1553,13 +1705,17 @@ mod tests {
             let vessels = a_full_picture(projection);
             let layers = frame_meshes(Some(scene), projection, origin, &vessels);
             assert_eq!(
-                layers.ships.types[ShipType::Unknown.index()].triangle_count(),
+                geometry_triangles(
+                    layers.ships[ShipType::Unknown.index()]
+                        .as_ref()
+                        .expect("the full picture is in frame")
+                ),
                 PICTURE_VESSELS * ROUND_SEGMENTS,
                 "the full picture is in frame, so the worst case is the one counted",
             );
             let triangles = LayerTriangles::of(
                 &layers,
-                &ring,
+                ring.as_ref(),
                 model::road_filter(projection.metres_per_pixel(), projection.zoom),
             );
             let latitude = model::latitude_of(center[1]);
@@ -1757,11 +1913,11 @@ mod tests {
         let scene = scene::scene().expect("the checked-in asset parses");
         let viewport = DESIGN_VIEWPORT;
         let projection = Projection::new(Camera::default().clamped(viewport), viewport);
-        let no_ring = Mesh::default();
+        let no_ring: Option<GeometryDesc> = None;
         let filter = model::road_filter(projection.metres_per_pixel(), projection.zoom);
 
         let empty_layers = frame_meshes(Some(scene), projection, [0.0, 0.0], &[]);
-        let empty = LayerTriangles::of(&empty_layers, &no_ring, filter);
+        let empty = LayerTriangles::of(&empty_layers, no_ring.as_ref(), filter);
         assert_eq!(
             empty.total(),
             FITTED_FRAME_TRIANGLES - FITTED_FRAME_LAND_TRIANGLES,
@@ -1776,10 +1932,10 @@ mod tests {
             empty.describe(),
         );
         assert!(
-            empty.total() * 3 <= FITTED_FRAME_TARGET_VERTICES,
+            empty.vertices <= FITTED_FRAME_TARGET_VERTICES,
             "the empty fitted frame emits {} vertices, over the plan's \
              {FITTED_FRAME_TARGET_VERTICES} (2^16)",
-            empty.total() * 3,
+            empty.vertices,
         );
 
         let typical_layers = frame_meshes(
@@ -1788,7 +1944,7 @@ mod tests {
             [0.0, 0.0],
             &a_typical_picture(projection),
         );
-        let typical = LayerTriangles::of(&typical_layers, &no_ring, filter);
+        let typical = LayerTriangles::of(&typical_layers, no_ring.as_ref(), filter);
         assert_eq!(
             typical.total(),
             FITTED_FRAME_TYPICAL_TRIANGLES - FITTED_FRAME_LAND_TRIANGLES,
@@ -1803,10 +1959,10 @@ mod tests {
             typical.describe(),
         );
         assert!(
-            typical.total() * 3 <= FITTED_FRAME_TYPICAL_TARGET_TRIANGLES * 3,
+            typical.vertices <= FITTED_FRAME_TYPICAL_TARGET_TRIANGLES * 3,
             "the typical fitted frame emits {} vertices, over the 2^17 step's \
              {}",
-            typical.total() * 3,
+            typical.vertices,
             FITTED_FRAME_TYPICAL_TARGET_TRIANGLES * 3,
         );
     }

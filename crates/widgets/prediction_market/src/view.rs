@@ -2269,7 +2269,7 @@ impl PredictionMarketWidget {
             .app_mut()
             .after_scoped(window, root, FRAME_TICK, move |app| {
                 app.update(&ticks, |ticks| *ticks += 1);
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             })?;
         self.pulse_timer = Some(timer);
         Ok(())
@@ -2450,7 +2450,7 @@ fn hand_over_request(
     window: WindowId,
 ) {
     app.write(&requests, Some(request));
-    let _ = app.request_repaint(window);
+    let _ = app.request_frame(window);
 }
 
 fn range_label(range: PredictionRange, translate: &Translate) -> SmolStr {

@@ -88,6 +88,12 @@ impl TestApp {
         &mut self.app
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn pending_scene(&self) -> Option<&std::sync::Arc<crate::paint::scene::Scene>> {
+        self.app.window(self.window)?.pending_scene()
+    }
+
     pub fn drain(&mut self) -> Result<&FrameRecord, EngineError> {
         self.step(A11yGate::Immediate)
     }
@@ -366,74 +372,8 @@ impl TestApp {
             surface.width().max(dp(1)).value() as u32,
             surface.height().max(dp(1)).value() as u32,
         );
-        let (glyph_page, glyph_pixels) = self.app.glyph_page_pixels();
-        let mut renderer = Self::offscreen_renderer(size).map_err(gpu_error)?;
-        renderer.queue_atlas_upload(
-            crate::paint::atlas::AtlasKind::Glyph,
-            0,
-            crate::render::AtlasArraySpec {
-                page: glyph_page.0,
-                layers: 1,
-            },
-            &glyph_pixels,
-            crate::render::DirtyRects::full(),
-        );
-        if let Some((color_page, color_pixels)) = self.app.color_glyph_page_pixels() {
-            renderer.queue_atlas_upload(
-                crate::paint::atlas::AtlasKind::ColorGlyph,
-                0,
-                crate::render::AtlasArraySpec {
-                    page: color_page.0,
-                    layers: 1,
-                },
-                &color_pixels,
-                crate::render::DirtyRects::full(),
-            );
-        }
-        let image_pages = self.app.resource_page_pixels_all();
-        let image_layers = u32::try_from(image_pages.len()).expect("image page count fits u32");
-        for (layer, (image_page, image_pixels)) in image_pages.into_iter().enumerate() {
-            renderer.queue_atlas_upload(
-                crate::paint::atlas::AtlasKind::Image,
-                layer as u16,
-                crate::render::AtlasArraySpec {
-                    page: image_page.0,
-                    layers: image_layers,
-                },
-                image_pixels,
-                crate::render::DirtyRects::full(),
-            );
-        }
-        let palette = window.tree().chains().palette_payload();
-        let layers = window.tree().layers().published();
-        let image = renderer
-            .render_snapshot(
-                window
-                    .instance_buffer()
-                    .expect("render_snapshot requires an inline (headless) window"),
-                Some(palette),
-                Some(layers),
-            )
-            .map_err(gpu_error)?;
-        Ok(SnapshotImage {
-            width: image.width,
-            height: image.height,
-            rgba8: image.rgba8,
-        })
-    }
-
-    #[cfg(windows)]
-    fn offscreen_renderer(
-        size: (u32, u32),
-    ) -> Result<crate::render::backend::Renderer, EngineError> {
-        crate::render::backend::Renderer::new_warp_offscreen(size)
-    }
-
-    #[cfg(not(windows))]
-    fn offscreen_renderer(
-        size: (u32, u32),
-    ) -> Result<crate::render::backend::Renderer, EngineError> {
-        crate::render::backend::Renderer::new_offscreen(size)
+        super::pixels::render_offscreen_scene(&self.app, window, size, case.scale, Instant::now())
+            .map_err(gpu_error)
     }
 
     fn readback_surface(&self) -> ((u32, u32), crate::math::DevicePixelRatio) {
@@ -472,22 +412,6 @@ impl TestApp {
                 detail: smol_str::SmolStr::new_static("readback: window was closed"),
             })?;
         super::pixels::render_offscreen(&self.app, window, size, scale, scroll).map_err(gpu_error)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn read_pixels_with_painted_scroll(
-        &self,
-        scroll: &[crate::render::delta::ScrollSlotPaint],
-    ) -> Result<SnapshotImage, SnapshotError> {
-        let (size, scale) = self.readback_surface();
-        let window = self
-            .app
-            .window(self.window)
-            .ok_or_else(|| SnapshotError::Gpu {
-                detail: smol_str::SmolStr::new_static("readback: window was closed"),
-            })?;
-        super::pixels::render_offscreen_painted(&self.app, window, size, scale, scroll)
-            .map_err(gpu_error)
     }
 
     pub fn window(&mut self) -> TestWindow<'_> {
@@ -717,7 +641,8 @@ mod tests {
 
     #[test]
     fn snapshot_result_is_typed_per_platform() {
-        let app = TestApp::new();
+        let mut app = TestApp::new();
+        let _ = app.drain().expect("empty frame must paint a Scene");
         let result = app.snapshot(SnapshotCase {
             scene: crate::test_support::snapshot::SnapshotScene::Shapes,
             theme: crate::test_support::snapshot::SnapshotTheme::Light,
@@ -754,6 +679,295 @@ mod tests {
                 Err(other) => panic!("unexpected snapshot error: {other:?}"),
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn snapshot_solid_text(
+        background: Color,
+        color: Color,
+    ) -> crate::test_support::snapshot::SnapshotImage {
+        let mut app = TestApp::with_options(crate::window::WindowOptions {
+            title: "gamma ladder".into(),
+            size: LogicalSize::new(px(240.0), px(80.0)),
+            ..crate::window::WindowOptions::default()
+        });
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let _backplate = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(240.0), px(80.0)))
+            .paint(PaintSpec {
+                background,
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+                root,
+            )
+            .expect("backplate");
+        let _text = NodeBuilder::text(
+            "WWWW",
+            TextStylePatch {
+                size: Some(px(32.0)),
+                color: Some(color),
+                ..TextStylePatch::default()
+            },
+        )
+        .layout_override(LogicalRect::new(px(8.0), px(8.0), px(224.0), px(56.0)))
+        .build(
+            app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+            root,
+        )
+        .expect("text");
+        let _ = app.drain().expect("text frame");
+        app.snapshot(SnapshotCase {
+            scene: crate::test_support::snapshot::SnapshotScene::Shapes,
+            theme: crate::test_support::snapshot::SnapshotTheme::Light,
+            size: LogicalSize::new(px(240.0), px(80.0)),
+            scale: DevicePixelRatio::ONE,
+        })
+        .expect("WARP snapshot")
+    }
+
+    #[cfg(windows)]
+    fn snapshot_matrix_text(
+        text: &str,
+        size: f32,
+        weight: Option<u16>,
+        slant: Option<crate::text::TextSlant>,
+        dpr: DevicePixelRatio,
+        hinting: Option<bool>,
+        light: bool,
+    ) -> crate::test_support::snapshot::SnapshotImage {
+        let mut app = TestApp::with_options(crate::window::WindowOptions {
+            title: "hinting matrix".into(),
+            size: LogicalSize::new(px(240.0), px(100.0)),
+            ..crate::window::WindowOptions::default()
+        });
+        app.set_dpr(dpr);
+        app.app_mut().set_hinting_override_for_test(hinting);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let _backplate = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(240.0), px(100.0)))
+            .paint(PaintSpec {
+                background: if light { Color::WHITE } else { Color::BLACK },
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+                root,
+            )
+            .expect("backplate");
+        let _text = NodeBuilder::text(
+            text,
+            TextStylePatch {
+                size: Some(px(size)),
+                weight,
+                slant,
+                color: Some(if light { Color::BLACK } else { Color::WHITE }),
+                ..TextStylePatch::default()
+            },
+        )
+        .layout_override(LogicalRect::new(px(8.0), px(8.0), px(224.0), px(84.0)))
+        .build(
+            app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+            root,
+        )
+        .expect("text");
+        let _ = app.drain().expect("text frame");
+        app.snapshot(SnapshotCase {
+            scene: crate::test_support::snapshot::SnapshotScene::Shapes,
+            theme: crate::test_support::snapshot::SnapshotTheme::Light,
+            size: LogicalSize::new(px(240.0), px(100.0)),
+            scale: dpr,
+        })
+        .expect("WARP snapshot")
+    }
+
+    #[cfg(windows)]
+    fn coverage_metrics(image: &crate::test_support::snapshot::SnapshotImage) -> (f64, f64, f64) {
+        let pixels = image.rgba8.as_chunks::<4>().0;
+        let luminance: Vec<f64> = pixels.iter().map(|pixel| f64::from(pixel[0])).collect();
+        let energy = luminance.iter().sum::<f64>();
+        let mut edge = 0.0f64;
+        for y in 0..image.height as usize {
+            for x in 0..image.width as usize {
+                let index = y * image.width as usize + x;
+                if x + 1 < image.width as usize {
+                    edge += (luminance[index] - luminance[index + 1]).abs();
+                }
+                if y + 1 < image.height as usize {
+                    edge += (luminance[index] - luminance[index + image.width as usize]).abs();
+                }
+            }
+        }
+        (
+            energy,
+            if energy == 0.0 { 0.0 } else { edge / energy },
+            luminance.iter().cloned().fold(0.0, f64::max),
+        )
+    }
+
+    #[cfg(windows)]
+    fn image_difference(
+        left: &crate::test_support::snapshot::SnapshotImage,
+        right: &crate::test_support::snapshot::SnapshotImage,
+    ) -> f64 {
+        assert_eq!((left.width, left.height), (right.width, right.height));
+        let pixels = left.rgba8.as_chunks::<4>().0;
+        let other = right.rgba8.as_chunks::<4>().0;
+        pixels
+            .iter()
+            .zip(other)
+            .map(|(a, b)| f64::from(a[0].abs_diff(b[0])))
+            .sum::<f64>()
+            / (left.width * left.height) as f64
+    }
+
+    #[cfg(windows)]
+    fn save_matrix_image(name: &str, image: &crate::test_support::snapshot::SnapshotImage) {
+        let Ok(root) = std::env::var("M4_06_ARTIFACTS") else {
+            return;
+        };
+        let directory = std::path::Path::new(&root);
+        let _ = std::fs::create_dir_all(directory);
+        let path = directory.join(name);
+        let Some(rgba) = image::RgbaImage::from_raw(image.width, image.height, image.rgba8.clone())
+        else {
+            return;
+        };
+        let _ = rgba.save(path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hinting_ab_matrix_reports_policy_on_and_off_differences() {
+        use crate::text::TextSlant;
+
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let styles: [(&str, &str, Option<u16>, Option<TextSlant>); 4] = [
+            ("digits", "0123456789", None, None),
+            ("cjk", "汉字中文字", None, None),
+            ("italic", "Italic", None, Some(TextSlant::Italic)),
+            ("bold", "Bold", Some(700), None),
+        ];
+        let mut rows = String::new();
+        let mut policy_on_differences = 0usize;
+        let mut policy_on_total = 0usize;
+        let mut off_mismatches = 0usize;
+        for dpr in [1.0f32, 1.25, 2.0] {
+            let scale = DevicePixelRatio::new(dpr).expect("dpr");
+            for size in [12.0f32, 14.0, 16.0, 24.0, 32.0] {
+                let policy_on = crate::text::raster::hinting_for(size * dpr, dpr);
+                for (name, text, weight, slant) in styles {
+                    let hint_on =
+                        snapshot_matrix_text(text, size, weight, slant, scale, None, false);
+                    let hint_off =
+                        snapshot_matrix_text(text, size, weight, slant, scale, Some(false), false);
+                    let (energy, sharpness, contrast) = coverage_metrics(&hint_on);
+                    let difference = image_difference(&hint_on, &hint_off);
+                    let (_, off_sharpness, _) = coverage_metrics(&hint_off);
+                    let stem = format!("dpr{dpr}_px{size}_{name}");
+                    rows.push_str(&format!(
+                        "{stem} policy_on={policy_on} energy={energy:.0} sharp_on={sharpness:.4} sharp_off={off_sharpness:.4} contrast={contrast:.0} diff={difference:.4}\n"
+                    ));
+                    save_matrix_image(&format!("{stem}_hint_on.png"), &hint_on);
+                    save_matrix_image(&format!("{stem}_hint_off.png"), &hint_off);
+                    if policy_on {
+                        policy_on_total += 1;
+                        if difference > 0.0 {
+                            policy_on_differences += 1;
+                        }
+                    } else if difference != 0.0 {
+                        off_mismatches += 1;
+                    }
+                }
+            }
+        }
+        println!("{rows}");
+        assert_eq!(
+            off_mismatches, 0,
+            "策略关闭时必须与未 hinting 的栅格完全一致"
+        );
+        assert_eq!(policy_on_total, 12, "主矩阵 policy-on 必须恰好 12 组");
+        assert_eq!(
+            policy_on_differences, policy_on_total,
+            "所有 policy-on 组合都必须产生 hinting 像素差"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hinting_supplementary_matrix_covers_10px_dpr15_and_light_theme() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let cases = [("digits", "0123456789"), ("cjk", "汉字中文字")];
+        let mut rows = String::new();
+        let mut policy_on_total = 0usize;
+        let mut policy_on_differences = 0usize;
+        let mut off_mismatches = 0usize;
+        for dpr in [1.0f32, 1.5, 2.0] {
+            let scale = DevicePixelRatio::new(dpr).expect("dpr");
+            for size in [10.0f32, 12.0, 16.0] {
+                let policy_on = crate::text::raster::hinting_for(size * dpr, dpr);
+                for (name, text) in cases {
+                    for light in [false, true] {
+                        let hint_on =
+                            snapshot_matrix_text(text, size, None, None, scale, None, light);
+                        let hint_off =
+                            snapshot_matrix_text(text, size, None, None, scale, Some(false), light);
+                        let difference = image_difference(&hint_on, &hint_off);
+                        let theme = if light { "light" } else { "dark" };
+                        let stem = format!("supp_dpr{dpr}_px{size}_{name}_{theme}");
+                        rows.push_str(&format!(
+                            "{stem} policy_on={policy_on} diff={difference:.4}\n"
+                        ));
+                        save_matrix_image(&format!("{stem}_hint_on.png"), &hint_on);
+                        save_matrix_image(&format!("{stem}_hint_off.png"), &hint_off);
+                        if policy_on {
+                            policy_on_total += 1;
+                            if difference > 0.0 {
+                                policy_on_differences += 1;
+                            }
+                        } else if difference != 0.0 {
+                            off_mismatches += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!("{rows}");
+        assert_eq!(off_mismatches, 0);
+        assert_eq!(
+            policy_on_total, 16,
+            "10px/DPR1.5/浅主题补充矩阵 on 集合固定"
+        );
+        assert_eq!(policy_on_differences, policy_on_total);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn text_dark_and_light_rendering_archives_reverted_baseline() {
+        let _guard = crate::render::windows::device::gpu_test_lock();
+        let dark = snapshot_solid_text(Color::BLACK, Color::WHITE);
+        let light = snapshot_solid_text(Color::WHITE, Color::BLACK);
+        let dark_pixels = dark.rgba8.as_chunks::<4>().0;
+        let light_pixels = light.rgba8.as_chunks::<4>().0;
+        assert!(
+            dark_pixels.iter().any(|pixel| pixel[0] > 128),
+            "dark background baseline must contain light glyph pixels"
+        );
+        assert!(
+            light_pixels.iter().any(|pixel| pixel[0] < 128),
+            "light background baseline must contain dark glyph pixels"
+        );
+        assert_ne!(dark.rgba8, light.rgba8);
+        save_matrix_image("revert_dark_text.png", &dark);
+        save_matrix_image("revert_light_text.png", &light);
+        println!(
+            "M4-06 reverted coverage dark_pixels={} light_pixels={}",
+            dark_pixels.len(),
+            light_pixels.len()
+        );
     }
 
     #[cfg(windows)]
@@ -1009,7 +1223,8 @@ mod p10_tests {
             .focus(FocusBehavior::Tab)
             .build(tree, root)
             .expect("mount");
-        app.app_mut().on_action(Action::custom("press"), |_ctx| {});
+        app.app_mut()
+            .register_window_action(window, Action::custom("press"), |_ctx| {});
         app.drain().expect("first frame");
         (app, node)
     }
@@ -2534,7 +2749,7 @@ mod p11_fix_tests {
         node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId},
         paint::{
             color::Color,
-            style::{Clip, PaintSpec, Style},
+            style::{Clip, PaintSpec, Style, StylePatch},
             style_builder::StyleBuilder,
         },
         text::{TextAlign, TextDirection, TextStylePatch},
@@ -3638,6 +3853,103 @@ mod p11_fix_tests {
         assert_eq!(
             wakes, 0,
             "无 AT/无捕获时 a11y 绝不能唤醒泵（RE-05：否则单核 100% 忙等）"
+        );
+    }
+
+    #[test]
+    fn text_run_metrics_use_each_runs_own_alignment_with_an_inherited_size() {
+        let mut app = TestApp::new();
+        app.enable_a11y_capture();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        {
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let _ = tree.set_style_patch_for_test(
+                root,
+                StylePatch {
+                    text: TextStylePatch {
+                        size: Some(px(20.0)),
+                        ..TextStylePatch::default()
+                    },
+                    ..StylePatch::default()
+                },
+            );
+        }
+        let build_run = |app: &mut TestApp, top: f32, alignment: TextAlign, id: &'static str| {
+            let window = app.window_id();
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let input = NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(top))
+                        .size(px(240.0), px(24.0))
+                        .build(),
+                )
+                .a11y(A11yOverride {
+                    role: Some(A11yRole::TextInput),
+                    label: Some(SmolStr::new_static("输入")),
+                    ..A11yOverride::default()
+                })
+                .build(tree, root)
+                .expect("input");
+            NodeBuilder::text(
+                "abc",
+                TextStylePatch {
+                    alignment: Some(alignment),
+                    ..TextStylePatch::default()
+                },
+            )
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(160.0), px(24.0)))
+            .id(id)
+            .build(tree, input)
+            .expect("text run")
+        };
+        let left = build_run(&mut app, 0.0, TextAlign::Left, "left");
+        let centered = build_run(&mut app, 40.0, TextAlign::Center, "center");
+        let _ = app.drain().expect("frame");
+        app.assert_a11y_contract();
+
+        let tree = app.app().window(window).expect("window").tree();
+        assert_eq!(
+            app.app().text_shape_count(),
+            1,
+            "前置：alignment 不进 ShapeKey，两个 text run 必须共享 shaped 快照"
+        );
+        assert_eq!(
+            tree.text_slot(left)
+                .expect("left slot")
+                .explicit_style()
+                .size,
+            px(20.0),
+            "前置：字号必须来自祖先继承"
+        );
+
+        let snapshot = app.a11y().expect("a11y delivery");
+        let left_record = snapshot.node_for(left).expect("left record");
+        let centered_record = snapshot.node_for(centered).expect("center record");
+        assert_eq!(left_record.role, A11yRole::TextRun);
+        assert_eq!(
+            left_record.character_lengths,
+            centered_record.character_lengths
+        );
+        assert!(
+            left_record
+                .character_widths
+                .iter()
+                .all(|width| *width > 0.0)
+        );
+        let shift = centered_record.character_positions[0] - left_record.character_positions[0];
+        assert!(
+            shift > 10.0,
+            "共享 run 的 a11y 位置必须按每个节点自己的 alignment 计算：left={:?} center={:?}",
+            left_record.character_positions,
+            centered_record.character_positions
+        );
+        assert_eq!(
+            left_record.character_widths, centered_record.character_widths,
+            "同字号同文本的 advance 必须一致"
         );
     }
 }

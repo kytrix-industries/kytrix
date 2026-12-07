@@ -42,6 +42,32 @@ fn png_rgba(rgba: [u8; 4]) -> Vec<u8> {
     out.into_inner()
 }
 
+fn png_sized(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let pixels: Vec<u8> = std::iter::repeat_n(rgba, (width * height) as usize)
+        .flatten()
+        .collect();
+    let image = image::RgbaImage::from_raw(width, height, pixels).expect("raw");
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("encode png");
+    out.into_inner()
+}
+
+fn tile_content_size(app: &App, image: crate::resources::ResourceImage) -> (u32, u32) {
+    let tile = image
+        .variant_for(
+            app.resources(),
+            crate::math::DeviceSize::new(dp(4096), dp(4096)),
+        )
+        .expect("native tile");
+    let page = app.resources.page_extent() as f32;
+    (
+        ((tile.u1 - tile.u0) * page).round() as u32,
+        ((tile.v1 - tile.v0) * page).round() as u32,
+    )
+}
+
 fn mount_glyph_text(app: &mut App, window: WindowId) {
     let root = app.window(window).expect("window").tree().root();
     let _ = NodeBuilder::text("Ag", crate::text::TextStylePatch::new(px(14.0)))
@@ -74,8 +100,8 @@ fn resources_are_process_level() {
     assert_eq!(app.resources().len(), 1);
     assert_eq!(
         app.resources().page_pixels().expect("page").0,
-        (2048, 2048),
-        "图片页固定最大档（P1-2.7：页尺寸与插入顺序无关）"
+        (512, 512),
+        "首图按内容选择最小档（4x4 → 512²）"
     );
     let second = app.create_window(WindowOptions {
         title: "second".into(),
@@ -214,7 +240,10 @@ fn a_busy_window_queues_its_rects_without_blocking_idle_windows() {
             .expect("offscreen renderer");
     }
     mount_glyph_text(&mut app, first);
-    assert!(app.glyph_atlas.page_count() > 0, "前置：字形页已建立");
+    assert!(
+        app.text_runtime.glyph_atlas.page_count() > 0,
+        "前置：字形页已建立"
+    );
     assert!(
         !app.window(second)
             .expect("second")
@@ -222,23 +251,26 @@ fn a_busy_window_queues_its_rects_without_blocking_idle_windows() {
         "广播上传之后，还没提交帧的第二窗口必须是忙的"
     );
 
-    assert!(app.glyph_atlas.force_rebuild(AtlasKind::Glyph));
+    assert!(app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph));
     app.upload_atlas_pages();
 
+    let content = app
+        .text_runtime
+        .glyph_atlas
+        .device_page(AtlasKind::Glyph, 0)
+        .expect("page 0")
+        .content_epoch;
     assert!(
-        app.window(first)
+        !app.window(first)
             .expect("first")
-            .atlas_rects(AtlasKind::Glyph, 0)
-            .is_empty(),
-        "空闲窗口的矩形必须已经发出"
+            .glyph_layer_needs_upload(AtlasKind::Glyph, 0, content),
+        "空闲窗口的副本必须已经更新"
     );
-    let second_rects = app
-        .window(second)
-        .expect("second")
-        .atlas_rects(AtlasKind::Glyph, 0);
     assert!(
-        !second_rects.is_empty(),
-        "忙窗口必须把这一帧的脏矩形攒在自己的队列里"
+        app.window(second)
+            .expect("second")
+            .glyph_layer_needs_upload(AtlasKind::Glyph, 0, content),
+        "忙窗口必须保留未上传的内容版本，等补帧再传"
     );
 }
 
@@ -251,20 +283,17 @@ fn a_page_change_rebuilds_the_glyph_page_buffer_from_zero() {
         .expect("offscreen renderer");
     mount_glyph_text(&mut app, window);
     app.upload_atlas_pages();
-    assert!(app.glyph_atlas.page_count() > 0, "前置：字形页已建立");
-    let extent = app.glyph_atlas.page_extent();
-    app.glyph_pages[0] = vec![0xFF; (extent * extent) as usize];
+    assert!(
+        app.text_runtime.glyph_atlas.page_count() > 0,
+        "前置：字形页已建立"
+    );
+    let extent = app.text_runtime.glyph_atlas.page_extent();
 
-    assert!(app.glyph_atlas.force_rebuild(AtlasKind::Glyph));
+    assert!(app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph));
     app.upload_atlas_pages();
 
-    let next = app.glyph_atlas.page_extent();
+    let next = app.text_runtime.glyph_atlas.page_extent();
     assert_eq!(next, extent, "强制重建保持同一页尺寸档");
-    assert_eq!(app.glyph_pages[0].len(), (next * next) as usize);
-    assert!(
-        !app.glyph_pages[0].iter().all(|byte| *byte == 0xFF),
-        "旧页字节不得残留在新页缓冲里"
-    );
 }
 
 #[cfg(windows)]
@@ -280,8 +309,8 @@ fn a_deferred_atlas_frame_requests_a_follow_up() {
         .expect("offscreen renderer");
     mount_glyph_text(&mut app, window);
     app.upload_atlas_pages();
-    let page = app.glyph_atlas.page_extent();
-    let layers = u32::from(app.glyph_atlas.page_count());
+    let page = app.text_runtime.glyph_atlas.page_extent();
+    let layers = u32::from(app.text_runtime.glyph_atlas.page_count());
     assert!(
         app.window_mut(window).expect("window").queue_atlas_upload(
             AtlasKind::Glyph,
@@ -292,13 +321,23 @@ fn a_deferred_atlas_frame_requests_a_follow_up() {
         ),
         "offscreen 渲染器必须接受入队"
     );
-    assert!(app.glyph_atlas.force_rebuild(AtlasKind::Glyph));
-    app.window_mut(window).expect("window").request_repaint();
+    assert!(app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph));
+    app.window_mut(window)
+        .expect("window")
+        .request_full_repaint();
 
+    let content = app
+        .text_runtime
+        .glyph_atlas
+        .device_page(AtlasKind::Glyph, 0)
+        .expect("page 0")
+        .content_epoch;
     let _ = app.frame(window).expect("frame").expect("ok");
     assert!(
-        app.window(window).expect("window").atlas_rects_pending(),
-        "忙窗口的图集矩形必须留在队列里"
+        app.window(window)
+            .expect("window")
+            .glyph_layer_needs_upload(AtlasKind::Glyph, 0, content),
+        "忙窗口必须保留未上传的内容版本"
     );
     assert!(
         app.dispatcher.take_frame_wake(),
@@ -307,8 +346,10 @@ fn a_deferred_atlas_frame_requests_a_follow_up() {
 
     let _ = app.frame(window).expect("follow-up").expect("ok");
     assert!(
-        !app.window(window).expect("window").atlas_rects_pending(),
-        "补帧之后图集矩形必须已经入队"
+        !app.window(window)
+            .expect("window")
+            .glyph_layer_needs_upload(AtlasKind::Glyph, 0, content),
+        "补帧之后内容版本必须已经上传"
     );
 }
 
@@ -328,9 +369,119 @@ fn a_late_renderer_receives_the_current_glyph_page() {
         app.window(window).expect("window").glyph_layer_received(0),
         "晚挂上的渲染器必须拿到当前字形页"
     );
+}
+
+#[test]
+fn four_k_window_budget_uses_lazy_image_page() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let mut app = App::new(rt.handle().clone());
+    let _window = app.create_window(WindowOptions {
+        title: "4k".into(),
+        size: LogicalSize::new(px(3840.0), px(2160.0)),
+        ..WindowOptions::default()
+    });
+    let _ = app.resources.insert(&png()).expect("image");
+    let report = app.window_gpu_budget_report();
+    assert_eq!(
+        report.estimate_bytes,
+        u64::from(3840u32) * u64::from(2160u32) * 4 * 3,
+        "4K persist+2 buffer 准入估算必须按实际表面数"
+    );
+    assert_eq!(report.image_atlas_bytes, 512 * 512 * 4);
+    assert_eq!(
+        report.shared_atlas_bytes,
+        report.image_atlas_bytes + report.glyph_atlas_bytes + report.color_glyph_atlas_bytes
+    );
+    assert_eq!(report.breakdown.atlas_bytes, report.image_atlas_bytes);
+    assert_eq!(report.breakdown.glyph_bytes, report.glyph_atlas_bytes);
+    assert!(report.breakdown.total_bytes >= report.breakdown.atlas_bytes);
     assert!(
-        app.glyph_pages.iter().flatten().any(|byte| *byte != 0),
-        "晚挂上的渲染器必须拿到当前字形页，而不是空页"
+        report.shared_atlas_bytes <= 2 * 1024 * 1024,
+        "4K idle + 一张小图的图集预算应远小于 84MB：{}",
+        report.shared_atlas_bytes
+    );
+    assert!(report.estimate_bytes > report.shared_atlas_bytes);
+    assert!(report.within_budget());
+    println!(
+        "M5-R1 4k budget estimate={} shared_atlas={} image_atlas={} glyph_atlas={} color_glyph_atlas={}",
+        report.estimate_bytes,
+        report.shared_atlas_bytes,
+        report.image_atlas_bytes,
+        report.glyph_atlas_bytes,
+        report.color_glyph_atlas_bytes
+    );
+}
+
+#[test]
+fn image_atlas_grows_for_a_larger_insert_and_preserves_existing_pixels() {
+    let (_rt, mut app, _window) = setup();
+    let small = app.resources.insert(&png()).expect("small insert");
+    assert_eq!(app.resources().page_extent(), 512);
+    let large = app
+        .resources
+        .insert(&png_sized(700, 700, [200, 100, 50, 255]))
+        .expect("large insert");
+    assert_eq!(app.resources().page_extent(), 1024, "700² 需要 1024² 档");
+    assert_eq!(
+        tile_pixel(&app, small),
+        [30, 20, 10, 255],
+        "增长重排后旧 tile 像素必须保持一致"
+    );
+    assert_eq!(tile_pixel(&app, large), [50, 100, 200, 255]);
+    assert_eq!(
+        tile_content_size(&app, small),
+        (4, 4),
+        "升档后 UV 内容尺寸必须保持 4×4，不得按 padded 桶取整"
+    );
+    assert_eq!(tile_content_size(&app, large), (700, 700));
+}
+
+#[test]
+fn image_atlas_grows_after_same_size_pages_are_exhausted() {
+    let (_rt, mut app, _window) = setup();
+    let mut images = Vec::new();
+    for index in 0..5u8 {
+        images.push(
+            app.resources
+                .insert(&png_sized(300, 300, [index + 1, 20, 30, 255]))
+                .expect("insert"),
+        );
+    }
+    assert_eq!(app.resources().page_extent(), 1024, "5 个 300² 图必须升档");
+    for (index, image) in images.into_iter().enumerate() {
+        assert_eq!(
+            tile_pixel(&app, image),
+            [30, 20, u8::try_from(index).expect("index") + 1, 255]
+        );
+        assert_eq!(
+            tile_content_size(&app, image),
+            (300, 300),
+            "多页升档后每个 UV 必须仍是 300×300"
+        );
+    }
+}
+
+#[test]
+fn gpu_budget_report_accounts_actual_image_atlas_bytes() {
+    let (_rt, mut app, _window) = setup();
+    let report = app.window_gpu_budget_report();
+    assert_eq!(report.image_atlas_bytes, 0);
+    assert_eq!(report.glyph_atlas_bytes, 0);
+    let _ = app.resources.insert(&png()).expect("insert");
+    let report = app.window_gpu_budget_report();
+    assert_eq!(report.image_atlas_bytes, 512 * 512 * 4);
+    assert_eq!(
+        report.shared_atlas_bytes,
+        report.image_atlas_bytes + report.glyph_atlas_bytes + report.color_glyph_atlas_bytes
+    );
+    assert_eq!(report.breakdown.atlas_bytes, report.image_atlas_bytes);
+    assert_eq!(report.breakdown.glyph_bytes, report.glyph_atlas_bytes);
+    assert!(report.breakdown.total_bytes >= report.breakdown.atlas_bytes);
+    assert!(
+        report.shared_atlas_bytes < 84 * 1_000_000,
+        "小图不再预占 84MB"
     );
 }
 
@@ -343,12 +494,124 @@ fn image_atlas_page_is_lazy_until_the_first_insert() {
     );
     let _ = app.resources.insert(&png()).expect("insert");
     let (page, pixels) = app.resources().page_pixels().expect("page");
+    assert_eq!(page, (512, 512), "首图按内容选择最小档");
+    assert_eq!(pixels.len(), 512 * 512 * 4, "整页 = page² × BGRA8");
+}
+
+#[cfg(windows)]
+#[test]
+fn page_extent_growth_blocked_hides_images_instead_of_stretching() {
+    use crate::{
+        paint::atlas::AtlasKind,
+        render::{AtlasArraySpec, DirtyRects},
+    };
+
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (_rt, mut app, window) = setup();
+    app.window_mut(window)
+        .expect("window")
+        .enable_offscreen_renderer()
+        .expect("offscreen renderer");
+    let _ = app.resources.insert(&png()).expect("small");
+    app.upload_atlas_pages();
+    let _ = app.frame(window).expect("frame").expect("ok");
+    let small_spec = AtlasArraySpec {
+        page: 512,
+        layers: 1,
+    };
     assert_eq!(
-        page,
-        (2048, 2048),
-        "图片页固定最大档（P1-2.7：页尺寸与插入顺序无关）"
+        app.window(window).expect("window").image_array_spec(),
+        Some(small_spec)
     );
-    assert_eq!(pixels.len(), 2048 * 2048 * 4, "整页 = page² × BGRA8");
+    assert!(app.window_mut(window).expect("window").queue_atlas_upload(
+        AtlasKind::Image,
+        0,
+        small_spec,
+        &vec![0u8; 512 * 512 * 4],
+        DirtyRects::full(),
+    ));
+    let _ = app
+        .resources
+        .insert(&png_sized(700, 700, [200, 100, 50, 255]))
+        .expect("large");
+    app.upload_atlas_pages();
+    let target = app.window(window).expect("window");
+    assert_eq!(
+        target.image_array_spec(),
+        Some(small_spec),
+        "被挡的尺寸升档不得提前换数组 spec"
+    );
+    assert_eq!(
+        target.image_drawable_layers(),
+        0,
+        "页尺寸变化被挡时必须隐藏图片，避免旧数组+新 UV 拉伸"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn image_atlas_growth_reuploads_the_new_array_extent() {
+    use crate::{paint::atlas::AtlasKind, render::AtlasArraySpec};
+
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (_rt, mut app, window) = setup();
+    app.window_mut(window)
+        .expect("window")
+        .enable_offscreen_renderer()
+        .expect("offscreen renderer");
+    let _small = app.resources.insert(&png()).expect("small");
+    app.upload_atlas_pages();
+    assert_eq!(
+        app.window(window).expect("window").image_array_spec(),
+        Some(AtlasArraySpec {
+            page: 512,
+            layers: 1
+        })
+    );
+    let _ = app.frame(window).expect("frame").expect("ok");
+    let large = app
+        .resources
+        .insert(&png_sized(700, 700, [200, 100, 50, 255]))
+        .expect("large");
+    for _ in 0..4 {
+        let _ = app.frame(window).expect("frame").expect("ok");
+        app.upload_atlas_pages();
+        if app.window(window).expect("window").image_array_spec()
+            == Some(AtlasArraySpec {
+                page: 1024,
+                layers: 1,
+            })
+        {
+            break;
+        }
+    }
+    let target = app.window(window).expect("window");
+    assert_eq!(
+        target.image_array_spec(),
+        Some(AtlasArraySpec {
+            page: 1024,
+            layers: 1
+        }),
+        "增长后必须重传新 extent 的图片数组"
+    );
+    assert!(target.image_layer_received(0));
+    assert_eq!(target.image_drawable_layers(), 1);
+    let large_tile = large.variant_for(
+        app.resources(),
+        crate::math::DeviceSize::new(crate::math::dp(700), crate::math::dp(700)),
+    );
+    if let Some(tile) = large_tile {
+        let page = app.resources().page_extent() as f32;
+        assert_eq!(
+            (
+                ((tile.u1 - tile.u0) * page).round() as u32,
+                ((tile.v1 - tile.v0) * page).round() as u32
+            ),
+            (700, 700),
+            "升档后 GPU 读取的 UV 内容尺寸必须与源图一致"
+        );
+    }
+    assert!(!target.atlas_rects(AtlasKind::Image, 0).is_empty() || target.image_page_received());
 }
 
 #[cfg(windows)]
@@ -384,7 +647,9 @@ fn image_pages_upload_to_their_own_texture_array_layers() {
         );
         assert!(!target.atlas_rects_pending(), "首帧上传后不得留待传矩形");
     }
-    app.window_mut(window).expect("window").request_repaint();
+    app.window_mut(window)
+        .expect("window")
+        .request_full_repaint();
     let _ = app.frame(window).expect("frame").expect("ok");
     assert!(
         app.window(window)
@@ -446,7 +711,9 @@ fn image_pages_upload_to_their_own_texture_array_layers() {
         );
     }
 
-    app.window_mut(window).expect("window").request_repaint();
+    app.window_mut(window)
+        .expect("window")
+        .request_full_repaint();
     let _ = app.frame(window).expect("frame").expect("ok");
     app.upload_atlas_pages();
     let target = app.window(window).expect("window");
@@ -493,7 +760,9 @@ fn growing_the_image_array_reuploads_every_open_layer() {
         Some(vec![0]),
         "首帧只上传已打开的 layer 0"
     );
-    app.window_mut(window).expect("window").request_repaint();
+    app.window_mut(window)
+        .expect("window")
+        .request_full_repaint();
     let _ = app.frame(window).expect("frame").expect("ok");
 
     let _ = app
@@ -565,15 +834,12 @@ fn images_on_layers_without_an_established_array_are_not_drawn() {
     app.window_mut(window)
         .expect("窗口存在")
         .set_image_drawable_layers(1);
-    app.window_mut(window).expect("窗口存在").request_repaint();
-    let _ = app.frame(window).expect("帧").expect("首帧不报错");
-    let buffer = app
-        .window(window)
+    app.window_mut(window)
         .expect("窗口存在")
-        .instance_buffer()
-        .expect("inline 合成器");
+        .request_full_repaint();
+    let _ = app.frame(window).expect("帧").expect("首帧不报错");
     assert_eq!(
-        buffer.image_layers(),
+        image_layers_in_expanded_payload(&app, window),
         vec![0],
         "层 1 还没有建立 ⇒ 它的 Image 图元不得产生实例；层 0 照画"
     );
@@ -581,18 +847,43 @@ fn images_on_layers_without_an_established_array_are_not_drawn() {
     app.window_mut(window)
         .expect("窗口存在")
         .set_image_drawable_layers(2);
-    app.window_mut(window).expect("窗口存在").request_repaint();
-    let _ = app.frame(window).expect("帧").expect("次帧不报错");
-    let buffer = app
-        .window(window)
+    app.window_mut(window)
         .expect("窗口存在")
-        .instance_buffer()
-        .expect("inline 合成器");
+        .request_full_repaint();
+    let _ = app.frame(window).expect("帧").expect("次帧不报错");
     assert_eq!(
-        buffer.image_layers(),
+        image_layers_in_expanded_payload(&app, window),
         vec![0, 1],
         "数组建立之后两层的图元都必须上屏"
     );
+}
+
+fn image_layers_in_expanded_payload(
+    app: &crate::app::App,
+    window: crate::window::WindowId,
+) -> Vec<u16> {
+    let scene = app
+        .window(window)
+        .expect("窗口存在")
+        .pending_scene()
+        .cloned()
+        .expect("提交 Scene");
+    let now = std::time::Instant::now();
+    let expanded = crate::render::compose::expand_at(&scene, now, now).expect("expand");
+    let mut layers: Vec<u16> = Vec::new();
+    for instance in expanded.payload.instance_primitives() {
+        if crate::paint::instance::encoded_kind(instance.params1[2])
+            != crate::paint::instance::KIND_IMAGE as u32
+        {
+            continue;
+        }
+        let layer = crate::paint::instance::encoded_page(instance.params1[2]) as u16;
+        if !layers.contains(&layer) {
+            layers.push(layer);
+        }
+    }
+    layers.sort_unstable();
+    layers
 }
 
 #[cfg(windows)]
@@ -625,7 +916,9 @@ fn a_busy_upload_slot_defers_the_image_array_growth() {
             layers: 1
         })
     );
-    app.window_mut(window).expect("window").request_repaint();
+    app.window_mut(window)
+        .expect("window")
+        .request_full_repaint();
     let _ = app.frame(window).expect("frame").expect("ok");
 
     let _ = app
@@ -673,7 +966,9 @@ fn a_busy_upload_slot_defers_the_image_array_growth() {
         "新页的写入必须留在该窗口的待传队列里，不能丢"
     );
 
-    app.window_mut(window).expect("window").request_repaint();
+    app.window_mut(window)
+        .expect("window")
+        .request_full_repaint();
     let _ = app.frame(window).expect("frame").expect("ok");
     app.upload_atlas_pages();
     let target = app.window(window).expect("window");
@@ -741,7 +1036,9 @@ fn growing_the_image_array_waits_until_every_window_can_take_the_whole_array() {
         })
     );
     for window in [first, second] {
-        app.window_mut(window).expect("window").request_repaint();
+        app.window_mut(window)
+            .expect("window")
+            .request_full_repaint();
         let _ = app.frame(window).expect("frame").expect("ok");
         assert!(
             app.window(window)
@@ -794,7 +1091,9 @@ fn growing_the_image_array_waits_until_every_window_can_take_the_whole_array() {
     }
 
     for window in [second, first] {
-        app.window_mut(window).expect("window").request_repaint();
+        app.window_mut(window)
+            .expect("window")
+            .request_full_repaint();
         let _ = app.frame(window).expect("frame").expect("ok");
     }
     app.upload_atlas_pages();
@@ -847,7 +1146,7 @@ fn a_partial_layer_enqueue_does_not_advance_the_image_array() {
             layers: 1
         })
     );
-    app.window_mut(first).expect("first").request_repaint();
+    app.window_mut(first).expect("first").request_full_repaint();
     let _ = app.frame(first).expect("frame").expect("ok");
 
     let _ = app
@@ -927,7 +1226,7 @@ fn a_new_window_without_an_array_gets_zero_drawable_layers_while_growth_is_block
             layers: 1
         })
     );
-    app.window_mut(first).expect("first").request_repaint();
+    app.window_mut(first).expect("first").request_full_repaint();
     let _ = app.frame(first).expect("frame").expect("ok");
 
     let second = app.create_window(WindowOptions {
@@ -977,7 +1276,7 @@ fn a_new_window_without_an_array_gets_zero_drawable_layers_while_growth_is_block
         "未同步窗口（数组还是占位）一层都不能画（RBT-09：上限按窗口收敛）"
     );
 
-    app.window_mut(first).expect("first").request_repaint();
+    app.window_mut(first).expect("first").request_full_repaint();
     let _ = app.frame(first).expect("frame").expect("ok");
     app.upload_atlas_pages();
     for window in [first, second] {
@@ -1065,7 +1364,9 @@ fn an_occluded_window_does_not_block_growth_and_resyncs_when_it_returns() {
         .expect("offscreen renderer");
     app.upload_atlas_pages();
     for window in [first, second] {
-        app.window_mut(window).expect("window").request_repaint();
+        app.window_mut(window)
+            .expect("window")
+            .request_full_repaint();
         let _ = app.frame(window).expect("frame").expect("ok");
     }
 
@@ -1106,7 +1407,9 @@ fn an_occluded_window_does_not_block_growth_and_resyncs_when_it_returns() {
     app.window_mut(second)
         .expect("second")
         .set_atlas_participating_for_test(true);
-    app.window_mut(second).expect("second").request_repaint();
+    app.window_mut(second)
+        .expect("second")
+        .request_full_repaint();
     let _ = app.frame(second).expect("frame").expect("ok");
     app.upload_atlas_pages();
     let second_window = app.window(second).expect("second");
@@ -1128,7 +1431,7 @@ fn an_occluded_window_does_not_block_growth_and_resyncs_when_it_returns() {
 
 #[cfg(windows)]
 #[test]
-fn growth_degrades_after_a_window_stops_consuming_uploads() {
+fn growth_resumes_after_a_blocked_window_consumes_uploads() {
     use crate::{
         paint::atlas::AtlasKind,
         render::{AtlasArraySpec, DirtyRects},
@@ -1159,7 +1462,9 @@ fn growth_degrades_after_a_window_stops_consuming_uploads() {
         .expect("offscreen renderer");
     app.upload_atlas_pages();
     for window in [first, second] {
-        app.window_mut(window).expect("window").request_repaint();
+        app.window_mut(window)
+            .expect("window")
+            .request_full_repaint();
         let _ = app.frame(window).expect("frame").expect("ok");
     }
 
@@ -1187,27 +1492,30 @@ fn growth_degrades_after_a_window_stops_consuming_uploads() {
                 page: 16,
                 layers: 1
             }),
-            "阈值之前必须保持 fail-closed（不扩层）"
+            "增长被挡时保持旧 spec（不扩层）"
         );
     }
-    app.upload_atlas_pages();
-    assert_eq!(
-        app.window(first).expect("first").image_array_spec(),
-        Some(AtlasArraySpec {
-            page: 16,
-            layers: 2
-        }),
-        "连续被挡到阈值后必须降级推进（有界兜底）"
+    assert!(
+        app.text_runtime.image_growth_blocked,
+        "连续被挡必须进入显式 blocked 状态"
     );
-    assert_eq!(
-        app.window(second).expect("second").image_array_spec(),
-        None,
-        "降级时长期不消费上传的窗口记账作废（恢复后整组重传）"
-    );
-    assert_eq!(
-        app.window(second).expect("second").image_drawable_layers(),
-        0
-    );
+    let mut advanced = false;
+    for _ in 0..8 {
+        let _ = app.frame(first).expect("frame").expect("ok");
+        let _ = app.frame(second).expect("frame").expect("ok");
+        app.upload_atlas_pages();
+        if app.window(first).expect("first").image_array_spec()
+            == Some(AtlasArraySpec {
+                page: 16,
+                layers: 2,
+            })
+        {
+            advanced = true;
+            break;
+        }
+    }
+    assert!(advanced, "忙窗消费上传后必须恢复并推进整组 spec");
+    assert!(!app.text_runtime.image_growth_blocked);
 }
 
 #[cfg(windows)]
@@ -1304,7 +1612,7 @@ fn closing_a_window_releases_its_owned_resources() {
     assert_eq!(stats.used_pixels, 0);
     assert_eq!(
         stats.used_bytes,
-        2048 * 2048 * 4,
+        512 * 512 * 4,
         "回收后只剩常驻图片页字节（源字节也归还）"
     );
 }
@@ -1612,4 +1920,259 @@ fn async_ready_tile_can_be_applied_to_an_existing_node() {
         }),
         "Ready tile 必须被 set_canvas 应用到节点并上屏：{primitives:?}"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_boundary_frame_protects_pages_referenced_by_another_windows_scene() {
+    use crate::paint::atlas::AtlasKind;
+
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (_rt, mut app, first) = setup();
+    app.window_mut(first)
+        .expect("first")
+        .enable_offscreen_renderer()
+        .expect("offscreen renderer");
+    mount_glyph_text(&mut app, first);
+    let page = app
+        .text_runtime
+        .glyph_atlas
+        .device_page(AtlasKind::Glyph, 0)
+        .expect("first window opened a glyph page");
+    assert!(
+        app.window(first)
+            .expect("first")
+            .published_scene()
+            .is_some_and(|scene| !scene.atlas_pages().is_empty()),
+        "已提交 Scene 必须记录在屏图集页"
+    );
+    let second = app.create_window(WindowOptions {
+        title: "second".into(),
+        size: LogicalSize::new(px(64.0), px(64.0)),
+        ..WindowOptions::default()
+    });
+    let _ = app.frame(second).expect("frame").expect("idle frame");
+    let _ = app.frame(second).expect("frame").expect("idle frame");
+    app.text_runtime.glyph_atlas.request_eviction_for_test();
+    let _ = app.frame(second).expect("frame").expect("idle frame");
+    assert!(
+        !app.text_runtime.glyph_atlas.demand_pending_for_test(),
+        "帧边界必须消费 demand"
+    );
+    assert_eq!(
+        app.text_runtime
+            .glyph_atlas
+            .device_page(AtlasKind::Glyph, 0)
+            .expect("page survives")
+            .handle,
+        page.handle,
+        "另一窗口已提交 Scene 引用的页不得被本窗帧淘汰"
+    );
+    assert!(
+        app.text_runtime.atlas_boundary.candidates.is_empty(),
+        "在屏页被保护后不应有候选"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn full_page_version_uploads_cover_every_glyph_layer() {
+    use crate::paint::atlas::AtlasKind;
+
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (_rt, mut app, window) = setup();
+    app.window_mut(window)
+        .expect("window")
+        .enable_offscreen_renderer()
+        .expect("offscreen renderer");
+    mount_glyph_text(&mut app, window);
+    app.upload_atlas_pages();
+    let pages = app.text_runtime.glyph_atlas.page_count();
+    let extent = app.text_runtime.glyph_atlas.page_extent();
+    let bytes = u64::from(extent) * u64::from(extent);
+    assert!(pages > 0);
+    let before = app.window(window).expect("window").atlas_upload_bytes();
+    assert!(app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph));
+    app.upload_atlas_pages();
+    let uploaded = app
+        .window(window)
+        .expect("window")
+        .atlas_upload_bytes()
+        .saturating_sub(before);
+    assert_eq!(
+        uploaded,
+        bytes * u64::from(pages),
+        "版本变化必须真实上传整页字节（不是零上传）"
+    );
+    assert!(
+        uploaded == bytes * u64::from(pages),
+        "整页上传字节 = 页尺寸 × 层数，且不得依赖额外 CPU 整页常驻"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_renderer_epoch_reset_reuploads_glyph_and_image_atlases() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (_rt, mut app, window) = setup();
+    app.window_mut(window)
+        .expect("window")
+        .enable_offscreen_renderer()
+        .expect("offscreen renderer");
+    mount_glyph_text(&mut app, window);
+    let root = app.window(window).expect("window").tree().root();
+    let image = app.resources.insert(&png()).expect("image");
+    let _image_node = NodeBuilder::image(image.id(), crate::node::image::ImageFit::Fill)
+        .layout_override(LogicalRect::new(px(0.0), px(48.0), px(16.0), px(16.0)))
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("image node");
+    app.upload_atlas_pages();
+    let _ = app.frame(window).expect("frame").expect("headless frame");
+    assert!(app.window(window).expect("window").glyph_layer_received(0));
+    assert!(app.window(window).expect("window").image_page_received());
+    assert!(
+        app.window(window)
+            .expect("window")
+            .image_array_spec()
+            .is_some()
+    );
+    assert!(app.text_runtime.glyph_atlas.page_count() > 0);
+    let _ = app
+        .window_mut(window)
+        .expect("window")
+        .note_reset_epoch_for_test(1);
+    assert!(
+        app.window_mut(window)
+            .expect("window")
+            .note_reset_epoch_for_test(2),
+        "renderer rebuild epoch must force full republication"
+    );
+    assert!(!app.window(window).expect("window").glyph_layer_received(0));
+    assert!(
+        app.window(window)
+            .expect("window")
+            .image_array_spec()
+            .is_none()
+    );
+    let before = app.window(window).expect("window").atlas_upload_bytes();
+    app.upload_atlas_pages();
+    let uploaded = app
+        .window(window)
+        .expect("window")
+        .atlas_upload_bytes()
+        .saturating_sub(before);
+    assert!(uploaded > 0, "恢复后必须从权威页重传图集");
+    let _ = app.frame(window).expect("frame").expect("recovery frame");
+    assert!(app.window(window).expect("window").glyph_layer_received(0));
+    assert!(app.window(window).expect("window").image_page_received());
+    assert!(
+        app.window(window)
+            .expect("window")
+            .image_array_spec()
+            .is_some()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn glyph_pages_have_no_persistent_cpu_mirror() {
+    use crate::paint::atlas::AtlasKind;
+
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (_rt, mut app, window) = setup();
+    app.window_mut(window)
+        .expect("window")
+        .enable_offscreen_renderer()
+        .expect("offscreen renderer");
+    mount_glyph_text(&mut app, window);
+    app.upload_atlas_pages();
+    let pages = app.text_runtime.glyph_atlas.page_count();
+    let extent = app.text_runtime.glyph_atlas.page_extent();
+    let bytes = u64::from(extent) * u64::from(extent);
+    assert!(pages > 0);
+    let before = app.window(window).expect("window").atlas_upload_bytes();
+    app.upload_atlas_pages();
+    assert_eq!(
+        app.window(window).expect("window").atlas_upload_bytes(),
+        before,
+        "未变化的页不得因 CPU 整页副本而重复上传"
+    );
+    assert!(app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph));
+    app.upload_atlas_pages();
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .atlas_upload_bytes()
+            .saturating_sub(before),
+        bytes * u64::from(pages),
+        "页版本变化只上传页字节本身，不额外保留 CPU 镜像"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_boundary_eviction_repaints_text_on_every_window() {
+    use crate::paint::atlas::AtlasKind;
+
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (_rt, mut app, first) = setup();
+    app.window_mut(first)
+        .expect("window")
+        .enable_offscreen_renderer()
+        .expect("offscreen renderer");
+    mount_glyph_text(&mut app, first);
+    let second = app.create_window(WindowOptions {
+        title: "second".into(),
+        size: LogicalSize::new(px(64.0), px(64.0)),
+        ..WindowOptions::default()
+    });
+    app.window_mut(second)
+        .expect("second")
+        .enable_offscreen_renderer()
+        .expect("offscreen renderer");
+    let page0 = app
+        .text_runtime
+        .glyph_atlas
+        .device_page(AtlasKind::Glyph, 0)
+        .expect("page 0");
+    app.text_runtime
+        .glyph_atlas
+        .open_page_for_test(AtlasKind::Glyph, 0);
+    for _ in 0..2 {
+        let _ = app.frame(second).expect("frame").expect("frame outcome");
+    }
+    let page1 = app
+        .text_runtime
+        .glyph_atlas
+        .device_page(AtlasKind::Glyph, 1)
+        .expect("page 1");
+    app.text_runtime.glyph_atlas.request_eviction_for_test();
+    let _ = app.frame(second).expect("frame").expect("frame outcome");
+    assert!(
+        app.text_runtime.atlas_boundary.evicted.is_some(),
+        "未在屏的旧页必须被帧边界淘汰"
+    );
+    assert_eq!(
+        app.text_runtime
+            .glyph_atlas
+            .device_page(AtlasKind::Glyph, 0)
+            .expect("page 0 survives")
+            .handle,
+        page0.handle,
+        "在屏页必须保留"
+    );
+    assert_ne!(
+        app.text_runtime
+            .glyph_atlas
+            .device_page(AtlasKind::Glyph, 1)
+            .expect("page 1 rebuilt")
+            .handle,
+        page1.handle,
+        "未在屏页必须被重建"
+    );
+    assert!(
+        app.text_runtime.atlas_fanout > 0,
+        "边界淘汰后必须失效其他窗口的文本并请求重绘"
+    );
+    assert!(app.dispatcher.take_frame_wake(), "边界淘汰必须唤醒补帧");
 }

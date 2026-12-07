@@ -104,6 +104,7 @@ calloop = { workspace = true }
 calloop-wayland-source = { workspace = true }
 libc = { workspace = true }
 wayland-client = { workspace = true, features = ["system"] }
+wayland-cursor = { workspace = true }
 wayland-protocols = { workspace = true }
 xkbcommon = { workspace = true }
 

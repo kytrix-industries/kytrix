@@ -5,10 +5,7 @@ use smol_str::SmolStr;
 use crate::{
     layout::Axis,
     math::LogicalPx,
-    node::{
-        id::NodeId,
-        signal::{DerivedId, SignalScope},
-    },
+    node::{id::NodeId, signal::SignalScope},
     paint::atlas::AtlasKind,
     resources::DecodeCause,
     window::WindowId,
@@ -57,6 +54,81 @@ impl WaylandErrorKind {
 }
 
 impl std::fmt::Display for WaylandErrorKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ErrorDomain {
+    Window,
+    Node,
+    Interaction,
+    Layout,
+    Text,
+    Platform,
+    Input,
+    Io,
+    Config,
+}
+
+impl ErrorDomain {
+    pub const ALL: [Self; 9] = [
+        Self::Window,
+        Self::Node,
+        Self::Interaction,
+        Self::Layout,
+        Self::Text,
+        Self::Platform,
+        Self::Input,
+        Self::Io,
+        Self::Config,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::Node => "node",
+            Self::Interaction => "interaction",
+            Self::Layout => "layout",
+            Self::Text => "text",
+            Self::Platform => "platform",
+            Self::Input => "input",
+            Self::Io => "io",
+            Self::Config => "config",
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorDomain {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ErrorRecovery {
+    Recoverable,
+    Fatal,
+}
+
+impl ErrorRecovery {
+    #[must_use]
+    pub const fn is_recoverable(self) -> bool {
+        matches!(self, Self::Recoverable)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Recoverable => "recoverable",
+            Self::Fatal => "fatal",
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorRecovery {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.as_str())
     }
@@ -138,12 +210,6 @@ pub enum EngineError {
         scope: SignalScope,
         reader: NodeId,
     },
-
-    #[error(
-        "cyclic derived value {derived:?}: its compute closure depends on itself (directly or \
-         through another derived value)"
-    )]
-    CyclicDerived { derived: DerivedId },
 
     #[error(
         "invalid measure for {node:?} on the {axis:?} axis: {value} \
@@ -254,8 +320,6 @@ pub enum EngineError {
 
     #[error("clipboard access failed: {detail}")]
     Clipboard { detail: SmolStr },
-    #[error("cache mode conflict for {node:?}: {detail}")]
-    CacheModeConflict { node: NodeId, detail: SmolStr },
     #[error("node {node:?} is not scrollable (make_scroll / Clip::Bounds required)")]
     NotScrollable { node: NodeId },
     #[error(
@@ -302,10 +366,144 @@ pub enum EngineError {
         cause: WindowIconCause,
     },
 
+    #[cfg(any(test, feature = "test-support"))]
     #[error("pixel harness precondition failed: {cause}")]
     PixelHarness { cause: PixelHarnessCause },
 }
 
+impl EngineError {
+    #[must_use]
+    pub const fn domain(&self) -> ErrorDomain {
+        match self {
+            Self::UnknownWindow { .. }
+            | Self::WindowCreate { .. }
+            | Self::WindowBudgetExceeded { .. }
+            | Self::UnsupportedWindowCapability { .. }
+            | Self::WindowIcon { .. } => ErrorDomain::Window,
+            Self::StaleNode { .. }
+            | Self::ScopeOwnershipMismatch { .. }
+            | Self::InvalidMaxSize { .. }
+            | Self::NodeSpecInvalid { .. } => ErrorDomain::Node,
+            Self::FrameHookInstalled
+            | Self::AnimationLayoutRequiresOptIn { .. }
+            | Self::AnimationTargetInvalid { .. } => ErrorDomain::Interaction,
+            Self::InvalidMeasure { .. }
+            | Self::ClipDepthExceeded { .. }
+            | Self::NotVirtualList { .. }
+            | Self::InvalidContentWidth { .. }
+            | Self::VirtualListExtents { .. }
+            | Self::InvalidVirtualExtent { .. } => ErrorDomain::Layout,
+            Self::TextShape { .. }
+            | Self::TextEditNotAvailable { .. }
+            | Self::TextEditSpecInvalid { .. }
+            | Self::TextEditLayout { .. } => ErrorDomain::Text,
+            Self::UnsupportedGpu { .. }
+            | Self::DeviceLost { .. }
+            | Self::Wayland { .. }
+            | Self::ShaderLoad { .. }
+            | Self::Swapchain { .. }
+            | Self::Composition { .. }
+            | Self::FramePipeline { .. }
+            | Self::AppInit { .. }
+            | Self::A11yInit { .. }
+            | Self::Clipboard { .. }
+            | Self::AtlasExhausted { .. }
+            | Self::AtlasGrowthIncomplete { .. }
+            | Self::GeometryRegister { .. }
+            | Self::UnknownGeometry { .. }
+            | Self::GeometryRangeOutOfBounds { .. }
+            | Self::GeometryRangeUnaligned { .. }
+            | Self::GeometryRangeBytes { .. }
+            | Self::GeometryTruncateGrows { .. } => ErrorDomain::Platform,
+            Self::NotScrollable { .. } | Self::InvalidScrollProxy { .. } => ErrorDomain::Input,
+            Self::ResourceDecode { .. } | Self::InvalidImageIntrinsic { .. } => ErrorDomain::Io,
+            Self::InvalidDpiScale { .. } | Self::AnimationSpringInvalid { .. } => {
+                ErrorDomain::Config
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            Self::PixelHarness { .. } => ErrorDomain::Platform,
+        }
+    }
+
+    #[must_use]
+    pub const fn recovery(&self) -> ErrorRecovery {
+        match self {
+            Self::UnsupportedGpu { .. }
+            | Self::DeviceLost { .. }
+            | Self::ShaderLoad { .. }
+            | Self::FramePipeline { .. }
+            | Self::FrameHookInstalled
+            | Self::AppInit { .. }
+            | Self::WindowCreate { .. }
+            | Self::A11yInit { .. }
+            | Self::GeometryRegister { .. } => ErrorRecovery::Fatal,
+            Self::Wayland { kind, .. } => {
+                if kind.is_recoverable() {
+                    ErrorRecovery::Recoverable
+                } else {
+                    ErrorRecovery::Fatal
+                }
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            Self::PixelHarness { .. } => ErrorRecovery::Fatal,
+            Self::UnknownWindow { .. }
+            | Self::WindowBudgetExceeded { .. }
+            | Self::UnsupportedWindowCapability { .. }
+            | Self::WindowIcon { .. }
+            | Self::InvalidDpiScale { .. }
+            | Self::StaleNode { .. }
+            | Self::ScopeOwnershipMismatch { .. }
+            | Self::InvalidMaxSize { .. }
+            | Self::NodeSpecInvalid { .. }
+            | Self::AnimationLayoutRequiresOptIn { .. }
+            | Self::AnimationTargetInvalid { .. }
+            | Self::AnimationSpringInvalid { .. }
+            | Self::InvalidMeasure { .. }
+            | Self::ClipDepthExceeded { .. }
+            | Self::NotVirtualList { .. }
+            | Self::InvalidContentWidth { .. }
+            | Self::VirtualListExtents { .. }
+            | Self::InvalidVirtualExtent { .. }
+            | Self::TextShape { .. }
+            | Self::TextEditNotAvailable { .. }
+            | Self::TextEditSpecInvalid { .. }
+            | Self::TextEditLayout { .. }
+            | Self::Swapchain { .. }
+            | Self::Composition { .. }
+            | Self::AtlasExhausted { .. }
+            | Self::AtlasGrowthIncomplete { .. }
+            | Self::Clipboard { .. }
+            | Self::UnknownGeometry { .. }
+            | Self::GeometryRangeOutOfBounds { .. }
+            | Self::GeometryRangeUnaligned { .. }
+            | Self::GeometryRangeBytes { .. }
+            | Self::GeometryTruncateGrows { .. }
+            | Self::NotScrollable { .. }
+            | Self::InvalidScrollProxy { .. }
+            | Self::ResourceDecode { .. }
+            | Self::InvalidImageIntrinsic { .. } => ErrorRecovery::Recoverable,
+        }
+    }
+
+    #[must_use]
+    pub const fn recoverable(&self) -> bool {
+        self.recovery().is_recoverable()
+    }
+}
+
+impl From<&EngineError> for ErrorDomain {
+    fn from(error: &EngineError) -> Self {
+        error.domain()
+    }
+}
+
+impl From<&EngineError> for ErrorRecovery {
+    fn from(error: &EngineError) -> Self {
+        error.recovery()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelHarnessCause {
     NoCommittedFrame,
@@ -314,6 +512,7 @@ pub enum PixelHarnessCause {
     UnrepresentableSurface,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl std::fmt::Display for PixelHarnessCause {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -359,7 +558,13 @@ impl std::fmt::Display for WindowIconCause {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{math::px, paint::atlas::AtlasKind};
+    use crate::{
+        math::px,
+        paint::{
+            atlas::AtlasKind,
+            geometry::{GeometryBuffer, GeometryId},
+        },
+    };
 
     fn unsupported_gpu() -> EngineError {
         EngineError::UnsupportedGpu {
@@ -370,7 +575,8 @@ mod tests {
     }
 
     fn all_variants() -> Vec<EngineError> {
-        vec![
+        let geometry = GeometryId::for_test(1, 1);
+        let variants = vec![
             unsupported_gpu(),
             EngineError::DeviceLost {
                 reason: SmolStr::new_static("DXGI_ERROR_DEVICE_REMOVED"),
@@ -390,7 +596,26 @@ mod tests {
             EngineError::Composition {
                 detail: SmolStr::new_static("set_geometry: 0x8007000E"),
             },
+            EngineError::FramePipeline {
+                detail: SmolStr::new_static("the event loop returned"),
+            },
+            EngineError::FrameHookInstalled,
+            EngineError::AnimationLayoutRequiresOptIn {
+                node: NodeId::for_test(20, 1),
+            },
+            EngineError::AnimationTargetInvalid {
+                node: NodeId::for_test(21, 1),
+                detail: SmolStr::new_static("the target must be a layout node"),
+            },
+            EngineError::AnimationSpringInvalid {
+                detail: SmolStr::new_static("spring stiffness must be finite"),
+            },
             EngineError::InvalidDpiScale { factor: 0.0 },
+            EngineError::InvalidMaxSize {
+                node: NodeId::for_test(18, 1),
+                width: Some(px(f32::NAN)),
+                height: None,
+            },
             EngineError::StaleNode {
                 node: NodeId::for_test(3, 1),
             },
@@ -399,17 +624,14 @@ mod tests {
                 scope: SignalScope::from_index(2),
                 reader: NodeId::for_test(10, 1),
             },
-            EngineError::CyclicDerived {
-                derived: DerivedId::for_test(0),
-            },
             EngineError::InvalidMeasure {
                 node: NodeId::for_test(4, 1),
                 axis: Axis::X,
                 value: px(f32::NAN),
             },
-            EngineError::InvalidScrollProxy {
-                node: NodeId::for_test(15, 1),
-                target: NodeId::for_test(16, 1),
+            EngineError::NodeSpecInvalid {
+                parent: NodeId::for_test(17, 1),
+                detail: SmolStr::new_static("a text node needs a text style"),
             },
             EngineError::TextShape {
                 node: NodeId::for_test(5, 1),
@@ -434,8 +656,37 @@ mod tests {
                 layer: 1,
                 layers: 2,
             },
+            EngineError::ClipDepthExceeded {
+                depth: 65,
+                limit: 64,
+            },
             EngineError::GeometryRegister {
                 detail: SmolStr::new_static("geometry id 0:0 has no GPU buffers"),
+            },
+            EngineError::UnknownGeometry { geometry },
+            EngineError::GeometryRangeOutOfBounds {
+                geometry,
+                buffer: GeometryBuffer::Vertex,
+                range: 0..8,
+                len: 4,
+            },
+            EngineError::GeometryRangeUnaligned {
+                geometry,
+                buffer: GeometryBuffer::Index,
+                range: 0..4,
+                align: 12,
+            },
+            EngineError::GeometryRangeBytes {
+                geometry,
+                buffer: GeometryBuffer::Vertex,
+                range: 0..4,
+                bytes: 3,
+            },
+            EngineError::GeometryTruncateGrows {
+                geometry,
+                buffer: GeometryBuffer::Index,
+                requested: 8,
+                current: 4,
             },
             EngineError::AppInit {
                 detail: SmolStr::new_static("d3d12 D3D12CreateDevice: 0x887A0004"),
@@ -443,8 +694,40 @@ mod tests {
             EngineError::WindowCreate {
                 detail: SmolStr::new_static("CreateWindowExW: 0x8007057E"),
             },
+            EngineError::WindowBudgetExceeded {
+                windows: 4,
+                requested_bytes: 1 << 30,
+                limit_bytes: 2 << 30,
+            },
             EngineError::Clipboard {
                 detail: SmolStr::new_static("OpenClipboard: 0x80070005"),
+            },
+            EngineError::NotScrollable {
+                node: NodeId::for_test(23, 1),
+            },
+            EngineError::InvalidScrollProxy {
+                node: NodeId::for_test(15, 1),
+                target: NodeId::for_test(16, 1),
+            },
+            EngineError::NotVirtualList {
+                node: NodeId::for_test(24, 1),
+            },
+            EngineError::InvalidContentWidth {
+                node: NodeId::for_test(25, 1),
+            },
+            EngineError::VirtualListExtents {
+                expected: 4,
+                actual: 3,
+            },
+            EngineError::InvalidVirtualExtent {
+                index: 2,
+                value: px(-1.0),
+            },
+            EngineError::UnknownWindow {
+                window: crate::window::WindowId::for_test(9),
+            },
+            EngineError::A11yInit {
+                detail: SmolStr::new_static("the adapter could not be created"),
             },
             EngineError::ResourceDecode {
                 cause: DecodeCause::Capacity {
@@ -469,7 +752,191 @@ mod tests {
             EngineError::PixelHarness {
                 cause: PixelHarnessCause::SurfaceResized,
             },
-        ]
+        ];
+        assert_eq!(
+            variants.len(),
+            47,
+            "a new EngineError variant must be listed here and classified in the domain/recovery table"
+        );
+        variants
+    }
+
+    fn expected_classification(error: &EngineError) -> (ErrorDomain, ErrorRecovery) {
+        use ErrorDomain::{Config, Input, Interaction, Io, Layout, Node, Platform, Text, Window};
+        use ErrorRecovery::{Fatal, Recoverable};
+        match error {
+            EngineError::UnsupportedGpu { .. }
+            | EngineError::DeviceLost { .. }
+            | EngineError::ShaderLoad { .. }
+            | EngineError::FramePipeline { .. }
+            | EngineError::AppInit { .. }
+            | EngineError::A11yInit { .. }
+            | EngineError::GeometryRegister { .. }
+            | EngineError::PixelHarness { .. } => (Platform, Fatal),
+            EngineError::FrameHookInstalled => (Interaction, Fatal),
+            EngineError::WindowCreate { .. } => (Window, Fatal),
+            EngineError::Wayland { kind, .. } => (
+                Platform,
+                if kind.is_recoverable() {
+                    Recoverable
+                } else {
+                    Fatal
+                },
+            ),
+            EngineError::Swapchain { .. }
+            | EngineError::Composition { .. }
+            | EngineError::Clipboard { .. }
+            | EngineError::AtlasExhausted { .. }
+            | EngineError::AtlasGrowthIncomplete { .. }
+            | EngineError::UnknownGeometry { .. }
+            | EngineError::GeometryRangeOutOfBounds { .. }
+            | EngineError::GeometryRangeUnaligned { .. }
+            | EngineError::GeometryRangeBytes { .. }
+            | EngineError::GeometryTruncateGrows { .. } => (Platform, Recoverable),
+            EngineError::UnknownWindow { .. }
+            | EngineError::WindowBudgetExceeded { .. }
+            | EngineError::UnsupportedWindowCapability { .. }
+            | EngineError::WindowIcon { .. } => (Window, Recoverable),
+            EngineError::StaleNode { .. }
+            | EngineError::ScopeOwnershipMismatch { .. }
+            | EngineError::InvalidMaxSize { .. }
+            | EngineError::NodeSpecInvalid { .. } => (Node, Recoverable),
+            EngineError::AnimationLayoutRequiresOptIn { .. }
+            | EngineError::AnimationTargetInvalid { .. } => (Interaction, Recoverable),
+            EngineError::InvalidMeasure { .. }
+            | EngineError::ClipDepthExceeded { .. }
+            | EngineError::NotVirtualList { .. }
+            | EngineError::InvalidContentWidth { .. }
+            | EngineError::VirtualListExtents { .. }
+            | EngineError::InvalidVirtualExtent { .. } => (Layout, Recoverable),
+            EngineError::TextShape { .. }
+            | EngineError::TextEditNotAvailable { .. }
+            | EngineError::TextEditSpecInvalid { .. }
+            | EngineError::TextEditLayout { .. } => (Text, Recoverable),
+            EngineError::NotScrollable { .. } | EngineError::InvalidScrollProxy { .. } => {
+                (Input, Recoverable)
+            }
+            EngineError::ResourceDecode { .. } | EngineError::InvalidImageIntrinsic { .. } => {
+                (Io, Recoverable)
+            }
+            EngineError::InvalidDpiScale { .. } | EngineError::AnimationSpringInvalid { .. } => {
+                (Config, Recoverable)
+            }
+        }
+    }
+
+    #[test]
+    fn every_engine_error_is_classified_by_domain_and_recovery() {
+        for error in all_variants() {
+            let (domain, recovery) = expected_classification(&error);
+            assert_eq!(error.domain(), domain, "{error:?}");
+            assert_eq!(error.recovery(), recovery, "{error:?}");
+            assert_eq!(error.recoverable(), recovery.is_recoverable(), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn every_error_domain_has_a_classified_error() {
+        let mut covered = Vec::new();
+        for error in all_variants() {
+            covered.push(error.domain());
+        }
+        for domain in ErrorDomain::ALL {
+            assert!(covered.contains(&domain), "{domain} is unclassified");
+        }
+    }
+
+    #[test]
+    fn error_domains_are_named_and_enumerated_once() {
+        assert_eq!(ErrorDomain::ALL.len(), 9);
+        let mut seen: Vec<ErrorDomain> = Vec::new();
+        let mut names: Vec<&'static str> = Vec::new();
+        for domain in ErrorDomain::ALL {
+            assert!(!domain.as_str().is_empty());
+            assert_eq!(domain.to_string(), domain.as_str());
+            assert!(!seen.contains(&domain), "{domain} is listed twice");
+            assert!(
+                !names.contains(&domain.as_str()),
+                "{domain} shares the name {:?} with another domain",
+                domain.as_str()
+            );
+            seen.push(domain);
+            names.push(domain.as_str());
+        }
+        assert_eq!(names.len(), 9);
+    }
+
+    #[test]
+    fn error_recovery_names_its_policy() {
+        assert!(ErrorRecovery::Recoverable.is_recoverable());
+        assert!(!ErrorRecovery::Fatal.is_recoverable());
+        assert_eq!(ErrorRecovery::Recoverable.as_str(), "recoverable");
+        assert_eq!(ErrorRecovery::Fatal.to_string(), "fatal");
+    }
+
+    #[test]
+    fn classifications_convert_from_error_references() {
+        let error = EngineError::StaleNode {
+            node: NodeId::for_test(3, 1),
+        };
+        assert_eq!(ErrorDomain::from(&error), ErrorDomain::Node);
+        assert_eq!(ErrorRecovery::from(&error), ErrorRecovery::Recoverable);
+        for error in all_variants() {
+            assert_eq!(ErrorDomain::from(&error), error.domain(), "{error:?}");
+            assert_eq!(ErrorRecovery::from(&error), error.recovery(), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn wayland_recovery_follows_the_kind() {
+        for kind in [
+            WaylandErrorKind::CompositorGone,
+            WaylandErrorKind::Protocol,
+            WaylandErrorKind::MissingGlobal,
+        ] {
+            let error = EngineError::Wayland {
+                kind,
+                detail: SmolStr::new_static("the compositor failed"),
+            };
+            assert_eq!(error.domain(), ErrorDomain::Platform);
+            assert_eq!(error.recovery(), ErrorRecovery::Fatal);
+            assert!(!error.recoverable());
+        }
+        let lost = EngineError::Wayland {
+            kind: WaylandErrorKind::SurfaceLost,
+            detail: SmolStr::new_static("the surface was lost"),
+        };
+        assert_eq!(lost.domain(), ErrorDomain::Platform);
+        assert_eq!(lost.recovery(), ErrorRecovery::Recoverable);
+        assert!(lost.recoverable());
+    }
+
+    #[test]
+    fn platform_and_io_causes_map_into_classified_errors() {
+        let io = std::io::Error::from_raw_os_error(71);
+        let kind = WaylandErrorKind::from_io_error(&io);
+        let protocol = EngineError::Wayland {
+            kind,
+            detail: SmolStr::new_static("wl_display roundtrip failed"),
+        };
+        assert_eq!(protocol.domain(), ErrorDomain::Platform);
+        assert!(!protocol.recoverable());
+
+        let decode = EngineError::ResourceDecode {
+            cause: DecodeCause::UnsupportedFormat {
+                format: SmolStr::new_static("tiff"),
+            },
+        };
+        assert_eq!(decode.domain(), ErrorDomain::Io);
+        assert!(decode.recoverable());
+    }
+
+    #[test]
+    fn every_engine_error_renders_display_text() {
+        for error in all_variants() {
+            let text = error.to_string();
+            assert!(!text.is_empty(), "{error:?} has no display text");
+        }
     }
 
     #[test]
@@ -590,17 +1057,6 @@ mod tests {
             text.contains("text hit target"),
             "v2.1 E5 复用该变体表示「不能作为文本命中目标」：{text}"
         );
-    }
-
-    #[test]
-    fn cyclic_derived_display_mentions_self_dependency() {
-        let text = EngineError::CyclicDerived {
-            derived: DerivedId::for_test(2),
-        }
-        .to_string();
-
-        assert!(text.contains("DerivedId(2)"), "{text}");
-        assert!(text.contains("itself"), "{text}");
     }
 
     #[test]

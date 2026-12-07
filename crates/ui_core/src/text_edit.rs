@@ -1965,6 +1965,10 @@ pub(crate) fn set_value(
             .ok_or(EngineError::UnknownWindow { window })?;
         let tree = target.tree_mut();
         if let Some(display) = display {
+            let previous = tree
+                .text_content(node)
+                .map_or_else(SmolStr::default, |content| content.text.clone());
+            tree.note_text_edit_range(node, changed_range(previous.as_str(), display.as_str()));
             tree.set_text_content(node, TextContent::new(display, style));
             tree.mark_paint(node);
         }
@@ -1974,7 +1978,7 @@ pub(crate) fn set_value(
         }
     }
     if touched {
-        app.request_frame();
+        app.wake();
         note_activity(app, window);
     }
     Ok(changed)
@@ -2004,7 +2008,7 @@ pub(crate) fn set_label(
         let tree = target.tree_mut();
         tree.mark_a11y(node);
         sync_a11y_patch(tree, node);
-        app.request_frame();
+        app.wake();
     }
     Ok(changed)
 }
@@ -2035,7 +2039,7 @@ pub(crate) fn set_placeholder(
         tree.mark_paint(node);
         tree.mark_a11y(node);
         sync_a11y_patch(tree, node);
-        app.request_frame();
+        app.wake();
     }
     Ok(changed)
 }
@@ -2064,7 +2068,7 @@ pub(crate) fn set_a11y_invalid(
         let tree = target.tree_mut();
         tree.mark_a11y(node);
         sync_a11y_patch(tree, node);
-        app.request_frame();
+        app.wake();
     }
     Ok(changed)
 }
@@ -2096,7 +2100,7 @@ pub(crate) fn set_color(
             refresh_display_text(tree, node)?;
         }
         tree.mark_paint(node);
-        app.request_frame();
+        app.wake();
     }
     Ok(changed)
 }
@@ -2111,6 +2115,10 @@ fn refresh_display_text(tree: &mut NodeTree, node: NodeId) -> Result<(), EngineE
             editable.spec().text_style.clone(),
         )
     };
+    let previous = tree
+        .text_content(node)
+        .map_or_else(SmolStr::default, |content| content.text.clone());
+    tree.note_text_edit_range(node, changed_range(previous.as_str(), display.as_str()));
     tree.set_text_content(node, TextContent::new(display, style));
     Ok(())
 }
@@ -2147,10 +2155,11 @@ pub(crate) fn set_text_style(
             .ok_or(EngineError::TextEditNotAvailable { node })?
             .display_text()
             .to_owned();
+        tree.note_text_edit_range(node, 0..display.len());
         tree.set_text_content(node, TextContent::new(SmolStr::new(display), style));
         tree.invalidate_text_layout(node);
         tree.mark_paint(node);
-        app.request_frame();
+        app.wake();
     }
     Ok(changed)
 }
@@ -2168,17 +2177,14 @@ pub(crate) fn metrics(
     if tree.editable(node).is_none() {
         return Err(EngineError::TextEditNotAvailable { node });
     }
-    let width = ready_layout_width(tree, node)?;
-    let Some(slot) = tree.text_slot(node) else {
-        return Err(layout_error(node));
-    };
-    let shaped = slot.layout().shaped();
-    let metrics = shaped.line_metrics(width, shaped.style().alignment);
+    ready_layout_width(tree, node)?;
+    let block = tree.text_block(node).ok_or_else(|| layout_error(node))?;
+    let line_metrics = block.line_metrics();
     Ok(TextEditMetrics {
-        line_height: metrics.line_height,
-        first_baseline: metrics.first_baseline,
-        line_count: metrics.line_count,
-        content_height: metrics.content_height,
+        line_height: line_metrics.line_height,
+        first_baseline: line_metrics.first_baseline,
+        line_count: line_metrics.line_count,
+        content_height: line_metrics.content_height,
     })
 }
 
@@ -2305,12 +2311,47 @@ fn write_commit_effects(tree: &mut NodeTree, node: NodeId, result: CommitResult)
         return false;
     }
     if let (Some(display), Some(style)) = (result.display, result.style) {
+        note_changed_range(tree, node, display.as_str());
         tree.set_text_content(node, TextContent::new(display, style));
     }
     tree.mark_paint(node);
     tree.mark_a11y(node);
     sync_a11y_patch(tree, node);
     true
+}
+
+fn note_changed_range(tree: &mut NodeTree, node: NodeId, next: &str) {
+    let Some(previous) = tree.text_content(node).map(|content| content.text.clone()) else {
+        return;
+    };
+    tree.note_text_edit_range(node, changed_range(previous.as_str(), next));
+}
+
+fn changed_range(previous: &str, next: &str) -> core::ops::Range<usize> {
+    let previous_bytes = previous.as_bytes();
+    let next_bytes = next.as_bytes();
+    let max_prefix = previous.len().min(next.len());
+    let mut prefix = 0usize;
+    while prefix < max_prefix && previous_bytes[prefix] == next_bytes[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && !previous.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let max_suffix = max_prefix - prefix;
+    let mut suffix = 0usize;
+    while suffix < max_suffix
+        && previous_bytes[previous.len() - 1 - suffix] == next_bytes[next.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!previous.is_char_boundary(previous.len() - suffix)
+            || !next.is_char_boundary(next.len() - suffix))
+    {
+        suffix -= 1;
+    }
+    prefix..previous.len() - suffix
 }
 
 fn commit_result(
@@ -2326,7 +2367,7 @@ fn commit_result(
         return Err(EngineError::UnknownWindow { window });
     };
     write_commit_effects(target.tree_mut(), node, result);
-    app.request_frame();
+    app.wake();
     note_activity(app, window);
     Ok(true)
 }
@@ -2443,12 +2484,15 @@ pub(crate) fn set_selection(
     let (anchor, focus) = if at_edge(anchor) && at_edge(focus) {
         (anchor, focus)
     } else {
-        with_editable_layout(app, window, node, |_, layout| {
-            (
-                converged_byte(layout, display_len, anchor),
-                converged_byte(layout, display_len, focus),
-            )
-        })?
+        ensure_text_layout(app, window, node)?;
+        let block = app
+            .window(window)
+            .ok_or(EngineError::UnknownWindow { window })?
+            .tree()
+            .text_block(node)
+            .cloned()
+            .ok_or_else(|| layout_error(node))?;
+        (block.converged_byte(anchor), block.converged_byte(focus))
     };
     if composing {
         let (raw_anchor, raw_focus) = {
@@ -2500,13 +2544,6 @@ pub(crate) fn set_selection(
             TextCursor::at(focus, display_len),
         ),
     )
-}
-
-fn converged_byte(layout: &Layout<ColorBrush>, display_len: usize, byte: usize) -> usize {
-    match parley::Cluster::from_byte_index(layout, byte) {
-        Some(cluster) => cluster.text_range().start,
-        None => display_len,
-    }
 }
 
 pub(crate) fn set_selection_from_character_indices(
@@ -2585,26 +2622,32 @@ pub(crate) fn insert_text(
 ) -> Result<bool, EngineError> {
     let _ = cancel_composition(app, window, node);
     let enabled = editable_enabled(app, window, node)?;
-    let prepared = with_editable_layout(app, window, node, |editable, _layout| {
+    let prepared = {
+        let tree = app
+            .window(window)
+            .ok_or(EngineError::UnknownWindow { window })?
+            .tree();
+        validate_node(tree, window, node)?;
+        let editable = tree
+            .editable(node)
+            .ok_or(EngineError::TextEditNotAvailable { node })?;
         if editable.spec().readonly || !enabled {
-            return None;
+            None
+        } else {
+            let sanitized = sanitize(text, editable.spec().multiline);
+            let selection = editable.selection();
+            let display_range = selection.range();
+            let raw_start = editable.raw_byte_for_display(display_range.start);
+            let raw_end = editable.raw_byte_for_display(display_range.end);
+            let removed = grapheme_count(&editable.committed()[raw_start..raw_end]);
+            let room = match editable.spec().max_length {
+                Some(max) => max.saturating_sub(editable.graphemes().saturating_sub(removed)),
+                None => usize::MAX,
+            };
+            let inserted = truncate_graphemes(&sanitized, Some(room));
+            (!inserted.is_empty()).then(|| (raw_start..raw_end, SmolStr::new(inserted)))
         }
-        let sanitized = sanitize(text, editable.spec().multiline);
-        let selection = editable.selection();
-        let display_range = selection.range();
-        let raw_start = editable.raw_byte_for_display(display_range.start);
-        let raw_end = editable.raw_byte_for_display(display_range.end);
-        let removed = grapheme_count(&editable.committed()[raw_start..raw_end]);
-        let room = match editable.spec().max_length {
-            Some(max) => max.saturating_sub(editable.graphemes().saturating_sub(removed)),
-            None => usize::MAX,
-        };
-        let inserted = truncate_graphemes(&sanitized, Some(room));
-        if inserted.is_empty() {
-            return None;
-        }
-        Some((raw_start..raw_end, SmolStr::new(inserted)))
-    })?;
+    };
     let Some((range, inserted)) = prepared else {
         return Ok(false);
     };
@@ -2787,14 +2830,14 @@ fn delete_side(
 ) -> Result<bool, EngineError> {
     let _ = cancel_composition(app, window, node);
     let enabled = editable_enabled(app, window, node)?;
-    let prepared = with_editable_layout(app, window, node, |editable, layout| {
-        if editable.spec().readonly || !enabled {
-            return None;
-        }
-        let selection = editable.selection();
-        let display_range = if selection.is_collapsed() {
-            let focus = selection.focus.to_parley(layout);
-            if word {
+    let prepared = if word {
+        with_editable_layout(app, window, node, |editable, layout| {
+            if editable.spec().readonly || !enabled {
+                return None;
+            }
+            let selection = editable.selection();
+            let display_range = if selection.is_collapsed() {
+                let focus = selection.focus.to_parley(layout);
                 let target = if forward {
                     focus.next_logical_word(layout)
                 } else {
@@ -2805,28 +2848,57 @@ fn delete_side(
                 }
                 target.index().min(focus.index())..target.index().max(focus.index())
             } else {
-                let cluster = if forward {
-                    focus.downstream_cluster(layout)
-                } else {
-                    focus.upstream_cluster(layout)
-                };
-                let cluster = cluster?;
-                cluster.text_range()
+                selection.range()
+            };
+            if display_range.is_empty() {
+                return None;
             }
+            let raw = editable.raw_byte_for_display(display_range.start)
+                ..editable.raw_byte_for_display(display_range.end);
+            if raw.is_empty() {
+                return None;
+            }
+            let caret = raw.start;
+            Some((raw, caret))
+        })?
+    } else {
+        ensure_text_layout(app, window, node)?;
+        let tree = app
+            .window(window)
+            .ok_or(EngineError::UnknownWindow { window })?
+            .tree();
+        validate_node(tree, window, node)?;
+        let editable = tree
+            .editable(node)
+            .ok_or(EngineError::TextEditNotAvailable { node })?;
+        if editable.spec().readonly || !enabled {
+            None
         } else {
-            selection.range()
-        };
-        if display_range.is_empty() {
-            return None;
+            let selection = editable.selection();
+            let display_range = if selection.is_collapsed() {
+                let block = tree.text_block(node).ok_or_else(|| layout_error(node))?;
+                let downstream = matches!(selection.focus.affinity, TextAffinity::Downstream);
+                let cluster = if forward {
+                    block.downstream_cluster(selection.focus.byte, downstream)
+                } else {
+                    block.upstream_cluster(selection.focus.byte, downstream)
+                };
+                let Some(cluster) = cluster else {
+                    return Ok(false);
+                };
+                cluster
+            } else {
+                selection.range()
+            };
+            if display_range.is_empty() {
+                None
+            } else {
+                let raw = editable.raw_byte_for_display(display_range.start)
+                    ..editable.raw_byte_for_display(display_range.end);
+                (!raw.is_empty()).then_some((raw.clone(), raw.start))
+            }
         }
-        let raw = editable.raw_byte_for_display(display_range.start)
-            ..editable.raw_byte_for_display(display_range.end);
-        if raw.is_empty() {
-            return None;
-        }
-        let caret = raw.start;
-        Some((raw, caret))
-    })?;
+    };
     let Some((range, caret)) = prepared else {
         return Ok(false);
     };
@@ -2914,7 +2986,7 @@ fn store_selection(
         changed
     };
     if changed {
-        app.request_frame();
+        app.wake();
         note_activity(app, window);
     }
     Ok(changed)
@@ -2944,36 +3016,18 @@ fn with_editable_layout<R>(
     node: NodeId,
     body: impl FnOnce(&EditableText, &Layout<ColorBrush>) -> R,
 ) -> Result<R, EngineError> {
+    ensure_text_layout(app, window, node)?;
+    crate::app::with_editable_parley(app, window, node, body)
+}
+
+fn ensure_text_layout(app: &mut App, window: WindowId, node: NodeId) -> Result<(), EngineError> {
     if !layout_matches(app, window, node)? {
         let _ = app.refresh_text(window);
         if !layout_matches(app, window, node)? {
             return Err(layout_error(node));
         }
     }
-    let target = app
-        .window(window)
-        .ok_or(EngineError::UnknownWindow { window })?;
-    let tree = target.tree();
-    validate_node(tree, window, node)?;
-    let editable = tree
-        .editable(node)
-        .ok_or(EngineError::TextEditNotAvailable { node })?;
-    let shaped = tree
-        .text_slot(node)
-        .ok_or_else(|| layout_error(node))?
-        .layout()
-        .shaped();
-    let width = tree
-        .text_layout_width(node)
-        .ok_or_else(|| layout_error(node))?;
-    shaped
-        .with_broken_layout(width, shaped.style().alignment, |layout| {
-            body(editable, layout)
-        })
-        .ok_or_else(|| EngineError::TextEditLayout {
-            node,
-            detail: SmolStr::new_static("editable text has no parley layout"),
-        })
+    Ok(())
 }
 
 fn layout_matches(app: &App, window: WindowId, node: NodeId) -> Result<bool, EngineError> {
@@ -2985,15 +3039,16 @@ fn layout_matches(app: &App, window: WindowId, node: NodeId) -> Result<bool, Eng
     let editable = tree
         .editable(node)
         .ok_or(EngineError::TextEditNotAvailable { node })?;
+    if tree.text_dirty_pending(node) {
+        return Ok(false);
+    }
     let Some(slot) = tree.text_slot(node) else {
         return Ok(false);
     };
-    let shaped = slot.layout().shaped();
-    Ok(shaped.text() == editable.display_text()
-        && tree.text_content(node).is_some_and(|content| {
-            shaped.same_shaping_inputs(&crate::text::ResolvedTextStyle::resolve(&content.style))
-                && shaped.inline_boxes() == content.inline_boxes.as_ref()
-        }))
+    let Some(block) = slot.block() else {
+        return Ok(false);
+    };
+    Ok(block.text() == editable.display_text())
 }
 
 fn page_viewport_height(app: &App, window: WindowId, node: NodeId) -> LogicalPx {
@@ -3113,6 +3168,98 @@ fn validate_node(tree: &NodeTree, window: WindowId, node: NodeId) -> Result<(), 
     tree.get(node).map(|_| ())
 }
 
+pub(crate) fn paragraph_at_byte(
+    app: &App,
+    window: WindowId,
+    node: NodeId,
+    byte: usize,
+) -> Result<(usize, usize), EngineError> {
+    let tree = app
+        .window(window)
+        .ok_or(EngineError::UnknownWindow { window })?
+        .tree();
+    validate_node(tree, window, node)?;
+    let len = tree
+        .text_content(node)
+        .map_or(0, |content| content.text.len());
+    let byte = byte.min(len);
+    let index = tree
+        .text_paragraph_at_byte(node, byte)
+        .ok_or_else(|| layout_error(node))?;
+    let block = tree.text_block(node).ok_or_else(|| layout_error(node))?;
+    let local = block
+        .paragraph_local_byte(index, byte)
+        .ok_or_else(|| layout_error(node))?;
+    Ok((index, local))
+}
+
+pub(crate) fn paragraph_bytes(
+    app: &App,
+    window: WindowId,
+    node: NodeId,
+    index: usize,
+) -> Result<core::ops::Range<usize>, EngineError> {
+    let tree = app
+        .window(window)
+        .ok_or(EngineError::UnknownWindow { window })?
+        .tree();
+    validate_node(tree, window, node)?;
+    tree.text_paragraph_bytes(node, index)
+        .ok_or_else(|| layout_error(node))
+}
+
+pub(crate) fn paragraphs_for_edit(
+    app: &App,
+    window: WindowId,
+    node: NodeId,
+    range: core::ops::Range<usize>,
+) -> Result<core::ops::Range<usize>, EngineError> {
+    let tree = app
+        .window(window)
+        .ok_or(EngineError::UnknownWindow { window })?
+        .tree();
+    validate_node(tree, window, node)?;
+    tree.text_paragraphs_for_edit(node, range)
+        .ok_or_else(|| layout_error(node))
+}
+
+pub(crate) fn paragraphs_for_edit_after_edit(
+    app: &App,
+    window: WindowId,
+    node: NodeId,
+    range: core::ops::Range<usize>,
+    inserted: &str,
+) -> Result<core::ops::Range<usize>, EngineError> {
+    let tree = app
+        .window(window)
+        .ok_or(EngineError::UnknownWindow { window })?
+        .tree();
+    validate_node(tree, window, node)?;
+    if tree.text_dirty_pending(node) {
+        return Err(layout_error(node));
+    }
+    tree.text_block(node)
+        .map(|block| block.edit_affects_paragraphs(range, inserted))
+        .ok_or_else(|| layout_error(node))
+}
+
+pub(crate) fn paragraph_global_byte(
+    app: &App,
+    window: WindowId,
+    node: NodeId,
+    index: usize,
+    local: usize,
+) -> Result<usize, EngineError> {
+    let tree = app
+        .window(window)
+        .ok_or(EngineError::UnknownWindow { window })?
+        .tree();
+    validate_node(tree, window, node)?;
+    tree.text_block(node)
+        .and_then(|block| block.paragraph_global_byte(index, local))
+        .ok_or_else(|| layout_error(node))
+}
+
 fn layout_error(node: NodeId) -> EngineError {
     EngineError::TextEditLayout {
         node,
@@ -3130,11 +3277,10 @@ fn ready_layout_width(tree: &NodeTree, node: NodeId) -> Result<LogicalPx, Engine
     let Some(slot) = tree.text_slot(node) else {
         return Err(layout_error(node));
     };
-    let shaped = slot.layout().shaped();
-    if shaped.text() != content.text.as_str()
-        || !shaped.same_shaping_inputs(&crate::text::ResolvedTextStyle::resolve(&content.style))
-        || shaped.inline_boxes() != content.inline_boxes.as_ref()
-    {
+    let Some(block) = slot.block() else {
+        return Err(layout_error(node));
+    };
+    if block.text() != content.text.as_str() {
         return Err(layout_error(node));
     }
     if !slot.laid() {
@@ -3184,7 +3330,7 @@ pub(crate) fn handle_ime(app: &mut App, window: WindowId, event: &ImeEvent) -> b
         return true;
     }
     if ime_edit(app, window, context.node, event) {
-        app.request_frame();
+        app.wake();
         note_activity(app, window);
     }
     true
@@ -3244,6 +3390,7 @@ pub(crate) fn apply_focus(tree: &mut NodeTree, node: NodeId, focused: bool) -> b
                 editable.spec().text_style.clone(),
             )
         };
+        tree.note_text_edit_range(node, 0..text.len());
         tree.set_text_content(node, TextContent::new(text, style));
     }
     tree.mark_paint(node);
@@ -3941,7 +4088,7 @@ pub(crate) fn resume_after_owner_release(app: &mut App) {
         }
     }
     if marked {
-        app.request_frame();
+        app.wake();
     }
 }
 
@@ -4071,7 +4218,7 @@ fn sync_caret_visible(
         tree.mark_paint(node);
     }
     if changed && request_frame {
-        app.request_frame();
+        app.wake();
     }
     changed
 }

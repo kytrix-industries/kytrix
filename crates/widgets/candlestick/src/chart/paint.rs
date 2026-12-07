@@ -15,13 +15,14 @@ use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     app::App,
     error::EngineError,
-    math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
+    math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, px},
     node::{builder::NodeBuilder, id::NodeId, tree::HitFocusSkip},
     paint::{
         canvas::Canvas,
         color::Color,
-        geometry::{GeometryDesc, GeometryId, GeometryPipeline, IndexType, Topology},
-        primitive::{Path, Quad, QuadPaint},
+        geometry::{GeometryDesc, GeometryId},
+        geometry_builder::{GeometryBatch, StrokeStyle, stroke_polyline},
+        primitive::{GeometryDraw, Path, Quad, QuadPaint},
         style::{Style, StylePatch},
         style_builder::StyleBuilder,
     },
@@ -42,8 +43,9 @@ use super::{
 };
 use crate::{
     indicator::{
-        CandlestickIndicatorConfig, IndicatorId, IndicatorInput, IndicatorPane, IndicatorSeries,
-        LineShape, ValueRange, compute_indicators, definition_of, enabled_sub_plot_ids,
+        CandlestickIndicatorConfig, IndicatorId, IndicatorInput, IndicatorLine, IndicatorPane,
+        IndicatorSeries, LineShape, ValueRange, compute_indicators, definition_of,
+        enabled_sub_plot_ids,
     },
     model::{CandlePrices, CandlestickSeriesSnapshot},
     time::{format_axis_time, maximum_countdown_label},
@@ -70,7 +72,6 @@ const SUB_PLOT_COMPACT_HEIGHT: LogicalPx = px(5.0 * TEXT_ROW_HEIGHT.value());
 const CROSSHAIR_TAG_HEIGHT: LogicalPx = px(20.0);
 const CROSSHAIR_TIME_TAG_WIDTH: LogicalPx = px(132.0);
 const DASH_LENGTH: LogicalPx = px(5.0);
-const DASH_GAP: LogicalPx = px(9.0);
 const LINE_WIDTH: LogicalPx = px(1.0);
 const LEGEND_ENTRY_GAP: LogicalPx = px(10.0);
 const FIXED_SEGMENTS: usize = 14;
@@ -151,6 +152,20 @@ impl ChartSegment {
             Self::Grid | Self::LatestPriceLines | Self::CrosshairLines | Self::CrosshairTimeTag
         )
     }
+
+    fn depends_on_pointer(self) -> bool {
+        !matches!(
+            self,
+            Self::Grid
+                | Self::PriceLabels
+                | Self::TimeLabels
+                | Self::SubPlotLabels(_)
+                | Self::MainLines
+                | Self::CandleBodies
+                | Self::LatestPriceLines
+                | Self::LatestPriceText
+        )
+    }
 }
 
 pub(crate) struct ChartFrame<'a> {
@@ -199,13 +214,19 @@ pub(crate) struct ChartCanvas {
     segments: Vec<SegmentNodes>,
     rects: Vec<LogicalRect>,
     layout: Option<ChartLayout>,
+    visible: Option<VisibleChart>,
     painted: Option<PaintedCanvas>,
     text: ChartTextCache,
     readout: ReadoutCache,
     indicators: Option<IndicatorValues>,
     #[cfg(test)]
     indicator_builds: usize,
-    geometry: Vec<GeometryId>,
+    geometry: Vec<Vec<GeometrySlot>>,
+    anchor: Option<DataGeometryAnchor>,
+    crosshair: Option<CrosshairGeometry>,
+    latest_line: Option<LatestLineGeometry>,
+    #[cfg(test)]
+    last_geometry_stats: GeometryStats,
 }
 
 struct PaintedCanvas {
@@ -222,20 +243,85 @@ impl PaintedCanvas {
             && self.indicators == *frame.indicators
             && self.countdown_label == *frame.countdown_label
     }
+
+    fn data_matches(&self, frame: &ChartFrame<'_>, data: DataKey) -> bool {
+        self.key.data == data
+            && self.snapshot.shares_chart_data_with(frame.snapshot)
+            && self.indicators == *frame.indicators
+            && self.countdown_label == *frame.countdown_label
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct PaintedKey {
+struct DataKey {
     size: LogicalSize,
     candle_width: LogicalPx,
     right_timestamp: Option<i64>,
-    cursor: Option<LogicalPoint>,
     interval: TimeFrame,
     zone: UtcOffset,
     panel_open: bool,
     colors: ChartPalette,
     language: LanguageCode,
     catalog_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PaintedKey {
+    data: DataKey,
+    cursor: Option<LogicalPoint>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LatestLineGeometry {
+    bounds_origin: LogicalPoint,
+    plot_origin_x: LogicalPx,
+    plot_width: LogicalPx,
+    y: LogicalPx,
+    id: GeometryId,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CrosshairGeometry {
+    bounds: LogicalRect,
+    data_bounds: LogicalRect,
+    plot: LogicalRect,
+    vertical: GeometryId,
+    horizontal: GeometryId,
+    cursor: LogicalPoint,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GeometrySlot {
+    id: GeometryId,
+    vertex_len: u32,
+    index_len: u32,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GeometryStats {
+    inserts: usize,
+    updates: usize,
+    bytes: usize,
+    inserted: [usize; SEGMENT_COUNT],
+    updated: [usize; SEGMENT_COUNT],
+}
+
+#[cfg(test)]
+impl GeometryStats {
+    fn inserted(&self, segment: ChartSegment) -> usize {
+        self.inserted[segment.index()]
+    }
+
+    fn updated(&self, segment: ChartSegment) -> usize {
+        self.updated[segment.index()]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaintMode {
+    Full,
+    Cursor,
 }
 
 struct IndicatorValues {
@@ -253,13 +339,19 @@ impl ChartCanvas {
             segments: Vec::with_capacity(SEGMENT_COUNT),
             rects: vec![LogicalRect::default(); SEGMENT_COUNT],
             layout: None,
+            visible: None,
             painted: None,
             text: ChartTextCache::new(),
             readout: ReadoutCache::default(),
             indicators: None,
             #[cfg(test)]
             indicator_builds: 0,
-            geometry: Vec::new(),
+            geometry: vec![Vec::new(); SEGMENT_COUNT],
+            anchor: None,
+            crosshair: None,
+            latest_line: None,
+            #[cfg(test)]
+            last_geometry_stats: GeometryStats::default(),
         }
     }
 
@@ -298,6 +390,16 @@ impl ChartCanvas {
     #[cfg(test)]
     pub(crate) fn segment_rect(&self, segment: ChartSegment) -> Option<LogicalRect> {
         self.rects.get(segment.index()).copied()
+    }
+
+    #[cfg(test)]
+    fn visible(&self) -> Option<&VisibleChart> {
+        self.visible.as_ref()
+    }
+
+    #[cfg(test)]
+    fn geometry_stats(&self) -> GeometryStats {
+        self.last_geometry_stats
     }
 
     pub(crate) fn build(
@@ -383,11 +485,10 @@ impl ChartCanvas {
         let colors = ChartPalette::resolve(cx.theme().theme_for(appearance));
         let language = *cx.read(&cx.language());
         let translate = cx.translate().clone();
-        let key = PaintedKey {
+        let data = DataKey {
             size,
             candle_width: frame.viewport.candle_width,
             right_timestamp: frame.viewport.right_timestamp,
-            cursor: frame.viewport.cursor,
             interval: frame.interval,
             zone: frame.data_time_zone,
             panel_open: frame.panel_open,
@@ -397,6 +498,10 @@ impl ChartCanvas {
                 .as_ref()
                 .map_or(0, |display| display.generation_id().get()),
         };
+        let key = PaintedKey {
+            data,
+            cursor: frame.viewport.cursor,
+        };
         if self
             .painted
             .as_ref()
@@ -404,16 +509,31 @@ impl ChartCanvas {
         {
             return Ok(false);
         }
+        let mode = if self
+            .painted
+            .as_ref()
+            .is_some_and(|painted| painted.data_matches(frame, data))
+        {
+            PaintMode::Cursor
+        } else {
+            PaintMode::Full
+        };
 
         let chart_bounds = LogicalRect::from_origin_size(LogicalPoint::ZERO, size);
-        let (segments, geometry) = self.paint(
+        let mut output = self.paint(
             cx.app_mut(),
             &translate,
             display,
             frame,
             chart_bounds,
             colors,
+            mode,
         )?;
+        #[cfg(test)]
+        {
+            self.last_geometry_stats = output.stats;
+        }
+        self.geometry = std::mem::take(&mut output.geometry);
         let mut changed = false;
         if let Some(frame_node) = self.frame
             && self.frame_rect != Some(chart_bounds)
@@ -423,7 +543,7 @@ impl ChartCanvas {
             self.frame_rect = Some(chart_bounds);
             changed = true;
         }
-        for (segment, rect, canvas) in segments {
+        for (segment, rect, canvas) in output.segments {
             let index = segment.index();
             if self.rects[index] != rect {
                 self.rects[index] = rect;
@@ -435,27 +555,19 @@ impl ChartCanvas {
             }
             changed |= cx.set_canvas(self.segments[index].canvas, canvas)?;
         }
-        if changed {
-            for id in std::mem::take(&mut self.geometry) {
-                cx.app_mut().geometry_mut().release(id);
-            }
-            self.geometry = geometry;
-            self.painted = Some(PaintedCanvas {
-                key,
-                snapshot: frame.snapshot.clone(),
-                indicators: frame.indicators.clone(),
-                countdown_label: frame.countdown_label.clone(),
-            });
-        } else {
-            for id in geometry {
-                cx.app_mut().geometry_mut().release(id);
-            }
-        }
+        self.painted = Some(PaintedCanvas {
+            key,
+            snapshot: frame.snapshot.clone(),
+            indicators: frame.indicators.clone(),
+            countdown_label: frame.countdown_label.clone(),
+        });
         Ok(changed)
     }
 
     pub(crate) fn clear(&mut self) {
         self.layout = None;
+        self.visible = None;
+        self.anchor = None;
         self.painted = None;
         self.indicators = None;
         self.text.clear();
@@ -463,9 +575,19 @@ impl ChartCanvas {
     }
 
     pub(crate) fn release(&mut self, cx: &mut WidgetCx<'_>) {
-        for id in std::mem::take(&mut self.geometry) {
-            cx.app_mut().geometry_mut().release(id);
+        for slots in std::mem::take(&mut self.geometry) {
+            for slot in slots {
+                cx.app_mut().geometry_mut().release(slot.id);
+            }
         }
+        if let Some(crosshair) = self.crosshair.take() {
+            cx.app_mut().geometry_mut().release(crosshair.vertical);
+            cx.app_mut().geometry_mut().release(crosshair.horizontal);
+        }
+        if let Some(latest_line) = self.latest_line.take() {
+            cx.app_mut().geometry_mut().release(latest_line.id);
+        }
+        self.geometry = vec![Vec::new(); SEGMENT_COUNT];
         if let Some(node) = self.node.take()
             && cx.tree().get(node).is_ok()
         {
@@ -529,19 +651,43 @@ impl ChartCanvas {
         frame: &ChartFrame<'_>,
         bounds: LogicalRect,
         colors: ChartPalette,
-    ) -> Result<(Vec<PaintedSegment>, Vec<GeometryId>), EngineError> {
+        mode: PaintMode,
+    ) -> Result<PaintedOutput, EngineError> {
         let series = self.series(frame.snapshot, frame.indicators);
         let sub_plot_ids = enabled_sub_plot_ids(frame.indicators);
-        let layout = resolve_chart_layout(
-            app,
-            &mut self.text,
-            frame,
-            bounds,
-            colors,
-            &series,
-            &sub_plot_ids,
-        );
-        let visible = prepare_visible_chart(frame, &layout, &series, &sub_plot_ids);
+        if mode == PaintMode::Full {
+            let layout = resolve_chart_layout(
+                app,
+                &mut self.text,
+                frame,
+                bounds,
+                colors,
+                &series,
+                &sub_plot_ids,
+            );
+            let visible = prepare_visible_chart(frame, &layout, &series, &sub_plot_ids);
+            self.layout = Some(layout);
+            self.visible = visible;
+        }
+        let layout = self
+            .layout
+            .as_ref()
+            .expect("a painted chart has a resolved layout");
+        let visible = self.visible.as_ref();
+        let range = visible.map_or(0..0, |visible| visible.range.clone());
+        let anchor = self
+            .anchor
+            .as_ref()
+            .filter(|anchor| visible.is_some() && anchor.matches(frame, bounds.size, &range));
+        let rebuilt = anchor.is_none();
+        let built = match anchor {
+            Some(anchor) => anchor.built.clone(),
+            None => extended_range(range.clone(), frame.snapshot.candles().len()),
+        };
+        let build_end = anchor.map_or(range.end, |anchor| anchor.end);
+        let old_geometry = std::mem::take(&mut self.geometry);
+        let crosshair = self.crosshair.take();
+        let latest_line = self.latest_line.take();
         let mut painter = ChartPainter {
             app,
             text: &mut self.text,
@@ -549,22 +695,106 @@ impl ChartCanvas {
             translate,
             display,
             frame,
-            layout: &layout,
-            visible: visible.as_ref(),
+            layout,
+            visible,
             series: &series,
             colors,
             bounds,
+            scale: 1.0,
+            mode,
+            anchor,
+            built: built.clone(),
+            build_end,
+            crosshair,
+            latest_line,
             segments: (0..SEGMENT_COUNT).map(|_| None).collect(),
-            geometry: Vec::new(),
+            geometry: GeometryRegistry::new(old_geometry),
             price_tick: frame.snapshot.price_tick(),
         };
-        painter.paint()?;
-        let ChartPainter {
-            segments, geometry, ..
-        } = painter;
-        self.layout = Some(layout);
-        Ok((collect_segments(segments), geometry))
+        if let Err(error) = painter.paint() {
+            let (geometry, crosshair, latest_line) = painter.recover();
+            self.geometry = geometry;
+            self.crosshair = crosshair;
+            self.latest_line = latest_line;
+            return Err(error);
+        }
+        let segments = collect_segments(std::mem::take(&mut painter.segments), mode);
+        #[cfg(test)]
+        let stats = painter.geometry_stats();
+        let crosshair = painter.crosshair;
+        let latest_line = painter.latest_line;
+        let geometry = painter.finish_geometry();
+        if rebuilt {
+            self.anchor = visible.map(|visible| DataGeometryAnchor {
+                snapshot: frame.snapshot.clone(),
+                indicators: frame.indicators.clone(),
+                size: bounds.size,
+                candle_width: frame.viewport.candle_width,
+                built,
+                end: visible.range.end,
+                lowest: visible.lowest,
+                highest: visible.highest,
+                sub_ranges: visible
+                    .sub_plots
+                    .iter()
+                    .map(|sub_plot| (sub_plot.id, sub_plot.value_range))
+                    .collect(),
+            });
+        }
+        self.crosshair = crosshair;
+        self.latest_line = latest_line;
+        Ok(PaintedOutput {
+            segments,
+            geometry,
+            #[cfg(test)]
+            stats,
+        })
     }
+}
+
+fn extended_range(range: std::ops::Range<usize>, candle_count: usize) -> std::ops::Range<usize> {
+    if range.is_empty() {
+        return range;
+    }
+    let margin = 16;
+    range.start.saturating_sub(margin)..(range.end + margin).min(candle_count)
+}
+
+struct DataGeometryAnchor {
+    snapshot: CandlestickSeriesSnapshot,
+    indicators: CandlestickIndicatorConfig,
+    size: LogicalSize,
+    candle_width: LogicalPx,
+    built: std::ops::Range<usize>,
+    end: usize,
+    lowest: f64,
+    highest: f64,
+    sub_ranges: Vec<(IndicatorId, ValueRange)>,
+}
+
+impl DataGeometryAnchor {
+    fn matches(
+        &self,
+        frame: &ChartFrame<'_>,
+        size: LogicalSize,
+        range: &std::ops::Range<usize>,
+    ) -> bool {
+        let zoom = frame.viewport.candle_width.value() / self.candle_width.value();
+        self.snapshot.shares_chart_data_with(frame.snapshot)
+            && self.indicators == *frame.indicators
+            && self.size == size
+            && zoom > 0.25
+            && zoom < 4.0
+            && range.start >= self.built.start
+            && range.end <= self.built.end
+    }
+}
+
+struct PaintedOutput {
+    segments: Vec<PaintedSegment>,
+    geometry: Vec<Vec<GeometrySlot>>,
+    #[cfg(test)]
+    stats: GeometryStats,
 }
 
 type PaintedSegment = (ChartSegment, LogicalRect, Canvas);
@@ -606,16 +836,19 @@ fn segment_style(rect: LogicalRect, clips: bool) -> Style {
     }
 }
 
-fn collect_segments(mut slots: Vec<Option<SegmentCanvas>>) -> Vec<PaintedSegment> {
+fn collect_segments(mut slots: Vec<Option<SegmentCanvas>>, mode: PaintMode) -> Vec<PaintedSegment> {
     ChartSegment::all()
-        .map(|segment| {
-            let painted = slots[segment.index()]
-                .take()
-                .unwrap_or_else(|| SegmentCanvas {
-                    rect: LogicalRect::default(),
-                    canvas: Canvas::new(LogicalRect::default()),
-                });
-            (segment, painted.rect, painted.canvas)
+        .filter_map(|segment| {
+            let painted = slots[segment.index()].take();
+            match painted {
+                Some(painted) => Some((segment, painted.rect, painted.canvas)),
+                None if mode == PaintMode::Full || segment.depends_on_pointer() => Some((
+                    segment,
+                    LogicalRect::default(),
+                    Canvas::new(LogicalRect::default()),
+                )),
+                None => None,
+            }
         })
         .collect()
 }
@@ -637,7 +870,9 @@ struct PreparedLatestPrice {
 }
 
 struct PreparedCandle {
+    #[cfg(test)]
     wick: LogicalRect,
+    #[cfg(test)]
     body: LogicalRect,
     volume: Option<LogicalRect>,
     is_up: bool,
@@ -861,16 +1096,22 @@ fn prepare_visible_chart(
         .map(|(index, candle)| {
             let prices = CandlePrices::of(candle);
             let center_x = geometry.center_x(index);
+            #[cfg(test)]
+            let wick = candle_wick_bounds(prices, center_x, lowest, highest, layout.price_plot);
+            #[cfg(test)]
+            let body = candle_body_bounds(
+                prices,
+                center_x,
+                body_width,
+                lowest,
+                highest,
+                layout.price_plot,
+            );
             PreparedCandle {
-                wick: candle_wick_bounds(prices, center_x, lowest, highest, layout.price_plot),
-                body: candle_body_bounds(
-                    prices,
-                    center_x,
-                    body_width,
-                    lowest,
-                    highest,
-                    layout.price_plot,
-                ),
+                #[cfg(test)]
+                wick,
+                #[cfg(test)]
+                body,
                 volume: candle_volume_bounds(
                     candle,
                     center_x,
@@ -1532,32 +1773,84 @@ fn asset_label(
         )
 }
 
-fn for_each_horizontal_dash(y: LogicalPx, plot: LogicalRect, mut f: impl FnMut(LogicalRect)) {
-    let right = plot.max().x;
-    let mut x = plot.origin.x;
-    while x < right {
-        f(LogicalRect::new(
-            x,
-            y,
-            DASH_LENGTH.min(right - x),
-            LINE_WIDTH,
-        ));
-        x += DASH_GAP;
-    }
+const DASH_ON: LogicalPx = DASH_LENGTH;
+const DASH_OFF: LogicalPx = px(4.0);
+
+fn point(x: LogicalPx, y: LogicalPx) -> LogicalPoint {
+    LogicalPoint::new(x, y)
 }
 
-fn for_each_vertical_dash(x: LogicalPx, plot: LogicalRect, mut f: impl FnMut(LogicalRect)) {
-    let bottom = plot.max().y;
-    let mut y = plot.origin.y;
-    while y < bottom {
-        f(LogicalRect::new(
-            x,
-            y,
-            LINE_WIDTH,
-            DASH_LENGTH.min(bottom - y),
-        ));
-        y += DASH_GAP;
-    }
+fn horizontal_line(from: LogicalPx, to: LogicalPx, y: LogicalPx) -> [LogicalPoint; 2] {
+    let center_y = y + LINE_WIDTH * 0.5;
+    [point(from, center_y), point(to, center_y)]
+}
+
+fn vertical_line(x: LogicalPx, from: LogicalPx, to: LogicalPx) -> [LogicalPoint; 2] {
+    let center_x = x + LINE_WIDTH * 0.5;
+    [point(center_x, from), point(center_x, to)]
+}
+
+fn shifted(points: &[LogicalPoint], origin: LogicalPoint) -> Vec<LogicalPoint> {
+    points
+        .iter()
+        .map(|point| LogicalPoint::new(point.x - origin.x, point.y - origin.y))
+        .collect()
+}
+
+fn stroke_dashed(
+    points: &[LogicalPoint],
+    origin: LogicalPoint,
+    scale: f32,
+) -> Option<GeometryDesc> {
+    let dashes = [DASH_ON * scale, DASH_OFF * scale];
+    let style = StrokeStyle {
+        width: LINE_WIDTH * scale,
+        dashes: Some(&dashes),
+        phase: LogicalPx::ZERO,
+    };
+    stroke_polyline(&shifted(points, origin), &style, scale)
+}
+
+fn batch_solid(
+    batch: &mut GeometryBatch,
+    points: &[LogicalPoint],
+    origin: LogicalPoint,
+    scale: f32,
+) {
+    let style = StrokeStyle {
+        width: LINE_WIDTH * scale,
+        dashes: None,
+        phase: LogicalPx::ZERO,
+    };
+    batch.stroke_polyline(&shifted(points, origin), &style, scale);
+}
+
+fn batch_dashed(
+    batch: &mut GeometryBatch,
+    points: &[LogicalPoint],
+    origin: LogicalPoint,
+    scale: f32,
+) {
+    let dashes = [DASH_ON * scale, DASH_OFF * scale];
+    let style = StrokeStyle {
+        width: LINE_WIDTH * scale,
+        dashes: Some(&dashes),
+        phase: LogicalPx::ZERO,
+    };
+    batch.stroke_polyline(&shifted(points, origin), &style, scale);
+}
+
+fn fill_rect(batch: &mut GeometryBatch, rect: LogicalRect, origin: LogicalPoint) {
+    let x0 = rect.origin.x - origin.x;
+    let y0 = rect.origin.y - origin.y;
+    let x1 = rect.max().x - origin.x;
+    let y1 = rect.max().y - origin.y;
+    batch.fill_polygon(&[
+        LogicalPoint::new(x0, y0),
+        LogicalPoint::new(x1, y0),
+        LogicalPoint::new(x1, y1),
+        LogicalPoint::new(x0, y1),
+    ]);
 }
 
 fn readout_bounds(price_plot: LogicalRect) -> LogicalRect {
@@ -1637,142 +1930,198 @@ fn nearest_nice_step(raw_step: f64) -> f64 {
     nice * magnitude
 }
 
-struct LineMesh {
-    vertex_bytes: Vec<u8>,
-    index_bytes: Vec<u8>,
-    bounds: LogicalRect,
+fn line_runs(
+    values: &[Option<f64>],
+    range: std::ops::Range<usize>,
+    geometry: CandleGeometry,
+    y_for: impl Fn(f64) -> LogicalPx,
+) -> Vec<Vec<LogicalPoint>> {
+    debug_assert!(range.start <= range.end);
+    debug_assert!(
+        range.end <= values.len(),
+        "the range indexes the whole snapshot, got {range:?} for {} values",
+        values.len()
+    );
+
+    let mut runs: Vec<Vec<LogicalPoint>> = Vec::new();
+    let mut run: Vec<LogicalPoint> = Vec::new();
+    let first = range.start.saturating_sub(1);
+    for (index, value) in values.iter().enumerate().take(range.end).skip(first) {
+        let Some(value) = value else {
+            if run.len() > 1 {
+                runs.push(std::mem::take(&mut run));
+            } else {
+                run.clear();
+            }
+            continue;
+        };
+        let x = if index < range.start {
+            geometry.center_x_left_of_first(range.start - index)
+        } else {
+            geometry.center_x(index - range.start)
+        };
+        run.push(LogicalPoint::new(x, y_for(*value)));
+    }
+    if run.len() > 1 {
+        runs.push(run);
+    }
+    runs
 }
 
-impl LineMesh {
-    fn polyline(
-        values: &[Option<f64>],
-        range: std::ops::Range<usize>,
-        geometry: CandleGeometry,
-        y_for: impl Fn(f64) -> LogicalPx,
-        origin: LogicalPoint,
-    ) -> Option<Self> {
-        debug_assert!(range.start <= range.end);
-        debug_assert!(
-            range.end <= values.len(),
-            "the range indexes the whole snapshot, got {range:?} for {} values",
-            values.len()
-        );
+fn line_has_run(values: &[Option<f64>], range: &std::ops::Range<usize>) -> bool {
+    let mut previous = false;
+    for value in values
+        .iter()
+        .take(range.end.min(values.len()))
+        .skip(range.start.saturating_sub(1))
+    {
+        let present = value.is_some();
+        if present && previous {
+            return true;
+        }
+        previous = present;
+    }
+    false
+}
 
-        let mut mesh = MeshBuilder {
-            origin,
-            ..MeshBuilder::default()
-        };
-        let mut previous: Option<(LogicalPoint, bool)> = None;
-        let first = range.start.saturating_sub(1);
-        for (index, value) in values.iter().enumerate().take(range.end).skip(first) {
-            let Some(value) = value else {
-                previous = None;
-                continue;
-            };
-            let x = if index < range.start {
-                geometry.center_x_left_of_first(range.start - index)
-            } else {
-                geometry.center_x(index - range.start)
-            };
-            let point = LogicalPoint::new(x, y_for(*value));
-            match previous {
-                Some((from, joined)) => {
-                    if joined {
-                        mesh.push_join(from);
-                    }
-                    mesh.push_segment(from, point);
-                    previous = Some((point, true));
-                }
-                None => previous = Some((point, false)),
+fn line_stroke(
+    values: &[Option<f64>],
+    range: std::ops::Range<usize>,
+    geometry: CandleGeometry,
+    y_for: impl Fn(f64) -> LogicalPx,
+    origin: LogicalPoint,
+    scale: f32,
+) -> Option<GeometryDesc> {
+    let runs = line_runs(values, range, geometry, y_for);
+    if runs.is_empty() {
+        return None;
+    }
+    let mut batch = GeometryBatch::new();
+    for run in &runs {
+        batch_solid(&mut batch, run, origin, scale);
+    }
+    batch.build()
+}
+
+struct GeometryRegistry {
+    old: Vec<Vec<GeometrySlot>>,
+    new: Vec<Vec<GeometrySlot>>,
+    cursor: [usize; SEGMENT_COUNT],
+    painted: [bool; SEGMENT_COUNT],
+    #[cfg(test)]
+    stats: GeometryStats,
+}
+
+impl GeometryRegistry {
+    fn new(mut old: Vec<Vec<GeometrySlot>>) -> Self {
+        old.resize_with(SEGMENT_COUNT, Vec::new);
+        Self {
+            old,
+            new: vec![Vec::new(); SEGMENT_COUNT],
+            cursor: [0; SEGMENT_COUNT],
+            painted: [false; SEGMENT_COUNT],
+            #[cfg(test)]
+            stats: GeometryStats::default(),
+        }
+    }
+
+    fn begin_segment(&mut self, segment: ChartSegment) {
+        let index = segment.index();
+        self.cursor[index] = 0;
+        self.new[index].clear();
+        self.painted[index] = true;
+    }
+
+    fn reuse(&mut self, segment: ChartSegment) -> Option<GeometrySlot> {
+        let index = segment.index();
+        let slot = self.old[index].get(self.cursor[index]).copied()?;
+        self.cursor[index] += 1;
+        self.new[index].push(slot);
+        Some(slot)
+    }
+
+    fn acquire(
+        &mut self,
+        app: &mut App,
+        segment: ChartSegment,
+        desc: GeometryDesc,
+    ) -> Result<GeometryId, EngineError> {
+        let index = segment.index();
+        let position = self.cursor[index];
+        self.cursor[index] += 1;
+        let vertex_len = u32::try_from(desc.vertex_bytes.len()).unwrap_or(u32::MAX);
+        let index_len = u32::try_from(desc.index_bytes.len()).unwrap_or(u32::MAX);
+        let old = self.old[index].get(position).copied();
+        if let Some(old) = old
+            && old.vertex_len == vertex_len
+            && old.index_len == index_len
+        {
+            app.geometry_mut()
+                .update_vertices(old.id, 0..vertex_len, &desc.vertex_bytes)?;
+            app.geometry_mut()
+                .update_indices(old.id, 0..index_len, &desc.index_bytes)?;
+            self.new[index].push(old);
+            #[cfg(test)]
+            {
+                self.stats.updates += 1;
+                self.stats.updated[index] += 1;
+                self.stats.bytes += (vertex_len + index_len) as usize;
+            }
+            return Ok(old.id);
+        }
+
+        let id = app.geometry_mut().insert(desc)?;
+        if let Some(old) = old {
+            app.geometry_mut().release(old.id);
+        }
+        self.new[index].push(GeometrySlot {
+            id,
+            vertex_len,
+            index_len,
+        });
+        #[cfg(test)]
+        {
+            self.stats.inserts += 1;
+            self.stats.inserted[index] += 1;
+            self.stats.bytes += (vertex_len + index_len) as usize;
+        }
+        Ok(id)
+    }
+
+    fn abort(self, app: &mut App) -> Vec<Vec<GeometrySlot>> {
+        for segment in ChartSegment::all() {
+            let index = segment.index();
+            for slot in self.old[index].iter().chain(self.new[index].iter()) {
+                app.geometry_mut().release(slot.id);
             }
         }
-        mesh.build()
+        vec![Vec::new(); SEGMENT_COUNT]
+    }
+
+    fn finish(mut self, app: &mut App) -> Vec<Vec<GeometrySlot>> {
+        for segment in ChartSegment::all() {
+            let index = segment.index();
+            if !self.painted[index] {
+                self.new[index] = std::mem::take(&mut self.old[index]);
+                continue;
+            }
+            let used = self.cursor[index].min(self.old[index].len());
+            for slot in &self.old[index][used..] {
+                app.geometry_mut().release(slot.id);
+            }
+        }
+        self.new
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> GeometryStats {
+        self.stats
     }
 }
 
-#[derive(Default)]
-struct MeshBuilder {
-    vertex_bytes: Vec<u8>,
-    index_bytes: Vec<u8>,
-    vertex_count: u32,
-    origin: LogicalPoint,
-    min: LogicalPoint,
-    max: LogicalPoint,
-    any: bool,
-}
-
-impl MeshBuilder {
-    fn push_vertex(&mut self, point: LogicalPoint) {
-        let LogicalPoint { x, y } = point;
-        let x = x - self.origin.x;
-        let y = y - self.origin.y;
-        self.vertex_bytes
-            .extend_from_slice(&f32::from(x).to_le_bytes());
-        self.vertex_bytes
-            .extend_from_slice(&f32::from(y).to_le_bytes());
-        self.vertex_bytes
-            .extend_from_slice(&(-1.0_f32).to_le_bytes());
-        if self.any {
-            self.min.x = self.min.x.min(x);
-            self.min.y = self.min.y.min(y);
-            self.max.x = self.max.x.max(x);
-            self.max.y = self.max.y.max(y);
-        } else {
-            self.min = LogicalPoint::new(x, y);
-            self.max = LogicalPoint::new(x, y);
-            self.any = true;
-        }
-        self.vertex_count += 1;
-    }
-
-    fn push_triangle(&mut self, [a, b, c]: [u32; 3]) {
-        for index in [a, b, c] {
-            self.index_bytes.extend_from_slice(&index.to_le_bytes());
-        }
-    }
-
-    fn push_segment(&mut self, from: LogicalPoint, to: LogicalPoint) {
-        let dx = f32::from(to.x - from.x);
-        let dy = f32::from(to.y - from.y);
-        let length = (dx * dx + dy * dy).sqrt();
-        if length <= f32::EPSILON {
-            return;
-        }
-        let half = (LINE_WIDTH / 2.0).value();
-        let nx = -dy / length * half;
-        let ny = dx / length * half;
-        let base = self.vertex_count;
-        self.push_vertex(LogicalPoint::new(from.x + nx, from.y + ny));
-        self.push_vertex(LogicalPoint::new(from.x - nx, from.y - ny));
-        self.push_vertex(LogicalPoint::new(to.x + nx, to.y + ny));
-        self.push_vertex(LogicalPoint::new(to.x - nx, to.y - ny));
-        self.push_triangle([base, base + 1, base + 2]);
-        self.push_triangle([base + 2, base + 1, base + 3]);
-    }
-
-    fn push_join(&mut self, at: LogicalPoint) {
-        let half = LINE_WIDTH / 2.0;
-        let base = self.vertex_count;
-        self.push_vertex(LogicalPoint::new(at.x - half, at.y - half));
-        self.push_vertex(LogicalPoint::new(at.x + half, at.y - half));
-        self.push_vertex(LogicalPoint::new(at.x - half, at.y + half));
-        self.push_vertex(LogicalPoint::new(at.x + half, at.y + half));
-        self.push_triangle([base, base + 1, base + 2]);
-        self.push_triangle([base + 2, base + 1, base + 3]);
-    }
-
-    fn build(self) -> Option<LineMesh> {
-        if !self.any || self.vertex_count == 0 {
-            return None;
-        }
-        Some(LineMesh {
-            vertex_bytes: self.vertex_bytes,
-            index_bytes: self.index_bytes,
-            bounds: LogicalRect::from_origin_size(
-                self.min,
-                LogicalSize::new(self.max.x - self.min.x, self.max.y - self.min.y),
-            ),
-        })
+impl Default for GeometryRegistry {
+    fn default() -> Self {
+        Self::new(Vec::new())
     }
 }
 
@@ -1788,128 +2137,208 @@ struct ChartPainter<'a, 'frame> {
     series: &'a [IndicatorSeries],
     colors: ChartPalette,
     bounds: LogicalRect,
+    scale: f32,
+    mode: PaintMode,
+    anchor: Option<&'a DataGeometryAnchor>,
+    built: std::ops::Range<usize>,
+    build_end: usize,
+    crosshair: Option<CrosshairGeometry>,
+    latest_line: Option<LatestLineGeometry>,
     segments: Vec<Option<SegmentCanvas>>,
-    geometry: Vec<GeometryId>,
+    geometry: GeometryRegistry,
     price_tick: Tick,
 }
 
 impl ChartPainter<'_, '_> {
     fn paint(&mut self) -> Result<(), EngineError> {
-        let layout = self.layout;
-        let grid = self.colors.chart.grid;
-        let bounds = self.bounds;
-        let data_bounds = layout.data_bounds();
-        self.push_quad(
-            ChartSegment::Grid,
-            bounds,
-            LogicalRect::new(
-                layout.price_plot.max().x,
-                layout.price_plot.origin.y,
-                LINE_WIDTH,
-                data_bounds.size.height,
-            ),
-            grid,
-        );
-        for separator in &layout.separators {
-            self.push_quad(ChartSegment::Grid, bounds, *separator, grid);
+        for segment in ChartSegment::all() {
+            if self.paints(segment) {
+                self.geometry.begin_segment(segment);
+            }
         }
-        self.push_quad(
-            ChartSegment::Grid,
-            bounds,
-            LogicalRect::new(
-                data_bounds.origin.x,
-                data_bounds.max().y,
-                data_bounds.size.width,
-                LINE_WIDTH,
-            ),
-            grid,
-        );
-
-        if let Some(visible) = self.visible {
-            self.paint_visible(visible)?;
+        self.paint_grid();
+        let Some(visible) = self.visible else {
+            return Ok(());
+        };
+        let hovered = self.hovered_slot(visible);
+        let absolute = readout_candle_index(self.frame.viewport.cursor, self.layout, visible);
+        self.paint_price_labels(visible);
+        self.paint_time_labels(visible);
+        for (index, prepared) in visible.sub_plots.iter().enumerate() {
+            let Some(sub_plot) = self.layout.sub_plots.get(index) else {
+                continue;
+            };
+            let series = self.series.iter().find(|series| series.id == prepared.id);
+            self.paint_sub_plot_labels(index, prepared, series, *sub_plot);
+            self.paint_sub_plot_series(index, prepared, series, *sub_plot, visible, hovered)?;
         }
+        self.paint_main_indicator_lines(visible)?;
+        self.paint_candle_wicks(visible, hovered)?;
+        self.paint_candle_bodies(visible)?;
+        if let Some(latest) = &visible.latest_price {
+            self.paint_latest_price(latest)?;
+        }
+        self.paint_legends(visible, absolute);
+        let readout = self.readout_for(visible);
+        if let Some(cursor) = self
+            .frame
+            .viewport
+            .cursor
+            .filter(|cursor| self.layout.contains_data_point(*cursor))
+        {
+            self.paint_crosshair(cursor, visible, &readout.time_label)?;
+        }
+        self.paint_readout(&readout);
         Ok(())
     }
 
-    fn paint_visible(&mut self, visible: &VisibleChart) -> Result<(), EngineError> {
-        let layout = self.layout;
-        let frame = self.frame;
-        let all_series = self.series;
-        let translate = self.translate;
-        let display = self.display;
-        self.paint_price_axis(visible);
-        self.paint_time_axis(visible);
-        let hovered_slot = frame
+    fn paints(&self, segment: ChartSegment) -> bool {
+        self.mode == PaintMode::Full || segment.depends_on_pointer()
+    }
+
+    fn hovered_slot(&self, visible: &VisibleChart) -> Option<usize> {
+        self.frame
             .viewport
             .cursor
-            .filter(|cursor| layout.contains_data_point(*cursor))
-            .and_then(|cursor| visible.geometry.slot_at(cursor.x));
-        for (index, sub_plot) in layout.sub_plots.iter().enumerate() {
-            let Some(prepared) = visible.sub_plots.get(index) else {
-                continue;
-            };
-            let series = all_series.iter().find(|series| series.id == prepared.id);
-            self.paint_sub_plot(index, prepared, series, *sub_plot, visible, hovered_slot)?;
+            .filter(|cursor| self.layout.contains_data_point(*cursor))
+            .and_then(|cursor| visible.geometry.slot_at(cursor.x))
+    }
+
+    #[cfg(test)]
+    fn geometry_stats(&self) -> GeometryStats {
+        self.geometry.stats()
+    }
+
+    fn finish_geometry(&mut self) -> Vec<Vec<GeometrySlot>> {
+        let registry = std::mem::take(&mut self.geometry);
+        registry.finish(&mut *self.app)
+    }
+
+    fn recover(
+        self,
+    ) -> (
+        Vec<Vec<GeometrySlot>>,
+        Option<CrosshairGeometry>,
+        Option<LatestLineGeometry>,
+    ) {
+        let geometry = self.geometry;
+        let old = geometry.abort(self.app);
+        if let Some(crosshair) = self.crosshair {
+            self.app.geometry_mut().release(crosshair.vertical);
+            self.app.geometry_mut().release(crosshair.horizontal);
         }
-        self.paint_main_indicator_lines(visible)?;
-        self.paint_candle_series(visible, hovered_slot);
-        if let Some(latest) = &visible.latest_price {
-            self.paint_latest_price_indicator(latest);
+        if let Some(latest_line) = self.latest_line {
+            self.app.geometry_mut().release(latest_line.id);
         }
-        let absolute = readout_candle_index(frame.viewport.cursor, layout, visible);
-        let candles = frame.snapshot.candles();
-        let candle = &candles[absolute];
-        let previous = absolute.checked_sub(1).and_then(|index| candles.get(index));
-        let volume_unit = traded_unit_label(candle, translate, display);
-        let spec = ReadoutSpec {
-            price_tick: self.price_tick,
-            interval: frame.interval,
-            zone: frame.data_time_zone,
-            volume_unit: &volume_unit,
-            muted_color: self.colors.muted_text,
-            candle_color: candle_color(candle, &self.colors.chart),
+        (old, None, None)
+    }
+
+    fn push_geometry(
+        &mut self,
+        segment: ChartSegment,
+        clip: LogicalRect,
+        desc: Option<GeometryDesc>,
+        fill: Color,
+    ) -> Result<(), EngineError> {
+        let Some(desc) = desc else {
+            return Ok(());
         };
-        let readout = self.readout.presentation(self.app, candle, previous, &spec);
-        let legend_rows = main_indicator_legend(all_series, absolute, self.price_tick);
-        if !legend_rows.is_empty() {
-            self.paint_legend_rows(
-                ChartSegment::MainLegend,
-                &legend_rows,
-                layout.price_plot,
-                MAIN_LEGEND_TOP,
-            );
-        }
-        let axis_color = self.colors.chart.axis;
-        for (index, prepared) in visible.sub_plots.iter().enumerate() {
-            let Some(sub_plot) = layout.sub_plots.get(index) else {
-                continue;
-            };
-            let entries = sub_plot_legend(
-                prepared.id,
-                all_series,
-                absolute,
-                frame.snapshot,
-                self.price_tick,
-                axis_color,
-            );
-            if !entries.is_empty() {
-                self.paint_legend(
-                    ChartSegment::SubPlotLegend(index),
-                    &entries,
-                    sub_plot.plot,
-                    FIRST_TEXT_ROW_TOP,
-                );
-            }
-        }
-        if let Some(cursor) = frame
-            .viewport
-            .cursor
-            .filter(|cursor| layout.contains_data_point(*cursor))
-        {
-            self.paint_crosshair(cursor, visible, &readout.time_label);
-        }
-        self.paint_readout(&readout, layout.price_plot);
+        let bounds = desc.bounds;
+        let id = self.geometry.acquire(self.app, segment, desc)?;
+        self.canvas(segment, clip).push_path(Path {
+            bounds,
+            geometry: id,
+            fill,
+        });
         Ok(())
+    }
+
+    fn transform_for(
+        &self,
+        anchor_range: (f64, f64),
+        current_range: (f64, f64),
+        plot: LogicalRect,
+    ) -> Transform {
+        let anchor_span = (anchor_range.1 - anchor_range.0).max(1.0);
+        let current_span = (current_range.1 - current_range.0).max(1.0);
+        let scale_y = (anchor_span / current_span) as f32;
+        let anchor_candle_width = self
+            .anchor
+            .map_or(self.frame.viewport.candle_width, |anchor| {
+                anchor.candle_width
+            });
+        let candle_width = self.frame.viewport.candle_width;
+        let scale_x = candle_width / anchor_candle_width;
+        let end = self
+            .visible
+            .map_or(self.build_end, |visible| visible.range.end);
+        let translate_x =
+            plot.max().x * (1.0 - scale_x) - candle_width * (end as f32 - self.build_end as f32);
+        let translate_y = plot.origin.y * (1.0 - scale_y)
+            + plot.size.height * ((current_range.1 - anchor_range.1) / current_span) as f32;
+        Transform::scale(scale_x, scale_y).then(Transform::translate(translate_x, translate_y))
+    }
+
+    fn price_anchor(&self) -> (f64, f64) {
+        let visible = self
+            .visible
+            .expect("the transform layers need a prepared window");
+        self.anchor
+            .map_or((visible.lowest, visible.highest), |anchor| {
+                (anchor.lowest, anchor.highest)
+            })
+    }
+
+    fn sub_plot_anchor(&self, index: usize) -> ValueRange {
+        if let Some(anchor) = self.anchor
+            && let Some((_, range)) = anchor.sub_ranges.get(index)
+        {
+            return *range;
+        }
+        self.visible
+            .expect("the transform layers need a prepared window")
+            .sub_plots
+            .get(index)
+            .map(|prepared| prepared.value_range)
+            .expect("the sub plot has a prepared value range")
+    }
+
+    fn built_candle_geometry(&self) -> CandleGeometry {
+        CandleGeometry::new(
+            self.layout.price_plot,
+            self.build_end - self.built.start,
+            self.frame.viewport.candle_width,
+        )
+    }
+
+    fn push_geometry_draw(
+        &mut self,
+        segment: ChartSegment,
+        clip: LogicalRect,
+        desc: Option<GeometryDesc>,
+        fill: Color,
+        transform: Transform,
+    ) -> Result<(), EngineError> {
+        let Some(desc) = desc else {
+            return Ok(());
+        };
+        let id = self.geometry.acquire(self.app, segment, desc)?;
+        self.canvas(segment, clip)
+            .push_geometry(GeometryDraw::full(id, transform, fill));
+        Ok(())
+    }
+
+    fn reuse_geometry_draw(
+        &mut self,
+        segment: ChartSegment,
+        clip: LogicalRect,
+        fill: Color,
+        transform: Transform,
+    ) {
+        if let Some(slot) = self.geometry.reuse(segment) {
+            self.canvas(segment, clip)
+                .push_geometry(GeometryDraw::full(slot.id, transform, fill));
+        }
     }
 
     fn label_style(&self, color: Color) -> TextStylePatch {
@@ -1992,143 +2421,111 @@ impl ChartPainter<'_, '_> {
         self.push_content(segment, clip, content, origin)
     }
 
-    fn push_dashed_horizontal(
-        &mut self,
-        segment: ChartSegment,
-        clip: LogicalRect,
-        y: LogicalPx,
-        plot: LogicalRect,
-        color: Color,
-    ) {
-        for_each_horizontal_dash(y, plot, |bounds| {
-            self.push_quad(segment, clip, bounds, color);
-        });
-    }
-
-    fn push_dashed_vertical(
-        &mut self,
-        segment: ChartSegment,
-        clip: LogicalRect,
-        x: LogicalPx,
-        plot: LogicalRect,
-        color: Color,
-    ) {
-        for_each_vertical_dash(x, plot, |bounds| {
-            self.push_quad(segment, clip, bounds, color);
-        });
-    }
-
-    fn push_polyline(
-        &mut self,
-        segment: ChartSegment,
-        mesh: LineMesh,
-        fill: Color,
-        clip: LogicalRect,
-    ) -> Result<(), EngineError> {
-        let id = self.app.geometry_mut().insert(GeometryDesc {
-            vertex_bytes: mesh.vertex_bytes.into(),
-            index_bytes: mesh.index_bytes.into(),
-            vertex_stride: GeometryPipeline::Ui.vertex_stride(),
-            index_type: IndexType::U32,
-            topology: Topology::TriangleList,
-            bounds: mesh.bounds,
-            pipeline: GeometryPipeline::Ui,
-        })?;
-        self.canvas(segment, clip).push_path(Path {
-            bounds: mesh.bounds,
-            geometry: id,
-            fill,
-        });
-        self.geometry.push(id);
-        Ok(())
-    }
-
-    fn paint_main_indicator_lines(&mut self, visible: &VisibleChart) -> Result<(), EngineError> {
-        let price_plot = self.layout.price_plot;
-        for series in self.series {
-            if definition_of(series.id).pane != IndicatorPane::Main {
-                continue;
+    fn paint_grid(&mut self) {
+        if !self.paints(ChartSegment::Grid) {
+            return;
+        }
+        let layout = self.layout;
+        let bounds = self.bounds;
+        let origin = bounds.origin;
+        let data_bounds = layout.data_bounds();
+        let mut batch = GeometryBatch::new();
+        batch_solid(
+            &mut batch,
+            &vertical_line(
+                layout.price_plot.max().x,
+                layout.price_plot.origin.y,
+                data_bounds.max().y,
+            ),
+            origin,
+            self.scale,
+        );
+        for separator in &layout.separators {
+            batch_solid(
+                &mut batch,
+                &horizontal_line(separator.origin.x, separator.max().x, separator.origin.y),
+                origin,
+                self.scale,
+            );
+        }
+        batch_solid(
+            &mut batch,
+            &horizontal_line(
+                data_bounds.origin.x,
+                data_bounds.max().x,
+                data_bounds.max().y,
+            ),
+            origin,
+            self.scale,
+        );
+        if let Some(visible) = self.visible {
+            for tick in &visible.price_ticks {
+                let y = y_for_price(
+                    tick.value,
+                    visible.lowest,
+                    visible.highest,
+                    layout.price_plot,
+                );
+                batch_solid(
+                    &mut batch,
+                    &horizontal_line(layout.price_plot.origin.x, layout.price_plot.max().x, y),
+                    origin,
+                    self.scale,
+                );
             }
-            for line in &series.lines {
-                if line.shape != LineShape::Line {
-                    continue;
-                }
-                let Some(mesh) = LineMesh::polyline(
-                    &line.values,
-                    visible.range.clone(),
-                    visible.geometry,
-                    |value| y_for_price(value, visible.lowest, visible.highest, price_plot),
-                    price_plot.origin,
-                ) else {
+            for tick in &visible.time_ticks {
+                batch_solid(
+                    &mut batch,
+                    &vertical_line(tick.x, data_bounds.origin.y, data_bounds.max().y),
+                    origin,
+                    self.scale,
+                );
+            }
+            for (index, prepared) in visible.sub_plots.iter().enumerate() {
+                let Some(sub_plot) = layout.sub_plots.get(index) else {
                     continue;
                 };
-                self.push_polyline(ChartSegment::MainLines, mesh, line.color, price_plot)?;
+                let guides = self
+                    .series
+                    .iter()
+                    .find(|series| series.id == prepared.id)
+                    .map(|series| series.guides.as_slice())
+                    .unwrap_or_default();
+                let axis = sub_plot_axis(
+                    prepared.id,
+                    prepared.value_range,
+                    sub_plot.plot.size.height,
+                    guides,
+                );
+                for value in axis.grid {
+                    let y = y_for_sub_value(value, prepared.value_range, sub_plot.plot);
+                    batch_solid(
+                        &mut batch,
+                        &horizontal_line(sub_plot.plot.origin.x, sub_plot.plot.max().x, y),
+                        origin,
+                        self.scale,
+                    );
+                }
+                for guide in &axis.guides {
+                    let y = y_for_sub_value(guide.value, prepared.value_range, sub_plot.plot);
+                    let points = horizontal_line(sub_plot.plot.origin.x, sub_plot.plot.max().x, y);
+                    if guide.solid {
+                        batch_solid(&mut batch, &points, origin, self.scale);
+                    } else {
+                        batch_dashed(&mut batch, &points, origin, self.scale);
+                    }
+                }
             }
         }
-        Ok(())
+        let desc = batch.build();
+        let _ = self.push_geometry(ChartSegment::Grid, bounds, desc, self.colors.chart.grid);
     }
 
-    fn paint_legend(
-        &mut self,
-        segment: ChartSegment,
-        entries: &[LegendEntry],
-        plot: LogicalRect,
-        top: LogicalPx,
-    ) {
-        let mut x = plot.origin.x + TEXT_ROW_INSET;
-        let y = plot.origin.y + top;
-        let right = plot.max().x;
-        for entry in entries {
-            if x >= right {
-                break;
-            }
-            let style = self.label_style(entry.color);
-            let (content, width) = self.text.line(self.app, &entry.text, &style);
-            let _ = self.push_content(segment, plot, content, LogicalPoint::new(x, y));
-            x += width + LEGEND_ENTRY_GAP;
+    fn paint_price_labels(&mut self, visible: &VisibleChart) {
+        if !self.paints(ChartSegment::PriceLabels) {
+            return;
         }
-    }
-
-    fn paint_legend_rows(
-        &mut self,
-        segment: ChartSegment,
-        rows: &[Vec<LegendEntry>],
-        plot: LogicalRect,
-        top: LogicalPx,
-    ) {
-        let mut row_top = top;
-        for entries in rows {
-            if entries.is_empty() {
-                continue;
-            }
-            self.paint_legend(segment, entries, plot, row_top);
-            row_top += TEXT_ROW_HEIGHT;
-        }
-    }
-
-    fn paint_price_axis(&mut self, visible: &VisibleChart) {
         let layout = self.layout;
-        let grid = self.colors.chart.grid;
-        let bounds = self.bounds;
-        for tick in &visible.price_ticks {
-            let y = y_for_price(
-                tick.value,
-                visible.lowest,
-                visible.highest,
-                layout.price_plot,
-            );
-            self.push_quad(
-                ChartSegment::Grid,
-                bounds,
-                LogicalRect::new(
-                    layout.price_plot.origin.x,
-                    y,
-                    layout.price_plot.size.width,
-                    LINE_WIDTH,
-                ),
-                grid,
-            );
-        }
         let style = self.label_style(self.colors.chart.axis);
         let clip = axis_label_clip(layout.price_axis);
         for tick in &visible.price_ticks {
@@ -2146,24 +2543,11 @@ impl ChartPainter<'_, '_> {
         }
     }
 
-    fn paint_time_axis(&mut self, visible: &VisibleChart) {
-        let layout = self.layout;
-        let grid = self.colors.chart.grid;
-        let bounds = self.bounds;
-        let data_bounds = layout.data_bounds();
-        for tick in &visible.time_ticks {
-            self.push_quad(
-                ChartSegment::Grid,
-                bounds,
-                LogicalRect::new(
-                    tick.x,
-                    data_bounds.origin.y,
-                    LINE_WIDTH,
-                    data_bounds.size.height,
-                ),
-                grid,
-            );
+    fn paint_time_labels(&mut self, visible: &VisibleChart) {
+        if !self.paints(ChartSegment::TimeLabels) {
+            return;
         }
+        let layout = self.layout;
         let style = self.label_style(self.colors.chart.axis);
         let clip = layout.time_axis;
         for tick in &visible.time_ticks {
@@ -2178,39 +2562,30 @@ impl ChartPainter<'_, '_> {
         }
     }
 
-    fn paint_sub_plot(
+    fn paint_sub_plot_labels(
         &mut self,
         index: usize,
         prepared: &PreparedSubPlot,
         series: Option<&IndicatorSeries>,
         sub_plot: SubPlotLayout,
-        visible: &VisibleChart,
-        hovered_slot: Option<usize>,
-    ) -> Result<(), EngineError> {
-        let id = prepared.id;
-        let value_range = prepared.value_range;
-        let plot = sub_plot.plot;
-        let bounds = self.bounds;
-        let grid = self.colors.chart.grid;
-        let axis_color = self.colors.chart.axis;
+    ) {
+        if !self.paints(ChartSegment::SubPlotLabels(index)) {
+            return;
+        }
         let guides = series
             .map(|series| series.guides.as_slice())
             .unwrap_or_default();
-        let axis = sub_plot_axis(id, value_range, plot.size.height, guides);
-        for value in axis.grid {
-            let y = y_for_sub_value(value, value_range, plot);
-            self.push_quad(
-                ChartSegment::Grid,
-                bounds,
-                LogicalRect::new(plot.origin.x, y, plot.size.width, LINE_WIDTH),
-                grid,
-            );
-        }
-        let style = self.label_style(axis_color);
+        let axis = sub_plot_axis(
+            prepared.id,
+            prepared.value_range,
+            sub_plot.plot.size.height,
+            guides,
+        );
+        let style = self.label_style(self.colors.chart.axis);
         let clip = axis_label_clip(sub_plot.axis);
         for value in axis.labels {
-            let y = y_for_sub_value(value, value_range, plot);
-            let label = match id {
+            let y = y_for_sub_value(value, prepared.value_range, sub_plot.plot);
+            let label = match prepared.id {
                 IndicatorId::Vol => format_volume(value),
                 IndicatorId::Macd => format_signed_price(value, self.price_tick),
                 _ => format_percentage_tick(value),
@@ -2227,108 +2602,268 @@ impl ChartPainter<'_, '_> {
                 origin,
             );
         }
+    }
 
-        let Some(series) = series else {
+    fn paint_sub_plot_series(
+        &mut self,
+        index: usize,
+        prepared: &PreparedSubPlot,
+        series: Option<&IndicatorSeries>,
+        sub_plot: SubPlotLayout,
+        visible: &VisibleChart,
+        hovered_slot: Option<usize>,
+    ) -> Result<(), EngineError> {
+        let segment = ChartSegment::SubPlotSeries(index);
+        if !self.paints(segment) {
             return Ok(());
-        };
-        for guide in &axis.guides {
-            let y = y_for_sub_value(guide.value, value_range, plot);
-            if guide.solid {
-                self.push_quad(
-                    ChartSegment::Grid,
-                    bounds,
-                    LogicalRect::new(plot.origin.x, y, plot.size.width, LINE_WIDTH),
-                    grid,
-                );
-            } else {
-                self.push_dashed_horizontal(ChartSegment::Grid, bounds, y, plot, grid);
-            }
         }
-
+        let value_range = prepared.value_range;
+        let plot = sub_plot.plot;
         let bars = BarColors::of(self.colors);
         let body_width = visible.geometry.body_width();
         let zero_y = y_for_sub_value(0.0, value_range, plot);
-        let series_segment = ChartSegment::SubPlotSeries(index);
+        let Some(series) = series else {
+            return Ok(());
+        };
+        let anchor_range = self.sub_plot_anchor(index);
+        let transform = self.transform_for(
+            (anchor_range.lowest, anchor_range.highest),
+            (value_range.lowest, value_range.highest),
+            plot,
+        );
+        let mut lines: Vec<&IndicatorLine> = Vec::new();
         for line in &series.lines {
-            if line.shape != LineShape::Histogram {
-                continue;
-            }
-            for (slot, absolute) in (visible.range.start..visible.range.end).enumerate() {
-                let Some(value) = line.values.get(absolute).copied().flatten() else {
-                    continue;
-                };
-                let value_y = y_for_sub_value(value, value_range, plot);
-                let top = value_y.min(zero_y);
-                let height = (value_y - zero_y).abs().max(px(1.0));
-                let x = visible.geometry.center_x(slot) - body_width / 2.0;
-                let color = histogram_bar_color(value, hovered_slot == Some(slot), bars);
-                self.push_quad(
-                    series_segment,
-                    plot,
-                    LogicalRect::new(x, top, body_width, height),
-                    color,
-                );
+            match line.shape {
+                LineShape::Histogram => {
+                    for (slot, absolute) in (visible.range.start..visible.range.end).enumerate() {
+                        let Some(value) = line.values.get(absolute).copied().flatten() else {
+                            continue;
+                        };
+                        let value_y = y_for_sub_value(value, value_range, plot);
+                        let top = value_y.min(zero_y);
+                        let height = (value_y - zero_y).abs().max(px(1.0));
+                        let x = visible.geometry.center_x(slot) - body_width / 2.0;
+                        let color = histogram_bar_color(value, hovered_slot == Some(slot), bars);
+                        self.push_quad(
+                            segment,
+                            plot,
+                            LogicalRect::new(x, top, body_width, height),
+                            color,
+                        );
+                    }
+                }
+                LineShape::Line => lines.push(line),
             }
         }
-
-        for line in &series.lines {
-            if line.shape != LineShape::Line {
-                continue;
+        if self.anchor.is_some() {
+            for line in &lines {
+                if line_has_run(&line.values, &self.built) {
+                    self.reuse_geometry_draw(segment, plot, line.color, transform);
+                }
             }
-            let Some(mesh) = LineMesh::polyline(
-                &line.values,
-                visible.range.clone(),
-                visible.geometry,
-                |value| y_for_sub_value(value, value_range, plot),
-                plot.origin,
-            ) else {
-                continue;
-            };
-            self.push_polyline(series_segment, mesh, line.color, plot)?;
+        } else {
+            let geometry = self.built_candle_geometry();
+            for line in &lines {
+                let desc = line_stroke(
+                    &line.values,
+                    self.built.clone(),
+                    geometry,
+                    |value| y_for_sub_value(value, value_range, plot),
+                    plot.origin,
+                    self.scale,
+                );
+                self.push_geometry_draw(segment, plot, desc, line.color, transform)?;
+            }
         }
         Ok(())
     }
 
-    fn paint_candle_series(&mut self, visible: &VisibleChart, hovered: Option<usize>) {
-        let layout = self.layout;
-        let data_bounds = layout.data_bounds();
-        let bullish = self.colors.chart.bullish;
-        let bearish = self.colors.chart.bearish;
-        let bars = BarColors::of(self.colors);
-        for (index, candle) in visible.candles.iter().enumerate() {
-            let color = if candle.is_up { bullish } else { bearish };
-            self.push_quad(ChartSegment::CandleWicks, data_bounds, candle.wick, color);
-            if let Some(wicks) = candle.volume {
-                let volume = bars.bar(candle.is_up, hovered == Some(index));
-                self.push_quad(ChartSegment::CandleWicks, data_bounds, wicks, volume);
+    fn paint_main_indicator_lines(&mut self, visible: &VisibleChart) -> Result<(), EngineError> {
+        if !self.paints(ChartSegment::MainLines) {
+            return Ok(());
+        }
+        let price_plot = self.layout.price_plot;
+        let transform = self.transform_for(
+            self.price_anchor(),
+            (visible.lowest, visible.highest),
+            price_plot,
+        );
+        let geometry = self.built_candle_geometry();
+        for series in self.series {
+            if definition_of(series.id).pane != IndicatorPane::Main {
+                continue;
+            }
+            for line in &series.lines {
+                if line.shape != LineShape::Line {
+                    continue;
+                }
+                if self.anchor.is_some() {
+                    if line_has_run(&line.values, &self.built) {
+                        self.reuse_geometry_draw(
+                            ChartSegment::MainLines,
+                            price_plot,
+                            line.color,
+                            transform,
+                        );
+                    }
+                } else {
+                    let desc = line_stroke(
+                        &line.values,
+                        self.built.clone(),
+                        geometry,
+                        |value| y_for_price(value, visible.lowest, visible.highest, price_plot),
+                        price_plot.origin,
+                        self.scale,
+                    );
+                    self.push_geometry_draw(
+                        ChartSegment::MainLines,
+                        price_plot,
+                        desc,
+                        line.color,
+                        transform,
+                    )?;
+                }
             }
         }
-        for candle in &visible.candles {
-            let color = if candle.is_up { bullish } else { bearish };
-            self.push_quad(
-                ChartSegment::CandleBodies,
-                layout.price_plot,
-                candle.body,
-                color,
-            );
-        }
+        Ok(())
     }
 
-    fn paint_latest_price_indicator(&mut self, latest: &PreparedLatestPrice) {
-        let y = latest.y;
+    fn candle_side_exists(&self, is_up: bool) -> bool {
+        self.frame.snapshot.candles()[self.built.clone()]
+            .iter()
+            .any(|candle| CandlePrices::of(candle).is_up() == is_up)
+    }
+
+    fn paint_candle_wicks(
+        &mut self,
+        visible: &VisibleChart,
+        hovered: Option<usize>,
+    ) -> Result<(), EngineError> {
+        if !self.paints(ChartSegment::CandleWicks) {
+            return Ok(());
+        }
+        let data_bounds = self.layout.data_bounds();
+        let bars = BarColors::of(self.colors);
+        for (index, candle) in visible.candles.iter().enumerate() {
+            if let Some(volume) = candle.volume {
+                let color = bars.bar(candle.is_up, hovered == Some(index));
+                self.push_quad(ChartSegment::CandleWicks, data_bounds, volume, color);
+            }
+        }
+        Ok(())
+    }
+
+    fn paint_candle_bodies(&mut self, visible: &VisibleChart) -> Result<(), EngineError> {
+        if !self.paints(ChartSegment::CandleBodies) {
+            return Ok(());
+        }
+        let plot = self.layout.price_plot;
+        let transform =
+            self.transform_for(self.price_anchor(), (visible.lowest, visible.highest), plot);
+        if self.anchor.is_some() {
+            if self.candle_side_exists(true) {
+                self.reuse_geometry_draw(
+                    ChartSegment::CandleBodies,
+                    plot,
+                    self.colors.chart.bullish,
+                    transform,
+                );
+            }
+            if self.candle_side_exists(false) {
+                self.reuse_geometry_draw(
+                    ChartSegment::CandleBodies,
+                    plot,
+                    self.colors.chart.bearish,
+                    transform,
+                );
+            }
+            return Ok(());
+        }
+        let geometry = self.built_candle_geometry();
+        let body_width = geometry.body_width();
+        let mut up = GeometryBatch::new();
+        let mut down = GeometryBatch::new();
+        for index in self.built.clone() {
+            let candle = &self.frame.snapshot.candles()[index];
+            let prices = CandlePrices::of(candle);
+            let slot = index - self.built.start;
+            let center_x = geometry.center_x(slot);
+            let wick = candle_wick_bounds(prices, center_x, visible.lowest, visible.highest, plot);
+            let body = candle_body_bounds(
+                prices,
+                center_x,
+                body_width,
+                visible.lowest,
+                visible.highest,
+                plot,
+            );
+            let wick_points = [
+                point(center_x, wick.origin.y),
+                point(center_x, wick.max().y),
+            ];
+            let batch = if prices.is_up() { &mut up } else { &mut down };
+            batch_solid(batch, &wick_points, plot.origin, self.scale);
+            fill_rect(batch, body, plot.origin);
+        }
+        self.push_geometry_draw(
+            ChartSegment::CandleBodies,
+            plot,
+            up.build(),
+            self.colors.chart.bullish,
+            transform,
+        )?;
+        self.push_geometry_draw(
+            ChartSegment::CandleBodies,
+            plot,
+            down.build(),
+            self.colors.chart.bearish,
+            transform,
+        )?;
+        Ok(())
+    }
+
+    fn paint_latest_price(&mut self, latest: &PreparedLatestPrice) -> Result<(), EngineError> {
+        if !self.paints(ChartSegment::LatestPriceLines) {
+            return Ok(());
+        }
         let color = if latest.is_up {
             self.colors.chart.bullish
         } else {
             self.colors.chart.bearish
         };
-        self.push_dashed_horizontal(
-            ChartSegment::LatestPriceLines,
-            self.bounds,
-            y,
-            self.layout.price_plot,
-            color,
-        );
+        let plot = self.layout.price_plot;
+        let cached = self.latest_line.is_some_and(|cache| {
+            cache.bounds_origin == self.bounds.origin
+                && cache.plot_origin_x == plot.origin.x
+                && cache.plot_width == plot.size.width
+        });
+        if !cached {
+            if let Some(old) = self.latest_line.take() {
+                self.app.geometry_mut().release(old.id);
+            }
+            let desc = stroke_dashed(
+                &horizontal_line(plot.origin.x, plot.max().x, latest.y),
+                self.bounds.origin,
+                self.scale,
+            );
+            if let Some(desc) = desc {
+                let id = self.app.geometry_mut().insert(desc)?;
+                self.latest_line = Some(LatestLineGeometry {
+                    bounds_origin: self.bounds.origin,
+                    plot_origin_x: plot.origin.x,
+                    plot_width: plot.size.width,
+                    y: latest.y,
+                    id,
+                });
+            }
+        }
+        if let Some(cache) = self.latest_line {
+            let transform = Transform::translate(LogicalPx::ZERO, latest.y - cache.y);
+            self.canvas(ChartSegment::LatestPriceLines, self.bounds)
+                .push_geometry(GeometryDraw::full(cache.id, transform, color));
+        }
         self.paint_latest_price_axis_tag(latest, color);
+        Ok(())
     }
 
     fn paint_latest_price_axis_tag(&mut self, latest: &PreparedLatestPrice, background: Color) {
@@ -2347,7 +2882,9 @@ impl ChartPainter<'_, '_> {
             LogicalRect::new(axis.origin.x, tag_y, axis.size.width, tag_height),
             background,
         );
-
+        if !self.paints(ChartSegment::LatestPriceText) {
+            return;
+        }
         let style = self.label_style(self.colors.tag_foreground);
         let clip = LogicalRect::new(
             axis.origin.x,
@@ -2388,95 +2925,239 @@ impl ChartPainter<'_, '_> {
         );
     }
 
-    fn paint_crosshair(&mut self, cursor: LogicalPoint, visible: &VisibleChart, time_label: &str) {
+    fn paint_legends(&mut self, visible: &VisibleChart, absolute: usize) {
+        if self.paints(ChartSegment::MainLegend) {
+            let rows = main_indicator_legend(self.series, absolute, self.price_tick);
+            if !rows.is_empty() {
+                self.paint_legend_rows(
+                    ChartSegment::MainLegend,
+                    &rows,
+                    self.layout.price_plot,
+                    MAIN_LEGEND_TOP,
+                );
+            }
+        }
+        let axis_color = self.colors.chart.axis;
+        for (index, prepared) in visible.sub_plots.iter().enumerate() {
+            let Some(sub_plot) = self.layout.sub_plots.get(index) else {
+                continue;
+            };
+            if !self.paints(ChartSegment::SubPlotLegend(index)) {
+                continue;
+            }
+            let entries = sub_plot_legend(
+                prepared.id,
+                self.series,
+                absolute,
+                self.frame.snapshot,
+                self.price_tick,
+                axis_color,
+            );
+            if !entries.is_empty() {
+                self.paint_legend(
+                    ChartSegment::SubPlotLegend(index),
+                    &entries,
+                    sub_plot.plot,
+                    FIRST_TEXT_ROW_TOP,
+                );
+            }
+        }
+    }
+
+    fn paint_legend(
+        &mut self,
+        segment: ChartSegment,
+        entries: &[LegendEntry],
+        plot: LogicalRect,
+        top: LogicalPx,
+    ) {
+        let mut x = plot.origin.x + TEXT_ROW_INSET;
+        let y = plot.origin.y + top;
+        let right = plot.max().x;
+        for entry in entries {
+            if x >= right {
+                break;
+            }
+            let style = self.label_style(entry.color);
+            let (content, width) = self.text.line(self.app, &entry.text, &style);
+            let _ = self.push_content(segment, plot, content, LogicalPoint::new(x, y));
+            x += width + LEGEND_ENTRY_GAP;
+        }
+    }
+
+    fn paint_legend_rows(
+        &mut self,
+        segment: ChartSegment,
+        rows: &[Vec<LegendEntry>],
+        plot: LogicalRect,
+        top: LogicalPx,
+    ) {
+        let mut row_top = top;
+        for entries in rows {
+            if entries.is_empty() {
+                continue;
+            }
+            self.paint_legend(segment, entries, plot, row_top);
+            row_top += TEXT_ROW_HEIGHT;
+        }
+    }
+
+    fn crosshair_geometry(
+        &mut self,
+        cursor: LogicalPoint,
+        snapped_x: LogicalPx,
+    ) -> Result<(), EngineError> {
+        let data_bounds = self.layout.data_bounds();
+        let plot = self.layout.price_plot;
+        if let Some(cached) = self.crosshair
+            && cached.bounds == self.bounds
+            && cached.data_bounds == data_bounds
+            && cached.plot == plot
+        {
+            return Ok(());
+        }
+        if let Some(old) = self.crosshair.take() {
+            let store = self.app.geometry_mut();
+            store.release(old.vertical);
+            store.release(old.horizontal);
+        }
+        let anchor = LogicalPoint::new(snapped_x, cursor.y);
+        let vertical = stroke_dashed(
+            &vertical_line(anchor.x, data_bounds.origin.y, data_bounds.max().y),
+            self.bounds.origin,
+            self.scale,
+        );
+        let horizontal = stroke_dashed(
+            &horizontal_line(plot.origin.x, plot.max().x, anchor.y),
+            self.bounds.origin,
+            self.scale,
+        );
+        let (Some(vertical), Some(horizontal)) = (vertical, horizontal) else {
+            return Ok(());
+        };
+        let vertical = self.app.geometry_mut().insert(vertical)?;
+        let horizontal = self.app.geometry_mut().insert(horizontal)?;
+        self.crosshair = Some(CrosshairGeometry {
+            bounds: self.bounds,
+            data_bounds,
+            plot,
+            vertical,
+            horizontal,
+            cursor: anchor,
+        });
+        Ok(())
+    }
+
+    fn paint_crosshair(
+        &mut self,
+        cursor: LogicalPoint,
+        visible: &VisibleChart,
+        time_label: &str,
+    ) -> Result<(), EngineError> {
         let layout = self.layout;
         let bounds = self.bounds;
         let Some(slot) = visible.geometry.slot_at(cursor.x) else {
-            return;
+            return Ok(());
         };
         let crosshair = self.colors.chart.crosshair;
         let x = visible.geometry.center_x(slot);
-        self.push_dashed_vertical(
-            ChartSegment::CrosshairLines,
-            bounds,
-            x,
-            layout.data_bounds(),
-            crosshair,
-        );
-
-        if layout.price_plot.contains(cursor) {
-            let y = cursor
-                .y
-                .clamp(layout.price_plot.origin.y, layout.price_plot.max().y);
-            self.push_dashed_horizontal(
-                ChartSegment::CrosshairLines,
-                bounds,
-                y,
-                layout.price_plot,
-                crosshair,
-            );
-            let price = price_for_y(y, visible.lowest, visible.highest, layout.price_plot);
-            let label = format_price(price, self.price_tick);
-            self.paint_axis_tag(y, &label, layout.price_axis);
-        } else if let Some((index, sub_plot)) = layout
-            .sub_plots
-            .iter()
-            .enumerate()
-            .find(|(_, sub_plot)| sub_plot.plot.contains(cursor))
-        {
-            let y = cursor
-                .y
-                .clamp(sub_plot.plot.origin.y, sub_plot.plot.max().y);
-            self.push_dashed_horizontal(
-                ChartSegment::CrosshairLines,
-                bounds,
-                y,
-                sub_plot.plot,
-                crosshair,
-            );
-            if let Some(prepared) = visible.sub_plots.get(index) {
-                let label = match prepared.id {
-                    IndicatorId::Vol => {
-                        format_volume(volume_for_y(y, prepared.value_range.highest, sub_plot.plot))
+        if self.paints(ChartSegment::CrosshairLines) {
+            self.crosshair_geometry(cursor, x)?;
+            if let Some(cached) = self.crosshair {
+                let vertical_transform = Transform::translate(x - cached.cursor.x, LogicalPx::ZERO);
+                self.canvas(ChartSegment::CrosshairLines, bounds)
+                    .push_geometry(GeometryDraw::full(
+                        cached.vertical,
+                        vertical_transform,
+                        crosshair,
+                    ));
+                let mut tag: Option<(LogicalPx, SmolStr, LogicalRect)> = None;
+                let mut horizontal: Option<LogicalPx> = None;
+                if layout.price_plot.contains(cursor) {
+                    let y = cursor
+                        .y
+                        .clamp(layout.price_plot.origin.y, layout.price_plot.max().y);
+                    horizontal = Some(y);
+                    let price = price_for_y(y, visible.lowest, visible.highest, layout.price_plot);
+                    tag = Some((y, format_price(price, self.price_tick), layout.price_axis));
+                } else if let Some((index, sub_plot)) = layout
+                    .sub_plots
+                    .iter()
+                    .enumerate()
+                    .find(|(_, sub_plot)| sub_plot.plot.contains(cursor))
+                {
+                    let y = cursor
+                        .y
+                        .clamp(sub_plot.plot.origin.y, sub_plot.plot.max().y);
+                    horizontal = Some(y);
+                    if let Some(prepared) = visible.sub_plots.get(index) {
+                        let label = match prepared.id {
+                            IndicatorId::Vol => format_volume(volume_for_y(
+                                y,
+                                prepared.value_range.highest,
+                                sub_plot.plot,
+                            )),
+                            IndicatorId::Macd => format_signed_price(
+                                sub_value_from_y(y, prepared.value_range, sub_plot.plot),
+                                self.price_tick,
+                            ),
+                            _ => format_percentage_value(sub_value_from_y(
+                                y,
+                                prepared.value_range,
+                                sub_plot.plot,
+                            )),
+                        };
+                        tag = Some((y, label, sub_plot.axis));
                     }
-                    IndicatorId::Macd => format_signed_price(
-                        sub_value_from_y(y, prepared.value_range, sub_plot.plot),
-                        self.price_tick,
-                    ),
-                    _ => format_percentage_value(sub_value_from_y(
-                        y,
-                        prepared.value_range,
-                        sub_plot.plot,
-                    )),
-                };
-                self.paint_axis_tag(y, &label, sub_plot.axis);
+                }
+                if let Some(y) = horizontal {
+                    let horizontal_transform =
+                        Transform::translate(LogicalPx::ZERO, y - cached.cursor.y);
+                    self.canvas(ChartSegment::CrosshairLines, bounds)
+                        .push_geometry(GeometryDraw::full(
+                            cached.horizontal,
+                            horizontal_transform,
+                            crosshair,
+                        ));
+                }
+                if let Some((y, label, axis)) = tag {
+                    self.paint_axis_tag(y, &label, axis);
+                }
             }
         }
-
-        let time_axis = layout.time_axis;
-        let tag_width = CROSSHAIR_TIME_TAG_WIDTH.min(time_axis.size.width);
-        let tag_x = (x - tag_width / 2.0)
-            .max(time_axis.origin.x)
-            .min(time_axis.max().x - tag_width);
-        self.push_quad(
-            ChartSegment::CrosshairTimeTag,
-            bounds,
-            LogicalRect::new(tag_x, time_axis.origin.y, tag_width, time_axis.size.height),
-            self.colors.tag_background,
-        );
-        let style = self.label_style(self.colors.tag_foreground);
-        let clip = LogicalRect::new(tag_x, time_axis.origin.y, tag_width, time_axis.size.height);
-        let _ = self.push_centered_text(
-            ChartSegment::CrosshairTimeTagText,
-            clip,
-            time_label,
-            &style,
-            tag_x + tag_width / 2.0,
-            time_axis.origin.y + px(6.0),
-        );
+        if self.paints(ChartSegment::CrosshairTimeTag) {
+            let time_axis = layout.time_axis;
+            let tag_width = CROSSHAIR_TIME_TAG_WIDTH.min(time_axis.size.width);
+            let tag_x = (x - tag_width / 2.0)
+                .max(time_axis.origin.x)
+                .min(time_axis.max().x - tag_width);
+            self.push_quad(
+                ChartSegment::CrosshairTimeTag,
+                bounds,
+                LogicalRect::new(tag_x, time_axis.origin.y, tag_width, time_axis.size.height),
+                self.colors.tag_background,
+            );
+            if self.paints(ChartSegment::CrosshairTimeTagText) {
+                let style = self.label_style(self.colors.tag_foreground);
+                let clip =
+                    LogicalRect::new(tag_x, time_axis.origin.y, tag_width, time_axis.size.height);
+                let _ = self.push_centered_text(
+                    ChartSegment::CrosshairTimeTagText,
+                    clip,
+                    time_label,
+                    &style,
+                    tag_x + tag_width / 2.0,
+                    time_axis.origin.y + px(6.0),
+                );
+            }
+        }
+        Ok(())
     }
 
     fn paint_axis_tag(&mut self, y: LogicalPx, label: &str, axis: LogicalRect) {
+        if !self.paints(ChartSegment::CrosshairLines) {
+            return;
+        }
         let bounds = self.bounds;
         let tag_height = CROSSHAIR_TAG_HEIGHT.min(axis.size.height);
         if tag_height <= LogicalPx::ZERO {
@@ -2491,6 +3172,9 @@ impl ChartPainter<'_, '_> {
             LogicalRect::new(axis.origin.x, tag_y, axis.size.width, tag_height),
             self.colors.tag_background,
         );
+        if !self.paints(ChartSegment::CrosshairAxisTagText) {
+            return;
+        }
         let style = self.label_style(self.colors.tag_foreground);
         let clip = LogicalRect::new(
             axis.origin.x,
@@ -2507,8 +3191,28 @@ impl ChartPainter<'_, '_> {
         );
     }
 
-    fn paint_readout(&mut self, readout: &ReadoutPresentation, price_plot: LogicalRect) {
-        let bounds = readout_bounds(price_plot);
+    fn readout_for(&mut self, visible: &VisibleChart) -> ReadoutPresentation {
+        let absolute = readout_candle_index(self.frame.viewport.cursor, self.layout, visible);
+        let candles = self.frame.snapshot.candles();
+        let candle = &candles[absolute];
+        let previous = absolute.checked_sub(1).and_then(|index| candles.get(index));
+        let volume_unit = traded_unit_label(candle, self.translate, self.display);
+        let spec = ReadoutSpec {
+            price_tick: self.price_tick,
+            interval: self.frame.interval,
+            zone: self.frame.data_time_zone,
+            volume_unit: &volume_unit,
+            muted_color: self.colors.muted_text,
+            candle_color: candle_color(candle, &self.colors.chart),
+        };
+        self.readout.presentation(self.app, candle, previous, &spec)
+    }
+
+    fn paint_readout(&mut self, readout: &ReadoutPresentation) {
+        if !self.paints(ChartSegment::Readout) {
+            return;
+        }
+        let bounds = readout_bounds(self.layout.price_plot);
         if bounds.size.is_empty() || readout.width <= 0.0 {
             return;
         }
@@ -2522,7 +3226,6 @@ impl ChartPainter<'_, '_> {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use std::{str::FromStr, sync::Arc};
@@ -2663,6 +3366,26 @@ mod tests {
 
     fn empty_snapshot() -> CandlestickSeriesSnapshot {
         crate::model::CandlestickSeries::new(10, precision()).snapshot()
+    }
+
+    fn live_update_snapshot(count: usize) -> CandlestickSeriesSnapshot {
+        const BASE_MILLIS: i64 = 1_700_000_000_000;
+        snapshot_of((0..count).map(|index| {
+            let open = 100 + index as u64;
+            let close = open + 1 + index as u64 % 7;
+            let high = if index + 1 == count {
+                close + 20
+            } else {
+                close + 10
+            };
+            candle_with_prices(
+                BASE_MILLIS + index as i64 * 60 * 1_000,
+                open,
+                high,
+                open - 10,
+                close,
+            )
+        }))
     }
 
     fn one_candle_snapshot() -> CandlestickSeriesSnapshot {
@@ -2850,20 +3573,15 @@ mod tests {
         primitives.iter().filter(|p| p.kind == kind).count()
     }
 
-    fn candle_bodies(
-        primitives: &[CanvasPrimitive],
-        colors: ChartPalette,
-        body_width: LogicalPx,
-    ) -> Vec<LogicalRect> {
+    fn body_paths(primitives: &[CanvasPrimitive], colors: ChartPalette) -> Vec<CanvasPrimitive> {
         primitives
             .iter()
-            .filter(|primitive| primitive.kind == PrimitiveKind::Quad)
+            .copied()
+            .filter(|primitive| primitive.kind == PrimitiveKind::Geometry)
             .filter(|primitive| {
                 primitive.color == Some(colors.chart.bullish)
                     || primitive.color == Some(colors.chart.bearish)
             })
-            .filter_map(|primitive| primitive.bounds)
-            .filter(|bounds| (bounds.size.width - body_width).abs() < px(0.01))
             .collect()
     }
 
@@ -2982,7 +3700,7 @@ mod tests {
         );
         assert!(
             kinds(&primitives, PrimitiveKind::Quad) > 0,
-            "candles are quads"
+            "the candle volume bars are quads"
         );
         assert!(
             kinds(&primitives, PrimitiveKind::GlyphRun) > 0,
@@ -2990,12 +3708,12 @@ mod tests {
         );
         assert!(
             kinds(&primitives, PrimitiveKind::Path) > 0,
-            "the enabled MA line is a registered path"
+            "the grid, candle bodies and the enabled MA line are registered paths"
         );
         assert_eq!(
             primitives.first().map(|primitive| primitive.kind),
-            Some(PrimitiveKind::Quad),
-            "the frame opens with the grid under the plots"
+            Some(PrimitiveKind::Path),
+            "the frame opens with the grid stroke under the plots"
         );
     }
 
@@ -3284,8 +4002,8 @@ mod tests {
         assert!(harness.chart.layout().is_some(), "the boxes are resolved");
         let primitives = harness.primitives();
         assert!(
-            kinds(&primitives, PrimitiveKind::Quad) > 0,
-            "the plots' frame is drawn: {primitives:?}"
+            kinds(&primitives, PrimitiveKind::Path) > 0,
+            "the plots' frame is drawn as a stroke: {primitives:?}"
         );
         assert_eq!(
             kinds(&primitives, PrimitiveKind::GlyphRun),
@@ -3319,21 +4037,29 @@ mod tests {
                 .theme
                 .theme_for(Appearance::Light),
         );
-        let layout = harness.layout();
-        let plot = layout.price_plot;
         let viewport = ChartViewport::default();
-        let range = visible_range(snapshot.candles(), viewport, plot.size.width);
-        let body_width = CandleGeometry::new(plot, range.len(), viewport.candle_width).body_width();
-        let bodies_before = candle_bodies(&harness.primitives(), colors, body_width);
-        let grid_before: Vec<LogicalPx> = harness
-            .primitives()
+        let range_before = harness
+            .chart
+            .visible()
+            .expect("the first frame prepared the visible window")
+            .range
+            .clone();
+        let bodies_before = body_paths(&harness.primitives(), colors);
+        let tick_x_before: Vec<LogicalPx> = harness
+            .chart
+            .visible()
+            .expect("the first frame prepared the visible window")
+            .time_ticks
             .iter()
-            .filter(|primitive| primitive.kind == PrimitiveKind::Quad)
-            .filter(|primitive| primitive.color == Some(colors.chart.grid))
-            .filter_map(|primitive| primitive.bounds)
-            .filter(|bounds| bounds.size.width == LINE_WIDTH)
-            .map(|bounds| bounds.origin.x)
+            .map(|tick| tick.x)
             .collect();
+        let wick_before = harness
+            .chart
+            .visible()
+            .expect("the first frame prepared the visible window")
+            .candles[0]
+            .wick;
+        let live_geometry = harness.harness.app().geometry().len();
 
         let stride = ((px(70.0) / viewport.candle_width).ceil() as usize).max(1);
         assert_eq!(
@@ -3341,7 +4067,7 @@ mod tests {
             0,
             "the fixture keeps the tick alignment"
         );
-        let pan_candles = stride * 6;
+        let pan_candles = stride * 2;
         let anchor = snapshot.candles()[HARNESS_CANDLES - 1 - pan_candles].timestamp;
         let panned = frame_of(
             &snapshot,
@@ -3356,27 +4082,65 @@ mod tests {
         harness.harness.drain();
         assert!(harness.harness.rendered());
 
-        let bodies_after = candle_bodies(&harness.primitives(), colors, body_width);
-        let grid_after: Vec<LogicalPx> = harness
-            .primitives()
-            .iter()
-            .filter(|primitive| primitive.kind == PrimitiveKind::Quad)
-            .filter(|primitive| primitive.color == Some(colors.chart.grid))
-            .filter_map(|primitive| primitive.bounds)
-            .filter(|bounds| bounds.size.width == LINE_WIDTH)
-            .map(|bounds| bounds.origin.x)
-            .collect();
+        let stats = harness.chart.geometry_stats();
+        for segment in [
+            ChartSegment::CandleBodies,
+            ChartSegment::MainLines,
+            ChartSegment::SubPlotSeries(0),
+        ] {
+            assert_eq!(
+                stats.inserted(segment),
+                0,
+                "a pan reuses the {segment:?} batches through the geometry transform"
+            );
+            assert_eq!(
+                stats.updated(segment),
+                0,
+                "a pan uploads no {segment:?} vertex data"
+            );
+        }
+        assert!(
+            stats.inserts + stats.updates <= 1,
+            "only the price grid may re-register when its tick set changes, got {} inserts and {} updates",
+            stats.inserts,
+            stats.updates
+        );
+        assert!(
+            stats.bytes <= 7 * 1024,
+            "a pan uploads only the price grid batch (≤7KB), got {} bytes",
+            stats.bytes
+        );
+        assert_eq!(
+            harness.harness.app().geometry().len(),
+            live_geometry,
+            "the pan keeps one geometry slot per layer"
+        );
+        let visible = harness
+            .chart
+            .visible()
+            .expect("the panned frame prepared its window");
+        assert_eq!(
+            range_before.end - visible.range.end,
+            pan_candles,
+            "the window moved by the panned candle count"
+        );
+        let bodies_after = body_paths(&harness.primitives(), colors);
         assert_eq!(
             bodies_before.len(),
             bodies_after.len(),
             "the visible window is the same length"
         );
+        assert!(
+            !bodies_before.is_empty(),
+            "the candle bodies are registered path batches"
+        );
+        let tick_x_after: Vec<LogicalPx> = visible.time_ticks.iter().map(|tick| tick.x).collect();
         assert_eq!(
-            grid_before, grid_after,
-            "the vertical axis grid sits in the same slots"
+            tick_x_before, tick_x_after,
+            "the time-axis grid sits in the same slots after a whole-stride pan"
         );
         assert_ne!(
-            bodies_before, bodies_after,
+            wick_before, visible.candles[0].wick,
             "the candles drawn are the window's own"
         );
     }
@@ -3907,29 +4671,34 @@ mod tests {
     }
 
     #[test]
-    fn dashed_segments_should_preserve_count_and_bounds() {
-        let plot = LogicalRect::new(px(10.0), px(20.0), px(20.0), px(20.0));
-        let mut horizontal = Vec::with_capacity(3);
-        let mut vertical = Vec::with_capacity(3);
-        for_each_horizontal_dash(px(25.0), plot, |bounds| horizontal.push(bounds));
-        for_each_vertical_dash(px(15.0), plot, |bounds| vertical.push(bounds));
+    fn dashed_strokes_keep_the_on_off_pattern_across_a_plot() {
+        let horizontal = stroke_dashed(
+            &[point(px(10.0), px(25.0)), point(px(30.0), px(25.0))],
+            LogicalPoint::ZERO,
+            1.0,
+        )
+        .expect("a dashed horizontal line");
+        assert_eq!(
+            horizontal.index_bytes.len() / 4,
+            3 * 30,
+            "5 on / 4 off over 20px leaves three on runs"
+        );
+        assert_eq!(horizontal.bounds.origin.x, px(10.0));
+        assert_eq!(horizontal.bounds.size.width, px(20.0));
 
+        let vertical = stroke_dashed(
+            &[point(px(15.0), px(20.0)), point(px(15.0), px(40.0))],
+            LogicalPoint::ZERO,
+            1.0,
+        )
+        .expect("a dashed vertical line");
         assert_eq!(
-            horizontal,
-            [
-                LogicalRect::new(px(10.0), px(25.0), px(5.0), px(1.0)),
-                LogicalRect::new(px(19.0), px(25.0), px(5.0), px(1.0)),
-                LogicalRect::new(px(28.0), px(25.0), px(2.0), px(1.0)),
-            ]
+            vertical.index_bytes.len() / 4,
+            3 * 30,
+            "the vertical dash pattern restarts at the plot origin"
         );
-        assert_eq!(
-            vertical,
-            [
-                LogicalRect::new(px(15.0), px(20.0), px(1.0), px(5.0)),
-                LogicalRect::new(px(15.0), px(29.0), px(1.0), px(5.0)),
-                LogicalRect::new(px(15.0), px(38.0), px(1.0), px(2.0)),
-            ]
-        );
+        assert_eq!(vertical.bounds.origin.y, px(20.0));
+        assert_eq!(vertical.bounds.size.height, px(20.0));
     }
 
     #[test]
@@ -4209,11 +4978,10 @@ mod tests {
         };
         let colors = light_palette();
         let other_colors = ChartPalette::resolve(&Theme::of(Appearance::Dark));
-        let key = PaintedKey {
+        let data = DataKey {
             size,
             candle_width: viewport.candle_width,
             right_timestamp: viewport.right_timestamp,
-            cursor: None,
             interval: TimeFrame::Minute1,
             zone: UtcOffset::UTC,
             panel_open: false,
@@ -4221,12 +4989,15 @@ mod tests {
             language: LanguageCode::En,
             catalog_generation: 0,
         };
-        let unchanged = PaintedKey { ..key };
-        assert_eq!(key, unchanged);
+        let key = PaintedKey { data, cursor: None };
+        assert_eq!(key, PaintedKey { ..key });
         assert_ne!(
             key,
             PaintedKey {
-                candle_width: px(10.0),
+                data: DataKey {
+                    candle_width: px(10.0),
+                    ..data
+                },
                 ..key
             },
             "zooming changes the candle boxes"
@@ -4234,7 +5005,10 @@ mod tests {
         assert_ne!(
             key,
             PaintedKey {
-                right_timestamp: Some(1),
+                data: DataKey {
+                    right_timestamp: Some(1),
+                    ..data
+                },
                 ..key
             },
             "panning changes which candles are visible"
@@ -4242,7 +5016,10 @@ mod tests {
         assert_ne!(
             key,
             PaintedKey {
-                size: LogicalSize::new(px(640.0), px(480.0)),
+                data: DataKey {
+                    size: LogicalSize::new(px(640.0), px(480.0)),
+                    ..data
+                },
                 ..key
             },
             "resizing changes every box"
@@ -4250,7 +5027,10 @@ mod tests {
         assert_ne!(
             key,
             PaintedKey {
-                interval: TimeFrame::Minute5,
+                data: DataKey {
+                    interval: TimeFrame::Minute5,
+                    ..data
+                },
                 ..key
             },
             "the interval changes both time labels and the label stride"
@@ -4258,7 +5038,10 @@ mod tests {
         assert_ne!(
             key,
             PaintedKey {
-                zone: UtcOffset::from_hms(8, 0, 0).expect("UTC+8 is a valid offset"),
+                data: DataKey {
+                    zone: UtcOffset::from_hms(8, 0, 0).expect("UTC+8 is a valid offset"),
+                    ..data
+                },
                 ..key
             },
             "another display zone changes every time label"
@@ -4266,7 +5049,10 @@ mod tests {
         assert_ne!(
             key,
             PaintedKey {
-                colors: other_colors,
+                data: DataKey {
+                    colors: other_colors,
+                    ..data
+                },
                 ..key
             },
             "another appearance changes every colour"
@@ -4274,7 +5060,10 @@ mod tests {
         assert_ne!(
             key,
             PaintedKey {
-                language: LanguageCode::ZhCn,
+                data: DataKey {
+                    language: LanguageCode::ZhCn,
+                    ..data
+                },
                 ..key
             },
             "another language changes the words"
@@ -4282,7 +5071,10 @@ mod tests {
         assert_ne!(
             key,
             PaintedKey {
-                panel_open: true,
+                data: DataKey {
+                    panel_open: true,
+                    ..data
+                },
                 ..key
             },
             "opening the panel changes the chart width"
@@ -4298,7 +5090,10 @@ mod tests {
         assert_ne!(
             key,
             PaintedKey {
-                catalog_generation: 7,
+                data: DataKey {
+                    catalog_generation: 7,
+                    ..data
+                },
                 ..key
             },
             "a new catalogue generation can rename the readout's unit"
@@ -4314,6 +5109,20 @@ mod tests {
             countdown_label: label.clone(),
         };
         assert!(painted.matches(&frame, key));
+        assert!(
+            painted.data_matches(&frame, data),
+            "the pointer is not part of the cached data drawing"
+        );
+        assert!(
+            !painted.data_matches(
+                &frame,
+                DataKey {
+                    candle_width: px(10.0),
+                    ..data
+                }
+            ),
+            "a zoom invalidates the cached data drawing"
+        );
         let other_snapshot = one_candle_snapshot();
         let other_frame = frame_of(&other_snapshot, viewport, &config, &label);
         assert!(
@@ -4334,73 +5143,56 @@ mod tests {
             "the latest-price tag draws the countdown text"
         );
     }
-
     #[test]
-    fn an_indicator_line_mesh_should_break_at_a_none_and_take_one_candle_from_the_left() {
+    fn an_indicator_line_breaks_at_a_none_and_takes_one_candle_from_the_left() {
         let plot = LogicalRect::new(px(0.0), px(0.0), px(100.0), px(100.0));
         let geometry = CandleGeometry::new(plot, 2, px(10.0));
         let y_for = |value: f64| px(value as f32);
 
         assert!(
-            LineMesh::polyline(
-                &[Some(1.0), None, Some(3.0)],
-                0..3,
-                geometry,
-                y_for,
-                LogicalPoint::ZERO,
-            )
-            .is_none(),
+            line_runs(&[Some(1.0), None, Some(3.0)], 0..3, geometry, y_for).is_empty(),
             "a gap leaves two isolated points, which are not a line"
         );
         assert!(
-            LineMesh::polyline(
-                &[Some(1.0), Some(3.0)],
-                0..1,
-                geometry,
-                y_for,
-                LogicalPoint::ZERO,
-            )
-            .is_none(),
+            line_runs(&[Some(1.0), Some(3.0)], 0..1, geometry, y_for).is_empty(),
             "the right end takes no extra candle"
         );
-
-        let mesh = LineMesh::polyline(
-            &[Some(1.0), Some(3.0)],
-            1..2,
-            geometry,
-            y_for,
-            LogicalPoint::ZERO,
-        )
-        .expect("a two-point run is a line");
         assert!(
-            mesh.bounds.origin.x < geometry.center_x(0),
-            "the mesh starts at the candle left of the first visible slot, got {:?}",
-            mesh.bounds
+            !line_has_run(&[Some(1.0), None, Some(3.0)], &(0..3)),
+            "a gap is not a drawable run"
         );
         assert!(
-            mesh.bounds.max().x >= geometry.center_x(0),
-            "the mesh reaches the first visible slot, got {:?}",
-            mesh.bounds
+            line_has_run(&[Some(1.0), Some(3.0)], &(1..2)),
+            "a two-point window is a drawable run"
+        );
+
+        let runs = line_runs(&[Some(1.0), Some(3.0)], 1..2, geometry, y_for);
+        assert_eq!(runs.len(), 1, "a two-point run is a line");
+        assert!(
+            runs[0][0].x < geometry.center_x(0),
+            "the line starts at the candle left of the first visible slot, got {:?}",
+            runs[0]
+        );
+        assert!(
+            runs[0].last().expect("points").x >= geometry.center_x(0),
+            "the line reaches the first visible slot, got {:?}",
+            runs[0]
         );
     }
 
     #[test]
     #[should_panic(expected = "the range indexes the whole snapshot")]
-    fn an_indicator_line_mesh_should_reject_a_relative_slice() {
+    fn an_indicator_line_should_reject_a_relative_slice() {
         let plot = LogicalRect::new(px(0.0), px(0.0), px(100.0), px(100.0));
         let geometry = CandleGeometry::new(plot, 2, px(10.0));
 
-        let _ = LineMesh::polyline(
-            &[Some(1.0), Some(2.0)],
-            1..3,
-            geometry,
-            |value| px(value as f32),
-            LogicalPoint::ZERO,
-        );
+        let _ = line_runs(&[Some(1.0), Some(2.0)], 1..3, geometry, |value| {
+            px(value as f32)
+        });
     }
 
     #[test]
-    fn an_indicator_line_mesh_should_take_one_candle_width_left_of_the_first_slot() {
+    fn an_indicator_line_should_take_one_candle_width_left_of_the_first_slot() {
         let plot = LogicalRect::new(px(0.0), px(0.0), px(100.0), px(100.0));
         let geometry = CandleGeometry::new(plot, 2, px(10.0));
 
@@ -4413,51 +5205,52 @@ mod tests {
         let empty = CandleGeometry::new(plot, 0, px(10.0));
         assert_eq!(empty.center_x_left_of_first(1), empty.center_x(0) - 10.0);
 
-        let mesh = LineMesh::polyline(
+        let desc = line_stroke(
             &[Some(1.0), Some(2.0)],
             1..2,
             geometry,
             |value| px(value as f32),
             LogicalPoint::ZERO,
+            1.0,
         )
         .expect("a two-point run is a line");
         assert!(
-            !mesh.vertex_bytes.is_empty(),
-            "a segment writes its four vertices"
+            !desc.vertex_bytes.is_empty(),
+            "the stroke writes its AA quad vertices"
         );
         assert_eq!(
-            mesh.vertex_bytes.len() % 12,
+            desc.vertex_bytes.len() % 12,
             0,
             "the Ui pipeline's vertex stride is 12 bytes"
         );
         assert!(
-            mesh.index_bytes.len() >= 6,
-            "one segment is two triangles, got {} bytes",
-            mesh.index_bytes.len()
+            desc.index_bytes.len() >= 6,
+            "one segment is at least two triangles, got {} bytes",
+            desc.index_bytes.len()
         );
         assert!(
-            mesh.index_bytes.len().is_multiple_of(4),
+            desc.index_bytes.len().is_multiple_of(4),
             "U32 indices are four bytes each"
+        );
+        assert!(
+            desc.bounds.max().x >= geometry.center_x(0),
+            "the stroke covers the first visible slot, got {:?}",
+            desc.bounds
         );
     }
 
     #[test]
     #[should_panic(expected = "range.start <= range.end")]
-    fn an_indicator_line_mesh_should_reject_a_reversed_range() {
+    fn an_indicator_line_should_reject_a_reversed_range() {
         let plot = LogicalRect::new(px(0.0), px(0.0), px(100.0), px(100.0));
         let geometry = CandleGeometry::new(plot, 2, px(10.0));
         let start = 2;
         let end = 1;
 
-        let _ = LineMesh::polyline(
-            &[Some(1.0), Some(2.0)],
-            start..end,
-            geometry,
-            |value| px(value as f32),
-            LogicalPoint::ZERO,
-        );
+        let _ = line_runs(&[Some(1.0), Some(2.0)], start..end, geometry, |value| {
+            px(value as f32)
+        });
     }
-
     #[test]
     fn price_bounds_with_indicators_should_pad_after_merging_the_values() {
         let candles = [candle_with_prices(1, 100, 110, 90, 100)];
@@ -5412,6 +6205,633 @@ mod tests {
         assert_eq!(format_percentage_tick(0.0), "0");
     }
 
+    #[test]
+    fn moving_the_pointer_should_repaint_only_the_pointer_layers() {
+        let mut harness = Harness::new();
+        let snapshot = snapshot_with_spacing(HARNESS_CANDLES, 60);
+        let config = CandlestickIndicatorConfig::default();
+        let countdown = SmolStr::new_static("00:30");
+        let first = frame_of(
+            &snapshot,
+            ChartViewport {
+                cursor: Some(LogicalPoint::new(px(200.0), px(120.0))),
+                ..ChartViewport::default()
+            },
+            &config,
+            &countdown,
+        );
+        harness.paint(&first);
+        let before: Vec<Arc<Canvas>> = harness.segment_canvases();
+
+        let second = frame_of(
+            &snapshot,
+            ChartViewport {
+                cursor: Some(LogicalPoint::new(px(260.0), px(150.0))),
+                ..ChartViewport::default()
+            },
+            &config,
+            &countdown,
+        );
+        assert!(
+            harness.sync(&second),
+            "moving the pointer is a different picture"
+        );
+        harness.harness.drain();
+        let after: Vec<Arc<Canvas>> = harness.segment_canvases();
+        for (segment, (before, after)) in ChartSegment::all().zip(before.iter().zip(after.iter())) {
+            let repainted = !Arc::ptr_eq(before, after);
+            assert_eq!(
+                repainted,
+                segment.depends_on_pointer(),
+                "the {segment:?} segment should {} be repainted when only the pointer moves",
+                if segment.depends_on_pointer() {
+                    "still"
+                } else {
+                    "not"
+                }
+            );
+        }
+        let stats = harness.chart.geometry_stats();
+        for segment in [
+            ChartSegment::CandleBodies,
+            ChartSegment::MainLines,
+            ChartSegment::SubPlotSeries(0),
+        ] {
+            assert_eq!(
+                stats.inserted(segment),
+                0,
+                "a pointer move reuses the {segment:?} batches"
+            );
+            assert_eq!(
+                stats.updated(segment),
+                0,
+                "a pointer move uploads no {segment:?} vertex data"
+            );
+        }
+        assert_eq!(
+            stats.inserts + stats.updates,
+            0,
+            "the crosshair batch is cached and only translated, got {} inserts and {} updates",
+            stats.inserts,
+            stats.updates
+        );
+    }
+
+    #[test]
+    fn zooming_should_re_register_only_the_batches_whose_shape_changed() {
+        let mut harness = Harness::new();
+        let snapshot = snapshot_with_spacing(HARNESS_CANDLES, 60);
+        let config = CandlestickIndicatorConfig::default();
+        let countdown = SmolStr::new_static("00:30");
+        let following = frame_of(&snapshot, ChartViewport::default(), &config, &countdown);
+        harness.paint(&following);
+        let live_before = harness.harness.app().geometry().len();
+
+        let zoomed = frame_of(
+            &snapshot,
+            ChartViewport {
+                candle_width: px(18.5),
+                ..ChartViewport::default()
+            },
+            &config,
+            &countdown,
+        );
+        assert!(harness.sync(&zoomed), "a zoom is a different picture");
+        harness.harness.drain();
+        let stats = harness.chart.geometry_stats();
+
+        for segment in [
+            ChartSegment::CandleBodies,
+            ChartSegment::MainLines,
+            ChartSegment::SubPlotSeries(0),
+        ] {
+            assert_eq!(
+                stats.inserted(segment),
+                0,
+                "a zoom reuses the {segment:?} batches through the geometry transform"
+            );
+            assert_eq!(
+                stats.updated(segment),
+                0,
+                "a zoom uploads no {segment:?} vertex data"
+            );
+        }
+        assert!(
+            stats.inserts + stats.updates <= 1,
+            "only the price grid may re-register when its tick set changes, got {} inserts and {} updates",
+            stats.inserts,
+            stats.updates
+        );
+        assert!(
+            stats.bytes <= 7 * 1024,
+            "a zoom uploads only the price grid batch (≤7KB), got {} bytes",
+            stats.bytes
+        );
+        assert!(
+            harness.harness.app().geometry().len() <= live_before + 1,
+            "the zoom settles on one slot per layer"
+        );
+    }
+
+    #[test]
+    fn a_data_update_should_update_the_persistent_geometry_in_place() {
+        let mut harness = Harness::new();
+        let countdown = SmolStr::new_static("00:30");
+        let config = CandlestickIndicatorConfig::default();
+        let first = snapshot_with_spacing(HARNESS_CANDLES, 60);
+        let frame = frame_of(&first, ChartViewport::default(), &config, &countdown);
+        harness.paint(&frame);
+        let live = harness.harness.app().geometry().len();
+
+        let updated = live_update_snapshot(HARNESS_CANDLES);
+        let frame = frame_of(&updated, ChartViewport::default(), &config, &countdown);
+        harness.paint(&frame);
+        let stats = harness.chart.geometry_stats();
+        assert_eq!(
+            stats.inserts, 1,
+            "the rebuilt grid is the only batch whose vertex count changed"
+        );
+        assert_eq!(
+            stats.updates, 4,
+            "the unchanged-shape data batches update their persistent slots in place"
+        );
+        assert_eq!(
+            stats.bytes, 120_144,
+            "the update frame uploads its batches but registers no new slots"
+        );
+        assert_eq!(
+            harness.harness.app().geometry().len(),
+            live,
+            "the in-place update keeps one geometry slot per layer"
+        );
+
+        let updated_pixels = golden_image(&harness.harness, (640, 400), 1.0);
+        let mut fresh = Harness::new();
+        let frame = frame_of(&updated, ChartViewport::default(), &config, &countdown);
+        fresh.paint(&frame);
+        let fresh_pixels = golden_image(&fresh.harness, (640, 400), 1.0);
+        assert_eq!(
+            updated_pixels, fresh_pixels,
+            "an updated frame renders exactly like a fresh rebuild of the same data"
+        );
+    }
+
+    #[test]
+    fn a_failed_paint_should_return_every_geometry_slot_it_owns() {
+        let mut harness = Harness::new();
+        let countdown = SmolStr::new_static("00:30");
+        let config = CandlestickIndicatorConfig::default();
+        let first = snapshot_with_spacing(HARNESS_CANDLES, 60);
+        let frame = frame_of(&first, ChartViewport::default(), &config, &countdown);
+        harness.paint(&frame);
+        let live = harness.harness.app().geometry().len();
+        let bodies = ChartSegment::CandleBodies.index();
+        let lost = harness.chart.geometry[bodies][0].id;
+        assert!(
+            harness.harness.app_mut().geometry_mut().release(lost),
+            "the test drops a persistent slot behind the chart's back"
+        );
+
+        let updated = live_update_snapshot(HARNESS_CANDLES);
+        let frame = frame_of(&updated, ChartViewport::default(), &config, &countdown);
+        let failed = harness
+            .harness
+            .with_cx(|cx| harness.chart.sync(cx, &frame, None));
+        assert!(
+            failed.is_err(),
+            "updating a lost slot must surface the engine error"
+        );
+        assert_eq!(
+            harness.harness.app().geometry().len(),
+            0,
+            "the failed paint returns every slot it registered"
+        );
+
+        harness.paint(&frame);
+        assert_eq!(
+            harness.harness.app().geometry().len(),
+            live,
+            "the next frame rebuilds the same geometry from scratch"
+        );
+    }
+
+    fn pixel_at(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y * width + x) * 4) as usize;
+        [
+            pixels[offset],
+            pixels[offset + 1],
+            pixels[offset + 2],
+            pixels[offset + 3],
+        ]
+    }
+
+    fn body_center(body: LogicalRect) -> Option<(u32, u32)> {
+        if body.size.width < px(2.0) || body.size.height < px(2.0) {
+            return None;
+        }
+        let x = (body.origin.x + body.size.width / 2.0).value().round();
+        let y = (body.origin.y + body.size.height / 2.0).value().round();
+        if x < 0.0 || y < 0.0 || x >= 640.0 || y >= 400.0 {
+            return None;
+        }
+        Some((x as u32, y as u32))
+    }
+
+    fn assert_candle_bodies_match(harness: &Harness, transformed: &[u8], fresh: &[u8]) {
+        let visible = harness
+            .chart
+            .visible()
+            .expect("the frame prepared the visible window");
+        let plot = harness.layout().price_plot;
+        let mut sampled = 0usize;
+        for candle in &visible.candles {
+            let body = candle.body;
+            if body.origin.x < plot.origin.x
+                || body.origin.y < plot.origin.y
+                || body.max().x > plot.max().x
+                || body.max().y > plot.max().y
+            {
+                continue;
+            }
+            let Some((x, y)) = body_center(body) else {
+                continue;
+            };
+            assert_eq!(
+                pixel_at(transformed, 640, x, y),
+                pixel_at(fresh, 640, x, y),
+                "the candle body center lands at ({x}, {y}) of the transformed frame"
+            );
+            sampled += 1;
+        }
+        assert!(sampled > 20, "the frame samples {sampled} candle bodies");
+    }
+
+    #[test]
+    fn transformed_frames_should_keep_candle_bodies_on_their_layout_centers() {
+        let mut harness = Harness::new();
+        let snapshot = snapshot_with_spacing(HARNESS_CANDLES, 60);
+        let config = CandlestickIndicatorConfig::default();
+        let countdown = SmolStr::new_static("00:30");
+        let base = frame_of(&snapshot, ChartViewport::default(), &config, &countdown);
+        harness.paint(&base);
+
+        let anchor = snapshot.candles()[HARNESS_CANDLES - 40].timestamp;
+        let panned = frame_of(
+            &snapshot,
+            ChartViewport {
+                right_timestamp: Some(anchor),
+                ..ChartViewport::default()
+            },
+            &config,
+            &countdown,
+        );
+        harness.paint(&panned);
+        let transformed_panned = golden_image(&harness.harness, (640, 400), 1.0);
+        let mut fresh = Harness::new();
+        fresh.paint(&panned);
+        let fresh_panned = golden_image(&fresh.harness, (640, 400), 1.0);
+        assert_candle_bodies_match(&harness, &transformed_panned, &fresh_panned);
+
+        let zoomed = frame_of(
+            &snapshot,
+            ChartViewport {
+                candle_width: px(12.0),
+                ..ChartViewport::default()
+            },
+            &config,
+            &countdown,
+        );
+        harness.paint(&zoomed);
+        let transformed_zoomed = golden_image(&harness.harness, (640, 400), 1.0);
+        let mut fresh = Harness::new();
+        fresh.paint(&zoomed);
+        let fresh_zoomed = golden_image(&fresh.harness, (640, 400), 1.0);
+        assert_candle_bodies_match(&harness, &transformed_zoomed, &fresh_zoomed);
+    }
+
+    fn crosshair_band(plot: LogicalRect) -> (u32, u32) {
+        let top = (plot.origin.y.value().max(0.0) as u32).saturating_add(60);
+        let bottom = (plot.max().y.value().max(0.0) as u32).saturating_sub(60);
+        assert!(bottom > top + 20, "the band between the legend and readout");
+        (top, bottom)
+    }
+
+    fn changed_column(
+        before: &[u8],
+        after: &[u8],
+        image_width: u32,
+        band: (u32, u32),
+        columns: (u32, u32),
+    ) -> (u32, usize) {
+        let mut counts = vec![0usize; usize::try_from(columns.1 - columns.0).expect("column span")];
+        for y in band.0..band.1 {
+            for x in columns.0..columns.1 {
+                if pixel_at(before, image_width, x, y) != pixel_at(after, image_width, x, y) {
+                    counts[(x - columns.0) as usize] += 1;
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .enumerate()
+            .max_by_key(|(_, count)| *count)
+            .map(|(x, count)| (x as u32 + columns.0, count))
+            .expect("the frame has columns")
+    }
+
+    fn changed_row(
+        before: &[u8],
+        after: &[u8],
+        size: (u32, u32),
+        plot: LogicalRect,
+    ) -> (u32, usize) {
+        let left = (plot.origin.x.value().max(0.0) as u32).saturating_add(30);
+        let right = (plot.max().x.value().max(0.0) as u32).saturating_sub(30);
+        let top = (plot.origin.y.value().max(0.0) as u32).saturating_add(10);
+        let bottom = (plot.max().y.value().max(0.0) as u32).saturating_sub(10);
+        let mut counts = vec![0usize; size.1 as usize];
+        for y in top..bottom {
+            for x in left..right {
+                if pixel_at(before, size.0, x, y) != pixel_at(after, size.0, x, y) {
+                    counts[y as usize] += 1;
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .enumerate()
+            .max_by_key(|(_, count)| *count)
+            .map(|(y, count)| (y as u32, count))
+            .expect("the frame has rows")
+    }
+
+    #[test]
+    fn the_crosshair_cache_should_follow_the_layout_it_was_built_for() {
+        let mut harness = Harness::new();
+        let snapshot = snapshot_with_spacing(HARNESS_CANDLES, 60);
+        let countdown = SmolStr::new_static("00:30");
+        let cursor = LogicalPoint::new(px(300.0), px(150.0));
+        let volume = CandlestickIndicatorConfig::default();
+        let frame = frame_of(
+            &snapshot,
+            ChartViewport {
+                cursor: Some(cursor),
+                ..ChartViewport::default()
+            },
+            &volume,
+            &countdown,
+        );
+        harness.paint(&frame);
+        let first = harness.layout().price_plot;
+        assert_eq!(
+            harness
+                .chart
+                .crosshair
+                .expect("the pointer keeps a crosshair")
+                .plot,
+            first
+        );
+
+        let indicators = with_indicators(&[IndicatorId::Vol, IndicatorId::Macd, IndicatorId::Rsi]);
+        let frame = frame_of(
+            &snapshot,
+            ChartViewport {
+                cursor: Some(cursor),
+                ..ChartViewport::default()
+            },
+            &indicators,
+            &countdown,
+        );
+        harness.paint(&frame);
+        let second = harness.layout().price_plot;
+        assert_ne!(second, first, "the extra sub plots resize the price plot");
+        let crosshair = harness
+            .chart
+            .crosshair
+            .expect("the pointer keeps a crosshair");
+        assert_eq!(
+            crosshair.plot, second,
+            "the cached crosshair follows the layout it is painted into"
+        );
+        assert_eq!(
+            crosshair.data_bounds,
+            harness.layout().data_bounds(),
+            "the cached crosshair spans the current sub plot area"
+        );
+    }
+
+    #[test]
+    fn a_pan_should_translate_the_cached_crosshair_to_the_snapped_candle() {
+        let snapshot = snapshot_with_spacing(HARNESS_CANDLES, 60);
+        let config = CandlestickIndicatorConfig::default();
+        let countdown = SmolStr::new_static("00:30");
+        let cursor = LogicalPoint::new(px(300.0), px(150.0));
+        let viewport = ChartViewport {
+            cursor: Some(cursor),
+            ..ChartViewport::default()
+        };
+        let anchor = snapshot.candles()[HARNESS_CANDLES - 40].timestamp;
+        let plain_panned = ChartViewport {
+            right_timestamp: Some(anchor),
+            ..ChartViewport::default()
+        };
+        let hovered_panned = ChartViewport {
+            right_timestamp: Some(anchor),
+            ..viewport
+        };
+
+        let mut plain = Harness::new();
+        let base = frame_of(&snapshot, ChartViewport::default(), &config, &countdown);
+        plain.paint(&base);
+        plain.paint(&frame_of(&snapshot, plain_panned, &config, &countdown));
+        let without_crosshair = golden_image(&plain.harness, (640, 400), 1.0);
+
+        let mut hovered = Harness::new();
+        let base = frame_of(&snapshot, viewport, &config, &countdown);
+        hovered.paint(&base);
+        hovered.paint(&frame_of(&snapshot, hovered_panned, &config, &countdown));
+        let with_crosshair = golden_image(&hovered.harness, (640, 400), 1.0);
+
+        let visible = hovered
+            .chart
+            .visible()
+            .expect("the panned frame prepared its window");
+        let plot = hovered.layout().price_plot;
+        let slot = visible
+            .geometry
+            .slot_at(cursor.x)
+            .expect("the pointer sits on a candle");
+        let expected_x = visible.geometry.center_x(slot).value().round() as u32;
+        let columns = (
+            plot.origin.x.value().max(0.0) as u32,
+            plot.max().x.value().max(0.0) as u32,
+        );
+        let (column, column_changes) = changed_column(
+            &without_crosshair,
+            &with_crosshair,
+            640,
+            crosshair_band(plot),
+            columns,
+        );
+        assert!(
+            column.abs_diff(expected_x) <= 1,
+            "the vertical crosshair lands on the snapped candle center {expected_x}, not {column}"
+        );
+        assert!(
+            column_changes > 30,
+            "the vertical crosshair covers the plot band, got {column_changes} changed pixels"
+        );
+
+        let expected_y = cursor.y.value().round() as u32;
+        let (row, row_changes) = changed_row(&without_crosshair, &with_crosshair, (640, 400), plot);
+        assert!(
+            row.abs_diff(expected_y) <= 1,
+            "the horizontal crosshair lands on the pointer row {expected_y}, not {row}"
+        );
+        assert!(
+            row_changes > 60,
+            "the horizontal crosshair spans the plot, got {row_changes} changed pixels"
+        );
+    }
+
+    #[test]
+    fn candle_edges_should_blend_with_the_background() {
+        let mut harness = Harness::new();
+        let snapshot = snapshot_with_spacing(HARNESS_CANDLES, 60);
+        let config = CandlestickIndicatorConfig::default();
+        let countdown = SmolStr::new_static("00:30");
+        let frame = frame_of(&snapshot, ChartViewport::default(), &config, &countdown);
+        harness.paint(&frame);
+        let pixels = golden_image(&harness.harness, (640, 400), 1.0);
+        let visible = harness
+            .chart
+            .visible()
+            .expect("the frame prepared the visible window");
+        let pixel = |x: u32, y: u32| {
+            let offset = ((y * 640 + x) * 4) as usize;
+            [
+                pixels[offset],
+                pixels[offset + 1],
+                pixels[offset + 2],
+                pixels[offset + 3],
+            ]
+        };
+        let mut blended = None;
+        let mut interior = None;
+        for candle in &visible.candles {
+            let body = candle.body;
+            if body.size.width < px(3.0) || body.size.height < px(3.0) {
+                continue;
+            }
+            let mid_y = (body.origin.y + body.size.height / 2.0).value().round() as u32;
+            let left_x = body.origin.x.value().round() as u32;
+            if mid_y == 0 || left_x < 3 || left_x + 3 >= 640 || mid_y >= 400 {
+                continue;
+            }
+            let center_x = (body.origin.x + body.size.width / 2.0).value().round() as u32;
+            let inside = pixel(center_x, mid_y);
+            if inside[3] < 200 {
+                continue;
+            }
+            for offset in -2i32..=2 {
+                let x = (left_x as i32 + offset).max(0) as u32;
+                let edge = pixel(x, mid_y);
+                if edge[3] > 4 && edge[3] < 250 && edge[0] > 0 {
+                    blended = Some(edge);
+                    interior = Some(inside);
+                    break;
+                }
+            }
+            if blended.is_some() {
+                break;
+            }
+        }
+        let blended = blended.expect(
+            "an anti-aliased candle edge must mix its colour with the transparent background",
+        );
+        let interior = interior.expect("the same candle body has an opaque interior pixel");
+        assert!(
+            blended[3] > 0 && blended[3] < interior[3],
+            "the edge pixel carries partial coverage: {blended:?}"
+        );
+        assert!(
+            interior[3] >= 200,
+            "the body interior stays opaque: {interior:?}"
+        );
+    }
+
+    #[test]
+    fn candle_batches_should_stay_out_of_the_price_axis_strip() {
+        let mut harness = Harness::new();
+        let snapshot = snapshot_with_spacing(HARNESS_CANDLES, 60);
+        let config = CandlestickIndicatorConfig::default();
+        let countdown = SmolStr::new_static("00:30");
+        let frame = frame_of(&snapshot, ChartViewport::default(), &config, &countdown);
+        harness.paint(&frame);
+        let pixels = golden_image(&harness.harness, (640, 400), 1.0);
+        let visible = harness
+            .chart
+            .visible()
+            .expect("the frame prepared the visible window");
+        let plot = harness.layout().price_plot;
+        let pixel = |x: u32, y: u32| {
+            let offset = ((y * 640 + x) * 4) as usize;
+            [
+                pixels[offset],
+                pixels[offset + 1],
+                pixels[offset + 2],
+                pixels[offset + 3],
+            ]
+        };
+        let body = visible
+            .candles
+            .iter()
+            .map(|candle| candle.body)
+            .find(|body| {
+                body.size.width > px(3.0)
+                    && body.size.height > px(3.0)
+                    && body.origin.x >= px(2.0)
+                    && body.max().x <= plot.max().x - px(2.0)
+                    && body.origin.y >= px(2.0)
+                    && body.max().y <= plot.max().y - px(2.0)
+            })
+            .expect("the fixture has candle bodies inside the price plot");
+        let reference = pixel(
+            (body.origin.x + body.size.width / 2.0).value().round() as u32,
+            (body.origin.y + body.size.height / 2.0).value().round() as u32,
+        );
+
+        assert!(
+            reference[3] > 200,
+            "the reference body pixel is opaque: {reference:?}"
+        );
+        let strip_start = (plot.max().x.value().ceil() as u32).saturating_add(2);
+        let strip_end = 640u32;
+        let top = plot.origin.y.value().max(0.0) as u32;
+        let bottom = (plot.max().y.value() as u32).min(400);
+        let latest_tag_rows = visible.latest_price.as_ref().map(|latest| {
+            let top = (latest.y - LATEST_PRICE_TAG_HEIGHT).value().max(0.0) as u32;
+            let bottom = (latest.y + LATEST_PRICE_TAG_HEIGHT).value().min(400.0) as u32;
+            (top, bottom)
+        });
+        for y in top..bottom {
+            if latest_tag_rows.is_some_and(|(tag_top, tag_bottom)| y >= tag_top && y <= tag_bottom)
+            {
+                continue;
+            }
+            for x in strip_start..strip_end {
+                let sampled = pixel(x, y);
+                let red = u8::abs_diff(sampled[0], reference[0]);
+                let green = u8::abs_diff(sampled[1], reference[1]);
+                let blue = u8::abs_diff(sampled[2], reference[2]);
+                assert!(
+                    sampled[3] < 200 || red > 24 || green > 24 || blue > 24,
+                    "the clipped candle batch leaked into the price axis at ({x}, {y}): {sampled:?} against {reference:?}"
+                );
+            }
+        }
+    }
+
     fn golden_path(name: &str) -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/golden")
@@ -5514,6 +6934,67 @@ mod tests {
         golden(
             "candlestick_320x200_dpr1_25.rgba",
             &golden_image(&harness.harness, (400, 250), 1.25),
+        );
+
+        let mut panned = Harness::new();
+        let snapshot = snapshot_with_spacing(HARNESS_CANDLES, 60);
+        let config = CandlestickIndicatorConfig::default();
+        let frame = frame_of(&snapshot, ChartViewport::default(), &config, &countdown);
+        panned.paint(&frame);
+        let anchor = snapshot.candles()[HARNESS_CANDLES - 40].timestamp;
+        let frame = frame_of(
+            &snapshot,
+            ChartViewport {
+                right_timestamp: Some(anchor),
+                ..ChartViewport::default()
+            },
+            &config,
+            &countdown,
+        );
+        panned.paint(&frame);
+        golden(
+            "candlestick_640x400_dpr1_pan.rgba",
+            &golden_image(&panned.harness, (640, 400), 1.0),
+        );
+
+        let mut zoomed = Harness::new();
+        let snapshot = snapshot_with_spacing(HARNESS_CANDLES, 60);
+        let config = CandlestickIndicatorConfig::default();
+        let frame = frame_of(&snapshot, ChartViewport::default(), &config, &countdown);
+        zoomed.paint(&frame);
+        let frame = frame_of(
+            &snapshot,
+            ChartViewport {
+                candle_width: px(12.0),
+                ..ChartViewport::default()
+            },
+            &config,
+            &countdown,
+        );
+        zoomed.paint(&frame);
+        golden(
+            "candlestick_640x400_dpr1_zoom.rgba",
+            &golden_image(&zoomed.harness, (640, 400), 1.0),
+        );
+
+        let mut hovered = Harness::new();
+        let snapshot = snapshot_with_spacing(HARNESS_CANDLES, 60);
+        let config = CandlestickIndicatorConfig::default();
+        let frame = frame_of(&snapshot, ChartViewport::default(), &config, &countdown);
+        hovered.paint(&frame);
+        let frame = frame_of(
+            &snapshot,
+            ChartViewport {
+                cursor: Some(LogicalPoint::new(px(300.0), px(150.0))),
+                ..ChartViewport::default()
+            },
+            &config,
+            &countdown,
+        );
+        hovered.paint(&frame);
+        golden(
+            "candlestick_640x400_dpr1_crosshair.rgba",
+            &golden_image(&hovered.harness, (640, 400), 1.0),
         );
     }
 }

@@ -24,18 +24,14 @@ use windows::Win32::{
     },
 };
 
-#[cfg(feature = "test-support")]
-use crate::paint::instance::InstanceBuffer;
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::render::layer::PoolMemoryReport;
-#[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+#[cfg(any(test, feature = "test-support"))]
 use crate::render::timer::FrameTimings;
 #[cfg(feature = "perf-probe")]
 use crate::render::timer::GpuTimings;
 #[cfg(feature = "hud")]
 use crate::render::timer::Section;
-#[cfg(feature = "test-support")]
-use crate::render::windows::readback::ReadbackImage;
 use crate::{
     error::EngineError,
     paint::{
@@ -63,7 +59,7 @@ use crate::{
             queue::WaitOutcome,
         },
     },
-    window::{FrameIndex, PresentFlip},
+    window::{FrameIndex, PresentFlip, frame_clock::FrameClock},
 };
 
 pub(crate) struct Renderer {
@@ -117,6 +113,14 @@ impl Renderer {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => gpu.gpu_memory_breakdown(),
+            RenderTarget::Window(window) => window.gpu_memory_breakdown(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn gpu_target_bytes(&self) -> u64 {
         match &self.target {
             RenderTarget::Offscreen(gpu) => gpu.gpu_target_bytes(),
@@ -124,7 +128,7 @@ impl Renderer {
         }
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         match &self.target {
             RenderTarget::Offscreen(gpu) => Some(gpu.layer_pool_report()),
@@ -186,11 +190,39 @@ impl Renderer {
         }
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn attach_clock(&self, clock: FrameClock) {
+        if let RenderTarget::Window(window) = &self.target {
+            window.attach_clock(clock);
+        }
+    }
+
+    pub(crate) fn note_refresh_hz(&self, hz: f32) {
+        if let RenderTarget::Window(window) = &self.target {
+            window.note_refresh_hz(hz);
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        if let RenderTarget::Window(window) = &self.target {
+            window.wake();
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn publish(&mut self, request: FrameRequest) -> RenderStats {
         if self.error.is_some() {
             return RenderStats::default();
         }
+        let request = match &self.target {
+            RenderTarget::Offscreen(_) => match request.expand(Instant::now()) {
+                Ok(request) => request,
+                Err(error) => {
+                    self.error = Some(StickyError::capture(error));
+                    return RenderStats::default();
+                }
+            },
+            RenderTarget::Window(_) => request,
+        };
         match &mut self.target {
             RenderTarget::Offscreen(gpu) => {
                 gpu.set_scale(request.scale);
@@ -331,23 +363,6 @@ impl Renderer {
             RenderTarget::Window(_) => None,
         }
     }
-
-    #[cfg(feature = "test-support")]
-    pub(crate) fn render_snapshot(
-        &mut self,
-        buffer: &InstanceBuffer,
-        palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
-        layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
-    ) -> Result<ReadbackImage, EngineError> {
-        match &mut self.target {
-            RenderTarget::Offscreen(gpu) => gpu.render_snapshot(buffer, palette, layers),
-            RenderTarget::Window(_) => Err(EngineError::AppInit {
-                detail: SmolStr::new_static(
-                    "render_snapshot requires an offscreen renderer (window renderer is threaded)",
-                ),
-            }),
-        }
-    }
 }
 
 enum StickyError {
@@ -407,16 +422,8 @@ impl FrameSink for WindowFrameSink {
         true
     }
 
-    fn is_alive(&self) -> bool {
-        self.shared.alive()
-    }
-
     fn reset_epoch(&self) -> u64 {
         self.shared.reset_epoch.load(Ordering::Acquire)
-    }
-
-    fn gpu_motion(&self) -> bool {
-        true
     }
 }
 
@@ -429,7 +436,7 @@ struct WindowRenderer {
     samples: Vec<GpuTimerSample>,
     #[cfg(feature = "perf-probe")]
     observed_timings: Option<GpuTimings>,
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     last_published: Option<(FrameIndex, Instant)>,
 }
 
@@ -468,10 +475,14 @@ impl WindowRenderer {
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            memory_breakdown: Mutex::new(crate::window::resources::GpuMemoryBreakdown::default()),
+            #[cfg(any(test, feature = "test-support"))]
             layer_pool: Mutex::new(None),
             #[cfg(test)]
             notify_ui_calls: AtomicU64::new(0),
             flips: Mutex::new(VecDeque::new()),
+            clock: OnceLock::new(),
+            refresh_nanos: AtomicU64::new(DEFAULT_REFRESH_NANOS),
         });
         let worker = Arc::clone(&shared);
         let linear = background_linear(background);
@@ -505,7 +516,7 @@ impl WindowRenderer {
             samples: Vec::with_capacity(3),
             #[cfg(feature = "perf-probe")]
             observed_timings: None,
-            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            #[cfg(any(test, feature = "test-support"))]
             last_published: None,
         })
     }
@@ -514,12 +525,29 @@ impl WindowRenderer {
         self.shared.resources_ready()
     }
 
+    fn attach_clock(&self, clock: FrameClock) {
+        self.shared.attach_clock(clock);
+    }
+
+    fn note_refresh_hz(&self, hz: f32) {
+        self.shared.note_refresh_hz(hz);
+    }
+
+    fn wake(&self) {
+        self.shared.wake();
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        self.shared.memory_breakdown()
+    }
+
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn target_bytes(&self) -> u64 {
         self.shared.target_bytes()
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         self.shared.layer_pool_report()
     }
@@ -532,7 +560,7 @@ impl WindowRenderer {
         self.shared.take_composition_pending()
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn publish(&mut self, request: FrameRequest) -> RenderStats {
         self.last_published = Some((request.index, request.published_at));
         self.surface = request.surface;
@@ -598,7 +626,7 @@ impl WindowRenderer {
             feedback.samples.len() <= 3,
             "at most three GPU sections per frame"
         );
-        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        #[cfg(any(test, feature = "test-support"))]
         {
             debug_assert!(
                 self.last_published
@@ -675,10 +703,14 @@ struct Shared {
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     target_bytes: AtomicU64,
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    memory_breakdown: Mutex<crate::window::resources::GpuMemoryBreakdown>,
+    #[cfg(any(test, feature = "test-support"))]
     layer_pool: Mutex<Option<PoolMemoryReport>>,
     #[cfg(test)]
     notify_ui_calls: AtomicU64,
     flips: Mutex<VecDeque<(FrameIndex, PresentFlip)>>,
+    clock: OnceLock<FrameClock>,
+    refresh_nanos: AtomicU64,
 }
 
 unsafe impl Send for Shared {}
@@ -778,6 +810,18 @@ impl AtlasSlots {
         uploads.extend(self.image.iter_mut().filter_map(Option::take));
         uploads
     }
+
+    fn clear(&mut self) {
+        for slot in &mut self.glyph {
+            *slot = None;
+        }
+        for slot in &mut self.color_glyph {
+            *slot = None;
+        }
+        for slot in &mut self.image {
+            *slot = None;
+        }
+    }
 }
 
 impl Shared {
@@ -815,6 +859,38 @@ impl Shared {
     fn alive(&self) -> bool {
         let state = self.lock();
         !state.shutdown && !state.terminated
+    }
+
+    fn attach_clock(&self, clock: FrameClock) {
+        if self.clock.set(clock).is_err() {
+            return;
+        }
+        self.wake();
+    }
+
+    fn note_refresh_hz(&self, hz: f32) {
+        if !hz.is_finite() || hz <= 0.0 {
+            return;
+        }
+        let nanos = (1.0 / f64::from(hz) * 1e9).round();
+        if !(1.0..=1e9).contains(&nanos) {
+            return;
+        }
+        self.refresh_nanos.store(nanos as u64, Ordering::Release);
+    }
+
+    fn refresh_period(&self) -> Duration {
+        Duration::from_nanos(self.refresh_nanos.load(Ordering::Acquire))
+    }
+
+    fn wants_begin_frame(&self) -> bool {
+        self.clock.get().is_some_and(FrameClock::needs_begin_frame)
+    }
+
+    fn note_begin_frame(&self, vsync_at: Instant) -> bool {
+        self.clock
+            .get()
+            .is_some_and(|clock| clock.note_vsync(vsync_at, self.refresh_period()))
     }
 
     fn set_atlas_participating(&self, participating: bool) {
@@ -857,12 +933,11 @@ impl Shared {
         );
         let bit = 1u32 << u32::from(layer);
         let pixels = pixels.to_vec();
-        self.atlas_pending[index].fetch_or(bit, Ordering::Release);
         let mut state = self.lock();
         if state.shutdown || state.terminated {
-            self.atlas_pending[index].fetch_and(!bit, Ordering::Release);
             return false;
         }
+        self.atlas_pending[index].fetch_or(bit, Ordering::Release);
         state.atlas.queue(kind, layer, spec, pixels, rects);
         true
     }
@@ -902,6 +977,17 @@ impl Shared {
     }
 
     fn note_renderer_rebuilt(&self) {
+        self.reset_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn note_device_recovered(&self) {
+        {
+            let mut state = self.lock();
+            state.atlas.clear();
+            for pending in &self.atlas_pending {
+                pending.store(0, Ordering::Release);
+            }
+        }
         self.reset_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -968,18 +1054,33 @@ impl Shared {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn note_memory_breakdown(&self, breakdown: crate::window::resources::GpuMemoryBreakdown) {
+        if let Ok(mut slot) = self.memory_breakdown.lock() {
+            *slot = breakdown;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        self.memory_breakdown.lock().map_or_else(
+            |_| crate::window::resources::GpuMemoryBreakdown::default(),
+            |value| *value,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn target_bytes(&self) -> u64 {
         self.target_bytes.load(Ordering::Acquire)
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn note_layer_pool_report(&self, report: PoolMemoryReport) {
         if let Ok(mut slot) = self.layer_pool.lock() {
             *slot = Some(report);
         }
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn layer_pool_report(&self) -> Option<PoolMemoryReport> {
         self.layer_pool.lock().ok().and_then(|slot| *slot)
     }
@@ -1044,11 +1145,6 @@ struct SubmittedFrame {
     signal_value: u64,
     slot: usize,
     surface: (u32, u32),
-    motion: Option<FileMotionPending>,
-}
-
-struct FileMotionPending {
-    window: crate::window::WindowId,
 }
 
 struct FrameStatisticsClock {
@@ -1281,11 +1377,35 @@ fn composition_rebuild_exhausted() -> EngineError {
     }
 }
 
+fn recover_device(
+    renderer: &mut Option<GpuRenderer>,
+    submitted: &mut VecDeque<SubmittedFrame>,
+    shared: &Shared,
+    recover: impl FnOnce(GpuRenderer) -> Result<GpuRenderer, EngineError>,
+) -> bool {
+    submitted.clear();
+    let current = renderer.take().expect("renderer is present until teardown");
+    match recover(current) {
+        Ok(recovered) => {
+            crate::render::windows::diagnostics::device_recovered();
+            *renderer = Some(recovered);
+            shared.note_device_recovered();
+            true
+        }
+        Err(fatal) => {
+            shared.publish_error(fatal);
+            false
+        }
+    }
+}
+
 fn gpu_loop(renderer: GpuRenderer, shared: Arc<Shared>) {
     enter_gpu_thread();
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     shared.note_target_bytes(renderer.gpu_target_bytes());
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    shared.note_memory_breakdown(renderer.gpu_memory_breakdown());
+    #[cfg(any(test, feature = "test-support"))]
     shared.note_layer_pool_report(renderer.layer_pool_report());
     let guard = PanicGuard::new(Arc::clone(&shared));
     let mut renderer = Some(renderer);
@@ -1317,21 +1437,16 @@ fn gpu_loop(renderer: GpuRenderer, shared: Arc<Shared>) {
                         break;
                     }
                     FatalDisposition::DeviceLost => {
-                        submitted.clear();
-                        let current = renderer.take().expect("renderer is present until teardown");
-                        match current.recover() {
-                            Ok(recovered) => {
-                                crate::render::windows::diagnostics::device_recovered();
-                                renderer = Some(recovered);
-                                shared.note_renderer_rebuilt();
-                                if shared.shutdown_requested() {
-                                    break;
-                                }
-                            }
-                            Err(fatal) => {
-                                shared.publish_error(fatal);
-                                break;
-                            }
+                        if !recover_device(
+                            &mut renderer,
+                            &mut submitted,
+                            &shared,
+                            GpuRenderer::recover,
+                        ) {
+                            break;
+                        }
+                        if shared.shutdown_requested() {
+                            break;
                         }
                     }
                     FatalDisposition::CompositionInvalid => {
@@ -1431,6 +1546,8 @@ fn run_gpu_loop(
         #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
         shared.note_target_bytes(renderer.gpu_target_bytes());
         #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        shared.note_memory_breakdown(renderer.gpu_memory_breakdown());
+        #[cfg(any(test, feature = "test-support"))]
         shared.note_layer_pool_report(renderer.layer_pool_report());
         resolve_frame_flips(renderer, &mut statistics, &mut awaiting_flips, shared);
         if shared.shutdown_requested() {
@@ -1462,7 +1579,8 @@ fn run_gpu_loop(
             wait_for_work_or_completion(shared, Some(OCCLUDED_POLL_INTERVAL))?;
             continue;
         }
-        if !shared.has_pending_frame() {
+        let pending = shared.has_pending_frame();
+        if !pending && !shared.wants_begin_frame() {
             if awaiting_flips.is_empty() {
                 wait_for_work_or_completion(shared, None)?;
             } else {
@@ -1471,17 +1589,26 @@ fn run_gpu_loop(
             continue;
         }
         force_present = false;
-        if !wait_for_waitable(renderer, shared, submitted, &mut statistics)? {
+        let Some(vsync_at) =
+            wait_for_frame_opportunity(renderer, shared, submitted, &mut statistics)?
+        else {
             continue;
-        }
+        };
         if shared.shutdown_requested() {
             return Ok(());
         }
+        let emitted = shared.wants_begin_frame() && shared.note_begin_frame(vsync_at);
+        if emitted {
+            shared.notify_ui();
+        }
         let Some(request) = shared.take_frame() else {
-            debug_assert!(false, "waitable consumed without a pending frame");
+            if emitted {
+                wait_for_work_or_completion(shared, Some(shared.refresh_period()))?;
+            }
             continue;
         };
         drain_completed(renderer, shared, submitted, &mut statistics);
+        let request = request.expand(Instant::now())?;
         if let Some(rgba) = shared.take_background() {
             renderer.set_background_color(rgba);
             renderer.refresh_background()?;
@@ -1514,7 +1641,6 @@ fn run_gpu_loop(
                     continue;
                 }
             }
-            drain_completed(renderer, shared, submitted, &mut statistics);
             let mut frame = FramePlan::new(draw_plan, renderer.is_fresh());
             if frame.is_idle() {
                 debug_assert!(false, "idle frame consumed a waitable token");
@@ -1538,9 +1664,6 @@ fn run_gpu_loop(
                         signal_value: slot.signal_value,
                         slot: slot.index,
                         surface: request.surface,
-                        motion: submission.motion.map(|motion| FileMotionPending {
-                            window: motion.window,
-                        }),
                     });
                     if let Some(present_count) = submission.present_count {
                         awaiting_flips.push_back(FlipAwaiter {
@@ -1621,14 +1744,6 @@ fn drain_completed(
             presented_at,
         });
         shared.publish_presented(frame.surface);
-        if let Some(motion) = frame.motion
-            && let Some(report) = renderer.read_motion_report(frame.slot)
-        {
-            crate::render::compositor_thread::compositor().publish_gpu_report(
-                motion.window,
-                crate::render::compositor_thread::MotionReport::from_gpu(&report),
-            );
-        }
         observed = true;
     }
     if observed {
@@ -1665,58 +1780,62 @@ fn wait_for_work_or_completion(
     }
 }
 
-fn wait_for_waitable(
+fn wait_for_frame_opportunity(
     renderer: &mut GpuRenderer,
     shared: &Shared,
     submitted: &mut VecDeque<SubmittedFrame>,
     statistics: &mut FrameStatisticsClock,
-) -> Result<bool, EngineError> {
+) -> Result<Option<Instant>, EngineError> {
     let Some(waitable) = renderer.waitable() else {
-        return Ok(true);
-    };
-    if renderer.take_first_present_skip() {
-        return Ok(true);
-    }
-    loop {
-        match wait_for_pair(waitable, shared.completion, "waitable, completion")? {
-            Some(0) => return Ok(true),
-            Some(_) => {
-                drain_completed(renderer, shared, submitted, statistics);
-                if shared.shutdown_requested() || renderer.window_occluded() {
-                    return Ok(false);
-                }
-            }
-            None => {
-                crate::render::windows::diagnostics::present_waitable_timeout();
-                if let Some(error) = renderer.check_device_lost() {
-                    return Err(error);
-                }
-                if shared.shutdown_requested() || renderer.window_occluded() {
-                    return Ok(false);
-                }
-                std::thread::sleep(PRESENT_STALL_BACKOFF);
-            }
+        wait_for_work_or_completion(shared, Some(shared.refresh_period()))?;
+        if shared.shutdown_requested() || renderer.window_occluded() {
+            return Ok(None);
         }
+        return Ok(Some(Instant::now()));
+    };
+    if !shared.wants_begin_frame() && renderer.take_first_present_skip() {
+        return Ok(Some(Instant::now()));
     }
-}
-
-fn wait_for_pair(low: HANDLE, high: HANDLE, label: &str) -> Result<Option<usize>, EngineError> {
-    let wait = unsafe { WaitForMultipleObjects(&[low, high], false, PRESENT_TIMEOUT_MS) };
+    let millis = waitable_timeout(shared.refresh_period());
+    let wait = unsafe {
+        WaitForMultipleObjects(&[shared.work, shared.completion, waitable], false, millis)
+    };
     match wait.0 {
-        0 => Ok(Some(0)),
-        1 => Ok(Some(1)),
-        timeout if timeout == WAIT_TIMEOUT.0 => Ok(None),
+        0 => Ok(None),
+        1 => {
+            drain_completed(renderer, shared, submitted, statistics);
+            Ok(None)
+        }
+        2 => Ok(Some(Instant::now())),
+        timeout if timeout == WAIT_TIMEOUT.0 => {
+            crate::render::windows::diagnostics::present_waitable_timeout();
+            if let Some(error) = renderer.check_device_lost() {
+                return Err(error);
+            }
+            if shared.shutdown_requested() || renderer.window_occluded() {
+                return Ok(None);
+            }
+            Ok(Some(Instant::now()))
+        }
         _ => Err(EngineError::AppInit {
             detail: format_smolstr!(
-                "WaitForMultipleObjects({label}) failed: {wait:?} ({})",
+                "WaitForMultipleObjects(work, completion, waitable) failed: {wait:?} ({})",
                 std::io::Error::last_os_error()
             ),
         }),
     }
 }
 
-const PRESENT_TIMEOUT_MS: u32 = 1_000;
-const PRESENT_STALL_BACKOFF: Duration = Duration::from_millis(16);
+const DEFAULT_REFRESH_NANOS: u64 = 16_666_667;
+
+fn waitable_timeout(period: Duration) -> u32 {
+    let timeout = period.saturating_mul(2);
+    let millis = timeout.as_nanos().div_ceil(1_000_000);
+    u32::try_from(millis.min(u128::from(u32::MAX)))
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
+
 const OCCLUDED_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DISPLAY_REBUILD_ATTEMPTS: u32 = 5;
 const DISPLAY_REBUILD_BACKOFF: Duration = Duration::from_millis(200);
@@ -1798,17 +1917,18 @@ mod tests {
     use std::{
         collections::VecDeque,
         sync::{
-            Arc, Mutex,
+            Arc, Mutex, OnceLock,
             atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         },
+        time::{Duration, Instant},
     };
 
     use smol_str::SmolStr;
 
     use super::{
-        AtlasSlots, CompositionRecovery, DisplayRecovery, FatalDisposition, FrameSink, PanicGuard,
-        Shared, State, StickyError, WindowFrameSink, fatal_disposition, pack_size,
-        recover_display_change, unpack_size,
+        AtlasSlots, CompositionRecovery, DEFAULT_REFRESH_NANOS, DisplayRecovery, FatalDisposition,
+        FrameSink, PanicGuard, Shared, State, StickyError, WindowFrameSink, fatal_disposition,
+        pack_size, recover_device, recover_display_change, unpack_size, waitable_timeout,
     };
     use crate::{
         error::EngineError,
@@ -1820,6 +1940,7 @@ mod tests {
             frame::LatestFrame,
             windows::{compositor::GpuRenderer, display},
         },
+        window::frame_clock::FrameClock,
     };
 
     fn spec(page: u32, layers: u32) -> crate::render::AtlasArraySpec {
@@ -1961,11 +2082,155 @@ mod tests {
     }
 
     #[test]
+    fn a_device_recovery_clears_in_flight_and_queued_atlas_uploads() {
+        let shared = test_shared();
+        let sink = WindowFrameSink {
+            shared: Arc::clone(&shared),
+        };
+        assert!(shared.queue_atlas(
+            AtlasKind::Glyph,
+            0,
+            spec(64, 1),
+            &[1, 2, 3],
+            dirty_rects(4, 8)
+        ));
+        assert!(shared.queue_atlas(
+            AtlasKind::Image,
+            1,
+            spec(2048, 2),
+            &[4, 5],
+            dirty_rects(0, 1)
+        ));
+        let in_flight = shared.take_atlas();
+        assert_eq!(in_flight.len(), 2, "两笔上传已被 GPU 线程取走");
+        assert_eq!(in_flight[0].kind, AtlasKind::Glyph);
+        assert_eq!(in_flight[1].kind, AtlasKind::Image);
+        assert!(
+            !shared.atlas_idle(AtlasKind::Glyph),
+            "取走但未录制的中途丢失也必须保持忙"
+        );
+        assert!(!shared.atlas_idle(AtlasKind::Image));
+        assert!(
+            shared.queue_atlas(
+                AtlasKind::ColorGlyph,
+                0,
+                spec(64, 1),
+                &[9, 9, 9],
+                dirty_rects(0, 1)
+            ),
+            "第三种图集仍有排队未取走的上传"
+        );
+        assert!(!shared.atlas_idle(AtlasKind::ColorGlyph));
+
+        shared.note_device_recovered();
+
+        for kind in [AtlasKind::Glyph, AtlasKind::Image, AtlasKind::ColorGlyph] {
+            assert!(
+                shared.atlas_idle(kind),
+                "设备恢复不得留下在飞 pending 位：{kind:?}"
+            );
+        }
+        assert_eq!(
+            sink.reset_epoch(),
+            1,
+            "设备恢复仍必须让 UI 触发整帧重发与图集重传"
+        );
+        assert!(
+            shared.queue_atlas(
+                AtlasKind::Glyph,
+                0,
+                spec(64, 1),
+                &[7, 7, 7],
+                dirty_rects(0, 1)
+            ),
+            "恢复后的新渲染器必须能重新接收同一层的上传"
+        );
+        assert!(!shared.atlas_idle(AtlasKind::Glyph));
+        assert!(
+            shared.queue_atlas(
+                AtlasKind::ColorGlyph,
+                0,
+                spec(64, 1),
+                &[8, 8, 8],
+                dirty_rects(0, 1)
+            ),
+            "恢复必须清空排队中的上传槽，同一层才能再次入队"
+        );
+        assert!(!shared.atlas_idle(AtlasKind::ColorGlyph));
+    }
+
+    #[test]
+    fn the_gpu_loop_device_recovery_clears_atlas_pending_state() {
+        let shared = test_shared();
+        let sink = WindowFrameSink {
+            shared: Arc::clone(&shared),
+        };
+        assert!(shared.queue_atlas(
+            AtlasKind::Glyph,
+            0,
+            spec(64, 1),
+            &[1, 2, 3],
+            dirty_rects(4, 8)
+        ));
+        assert!(shared.queue_atlas(
+            AtlasKind::Image,
+            1,
+            spec(2048, 2),
+            &[4, 5],
+            dirty_rects(0, 1)
+        ));
+        assert_eq!(shared.take_atlas().len(), 2, "两笔上传已被 GPU 线程取走");
+        assert!(shared.queue_atlas(
+            AtlasKind::ColorGlyph,
+            0,
+            spec(64, 1),
+            &[9, 9, 9],
+            dirty_rects(0, 1)
+        ));
+        assert!(!shared.atlas_idle(AtlasKind::Glyph));
+
+        let mut renderer =
+            Some(GpuRenderer::new_warp_isolated_offscreen((16, 16)).expect("warp renderer"));
+        let mut submitted = std::collections::VecDeque::new();
+        let recovered = recover_device(&mut renderer, &mut submitted, &shared, |_stale| {
+            GpuRenderer::new_warp_isolated_offscreen((16, 16))
+        });
+
+        assert!(recovered, "生产恢复处理器必须接受恢复后的渲染器");
+        assert!(renderer.is_some(), "生产恢复处理器必须安装恢复后的渲染器");
+        assert_eq!(
+            sink.reset_epoch(),
+            1,
+            "设备恢复后 UI 必须整帧重发并重传图集"
+        );
+        for kind in [AtlasKind::Glyph, AtlasKind::Image, AtlasKind::ColorGlyph] {
+            assert!(
+                shared.atlas_idle(kind),
+                "生产恢复路径不得留下在飞 pending 位：{kind:?}"
+            );
+        }
+        assert!(
+            shared.queue_atlas(
+                AtlasKind::ColorGlyph,
+                0,
+                spec(64, 1),
+                &[8, 8, 8],
+                dirty_rects(0, 1)
+            ),
+            "生产恢复路径必须清空排队中的上传槽，同一层才能再次入队"
+        );
+    }
+
+    #[test]
     fn the_latest_frame_merges_the_dropped_damage() {
         let mut frame = LatestFrame::new();
         assert!(!frame.has_pending());
         let request = |index: u32, plan: Plan| crate::render::frame::FrameRequest {
             index: crate::window::FrameIndex::from_raw(index),
+            scene: None,
+            present_deadline: None,
+            content_epoch: 0,
+            extra_plan: Plan::Idle,
             payload: crate::render::frame::FramePayload::empty(),
             plan,
             surface: (1, 1),
@@ -2029,10 +2294,14 @@ mod tests {
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            memory_breakdown: Mutex::new(crate::window::resources::GpuMemoryBreakdown::default()),
+            #[cfg(any(test, feature = "test-support"))]
             layer_pool: Mutex::new(None),
             #[cfg(test)]
             notify_ui_calls: AtomicU64::new(0),
             flips: Mutex::new(VecDeque::new()),
+            clock: OnceLock::new(),
+            refresh_nanos: AtomicU64::new(DEFAULT_REFRESH_NANOS),
         })
     }
 
@@ -2336,5 +2605,102 @@ mod tests {
         terminated.mark_terminated();
         terminated.set_background([0.0, 1.0, 0.0, 1.0]);
         assert_eq!(terminated.take_background(), None);
+    }
+
+    #[test]
+    fn the_attached_clock_reports_begin_frames_on_vsync() {
+        let shared = test_shared();
+        assert!(!shared.wants_begin_frame(), "未接时钟不得要求产帧");
+        let clock = FrameClock::default();
+        shared.attach_clock(clock.clone());
+        assert!(!shared.wants_begin_frame(), "空闲时钟不得要求产帧");
+        assert!(clock.request_frame());
+        assert!(shared.wants_begin_frame());
+        let vsync_at = Instant::now();
+        assert!(shared.note_begin_frame(vsync_at), "有请求时 vsync 必须产帧");
+        let frame = clock.take_begin_frame().expect("必须产出 BeginFrame");
+        assert_eq!(
+            frame.present_deadline(),
+            vsync_at + shared.refresh_period(),
+            "present_deadline 必须等于 vsync + 刷新周期"
+        );
+        assert!(
+            !shared.note_begin_frame(vsync_at + shared.refresh_period()),
+            "请求消费后无新请求不得再产帧"
+        );
+    }
+
+    #[test]
+    fn the_refresh_hint_sets_the_present_period() {
+        let shared = test_shared();
+        assert_eq!(
+            shared.refresh_period(),
+            Duration::from_nanos(DEFAULT_REFRESH_NANOS)
+        );
+        shared.note_refresh_hz(144.0);
+        let period = shared.refresh_period();
+        let hz = 1.0 / period.as_secs_f64();
+        assert!((hz - 144.0).abs() < 0.01, "144Hz 必须换算成对应周期");
+        shared.note_refresh_hz(0.0);
+        assert_eq!(shared.refresh_period(), period, "非法刷新率必须忽略");
+        shared.note_refresh_hz(f32::NAN);
+        assert_eq!(shared.refresh_period(), period, "NaN 刷新率必须忽略");
+    }
+
+    #[test]
+    fn an_unusable_refresh_hint_cannot_poison_the_present_period() {
+        let shared = test_shared();
+        shared.note_refresh_hz(120.0);
+        let period = shared.refresh_period();
+        assert_eq!(period, Duration::from_nanos(8_333_333));
+        for hz in [
+            0.0,
+            -60.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e-30,
+            1e30,
+        ] {
+            shared.note_refresh_hz(hz);
+            assert_eq!(
+                shared.refresh_period(),
+                period,
+                "非法刷新率提示 {hz} 必须被忽略（不得产生 0ns/超长周期）"
+            );
+        }
+        shared.note_refresh_hz(1.0);
+        assert_eq!(
+            shared.refresh_period(),
+            Duration::from_secs(1),
+            "1s 周期是允许的上界"
+        );
+        shared.note_refresh_hz(1e9);
+        assert_eq!(
+            shared.refresh_period(),
+            Duration::from_nanos(1),
+            "1ns 周期是允许的下界"
+        );
+    }
+
+    #[test]
+    fn the_begin_frame_wait_timeout_covers_at_least_two_refresh_periods() {
+        assert_eq!(
+            waitable_timeout(Duration::from_nanos(16_666_667)),
+            34,
+            "60Hz 兜底必须覆盖 2 个刷新周期"
+        );
+        assert_eq!(
+            waitable_timeout(Duration::from_nanos(6_944_444)),
+            14,
+            "144Hz 兜底必须覆盖 2 个刷新周期"
+        );
+        assert_eq!(waitable_timeout(Duration::from_millis(1)), 2);
+        assert!(waitable_timeout(Duration::from_secs(10)) >= 20_000);
+        assert_eq!(
+            waitable_timeout(Duration::ZERO),
+            1,
+            "零周期也必须给出正超时"
+        );
     }
 }

@@ -5,8 +5,8 @@ use crate::{
     focus::record::FocusOrigin,
     math::LogicalPoint,
     popup::{
-        DismissOutcome, DismissPolicy, DismissReason, EscapePolicy, OutsidePress, PopupDismiss,
-        PopupDismissHandler, PopupError, PopupId, PopupStack, PopupState, PopupTier,
+        DismissOutcome, DismissReason, PopupClose, PopupDismiss, PopupDismissHandler, PopupError,
+        PopupId, PopupState, PopupTier,
     },
     window::WindowId,
 };
@@ -83,26 +83,20 @@ fn block_entry(app: &mut App, window: WindowId, id: PopupId) {
     let Ok(entry) = target.popups().entry(id) else {
         return;
     };
-    if !matches!(
-        entry.state,
-        PopupState::Opening | PopupState::Open | PopupState::DismissPending
-    ) {
+    if !matches!(entry.state, PopupState::Opening | PopupState::Open) {
         return;
     }
     let node = entry.node;
-    let offset = entry.paint_offset;
+    let paint_offset = entry.paint_offset;
     let pivot = entry.paint_center();
     let (opacity, scale) = target
         .tree()
         .popup_transform(node)
         .map_or((1.0, 1.0), |transform| (transform.opacity, transform.scale));
-    let _ = target
-        .popups_mut()
-        .set_state(id, PopupState::DismissPending);
     target.tree_mut().set_popup_transform(
         node,
         Some(crate::node::tree::PopupTransform {
-            offset,
+            offset: paint_offset,
             opacity,
             scale,
             pivot,
@@ -120,6 +114,7 @@ fn mark_closing(app: &mut App, window: WindowId, id: PopupId) {
         let _ = target.popups_mut().set_state(id, PopupState::Closing);
     }
 }
+
 pub(crate) fn begin_close_chain(app: &mut App, window: WindowId, id: PopupId) {
     begin_close_inner(app, window, id, true);
 }
@@ -191,10 +186,6 @@ fn begin_close_inner(app: &mut App, window: WindowId, id: PopupId, chain: bool) 
         if matches!(state, PopupState::Closing) {
             continue;
         }
-        if state == PopupState::DismissPending {
-            animated = true;
-            continue;
-        }
         block_entry(app, window, current);
         mark_closing(app, window, current);
         if let Some(target) = app.window(window)
@@ -215,7 +206,7 @@ fn begin_close_inner(app: &mut App, window: WindowId, id: PopupId, chain: bool) 
             continue;
         };
         let node = entry.node;
-        let offset = entry.paint_offset;
+        let paint_offset = entry.paint_offset;
         let fade_only = entry.is_fade_only();
         let transform = target.tree().popup_transform(node);
         let opacity = transform.map_or(1.0, |transform| transform.opacity);
@@ -231,14 +222,14 @@ fn begin_close_inner(app: &mut App, window: WindowId, id: PopupId, chain: bool) 
                 id: current,
                 kind: crate::popup::PopupAnimationKind::Closing,
                 started: now,
-                paint_offset: offset,
+                paint_offset,
                 opacity,
                 scale_from,
                 scale_to,
             });
     }
     if animated {
-        app.request_frame();
+        app.wake();
     }
 }
 
@@ -260,33 +251,14 @@ pub(crate) fn finalize_close(app: &mut App, window: WindowId, id: PopupId) {
     app_popup::close_popup_now(app, id);
 }
 
-fn outside_consumes(popups: &PopupStack, id: PopupId) -> bool {
-    popups.entry(id).is_ok_and(|entry| {
-        matches!(
-            entry.dismiss,
-            DismissPolicy::Chain {
-                outside: OutsidePress::Consume,
-                ..
-            }
-        )
-    })
+fn close_is_auto(entry: &crate::popup::PopupEntry) -> bool {
+    entry.close == PopupClose::Auto
 }
 
-fn resolve_auto_outside(app: &mut App, window: WindowId, top_auto: PopupId) -> PressRouting {
-    let consumes = app
-        .window(window)
-        .is_some_and(|target| outside_consumes(target.popups(), top_auto));
-    let outcome = dispatch(app, window, top_auto, DismissReason::OutsidePress);
-    match outcome {
-        DismissOutcome::Ignore => PressRouting::Consume,
-        DismissOutcome::Close | DismissOutcome::CloseChain => {
-            let _ = apply_outcome(app, window, top_auto, outcome);
-            if consumes {
-                PressRouting::Consume
-            } else {
-                PressRouting::Dispatch
-            }
-        }
+pub(crate) fn escape_allowed(entry: &crate::popup::PopupEntry) -> bool {
+    match entry.close {
+        PopupClose::Auto | PopupClose::Manual => true,
+        PopupClose::Modal { dismissible } => dismissible,
     }
 }
 
@@ -318,65 +290,53 @@ pub(crate) fn on_pointer_down(
     };
     let stack = target.popups();
     let tree = target.tree();
-    let modal = stack.topmost_modal();
-    let hit_enclosing = hit.and_then(|node| stack.enclosing(tree, node));
-    let hit_is_scrim = hit_enclosing.is_some_and(|id| {
-        stack
-            .entry(id)
-            .is_ok_and(|entry| entry.tier == PopupTier::Scrim)
+    let modal = stack.order().iter().rev().copied().find(|id| {
+        stack.entry(*id).is_ok_and(|entry| {
+            matches!(entry.close, PopupClose::Modal { .. }) && entry.state.is_visible()
+        })
     });
     let inside_modal = modal.is_some_and(|modal| {
-        !hit_is_scrim
-            && hit.is_some_and(|node| {
-                target
-                    .popups()
-                    .entry(modal)
-                    .is_ok_and(|entry| crate::focus::scope::contains(target, entry.node, node))
-            })
+        hit.is_some_and(|node| {
+            stack
+                .entry(modal)
+                .is_ok_and(|entry| crate::focus::scope::contains(target, entry.node, node))
+        })
     });
-    if let Some(modal) = modal
-        && !inside_modal
-    {
-        if let Ok(entry) = stack.entry(modal) {
-            let explicit_outside = entry.state.is_dismissable()
-                && matches!(entry.dismiss, DismissPolicy::Explicit { outside: true, .. });
-            if explicit_outside {
-                let id = stack.chain_root(modal).unwrap_or(modal);
-                let outcome = dispatch(app, window, id, DismissReason::OutsidePress);
-                let _ = apply_outcome(app, window, id, outcome);
-            }
-        }
+    if modal.is_some() && !inside_modal {
         return PressRouting::Consume;
     }
     let scope = modal;
-    let auto_roots = stack.auto_roots(scope);
-    if let Some(top_auto) = auto_roots.last().copied() {
+    let auto_roots: SmallVec<[PopupId; 4]> = stack
+        .auto_roots(scope)
+        .into_iter()
+        .filter(|id| stack.entry(*id).is_ok_and(close_is_auto))
+        .collect();
+    if !auto_roots.is_empty() {
         let inside_any = auto_roots.iter().any(|root| {
             stack.subtree_hit_contains(*root, position)
                 || hit.is_some_and(|node| stack.opener_chain(tree, node) == Some(*root))
         });
         if !inside_any {
-            return resolve_auto_outside(app, window, top_auto);
+            for root in auto_roots.iter().rev().copied() {
+                let outcome = dispatch(app, window, root, DismissReason::OutsidePress);
+                let _ = apply_outcome(app, window, root, outcome);
+            }
+            return PressRouting::Dispatch;
         }
     }
     if let Some(node) = hit
         && let Some(chain) = stack.opener_chain(tree, node)
     {
-        let toggle = auto_roots.last().copied() == Some(chain);
-        if toggle {
-            let outcome = dispatch(app, window, chain, DismissReason::Toggle);
-            let closed = apply_outcome(app, window, chain, outcome);
-            return if closed {
-                PressRouting::Consume
-            } else {
-                PressRouting::Dispatch
-            };
+        if !stack.entry(chain).is_ok_and(close_is_auto) {
+            return PressRouting::Dispatch;
         }
-        if let Some(open_chain) = auto_roots.last().copied() {
-            let outcome = dispatch(app, window, open_chain, DismissReason::Toggle);
-            let _ = apply_outcome(app, window, open_chain, outcome);
-        }
-        return PressRouting::Dispatch;
+        let outcome = dispatch(app, window, chain, DismissReason::Toggle);
+        let closed = apply_outcome(app, window, chain, outcome);
+        return if closed {
+            PressRouting::Consume
+        } else {
+            PressRouting::Dispatch
+        };
     }
     if let Some(popup) = stack.popup_at(position) {
         let deepest = stack.subtree(popup).is_ok_and(|subtree| subtree.len() == 1);
@@ -397,7 +357,8 @@ pub(crate) fn on_pointer_down(
         return PressRouting::Dispatch;
     }
     if let Some(top_auto) = auto_roots.last().copied() {
-        return resolve_auto_outside(app, window, top_auto);
+        let outcome = dispatch(app, window, top_auto, DismissReason::OutsidePress);
+        let _ = apply_outcome(app, window, top_auto, outcome);
     }
     PressRouting::Dispatch
 }
@@ -432,25 +393,10 @@ pub(crate) fn escape(app: &mut App, window: WindowId) -> bool {
         return false;
     };
     let stack = target.popups();
-    if stack.is_empty() {
-        return false;
-    }
-    if let Some(hint) = stack.hint_topmost() {
-        let policy = stack
-            .entry(hint)
-            .map_or(EscapePolicy::CloseTopmost, |entry| entry.dismiss.escape());
-        if policy == EscapePolicy::Ignore {
-            return false;
-        }
-        return request_close(app, window, hint, DismissReason::Escape).unwrap_or(false);
-    }
     let Some(top) = stack.topmost_dismissable_non_scrim() else {
         return false;
     };
-    let policy = stack
-        .entry(top)
-        .map_or(EscapePolicy::CloseTopmost, |entry| entry.dismiss.escape());
-    if policy == EscapePolicy::Ignore {
+    if !stack.entry(top).is_ok_and(escape_allowed) {
         return false;
     }
     request_close(app, window, top, DismissReason::Escape).unwrap_or(false)
@@ -497,19 +443,15 @@ pub(crate) fn cancel_close(app: &mut App, window: WindowId, id: PopupId) -> bool
     let Ok(entry) = target.popups().entry(id) else {
         return false;
     };
-    if !matches!(
-        entry.state,
-        PopupState::Closing | PopupState::DismissPending
-    ) {
+    if !matches!(entry.state, PopupState::Closing) {
         return false;
     }
     let node = entry.node;
     target.popups_mut().remove_animation(id);
-    target.tree_mut().set_popup_transform(node, None);
     target.popups_mut().mark_dirty();
     crate::popup::animation::start_open(app, window, id);
     crate::focus::scope::enter(app, window, node, FocusOrigin::Popup);
-    app.request_frame();
+    app.wake();
     true
 }
 
@@ -520,12 +462,7 @@ pub(crate) fn anchor_lost(app: &mut App, window: WindowId, id: PopupId) -> bool 
     let Some(entry) = target.popups().entry(id).ok() else {
         return false;
     };
-    let (dismissable, close_chain) = match entry.dismiss {
-        DismissPolicy::Chain { anchor_lost, .. } => (anchor_lost, anchor_lost),
-        DismissPolicy::Explicit { .. } => (false, false),
-        DismissPolicy::Hint { .. } => (true, false),
-    };
-    if !dismissable {
+    if !entry.state.is_dismissable() || !close_is_auto(entry) {
         return false;
     }
     if let Some(target) = app.window_mut(window) {
@@ -537,16 +474,13 @@ pub(crate) fn anchor_lost(app: &mut App, window: WindowId, id: PopupId) -> bool 
     if outcome == DismissOutcome::Ignore {
         return false;
     }
-    if close_chain {
-        if let Some(root) = app
-            .window(window)
-            .and_then(|target| target.popups().chain_root(id))
-        {
-            begin_close_chain(app, window, root);
-        }
-        return true;
+    if let Some(root) = app
+        .window(window)
+        .and_then(|target| target.popups().chain_root(id))
+    {
+        begin_close_chain(app, window, root);
     }
-    apply_outcome(app, window, id, outcome)
+    true
 }
 
 pub(crate) fn window_deactivated(app: &mut App, window: WindowId) {
@@ -559,14 +493,7 @@ pub(crate) fn window_deactivated(app: &mut App, window: WindowId) {
         .into_iter()
         .filter(|id| {
             stack.entry(*id).is_ok_and(|entry| {
-                let keeps_on_focus_loss = match entry.dismiss {
-                    DismissPolicy::Chain { focus_lost, .. } => !focus_lost,
-                    DismissPolicy::Explicit { .. } => true,
-                    DismissPolicy::Hint { .. } => false,
-                };
-                entry.parent.is_none()
-                    && !keeps_on_focus_loss
-                    && matches!(entry.tier, PopupTier::Auto | PopupTier::Hint)
+                entry.parent.is_none() && (close_is_auto(entry) || entry.tier == PopupTier::Hint)
             })
         })
         .collect();

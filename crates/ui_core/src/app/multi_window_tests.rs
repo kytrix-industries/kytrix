@@ -342,7 +342,7 @@ fn a_dpi_change_is_scoped_to_one_window() {
     frame(&mut app, window_a);
     frame(&mut app, window_b);
 
-    let atlas_epoch = app.glyph_atlas.atlas_epoch();
+    let atlas_epoch = app.text_runtime.glyph_atlas.atlas_epoch();
     let surface_b = app.window(window_b).expect("window b").physical_surface();
     let dpi_b = app.window(window_b).expect("window b").dpi_epoch();
 
@@ -395,7 +395,7 @@ fn a_dpi_change_is_scoped_to_one_window() {
         "A 窗 DPI 变化不得 bump B 窗 dpi_epoch"
     );
     assert_eq!(
-        app.glyph_atlas.atlas_epoch(),
+        app.text_runtime.glyph_atlas.atlas_epoch(),
         atlas_epoch,
         "窗口 DPI 变化不得 bump App 级图集世代"
     );
@@ -458,15 +458,15 @@ fn closing_one_window_releases_its_state_and_leaves_the_other_intact() {
     assert!(app.window(window_b).is_none(), "关闭后窗口句柄必须失效");
     assert_eq!(app.windows().count(), 1, "关闭后必须只剩 A 窗");
     assert!(
-        !app.dpi_epochs.contains_key(&window_b),
+        !app.text_runtime.dpi_epochs.contains_key(&window_b),
         "关闭窗口必须清掉 dpi_epochs 记账"
     );
     assert!(
-        !app.window_scopes.contains_key(&window_b),
+        !app.window_set.scopes.contains_key(&window_b),
         "关闭窗口必须释放窗口信号作用域"
     );
     assert!(
-        !app.a11y_delivered.contains_key(&window_b),
+        !app.a11y_state.delivered.contains_key(&window_b),
         "关闭窗口必须清掉 a11y 投递记账"
     );
 
@@ -572,7 +572,7 @@ fn resubmitted_chunks_stay_scoped_to_the_dpi_window() {
         frame(&mut app, window_a);
         frame(&mut app, window_b);
     }
-    let atlas_epoch = app.glyph_atlas.atlas_epoch();
+    let atlas_epoch = app.text_runtime.glyph_atlas.atlas_epoch();
     let doubled = DevicePixelRatio::new(2.0).expect("2x dpr");
     app.window_mut(window_a)
         .expect("window a")
@@ -600,8 +600,11 @@ fn resubmitted_chunks_stay_scoped_to_the_dpi_window() {
         0,
         "A 窗 DPI 变化时 B 窗 resubmitted_chunks 必须为 0"
     );
-    assert_eq!(app.glyph_atlas.atlas_epoch(), atlas_epoch);
-    assert_eq!(app.atlas_fanout, 0, "DPR 变化不得触发 App 级图集扇出");
+    assert_eq!(app.text_runtime.glyph_atlas.atlas_epoch(), atlas_epoch);
+    assert_eq!(
+        app.text_runtime.atlas_fanout, 0,
+        "DPR 变化不得触发 App 级图集扇出"
+    );
 }
 
 #[cfg(feature = "test-support")]
@@ -669,8 +672,8 @@ fn shared_atlas_glyph_uvs_and_focus_do_not_leak_across_windows() {
         .text_line(node_b)
         .expect("line b")
         .atlas_generation;
-    assert_eq!(generation_a, app.glyph_atlas.atlas_epoch());
-    assert_eq!(generation_b, app.glyph_atlas.atlas_epoch());
+    assert_eq!(generation_a, app.text_runtime.glyph_atlas.atlas_epoch());
+    assert_eq!(generation_b, app.text_runtime.glyph_atlas.atlas_epoch());
 
     assert!(app.set_focus(window_a, Some(focus_a)));
     assert_eq!(
@@ -713,17 +716,17 @@ fn the_window_scheduler_builds_at_most_two_windows_per_tick_and_counts_deferrals
             ),
             Color::from_rgba8([0x20, 0x60, 0xA0, 0xFF]),
         );
-        app.request_repaint(window).expect("repaint");
+        app.request_frame(window).expect("repaint");
         windows.push(window);
     }
-    let first = app.frame_tick(false).expect("frame tick");
+    let first = app.frame_tick().expect("frame tick");
     assert_eq!(first.built, 2, "max_windows_per_tick=2 每拍最多构建 2 窗");
     assert_eq!(first.deferred, 2, "其余 2 窗必须顺延一 tick 并计数");
     let report = app.window_schedule_report();
     assert_eq!(report.max_windows_per_tick, 2);
     assert_eq!(report.deferrals, 2);
     assert!(report.built >= 2);
-    let second = app.frame_tick(false).expect("frame tick");
+    let second = app.frame_tick().expect("frame tick");
     assert!(second.built >= 2, "被顺延的窗口下一拍必须构建");
     for window in windows {
         assert!(
@@ -773,14 +776,14 @@ fn frame_tick_keeps_pumping_a_running_animation_into_damage() {
             .tree()
             .animated_opacity_at(node.index() as usize)
     };
-    let first = app.frame_tick(false).expect("first tick");
+    let first = app.frame_tick().expect("first tick");
     assert_eq!(
         first.built, 1,
         "动画起始 tick 必须构建一帧：窗口没有其它脏位时也必须由动画服务步成为候选"
     );
     let started = animated(&app);
     app.advance_clock(Duration::from_millis(100));
-    let second = app.frame_tick(false).expect("second tick");
+    let second = app.frame_tick().expect("second tick");
     assert_eq!(
         second.built, 1,
         "动画推进 tick 必须继续构建帧（tick_animations 产生的 damage 不得被候选过滤吞掉）"
@@ -801,147 +804,10 @@ fn frame_tick_keeps_pumping_a_running_animation_into_damage() {
 }
 
 #[test]
-fn a_pacing_deferred_window_keeps_the_pump_awake_instead_of_starving() {
-    let runtime = runtime();
-    let mut app = App::new(runtime.handle().clone());
-    app.use_engine_clock();
-    let mut windows = Vec::with_capacity(3);
-    for index in 0..3u8 {
-        let window = app.create_window(WindowOptions {
-            title: smol_str::SmolStr::new_static("starvation"),
-            size: LogicalSize::new(px(320.0), px(240.0)),
-            ..WindowOptions::default()
-        });
-        mount_box(
-            &mut app,
-            window,
-            LogicalRect::new(
-                px(8.0 + f32::from(index) * 16.0),
-                px(8.0),
-                px(32.0),
-                px(32.0),
-            ),
-            Color::from_rgba8([0x20, 0x60, 0xA0, 0xFF]),
-        );
-        windows.push(window);
-    }
-    let paced = windows[2];
-    let mut warm = 0;
-    while warm < 2 {
-        let _ = app.frame_tick(false).expect("warm tick");
-        warm += 1;
-    }
-    for window in &windows {
-        assert!(
-            app.window(*window)
-                .expect("window exists")
-                .frame_index()
-                .get()
-                >= 1,
-            "前置条件：三个窗口都先提交过一帧"
-        );
-    }
-    app.window_mut(paced)
-        .expect("window exists")
-        .set_frame_budget_test_interval(Duration::from_millis(200));
-    app.request_repaint(paced).expect("repaint");
-    let armed = app.frame_tick(false).expect("warm tick");
-    assert_eq!(armed.built, 1, "前置条件：paced 窗先提交一帧并起算刷新周期");
-    let before = app
-        .window(paced)
-        .expect("window exists")
-        .frame_index()
-        .get();
-    assert!(
-        !app.window(paced)
-            .expect("window exists")
-            .frame_budget_admits(std::time::Instant::now(), false),
-        "前置条件：paced 窗仍在刷新周期内"
-    );
-
-    for window in &windows {
-        app.request_repaint(*window).expect("repaint");
-    }
-    let _ = app.take_pump_wake_for_test();
-    let deferred = app.frame_tick(false).expect("deferred tick");
-    assert_eq!(deferred.built, 2, "另外两窗必须提交");
-    assert_eq!(
-        deferred.deferred, 1,
-        "K 顺延必须无条件记账：paced 窗被预算挡下时也要计入本次 tick 的 deferral"
-    );
-    assert!(
-        app.window(paced)
-            .expect("window exists")
-            .frame_budget_deferred(),
-        "paced 窗的推迟标记必须置位（平台据此保持唤醒）"
-    );
-    assert!(
-        app.take_pump_wake_for_test(),
-        "K 跳过的脏窗必须唤醒泵（否则 paced 窗在预算到期后饿死）"
-    );
-
-    std::thread::sleep(Duration::from_millis(220));
-    let resumed = app.frame_tick(false).expect("resumed tick");
-    assert_eq!(resumed.built, 1, "预算到期后 paced 窗必须被构建");
-    assert!(
-        app.window(paced)
-            .expect("window exists")
-            .frame_index()
-            .get()
-            > before,
-        "paced 窗必须真正提交新帧（不是被顺延记账吞掉）"
-    );
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn a_platform_pump_only_schedules_windows_it_reports_visible() {
-    let runtime = runtime();
-    let mut app = App::new(runtime.handle().clone());
-    app.use_engine_clock();
-    let mut windows = Vec::with_capacity(3);
-    for index in 0..3u8 {
-        let window = app.create_window(WindowOptions {
-            title: smol_str::SmolStr::new_static("visible-subset"),
-            size: LogicalSize::new(px(320.0), px(240.0)),
-            ..WindowOptions::default()
-        });
-        mount_box(
-            &mut app,
-            window,
-            LogicalRect::new(
-                px(8.0 + f32::from(index) * 16.0),
-                px(8.0),
-                px(32.0),
-                px(32.0),
-            ),
-            Color::from_rgba8([0x20, 0x60, 0xA0, 0xFF]),
-        );
-        app.request_repaint(window).expect("repaint");
-        windows.push(window);
-    }
-    let report = app
-        .frame_tick_visible(false, &windows[..1])
-        .expect("frame tick");
-    assert_eq!(report.built, 1, "只有平台报告可见的窗口参与调度");
-    assert_eq!(report.deferred, 0, "不可见窗口不是候选，不得计 K 顺延");
-    assert_eq!(
-        app.window(windows[1])
-            .expect("window exists")
-            .frame_index()
-            .get(),
-        0,
-        "不可见窗口不得被构建"
-    );
-    let report = app.frame_tick(false).expect("frame tick");
-    assert_eq!(report.built, 2, "后续 tick 仍按 K=2 构建其余窗口");
-}
-
-#[test]
 fn creating_a_window_over_the_gpu_budget_returns_a_typed_error() {
     let runtime = runtime();
     let mut app = App::new(runtime.handle().clone());
-    app.set_window_gpu_budget(400_000_000);
+    app.set_window_gpu_budget(250_000_000);
     let size = LogicalSize::new(px(3840.0), px(2160.0));
     let first = app
         .try_create_window(WindowOptions {
@@ -957,13 +823,13 @@ fn creating_a_window_over_the_gpu_budget_returns_a_typed_error() {
             size,
             ..WindowOptions::default()
         })
-        .expect_err("第二个 4K 窗口必须超出 400 MB 预算");
+        .expect_err("第二个 4K 窗口必须超出 250 MB 预算");
     assert!(matches!(
         error,
         EngineError::WindowBudgetExceeded {
             windows: 1,
             requested_bytes,
-            limit_bytes: 400_000_000,
+            limit_bytes: 250_000_000,
         } if requested_bytes > 0
     ));
     assert_eq!(app.windows().count(), 1, "预算拒绝不得注册第二个窗口");
@@ -975,7 +841,7 @@ fn creating_a_window_over_the_gpu_budget_returns_a_typed_error() {
 fn a_high_dpi_window_refreshes_its_estimate_before_the_next_admission() {
     let runtime = runtime();
     let mut app = App::new(runtime.handle().clone());
-    app.set_window_gpu_budget(900_000_000);
+    app.set_window_gpu_budget(550_000_000);
     let size = LogicalSize::new(px(3840.0), px(2160.0));
     let first = app
         .try_create_window(WindowOptions {
@@ -999,13 +865,13 @@ fn a_high_dpi_window_refreshes_its_estimate_before_the_next_admission() {
             size,
             ..WindowOptions::default()
         })
-        .expect_err("高 DPI 下的第二个 4K 窗口必须超出 900 MB 预算");
+        .expect_err("高 DPI 下的第二个 4K 窗口必须超出 550 MB 预算");
     assert!(matches!(
         error,
         EngineError::WindowBudgetExceeded {
             windows: 1,
             requested_bytes,
-            limit_bytes: 900_000_000,
+            limit_bytes: 550_000_000,
         } if requested_bytes > 0
     ));
     assert_eq!(app.windows().count(), 1);

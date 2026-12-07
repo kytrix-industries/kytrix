@@ -15,7 +15,7 @@ use ui_core::{
         builder::NodeBuilder,
         dependency::ReadCtx,
         id::NodeId,
-        image::ImageFit,
+        image::{ImageFit, ImageTint},
         signal::{Signal, SignalScope, Transient},
     },
     paint::{
@@ -531,6 +531,7 @@ fn build_control(
                     Some(
                         NodeBuilder::image(resource.id(), ImageFit::Fill)
                             .image_modulation(initial)
+                            .image_tint(ImageTint::FollowForeground)
                             .style(StyleBuilder::new().size(mark_size, mark_size).build())
                             .layout_override(LogicalRect::new(
                                 MARK_INSET, MARK_INSET, mark_size, mark_size,
@@ -682,7 +683,7 @@ mod tests {
 
     use super::{Toggle, ToggleKind};
     use crate::{
-        kit::test_support::test_app_with_scale,
+        kit::test_support::{image_primitives, test_app_with_scale},
         theme::{appearance::Appearance, handle::ThemeHandle, resolved::Theme, role::Role},
     };
 
@@ -691,6 +692,7 @@ mod tests {
         toggle: Toggle,
         node: NodeId,
         reported: Rc<Cell<Option<bool>>>,
+        theme: ThemeHandle,
     }
 
     fn harness_with(
@@ -718,9 +720,10 @@ mod tests {
         configure: impl FnOnce(Toggle) -> Toggle,
     ) -> Harness {
         let theme = ThemeHandle::new(app.app_mut(), Appearance::Light);
+        let toggle_theme = theme.clone();
         let reported = Rc::new(Cell::new(None));
         let sink = reported.clone();
-        let toggle = Toggle::new(app.app_mut(), theme, "toggle")
+        let toggle = Toggle::new(app.app_mut(), toggle_theme, "toggle")
             .checked(checked)
             .on_change(move |checked, _| {
                 sink.set(Some(checked));
@@ -757,6 +760,7 @@ mod tests {
             toggle,
             node,
             reported,
+            theme,
         }
     }
 
@@ -1602,5 +1606,40 @@ mod tests {
             let record = harness.app.drain().expect("idle").clone();
             assert!(!record.rendered, "{kind:?} 稳态不得出帧（I3）");
         }
+    }
+
+    #[test]
+    fn a_themed_checkbox_mark_follows_the_appearance() {
+        let mut harness = harness(ToggleKind::Checkbox, true);
+        settle(&mut harness);
+        let light = resolved(Theme::of(Appearance::Light).role(Role::FgOnBrand));
+        let dark = resolved(Theme::of(Appearance::Dark).role(Role::FgOnBrand));
+        assert_ne!(light, dark, "两套外观的 FgOnBrand 必须不同");
+        let before = image_primitives(&harness.app);
+        assert!(
+            before
+                .iter()
+                .any(|image| resolved(image.modulation) == light),
+            "浅色外观下复选框勾选标记必须使用浅色 FgOnBrand：{before:?}"
+        );
+
+        assert!(
+            harness
+                .theme
+                .set_appearance(harness.app.app_mut(), Appearance::Dark),
+            "切换深色外观"
+        );
+        settle(&mut harness);
+        let after = image_primitives(&harness.app);
+        assert!(
+            after.iter().any(|image| resolved(image.modulation) == dark),
+            "切换深色后勾选标记必须重绘为深色 FgOnBrand：{after:?}"
+        );
+        assert!(
+            !after
+                .iter()
+                .any(|image| resolved(image.modulation) == light),
+            "不得残留浅色调制（Fixed tint 残影）：{after:?}"
+        );
     }
 }

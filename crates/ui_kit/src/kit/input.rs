@@ -502,7 +502,7 @@ impl InputNode {
             self.reset_horizontal_scroll(app);
         }
         if changed || mirrored {
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
         }
         changed
     }
@@ -515,7 +515,7 @@ impl InputNode {
             return false;
         };
         if changed {
-            let _ = app.request_repaint(window);
+            let _ = app.request_frame(window);
         }
         changed
     }
@@ -528,7 +528,7 @@ impl InputNode {
             if let Some(window) = self.root.window() {
                 let value = self.last_placeholder.borrow().clone();
                 let _ = app.text_edit_set_placeholder(window, self.editable, value.as_str());
-                let _ = app.request_repaint(window);
+                let _ = app.request_frame(window);
             }
         }
         changed
@@ -1565,10 +1565,11 @@ mod tests {
             },
             "",
         );
+        let window = harness.window();
         harness
             .app
             .app_mut()
-            .on_action(submit, move |_ctx| counter.set(counter.get() + 1));
+            .register_window_action(window, submit, move |_ctx| counter.set(counter.get() + 1));
         assert!(harness.node.set_submit_on_blur(true));
         harness.focus();
         harness.type_text("abc");
@@ -1601,10 +1602,11 @@ mod tests {
             },
             "",
         );
+        let window = harness.window();
         harness
             .app
             .app_mut()
-            .on_action(submit, move |_ctx| counter.set(counter.get() + 1));
+            .register_window_action(window, submit, move |_ctx| counter.set(counter.get() + 1));
         assert!(harness.node.set_submit_on_blur(true));
         harness.drain();
         assert_eq!(harness.focus_state().node, None, "前置：控件未聚焦");
@@ -1841,10 +1843,11 @@ mod tests {
             },
             "",
         );
+        let window = harness.window();
         harness
             .app
             .app_mut()
-            .on_action(submit, move |_ctx| counter.set(counter.get() + 1));
+            .register_window_action(window, submit, move |_ctx| counter.set(counter.get() + 1));
         assert!(harness.node.set_submit_on_blur(true));
         harness.focus();
         harness.blur();
@@ -1863,10 +1866,11 @@ mod tests {
             },
             "",
         );
+        let window = single.window();
         single
             .app
             .app_mut()
-            .on_action(submit, move |_ctx| counter.set(counter.get() + 1));
+            .register_window_action(window, submit, move |_ctx| counter.set(counter.get() + 1));
         single.focus();
         single.key(KeyCode::Enter, Modifiers::empty());
         assert_eq!(hits.get(), 1, "单行 Enter 提交");

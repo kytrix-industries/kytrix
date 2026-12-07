@@ -10,9 +10,9 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{IsIconic, IsWindowVisible},
 };
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use crate::paint::instance::InstanceBuffer;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use crate::render::compositor::Plan;
 #[cfg(feature = "perf-probe")]
 use crate::render::timer::GpuTimings;
@@ -25,7 +25,7 @@ use crate::{
     render::{
         RenderStats,
         compositor::{DamageRects, FramePlan},
-        frame::{FramePayload, FrameRequest, FrameSlot, InstanceMirror, MAX_FRAMES_IN_FLIGHT},
+        frame::{FramePayload, FrameRequest, FrameSlot},
         retire::GpuResourceHandle,
         stats::InstanceUpload,
         timer::{FrameTimings, GpuTimerSample},
@@ -81,12 +81,8 @@ pub(crate) struct GpuRenderer {
     persist: Persist,
     upload: UploadArena,
     geometry_upload: GeometryUploadArena,
-    mirror: InstanceMirror,
     geometry: GeometryRegistry,
     layer_targets: LayerTargets,
-    motion: crate::render::windows::motion::MotionPipeline,
-    #[cfg(any(test, feature = "test-support"))]
-    pending_motion_report: Option<crate::render::motion_gpu::GpuMotionReport>,
     timer: Option<GpuTimer>,
     swapchain: Option<Swapchain>,
     background_swapchain: Option<Swapchain>,
@@ -122,6 +118,11 @@ impl GpuRenderer {
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn new_warp_offscreen(size: (u32, u32)) -> Result<Self, EngineError> {
         Self::with_shared(SharedGpu::process_warp()?, size)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_warp_isolated_offscreen(size: (u32, u32)) -> Result<Self, EngineError> {
+        Self::with_shared(SharedGpu::new_warp()?, size)
     }
 
     pub(crate) fn new_for_composition(
@@ -228,7 +229,6 @@ impl GpuRenderer {
         let persist = Persist::new(&shared, size, rtv)?;
         let upload = UploadArena::new(&shared)?;
         let geometry_upload = GeometryUploadArena::new(&shared)?;
-        let mirror = InstanceMirror::new(MAX_FRAMES_IN_FLIGHT);
         let timer = GpuTimer::new(&shared, &stream)?;
         let layer_targets = LayerTargets::new(&shared, descriptors.base())?;
 
@@ -240,12 +240,8 @@ impl GpuRenderer {
             persist,
             upload,
             geometry_upload,
-            mirror,
             geometry: GeometryRegistry::new(),
             layer_targets,
-            motion: crate::render::windows::motion::MotionPipeline::new(),
-            #[cfg(any(test, feature = "test-support"))]
-            pending_motion_report: None,
             timer,
             swapchain: None,
             background_swapchain: None,
@@ -280,28 +276,38 @@ impl GpuRenderer {
         self.surface
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn layer_pool_report(&self) -> crate::render::layer::PoolMemoryReport {
         self.layer_targets.pool_report()
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn gpu_target_bytes(&self) -> u64 {
-        let surface_bytes = u64::from(self.surface.0) * u64::from(self.surface.1) * 4;
-        let mut total = surface_bytes;
+    pub(crate) fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        let persist_bytes = u64::from(self.surface.0) * u64::from(self.surface.1) * 4;
+        let mut swapchain_bytes = 0u64;
         for chain in [self.swapchain.as_ref(), self.background_swapchain.as_ref()]
             .into_iter()
             .flatten()
         {
             let (width, height) = chain.buffer();
-            total = total.saturating_add(
+            swapchain_bytes = swapchain_bytes.saturating_add(
                 u64::from(width)
                     * u64::from(height)
                     * 4
                     * u64::from(crate::render::windows::swapchain::BUFFER_COUNT),
             );
         }
-        total.saturating_add(self.layer_targets.resident_bytes())
+        crate::window::resources::GpuMemoryBreakdown::from_parts(
+            0,
+            persist_bytes,
+            swapchain_bytes,
+            self.layer_targets.resident_bytes(),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn gpu_target_bytes(&self) -> u64 {
+        self.gpu_memory_breakdown().total_bytes
     }
 
     #[cfg(test)]
@@ -414,7 +420,7 @@ impl GpuRenderer {
         Ok(rebuilt)
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn resize(&mut self, size: (u32, u32)) -> Result<(), EngineError> {
         persist::resize_offscreen(self, size)
     }
@@ -436,7 +442,7 @@ impl GpuRenderer {
         record::prime_detached(self, swapchain)
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn submit_snapshot(
         &mut self,
         index: FrameIndex,
@@ -459,10 +465,6 @@ impl GpuRenderer {
         }
         let (recorded, slot) = self.submit_recorded(slot, index, payload, frame, timings)?;
         self.finish_sync(slot, timings)?;
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            self.pending_motion_report = self.motion.read_report(slot.index);
-        }
         #[cfg(feature = "perf-probe")]
         {
             let mut stats = recorded.stats;
@@ -480,7 +482,7 @@ impl GpuRenderer {
         }
     }
 
-    #[cfg(any(test, feature = "perf-probe"))]
+    #[cfg(feature = "perf-probe")]
     pub(crate) fn observed_stats(&self) -> RenderStats {
         self.observed_stats
     }
@@ -500,7 +502,7 @@ impl GpuRenderer {
         self.shared.adapter_warp()
     }
 
-    #[cfg(feature = "perf-probe")]
+    #[cfg(all(feature = "perf-probe", any(test, feature = "test-support")))]
     fn note_observation(&mut self, stats: RenderStats, timings: &FrameTimings) {
         self.observed_stats = stats;
         self.observed_timings = timings.gpu_timings();
@@ -518,7 +520,7 @@ impl GpuRenderer {
         self.submit_snapshot(index, &payload, frame, timings)
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    #[cfg(any(test, feature = "test-support"))]
     fn finish_sync(
         &mut self,
         slot: FrameSlot,
@@ -543,25 +545,6 @@ impl GpuRenderer {
             "GPU timestamps may only be resolved on the kytrix-d3d12 thread"
         );
         self.timer.as_ref()?.resolve(slot)
-    }
-
-    pub(crate) fn read_motion_report(
-        &mut self,
-        slot: usize,
-    ) -> Option<crate::render::motion_gpu::GpuMotionReport> {
-        self.motion.read_report(slot)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn motion_counters(&self) -> (u64, u64) {
-        self.motion.counters()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_motion_report(
-        &mut self,
-    ) -> Option<crate::render::motion_gpu::GpuMotionReport> {
-        self.pending_motion_report.take()
     }
 
     pub(crate) fn release_completed(&mut self) {
@@ -618,7 +601,7 @@ impl GpuRenderer {
         )
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn render_snapshot(
         &mut self,
         buffer: &InstanceBuffer,
@@ -628,24 +611,6 @@ impl GpuRenderer {
         let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
         payload.set_palette(palette);
         payload.set_layers(layers);
-        let mut timings = FrameTimings::new();
-        let mut frame = FramePlan::new(Plan::Full, true);
-        self.submit_snapshot(FrameIndex::from_raw(1), &payload, &mut frame, &mut timings)?;
-        self.readback()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn render_motion_snapshot(
-        &mut self,
-        buffer: &InstanceBuffer,
-        palette: Option<std::sync::Arc<crate::render::chain::Palettes>>,
-        layers: Option<std::sync::Arc<[crate::render::layer::LayerOp]>>,
-        motion: std::sync::Arc<crate::render::motion_gpu::MotionFrameData>,
-    ) -> Result<ReadbackImage, EngineError> {
-        let mut payload = FramePayload::full(buffer, Vec::new(), Vec::new());
-        payload.set_palette(palette);
-        payload.set_layers(layers);
-        payload.set_motion(Some(motion));
         let mut timings = FrameTimings::new();
         let mut frame = FramePlan::new(Plan::Full, true);
         self.submit_snapshot(FrameIndex::from_raw(1), &payload, &mut frame, &mut timings)?;
@@ -705,7 +670,6 @@ impl Drop for GpuRenderer {
         self.geometry.release(&self.shared);
         self.layer_targets.release_idle(&self.shared);
         self.atlas_uploads.release(&self.shared);
-        self.motion.release(&self.shared);
         let _ = self.shared.release(self.persist.handle);
     }
 }
@@ -713,11 +677,6 @@ impl Drop for GpuRenderer {
 struct RecordedFrame {
     stats: RenderStats,
     present: Option<DamageRects>,
-    motion: Option<MotionPendingReport>,
-}
-
-pub(crate) struct MotionPendingReport {
-    pub window: crate::window::WindowId,
 }
 
 struct FrameRecorder<'a> {
@@ -730,10 +689,8 @@ struct FrameRecorder<'a> {
     persist: &'a Persist,
     upload: &'a mut UploadArena,
     geometry_upload: &'a mut GeometryUploadArena,
-    mirror: &'a mut InstanceMirror,
     geometry: &'a mut GeometryRegistry,
     layer_targets: &'a mut LayerTargets,
-    motion: &'a mut crate::render::windows::motion::MotionPipeline,
     timer: Option<&'a GpuTimer>,
     swapchain: Option<&'a Swapchain>,
     clear_color: [f32; 4],
@@ -820,6 +777,9 @@ struct UploadSlot {
     alpha_capacity: u32,
     alpha_ptr: *mut u8,
     alpha_epoch: u64,
+    instance_epoch: u32,
+    #[cfg(test)]
+    instance_uploads: u32,
 }
 
 unsafe impl Send for UploadSlot {}
@@ -846,14 +806,13 @@ impl UploadArena {
 
     fn write(
         &mut self,
-        mirror: &mut InstanceMirror,
         shared: &SharedGpu,
         stream: &mut CommandStream,
         sequence: u64,
         slot: usize,
         payload: &FramePayload,
     ) -> Result<InstanceUpload, EngineError> {
-        upload::write_uploads(self, mirror, shared, stream, sequence, slot, payload)
+        upload::write_uploads(self, shared, stream, sequence, slot, payload)
     }
 }
 
@@ -864,10 +823,6 @@ impl UploadSlot {
 
     fn palette(&self) -> &ID3D12Resource {
         &self.palette
-    }
-
-    pub(crate) fn alpha(&self) -> &ID3D12Resource {
-        &self.alpha
     }
 
     pub(crate) fn alpha_gpu_va(&self) -> u64 {
