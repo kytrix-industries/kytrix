@@ -810,6 +810,18 @@ impl AtlasSlots {
         uploads.extend(self.image.iter_mut().filter_map(Option::take));
         uploads
     }
+
+    fn clear(&mut self) {
+        for slot in &mut self.glyph {
+            *slot = None;
+        }
+        for slot in &mut self.color_glyph {
+            *slot = None;
+        }
+        for slot in &mut self.image {
+            *slot = None;
+        }
+    }
 }
 
 impl Shared {
@@ -921,12 +933,11 @@ impl Shared {
         );
         let bit = 1u32 << u32::from(layer);
         let pixels = pixels.to_vec();
-        self.atlas_pending[index].fetch_or(bit, Ordering::Release);
         let mut state = self.lock();
         if state.shutdown || state.terminated {
-            self.atlas_pending[index].fetch_and(!bit, Ordering::Release);
             return false;
         }
+        self.atlas_pending[index].fetch_or(bit, Ordering::Release);
         state.atlas.queue(kind, layer, spec, pixels, rects);
         true
     }
@@ -966,6 +977,17 @@ impl Shared {
     }
 
     fn note_renderer_rebuilt(&self) {
+        self.reset_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn note_device_recovered(&self) {
+        {
+            let mut state = self.lock();
+            state.atlas.clear();
+            for pending in &self.atlas_pending {
+                pending.store(0, Ordering::Release);
+            }
+        }
         self.reset_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -1355,6 +1377,28 @@ fn composition_rebuild_exhausted() -> EngineError {
     }
 }
 
+fn recover_device(
+    renderer: &mut Option<GpuRenderer>,
+    submitted: &mut VecDeque<SubmittedFrame>,
+    shared: &Shared,
+    recover: impl FnOnce(GpuRenderer) -> Result<GpuRenderer, EngineError>,
+) -> bool {
+    submitted.clear();
+    let current = renderer.take().expect("renderer is present until teardown");
+    match recover(current) {
+        Ok(recovered) => {
+            crate::render::windows::diagnostics::device_recovered();
+            *renderer = Some(recovered);
+            shared.note_device_recovered();
+            true
+        }
+        Err(fatal) => {
+            shared.publish_error(fatal);
+            false
+        }
+    }
+}
+
 fn gpu_loop(renderer: GpuRenderer, shared: Arc<Shared>) {
     enter_gpu_thread();
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
@@ -1393,21 +1437,16 @@ fn gpu_loop(renderer: GpuRenderer, shared: Arc<Shared>) {
                         break;
                     }
                     FatalDisposition::DeviceLost => {
-                        submitted.clear();
-                        let current = renderer.take().expect("renderer is present until teardown");
-                        match current.recover() {
-                            Ok(recovered) => {
-                                crate::render::windows::diagnostics::device_recovered();
-                                renderer = Some(recovered);
-                                shared.note_renderer_rebuilt();
-                                if shared.shutdown_requested() {
-                                    break;
-                                }
-                            }
-                            Err(fatal) => {
-                                shared.publish_error(fatal);
-                                break;
-                            }
+                        if !recover_device(
+                            &mut renderer,
+                            &mut submitted,
+                            &shared,
+                            GpuRenderer::recover,
+                        ) {
+                            break;
+                        }
+                        if shared.shutdown_requested() {
+                            break;
                         }
                     }
                     FatalDisposition::CompositionInvalid => {
@@ -1889,7 +1928,7 @@ mod tests {
     use super::{
         AtlasSlots, CompositionRecovery, DEFAULT_REFRESH_NANOS, DisplayRecovery, FatalDisposition,
         FrameSink, PanicGuard, Shared, State, StickyError, WindowFrameSink, fatal_disposition,
-        pack_size, recover_display_change, unpack_size, waitable_timeout,
+        pack_size, recover_device, recover_display_change, unpack_size, waitable_timeout,
     };
     use crate::{
         error::EngineError,
@@ -2040,6 +2079,146 @@ mod tests {
         assert!(!shared.atlas_idle(AtlasKind::Image));
         shared.atlas_uploaded(AtlasKind::Image);
         assert!(shared.atlas_idle(AtlasKind::Image));
+    }
+
+    #[test]
+    fn a_device_recovery_clears_in_flight_and_queued_atlas_uploads() {
+        let shared = test_shared();
+        let sink = WindowFrameSink {
+            shared: Arc::clone(&shared),
+        };
+        assert!(shared.queue_atlas(
+            AtlasKind::Glyph,
+            0,
+            spec(64, 1),
+            &[1, 2, 3],
+            dirty_rects(4, 8)
+        ));
+        assert!(shared.queue_atlas(
+            AtlasKind::Image,
+            1,
+            spec(2048, 2),
+            &[4, 5],
+            dirty_rects(0, 1)
+        ));
+        let in_flight = shared.take_atlas();
+        assert_eq!(in_flight.len(), 2, "两笔上传已被 GPU 线程取走");
+        assert_eq!(in_flight[0].kind, AtlasKind::Glyph);
+        assert_eq!(in_flight[1].kind, AtlasKind::Image);
+        assert!(
+            !shared.atlas_idle(AtlasKind::Glyph),
+            "取走但未录制的中途丢失也必须保持忙"
+        );
+        assert!(!shared.atlas_idle(AtlasKind::Image));
+        assert!(
+            shared.queue_atlas(
+                AtlasKind::ColorGlyph,
+                0,
+                spec(64, 1),
+                &[9, 9, 9],
+                dirty_rects(0, 1)
+            ),
+            "第三种图集仍有排队未取走的上传"
+        );
+        assert!(!shared.atlas_idle(AtlasKind::ColorGlyph));
+
+        shared.note_device_recovered();
+
+        for kind in [AtlasKind::Glyph, AtlasKind::Image, AtlasKind::ColorGlyph] {
+            assert!(
+                shared.atlas_idle(kind),
+                "设备恢复不得留下在飞 pending 位：{kind:?}"
+            );
+        }
+        assert_eq!(
+            sink.reset_epoch(),
+            1,
+            "设备恢复仍必须让 UI 触发整帧重发与图集重传"
+        );
+        assert!(
+            shared.queue_atlas(
+                AtlasKind::Glyph,
+                0,
+                spec(64, 1),
+                &[7, 7, 7],
+                dirty_rects(0, 1)
+            ),
+            "恢复后的新渲染器必须能重新接收同一层的上传"
+        );
+        assert!(!shared.atlas_idle(AtlasKind::Glyph));
+        assert!(
+            shared.queue_atlas(
+                AtlasKind::ColorGlyph,
+                0,
+                spec(64, 1),
+                &[8, 8, 8],
+                dirty_rects(0, 1)
+            ),
+            "恢复必须清空排队中的上传槽，同一层才能再次入队"
+        );
+        assert!(!shared.atlas_idle(AtlasKind::ColorGlyph));
+    }
+
+    #[test]
+    fn the_gpu_loop_device_recovery_clears_atlas_pending_state() {
+        let shared = test_shared();
+        let sink = WindowFrameSink {
+            shared: Arc::clone(&shared),
+        };
+        assert!(shared.queue_atlas(
+            AtlasKind::Glyph,
+            0,
+            spec(64, 1),
+            &[1, 2, 3],
+            dirty_rects(4, 8)
+        ));
+        assert!(shared.queue_atlas(
+            AtlasKind::Image,
+            1,
+            spec(2048, 2),
+            &[4, 5],
+            dirty_rects(0, 1)
+        ));
+        assert_eq!(shared.take_atlas().len(), 2, "两笔上传已被 GPU 线程取走");
+        assert!(shared.queue_atlas(
+            AtlasKind::ColorGlyph,
+            0,
+            spec(64, 1),
+            &[9, 9, 9],
+            dirty_rects(0, 1)
+        ));
+        assert!(!shared.atlas_idle(AtlasKind::Glyph));
+
+        let mut renderer =
+            Some(GpuRenderer::new_warp_isolated_offscreen((16, 16)).expect("warp renderer"));
+        let mut submitted = std::collections::VecDeque::new();
+        let recovered = recover_device(&mut renderer, &mut submitted, &shared, |_stale| {
+            GpuRenderer::new_warp_isolated_offscreen((16, 16))
+        });
+
+        assert!(recovered, "生产恢复处理器必须接受恢复后的渲染器");
+        assert!(renderer.is_some(), "生产恢复处理器必须安装恢复后的渲染器");
+        assert_eq!(
+            sink.reset_epoch(),
+            1,
+            "设备恢复后 UI 必须整帧重发并重传图集"
+        );
+        for kind in [AtlasKind::Glyph, AtlasKind::Image, AtlasKind::ColorGlyph] {
+            assert!(
+                shared.atlas_idle(kind),
+                "生产恢复路径不得留下在飞 pending 位：{kind:?}"
+            );
+        }
+        assert!(
+            shared.queue_atlas(
+                AtlasKind::ColorGlyph,
+                0,
+                spec(64, 1),
+                &[8, 8, 8],
+                dirty_rects(0, 1)
+            ),
+            "生产恢复路径必须清空排队中的上传槽，同一层才能再次入队"
+        );
     }
 
     #[test]

@@ -309,6 +309,17 @@ impl InstrumentSelector {
             selector.finish(app);
             return false;
         }
+        if selector.inner.borrow().selection().is_err() {
+            let editable = selector
+                .inner
+                .borrow()
+                .input
+                .as_ref()
+                .map(|input| input.editable);
+            if let Some(editable) = editable {
+                let _ = app.set_focus(window, Some(editable));
+            }
+        }
         let _ = app.request_frame(window);
         true
     }

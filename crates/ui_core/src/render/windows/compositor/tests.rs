@@ -52,6 +52,16 @@ fn warp_renderer(size: (u32, u32)) -> Option<GpuRenderer> {
     }
 }
 
+fn isolated_warp_renderer(size: (u32, u32)) -> Option<GpuRenderer> {
+    match GpuRenderer::new_warp_isolated_offscreen(size) {
+        Ok(renderer) => Some(renderer),
+        Err(error) => {
+            eprintln!("skip: isolated WARP renderer unavailable: {error}");
+            None
+        }
+    }
+}
+
 #[test]
 fn dropping_a_renderer_releases_its_shared_device_resources() {
     let _guard = lock();
@@ -3031,7 +3041,7 @@ fn nested_sibling_layers_composite_into_the_parent_target_in_op_order() {
 #[test]
 fn a_dead_layer_never_recomposites_at_full_alpha_and_releases_its_target() {
     let _guard = lock();
-    let Some(mut renderer) = warp_renderer((128, 128)) else {
+    let Some(mut renderer) = isolated_warp_renderer((128, 128)) else {
         return;
     };
     let shared = std::sync::Arc::clone(&renderer.shared);

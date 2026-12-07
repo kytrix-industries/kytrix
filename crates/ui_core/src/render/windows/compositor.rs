@@ -120,6 +120,11 @@ impl GpuRenderer {
         Self::with_shared(SharedGpu::process_warp()?, size)
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_warp_isolated_offscreen(size: (u32, u32)) -> Result<Self, EngineError> {
+        Self::with_shared(SharedGpu::new_warp()?, size)
+    }
+
     pub(crate) fn new_for_composition(
         composition: Arc<Mutex<Composition>>,
         content: (u32, u32),
