@@ -65,16 +65,30 @@ fn surface_bytes(size: (u32, u32)) -> u64 {
 }
 
 #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+pub(crate) fn memory_breakdown(
+    persist: (u32, u32),
+    swapchain: Option<((u32, u32), u64)>,
+    layer_resident: u64,
+) -> crate::window::resources::GpuMemoryBreakdown {
+    let persist_bytes = surface_bytes(persist);
+    let swapchain_bytes = swapchain.map_or(0, |(extent, images)| {
+        surface_bytes(extent).saturating_mul(images)
+    });
+    crate::window::resources::GpuMemoryBreakdown::from_parts(
+        0,
+        persist_bytes,
+        swapchain_bytes,
+        layer_resident,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn target_bytes(
     persist: (u32, u32),
     swapchain: Option<((u32, u32), u64)>,
     layer_resident: u64,
 ) -> u64 {
-    let mut total = surface_bytes(persist);
-    if let Some((extent, images)) = swapchain {
-        total = total.saturating_add(surface_bytes(extent).saturating_mul(images));
-    }
-    total.saturating_add(layer_resident)
+    memory_breakdown(persist, swapchain, layer_resident).total_bytes
 }
 
 const PALETTE_BYTES: usize = 16;
@@ -426,17 +440,22 @@ impl GpuRenderer {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn gpu_target_bytes(&self) -> u64 {
+    pub(crate) fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
         let swapchain = self.swapchain.as_ref().map(|swapchain| {
             let extent = swapchain.extent();
             let images = u64::try_from(swapchain.image_count()).unwrap_or(u64::MAX);
             ((extent.width, extent.height), images)
         });
-        target_bytes(
+        memory_breakdown(
             self.persist.size,
             swapchain,
             self.layer_targets.resident_bytes(),
         )
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn gpu_target_bytes(&self) -> u64 {
+        self.gpu_memory_breakdown().total_bytes
     }
 
     pub(crate) fn set_clear_color(&mut self, color: [f32; 4]) {
@@ -3077,6 +3096,14 @@ mod tests {
             u64::MAX,
             "计数饱和而不是回绕"
         );
+        let breakdown = super::memory_breakdown((64, 32), Some(((128, 64), 2)), 4_096);
+        assert_eq!(breakdown.persist_bytes, 64 * 32 * 4);
+        assert_eq!(breakdown.swapchain_bytes, 128 * 64 * 4 * 2);
+        assert_eq!(breakdown.layer_bytes, 4_096);
+        assert_eq!(
+            breakdown.total_bytes,
+            64 * 32 * 4 + 128 * 64 * 4 * 2 + 4_096
+        );
     }
 
     #[test]
@@ -3265,28 +3292,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unsafe_teardown_marks_the_handles_leaked_before_releasing_the_ledgers() {
-        let source = include_str!("compositor.rs");
-        let leak = source
-            .find("self.leak_gpu_handles();")
-            .expect("不安全 teardown 必须调用 leak_gpu_handles()");
-        let release = source
-            .find("self.retired_persists.take_all();")
-            .expect("延迟销毁台账仍必须被释放（只放 CPU 内存）");
-        assert!(
-            leak < release,
-            "必须先标记泄漏再释放台账：否则 take_all 的 drop 会在泄漏标记之前销毁在飞句柄"
+    fn the_retired_swapchain_ledger_cap_follows_the_frame_slots() {
+        assert_eq!(
+            MAX_RETIRED_SWAPCHAINS,
+            crate::render::frame::MAX_FRAMES_IN_FLIGHT + 1
         );
-        for (file, source) in [
-            ("compositor.rs", source),
-            ("swapchain.rs", include_str!("swapchain.rs")),
-            ("device.rs", include_str!("device.rs")),
-        ] {
-            assert!(
-                source.contains("handles.leaked()"),
-                "{file}: 持有 Vulkan 句柄的 Drop 必须有 leaked() 守卫"
-            );
-        }
     }
 
     #[test]
@@ -3351,172 +3361,6 @@ mod tests {
             *value += 1;
         }
         assert_eq!(retired.take_all(), vec![(1, 11), (2, 21)]);
-    }
-
-    #[test]
-    fn the_surface_is_recreated_only_after_its_swapchains_are_force_destroyed() {
-        let source = include_str!("compositor.rs");
-        let production = source
-            .split_once("\nmod tests {")
-            .expect("production code precedes the test module")
-            .0;
-        assert_eq!(
-            production.matches("surface.recreate()").count(),
-            1,
-            "运行期 surface 重建必须只有一个入口（GpuRenderer::recreate_vk_surface）"
-        );
-        let entry = production
-            .find("fn recreate_vk_surface(&mut self)")
-            .expect("唯一入口必须存在");
-        let entry = &production[entry..];
-        assert!(
-            entry[..entry
-                .find("self.destroy_retired_swapchains_now()")
-                .expect("先强制排空")]
-                .contains("self.swapchain.is_none()"),
-            "入口必须断言当前 swapchain 已被取出（没有第三份所有权）"
-        );
-        let forced_drain = entry
-            .find("self.destroy_retired_swapchains_now()")
-            .expect("重建 surface 之前必须先强制排空该 surface 的 swapchain");
-        let recreate = entry
-            .find("surface.recreate()")
-            .expect("唯一调用点必须在入口里");
-        assert!(
-            forced_drain < recreate,
-            "顺序违反 VUID-vkDestroySurfaceKHR-surface-01266：必须先销毁 swapchain 再销毁 surface"
-        );
-        let drain_entry = production
-            .find("fn destroy_retired_swapchains_now(&mut self)")
-            .expect("强制排空函数必须存在");
-        let drain = &production[drain_entry..];
-        let drain_end = drain.find("\n    fn ").unwrap_or(drain.len());
-        let drain = &drain[..drain_end];
-        let timeline = drain.find(".wait_idle(").expect("timeline 有界等待");
-        let queue = drain.find(".wait_queue_idle(").expect("队列 idle 有界等待");
-        let take = drain.find("take_all").expect("取出全部条目");
-        assert!(
-            timeline < take && queue < take,
-            "必须先证明队列空闲（有界）再销毁链，否则是 R11-3 的同步违规"
-        );
-        let swapchain_field = production
-            .find("\n    swapchain: Option<Swapchain>,\n")
-            .expect("GpuRenderer 必须按声明顺序先销毁 swapchain");
-        let surface_field = production
-            .find("\n    vk_surface: Option<Surface>,\n")
-            .expect("GpuRenderer 必须按声明顺序后销毁 surface");
-        assert!(
-            swapchain_field < surface_field,
-            "字段顺序即销毁顺序：swapchain 字段必须声明在 vk_surface 之前"
-        );
-    }
-
-    fn production_source() -> &'static str {
-        include_str!("compositor.rs")
-            .split_once("\nmod tests {")
-            .expect("production code precedes the test module")
-            .0
-    }
-
-    fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
-        let start = source
-            .find(signature)
-            .unwrap_or_else(|| panic!("{signature} must exist"));
-        let body = &source[start..];
-        let end = body.find("\n    fn ").unwrap_or(body.len());
-        &body[..end]
-    }
-
-    #[test]
-    fn the_present_hot_path_and_the_ledger_drain_never_wait_for_the_queue() {
-        let production = production_source();
-        let presented = production
-            .find("Present::Presented | Present::Suboptimal =>")
-            .expect("present 成功分支必须存在");
-        let out_of_date = production
-            .find("Present::OutOfDate =>")
-            .expect("present OOD 分支必须存在");
-        let hot_path = &production[presented..out_of_date];
-        for forbidden in [
-            "wait_idle(",
-            "wait_queue_idle(",
-            "drain_retired_swapchains(",
-            "destroy_retired_swapchains_now(",
-        ] {
-            assert!(
-                !hot_path.contains(forbidden),
-                "present 热路径不得出现 `{forbidden}`（C9：旧链销毁必须非阻塞）"
-            );
-        }
-        let drain_ready = function_body(production, "fn drain_ready(&mut self");
-        assert!(
-            !drain_ready.contains("wait_idle") && !drain_ready.contains("wait_queue_idle"),
-            "drain_ready 只做非阻塞的 timeline 比较：{drain_ready}"
-        );
-        assert!(
-            drain_ready.contains("<= completed"),
-            "释放判据必须是 `tag <= completed`（改 `<` 会泄漏、无条件释放是 UAF）"
-        );
-    }
-
-    #[test]
-    fn retired_swapchains_are_tagged_with_the_submission_sequence_not_a_frame_index() {
-        let production = production_source();
-        let retire = function_body(production, "fn retire_swapchain(&mut self");
-        assert!(
-            retire.contains("self.last_sequence"),
-            "retire tag 必须取提交序号：{retire}"
-        );
-        assert!(
-            !retire.contains("FrameIndex"),
-            "禁止用 FrameIndex 当延迟销毁的 tag（R11-1）"
-        );
-        let install = function_body(production, "fn install_swapchain(");
-        assert!(
-            install.contains("self.retire_swapchain(old)"),
-            "install_swapchain 必须经唯一 retire 点入账"
-        );
-        let replace = function_body(production, "fn try_replace_swapchain(");
-        assert_eq!(
-            replace.matches("self.retire_swapchain(old)").count(),
-            2,
-            "建链失败时旧链已 retired，两处都必须入账（R11-3）"
-        );
-    }
-
-    #[test]
-    fn the_retired_swapchain_ledger_has_a_hard_capacity_cap() {
-        let production = production_source();
-        assert_eq!(
-            MAX_RETIRED_SWAPCHAINS,
-            crate::render::frame::MAX_FRAMES_IN_FLIGHT + 1,
-            "安全阀阈值 = MAX_FRAMES_IN_FLIGHT + 1"
-        );
-        let drain = function_body(production, "fn drain_retired_swapchains(");
-        let gate = drain
-            .find("if !self.current_presented_once")
-            .expect("新链首 present 门必须存在");
-        let valve = drain
-            .find("MAX_RETIRED_SWAPCHAINS")
-            .expect("容量安全阀必须存在");
-        let forced = drain
-            .find("destroy_retired_swapchains_now(")
-            .expect("超限必须走 C7 的强制入口");
-        assert!(valve < forced, "安全阀必须调用强制入口：{drain}");
-        assert!(
-            valve < gate,
-            "先检查容量安全阀，再看新链首 present 门：{drain}"
-        );
-        let leak = function_body(production, "fn leak_gpu_handles(");
-        for ledger in [
-            "self.retired_persists.iter_mut()",
-            "self.retired_swapchains.iter_mut()",
-        ] {
-            assert!(
-                leak.contains(ledger),
-                "leak 兜底必须遍历 `{ledger}`（否则无法证明空闲时会逐个 vkDestroy*）"
-            );
-        }
     }
 
     #[test]

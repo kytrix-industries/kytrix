@@ -660,7 +660,7 @@ impl ResyncGate {
     }
 }
 
-pub(crate) const MAX_FRAMES_IN_FLIGHT: usize = 3;
+pub(crate) const MAX_FRAMES_IN_FLIGHT: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FrameSlot {
@@ -917,7 +917,7 @@ mod tests {
     #[test]
     fn peek_matches_the_next_acquire() {
         let mut ring = InFlightRing::new();
-        for expected in [0, 1, 2, 0] {
+        for expected in [0, 1, 0, 1] {
             let peeked = ring.peek();
             assert_eq!(peeked.index, expected, "peek 不得推进轮转");
             let acquired = ring.acquire();
@@ -934,8 +934,8 @@ mod tests {
     fn slots_cycle_through_the_ring() {
         let mut ring = InFlightRing::new();
         let slots: Vec<usize> = (0..7).map(|_| ring.acquire().index).collect();
-        assert_eq!(slots, vec![0, 1, 2, 0, 1, 2, 0]);
-        assert_eq!(MAX_FRAMES_IN_FLIGHT, 3);
+        assert_eq!(slots, vec![0, 1, 0, 1, 0, 1, 0]);
+        assert_eq!(MAX_FRAMES_IN_FLIGHT, 2);
     }
 
     #[test]
@@ -959,8 +959,8 @@ mod tests {
         ring.advance(third);
 
         let fourth = ring.acquire();
-        assert_eq!(fourth.index, 0);
-        assert_eq!(fourth.wait_value, first.signal_value);
+        assert_eq!(fourth.index, 1);
+        assert_eq!(fourth.wait_value, second.signal_value);
         assert_eq!(fourth.signal_value, 4);
     }
 
@@ -1031,12 +1031,12 @@ mod tests {
             signal_value: 41,
         });
         let third = ring.acquire();
-        assert_eq!(third.index, 2);
-        assert_eq!(third.wait_value, 0);
+        assert_eq!(third.index, 0);
+        assert_eq!(third.wait_value, first.signal_value);
         ring.advance(third);
         let fourth = ring.acquire();
-        assert_eq!(fourth.index, 0);
-        assert_eq!(fourth.wait_value, first.signal_value);
+        assert_eq!(fourth.index, 1);
+        assert_eq!(fourth.wait_value, 41);
     }
 
     #[test]
@@ -1052,16 +1052,15 @@ mod tests {
             let frame = frame.take().expect("pending frame");
             assert_eq!(frame.index.get(), value, "被覆盖的序号必须被丢弃");
             let slot = ring.acquire();
-            let recent = &submitted[submitted.len().saturating_sub(2)..];
-            assert!(
-                !recent.contains(&slot.index),
-                "slot {} reused within three acquisitions (recent: {recent:?})",
-                slot.index
+            assert_ne!(
+                submitted.last().copied(),
+                Some(slot.index),
+                "同一个 in-flight slot 不得连续复用"
             );
             submitted.push(slot.index);
             ring.advance(slot);
         }
-        assert_eq!(submitted, vec![0, 1, 2, 0]);
+        assert_eq!(submitted, vec![0, 1, 0, 1]);
     }
 
     #[test]

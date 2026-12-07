@@ -288,23 +288,12 @@ fn a_page_change_rebuilds_the_glyph_page_buffer_from_zero() {
         "前置：字形页已建立"
     );
     let extent = app.text_runtime.glyph_atlas.page_extent();
-    app.text_runtime.glyph_pages[0] = vec![0xFF; (extent * extent) as usize];
 
     assert!(app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph));
     app.upload_atlas_pages();
 
     let next = app.text_runtime.glyph_atlas.page_extent();
     assert_eq!(next, extent, "强制重建保持同一页尺寸档");
-    assert_eq!(
-        app.text_runtime.glyph_pages[0].len(),
-        (next * next) as usize
-    );
-    assert!(
-        !app.text_runtime.glyph_pages[0]
-            .iter()
-            .all(|byte| *byte == 0xFF),
-        "旧页字节不得残留在新页缓冲里"
-    );
 }
 
 #[cfg(windows)]
@@ -380,14 +369,6 @@ fn a_late_renderer_receives_the_current_glyph_page() {
         app.window(window).expect("window").glyph_layer_received(0),
         "晚挂上的渲染器必须拿到当前字形页"
     );
-    assert!(
-        app.text_runtime
-            .glyph_pages
-            .iter()
-            .flatten()
-            .any(|byte| *byte != 0),
-        "晚挂上的渲染器必须拿到当前字形页，而不是空页"
-    );
 }
 
 #[test]
@@ -403,11 +384,19 @@ fn four_k_window_budget_uses_lazy_image_page() {
     });
     let _ = app.resources.insert(&png()).expect("image");
     let report = app.window_gpu_budget_report();
+    assert_eq!(
+        report.estimate_bytes,
+        u64::from(3840u32) * u64::from(2160u32) * 4 * 3,
+        "4K persist+2 buffer 准入估算必须按实际表面数"
+    );
     assert_eq!(report.image_atlas_bytes, 512 * 512 * 4);
     assert_eq!(
         report.shared_atlas_bytes,
         report.image_atlas_bytes + report.glyph_atlas_bytes + report.color_glyph_atlas_bytes
     );
+    assert_eq!(report.breakdown.atlas_bytes, report.image_atlas_bytes);
+    assert_eq!(report.breakdown.glyph_bytes, report.glyph_atlas_bytes);
+    assert!(report.breakdown.total_bytes >= report.breakdown.atlas_bytes);
     assert!(
         report.shared_atlas_bytes <= 2 * 1024 * 1024,
         "4K idle + 一张小图的图集预算应远小于 84MB：{}",
@@ -487,6 +476,9 @@ fn gpu_budget_report_accounts_actual_image_atlas_bytes() {
         report.shared_atlas_bytes,
         report.image_atlas_bytes + report.glyph_atlas_bytes + report.color_glyph_atlas_bytes
     );
+    assert_eq!(report.breakdown.atlas_bytes, report.image_atlas_bytes);
+    assert_eq!(report.breakdown.glyph_bytes, report.glyph_atlas_bytes);
+    assert!(report.breakdown.total_bytes >= report.breakdown.atlas_bytes);
     assert!(
         report.shared_atlas_bytes < 84 * 1_000_000,
         "小图不再预占 84MB"
@@ -1999,11 +1991,6 @@ fn full_page_version_uploads_cover_every_glyph_layer() {
     let extent = app.text_runtime.glyph_atlas.page_extent();
     let bytes = u64::from(extent) * u64::from(extent);
     assert!(pages > 0);
-    assert_eq!(
-        app.text_runtime.glyph_pages.len(),
-        usize::from(pages),
-        "每层必须有一份整页 CPU 副本"
-    );
     let before = app.window(window).expect("window").atlas_upload_bytes();
     assert!(app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph));
     app.upload_atlas_pages();
@@ -2018,20 +2005,107 @@ fn full_page_version_uploads_cover_every_glyph_layer() {
         "版本变化必须真实上传整页字节（不是零上传）"
     );
     assert!(
-        app.text_runtime
-            .glyph_pages
-            .iter()
-            .all(|page| page.len() as u64 == bytes),
-        "版本上传必须是整页字节（extent²），不得残留 legacy dirty 缓冲"
+        uploaded == bytes * u64::from(pages),
+        "整页上传字节 = 页尺寸 × 层数，且不得依赖额外 CPU 整页常驻"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_renderer_epoch_reset_reuploads_glyph_and_image_atlases() {
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (_rt, mut app, window) = setup();
+    app.window_mut(window)
+        .expect("window")
+        .enable_offscreen_renderer()
+        .expect("offscreen renderer");
+    mount_glyph_text(&mut app, window);
+    let root = app.window(window).expect("window").tree().root();
+    let image = app.resources.insert(&png()).expect("image");
+    let _image_node = NodeBuilder::image(image.id(), crate::node::image::ImageFit::Fill)
+        .layout_override(LogicalRect::new(px(0.0), px(48.0), px(16.0), px(16.0)))
+        .build(app.window_mut(window).expect("window").tree_mut(), root)
+        .expect("image node");
+    app.upload_atlas_pages();
+    let _ = app.frame(window).expect("frame").expect("headless frame");
+    assert!(app.window(window).expect("window").glyph_layer_received(0));
+    assert!(app.window(window).expect("window").image_page_received());
+    assert!(
+        app.window(window)
+            .expect("window")
+            .image_array_spec()
+            .is_some()
+    );
+    assert!(app.text_runtime.glyph_atlas.page_count() > 0);
+    let _ = app
+        .window_mut(window)
+        .expect("window")
+        .note_reset_epoch_for_test(1);
+    assert!(
+        app.window_mut(window)
+            .expect("window")
+            .note_reset_epoch_for_test(2),
+        "renderer rebuild epoch must force full republication"
+    );
+    assert!(!app.window(window).expect("window").glyph_layer_received(0));
+    assert!(
+        app.window(window)
+            .expect("window")
+            .image_array_spec()
+            .is_none()
+    );
+    let before = app.window(window).expect("window").atlas_upload_bytes();
+    app.upload_atlas_pages();
+    let uploaded = app
+        .window(window)
+        .expect("window")
+        .atlas_upload_bytes()
+        .saturating_sub(before);
+    assert!(uploaded > 0, "恢复后必须从权威页重传图集");
+    let _ = app.frame(window).expect("frame").expect("recovery frame");
+    assert!(app.window(window).expect("window").glyph_layer_received(0));
+    assert!(app.window(window).expect("window").image_page_received());
+    assert!(
+        app.window(window)
+            .expect("window")
+            .image_array_spec()
+            .is_some()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn glyph_pages_have_no_persistent_cpu_mirror() {
+    use crate::paint::atlas::AtlasKind;
+
+    let _guard = crate::render::windows::device::gpu_test_lock();
+    let (_rt, mut app, window) = setup();
+    app.window_mut(window)
+        .expect("window")
+        .enable_offscreen_renderer()
+        .expect("offscreen renderer");
+    mount_glyph_text(&mut app, window);
+    app.upload_atlas_pages();
+    let pages = app.text_runtime.glyph_atlas.page_count();
+    let extent = app.text_runtime.glyph_atlas.page_extent();
+    let bytes = u64::from(extent) * u64::from(extent);
+    assert!(pages > 0);
+    let before = app.window(window).expect("window").atlas_upload_bytes();
+    app.upload_atlas_pages();
     assert_eq!(
-        app.text_runtime
-            .glyph_pages
-            .iter()
-            .map(|page| page.len() as u64)
-            .sum::<u64>(),
+        app.window(window).expect("window").atlas_upload_bytes(),
+        before,
+        "未变化的页不得因 CPU 整页副本而重复上传"
+    );
+    assert!(app.text_runtime.glyph_atlas.force_rebuild(AtlasKind::Glyph));
+    app.upload_atlas_pages();
+    assert_eq!(
+        app.window(window)
+            .expect("window")
+            .atlas_upload_bytes()
+            .saturating_sub(before),
         bytes * u64::from(pages),
-        "整页上传字节 = 页尺寸 × 层数"
+        "页版本变化只上传页字节本身，不额外保留 CPU 镜像"
     );
 }
 

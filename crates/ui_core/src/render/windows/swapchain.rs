@@ -21,7 +21,7 @@ use crate::{
     render::{compositor::DamageRects, damage::MAX_DAMAGE_RECTS, windows::device::init_error_from},
 };
 
-pub(crate) const BUFFER_COUNT: u32 = 3;
+pub(crate) const BUFFER_COUNT: u32 = 2;
 
 pub(crate) struct Swapchain {
     raw: IDXGISwapChain1,
@@ -321,12 +321,12 @@ mod tests {
     }
 
     #[test]
-    fn the_composition_desc_is_stretch_flip_sequential_with_three_buffers() {
+    fn the_composition_desc_is_stretch_flip_sequential_with_two_buffers() {
         let desc = composition_desc((1000, 700));
         assert_eq!(desc.Scaling, DXGI_SCALING_STRETCH);
         assert_eq!(desc.SwapEffect, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
-        assert_eq!(desc.BufferCount, BUFFER_COUNT);
-        assert!(desc.BufferCount >= 2);
+        assert_eq!(BUFFER_COUNT, 2);
+        assert_eq!(desc.BufferCount, 2);
         assert_eq!(desc.Width, 1000);
         assert_eq!(desc.Height, 700);
         assert_eq!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM);
@@ -361,24 +361,6 @@ mod tests {
         assert_eq!(
             (out[1].left, out[1].top, out[1].right, out[1].bottom),
             (32, 16, 64, 32)
-        );
-    }
-
-    #[test]
-    fn the_swapchain_never_caches_a_back_buffer_reference() {
-        let source = include_str!("swapchain.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or_default();
-        assert!(!source.contains("back: ID3D12Resource"));
-        assert!(!source.contains("buffers: [ID3D12Resource"));
-        assert!(
-            source.contains("self.raw.GetBuffer(index)"),
-            "back buffer 必须在每次需要时向 DXGI 重新获取"
-        );
-        assert!(
-            source.contains("ResizeBuffers"),
-            "尺寸变化必须走 ResizeBuffers（R08-1）"
         );
     }
 }

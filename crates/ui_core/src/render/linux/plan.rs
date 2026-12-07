@@ -54,9 +54,7 @@ pub(crate) fn choose_extent(
 }
 
 pub(crate) fn choose_image_count(min_image_count: u32, max_image_count: u32) -> u32 {
-    let wanted = min_image_count
-        .saturating_add(1)
-        .max(MAX_FRAMES_IN_FLIGHT as u32);
+    let wanted = min_image_count.max(MAX_FRAMES_IN_FLIGHT as u32);
     match max_image_count {
         0 => wanted,
         max => wanted.clamp(min_image_count, max.max(min_image_count)),
@@ -415,16 +413,16 @@ mod tests {
 
     #[test]
     fn the_image_count_never_drops_below_the_minimum_or_the_frame_slots() {
-        assert_eq!(choose_image_count(2, 0), 3);
-        assert_eq!(choose_image_count(3, 0), 4);
+        assert_eq!(choose_image_count(2, 0), 2);
+        assert_eq!(choose_image_count(3, 0), 3);
         assert_eq!(
             choose_image_count(2, 2),
             2,
             "max=2 时必须夹回 2（3 会被驱动判 VUID）"
         );
         assert_eq!(choose_image_count(4, 3), 4, "max < min：仍必须满足 min");
-        assert_eq!(choose_image_count(0, 0), 3, "至少 MAX_FRAMES_IN_FLIGHT");
-        assert_eq!(choose_image_count(3, 8), 4);
+        assert_eq!(choose_image_count(0, 0), 2, "至少 MAX_FRAMES_IN_FLIGHT");
+        assert_eq!(choose_image_count(3, 8), 3);
         for (min, max) in [(0, 0), (1, 1), (2, 2), (2, 3), (4, 3), (5, 5), (1, 9)] {
             let count = choose_image_count(min, max);
             assert!(count >= min.max(1), "min={min} max={max} count={count}");

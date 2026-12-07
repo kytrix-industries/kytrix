@@ -20,8 +20,6 @@ pub(crate) struct TextRuntime {
     pub atlas_fanout: usize,
     pub atlas_epoch_seen: u32,
     pub color_atlas_epoch_seen: u32,
-    pub glyph_pages: Vec<Vec<u8>>,
-    pub color_glyph_pages: Vec<Vec<u8>>,
     pub text_dirty_scratch: Vec<crate::node::id::NodeId>,
     pub text_layout_scratch: Vec<crate::node::id::NodeId>,
     pub dpi_epochs: ahash::HashMap<WindowId, u32>,
@@ -45,8 +43,6 @@ impl TextRuntime {
             atlas_fanout: 0,
             atlas_epoch_seen: 0,
             color_atlas_epoch_seen: 0,
-            glyph_pages: Vec::new(),
-            color_glyph_pages: Vec::new(),
             text_dirty_scratch: Vec::new(),
             text_layout_scratch: Vec::new(),
             dpi_epochs: ahash::HashMap::default(),
@@ -111,14 +107,6 @@ fn atlas_page_extent(app: &App, kind: crate::paint::atlas::AtlasKind) -> u32 {
     }
 }
 
-fn reset_glyph_buffers(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
-    if kind == crate::paint::atlas::AtlasKind::ColorGlyph {
-        app.text_runtime.color_glyph_pages.clear();
-    } else {
-        app.text_runtime.glyph_pages.clear();
-    }
-}
-
 fn upload_glyph_atlas(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
     use crate::{
         paint::atlas::AtlasKind,
@@ -129,7 +117,6 @@ fn upload_glyph_atlas(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
     let has_records =
         kind != AtlasKind::ColorGlyph || app.text_runtime.glyph_atlas.has_color_records();
     if layers == 0 || !has_records {
-        reset_glyph_buffers(app, kind);
         for window in app.window_set.windows.values_mut() {
             window.clear_all_atlas_rects(kind);
             window.mark_atlas_page_stale(kind);
@@ -151,18 +138,7 @@ fn upload_glyph_atlas(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
         ..
     } = app;
     let windows = &mut window_set.windows;
-    let TextRuntime {
-        glyph_atlas,
-        glyph_pages,
-        color_glyph_pages,
-        ..
-    } = text_runtime;
-    let buffers = if kind == AtlasKind::ColorGlyph {
-        color_glyph_pages
-    } else {
-        glyph_pages
-    };
-    buffers.resize_with(usize::from(layers), Vec::new);
+    let TextRuntime { glyph_atlas, .. } = text_runtime;
     let content_epochs: Vec<u64> = (0..layers)
         .map(|layer| {
             glyph_atlas
@@ -170,12 +146,6 @@ fn upload_glyph_atlas(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
                 .map_or(0, |page| page.content_epoch)
         })
         .collect();
-    for buffer in buffers.iter_mut() {
-        if buffer.len() != len {
-            buffer.clear();
-            buffer.resize(len, 0);
-        }
-    }
 
     for window in windows.values_mut() {
         if !window.has_renderer() {
@@ -200,14 +170,13 @@ fn upload_glyph_atlas(app: &mut App, kind: crate::paint::atlas::AtlasKind) {
         }
         let mut enqueued = Vec::with_capacity(missing.len());
         for layer in &missing {
-            let buffer = &mut buffers[usize::from(*layer)];
-            buffer.fill(0);
+            let mut buffer = vec![0u8; len];
             if kind == AtlasKind::ColorGlyph {
-                glyph_atlas.write_color_page(*layer, buffer, extent);
+                glyph_atlas.write_color_page(*layer, &mut buffer, extent);
             } else {
-                glyph_atlas.write_page(*layer, buffer, extent);
+                glyph_atlas.write_page(*layer, &mut buffer, extent);
             }
-            if !window.queue_atlas_upload(kind, *layer, target, buffer, full_rects.clone()) {
+            if !window.queue_atlas_upload(kind, *layer, target, &buffer, full_rects.clone()) {
                 break;
             }
             #[cfg(test)]

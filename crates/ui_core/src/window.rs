@@ -1052,6 +1052,11 @@ impl Window {
         self.atlas_upload_bytes
     }
 
+    #[cfg(test)]
+    pub(crate) fn note_reset_epoch_for_test(&mut self, epoch: u64) -> bool {
+        frame::note_reset_epoch(self, epoch)
+    }
+
     pub(crate) fn set_image_drawable_layers(&mut self, layers: u32) {
         self.image_drawable_layers = layers;
     }
@@ -1092,6 +1097,9 @@ impl Window {
     }
     pub(crate) fn mark_atlas_page_stale(&mut self, kind: AtlasKind) {
         surface::mark_atlas_page_stale(self, kind)
+    }
+    pub(crate) fn reset_atlas_accounting(&mut self) {
+        surface::reset_atlas_accounting(self);
     }
     pub(crate) fn atlas_rects(&self, kind: AtlasKind, layer: u16) -> &crate::render::DirtyRects {
         surface::atlas_rects(self, kind, layer)
@@ -1221,6 +1229,13 @@ impl Window {
     #[must_use]
     pub(crate) fn renderer_ready(&self) -> bool {
         self.renderer.as_ref().is_none_or(Renderer::resources_ready)
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn renderer_gpu_memory_breakdown(
+        &self,
+    ) -> Option<crate::window::resources::GpuMemoryBreakdown> {
+        self.renderer.as_ref().map(Renderer::gpu_memory_breakdown)
     }
     pub(crate) fn wants_frame(&self) -> bool {
         if self.resource_error.is_some() {

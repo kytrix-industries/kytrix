@@ -397,7 +397,7 @@ pub(crate) fn enable_warp_offscreen_renderer(window: &mut Window) -> Result<(), 
     Ok(())
 }
 
-fn reset_atlas_accounting(window: &mut Window) {
+pub(crate) fn reset_atlas_accounting(window: &mut Window) {
     window.gpu_atlas = crate::render::atlas::WindowAtlasPages::default();
     window.image_drawable_layers = 0;
     window.glyph_atlas_rects = std::array::from_fn(|_| crate::render::DirtyRects::default());

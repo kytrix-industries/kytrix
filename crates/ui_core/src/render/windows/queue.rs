@@ -387,7 +387,7 @@ mod tests {
             let slot = stream.acquire_slot();
             assert_eq!(
                 slot.index,
-                (value as usize - 1) % 3,
+                (value as usize - 1) % 2,
                 "槽位按提交次数轮转，不从 FrameIndex 取模"
             );
             assert_eq!(

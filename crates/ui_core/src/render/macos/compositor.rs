@@ -62,16 +62,23 @@ fn surface_bytes(size: (u32, u32)) -> u64 {
 }
 
 #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-pub(crate) fn target_bytes(surface: (u32, u32), window_target: bool, layer_resident: u64) -> u64 {
+pub(crate) fn memory_breakdown(
+    surface: (u32, u32),
+    window_target: bool,
+    layer_resident: u64,
+) -> crate::window::resources::GpuMemoryBreakdown {
     let persist = crate::render::macos::core::persist_bytes(surface);
     let drawables = if window_target {
         surface_bytes(surface).saturating_mul(MAXIMUM_DRAWABLE_COUNT as u64)
     } else {
         0
     };
-    persist
-        .saturating_add(drawables)
-        .saturating_add(layer_resident)
+    crate::window::resources::GpuMemoryBreakdown::from_parts(0, persist, drawables, layer_resident)
+}
+
+#[cfg(test)]
+pub(crate) fn target_bytes(surface: (u32, u32), window_target: bool, layer_resident: u64) -> u64 {
+    memory_breakdown(surface, window_target, layer_resident).total_bytes
 }
 
 const FRAME_UNIFORM_DWORDS: usize = 8;
@@ -211,12 +218,17 @@ impl GpuRenderer {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn gpu_target_bytes(&self) -> u64 {
-        target_bytes(
+    pub(crate) fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        memory_breakdown(
             self.surface,
             self.window_target,
             self.layer_targets.resident_bytes(),
         )
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn gpu_target_bytes(&self) -> u64 {
+        self.gpu_memory_breakdown().total_bytes
     }
 
     pub(crate) fn is_fresh(&self) -> bool {
@@ -2008,6 +2020,7 @@ mod tests {
         render::{
             compositor::{DamageRects, FramePlan, MAX_DRAW_PASSES, Plan, clamped_copy_metrics},
             damage::MAX_DAMAGE_RECTS,
+            macos::swapchain::MAXIMUM_DRAWABLE_COUNT,
         },
     };
 
@@ -2120,7 +2133,9 @@ mod tests {
         );
         assert_eq!(
             super::target_bytes((64, 32), true, 4_096),
-            64 * 32 * 4 + 64 * 32 * 4 * 3 + 4_096,
+            64 * 32 * 4
+                + 64 * 32 * 4 * u64::try_from(MAXIMUM_DRAWABLE_COUNT).expect("drawable count")
+                + 4_096,
             "窗口目标必须计 persist + 最大 drawable 数 × 表面"
         );
         assert_eq!(
@@ -2133,6 +2148,13 @@ mod tests {
             u64::MAX,
             "计数饱和而不是回绕"
         );
+        let breakdown = super::memory_breakdown((64, 32), true, 4_096);
+        assert_eq!(breakdown.persist_bytes, 64 * 32 * 4);
+        assert_eq!(
+            breakdown.swapchain_bytes,
+            64 * 32 * 4 * u64::try_from(MAXIMUM_DRAWABLE_COUNT).expect("drawable count")
+        );
+        assert_eq!(breakdown.layer_bytes, 4_096);
     }
 
     #[test]

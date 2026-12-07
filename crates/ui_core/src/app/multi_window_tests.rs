@@ -807,7 +807,7 @@ fn frame_tick_keeps_pumping_a_running_animation_into_damage() {
 fn creating_a_window_over_the_gpu_budget_returns_a_typed_error() {
     let runtime = runtime();
     let mut app = App::new(runtime.handle().clone());
-    app.set_window_gpu_budget(400_000_000);
+    app.set_window_gpu_budget(250_000_000);
     let size = LogicalSize::new(px(3840.0), px(2160.0));
     let first = app
         .try_create_window(WindowOptions {
@@ -823,13 +823,13 @@ fn creating_a_window_over_the_gpu_budget_returns_a_typed_error() {
             size,
             ..WindowOptions::default()
         })
-        .expect_err("第二个 4K 窗口必须超出 400 MB 预算");
+        .expect_err("第二个 4K 窗口必须超出 250 MB 预算");
     assert!(matches!(
         error,
         EngineError::WindowBudgetExceeded {
             windows: 1,
             requested_bytes,
-            limit_bytes: 400_000_000,
+            limit_bytes: 250_000_000,
         } if requested_bytes > 0
     ));
     assert_eq!(app.windows().count(), 1, "预算拒绝不得注册第二个窗口");
@@ -841,7 +841,7 @@ fn creating_a_window_over_the_gpu_budget_returns_a_typed_error() {
 fn a_high_dpi_window_refreshes_its_estimate_before_the_next_admission() {
     let runtime = runtime();
     let mut app = App::new(runtime.handle().clone());
-    app.set_window_gpu_budget(900_000_000);
+    app.set_window_gpu_budget(550_000_000);
     let size = LogicalSize::new(px(3840.0), px(2160.0));
     let first = app
         .try_create_window(WindowOptions {
@@ -865,13 +865,13 @@ fn a_high_dpi_window_refreshes_its_estimate_before_the_next_admission() {
             size,
             ..WindowOptions::default()
         })
-        .expect_err("高 DPI 下的第二个 4K 窗口必须超出 900 MB 预算");
+        .expect_err("高 DPI 下的第二个 4K 窗口必须超出 550 MB 预算");
     assert!(matches!(
         error,
         EngineError::WindowBudgetExceeded {
             windows: 1,
             requested_bytes,
-            limit_bytes: 900_000_000,
+            limit_bytes: 550_000_000,
         } if requested_bytes > 0
     ));
     assert_eq!(app.windows().count(), 1);

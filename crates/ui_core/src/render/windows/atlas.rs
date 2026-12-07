@@ -1,5 +1,3 @@
-use std::sync::{Mutex, MutexGuard, PoisonError};
-
 use windows::Win32::Graphics::{
     Direct3D12::*,
     Dxgi::Common::{
@@ -57,27 +55,6 @@ pub(crate) struct SharedAtlas {
     glyph: SharedPage,
     image: SharedPage,
     color_glyph: SharedPage,
-    shadow: [Mutex<Option<ShadowAtlas>>; 3],
-}
-
-struct ShadowAtlas {
-    page: u32,
-    layers: Vec<Option<Vec<u8>>>,
-}
-
-pub(crate) struct ShadowAtlasSnapshot {
-    page: u32,
-    layers: Vec<Option<Vec<u8>>>,
-}
-
-impl ShadowAtlasSnapshot {
-    pub(crate) fn page(&self) -> u32 {
-        self.page
-    }
-
-    pub(crate) fn layers(&self) -> &[Option<Vec<u8>>] {
-        &self.layers
-    }
 }
 
 impl SharedAtlas {
@@ -90,7 +67,6 @@ impl SharedAtlas {
             glyph: SharedPage::new(device, AtlasKind::Glyph, placeholder)?,
             image: SharedPage::new(device, AtlasKind::Image, placeholder)?,
             color_glyph: SharedPage::new(device, AtlasKind::ColorGlyph, placeholder)?,
-            shadow: [Mutex::new(None), Mutex::new(None), Mutex::new(None)],
         })
     }
 
@@ -135,72 +111,6 @@ impl SharedAtlas {
         Ok(old.resource)
     }
 
-    fn update_shadow(
-        &self,
-        kind: AtlasKind,
-        layer: u16,
-        page: u32,
-        pixels: &[u8],
-        rects: &DirtyRects,
-    ) {
-        let texel = texel_bytes(kind) as usize;
-        let row_bytes = page as usize * texel;
-        if row_bytes == 0 || pixels.len() != rects.byte_count(page, texel_bytes(kind)) {
-            return;
-        }
-        let layers = self.layers(kind);
-        let layer_index = usize::from(layer);
-        let mut shadow = shadow_lock(&self.shadow[kind.index() as usize]);
-        if shadow
-            .as_ref()
-            .is_none_or(|shadow| shadow.page != page || shadow.layers.len() != layers as usize)
-        {
-            *shadow = Some(ShadowAtlas {
-                page,
-                layers: (0..layers).map(|_| None).collect(),
-            });
-        }
-        let Some(shadow) = shadow.as_mut() else {
-            return;
-        };
-        let Some(layer_pixels) = shadow.layers.get_mut(layer_index) else {
-            return;
-        };
-        if layer_pixels
-            .as_ref()
-            .is_none_or(|pixels| pixels.len() != row_bytes * page as usize)
-        {
-            *layer_pixels = Some(vec![0; row_bytes * page as usize]);
-        }
-        let Some(shadow_pixels) = layer_pixels.as_mut() else {
-            return;
-        };
-        for chunk in rects.chunks(page, texel_bytes(kind)) {
-            let width_bytes = chunk.width as usize * texel;
-            for row in 0..chunk.height as usize {
-                let source = chunk.offset + row * width_bytes;
-                let destination = (chunk.y as usize + row) * row_bytes + chunk.x as usize * texel;
-                if source + width_bytes <= pixels.len()
-                    && destination + width_bytes <= shadow_pixels.len()
-                {
-                    shadow_pixels[destination..destination + width_bytes]
-                        .copy_from_slice(&pixels[source..source + width_bytes]);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn shadow_snapshot(&self) -> [Option<ShadowAtlasSnapshot>; 3] {
-        std::array::from_fn(|index| {
-            shadow_lock(&self.shadow[index])
-                .as_ref()
-                .map(|shadow| ShadowAtlasSnapshot {
-                    page: shadow.page,
-                    layers: shadow.layers.clone(),
-                })
-        })
-    }
-
     fn page_ref(&self, kind: AtlasKind) -> &SharedPage {
         match kind {
             AtlasKind::Glyph => &self.glyph,
@@ -216,10 +126,6 @@ impl SharedAtlas {
             AtlasKind::ColorGlyph => &mut self.color_glyph,
         }
     }
-}
-
-fn shadow_lock(shadow: &Mutex<Option<ShadowAtlas>>) -> MutexGuard<'_, Option<ShadowAtlas>> {
-    shadow.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 struct StagingSlot {
@@ -655,15 +561,6 @@ impl AtlasUploads {
                     .all(|pending| u32::from(pending.layer) < atlas.layers(kind)),
                 "pending layers must be inside the shared texture array"
             );
-            for pending in &pendings {
-                atlas.update_shadow(
-                    kind,
-                    pending.layer,
-                    pending.spec.page,
-                    &pending.pixels,
-                    &pending.rects,
-                );
-            }
             let Some(staging) = self.staging[index].as_mut() else {
                 return Err(EngineError::AppInit {
                     detail: smol_str::format_smolstr!(
@@ -718,47 +615,6 @@ fn align_up(value: u32, alignment: u32) -> u32 {
 pub(crate) fn row_pitch_for(kind: AtlasKind, page: u32) -> u32 {
     align_up(page * texel_bytes(kind), PITCH_ALIGNMENT)
 }
-
-pub(crate) fn copy_page(
-    list: &ID3D12GraphicsCommandList,
-    texture: &ID3D12Resource,
-    staging: &ID3D12Resource,
-    kind: AtlasKind,
-    page: u32,
-    layer: u16,
-    row_pitch: u32,
-) {
-    let placed = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-        Offset: 0,
-        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-            Format: texture_format(kind),
-            Width: page,
-            Height: page,
-            Depth: 1,
-            RowPitch: row_pitch,
-        },
-    };
-    let mut destination = D3D12_TEXTURE_COPY_LOCATION {
-        pResource: core::mem::ManuallyDrop::new(Some(texture.clone())),
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: u32::from(layer),
-        },
-    };
-    let mut source = D3D12_TEXTURE_COPY_LOCATION {
-        pResource: core::mem::ManuallyDrop::new(Some(staging.clone())),
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: placed,
-        },
-    };
-    unsafe { list.CopyTextureRegion(&destination, 0, 0, 0, &source, None) };
-    unsafe {
-        core::mem::ManuallyDrop::drop(&mut destination.pResource);
-        core::mem::ManuallyDrop::drop(&mut source.pResource);
-    }
-}
-
 fn resident_bytes(row_pitch: u32) -> u32 {
     (u64::from(row_pitch) * u64::from(STAGING_ROWS)).min(MAX_RESIDENT_STAGING_BYTES) as u32
 }
@@ -1496,128 +1352,6 @@ mod tests {
         assert!(
             harness.stream.pending_retire() >= MAX_FRAMES_IN_FLIGHT,
             "retire 队列必须持有这些句柄直到该帧 fence 完成"
-        );
-    }
-
-    #[test]
-    fn the_atlas_shadow_mirrors_full_and_incremental_uploads() {
-        let _guard = crate::render::windows::device::gpu_test_lock();
-        let mut harness = Harness::new();
-        let row_bytes = TEST_PAGE as usize;
-
-        let mut page = vec![0u8; row_bytes * TEST_PAGE as usize];
-        page[5 * row_bytes + 3] = 0xAB;
-        harness.upload(
-            AtlasKind::Glyph,
-            0,
-            spec(TEST_PAGE, 1),
-            page.clone(),
-            full_rects(),
-        );
-        let snapshot = harness.atlas.shadow_snapshot();
-        let shadow = snapshot[0]
-            .as_ref()
-            .expect("glyph shadow after full upload");
-        assert_eq!(shadow.page, TEST_PAGE);
-        assert_eq!(
-            shadow.layers[0].as_deref(),
-            Some(page.as_slice()),
-            "影子页必须与整页字节 1:1"
-        );
-
-        let dirty_row = vec![0x77u8; row_bytes];
-        harness.upload(
-            AtlasKind::Glyph,
-            0,
-            spec(TEST_PAGE, 1),
-            dirty_row,
-            rows(5, 6),
-        );
-        let snapshot = harness.atlas.shadow_snapshot();
-        let bytes = snapshot[0].as_ref().expect("glyph shadow").layers[0]
-            .as_ref()
-            .expect("glyph layer shadow");
-        assert_eq!(bytes[5 * row_bytes + 3], 0x77, "脏行被覆盖");
-        assert_eq!(bytes[4 * row_bytes], 0, "脏行之外保持不变");
-
-        let aoi = rect(3, 7, 7, 9);
-        assert_eq!(aoi.byte_count(TEST_PAGE, 1), 8);
-        harness.upload(
-            AtlasKind::Glyph,
-            0,
-            spec(TEST_PAGE, 1),
-            vec![0x99u8; 8],
-            aoi,
-        );
-        let snapshot = harness.atlas.shadow_snapshot();
-        let bytes = snapshot[0].as_ref().expect("glyph shadow").layers[0]
-            .as_ref()
-            .expect("glyph layer shadow");
-        assert_eq!(bytes[7 * row_bytes + 3], 0x99, "AOI 左上角");
-        assert_eq!(bytes[8 * row_bytes + 6], 0x99, "AOI 右下角");
-        assert_eq!(bytes[7 * row_bytes + 2], 0, "AOI 左侧一列保持原样");
-        assert_eq!(bytes[7 * row_bytes + 7], 0, "AOI 右侧一列保持原样");
-        assert_eq!(bytes[6 * row_bytes + 3], 0, "AOI 上一行保持原样");
-        assert_eq!(bytes[9 * row_bytes + 3], 0, "AOI 下一行保持原样");
-
-        harness.upload(
-            AtlasKind::Glyph,
-            0,
-            spec(128, 1),
-            vec![0x11u8; 128 * 128],
-            full_rects(),
-        );
-        let snapshot = harness.atlas.shadow_snapshot();
-        let shadow = snapshot[0]
-            .as_ref()
-            .expect("glyph shadow after page change");
-        assert_eq!(shadow.page, 128);
-        let bytes = shadow.layers[0].as_ref().expect("glyph layer shadow");
-        assert_eq!(bytes.len(), 128 * 128);
-        assert!(bytes.iter().all(|byte| *byte == 0x11));
-    }
-
-    #[test]
-    fn the_image_atlas_shadow_is_tracked_per_layer() {
-        let _guard = crate::render::windows::device::gpu_test_lock();
-        let mut harness = Harness::new();
-        let _grown = harness
-            .atlas
-            .recreate(harness.shared.raw(), AtlasKind::Image, spec(TEST_PAGE, 3))
-            .expect("grow image array to 3 layers");
-        harness.queue(
-            AtlasKind::Image,
-            0,
-            spec(TEST_PAGE, 3),
-            vec![0x11u8; (TEST_PAGE * TEST_PAGE * 4) as usize],
-            full_rects(),
-        );
-        harness.queue(
-            AtlasKind::Image,
-            2,
-            spec(TEST_PAGE, 3),
-            vec![0x22u8; (TEST_PAGE * TEST_PAGE * 4) as usize],
-            full_rects(),
-        );
-        harness.flush();
-        let snapshot = harness.atlas.shadow_snapshot();
-        let shadow = snapshot[1].as_ref().expect("image shadow");
-        assert_eq!(shadow.page, TEST_PAGE);
-        assert_eq!(
-            shadow.layers.len(),
-            3,
-            "影子层数 = 数组当前层数（请求 3 层）"
-        );
-        assert!(
-            shadow.layers[0]
-                .as_ref()
-                .is_some_and(|bytes| bytes.iter().all(|byte| *byte == 0x11))
-        );
-        assert!(shadow.layers[1].is_none(), "未上传的层没有影子");
-        assert!(
-            shadow.layers[2]
-                .as_ref()
-                .is_some_and(|bytes| bytes.iter().all(|byte| *byte == 0x22))
         );
     }
 

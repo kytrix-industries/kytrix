@@ -233,9 +233,13 @@ pub struct Scene {
 
 impl Scene {
     pub fn open(app: &mut App) -> Self {
+        Self::open_sized(app, window_size())
+    }
+
+    pub fn open_sized(app: &mut App, size: ui_core::math::LogicalSize) -> Self {
         let window = app.create_window(WindowOptions {
             title: TITLE.into(),
-            size: window_size(),
+            size,
             background: color(BG_RGBA),
             ..WindowOptions::default()
         });

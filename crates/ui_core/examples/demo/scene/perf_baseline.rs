@@ -13,7 +13,7 @@ use serde::Serialize;
 use ui_core::{
     app::{App, AppHandle, Application},
     interaction::ScrollHandle,
-    math::{LogicalPoint, px},
+    math::{LogicalPoint, LogicalSize, px},
     node::signal::Signal,
     window::WindowId,
 };
@@ -201,6 +201,7 @@ pub(crate) struct Options {
     duration_s: f64,
     refresh_hz: u32,
     text_load: TextLoad,
+    window_size: Option<LogicalSize>,
     out: PathBuf,
 }
 
@@ -224,7 +225,7 @@ pub(crate) fn options_from_args() -> Option<Options> {
         Err(message) => {
             eprintln!("demo --perf-baseline: {message}");
             eprintln!(
-                "用法：--perf-baseline --scenario <static|text|animation|scroll|idle|startup|all> [--text-load <cjk|digits|edit10k|scroll>] --warmup-s <秒> --duration-s <秒> --refresh-hz <Hz> --out <路径>"
+                "用法：--perf-baseline --scenario <static|text|animation|scroll|idle|startup|all> [--text-load <cjk|digits|edit10k|scroll>] [--window-size <WxH>] --warmup-s <秒> --duration-s <秒> --refresh-hz <Hz> --out <路径>"
             );
             std::process::exit(2);
         }
@@ -240,6 +241,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
     let mut duration_s = DEFAULT_DURATION_S;
     let mut refresh_hz = DEFAULT_REFRESH_HZ;
     let mut text_load = TextLoad::Cjk;
+    let mut window_size = None;
     let mut out: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
@@ -268,6 +270,10 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
                 text_load = TextLoad::parse(value_of(args, index, argument)?)?;
                 index += 2;
             }
+            "--window-size" => {
+                window_size = Some(parse_window_size(value_of(args, index, argument)?)?);
+                index += 2;
+            }
             "--out" => {
                 out = Some(PathBuf::from(value_of(args, index, argument)?));
                 index += 2;
@@ -293,6 +299,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
         duration_s,
         refresh_hz,
         text_load,
+        window_size,
         out,
     }))
 }
@@ -307,6 +314,22 @@ fn parse_seconds(value: &str, flag: &str) -> Result<f64, String> {
     value
         .parse::<f64>()
         .map_err(|_| format!("{flag} 不是合法的秒数：{value}"))
+}
+
+fn parse_window_size(value: &str) -> Result<LogicalSize, String> {
+    let (width, height) = value
+        .split_once('x')
+        .ok_or_else(|| format!("--window-size 不是合法的 WxH：{value}"))?;
+    let width = width
+        .parse::<f32>()
+        .map_err(|_| format!("--window-size 宽度不是合法数字：{width}"))?;
+    let height = height
+        .parse::<f32>()
+        .map_err(|_| format!("--window-size 高度不是合法数字：{height}"))?;
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Err(format!("--window-size 必须是正数：{value}"));
+    }
+    Ok(LogicalSize::new(px(width), px(height)))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -885,6 +908,7 @@ enum Phase {
 }
 
 struct RunState {
+    window_size: LogicalSize,
     options: Options,
     window: WindowId,
     active: Signal<u8>,
@@ -927,6 +951,7 @@ struct RunState {
 impl RunState {
     fn new(
         options: Options,
+        window_size: LogicalSize,
         window: WindowId,
         active: Signal<u8>,
         ime: Signal<ImeField>,
@@ -938,6 +963,7 @@ impl RunState {
         let text_load = options.text_load;
         let now = Instant::now();
         Self {
+            window_size,
             options,
             window,
             active,
@@ -1285,7 +1311,7 @@ impl RunState {
     }
 
     fn report(&self) -> BaselineReport {
-        let size = window_size();
+        let size = self.window_size;
         let measured_refresh_hz = self.measured_refresh_hz;
         BaselineReport {
             schema_version: SCHEMA_VERSION,
@@ -1539,10 +1565,12 @@ pub(crate) fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let out = options.out.clone();
     let refresh_period = options.refresh_period();
-    let scene = Scene::open(&mut app);
+    let window_size = options.window_size.unwrap_or_else(window_size);
+    let scene = Scene::open_sized(&mut app, window_size);
     scene.wire(&mut app);
     let state = Rc::new(RefCell::new(RunState::new(
         options,
+        window_size,
         scene.window,
         scene.active,
         scene.ime,
@@ -1973,6 +2001,39 @@ mod tests {
         assert!(!ScenarioSelection::Static.measures_startup());
     }
 
+    #[test]
+    fn window_size_argument_drives_the_demo_surface_and_report() {
+        let options = parse_args(&args(&[
+            "--perf-baseline",
+            "--scenario",
+            "idle",
+            "--window-size",
+            "3840x2160",
+            "--warmup-s",
+            "0",
+            "--duration-s",
+            "0.001",
+            "--refresh-hz",
+            "60",
+            "--out",
+            "unused.json",
+        ]))
+        .expect("parse")
+        .expect("baseline");
+        let size = options.window_size.expect("window size override");
+        assert_eq!((size.width.value(), size.height.value()), (3840.0, 2160.0));
+        assert!(
+            parse_args(&args(&[
+                "--perf-baseline",
+                "--window-size",
+                "0x100",
+                "--out",
+                "unused.json",
+            ]))
+            .is_err()
+        );
+    }
+
     fn options_for(scenario: ScenarioSelection) -> Options {
         Options {
             scenario,
@@ -1980,6 +2041,7 @@ mod tests {
             duration_s: 0.001,
             refresh_hz: 60,
             text_load: TextLoad::Cjk,
+            window_size: None,
             out: PathBuf::from("unused.json"),
         }
     }
@@ -1993,6 +2055,7 @@ mod tests {
         let scene = Scene::open(&mut app);
         let run = RunState::new(
             options_for(scenario),
+            window_size(),
             scene.window,
             scene.active,
             scene.ime,
@@ -2015,6 +2078,7 @@ mod tests {
         scene.wire(test.app_mut());
         let state = Rc::new(RefCell::new(RunState::new(
             options_for(scenario),
+            window_size(),
             window,
             scene.active,
             scene.ime,

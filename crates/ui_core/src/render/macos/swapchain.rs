@@ -13,7 +13,7 @@ use crate::{
     },
 };
 
-pub(crate) const MAXIMUM_DRAWABLE_COUNT: usize = 3;
+pub(crate) const MAXIMUM_DRAWABLE_COUNT: usize = 2;
 
 use objc2_quartz_core::kCAGravityBottomLeft as LIVE_RESIZE_GRAVITY;
 
@@ -120,7 +120,12 @@ pub(crate) fn set_layer_size(layer: &Retained<CAMetalLayer>, size: (u32, u32), s
 
 #[cfg(test)]
 mod tests {
-    use super::LIVE_RESIZE_GRAVITY;
+    use super::{LIVE_RESIZE_GRAVITY, MAXIMUM_DRAWABLE_COUNT};
+
+    #[test]
+    fn the_layer_uses_two_drawables_with_persist() {
+        assert_eq!(MAXIMUM_DRAWABLE_COUNT, 2);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

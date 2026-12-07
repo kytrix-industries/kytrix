@@ -277,22 +277,32 @@ impl GpuRenderer {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
-    pub(crate) fn gpu_target_bytes(&self) -> u64 {
-        let surface_bytes = u64::from(self.surface.0) * u64::from(self.surface.1) * 4;
-        let mut total = surface_bytes;
+    pub(crate) fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        let persist_bytes = u64::from(self.surface.0) * u64::from(self.surface.1) * 4;
+        let mut swapchain_bytes = 0u64;
         for chain in [self.swapchain.as_ref(), self.background_swapchain.as_ref()]
             .into_iter()
             .flatten()
         {
             let (width, height) = chain.buffer();
-            total = total.saturating_add(
+            swapchain_bytes = swapchain_bytes.saturating_add(
                 u64::from(width)
                     * u64::from(height)
                     * 4
                     * u64::from(crate::render::windows::swapchain::BUFFER_COUNT),
             );
         }
-        total.saturating_add(self.layer_targets.resident_bytes())
+        crate::window::resources::GpuMemoryBreakdown::from_parts(
+            0,
+            persist_bytes,
+            swapchain_bytes,
+            self.layer_targets.resident_bytes(),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn gpu_target_bytes(&self) -> u64 {
+        self.gpu_memory_breakdown().total_bytes
     }
 
     #[cfg(test)]

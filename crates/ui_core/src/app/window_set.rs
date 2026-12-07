@@ -299,6 +299,21 @@ pub(crate) fn window_gpu_budget_report(app: &App) -> WindowGpuBudgetReport {
     );
     #[cfg(not(any(test, feature = "test-support", feature = "perf-probe")))]
     let measured_bytes = None;
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    let mut breakdown = app
+        .window_set
+        .windows
+        .values()
+        .filter_map(Window::renderer_gpu_memory_breakdown)
+        .fold(
+            crate::window::resources::GpuMemoryBreakdown::default(),
+            |mut total, breakdown| {
+                total.add(breakdown);
+                total
+            },
+        );
+    #[cfg(not(any(test, feature = "test-support", feature = "perf-probe")))]
+    let mut breakdown = crate::window::resources::GpuMemoryBreakdown::default();
     let glyph = &app.text_runtime.glyph_atlas;
     let glyph_atlas_bytes = u64::from(glyph.page_extent())
         * u64::from(glyph.page_extent())
@@ -308,10 +323,14 @@ pub(crate) fn window_gpu_budget_report(app: &App) -> WindowGpuBudgetReport {
         * 4
         * u64::from(glyph.color_page_count());
     let image_atlas_bytes = app.resources.atlas_bytes();
+    breakdown.atlas_bytes = image_atlas_bytes;
+    breakdown.glyph_bytes = glyph_atlas_bytes.saturating_add(color_glyph_atlas_bytes);
+    breakdown.refresh_total();
     WindowGpuBudgetReport {
         windows,
         estimate_bytes,
         measured_bytes,
+        breakdown,
         shared_atlas_bytes: image_atlas_bytes + glyph_atlas_bytes + color_glyph_atlas_bytes,
         image_atlas_bytes,
         glyph_atlas_bytes,

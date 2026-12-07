@@ -113,6 +113,14 @@ impl Renderer {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => gpu.gpu_memory_breakdown(),
+            RenderTarget::Window(window) => window.gpu_memory_breakdown(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn gpu_target_bytes(&self) -> u64 {
         match &self.target {
             RenderTarget::Offscreen(gpu) => gpu.gpu_target_bytes(),
@@ -466,6 +474,8 @@ impl WindowRenderer {
             ready: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            memory_breakdown: Mutex::new(crate::window::resources::GpuMemoryBreakdown::default()),
             #[cfg(any(test, feature = "test-support"))]
             layer_pool: Mutex::new(None),
             #[cfg(test)]
@@ -525,6 +535,11 @@ impl WindowRenderer {
 
     fn wake(&self) {
         self.shared.wake();
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        self.shared.memory_breakdown()
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
@@ -687,6 +702,8 @@ struct Shared {
     ready: AtomicBool,
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     target_bytes: AtomicU64,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    memory_breakdown: Mutex<crate::window::resources::GpuMemoryBreakdown>,
     #[cfg(any(test, feature = "test-support"))]
     layer_pool: Mutex<Option<PoolMemoryReport>>,
     #[cfg(test)]
@@ -1015,6 +1032,21 @@ impl Shared {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn note_memory_breakdown(&self, breakdown: crate::window::resources::GpuMemoryBreakdown) {
+        if let Ok(mut slot) = self.memory_breakdown.lock() {
+            *slot = breakdown;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        self.memory_breakdown.lock().map_or_else(
+            |_| crate::window::resources::GpuMemoryBreakdown::default(),
+            |value| *value,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn target_bytes(&self) -> u64 {
         self.target_bytes.load(Ordering::Acquire)
     }
@@ -1327,6 +1359,8 @@ fn gpu_loop(renderer: GpuRenderer, shared: Arc<Shared>) {
     enter_gpu_thread();
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     shared.note_target_bytes(renderer.gpu_target_bytes());
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    shared.note_memory_breakdown(renderer.gpu_memory_breakdown());
     #[cfg(any(test, feature = "test-support"))]
     shared.note_layer_pool_report(renderer.layer_pool_report());
     let guard = PanicGuard::new(Arc::clone(&shared));
@@ -1472,6 +1506,8 @@ fn run_gpu_loop(
         drain_completed(renderer, shared, submitted, &mut statistics);
         #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
         shared.note_target_bytes(renderer.gpu_target_bytes());
+        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        shared.note_memory_breakdown(renderer.gpu_memory_breakdown());
         #[cfg(any(test, feature = "test-support"))]
         shared.note_layer_pool_report(renderer.layer_pool_report());
         resolve_frame_flips(renderer, &mut statistics, &mut awaiting_flips, shared);
@@ -2078,6 +2114,8 @@ mod tests {
             ready: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            memory_breakdown: Mutex::new(crate::window::resources::GpuMemoryBreakdown::default()),
             #[cfg(any(test, feature = "test-support"))]
             layer_pool: Mutex::new(None),
             #[cfg(test)]

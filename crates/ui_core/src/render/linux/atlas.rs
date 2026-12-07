@@ -504,7 +504,7 @@ impl StagingSet {
     const fn new(kind: AtlasKind) -> Self {
         Self {
             kind,
-            slots: [None, None, None],
+            slots: [None, None],
         }
     }
 

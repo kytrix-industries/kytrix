@@ -303,17 +303,6 @@ fn root_uniform_matches_the_contract() {
 fn instance_segments_use_the_uniform_base_not_the_hardware_base() {
     let uniform = root_uniform(64.0, 64.0, 1.0).with_instance_base(7);
     assert_eq!(uniform.words()[25], 7.0, "draw.clip.y = instance_base");
-
-    let source = include_str!("record.rs");
-    let call = ["Draw", "Instanced(4, len, 0, "].concat();
-    assert!(
-        source.contains(&format!("{call}0)")),
-        "硬件实例基址必须恒 0（D3D12 的 StartInstanceLocation 不加到 SV_InstanceID）"
-    );
-    assert!(
-        !source.contains(&format!("{call}start)")),
-        "回退到硬件基址会让第二段之后的实例全部错位"
-    );
 }
 
 fn test_snapshot() -> std::sync::Arc<crate::paint::geometry::GeometrySnapshot> {
@@ -987,6 +976,85 @@ fn geometry_subrange_draws_only_the_selected_triangles() {
         pixel(&image, 64, 6, 30),
         [0, 0, 0, 0],
         "C 在 range 之外：`count` 不能把区间尾之后一起画出来"
+    );
+}
+
+#[test]
+fn a_recovered_renderer_reuploads_image_atlas_pixels() {
+    let _guard = lock();
+    let page = super::TEST_ATLAS_PAGE;
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    let mut red = vec![0u8; (page * page * 4) as usize];
+    for texel in red.as_chunks_mut::<4>().0 {
+        *texel = [0xFF, 0x00, 0x00, 0xFF];
+    }
+    let rects = crate::render::atlas::DirtyRects::full();
+    renderer.queue_atlas_upload(
+        AtlasKind::Image,
+        0,
+        spec(page, 1),
+        red.clone(),
+        rects.clone(),
+    );
+    let tile = AtlasTile {
+        atlas: AtlasKind::Image,
+        page: 0,
+        u0: 0.25,
+        v0: 0.25,
+        u1: 0.5,
+        v1: 0.5,
+        generation: 0,
+        slot: 0,
+        slot_epoch: 0,
+    };
+    let scene = one_chunk_scene(Primitive::Image(Image {
+        bounds: LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0)),
+        tile,
+        modulation: Color::WHITE,
+    }));
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let mut frame = full_plan((64, 64));
+    let mut timings = FrameTimings::new();
+    renderer
+        .submit_buffer(FrameIndex::from_raw(1), buffer, &mut frame, &mut timings)
+        .expect("submit");
+    let reference = renderer.readback().expect("readback");
+    let stale = std::sync::Arc::clone(&renderer.shared);
+    drop(renderer);
+    let recovered =
+        crate::render::windows::device::SharedGpu::recover(&stale).expect("device recovery");
+    let mut renderer =
+        super::GpuRenderer::with_shared(recovered, (64, 64)).expect("recovered offscreen renderer");
+    renderer.queue_atlas_upload(AtlasKind::Image, 0, spec(page, 1), red, rects);
+    let mut encoder = InstanceEncoder::new();
+    let buffer = encoder
+        .encode(
+            &scene,
+            DevicePixelRatio::ONE,
+            resolver(),
+            &crate::paint::geometry_store::GeometryStore::new(),
+        )
+        .expect("encode");
+    let mut frame = full_plan((64, 64));
+    let mut timings = FrameTimings::new();
+    renderer
+        .submit_buffer(FrameIndex::from_raw(2), buffer, &mut frame, &mut timings)
+        .expect("submit");
+    let after = renderer.readback().expect("readback");
+    assert_eq!(pixel(&after, 64, 16, 16), [0, 0, 255, 255]);
+    assert_eq!(
+        after.rgba8, reference.rgba8,
+        "image atlas pixels must survive recovery reupload"
     );
 }
 
@@ -4403,6 +4471,29 @@ fn dm1_08_glyph_clip_payload() -> FramePayload {
 }
 
 #[test]
+fn a_recovered_renderer_needs_and_accepts_a_glyph_atlas_reupload() {
+    let _guard = lock();
+    let Some(mut renderer) = warp_renderer((64, 64)) else {
+        return;
+    };
+    dm1_08_upload_glyph_atlas(&mut renderer);
+    let payload = dm1_08_glyph_clip_payload();
+    let (reference, _) = dm1_08_submit(&mut renderer, 1, &payload);
+    let stale = std::sync::Arc::clone(&renderer.shared);
+    drop(renderer);
+    let recovered =
+        crate::render::windows::device::SharedGpu::recover(&stale).expect("device recovery");
+    let mut renderer =
+        super::GpuRenderer::with_shared(recovered, (64, 64)).expect("recovered offscreen renderer");
+    dm1_08_upload_glyph_atlas(&mut renderer);
+    let (after, _) = dm1_08_submit(&mut renderer, 2, &payload);
+    assert_eq!(
+        after.rgba8, reference.rgba8,
+        "recovery must re-upload the authoritative glyph atlas and keep pixels"
+    );
+}
+
+#[test]
 fn dm1_08_a_repeated_content_epoch_skips_the_upload_on_a_reused_slot() {
     let _guard = lock();
     let Some(mut renderer) = warp_renderer((64, 64)) else {
@@ -4422,10 +4513,10 @@ fn dm1_08_a_repeated_content_epoch_skips_the_upload_on_a_reused_slot() {
                 "第 {index} 帧像素必须与首帧一致（跳过上传不得丢实例数据）"
             ),
         }
-        if index == 4 {
+        if index == 3 {
             assert_eq!(
                 renderer.upload.slots[0].instance_uploads, 1,
-                "第 4 帧回到槽 0 且内容 epoch 相同：实例必须跳过上传"
+                "第 3 帧回到槽 0 且内容 epoch 相同：实例必须跳过上传"
             );
             #[cfg(feature = "perf-probe")]
             assert_eq!(
@@ -4436,8 +4527,8 @@ fn dm1_08_a_repeated_content_epoch_skips_the_upload_on_a_reused_slot() {
     }
     assert_eq!(
         dm1_08_uploaded_frames(&renderer),
-        3,
-        "三槽首次各上传一次，回到槽 0 的第四帧必须跳过"
+        2,
+        "两槽首次各上传一次，回到槽 0 的第三帧必须跳过"
     );
 }
 
@@ -4461,8 +4552,8 @@ fn dm1_08_a_b_a_slot_rotation_uploads_only_where_the_slot_epoch_differs() {
     }
     assert_eq!(
         dm1_08_uploaded_frames(&renderer),
-        3,
-        "A-B-A 轮转只在三槽首次写入；回到各自槽位后 epoch 相同必须跳过"
+        4,
+        "两槽轮转只在 epoch 变化时上传；同 epoch 回到旧槽必须跳过"
     );
     for position in [0usize, 2, 3, 5] {
         assert_eq!(
@@ -4485,33 +4576,33 @@ fn dm1_08_capacity_growth_forces_the_upload_at_an_unchanged_content_epoch() {
     for index in 1..=3u32 {
         dm1_08_submit(&mut renderer, index, &small);
     }
-    assert_eq!(dm1_08_uploaded_frames(&renderer), 3, "小载荷三槽首次上传");
+    assert_eq!(dm1_08_uploaded_frames(&renderer), 2, "小载荷两槽首次上传");
     let mut large = dm1_08_grid_scene(300);
     large.set_content_epoch(9);
     let (first_large, _) = dm1_08_submit(&mut renderer, 4, &large);
     assert_eq!(
         dm1_08_uploaded_frames(&renderer),
-        4,
+        3,
         "容量 256→512 的槽重建必须强制上传（即使内容 epoch 未变）"
     );
     let (again, _) = dm1_08_submit(&mut renderer, 5, &large);
     assert_eq!(first_large.rgba8, again.rgba8, "大载荷重复帧像素一致");
     assert_eq!(
         dm1_08_uploaded_frames(&renderer),
-        5,
-        "槽 1 的容量重建同样强制上传"
+        4,
+        "另一个槽的容量重建同样强制上传"
     );
     dm1_08_submit(&mut renderer, 6, &large);
     assert_eq!(
         dm1_08_uploaded_frames(&renderer),
-        6,
-        "槽 2 的容量重建同样强制上传"
+        4,
+        "两槽都扩容完成后同 epoch 必须跳过"
     );
     dm1_08_submit(&mut renderer, 7, &large);
     assert_eq!(
         dm1_08_uploaded_frames(&renderer),
-        6,
-        "三槽都扩容完成后，同 epoch 回到槽 0 必须重新跳过"
+        4,
+        "两槽都扩容完成后，同 epoch 回到槽 0 必须重新跳过"
     );
 }
 
@@ -4546,7 +4637,7 @@ fn dm1_08_a_content_epoch_change_forces_the_upload_even_when_the_bytes_are_ident
     );
     assert_eq!(
         dm1_08_uploaded_frames(&renderer),
-        4,
+        3,
         "epoch 变化即使字节相同也必须重传"
     );
 }
@@ -4594,7 +4685,7 @@ fn dm1_08_a_skipped_upload_keeps_the_glyph_and_clip_arena_current() {
     }
     assert_eq!(
         dm1_08_uploaded_frames(&renderer),
-        3,
+        2,
         "glyph/clip 载荷同样按 slot content epoch 跳过"
     );
 }

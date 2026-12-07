@@ -108,6 +108,14 @@ impl Renderer {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    pub(crate) fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        match &self.target {
+            RenderTarget::Offscreen(gpu) => gpu.gpu_memory_breakdown(),
+            RenderTarget::Window(window) => window.gpu_memory_breakdown(),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     pub(crate) fn gpu_target_bytes(&self) -> u64 {
         match &self.target {
             RenderTarget::Offscreen(gpu) => gpu.gpu_target_bytes(),
@@ -371,6 +379,11 @@ impl WindowRenderer {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn gpu_memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        self.shared.memory_breakdown()
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn target_bytes(&self) -> u64 {
         self.shared.target_bytes()
     }
@@ -515,6 +528,8 @@ struct State {
     background: Option<[f32; 4]>,
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     target_bytes: u64,
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    memory_breakdown: crate::window::resources::GpuMemoryBreakdown,
     #[cfg(any(test, feature = "test-support"))]
     layer_pool: Option<PoolMemoryReport>,
 }
@@ -531,6 +546,8 @@ impl State {
             background: None,
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: 0,
+            #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+            memory_breakdown: crate::window::resources::GpuMemoryBreakdown::zero(),
             #[cfg(any(test, feature = "test-support"))]
             layer_pool: None,
         }
@@ -632,6 +649,16 @@ impl Shared {
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     fn target_bytes(&self) -> u64 {
         self.lock().target_bytes
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn note_memory_breakdown(&self, breakdown: crate::window::resources::GpuMemoryBreakdown) {
+        self.lock().memory_breakdown = breakdown;
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+    fn memory_breakdown(&self) -> crate::window::resources::GpuMemoryBreakdown {
+        self.lock().memory_breakdown
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -827,6 +854,8 @@ fn run_gpu_loop(
         drain_completed(renderer, shared, submitted)?;
         #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
         shared.note_target_bytes(renderer.gpu_target_bytes());
+        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        shared.note_memory_breakdown(renderer.gpu_memory_breakdown());
         #[cfg(any(test, feature = "test-support"))]
         shared.note_layer_pool_report(renderer.layer_pool_report());
         if shared.shutdown_requested() {

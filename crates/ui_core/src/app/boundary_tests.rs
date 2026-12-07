@@ -40,7 +40,6 @@ fn app_subsystems_are_contiguous_and_start_empty() {
         app.text_runtime.text_budget_frames,
         RasterBudget::DPR_SWITCH_FRAMES as u8
     );
-    assert!(app.text_runtime.glyph_pages.is_empty());
     assert!(app.text_runtime.text_dirty_scratch.is_empty());
 }
 

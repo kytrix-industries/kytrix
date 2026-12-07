@@ -114,6 +114,7 @@ pub(crate) fn note_reset_epoch(window: &mut Window, epoch: u64) -> bool {
         return false;
     }
     mark_full_republish(window);
+    window.reset_atlas_accounting();
     true
 }
 
