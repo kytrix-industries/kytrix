@@ -232,6 +232,11 @@ struct ThemeCheckReport {
     pass: Option<bool>,
     failures: Vec<SmolStr>,
     attempts: u32,
+    start: Option<Appearance>,
+    other: Option<Appearance>,
+    stage: u8,
+    wait_attempts: u32,
+    collected: Vec<SmolStr>,
 }
 
 #[derive(Debug, Default)]
@@ -1057,6 +1062,8 @@ struct WheelCheckReport {
     header_y: Option<LogicalPx>,
     header_content_y: Option<LogicalPx>,
     page_bar_retries: u8,
+    g9_x: Option<LogicalPx>,
+    g9_attempts: u8,
 }
 
 impl WheelCheckReport {
@@ -1070,6 +1077,8 @@ impl WheelCheckReport {
             header_y: None,
             header_content_y: None,
             page_bar_retries: 0,
+            g9_x: None,
+            g9_attempts: 0,
         }
     }
 
@@ -2931,78 +2940,132 @@ impl Gallery {
     }
 
     fn start_theme_check(&self, app: &mut App, window: WindowId) {
+        {
+            let mut report = self.theme_check.borrow_mut();
+            *report = ThemeCheckReport::default();
+        }
+        self.theme_check_step(app, window);
+    }
+
+    fn theme_check_step(&self, app: &mut App, window: WindowId) {
         let frames = app
             .window(window)
             .map(|target| target.frame_index().get())
             .unwrap_or(0);
-        if frames == 0 {
+        let stage = self.theme_check.borrow().stage;
+        if stage == 0 {
             let attempts = {
                 let mut report = self.theme_check.borrow_mut();
                 report.attempts += 1;
                 report.attempts
             };
-            if attempts > 20 {
-                println!("gallery: theme-check FAIL (no frame rendered within ~4 s)");
-                let mut report = self.theme_check.borrow_mut();
-                report.pass = Some(false);
-                drop(report);
-                app.close_window(window);
-                app.handle().wake();
+            if frames == 0 {
+                if attempts > 20 {
+                    println!("gallery: theme-check FAIL (no frame rendered within ~4 s)");
+                    let mut report = self.theme_check.borrow_mut();
+                    report.pass = Some(false);
+                    drop(report);
+                    app.close_window(window);
+                    app.handle().wake();
+                    return;
+                }
+                self.schedule_theme_check(app, window, Duration::from_millis(200));
                 return;
             }
-            let gallery = self.clone();
-            let _ = app.after(window, Duration::from_millis(200), move |app| {
-                gallery.start_theme_check(app, window);
-            });
-            app.handle().wake();
+            let start = self.theme.current(app);
+            let other = match start {
+                Appearance::Dark => Appearance::Light,
+                Appearance::Light => Appearance::Dark,
+            };
+            let start_failures = self.verify_theme(app, window, start);
+            println!(
+                "gallery: theme-check {start:?} failures={}",
+                start_failures.len()
+            );
+            {
+                let mut report = self.theme_check.borrow_mut();
+                report.start = Some(start);
+                report.other = Some(other);
+                report.stage = 1;
+                report.wait_attempts = 0;
+                report.collected.extend(start_failures);
+            }
+            switch_appearance(app, window, &self.theme, &self.appearance, other);
+            let _ = app.request_frame(window);
+            self.schedule_theme_check(app, window, Duration::from_millis(100));
             return;
         }
-        let start = self.theme.current(app);
-        let other = match start {
-            Appearance::Dark => Appearance::Light,
-            Appearance::Light => Appearance::Dark,
+        let (start, other, wait_attempts) = {
+            let report = self.theme_check.borrow();
+            (
+                report.start.expect("the start appearance"),
+                report.other.expect("the other appearance"),
+                report.wait_attempts,
+            )
         };
-        let start_failures = self.verify_theme(app, window, start);
-        println!(
-            "gallery: theme-check {start:?} failures={}",
-            start_failures.len()
-        );
-        switch_appearance(app, window, &self.theme, &self.appearance, other);
-        let gallery = self.clone();
-        let _ = app.after(window, Duration::from_millis(400), move |app| {
-            let other_failures = gallery.verify_theme(app, window, other);
+        let appearance = if stage == 1 { other } else { start };
+        let failures = self.verify_theme(app, window, appearance);
+        if failures.is_empty() {
+            println!("gallery: theme-check {appearance:?} failures=0");
+            if stage == 1 {
+                self.theme_check.borrow_mut().stage = 2;
+                self.theme_check.borrow_mut().wait_attempts = 0;
+                switch_appearance(app, window, &self.theme, &self.appearance, start);
+                let _ = app.request_frame(window);
+                self.schedule_theme_check(app, window, Duration::from_millis(100));
+            } else {
+                self.finish_theme_check(app, window);
+            }
+            return;
+        }
+        if wait_attempts >= 600 {
             println!(
-                "gallery: theme-check {other:?} failures={}",
-                other_failures.len()
+                "gallery: theme-check {appearance:?} failures={}",
+                failures.len()
             );
-            switch_appearance(app, window, &gallery.theme, &gallery.appearance, start);
-            let mut failures = start_failures.clone();
-            failures.extend(other_failures);
-            let gallery = gallery.clone();
-            let _ = app.after(window, Duration::from_millis(400), move |app| {
-                let back = gallery.verify_theme(app, window, start);
-                println!(
-                    "gallery: theme-check {start:?}-again failures={}",
-                    back.len()
-                );
-                failures.extend(back);
-                let pass = failures.is_empty();
-                for failure in &failures {
-                    println!("gallery: theme-check FAIL {failure}");
-                }
-                println!(
-                    "gallery: theme-check {} ({} failure(s) across {start:?}/{other:?}/{start:?})",
-                    if pass { "PASS" } else { "FAIL" },
-                    failures.len()
-                );
-                let mut report = gallery.theme_check.borrow_mut();
-                report.pass = Some(pass);
-                report.failures = failures;
-                drop(report);
-                app.close_window(window);
-                app.handle().wake();
-            });
-            app.handle().wake();
+            {
+                let mut report = self.theme_check.borrow_mut();
+                report.collected.extend(failures);
+            }
+            self.finish_theme_check(app, window);
+            return;
+        }
+        self.theme_check.borrow_mut().wait_attempts += 1;
+        let _ = app.frame(window);
+        let _ = app.request_frame(window);
+        self.schedule_theme_check(app, window, Duration::from_millis(50));
+    }
+
+    fn finish_theme_check(&self, app: &mut App, window: WindowId) {
+        let (failures, start, other) = {
+            let report = self.theme_check.borrow();
+            (
+                report.collected.clone(),
+                report.start.expect("the start appearance"),
+                report.other.expect("the other appearance"),
+            )
+        };
+        let pass = failures.is_empty();
+        for failure in &failures {
+            println!("gallery: theme-check FAIL {failure}");
+        }
+        println!(
+            "gallery: theme-check {} ({} failure(s) across {start:?}/{other:?}/{start:?})",
+            if pass { "PASS" } else { "FAIL" },
+            failures.len()
+        );
+        let mut report = self.theme_check.borrow_mut();
+        report.pass = Some(pass);
+        report.failures = failures;
+        drop(report);
+        app.close_window(window);
+        app.handle().wake();
+    }
+
+    fn schedule_theme_check(&self, app: &mut App, window: WindowId, delay: Duration) {
+        let gallery = self.clone();
+        let _ = app.after(window, delay, move |app| {
+            gallery.theme_check_step(app, window);
         });
         app.handle().wake();
     }
@@ -3371,7 +3434,57 @@ impl Gallery {
         let (Ok(header), Ok(cell)) = (tree.get(header), tree.get(cell)) else {
             return false;
         };
-        (header.layout().bounds.origin.x + x - cell.layout().bounds.origin.x).abs() < px(0.5)
+        let header_x = header.layout().bounds.origin.x;
+        let cell_x = cell.layout().bounds.origin.x;
+        (header_x + x - cell_x).abs() < px(0.5)
+    }
+
+    fn begin_g9_stage(&self, app: &mut App) -> u8 {
+        let Some(handle) = self.list_handle(app, &self.wide_narrow) else {
+            self.wheel_case("G9.handle", false);
+            return 12;
+        };
+        let x = self.scroll_offset(app, &handle).x;
+        self.wheel_case("G9.sticky_has_offset", x > px(0.0));
+        {
+            let mut report = self.wheel_check.borrow_mut();
+            report.g9_x = Some(x);
+            report.g9_attempts = 0;
+        }
+        let _ = app.frame(self.window);
+        30
+    }
+
+    fn run_g9_stage(&self, app: &mut App) -> u8 {
+        let Some(x) = self.wheel_check.borrow().g9_x else {
+            self.wheel_case("G9.handle", false);
+            return 12;
+        };
+        let _ = app.frame(self.window);
+        let mut aligned = [true; 4];
+        for (index, column) in [0usize, 1, 2, 6].into_iter().enumerate() {
+            aligned[index] = self.header_aligned(app, &self.wide_narrow, x, column);
+        }
+        if aligned.iter().all(|value| *value) {
+            for _ in 0..4 {
+                self.wheel_case("G9.columns_align", true);
+            }
+            return 12;
+        }
+        let attempts = {
+            let mut report = self.wheel_check.borrow_mut();
+            if report.g9_attempts < 3 {
+                report.g9_attempts += 1;
+            }
+            report.g9_attempts
+        };
+        if attempts < 3 {
+            return 30;
+        }
+        for value in aligned {
+            self.wheel_case("G9.columns_align", value);
+        }
+        12
     }
 
     fn run_wheel_stage(&self, app: &mut App, stage: u8) -> Option<u8> {
@@ -3705,18 +3818,9 @@ impl Gallery {
                     self.screen_y(app, header_content)
                         .is_some_and(|y| (y - header_content_y).abs() < px(0.5)),
                 );
-                let Some(handle) = self.list_handle(app, &self.wide_narrow) else {
-                    self.wheel_case("G9.handle", false);
-                    return Some(12);
-                };
-                let x = self.scroll_offset(app, &handle).x;
-                self.wheel_case("G9.sticky_has_offset", x > px(0.0));
-                for column in [0usize, 1, 2, 6] {
-                    let aligned = self.header_aligned(app, &self.wide_narrow, x, column);
-                    self.wheel_case("G9.columns_align", aligned);
-                }
-                Some(12)
+                Some(self.begin_g9_stage(app))
             }
+            30 => Some(self.run_g9_stage(app)),
             12 => {
                 let Some(point) = self
                     .wide_wide
@@ -5669,6 +5773,16 @@ fn real_pixel_content_inner_region(baseline: &RealPixelBaseline) -> RealPixelReg
     )
 }
 
+fn real_pixel_content_origin_pad(baseline: &RealPixelBaseline) -> (i32, i32) {
+    let expected_w = (baseline.logical.width.value() * baseline.scale).round();
+    let expected_h = (baseline.logical.height.value() * baseline.scale).round();
+    let detected_w = i32::try_from(baseline.size.0).unwrap_or(0);
+    let detected_h = i32::try_from(baseline.size.1).unwrap_or(0);
+    let pad_x = ((expected_w - detected_w as f32) / 2.0).round().max(0.0) as i32;
+    let pad_y = ((expected_h - detected_h as f32) / 2.0).round().max(0.0) as i32;
+    (pad_x, pad_y)
+}
+
 fn real_pixel_map_rect(
     baseline: &RealPixelBaseline,
     rect: LogicalRect,
@@ -5679,10 +5793,11 @@ fn real_pixel_map_rect(
     let content_w = i32::try_from(baseline.size.0).ok()?;
     let content_h = i32::try_from(baseline.size.1).ok()?;
     let margin = i32::try_from(inflate).ok()?;
-    let x0 = (i32::from(device.x0) - margin).clamp(0, content_w);
-    let y0 = (i32::from(device.y0) - margin).clamp(0, content_h);
-    let x1 = (i32::from(device.x1) + margin).clamp(0, content_w);
-    let y1 = (i32::from(device.y1) + margin).clamp(0, content_h);
+    let (pad_x, pad_y) = real_pixel_content_origin_pad(baseline);
+    let x0 = (i32::from(device.x0) - margin - pad_x).clamp(0, content_w);
+    let y0 = (i32::from(device.y0) - margin - pad_y).clamp(0, content_h);
+    let x1 = (i32::from(device.x1) + margin - pad_x).clamp(0, content_w);
+    let y1 = (i32::from(device.y1) + margin - pad_y).clamp(0, content_h);
     (x1 > x0 && y1 > y0).then(|| RealPixelRegion::new(x0 as u32, y0 as u32, x1 as u32, y1 as u32))
 }
 

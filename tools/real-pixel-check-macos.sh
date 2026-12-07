@@ -35,9 +35,10 @@ if ! pgrep -x Terminal >/dev/null; then
 fi
 echo "terminal_running=$(pgrep -x Terminal | head -1)"
 
-rm -f "$EXIT_FILE" "$TMP/kytrix-gates.sh"
-cp "$ROOT/tools/macos-gates-runner.sh" "$TMP/kytrix-gates.sh"
-chmod +x "$TMP/kytrix-gates.sh"
+rm -f "$EXIT_FILE"
+RUNNER="$TMP/kytrix-gates-$$.sh"
+cp "$ROOT/tools/macos-gates-runner.sh" "$RUNNER"
+chmod +x "$RUNNER"
 
 window_ids() {
     osascript -e 'tell application "Terminal" to get id of every window' 2>/dev/null |
@@ -58,12 +59,14 @@ else
     echo "tcc_probe=missing (Terminal capture did not produce a PNG)"
 fi
 
-osascript -e "tell application \"Terminal\" to do script \"bash '$TMP/kytrix-gates.sh' '$ROOT' '$OS_DIR' '$EXIT_FILE' >>'$LOG' 2>&1\"" >/dev/null 2>&1
+osascript -e "tell application \"Terminal\" to do script \"bash '$RUNNER' '$ROOT' '$OS_DIR' '$EXIT_FILE' >>'$LOG' 2>&1\"" >/dev/null 2>&1
+osascript -e 'tell application "Terminal" to set miniaturized of every window to true' >/dev/null 2>&1
 for _ in $(seq 1 2400); do
     [ -f "$EXIT_FILE" ] && break
     sleep 0.5
 done
 CODE="$(cat "$EXIT_FILE" 2>/dev/null || echo 3)"
+rm -f "$RUNNER"
 WINDOW_AFTER="$(window_ids)"
 for ID in $WINDOW_AFTER; do
     if echo "$WINDOW_BEFORE" | grep -qx "$ID"; then

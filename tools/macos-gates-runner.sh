@@ -37,21 +37,53 @@ run_gate() {
     [ "$CODE" -eq 0 ] || FAIL=1
 }
 
+run_activated_gate() {
+    NAME="$1"
+    shift
+    LOG="$OS_DIR/$NAME.log"
+    echo "== gate $NAME: gallery $* (activated) ==" | tee -a "$LOG"
+    echo "activation: osascript System Events set frontmost of process gallery (every 0.5 s) so the window keeps rendering frames" >>"$LOG"
+    ./target/debug/examples/gallery "$@" >>"$LOG" 2>&1 &
+    PID=$!
+    TICKS=3000
+    for TICK in $(seq 1 "$TICKS"); do
+        if ! kill -0 "$PID" 2>/dev/null; then
+            wait "$PID"
+            return $?
+        fi
+        if [ $((TICK % 5)) -eq 0 ]; then
+            osascript -e 'tell application "System Events" to set frontmost of process "gallery" to true' >/dev/null 2>&1
+        fi
+        sleep 0.1
+    done
+    kill -9 "$PID" 2>/dev/null
+    wait "$PID" 2>/dev/null
+    return 124
+}
+
 run_gate pixel-check --pixel-check
 run_gate wheel-check --wheel-check
 run_gate real-pixel-check --real-pixel-check
 run_gate idle-check --idle-check
-run_gate theme-check --theme-check
+
+osascript -e 'tell application "Terminal" to set miniaturized of every window to true' >/dev/null 2>&1
+
+run_activated_gate theme-check --theme-check
+CODE=$?
+echo "gate theme-check exit=$CODE"
+tail -n 4 "$OS_DIR/theme-check.log"
+[ "$CODE" -eq 0 ] || FAIL=1
 
 DEBUG_OK=0
 for ATTEMPT in 1 2 3; do
-    echo "== gate debug-stack attempt $ATTEMPT =="
-    run_with_timeout 300 ./target/debug/examples/gallery --debug-stack >"$OS_DIR/debug-stack-$ATTEMPT.log" 2>&1
+    osascript -e 'tell application "Terminal" to set miniaturized of every window to true' >/dev/null 2>&1
+    ATTEMPT_LOG="$OS_DIR/debug-stack-$ATTEMPT.log"
+    run_activated_gate "debug-stack-$ATTEMPT" --debug-stack
     CODE=$?
     echo "debug-stack attempt $ATTEMPT exit=$CODE"
-    tail -n 4 "$OS_DIR/debug-stack-$ATTEMPT.log"
+    tail -n 4 "$ATTEMPT_LOG"
     if [ "$CODE" -eq 0 ]; then
-        cp "$OS_DIR/debug-stack-$ATTEMPT.log" "$OS_DIR/debug-stack.log"
+        cp "$ATTEMPT_LOG" "$OS_DIR/debug-stack.log"
         DEBUG_OK=1
         break
     fi
