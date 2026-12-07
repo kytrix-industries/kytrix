@@ -26,13 +26,66 @@ impl Default for StrokeStyle<'_> {
     }
 }
 
+pub struct GeometryBatch {
+    mesh: MeshBuilder,
+}
+
+impl Default for GeometryBatch {
+    fn default() -> Self {
+        Self {
+            mesh: MeshBuilder::new(),
+        }
+    }
+}
+
+impl GeometryBatch {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.mesh.indices.is_empty()
+    }
+
+    pub fn stroke_polyline(
+        &mut self,
+        points: &[LogicalPoint],
+        style: &StrokeStyle<'_>,
+        scale: f32,
+    ) {
+        push_stroke(&mut self.mesh, points, style, scale);
+    }
+
+    pub fn fill_polygon(&mut self, points: &[LogicalPoint]) {
+        push_fill(&mut self.mesh, points);
+    }
+
+    #[must_use]
+    pub fn build(self) -> Option<GeometryDesc> {
+        self.mesh.build()
+    }
+}
+
 pub fn stroke_polyline(
     points: &[LogicalPoint],
     style: &StrokeStyle<'_>,
     scale: f32,
 ) -> Option<GeometryDesc> {
+    let mut builder = MeshBuilder::new();
+    push_stroke(&mut builder, points, style, scale);
+    builder.build()
+}
+
+fn push_stroke(
+    builder: &mut MeshBuilder,
+    points: &[LogicalPoint],
+    style: &StrokeStyle<'_>,
+    scale: f32,
+) {
     if !scale.is_finite() || scale <= 0.0 || style.width <= LogicalPx::ZERO {
-        return None;
+        return;
     }
     let points: Vec<LogicalPoint> = points
         .iter()
@@ -40,10 +93,9 @@ pub fn stroke_polyline(
         .filter(|point| point.x.is_finite() && point.y.is_finite())
         .collect();
     if points.len() < 2 {
-        return None;
+        return;
     }
     let half = (style.width / scale) * 0.5;
-    let mut builder = MeshBuilder::new();
     let runs = dash_runs(&points, style, scale);
     for (start, end) in runs {
         let (start, end) = (start, end);
@@ -135,14 +187,20 @@ pub fn stroke_polyline(
             ]);
         }
     }
-    builder.build((0.0, 0.0))
 }
 
 pub fn fill_polygon(points: &[LogicalPoint]) -> Option<GeometryDesc> {
-    let points = clean_polygon(points)?;
+    let mut builder = MeshBuilder::new();
+    push_fill(&mut builder, points);
+    builder.build()
+}
+
+fn push_fill(builder: &mut MeshBuilder, points: &[LogicalPoint]) {
+    let Some(points) = clean_polygon(points) else {
+        return;
+    };
     if convex(&points) {
         let center = average(&points);
-        let mut builder = MeshBuilder::new();
         let boundary = points
             .iter()
             .map(|point| (point.x, point.y, EDGE_COVERAGE))
@@ -155,37 +213,35 @@ pub fn fill_polygon(points: &[LogicalPoint]) -> Option<GeometryDesc> {
                 .indices
                 .extend_from_slice(&[base + index, base + next, center_index]);
         }
-        builder.build((0.0, 0.0))
-    } else {
-        let triangles = triangulate(&points)?;
-        let mut builder = MeshBuilder::new();
-        for [a, b, c] in triangles {
-            let center = LogicalPoint::new(
-                px((points[a].x.value() + points[b].x.value() + points[c].x.value()) / 3.0),
-                px((points[a].y.value() + points[b].y.value() + points[c].y.value()) / 3.0),
-            );
-            let vertices = [
-                (points[a].x, points[a].y, EDGE_COVERAGE),
-                (points[b].x, points[b].y, EDGE_COVERAGE),
-                (points[c].x, points[c].y, EDGE_COVERAGE),
-                (center.x, center.y, FILL_INTERIOR),
-            ];
-            let base = builder.push_vertices(
-                &vertices.map(|(x, y, coverage)| (LogicalPoint::new(x, y), coverage)),
-            );
-            builder.indices.extend_from_slice(&[
-                base,
-                base + 1,
-                base + 3,
-                base + 1,
-                base + 2,
-                base + 3,
-                base + 2,
-                base,
-                base + 3,
-            ]);
-        }
-        builder.build((0.0, 0.0))
+        return;
+    }
+    let Some(triangles) = triangulate(&points) else {
+        return;
+    };
+    for [a, b, c] in triangles {
+        let center = LogicalPoint::new(
+            px((points[a].x.value() + points[b].x.value() + points[c].x.value()) / 3.0),
+            px((points[a].y.value() + points[b].y.value() + points[c].y.value()) / 3.0),
+        );
+        let vertices = [
+            (points[a].x, points[a].y, EDGE_COVERAGE),
+            (points[b].x, points[b].y, EDGE_COVERAGE),
+            (points[c].x, points[c].y, EDGE_COVERAGE),
+            (center.x, center.y, FILL_INTERIOR),
+        ];
+        let base = builder
+            .push_vertices(&vertices.map(|(x, y, coverage)| (LogicalPoint::new(x, y), coverage)));
+        builder.indices.extend_from_slice(&[
+            base,
+            base + 1,
+            base + 3,
+            base + 1,
+            base + 2,
+            base + 3,
+            base + 2,
+            base,
+            base + 3,
+        ]);
     }
 }
 
@@ -239,13 +295,13 @@ impl MeshBuilder {
         first
     }
 
-    fn build(self, offset: (f32, f32)) -> Option<GeometryDesc> {
+    fn build(self) -> Option<GeometryDesc> {
         if self.indices.is_empty() || !self.has_bounds {
             return None;
         }
         let bounds = LogicalRect::new(
-            px(self.min_x + offset.0),
-            px(self.min_y + offset.1),
+            px(self.min_x),
+            px(self.min_y),
             px((self.max_x - self.min_x).max(0.0)),
             px((self.max_y - self.min_y).max(0.0)),
         );
@@ -728,5 +784,69 @@ mod tests {
             .is_none()
         );
         assert!(fill_polygon(&points(&[(0.0, 0.0), (1.0, 1.0)])).is_none());
+    }
+
+    #[test]
+    fn a_batch_combines_strokes_and_fills_into_one_mesh() {
+        use super::GeometryBatch;
+
+        let stroke_points = [(0.0, 0.0), (10.0, 0.0)];
+        let fill_points = [(20.0, 20.0), (30.0, 20.0), (30.0, 30.0)];
+        let style = StrokeStyle {
+            width: px(2.0),
+            dashes: None,
+            phase: px(0.0),
+        };
+        let mut batch = GeometryBatch::new();
+        assert!(batch.is_empty(), "a fresh batch has nothing to draw");
+        batch.stroke_polyline(&points(&stroke_points), &style, 1.0);
+        batch.fill_polygon(&points(&fill_points));
+        assert!(!batch.is_empty());
+        let desc = batch.build().expect("the batch builds one mesh");
+        let stroke = stroke_polyline(&points(&stroke_points), &style, 1.0).expect("stroke");
+        let fill = fill_polygon(&points(&fill_points)).expect("fill");
+        assert_eq!(
+            desc.vertex_bytes.len(),
+            stroke.vertex_bytes.len() + fill.vertex_bytes.len(),
+            "the batch concatenates every mesh's vertices"
+        );
+        assert_eq!(
+            desc.index_bytes.len(),
+            stroke.index_bytes.len() + fill.index_bytes.len(),
+            "the batch concatenates every mesh's indices"
+        );
+        assert_eq!(desc.bounds.origin.x, px(0.0));
+        assert_eq!(
+            desc.bounds.origin.y,
+            px(-2.0),
+            "the stroke's AA fringe reaches one device pixel past each side"
+        );
+        assert_eq!(desc.bounds.size.width, px(30.0));
+        assert_eq!(desc.bounds.size.height, px(32.0));
+        let first_vertices = (stroke.vertex_bytes.len() / 12) as u32;
+        let stroke_indices = stroke.index_bytes.len() / 4;
+        let indices: Vec<u32> = desc
+            .index_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| u32::from_ne_bytes(*bytes))
+            .collect();
+        assert_eq!(
+            indices[stroke_indices], first_vertices,
+            "the fill's first index addresses its first vertex in the shared vertex buffer"
+        );
+        assert!(desc.vertex_stride == 12);
+    }
+
+    #[test]
+    fn an_invalid_batch_builds_nothing() {
+        use super::GeometryBatch;
+
+        let mut batch = GeometryBatch::new();
+        batch.stroke_polyline(&points(&[(0.0, 0.0)]), &StrokeStyle::default(), 1.0);
+        batch.fill_polygon(&points(&[(0.0, 0.0), (1.0, 1.0)]));
+        assert!(batch.is_empty());
+        assert!(batch.build().is_none());
     }
 }

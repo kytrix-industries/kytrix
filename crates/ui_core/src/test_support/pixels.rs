@@ -23,10 +23,10 @@ pub fn render_offscreen(
     app: &App,
     window: &Window,
     size: (u32, u32),
-    _scale: DevicePixelRatio,
+    scale: DevicePixelRatio,
     _scroll: &[ScrollSlot],
 ) -> Result<SnapshotImage, EngineError> {
-    render_offscreen_scene(app, window, size, std::time::Instant::now())
+    render_offscreen_scene(app, window, size, scale, std::time::Instant::now())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -34,6 +34,7 @@ pub(crate) fn render_offscreen_scene(
     app: &App,
     window: &Window,
     size: (u32, u32),
+    scale: DevicePixelRatio,
     now: std::time::Instant,
 ) -> Result<SnapshotImage, EngineError> {
     let scene = window
@@ -43,6 +44,7 @@ pub(crate) fn render_offscreen_scene(
             cause: PixelHarnessCause::NoCommittedFrame,
         })?;
     let mut renderer = offscreen_gpu(size)?;
+    renderer.set_scale(scale.factor());
     upload_atlases(app, &mut renderer);
     let expanded = crate::render::compose::expand_at(&scene, now, now)?;
     let mut frame = FramePlan::new(Plan::Full, true);
@@ -79,7 +81,11 @@ impl PersistentPixels {
             .ok_or(EngineError::UnknownWindow { window })?;
         let surface = covering_size(target)?;
         Ok(Self {
-            renderer: offscreen_gpu(surface)?,
+            renderer: {
+                let mut renderer = offscreen_gpu(surface)?;
+                renderer.set_scale(target.device_pixel_ratio().factor());
+                renderer
+            },
             surface,
             bounds: surface_bounds(surface),
         })
@@ -1083,7 +1089,8 @@ mod tests {
     fn expanded_baseline(app: &TestApp) -> SnapshotImage {
         let window = app.app().window(app.window_id()).expect("窗口");
         let size = covering_size(window).expect("可读回尺寸");
-        render_offscreen_scene(app.app(), window, size, std::time::Instant::now())
+        let scale = window.device_pixel_ratio();
+        render_offscreen_scene(app.app(), window, size, scale, std::time::Instant::now())
             .expect("expand→submit 读回")
     }
 

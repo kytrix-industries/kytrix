@@ -416,6 +416,11 @@ impl GpuRenderer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_scale(&mut self, scale: f32) {
+        self.scale = scale;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn layer_pool_report(&self) -> crate::render::layer::PoolMemoryReport {
         self.layer_targets.pool_report()
     }

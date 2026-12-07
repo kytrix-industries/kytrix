@@ -372,7 +372,7 @@ impl TestApp {
             surface.width().max(dp(1)).value() as u32,
             surface.height().max(dp(1)).value() as u32,
         );
-        super::pixels::render_offscreen_scene(&self.app, window, size, Instant::now())
+        super::pixels::render_offscreen_scene(&self.app, window, size, case.scale, Instant::now())
             .map_err(gpu_error)
     }
 
