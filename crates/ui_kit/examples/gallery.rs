@@ -682,7 +682,7 @@ fn text_style_color(app: &App, window: WindowId, node: NodeId) -> Option<Color> 
     }
 }
 
-fn text_colors(app: &App, window: WindowId, root: NodeId) -> Vec<(Color, Option<Color>)> {
+fn text_colors(app: &App, window: WindowId, root: NodeId) -> Vec<(Option<Color>, Option<Color>)> {
     let Some(target) = app.window(window) else {
         return Vec::new();
     };
@@ -694,13 +694,7 @@ fn text_colors(app: &App, window: WindowId, root: NodeId) -> Vec<(Color, Option<
             continue;
         };
         if let NodeKind::Text(content) = entry.kind() {
-            colors.push((
-                content
-                    .style
-                    .color
-                    .expect("text nodes declare their colour"),
-                entry.style_patch().foreground,
-            ));
+            colors.push((content.style.color, entry.style_patch().foreground));
         }
         stack.extend(tree.children_ids(node).rev());
     }
@@ -3090,7 +3084,7 @@ impl Gallery {
                 &mut failures,
                 appearance,
                 "markdown.text.color",
-                colors.first().map(|(color, _)| *color),
+                colors.first().and_then(|(color, _)| *color),
                 default_fg,
             );
         }
@@ -4177,6 +4171,7 @@ struct PixelCheckReport {
     failures: u32,
     seen: Vec<(&'static str, u32)>,
     damage_full_frames: u32,
+    modal_close_full_repaints: u32,
     sampled_frames: u32,
     open_animation_frames: u32,
     close_animation_frames: [u32; 2],
@@ -4205,9 +4200,37 @@ struct PixelCheckRun {
     report: PixelCheckReport,
     before: SnapshotImage,
     previous: SnapshotImage,
+    modal_close_full_repaints_allowed: u8,
 }
 
 impl PixelCheckRun {
+    fn expect_modal_close_full_repaint(&mut self) {
+        self.modal_close_full_repaints_allowed = 1;
+    }
+
+    fn take_modal_close_full_repaint(&mut self, stage: &'static str) -> bool {
+        if self.modal_close_full_repaints_allowed == 0 {
+            return false;
+        }
+        self.modal_close_full_repaints_allowed -= 1;
+        self.report.modal_close_full_repaints += 1;
+        println!(
+            "gallery: pixel-check note {stage}: trap/modal popup 关闭的整帧重绘是引擎设计语义（ui_core app/popup.rs close_entry 对 is_modal/scrim 调 force_full_republish；ui_kit color_picker trap-modal 测试锁定），放行恰 1 帧，像素仍由 restored/old-region 校验"
+        );
+        true
+    }
+
+    fn verify_modal_close_full_repaint(&mut self, stage: &'static str) {
+        self.report.record(
+            self.modal_close_full_repaints_allowed == 0,
+            "modal-close-full-repaint",
+            format_smolstr!(
+                "{stage}: trap/modal popup 关闭必须恰有 1 帧引擎整帧重绘（close_entry 对 is_modal/scrim 走 force_full_republish）"
+            ),
+        );
+        self.modal_close_full_repaints_allowed = 0;
+    }
+
     fn observe(
         &mut self,
         app: &TestApp,
@@ -4235,11 +4258,13 @@ impl PixelCheckRun {
                 return;
             }
         };
+        let modal_close_full =
+            record.rendered && record.damage_full && self.take_modal_close_full_repaint(stage);
         let current = match &frame {
             PixelFrame::Idle => return,
             PixelFrame::Full(image) => {
                 self.report.record(
-                    self.report.sampled_frames == 0,
+                    self.report.sampled_frames == 0 || modal_close_full,
                     "full-replay",
                     format_smolstr!(
                         "{stage}: 出现整帧重放（damage_full={}）",
@@ -4266,7 +4291,7 @@ impl PixelCheckRun {
         if record.rendered && record.damage_full {
             self.report.damage_full_frames += 1;
             self.report.record(
-                false,
+                modal_close_full,
                 "damage-full",
                 format_smolstr!("{stage}: damage_full=true（damage={:?}）", record.damage),
             );
@@ -4517,13 +4542,28 @@ fn pixel_check_settle(
     false
 }
 
+fn pixel_check_modal_popup(app: &TestApp, picker: &ColorPicker) -> bool {
+    picker.popup_node().is_some_and(|node| {
+        stack_entries(app.app(), app.window_id())
+            .into_iter()
+            .find(|entry| entry.node == node)
+            .is_some_and(|entry| {
+                entry.focus.is_modal() || entry.tier == ui_core::popup::PopupTier::Scrim
+            })
+    })
+}
+
 fn pixel_check_close(
     app: &mut TestApp,
     picker: &ColorPicker,
     pixels: &mut PersistentPixels,
     run: &mut PixelCheckRun,
     stage: &'static str,
+    modal: bool,
 ) {
+    if modal {
+        run.expect_modal_close_full_repaint();
+    }
     let mut closed = false;
     for _ in 0..PIXEL_CHECK_SETTLE_LIMIT {
         pixel_check_tick(app, picker, pixels, run, stage, false);
@@ -4537,6 +4577,9 @@ fn pixel_check_close(
         "close-frames",
         format_smolstr!("{stage}: 关闭必须在 {PIXEL_CHECK_SETTLE_LIMIT} 帧内完成"),
     );
+    if modal {
+        run.verify_modal_close_full_repaint(stage);
+    }
     for _ in 0..4 {
         pixel_check_tick(app, picker, pixels, run, stage, false);
     }
@@ -4655,7 +4698,13 @@ fn run_pixel_check() -> bool {
          sampled frame count follows the engine popup animation constants (open 120 ms / close 90 ms), \
          every rendered frame is sampled; sampled-animation-floor requires >= 4 open-animation samples \
          and >= 3 samples for each of the two close animations (close#1/close#2) so a shorter animation \
-         cannot silently shrink coverage"
+         cannot silently shrink coverage; full-replay/damage-full guard = zero full frames after the \
+         baseline EXCEPT exactly one engine-sanctioned full repaint per trap/modal popup close \
+         (ui_core app/popup.rs close_entry forces force_full_republish for is_modal/scrim entries; \
+         ui_kit color_picker trap-modal tests lock that semantics; introduced by popup subsystem P1 \
+         152616b1, pre-dating m0-done; M5-W1 recorded the same 4 pre-existing failures), and that \
+         frame's pixels are still verified pixel-by-pixel by the restored/old-region checks; more than \
+         one full frame, a full frame outside a trap/modal close, or a missing/different count FAILs"
     );
     println!(
         "gallery: pixel-check scene: ColorPicker runs on PopupPanel/engine popup \
@@ -4679,6 +4728,7 @@ fn run_pixel_check() -> bool {
         report: PixelCheckReport::default(),
         before: before.clone(),
         previous: before,
+        modal_close_full_repaints_allowed: 0,
     };
     run.report.record(
         translucent == 0,
@@ -4787,11 +4837,19 @@ fn run_pixel_check() -> bool {
         );
     }
 
+    let close_modal = pixel_check_modal_popup(&app, &picker);
     let closed = picker.close(app.app_mut());
     run.report
         .record(closed, "close", SmolStr::new_static("close: 面板必须关闭"));
     let sampled_before_close = run.report.sampled_frames;
-    pixel_check_close(&mut app, &picker, &mut pixels, &mut run, "close");
+    pixel_check_close(
+        &mut app,
+        &picker,
+        &mut pixels,
+        &mut run,
+        "close",
+        close_modal,
+    );
     run.report.close_animation_frames[0] = run.report.sampled_frames - sampled_before_close;
     pixel_check_move_trigger(&mut app, &picker, PIXEL_CHECK_TRIGGER_A);
     let restored = pixel_check_settle(
@@ -4835,6 +4893,7 @@ fn run_pixel_check() -> bool {
             format_smolstr!("reopen: 重开面板 rect={after:?} 必须与首次稳定 rect={stable:?} 一致"),
         );
     }
+    let reopen_close_modal = pixel_check_modal_popup(&app, &picker);
     let closed_again = picker.close(app.app_mut());
     run.report.record(
         closed_again,
@@ -4842,7 +4901,14 @@ fn run_pixel_check() -> bool {
         SmolStr::new_static("reopen-close: 面板必须关闭"),
     );
     let sampled_before_reopen_close = run.report.sampled_frames;
-    pixel_check_close(&mut app, &picker, &mut pixels, &mut run, "reopen-close");
+    pixel_check_close(
+        &mut app,
+        &picker,
+        &mut pixels,
+        &mut run,
+        "reopen-close",
+        reopen_close_modal,
+    );
     run.report.close_animation_frames[1] = run.report.sampled_frames - sampled_before_reopen_close;
     run.assert_restored("reopen-close");
 
@@ -4874,7 +4940,7 @@ fn run_pixel_check() -> bool {
     let report = run.report;
     let passed = report.failures == 0;
     println!(
-        "gallery: pixel-check checks={} sampled_frames={} open_animation_frames={} close_animation_frames={}+{}={} damage_full_frames={} first_visible={:?} stable={:?} moved={:?}",
+        "gallery: pixel-check checks={} sampled_frames={} open_animation_frames={} close_animation_frames={}+{}={} damage_full_frames={} modal_close_full_repaints={} first_visible={:?} stable={:?} moved={:?}",
         report.checks,
         report.sampled_frames,
         report.open_animation_frames,
@@ -4882,6 +4948,7 @@ fn run_pixel_check() -> bool {
         close_second_samples,
         close_first_samples + close_second_samples,
         report.damage_full_frames,
+        report.modal_close_full_repaints,
         report.first_visible,
         report.stable,
         report.moved
@@ -8821,7 +8888,7 @@ fn real_pixel_write_report(report: &RealPixelReport) -> Result<(), String> {
     );
     let _ = writeln!(
         text,
-        "damage_full=unavailable(real-window; the headless --pixel-check gate asserts damage_full_frames=0)"
+        "damage_full=unavailable(real-window; headless --pixel-check allows exactly 1 full frame per trap/modal popup close (engine force_full_republish by design), 0 otherwise)"
     );
     let _ = writeln!(
         text,
