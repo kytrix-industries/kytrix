@@ -3,8 +3,8 @@ use windows::Win32::{
     Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT, ScreenToClient},
     UI::{
         Input::KeyboardAndMouse::{
-            GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LBUTTON, VK_MBUTTON,
-            VK_RBUTTON, VK_SPACE, VK_XBUTTON1, VK_XBUTTON2,
+            GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_LBUTTON,
+            VK_MBUTTON, VK_RBUTTON, VK_SPACE, VK_XBUTTON1, VK_XBUTTON2,
         },
         WindowsAndMessaging::*,
     },
@@ -16,10 +16,11 @@ use super::{
     recovery,
 };
 use crate::{
+    event::PointerButton,
     math::{DevicePoint, dp},
     platform::{
         dispatcher::{WM_APP_COMPOSITION_WAKE, WM_APP_FRAME_WAKE},
-        event::{PlatformEvent, hiword_signed, loword_signed, translate},
+        event::{PlatformEvent, PointerKind, hiword_signed, loword_signed, translate},
         windows::{composition, dark_mode, dpi, ime},
     },
 };
@@ -83,6 +84,14 @@ pub(crate) extern "system" fn wndproc(
                 }
                 let scale = (*state).scale();
                 let logical = scale.to_logical_point(DevicePoint::new(dp(point.x), dp(point.y)));
+                if frameless
+                    && super::super::capabilities::snap_layouts_available()
+                    && (*state)
+                        .maximize_region()
+                        .is_some_and(|region| region.contains(logical))
+                {
+                    return LRESULT(HTMAXBUTTON as isize);
+                }
                 if (*state)
                     .drag_regions()
                     .iter()
@@ -95,6 +104,78 @@ pub(crate) extern "system" fn wndproc(
                 }
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        if msg == WM_NCMOUSEMOVE {
+            if let Some(point) = screen_to_client(hwnd, lparam) {
+                let scale = (*state).scale();
+                let logical = scale.to_logical_point(DevicePoint::new(dp(point.x), dp(point.y)));
+                let inside = super::super::capabilities::snap_layouts_available()
+                    && (*state)
+                        .maximize_region()
+                        .is_some_and(|region| region.contains(logical));
+                if inside {
+                    if !(*state).nc_mouse_tracking() {
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: core::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE | TME_NONCLIENT,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        if TrackMouseEvent(&mut track).is_ok() {
+                            (*state).set_nc_mouse_tracking(true);
+                            (*state).push_now(PlatformEvent::PointerEnter);
+                        }
+                    }
+                    (*state).set_nc_hover(true);
+                    (*state).note_client_pos(point.x, point.y);
+                    (*state).push_now(PlatformEvent::Pointer {
+                        x: point.x,
+                        y: point.y,
+                        kind: PointerKind::Move,
+                    });
+                    (*state).wake();
+                } else if (*state).nc_hover() {
+                    (*state).set_nc_hover(false);
+                    (*state).note_client_pos(point.x, point.y);
+                    (*state).push_now(PlatformEvent::Pointer {
+                        x: point.x,
+                        y: point.y,
+                        kind: PointerKind::Move,
+                    });
+                    (*state).wake();
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        if msg == WM_NCMOUSELEAVE {
+            (*state).set_nc_mouse_tracking(false);
+            if (*state).nc_hover() {
+                (*state).set_nc_hover(false);
+                (*state).push_now(PlatformEvent::PointerLeave);
+                (*state).wake();
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        if msg == WM_NCLBUTTONDBLCLK && wparam.0 as u32 == HTMAXBUTTON {
+            return LRESULT(0);
+        }
+        if matches!(msg, WM_NCLBUTTONDOWN | WM_NCLBUTTONUP) && wparam.0 as u32 == HTMAXBUTTON {
+            if let Some(point) = screen_to_client(hwnd, lparam) {
+                let kind = if msg == WM_NCLBUTTONDOWN {
+                    PointerKind::Down(PointerButton::Primary)
+                } else {
+                    PointerKind::Up(PointerButton::Primary)
+                };
+                (*state).note_client_pos(point.x, point.y);
+                (*state).push_now(PlatformEvent::Pointer {
+                    x: point.x,
+                    y: point.y,
+                    kind,
+                });
+                (*state).wake();
+            }
+            return LRESULT(0);
         }
 
         if msg == WM_GETMINMAXINFO {
@@ -426,6 +507,16 @@ pub(super) fn appearance_dark(lparam: isize) -> Option<bool> {
         return None;
     }
     dark_mode::current()
+}
+
+fn screen_to_client(hwnd: HWND, lparam: LPARAM) -> Option<POINT> {
+    let mut point = POINT {
+        x: loword_signed(lparam.0),
+        y: hiword_signed(lparam.0),
+    };
+    unsafe { ScreenToClient(hwnd, &mut point) }
+        .as_bool()
+        .then_some(point)
 }
 
 pub(super) fn encode_point(x: i32, y: i32) -> isize {

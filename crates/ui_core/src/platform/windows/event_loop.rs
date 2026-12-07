@@ -47,10 +47,13 @@ pub(crate) struct WndProcState {
     close_requested: bool,
     display_recovery: bool,
     mouse_tracking: bool,
+    nc_mouse_tracking: bool,
+    nc_hover: bool,
     a11y: WindowsA11y,
     suppress_capture_cancel: bool,
     cursor: crate::paint::style::Cursor,
     drag_regions: Vec<LogicalRect>,
+    maximize_region: Option<LogicalRect>,
     size_move: bool,
     modal_entries: u32,
     suppress_move: bool,
@@ -91,10 +94,13 @@ impl WndProcState {
             close_requested: false,
             display_recovery: false,
             mouse_tracking: false,
+            nc_mouse_tracking: false,
+            nc_hover: false,
             a11y: WindowsA11y::new(hwnd, dispatcher, window, a11y_consumer_epoch)?,
             suppress_capture_cancel: false,
             cursor: crate::paint::style::Cursor::Default,
             drag_regions: Vec::new(),
+            maximize_region: None,
             size_move: false,
             modal_entries: 0,
             suppress_move: false,
@@ -277,6 +283,30 @@ impl WndProcState {
         }
         self.drag_regions.clear();
         self.drag_regions.extend_from_slice(regions);
+    }
+
+    pub(crate) fn maximize_region(&self) -> Option<LogicalRect> {
+        self.maximize_region
+    }
+
+    pub(crate) fn set_maximize_region(&mut self, region: Option<LogicalRect>) {
+        self.maximize_region = region;
+    }
+
+    pub(crate) fn nc_mouse_tracking(&self) -> bool {
+        self.nc_mouse_tracking
+    }
+
+    pub(crate) fn set_nc_mouse_tracking(&mut self, tracking: bool) {
+        self.nc_mouse_tracking = tracking;
+    }
+
+    pub(crate) fn nc_hover(&self) -> bool {
+        self.nc_hover
+    }
+
+    pub(crate) fn set_nc_hover(&mut self, hover: bool) {
+        self.nc_hover = hover;
     }
 
     pub(crate) fn begin_size_move(&mut self) {

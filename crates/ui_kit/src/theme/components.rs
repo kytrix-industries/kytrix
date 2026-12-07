@@ -32,6 +32,7 @@ pub enum InteractiveState {
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Hash)]
 pub enum ControlSize {
     Small,
+    Compact,
     #[default]
     Medium,
     Large,
@@ -68,6 +69,7 @@ pub struct FocusRingTokens {
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct ComponentTokens {
     pub small: SizeTokens,
+    pub compact: SizeTokens,
     pub medium: SizeTokens,
     pub large: SizeTokens,
     pub border_width: LogicalPx,
@@ -89,6 +91,7 @@ impl ComponentTokens {
 
         Self {
             small: size(20.0, 4.0, 4.0, 12.0, 8.0),
+            compact: size(24.0, 4.0, 1.0, 12.0, 20.0),
             medium: size(30.0, 6.0, 6.0, 14.0, 12.0),
             large: size(40.0, 8.0, 10.0, 18.0, 16.0),
             border_width: px(1.0),
@@ -112,6 +115,7 @@ impl ComponentTokens {
     pub fn for_size(&self, size: ControlSize) -> SizeTokens {
         match size {
             ControlSize::Small => self.small,
+            ControlSize::Compact => self.compact,
             ControlSize::Medium => self.medium,
             ControlSize::Large => self.large,
         }
@@ -815,6 +819,17 @@ mod tests {
         assert_eq!(tokens.shadow.menu_alpha, 0.12);
         assert_eq!(tokens.scrollbar.resting_alpha, 0.22);
         assert_eq!(tokens.scrollbar.active_alpha, 0.40);
+    }
+
+    #[test]
+    fn the_compact_size_is_a_twenty_four_pixel_icon_control() {
+        let token = ComponentTokens::standard().for_size(ControlSize::Compact);
+
+        assert_eq!(token.height, px(24.0), "标题栏控件高 24 px");
+        assert_eq!(token.padding_x, px(1.0), "边框与内边距合计 2 px");
+        assert_eq!(token.icon_size, px(20.0), "图标边长 20 px");
+        assert_eq!(token.gap, px(4.0), "间隙沿用梯子");
+        assert_eq!(token.font_size, px(12.0), "字号沿用 small 档");
     }
 
     #[test]

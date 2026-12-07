@@ -86,6 +86,16 @@ mod tests {
     }
 
     #[test]
+    fn the_compact_size_is_a_twenty_four_pixel_control() {
+        let size = UnifiedSize::Compact;
+        assert_eq!(size.h(), px(24.0), "高度");
+        assert_eq!(size.gap(), px(4.0), "间隙");
+        assert_eq!(size.px(), px(1.0), "水平内边距");
+        assert_eq!(size.icon_size(), px(20.0), "图标边长");
+        assert_eq!(size.text_size(), px(12.0), "字号");
+    }
+
+    #[test]
     fn unified_sized_writes_the_engine_style() {
         let style = StyleBuilder::new()
             .unified_sized(UnifiedSize::Large)

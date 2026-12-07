@@ -127,6 +127,26 @@ fn drag_regions_are_stored_and_cleared_by_an_empty_slice() {
 }
 
 #[test]
+fn the_maximize_hit_region_is_stored_and_cleared() {
+    let mut window = window();
+    assert_eq!(window.maximize_hit_region(), None, "默认没有最大化命中区");
+
+    let region = LogicalRect::new(px(700.0), px(2.0), px(24.0), px(24.0));
+    window.set_maximize_hit_region(Some(region));
+    assert_eq!(
+        window.maximize_hit_region(),
+        Some(region),
+        "命中区按逻辑窗口坐标保存"
+    );
+
+    window.set_maximize_hit_region(Some(region));
+    assert_eq!(window.maximize_hit_region(), Some(region));
+
+    window.set_maximize_hit_region(None);
+    assert_eq!(window.maximize_hit_region(), None, "清除命中区");
+}
+
+#[test]
 fn set_background_color_updates_options_and_ignores_the_same_value() {
     let mut window = window();
     assert_eq!(window.options().background, Color::BLACK);

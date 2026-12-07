@@ -435,11 +435,13 @@ impl NativeWindow {
         }
     }
 
-    pub(crate) fn sync_drag_regions(&mut self, app: &App) {
+    pub(crate) fn sync_window_regions(&mut self, app: &App) {
         let Some(window) = app.window(self.id) else {
             return;
         };
-        self.state_mut().set_drag_regions(window.drag_regions());
+        let state = self.state_mut();
+        state.set_drag_regions(window.drag_regions());
+        state.set_maximize_region(window.maximize_hit_region());
     }
 
     pub(crate) fn sync_chrome(&mut self, app: &mut App) {

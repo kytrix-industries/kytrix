@@ -4,6 +4,7 @@ pub mod assets;
 pub mod badge;
 pub mod brand;
 pub mod button;
+pub mod chrome;
 pub mod color_picker;
 pub mod context_menu;
 pub mod dialog;

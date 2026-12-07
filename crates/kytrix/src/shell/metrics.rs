@@ -8,9 +8,9 @@ pub(crate) const PANEL_BORDER: LogicalPx = px(1.0);
 
 pub(crate) const PANEL_RADIUS: LogicalPx = px(4.0);
 
-pub(crate) const TITLE_BAR_HEIGHT: LogicalPx = px(28.0);
+pub(crate) const TITLE_BAR_HEIGHT: LogicalPx = px(30.0);
 
-pub(crate) const TITLE_BAR_PADDING: LogicalPx = px(4.0);
+pub(crate) const TITLE_BAR_PADDING: LogicalPx = px(3.0);
 
 pub(crate) const CONTROL_GAP: LogicalPx = px(4.0);
 
@@ -50,11 +50,11 @@ pub(crate) const fn bar_inset() -> LogicalPx {
     }
 }
 
-pub(crate) const fn bar_right_inset() -> LogicalPx {
+pub(crate) const fn bar_right_inset() -> Option<LogicalPx> {
     if cfg!(target_os = "macos") {
-        BAR_RIGHT_INSET_MACOS
+        Some(BAR_RIGHT_INSET_MACOS)
     } else {
-        BAR_INSET
+        None
     }
 }
 

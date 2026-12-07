@@ -207,6 +207,12 @@ pub(crate) fn os_version() -> OsVersion {
     }
 }
 
+#[must_use]
+pub(crate) fn snap_layouts_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| os_version().release() == WindowsRelease::Windows11)
+}
+
 fn module_export_available(module: PCWSTR, export: PCSTR) -> bool {
     let Ok(handle) = (unsafe { LoadLibraryW(module) }) else {
         return false;
@@ -293,6 +299,14 @@ mod tests {
             assert_eq!(os(10, 0, build).release(), WindowsRelease::Legacy);
             assert!(!os(10, 0, build).release().is_supported());
         }
+    }
+
+    #[test]
+    fn snap_layouts_are_available_on_windows_11() {
+        assert_eq!(
+            snap_layouts_available(),
+            os_version().release() == WindowsRelease::Windows11
+        );
     }
 
     #[test]

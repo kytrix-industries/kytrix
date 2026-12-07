@@ -641,22 +641,22 @@ fn tab_palette(slide: bool) -> RolePalette {
     RolePalette {
         normal: StateRoles {
             background: None,
-            foreground: Role::FgMuted,
+            foreground: Role::FgMuted.into(),
             border: None,
         },
         hover: StateRoles {
             background: (!slide).then_some(Role::VeilHover),
-            foreground: Role::FgMuted,
+            foreground: Role::FgMuted.into(),
             border: None,
         },
         active: StateRoles {
             background: (!slide).then_some(Role::SurfaceOverlay),
-            foreground: Role::FgDefault,
+            foreground: Role::FgDefault.into(),
             border: None,
         },
         disabled: StateRoles {
             background: None,
-            foreground: Role::FgDisabled,
+            foreground: Role::FgDisabled.into(),
             border: None,
         },
     }
@@ -666,22 +666,22 @@ fn close_palette() -> RolePalette {
     RolePalette {
         normal: StateRoles {
             background: None,
-            foreground: Role::FgMuted,
+            foreground: Role::FgMuted.into(),
             border: None,
         },
         hover: StateRoles {
             background: Some(Role::VeilHover),
-            foreground: Role::FgDefault,
+            foreground: Role::FgDefault.into(),
             border: None,
         },
         active: StateRoles {
             background: Some(Role::VeilActive),
-            foreground: Role::FgDefault,
+            foreground: Role::FgDefault.into(),
             border: None,
         },
         disabled: StateRoles {
             background: None,
-            foreground: Role::FgDisabled,
+            foreground: Role::FgDisabled.into(),
             border: None,
         },
     }
@@ -690,7 +690,7 @@ fn close_palette() -> RolePalette {
 fn close_side(size: UnifiedSize) -> LogicalPx {
     match size {
         UnifiedSize::Small => px(12.0),
-        UnifiedSize::Medium => px(16.0),
+        UnifiedSize::Compact | UnifiedSize::Medium => px(16.0),
         UnifiedSize::Large => px(20.0),
     }
 }

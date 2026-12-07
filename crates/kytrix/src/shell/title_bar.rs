@@ -7,11 +7,14 @@ use ui_core::{
     error::EngineError,
     math::{LogicalPx, LogicalRect, px},
     node::id::NodeId,
-    paint::style_builder::StyleBuilder,
+    paint::{color::Color, style_builder::StyleBuilder},
     window::{WindowId, WindowState},
 };
 use ui_kit::{
-    kit::{button::Button, icon::IconKind, size::UnifiedSizable},
+    kit::{
+        chrome::{ChromeAccent, ChromeButton},
+        icon::IconKind,
+    },
     theme::{handle::ThemeHandle, role::Role},
 };
 use updater_ui::{indicator::UpdateIndicator, updater::Updater};
@@ -31,6 +34,9 @@ pub(crate) const WINDOW_MINIMIZE: &str = "WINDOW_MINIMIZE";
 pub(crate) const WINDOW_MAXIMIZE: &str = "WINDOW_MAXIMIZE";
 pub(crate) const WINDOW_CLOSE: &str = "WINDOW_CLOSE";
 
+pub(crate) const WINDOW_CLOSE_ACCENT: Color =
+    Color::srgb(0.909_803_9, 0.066_666_67, 0.137_254_9, 1.0);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SystemButton {
     Minimize,
@@ -48,9 +54,9 @@ pub(crate) struct TitleBar {
     theme: ThemeHandle,
     translate: Translate,
     language: LanguageCode,
-    settings: Option<Button>,
+    settings: Option<ChromeButton>,
     settings_node: Option<NodeId>,
-    system_buttons: Vec<(SystemButton, Button, NodeId)>,
+    system_buttons: Vec<(SystemButton, ChromeButton, NodeId)>,
     market: Option<MarketParticipants>,
     profile: Option<ProfileMenu>,
     updater: Option<Updater>,
@@ -172,17 +178,21 @@ impl TitleBar {
                 bar.system_buttons.push((which, button, wrapper));
             }
         }
-        let right_inset = ui::container(
-            app,
-            window,
-            right,
-            StyleBuilder::new()
-                .flex_none()
-                .width((metrics::bar_right_inset() - metrics::CONTROL_GAP).max(LogicalPx::ZERO))
-                .height_full()
-                .build(),
-        )?;
-        bar.right_inset = Some(right_inset);
+        let right_inset = metrics::bar_right_inset()
+            .map(|inset| {
+                ui::container(
+                    app,
+                    window,
+                    right,
+                    StyleBuilder::new()
+                        .flex_none()
+                        .width((inset - metrics::CONTROL_GAP).max(LogicalPx::ZERO))
+                        .height_full()
+                        .build(),
+                )
+            })
+            .transpose()?;
+        bar.right_inset = right_inset;
 
         Ok(bar)
     }
@@ -260,13 +270,11 @@ impl TitleBar {
     fn build_settings_button(&mut self, app: &mut App, wrapper: NodeId) -> Result<(), EngineError> {
         let label = t_smol!(self.translate, "window.settings");
         let intents = self.intents.clone();
-        let button = Button::new(
+        let button = ChromeButton::new(
             app,
             self.theme.clone(),
             SmolStr::new_static("kytrix.titlebar.settings"),
         )
-        .ghost()
-        .small()
         .icon(IconKind::GearSix)
         .tooltip_text(label.clone())
         .a11y_label(label)
@@ -281,7 +289,7 @@ impl TitleBar {
         &mut self,
         app: &mut App,
         which: SystemButton,
-    ) -> Result<(Button, NodeId), EngineError> {
+    ) -> Result<(ChromeButton, NodeId), EngineError> {
         let (label, icon, selector) = match which {
             SystemButton::Minimize => (
                 t_smol!(self.translate, "window.system.minimize"),
@@ -315,10 +323,13 @@ impl TitleBar {
             SystemButton::Close => "kytrix.titlebar.close",
         };
         let intents = self.intents.clone();
-        let button = Button::new(app, self.theme.clone(), SmolStr::new_static(key))
-            .ghost()
-            .small()
+        let accent = match which {
+            SystemButton::Close => ChromeAccent::Fixed(WINDOW_CLOSE_ACCENT),
+            SystemButton::Minimize | SystemButton::Maximize => ChromeAccent::Brand,
+        };
+        let button = ChromeButton::new(app, self.theme.clone(), SmolStr::new_static(key))
             .icon(icon)
+            .accent(accent)
             .tooltip_text(label.clone())
             .a11y_label(label)
             .on_click(move |ctx| ui::report(ctx, &intents, intent.clone()));
@@ -368,6 +379,7 @@ impl TitleBar {
 
         self.sync_window_state(app)?;
         self.publish_drag_regions(app);
+        self.publish_maximize_hit_region(app);
 
         Ok(())
     }
@@ -494,7 +506,21 @@ impl TitleBar {
         &self.drag_regions
     }
 
+    fn publish_maximize_hit_region(&self, app: &mut App) {
+        let region = self
+            .system_buttons
+            .iter()
+            .find(|(which, _, _)| *which == SystemButton::Maximize)
+            .and_then(|(_, _, wrapper)| {
+                let tree = app.window(self.window)?.tree();
+                let bounds = tree.get(*wrapper).ok()?.layout().bounds;
+                (bounds.size.width > px(0.0) && bounds.size.height > px(0.0)).then_some(bounds)
+            });
+        app.set_maximize_hit_region(self.window, region);
+    }
+
     pub(crate) fn release(&mut self, app: &mut App) {
+        app.set_maximize_hit_region(self.window, None);
         if let Some(profile) = &mut self.profile {
             if let Some(node) = profile.trigger_node() {
                 let _ = app.remove_node(self.window, node);

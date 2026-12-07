@@ -1809,6 +1809,10 @@ impl App {
         window_set::set_drag_regions(self, window, regions)
     }
 
+    pub fn set_maximize_hit_region(&mut self, window: WindowId, region: Option<LogicalRect>) {
+        window_set::set_maximize_hit_region(self, window, region)
+    }
+
     pub fn on_close(&mut self, id: WindowId, handler: impl FnMut(&mut Self) -> bool + 'static) {
         window_set::on_close(self, id, handler)
     }

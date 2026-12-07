@@ -13,9 +13,8 @@ use ui_core::{
 };
 use ui_kit::{
     kit::{
-        button::Button,
+        chrome::ChromeButton,
         icon::IconKind,
-        size::UnifiedSizable as _,
         tooltip::{Tooltip, TooltipContent, TooltipOptions},
     },
     theme::handle::ThemeHandle,
@@ -117,7 +116,7 @@ impl std::fmt::Debug for UpdateIndicator {
 
 struct IndicatorBuilt {
     node: NodeId,
-    button: Button,
+    button: ChromeButton,
     tooltip: Tooltip,
     language: LanguageCode,
 }
@@ -169,13 +168,11 @@ impl IndicatorCore {
     fn build(&mut self, app: &mut App, language: LanguageCode) -> Result<(), EngineError> {
         let label = t_smol!(&self.translate, "window.updater.available");
         let updater = self.updater.clone();
-        let button = Button::new(
+        let button = ChromeButton::new(
             app,
             self.theme.clone(),
             format_smolstr!("{}.indicator", self.key),
         )
-        .ghost()
-        .small()
         .icon(IconKind::ArrowCircleUpFill)
         .a11y_label(label.clone())
         .on_click(move |ctx| updater.open_dialog(ctx.app_mut()));
@@ -216,7 +213,10 @@ mod tests {
 
     use download_provider::task::DownloadId;
     use smol_str::format_smolstr;
-    use ui_core::event::{Action, ActionSource};
+    use ui_core::{
+        event::{Action, ActionSource},
+        math::{LogicalSize, px},
+    };
 
     use super::*;
     use crate::{
@@ -265,6 +265,43 @@ mod tests {
             "a download in flight is the dialog's business, not the button's"
         );
         assert!(harness.find("test.updater.indicator").is_none());
+    }
+
+    #[test]
+    fn the_indicator_should_be_the_title_bars_twenty_four_pixel_square() {
+        let (mut harness, _indicator) = mounted();
+        let updater = harness.updater().clone();
+        updater.test_set_state(
+            harness.app.app_mut(),
+            UpdaterState::Available(release("1.2.3")),
+        );
+        harness.settle(2);
+
+        let node = harness
+            .find("test.updater.indicator")
+            .expect("the indicator is drawn");
+        let icon = {
+            let tree = harness.tree();
+            let button = tree.get(node).expect("the indicator is a node");
+            assert_eq!(
+                button.layout().bounds.size,
+                LogicalSize::new(px(24.0), px(24.0)),
+                "the update indicator is a 24 px square"
+            );
+            tree.children_ids(node)
+                .next()
+                .expect("the indicator draws its icon")
+        };
+        let tree = harness.tree();
+        assert_eq!(
+            tree.get(icon)
+                .expect("the icon is a node")
+                .layout()
+                .bounds
+                .size,
+            LogicalSize::new(px(16.0), px(16.0)),
+            "the update indicator draws a 16 px icon"
+        );
     }
 
     #[test]

@@ -489,6 +489,21 @@ pub(crate) fn set_drag_regions(app: &mut App, id: WindowId, regions: &[crate::ma
     app.dispatcher.wake();
 }
 
+pub(crate) fn set_maximize_hit_region(
+    app: &mut App,
+    id: WindowId,
+    region: Option<crate::math::LogicalRect>,
+) {
+    let Some(target) = app.window_set.windows.get_mut(&id) else {
+        return;
+    };
+    if target.maximize_hit_region() == region {
+        return;
+    }
+    target.set_maximize_hit_region(region);
+    app.dispatcher.wake();
+}
+
 pub(crate) fn on_close(
     app: &mut App,
     id: WindowId,

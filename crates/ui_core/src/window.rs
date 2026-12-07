@@ -334,6 +334,7 @@ pub struct Window {
     a11y: crate::a11y::adapter::A11yBridge,
     ime_cursor: Option<ImeCursorRequest>,
     titlebar_drag_regions: Vec<LogicalRect>,
+    maximize_hit_region: Option<LogicalRect>,
     #[cfg(target_os = "linux")]
     ime_content: ImeContentType,
     state: WindowState,
@@ -442,6 +443,7 @@ impl Window {
             a11y: crate::a11y::adapter::A11yBridge::new(),
             ime_cursor: None,
             titlebar_drag_regions: Vec::new(),
+            maximize_hit_region: None,
             #[cfg(target_os = "linux")]
             ime_content: ImeContentType::default(),
             state,
@@ -1381,6 +1383,18 @@ impl Window {
     #[must_use]
     pub(crate) fn drag_regions(&self) -> &[LogicalRect] {
         &self.titlebar_drag_regions
+    }
+
+    pub fn set_maximize_hit_region(&mut self, region: Option<LogicalRect>) {
+        if self.maximize_hit_region == region {
+            return;
+        }
+        self.maximize_hit_region = region;
+    }
+
+    #[must_use]
+    pub fn maximize_hit_region(&self) -> Option<LogicalRect> {
+        self.maximize_hit_region
     }
 
     #[cfg(target_os = "linux")]

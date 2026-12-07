@@ -719,8 +719,10 @@ fn click_target(app: &App, window: WindowId, wrapper: NodeId) -> Option<(NodeId,
             continue;
         };
         let bounds = entry.layout().bounds;
-        if entry.style_patch().cursor == Some(Cursor::Pointer)
-            && bounds.size.width > px(0.0)
+        if matches!(
+            entry.style_patch().cursor,
+            Some(Cursor::Default) | Some(Cursor::Pointer)
+        ) && bounds.size.width > px(0.0)
             && bounds.size.height > px(0.0)
         {
             let area = bounds.size.width.value() * bounds.size.height.value();

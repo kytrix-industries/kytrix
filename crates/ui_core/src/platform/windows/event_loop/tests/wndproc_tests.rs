@@ -27,8 +27,9 @@ use windows::Win32::{
             WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_CHAR,
             WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
             WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-            WM_MOUSEMOVE, WM_MOVE, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_SETTINGCHANGE,
-            WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+            WM_MOUSEMOVE, WM_MOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
+            WM_NCMOUSEMOVE, WM_PAINT, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN,
+            WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
         },
     },
 };
@@ -42,7 +43,7 @@ use crate::{
         dispatcher::{Dispatcher, UserTask, WM_APP_COMPOSITION_WAKE, WM_APP_FRAME_WAKE},
         event::PlatformEvent,
         windows::{
-            dark_mode, dpi,
+            capabilities, dark_mode, dpi,
             ime::{self, ImeApplied, ImeCommand},
             placement,
             window::NativeWindow,
@@ -893,6 +894,143 @@ fn drag_regions_hit_test_as_caption_and_clear_back_to_the_system() {
 }
 
 #[test]
+fn the_maximize_region_hit_tests_as_a_system_button_on_windows_11() {
+    let _runtime = runtime();
+    let dispatcher = Dispatcher::new();
+    let (hwnd, state, class_name) =
+        frameless_hidden_window("KytrixWndProcMaximizeRegion", dispatcher, 640, 480);
+    let raw = unsafe { &mut *state };
+    let scale = raw.scale();
+    let mut client_origin = POINT::default();
+    assert!(
+        unsafe { ClientToScreen(hwnd, &mut client_origin) }.as_bool(),
+        "ClientToScreen"
+    );
+    raw.set_maximize_region(Some(LogicalRect::new(
+        px(10.0),
+        px(10.0),
+        px(24.0),
+        px(24.0),
+    )));
+
+    let expected = if capabilities::snap_layouts_available() {
+        HTMAXBUTTON
+    } else {
+        HTCLIENT
+    };
+    assert_eq!(
+        hit_test(hwnd, scale, client_origin, 20.0, 20.0),
+        expected,
+        "the maximize region is the system's snap-layout target on Windows 11"
+    );
+    assert_eq!(
+        hit_test(hwnd, scale, client_origin, 40.0, 20.0),
+        HTCLIENT,
+        "outside the maximize region stays client"
+    );
+
+    raw.set_maximize_region(None);
+    assert_eq!(
+        hit_test(hwnd, scale, client_origin, 20.0, 20.0),
+        HTCLIENT,
+        "clearing the region restores client hit testing"
+    );
+    destroy_hidden_window(hwnd, state);
+    let _ = class_name;
+}
+
+#[test]
+fn nonclient_mouse_messages_over_the_maximize_region_reach_the_pointer_pipeline() {
+    if !capabilities::snap_layouts_available() {
+        return;
+    }
+    let _runtime = runtime();
+    let dispatcher = Dispatcher::new();
+    let (hwnd, state, class_name) =
+        frameless_hidden_window("KytrixWndProcMaximizeInput", dispatcher, 640, 480);
+    let raw = unsafe { &mut *state };
+    let scale = raw.scale();
+    let mut client_origin = POINT::default();
+    assert!(
+        unsafe { ClientToScreen(hwnd, &mut client_origin) }.as_bool(),
+        "ClientToScreen"
+    );
+    raw.set_maximize_region(Some(LogicalRect::new(
+        px(10.0),
+        px(10.0),
+        px(24.0),
+        px(24.0),
+    )));
+    let point = POINT {
+        x: client_origin.x + (20.0 * scale.factor()).round() as i32,
+        y: client_origin.y + (20.0 * scale.factor()).round() as i32,
+    };
+    let encoded = encoded_point(point.x, point.y);
+
+    unsafe {
+        SendMessageW(hwnd, WM_NCMOUSEMOVE, None, Some(LPARAM(encoded)));
+    }
+    assert!(
+        raw.take_events()
+            .iter()
+            .any(|stamped| matches!(stamped.event, PlatformEvent::Pointer { .. })),
+        "a non-client move over the maximize region feeds the pointer pipeline"
+    );
+
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_NCLBUTTONDOWN,
+            Some(WPARAM(HTMAXBUTTON as usize)),
+            Some(LPARAM(encoded)),
+        );
+    }
+    assert!(
+        raw.take_events().iter().any(|stamped| matches!(
+            stamped.event,
+            PlatformEvent::Pointer {
+                kind: crate::platform::event::PointerKind::Down(
+                    crate::event::PointerButton::Primary
+                ),
+                ..
+            }
+        )),
+        "a non-client press reaches the maximize control"
+    );
+
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_NCLBUTTONUP,
+            Some(WPARAM(HTMAXBUTTON as usize)),
+            Some(LPARAM(encoded)),
+        );
+    }
+    assert!(
+        raw.take_events().iter().any(|stamped| matches!(
+            stamped.event,
+            PlatformEvent::Pointer {
+                kind: crate::platform::event::PointerKind::Up(crate::event::PointerButton::Primary),
+                ..
+            }
+        )),
+        "a non-client release reaches the maximize control"
+    );
+
+    unsafe {
+        SendMessageW(hwnd, WM_NCMOUSELEAVE, None, None);
+    }
+    assert!(
+        raw.take_events()
+            .iter()
+            .any(|stamped| matches!(stamped.event, PlatformEvent::PointerLeave)),
+        "leaving the non-client region releases the pointer hover"
+    );
+    destroy_hidden_window(hwnd, state);
+    let _ = class_name;
+}
+
+#[test]
 fn the_pump_sync_copies_drag_regions_into_the_wndproc_state() {
     let runtime = runtime();
     let mut app = App::new(runtime.handle().clone());
@@ -917,7 +1055,7 @@ fn the_pump_sync_copies_drag_regions_into_the_wndproc_state() {
 
     let first = [LogicalRect::new(px(0.0), px(0.0), px(320.0), px(32.0))];
     app.set_drag_regions(id, &first);
-    native.sync_drag_regions(&app);
+    native.sync_window_regions(&app);
     assert_eq!(native.state_mut().drag_regions(), &first);
     assert_eq!(
         hit_test(hwnd, scale, client_origin, 10.0, 10.0),
@@ -927,7 +1065,7 @@ fn the_pump_sync_copies_drag_regions_into_the_wndproc_state() {
 
     let second = [LogicalRect::new(px(0.0), px(0.0), px(120.0), px(16.0))];
     app.set_drag_regions(id, &second);
-    native.sync_drag_regions(&app);
+    native.sync_window_regions(&app);
     assert_eq!(native.state_mut().drag_regions(), &second);
     assert_eq!(
         hit_test(hwnd, scale, client_origin, 200.0, 10.0),
@@ -936,9 +1074,21 @@ fn the_pump_sync_copies_drag_regions_into_the_wndproc_state() {
     );
 
     app.set_drag_regions(id, &[]);
-    native.sync_drag_regions(&app);
+    native.sync_window_regions(&app);
     assert!(native.state_mut().drag_regions().is_empty());
     assert_eq!(hit_test(hwnd, scale, client_origin, 10.0, 10.0), HTCLIENT);
+
+    let region = LogicalRect::new(px(280.0), px(2.0), px(24.0), px(24.0));
+    app.set_maximize_hit_region(id, Some(region));
+    native.sync_window_regions(&app);
+    assert_eq!(
+        native.state_mut().maximize_region(),
+        Some(region),
+        "the maximize hit region is published to the native state"
+    );
+    app.set_maximize_hit_region(id, None);
+    native.sync_window_regions(&app);
+    assert_eq!(native.state_mut().maximize_region(), None);
 }
 
 #[test]

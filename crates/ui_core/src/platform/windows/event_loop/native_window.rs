@@ -81,7 +81,7 @@ pub(super) fn sync_native_windows(
             let mut target = composition::lock(&target);
             target.set_geometry(client, client)?;
         }
-        native.sync_drag_regions(app);
+        native.sync_window_regions(app);
         native.note_composition_geometry((client, client));
         native.show();
         windows.push(native);

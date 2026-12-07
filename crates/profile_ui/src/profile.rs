@@ -27,11 +27,13 @@ use ui_core::{
     resources::PendingResource,
     window::WindowId,
 };
+#[cfg(test)]
+use ui_kit::kit::button::Button;
 use ui_kit::kit::{
-    button::Button,
+    chrome::ChromeButton,
     dialog::Dialog,
+    icon::IconKind,
     popup_panel::{PanelWidth, PopupPanel, PopupPanelOptions, PopupSurface},
-    size::UnifiedSizable,
     tooltip::{Tooltip, TooltipContent, TooltipOptions},
 };
 use widget::error::{TranslatedError, dialog_engine_error, popup_engine_error};
@@ -45,10 +47,6 @@ use crate::{
     oauth::{self, AccountFailure, LoginError},
     session::SessionWatch,
 };
-
-const TRIGGER_AVATAR_SIZE: f32 = 16.0;
-
-const TRIGGER_ACCOUNT_AVATAR_SIZE: f32 = 24.0;
 
 const TRIGGER_AVATAR_ID: &str = "TEST_PROFILE_TRIGGER_AVATAR";
 
@@ -87,7 +85,7 @@ struct TriggerShape {
 }
 
 struct Trigger {
-    button: Button,
+    button: ChromeButton,
     node: NodeId,
     shape: TriggerShape,
 }
@@ -1247,68 +1245,26 @@ struct TriggerBuild<'a> {
 impl TriggerBuild<'_> {
     fn build(&self, app: &mut App) -> Result<Trigger, EngineError> {
         let language = self.host.language(app);
-        let button = Button::new(
+        let mut button = ChromeButton::new(
             app,
             self.host.theme().clone(),
             format_smolstr!("{key}:trigger", key = self.key),
         )
-        .ghost()
-        .small()
         .a11y_label(trigger_a11y_label(self.snapshot, self.host.translate()))
         .on_click(trigger_on_click(self.requests));
-        let node = button.build(app, self.window, self.parent)?;
-        let face_size = if self.face.is_some() {
-            TRIGGER_ACCOUNT_AVATAR_SIZE
-        } else {
-            TRIGGER_AVATAR_SIZE
-        };
-        let face = NodeBuilder::boxed()
-            .id(TRIGGER_AVATAR_ID)
-            .style(
-                ui_core::paint::style_builder::StyleBuilder::new()
-                    .size(px(face_size), px(face_size))
-                    .items_center()
-                    .justify_center()
-                    .build(),
-            )
-            .build(
-                app.window_mut(self.window)
-                    .ok_or(EngineError::UnknownWindow {
-                        window: self.window,
-                    })?
-                    .tree_mut(),
-                node,
-            )?;
-        match self.face {
-            Some(texture) => {
-                NodeBuilder::image_pending(texture.pending, ui_core::node::image::ImageFit::Cover)
-                    .style(
-                        ui_core::paint::style_builder::StyleBuilder::new()
-                            .size(px(face_size), px(face_size))
-                            .build(),
-                    )
-                    .build(
-                        app.window_mut(self.window)
-                            .ok_or(EngineError::UnknownWindow {
-                                window: self.window,
-                            })?
-                            .tree_mut(),
-                        face,
-                    )?;
-            }
-            None => {
-                ui_kit::kit::icon::IconSpec::new(ui_kit::kit::icon::IconKind::User)
-                    .with_size(px(face_size))
-                    .build_themed(
-                        app,
-                        self.window,
-                        face,
-                        self.host.theme(),
-                        ui_kit::theme::role::Role::FgMuted,
-                    )
-                    .map_err(|error| trigger_icon_error(self.window, error))?;
-            }
+        if self.face.is_none() {
+            button = button.icon(IconKind::User);
         }
+        let button = match self.face {
+            Some(texture) => {
+                let pending = texture.pending;
+                button.content(move |app, window, parent| {
+                    build_trigger_face(app, window, parent, pending)
+                })
+            }
+            None => button,
+        };
+        let node = button.build(app, self.window, self.parent)?;
 
         Ok(Trigger {
             button,
@@ -1322,6 +1278,44 @@ impl TriggerBuild<'_> {
     }
 }
 
+fn build_trigger_face(
+    app: &mut App,
+    window: WindowId,
+    parent: NodeId,
+    pending: PendingResource,
+) -> Result<(), EngineError> {
+    let face_size = px(16.0);
+    let face = NodeBuilder::boxed()
+        .id(TRIGGER_AVATAR_ID)
+        .style(
+            ui_core::paint::style_builder::StyleBuilder::new()
+                .size(face_size, face_size)
+                .items_center()
+                .justify_center()
+                .build(),
+        )
+        .build(
+            app.window_mut(window)
+                .ok_or(EngineError::UnknownWindow { window })?
+                .tree_mut(),
+            parent,
+        )?;
+    NodeBuilder::image_pending(pending, ui_core::node::image::ImageFit::Cover)
+        .style(
+            ui_core::paint::style_builder::StyleBuilder::new()
+                .size(face_size, face_size)
+                .build(),
+        )
+        .build(
+            app.window_mut(window)
+                .ok_or(EngineError::UnknownWindow { window })?
+                .tree_mut(),
+            face,
+        )?;
+
+    Ok(())
+}
+
 fn trigger_on_click(
     request: Signal<Option<MenuRequest>>,
 ) -> impl Fn(&mut ui_core::interaction::ActionCtx<'_>) + 'static {
@@ -1329,13 +1323,6 @@ fn trigger_on_click(
         ctx.write(&request, Some(MenuRequest::Trigger));
         let window = ctx.window();
         let _ = ctx.app_mut().request_frame(window);
-    }
-}
-
-fn trigger_icon_error(window: WindowId, error: ui_kit::kit::icon::IconError) -> EngineError {
-    match error {
-        ui_kit::kit::icon::IconError::Node(error) => error,
-        _ => EngineError::UnknownWindow { window },
     }
 }
 
@@ -1392,7 +1379,6 @@ mod tests {
         popup::PopupTier,
         resources::ImageResourceKind,
     };
-    use ui_kit::kit::size::UnifiedSize;
     use widget::error::TranslatedError;
 
     use super::{MenuEvent, ProfileMenu};
@@ -1490,15 +1476,31 @@ mod tests {
             harness
                 .bounds(trigger)
                 .expect("the trigger is laid out")
-                .size
-                .height,
-            UnifiedSize::Small.h(),
-            "the control is the title bar's control height"
+                .size,
+            LogicalSize::new(px(24.0), px(24.0)),
+            "the control is a 24 px title bar square"
         );
+        let tree = harness
+            .app()
+            .window(harness.window())
+            .expect("the harness window")
+            .tree();
+        let icon = tree
+            .children_ids(trigger)
+            .next()
+            .expect("the placeholder icon");
+        assert!(matches!(
+            tree.get(icon).expect("the placeholder icon").kind(),
+            NodeKind::Image(_)
+        ));
         assert_eq!(
-            bounds(&harness, "TEST_PROFILE_TRIGGER_AVATAR").size,
+            tree.get(icon)
+                .expect("the placeholder icon")
+                .layout()
+                .bounds
+                .size,
             LogicalSize::new(px(16.0), px(16.0)),
-            "the placeholder face is the size the title bar's other marks take"
+            "the placeholder icon is 16 px"
         );
     }
 
@@ -2426,8 +2428,8 @@ mod tests {
 
         assert_eq!(
             bounds(&harness, "TEST_PROFILE_TRIGGER_AVATAR").size,
-            LogicalSize::new(px(24.0), px(24.0)),
-            "the account's own picture is drawn larger than the placeholder"
+            LogicalSize::new(px(16.0), px(16.0)),
+            "the account's own picture fills the trigger's icon box"
         );
         let face = harness
             .find("TEST_PROFILE_TRIGGER_AVATAR")
@@ -2460,7 +2462,7 @@ mod tests {
         assert_eq!(
             image.intrinsic(DevicePixelRatio::ONE),
             LogicalSize::new(px(56.0), px(56.0)),
-            "the avatar registers its intrinsic size, not the 24 px trigger box"
+            "the avatar registers its intrinsic size, not the 16 px trigger box"
         );
         assert_eq!(
             harness.menu().face().map(|(svg, _)| svg.as_str()),

@@ -190,7 +190,7 @@ pub(crate) fn run(mut app: App) -> Result<(), EngineError> {
         }
         {
             let app = app.borrow();
-            native.sync_drag_regions(&app);
+            native.sync_window_regions(&app);
         }
         {
             let target = native.composition();
@@ -510,7 +510,7 @@ pub(super) fn pump_loop(
             let mut app = app_cell.borrow_mut();
             for native in windows.iter_mut() {
                 native.update_a11y(&mut app);
-                native.sync_drag_regions(&app);
+                native.sync_window_regions(&app);
                 native.sync_ime_enabled(&mut app);
                 native.sync_ime_cursor_area(&app);
             }

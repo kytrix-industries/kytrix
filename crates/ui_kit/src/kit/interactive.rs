@@ -45,14 +45,26 @@ const CORNER_RADIUS: LogicalPx = LogicalPx::new(4.0);
 
 const CLICK_ACTION_SUFFIX: &str = ".click";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StateColor {
+    Role(Role),
+    Fixed(Color),
+}
+
+impl From<Role> for StateColor {
+    fn from(role: Role) -> Self {
+        Self::Role(role)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StateRoles {
     pub background: Option<Role>,
-    pub foreground: Role,
+    pub foreground: StateColor,
     pub border: Option<Role>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RolePalette {
     pub normal: StateRoles,
     pub hover: StateRoles,
@@ -66,6 +78,8 @@ pub struct Interactive {
     variant: InteractiveVariant,
     palette: Option<RolePalette>,
     size: UnifiedSize,
+    width: Option<LogicalPx>,
+    height: Option<LogicalPx>,
     disabled: bool,
     loading: bool,
     selected: bool,
@@ -133,6 +147,8 @@ impl Interactive {
             variant: InteractiveVariant::default(),
             palette: None,
             size: UnifiedSize::Medium,
+            width: None,
+            height: None,
             disabled: false,
             loading: false,
             selected: false,
@@ -274,6 +290,17 @@ impl Interactive {
     }
 
     #[must_use]
+    pub(crate) fn with_box_size(
+        mut self,
+        width: Option<LogicalPx>,
+        height: Option<LogicalPx>,
+    ) -> Self {
+        self.width = width;
+        self.height = height;
+        self
+    }
+
+    #[must_use]
     pub fn unified_size(&self) -> UnifiedSize {
         self.size
     }
@@ -383,23 +410,21 @@ impl Interactive {
         let a11y_set = self.a11y_set;
         let chrome = self.chrome;
 
-        let style = if chrome {
-            StyleBuilder::new()
+        let style = {
+            let mut style = StyleBuilder::new()
                 .flex_row()
                 .items_center()
                 .gap(self.size.gap())
-                .padding_x(self.size.px())
-                .height(self.size.h())
-                .border(theme.tokens().border_width)
-                .build()
-        } else {
-            StyleBuilder::new()
-                .flex_row()
-                .items_center()
-                .gap(self.size.gap())
-                .height(self.size.h())
-                .padding_x(self.size.px())
-                .build()
+                .height(self.height.unwrap_or_else(|| self.size.h()));
+            style = if let Some(width) = self.width {
+                style.width(width).justify_center()
+            } else {
+                style.padding_x(self.size.px())
+            };
+            if chrome {
+                style = style.border(theme.tokens().border_width);
+            }
+            style.build()
         };
         let paint = {
             let mut paint = PaintBuilder::new().build();
@@ -441,7 +466,7 @@ impl Interactive {
                     enabled: (!enabled).then_some(false),
                     pointer_events: (!enabled).then_some(false),
                     cursor: Some(if enabled {
-                        Cursor::Pointer
+                        Cursor::Default
                     } else {
                         Cursor::NotAllowed
                     }),
@@ -666,7 +691,10 @@ fn state_colors(
             background: roles
                 .background
                 .map_or(Color::TRANSPARENT, |role| theme.role(cx, role)),
-            foreground: theme.role(cx, roles.foreground),
+            foreground: match roles.foreground {
+                StateColor::Role(role) => theme.role(cx, role),
+                StateColor::Fixed(color) => color,
+            },
             border: roles
                 .border
                 .map_or(Color::TRANSPARENT, |role| theme.role(cx, role)),
@@ -988,6 +1016,16 @@ mod tests {
         let _ = harness.app.drain().expect("动画帧");
         let recipe = light_theme().components().interactive.filled.normal;
         assert_color(patch(&harness).background, recipe.background, "背景配方");
+    }
+
+    #[test]
+    fn an_enabled_control_uses_the_arrow_cursor() {
+        let harness = harness();
+        assert_eq!(
+            patch(&harness).cursor,
+            Some(Cursor::Default),
+            "启用态的默认 cursor 是箭头，不是手型"
+        );
     }
 
     #[test]

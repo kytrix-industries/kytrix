@@ -57,8 +57,6 @@ const SURFACE_PADDING: f32 = 4.0;
 
 const PANEL_CONTENT_WIDTH: f32 = PANEL_WIDTH - 2.0 * SURFACE_PADDING;
 
-const TRIGGER_ICON_SIZE: f32 = 12.0;
-
 const MARK_SIZE: LogicalPx = px(14.0);
 
 const ACTION_WIDTH: f32 = 64.0;
@@ -229,7 +227,7 @@ impl MenuInner {
         let weak = self.self_weak.clone();
         let trigger = Interactive::new(app, theme.clone(), trigger_key)
             .variant(InteractiveVariant::Ghost)
-            .with_unified_size(UnifiedSize::Small)
+            .with_unified_size(UnifiedSize::Compact)
             .a11y_role(A11yRole::Button)
             .a11y_label_signal(self.a11y_label)
             .on_click(move |ctx| {
@@ -244,7 +242,7 @@ impl MenuInner {
             });
         let trigger_node = trigger.build_bare(app, window, parent)?;
         IconSpec::new(IconKind::Bank)
-            .with_size(px(TRIGGER_ICON_SIZE))
+            .with_size(UnifiedSize::Compact.icon_size())
             .build_themed(app, window, trigger_node, &theme, Role::FgDefault)?;
         self.trigger = Some(trigger);
         self.trigger_node = Some(trigger_node);
@@ -880,7 +878,7 @@ mod tests {
     use smol_str::SmolStr;
     use ui_core::{
         event::{KeyCode, Modifiers},
-        math::LogicalPoint,
+        math::{LogicalPoint, LogicalSize},
         node::builder::NodeBuilder,
     };
 
@@ -997,6 +995,19 @@ mod tests {
             cursor = tree.parent(current);
         }
         assert!(within, "Tab keeps the focus inside the modal panel");
+    }
+
+    #[test]
+    fn the_trigger_should_be_the_title_bars_twenty_four_pixel_square() {
+        let harness = Harness::new();
+        let trigger = harness.menu().trigger_node().expect("the trigger is built");
+        let bounds = harness.bounds(trigger).expect("the trigger is laid out");
+
+        assert_eq!(
+            bounds.size,
+            LogicalSize::new(px(24.0), px(24.0)),
+            "the trigger is a 24 px title bar square"
+        );
     }
 
     #[test]

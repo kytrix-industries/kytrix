@@ -176,7 +176,11 @@ impl Harness {
         let mut stack = vec![node];
         while let Some(candidate) = stack.pop() {
             if tree.get(candidate).is_ok_and(|entry| {
-                entry.style_patch().cursor == Some(ui_core::paint::style::Cursor::Pointer)
+                matches!(
+                    entry.style_patch().cursor,
+                    Some(ui_core::paint::style::Cursor::Default)
+                        | Some(ui_core::paint::style::Cursor::NotAllowed)
+                )
             }) {
                 return candidate;
             }
@@ -369,6 +373,7 @@ mod tests {
     use download_provider::{request::DownloadRequest, task::DownloadId};
     use network::transport::http::HttpClientClass;
     use smol_str::format_smolstr;
+    use ui_core::paint::color::ColorResolver;
 
     use super::*;
     use crate::shell::{
@@ -378,7 +383,9 @@ mod tests {
         },
         metrics,
         root::BODY_PANEL,
-        title_bar::TITLE_BAR_SETTINGS,
+        title_bar::{
+            TITLE_BAR_SETTINGS, WINDOW_CLOSE, WINDOW_CLOSE_ACCENT, WINDOW_MAXIMIZE, WINDOW_MINIMIZE,
+        },
     };
     fn command_modifiers() -> Modifiers {
         if cfg!(target_os = "macos") {
@@ -641,9 +648,9 @@ mod tests {
             markets[0]
         );
         assert_eq!(
-            markets[0].size.height,
-            ui_kit::kit::size::UnifiedSize::Small.h(),
-            "the 28px title bar only carries small controls"
+            markets[0].size,
+            LogicalSize::new(px(24.0), px(24.0)),
+            "the title bar control is a 24 px square"
         );
         let size = harness.window_size();
         let offset = centre.origin.x + centre.size.width / 2.0 - size.width / 2.0;
@@ -651,6 +658,204 @@ mod tests {
             offset.abs() <= px(1.0),
             "the market button is one pixel off the window centre: {offset:?}"
         );
+    }
+    #[test]
+    fn the_title_bar_controls_should_all_be_twenty_four_pixel_squares() {
+        let harness = Harness::new();
+        let square = LogicalSize::new(px(24.0), px(24.0));
+        let icon = LogicalSize::new(px(16.0), px(16.0));
+        let market_icon_size = LogicalSize::new(px(20.0), px(20.0));
+
+        let settings_node = harness
+            .node(TITLE_BAR_SETTINGS)
+            .expect("the settings control is drawn");
+        let settings = harness
+            .tree()
+            .get(settings_node)
+            .expect("the settings control is drawn")
+            .layout()
+            .bounds;
+        assert_eq!(settings.size, square, "the settings control");
+        let icon_size = |control: NodeId| {
+            let tree = harness.tree();
+            let button = tree
+                .children_ids(control)
+                .next()
+                .expect("the control's button");
+            let icon = tree.children_ids(button).next().expect("the button's icon");
+            tree.get(icon)
+                .expect("the icon is drawn")
+                .layout()
+                .bounds
+                .size
+        };
+        assert_eq!(icon_size(settings_node), icon, "the settings icon");
+        let settings_button = {
+            let tree = harness.tree();
+            tree.children_ids(settings_node)
+                .next()
+                .expect("the settings button")
+        };
+        assert_eq!(
+            harness
+                .tree()
+                .get(settings_button)
+                .expect("the settings button")
+                .style_patch()
+                .cursor,
+            Some(ui_core::paint::style::Cursor::Default),
+            "the settings button uses the arrow cursor"
+        );
+
+        if metrics::draws_system_buttons() {
+            for selector in [WINDOW_MINIMIZE, WINDOW_MAXIMIZE, WINDOW_CLOSE] {
+                let bounds = harness.bounds(selector).expect("a window control");
+                assert_eq!(bounds.size, square, "{selector}");
+                let control = harness.node(selector).expect("a window control");
+                assert_eq!(icon_size(control), icon, "{selector} icon");
+            }
+            let maximize = harness
+                .bounds(WINDOW_MAXIMIZE)
+                .expect("the maximize control is drawn");
+            let region = harness
+                .app
+                .app()
+                .window(harness.window)
+                .expect("the window is alive")
+                .maximize_hit_region()
+                .expect("the maximize hit region is published");
+            assert_eq!(
+                region, maximize,
+                "the native hit region is the maximize control"
+            );
+        }
+
+        let trigger = harness
+            .shell
+            .borrow()
+            .title_bar()
+            .profile()
+            .expect("the account control")
+            .trigger_node()
+            .expect("the account trigger");
+        let account = harness
+            .tree()
+            .get(trigger)
+            .expect("the account trigger is drawn")
+            .layout()
+            .bounds;
+        assert_eq!(account.size, square, "the account control");
+        let account_icon = {
+            let tree = harness.tree();
+            tree.children_ids(trigger)
+                .next()
+                .expect("the account placeholder icon")
+        };
+        let tree = harness.tree();
+        assert_eq!(
+            tree.get(account_icon)
+                .expect("the account placeholder icon is drawn")
+                .layout()
+                .bounds
+                .size,
+            icon,
+            "the account icon"
+        );
+
+        let centre = harness
+            .node("TITLE_BAR_CENTER")
+            .expect("the title bar centre is drawn");
+        let (market, market_icon) = {
+            let tree = harness.tree();
+            let market = tree
+                .children_ids(centre)
+                .next()
+                .expect("the market control");
+            let market_icon = tree.children_ids(market).next().expect("the market icon");
+            (market, market_icon)
+        };
+        let tree = harness.tree();
+        assert_eq!(
+            tree.get(market)
+                .expect("the market control is drawn")
+                .layout()
+                .bounds
+                .size,
+            square,
+            "the market control"
+        );
+        assert_eq!(
+            tree.get(market_icon)
+                .expect("the market icon is drawn")
+                .layout()
+                .bounds
+                .size,
+            market_icon_size,
+            "the market icon keeps its own size"
+        );
+    }
+    #[test]
+    fn the_close_button_should_stand_at_the_title_bars_padding_from_the_right_edge() {
+        if !metrics::draws_system_buttons() {
+            return;
+        }
+        let harness = Harness::new();
+        let bar = harness.bounds("TITLE_BAR").expect("the title bar is drawn");
+        let close = harness
+            .bounds(WINDOW_CLOSE)
+            .expect("the close control is drawn");
+        let gap = bar.origin.x + bar.size.width - (close.origin.x + close.size.width);
+
+        assert_eq!(
+            gap,
+            metrics::TITLE_BAR_PADDING,
+            "the close control sits on the bar's padding"
+        );
+    }
+    #[test]
+    fn the_close_control_should_tint_red_without_painting_a_background() {
+        if !metrics::draws_system_buttons() {
+            return;
+        }
+        let mut harness = Harness::new();
+        harness.hover(WINDOW_CLOSE);
+        harness.settle();
+        let wrapper = harness.node(WINDOW_CLOSE).expect("the close control");
+        let (button, icon) = {
+            let tree = harness.tree();
+            let button = tree
+                .children_ids(wrapper)
+                .next()
+                .expect("the close control's button");
+            let icon = tree
+                .children_ids(button)
+                .next()
+                .expect("the close control's icon");
+            (button, icon)
+        };
+        let tree = harness.tree();
+        assert_eq!(
+            tree.get(button)
+                .expect("the close button")
+                .style_patch()
+                .background,
+            None,
+            "the close control paints no background"
+        );
+        let foreground = tree
+            .get(icon)
+            .expect("the close icon")
+            .style_patch()
+            .foreground
+            .expect("the close icon is tinted");
+        let actual = ColorResolver.resolve(foreground).components;
+        let expected = ColorResolver.resolve(WINDOW_CLOSE_ACCENT).components;
+        for channel in 0..4 {
+            assert!(
+                (actual[channel] - expected[channel]).abs() < 1.0e-5,
+                "the close icon uses the fixed close red, channel {channel}: {actual:?} vs {expected:?}"
+            );
+        }
     }
     #[test]
     fn the_settings_button_should_toggle_the_page_area() {
@@ -1099,8 +1304,16 @@ mod tests {
             harness.shell.borrow().title_bar().profile().is_some(),
             "the title bar built the account control"
         );
+        let trigger = harness
+            .shell
+            .borrow()
+            .title_bar()
+            .profile()
+            .expect("the title bar built the account control")
+            .trigger_node()
+            .expect("the account control draws its trigger");
         assert!(
-            harness.exists("TEST_PROFILE_TRIGGER_AVATAR"),
+            harness.tree().get(trigger).is_ok(),
             "the account trigger is drawn; ids: {:?}",
             harness.debug_ids()
         );

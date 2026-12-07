@@ -41,6 +41,8 @@ pub struct Button {
     interactive: Interactive,
     variant: ButtonVariant,
     size: UnifiedSize,
+    width: Option<LogicalPx>,
+    height: Option<LogicalPx>,
     icon: Option<IconKind>,
     icon_size: Option<LogicalPx>,
     label: Option<SmolStr>,
@@ -65,6 +67,8 @@ impl Button {
             interactive: Interactive::new(app, theme, key),
             variant: ButtonVariant::Primary,
             size: UnifiedSize::Medium,
+            width: None,
+            height: None,
             icon: None,
             icon_size: None,
             label: None,
@@ -113,6 +117,25 @@ impl Button {
     #[must_use]
     pub fn variant(mut self, variant: ButtonVariant) -> Self {
         self.variant = variant;
+        self
+    }
+
+    #[must_use]
+    pub fn width(mut self, width: LogicalPx) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    #[must_use]
+    pub fn height(mut self, height: LogicalPx) -> Self {
+        self.height = Some(height);
+        self
+    }
+
+    #[must_use]
+    pub fn size(mut self, width: LogicalPx, height: LogicalPx) -> Self {
+        self.width = Some(width);
+        self.height = Some(height);
         self
     }
 
@@ -227,7 +250,11 @@ impl Button {
         window: WindowId,
         parent: NodeId,
     ) -> Result<NodeId, EngineError> {
-        let mut interactive = self.interactive.clone().with_unified_size(self.size);
+        let mut interactive = self
+            .interactive
+            .clone()
+            .with_unified_size(self.size)
+            .with_box_size(self.width, self.height);
         if let Some(label) = self.a11y_label.as_ref().or(self.label.as_ref()) {
             interactive = interactive.label(label.clone());
         }
@@ -341,22 +368,22 @@ fn danger_palette() -> RolePalette {
     RolePalette {
         normal: StateRoles {
             background: Some(Role::StatusDangerBase),
-            foreground: Role::FgOnBrand,
+            foreground: Role::FgOnBrand.into(),
             border: Some(Role::StatusDangerBase),
         },
         hover: StateRoles {
             background: Some(Role::StatusDangerBase),
-            foreground: Role::FgOnBrand,
+            foreground: Role::FgOnBrand.into(),
             border: Some(Role::StatusDangerBorder),
         },
         active: StateRoles {
             background: Some(Role::StatusDangerBorder),
-            foreground: Role::FgOnBrand,
+            foreground: Role::FgOnBrand.into(),
             border: Some(Role::StatusDangerBorder),
         },
         disabled: StateRoles {
             background: Some(Role::SurfaceControl),
-            foreground: Role::FgDisabled,
+            foreground: Role::FgDisabled.into(),
             border: Some(Role::SurfaceControl),
         },
     }
@@ -369,7 +396,7 @@ mod tests {
     use ui_core::{
         a11y::A11yRole,
         event::{ActionSource, InputEvent, Modifiers, PointerButton},
-        math::{LogicalPoint, px},
+        math::{LogicalPoint, LogicalSize, px},
         node::{id::NodeId, tree::NodeKind},
         paint::color::{Color, ColorResolver},
         test_support::app::TestApp,
@@ -377,7 +404,10 @@ mod tests {
 
     use super::{Button, ButtonVariant};
     use crate::{
-        kit::{icon::IconKind, size::UnifiedSizable},
+        kit::{
+            icon::IconKind,
+            size::{UnifiedSizable, UnifiedSize},
+        },
         theme::{appearance::Appearance, handle::ThemeHandle, resolved::Theme, role::Role},
     };
 
@@ -398,6 +428,17 @@ mod tests {
         let _ = button.sync(app.app_mut());
         let _ = app.drain().expect("frame");
         Harness { app, button, node }
+    }
+
+    fn sized(configure: impl FnOnce(Button) -> Button) -> (TestApp, NodeId) {
+        let mut app = TestApp::new();
+        let theme = ThemeHandle::new(app.app_mut(), Appearance::Light);
+        let button = configure(Button::new(app.app_mut(), theme, "sized"));
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let node = button.build(app.app_mut(), window, root).expect("build");
+        let _ = app.drain().expect("frame");
+        (app, node)
     }
 
     fn patch(harness: &Harness) -> ui_core::paint::style::StylePatch {
@@ -505,6 +546,62 @@ mod tests {
             taffy::style::Dimension::auto(),
             "文字节点高度由行高决定"
         );
+    }
+
+    #[test]
+    fn an_explicit_size_fixes_the_box_and_centers_the_content() {
+        let (app, node) = sized(|button| {
+            button
+                .icon(IconKind::Check)
+                .icon_size(px(16.0))
+                .size(px(24.0), px(24.0))
+        });
+        let bounds = app.probe().bounds(node).expect("bounds");
+        assert_eq!(
+            bounds.size,
+            LogicalSize::new(px(24.0), px(24.0)),
+            "显式尺寸就是按钮外框"
+        );
+        let window = app.window_id();
+        let tree = app.app().window(window).expect("window").tree();
+        let icon = tree.children_ids(node).next().expect("the icon");
+        let icon_bounds = tree.get(icon).expect("the icon node").layout().bounds;
+        assert_eq!(
+            icon_bounds.size,
+            LogicalSize::new(px(16.0), px(16.0)),
+            "图标保持显式尺寸"
+        );
+        assert_eq!(
+            icon_bounds.origin,
+            LogicalPoint::new(bounds.origin.x + px(4.0), bounds.origin.y + px(4.0)),
+            "内容在框内居中"
+        );
+    }
+
+    #[test]
+    fn width_and_height_override_the_size_ladder_independently() {
+        let (app, node) = sized(|button| {
+            button
+                .icon(IconKind::Check)
+                .icon_size(px(16.0))
+                .width(px(40.0))
+        });
+        let bounds = app.probe().bounds(node).expect("bounds");
+        assert_eq!(
+            bounds.size,
+            LogicalSize::new(px(40.0), UnifiedSize::Medium.h()),
+            "宽度覆盖后高度仍来自尺寸档"
+        );
+
+        let (app, node) = sized(|button| {
+            button
+                .icon(IconKind::Check)
+                .icon_size(px(16.0))
+                .height(px(24.0))
+        });
+        let bounds = app.probe().bounds(node).expect("bounds");
+        assert_eq!(bounds.size.height, px(24.0), "高度覆盖");
+        assert_eq!(bounds.size.width, px(30.0), "宽度仍由内边距和图标决定");
     }
 
     #[test]
