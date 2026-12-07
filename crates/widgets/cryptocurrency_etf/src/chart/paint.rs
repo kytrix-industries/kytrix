@@ -1,11 +1,11 @@
-use bytes::Bytes;
 use ui_core::{
     app::App,
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, Transform, px},
     paint::{
         canvas::{Canvas, CanvasText},
         color::Color,
-        geometry::{GeometryDesc, GeometryId, GeometryPipeline, IndexType, Topology},
+        geometry::{GeometryDesc, GeometryId},
+        geometry_builder::{GeometryBatch, StrokeStyle, stroke_polyline},
         primitive::{GeometryDraw, Quad, QuadPaint},
     },
     text::TextStylePatch,
@@ -42,6 +42,13 @@ pub(crate) struct Measurements {
 pub(crate) struct CacheKey {
     pub size: LogicalSize,
     pub revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CrosshairKey {
+    pub plot: LogicalRect,
+    pub point_count: usize,
+    pub index: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -186,81 +193,66 @@ pub(crate) fn line_geometry(
     width: LogicalPx,
 ) -> Option<GeometryDesc> {
     let half = (width / 2.0).max(px(0.5));
-    let mut vertices = Vec::<[f32; 3]>::with_capacity(points.len() * 8);
-    let mut indices = Vec::<u32>::with_capacity(points.len() * 12);
-    let mut min = LogicalPoint::new(px(f32::INFINITY), px(f32::INFINITY));
-    let mut max = LogicalPoint::new(px(f32::NEG_INFINITY), px(f32::NEG_INFINITY));
-    let mut push_quad = |corners: [LogicalPoint; 4]| {
-        let base = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
-        for corner in corners {
-            vertices.push([f32::from(corner.x), f32::from(corner.y), -1.0]);
-            min = LogicalPoint::new(min.x.min(corner.x), min.y.min(corner.y));
-            max = LogicalPoint::new(max.x.max(corner.x), max.y.max(corner.y));
-        }
-        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    let style = StrokeStyle {
+        width,
+        dashes: None,
+        phase: LogicalPx::ZERO,
     };
-    let square = |center: LogicalPoint| {
-        [
-            LogicalPoint::new(center.x - half, center.y - half),
-            LogicalPoint::new(center.x + half, center.y - half),
-            LogicalPoint::new(center.x + half, center.y + half),
-            LogicalPoint::new(center.x - half, center.y + half),
-        ]
-    };
-
+    let mut batch = GeometryBatch::new();
     let mut run: Vec<LogicalPoint> = Vec::with_capacity(points.len());
     for slot in points.iter().chain(std::iter::once(&None)) {
         let Some(point) = *slot else {
-            if run.len() == 1 {
-                push_quad(square(run[0]));
-            } else {
-                for window in run.windows(2) {
-                    let (from, to) = (window[0], window[1]);
-                    let delta = LogicalPoint::new(to.x - from.x, to.y - from.y);
-                    let length = px(delta.x.value().hypot(delta.y.value()));
-                    if !length.is_finite() || length <= LogicalPx::ZERO {
-                        continue;
-                    }
-                    let scale = half / length;
-                    let normal = LogicalPoint::new(-delta.y * scale, delta.x * scale);
-                    push_quad([
-                        LogicalPoint::new(from.x + normal.x, from.y + normal.y),
-                        LogicalPoint::new(to.x + normal.x, to.y + normal.y),
-                        LogicalPoint::new(to.x - normal.x, to.y - normal.y),
-                        LogicalPoint::new(from.x - normal.x, from.y - normal.y),
-                    ]);
-                }
-                for point in &run {
-                    push_quad(square(*point));
-                }
-            }
+            push_line_run(&mut batch, &run, half, &style);
             run.clear();
             continue;
         };
         run.push(point);
     }
-    let bounds = LogicalRect::new(min.x, min.y, max.x - min.x, max.y - min.y).outset(half / 2.0);
-    if vertices.is_empty() || indices.is_empty() || !bounds.is_finite() {
+    batch.build()
+}
+
+fn push_line_run(
+    batch: &mut GeometryBatch,
+    run: &[LogicalPoint],
+    half: LogicalPx,
+    style: &StrokeStyle<'_>,
+) {
+    if run.len() == 1 {
+        batch.fill_polygon(&line_joint(run[0], half));
+        return;
+    }
+    batch.stroke_polyline(run, style, 1.0);
+    for point in run {
+        batch.fill_polygon(&line_joint(*point, half));
+    }
+}
+
+fn line_joint(center: LogicalPoint, half: LogicalPx) -> [LogicalPoint; 4] {
+    [
+        LogicalPoint::new(center.x - half, center.y - half),
+        LogicalPoint::new(center.x + half, center.y - half),
+        LogicalPoint::new(center.x + half, center.y + half),
+        LogicalPoint::new(center.x - half, center.y + half),
+    ]
+}
+
+pub(crate) fn crosshair_geometry(key: CrosshairKey) -> Option<GeometryDesc> {
+    if !key.plot.is_finite() || key.plot.size.height <= LogicalPx::ZERO {
         return None;
     }
-
-    let vertex_bytes = vertices
-        .iter()
-        .flat_map(|vertex| vertex.iter().flat_map(|value| value.to_le_bytes()))
-        .collect::<Vec<u8>>();
-    let index_bytes = indices
-        .iter()
-        .flat_map(|index| index.to_le_bytes())
-        .collect::<Vec<u8>>();
-    Some(GeometryDesc {
-        vertex_bytes: Bytes::from(vertex_bytes),
-        index_bytes: Bytes::from(index_bytes),
-        vertex_stride: GeometryPipeline::Ui.vertex_stride(),
-        index_type: IndexType::U32,
-        topology: Topology::TriangleList,
-        bounds,
-        pipeline: GeometryPipeline::Ui,
-    })
+    let center_x = point_x(key.plot, key.point_count, key.index) + px(0.5);
+    let points = [
+        LogicalPoint::new(center_x, key.plot.origin.y),
+        LogicalPoint::new(center_x, key.plot.bottom()),
+    ];
+    let gap = (CROSSHAIR_PERIOD - CROSSHAIR_DASH).max(px(0.0));
+    let dashes = [CROSSHAIR_DASH, gap];
+    let style = StrokeStyle {
+        width: px(1.0),
+        dashes: Some(&dashes),
+        phase: LogicalPx::ZERO,
+    };
+    stroke_polyline(&points, &style, 1.0)
 }
 
 pub(crate) const SEGMENT_COUNT: usize = 3;
@@ -306,6 +298,7 @@ pub(crate) fn paint(
     theme: &Theme,
     text: &mut ChartTextCache,
     line: Option<(GeometryId, Color)>,
+    crosshair: Option<GeometryId>,
 ) -> Vec<(ChartSegment, Canvas)> {
     let mut context = PaintContext { app, theme, text };
     let chart = theme.components().chart;
@@ -334,14 +327,8 @@ pub(crate) fn paint(
     } else if let Some(center) = prepared.marker {
         push_quad(&mut plot, marker_bounds(center), foreground);
     }
-    if let Some(hover) = hover.filter(|hover| hover.index < data.points.len()) {
-        paint_crosshair(
-            &mut plot,
-            hover.index,
-            data.points.len(),
-            layout.plot,
-            chart.crosshair,
-        );
+    if let Some(id) = crosshair {
+        plot.push_geometry(GeometryDraw::full(id, Transform::IDENTITY, chart.crosshair));
     }
     segments.push((ChartSegment::Plot, shift_canvas(plot, plot_clip.origin)));
 
@@ -573,26 +560,6 @@ fn paint_bars(canvas: &mut Canvas, prepared: &PreparedFrame, plot: LogicalRect, 
             continue;
         }
         push_quad(canvas, clipped, color);
-    }
-}
-
-fn paint_crosshair(
-    canvas: &mut Canvas,
-    index: usize,
-    point_count: usize,
-    plot: LogicalRect,
-    color: Color,
-) {
-    let x = point_x(plot, point_count, index);
-    let mut cursor_y = plot.origin.y;
-    while cursor_y < plot.bottom() {
-        let height = CROSSHAIR_DASH.min(plot.bottom() - cursor_y);
-        push_quad(
-            canvas,
-            LogicalRect::new(x, cursor_y, px(1.0), height),
-            color,
-        );
-        cursor_y += CROSSHAIR_PERIOD;
     }
 }
 

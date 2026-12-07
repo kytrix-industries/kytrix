@@ -31,7 +31,7 @@ use crate::{
         self, Camera, LabelKind, LabelSize, MAX_ZOOM, MIN_ZOOM, PlacedLabel, Projection, Vessel,
         VesselDetails,
     },
-    paint::{self, Mesh},
+    paint::{self, MapLayer, Mesh},
     scene::Scene,
     ship::{SHIP_TYPES, ShipType, ShipTypeFilter},
 };
@@ -466,11 +466,11 @@ impl MapCanvas {
                 }
             }
 
-            for (mesh, color) in paint::in_paint_order(
+            for (layer, color) in paint::in_paint_order(
                 paint::frame_meshes(Some(scene), projection, origin, picture.vessels),
                 colors,
             ) {
-                if let Some(id) = register_mesh(app, &mesh) {
+                if let Some(id) = register_layer(app, layer) {
                     canvas.push_geometry(GeometryDraw::full(id, Transform::IDENTITY, color));
                     dynamic.push(id);
                 }
@@ -478,10 +478,8 @@ impl MapCanvas {
 
             if let Some(mmsi) = self.hovered
                 && let Some(vessel) = picture.vessels.iter().find(|vessel| vessel.mmsi == mmsi)
-                && let Some(id) = register_mesh(
-                    app,
-                    &paint::ring_mesh(projection.screen(vessel.position), origin),
-                )
+                && let Some(id) = paint::ring_geometry(projection.screen(vessel.position), origin)
+                    .and_then(|desc| register_geometry(app, desc))
             {
                 canvas.push_geometry(GeometryDraw::full(id, Transform::IDENTITY, colors.hover));
                 dynamic.push(id);
@@ -1000,6 +998,23 @@ fn land_transform(projection: Projection) -> Transform {
     Transform::scale(scale_x, scale_y).then(Transform::translate(px(zero[0]), px(zero[1])))
 }
 
+fn register_layer(app: &mut App, layer: MapLayer) -> Option<GeometryId> {
+    match layer {
+        MapLayer::Mesh(mesh) => register_mesh(app, &mesh),
+        MapLayer::Geometry(desc) => register_geometry(app, desc),
+    }
+}
+
+fn register_geometry(app: &mut App, desc: GeometryDesc) -> Option<GeometryId> {
+    match app.geometry_mut().insert(desc) {
+        Ok(id) => Some(id),
+        Err(error) => {
+            log::warn!("the Strait of Hormuz map could not register a mesh: {error}");
+            None
+        }
+    }
+}
+
 fn register_mesh(app: &mut App, mesh: &Mesh) -> Option<GeometryId> {
     if mesh.is_empty() {
         return None;
@@ -1026,13 +1041,7 @@ fn register_mesh(app: &mut App, mesh: &Mesh) -> Option<GeometryId> {
         bounds: mesh.bounds,
         pipeline: GeometryPipeline::Ui,
     };
-    match app.geometry_mut().insert(desc) {
-        Ok(id) => Some(id),
-        Err(error) => {
-            log::warn!("the Strait of Hormuz map could not register a mesh: {error}");
-            None
-        }
-    }
+    register_geometry(app, desc)
 }
 
 fn label_style(kind: LabelKind, colors: MapColors) -> TextStylePatch {

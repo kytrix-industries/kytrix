@@ -1608,7 +1608,6 @@ name = "cryptocurrency_etf"
 version = "0.0.3"
 dependencies = [
  "app_config",
- "bytes",
  "i18n",
  "kytrix_proto",
  "kytrix_service_provider",
@@ -4762,7 +4761,6 @@ name = "perpetual_statistics"
 version = "0.0.3"
 dependencies = [
  "app_config",
- "bytes",
  "i18n",
  "instrument_selector_ui",
  "log",

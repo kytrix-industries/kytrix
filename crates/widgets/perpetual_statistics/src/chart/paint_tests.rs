@@ -6,11 +6,11 @@ use smol_str::SmolStr;
 use ui_core::math::{LogicalPoint, LogicalRect, px};
 
 use super::{
-    axes::{AxisScale, ChartLayout, bar_domain, line_domain, ratio_domain, share_scale},
+    axes::{AxisScale, ChartLayout, bar_domain, line_domain, point_x, ratio_domain, share_scale},
     paint::{
-        Frame, Hover, LineGeometry, MAX_SERIES, Prepared, Tooltip, TooltipEntry, hover_markers,
-        line_geometry_mesh, prepare_open_interest, prepare_ratio, prepare_taker_volume,
-        time_labels,
+        CrosshairKey, Frame, Hover, LineGeometry, MAX_SERIES, Prepared, Tooltip, TooltipEntry,
+        crosshair_geometry, hover_markers, line_geometry_mesh, prepare_open_interest,
+        prepare_ratio, prepare_taker_volume, time_labels,
     },
     palette::{Series, SeriesLabel, TooltipStyle, tooltip_style},
 };
@@ -284,6 +284,17 @@ fn a_hover_should_mark_the_ratio_reading_of_a_share_chart() {
     assert_eq!(markers[0].0, Series::Ratio);
 }
 
+fn coverage(desc: &ui_core::paint::geometry::GeometryDesc) -> Vec<f32> {
+    desc.vertex_bytes
+        .as_chunks::<4>()
+        .0
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|values| f32::from_ne_bytes(values[2]))
+        .collect()
+}
+
 #[test]
 fn the_line_mesh_should_refuse_an_empty_frame() {
     assert!(line_geometry_mesh(&[], px(2.0)).is_none());
@@ -291,7 +302,7 @@ fn the_line_mesh_should_refuse_an_empty_frame() {
 }
 
 #[test]
-fn the_line_mesh_should_cover_every_segment_and_joint() {
+fn the_line_mesh_should_cover_every_segment_and_joint_with_aa_edges() {
     let points = [
         LogicalPoint::new(px(10.0), px(10.0)),
         LogicalPoint::new(px(20.0), px(30.0)),
@@ -299,8 +310,18 @@ fn the_line_mesh_should_cover_every_segment_and_joint() {
     ];
     let desc = line_geometry_mesh(&points.map(Some), px(2.0)).expect("three points make a mesh");
 
-    assert_eq!(desc.vertex_bytes.len(), 5 * 4 * 12);
-    assert_eq!(desc.index_bytes.len(), 5 * 6 * 4);
+    assert_eq!(
+        desc.vertex_bytes.len(),
+        47 * 12,
+        "two AA stroke segments (16 vertices each) and one joint per point (5 vertices)"
+    );
+    assert_eq!(
+        desc.index_bytes.len() / 4,
+        2 * 30 + 3 * 12,
+        "two stroked segments and a filled joint at every point"
+    );
+    let coverage = coverage(&desc);
+    assert!(coverage.contains(&0.0) && coverage.contains(&-1.0));
     assert!(desc.bounds.size.width > px(20.0));
     assert!(desc.bounds.size.height > px(20.0));
 }
@@ -315,8 +336,45 @@ fn the_line_mesh_should_skip_a_repeated_point() {
 
     assert_eq!(
         desc.vertex_bytes.len(),
-        8 * 12,
+        2 * 5 * 12,
         "two joints, and no ribbon segment across a point that did not move"
+    );
+    assert_eq!(desc.index_bytes.len() / 4, 2 * 12);
+}
+
+#[test]
+fn a_crosshair_should_be_a_dashed_aa_stroke_over_the_plot() {
+    let plot = LogicalRect::new(px(10.0), px(20.0), px(100.0), px(300.0));
+    let key = CrosshairKey {
+        plot,
+        point_count: 8,
+        index: 2,
+    };
+    let desc = crosshair_geometry(key).expect("a laid-out plot has a crosshair");
+
+    let runs = 43;
+    assert_eq!(
+        desc.index_bytes.len() / 4,
+        runs * 30,
+        "a 300 px plot at the four on / seven period dash draws {runs} dashes"
+    );
+    let coverage = coverage(&desc);
+    assert!(coverage.contains(&0.0) && coverage.contains(&-1.0));
+    assert_eq!(desc.bounds.size.height, px(298.0));
+    assert_eq!(desc.bounds.size.width, px(3.0));
+    assert_eq!(
+        desc.bounds.origin.x + desc.bounds.size.width / 2.0,
+        point_x(plot, 8, 2) + px(0.5),
+        "the dash is centred on the interval the pointer snapped to"
+    );
+    assert!(
+        crosshair_geometry(CrosshairKey {
+            plot: LogicalRect::new(px(0.0), px(0.0), px(10.0), px(0.0)),
+            point_count: 8,
+            index: 2,
+        })
+        .is_none(),
+        "a plot with no height has no crosshair"
     );
 }
 
