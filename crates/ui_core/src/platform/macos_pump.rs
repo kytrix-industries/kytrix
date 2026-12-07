@@ -169,35 +169,4 @@ mod tests {
             "已触发的残留槽 + 没有待挂 ⇒ 清理"
         );
     }
-
-    #[test]
-    fn the_macos_gate_is_wired_to_real_pump_state() {
-        const EVENT_LOOP: &str = include_str!("macos/event_loop.rs");
-        let start = EVENT_LOOP
-            .find("macos_pump::RoundInputs {")
-            .expect("macOS 泵每轮必须构造 platform::macos_pump::RoundInputs");
-        let rest = &EVENT_LOOP[start..];
-        let gate = &rest[..rest.find("};").expect("RoundInputs 字面量必须以 `};` 收尾")];
-
-        for field in [
-            "tick",
-            "changed",
-            "pending_wake",
-            "timer_due",
-            "a11y_retry",
-            "a11y_backlog",
-            "quit",
-        ] {
-            assert!(
-                gate.contains(field),
-                "判据接线缺少字段 `{field}`（对应工作会停摆）"
-            );
-        }
-        for literal in ["false", "true"] {
-            assert!(
-                !gate.contains(literal),
-                "判据接线不得写死字面量 `{literal}`（M6 的恒 false 会漏掉真实工作且没有其它自动化守护）"
-            );
-        }
-    }
 }

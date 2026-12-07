@@ -750,8 +750,9 @@ impl Window {
         &mut self,
         renderer: &mut Renderer,
         index: FrameIndex,
+        sink: Option<std::sync::Arc<dyn crate::render::frame::FrameSink>>,
     ) -> Option<crate::render::RenderStats> {
-        frame::submit_gpu(self, renderer, index)
+        frame::submit_gpu(self, renderer, index, sink)
     }
     pub(crate) fn abort_frame(&mut self, ticket: FrameTicket) {
         frame::abort_frame(self, ticket)
@@ -868,14 +869,6 @@ impl Window {
     #[must_use]
     pub(crate) fn frames_via_sink(&self) -> bool {
         self.frame_sink().is_some()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub(crate) fn test_frame_sink(
-        &self,
-    ) -> Option<std::sync::Arc<dyn crate::render::frame::FrameSink>> {
-        self.test_frame_sink.clone()
     }
 
     #[cfg(all(test, feature = "test-support"))]
@@ -1052,7 +1045,7 @@ impl Window {
         self.atlas_upload_bytes
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn note_reset_epoch_for_test(&mut self, epoch: u64) -> bool {
         frame::note_reset_epoch(self, epoch)
     }

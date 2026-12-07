@@ -212,8 +212,9 @@ pub(crate) fn commit_frame(
     let frame = window.frame_rect();
     let index = window.scheduler.commit(ticket);
     window.tree.settle_frame();
+    let sink = window.frame_sink();
     if let Some(mut renderer) = window.renderer.take() {
-        let stats = window.submit_gpu(&mut renderer, index);
+        let stats = window.submit_gpu(&mut renderer, index, sink);
         window.renderer = Some(renderer);
         #[cfg(feature = "hud")]
         record_render_stats(window, stats);
@@ -244,6 +245,7 @@ pub(crate) fn submit_gpu(
     window: &mut Window,
     renderer: &mut Renderer,
     index: FrameIndex,
+    sink: Option<std::sync::Arc<dyn crate::render::frame::FrameSink>>,
 ) -> Option<crate::render::RenderStats> {
     let surface = window.surface;
     #[cfg(target_os = "macos")]
@@ -268,10 +270,6 @@ pub(crate) fn submit_gpu(
         #[cfg(target_os = "linux")]
         window.buffer_scale,
     );
-    #[cfg(any(test, feature = "test-support"))]
-    let sink = renderer.frame_sink().or_else(|| window.test_frame_sink());
-    #[cfg(not(any(test, feature = "test-support")))]
-    let sink = renderer.frame_sink();
     if let Some(sink) = sink {
         if !sink.submit(request) {
             window.request_full_repaint();

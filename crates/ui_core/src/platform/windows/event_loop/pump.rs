@@ -814,48 +814,6 @@ mod composition_health_tests {
         );
         assert_eq!(seen, 1);
     }
-
-    #[test]
-    fn the_pump_loop_wires_the_health_plan_into_rebuild_requests() {
-        let source = include_str!("pump.rs");
-        let plan_call = concat!("composition_health", "_plan(");
-        let request = concat!("request_composition", "_rebuild()");
-        assert!(
-            source.matches(plan_call).count() >= 2,
-            "pump.rs 必须同时包含 composition_health_plan 的定义与 pump_loop 内调用（删掉 \
-             WM_PAINT 消费链即红）"
-        );
-        assert!(
-            source.contains(request),
-            "pump.rs 必须把 Invalid 清单落到 request_composition_rebuild（删掉请求即红）"
-        );
-    }
-}
-
-#[cfg(test)]
-mod chrome_loop_wiring_tests {
-    #[test]
-    fn the_pump_consumes_the_control_wm_size_before_reconciling_chrome() {
-        let source = include_str!("pump.rs");
-        let control = source
-            .find(concat!("native.apply_window", "_control(control);"))
-            .expect("pump_loop 必须应用窗口控制请求");
-        let after_control = &source[control..];
-        let collect = after_control
-            .find(concat!(
-                "collect_events",
-                "(&mut app, windows, dispatcher)?"
-            ))
-            .expect("控制执行后必须在同一轮补收 `WM_SIZE` 事件（P2-1 同帧闭环；删掉补收即红）");
-        let sync = after_control
-            .find(concat!("native.sync_chrome", "(&mut app)"))
-            .expect("泵必须在事件消费之后逐窗口对账 chrome");
-        assert!(
-            collect < sync,
-            "顺序必须是：应用控制 → 补收 `WM_SIZE` → `sync_chrome`（P2-1）；实际 collect={collect} \
-             sync={sync}"
-        );
-    }
 }
 
 #[cfg(test)]
