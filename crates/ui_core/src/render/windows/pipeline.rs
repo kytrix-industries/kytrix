@@ -662,30 +662,19 @@ unsafe fn create_pipeline_state(
 }
 
 pub(crate) struct GeometryEntry {
-    vertex: ID3D12Resource,
-    vertex_view: D3D12_VERTEX_BUFFER_VIEW,
-    index: ID3D12Resource,
-    index_view: D3D12_INDEX_BUFFER_VIEW,
+    vertex_offset: u32,
+    vertex_len: u32,
+    vertex_stride: u32,
+    index_offset: u32,
+    index_len: u32,
+    index_type: IndexType,
     index_count: u32,
     topology: D3D_PRIMITIVE_TOPOLOGY,
     pipeline: GeometryPipeline,
     generation: u32,
-    revision: u64,
-    vertex_state: D3D12_RESOURCE_STATES,
-    index_state: D3D12_RESOURCE_STATES,
-    last_used_frame: u64,
-    storage: [GpuResourceHandle; 2],
 }
 
 impl GeometryEntry {
-    pub(crate) fn vertex(&self) -> D3D12_VERTEX_BUFFER_VIEW {
-        self.vertex_view
-    }
-
-    pub(crate) fn index(&self) -> D3D12_INDEX_BUFFER_VIEW {
-        self.index_view
-    }
-
     pub(crate) fn index_count(&self) -> u32 {
         self.index_count
     }
@@ -697,54 +686,40 @@ impl GeometryEntry {
     pub(crate) fn pipeline(&self) -> GeometryPipeline {
         self.pipeline
     }
-
-    pub(crate) fn storage(&self) -> [GpuResourceHandle; 2] {
-        self.storage
-    }
 }
 
-const EVICT_AFTER_FRAMES: u64 = 180;
-
-fn geometry_is_stale(frame: u64, last_used_frame: u64) -> bool {
-    frame.wrapping_sub(last_used_frame) > EVICT_AFTER_FRAMES
+struct GeometryArenaBuffer {
+    resource: ID3D12Resource,
+    handle: GpuResourceHandle,
+    capacity: u32,
+    state: D3D12_RESOURCE_STATES,
 }
 
 pub(crate) struct GeometryRegistry {
     entries: Vec<Option<GeometryEntry>>,
-    uploads: crate::render::geometry_upload::GeometryUploadTracker,
-    frame: u64,
+    planner: crate::render::geometry_upload::GeometryArenaPlanner,
+    vertex: Option<GeometryArenaBuffer>,
+    index: Option<GeometryArenaBuffer>,
 }
 
 impl GeometryRegistry {
     pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
-            uploads: crate::render::geometry_upload::GeometryUploadTracker::new(),
-            frame: 0,
+            planner: crate::render::geometry_upload::GeometryArenaPlanner::new(),
+            vertex: None,
+            index: None,
         }
     }
 
-    pub(crate) fn begin_frame(&mut self) {
-        self.frame = self.frame.wrapping_add(1);
-    }
+    pub(crate) fn begin_frame(&mut self) {}
 
-    pub(crate) fn retain_recent(&mut self, retired: &mut Vec<GpuResourceHandle>) {
-        let frame = self.frame;
-        for slot in &mut self.entries {
-            let stale = slot
-                .as_ref()
-                .is_some_and(|entry| geometry_is_stale(frame, entry.last_used_frame));
-            if stale && let Some(entry) = slot.take() {
-                retired.extend(entry.storage());
-            }
-        }
-    }
-
-    pub(crate) fn release(&self, shared: &super::device::SharedGpu) {
-        for entry in self.entries.iter().flatten() {
-            for handle in entry.storage() {
-                let _ = shared.release(handle);
-            }
+    pub(crate) fn release(&mut self, shared: &super::device::SharedGpu) {
+        for buffer in [self.vertex.take(), self.index.take()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = shared.release(buffer.handle);
         }
     }
 
@@ -755,16 +730,24 @@ impl GeometryRegistry {
             .filter(|entry| entry.generation == id.generation())
     }
 
-    pub(crate) fn touch(&mut self, id: GeometryId) {
-        let frame = self.frame;
-        if let Some(entry) = self
-            .entries
-            .get_mut(id.index() as usize)
-            .and_then(Option::as_mut)
-            .filter(|entry| entry.generation == id.generation())
-        {
-            entry.last_used_frame = frame;
-        }
+    pub(crate) fn touch(&mut self, _id: GeometryId) {}
+
+    pub(crate) fn vertex_view(&self, entry: &GeometryEntry) -> D3D12_VERTEX_BUFFER_VIEW {
+        vertex_view(
+            &self.vertex.as_ref().expect("geometry arena").resource,
+            entry.vertex_offset,
+            entry.vertex_len,
+            entry.vertex_stride,
+        )
+    }
+
+    pub(crate) fn index_view(&self, entry: &GeometryEntry) -> D3D12_INDEX_BUFFER_VIEW {
+        index_view(
+            &self.index.as_ref().expect("geometry arena").resource,
+            entry.index_offset,
+            entry.index_len,
+            index_format(entry.index_type),
+        )
     }
 
     pub(crate) fn prepare(
@@ -776,189 +759,215 @@ impl GeometryRegistry {
         slot: usize,
         retired: &mut Vec<GpuResourceHandle>,
     ) -> Result<usize, EngineError> {
-        staging.begin(slot);
-        let plans = self.uploads.plan(geometry_table);
-        let mut uploaded = 0usize;
-        for plan in &plans {
-            uploaded += self.apply_plan(shared, list, staging, slot, plan, retired)?;
+        let result = self.prepare_inner(shared, list, staging, geometry_table, slot, retired);
+        if result.is_err() {
+            self.planner.reset();
+            for buffer in [self.vertex.take(), self.index.take()]
+                .into_iter()
+                .flatten()
+            {
+                retired.push(buffer.handle);
+            }
         }
-        Ok(uploaded)
+        result
     }
 
-    fn apply_plan(
+    fn prepare_inner(
         &mut self,
         shared: &super::device::SharedGpu,
         list: &ID3D12GraphicsCommandList,
         staging: &mut super::compositor::GeometryUploadArena,
+        geometry_table: &[crate::paint::instance::GeometryDrawGpu],
         slot: usize,
-        plan: &crate::render::geometry_upload::GeometryUploadPlan,
         retired: &mut Vec<GpuResourceHandle>,
     ) -> Result<usize, EngineError> {
-        let snapshot = &plan.snapshot;
-        debug_assert!(
-            !plan.vertex.full || plan.vertex.pages.len() == snapshot.vertex_pages().len(),
-            "full vertex plan must upload every page"
-        );
-        debug_assert!(
-            !plan.index.full || plan.index.pages.len() == snapshot.index_pages().len(),
-            "full index plan must upload every page"
-        );
-        if snapshot.index_count() == 0 || snapshot.vertex_pages().is_empty() {
-            return Err(EngineError::GeometryRegister {
-                detail: smol_str::format_smolstr!(
-                    "geometry {}:{} has no CPU data (stale handle or released before upload)",
-                    plan.id.index(),
-                    plan.id.generation()
-                ),
-            });
+        staging.begin(slot);
+        let plan = self.planner.plan(geometry_table);
+        if plan.vertex_capacity == 0 && plan.index_capacity == 0 {
+            return Ok(0);
         }
-        let entry_slot = plan.id.index() as usize;
-        if self.entries.len() <= entry_slot {
-            self.entries.resize_with(entry_slot + 1, || None);
+        if plan.vertex_capacity > self.vertex.as_ref().map_or(0, |buffer| buffer.capacity) {
+            Self::grow_arena(
+                shared,
+                list,
+                &mut self.vertex,
+                plan.vertex_capacity,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                retired,
+            )?;
         }
-        if self.entries[entry_slot]
-            .as_ref()
-            .is_some_and(|entry| entry.generation != plan.id.generation())
-            && let Some(old) = self.entries[entry_slot].take()
-        {
-            retired.extend(old.storage());
-        }
-        let first_sight = self.entries[entry_slot].is_none();
-        if first_sight {
-            let vertex = create_geometry_buffer(shared, plan.vertex.capacity)?;
-            let index = create_geometry_buffer(shared, plan.index.capacity)?;
-            let vertex_handle = shared.allocate(vertex.clone());
-            let index_handle = shared.allocate(index.clone());
-            self.entries[entry_slot] = Some(GeometryEntry {
-                vertex_view: vertex_view(&vertex, 0, snapshot.vertex_stride()),
-                index_view: index_view(&index, 0, index_format(snapshot.index_type())),
-                vertex,
-                index,
-                index_count: 0,
-                topology: D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-                pipeline: GeometryPipeline::Ui,
-                generation: plan.id.generation(),
-                revision: 0,
-                vertex_state: D3D12_RESOURCE_STATE_COPY_DEST,
-                index_state: D3D12_RESOURCE_STATE_COPY_DEST,
-                last_used_frame: self.frame,
-                storage: [vertex_handle, index_handle],
-            });
-        }
-        let entry = self.entries[entry_slot]
-            .as_mut()
-            .expect("刚刚建好的几何条目");
-        if plan.vertex.realloc && !first_sight {
-            let vertex = create_geometry_buffer(shared, plan.vertex.capacity)?;
-            let handle = shared.allocate(vertex.clone());
-            let old = core::mem::replace(&mut entry.vertex, vertex);
-            let old_handle = core::mem::replace(&mut entry.storage[0], handle);
-            entry.vertex_state = D3D12_RESOURCE_STATE_COPY_DEST;
-            let _ = old;
-            retired.push(old_handle);
-        }
-        if plan.index.realloc && !first_sight {
-            let index = create_geometry_buffer(shared, plan.index.capacity)?;
-            let handle = shared.allocate(index.clone());
-            let old = core::mem::replace(&mut entry.index, index);
-            let old_handle = core::mem::replace(&mut entry.storage[1], handle);
-            entry.index_state = D3D12_RESOURCE_STATE_COPY_DEST;
-            let _ = old;
-            retired.push(old_handle);
+        if plan.index_capacity > self.index.as_ref().map_or(0, |buffer| buffer.capacity) {
+            Self::grow_arena(
+                shared,
+                list,
+                &mut self.index,
+                plan.index_capacity,
+                D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                retired,
+            )?;
         }
         let mut uploaded = 0usize;
-        if !plan.vertex.pages.is_empty() {
-            if entry.vertex_state != D3D12_RESOURCE_STATE_COPY_DEST {
-                transition_buffer(
-                    list,
-                    &entry.vertex,
-                    entry.vertex_state,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                );
-                entry.vertex_state = D3D12_RESOURCE_STATE_COPY_DEST;
-            }
-            for page in &plan.vertex.pages {
-                let offset =
-                    crate::paint::geometry::GeometrySnapshot::page_offset(page.page as usize);
-                let (staging_resource, staging_offset) =
-                    staging.stage(shared, slot, &page.bytes, retired)?;
-                unsafe {
-                    list.CopyBufferRegion(
-                        &entry.vertex,
-                        u64::from(offset),
-                        staging_resource,
-                        u64::from(staging_offset),
-                        u64::from(page.bytes.len() as u32),
-                    );
-                }
-                uploaded += page.bytes.len();
-            }
+        if !plan.vertex_uploads.is_empty() {
+            Self::upload_pages(
+                shared,
+                list,
+                staging,
+                slot,
+                &mut self.vertex,
+                &plan.vertex_uploads,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                &mut uploaded,
+                retired,
+            )?;
         }
-        if !plan.index.pages.is_empty() {
-            if entry.index_state != D3D12_RESOURCE_STATE_COPY_DEST {
-                transition_buffer(
-                    list,
-                    &entry.index,
-                    entry.index_state,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                );
-                entry.index_state = D3D12_RESOURCE_STATE_COPY_DEST;
-            }
-            for page in &plan.index.pages {
-                let offset =
-                    crate::paint::geometry::GeometrySnapshot::page_offset(page.page as usize);
-                let (staging_resource, staging_offset) =
-                    staging.stage(shared, slot, &page.bytes, retired)?;
-                unsafe {
-                    list.CopyBufferRegion(
-                        &entry.index,
-                        u64::from(offset),
-                        staging_resource,
-                        u64::from(staging_offset),
-                        u64::from(page.bytes.len() as u32),
-                    );
-                }
-                uploaded += page.bytes.len();
-            }
+        if !plan.index_uploads.is_empty() {
+            Self::upload_pages(
+                shared,
+                list,
+                staging,
+                slot,
+                &mut self.index,
+                &plan.index_uploads,
+                D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                &mut uploaded,
+                retired,
+            )?;
         }
-        if entry.vertex_state != D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER {
+        if let Some(vertex) = &mut self.vertex
+            && vertex.state != D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+        {
             transition_buffer(
                 list,
-                &entry.vertex,
-                entry.vertex_state,
+                &vertex.resource,
+                vertex.state,
                 D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
             );
-            entry.vertex_state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+            vertex.state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
         }
-        if entry.index_state != D3D12_RESOURCE_STATE_INDEX_BUFFER {
+        if let Some(index) = &mut self.index
+            && index.state != D3D12_RESOURCE_STATE_INDEX_BUFFER
+        {
             transition_buffer(
                 list,
-                &entry.index,
-                entry.index_state,
+                &index.resource,
+                index.state,
                 D3D12_RESOURCE_STATE_INDEX_BUFFER,
             );
-            entry.index_state = D3D12_RESOURCE_STATE_INDEX_BUFFER;
+            index.state = D3D12_RESOURCE_STATE_INDEX_BUFFER;
         }
-        entry.vertex_view = vertex_view(
-            &entry.vertex,
-            snapshot.vertex_len(),
-            snapshot.vertex_stride(),
-        );
-        entry.index_view = index_view(
-            &entry.index,
-            snapshot.index_len(),
-            index_format(snapshot.index_type()),
-        );
-        entry.index_count = snapshot.index_count();
-        entry.topology = match snapshot.topology() {
-            Topology::TriangleList => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-            Topology::TriangleStrip => D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-        };
-        entry.pipeline = snapshot.pipeline();
-        entry.revision = snapshot.revision();
-        entry.generation = plan.id.generation();
-        entry.last_used_frame = self.frame;
+        for placement in &plan.placements {
+            let slot_index = placement.id.index() as usize;
+            if self.entries.len() <= slot_index {
+                self.entries.resize_with(slot_index + 1, || None);
+            }
+            self.entries[slot_index] = Some(GeometryEntry {
+                vertex_offset: placement.vertex_offset,
+                vertex_len: placement.vertex_len,
+                vertex_stride: placement.vertex_stride,
+                index_offset: placement.index_offset,
+                index_len: placement.index_len,
+                index_type: placement.index_type,
+                index_count: placement.index_count(),
+                topology: match placement.topology {
+                    Topology::TriangleList => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                    Topology::TriangleStrip => D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+                },
+                pipeline: placement.pipeline,
+                generation: placement.generation,
+            });
+        }
         Ok(uploaded)
+    }
+
+    fn grow_arena(
+        shared: &super::device::SharedGpu,
+        list: &ID3D12GraphicsCommandList,
+        slot: &mut Option<GeometryArenaBuffer>,
+        capacity: u32,
+        final_state: D3D12_RESOURCE_STATES,
+        retired: &mut Vec<GpuResourceHandle>,
+    ) -> Result<(), EngineError> {
+        let resource = create_geometry_buffer(shared, capacity)?;
+        let handle = shared.allocate(resource.clone());
+        let mut buffer = GeometryArenaBuffer {
+            resource,
+            handle,
+            capacity,
+            state: D3D12_RESOURCE_STATE_COMMON,
+        };
+        if let Some(old) = slot.take() {
+            transition_buffer(
+                list,
+                &old.resource,
+                old.state,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            transition_buffer(
+                list,
+                &buffer.resource,
+                buffer.state,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            unsafe {
+                list.CopyBufferRegion(
+                    &buffer.resource,
+                    0,
+                    &old.resource,
+                    0,
+                    u64::from(old.capacity),
+                );
+            }
+            retired.push(old.handle);
+            buffer.state = D3D12_RESOURCE_STATE_COPY_DEST;
+        }
+        if buffer.state != final_state {
+            transition_buffer(list, &buffer.resource, buffer.state, final_state);
+            buffer.state = final_state;
+        }
+        *slot = Some(buffer);
+        Ok(())
+    }
+
+    fn upload_pages(
+        shared: &super::device::SharedGpu,
+        list: &ID3D12GraphicsCommandList,
+        staging: &mut super::compositor::GeometryUploadArena,
+        slot: usize,
+        buffer: &mut Option<GeometryArenaBuffer>,
+        pages: &[crate::render::geometry_upload::GeometryPageUpload],
+        final_state: D3D12_RESOURCE_STATES,
+        uploaded: &mut usize,
+        retired: &mut Vec<GpuResourceHandle>,
+    ) -> Result<(), EngineError> {
+        let Some(buffer) = buffer else {
+            return Ok(());
+        };
+        if buffer.state != D3D12_RESOURCE_STATE_COPY_DEST {
+            transition_buffer(
+                list,
+                &buffer.resource,
+                buffer.state,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            buffer.state = D3D12_RESOURCE_STATE_COPY_DEST;
+        }
+        for page in pages {
+            let (staging_resource, staging_offset) =
+                staging.stage(shared, slot, &page.bytes, retired)?;
+            unsafe {
+                list.CopyBufferRegion(
+                    &buffer.resource,
+                    u64::from(page.offset),
+                    staging_resource,
+                    u64::from(staging_offset),
+                    u64::from(page.bytes.len() as u32),
+                );
+            }
+            *uploaded += page.bytes.len();
+        }
+        transition_buffer(list, &buffer.resource, buffer.state, final_state);
+        buffer.state = final_state;
+        Ok(())
     }
 }
 
@@ -1005,19 +1014,29 @@ fn create_geometry_buffer(
     })
 }
 
-fn vertex_view(resource: &ID3D12Resource, len: u32, stride: u32) -> D3D12_VERTEX_BUFFER_VIEW {
+fn vertex_view(
+    resource: &ID3D12Resource,
+    offset: u32,
+    len: u32,
+    stride: u32,
+) -> D3D12_VERTEX_BUFFER_VIEW {
     let location = unsafe { resource.GetGPUVirtualAddress() };
     D3D12_VERTEX_BUFFER_VIEW {
-        BufferLocation: location,
+        BufferLocation: location + u64::from(offset),
         SizeInBytes: len,
         StrideInBytes: stride,
     }
 }
 
-fn index_view(resource: &ID3D12Resource, len: u32, format: DXGI_FORMAT) -> D3D12_INDEX_BUFFER_VIEW {
+fn index_view(
+    resource: &ID3D12Resource,
+    offset: u32,
+    len: u32,
+    format: DXGI_FORMAT,
+) -> D3D12_INDEX_BUFFER_VIEW {
     let location = unsafe { resource.GetGPUVirtualAddress() };
     D3D12_INDEX_BUFFER_VIEW {
-        BufferLocation: location,
+        BufferLocation: location + u64::from(offset),
         SizeInBytes: len,
         Format: format,
     }
@@ -1080,16 +1099,6 @@ mod tests {
 
         let _ = pipeline.layer();
         let _ = pipeline.geometry(GeometryPipeline::Ui);
-    }
-
-    #[test]
-    fn geometry_is_evicted_only_after_the_grace_window() {
-        use super::{EVICT_AFTER_FRAMES, geometry_is_stale};
-
-        assert!(!geometry_is_stale(1_000, 1_000));
-        assert!(!geometry_is_stale(1_000 + EVICT_AFTER_FRAMES, 1_000));
-        assert!(geometry_is_stale(1_001 + EVICT_AFTER_FRAMES, 1_000));
-        assert!(!geometry_is_stale(0, u64::MAX));
     }
 
     #[test]
@@ -1219,8 +1228,9 @@ mod tests {
         assert_eq!(first, full_pages_bytes, "首帧整份上传");
         let entry = registry.get(id).expect("条目已就绪");
         assert_eq!(entry.index_count(), 3);
-        assert_eq!(entry.vertex().StrideInBytes, 12);
-        assert_eq!(entry.storage().len(), 2);
+        let view = registry.vertex_view(entry);
+        assert_eq!(view.StrideInBytes, 12);
+        assert_eq!(registry.index_view(entry).SizeInBytes, 6);
 
         let second = {
             let slot = stream.acquire_slot();
@@ -1273,16 +1283,170 @@ mod tests {
             "只上传被触碰的页：{third} B"
         );
 
-        let retired_before = retired.len();
-        for _ in 0..=super::EVICT_AFTER_FRAMES {
+        let second_vertices = vec![0x55u8; 36];
+        let second_indices = [0u8, 0, 1, 0, 2, 0];
+        let second_id = store
+            .insert(crate::paint::geometry::GeometryDesc {
+                vertex_bytes: bytes::Bytes::from(second_vertices),
+                index_bytes: bytes::Bytes::from(second_indices.to_vec()),
+                vertex_stride: GeometryPipeline::Ui.vertex_stride(),
+                index_type: IndexType::U16,
+                topology: Topology::TriangleList,
+                bounds: crate::math::LogicalRect::new(px(0.0), px(0.0), px(32.0), px(32.0)),
+                pipeline: GeometryPipeline::Ui,
+            })
+            .expect("second geometry");
+        let first_snapshot = store.snapshot_arc(id).expect("first snapshot");
+        let second_snapshot = store.snapshot_arc(second_id).expect("second snapshot");
+        let growth_uploaded = {
+            let slot = stream.acquire_slot();
+            assert!(stream.wait_slot_fence(slot.wait_value).is_ok());
+            stream.reset_slot(slot).expect("reset");
             registry.begin_frame();
-        }
-        registry.retain_recent(&mut retired);
-        assert!(registry.get(id).is_none(), "长期未绘制的几何条目必须被驱逐");
-        assert!(
-            retired.len() > retired_before,
-            "驱逐必须交还顶点/索引缓冲句柄（此前只测了谓词）"
+            let list = stream.list(slot);
+            let uploaded = registry
+                .prepare(
+                    &shared,
+                    list,
+                    &mut staging,
+                    &[
+                        crate::paint::instance::GeometryDrawGpu {
+                            id,
+                            range: 0..3,
+                            transform: crate::math::Transform::IDENTITY,
+                            color: [1.0; 4],
+                            snapshot: first_snapshot,
+                        },
+                        crate::paint::instance::GeometryDrawGpu {
+                            id: second_id,
+                            range: 0..3,
+                            transform: crate::math::Transform::IDENTITY,
+                            color: [1.0; 4],
+                            snapshot: second_snapshot,
+                        },
+                    ],
+                    slot.index,
+                    &mut retired,
+                )
+                .expect("grow prepare");
+            stream.submit(slot).expect("submit");
+            let _ = stream.wait_slot_fence(slot.signal_value);
+            uploaded
+        };
+        assert_eq!(growth_uploaded, 42, "只上传第二份几何");
+        assert_eq!(
+            registry.vertex.as_ref().expect("vertex arena").capacity,
+            8192,
+            "第二份几何必须扩容同一共享 vertex buffer"
         );
+        assert_eq!(registry.index.as_ref().expect("index arena").capacity, 8192);
+        let first_entry = registry.get(id).expect("first entry");
+        let second_entry = registry.get(second_id).expect("second entry");
+        assert_eq!(first_entry.vertex_offset, 0);
+        assert_eq!(second_entry.vertex_offset, 4096);
+        assert_eq!(
+            registry.vertex_view(second_entry).BufferLocation
+                - registry.vertex_view(first_entry).BufferLocation,
+            4096,
+            "两份几何必须在同一 buffer 的不同 offset"
+        );
+
+        let vertex_arena = registry.vertex.as_ref().expect("vertex arena");
+        let vertex_resource = vertex_arena.resource.clone();
+        let vertex_state = vertex_arena.state;
+        let readback = {
+            use windows::Win32::Graphics::{
+                Direct3D12::{
+                    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK,
+                    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+                    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                },
+                Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC},
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 8192,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..D3D12_RESOURCE_DESC::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                CPUPageProperty:
+                    windows::Win32::Graphics::Direct3D12::D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                MemoryPoolPreference:
+                    windows::Win32::Graphics::Direct3D12::D3D12_MEMORY_POOL_UNKNOWN,
+                CreationNodeMask: 1,
+                VisibleNodeMask: 1,
+            };
+            let mut out: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = None;
+            unsafe {
+                shared
+                    .raw()
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut out,
+                    )
+                    .expect("readback resource");
+            }
+            out.expect("readback")
+        };
+        let readback_handle = shared.allocate(readback.clone());
+        {
+            let slot = stream.acquire_slot();
+            assert!(stream.wait_slot_fence(slot.wait_value).is_ok());
+            stream.reset_slot(slot).expect("reset");
+            let list = stream.list(slot);
+            super::transition_buffer(
+                list,
+                &vertex_resource,
+                vertex_state,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            unsafe {
+                list.CopyBufferRegion(&readback, 0, &vertex_resource, 0, 8192);
+            }
+            super::transition_buffer(
+                list,
+                &vertex_resource,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+            );
+            stream.submit(slot).expect("submit readback");
+            let _ = stream.wait_slot_fence(slot.signal_value);
+        }
+        let mut pointer: *mut core::ffi::c_void = std::ptr::null_mut();
+        let range = windows::Win32::Graphics::Direct3D12::D3D12_RANGE { Begin: 0, End: 0 };
+        unsafe {
+            readback
+                .Map(0, Some(&range), Some(core::ptr::addr_of_mut!(pointer)))
+                .expect("map readback");
+            let bytes = std::slice::from_raw_parts(pointer.cast::<u8>(), 36);
+            assert_eq!(
+                &bytes[0..12],
+                &[7u8; 12],
+                "升档复制必须保留第一份几何的更新后顶点"
+            );
+            assert_eq!(
+                &bytes[12..24],
+                &[0, 0, 0, 66, 0, 0, 0, 0, 0, 0, 128, 191],
+                "升档复制必须保留第一份几何的旧顶点"
+            );
+            assert_eq!(&bytes[24..36], &[0, 0, 0, 0, 0, 0, 0, 66, 0, 0, 128, 191]);
+            readback.Unmap(0, None);
+        }
+        let _ = shared.release(readback_handle);
 
         let _ = stream.wait_idle();
         let _ = stream.release_completed();

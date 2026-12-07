@@ -5879,6 +5879,40 @@ mod tests {
     }
 
     #[test]
+    fn a_scaled_geometry_inside_a_clip_stays_clipped_and_damage_local() {
+        let mut h = Harness::new();
+        let id = register_span_geometry(
+            &mut h.geometry,
+            LogicalRect::new(px(0.0), px(0.0), px(10_000.0), px(5_000.0)),
+        );
+        let canvas_rect = LogicalRect::new(px(0.0), px(0.0), px(200.0), px(100.0));
+        let mut canvas = Canvas::new(canvas_rect);
+        canvas.push_geometry(GeometryDraw {
+            id,
+            transform: Transform::scale(2.0, 2.0),
+            color: Color::WHITE,
+            range: crate::paint::geometry::FULL_INDEX_RANGE,
+        });
+        let node_box = LogicalRect::new(px(40.0), px(30.0), px(200.0), px(100.0));
+        let (_container, node) = mount_clipped_canvas(&mut h, canvas, node_box);
+        let report = h.paint();
+        assert!(!report.damage.full, "transform+clip 不得升级 Full");
+        let clip = h.scale.to_covering_device_rect(node_box);
+        assert!(
+            h.damage
+                .rects()
+                .iter()
+                .all(|rect| rect.intersect(clip) == *rect),
+            "damage 必须被 clip 收紧：{:?}",
+            h.damage.rects()
+        );
+        assert_eq!(
+            chain_clip_rect(&h, node),
+            LogicalRect::from_origin_size(node_box.origin, node_box.size)
+        );
+    }
+
+    #[test]
     fn a_zoomed_map_style_canvas_redraw_stays_local() {
         let mut h = Harness::new();
         let id = register_span_geometry(

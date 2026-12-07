@@ -656,7 +656,6 @@ impl GpuRenderer {
             encoder.endEncoding();
         }
         draw_calls = draw_calls.saturating_add(layer_content_draws);
-        self.geometry.retain_recent(&mut geometry_retired);
         for handle in geometry_retired {
             self.queue.retire(slot.signal_value, handle);
         }
@@ -1609,7 +1608,8 @@ fn draw_ops(
                 let uniform = geometry_root(layer_frame, draw, clip_index, clip_rect)
                     .with_palette_alpha(alpha_index, alpha_content);
                 debug_assert_eq!(args.base_vertex, 0, "Metal 没有 base vertex 参数");
-                let index_offset = args.first_index as usize * entry.index_type().size() as usize;
+                let index_offset = entry.index_offset()
+                    + args.first_index as usize * entry.index_type().size() as usize;
                 let index_count = args.count as usize;
                 unsafe {
                     encoder.setRenderPipelineState(pipeline.geometry(entry.pipeline()));
@@ -1618,7 +1618,11 @@ fn draw_ops(
                         ROOT_UNIFORM_BYTES,
                         2,
                     );
-                    encoder.setVertexBuffer_offset_atIndex(Some(entry.vertex()), 0, 0);
+                    encoder.setVertexBuffer_offset_atIndex(
+                        Some(geometry.vertex_buffer()),
+                        entry.vertex_offset(),
+                        0,
+                    );
                     encoder.setFragmentBytes_length_atIndex(
                         NonNull::from(uniform.words()).cast::<c_void>(),
                         ROOT_UNIFORM_BYTES,
@@ -1629,7 +1633,7 @@ fn draw_ops(
                             metal_topology(entry.topology()),
                             index_count,
                             metal_index_type(entry.index_type()),
-                            entry.index(),
+                            geometry.index_buffer(),
                             index_offset,
                         );
                     encoder.setVertexBuffer_offset_atIndex(Some(instances), 0, 0);

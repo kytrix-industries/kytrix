@@ -1055,9 +1055,7 @@ impl GpuRenderer {
             );
             self.written_slots[slot.index] = Some(written);
         }
-        let (draw_calls, geometry_retired) =
-            self.draw(shared, command, slot, payload, frame, full)?;
-        retired.extend(geometry_retired);
+        let draw_calls = self.draw(shared, command, slot, payload, frame, full)?;
         retired.extend(self.layer_targets.take_retired());
         let mut blit = None;
         if let Some(image_index) = image_index {
@@ -1362,7 +1360,7 @@ impl GpuRenderer {
         payload: &FramePayload,
         frame: &FramePlan,
         full: bool,
-    ) -> Result<(u32, Vec<GpuResourceHandle>), EngineError> {
+    ) -> Result<u32, EngineError> {
         let mut full = full;
         let palette = self.palette.clone();
         let layer_ops = self.layer_ops.clone();
@@ -1518,7 +1516,6 @@ impl GpuRenderer {
             }
         }
 
-        let mut geometry_retired: Vec<GpuResourceHandle> = Vec::new();
         match full {
             true => {
                 let scissor = [0, 0, extent.width as i32, extent.height as i32];
@@ -1582,9 +1579,8 @@ impl GpuRenderer {
         unsafe {
             shared.raw().cmd_end_render_pass(command);
         }
-        self.geometry.retain_recent(&mut geometry_retired);
         draw_calls = draw_calls.saturating_add(layer_content_draws);
-        Ok((draw_calls, geometry_retired))
+        Ok(draw_calls)
     }
 
     fn copy_to_swapchain(
@@ -2514,13 +2510,20 @@ fn draw_ops(
                         0,
                         push_bytes,
                     );
-                    shared
-                        .raw()
-                        .cmd_bind_vertex_buffers(command, 0, &[entry.vertex()], &[0]);
+                    let vertex_buffer = geometry.vertex_buffer();
+                    let index_buffer = geometry.index_buffer();
+                    let vertex_offset = entry.vertex_offset();
+                    let index_offset = entry.index_offset();
+                    shared.raw().cmd_bind_vertex_buffers(
+                        command,
+                        0,
+                        &[vertex_buffer],
+                        &[vertex_offset],
+                    );
                     shared.raw().cmd_bind_index_buffer(
                         command,
-                        entry.index(),
-                        0,
+                        index_buffer,
+                        index_offset,
                         entry.index_type(),
                     );
                     shared.raw().cmd_draw_indexed(

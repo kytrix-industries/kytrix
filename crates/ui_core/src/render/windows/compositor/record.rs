@@ -714,7 +714,6 @@ pub(super) fn record(
         recorder.stream.retire(slot.signal_value, handle);
     }
     if !recorder.prime {
-        recorder.geometry.retain_recent(&mut geometry_retired);
         for handle in atlas_retired {
             recorder.stream.retire(slot.signal_value, handle);
         }
@@ -1201,8 +1200,10 @@ pub(super) fn draw_ops(
                         list.IASetPrimitiveTopology(entry.topology());
                         last_topology = Some(entry.topology().0);
                     }
-                    list.IASetVertexBuffers(0, Some(&[entry.vertex()]));
-                    list.IASetIndexBuffer(Some(&entry.index()));
+                    let vertex_view = geometry.vertex_view(entry);
+                    let index_view = geometry.index_view(entry);
+                    list.IASetVertexBuffers(0, Some(&[vertex_view]));
+                    list.IASetIndexBuffer(Some(&index_view));
                     list.DrawIndexedInstanced(args.count, 1, args.first_index, args.base_vertex, 0);
                 }
                 draw_calls = draw_calls.saturating_add(1);

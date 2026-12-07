@@ -299,6 +299,47 @@ mod tests {
     }
 
     #[test]
+    fn scale_transform_damage_covers_the_scaled_and_original_extents() {
+        let mut app = TestApp::new();
+        let id = register(&mut app);
+        let node = mount(&mut app, id);
+        let window = app.window_id();
+        let scaled = Transform::scale(2.0, 2.0);
+        app.app_mut()
+            .set_geometry_transform(window, node, scaled)
+            .expect("缩放变换");
+        let damage = app
+            .app()
+            .window(window)
+            .expect("窗口存在")
+            .tree()
+            .get(node)
+            .expect("节点存在")
+            .damage();
+        assert!(
+            damage.max().x >= px(40.0) && damage.max().y >= px(20.0),
+            "缩放后的新可见范围必须并入 damage：{damage:?}"
+        );
+
+        app.drain().expect("缩放帧");
+        app.app_mut()
+            .set_geometry_transform(window, node, Transform::IDENTITY)
+            .expect("回退缩放");
+        let restore = app
+            .app()
+            .window(window)
+            .expect("窗口存在")
+            .tree()
+            .get(node)
+            .expect("节点存在")
+            .damage();
+        assert!(
+            restore.max().x >= px(40.0) && restore.max().y >= px(20.0),
+            "回退时缩放后的旧像素也必须重画：{restore:?}"
+        );
+    }
+
+    #[test]
     fn the_transform_damage_stays_local_to_the_geometry_node() {
         let mut app = TestApp::new();
         let id = register(&mut app);

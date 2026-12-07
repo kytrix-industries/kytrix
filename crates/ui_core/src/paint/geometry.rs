@@ -227,10 +227,6 @@ impl GeometrySnapshot {
     pub(crate) fn index_pages(&self) -> &[Bytes] {
         &self.index_pages
     }
-
-    pub(crate) fn page_offset(page: usize) -> u32 {
-        (page * GEOMETRY_PAGE_BYTES) as u32
-    }
 }
 
 pub(crate) fn chunk_index_range(
