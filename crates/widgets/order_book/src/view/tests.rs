@@ -1543,7 +1543,7 @@ fn reduce_motion_should_put_the_bars_where_they_belong() {
     fixture.accept(snapshot(1, &[("101", "1")], &[("100", "1")]));
     fixture.accept(snapshot(2, &[("101", "3")], &[("100", "3")]));
 
-    assert_eq!(fixture.widget.depth_motion.borrow().last_progress(), 1.0);
+    assert_eq!(fixture.widget.depth_motion.borrow().progress(), 1.0);
     assert!(!depth_is_animating(&fixture), "nothing is left to animate");
 }
 
@@ -1555,7 +1555,7 @@ fn an_imperceptible_movement_should_not_start_an_animation() {
     fixture.accept(snapshot(2, &[("101", "1")], &[("100", "1")]));
 
     assert!(fixture.widget.depth_animation.is_none());
-    assert_eq!(fixture.widget.depth_motion.borrow().last_progress(), 1.0);
+    assert_eq!(fixture.widget.depth_motion.borrow().progress(), 1.0);
 }
 
 #[test]
@@ -1582,7 +1582,7 @@ fn the_depth_animation_should_ease_the_bars_on_engine_frames() {
         "the movement started an engine animation"
     );
     assert_eq!(
-        fixture.widget.depth_motion.borrow().last_progress(),
+        fixture.widget.depth_motion.borrow().progress(),
         0.0,
         "the animation starts where the previous frame drew the bars"
     );
@@ -1597,7 +1597,7 @@ fn the_depth_animation_should_ease_the_bars_on_engine_frames() {
         depth_is_animating(&fixture),
         "the engine keeps the animation alive between frames"
     );
-    let eased = fixture.widget.depth_motion.borrow().last_progress();
+    let eased = fixture.widget.depth_motion.borrow().progress();
     assert!(
         eased > 0.0 && eased < 1.0,
         "the frame-time easing has moved: {eased}"
@@ -1619,7 +1619,7 @@ fn the_depth_animation_should_ease_the_bars_on_engine_frames() {
         frames > 1 && frames < 200,
         "the engine animation settled after {frames} frames"
     );
-    assert_eq!(fixture.widget.depth_motion.borrow().last_progress(), 1.0);
+    assert_eq!(fixture.widget.depth_motion.borrow().progress(), 1.0);
     let arrived = canvas_bar_widths(&fixture.harness, fixture.page, ASK_BARS_SELECTOR);
     assert!(
         (arrived[0] / row_width - 0.75).abs() < 0.01,
@@ -1653,7 +1653,7 @@ fn a_failed_depth_animation_should_land_on_the_final_bars() {
     fixture.drain();
 
     assert_eq!(
-        fixture.widget.depth_motion.borrow().last_progress(),
+        fixture.widget.depth_motion.borrow().progress(),
         1.0,
         "a failed animation settles at its final progress"
     );
@@ -1685,7 +1685,7 @@ fn retargeting_the_depth_animation_mid_flight_should_continue_from_the_painted_b
 
     fixture.harness.advance(Duration::from_millis(150));
     let painted = canvas_bar_widths(&fixture.harness, fixture.page, ASK_BARS_SELECTOR);
-    let painted_progress = fixture.widget.depth_motion.borrow().last_progress();
+    let painted_progress = fixture.widget.depth_motion.borrow().progress();
     assert!(
         painted_progress > 0.0 && painted_progress < 1.0,
         "the movement is mid-flight: {painted_progress}"
@@ -1696,7 +1696,7 @@ fn retargeting_the_depth_animation_mid_flight_should_continue_from_the_painted_b
     fixture.drain();
 
     assert_eq!(
-        fixture.widget.depth_motion.borrow().last_progress(),
+        fixture.widget.depth_motion.borrow().progress(),
         0.0,
         "the retargeted movement starts a fresh progress from the painted ratios"
     );
@@ -1722,7 +1722,7 @@ fn an_already_running_depth_animation_should_not_restart_from_ensure() {
     fixture.sync();
     fixture.drain();
     fixture.harness.advance(Duration::from_millis(100));
-    let eased = fixture.widget.depth_motion.borrow().last_progress();
+    let eased = fixture.widget.depth_motion.borrow().progress();
     assert!(eased > 0.0 && eased < 1.0);
 
     fixture.with_cx(|widget, cx| widget.ensure_depth_animation(cx));
@@ -1734,7 +1734,7 @@ fn an_already_running_depth_animation_should_not_restart_from_ensure() {
         "ensure leaves the running animation in place"
     );
     assert!(
-        fixture.widget.depth_motion.borrow().last_progress() >= eased,
+        fixture.widget.depth_motion.borrow().progress() >= eased,
         "ensure does not rewind a running animation"
     );
 }

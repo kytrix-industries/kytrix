@@ -1064,6 +1064,16 @@ mod tests {
         harness.drain();
     }
 
+    fn settle_engine_animations(harness: &mut WidgetTestApp) {
+        let window = harness.window();
+        let mut frames = 0;
+        while harness.app().animations_running(window) {
+            harness.advance(Duration::from_millis(16));
+            frames += 1;
+            assert!(frames < 64, "the engine's animations have to settle");
+        }
+    }
+
     fn key() -> PizzaStreamKey {
         PizzaStreamKey {
             account_id: SmolStr::new_static(ACCOUNT),
@@ -2127,6 +2137,7 @@ mod tests {
         );
         sync(&mut harness, &mut pane);
 
+        settle_engine_animations(&mut harness);
         let reads = clock.reads();
         let requests = harness.frame_requests();
         harness.advance(COUNTDOWN_TICK);

@@ -60,6 +60,13 @@ struct QuadVsOut {
     nointerpolation uint clip_index : TEXCOORD9;
     nointerpolation uint clip_depth : TEXCOORD10;
     nointerpolation float alpha : TEXCOORD11;
+    nointerpolation uint color_mask : TEXCOORD12;
+    nointerpolation float4 fill_mul : TEXCOORD13;
+    nointerpolation float4 fill_add : TEXCOORD14;
+    nointerpolation float4 border_mul : TEXCOORD15;
+    nointerpolation float4 border_add : TEXCOORD16;
+    nointerpolation float4 foreground_mul : TEXCOORD17;
+    nointerpolation float4 foreground_add : TEXCOORD18;
 };
 
 struct RunVsOut {
@@ -73,6 +80,9 @@ struct RunVsOut {
     nointerpolation uint clip_index : TEXCOORD8;
     nointerpolation uint clip_depth : TEXCOORD9;
     nointerpolation float alpha : TEXCOORD10;
+    nointerpolation uint color_mask : TEXCOORD11;
+    nointerpolation float4 foreground_mul : TEXCOORD12;
+    nointerpolation float4 foreground_add : TEXCOORD13;
 };
 
 float clip_mask_frag(float2 world_px, uint clip_index, uint clip_depth, float2 frag,
@@ -151,8 +161,9 @@ QuadVsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID
     float2 world_px = lerp(lo, hi, corner);
     float2 center = origin + size * 0.5;
     float2 uv_t = (world_px - full_lo) / max(full_hi - full_lo, float2(1e-6, 1e-6));
-    float2 transformed_px =
-        apply_transform(world_px, primitive_transform(p, transform_palette));
+    TransformEntry transform = primitive_transform(p, transform_palette);
+    ColorPatch color_patch = primitive_color(p, transform_palette);
+    float2 transformed_px = apply_transform(world_px, transform);
 
     QuadVsOut o;
     o.position = float4(to_ndc(transformed_px + root.frame.params.yz, root.frame), 0.0, 1.0);
@@ -169,6 +180,13 @@ QuadVsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID
     o.clip_index = uint(p.params1.x);
     o.clip_depth = uint(p.params1.w);
     o.alpha = root.draw.clip.w * palette_alpha(root, effect_alpha);
+    o.color_mask = color_patch.mask;
+    o.fill_mul = color_patch.fill_mul;
+    o.fill_add = color_patch.fill_add;
+    o.border_mul = color_patch.border_mul;
+    o.border_add = color_patch.border_add;
+    o.foreground_mul = color_patch.foreground_mul;
+    o.foreground_add = color_patch.foreground_add;
     return o;
 }
 
@@ -179,7 +197,11 @@ float4 ps_main(QuadVsOut input) : SV_Target {
 
     float4 color;
     if (kind == KYTRIX_KIND_IMAGE) {
-        color = sample_image(input.uv, page) * input.color0;
+        float4 modulation = input.color0;
+        if ((input.color_mask & KYTRIX_COLOR_FOREGROUND) != 0u) {
+            modulation = modulation * input.foreground_mul + input.foreground_add;
+        }
+        color = sample_image(input.uv, page) * modulation;
     } else if (kind == KYTRIX_KIND_SHADOW) {
         color = input.color0 * analytic_shadow(input.local_px, input.half_size, input.radii,
                                                input.params0.y);
@@ -187,10 +209,19 @@ float4 ps_main(QuadVsOut input) : SV_Target {
         float coverage = aa_coverage_sd(input.local_px, input.half_size, input.radii,
                                         input.position.xy);
         uint gradient = uint(input.params0.z);
+        float4 border_color = input.color1;
         float4 fill = (gradient == KYTRIX_GRADIENT_NONE)
                           ? input.color0
                           : gradient_eval(gradient, input.local_px, input.half_size, input.color0,
                                           input.color1);
+        if (gradient == KYTRIX_GRADIENT_NONE) {
+            if ((input.color_mask & KYTRIX_COLOR_FILL) != 0u) {
+                fill = fill * input.fill_mul + input.fill_add;
+            }
+            if ((input.color_mask & KYTRIX_COLOR_BORDER) != 0u) {
+                border_color = border_color * input.border_mul + input.border_add;
+            }
+        }
         color = fill * coverage;
         float border = input.params0.x;
         if (border > 0.0) {
@@ -199,7 +230,7 @@ float4 ps_main(QuadVsOut input) : SV_Target {
             float inner = aa_coverage_sd(input.local_px, inner_half, inner_radii,
                                          input.position.xy);
             float ring = max(coverage - inner, 0.0);
-            color += (input.color1 - fill * input.color1.a) * ring;
+            color += (border_color - fill * border_color.a) * ring;
         }
     }
 
@@ -252,6 +283,10 @@ RunVsOut vs_run(uint vertex_id : SV_VertexID) {
     o.clip_index = run_clip_index;
     o.clip_depth = run_clip_depth;
     o.alpha = root.draw.clip.w * palette_alpha(root, effect_alpha);
+    ColorPatch color_patch = glyph_color_patch(run.color_patch, transform_palette);
+    o.color_mask = color_patch.mask;
+    o.foreground_mul = color_patch.foreground_mul;
+    o.foreground_add = color_patch.foreground_add;
     return o;
 }
 
@@ -263,7 +298,11 @@ float4 ps_run(RunVsOut input) : SV_Target {
 
     float4 color;
     if (color_glyph == 0u) {
-        color = input.color * sample_glyph(input.uv, page);
+        float4 ink = input.color;
+        if ((input.color_mask & KYTRIX_COLOR_FOREGROUND) != 0u) {
+            ink = ink * input.foreground_mul + input.foreground_add;
+        }
+        color = ink * sample_glyph(input.uv, page);
     } else {
         float4 texel = sample_color_glyph(input.uv, page);
         color = float4(texel.rgb * texel.a, texel.a);

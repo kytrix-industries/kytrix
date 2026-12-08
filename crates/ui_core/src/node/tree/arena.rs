@@ -103,6 +103,7 @@ pub(crate) fn new() -> NodeTree {
         geometry_bindings: ahash::HashMap::default(),
         paint: super::paint::PaintState::new(),
         scroll_slot_of: vec![0],
+        color_patch_slots: vec![super::ColorPatchSlot::NONE],
         structure_epoch: 0,
         scroll_reg_epoch: 0,
         layers: crate::render::layer::LayerTable::default(),
@@ -366,6 +367,10 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
     if tree.scroll_slot_of.len() < len {
         tree.scroll_slot_of.resize(len, 0);
     }
+    if tree.color_patch_slots.len() < len {
+        tree.color_patch_slots
+            .resize(len, super::ColorPatchSlot::NONE);
+    }
     if tree.render_slots.len() < len {
         tree.render_slots
             .resize_with(len, crate::paint::scene::RenderSlot::default);
@@ -425,6 +430,9 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
     }
     if let Some(slot) = tree.scroll_slot_of.get_mut(index) {
         *slot = 0;
+    }
+    if let Some(slot) = tree.color_patch_slots.get_mut(index) {
+        *slot = super::ColorPatchSlot::NONE;
     }
     if let Some(slot) = tree.render_slots.get_mut(index) {
         let chain = slot.chain;

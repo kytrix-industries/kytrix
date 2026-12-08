@@ -203,6 +203,8 @@ fn the_bars_should_ease_on_engine_frames_and_then_settle() {
         "the engine animation keeps the frame pump running"
     );
 
+    let canvas = fixture.canvas();
+    let before = fixture.quads()[1].bounds.expect("a depth bar").size.width;
     fixture.harness.advance(TICK);
     let expected = 1.0 - (-DEPTH_ANIMATION_RESPONSE_PER_SECOND * 0.016).exp();
     assert!(
@@ -210,10 +212,24 @@ fn the_bars_should_ease_on_engine_frames_and_then_settle() {
         "one 16 ms frame samples the reviewed easing: {} vs {expected}",
         fixture.panel.animation().eased()
     );
+    let after = fixture
+        .harness
+        .canvas_primitives(canvas)
+        .iter()
+        .filter_map(|primitive| primitive.bounds)
+        .nth(1)
+        .expect("a depth bar")
+        .size
+        .width;
+    assert!(
+        (after - before).abs() > px(0.01),
+        "the engine frame alone moves the bars without a per-frame sync: {after} vs {before}"
+    );
 
     let mut frames = 1;
     while fixture.panel.animation().active {
         fixture.harness.advance(TICK);
+        fixture.draw();
         frames += 1;
         assert!(frames < 200, "the movement has to settle");
     }
@@ -465,6 +481,15 @@ impl Fixture {
         self.harness.app_mut().write(&reduce_motion, reduce);
     }
 
+    fn settle_animations(&mut self) {
+        let mut frames = 0;
+        while self.harness.app().animations_running(self.harness.window()) {
+            self.harness.advance(TICK);
+            frames += 1;
+            assert!(frames < 200, "the fixture's animations have to settle");
+        }
+    }
+
     fn node(&self, selector: &str) -> NodeId {
         self.harness
             .find_by_debug_prefix(self.harness.root(), selector)
@@ -692,6 +717,7 @@ fn a_steady_sync_should_write_no_canvas_and_ask_for_no_frame() {
         !fixture.panel.animation().active,
         "reduced motion lands the retargeted movement at once"
     );
+    fixture.settle_animations();
 
     let canvas = fixture.canvas();
     let before = fixture
@@ -738,6 +764,7 @@ fn a_live_update_should_ease_on_engine_frames_and_stop_when_settled() {
     let mut frames = 0;
     while fixture.panel.animation().active {
         fixture.harness.advance(TICK);
+        fixture.draw();
         frames += 1;
         assert!(frames < 200, "the movement has to settle");
     }
@@ -769,6 +796,7 @@ fn reduce_motion_should_land_the_easing_and_stop_the_animation() {
         !fixture.panel.depth_animating(),
         "reduce_motion cancels the engine animation"
     );
+    fixture.settle_animations();
     let requests = fixture.harness.frame_requests();
     fixture.harness.advance(TICK);
     assert_eq!(
@@ -1026,6 +1054,13 @@ fn releasing_the_panel_should_return_its_value_slots() {
         "the retargeted movement is driven by an engine animation"
     );
     harness.drain();
+    for _ in 0..10 {
+        harness.advance(TICK);
+    }
+    assert!(
+        panel.depth_animating(),
+        "the depth movement is still running when the panel is released"
+    );
 
     harness.with_cx(|cx| panel.release(cx));
     assert_eq!(

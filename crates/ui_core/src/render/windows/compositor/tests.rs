@@ -149,8 +149,8 @@ fn the_offscreen_submit_leaves_the_render_stats_and_gpu_stage_timings() {
     assert_eq!(observed.instances, 1);
     assert_eq!(
         observed.instance_bytes_uploaded,
-        observed.instances as usize * 128,
-        "首帧整份上传按 128 B/实例计"
+        observed.instances as usize * crate::paint::instance::PRIMITIVE_BYTES,
+        "首帧整份上传按 GpuPrimitive 步长计"
     );
     assert_eq!(
         observed.clip_ops, 1,
@@ -402,7 +402,7 @@ fn geometry_root_without_clip_uses_the_viewport() {
 }
 
 #[test]
-fn instance_bytes_are_128_per_primitive() {
+fn instance_bytes_per_primitive() {
     let scene = one_chunk_scene(quad(
         LogicalRect::new(px(0.0), px(0.0), px(8.0), px(8.0)),
         Color::WHITE,
@@ -416,7 +416,10 @@ fn instance_bytes_are_128_per_primitive() {
             &crate::paint::geometry_store::GeometryStore::new(),
         )
         .expect("encode");
-    assert_eq!(buffer.as_bytes().len(), 128);
+    assert_eq!(
+        buffer.as_bytes().len(),
+        crate::paint::instance::PRIMITIVE_BYTES
+    );
     assert_eq!(buffer.ops().len(), 1);
     assert!(matches!(
         buffer.ops()[0],

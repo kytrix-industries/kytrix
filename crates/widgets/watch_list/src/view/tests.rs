@@ -6,6 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use ahash::{HashMap, HashSet};
@@ -520,6 +521,16 @@ impl Fixture {
         }
         self.sync();
         self.harness.drain();
+    }
+
+    fn settle_engine_animations(&mut self) {
+        let window = self.harness.window();
+        let mut frames = 0;
+        while self.harness.app().animations_running(window) {
+            self.harness.advance(Duration::from_millis(16));
+            frames += 1;
+            assert!(frames < 64, "the engine's animations have to settle");
+        }
     }
 
     fn drive_until(&mut self, ready: impl Fn(&Self) -> bool) {
@@ -2049,6 +2060,7 @@ fn an_unchanged_steady_state_should_not_request_frames() {
 
     fixture.harness.drain();
     fixture.harness.drain();
+    fixture.settle_engine_animations();
     let requests = fixture.harness.frame_requests();
     fixture.sync();
     fixture.harness.drain();

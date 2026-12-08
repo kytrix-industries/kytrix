@@ -11,6 +11,8 @@ struct PaintExtra {
     animated_translate: LogicalPoint,
     animated_rotation: f32,
     animated_fill: Option<Color>,
+    animated_border: Option<Color>,
+    animated_foreground: Option<Color>,
     layer_scale: Option<LayerScale>,
     popup: Option<PopupTransform>,
 }
@@ -22,6 +24,8 @@ impl Default for PaintExtra {
             animated_translate: LogicalPoint::ZERO,
             animated_rotation: 0.0,
             animated_fill: None,
+            animated_border: None,
+            animated_foreground: None,
             layer_scale: None,
             popup: None,
         }
@@ -52,6 +56,8 @@ impl PaintTraits {
     pub(crate) const ANIM_ROTATION: u16 = 1 << 4;
     pub(crate) const LAYER_SCALE: u16 = 1 << 5;
     pub(crate) const POPUP: u16 = 1 << 6;
+    pub(crate) const ANIM_BORDER: u16 = 1 << 7;
+    pub(crate) const ANIM_FOREGROUND: u16 = 1 << 8;
     pub(crate) const VISUAL: u16 = Self::ANIM_SCALE | Self::ANIM_TRANSLATE | Self::LAYER_SCALE;
 
     #[must_use]
@@ -106,6 +112,26 @@ impl PaintTraits {
             return None;
         }
         self.extra.as_deref().and_then(|extra| extra.animated_fill)
+    }
+
+    #[must_use]
+    pub(crate) fn animated_border(&self) -> Option<Color> {
+        if self.flags & Self::ANIM_BORDER == 0 {
+            return None;
+        }
+        self.extra
+            .as_deref()
+            .and_then(|extra| extra.animated_border)
+    }
+
+    #[must_use]
+    pub(crate) fn animated_foreground(&self) -> Option<Color> {
+        if self.flags & Self::ANIM_FOREGROUND == 0 {
+            return None;
+        }
+        self.extra
+            .as_deref()
+            .and_then(|extra| extra.animated_foreground)
     }
 
     #[must_use]
@@ -173,6 +199,38 @@ impl PaintTraits {
                 self.flags &= !Self::ANIM_FILL;
                 if let Some(extra) = self.extra.as_mut() {
                     extra.animated_fill = None;
+                }
+                self.prune();
+            }
+        }
+    }
+
+    fn set_animated_border(&mut self, border: Option<Color>) {
+        match border {
+            Some(color) => {
+                self.flags |= Self::ANIM_BORDER;
+                self.extra_mut().animated_border = Some(color);
+            }
+            None => {
+                self.flags &= !Self::ANIM_BORDER;
+                if let Some(extra) = self.extra.as_mut() {
+                    extra.animated_border = None;
+                }
+                self.prune();
+            }
+        }
+    }
+
+    fn set_animated_foreground(&mut self, foreground: Option<Color>) {
+        match foreground {
+            Some(color) => {
+                self.flags |= Self::ANIM_FOREGROUND;
+                self.extra_mut().animated_foreground = Some(color);
+            }
+            None => {
+                self.flags &= !Self::ANIM_FOREGROUND;
+                if let Some(extra) = self.extra.as_mut() {
+                    extra.animated_foreground = None;
                 }
                 self.prune();
             }
@@ -262,6 +320,16 @@ pub(crate) fn fill_at(tree: &NodeTree, index: usize) -> Option<Color> {
 }
 
 #[must_use]
+pub(crate) fn border_at(tree: &NodeTree, index: usize) -> Option<Color> {
+    at(tree, index).animated_border()
+}
+
+#[must_use]
+pub(crate) fn foreground_at(tree: &NodeTree, index: usize) -> Option<Color> {
+    at(tree, index).animated_foreground()
+}
+
+#[must_use]
 pub(crate) fn translate_at(tree: &NodeTree, index: usize) -> LogicalPoint {
     at(tree, index).animated_translate()
 }
@@ -282,6 +350,14 @@ pub(crate) fn set_opacity(tree: &mut NodeTree, node: NodeId, opacity: f32) {
 
 pub(crate) fn set_fill(tree: &mut NodeTree, node: NodeId, fill: Option<Color>) {
     at_mut(tree, node.index() as usize).set_animated_fill(fill);
+}
+
+pub(crate) fn set_border(tree: &mut NodeTree, node: NodeId, border: Option<Color>) {
+    at_mut(tree, node.index() as usize).set_animated_border(border);
+}
+
+pub(crate) fn set_foreground(tree: &mut NodeTree, node: NodeId, foreground: Option<Color>) {
+    at_mut(tree, node.index() as usize).set_animated_foreground(foreground);
 }
 
 pub(crate) fn set_translate(tree: &mut NodeTree, node: NodeId, translate: LogicalPoint) -> bool {

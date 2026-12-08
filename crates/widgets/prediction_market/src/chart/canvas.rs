@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use i18n::{language::codes::LanguageCode, t_smol, translate::Translate};
 use smol_str::{SmolStr, format_smolstr};
@@ -7,12 +7,12 @@ use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
     app::App,
     error::EngineError,
-    interaction::{AnimatedValue, AnimationId, AnimationSpec, Easing},
+    interaction::{AnimationHandle, AnimationId, AnimationSpec, Easing},
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{
         builder::NodeBuilder,
         id::NodeId,
-        signal::{Signal, SignalScope, Transient},
+        signal::{Signal, SignalScope},
         tree::HitFocusSkip,
     },
     paint::{
@@ -256,7 +256,7 @@ pub(crate) struct ChartCanvas {
     endpoint_canvas: Option<NodeId>,
     endpoint_rect: LogicalRect,
     endpoint_data: Option<Signal<Arc<EndpointOverlay>>>,
-    pulse_pump: Option<Transient<f32>>,
+    pulse_handle: Option<Rc<RefCell<Option<AnimationHandle>>>>,
     pulse_epoch: Option<Signal<u64>>,
     pulse_animation: Option<AnimationId>,
     pulse_active: bool,
@@ -282,7 +282,7 @@ impl ChartCanvas {
             endpoint_canvas: None,
             endpoint_rect: LogicalRect::default(),
             endpoint_data: None,
-            pulse_pump: None,
+            pulse_handle: None,
             pulse_epoch: None,
             pulse_animation: None,
             pulse_active: false,
@@ -365,7 +365,7 @@ impl ChartCanvas {
         let endpoint_data: Signal<Arc<EndpointOverlay>> = cx
             .app_mut()
             .signal_scoped(scope, Arc::new(EndpointOverlay::default()));
-        let pulse_pump: Transient<f32> = cx.app_mut().transient_scoped(scope, 1.0_f32);
+        let pulse_handle: Rc<RefCell<Option<AnimationHandle>>> = Rc::new(RefCell::new(None));
         let pulse_epoch: Signal<u64> = cx.app_mut().signal_scoped(scope, 0_u64);
         let endpoint_container = NodeBuilder::boxed()
             .id(format_smolstr!("{CHART_SELECTOR}.endpoints"))
@@ -377,7 +377,7 @@ impl ChartCanvas {
             })
             .build(cx.tree_mut(), node)?;
         let read_data = endpoint_data;
-        let read_pump = pulse_pump;
+        let read_handle = Rc::clone(&pulse_handle);
         let read_epoch = pulse_epoch;
         let endpoint_canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
             .style(StyleBuilder::new().size_full().build())
@@ -389,14 +389,18 @@ impl ChartCanvas {
             .bind_canvas(move |read| {
                 let _epoch = *read.read(&read_epoch);
                 let overlay = read.read(&read_data);
-                let phase = *read.read_transient(&read_pump);
+                let handle = {
+                    let handle = read_handle.borrow();
+                    handle.clone()
+                };
+                let phase = handle.map_or(1.0, |handle| read.read_animation(handle));
                 paint_endpoint_canvas(&overlay, phase)
             })
             .build(cx.tree_mut(), endpoint_container)?;
         self.endpoint_container = Some(endpoint_container);
         self.endpoint_canvas = Some(endpoint_canvas);
         self.endpoint_data = Some(endpoint_data);
-        self.pulse_pump = Some(pulse_pump);
+        self.pulse_handle = Some(pulse_handle);
         self.pulse_epoch = Some(pulse_epoch);
         self.scope = Some(scope);
         self.node = Some(node);
@@ -552,14 +556,10 @@ impl ChartCanvas {
         if !self.pulse_active {
             return;
         }
-        let Some(pump) = self.pulse_pump else {
-            self.pulse_active = false;
-            return;
-        };
-        let finished = *cx.app().read_transient(&pump) >= 1.0;
+        let finished = self.pulse_phase().is_some_and(|phase| phase >= 1.0);
         if finished || cx.app().reduce_motion() {
             self.cancel_pulse_animation(cx.app_mut());
-            cx.app_mut().write_transient(&pump, 1.0);
+            self.clear_pulse_handle();
             self.pulse_active = false;
             self.bump_pulse_epoch(cx);
         }
@@ -569,30 +569,29 @@ impl ChartCanvas {
         if self.pulse_active || cx.app().reduce_motion() {
             return false;
         }
-        let (Some(canvas), Some(pump)) = (self.endpoint_canvas, self.pulse_pump) else {
+        let Some(canvas) = self.endpoint_canvas else {
+            return false;
+        };
+        let Some(handle_cell) = self.pulse_handle.as_ref().cloned() else {
             return false;
         };
         self.cancel_pulse_animation(cx.app_mut());
-        cx.app_mut().write_transient(&pump, 0.0);
         self.bump_pulse_epoch(cx);
+        let scope = cx.scope();
         let window = cx.window();
         let spec = AnimationSpec::tween(PULSE_DURATION, Easing::Linear);
-        match cx.app_mut().animate_values(
-            window,
-            AnimatedValue::Scalar {
-                target: pump,
-                to: 1.0,
-            },
-            &[canvas],
-            spec,
-        ) {
-            Ok(animation) => {
+        match cx
+            .app_mut()
+            .animate_progress_scoped(scope, window, &[canvas], spec)
+        {
+            Ok((animation, handle)) => {
                 self.pulse_animation = Some(animation);
+                *handle_cell.borrow_mut() = Some(handle);
                 self.pulse_active = true;
                 true
             }
             Err(error) => {
-                log::warn!("the prediction market endpoint pulse could not run: {error}");
+                log::error!("the prediction market endpoint pulse could not run: {error}");
                 false
             }
         }
@@ -600,11 +599,22 @@ impl ChartCanvas {
 
     pub(crate) fn cancel_pulse(&mut self, cx: &mut WidgetCx<'_>) {
         self.cancel_pulse_animation(cx.app_mut());
-        if let Some(pump) = self.pulse_pump {
-            cx.app_mut().write_transient(&pump, 1.0);
-        }
+        self.clear_pulse_handle();
         self.pulse_active = false;
         self.bump_pulse_epoch(cx);
+    }
+
+    fn clear_pulse_handle(&mut self) {
+        if let Some(handle) = self.pulse_handle.as_ref() {
+            *handle.borrow_mut() = None;
+        }
+    }
+
+    fn pulse_phase(&self) -> Option<f32> {
+        self.pulse_handle
+            .as_ref()
+            .and_then(|handle| handle.borrow().clone())
+            .map(|handle| handle.value())
     }
 
     fn bump_pulse_epoch(&mut self, cx: &mut WidgetCx<'_>) {
@@ -642,9 +652,6 @@ impl ChartCanvas {
     pub(crate) fn release(&mut self, cx: &mut WidgetCx<'_>) {
         self.cancel_pulse_animation(cx.app_mut());
         self.pulse_active = false;
-        if let Some(pump) = self.pulse_pump {
-            cx.app_mut().write_transient(&pump, 1.0);
-        }
         for pair in self.meshes.iter_mut() {
             let previous = std::mem::take(pair);
             for mesh in [previous.line, previous.halo].into_iter().flatten() {
@@ -664,7 +671,7 @@ impl ChartCanvas {
         self.endpoint_container = None;
         self.endpoint_canvas = None;
         self.endpoint_data = None;
-        self.pulse_pump = None;
+        self.pulse_handle = None;
         self.pulse_epoch = None;
         self.clear();
     }
@@ -680,9 +687,8 @@ impl ChartCanvas {
     }
 
     #[cfg(test)]
-    pub(crate) fn pulse_phase_for_test(&self, app: &App) -> f32 {
-        self.pulse_pump
-            .map_or(1.0, |pump| *app.read_transient(&pump))
+    pub(crate) fn pulse_phase_for_test(&self) -> f32 {
+        self.pulse_phase().unwrap_or(1.0)
     }
 
     #[cfg(test)]

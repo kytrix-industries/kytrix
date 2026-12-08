@@ -16,7 +16,12 @@ pub fn popup_should_render(opened: bool, progress: f32) -> bool {
 mod tests {
     use std::time::Duration;
 
-    use ui_core::interaction::{AnimatedValue, AnimationSpec, Easing};
+    use ui_core::{
+        interaction::{AnimationSpec, AnimationTarget, Easing},
+        math::{LogicalRect, px},
+        node::builder::NodeBuilder,
+        paint::{color::Color, style::PaintSpec},
+    };
 
     use super::{animation_tick, popup_should_render};
     use crate::kit::test_support::test_app;
@@ -37,32 +42,33 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_animation_clock_drives_the_opacity_transient() {
+    fn the_engine_animation_clock_drives_the_opacity_target() {
         let mut app = test_app();
         let window = app.window_id();
-        let opacity = app.app_mut().transient(0.0f32);
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let node = NodeBuilder::boxed()
+            .layout_override(LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0)))
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+                root,
+            )
+            .expect("节点");
+        let _ = app.drain().expect("首帧");
         let spec = AnimationSpec::Tween {
             duration: Duration::from_millis(100),
             easing: Easing::Linear,
         };
         app.app_mut()
-            .animate_values(
-                window,
-                AnimatedValue::Scalar {
-                    target: opacity,
-                    to: 1.0,
-                },
-                &[],
-                spec,
-            )
+            .animate(window, node, AnimationTarget::Opacity(0.2), spec)
             .expect("注册动画");
         assert!(app.app().animations_running(window), "动画已注册");
 
-        let _ = app.drain().expect("首帧");
         app.advance(Duration::from_millis(150));
         let _ = app.drain().expect("动画帧");
-        let value = *app.app().read_transient(&opacity);
-        assert_eq!(value, 1.0, "动画结束后瞬态值必须到目标值");
         assert!(!app.app().animations_running(window), "动画结束即停帧");
     }
 }

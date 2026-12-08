@@ -10,9 +10,7 @@ use crate::{
     error::EngineError,
     event::{Action, Event, InputEvent, KeyBinding, KeyCode, Modifiers, PointerButton},
     focus::behavior::FocusBehavior,
-    interaction::{
-        AnimatedValue, AnimationSpec, Easing, ScrollConfig, ScrollHandle, VirtualListConfig,
-    },
+    interaction::{AnimationSpec, Easing, ScrollConfig, ScrollHandle, VirtualListConfig},
     math::{DeviceRect, LogicalPoint, LogicalRect, LogicalSize, px},
     node::{
         builder::NodeBuilder,
@@ -169,42 +167,25 @@ fn removing_a_subtree_cleans_bindings_timers_and_animations_with_counts() {
     .expect("outside timer");
     assert_eq!(timer_count(&app), 2);
 
-    let fade = app.transient(0.0_f32);
-    let tint = app.transient(0.0_f32);
-    let shared = app.transient(0.0_f32);
     let cancelled = app
-        .animate_values(
+        .animate_progress(
             window,
-            AnimatedValue::Scalar {
-                target: fade,
-                to: 1.0,
-            },
             &[leaf_a, leaf_b],
             animation(Duration::from_millis(100)),
         )
-        .expect("inside animation");
+        .expect("inside animation")
+        .0;
     let _kept = app
-        .animate_values(
-            window,
-            AnimatedValue::Scalar {
-                target: tint,
-                to: 1.0,
-            },
-            &[outside],
-            animation(Duration::from_millis(100)),
-        )
+        .animate_progress(window, &[outside], animation(Duration::from_millis(100)))
         .expect("outside animation");
     let shared_id = app
-        .animate_values(
+        .animate_progress(
             window,
-            AnimatedValue::Scalar {
-                target: shared,
-                to: 1.0,
-            },
             &[leaf_a, outside],
             animation(Duration::from_millis(100)),
         )
-        .expect("shared animation");
+        .expect("shared animation")
+        .0;
     assert_eq!(animation_count(&app), 3);
 
     let completions: Rc<RefCell<Vec<(crate::interaction::AnimationId, AnimationEndKind)>>> =
@@ -248,8 +229,8 @@ fn removing_a_subtree_cleans_bindings_timers_and_animations_with_counts() {
         .iter()
         .find(|slot| slot.id == shared_id.generation())
         .expect("共享动画必须保留（部分重绘节点存活）");
-    let AnimationTrack::Transient { nodes, .. } = &shared_slot.track else {
-        panic!("共享动画必须是 transient 轨道");
+    let AnimationTrack::Progress { nodes } = &shared_slot.track else {
+        panic!("共享动画必须是 progress 轨道");
     };
     assert_eq!(
         nodes,
@@ -276,18 +257,10 @@ fn animations_that_only_drive_surviving_nodes_are_untouched() {
     let root = root(&app, window);
     let removed = mount_box(&mut app, window, root);
     let kept = mount_box(&mut app, window, root);
-    let value = app.transient(0.0_f32);
     let id = app
-        .animate_values(
-            window,
-            AnimatedValue::Scalar {
-                target: value,
-                to: 1.0,
-            },
-            &[kept],
-            animation(Duration::from_millis(100)),
-        )
-        .expect("animate");
+        .animate_progress(window, &[kept], animation(Duration::from_millis(100)))
+        .expect("animate")
+        .0;
 
     let outcome = app.remove_node(window, removed).expect("remove unrelated");
     assert_eq!(outcome.animations, 0);
@@ -297,7 +270,7 @@ fn animations_that_only_drive_surviving_nodes_are_untouched() {
             slot.id == id.generation()
                 && matches!(
                     &slot.track,
-                    AnimationTrack::Transient { nodes, .. } if nodes == &vec![kept]
+                    AnimationTrack::Progress { nodes } if nodes == &vec![kept]
                 )
         }),
         "无关动画保持原样"
@@ -357,17 +330,8 @@ fn virtual_list_row_recycling_cleans_scoped_state_of_recycled_rows() {
     .expect("bind row");
     app.after_scoped(window, row, Duration::from_secs(60), |_app| {})
         .expect("row timer");
-    let value = app.transient(0.0_f32);
-    app.animate_values(
-        window,
-        AnimatedValue::Scalar {
-            target: value,
-            to: 1.0,
-        },
-        &[row],
-        animation(Duration::from_millis(100)),
-    )
-    .expect("row animation");
+    app.animate_progress(window, &[row], animation(Duration::from_millis(100)))
+        .expect("row animation");
     assert_eq!(scoped_count(&app, window, row), 1);
     assert_eq!(timer_count(&app), 1);
     assert_eq!(animation_count(&app), 1);
@@ -401,17 +365,8 @@ fn removing_an_ancestor_cleans_descendants_and_repeat_removal_is_stale() {
     .expect("bind");
     app.after_scoped(window, inner, Duration::from_secs(60), |_app| {})
         .expect("timer");
-    let value = app.transient(0.0_f32);
-    app.animate_values(
-        window,
-        AnimatedValue::Scalar {
-            target: value,
-            to: 1.0,
-        },
-        &[leaf],
-        animation(Duration::from_millis(100)),
-    )
-    .expect("animate");
+    app.animate_progress(window, &[leaf], animation(Duration::from_millis(100)))
+        .expect("animate");
 
     let outcome = app.remove_node(window, leaf).expect("remove leaf");
     assert_eq!(outcome.removed_nodes, 1);
@@ -430,17 +385,8 @@ fn removing_an_ancestor_cleans_descendants_and_repeat_removal_is_stale() {
     assert_eq!(timer_count(&app), 1);
     assert_eq!(animation_count(&app), 0);
 
-    let value = app.transient(0.0_f32);
-    app.animate_values(
-        window,
-        AnimatedValue::Scalar {
-            target: value,
-            to: 1.0,
-        },
-        &[inner],
-        animation(Duration::from_millis(100)),
-    )
-    .expect("animate inner");
+    app.animate_progress(window, &[inner], animation(Duration::from_millis(100)))
+        .expect("animate inner");
     let outcome = app.remove_node(window, inner).expect("remove inner");
     assert_eq!(outcome.removed_nodes, 1);
     assert_eq!(outcome.scoped_key_bindings, 1);
@@ -472,17 +418,8 @@ fn removal_errors_are_strongly_typed_and_side_effect_free() {
     .expect("bind");
     app.after_scoped(window, node, Duration::from_secs(60), |_app| {})
         .expect("timer");
-    let value = app.transient(0.0_f32);
-    app.animate_values(
-        window,
-        AnimatedValue::Scalar {
-            target: value,
-            to: 1.0,
-        },
-        &[node],
-        animation(Duration::from_millis(100)),
-    )
-    .expect("animate");
+    app.animate_progress(window, &[node], animation(Duration::from_millis(100)))
+        .expect("animate");
     let before = (
         app.input_state.scoped_bindings.len(),
         timer_count(&app),
@@ -524,22 +461,15 @@ fn remove_node_with_scope_releases_values_after_unloading() {
     let root = root(&app, window);
     let scope = app.signal_scope();
     let signal: Signal<u32> = app.signal_scoped(scope, 7);
-    let fade: Transient<f32> = app.transient_scoped(scope, 0.0);
+    let _fade: Transient<f32> = app.transient_scoped(scope, 0.0);
     let node = mount_bound(&mut app, window, root, signal);
     app.refresh_styles(window).expect("window");
     assert_eq!(app.dependency_edge_count_for_test(), 1);
 
     let id = app
-        .animate_values(
-            window,
-            AnimatedValue::Scalar {
-                target: fade,
-                to: 1.0,
-            },
-            &[],
-            animation(Duration::from_millis(100)),
-        )
-        .expect("animate");
+        .animate_progress(window, &[node], animation(Duration::from_millis(100)))
+        .expect("animate")
+        .0;
     let completions: Rc<RefCell<Vec<(crate::interaction::AnimationId, AnimationEndKind)>>> =
         Rc::new(RefCell::new(Vec::new()));
     let sink = Rc::clone(&completions);
@@ -550,7 +480,7 @@ fn remove_node_with_scope_releases_values_after_unloading() {
         .expect("remove + release");
     assert_eq!(outcome.removed_nodes, 1);
     assert_eq!(outcome.released_values, 2, "作用域内 1 信号 + 1 瞬态值");
-    assert_eq!(outcome.animations, 1, "引用被回收瞬态值的动画同批取消");
+    assert_eq!(outcome.animations, 1, "重绘节点被卸载的动画同批取消");
     assert_eq!(
         app.dependency_edge_count_for_test(),
         0,
@@ -560,7 +490,7 @@ fn remove_node_with_scope_releases_values_after_unloading() {
     app.run_frame_hook();
     assert_eq!(
         completions.borrow().as_slice(),
-        &[(id, AnimationEndKind::Released)]
+        &[(id, AnimationEndKind::Removed)]
     );
 
     let payload = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -697,7 +627,7 @@ fn thousand_node_lifecycles_keep_every_table_flat() {
         let child = mount_box(&mut app, window, node);
         let scope = app.signal_scope();
         let signal: Signal<u32> = app.signal_scoped(scope, 1);
-        let fade: Transient<f32> = app.transient_scoped(scope, 0.0);
+        let _fade: Transient<f32> = app.transient_scoped(scope, 0.0);
         let bound = mount_bound(&mut app, window, child, signal);
         app.refresh_styles(window).expect("window");
         assert_eq!(
@@ -713,16 +643,8 @@ fn thousand_node_lifecycles_keep_every_table_flat() {
         .expect("bind");
         app.after_scoped(window, node, Duration::from_secs(60), |_app| {})
             .expect("timer");
-        app.animate_values(
-            window,
-            AnimatedValue::Scalar {
-                target: fade,
-                to: 1.0,
-            },
-            &[bound],
-            animation(Duration::from_millis(100)),
-        )
-        .expect("animate");
+        app.animate_progress(window, &[bound], animation(Duration::from_millis(100)))
+            .expect("animate");
 
         let outcome = app
             .remove_node_with_scope(window, node, scope)
@@ -775,17 +697,8 @@ fn close_window_path_is_unchanged() {
     .expect("bind");
     app.after_scoped(window, node, Duration::from_secs(60), |_app| {})
         .expect("timer");
-    let value = app.transient(0.0_f32);
-    app.animate_values(
-        window,
-        AnimatedValue::Scalar {
-            target: value,
-            to: 1.0,
-        },
-        &[node],
-        animation(Duration::from_millis(100)),
-    )
-    .expect("animate");
+    app.animate_progress(window, &[node], animation(Duration::from_millis(100)))
+        .expect("animate");
     assert_eq!(app.input_state.scoped_bindings.len(), 1);
     assert_eq!(timer_count(&app), 1);
     assert_eq!(animation_count(&app), 1);
@@ -824,17 +737,8 @@ fn cleanup_leaves_no_frame_sources_behind() {
     .expect("bind");
     app.after_scoped(window, leaf, Duration::from_secs(60), |_app| {})
         .expect("timer");
-    let value = app.transient(0.0_f32);
-    app.animate_values(
-        window,
-        AnimatedValue::Scalar {
-            target: value,
-            to: 1.0,
-        },
-        &[leaf],
-        animation(Duration::from_millis(100)),
-    )
-    .expect("animate");
+    app.animate_progress(window, &[leaf], animation(Duration::from_millis(100)))
+        .expect("animate");
 
     let outcome = app.remove_node(window, container).expect("remove");
     assert_eq!(outcome.animations, 1);

@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
 use i18n::{language::codes::LanguageCode, t_smol, translate::Translate};
@@ -10,13 +10,13 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     app::App,
     error::EngineError,
-    interaction::{AnimatedValue, AnimationId, AnimationSpec, Easing, ItemAlign},
+    interaction::{AnimationHandle, AnimationId, AnimationSpec, Easing, ItemAlign},
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{
         builder::NodeBuilder,
         dependency::ReadCtx,
         id::NodeId,
-        signal::{Signal, SignalScope, Transient},
+        signal::{Signal, SignalScope},
         tree::NodeTree,
     },
     paint::{
@@ -65,8 +65,7 @@ pub(crate) struct DepthAnimation {
     pub span: f32,
     pub active: bool,
     generation: u64,
-    started_at: Option<Instant>,
-    eased: f32,
+    handle: Option<AnimationHandle>,
 }
 
 impl DepthAnimation {
@@ -77,8 +76,7 @@ impl DepthAnimation {
             span: 0.0,
             active: false,
             generation: 0,
-            started_at: None,
-            eased: 1.0,
+            handle: None,
         }
     }
 
@@ -89,16 +87,18 @@ impl DepthAnimation {
         self.span = 0.0;
         self.active = false;
         self.generation = self.generation.wrapping_add(1);
-        self.started_at = None;
-        self.eased = 1.0;
+        self.handle = None;
     }
 
     fn retarget(&mut self, grouped: &GroupedBook) {
+        let eased = self.eased();
         let to = depth_map(grouped);
         let mut from = AHashMap::with_capacity(to.len());
         let mut span = 0.0_f32;
         for (key, target) in to.iter() {
-            let current = self.current_ratio(*key);
+            let from_value = self.from.get(key).copied().unwrap_or(0.0);
+            let to_value = self.to.get(key).copied().unwrap_or(0.0);
+            let current = from_value + (to_value - from_value) * eased;
             from.insert(*key, current);
             span = span.max((target - current).abs());
         }
@@ -107,48 +107,55 @@ impl DepthAnimation {
         self.span = span;
         self.generation = self.generation.wrapping_add(1);
         self.active = depth_is_active(span);
-        self.started_at = None;
-        self.eased = if self.active { 0.0 } else { 1.0 };
+        self.handle = None;
     }
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
-    #[cfg(test)]
+    pub(crate) fn handle(&self) -> Option<AnimationHandle> {
+        self.handle.clone()
+    }
+
+    fn install(&mut self, handle: AnimationHandle) {
+        self.handle = Some(handle);
+    }
+
     pub(crate) fn eased(&self) -> f32 {
-        self.eased
+        let value = self
+            .handle
+            .as_ref()
+            .map_or(0.0, |handle| handle.value().clamp(0.0, 1.0));
+        let elapsed = depth_settle_duration(self.span).mul_f32(value);
+        depth_progress(elapsed, self.span)
+    }
+
+    fn eased_for(&self, value: f32) -> f32 {
+        let elapsed = depth_settle_duration(self.span).mul_f32(value.clamp(0.0, 1.0));
+        depth_progress(elapsed, self.span)
     }
 
     pub(crate) fn settle(&mut self) {
         self.active = false;
-        self.started_at = None;
-        self.eased = 1.0;
+        self.span = 0.0;
+        self.handle = None;
     }
 
-    fn sample(&mut self, frame_time: Instant) -> f32 {
-        if !self.active {
-            self.eased = 1.0;
-            return 1.0;
-        }
-        let started_at = *self.started_at.get_or_insert(frame_time);
-        let eased = depth_progress(frame_time.saturating_duration_since(started_at), self.span);
-        self.eased = eased;
-        if eased >= 1.0 {
-            self.active = false;
-        }
-        eased
-    }
-
-    fn current_ratio(&self, key: DepthKey) -> f32 {
+    fn current_ratio(&self, key: DepthKey, eased: f32) -> f32 {
         let from = self.from.get(&key).copied().unwrap_or(0.0);
         let to = self.to.get(&key).copied().unwrap_or(0.0);
-        from + (to - from) * self.eased
+        from + (to - from) * eased
     }
 
-    pub(crate) fn ratio(&self, is_ask: bool, price: Fraction) -> f32 {
-        self.current_ratio((is_ask, price.ratio().inner()))
+    fn ratio_at(&self, eased: f32, is_ask: bool, price: Fraction) -> f32 {
+        self.current_ratio((is_ask, price.ratio().inner()), eased)
             .clamp(0.0, 1.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ratio(&self, is_ask: bool, price: Fraction) -> f32 {
+        self.ratio_at(self.eased(), is_ask, price)
     }
 }
 
@@ -209,7 +216,7 @@ struct BuiltPanel {
     rows: Signal<BookRows>,
     scroll: Signal<LogicalPx>,
     animation: Rc<RefCell<DepthAnimation>>,
-    pump: Transient<f32>,
+    epoch: Signal<u64>,
     animation_id: Option<AnimationId>,
     animation_generation: u64,
     empty: Signal<bool>,
@@ -228,43 +235,56 @@ impl BuiltPanel {
 
     fn sync_animation(&mut self, cx: &mut WidgetCx<'_>) -> Result<bool, EngineError> {
         let reduce_motion = cx.app().reduce_motion();
-        let (generation, active, span) = {
+        let (generation, active, span, finished) = {
             let animation = self.animation.borrow();
-            (animation.generation(), animation.active, animation.span)
+            (
+                animation.generation(),
+                animation.active,
+                animation.span,
+                animation
+                    .handle()
+                    .is_some_and(|handle| handle.value() >= 1.0),
+            )
         };
-        if reduce_motion || !active {
+        if reduce_motion || !active || finished {
+            let changed = active || self.animation_id.is_some();
             self.animation.borrow_mut().settle();
             let cancelled = self.cancel_animation(cx.app_mut());
-            cx.app_mut().write_transient(&self.pump, 1.0);
             self.animation_generation = generation;
-            return Ok(cancelled);
+            if changed {
+                self.bump_epoch(cx);
+            }
+            return Ok(changed || cancelled);
         }
         if generation == self.animation_generation && self.animation_id.is_some() {
             return Ok(false);
         }
         self.cancel_animation(cx.app_mut());
-        cx.app_mut().write_transient(&self.pump, 0.0);
         self.animation_generation = generation;
+        let scope = cx.scope();
         let window = cx.window();
         let spec = AnimationSpec::tween(depth_settle_duration(span), Easing::Linear);
-        match cx.app_mut().animate_values(
-            window,
-            AnimatedValue::Scalar {
-                target: self.pump,
-                to: 1.0,
-            },
-            &[self.canvas],
-            spec,
-        ) {
-            Ok(animation) => {
+        match cx
+            .app_mut()
+            .animate_progress_scoped(scope, window, &[self.canvas], spec)
+        {
+            Ok((animation, handle)) => {
                 self.animation_id = Some(animation);
+                self.animation.borrow_mut().install(handle);
                 Ok(true)
             }
             Err(error) => {
-                log::warn!("the prediction book depth animation could not run: {error}");
+                log::error!("the prediction book depth animation could not run: {error}");
+                self.animation.borrow_mut().settle();
+                self.bump_epoch(cx);
                 Ok(false)
             }
         }
+    }
+
+    fn bump_epoch(&mut self, cx: &mut WidgetCx<'_>) {
+        let next = *cx.read(&self.epoch) + 1;
+        cx.write(&self.epoch, next);
     }
 
     fn cancel_animation(&mut self, app: &mut App) -> bool {
@@ -384,12 +404,13 @@ impl PredictionBookPanel {
             .build(cx.tree_mut(), root)?;
 
         let scroll: Signal<LogicalPx> = cx.app_mut().signal_scoped(scope, LogicalPx::ZERO);
-        let pump: Transient<f32> = cx.app_mut().transient_scoped(scope, 1.0_f32);
+        let epoch: Signal<u64> = cx.app_mut().signal_scoped(scope, 0_u64);
         let canvas_theme = theme.clone();
         let color_theme = theme.clone();
         let canvas_rows = rows;
         let canvas_scroll = scroll;
         let canvas_animation = Rc::clone(&self.animation);
+        let canvas_epoch = epoch;
         let canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
             .id(DEPTH_SELECTOR)
             .style(
@@ -414,13 +435,18 @@ impl PredictionBookPanel {
                 let Some(grouped) = rows.grouped.as_deref() else {
                     return Canvas::new(bounds);
                 };
-                let frame_time = read.frame_time();
+                let _epoch = *read.read(&canvas_epoch);
                 let ask_color = color_theme.role(read, Role::MarketDownWeak);
                 let bid_color = color_theme.role(read, Role::MarketUpWeak);
-                let mut animation = canvas_animation.borrow_mut();
-                animation.sample(frame_time);
+                let animation = canvas_animation.borrow();
+                let value = animation
+                    .handle()
+                    .map_or(0.0, |handle| read.read_animation(handle));
+                let eased = animation.eased_for(value);
                 let offset = *read.read(&canvas_scroll);
-                depth_canvas(size, offset, grouped, &animation, ask_color, bid_color)
+                depth_canvas(
+                    size, offset, grouped, &animation, eased, ask_color, bid_color,
+                )
             })
             .build(cx.tree_mut(), ladder)?;
 
@@ -486,7 +512,7 @@ impl PredictionBookPanel {
             rows,
             scroll,
             animation: Rc::clone(&self.animation),
-            pump,
+            epoch,
             animation_id: None,
             animation_generation: 0,
             empty,
@@ -814,6 +840,7 @@ fn depth_canvas(
     offset: LogicalPx,
     grouped: &GroupedBook,
     animation: &DepthAnimation,
+    eased: f32,
     ask_color: Color,
     bid_color: Color,
 ) -> Canvas {
@@ -837,8 +864,10 @@ fn depth_canvas(
             clipped_bottom - clipped_top,
         );
         let (ratio, color) = match row_at(grouped, index) {
-            Some(PanelRow::Ask(level)) => (animation.ratio(true, level.price), ask_color),
-            Some(PanelRow::Bid(level)) => (animation.ratio(false, level.price), bid_color),
+            Some(PanelRow::Ask(level)) => (animation.ratio_at(eased, true, level.price), ask_color),
+            Some(PanelRow::Bid(level)) => {
+                (animation.ratio_at(eased, false, level.price), bid_color)
+            }
             Some(PanelRow::Spread) | None => continue,
         };
         let width = row.size.width * ratio;

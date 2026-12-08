@@ -59,9 +59,7 @@ impl RecordingSink {
 
 impl FrameSink for RecordingSink {
     fn submit(&self, request: FrameRequest) -> bool {
-        let expanded = request
-            .expand(std::time::Instant::now())
-            .expect("test frame must expand");
+        let expanded = request.expand().expect("test frame must expand");
         self.requests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

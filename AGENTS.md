@@ -156,7 +156,7 @@ Dicebear 相关代码可以例外。
 * 禁止在 `sync()` 内读取动画进度（transient/mix/progress/angle 等）并据此写视觉；禁止读 `Instant::now`/`app.now` 自行积分求插值。
 * 需要连续多帧各调用一次 `sync()` 才能到达目标态的视觉，一律视为违规。
 * 禁止使用 `after/after_scoped`、自装 `App::on_frame` 或 16ms timer 做逐帧重绘/逐帧 sync。
-* 新动画必须先使用引擎能力：`AnimationTarget`（Opacity/Translate/Scale/Rotate/Fill/Width/Height/Padding/Gap 等）或 `bind_*`（含 `bind_canvas`）读取引擎在帧时间（`present_deadline`）求值的结果；引擎能力不足时先补引擎，不允许用 timer/sync 绕过。
+* 新动画必须先使用引擎能力：`AnimationTarget`（Opacity/Translate/Scale/Rotate/Fill/Border/Foreground/Width/Height/Padding/Gap 等）或 `AnimationHandle` + `ReadCtx::read_animation`（canvas 内容/自定义进度），颜色/透明度过渡由引擎在渲染线程按帧时间求值；引擎能力不足时先补引擎，不允许用 timer/sync 绕过。
 * 判定标准：两次 `sync()` 之间只交给引擎推帧时，视觉必须完整动画到终态；`sync()` 只在状态/布局/资源变化或引擎完成事件回调后的端点被调用。
 * 守门：行为门禁（无 hook 动画、稳态零帧请求、reduce_motion 立即终值、resize 后目标态正确、组件不安装 `on_frame`/不使用逐帧 timer）；禁止用源码文本匹配测试代替行为测试。
 

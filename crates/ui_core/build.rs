@@ -485,9 +485,9 @@ fn validate_basic_layout(path: &Path, module: &str) {
         fs::read_to_string(path).unwrap_or_else(|err| panic!("无法读取 {}：{err}", path.display()));
     let expected: &[(&str, u32)] = match module {
         "quad" => &[
-            ("GpuPrimitive", 128),
+            ("GpuPrimitive", 144),
             ("ClipEntry", 48),
-            ("GpuGlyphRun", 40),
+            ("GpuGlyphRun", 48),
             ("GpuGlyphQuad", 20),
             ("RootUniform", 112),
             ("FrameUniform", 32),

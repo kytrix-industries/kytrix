@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    time::Duration,
 };
 
 use smol_str::{SmolStr, format_smolstr};
@@ -10,16 +11,16 @@ use ui_core::{
     error::EngineError,
     event::Action,
     focus::behavior::FocusBehavior,
-    interaction::{ActionCtx, AnimatedValue, AnimationSpec, Easing},
+    interaction::{ActionCtx, AnimationSpec, AnimationTarget, Easing},
     math::LogicalPx,
     node::{
         builder::NodeBuilder,
         dependency::ReadCtx,
         id::NodeId,
-        signal::{Signal, SignalScope, Transient},
+        signal::{Signal, SignalScope},
     },
     paint::{
-        color::{Color, ColorResolver},
+        color::Color,
         primitive::Border,
         style::{Cursor, StylePatch},
         style_builder::{PaintBuilder, StyleBuilder},
@@ -31,12 +32,14 @@ use ui_core::{
 use crate::{
     kit::size::{UnifiedSizable, UnifiedSize},
     theme::{
+        appearance::Appearance,
         components::{
             ComponentColors, InteractiveElementColors, InteractiveState, InteractiveStateColors,
             InteractiveVariant,
         },
         focus::focus_ring,
         handle::ThemeHandle,
+        resolved::Theme,
         role::Role,
     },
 };
@@ -70,6 +73,20 @@ pub struct RolePalette {
     pub hover: StateRoles,
     pub active: StateRoles,
     pub disabled: StateRoles,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorTransition {
+    pub from: InteractiveElementColors,
+    pub to: InteractiveElementColors,
+    pub spec: AnimationSpec,
+}
+
+impl ColorTransition {
+    #[must_use]
+    pub fn animates(&self, select: impl Fn(&InteractiveElementColors) -> Color) -> bool {
+        self.spec.duration().is_zero() || select(&self.from) != select(&self.to)
+    }
 }
 
 #[derive(Clone)]
@@ -110,11 +127,13 @@ struct InteractiveInner {
     selected: Signal<bool>,
     force_hover: Signal<bool>,
     state: Signal<InteractiveState>,
-    previous: Signal<InteractiveState>,
-    mix: Transient<f32>,
+    appearance: Cell<Appearance>,
+    variant: Cell<InteractiveVariant>,
+    palette: Cell<Option<RolePalette>>,
+    chrome: Cell<bool>,
+    foreground_nodes: RefCell<Vec<NodeId>>,
     geometry: RefCell<Geometry>,
     built_action: RefCell<Option<Action>>,
-    watched: RefCell<Vec<NodeId>>,
 }
 
 #[derive(Default)]
@@ -125,6 +144,7 @@ struct Geometry {
 
 impl Interactive {
     pub fn new(app: &mut App, theme: ThemeHandle, key: impl Into<SmolStr>) -> Self {
+        let appearance = theme.current(app);
         let scope = app.signal_scope();
         Self {
             inner: Rc::new(InteractiveInner {
@@ -138,11 +158,13 @@ impl Interactive {
                 selected: app.signal_scoped(scope, false),
                 force_hover: app.signal_scoped(scope, false),
                 state: app.signal_scoped(scope, InteractiveState::Normal),
-                previous: app.signal_scoped(scope, InteractiveState::Normal),
-                mix: app.transient_scoped(scope, 1.0),
+                appearance: Cell::new(appearance),
+                variant: Cell::new(InteractiveVariant::Filled),
+                palette: Cell::new(None),
+                chrome: Cell::new(true),
+                foreground_nodes: RefCell::new(Vec::new()),
                 geometry: RefCell::new(Geometry::default()),
                 built_action: RefCell::new(None),
-                watched: RefCell::new(Vec::new()),
             }),
             variant: InteractiveVariant::default(),
             palette: None,
@@ -344,11 +366,6 @@ impl Interactive {
     }
 
     #[must_use]
-    pub fn mix(&self, app: &App) -> f32 {
-        *app.read_transient(&self.inner.mix)
-    }
-
-    #[must_use]
     pub fn disabled_signal(&self) -> Signal<bool> {
         self.inner.disabled
     }
@@ -386,8 +403,10 @@ impl Interactive {
         app.write(&inner.force_hover, self.force_hover);
         let initial = initial_state(self.disabled, self.loading, self.selected);
         app.write(&inner.state, initial);
-        app.write(&inner.previous, initial);
-        app.write_transient(&inner.mix, 1.0);
+        inner.variant.set(self.variant);
+        inner.palette.set(self.palette);
+        inner.chrome.set(self.chrome);
+        inner.appearance.set(inner.theme.current(app));
 
         let action = self.click_action();
         *inner.built_action.borrow_mut() = action.clone();
@@ -396,8 +415,6 @@ impl Interactive {
         let variant = self.variant;
         let palette = self.palette;
         let state = inner.state;
-        let previous = inner.previous;
-        let mix = inner.mix;
         let disabled = inner.disabled;
         let loading = inner.loading;
         let selected = inner.selected;
@@ -448,13 +465,8 @@ impl Interactive {
                 if observed.pressed.replace(pressed) != pressed {
                     cx.request_frame();
                 }
-                let (current, last, progress) = {
-                    let current = *cx.read(&state);
-                    let last = *cx.read(&previous);
-                    let progress = *cx.read_transient(&mix);
-                    (current, last, progress)
-                };
-                let colors = lerped_colors(cx, &theme, variant, palette, last, current, progress);
+                let current = *cx.read(&state);
+                let colors = state_colors(cx, &theme, variant, palette, current);
                 let enabled = !*cx.read(&disabled) && !*cx.read(&loading);
                 StylePatch {
                     background: chrome.then_some(colors.background),
@@ -533,29 +545,46 @@ impl Interactive {
     }
 
     pub fn foreground_color(&self, cx: &mut ReadCtx<'_>) -> Color {
-        let (current, last, progress) = {
-            let current = *cx.read(&self.inner.state);
-            let last = *cx.read(&self.inner.previous);
-            let progress = *cx.read_transient(&self.inner.mix);
-            (current, last, progress)
-        };
-        lerped_colors(
-            cx,
-            &self.inner.theme,
-            self.variant,
-            self.palette,
-            last,
-            current,
-            progress,
+        let state = *cx.read(&self.inner.state);
+        state_colors(cx, &self.inner.theme, self.variant, self.palette, state).foreground
+    }
+
+    #[must_use]
+    pub fn foreground(&self, app: &App) -> Color {
+        let appearance = self.inner.theme.current(app);
+        let state = app.read_with(&self.inner.state, |state| *state);
+        colors_in(
+            self.inner.theme.theme_for(appearance),
+            self.inner.variant.get(),
+            self.inner.palette.get(),
+            state,
         )
         .foreground
     }
 
+    pub fn watch_foreground(&self, node: NodeId) {
+        let mut nodes = self.inner.foreground_nodes.borrow_mut();
+        if !nodes.contains(&node) {
+            nodes.push(node);
+        }
+    }
+
     pub fn sync(&self, app: &mut App) -> Result<bool, EngineError> {
-        let Some(window) = self.inner.geometry.borrow().window else {
-            return Ok(false);
-        };
-        let mut changed = false;
+        match self.reconcile(app)? {
+            Some(transition) => {
+                self.animate_colors(app, transition)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    pub fn reconcile(&self, app: &mut App) -> Result<Option<ColorTransition>, EngineError> {
+        if self.inner.geometry.borrow().window.is_none() {
+            return Ok(None);
+        }
+        let appearance = self.inner.theme.current(app);
+        let theme_changed = self.inner.appearance.replace(appearance) != appearance;
         let disabled = app.read_with(&self.inner.disabled, |value| *value);
         let loading = app.read_with(&self.inner.loading, |value| *value);
         let pressed = self.inner.pressed.get();
@@ -571,47 +600,116 @@ impl Interactive {
             InteractiveState::Normal
         };
         let last = app.read_with(&self.inner.state, |state| *state);
-        if next != last {
-            app.write(&self.inner.previous, last);
+        let state_changed = next != last;
+        if state_changed {
             app.write(&self.inner.state, next);
-            app.write_transient(&self.inner.mix, 0.0);
-            let nodes = self.animation_nodes();
-            app.animate_values(
-                window,
-                AnimatedValue::Scalar {
-                    target: self.inner.mix,
-                    to: 1.0,
-                },
-                &nodes,
-                AnimationSpec::Tween {
-                    duration: self.inner.theme.tokens().animation_tick,
-                    easing: Easing::EaseOutCubic,
-                },
-            )?;
-            changed = true;
+        }
+        if !state_changed && !theme_changed {
+            return Ok(None);
+        }
+        let theme = self.inner.theme.theme_for(appearance);
+        let variant = self.inner.variant.get();
+        let palette = self.inner.palette.get();
+        let from_state = if theme_changed { next } else { last };
+        let from = colors_in(theme, variant, palette, from_state);
+        let to = colors_in(theme, variant, palette, next);
+        let spec = if theme_changed {
+            AnimationSpec::Tween {
+                duration: Duration::ZERO,
+                easing: Easing::EaseOutCubic,
+            }
+        } else {
+            AnimationSpec::Tween {
+                duration: self.inner.theme.tokens().animation_tick,
+                easing: Easing::EaseOutCubic,
+            }
+        };
+        Ok(Some(ColorTransition { from, to, spec }))
+    }
+
+    pub fn animate_colors(
+        &self,
+        app: &mut App,
+        transition: ColorTransition,
+    ) -> Result<bool, EngineError> {
+        let (Some(window), Some(node)) = (
+            self.inner.geometry.borrow().window,
+            self.inner.geometry.borrow().node,
+        ) else {
+            return Ok(false);
+        };
+        if !app
+            .window(window)
+            .is_some_and(|target| target.tree().get(node).is_ok())
+        {
+            return Ok(false);
+        }
+        let mut changed = false;
+        if self.inner.chrome.get() {
+            if transition.animates(|colors| colors.background) {
+                app.animate_scoped(
+                    self.inner.scope,
+                    window,
+                    node,
+                    AnimationTarget::Fill(transition.to.background),
+                    transition.spec,
+                )?;
+                changed = true;
+            }
+            if transition.animates(|colors| colors.border) {
+                app.animate_scoped(
+                    self.inner.scope,
+                    window,
+                    node,
+                    AnimationTarget::Border(transition.to.border),
+                    transition.spec,
+                )?;
+                changed = true;
+            }
+        }
+        if transition.animates(|colors| colors.foreground) {
+            let nodes = self.inner.foreground_nodes.borrow().clone();
+            for foreground in nodes {
+                changed |= self.animate_foreground(
+                    app,
+                    foreground,
+                    transition.to.foreground,
+                    transition.spec,
+                )?;
+            }
         }
         Ok(changed)
     }
 
-    pub fn watch(&self, node: NodeId) {
-        let mut watched = self.inner.watched.borrow_mut();
-        if !watched.contains(&node) {
-            watched.push(node);
+    pub fn animate_foreground(
+        &self,
+        app: &mut App,
+        node: NodeId,
+        color: Color,
+        spec: AnimationSpec,
+    ) -> Result<bool, EngineError> {
+        let Some(window) = self.inner.geometry.borrow().window else {
+            return Ok(false);
+        };
+        if !app
+            .window(window)
+            .is_some_and(|target| target.tree().get(node).is_ok())
+        {
+            return Ok(false);
         }
-    }
-
-    #[must_use]
-    pub fn animation_nodes(&self) -> Vec<NodeId> {
-        let mut nodes = Vec::with_capacity(1 + self.inner.watched.borrow().len());
-        if let Some(node) = self.inner.geometry.borrow().node {
-            nodes.push(node);
-        }
-        nodes.extend(self.inner.watched.borrow().iter().copied());
-        nodes
+        app.animate_scoped(
+            self.inner.scope,
+            window,
+            node,
+            AnimationTarget::Foreground(color),
+            spec,
+        )?;
+        Ok(true)
     }
 
     pub fn release(&self, app: &mut App) -> usize {
         let geometry = std::mem::take(&mut *self.inner.geometry.borrow_mut());
+        self.inner.foreground_nodes.borrow_mut().clear();
         let action = self
             .inner
             .built_action
@@ -654,28 +752,18 @@ fn variant_colors(
     }
 }
 
-fn lerped_colors(
+fn state_colors(
     cx: &mut ReadCtx<'_>,
     theme: &ThemeHandle,
     variant: InteractiveVariant,
     palette: Option<RolePalette>,
-    from: InteractiveState,
-    to: InteractiveState,
-    mix: f32,
+    state: InteractiveState,
 ) -> InteractiveElementColors {
-    let from = state_colors(cx, theme, variant, palette, from);
-    let to = state_colors(cx, theme, variant, palette, to);
-    let resolver = ColorResolver;
-    InteractiveElementColors {
-        background: resolver.lerp_color(from.background, to.background, mix),
-        foreground: resolver.lerp_color(from.foreground, to.foreground, mix),
-        border: resolver.lerp_color(from.border, to.border, mix),
-    }
+    colors_in(theme.theme(cx), variant, palette, state)
 }
 
-fn state_colors(
-    cx: &mut ReadCtx<'_>,
-    theme: &ThemeHandle,
+fn colors_in(
+    theme: &Theme,
     variant: InteractiveVariant,
     palette: Option<RolePalette>,
     state: InteractiveState,
@@ -690,17 +778,17 @@ fn state_colors(
         return InteractiveElementColors {
             background: roles
                 .background
-                .map_or(Color::TRANSPARENT, |role| theme.role(cx, role)),
+                .map_or(Color::TRANSPARENT, |role| theme.role(role)),
             foreground: match roles.foreground {
-                StateColor::Role(role) => theme.role(cx, role),
+                StateColor::Role(role) => theme.role(role),
                 StateColor::Fixed(color) => color,
             },
             border: roles
                 .border
-                .map_or(Color::TRANSPARENT, |role| theme.role(cx, role)),
+                .map_or(Color::TRANSPARENT, |role| theme.role(role)),
         };
     }
-    *state_entry(variant_colors(theme.components(cx), variant), state)
+    *state_entry(variant_colors(theme.components(), variant), state)
 }
 
 fn state_entry(
@@ -713,6 +801,39 @@ fn state_entry(
         InteractiveState::Active => &colors.active,
         InteractiveState::Disabled => &colors.disabled,
     }
+}
+
+pub(crate) fn mount_foreground_icon(
+    app: &mut App,
+    window: WindowId,
+    parent: NodeId,
+    kind: crate::kit::icon::IconKind,
+    size: LogicalPx,
+) -> Result<NodeId, EngineError> {
+    debug_assert!(
+        size.is_finite() && size > LogicalPx::ZERO,
+        "icon size must be a positive logical length"
+    );
+    let resource = app.insert_svg_for_window(
+        window,
+        crate::kit::icon::svg(kind).as_bytes(),
+        crate::kit::icon::ICON_INTRINSIC_SIZE,
+    )?;
+    let mut style = ui_core::paint::style::Style::default();
+    style.size_length(size, size);
+    NodeBuilder::image(resource.id(), ui_core::node::image::ImageFit::Fill)
+        .image_tint(ui_core::node::image::ImageTint::FollowForeground)
+        .style(style)
+        .a11y(A11yOverride {
+            hidden: true,
+            ..A11yOverride::default()
+        })
+        .build(
+            app.window_mut(window)
+                .ok_or(EngineError::UnknownWindow { window })?
+                .tree_mut(),
+            parent,
+        )
 }
 
 pub(crate) fn mount_dynamic_icon(
@@ -757,16 +878,18 @@ mod tests {
     use ui_core::{
         a11y::A11yRole,
         event::{ActionSource, InputEvent, KeyCode, Modifiers, PointerButton},
-        math::{LogicalPoint, px},
-        node::{dirty::DirtyFlags, id::NodeId},
+        math::{LogicalPoint, LogicalRect, px},
+        node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId},
         paint::{
             color::{Color, ColorResolver},
             style::Cursor,
         },
         test_support::{
             app::TestApp,
+            diagnostics::signal_slot_stats,
             record::{FrameRecord, QuadRecord},
         },
+        text::TextStylePatch,
     };
 
     use super::{Interactive, InteractiveState, InteractiveVariant};
@@ -851,6 +974,30 @@ mod tests {
 
     fn resolved(color: Color) -> [f32; 4] {
         ColorResolver.resolve(color).components
+    }
+
+    fn quad_fill(record: &FrameRecord, node: NodeId) -> Option<[f32; 4]> {
+        let frame = record.frame.as_ref()?;
+        frame
+            .quads
+            .iter()
+            .find(|quad| quad.node == node && !quad.fill.is_transparent())
+            .map(|quad| quad.fill.components)
+    }
+
+    fn differs(actual: [f32; 4], expected: [f32; 4]) -> bool {
+        actual
+            .iter()
+            .zip(expected.iter())
+            .any(|(actual, expected)| (actual - expected).abs() > 1.0e-4)
+    }
+
+    fn within(actual: [f32; 4], from: [f32; 4], to: [f32; 4]) -> bool {
+        actual.iter().enumerate().all(|(index, value)| {
+            let low = from[index].min(to[index]) - 1.0e-4;
+            let high = from[index].max(to[index]) + 1.0e-4;
+            (low..=high).contains(value)
+        })
     }
 
     fn assert_color(actual: Option<Color>, expected: Color, message: &str) {
@@ -1462,7 +1609,157 @@ mod tests {
     }
 
     #[test]
-    fn the_state_transition_is_animated_by_the_engine() {
+    fn the_engine_animates_the_state_transition_without_per_frame_sync() {
+        let mut harness = harness();
+        let window = harness.app.window_id();
+        assert!(
+            !harness.app.app().frame_hook_installed(),
+            "Interactive 不得安装应用级 frame hook"
+        );
+        let hooks = harness.app.app().frame_hook_invocations();
+        let point = center(&harness.app, harness.node);
+        let _ = harness
+            .app
+            .inject(InputEvent::pointer_move(point, Modifiers::empty()));
+        let _ = harness.app.drain().expect("观测帧");
+        assert!(
+            !harness.app.app().animations_running(window),
+            "观测帧只登记 hover 读取，不启动过渡"
+        );
+        assert!(
+            harness
+                .interactive
+                .sync(harness.app.app_mut())
+                .expect("sync"),
+            "一次状态 sync 必须启动引擎动画"
+        );
+        assert!(
+            harness.app.app().animations_running(window),
+            "状态变化必须注册动画"
+        );
+        let theme = light_theme();
+        let normal = resolved(theme.components().interactive.filled.normal.background);
+        let hover = resolved(theme.components().interactive.filled.hover.background);
+        let mut seen_intermediate = false;
+        let mut final_fill = None;
+        for _ in 0..40 {
+            harness.app.advance(Duration::from_millis(16));
+            let running = harness.app.app().animations_running(window);
+            let record = harness.app.drain().expect("animation frame").clone();
+            if let Some(fill) = quad_fill(&record, harness.node) {
+                assert!(
+                    within(fill, normal, hover),
+                    "过渡中的背景必须落在两端之间：{fill:?} vs {normal:?} / {hover:?}"
+                );
+                seen_intermediate |= differs(fill, normal) && differs(fill, hover);
+                final_fill = Some(fill);
+            }
+            if running && !harness.app.app().animations_running(window) {
+                break;
+            }
+        }
+        assert!(seen_intermediate, "两次 sync 之间必须出现严格中间的过渡色");
+        assert!(
+            !harness.app.app().animations_running(window),
+            "引擎帧推进必须自行收敛"
+        );
+        let fill = final_fill.expect("动画帧必须画出背景图元");
+        assert!(
+            !differs(fill, hover),
+            "收敛后的背景必须等于 hover 配方：{fill:?} vs {hover:?}"
+        );
+        assert_eq!(
+            harness.app.app().frame_hook_invocations(),
+            hooks,
+            "动画不得依赖应用级 frame hook"
+        );
+        let requests = harness.app.app().frame_requests();
+        harness.app.advance(Duration::from_millis(120));
+        let record = harness.app.drain().expect("idle frame");
+        assert!(!record.rendered, "收敛后不得再脏绘制");
+        assert_eq!(
+            harness.app.app().frame_requests(),
+            requests,
+            "稳态不得再请求帧"
+        );
+    }
+
+    #[test]
+    fn rendered_transition_pixels_match_the_legacy_lerp_recipe() {
+        use ui_core::{paint::style::PaintSpec, test_support::pixels::pixel as read_pixel};
+
+        fn mount_reference(app: &mut TestApp, color: Color, top: f32) -> NodeId {
+            let window = app.window_id();
+            let root = app.app().window(window).expect("窗口").tree().root();
+            NodeBuilder::boxed()
+                .layout_override(LogicalRect::new(px(200.0), px(top), px(60.0), px(32.0)))
+                .paint(PaintSpec {
+                    background: color,
+                    ..PaintSpec::default()
+                })
+                .build(
+                    app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+                    root,
+                )
+                .expect("参考节点")
+        }
+
+        const TRANSITION: Duration = Duration::from_millis(150);
+        let mut harness = harness();
+        let theme = light_theme();
+        let normal = theme.components().interactive.filled.normal.background;
+        let hover = theme.components().interactive.filled.hover.background;
+        let elapsed = Duration::from_millis(48);
+        let progress = (elapsed.as_secs_f64() / TRANSITION.as_secs_f64()) as f32;
+        let eased = ui_core::interaction::Easing::EaseOutCubic.sample(progress);
+        let frozen = ColorResolver.lerp_color(normal, hover, eased);
+        let mid = mount_reference(&mut harness.app, frozen, 0.0);
+        let target = mount_reference(&mut harness.app, hover, 40.0);
+        let _ = harness.app.drain().expect("参考帧");
+
+        let point = center(&harness.app, harness.node);
+        let _ = harness
+            .app
+            .inject(InputEvent::pointer_move(point, Modifiers::empty()));
+        let _ = harness.app.drain().expect("观测帧");
+        assert!(
+            harness
+                .interactive
+                .sync(harness.app.app_mut())
+                .expect("sync")
+        );
+        harness.app.advance(elapsed);
+        let _ = harness.app.drain().expect("frozen frame");
+        let pixels = harness.app.read_pixels().expect("冻结帧像素");
+        let actual = read_pixel(&pixels, point.x.value() as u32, point.y.value() as u32);
+        let mid_point = center(&harness.app, mid);
+        let expected = read_pixel(
+            &pixels,
+            mid_point.x.value() as u32,
+            mid_point.y.value() as u32,
+        );
+        assert_eq!(expected[3], 255, "参考节点必须被真实渲染");
+        assert_eq!(
+            actual, expected,
+            "冻结过渡像素必须等于旧实现 lerp 配方的渲染像素"
+        );
+
+        harness.app.advance(TRANSITION);
+        let _ = harness.app.drain().expect("settle frame");
+        let pixels = harness.app.read_pixels().expect("终态像素");
+        let actual = read_pixel(&pixels, point.x.value() as u32, point.y.value() as u32);
+        let target_point = center(&harness.app, target);
+        let expected = read_pixel(
+            &pixels,
+            target_point.x.value() as u32,
+            target_point.y.value() as u32,
+        );
+        assert_eq!(actual, expected, "收敛像素必须等于旧实现终态配方的渲染像素");
+    }
+
+    #[test]
+    fn a_frozen_transition_pixel_matches_the_legacy_lerp_recipe() {
+        const TRANSITION: Duration = Duration::from_millis(150);
         let mut harness = harness();
         let window = harness.app.window_id();
         let point = center(&harness.app, harness.node);
@@ -1470,31 +1767,306 @@ mod tests {
             .app
             .inject(InputEvent::pointer_move(point, Modifiers::empty()));
         let _ = harness.app.drain().expect("观测帧");
-        let normal = light_theme().components().interactive.filled.normal;
-        assert_color(
-            patch(&harness).background,
-            normal.background,
-            "观测帧仍画旧状态（与焦点失效前的逐帧视觉一致）",
+        assert!(
+            harness
+                .interactive
+                .sync(harness.app.app_mut())
+                .expect("sync")
+        );
+        let elapsed = Duration::from_millis(48);
+        harness.app.advance(elapsed);
+        let record = harness.app.drain().expect("frozen frame").clone();
+        assert!(
+            harness.app.app().animations_running(window),
+            "冻结时刻必须仍在动画中"
+        );
+        let theme = light_theme();
+        let from = theme.components().interactive.filled.normal.background;
+        let to = theme.components().interactive.filled.hover.background;
+        let progress = (elapsed.as_secs_f64() / TRANSITION.as_secs_f64()) as f32;
+        let eased = ui_core::interaction::Easing::EaseOutCubic.sample(progress);
+        let expected = resolved(ColorResolver.lerp_color(from, to, eased));
+        let fill = quad_fill(&record, harness.node).expect("背景图元");
+        let span = fill
+            .iter()
+            .zip(expected.iter())
+            .map(|(actual, expected)| (actual - expected).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            span < 1.0e-4,
+            "冻结时刻的过渡色必须等于旧实现的 lerp 配方：{fill:?} vs {expected:?}（span={span}）"
+        );
+    }
+
+    #[test]
+    fn the_engine_animates_the_press_transition_without_per_frame_sync() {
+        let mut harness = harness();
+        let window = harness.app.window_id();
+        let point = center(&harness.app, harness.node);
+        let _ = harness
+            .app
+            .inject(InputEvent::pointer_move(point, Modifiers::empty()));
+        let _ = harness.app.drain().expect("观测帧");
+        assert!(
+            harness
+                .interactive
+                .sync(harness.app.app_mut())
+                .expect("sync")
+        );
+        harness.app.advance(Duration::from_millis(300));
+        let _ = harness.app.drain().expect("hover settle");
+        assert!(
+            !harness.app.app().animations_running(window),
+            "前置：hover 过渡已收敛"
+        );
+        let theme = light_theme();
+        let hover = resolved(theme.components().interactive.filled.hover.background);
+        let active = resolved(theme.components().interactive.filled.active.background);
+        assert_ne!(hover, active, "前置：hover 与 press 背景必须不同");
+
+        let _ = harness.app.inject(InputEvent::pointer_down(
+            point,
+            PointerButton::Primary,
+            Modifiers::empty(),
+        ));
+        let _ = harness.app.drain().expect("按下观测帧");
+        assert!(
+            harness
+                .interactive
+                .sync(harness.app.app_mut())
+                .expect("sync"),
+            "一次按下 sync 必须启动引擎动画"
+        );
+        assert!(
+            harness.app.app().animations_running(window),
+            "按下过渡必须由引擎动画持有"
+        );
+        let mut seen_intermediate = false;
+        let mut final_fill = None;
+        for _ in 0..40 {
+            harness.app.advance(Duration::from_millis(16));
+            let running = harness.app.app().animations_running(window);
+            let record = harness.app.drain().expect("animation frame").clone();
+            if let Some(fill) = quad_fill(&record, harness.node) {
+                assert!(
+                    within(fill, hover, active),
+                    "按下过渡必须落在两端之间：{fill:?} vs {hover:?} / {active:?}"
+                );
+                seen_intermediate |= differs(fill, hover) && differs(fill, active);
+                final_fill = Some(fill);
+            }
+            if running && !harness.app.app().animations_running(window) {
+                break;
+            }
+        }
+        assert!(seen_intermediate, "按下过渡必须出现严格中间色");
+        let fill = final_fill.expect("按下动画帧必须画出背景图元");
+        assert!(
+            !differs(fill, active),
+            "按下过渡必须收敛到 active 配方：{fill:?} vs {active:?}"
+        );
+    }
+
+    #[test]
+    fn a_programmatic_disable_animates_to_the_disabled_recipe() {
+        let mut harness = harness();
+        let window = harness.app.window_id();
+        assert!(
+            harness
+                .interactive
+                .set_disabled(harness.app.app_mut(), true)
+        );
+        assert!(
+            harness
+                .interactive
+                .sync(harness.app.app_mut())
+                .expect("sync"),
+            "程序化禁用必须启动引擎动画"
+        );
+        assert!(
+            harness.app.app().animations_running(window),
+            "禁用过渡必须由引擎动画持有"
+        );
+        let mut final_fill = None;
+        for _ in 0..40 {
+            harness.app.advance(Duration::from_millis(16));
+            let running = harness.app.app().animations_running(window);
+            let record = harness.app.drain().expect("animation frame").clone();
+            if let Some(fill) = quad_fill(&record, harness.node) {
+                final_fill = Some(fill);
+            }
+            if running && !harness.app.app().animations_running(window) {
+                break;
+            }
+        }
+        assert!(
+            !harness.app.app().animations_running(window),
+            "引擎帧推进必须自行收敛"
+        );
+        let disabled = resolved(
+            light_theme()
+                .components()
+                .interactive
+                .filled
+                .disabled
+                .background,
+        );
+        let fill = final_fill.expect("动画帧必须画出背景图元");
+        assert!(
+            !differs(fill, disabled),
+            "禁用过渡必须收敛到 disabled 配方：{fill:?} vs {disabled:?}"
+        );
+        assert_eq!(patch(&harness).enabled, Some(false), "禁用态必须关闭交互");
+    }
+
+    #[test]
+    fn a_theme_switch_during_a_transition_lands_on_the_new_theme_color() {
+        let mut harness = harness();
+        let window = harness.app.window_id();
+        let point = center(&harness.app, harness.node);
+        let _ = harness
+            .app
+            .inject(InputEvent::pointer_move(point, Modifiers::empty()));
+        let _ = harness.app.drain().expect("观测帧");
+        assert!(
+            harness
+                .interactive
+                .sync(harness.app.app_mut())
+                .expect("sync")
+        );
+        harness.app.advance(Duration::from_millis(40));
+        let _ = harness.app.drain().expect("mid-transition frame");
+        assert!(
+            harness.app.app().animations_running(window),
+            "前置：过渡仍在进行"
+        );
+
+        let theme = harness.interactive.inner.theme.clone();
+        assert!(theme.set_appearance(harness.app.app_mut(), Appearance::Dark));
+        assert!(
+            harness
+                .interactive
+                .sync(harness.app.app_mut())
+                .expect("sync"),
+            "主题切换必须重定向动画"
+        );
+        harness.app.advance(Duration::from_millis(300));
+        let record = harness.app.drain().expect("new-theme frame").clone();
+        let dark = Theme::of(Appearance::Dark);
+        let dark_hover = resolved(dark.components().interactive.filled.hover.background);
+        let light_hover = resolved(
+            Theme::of(Appearance::Light)
+                .components()
+                .interactive
+                .filled
+                .hover
+                .background,
+        );
+        assert_ne!(dark_hover, light_hover, "两套外观的 hover 配方必须不同");
+        let fill = quad_fill(&record, harness.node).expect("背景图元");
+        assert!(
+            !differs(fill, dark_hover),
+            "主题切换必须落到新主题色：{fill:?} vs {dark_hover:?}"
+        );
+        assert!(
+            differs(fill, light_hover),
+            "不得残留旧主题色：{fill:?} vs {light_hover:?}"
+        );
+    }
+
+    #[test]
+    fn a_theme_switch_after_a_settled_transition_lands_on_the_new_theme_color() {
+        let mut harness = harness();
+        let point = center(&harness.app, harness.node);
+        let _ = harness
+            .app
+            .inject(InputEvent::pointer_move(point, Modifiers::empty()));
+        let _ = harness.app.drain().expect("观测帧");
+        assert!(
+            harness
+                .interactive
+                .sync(harness.app.app_mut())
+                .expect("sync")
+        );
+        harness.app.advance(Duration::from_millis(300));
+        let _ = harness.app.drain().expect("settled frame");
+
+        let theme = harness.interactive.inner.theme.clone();
+        assert!(theme.set_appearance(harness.app.app_mut(), Appearance::Dark));
+        assert!(
+            harness
+                .interactive
+                .sync(harness.app.app_mut())
+                .expect("sync"),
+            "主题切换必须重定向已落地的颜色覆盖"
+        );
+        harness.app.advance(Duration::from_millis(300));
+        let record = harness.app.drain().expect("new-theme frame").clone();
+        let dark_hover = resolved(
+            Theme::of(Appearance::Dark)
+                .components()
+                .interactive
+                .filled
+                .hover
+                .background,
+        );
+        let light_hover = resolved(
+            Theme::of(Appearance::Light)
+                .components()
+                .interactive
+                .filled
+                .hover
+                .background,
+        );
+        let fill = quad_fill(&record, harness.node).expect("背景图元");
+        assert!(
+            !differs(fill, dark_hover),
+            "落地后切主题必须落到新主题色：{fill:?} vs {dark_hover:?}"
+        );
+        assert!(
+            differs(fill, light_hover),
+            "不得残留旧主题色：{fill:?} vs {light_hover:?}"
+        );
+    }
+
+    #[test]
+    fn reduce_motion_lands_the_state_colors_without_an_animation_slot() {
+        let mut harness = harness();
+        let window = harness.app.window_id();
+        let theme = light_theme();
+        harness.app.app_mut().set_reduce_motion(true);
+        let point = center(&harness.app, harness.node);
+        let _ = harness
+            .app
+            .inject(InputEvent::pointer_move(point, Modifiers::empty()));
+        let _ = harness.app.drain().expect("观测帧");
+        assert!(
+            harness
+                .interactive
+                .sync(harness.app.app_mut())
+                .expect("sync")
         );
         assert!(
             !harness.app.app().animations_running(window),
-            "观测帧只登记 hover 读取，不启动过渡"
+            "reduce_motion 不得注册活动动画槽"
         );
-        let _ = harness.interactive.sync(harness.app.app_mut());
+        let hover = resolved(theme.components().interactive.filled.hover.background);
+        let record = harness.app.drain().expect("settled frame").clone();
+        let fill = quad_fill(&record, harness.node).expect("背景图元");
         assert!(
-            harness.app.app().animations_running(window),
-            "状态变化必须注册动画"
+            !differs(fill, hover),
+            "reduce_motion 必须立即落终值：{fill:?} vs {hover:?}"
         );
-        assert!(
-            harness.interactive.mix(harness.app.app()) < 0.01,
-            "过渡从 mix = 0 开始"
-        );
-        harness.app.advance(Duration::from_millis(300));
-        let _ = harness.app.drain().expect("frame");
-        assert!(
-            (harness.interactive.mix(harness.app.app()) - 1.0).abs() < 1.0e-4,
-            "过渡结束后 mix 必须到达 1（实际 {}）",
-            harness.interactive.mix(harness.app.app())
+        let requests = harness.app.app().frame_requests();
+        for _ in 0..3 {
+            harness.app.advance(Duration::from_millis(60));
+            let _ = harness.app.drain().expect("idle frame");
+            let _ = harness.interactive.sync(harness.app.app_mut());
+        }
+        assert_eq!(
+            harness.app.app().frame_requests(),
+            requests,
+            "reduce_motion 稳态不得为动画请求帧"
         );
     }
 
@@ -1527,8 +2099,75 @@ mod tests {
     fn releasing_the_control_reclaims_its_slots() {
         let mut harness = harness();
         let first = harness.interactive.release(harness.app.app_mut());
-        assert!(first >= 7, "7 个信号 / 瞬态槽都该被回收（实际 {first}）");
+        assert!(first >= 5, "5 个状态信号都该被回收（实际 {first}）");
         assert_eq!(harness.interactive.release(harness.app.app_mut()), 0);
+    }
+
+    #[test]
+    fn releasing_the_control_drops_the_foreground_registrations() {
+        let mut app = TestApp::new();
+        let theme = ThemeHandle::new(app.app_mut(), Appearance::Light);
+        let interactive = Interactive::new(app.app_mut(), theme, "release-foreground");
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let node = interactive
+            .build_bare(app.app_mut(), window, root)
+            .expect("build");
+        let text = {
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            NodeBuilder::text("Saved", TextStylePatch::new(px(13.0)))
+                .build(tree, node)
+                .expect("text node")
+        };
+        interactive.watch_foreground(text);
+        interactive.watch_foreground(text);
+        assert_eq!(
+            interactive.inner.foreground_nodes.borrow().len(),
+            1,
+            "重复注册同一个前景节点只保留一项"
+        );
+        let _ = app.drain().expect("frame");
+        let _ = interactive.release(app.app_mut());
+        assert!(
+            interactive.inner.foreground_nodes.borrow().is_empty(),
+            "release 必须清空前景节点注册"
+        );
+    }
+
+    #[test]
+    fn repeated_mount_and_release_reclaims_every_value_slot() {
+        let mut app = TestApp::new();
+        let theme = ThemeHandle::new(app.app_mut(), Appearance::Light);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let baseline = signal_slot_stats(app.app()).live;
+        for _ in 0..4 {
+            let interactive = Interactive::new(app.app_mut(), theme.clone(), "cycle");
+            let node = interactive
+                .build_bare(app.app_mut(), window, root)
+                .expect("build");
+            let text = {
+                let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+                NodeBuilder::text("Saved", TextStylePatch::new(px(13.0)))
+                    .build(tree, node)
+                    .expect("text node")
+            };
+            interactive.watch_foreground(text);
+            let _ = app.drain().expect("frame");
+            let _ = interactive.release(app.app_mut());
+            assert!(
+                interactive.inner.foreground_nodes.borrow().is_empty(),
+                "每轮 release 都必须清空前景注册"
+            );
+            app.app_mut()
+                .remove_node(window, node)
+                .expect("remove interactive node");
+            assert_eq!(
+                signal_slot_stats(app.app()).live,
+                baseline,
+                "反复 mount/release 不得泄漏存活值槽"
+            );
+        }
     }
 
     #[test]

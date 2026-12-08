@@ -417,6 +417,16 @@ impl VisualMap {
     }
 }
 
+fn rotate_about(point: LogicalPoint, pivot: LogicalPoint, radians: f32) -> LogicalPoint {
+    let (sin, cos) = radians.sin_cos();
+    let dx = point.x.value() - pivot.x.value();
+    let dy = point.y.value() - pivot.y.value();
+    LogicalPoint::new(
+        px(pivot.x.value() + dx * cos - dy * sin),
+        px(pivot.y.value() + dx * sin + dy * cos),
+    )
+}
+
 pub(crate) fn hit_test(tree: &NodeTree, point: LogicalPoint) -> Option<HitResult> {
     if !point.is_finite() {
         tree.note_hit_test_skip();
@@ -487,6 +497,16 @@ fn pick(
     };
     let bounds = content.rect(layout_bounds);
     let ancestors = chain;
+    let rotation = tree.animated_rotation_at(node.index() as usize);
+    let pointer = if rotation == 0.0 {
+        point
+    } else {
+        let center = LogicalPoint::new(
+            bounds.origin.x + bounds.size.width * 0.5,
+            bounds.origin.y + bounds.size.height * 0.5,
+        );
+        rotate_about(point, center, -rotation)
+    };
 
     if matches!(slot.style().inner().display, taffy::style::Display::None) {
         return None;
@@ -535,6 +555,22 @@ fn pick(
             let mut subtree = tree.subtree_bounds(child);
             if let Some(transform) = tree.popup_transform(child) {
                 subtree = subtree.translate(transform.offset);
+            }
+            let child_rotation = tree.animated_rotation_at(child.index() as usize);
+            if child_rotation != 0.0 && subtree.is_finite() {
+                let (sin, cos) = child_rotation.sin_cos();
+                let half_width = subtree.size.width.value() * 0.5;
+                let half_height = subtree.size.height.value() * 0.5;
+                let extent_x = (half_width * cos).abs() + (half_height * sin).abs();
+                let extent_y = (half_width * sin).abs() + (half_height * cos).abs();
+                let center_x = subtree.origin.x.value() + half_width;
+                let center_y = subtree.origin.y.value() + half_height;
+                subtree = LogicalRect::new(
+                    px(center_x - extent_x),
+                    px(center_y - extent_y),
+                    px(extent_x * 2.0),
+                    px(extent_y * 2.0),
+                );
             }
             if let Some(layer) = tree.layer_scale(child) {
                 let scale = tree.chains().palettes().transform_scale(layer.transform);
@@ -592,7 +628,7 @@ fn pick(
         tree.note_hit_test_skip();
         return None;
     }
-    let local_point = match content.inverse(point) {
+    let local_point = match content.inverse(pointer) {
         Some(layout_point) => layout_point - layout_bounds.origin,
         None => {
             tree.note_hit_test_skip();
@@ -606,7 +642,7 @@ fn pick(
                 tree,
                 node,
                 slot,
-                point,
+                pointer,
                 layout_bounds,
                 content,
                 transform,
@@ -629,7 +665,7 @@ fn pick(
         }
         None => bounds,
     };
-    if !region.contains(point) {
+    if !region.contains(pointer) {
         return None;
     }
     if let Some(shape) = shape
@@ -2195,6 +2231,58 @@ mod tests {
             hit_node(&tree, px(115.0), px(115.0)),
             Some(leaf),
             "未滚动前的布局位置不得命中"
+        );
+    }
+
+    #[test]
+    fn an_animated_rotation_maps_the_pointer_into_the_rendered_leaf() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let node = absolute_box(&mut tree, root, 100.0, 100.0, 80.0, 40.0);
+        layout(&mut tree);
+        tree.set_animated_rotation(node, std::f32::consts::FRAC_PI_2);
+
+        let hit =
+            hit_test(&tree, LogicalPoint::new(px(140.0), px(85.0))).expect("旋转后的像素必须命中");
+        assert_eq!(hit.node, node, "指针位于旋转后的渲染像素上");
+        assert_eq!(
+            hit.local_point,
+            LogicalPoint::new(px(5.0), px(20.0)),
+            "局部坐标必须是旋转前的节点坐标"
+        );
+        assert_eq!(
+            hit_node(&tree, px(140.0), px(120.0)),
+            Some(node),
+            "节点视觉中心仍可命中"
+        );
+        assert_ne!(
+            hit_node(&tree, px(105.0), px(120.0)),
+            Some(node),
+            "旋转后空出的左边缘不得再命中节点"
+        );
+    }
+
+    #[test]
+    fn an_animated_rotation_under_a_translated_parent_uses_the_visual_center() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let parent = absolute_box(&mut tree, root, 60.0, 30.0, 200.0, 200.0);
+        let node = absolute_box(&mut tree, parent, 40.0, 50.0, 80.0, 40.0);
+        layout(&mut tree);
+        tree.set_animated_rotation(node, std::f32::consts::FRAC_PI_2);
+
+        let hit = hit_test(&tree, LogicalPoint::new(px(140.0), px(65.0)))
+            .expect("父级平移后的旋转像素必须命中");
+        assert_eq!(hit.node, node, "命中必须围绕节点视觉中心旋转");
+        assert_eq!(
+            hit.local_point,
+            LogicalPoint::new(px(5.0), px(20.0)),
+            "父级平移只改变中心位置，不改变局部坐标"
+        );
+        assert_ne!(
+            hit_node(&tree, px(105.0), px(100.0)),
+            Some(node),
+            "旋转后空出的左侧区域不得命中"
         );
     }
 }

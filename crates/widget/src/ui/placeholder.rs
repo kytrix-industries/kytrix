@@ -332,9 +332,9 @@ mod tests {
                 .build(cx.tree_mut(), root)
                 .expect("the clipped slot builds")
         });
-        harness.with_cx(|cx| {
+        let placeholder = harness.with_cx(|cx| {
             super::Placeholder::busy(cx, slot, Some(SmolStr::new_static("Loading")))
-                .expect("the spinner builds");
+                .expect("the spinner builds")
         });
         harness.drain();
 
@@ -348,15 +348,34 @@ mod tests {
                 )
             })
             .expect("the spinner is a canvas child of the clipped slot");
-        let before = harness.canvas_handle(canvas).expect("the spinner canvas");
+        let before_canvas = harness.canvas_handle(canvas).expect("the spinner canvas");
+        let before_rotation = harness.tree().animated_rotation(canvas);
         assert!(
             harness.advance(Duration::from_millis(300)),
             "the engine must render spinner frames"
         );
-        let after = harness.canvas_handle(canvas).expect("the spinner canvas");
+        let after_canvas = harness.canvas_handle(canvas).expect("the spinner canvas");
+        let after_rotation = harness.tree().animated_rotation(canvas);
         assert!(
-            !std::sync::Arc::ptr_eq(&before, &after),
-            "裁剪过的 widget 槽位里的 spinner 必须在没有逐帧 sync 的情况下继续旋转"
+            after_rotation > before_rotation + 1.0,
+            "裁剪过的 widget 槽位里的 spinner 必须在没有逐帧 sync 的情况下继续旋转：{before_rotation} -> {after_rotation}"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&before_canvas, &after_canvas),
+            "旋转必须由节点动画提供，spinner 的静态画布不得逐帧重建"
+        );
+
+        placeholder.release(harness.app_mut());
+        harness.drain();
+        let requests = harness.app().frame_requests();
+        assert!(
+            !harness.advance(Duration::from_millis(300)),
+            "released spinner must not request more frames"
+        );
+        assert_eq!(
+            harness.app().frame_requests(),
+            requests,
+            "released spinner frame requests converge to zero"
         );
     }
 

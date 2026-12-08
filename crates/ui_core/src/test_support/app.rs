@@ -1335,14 +1335,10 @@ mod p10_tests {
     fn animation_reaches_idle_after_the_last_frame() {
         let mut app = TestApp::new();
         let window = app.window_id();
-        let transient = app.app_mut().transient(0.0_f32);
-        app.app_mut()
-            .animate_values(
+        let (_id, handle) = app
+            .app_mut()
+            .animate_progress(
                 window,
-                crate::interaction::AnimatedValue::Scalar {
-                    target: transient,
-                    to: 1.0,
-                },
                 &[],
                 crate::interaction::AnimationSpec::Tween {
                     duration: std::time::Duration::from_millis(50),
@@ -1354,7 +1350,7 @@ mod p10_tests {
         app.advance(std::time::Duration::from_millis(60));
         app.drain().expect("final frame");
 
-        assert_eq!(*app.app().read_transient(&transient), 1.0);
+        assert_eq!(handle.value(), 1.0);
         assert!(!app.app().animations_running(window));
         let before = app.app().window(window).expect("window").frame_index();
         app.drain().expect("idle frame");

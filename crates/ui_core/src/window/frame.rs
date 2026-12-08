@@ -631,9 +631,7 @@ mod tests {
 
         impl FrameSink for PlanSink {
             fn submit(&self, request: FrameRequest) -> bool {
-                let expanded = request
-                    .expand(std::time::Instant::now())
-                    .expect("plan frame must expand");
+                let expanded = request.expand().expect("plan frame must expand");
                 self.plans
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)

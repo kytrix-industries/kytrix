@@ -9,7 +9,7 @@ use ui_core::{
     a11y::{A11yOverride, A11yRole},
     app::App,
     error::EngineError,
-    interaction::{ActionCtx, AnimatedValue, AnimationSpec, AnimationTarget, Easing},
+    interaction::{ActionCtx, AnimationSpec, AnimationTarget, Easing},
     layout::LayoutOverride,
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{
@@ -17,10 +17,10 @@ use ui_core::{
         dependency::ReadCtx,
         id::NodeId,
         image::{ImageFit, ImageTint},
-        signal::{Signal, SignalScope, Transient},
+        signal::{Signal, SignalScope},
     },
     paint::{
-        color::{Color, ColorResolver},
+        color::Color,
         primitive::Border,
         style::StylePatch,
         style_builder::{PaintBuilder, StyleBuilder},
@@ -34,7 +34,10 @@ use crate::{
         interactive::Interactive,
         size::{UnifiedSizable, UnifiedSize},
     },
-    theme::{components::ToggleColors, handle::ThemeHandle, role::Role},
+    theme::{
+        appearance::Appearance, components::ToggleColors, handle::ThemeHandle, resolved::Theme,
+        role::Role,
+    },
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,10 +64,16 @@ struct ToggleInner {
     scope: SignalScope,
     interactive: Interactive,
     checked: Signal<bool>,
-    mix: Transient<f32>,
-    mix_target: Cell<f32>,
+    visual: Cell<Option<ToggleVisual>>,
     knob: Cell<Option<KnobState>>,
     geometry: Rc<RefCell<Geometry>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ToggleVisual {
+    checked: bool,
+    disabled: bool,
+    appearance: Appearance,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -88,7 +97,6 @@ impl Toggle {
     pub fn new(app: &mut App, theme: ThemeHandle, key: impl Into<SmolStr>) -> Self {
         let scope = app.signal_scope();
         let checked = app.signal_scoped(scope, false);
-        let mix = app.transient_scoped(scope, 0.0f32);
         let interactive = Interactive::new(app, theme.clone(), key)
             .chrome(false)
             .a11y_role(A11yRole::CheckBox)
@@ -99,8 +107,7 @@ impl Toggle {
                 scope,
                 interactive,
                 checked,
-                mix,
-                mix_target: Cell::new(0.0),
+                visual: Cell::new(None),
                 knob: Cell::new(None),
                 geometry: Rc::new(RefCell::new(Geometry::default())),
             }),
@@ -175,11 +182,6 @@ impl Toggle {
         app.read_with(&self.inner.checked, |checked| *checked)
     }
 
-    #[must_use]
-    pub fn mix(&self, app: &App) -> f32 {
-        *app.read_transient(&self.inner.mix)
-    }
-
     pub fn set_checked(&self, app: &mut App, checked: bool) -> bool {
         app.write(&self.inner.checked, checked)
     }
@@ -192,10 +194,6 @@ impl Toggle {
     ) -> Result<NodeId, EngineError> {
         let inner = &self.inner;
         app.write(&inner.checked, self.initial_checked);
-        app.write_transient(&inner.mix, if self.initial_checked { 1.0 } else { 0.0 });
-        inner
-            .mix_target
-            .set(if self.initial_checked { 1.0 } else { 0.0 });
 
         let checked = inner.checked;
         let disabled_signal = inner.interactive.disabled_signal();
@@ -229,7 +227,6 @@ impl Toggle {
         let kind = self.kind;
         let size = self.size;
         let label = self.label.clone();
-        let mix = inner.mix;
         let geometry = Rc::clone(&inner.geometry);
         let for_label = interactive.clone();
         let watcher = interactive.clone();
@@ -241,19 +238,9 @@ impl Toggle {
                 kind,
                 size,
                 theme.clone(),
-                mix,
+                checked,
                 disabled_signal,
             )?;
-            watcher.watch(control.node);
-            if let Some(knob) = control.knob {
-                watcher.watch(knob);
-            }
-            if let Some(ring) = control.ring {
-                watcher.watch(ring);
-            }
-            if let Some(mark) = control.mark {
-                watcher.watch(mark);
-            }
             if let Some(label) = label {
                 let text_style = TextStylePatch::new(size.text_size());
                 let tree = app
@@ -269,7 +256,7 @@ impl Toggle {
                         ..StylePatch::default()
                     })
                     .build(tree, parent)?;
-                watcher.watch(label_node);
+                watcher.watch_foreground(label_node);
             }
             let mut target = geometry.borrow_mut();
             target.control = Some(control.node);
@@ -283,6 +270,23 @@ impl Toggle {
             geo.window = Some(window);
             geo.node = Some(node);
         }
+        inner.visual.set(Some(ToggleVisual {
+            checked: self.initial_checked,
+            disabled: self.disabled,
+            appearance: inner.theme.current(app),
+        }));
+        if let Some(mark) = inner.geometry.borrow().mark {
+            app.animate_scoped(
+                inner.scope,
+                window,
+                mark,
+                AnimationTarget::Opacity(if self.initial_checked { 1.0 } else { 0.0 }),
+                AnimationSpec::Tween {
+                    duration: Duration::ZERO,
+                    easing: Easing::EaseOutCubic,
+                },
+            )?;
+        }
         if self.kind == ToggleKind::Switch
             && let Some(knob) = inner.geometry.borrow().knob
         {
@@ -290,7 +294,8 @@ impl Toggle {
             let knob_size = metrics.height - metrics.inset * 2.0;
             let travel = metrics.width - knob_size - metrics.inset * 2.0;
             let progress = if self.initial_checked { 1.0f32 } else { 0.0f32 };
-            app.animate(
+            app.animate_scoped(
+                inner.scope,
                 window,
                 knob,
                 AnimationTarget::Translate(LogicalPoint::new(travel * progress, px(0.0))),
@@ -311,30 +316,10 @@ impl Toggle {
     pub fn sync(&self, app: &mut App) -> Result<bool, EngineError> {
         let mut changed = self.inner.interactive.sync(app)?;
         let checked = self.is_checked(app);
-        let target = if checked { 1.0 } else { 0.0 };
-        if self.inner.mix_target.get() != target {
-            self.inner.mix_target.set(target);
-            let Some(window) = self.inner.geometry.borrow().window else {
-                return Ok(changed);
-            };
-            let nodes = self.inner.interactive.animation_nodes();
-            app.animate_values(
-                window,
-                AnimatedValue::Scalar {
-                    target: self.inner.mix,
-                    to: target,
-                },
-                &nodes,
-                AnimationSpec::Tween {
-                    duration: self.inner.theme.tokens().animation_tick,
-                    easing: Easing::EaseOutCubic,
-                },
-            )?;
-            changed = true;
-        }
         if self.kind == ToggleKind::Switch {
             changed |= self.reconcile_knob(app, checked)?;
         }
+        changed |= self.sync_visual(app, checked)?;
         Ok(changed)
     }
 
@@ -344,6 +329,133 @@ impl Toggle {
 
     pub fn release(&self, app: &mut App) -> usize {
         self.inner.interactive.release(app) + app.release_scope(self.inner.scope)
+    }
+
+    fn sync_visual(&self, app: &mut App, checked: bool) -> Result<bool, EngineError> {
+        let Some(window) = self.inner.geometry.borrow().window else {
+            return Ok(false);
+        };
+        let disabled = app.read_with(&self.inner.interactive.disabled_signal(), |value| *value);
+        let appearance = self.inner.theme.current(app);
+        let next = ToggleVisual {
+            checked,
+            disabled,
+            appearance,
+        };
+        let Some(previous) = self.inner.visual.replace(Some(next)) else {
+            return Ok(false);
+        };
+        if previous == next {
+            return Ok(false);
+        }
+        let theme = self.inner.theme.theme_for(appearance);
+        let from = toggle_colors_in(theme, previous.disabled);
+        let to = toggle_colors_in(theme, disabled);
+        let appearance_changed = previous.appearance != appearance;
+        let disabled_changed = previous.disabled != disabled;
+        let spec = if appearance_changed || disabled_changed {
+            AnimationSpec::Tween {
+                duration: Duration::ZERO,
+                easing: Easing::EaseOutCubic,
+            }
+        } else {
+            AnimationSpec::Tween {
+                duration: self.inner.theme.tokens().animation_tick,
+                easing: Easing::EaseOutCubic,
+            }
+        };
+        let immediate = spec.duration().is_zero();
+        let geometry = self.inner.geometry.borrow();
+        let mut changed = false;
+        match self.kind {
+            ToggleKind::Checkbox | ToggleKind::Radio => {
+                let node = match self.kind {
+                    ToggleKind::Checkbox => geometry.control,
+                    ToggleKind::Radio => geometry.ring,
+                    ToggleKind::Switch => None,
+                };
+                if let Some(node) = node {
+                    let fill = |colors: ToggleColors, checked: bool| {
+                        if checked {
+                            colors.checked
+                        } else {
+                            Color::TRANSPARENT
+                        }
+                    };
+                    let border = |colors: ToggleColors, checked: bool, disabled: bool| {
+                        if !disabled && checked {
+                            colors.checked
+                        } else {
+                            colors.unchecked
+                        }
+                    };
+                    if immediate || fill(from, previous.checked) != fill(to, checked) {
+                        app.animate_scoped(
+                            self.inner.scope,
+                            window,
+                            node,
+                            AnimationTarget::Fill(fill(to, checked)),
+                            spec,
+                        )?;
+                        changed = true;
+                    }
+                    if immediate
+                        || border(from, previous.checked, previous.disabled)
+                            != border(to, checked, disabled)
+                    {
+                        app.animate_scoped(
+                            self.inner.scope,
+                            window,
+                            node,
+                            AnimationTarget::Border(border(to, checked, disabled)),
+                            spec,
+                        )?;
+                        changed = true;
+                    }
+                }
+                if let Some(mark) = geometry.mark
+                    && previous.checked != checked
+                {
+                    app.animate_scoped(
+                        self.inner.scope,
+                        window,
+                        mark,
+                        AnimationTarget::Opacity(if checked { 1.0 } else { 0.0 }),
+                        spec,
+                    )?;
+                    changed = true;
+                }
+            }
+            ToggleKind::Switch => {
+                let color = |colors: ToggleColors, checked: bool| {
+                    if checked {
+                        colors.checked
+                    } else {
+                        colors.unchecked
+                    }
+                };
+                if let Some(track) = geometry.control
+                    && (immediate || color(from, previous.checked) != color(to, checked))
+                {
+                    app.animate_scoped(
+                        self.inner.scope,
+                        window,
+                        track,
+                        AnimationTarget::Fill(color(to, checked)),
+                        spec,
+                    )?;
+                    app.animate_scoped(
+                        self.inner.scope,
+                        window,
+                        track,
+                        AnimationTarget::Border(color(to, checked)),
+                        spec,
+                    )?;
+                    changed = true;
+                }
+            }
+        }
+        Ok(changed)
     }
 
     fn reconcile_knob(&self, app: &mut App, checked: bool) -> Result<bool, EngineError> {
@@ -388,7 +500,13 @@ impl Toggle {
             },
             easing: Easing::EaseOutCubic,
         };
-        app.animate(window, knob, AnimationTarget::Translate(target), spec)?;
+        app.animate_scoped(
+            self.inner.scope,
+            window,
+            knob,
+            AnimationTarget::Translate(target),
+            spec,
+        )?;
         self.inner.knob.set(Some(KnobState {
             base,
             travel,
@@ -486,7 +604,7 @@ fn build_control(
     kind: ToggleKind,
     size: UnifiedSize,
     theme: ThemeHandle,
-    mix: Transient<f32>,
+    checked: Signal<bool>,
     disabled: Signal<bool>,
 ) -> Result<Control, EngineError> {
     match kind {
@@ -495,7 +613,6 @@ fn build_control(
             let side = control_side(size);
             let mark_size = side - MARK_INSET * 2.0;
             let control_theme = theme.clone();
-            let control_mix = mix;
             let control = NodeBuilder::boxed()
                 .style(
                     StyleBuilder::new()
@@ -511,16 +628,20 @@ fn build_control(
                         return StylePatch::default();
                     }
                     let (palette, enabled) = toggle_colors(cx, &control_theme, &disabled);
-                    let progress = *cx.read_transient(&control_mix);
-                    let resolver = ColorResolver;
-                    let background =
-                        resolver.lerp_color(Color::TRANSPARENT, palette.checked, progress);
-                    let border = resolver.lerp_color(palette.unchecked, palette.checked, progress);
+                    let checked = *cx.read(&checked);
                     StylePatch {
-                        background: Some(background),
+                        background: Some(if checked {
+                            palette.checked
+                        } else {
+                            Color::TRANSPARENT
+                        }),
                         border: Some(Border {
                             width: px(1.0),
-                            color: if enabled { border } else { palette.unchecked },
+                            color: if enabled && checked {
+                                palette.checked
+                            } else {
+                                palette.unchecked
+                            },
                         }),
                         ..StylePatch::default()
                     }
@@ -533,7 +654,6 @@ fn build_control(
                 )?;
             let ring = if is_radio {
                 let ring_theme = theme.clone();
-                let ring_mix = mix;
                 Some(
                     NodeBuilder::boxed()
                         .style(StyleBuilder::new().size(side, side).build())
@@ -546,17 +666,20 @@ fn build_control(
                         .paint(PaintBuilder::new().rounded(side / 2.0).build())
                         .bind_style(move |cx| {
                             let (palette, enabled) = toggle_colors(cx, &ring_theme, &disabled);
-                            let progress = *cx.read_transient(&ring_mix);
-                            let resolver = ColorResolver;
-                            let background =
-                                resolver.lerp_color(Color::TRANSPARENT, palette.checked, progress);
-                            let border =
-                                resolver.lerp_color(palette.unchecked, palette.checked, progress);
+                            let checked = *cx.read(&checked);
                             StylePatch {
-                                background: Some(background),
+                                background: Some(if checked {
+                                    palette.checked
+                                } else {
+                                    Color::TRANSPARENT
+                                }),
                                 border: Some(Border {
                                     width: px(1.0),
-                                    color: if enabled { border } else { palette.unchecked },
+                                    color: if enabled && checked {
+                                        palette.checked
+                                    } else {
+                                        palette.unchecked
+                                    },
                                 }),
                                 ..StylePatch::default()
                             }
@@ -571,7 +694,6 @@ fn build_control(
             } else {
                 None
             };
-            let mark_mix = mix;
             let mark = match kind {
                 ToggleKind::Checkbox => {
                     let initial = theme.theme_for(theme.current(app)).role(Role::FgOnBrand);
@@ -595,7 +717,6 @@ fn build_control(
                             })
                             .bind_style(move |cx| StylePatch {
                                 foreground: Some(mark_theme.role(cx, Role::FgOnBrand)),
-                                opacity: Some(*cx.read_transient(&mark_mix)),
                                 ..StylePatch::default()
                             })
                             .build(
@@ -615,13 +736,9 @@ fn build_control(
                                 MARK_INSET, MARK_INSET, mark_size, mark_size,
                             ))
                             .paint(PaintBuilder::new().rounded(mark_size / 2.0).build())
-                            .bind_style(move |cx| {
-                                let progress = *cx.read_transient(&mark_mix);
-                                StylePatch {
-                                    background: Some(theme_dot.role(cx, Role::FgOnBrand)),
-                                    opacity: Some(progress),
-                                    ..StylePatch::default()
-                                }
+                            .bind_style(move |cx| StylePatch {
+                                background: Some(theme_dot.role(cx, Role::FgOnBrand)),
+                                ..StylePatch::default()
                             })
                             .build(
                                 app.window_mut(window)
@@ -643,7 +760,6 @@ fn build_control(
         ToggleKind::Switch => {
             let metrics = track_metrics(size);
             let theme_track = theme.clone();
-            let track_mix = mix;
             let track = NodeBuilder::boxed()
                 .style(
                     StyleBuilder::new()
@@ -654,15 +770,16 @@ fn build_control(
                 .paint(PaintBuilder::new().rounded(metrics.radius).build())
                 .bind_style(move |cx| {
                     let (palette, _) = toggle_colors(cx, &theme_track, &disabled);
-                    let progress = *cx.read_transient(&track_mix);
-                    let resolver = ColorResolver;
-                    let background =
-                        resolver.lerp_color(palette.unchecked, palette.checked, progress);
+                    let color = if *cx.read(&checked) {
+                        palette.checked
+                    } else {
+                        palette.unchecked
+                    };
                     StylePatch {
-                        background: Some(background),
+                        background: Some(color),
                         border: Some(Border {
                             width: px(1.0),
-                            color: background,
+                            color,
                         }),
                         ..StylePatch::default()
                     }
@@ -704,14 +821,17 @@ fn toggle_colors(
     theme: &ThemeHandle,
     disabled: &Signal<bool>,
 ) -> (ToggleColors, bool) {
-    let components = theme.components(cx);
     let enabled = !*cx.read(disabled);
-    let palette = if enabled {
-        components.toggle.enabled
-    } else {
+    (toggle_colors_in(theme.theme(cx), !enabled), enabled)
+}
+
+fn toggle_colors_in(theme: &Theme, disabled: bool) -> ToggleColors {
+    let components = theme.components();
+    if disabled {
         components.toggle.disabled
-    };
-    (palette, enabled)
+    } else {
+        components.toggle.enabled
+    }
 }
 
 #[cfg(test)]
@@ -725,11 +845,13 @@ mod tests {
         node::{builder::NodeBuilder, id::NodeId},
         paint::{
             color::{Color, ColorResolver},
+            style::PaintSpec,
             style_builder::StyleBuilder,
         },
         test_support::{
             app::TestApp,
             diagnostics::frame_dump,
+            pixels::region_diff,
             record::{FrameRecord, QuadRecord},
         },
     };
@@ -921,6 +1043,30 @@ mod tests {
         ColorResolver.resolve(color).components
     }
 
+    fn quad_fill(record: &FrameRecord, node: NodeId) -> Option<[f32; 4]> {
+        let frame = record.frame.as_ref()?;
+        frame
+            .quads
+            .iter()
+            .find(|quad| quad.node == node && !quad.fill.is_transparent())
+            .map(|quad| quad.fill.components)
+    }
+
+    fn differs(actual: [f32; 4], expected: [f32; 4]) -> bool {
+        actual
+            .iter()
+            .zip(expected.iter())
+            .any(|(actual, expected)| (actual - expected).abs() > 1.0e-4)
+    }
+
+    fn within(actual: [f32; 4], from: [f32; 4], to: [f32; 4]) -> bool {
+        actual.iter().enumerate().all(|(index, value)| {
+            let low = from[index].min(to[index]) - 1.0e-4;
+            let high = from[index].max(to[index]) + 1.0e-4;
+            (low..=high).contains(value)
+        })
+    }
+
     fn ring_quads(record: &FrameRecord, node: NodeId) -> Vec<QuadRecord> {
         let Some(frame) = record.frame.as_ref() else {
             return Vec::new();
@@ -977,57 +1123,39 @@ mod tests {
             .collect()
     }
 
-    fn mark_patch(harness: &Harness) -> ui_core::paint::style::StylePatch {
-        let window = harness.app.window_id();
-        harness
-            .app
-            .app()
-            .window(window)
-            .expect("window")
-            .tree()
-            .get(mark_node(harness))
-            .expect("mark")
-            .style_patch()
-            .clone()
-    }
-
-    fn mark_alpha(harness: &Harness) -> Option<f32> {
-        let window = harness.app.window_id();
-        let tree = harness.app.app().window(window).expect("window").tree();
-        match tree.get(mark_node(harness)).expect("mark").kind() {
-            ui_core::node::tree::NodeKind::Canvas(canvas) => {
-                canvas
-                    .primitives()
-                    .iter()
-                    .find_map(|primitive| match primitive {
-                        ui_core::paint::primitive::Primitive::Quad(quad) => match &quad.paint {
-                            ui_core::paint::primitive::QuadPaint::Solid { fill, .. } => {
-                                Some(ColorResolver.resolve(*fill).components[3])
-                            }
-                            _ => None,
-                        },
-                        _ => None,
-                    })
-            }
-            _ => mark_patch(harness).opacity,
-        }
-    }
-
     fn light_theme() -> Theme {
         Theme::of(Appearance::Light)
+    }
+
+    fn mark_region(harness: &Harness) -> (u32, u32, u32, u32) {
+        let bounds = harness
+            .app
+            .probe()
+            .bounds(mark_node(harness))
+            .expect("mark bounds");
+        let x0 = bounds.origin.x.value().max(0.0) as u32;
+        let y0 = bounds.origin.y.value().max(0.0) as u32;
+        let x1 = (bounds.origin.x + bounds.size.width).value().max(0.0) as u32;
+        let y1 = (bounds.origin.y + bounds.size.height).value().max(0.0) as u32;
+        (x0, y0, x1.max(x0 + 1), y1.max(y0 + 1))
     }
 
     #[test]
     fn clicking_flips_checked_reports_it_and_animates_the_mark() {
         let mut harness = harness(ToggleKind::Checkbox, false);
+        let window = harness.app.window_id();
         assert!(!harness.toggle.is_checked(harness.app.app()));
         click(&mut harness);
         assert!(harness.toggle.is_checked(harness.app.app()));
         assert_eq!(harness.reported.get(), Some(true), "on_change 收到新值");
+        assert!(
+            harness.app.app().animations_running(window),
+            "勾选变化必须由引擎动画持有"
+        );
         settle(&mut harness);
         assert!(
-            (harness.toggle.mix(harness.app.app()) - 1.0).abs() < 1.0e-4,
-            "勾选进度到 1"
+            !harness.app.app().animations_running(window),
+            "引擎帧推进必须自行收敛"
         );
         let components = light_theme().components().toggle.enabled;
         assert_eq!(
@@ -1038,19 +1166,276 @@ mod tests {
     }
 
     #[test]
-    fn reduce_motion_lands_the_toggle_mark_without_an_animation_slot() {
+    fn the_engine_animates_checked_colors_without_per_frame_sync() {
         let mut harness = harness(ToggleKind::Switch, false);
         let window = harness.app.window_id();
+        let track = harness.toggle.control_node().expect("track");
+        assert!(
+            !harness.app.app().frame_hook_installed(),
+            "Toggle 不得安装应用级 frame hook"
+        );
+        let hooks = harness.app.app().frame_hook_invocations();
+        let components = light_theme().components().toggle.enabled;
+        let unchecked = resolved(components.unchecked);
+        let checked = resolved(components.checked);
+        assert_ne!(unchecked, checked, "前置：两种状态的轨道色必须不同");
+        assert_eq!(
+            control_patch(&harness).background.map(resolved),
+            Some(unchecked),
+            "前置：未选中轨道画 unchecked 色"
+        );
+
+        click(&mut harness);
+        assert!(
+            harness.app.app().animations_running(window),
+            "一次状态 sync 后颜色动画必须由引擎持有"
+        );
+        let mut seen_intermediate = false;
+        let mut final_fill = None;
+        for _ in 0..40 {
+            harness.app.advance(Duration::from_millis(16));
+            let running = harness.app.app().animations_running(window);
+            let record = harness.app.drain().expect("animation frame").clone();
+            if let Some(fill) = quad_fill(&record, track) {
+                assert!(
+                    within(fill, unchecked, checked),
+                    "过渡中的轨道色必须落在两端之间：{fill:?} vs {unchecked:?} / {checked:?}"
+                );
+                seen_intermediate |= differs(fill, unchecked) && differs(fill, checked);
+                final_fill = Some(fill);
+            }
+            if running && !harness.app.app().animations_running(window) {
+                break;
+            }
+        }
+        assert!(seen_intermediate, "两次 sync 之间必须出现严格中间的过渡色");
+        assert!(
+            !harness.app.app().animations_running(window),
+            "引擎帧推进必须自行收敛"
+        );
+        let fill = final_fill.expect("动画帧必须画出轨道图元");
+        assert!(
+            !differs(fill, checked),
+            "收敛后的轨道色必须等于 checked 配方：{fill:?} vs {checked:?}"
+        );
+        assert!(
+            !harness.app.app().animations_running(window),
+            "引擎帧推进必须自行收敛"
+        );
+        assert_eq!(
+            harness.app.app().frame_hook_invocations(),
+            hooks,
+            "动画不得依赖应用级 frame hook"
+        );
+    }
+
+    #[test]
+    fn a_frozen_checked_transition_matches_the_legacy_lerp_recipe() {
+        const TRANSITION: Duration = Duration::from_millis(150);
+        let mut harness = harness(ToggleKind::Switch, false);
+        let track = harness.toggle.control_node().expect("track");
+        let components = light_theme().components().toggle.enabled;
+        click(&mut harness);
+        assert!(
+            harness
+                .app
+                .app()
+                .animations_running(harness.app.window_id()),
+            "前置：颜色动画已由引擎持有"
+        );
+        let elapsed = Duration::from_millis(48);
+        harness.app.advance(elapsed);
+        let record = harness.app.drain().expect("frozen frame").clone();
+        let progress = (elapsed.as_secs_f64() / TRANSITION.as_secs_f64()) as f32;
+        let eased = ui_core::interaction::Easing::EaseOutCubic.sample(progress);
+        let expected =
+            resolved(ColorResolver.lerp_color(components.unchecked, components.checked, eased));
+        let fill = quad_fill(&record, track).expect("轨道图元");
+        let span = fill
+            .iter()
+            .zip(expected.iter())
+            .map(|(actual, expected)| (actual - expected).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            span < 1.0e-4,
+            "冻结时刻的轨道过渡色必须等于旧实现的 lerp 配方：{fill:?} vs {expected:?}（span={span}）"
+        );
+        assert!(
+            harness
+                .app
+                .app()
+                .animations_running(harness.app.window_id()),
+            "冻结时刻必须仍在动画中"
+        );
+    }
+
+    #[test]
+    fn rendered_checked_transition_pixels_match_the_legacy_lerp_recipe() {
+        use ui_core::test_support::pixels::pixel as read_pixel;
+
+        fn mount_reference(app: &mut TestApp, color: Color, top: f32) -> NodeId {
+            let window = app.window_id();
+            let root = app.app().window(window).expect("窗口").tree().root();
+            NodeBuilder::boxed()
+                .layout_override(LogicalRect::new(px(200.0), px(top), px(60.0), px(32.0)))
+                .paint(PaintSpec {
+                    background: color,
+                    ..PaintSpec::default()
+                })
+                .build(
+                    app.app_mut().window_mut(window).expect("窗口").tree_mut(),
+                    root,
+                )
+                .expect("参考节点")
+        }
+
+        const TRANSITION: Duration = Duration::from_millis(150);
+        let mut harness = harness(ToggleKind::Switch, false);
+        let components = light_theme().components().toggle.enabled;
+        let elapsed = Duration::from_millis(48);
+        let progress = (elapsed.as_secs_f64() / TRANSITION.as_secs_f64()) as f32;
+        let eased = ui_core::interaction::Easing::EaseOutCubic.sample(progress);
+        let frozen = ColorResolver.lerp_color(components.unchecked, components.checked, eased);
+        let mid = mount_reference(&mut harness.app, frozen, 0.0);
+        let target = mount_reference(&mut harness.app, components.checked, 40.0);
+        let _ = harness.app.drain().expect("参考帧");
+
+        let track = harness.toggle.control_node().expect("track");
+        let bounds = harness.app.probe().bounds(track).expect("track bounds");
+        let sample = (
+            (bounds.origin.x + px(2.0)).value() as u32,
+            (bounds.origin.y + bounds.size.height / 2.0).value() as u32,
+        );
+        click(&mut harness);
+        harness.app.advance(elapsed);
+        let _ = harness.app.drain().expect("frozen frame");
+        let pixels = harness.app.read_pixels().expect("冻结帧像素");
+        let actual = read_pixel(&pixels, sample.0, sample.1);
+        let mid_point = center(&harness.app, mid);
+        let expected = read_pixel(
+            &pixels,
+            mid_point.x.value() as u32,
+            mid_point.y.value() as u32,
+        );
+        assert_eq!(expected[3], 255, "参考节点必须被真实渲染");
+        assert_eq!(
+            actual, expected,
+            "冻结的勾选过渡像素必须等于旧实现 lerp 配方的渲染像素"
+        );
+
+        harness.app.advance(TRANSITION);
+        let _ = harness.app.drain().expect("settle frame");
+        let pixels = harness.app.read_pixels().expect("终态像素");
+        let actual = read_pixel(&pixels, sample.0, sample.1);
+        let target_point = center(&harness.app, target);
+        let expected = read_pixel(
+            &pixels,
+            target_point.x.value() as u32,
+            target_point.y.value() as u32,
+        );
+        assert_eq!(
+            actual, expected,
+            "收敛的勾选像素必须等于旧实现终态配方的渲染像素"
+        );
+    }
+
+    #[test]
+    fn a_theme_switch_during_a_transition_lands_on_the_new_theme_colors() {
+        let mut harness = harness(ToggleKind::Switch, false);
+        let track = harness.toggle.control_node().expect("track");
+        click(&mut harness);
+        harness.app.advance(Duration::from_millis(40));
+        let _ = harness.app.drain().expect("mid-transition frame");
+        assert!(
+            harness
+                .app
+                .app()
+                .animations_running(harness.app.window_id()),
+            "前置：过渡仍在进行"
+        );
+        let theme = harness.theme.clone();
+        assert!(theme.set_appearance(harness.app.app_mut(), Appearance::Dark));
+        assert!(
+            harness.toggle.sync(harness.app.app_mut()).expect("sync"),
+            "主题切换必须重定向轨道颜色动画"
+        );
+        harness.app.advance(Duration::from_millis(300));
+        let record = harness.app.drain().expect("new-theme frame").clone();
+        let dark = resolved(
+            Theme::of(Appearance::Dark)
+                .components()
+                .toggle
+                .enabled
+                .checked,
+        );
+        let light = resolved(
+            Theme::of(Appearance::Light)
+                .components()
+                .toggle
+                .enabled
+                .checked,
+        );
+        assert_ne!(dark, light, "两套外观的 checked 色必须不同");
+        let fill = quad_fill(&record, track).expect("轨道图元");
+        assert!(
+            !differs(fill, dark),
+            "主题切换必须落到新主题色：{fill:?} vs {dark:?}"
+        );
+        assert!(
+            differs(fill, light),
+            "不得残留旧主题色：{fill:?} vs {light:?}"
+        );
+    }
+
+    #[test]
+    fn a_theme_switch_after_a_settled_toggle_lands_on_the_new_theme_colors() {
+        let mut harness = harness(ToggleKind::Switch, false);
+        let track = harness.toggle.control_node().expect("track");
+        click(&mut harness);
+        settle(&mut harness);
+        let theme = harness.theme.clone();
+        assert!(theme.set_appearance(harness.app.app_mut(), Appearance::Dark));
+        assert!(
+            harness.toggle.sync(harness.app.app_mut()).expect("sync"),
+            "主题切换必须重定向已落地的颜色覆盖"
+        );
+        harness.app.advance(Duration::from_millis(300));
+        let record = harness.app.drain().expect("new-theme frame").clone();
+        let dark = resolved(
+            Theme::of(Appearance::Dark)
+                .components()
+                .toggle
+                .enabled
+                .checked,
+        );
+        let light = resolved(
+            Theme::of(Appearance::Light)
+                .components()
+                .toggle
+                .enabled
+                .checked,
+        );
+        let fill = quad_fill(&record, track).expect("轨道图元");
+        assert!(
+            !differs(fill, dark),
+            "落地后切主题必须落到新主题色：{fill:?} vs {dark:?}"
+        );
+        assert!(
+            differs(fill, light),
+            "不得残留旧主题色：{fill:?} vs {light:?}"
+        );
+    }
+
+    #[test]
+    fn reduce_motion_lands_the_toggle_colors_without_an_animation_slot() {
+        let mut harness = harness(ToggleKind::Switch, false);
+        let window = harness.app.window_id();
+        let track = harness.toggle.control_node().expect("track");
         let (_, right) = knob_endpoints(&harness);
         harness.app.app_mut().set_reduce_motion(true);
         click(&mut harness);
 
         assert!(harness.toggle.is_checked(harness.app.app()));
-        assert_eq!(
-            harness.toggle.mix(harness.app.app()),
-            1.0,
-            "reduce_motion 必须直接落终值"
-        );
         assert_eq!(
             screen_rect(&harness, harness.toggle.knob_node().expect("knob"))
                 .origin
@@ -1062,9 +1447,15 @@ mod tests {
             !harness.app.app().animations_running(window),
             "reduce_motion 不得注册活动动画槽"
         );
-        let _ = harness.app.drain().expect("settled frame");
+        let components = light_theme().components().toggle.enabled;
+        let record = harness.app.drain().expect("settled frame").clone();
+        let fill = quad_fill(&record, track).expect("轨道图元");
+        assert!(
+            !differs(fill, resolved(components.checked)),
+            "reduce_motion 必须立即落终值"
+        );
         harness.app.advance(std::time::Duration::from_millis(60));
-        let _ = harness.app.drain().expect("settled interaction frame");
+        let _ = harness.app.drain().expect("settled frame");
         let _ = harness.toggle.sync(harness.app.app_mut());
         let requests = harness.app.app().frame_requests();
         for _ in 0..3 {
@@ -1084,17 +1475,17 @@ mod tests {
             harness.app.app().animations_running(window),
             "关闭 reduce_motion 后必须重新注册动画"
         );
-        assert_eq!(
-            harness.toggle.mix(harness.app.app()),
-            1.0,
-            "动画起点仍是当前终值"
-        );
         harness.app.advance(std::time::Duration::from_millis(60));
-        let _ = harness.app.drain().expect("animation frame");
-        let mid = harness.toggle.mix(harness.app.app());
+        let record = harness.app.drain().expect("animation frame").clone();
+        let fill = quad_fill(&record, track).expect("轨道图元");
         assert!(
-            mid > 0.0 && mid < 1.0,
-            "关闭 reduce_motion 后必须逐帧推进：{mid}"
+            within(
+                fill,
+                resolved(components.checked),
+                resolved(components.unchecked)
+            ) && differs(fill, resolved(components.checked))
+                && differs(fill, resolved(components.unchecked)),
+            "关闭 reduce_motion 后必须由引擎帧推进到中间色：{fill:?}"
         );
     }
 
@@ -1311,20 +1702,60 @@ mod tests {
     }
 
     #[test]
-    fn clicking_fades_the_mark_in() {
+    fn clicking_fades_the_mark_in_and_out_through_the_engine() {
         for kind in [ToggleKind::Checkbox, ToggleKind::Radio] {
             let mut harness = harness(kind, false);
-            assert_eq!(
-                mark_alpha(&harness),
-                Some(0.0),
-                "{kind:?} 未选中时勾 / 内点透明"
-            );
+            let window = harness.app.window_id();
+            let (x0, y0, x1, y1) = mark_region(&harness);
+            let before = harness.app.read_pixels().expect("初始像素");
             click(&mut harness);
+            assert!(
+                harness.app.app().animations_running(window),
+                "{kind:?} 勾选变化必须由引擎动画持有"
+            );
+            harness.app.advance(Duration::from_millis(60));
+            let _ = harness.app.drain().expect("mid-fade frame");
+            assert!(
+                harness.app.app().animations_running(window),
+                "{kind:?} 中途采样时标记淡入仍在进行"
+            );
+            let mid = harness.app.read_pixels().expect("中间像素");
+            assert!(
+                region_diff(&before, &mid, x0, y0, x1, y1) > 0,
+                "{kind:?} 淡入必须出现可见的中间态"
+            );
             settle(&mut harness);
-            assert_eq!(
-                mark_alpha(&harness),
-                Some(1.0),
-                "{kind:?} 选中后勾 / 内点必须可见"
+            let after = harness.app.read_pixels().expect("终态像素");
+            assert!(
+                region_diff(&mid, &after, x0, y0, x1, y1) > 0,
+                "{kind:?} 淡入必须继续变化到终态"
+            );
+            assert!(
+                !harness.app.app().animations_running(window),
+                "{kind:?} 淡入必须由引擎帧推进收敛"
+            );
+
+            click(&mut harness);
+            assert!(
+                harness.app.app().animations_running(window),
+                "{kind:?} 取消勾选必须启动标记淡出"
+            );
+            harness.app.advance(Duration::from_millis(60));
+            let _ = harness.app.drain().expect("mid-fade-out frame");
+            let mid_out = harness.app.read_pixels().expect("淡出中间像素");
+            assert!(
+                region_diff(&after, &mid_out, x0, y0, x1, y1) > 0,
+                "{kind:?} 淡出必须出现可见的中间态"
+            );
+            settle(&mut harness);
+            let back = harness.app.read_pixels().expect("淡出终态像素");
+            assert!(
+                region_diff(&before, &back, x0, y0, x1, y1) == 0,
+                "{kind:?} 淡出终态必须回到未选中画面"
+            );
+            assert!(
+                !harness.app.app().animations_running(window),
+                "{kind:?} 淡出必须由引擎帧推进收敛"
             );
         }
     }

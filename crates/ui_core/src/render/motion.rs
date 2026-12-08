@@ -6,6 +6,29 @@ use crate::interaction::{MotionCurve, animation as anim};
 
 pub(crate) const MOTION_EPOCH_BASE: u32 = 1 << 31;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColorChannel {
+    Fill,
+    Border,
+    Foreground,
+}
+
+impl ColorChannel {
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Fill => 0,
+            Self::Border => 1,
+            Self::Foreground => 2,
+        }
+    }
+
+    pub(crate) const PALETTE_OFFSET: usize = 2;
+
+    pub(crate) const fn palette_offset(self) -> usize {
+        Self::PALETTE_OFFSET + self.index() * 2
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum MotionBinding {
     Alpha {
@@ -29,6 +52,11 @@ pub(crate) enum MotionBinding {
     Rotate {
         slot: u32,
     },
+    Color {
+        slot: u32,
+        generation: u32,
+        channel: ColorChannel,
+    },
     LayerTranslate {
         slot: u32,
     },
@@ -46,8 +74,18 @@ impl MotionBinding {
             | Self::Translate { .. }
             | Self::Scale { .. }
             | Self::Rotate { .. }
+            | Self::Color { .. }
             | Self::LayerTranslate { .. }
             | Self::LayerScale { .. } => None,
+        }
+    }
+
+    pub(crate) fn color_slot(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::Color {
+                slot, generation, ..
+            } => Some((*slot, *generation)),
+            _ => None,
         }
     }
 }
@@ -58,6 +96,7 @@ pub(crate) enum MotionValue {
     DevicePair { from: [f32; 2], to: [f32; 2] },
     ScalePair { from: [f32; 2], to: [f32; 2] },
     Rotation { from: f32, to: f32, pivot: [f32; 2] },
+    Color { channel: ColorChannel, to: [f32; 4] },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,7 +104,15 @@ pub(crate) enum MotionSample {
     Scalar(f32),
     DevicePair([f32; 2]),
     ScalePair([f32; 2]),
-    Rotation { angle: f32, pivot: [f32; 2] },
+    Rotation {
+        angle: f32,
+        pivot: [f32; 2],
+    },
+    Color {
+        channel: ColorChannel,
+        mul: f32,
+        add: [f32; 4],
+    },
 }
 
 pub(crate) fn scale_sample(from: f32, to: f32, progress: f32) -> f32 {
@@ -88,6 +135,19 @@ impl MotionValue {
                 angle: anim::curve_lerp(from, to, progress),
                 pivot,
             },
+            Self::Color { channel, to } => {
+                let progress = progress.clamp(0.0, 1.0);
+                MotionSample::Color {
+                    channel,
+                    mul: 1.0 - progress,
+                    add: [
+                        to[0] * progress,
+                        to[1] * progress,
+                        to[2] * progress,
+                        to[3] * progress,
+                    ],
+                }
+            }
         }
     }
 }
@@ -110,7 +170,7 @@ impl MotionTrack {
     }
 
     pub(crate) fn finished_at(&self, now: Instant) -> bool {
-        !self.curve.is_loop() && now.saturating_duration_since(self.start) >= self.curve.duration()
+        now.saturating_duration_since(self.start) >= self.curve.duration()
     }
 }
 
@@ -140,7 +200,8 @@ impl MotionTable {
                 MotionSample::Scalar(value) => Some(value),
                 MotionSample::DevicePair(_)
                 | MotionSample::ScalePair(_)
-                | MotionSample::Rotation { .. } => None,
+                | MotionSample::Rotation { .. }
+                | MotionSample::Color { .. } => None,
             }
         })
     }
@@ -196,27 +257,17 @@ impl MotionTable {
                 (MotionBinding::Rotate { slot }, MotionSample::Rotation { angle, pivot }) => {
                     evaluation.rotations.push((*slot, angle, pivot));
                 }
-                (MotionBinding::Alpha { .. }, MotionSample::DevicePair(_))
-                | (MotionBinding::Alpha { .. }, MotionSample::ScalePair(_))
-                | (MotionBinding::Alpha { .. }, MotionSample::Rotation { .. })
-                | (MotionBinding::LayerAlpha { .. }, MotionSample::DevicePair(_))
-                | (MotionBinding::LayerAlpha { .. }, MotionSample::ScalePair(_))
-                | (MotionBinding::LayerAlpha { .. }, MotionSample::Rotation { .. })
-                | (MotionBinding::Translate { .. }, MotionSample::Scalar(_))
-                | (MotionBinding::Translate { .. }, MotionSample::ScalePair(_))
-                | (MotionBinding::Translate { .. }, MotionSample::Rotation { .. })
-                | (MotionBinding::Scale { .. }, MotionSample::Scalar(_))
-                | (MotionBinding::Scale { .. }, MotionSample::DevicePair(_))
-                | (MotionBinding::Scale { .. }, MotionSample::Rotation { .. })
-                | (MotionBinding::Rotate { .. }, MotionSample::Scalar(_))
-                | (MotionBinding::Rotate { .. }, MotionSample::DevicePair(_))
-                | (MotionBinding::Rotate { .. }, MotionSample::ScalePair(_))
-                | (MotionBinding::LayerTranslate { .. }, MotionSample::Scalar(_))
-                | (MotionBinding::LayerTranslate { .. }, MotionSample::ScalePair(_))
-                | (MotionBinding::LayerTranslate { .. }, MotionSample::Rotation { .. })
-                | (MotionBinding::LayerScale { .. }, MotionSample::Scalar(_))
-                | (MotionBinding::LayerScale { .. }, MotionSample::DevicePair(_))
-                | (MotionBinding::LayerScale { .. }, MotionSample::Rotation { .. }) => {}
+                (
+                    MotionBinding::Color { slot, channel, .. },
+                    MotionSample::Color {
+                        channel: sampled,
+                        mul,
+                        add,
+                    },
+                ) if *channel == sampled => {
+                    evaluation.colors.push((*slot, *channel, mul, add));
+                }
+                _ => {}
             }
             evaluation.active |= active;
         }
@@ -230,6 +281,7 @@ pub(crate) struct MotionEvaluation {
     pub translates: SmallVec<[(u32, [f32; 2]); 8]>,
     pub scales: SmallVec<[(u32, [f32; 2]); 8]>,
     pub rotations: SmallVec<[(u32, f32, [f32; 2]); 8]>,
+    pub colors: SmallVec<[(u32, ColorChannel, f32, [f32; 4]); 8]>,
     pub alpha_factor: SmallVec<[(u32, f32); 8]>,
     pub local: SmallVec<[(u32, f32); 8]>,
     pub linear_up_factor: SmallVec<[(u32, f32); 8]>,
@@ -270,11 +322,24 @@ impl MotionEvaluation {
             .map(|(_, value)| *value)
     }
 
+    #[cfg(test)]
+    pub(crate) fn color_for(&self, slot: u32, channel: ColorChannel) -> Option<(f32, [f32; 4])> {
+        self.colors
+            .iter()
+            .find(|(index, candidate, _, _)| *index == slot && *candidate == channel)
+            .map(|(_, _, mul, add)| (*mul, *add))
+    }
+
+    pub(crate) fn color_slot_patched(&self, slot: u32) -> bool {
+        self.colors.iter().any(|(index, _, _, _)| *index == slot)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.values.is_empty()
             && self.translates.is_empty()
             && self.scales.is_empty()
             && self.rotations.is_empty()
+            && self.colors.is_empty()
     }
 }
 
@@ -282,7 +347,7 @@ impl MotionEvaluation {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{MotionBinding, MotionSample, MotionTable, MotionTrack, MotionValue};
+    use super::{ColorChannel, MotionBinding, MotionSample, MotionTable, MotionTrack, MotionValue};
     use crate::interaction::Easing;
 
     fn binding(effect: u32) -> MotionBinding {
@@ -341,6 +406,22 @@ mod tests {
         MotionTrack {
             binding: MotionBinding::Rotate { slot },
             value: MotionValue::Rotation { from, to, pivot },
+            start,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            },
+        }
+    }
+
+    fn color_track(channel: ColorChannel, slot: u32, to: [f32; 4], start: Instant) -> MotionTrack {
+        MotionTrack {
+            binding: MotionBinding::Color {
+                slot,
+                generation: 1,
+                channel,
+            },
+            value: MotionValue::Color { channel, to },
             start,
             curve: crate::interaction::MotionCurve::Tween {
                 duration: Duration::from_millis(100),
@@ -526,6 +607,131 @@ mod tests {
         assert!(table.is_empty());
         assert!(table.value_for(0, Instant::now()).is_none());
         assert!(table.evaluate(Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn a_color_track_samples_the_premultiplied_lerp_as_scalar_mul_and_add() {
+        let start = Instant::now();
+        let to = [1.0, 0.0, 0.0, 1.0];
+        let table = MotionTable::new(vec![color_track(ColorChannel::Fill, 3, to, start)]);
+        let quarter = table.evaluate(start + Duration::from_millis(25));
+        let (mul, add) = quarter.color_for(3, ColorChannel::Fill).expect("fill 槽位");
+        assert!((mul - 0.75).abs() < 1e-6, "mul = 1 - t：{mul}");
+        assert_eq!(add, [0.25, 0.0, 0.0, 0.25], "add = target * t（线性预乘）");
+        assert_eq!(quarter.translates.len(), 0, "颜色补丁不得改动平移槽位");
+        assert_eq!(quarter.scales.len(), 0, "颜色补丁不得改动缩放槽位");
+        assert_eq!(quarter.rotations.len(), 0, "颜色补丁不得改动旋转槽位");
+        assert_eq!(quarter.values.len(), 0, "颜色补丁不得写 α 报告值");
+        assert_eq!(
+            quarter.color_for(3, ColorChannel::Border),
+            None,
+            "fill 轨道不得写 border 通道"
+        );
+        assert!(!quarter.is_empty(), "只有颜色补丁的求值也是非空 motion");
+        assert_eq!(
+            table.evaluate(start).color_for(3, ColorChannel::Fill),
+            Some((1.0, [0.0, 0.0, 0.0, 0.0])),
+            "起点必须精确还原烘焙基色（mul=1、add=0）"
+        );
+        assert_eq!(
+            table
+                .evaluate(start + Duration::from_millis(100))
+                .color_for(3, ColorChannel::Fill),
+            Some((0.0, to)),
+            "终点必须精确等于目标色（预乘）"
+        );
+        assert!(
+            !table.evaluate(start + Duration::from_millis(100)).active,
+            "结束后轨道不再是活动轨道"
+        );
+    }
+
+    #[test]
+    fn independent_color_channels_share_a_slot_without_overwriting_each_other() {
+        let start = Instant::now();
+        let table = MotionTable::new(vec![
+            color_track(ColorChannel::Fill, 7, [1.0, 0.0, 0.0, 1.0], start),
+            color_track(ColorChannel::Border, 7, [0.0, 1.0, 0.0, 1.0], start),
+            color_track(ColorChannel::Foreground, 7, [0.0, 0.0, 1.0, 1.0], start),
+        ]);
+        let quarter = table.evaluate(start + Duration::from_millis(25));
+        assert!(quarter.color_slot_patched(7));
+        for channel in [
+            ColorChannel::Fill,
+            ColorChannel::Border,
+            ColorChannel::Foreground,
+        ] {
+            assert!(
+                quarter.color_for(7, channel).is_some(),
+                "{channel:?} 通道必须有独立补丁"
+            );
+        }
+        assert_eq!(
+            quarter.color_for(7, ColorChannel::Fill),
+            Some((0.75, [0.25, 0.0, 0.0, 0.25]))
+        );
+        assert_eq!(
+            quarter.color_for(7, ColorChannel::Border),
+            Some((0.75, [0.0, 0.25, 0.0, 0.25]))
+        );
+        assert_eq!(
+            quarter.color_for(7, ColorChannel::Foreground),
+            Some((0.75, [0.0, 0.0, 0.25, 0.25]))
+        );
+    }
+
+    #[test]
+    fn a_color_track_clamps_spring_overshoot_like_the_ui_color_lerp() {
+        let start = Instant::now();
+        let spring = crate::interaction::Spring::new(220.0, 10.0, 1.0).expect("合法 spring");
+        let curve = crate::interaction::AnimationSpec::spring(spring).curve();
+        let settle = spring.settle_duration();
+        let to = [0.2, 0.4, 0.6, 1.0];
+        let table = MotionTable::new(vec![MotionTrack {
+            binding: MotionBinding::Color {
+                slot: 2,
+                generation: 1,
+                channel: ColorChannel::Border,
+            },
+            value: MotionValue::Color {
+                channel: ColorChannel::Border,
+                to,
+            },
+            start,
+            curve,
+        }]);
+        let mut peak_progress = 0.0f32;
+        let mut elapsed = 0u64;
+        while elapsed <= settle.as_micros() as u64 {
+            let now = start + Duration::from_micros(elapsed);
+            let (mul, add) = table
+                .evaluate(now)
+                .color_for(2, ColorChannel::Border)
+                .expect("border 槽位");
+            assert!(
+                (0.0..=1.0).contains(&mul),
+                "颜色插值进度必须夹在 0..=1：t={elapsed}µs mul={mul}"
+            );
+            for (channel, maximum) in add.iter().zip(to) {
+                assert!(
+                    (0.0..=maximum).contains(channel),
+                    "过冲不得让预乘颜色走出端点：t={elapsed}µs {add:?}"
+                );
+            }
+            peak_progress = peak_progress.max(curve.sample(now - start));
+            elapsed += 250;
+        }
+        assert!(
+            peak_progress > 1.0,
+            "前置条件：欠阻尼 spring 必须越过目标（progress 峰值 {peak_progress}）"
+        );
+        assert_eq!(
+            table
+                .evaluate(start + settle)
+                .color_for(2, ColorChannel::Border),
+            Some((0.0, to)),
+            "settle 必须精确落在终值颜色"
+        );
     }
 
     #[test]

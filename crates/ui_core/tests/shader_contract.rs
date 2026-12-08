@@ -230,9 +230,9 @@ fn reflection_layout_matches_contract() {
         let sizes = struct_sizes(&json);
         let expected: &[(&str, f64)] = match module {
             "quad" => &[
-                ("GpuPrimitive", 128.0),
+                ("GpuPrimitive", 144.0),
                 ("ClipEntry", 48.0),
-                ("GpuGlyphRun", 40.0),
+                ("GpuGlyphRun", 48.0),
                 ("GpuGlyphQuad", 20.0),
                 ("RootUniform", 112.0),
                 ("FrameUniform", 32.0),

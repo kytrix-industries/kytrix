@@ -161,8 +161,7 @@ pub fn frame_dump(app: &TestApp) -> FrameDump {
         return dump;
     };
     let sample_at = app.app().frame_sample_time();
-    let expanded =
-        crate::render::compose::expand_at(&scene, sample_at, sample_at).expect("frame_dump expand");
+    let expanded = crate::render::compose::expand_at(&scene, sample_at).expect("frame_dump expand");
     let payload = &expanded.payload;
     let Some(palette) = payload.palette() else {
         return dump;
@@ -1024,7 +1023,7 @@ mod behavior_gates {
     use std::{cell::Cell, rc::Rc, time::Duration};
 
     use crate::{
-        interaction::{AnimatedValue, AnimationSpec, AnimationTarget, Easing},
+        interaction::{AnimationSpec, AnimationTarget, Easing},
         math::{LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId},
         paint::{color::Color, style::PaintSpec, style_builder::StyleBuilder},
@@ -1069,7 +1068,6 @@ mod behavior_gates {
     fn animation_advances_without_frame_hook_triggers_or_per_frame_sync() {
         let mut app = TestApp::new();
         let window = app.window_id();
-        let transient = app.app_mut().transient(0.0_f32);
         let hooks = Rc::new(Cell::new(0u32));
         let observed = Rc::clone(&hooks);
         app.app_mut().on_frame(move |_| {
@@ -1077,22 +1075,15 @@ mod behavior_gates {
         });
         pump_round(&mut app);
         let hooks_before = hooks.get();
-        app.app_mut()
-            .animate_values(
-                window,
-                AnimatedValue::Scalar {
-                    target: transient,
-                    to: 1.0,
-                },
-                &[],
-                AnimationSpec::tween(TWEEN, Easing::Linear),
-            )
+        let (_id, handle) = app
+            .app_mut()
+            .animate_progress(window, &[], AnimationSpec::tween(TWEEN, Easing::Linear))
             .expect("animate");
         let mut seen_intermediate = false;
         for _ in 0..3 {
             app.advance(TICK);
             pump_round(&mut app);
-            let value = *app.app().read_transient(&transient);
+            let value = handle.value();
             seen_intermediate |= value > 0.0 && value < 1.0;
         }
         assert!(
@@ -1107,7 +1098,7 @@ mod behavior_gates {
         app.advance(TWEEN);
         pump_round(&mut app);
         assert!(
-            (*app.app().read_transient(&transient) - 1.0).abs() < 1e-6,
+            (handle.value() - 1.0).abs() < 1e-6,
             "只靠引擎推帧必须收敛到终值"
         );
         assert!(!app.app().animations_running(window));
@@ -1117,17 +1108,9 @@ mod behavior_gates {
     fn a_settled_animation_leaves_no_frame_requests_or_dirty_paint() {
         let mut app = TestApp::new();
         let window = app.window_id();
-        let transient = app.app_mut().transient(0.0_f32);
-        app.app_mut()
-            .animate_values(
-                window,
-                AnimatedValue::Scalar {
-                    target: transient,
-                    to: 1.0,
-                },
-                &[],
-                AnimationSpec::tween(TWEEN, Easing::Linear),
-            )
+        let _id = app
+            .app_mut()
+            .animate_progress(window, &[], AnimationSpec::tween(TWEEN, Easing::Linear))
             .expect("animate");
         app.advance(TWEEN * 2);
         pump_round(&mut app);
@@ -1187,7 +1170,6 @@ mod behavior_gates {
     fn the_headless_drain_path_bypasses_begin_frame_tokens_by_design() {
         let mut app = TestApp::new();
         let window = app.window_id();
-        let transient = app.app_mut().transient(0.0_f32);
         let clock = app
             .app()
             .window(window)
@@ -1195,16 +1177,9 @@ mod behavior_gates {
             .frame_clock()
             .counters();
         assert_eq!(clock.produced, 0, "headless 起始不得有 BeginFrame token");
-        app.app_mut()
-            .animate_values(
-                window,
-                AnimatedValue::Scalar {
-                    target: transient,
-                    to: 1.0,
-                },
-                &[],
-                AnimationSpec::tween(TWEEN, Easing::Linear),
-            )
+        let _id = app
+            .app_mut()
+            .animate_progress(window, &[], AnimationSpec::tween(TWEEN, Easing::Linear))
             .expect("animate");
         for _ in 0..8 {
             app.advance(TICK);

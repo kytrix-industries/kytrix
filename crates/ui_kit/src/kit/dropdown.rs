@@ -1,4 +1,4 @@
-use std::{cell::RefCell, fmt, rc::Rc};
+use std::{cell::RefCell, fmt, rc::Rc, time::Duration};
 
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
@@ -6,10 +6,10 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::{Action, KeyBinding, KeyCode, Modifiers},
-    interaction::ActionCtx,
+    interaction::{ActionCtx, AnimationSpec, Easing},
     math::{LogicalPx, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
-    paint::{style::StylePatch, style_builder::StyleBuilder},
+    paint::{color::Color, style::StylePatch, style_builder::StyleBuilder},
     popup::{
         Alignment, Anchor, DismissReason, FocusPolicy, HasPopup, PlacementSpec, PopupClose,
         PopupError, PopupTier, RestoreFocus, Side,
@@ -29,7 +29,9 @@ use crate::{
         popup_panel::{AnchorChange, AnchorWatch},
         size::{UnifiedSizable, UnifiedSize},
     },
-    theme::{components::InteractiveVariant, handle::ThemeHandle, role::Role},
+    theme::{
+        appearance::Appearance, components::InteractiveVariant, handle::ThemeHandle, role::Role,
+    },
 };
 
 const DROPDOWN_ROLES: PanelRoles = PanelRoles {
@@ -155,6 +157,13 @@ struct DropdownState {
     trigger_width: LogicalPx,
     trigger_icon: Option<NodeId>,
     icon_shown: Option<IconKind>,
+    text: Option<NodeId>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct TriggerTextVisual {
+    color: Color,
+    appearance: Appearance,
 }
 
 struct DropdownActions {
@@ -178,6 +187,7 @@ struct DropdownInner {
     actions: DropdownActions,
     watch: RefCell<AnchorWatch>,
     state: RefCell<DropdownState>,
+    text_visual: RefCell<Option<TriggerTextVisual>>,
 }
 
 impl Dropdown {
@@ -245,6 +255,7 @@ impl Dropdown {
             on_select: RefCell::new(None),
             watch: RefCell::new(AnchorWatch::default()),
             state: RefCell::new(DropdownState::default()),
+            text_visual: RefCell::new(None),
         });
         let dropdown = Self { inner };
         dropdown.install_handlers();
@@ -343,9 +354,7 @@ impl Dropdown {
         let theme = self.inner.theme.clone();
         let placeholder = self.inner.options.placeholder.clone();
         let trigger = self.inner.trigger.clone();
-        let trigger_text = trigger.clone();
-        let trigger_text_move = trigger_text.clone();
-        let trigger_caret = trigger.clone();
+        let trigger_text_move = trigger.clone();
         let current_icon = self.selected_icon(app);
         self.inner
             .icons
@@ -359,6 +368,8 @@ impl Dropdown {
             .ok_or(EngineError::UnknownWindow { window })?;
         let icon_slot = Rc::new(std::cell::Cell::new(None));
         let icon_slot_inner = icon_slot.clone();
+        let text_slot = Rc::new(std::cell::Cell::new(None));
+        let text_slot_inner = text_slot.clone();
         let theme_icon = theme.clone();
         let node = trigger.build(app, window, parent, move |app, window, parent| {
             let side = if current_icon.is_some() {
@@ -416,9 +427,9 @@ impl Dropdown {
                     .tree_mut(),
                 parent,
             )?;
-            trigger_text.watch(text);
+            text_slot_inner.set(Some(text));
             let theme_caret = theme.clone();
-            let caret = mount_dynamic_icon(
+            mount_dynamic_icon(
                 app,
                 window,
                 parent,
@@ -429,13 +440,13 @@ impl Dropdown {
                     ..StylePatch::default()
                 },
             )?;
-            trigger_caret.watch(caret);
             Ok(())
         })?;
         {
             let mut state = self.inner.state.borrow_mut();
             state.trigger = Some(node);
             state.trigger_icon = icon_slot.get();
+            state.text = text_slot.get();
             state.icon_shown = current_icon;
         }
         let this = self.clone();
@@ -562,9 +573,11 @@ impl Dropdown {
     }
 
     pub fn sync(&self, app: &mut App) -> Result<bool, EngineError> {
-        let mut changed = self.inner.trigger.sync(app)?;
+        let trigger_changed = self.inner.trigger.sync(app)?;
+        let mut changed = trigger_changed;
         changed |= self.sync_trigger_a11y(app);
         changed |= self.sync_trigger_icon(app)?;
+        changed |= self.sync_trigger_text(app, trigger_changed)?;
         if self.is_open(app) {
             let lost = self
                 .inner
@@ -585,6 +598,43 @@ impl Dropdown {
         }
         changed |= self.inner.panel.sync(app)?;
         Ok(changed)
+    }
+
+    fn sync_trigger_text(&self, app: &mut App, trigger_changed: bool) -> Result<bool, EngineError> {
+        let Some(text) = self.inner.state.borrow().text else {
+            return Ok(false);
+        };
+        let appearance = self.inner.theme.current(app);
+        let target = if app.read_with(&self.inner.selected, |selected| selected.is_some()) {
+            self.inner.trigger.foreground(app)
+        } else {
+            self.inner.theme.theme_for(appearance).role(Role::FgMuted)
+        };
+        let mut visual = self.inner.text_visual.borrow_mut();
+        let appearance_changed = visual.is_some_and(|visual| visual.appearance != appearance);
+        let unchanged = !appearance_changed && visual.is_some_and(|visual| visual.color == target);
+        *visual = Some(TriggerTextVisual {
+            color: target,
+            appearance,
+        });
+        drop(visual);
+        if unchanged {
+            return Ok(false);
+        }
+        let spec = if trigger_changed && !appearance_changed {
+            AnimationSpec::Tween {
+                duration: self.inner.theme.tokens().animation_tick,
+                easing: Easing::EaseOutCubic,
+            }
+        } else {
+            AnimationSpec::Tween {
+                duration: Duration::ZERO,
+                easing: Easing::EaseOutCubic,
+            }
+        };
+        self.inner
+            .trigger
+            .animate_foreground(app, text, target, spec)
     }
 
     pub fn release(&self, app: &mut App) -> usize {
@@ -2361,6 +2411,75 @@ mod tests {
         assert!(
             harness.app.app().popup_rect(id).is_none(),
             "关闭动画结束后节点卸载"
+        );
+    }
+
+    #[test]
+    fn the_trigger_text_foreground_follows_programmatic_state_through_the_engine() {
+        let mut harness = Harness::new();
+        let dropdown = harness.dropdown(DropdownOptions::default());
+        harness.mount(&dropdown, [DropdownItem::new("a", "Alpha")]);
+        dropdown.set_selected(harness.app.app_mut(), Some("a"));
+        let _ = dropdown.sync(harness.app.app_mut()).expect("sync");
+        let window = harness.window;
+        let trigger = dropdown.trigger_node().expect("触发器");
+        let text = {
+            let tree = harness.app.app().window(window).expect("窗口").tree();
+            tree.children_ids(trigger)
+                .find(|child| {
+                    matches!(
+                        tree.get(*child).map(|node| node.kind()),
+                        Ok(NodeKind::Text(_))
+                    )
+                })
+                .expect("文字节点")
+        };
+        assert!(!harness.app.app().animations_running(window));
+        assert!(dropdown.set_disabled(harness.app.app_mut(), true));
+        assert!(
+            dropdown.sync(harness.app.app_mut()).expect("sync"),
+            "程序化禁用必须启动触发器文字前景动画"
+        );
+        assert!(
+            harness.app.app().animations_running(window),
+            "文字前景动画必须由引擎持有"
+        );
+        for _ in 0..40 {
+            harness.app.advance(Duration::from_millis(16));
+            let running = harness.app.app().animations_running(window);
+            let _ = harness.app.drain().expect("animation frame");
+            if running && !harness.app.app().animations_running(window) {
+                break;
+            }
+        }
+        assert!(
+            !harness.app.app().animations_running(window),
+            "引擎帧推进必须自行收敛"
+        );
+        let theme = crate::theme::resolved::Theme::of(Appearance::Light);
+        let disabled_foreground = theme.components().interactive.ghost.disabled.foreground;
+        let patch = harness
+            .app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .tree()
+            .get(text)
+            .expect("文字节点")
+            .style_patch()
+            .clone();
+        let actual = patch.foreground.map(|color| {
+            ui_core::paint::color::ColorResolver
+                .resolve(color)
+                .components
+        });
+        let expected = ui_core::paint::color::ColorResolver
+            .resolve(disabled_foreground)
+            .components;
+        assert_eq!(
+            actual,
+            Some(expected),
+            "禁用后触发器文字必须落到 disabled 前景配方"
         );
     }
 

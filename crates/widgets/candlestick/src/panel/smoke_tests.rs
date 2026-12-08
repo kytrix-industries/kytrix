@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use i18n::language::codes::LanguageCode;
 use smol_str::{SmolStr, format_smolstr};
@@ -54,6 +54,16 @@ fn harness() -> (
     (harness, panel, parent, requests, baseline)
 }
 
+fn settle_engine_animations(harness: &mut WidgetTestApp) {
+    let window = harness.window();
+    let mut frames = 0;
+    while harness.app().animations_running(window) {
+        harness.advance(Duration::from_millis(16));
+        frames += 1;
+        assert!(frames < 64, "the engine's animations have to settle");
+    }
+}
+
 fn click(harness: &mut WidgetTestApp, node: NodeId, action: Action) -> bool {
     let window = harness.with_cx(|cx| cx.window());
     harness
@@ -103,6 +113,7 @@ fn the_panel_builds_syncs_and_releases_cleanly() {
         "a steady sync does no work"
     );
     harness.drain();
+    settle_engine_animations(&mut harness);
     let requests = harness.frame_requests();
     harness.drain();
     assert_eq!(

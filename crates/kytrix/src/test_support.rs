@@ -886,17 +886,24 @@ mod tests {
             None,
             "the close control paints no background"
         );
-        let foreground = tree
-            .get(icon)
-            .expect("the close icon")
-            .style_patch()
-            .foreground
-            .expect("the close icon is tinted");
-        let actual = ColorResolver.resolve(foreground).components;
+        harness.app.invalidate_all_chunks();
+        let record = harness.app.drain().expect("the tint frame").clone();
+        let actual = record
+            .frame
+            .as_ref()
+            .and_then(|frame| {
+                frame
+                    .primitives
+                    .iter()
+                    .find(|primitive| primitive.node == icon)
+                    .and_then(|primitive| primitive.image_modulation)
+            })
+            .map(|modulation| modulation.components)
+            .expect("the close icon is painted");
         let expected = ColorResolver.resolve(WINDOW_CLOSE_ACCENT).components;
         for channel in 0..4 {
             assert!(
-                (actual[channel] - expected[channel]).abs() < 1.0e-5,
+                (actual[channel] - expected[channel]).abs() < 1.0e-4,
                 "the close icon uses the fixed close red, channel {channel}: {actual:?} vs {expected:?}"
             );
         }

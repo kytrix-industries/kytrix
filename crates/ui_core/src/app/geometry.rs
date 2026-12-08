@@ -191,7 +191,7 @@ mod tests {
     ) -> Option<crate::math::DeviceRect> {
         let scene = app.app().window(window)?.pending_scene()?.clone();
         let now = std::time::Instant::now();
-        let expanded = crate::render::compose::expand_at(&scene, now, now).ok()?;
+        let expanded = crate::render::compose::expand_at(&scene, now).ok()?;
         expanded.payload.ops().iter().find_map(|op| match op {
             FrameOp::Geometry { bounds, .. } => Some(*bounds),
             FrameOp::Instances { .. } | FrameOp::GlyphRun { .. } => None,
@@ -213,7 +213,7 @@ mod tests {
             .cloned()
             .expect("提交 Scene");
         let now = std::time::Instant::now();
-        crate::render::compose::expand_at(&scene, now, now).expect("expand 帧")
+        crate::render::compose::expand_at(&scene, now).expect("expand 帧")
     }
 
     #[test]

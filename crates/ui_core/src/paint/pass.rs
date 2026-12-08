@@ -138,6 +138,7 @@ impl PaintPass<'_> {
             released_chunks: SmallVec::new(),
             removed_chunks: SmallVec::new(),
             chunk_scratch: Vec::new(),
+            chunk_color_roles: Vec::new(),
             baked_scratch: SmallVec::new(),
             rebuild_scratch: SmallVec::new(),
             group_stack: Vec::new(),
@@ -314,6 +315,7 @@ struct PaintContext<'a> {
     released_chunks: SmallVec<[ChunkId; 8]>,
     removed_chunks: SmallVec<[ChunkId; 8]>,
     chunk_scratch: Vec<Primitive>,
+    chunk_color_roles: Vec<u8>,
     baked_scratch: SmallVec<[crate::node::tree::BakedGeometryChunk; 2]>,
     rebuild_scratch: SmallVec<[bool; 8]>,
     group_stack: Vec<GroupFrame>,
@@ -1224,6 +1226,11 @@ fn paint_node_emit(
                         clip.covering,
                     );
                     sync_chunk_scale(context, node, head, total, clip.covering);
+                    let chunks: SmallVec<[crate::paint::scene::ChunkId; 4]> =
+                        context.tree.chunks.chain(head).collect();
+                    for chunk in chunks {
+                        sync_chunk_color_patch(context, node, chunk);
+                    }
                 }
             }
             if visual.is_some_and(|v| v.layer_scale.is_some()) {
@@ -1687,6 +1694,15 @@ fn set_chunk_effect(context: &mut PaintContext<'_>, id: ChunkId, effect: u32) {
     context.tree.chunks.set_chunk_effect(id, effect);
 }
 
+fn sync_chunk_color_patch(
+    context: &mut PaintContext<'_>,
+    node: NodeId,
+    chunk: crate::paint::scene::ChunkId,
+) {
+    let slot = context.tree.color_patch_slot(node);
+    context.tree.chunks.set_chunk_color_slot(chunk, slot);
+}
+
 fn sync_chunk_translate(
     context: &mut PaintContext<'_>,
     node: NodeId,
@@ -1719,6 +1735,14 @@ fn sync_chunk_translate(
         return;
     }
     context.tree.chains_mut().set_translate_at(index, translate);
+    context.tree.chunks.set_chunk_damage_shift(
+        head,
+        LogicalPoint::new(origin.x - total.x, origin.y - total.y),
+    );
+    context
+        .tree
+        .chunks
+        .set_chunk_painted_shift(head, negate(total));
     let shift = LogicalPoint::new(origin.x - stored_origin.x, origin.y - stored_origin.y);
     if let Some(extent) = context.tree.painted_extent(node) {
         let bounds = extent.layout_bounds();
@@ -2425,9 +2449,14 @@ fn rebuild_chunk(
         )
     };
 
-    let foreground = needs_foreground
-        .then(|| context.tree.effective_foreground(node))
-        .flatten();
+    let animated_foreground = context.tree.animated_foreground_at(node.index() as usize);
+    let foreground = animated_foreground.or_else(|| {
+        needs_foreground
+            .then(|| context.tree.effective_foreground(node))
+            .flatten()
+    });
+    let animated_border = context.tree.animated_border_at(node.index() as usize);
+    let color_slot = context.tree.color_patch_slot(node);
 
     let animated_scale = if composite_transform {
         Vec2::ONE
@@ -2459,12 +2488,15 @@ fn rebuild_chunk(
     };
 
     context.chunk_scratch.clear();
+    context.chunk_color_roles.clear();
     let mut emitter = PrimitiveEmitter {
         node,
         bounds,
         content_offset,
         patch,
         foreground,
+        animated_border,
+        animated_foreground,
         spec,
         scale: context.scale,
         clip: clip.covering,
@@ -2480,6 +2512,7 @@ fn rebuild_chunk(
         layout_extent_shift,
         popup_scale: chunk_scale,
         scroll: slot_offset,
+        color_patched: color_slot != crate::paint::scene::CHUNK_COLOR_SLOT_NONE,
     };
     emitter.emit(context);
     let painted_extent = emitter.painted_extent();
@@ -2575,6 +2608,22 @@ fn rebuild_chunk(
                     .chunks
                     .update_payload(existing, payload, slot, bounds, painted);
             }
+            context
+                .tree
+                .chunks
+                .set_chunk_color_slot(existing, color_slot);
+            context
+                .tree
+                .chunks
+                .set_chunk_color_roles(existing, Arc::from(context.chunk_color_roles.as_slice()));
+            context
+                .tree
+                .chunks
+                .set_chunk_damage_shift(existing, damage_shift);
+            context
+                .tree
+                .chunks
+                .set_chunk_painted_shift(existing, negate(total));
             if context.mode.is_full() {
                 context.order.push(existing);
             }
@@ -2612,6 +2661,13 @@ fn rebuild_chunk(
     if let Some(id) = chunk
         && context.tree.chunks.get(id).is_some()
     {
+        let rotation = context.tree.animated_rotation_at(node.index() as usize);
+        let rotation_center = LogicalPoint::new(
+            painted.origin.x + painted.size.width * 0.5 - emit_bake.x,
+            painted.origin.y + painted.size.height * 0.5 - emit_bake.y,
+        );
+        let rotation_pivot =
+            chunk_scale.map_or(rotation_center, |scale| scale.point(rotation_center));
         if external {
             let animated = if composite_transform {
                 LogicalPoint::ZERO
@@ -2640,14 +2696,41 @@ fn rebuild_chunk(
                 .tree
                 .chains_mut()
                 .set_scale_at(index, animated_scale);
-        } else {
-            let index = context.tree.chunks.chunk_translate(id);
-            if index != crate::paint::scene::CHUNK_TRANSLATE_NONE {
-                context.tree.chains_mut().release_translate_at(index);
+            if rotation == 0.0 {
+                context.tree.chains_mut().clear_rotation_at(index);
+            } else {
                 context
                     .tree
-                    .chunks
-                    .set_chunk_translate(id, crate::paint::scene::CHUNK_TRANSLATE_NONE);
+                    .chains_mut()
+                    .set_rotation_at(index, rotation, rotation_pivot);
+            }
+        } else {
+            let index = context.tree.chunks.chunk_translate(id);
+            if rotation == 0.0 || painted.is_empty() {
+                if index != crate::paint::scene::CHUNK_TRANSLATE_NONE {
+                    context.tree.chains_mut().release_translate_at(index);
+                    context
+                        .tree
+                        .chunks
+                        .set_chunk_translate(id, crate::paint::scene::CHUNK_TRANSLATE_NONE);
+                }
+            } else {
+                let index = match index {
+                    crate::paint::scene::CHUNK_TRANSLATE_NONE => context
+                        .tree
+                        .chains_mut()
+                        .alloc_translate(LogicalPoint::ZERO)
+                        .index(),
+                    index => index,
+                };
+                {
+                    let chains = context.tree.chains_mut();
+                    chains.set_translate_base_at(index, LogicalPoint::ZERO);
+                    chains.set_translate_at(index, LogicalPoint::ZERO);
+                    chains.set_scale_at(index, Vec2::ONE);
+                    chains.set_rotation_at(index, rotation, rotation_pivot);
+                }
+                context.tree.chunks.set_chunk_translate(id, index);
             }
         }
         let flags = if has_glyphs {
@@ -2655,6 +2738,16 @@ fn rebuild_chunk(
         } else {
             0
         };
+        context.tree.chunks.set_chunk_color_slot(id, color_slot);
+        context
+            .tree
+            .chunks
+            .set_chunk_color_roles(id, Arc::from(context.chunk_color_roles.as_slice()));
+        context.tree.chunks.set_chunk_damage_shift(id, damage_shift);
+        context
+            .tree
+            .chunks
+            .set_chunk_painted_shift(id, negate(total));
         context.tree.chunks.set_flags(id, flags);
         context.tree.chunks.set_chain(id, chain);
         context.tree.chunks.set_bake(id, emit_bake);
@@ -2861,7 +2954,9 @@ fn paint_geometry_node(
         node_damage.union(painted.content)
     };
     let visible = patch.visible.unwrap_or(true);
-    let foreground = context.tree.effective_foreground(node);
+    let animated_foreground = context.tree.animated_foreground_at(node.index() as usize);
+    let foreground = animated_foreground.or_else(|| context.tree.effective_foreground(node));
+    let animated_border = context.tree.animated_border_at(node.index() as usize);
     let old_chunks = context.tree.chunk_count(node);
     let previous_extent = context.tree.painted_extent(node);
     context.baked_scratch.clear();
@@ -2932,12 +3027,15 @@ fn paint_geometry_node(
         }
         let previous = context.baked_scratch.get(chunk).copied();
         context.chunk_scratch.clear();
+        context.chunk_color_roles.clear();
         let mut emitter = PrimitiveEmitter {
             node,
             bounds,
             content_offset,
             patch: patch.clone(),
             foreground,
+            animated_border,
+            animated_foreground,
             spec: spec.clone(),
             scale: context.scale,
             clip: clip.covering,
@@ -2957,6 +3055,7 @@ fn paint_geometry_node(
             layout_extent_shift: total,
             popup_scale,
             scroll: slot_offset,
+            color_patched: false,
         };
         if chunk == 0 {
             emitter.emit_decorations(context, alpha);
@@ -3171,6 +3270,8 @@ struct PrimitiveEmitter {
     content_offset: LogicalPoint,
     patch: StylePatch,
     foreground: Option<Color>,
+    animated_border: Option<Color>,
+    animated_foreground: Option<Color>,
     spec: Option<PaintSpec>,
     scale: DevicePixelRatio,
     clip: Option<DeviceRect>,
@@ -3186,6 +3287,7 @@ struct PrimitiveEmitter {
     layout_extent_shift: LogicalPoint,
     popup_scale: Option<PopupScale>,
     scroll: LogicalPoint,
+    color_patched: bool,
 }
 
 struct EditDecorations {
@@ -3423,12 +3525,17 @@ fn geometry_drawn_bounds(
 
 impl PrimitiveEmitter {
     fn push(&mut self, context: &mut PaintContext<'_>, primitive: Primitive) {
+        self.push_role(context, primitive, 0);
+    }
+
+    fn push_role(&mut self, context: &mut PaintContext<'_>, primitive: Primitive, role: u8) {
         let primitive = match self.popup_scale {
             Some(scale) => scale.primitive(primitive),
             None => primitive,
         };
         note_group_op(context, self.offset, self.scroll, &primitive);
         context.chunk_scratch.push(primitive);
+        context.chunk_color_roles.push(role);
         self.emitted += 1;
     }
 
@@ -3530,7 +3637,10 @@ impl PrimitiveEmitter {
             .filter(|border| border.width > LogicalPx::ZERO && !border.color.is_transparent())
             .map(|border| crate::paint::primitive::Border {
                 width: border.width,
-                color: border.color.with_opacity(opacity),
+                color: self
+                    .animated_border
+                    .unwrap_or(border.color)
+                    .with_opacity(opacity),
             });
         let gradient = spec
             .gradient
@@ -3553,7 +3663,7 @@ impl PrimitiveEmitter {
                 );
                 self.push_damage(context, self.bounds, physical_px(1.0));
                 if let Some(border) = border {
-                    self.push(
+                    self.push_role(
                         context,
                         Primitive::Quad(Quad {
                             bounds: self.bounds,
@@ -3563,19 +3673,27 @@ impl PrimitiveEmitter {
                                 border: Some(border),
                             },
                         }),
+                        crate::paint::instance::COLOR_ROLE_BORDER,
                     );
                 }
             }
             None => {
                 let fill = background.unwrap_or(Color::TRANSPARENT);
-                if !fill.is_transparent() || border.is_some() {
-                    self.push(
+                if !fill.is_transparent() || border.is_some() || self.color_patched {
+                    let role = crate::paint::instance::COLOR_ROLE_FILL
+                        | if border.is_some() {
+                            crate::paint::instance::COLOR_ROLE_BORDER
+                        } else {
+                            0
+                        };
+                    self.push_role(
                         context,
                         Primitive::Quad(Quad {
                             bounds: self.bounds,
                             corner_radius: radii,
                             paint: QuadPaint::Solid { fill, border },
                         }),
+                        role,
                     );
                     self.push_damage(context, self.bounds, physical_px(1.0));
                 }
@@ -3931,16 +4049,24 @@ impl PrimitiveEmitter {
             glyph_bounds =
                 glyph_bounds.union(LogicalRect::from_origin_size(glyph.position, glyph.size));
         }
-        let color = header
-            .color
-            .or(style.explicit_color)
+        let explicit = header.color.or(style.explicit_color);
+        let color = explicit
             .or(self.foreground)
             .unwrap_or(Color::BLACK)
             .with_opacity(opacity);
-        if color.is_transparent() {
+        if color.is_transparent() && !self.color_patched {
             return;
         }
-        self.push(context, Primitive::GlyphRun(GlyphRun { color, glyphs }));
+        let role = if explicit.is_none() {
+            crate::paint::instance::COLOR_ROLE_FOREGROUND
+        } else {
+            0
+        };
+        self.push_role(
+            context,
+            Primitive::GlyphRun(GlyphRun { color, glyphs }),
+            role,
+        );
         self.push_damage(context, glyph_bounds, physical_px(0.0));
     }
 
@@ -4094,24 +4220,36 @@ impl PrimitiveEmitter {
             ImageFit::Contain | ImageFit::Fill => tile,
         };
         let modulation = match content.tint() {
-            crate::node::image::ImageTint::Fixed => {
-                self.patch.foreground.unwrap_or(content.modulation())
-            }
+            crate::node::image::ImageTint::Fixed => self
+                .patch
+                .foreground
+                .or(self.animated_foreground)
+                .unwrap_or(content.modulation()),
             crate::node::image::ImageTint::FollowForeground => {
                 self.foreground.unwrap_or(content.modulation())
             }
         }
         .with_opacity(opacity);
-        if modulation.is_transparent() || rect.size.is_empty() {
+        if (modulation.is_transparent() && !self.color_patched) || rect.size.is_empty() {
             return;
         }
-        self.push(
+        let role = match content.tint() {
+            crate::node::image::ImageTint::Fixed if self.patch.foreground.is_none() => {
+                crate::paint::instance::COLOR_ROLE_FOREGROUND
+            }
+            crate::node::image::ImageTint::Fixed => 0,
+            crate::node::image::ImageTint::FollowForeground => {
+                crate::paint::instance::COLOR_ROLE_FOREGROUND
+            }
+        };
+        self.push_role(
             context,
             Primitive::Image(Image {
                 bounds: rect,
                 tile,
                 modulation,
             }),
+            role,
         );
         self.push_damage(context, rect, physical_px(0.0));
     }
@@ -9149,10 +9287,7 @@ mod tests {
 
     #[cfg(feature = "test-support")]
     mod group_fade {
-        use std::time::Duration;
-
         use crate::{
-            interaction::{AnimatedValue, AnimationSpec, Easing},
             math::{DeviceRect, LogicalPoint, px},
             node::{builder::NodeBuilder, dependency::ReadCtx},
             paint::{
@@ -9220,6 +9355,18 @@ mod tests {
             Some(recorded * palette)
         }
 
+        fn bind_fade(
+            app: &mut TestApp,
+            window: crate::window::WindowId,
+            group: crate::node::id::NodeId,
+            fade: crate::node::signal::Transient<f32>,
+            value: f32,
+        ) {
+            app.app_mut().write_transient(&fade, value);
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            tree.mark_bind(group);
+        }
+
         #[test]
         fn a_group_fade_dims_the_whole_subtree_while_the_sibling_stays_opaque() {
             let mut app = TestApp::new();
@@ -9259,21 +9406,7 @@ mod tests {
             assert_eq!(alpha_of(&app, &first, child), Some(1.0));
             assert_eq!(alpha_of(&app, &first, sibling), Some(1.0));
 
-            app.app_mut()
-                .animate_values(
-                    window,
-                    AnimatedValue::Scalar {
-                        target: fade,
-                        to: 0.0,
-                    },
-                    &[group],
-                    AnimationSpec::Tween {
-                        duration: Duration::from_millis(100),
-                        easing: Easing::Linear,
-                    },
-                )
-                .expect("动画注册");
-            app.advance(Duration::from_millis(50));
+            bind_fade(&mut app, window, group, fade, 0.5);
             let middle = app.drain().expect("淡出中帧").clone();
             let group_alpha = alpha_of(&app, &middle, group).expect("组 quad 仍在");
             let child_alpha = alpha_of(&app, &middle, child).expect("子 quad 仍在");
@@ -9291,7 +9424,7 @@ mod tests {
                 "兄弟组不受影响"
             );
 
-            app.advance(Duration::from_millis(60));
+            bind_fade(&mut app, window, group, fade, 0.0);
             let done = app.drain().expect("淡出结束帧").clone();
             assert_eq!(
                 alpha_of(&app, &done, group),

@@ -283,7 +283,10 @@ impl SrvHeap {
         palette: &ID3D12Resource,
         palette_count: u32,
     ) {
-        let instances_srv = buffer_srv(instance_count.max(1), 128);
+        let instances_srv = buffer_srv(
+            instance_count.max(1),
+            u32::try_from(crate::paint::instance::PRIMITIVE_BYTES).unwrap_or(u32::MAX),
+        );
         let clips_srv = buffer_srv(clip_count.max(1), 48);
         let runs_srv = buffer_srv(
             run_count.max(1),
@@ -293,7 +296,7 @@ impl SrvHeap {
             quad_count.max(1),
             u32::try_from(crate::paint::instance::GLYPH_QUAD_BYTES).unwrap_or(u32::MAX),
         );
-        let palette_srv = buffer_srv(palette_count.max(2), 16);
+        let palette_srv = buffer_srv(palette_count.max(8), 16);
         let first = window_base + slot as u32 * SLOT_SRVS;
         unsafe {
             device.CreateShaderResourceView(

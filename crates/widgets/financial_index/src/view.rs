@@ -18,14 +18,9 @@ use ui_core::{
     a11y::A11yPatch,
     app::App,
     error::EngineError,
-    interaction::{AnimatedValue, AnimationId, AnimationSpec, Easing},
+    interaction::{AnimationHandle, AnimationId, AnimationSpec, Easing},
     math::{LogicalPx, px},
-    node::{
-        builder::NodeBuilder,
-        id::NodeId,
-        signal::{Signal, Transient},
-        tree::NodeTree,
-    },
+    node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
     paint::{primitive::Border, style::StylePatch, style_builder::StyleBuilder},
     text::{TextAlign, TextOverflow, TextStylePatch, TextWrap},
 };
@@ -154,24 +149,35 @@ struct FinancialIndexRow {
     quote: Option<FinancialIndexQuote>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct FlashVisual {
     direction: FinancialIndexDirection,
-    progress: Transient<f32>,
+    generation: u64,
+    baseline: f32,
+    handle: AnimationHandle,
 }
 
 impl PartialEq for FlashVisual {
     fn eq(&self, other: &Self) -> bool {
-        self.direction == other.direction
+        self.direction == other.direction && self.generation == other.generation
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct FlashEntry {
     direction: FinancialIndexDirection,
-    progress: Transient<f32>,
+    generation: u64,
+    baseline: f32,
+    handle: AnimationHandle,
     animation: Option<AnimationId>,
     node: Option<NodeId>,
+}
+
+impl FlashEntry {
+    fn progress(&self) -> f32 {
+        let value = self.handle.value().clamp(0.0, 1.0);
+        (self.baseline + (1.0 - self.baseline) * value).clamp(0.0, 1.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -287,7 +293,6 @@ pub struct FinancialIndexWidget {
     busy_signal: Signal<bool>,
     rows_dirty: bool,
     flashes: HashMap<FinancialIndexTopic, FlashEntry>,
-    flash_pool: HashMap<FinancialIndexTopic, Transient<f32>>,
     flash_signal: Signal<Arc<HashMap<FinancialIndexTopic, FlashVisual>>>,
     flash_nodes: Rc<RefCell<HashMap<usize, NodeId>>>,
     content_slot: Option<NodeId>,
@@ -553,7 +558,6 @@ impl FinancialIndexWidget {
             busy_signal,
             rows_dirty: false,
             flashes: HashMap::new(),
-            flash_pool: HashMap::new(),
             flash_signal,
             flash_nodes: Rc::new(RefCell::new(HashMap::new())),
             content_slot: None,
@@ -847,54 +851,43 @@ impl FinancialIndexWidget {
         direction: FinancialIndexDirection,
         cx: &mut WidgetCx<'_>,
     ) {
-        let window = cx.window();
+        let generation = self
+            .flashes
+            .get(&topic)
+            .map_or(1, |entry| entry.generation.wrapping_add(1));
+        if let Some(entry) = self.flashes.get(&topic)
+            && let Some(animation) = entry.animation
+        {
+            let _ = cx.app_mut().cancel_animation(&animation);
+        }
         let node = self.flash_node_for(&topic);
-        let progress = if let Some(entry) = self.flashes.get(&topic).copied() {
-            if let Some(animation) = entry.animation {
-                let _ = cx.app_mut().cancel_animation(&animation);
-            }
-            cx.app_mut().write_transient(&entry.progress, 0.0);
-            entry.progress
-        } else {
-            let progress = self.flash_pool.get(&topic).copied().unwrap_or_else(|| {
-                let progress = cx.transient(0.0_f32);
-                self.flash_pool.insert(topic.clone(), progress);
-                progress
-            });
-            cx.app_mut().write_transient(&progress, 0.0);
-            progress
-        };
-        self.flashes.insert(
-            topic.clone(),
-            FlashEntry {
-                direction,
-                progress,
-                animation: None,
-                node,
-            },
-        );
-        self.publish_flashes(cx);
-        let animation = cx.app_mut().animate_values(
-            window,
-            AnimatedValue::Scalar {
-                target: progress,
-                to: 1.0,
-            },
-            &node.into_iter().collect::<Vec<_>>(),
-            AnimationSpec::tween(FLASH_DURATION, Easing::Linear),
-        );
-        match animation {
-            Ok(animation) => {
-                if let Some(entry) = self.flashes.get_mut(&topic) {
-                    entry.animation = Some(animation);
-                }
+        let nodes = node.into_iter().collect::<Vec<_>>();
+        let scope = cx.scope();
+        let window = cx.window();
+        let spec = AnimationSpec::tween(FLASH_DURATION, Easing::Linear);
+        match cx
+            .app_mut()
+            .animate_progress_scoped(scope, window, &nodes, spec)
+        {
+            Ok((animation, handle)) => {
+                self.flashes.insert(
+                    topic,
+                    FlashEntry {
+                        direction,
+                        generation,
+                        baseline: 0.0,
+                        handle,
+                        animation: Some(animation),
+                        node,
+                    },
+                );
             }
             Err(error) => {
                 log::error!("the financial index flash could not animate: {error}");
                 self.flashes.remove(&topic);
-                self.publish_flashes(cx);
             }
         }
+        self.publish_flashes(cx);
     }
 
     fn sync_flashes(&mut self, cx: &mut WidgetCx<'_>) {
@@ -902,7 +895,7 @@ impl FinancialIndexWidget {
         let finished = self
             .flashes
             .iter()
-            .filter(|(_, entry)| *cx.app().read_transient(&entry.progress) >= 1.0)
+            .filter(|(_, entry)| entry.progress() >= 1.0)
             .map(|(topic, _)| topic.clone())
             .collect::<Vec<_>>();
         for topic in finished {
@@ -925,43 +918,49 @@ impl FinancialIndexWidget {
     }
 
     fn resume_flash(&mut self, topic: &FinancialIndexTopic, cx: &mut WidgetCx<'_>) {
-        let Some(entry) = self.flashes.get(topic).copied() else {
+        let Some(entry) = self.flashes.get(topic) else {
             return;
         };
-        let window = cx.window();
-        let node = self.flash_node_for(topic);
-        let progress = *cx.app().read_transient(&entry.progress);
+        let progress = entry.progress();
         if progress >= 1.0 {
             self.flashes.remove(topic);
             return;
         }
+        let generation = entry.generation.wrapping_add(1);
+        let direction = entry.direction;
         if let Some(animation) = entry.animation {
             let _ = cx.app_mut().cancel_animation(&animation);
         }
+        let node = self.flash_node_for(topic);
+        let nodes = node.into_iter().collect::<Vec<_>>();
         let remaining = FLASH_DURATION.mul_f32((1.0 - progress).clamp(0.0, 1.0));
-        let animation = cx.app_mut().animate_values(
-            window,
-            AnimatedValue::Scalar {
-                target: entry.progress,
-                to: 1.0,
-            },
-            &node.into_iter().collect::<Vec<_>>(),
-            AnimationSpec::tween(remaining, Easing::Linear),
-        );
-        match animation {
-            Ok(animation) => {
-                if let Some(entry) = self.flashes.get_mut(topic) {
-                    entry.node = node;
-                    entry.animation = Some(animation);
-                }
+        let scope = cx.scope();
+        let window = cx.window();
+        let spec = AnimationSpec::tween(remaining, Easing::Linear);
+        match cx
+            .app_mut()
+            .animate_progress_scoped(scope, window, &nodes, spec)
+        {
+            Ok((animation, handle)) => {
+                self.flashes.insert(
+                    topic.clone(),
+                    FlashEntry {
+                        direction,
+                        generation,
+                        baseline: progress,
+                        handle,
+                        animation: Some(animation),
+                        node,
+                    },
+                );
             }
             Err(error) => {
                 log::error!("the financial index flash could not resume: {error}");
                 self.flashes.remove(topic);
             }
         }
+        self.publish_flashes(cx);
     }
-
     fn flash_node_for(&self, topic: &FinancialIndexTopic) -> Option<NodeId> {
         self.rows
             .iter()
@@ -978,7 +977,9 @@ impl FinancialIndexWidget {
                     topic.clone(),
                     FlashVisual {
                         direction: entry.direction,
-                        progress: entry.progress,
+                        generation: entry.generation,
+                        baseline: entry.baseline,
+                        handle: entry.handle.clone(),
                     },
                 )
             })
@@ -2072,10 +2073,15 @@ impl GridSink {
                 let visual = rows
                     .get(index)
                     .map(|row| row.index.topic.clone())
-                    .and_then(|topic| visuals.get(&topic).copied());
-                let direction =
-                    visual.map_or(FinancialIndexDirection::Flat, |visual| visual.direction);
-                let progress = visual.map_or(1.0, |visual| *read.read_transient(&visual.progress));
+                    .and_then(|topic| visuals.get(&topic).cloned());
+                let direction = visual
+                    .as_ref()
+                    .map_or(FinancialIndexDirection::Flat, |visual| visual.direction);
+                let progress = visual.as_ref().map_or(1.0, |visual| {
+                    let value = read.read_animation(visual.handle.clone()).clamp(0.0, 1.0);
+                    visual.baseline + (1.0 - visual.baseline) * value
+                });
+
                 StylePatch {
                     background: Some(theme.role(read, direction_role(direction))),
                     opacity: Some(flash_opacity(
@@ -3181,7 +3187,7 @@ mod tests {
             .widget
             .flashes
             .get(&topic("HSI"))
-            .copied()
+            .cloned()
             .expect("a move should flash");
         assert_eq!(flash.direction, FinancialIndexDirection::Up);
         assert!(

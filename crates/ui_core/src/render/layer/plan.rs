@@ -16,6 +16,10 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+const PALETTE_SLOT_ENTRIES: usize = 8;
+
+const PALETTE_COLOR_FIRST: usize = 2;
+
 pub(crate) fn mix_hash(hash: u64, value: u64) -> u64 {
     (hash ^ value).wrapping_mul(FNV_PRIME)
 }
@@ -178,6 +182,7 @@ impl LayerPassPlan {
 pub(crate) struct LayerContentKey {
     epoch: u32,
     structure: u32,
+    color_epoch: u64,
     origin: [i32; 2],
     dpr: u32,
     scroll: u64,
@@ -189,11 +194,17 @@ impl LayerContentKey {
         Self {
             epoch: layer.content_epoch,
             structure: layer.structure_epoch,
+            color_epoch: 0,
             origin: layer.target.physical_origin(),
             dpr: dpr.to_bits(),
             scroll,
             nested: 0,
         }
+    }
+
+    fn with_color_epoch(mut self, epoch: u64) -> Self {
+        self.color_epoch = epoch;
+        self
     }
 
     pub(crate) fn needs_full_redraw(self, drawn: Self) -> bool {
@@ -208,12 +219,26 @@ impl LayerContentKey {
         let mut hash = seed_hash();
         hash = mix_hash(hash, u64::from(self.epoch));
         hash = mix_hash(hash, u64::from(self.structure));
+        hash = mix_hash(hash, self.color_epoch);
         hash = mix_hash(hash, u64::from(self.origin[0] as u32));
         hash = mix_hash(hash, u64::from(self.origin[1] as u32));
         hash = mix_hash(hash, u64::from(self.dpr));
         hash = mix_hash(hash, self.scroll);
         mix_hash(hash, self.nested)
     }
+}
+
+fn palette_color_epoch(palette: &Palettes) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = ahash::AHasher::default();
+    for entry in palette.device_transforms().chunks(PALETTE_SLOT_ENTRIES) {
+        for value in &entry[PALETTE_COLOR_FIRST..] {
+            for component in value {
+                component.to_bits().hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish().max(1)
 }
 
 fn composite_signature(layer: &LayerOp, palette: &Palettes) -> u64 {
@@ -349,6 +374,7 @@ impl LayerPlan {
             }
         }
         let mut entry_of: Vec<Option<usize>> = vec![None; layers.len()];
+        let color_epoch = palette_color_epoch(palette);
         let mut entries: Vec<LayerPlanEntry> = Vec::with_capacity(layers.len());
         for (index, layer) in layers.iter().enumerate() {
             if !participating[index] {
@@ -359,7 +385,8 @@ impl LayerPlan {
             entries.push(LayerPlanEntry {
                 layer: index,
                 target,
-                content: LayerContentKey::of(layer, dpr, scroll_hashes[index]),
+                content: LayerContentKey::of(layer, dpr, scroll_hashes[index])
+                    .with_color_epoch(color_epoch),
                 depth: layer.depth,
                 parent: None,
                 first_op: first_op[index]?,

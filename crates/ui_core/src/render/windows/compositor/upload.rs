@@ -123,7 +123,16 @@ const PALETTE_BYTES: usize = 16;
 
 const ALPHA_BYTES: usize = 16;
 
-const PALETTE_IDENTITY: [[f32; 4]; 2] = [[0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]];
+const PALETTE_IDENTITY: [[f32; 4]; 8] = [
+    [0.0, 0.0, 1.0, 1.0],
+    [1.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 0.0],
+];
 
 const ALPHA_EPOCH_NONE: u64 = 0;
 
@@ -282,7 +291,7 @@ pub(super) fn write_uploads(
     }
 
     let palette = payload.palette();
-    let palette_count = palette.map_or(2, |palette| palette.device_transforms().len() as u32);
+    let palette_count = palette.map_or(8, |palette| palette.device_transforms().len() as u32);
     if palette_count > arena.slots[slot].palette_capacity {
         let capacity = palette_count.next_power_of_two().max(64);
         let resource = create_upload(shared.raw(), u64::from(capacity) * PALETTE_BYTES as u64)?;

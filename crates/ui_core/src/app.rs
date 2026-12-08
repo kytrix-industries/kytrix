@@ -45,9 +45,9 @@ use crate::{
     },
     focus::FocusState,
     interaction::{
-        ActionCtx, AnimatedValue, AnimationId, AnimationSpec, AnimationTarget, DragInfo, DragState,
-        InputThresholds, ItemAlign, ScrollConfig, ScrollHandle, ScrollState, VirtualList,
-        VirtualListConfig, VirtualListState,
+        ActionCtx, AnimationHandle, AnimationId, AnimationSpec, AnimationTarget, DragInfo,
+        DragState, InputThresholds, ItemAlign, ScrollConfig, ScrollHandle, ScrollState,
+        VirtualList, VirtualListConfig, VirtualListState,
     },
     layout::hit_test::HitResult,
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize},
@@ -154,17 +154,18 @@ struct AnimationSlot {
     start: Instant,
     curve: crate::interaction::MotionCurve,
     handoff: Option<crate::render::motion::MotionBinding>,
+    owner: Option<SignalScope>,
+    handle: Option<AnimationHandle>,
 }
 
 enum AnimationTrack {
-    Transient {
-        target: TransientTrack,
-        nodes: Vec<NodeId>,
-    },
     Node {
         node: NodeId,
         target: AnimationTarget,
         from: AnimatedFrom,
+    },
+    Progress {
+        nodes: Vec<NodeId>,
     },
 }
 
@@ -172,62 +173,17 @@ enum AnimationTrack {
 enum AnimatedFrom {
     Opacity(f32),
     Fill(Option<Color>),
+    Border(Option<Color>),
+    Foreground(Option<Color>),
     Length(LogicalPx),
     Translate(crate::math::LogicalPoint),
     Scale(crate::math::Vec2),
     Rotate(f32),
 }
 
-enum TransientTrack {
-    Scalar {
-        transient: Transient<f32>,
-        from: f32,
-        to: f32,
-    },
-    Color {
-        transient: Transient<Color>,
-        from: Color,
-        to: Color,
-    },
-}
-
-impl TransientTrack {
-    fn same_target(&self, other: &Self) -> bool {
-        match (self, other) {
-            (
-                Self::Scalar {
-                    transient: left, ..
-                },
-                Self::Scalar {
-                    transient: right, ..
-                },
-            ) => left.id() == right.id(),
-            (
-                Self::Color {
-                    transient: left, ..
-                },
-                Self::Color {
-                    transient: right, ..
-                },
-            ) => left.id() == right.id(),
-            _ => false,
-        }
-    }
-
-    fn targets_any(&self, ids: &[SignalId]) -> bool {
-        match self {
-            Self::Scalar { transient, .. } => ids.contains(&transient.id()),
-            Self::Color { transient, .. } => ids.contains(&transient.id()),
-        }
-    }
-}
-
 impl AnimationTrack {
     fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Transient { target: left, .. }, Self::Transient { target: right, .. }) => {
-                left.same_target(right)
-            }
             (
                 Self::Node {
                     node: left_node,
@@ -240,14 +196,8 @@ impl AnimationTrack {
                     ..
                 },
             ) => left_node == right_node && left_target.property() == right_target.property(),
+            (Self::Progress { nodes: left }, Self::Progress { nodes: right }) => left == right,
             _ => false,
-        }
-    }
-
-    fn targets_any(&self, ids: &[SignalId]) -> bool {
-        match self {
-            Self::Transient { target, .. } => target.targets_any(ids),
-            Self::Node { .. } => false,
         }
     }
 }
@@ -257,14 +207,40 @@ pub enum AnimationEndKind {
     Finished,
     Cancelled,
     Replaced,
-    Released,
     Removed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColorHandoffBoundary {
+    GeometryNode,
+    MissingChunk,
+    Invalidated,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColorHandoffBoundaryCounts {
+    pub geometry_node: u32,
+    pub missing_chunk: u32,
+    pub invalidated: u32,
+}
+
+impl ColorHandoffBoundaryCounts {
+    pub(crate) fn record(&mut self, boundary: ColorHandoffBoundary) {
+        let counter = match boundary {
+            ColorHandoffBoundary::GeometryNode => &mut self.geometry_node,
+            ColorHandoffBoundary::MissingChunk => &mut self.missing_chunk,
+            ColorHandoffBoundary::Invalidated => &mut self.invalidated,
+        };
+        *counter = counter.saturating_add(1);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AnimationCompletion {
     pub id: AnimationId,
     pub kind: AnimationEndKind,
+    pub owner: Option<SignalScope>,
+    pub finished_at: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -744,7 +720,9 @@ impl App {
     }
 
     pub fn release_scope(&mut self, scope: SignalScope) -> usize {
-        signal_api::release_scope(self, scope)
+        let released = signal_api::release_scope(self, scope);
+        animation::release_scope_completion_handlers(self, scope);
+        released
     }
 
     pub fn transient<T: Clone + 'static>(&mut self, initial: T) -> Transient<T> {
@@ -1537,16 +1515,6 @@ impl App {
         input::cancel_drag(self, state)
     }
 
-    pub fn animate_values(
-        &mut self,
-        window: WindowId,
-        value: AnimatedValue,
-        nodes: &[NodeId],
-        spec: AnimationSpec,
-    ) -> Result<AnimationId, EngineError> {
-        animation::animate_values(self, window, value, nodes, spec)
-    }
-
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         self.animation_state.reduce_motion = reduce_motion;
         let Some(signal) = self.animation_state.reduce_motion_source else {
@@ -1575,7 +1543,61 @@ impl App {
         target: AnimationTarget,
         spec: AnimationSpec,
     ) -> Result<AnimationId, EngineError> {
-        animation::animate_node(self, window, node, target, spec, false)
+        animation::animate_node(self, None, window, node, target, spec, false, None)
+    }
+
+    pub fn animate_with_handle(
+        &mut self,
+        window: WindowId,
+        node: NodeId,
+        target: AnimationTarget,
+        spec: AnimationSpec,
+    ) -> Result<(AnimationId, AnimationHandle), EngineError> {
+        let handle = AnimationHandle::new(0.0);
+        let id = animation::animate_node(
+            self,
+            None,
+            window,
+            node,
+            target,
+            spec,
+            false,
+            Some(handle.clone()),
+        )?;
+        Ok((id, handle))
+    }
+
+    pub fn animate_scoped(
+        &mut self,
+        owner: SignalScope,
+        window: WindowId,
+        node: NodeId,
+        target: AnimationTarget,
+        spec: AnimationSpec,
+    ) -> Result<AnimationId, EngineError> {
+        animation::animate_node(self, Some(owner), window, node, target, spec, false, None)
+    }
+
+    pub fn animate_scoped_with_handle(
+        &mut self,
+        owner: SignalScope,
+        window: WindowId,
+        node: NodeId,
+        target: AnimationTarget,
+        spec: AnimationSpec,
+    ) -> Result<(AnimationId, AnimationHandle), EngineError> {
+        let handle = AnimationHandle::new(0.0);
+        let id = animation::animate_node(
+            self,
+            Some(owner),
+            window,
+            node,
+            target,
+            spec,
+            false,
+            Some(handle.clone()),
+        )?;
+        Ok((id, handle))
     }
 
     pub fn animate_layout(
@@ -1585,7 +1607,52 @@ impl App {
         target: AnimationTarget,
         spec: AnimationSpec,
     ) -> Result<AnimationId, EngineError> {
-        animation::animate_node(self, window, node, target, spec, true)
+        animation::animate_node(self, None, window, node, target, spec, true, None)
+    }
+
+    pub fn animate_layout_with_handle(
+        &mut self,
+        window: WindowId,
+        node: NodeId,
+        target: AnimationTarget,
+        spec: AnimationSpec,
+    ) -> Result<(AnimationId, AnimationHandle), EngineError> {
+        let handle = AnimationHandle::new(0.0);
+        let id = animation::animate_node(
+            self,
+            None,
+            window,
+            node,
+            target,
+            spec,
+            true,
+            Some(handle.clone()),
+        )?;
+        Ok((id, handle))
+    }
+
+    pub fn animate_progress(
+        &mut self,
+        window: WindowId,
+        nodes: &[NodeId],
+        spec: AnimationSpec,
+    ) -> Result<(AnimationId, AnimationHandle), EngineError> {
+        let handle = AnimationHandle::new(0.0);
+        let id = animation::animate_progress(self, None, window, nodes, spec, handle.clone())?;
+        Ok((id, handle))
+    }
+
+    pub fn animate_progress_scoped(
+        &mut self,
+        owner: SignalScope,
+        window: WindowId,
+        nodes: &[NodeId],
+        spec: AnimationSpec,
+    ) -> Result<(AnimationId, AnimationHandle), EngineError> {
+        let handle = AnimationHandle::new(0.0);
+        let id =
+            animation::animate_progress(self, Some(owner), window, nodes, spec, handle.clone())?;
+        Ok((id, handle))
     }
 
     pub fn on_animation_complete(
@@ -1593,6 +1660,21 @@ impl App {
         handler: impl FnMut(&mut App, AnimationCompletion) + 'static,
     ) {
         self.animation_state.complete_handler = Some(Box::new(handler));
+    }
+
+    pub fn on_animation_complete_scoped(
+        &mut self,
+        scope: SignalScope,
+        handler: impl FnMut(&mut App, AnimationCompletion) + 'static,
+    ) {
+        let handlers = &mut self.animation_state.scoped_complete_handlers;
+        match handlers
+            .iter_mut()
+            .find(|(registered, _)| *registered == scope)
+        {
+            Some((_, existing)) => *existing = Box::new(handler),
+            None => handlers.push((scope, Box::new(handler))),
+        }
     }
 
     pub fn after(
@@ -1685,6 +1767,21 @@ impl App {
         animation::needs_service(self, window)
     }
 
+    #[cfg(all(test, feature = "test-support"))]
+    #[must_use]
+    pub(crate) fn palette_handoff_active(&self, window: WindowId) -> bool {
+        self.animation_state
+            .animations
+            .iter()
+            .any(|slot| slot.window == window && slot.handoff.is_some())
+    }
+
+    #[cfg(all(test, feature = "test-support"))]
+    #[must_use]
+    pub(crate) fn color_handoff_boundary_counts(&self) -> ColorHandoffBoundaryCounts {
+        self.animation_state.color_boundaries
+    }
+
     #[cfg(test)]
     pub(crate) fn has_animations(&self) -> bool {
         animation::has_animations(self)
@@ -1731,7 +1828,7 @@ impl App {
     }
 
     #[must_use]
-    pub(crate) fn frame_time(&self) -> Instant {
+    pub fn frame_time(&self) -> Instant {
         self.frame_time
     }
 

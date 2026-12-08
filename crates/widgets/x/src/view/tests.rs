@@ -1,4 +1,8 @@
-use std::{path::PathBuf, rc::Rc, time::Instant};
+use std::{
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use app_config::{
     settings::{AccountConfig, AccountWalletKind, Config},
@@ -196,6 +200,16 @@ fn frame(harness: &mut WidgetTestApp, pane: &mut Pane) {
     sync(harness, pane);
     harness.drain();
     harness.drain();
+}
+
+fn settle_engine_animations(harness: &mut WidgetTestApp) {
+    let window = harness.window();
+    let mut frames = 0;
+    while harness.app().animations_running(window) {
+        harness.advance(Duration::from_millis(16));
+        frames += 1;
+        assert!(frames < 64, "the engine's animations have to settle");
+    }
 }
 
 fn settle(
@@ -840,6 +854,7 @@ fn a_duplicate_timeline_should_not_notify() {
     build_body(&mut harness, &mut pane);
     frame(&mut harness, &mut pane);
     frame(&mut harness, &mut pane);
+    settle_engine_animations(&mut harness);
     let requests = harness.frame_requests();
 
     assert!(!report_feed(&mut harness, &mut pane, 1, snapshot));
@@ -2725,6 +2740,7 @@ fn a_steady_pane_should_not_ask_for_a_frame() {
     build_body(&mut harness, &mut pane);
     frame(&mut harness, &mut pane);
     frame(&mut harness, &mut pane);
+    settle_engine_animations(&mut harness);
     let requests = harness.frame_requests();
 
     sync(&mut harness, &mut pane);

@@ -414,6 +414,29 @@ impl AnimationId {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct AnimationHandle {
+    sample: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl AnimationHandle {
+    pub(crate) fn new(value: f32) -> Self {
+        Self {
+            sample: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(value.to_bits())),
+        }
+    }
+
+    #[must_use]
+    pub fn value(&self) -> f32 {
+        f32::from_bits(self.sample.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(crate) fn store(&self, value: f32) {
+        self.sample
+            .store(value.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Easing {
     Linear,
@@ -616,9 +639,6 @@ pub(crate) enum MotionCurve {
         duration: Duration,
         easing: Easing,
     },
-    LoopTween {
-        duration: Duration,
-    },
     Spring {
         duration: Duration,
         spring: SpringCurve,
@@ -629,15 +649,8 @@ impl MotionCurve {
     #[must_use]
     pub(crate) const fn duration(self) -> Duration {
         match self {
-            Self::Tween { duration, .. }
-            | Self::LoopTween { duration }
-            | Self::Spring { duration, .. } => duration,
+            Self::Tween { duration, .. } | Self::Spring { duration, .. } => duration,
         }
-    }
-
-    #[must_use]
-    pub(crate) const fn is_loop(self) -> bool {
-        matches!(self, Self::LoopTween { .. })
     }
 
     #[must_use]
@@ -645,13 +658,6 @@ impl MotionCurve {
         match self {
             Self::Tween { duration, easing } => {
                 easing.sample(crate::interaction::animation::progress(elapsed, duration))
-            }
-            Self::LoopTween { duration } => {
-                if duration.is_zero() {
-                    return 0.0;
-                }
-                let period = duration.as_secs_f64();
-                (elapsed.as_secs_f64() / period).fract() as f32
             }
             Self::Spring { duration, spring } => {
                 if elapsed.is_zero() {
@@ -669,7 +675,6 @@ impl MotionCurve {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AnimationSpec {
     Tween { duration: Duration, easing: Easing },
-    TweenLoop { duration: Duration },
     Spring { spring: Spring },
 }
 
@@ -688,11 +693,6 @@ impl AnimationSpec {
     }
 
     #[must_use]
-    pub const fn loop_tween(duration: Duration) -> Self {
-        Self::TweenLoop { duration }
-    }
-
-    #[must_use]
     pub const fn spring(spring: Spring) -> Self {
         Self::Spring { spring }
     }
@@ -700,7 +700,7 @@ impl AnimationSpec {
     #[must_use]
     pub fn duration(self) -> Duration {
         match self {
-            Self::Tween { duration, .. } | Self::TweenLoop { duration } => duration,
+            Self::Tween { duration, .. } => duration,
             Self::Spring { spring } => spring.settle_duration(),
         }
     }
@@ -709,25 +709,12 @@ impl AnimationSpec {
     pub(crate) fn curve(self) -> MotionCurve {
         match self {
             Self::Tween { duration, easing } => MotionCurve::Tween { duration, easing },
-            Self::TweenLoop { duration } => MotionCurve::LoopTween { duration },
             Self::Spring { spring } => MotionCurve::Spring {
                 duration: spring.settle_duration(),
                 spring: spring.curve(),
             },
         }
     }
-}
-
-#[derive(Clone, Debug)]
-pub enum AnimatedValue {
-    Scalar {
-        target: crate::node::signal::Transient<f32>,
-        to: f32,
-    },
-    Color {
-        target: crate::node::signal::Transient<Color>,
-        to: Color,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -737,6 +724,8 @@ pub enum AnimationTarget {
     Scale(Vec2),
     Rotate(f32),
     Fill(Color),
+    Border(Color),
+    Foreground(Color),
     Clip(LogicalRect),
     Width(LogicalPx),
     Height(LogicalPx),
@@ -808,12 +797,12 @@ impl AnimationTarget {
                     )))
                 }
             }
-            Self::Fill(color) => {
+            Self::Fill(color) | Self::Border(color) | Self::Foreground(color) => {
                 if color.is_finite() {
                     Ok(self)
                 } else {
                     Err(invalid(smol_str::SmolStr::new_static(
-                        "fill color components must be finite",
+                        "color components must be finite",
                     )))
                 }
             }
@@ -849,6 +838,8 @@ impl AnimationTarget {
             Self::Scale(_) => 2,
             Self::Rotate(_) => 3,
             Self::Fill(_) => 4,
+            Self::Border(_) => 10,
+            Self::Foreground(_) => 11,
             Self::Clip(_) => 5,
             Self::Width(_) => 6,
             Self::Height(_) => 7,
@@ -1355,29 +1346,5 @@ mod spring_tests {
             "既有 tween 必须仍是 tween 曲线"
         );
         assert_eq!(tween.duration(), Duration::from_millis(100));
-    }
-
-    #[test]
-    fn a_loop_tween_wraps_each_period_and_is_always_linear() {
-        let period = Duration::from_millis(400);
-        let spec = AnimationSpec::loop_tween(period);
-        let curve = spec.curve();
-        assert!(curve.is_loop(), "loop spec 必须求值为循环曲线");
-        assert_eq!(spec.duration(), period, "循环时长就是一个周期");
-        assert_eq!(curve.sample(Duration::ZERO), 0.0);
-        assert_eq!(curve.sample(period / 4), 0.25, "循环按周期相位取模");
-        assert_eq!(curve.sample(period / 2), 0.5);
-        assert!(
-            (curve.sample(period - Duration::from_millis(1)) - 0.9975).abs() < 1.0e-3,
-            "周期末尾逼近 1"
-        );
-        assert!(
-            curve.sample(period) < 1.0e-3,
-            "越过周期终点必须无缝回绕到起点"
-        );
-        assert!(
-            (curve.sample(period + period / 4) - 0.25).abs() < 1.0e-4,
-            "第二个周期的相位必须重复"
-        );
     }
 }

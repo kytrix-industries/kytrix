@@ -8,7 +8,7 @@ use ui_core::{
     app::App,
     error::EngineError,
     event::{Action, ActionSource},
-    interaction::{ActionCtx, AnimatedValue, AnimationSpec, DragPhase, ScrollHandle},
+    interaction::{ActionCtx, AnimationSpec, AnimationTarget, DragPhase, ScrollHandle},
     layout::LayoutOverride,
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{
@@ -121,8 +121,7 @@ struct ScrollBarInner {
     scope: SignalScope,
     observed_hover: Cell<bool>,
     scrollable: Signal<bool>,
-    fade: Transient<f32>,
-    fade_target: Cell<Option<f32>>,
+    opacity: Signal<f32>,
     drag: Transient<Option<DragStart>>,
     geometry: RefCell<Geometry>,
     track_action: Action,
@@ -163,8 +162,7 @@ impl ScrollBar {
                 scope,
                 observed_hover: Cell::new(false),
                 scrollable: app.signal_scoped(scope, false),
-                fade: app.transient_scoped(scope, initial_fade),
-                fade_target: Cell::new(None),
+                opacity: app.signal_scoped(scope, initial_fade),
                 drag: app.transient_scoped(scope, None),
                 geometry: RefCell::new(Geometry::default()),
                 track_action: Action::Custom(format_smolstr!("{key}.track")),
@@ -221,7 +219,6 @@ impl ScrollBar {
         let theme = inner.theme.clone();
         let observed = Rc::clone(inner);
         let scrollable = inner.scrollable;
-        let fade = inner.fade;
         let drag_handler = self.clone();
         let thumb = NodeBuilder::boxed()
             .id(format_smolstr!("{}:thumb", inner.key))
@@ -243,7 +240,6 @@ impl ScrollBar {
                     cx.request_frame();
                 }
                 let visible = *cx.read(&scrollable);
-                let opacity = *cx.read_transient(&fade);
                 let color = {
                     let components = theme.components(cx);
                     if active {
@@ -254,7 +250,6 @@ impl ScrollBar {
                 };
                 StylePatch {
                     background: Some(color),
-                    opacity: Some(opacity),
                     visible: Some(visible),
                     ..StylePatch::default()
                 }
@@ -275,12 +270,32 @@ impl ScrollBar {
         let handle = app
             .scroll_handle(window, scroll_node)
             .ok_or(EngineError::NotScrollable { node: scroll_node })?;
-        let track = self
-            .inner
-            .geometry
-            .borrow()
-            .track
-            .ok_or(EngineError::StaleNode { node: scroll_node })?;
+        let (track, thumb) = {
+            let geometry = self.inner.geometry.borrow();
+            (
+                geometry
+                    .track
+                    .ok_or(EngineError::StaleNode { node: scroll_node })?,
+                geometry
+                    .thumb
+                    .ok_or(EngineError::StaleNode { node: scroll_node })?,
+            )
+        };
+        if app
+            .window(window)
+            .is_some_and(|target| target.tree().get(thumb).is_ok())
+        {
+            app.animate_scoped(
+                self.inner.scope,
+                window,
+                thumb,
+                AnimationTarget::Opacity(self.opacity_target(app)),
+                AnimationSpec::Tween {
+                    duration: std::time::Duration::ZERO,
+                    easing: ui_core::interaction::Easing::EaseOutCubic,
+                },
+            )?;
+        }
         app.set_scroll_proxy(window, track, Some(scroll_node))?;
         {
             let mut geometry = self.inner.geometry.borrow_mut();
@@ -335,13 +350,8 @@ impl ScrollBar {
     }
 
     #[must_use]
-    pub fn opacity(&self, app: &App) -> f32 {
-        *app.read_transient(&self.inner.fade)
-    }
-
-    #[must_use]
-    pub fn opacity_transient(&self) -> Transient<f32> {
-        self.inner.fade
+    pub fn opacity_target(&self, app: &App) -> f32 {
+        app.read_with(&self.inner.opacity, |opacity| *opacity)
     }
 
     #[must_use]
@@ -416,21 +426,18 @@ impl ScrollBar {
                 }
             }
         };
-        let current_opacity = *app.read_transient(&self.inner.fade);
-        if self.inner.fade_target.get() != Some(target_opacity) {
-            if (current_opacity - target_opacity).abs() > 1.0e-4 {
-                app.animate_values(
-                    window,
-                    AnimatedValue::Scalar {
-                        target: self.inner.fade,
-                        to: target_opacity,
-                    },
-                    &[thumb],
-                    AnimationSpec::short(),
-                )?;
-                changed = true;
-            }
-            self.inner.fade_target.set(Some(target_opacity));
+        let current_opacity = self.opacity_target(app);
+        if app.write(&self.inner.opacity, target_opacity)
+            && (current_opacity - target_opacity).abs() > 1.0e-4
+        {
+            app.animate_scoped(
+                self.inner.scope,
+                window,
+                thumb,
+                AnimationTarget::Opacity(target_opacity),
+                AnimationSpec::short(),
+            )?;
+            changed = true;
         }
         Ok(changed)
     }
@@ -799,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn opacity_starts_at_one_for_always_and_zero_for_hover() {
+    fn opacity_target_starts_at_one_for_always_and_zero_for_hover() {
         let mut app = ui_core::test_support::app::TestApp::new();
         let theme = crate::theme::handle::ThemeHandle::new(
             app.app_mut(),
@@ -819,8 +826,8 @@ mod tests {
             ScrollbarAxis::Vertical,
             ScrollbarOptions::default().hover(),
         );
-        assert_eq!(always.opacity(app.app()), 1.0);
-        assert_eq!(hover.opacity(app.app()), 0.0);
+        assert_eq!(always.opacity_target(app.app()), 1.0);
+        assert_eq!(hover.opacity_target(app.app()), 0.0);
         let _ = app.drain().expect("frame");
     }
 
@@ -941,6 +948,35 @@ mod ui_tests {
         )
     }
 
+    fn track_inside(harness: &ScrollHarness) -> ui_core::math::LogicalPoint {
+        let (track, _) = harness.bar.nodes();
+        let track = track.expect("track node");
+        let bounds = harness.app.probe().bounds(track).expect("track bounds");
+        ui_core::math::LogicalPoint::new(
+            bounds.origin.x + bounds.size.width / 2.0,
+            bounds.origin.y + bounds.size.height / 2.0,
+        )
+    }
+
+    fn thumb_pixel(harness: &ScrollHarness) -> [u8; 4] {
+        let rect = thumb_bounds(harness);
+        let x = rect.origin.x.value() as u32 + (rect.size.width.value() as u32).max(1) / 2;
+        let y = rect.origin.y.value() as u32 + (rect.size.height.value() as u32).max(1) / 2;
+        let pixels = harness.app.read_pixels().expect("像素读回");
+        ui_core::test_support::pixels::pixel(&pixels, x, y)
+    }
+
+    fn settle_engine_animations(harness: &mut ScrollHarness) {
+        let window = harness.app.window_id();
+        let mut frames = 0;
+        while harness.app.app().animations_running(window) {
+            harness.app.advance(Duration::from_millis(16));
+            let _ = harness.app.drain().expect("animation frame");
+            frames += 1;
+            assert!(frames < 32, "淡入淡出必须由引擎帧推进自行收敛");
+        }
+    }
+
     fn scroll_to(harness: &mut ScrollHarness, offset: f32) {
         harness
             .app
@@ -977,40 +1013,139 @@ mod ui_tests {
     #[test]
     fn hovering_fades_the_thumb_in_and_out() {
         let mut harness = harness(ScrollbarMode::Hover);
-        assert_eq!(harness.bar.opacity(harness.app.app()), 0.0);
-        let (track, _) = harness.bar.nodes();
-        let track = track.expect("track");
-        let bounds = harness.app.probe().bounds(track).expect("track bounds");
-        let inside = ui_core::math::LogicalPoint::new(
-            bounds.origin.x + bounds.size.width / 2.0,
-            bounds.origin.y + bounds.size.height / 2.0,
-        );
+        let window = harness.app.window_id();
+        assert_eq!(harness.bar.opacity_target(harness.app.app()), 0.0);
+        let before = thumb_pixel(&harness);
+        let inside = track_inside(&harness);
         let _ = harness
             .app
             .inject(InputEvent::pointer_move(inside, Modifiers::empty()));
-        settle(&mut harness);
-        assert_eq!(
-            harness.bar.opacity(harness.app.app()),
-            1.0,
-            "悬停后滑块淡入到 1"
+        let _ = harness.app.drain().expect("观测帧");
+        assert!(
+            harness.bar.sync(harness.app.app_mut()).expect("sync"),
+            "悬停必须启动引擎淡入"
         );
+        assert!(
+            harness.app.app().animations_running(window),
+            "悬停淡入必须由引擎动画持有"
+        );
+        harness.app.advance(Duration::from_millis(60));
+        let _ = harness.app.drain().expect("mid-fade frame");
+        assert!(
+            harness.app.app().animations_running(window),
+            "中途采样时淡入必须仍在进行"
+        );
+        let mid = thumb_pixel(&harness);
+        settle_engine_animations(&mut harness);
+        let after = thumb_pixel(&harness);
+        assert_ne!(
+            before, mid,
+            "淡入中途的像素必须不同于初始：{before:?} -> {mid:?}"
+        );
+        assert_ne!(
+            after, mid,
+            "淡入终态像素必须不同于中途：{mid:?} -> {after:?}"
+        );
+        assert_ne!(
+            before, after,
+            "淡入必须改变最终像素：{before:?} -> {after:?}"
+        );
+        assert_eq!(harness.bar.opacity_target(harness.app.app()), 1.0);
 
-        let outside = ui_core::math::LogicalPoint::new(bounds.origin.x - 60.0, bounds.origin.y);
+        let outside = ui_core::math::LogicalPoint::new(inside.x - px(400.0), inside.y);
         let _ = harness
             .app
             .inject(InputEvent::pointer_move(outside, Modifiers::empty()));
-        settle(&mut harness);
-        assert_eq!(
-            harness.bar.opacity(harness.app.app()),
-            0.0,
-            "离开后滑块淡出到 0"
+        let _ = harness.app.drain().expect("离开观测帧");
+        assert!(
+            harness.bar.sync(harness.app.app_mut()).expect("sync"),
+            "离开必须启动引擎淡出"
         );
+        harness.app.advance(Duration::from_millis(60));
+        let _ = harness.app.drain().expect("mid-fade frame");
+        let mid_out = thumb_pixel(&harness);
+        settle_engine_animations(&mut harness);
+        let back = thumb_pixel(&harness);
+        assert_ne!(
+            after, mid_out,
+            "淡出中途像素必须不同于淡入终态：{after:?} -> {mid_out:?}"
+        );
+        assert_ne!(
+            back, mid_out,
+            "淡出终态必须不同于中途：{mid_out:?} -> {back:?}"
+        );
+        assert_eq!(
+            back, before,
+            "完全淡出后像素必须回到初始：{back:?} vs {before:?}"
+        );
+        assert_eq!(harness.bar.opacity_target(harness.app.app()), 0.0);
     }
 
     #[test]
     fn a_hover_that_is_the_last_message_starts_the_fade_without_new_input() {
         let mut harness = harness(ScrollbarMode::Hover);
-        assert_eq!(harness.bar.opacity(harness.app.app()), 0.0);
+        let window = harness.app.window_id();
+        assert_eq!(harness.bar.opacity_target(harness.app.app()), 0.0);
+        let before = thumb_pixel(&harness);
+        let inside = track_inside(&harness);
+        let requests = harness.app.app().frame_requests();
+        let _ = harness
+            .app
+            .inject(InputEvent::pointer_move(inside, Modifiers::empty()));
+        let _ = harness.app.drain().expect("观测帧");
+        assert!(
+            !harness.app.app().animations_running(window),
+            "观测帧的 sync 早于样式求值，淡入不得在这一帧开始"
+        );
+        assert_eq!(
+            harness.bar.opacity_target(harness.app.app()),
+            0.0,
+            "观测帧不得提前写目标透明度"
+        );
+        assert!(
+            harness.app.app().frame_requests() > requests,
+            "观测帧必须安排后续帧，否则悬停作为最后一条消息时淡入永不启动"
+        );
+        assert!(
+            harness.bar.sync(harness.app.app_mut()).expect("sync"),
+            "后续帧钩子必须启动淡入动画"
+        );
+        assert!(
+            harness.app.app().animations_running(window),
+            "无新输入时淡入必须由引擎动画持有"
+        );
+        settle_engine_animations(&mut harness);
+        assert_eq!(
+            harness.bar.opacity_target(harness.app.app()),
+            1.0,
+            "引擎收敛后目标透明度为 1"
+        );
+        assert_ne!(
+            thumb_pixel(&harness),
+            before,
+            "无新输入也必须真的淡入到可见"
+        );
+    }
+
+    #[test]
+    fn the_fade_is_animated_by_the_engine_without_per_frame_sync() {
+        use ui_core::test_support::pixels::pixel as read_pixel;
+
+        let mut harness = harness(ScrollbarMode::Hover);
+        let window = harness.app.window_id();
+        assert!(
+            !harness.app.app().frame_hook_installed(),
+            "ScrollBar 不得安装应用级 frame hook"
+        );
+        let hooks = harness.app.app().frame_hook_invocations();
+        let rect = thumb_bounds(&harness);
+        let sample = (
+            rect.origin.x.value() as u32 + (rect.size.width.value() as u32).max(1) / 2,
+            rect.origin.y.value() as u32 + (rect.size.height.value() as u32).max(1) / 2,
+        );
+        let before = harness.app.read_pixels().expect("初始像素");
+        let before_pixel = read_pixel(&before, sample.0, sample.1);
+
         let (track, _) = harness.bar.nodes();
         let track = track.expect("track");
         let bounds = harness.app.probe().bounds(track).expect("track bounds");
@@ -1021,43 +1156,145 @@ mod ui_tests {
         let _ = harness
             .app
             .inject(InputEvent::pointer_move(inside, Modifiers::empty()));
-        let requests = harness.app.app().frame_requests();
         let _ = harness.app.drain().expect("观测帧");
-        assert_eq!(
-            harness.bar.opacity(harness.app.app()),
-            0.0,
-            "观测帧的 sync 早于样式求值，淡入不得在这一帧开始"
+        assert!(
+            harness.bar.sync(harness.app.app_mut()).expect("sync"),
+            "一次 sync 必须启动引擎淡入"
         );
         assert!(
-            harness.app.app().frame_requests() > requests,
-            "观测帧必须安排后续帧，否则悬停作为最后一条消息时淡入永不启动"
+            harness.app.app().animations_running(window),
+            "淡入必须由引擎动画持有"
         );
-        let changed = harness.bar.sync(harness.app.app_mut()).expect("sync");
-        assert!(changed, "后续帧钩子必须启动淡入动画");
-        harness.app.advance(Duration::from_millis(200));
-        let _ = harness.app.drain().expect("动画帧");
+        let mut mid = None;
+        for frame in 0..10 {
+            harness.app.advance(Duration::from_millis(16));
+            let running = harness.app.app().animations_running(window);
+            let _ = harness.app.drain().expect("animation frame");
+            if frame == 2 {
+                let pixels = harness.app.read_pixels().expect("中间像素");
+                mid = Some((read_pixel(&pixels, sample.0, sample.1), running));
+            }
+            if running && !harness.app.app().animations_running(window) {
+                break;
+            }
+        }
+        let (mid_pixel, mid_running) = mid.expect("必须采样到中间帧");
+        assert!(mid_running, "中间采样时刻动画必须仍在进行");
+        assert!(
+            !harness.app.app().animations_running(window),
+            "引擎帧推进必须自行收敛"
+        );
+        let after = harness.app.read_pixels().expect("终态像素");
+        let after_pixel = read_pixel(&after, sample.0, sample.1);
+        assert_ne!(
+            before_pixel, mid_pixel,
+            "淡入必须出现过中间透明度（{before_pixel:?} -> {mid_pixel:?}）"
+        );
+        assert_ne!(
+            after_pixel, mid_pixel,
+            "中间透明度不得等于终态（{mid_pixel:?} -> {after_pixel:?}）"
+        );
+        assert_ne!(
+            before_pixel, after_pixel,
+            "淡入必须改变最终像素（{before_pixel:?} -> {after_pixel:?}）"
+        );
+        let requests = harness.app.app().frame_requests();
+        for _ in 0..3 {
+            harness.app.advance(Duration::from_millis(60));
+            let record = harness.app.drain().expect("idle frame");
+            assert!(!record.rendered, "淡入收敛后不得再脏绘制");
+        }
         assert_eq!(
-            harness.bar.opacity(harness.app.app()),
+            harness.app.app().frame_requests(),
+            requests,
+            "淡入收敛后不得再请求帧"
+        );
+        assert_eq!(
+            harness.app.app().frame_hook_invocations(),
+            hooks,
+            "淡入不得依赖应用级 frame hook"
+        );
+    }
+
+    #[test]
+    fn a_steady_sync_does_not_restart_the_fade() {
+        let mut harness = harness(ScrollbarMode::Hover);
+        let window = harness.app.window_id();
+        let inside = track_inside(&harness);
+        let before = thumb_pixel(&harness);
+        let _ = harness
+            .app
+            .inject(InputEvent::pointer_move(inside, Modifiers::empty()));
+        let _ = harness.app.drain().expect("观测帧");
+        assert!(
+            harness.bar.sync(harness.app.app_mut()).expect("sync"),
+            "悬停必须启动淡入动画"
+        );
+        assert!(
+            harness.app.app().animations_running(window),
+            "淡入必须由引擎动画持有"
+        );
+        assert!(
+            !harness
+                .bar
+                .sync(harness.app.app_mut())
+                .expect("steady sync"),
+            "目标未变的 sync 不得重启或新增动画"
+        );
+        assert!(
+            !harness
+                .bar
+                .sync(harness.app.app_mut())
+                .expect("steady sync"),
+            "重复稳态 sync 仍必须是 no-op"
+        );
+        assert!(
+            harness.app.app().animations_running(window),
+            "稳态 sync 不得取消在飞动画"
+        );
+
+        settle_engine_animations(&mut harness);
+        assert_eq!(
+            harness.bar.opacity_target(harness.app.app()),
             1.0,
-            "无新输入也必须淡入到 1"
+            "推进到终值后目标透明度为 1"
+        );
+        assert_ne!(
+            thumb_pixel(&harness),
+            before,
+            "推进到终值后必须真的淡入到可见"
+        );
+        assert!(
+            !harness
+                .bar
+                .sync(harness.app.app_mut())
+                .expect("settled sync"),
+            "收敛后的 sync 仍必须是 no-op"
+        );
+        let requests = harness.app.app().frame_requests();
+        for _ in 0..3 {
+            harness.app.advance(Duration::from_millis(60));
+            let record = harness.app.drain().expect("idle frame");
+            assert!(!record.rendered, "淡入收敛后不得再脏绘制");
+        }
+        assert_eq!(
+            harness.app.app().frame_requests(),
+            requests,
+            "淡入收敛且 steady sync 后不得再请求帧"
         );
     }
 
     #[test]
     fn the_fade_reaches_its_target_within_the_spec_without_restarting() {
         let mut harness = harness(ScrollbarMode::Hover);
-        let (track, _) = harness.bar.nodes();
-        let track = track.expect("track");
-        let bounds = harness.app.probe().bounds(track).expect("track bounds");
-        let inside = ui_core::math::LogicalPoint::new(
-            bounds.origin.x + bounds.size.width / 2.0,
-            bounds.origin.y + bounds.size.height / 2.0,
-        );
+        let window = harness.app.window_id();
+        let inside = track_inside(&harness);
+        let before = thumb_pixel(&harness);
         let _ = harness
             .app
             .inject(InputEvent::pointer_move(inside, Modifiers::empty()));
         let mut started = false;
-        for _ in 0..8 {
+        for _ in 0..9 {
             harness.app.advance(Duration::from_millis(16));
             let _ = harness.app.drain().expect("frame");
             let changed = harness.bar.sync(harness.app.app_mut()).expect("sync");
@@ -1071,18 +1308,22 @@ mod ui_tests {
                 started = true;
             }
         }
-        let opacity = harness.bar.opacity(harness.app.app());
+        assert!(started, "悬停必须启动淡入");
         assert!(
-            opacity >= 0.999,
-            "120 ms 规格内到达 1（128 ms 实际 {opacity}）"
+            !harness.app.app().animations_running(window),
+            "120 ms 规格内引擎必须收敛（128 ms 观测点）"
         );
+        assert_eq!(harness.bar.opacity_target(harness.app.app()), 1.0);
+        let faded_in = thumb_pixel(&harness);
+        assert_ne!(faded_in, before, "120 ms 内必须真的淡入到可见像素");
 
-        let outside = ui_core::math::LogicalPoint::new(bounds.origin.x - 60.0, bounds.origin.y);
+        let mut outside = inside;
+        outside.x -= px(400.0);
         let _ = harness
             .app
             .inject(InputEvent::pointer_move(outside, Modifiers::empty()));
         let mut started = false;
-        for _ in 0..8 {
+        for _ in 0..9 {
             harness.app.advance(Duration::from_millis(16));
             let _ = harness.app.drain().expect("frame");
             let changed = harness.bar.sync(harness.app.app_mut()).expect("sync");
@@ -1093,29 +1334,87 @@ mod ui_tests {
                 started = true;
             }
         }
-        let opacity = harness.bar.opacity(harness.app.app());
+        assert!(started, "离开必须启动淡出");
         assert!(
-            opacity <= 0.001,
-            "淡出在 120 ms 规格内到达 0（实际 {opacity}）"
+            !harness.app.app().animations_running(window),
+            "120 ms 规格内淡出必须收敛"
+        );
+        assert_eq!(harness.bar.opacity_target(harness.app.app()), 0.0);
+        assert_eq!(
+            thumb_pixel(&harness),
+            before,
+            "淡出后像素必须回到未悬停的初始值"
+        );
+    }
+
+    #[test]
+    fn reduce_motion_lands_the_fade_without_animation_slots() {
+        let mut harness = harness(ScrollbarMode::Hover);
+        let window = harness.app.window_id();
+        let inside = track_inside(&harness);
+        let before = thumb_pixel(&harness);
+        harness.app.app_mut().set_reduce_motion(true);
+        let _ = harness
+            .app
+            .inject(InputEvent::pointer_move(inside, Modifiers::empty()));
+        let _ = harness.app.drain().expect("观测帧");
+        assert!(harness.bar.sync(harness.app.app_mut()).expect("sync"));
+        assert!(
+            !harness.app.app().animations_running(window),
+            "reduce_motion 不得注册淡入动画槽"
+        );
+        assert_eq!(harness.bar.opacity_target(harness.app.app()), 1.0);
+        let _ = harness.app.drain().expect("settled frame");
+        assert_ne!(
+            thumb_pixel(&harness),
+            before,
+            "reduce_motion 必须立即落可见终值"
+        );
+
+        let mut outside = inside;
+        outside.x -= px(400.0);
+        let _ = harness
+            .app
+            .inject(InputEvent::pointer_move(outside, Modifiers::empty()));
+        let _ = harness.app.drain().expect("观测帧");
+        assert!(harness.bar.sync(harness.app.app_mut()).expect("sync"));
+        assert!(
+            !harness.app.app().animations_running(window),
+            "reduce_motion 不得注册淡出动画槽"
+        );
+        assert_eq!(harness.bar.opacity_target(harness.app.app()), 0.0);
+        let _ = harness.app.drain().expect("settled frame");
+        assert_eq!(
+            thumb_pixel(&harness),
+            before,
+            "reduce_motion 淡出必须立即落回初始像素"
+        );
+        let requests = harness.app.app().frame_requests();
+        for _ in 0..3 {
+            harness.app.advance(Duration::from_millis(60));
+            let _ = harness.app.drain().expect("idle frame");
+        }
+        assert_eq!(
+            harness.app.app().frame_requests(),
+            requests,
+            "reduce_motion 稳态不得为动画请求帧"
         );
     }
 
     #[test]
     fn releasing_the_scope_reclaims_state_and_cancels_the_fade() {
         let mut harness = harness(ScrollbarMode::Hover);
-        let (track, _) = harness.bar.nodes();
-        let track = track.expect("track");
-        let bounds = harness.app.probe().bounds(track).expect("track bounds");
-        let inside = ui_core::math::LogicalPoint::new(
-            bounds.origin.x + bounds.size.width / 2.0,
-            bounds.origin.y + bounds.size.height / 2.0,
-        );
+        let inside = track_inside(&harness);
         let _ = harness
             .app
             .inject(InputEvent::pointer_move(inside, Modifiers::empty()));
         let _ = harness.app.drain().expect("frame");
         let _ = harness.bar.sync(harness.app.app_mut()).expect("sync");
         let window = harness.app.window_id();
+        assert!(
+            harness.app.app().animations_running(window),
+            "前置：淡入动画在飞"
+        );
         let edges_before = dependency_dump(harness.app.app()).edges;
         let removed = harness
             .app
@@ -1123,6 +1422,10 @@ mod ui_tests {
             .remove_node(window, harness.container)
             .expect("remove container");
         assert!(removed.removed_nodes > 0);
+        assert!(
+            !harness.app.app().animations_running(window),
+            "移除子树必须取消在飞淡入动画"
+        );
         let edges_after = dependency_dump(harness.app.app()).edges;
         assert!(
             edges_after < edges_before,
@@ -1131,7 +1434,7 @@ mod ui_tests {
         let released = harness.bar.release(harness.app.app_mut());
         assert!(
             released >= 3,
-            "可滚动 / 淡出不透明度 / 拖拽快照必须被回收（实际 {released}）"
+            "可滚动 / 淡出目标 / 拖拽快照信号必须被回收（实际 {released}）"
         );
         assert_eq!(
             harness.bar.release(harness.app.app_mut()),

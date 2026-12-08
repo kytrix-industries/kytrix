@@ -32,7 +32,7 @@ use ui_core::{
 use crate::{
     kit::{
         icon::IconKind,
-        interactive::{Interactive, RolePalette, StateRoles, mount_dynamic_icon},
+        interactive::{Interactive, RolePalette, StateRoles, mount_foreground_icon},
         size::{UnifiedSizable, UnifiedSize},
     },
     theme::{handle::ThemeHandle, role::Role},
@@ -366,25 +366,15 @@ impl TabBar {
                             .tree_mut(),
                         parent,
                     )?;
-                tab_for_label.watch(text);
+                tab_for_label.watch_foreground(text);
                 if let Some(close) = close_for_content {
                     let close_icon = close.clone();
-                    let close_bind = close.clone();
                     let side = close_side(size);
                     let close_node =
                         close.build(app, window, parent, move |app, window, parent| {
-                            let icon = mount_dynamic_icon(
-                                app,
-                                window,
-                                parent,
-                                IconKind::X,
-                                side,
-                                move |cx| StylePatch {
-                                    foreground: Some(close_bind.foreground_color(cx)),
-                                    ..StylePatch::default()
-                                },
-                            )?;
-                            close_icon.watch(icon);
+                            let icon =
+                                mount_foreground_icon(app, window, parent, IconKind::X, side)?;
+                            close_icon.watch_foreground(icon);
                             Ok(())
                         })?;
                     set_square_close_style(app, window, close_node, side)?;
@@ -544,7 +534,8 @@ impl TabBar {
             AnimationTarget::Height(px(target.height)),
             spec,
         )?;
-        app.animate(
+        app.animate_scoped(
+            self.inner.scope,
             window,
             indicator,
             AnimationTarget::Translate(LogicalPoint::new(px(target.left), px(0.0))),

@@ -9,6 +9,8 @@ pub(crate) const CHUNK_RETIRE_FRAMES: u32 = 3;
 
 pub(crate) const CHUNK_EFFECT_NONE: u32 = u32::MAX;
 
+pub(crate) const CHUNK_COLOR_SLOT_NONE: u32 = 0;
+
 pub(crate) const CHUNK_TRANSLATE_NONE: u32 = u32::MAX;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -150,6 +152,7 @@ impl RenderSlot {
 #[derive(Clone, Debug)]
 pub struct Chunk {
     pub payload: Arc<[Primitive]>,
+    pub color_roles: Arc<[u8]>,
     pub batch: BatchKey,
     pub chain: ChainId,
     pub generation: u32,
@@ -157,10 +160,13 @@ pub struct Chunk {
     pub glyph_atlas_epoch: u32,
     pub scroll: u32,
     pub translate: u32,
+    pub color_slot: u32,
     pub canvas_generation: u32,
     pub next: ChunkId,
     pub bounds_local: LogicalRect,
     pub painted_bounds_local: LogicalRect,
+    pub painted_shift: LogicalPoint,
+    pub damage_shift: LogicalPoint,
     pub baked_alpha: f32,
     pub flags: u32,
     pub bake: LogicalPoint,
@@ -170,6 +176,7 @@ impl Default for Chunk {
     fn default() -> Self {
         Self {
             payload: Arc::from([]),
+            color_roles: Arc::from([]),
             batch: BatchKey::default(),
             chain: ChainId::NONE,
             generation: 0,
@@ -177,10 +184,13 @@ impl Default for Chunk {
             glyph_atlas_epoch: 0,
             scroll: 0,
             translate: CHUNK_TRANSLATE_NONE,
+            color_slot: CHUNK_COLOR_SLOT_NONE,
             canvas_generation: 0,
             next: ChunkId::NONE,
             bounds_local: LogicalRect::default(),
             painted_bounds_local: LogicalRect::default(),
+            painted_shift: LogicalPoint::ZERO,
+            damage_shift: LogicalPoint::ZERO,
             baked_alpha: 1.0,
             flags: 0,
             bake: LogicalPoint::ZERO,
@@ -192,7 +202,7 @@ const _: () = {
     use core::mem::size_of;
     assert!(size_of::<ChunkId>() == 8);
     assert!(size_of::<RenderSlot>() == 48);
-    assert!(size_of::<Chunk>() == 112);
+    assert!(size_of::<Chunk>() == 152);
 };
 
 #[derive(Debug)]
@@ -447,6 +457,46 @@ impl ChunkStore {
         true
     }
 
+    pub(crate) fn chunk_color_slot(&self, id: ChunkId) -> u32 {
+        self.get(id)
+            .map_or(CHUNK_COLOR_SLOT_NONE, |chunk| chunk.color_slot)
+    }
+
+    pub(crate) fn set_chunk_color_slot(&mut self, id: ChunkId, slot: u32) -> bool {
+        let Some(chunk) = self.get_mut(id) else {
+            return false;
+        };
+        if chunk.color_slot == slot {
+            return false;
+        }
+        chunk.color_slot = slot;
+        true
+    }
+
+    pub(crate) fn chunk_color_roles(&self, id: ChunkId) -> &[u8] {
+        self.get(id).map_or(&[], |chunk| chunk.color_roles.as_ref())
+    }
+
+    pub(crate) fn set_chunk_color_roles(&mut self, id: ChunkId, roles: Arc<[u8]>) {
+        if let Some(chunk) = self.get_mut(id) {
+            chunk.color_roles = roles;
+        }
+    }
+
+    pub(crate) fn set_chunk_damage_shift(&mut self, id: ChunkId, shift: LogicalPoint) {
+        if let Some(chunk) = self.get_mut(id) {
+            chunk.damage_shift = shift;
+        }
+    }
+
+    pub(crate) fn set_chunk_painted_shift(&mut self, id: ChunkId, shift: LogicalPoint) {
+        if let Some(chunk) = self.get_mut(id)
+            && chunk.painted_shift != shift
+        {
+            chunk.painted_shift = shift;
+        }
+    }
+
     pub(crate) fn chunk_effect(&self, id: ChunkId) -> u32 {
         if self.get(id).is_none() {
             return CHUNK_EFFECT_NONE;
@@ -595,15 +645,19 @@ use crate::{
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ChunkSnapshot {
     pub payload: Arc<[Primitive]>,
+    pub color_roles: Arc<[u8]>,
     pub batch: BatchKey,
     pub chain: ChainId,
     pub effect: u32,
     pub scroll: u32,
     pub translate: u32,
+    pub color_slot: u32,
     pub canvas_generation: u32,
     pub bake: LogicalPoint,
     pub bounds_local: LogicalRect,
     pub painted_bounds_local: LogicalRect,
+    pub painted_shift: LogicalPoint,
+    pub damage_shift: LogicalPoint,
     pub baked_alpha: f32,
     pub flags: u32,
     pub next: ChunkId,
@@ -614,15 +668,19 @@ impl Default for ChunkSnapshot {
     fn default() -> Self {
         Self {
             payload: Arc::from([]),
+            color_roles: Arc::from([]),
             batch: BatchKey::default(),
             chain: ChainId::NONE,
             effect: CHUNK_EFFECT_NONE,
             scroll: 0,
             translate: CHUNK_TRANSLATE_NONE,
+            color_slot: CHUNK_COLOR_SLOT_NONE,
             canvas_generation: 0,
             bake: LogicalPoint::ZERO,
             bounds_local: LogicalRect::default(),
             painted_bounds_local: LogicalRect::default(),
+            painted_shift: LogicalPoint::ZERO,
+            damage_shift: LogicalPoint::ZERO,
             baked_alpha: 1.0,
             flags: 0,
             next: ChunkId::NONE,
@@ -635,15 +693,19 @@ impl ChunkSnapshot {
     fn from_store(chunk: &Chunk, effect: u32, geometry_chunk: Option<(GeometryId, u32)>) -> Self {
         Self {
             payload: Arc::clone(&chunk.payload),
+            color_roles: Arc::clone(&chunk.color_roles),
             batch: chunk.batch,
             chain: chunk.chain,
             effect,
             scroll: chunk.scroll,
             translate: chunk.translate,
+            color_slot: chunk.color_slot,
             canvas_generation: chunk.canvas_generation,
             bake: chunk.bake,
             bounds_local: chunk.bounds_local,
             painted_bounds_local: chunk.painted_bounds_local,
+            painted_shift: chunk.painted_shift,
+            damage_shift: chunk.damage_shift,
             baked_alpha: chunk.baked_alpha,
             flags: chunk.flags,
             next: chunk.next,
@@ -1096,7 +1158,7 @@ mod tests {
 
     #[test]
     fn chunk_and_render_slot_sizes_match_design() {
-        assert_eq!(std::mem::size_of::<super::Chunk>(), 112);
+        assert_eq!(std::mem::size_of::<super::Chunk>(), 152);
         assert_eq!(std::mem::size_of::<RenderSlot>(), 48);
         assert_eq!(std::mem::size_of::<ChunkId>(), 8);
     }

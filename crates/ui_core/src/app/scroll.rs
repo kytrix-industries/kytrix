@@ -702,7 +702,7 @@ mod tests {
                 "惯性帧必须向 Scene 标记滚动变化（thumb damage/patch 依据）"
             );
             let overlay = *scene.thumbs().first().expect("场景必须带 thumb overlay");
-            let expanded = expand_at(&scene, Instant::now(), Instant::now()).expect("expand");
+            let expanded = expand_at(&scene, Instant::now()).expect("expand");
             let Plan::Partial(rects) = expanded.plan else {
                 panic!("惯性滚动帧必须是 Partial plan");
             };

@@ -5,7 +5,7 @@ use crate::{
     error::EngineError,
     event::{Action, InputEvent, KeyBinding, KeyCode, Modifiers},
     focus::behavior::FocusBehavior,
-    interaction::{AnimatedValue, AnimationSpec, Easing, ScrollAxes, ScrollConfig},
+    interaction::{AnimationSpec, Easing, ScrollAxes, ScrollConfig},
     math::{LogicalSize, px},
     node::{
         builder::NodeBuilder,
@@ -492,69 +492,44 @@ fn animation(duration: Duration) -> AnimationSpec {
 }
 
 #[test]
-fn releasing_a_scope_reclaims_scoped_transients_and_cancels_their_animations() {
+fn releasing_a_scope_reclaims_scoped_values_without_touching_animations() {
     let (_rt, mut app, window) = setup();
     let scope = app.signal_scope();
     let fade: Transient<f32> = app.transient_scoped(scope, 0.0);
     let tint: Transient<Color> = app.transient_scoped(scope, Color::TRANSPARENT);
-    let root_transient: Transient<f32> = app.transient(1.0);
     let _signal: Signal<u32> = app.signal_scoped(scope, 7);
 
     app.write_transient(&fade, 0.25);
     assert!((*app.read_transient(&fade) - 0.25).abs() < f32::EPSILON);
 
-    let _root_animation = app
-        .animate_values(
-            window,
-            AnimatedValue::Scalar {
-                target: root_transient,
-                to: 5.0,
-            },
-            &[],
-            animation(Duration::from_millis(100)),
-        )
-        .expect("root animation");
-    app.animate_values(
-        window,
-        AnimatedValue::Scalar {
-            target: fade,
-            to: 1.0,
-        },
-        &[],
-        animation(Duration::from_millis(100)),
-    )
-    .expect("fade animation");
-    app.animate_values(
-        window,
-        AnimatedValue::Color {
-            target: tint,
-            to: Color::WHITE,
-        },
-        &[],
-        animation(Duration::from_millis(100)),
-    )
-    .expect("color animation");
-    assert_eq!(app.animation_state.animations.len(), 3);
+    let root = root(&app, window);
+    let node = mount_box(&mut app, window, root);
+    app.animate_progress(window, &[node], animation(Duration::from_millis(100)))
+        .expect("progress animation");
+    assert_eq!(app.animation_state.animations.len(), 1);
 
     assert_eq!(app.release_scope(scope), 3, "信号 1 + 瞬态值 2");
     assert_eq!(scoped_bindings(&app), 0, "无关的表不受影响");
     assert_eq!(
         app.animation_state.animations.len(),
         1,
-        "引用已释放瞬态值的动画必须同批取消"
+        "作用域释放不得取消与信号无关的动画"
     );
-    assert!(app.animations_running(window), "根瞬态的动画仍然在飞");
-    assert!(app.has_animations(), "只保留根作用域的动画");
+    assert!(app.animations_running(window), "动画仍在飞");
 
     app.advance_clock(Duration::from_millis(200));
     app.frame(window).expect("window").expect("frame");
     assert!(!app.animations_running(window), "动画结束后清槽");
-    assert!((*app.read_transient(&root_transient) - 5.0).abs() < 1e-4);
 
     let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = *app.read_transient(&fade);
     }))
     .expect_err("已释放瞬态值的读必须 panic");
+    assert!(panic_message(payload).contains("stale"));
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = *app.read_transient(&tint);
+    }))
+    .expect_err("已释放颜色瞬态值的读必须 panic");
     assert!(panic_message(payload).contains("stale"));
 
     assert_eq!(app.release_scope(scope), 0);

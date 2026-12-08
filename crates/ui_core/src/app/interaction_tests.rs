@@ -13,8 +13,8 @@ use crate::{
     },
     focus::behavior::FocusBehavior,
     interaction::{
-        AnimatedValue, AnimationSpec, DragPhase, Easing, InputThresholds, ScrollAxes, ScrollConfig,
-        ScrollHandle, VirtualListConfig,
+        AnimationSpec, DragPhase, Easing, InputThresholds, ScrollAxes, ScrollConfig, ScrollHandle,
+        VirtualListConfig,
         scroll::{ScrollSession, SessionKind},
     },
     math::{DeviceRect, LogicalPoint, LogicalRect, LogicalSize, dp, px},
@@ -285,7 +285,7 @@ fn app_registered_geometry_reaches_the_encoder() {
         .cloned()
         .expect("提交 Scene");
     let now = std::time::Instant::now();
-    let expanded = crate::render::compose::expand_at(&scene, now, now).expect("expand");
+    let expanded = crate::render::compose::expand_at(&scene, now).expect("expand");
     let draws = expanded.payload.geometry();
     let draw = draws.first().expect("必须编码出一条几何绘制");
     assert_eq!(
@@ -1665,7 +1665,7 @@ fn drag_streams_deltas_and_suppresses_the_click() {
 }
 
 #[test]
-fn animation_ticks_write_the_transient_and_end_in_idle() {
+fn animation_ticks_expose_progress_and_end_in_idle() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
     let node = mount_override(
@@ -1675,14 +1675,9 @@ fn animation_ticks_write_the_transient_and_end_in_idle() {
         LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
     );
     frame(&mut app, window);
-    let progress = app.transient(0.0_f32);
-    let id = app
-        .animate_values(
+    let (id, handle) = app
+        .animate_progress(
             window,
-            AnimatedValue::Scalar {
-                target: progress,
-                to: 1.0,
-            },
             &[node],
             AnimationSpec::Tween {
                 duration: std::time::Duration::from_millis(100),
@@ -1694,10 +1689,7 @@ fn animation_ticks_write_the_transient_and_end_in_idle() {
     app.advance_clock(std::time::Duration::from_millis(50));
     let outcome = frame(&mut app, window);
 
-    assert!(
-        (*app.read_transient(&progress) - 0.5).abs() < 1e-3,
-        "中点 = 0.5"
-    );
+    assert!((handle.value() - 0.5).abs() < 1e-3, "中点 = 0.5");
     assert!(
         matches!(outcome, FrameOutcome::Committed(_)),
         "注册节点每帧重绘 ⇒ 动画期间必然提交"
@@ -1706,7 +1698,7 @@ fn animation_ticks_write_the_transient_and_end_in_idle() {
 
     app.advance_clock(std::time::Duration::from_millis(60));
     frame(&mut app, window);
-    assert_eq!(*app.read_transient(&progress), 1.0);
+    assert_eq!(handle.value(), 1.0);
     assert!(!app.animations_running(window), "结束即删槽");
     assert!(!app.cancel_animation(&id), "槽已删");
 
@@ -1721,7 +1713,6 @@ fn animation_ticks_write_the_transient_and_end_in_idle() {
 fn closed_window_returns_unknown_window() {
     let (_rt, mut app, window) = setup();
     let _id = open_box(&mut app, window, at_point(0.0, 0.0), (20.0, 20.0));
-    let transient = app.transient(0.0_f32);
     assert!(app.close_window(window));
     assert!(app.popup_stack(window).is_none());
 
@@ -1739,15 +1730,7 @@ fn closed_window_returns_unknown_window() {
     ));
 
     let error = app
-        .animate_values(
-            window,
-            AnimatedValue::Scalar {
-                target: transient,
-                to: 1.0,
-            },
-            &[],
-            AnimationSpec::short(),
-        )
+        .animate_progress(window, &[], AnimationSpec::short())
         .expect_err("窗口已关闭");
     assert!(matches!(error, EngineError::UnknownWindow { .. }));
 }
@@ -1960,7 +1943,7 @@ fn key_modifiers_reach_the_handler() {
 }
 
 #[test]
-fn animation_retarget_replaces_the_previous_slot() {
+fn progress_retarget_replaces_the_previous_slot() {
     let (_rt, mut app, window) = setup();
     let root = root_of(&app, window);
     let node = mount_override(
@@ -1970,99 +1953,83 @@ fn animation_retarget_replaces_the_previous_slot() {
         LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
     );
     frame(&mut app, window);
-    let value = app.transient(0.0_f32);
     let spec = AnimationSpec::Tween {
         duration: std::time::Duration::from_millis(100),
         easing: Easing::Linear,
     };
-    app.animate_values(
-        window,
-        AnimatedValue::Scalar {
-            target: value,
-            to: 1.0,
-        },
-        &[node],
-        spec,
-    )
-    .expect("first");
+    let (_first, first) = app.animate_progress(window, &[node], spec).expect("first");
     app.advance_clock(std::time::Duration::from_millis(50));
     frame(&mut app, window);
-    assert!((*app.read_transient(&value) - 0.5).abs() < 1e-3);
+    assert!((first.value() - 0.5).abs() < 1e-3);
 
-    app.animate_values(
-        window,
-        AnimatedValue::Scalar {
-            target: value,
-            to: 0.0,
-        },
-        &[node],
-        spec,
-    )
-    .expect("retarget");
+    let (_second, second) = app
+        .animate_progress(window, &[node], spec)
+        .expect("retarget");
+    assert_eq!(
+        app.animation_state.animations.len(),
+        1,
+        "同一重绘节点集合的进度动画必须替换旧槽"
+    );
     app.advance_clock(std::time::Duration::from_millis(50));
     frame(&mut app, window);
     assert!(
-        (*app.read_transient(&value) - 0.25).abs() < 1e-3,
-        "重定向必须从当前值起步：{}",
-        app.read_transient(&value)
+        (second.value() - 0.5).abs() < 1e-3,
+        "新槽从零重新计时：{}",
+        second.value()
     );
 
     app.advance_clock(std::time::Duration::from_millis(60));
     frame(&mut app, window);
-    assert_eq!(*app.read_transient(&value), 0.0, "终点是 0，不得回弹到 1");
+    assert_eq!(second.value(), 1.0, "新动画必须收口到终值");
     assert!(!app.animations_running(window));
 }
 
 #[test]
-fn zero_duration_animation_cancels_the_previous_slot_on_the_same_target() {
+fn zero_duration_progress_animation_cancels_the_previous_slot() {
     let (_rt, mut app, window) = setup();
-    let value = app.transient(0.0_f32);
-    app.animate_values(
+    let root = root_of(&app, window);
+    let node = mount_override(
+        &mut app,
         window,
-        AnimatedValue::Scalar {
-            target: value,
-            to: 1.0,
-        },
-        &[],
-        AnimationSpec::Tween {
-            duration: std::time::Duration::from_millis(100),
-            easing: Easing::Linear,
-        },
-    )
-    .expect("slow animation");
+        root,
+        LogicalRect::new(px(0.0), px(0.0), px(40.0), px(40.0)),
+    );
+    frame(&mut app, window);
+    let (_first, first) = app
+        .animate_progress(
+            window,
+            &[node],
+            AnimationSpec::Tween {
+                duration: std::time::Duration::from_millis(100),
+                easing: Easing::Linear,
+            },
+        )
+        .expect("slow animation");
     app.advance_clock(std::time::Duration::from_millis(50));
     frame(&mut app, window);
-    assert!(
-        (*app.read_transient(&value) - 0.5).abs() < 1e-3,
-        "先走到中点"
-    );
+    assert!((first.value() - 0.5).abs() < 1e-3, "先走到中点");
 
-    app.animate_values(
-        window,
-        AnimatedValue::Scalar {
-            target: value,
-            to: 0.25,
-        },
-        &[],
-        AnimationSpec::Tween {
-            duration: std::time::Duration::ZERO,
-            easing: Easing::Linear,
-        },
-    )
-    .expect("immediate");
-    assert_eq!(*app.read_transient(&value), 0.25, "零时长必须立即写值");
+    let (_id, immediate) = app
+        .animate_progress(
+            window,
+            &[node],
+            AnimationSpec::Tween {
+                duration: std::time::Duration::ZERO,
+                easing: Easing::Linear,
+            },
+        )
+        .expect("immediate");
+    assert_eq!(immediate.value(), 1.0, "零时长必须立即落终值");
     assert!(
         !app.animations_running(window),
         "零时长不得留下驱动源：旧槽必须一起取消"
     );
+    assert_eq!(app.animation_state.animations.len(), 0);
 
     app.advance_clock(std::time::Duration::from_millis(200));
     frame(&mut app, window);
-    assert_eq!(
-        *app.read_transient(&value),
-        0.25,
-        "旧动画不得在后续帧回写同一个瞬态值"
-    );
+    assert_eq!(immediate.value(), 1.0, "旧动画不得在后续帧回写进度");
+    assert!(!app.animations_running(window));
 }
 
 #[test]

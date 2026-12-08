@@ -95,7 +95,16 @@ const PALETTE_BYTES: usize = 16;
 
 const ALPHA_BYTES: usize = 16;
 
-const PALETTE_IDENTITY: [[f32; 4]; 2] = [[0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]];
+const PALETTE_IDENTITY: [[f32; 4]; 8] = [
+    [0.0, 0.0, 1.0, 1.0],
+    [1.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 0.0],
+];
 
 const ALPHA_IDENTITY: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 
@@ -2035,7 +2044,7 @@ impl UploadArena {
             .len()
             .min(crate::render::frame::MAX_CLIP_ENTRIES) as u32;
         let palette = payload.palette();
-        let palette_count = palette.map_or(2, |palette| palette.device_transforms().len() as u32);
+        let palette_count = palette.map_or(8, |palette| palette.device_transforms().len() as u32);
         let alpha_count = palette.map_or(1, |palette| palette.alpha_table_len());
         let alpha_token = match palette {
             Some(palette) => alpha_token(palette.epoch()),
@@ -2239,7 +2248,8 @@ impl UploadSlot {
         palette_capacity: u32,
         alpha_capacity: u32,
     ) -> Result<Self, EngineError> {
-        let instance_bytes = u64::from(instance_capacity) * 128;
+        let instance_bytes =
+            u64::from(instance_capacity) * crate::paint::instance::PRIMITIVE_BYTES as u64;
         let run_offset = instance_bytes.div_ceil(UPLOAD_ALIGN) * UPLOAD_ALIGN;
         let quad_offset = (run_offset + u64::from(run_capacity) * GLYPH_RUN_BYTES as u64)
             .div_ceil(UPLOAD_ALIGN)

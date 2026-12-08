@@ -4118,11 +4118,13 @@ fn print_input_probe(app: &App, window: WindowId, inputs: &[InputNode], prefix: 
                 .ok()
         });
         let value = app.text_edit_value(window, input.editable).ok();
-        let scrollbar = input
-            .scrollbar
-            .borrow()
-            .as_ref()
-            .map(|bar| (bar.scrollable(app), bar.thumb_rect(app), bar.opacity(app)));
+        let scrollbar = input.scrollbar.borrow().as_ref().map(|bar| {
+            (
+                bar.scrollable(app),
+                bar.thumb_rect(app),
+                bar.opacity_target(app),
+            )
+        });
         let scroll = app
             .scroll_handle(window, input.viewport)
             .and_then(|handle| app.scroll_state(&handle))

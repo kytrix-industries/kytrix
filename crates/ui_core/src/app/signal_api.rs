@@ -45,9 +45,6 @@ pub(crate) fn release_scope(app: &mut App, scope: SignalScope) -> usize {
         return 0;
     };
     let released = signals.len();
-    if !signals.is_empty() {
-        super::animation::release_scope_animations(app, &signals);
-    }
     for signal in signals {
         app.graph.remove_signal(signal);
     }

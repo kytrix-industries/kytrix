@@ -19,6 +19,14 @@ pub(crate) trait ChunkSource {
 
     fn order(&self) -> &[crate::paint::scene::ChunkId];
 
+    fn chunk_color_roles(&self, _id: crate::paint::scene::ChunkId) -> &[u8] {
+        &[]
+    }
+
+    fn chunk_color_slot(&self, _id: crate::paint::scene::ChunkId) -> u32 {
+        crate::paint::scene::CHUNK_COLOR_SLOT_NONE
+    }
+
     fn chunk_scroll(&self, _id: crate::paint::scene::ChunkId) -> u32 {
         0
     }
@@ -61,6 +69,14 @@ impl ChunkSource for crate::paint::scene::ChunkStore {
 
     fn order(&self) -> &[crate::paint::scene::ChunkId] {
         crate::paint::scene::ChunkStore::order(self)
+    }
+
+    fn chunk_color_roles(&self, id: crate::paint::scene::ChunkId) -> &[u8] {
+        crate::paint::scene::ChunkStore::chunk_color_roles(self, id)
+    }
+
+    fn chunk_color_slot(&self, id: crate::paint::scene::ChunkId) -> u32 {
+        crate::paint::scene::ChunkStore::chunk_color_slot(self, id)
     }
 
     fn chunk_scroll(&self, id: crate::paint::scene::ChunkId) -> u32 {
@@ -111,12 +127,15 @@ pub(crate) struct GpuPrimitive {
     pub params1: [f32; 4],
     pub uv: [f32; 4],
     pub clip_rect: [f32; 4],
+    pub params2: [f32; 4],
 }
+
+pub(crate) const PRIMITIVE_BYTES: usize = 144;
 
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
 
-    assert!(size_of::<GpuPrimitive>() == 128);
+    assert!(size_of::<GpuPrimitive>() == PRIMITIVE_BYTES);
     assert!(align_of::<GpuPrimitive>() == 16);
     assert!(offset_of!(GpuPrimitive, bounds) == 0);
     assert!(offset_of!(GpuPrimitive, corner_radius) == 16);
@@ -126,9 +145,10 @@ const _: () = {
     assert!(offset_of!(GpuPrimitive, params1) == 80);
     assert!(offset_of!(GpuPrimitive, uv) == 96);
     assert!(offset_of!(GpuPrimitive, clip_rect) == 112);
+    assert!(offset_of!(GpuPrimitive, params2) == 128);
 };
 
-pub(crate) const GLYPH_RUN_BYTES: usize = 40;
+pub(crate) const GLYPH_RUN_BYTES: usize = 48;
 
 pub(crate) const GLYPH_QUAD_BYTES: usize = 20;
 
@@ -164,6 +184,7 @@ pub(crate) struct GpuGlyphRun {
     pub color: [f32; 4],
     pub clip_rect: [f32; 4],
     pub meta: [u32; 2],
+    pub color_patch: [u32; 2],
 }
 
 const _: () = {
@@ -195,6 +216,23 @@ const _: () = {
     assert!(offset_of!(GpuGlyphQuad, uv) == 8);
     assert!(offset_of!(GpuGlyphQuad, wh_page_flags) == 16);
 };
+
+pub(crate) const COLOR_ROLE_FILL: u8 = 1;
+pub(crate) const COLOR_ROLE_BORDER: u8 = 2;
+pub(crate) const COLOR_ROLE_FOREGROUND: u8 = 4;
+pub(crate) const COLOR_ROLE_MASK: u8 = COLOR_ROLE_FILL | COLOR_ROLE_BORDER | COLOR_ROLE_FOREGROUND;
+
+fn color_params(color_slot: u32, role: u8) -> [f32; 4] {
+    if color_slot == 0 || role & COLOR_ROLE_MASK == 0 {
+        return [0.0; 4];
+    }
+    [
+        color_slot as f32,
+        f32::from(role & COLOR_ROLE_MASK),
+        0.0,
+        0.0,
+    ]
+}
 
 pub(crate) const KIND_QUAD: f32 = 0.0;
 pub(crate) const KIND_IMAGE: f32 = 2.0;
@@ -962,6 +1000,8 @@ impl InstanceEncoder {
             let Some(primitives) = source.chunk_primitives(*chunk_id) else {
                 continue;
             };
+            let color_roles = source.chunk_color_roles(*chunk_id);
+            let color_slot = source.chunk_color_slot(*chunk_id);
             let translate = source.chunk_translate(*chunk_id);
             let chunk_clip = palette
                 .as_deref()
@@ -1018,10 +1058,12 @@ impl InstanceEncoder {
                     image_layers: *image_layers,
                     effect: source.chunk_effect(*chunk_id),
                     transform_slot: transform_slot(translate),
+                    color_slot,
                     kinds: 0,
                 };
                 encoder.encode_chunk(
                     primitives,
+                    color_roles,
                     geometry_chunk,
                     translate,
                     chunk_clip,
@@ -1144,6 +1186,14 @@ fn self_check(buffer: &InstanceBuffer) {
             header.clip_rect.iter().all(|value| value.is_finite()),
             "glyph run {index} clip rect must be finite"
         );
+        debug_assert!(
+            header.color_patch[1] & !u32::from(COLOR_ROLE_FOREGROUND) == 0,
+            "glyph run {index} color mask must only use the foreground channel"
+        );
+        debug_assert!(
+            header.color_patch[0] != 0 || header.color_patch[1] == 0,
+            "glyph run {index} color mask requires a color slot"
+        );
         let clip_index = header.meta[0] & GLYPH_RUN_META_CLIP_INDEX_MASK;
         let clip_depth =
             (header.meta[0] >> GLYPH_RUN_META_CLIP_DEPTH_SHIFT) & GLYPH_RUN_META_CLIP_DEPTH_MASK;
@@ -1232,6 +1282,22 @@ fn self_check(buffer: &InstanceBuffer) {
         debug_assert!(
             clip_index < buffer.clips.len(),
             "instance clip index out of range"
+        );
+        debug_assert!(
+            primitive.params2[0].is_finite()
+                && primitive.params2[0].fract() == 0.0
+                && primitive.params2[0] >= 0.0,
+            "instance color slot must be a non-negative integer"
+        );
+        debug_assert!(
+            primitive.params2[1].is_finite()
+                && primitive.params2[1].fract() == 0.0
+                && (primitive.params2[1] as u32) & !u32::from(COLOR_ROLE_MASK) == 0,
+            "instance color mask must only use known channel bits"
+        );
+        debug_assert!(
+            primitive.params2[2] == 0.0 && primitive.params2[3] == 0.0,
+            "instance color params padding must stay zero"
         );
         debug_assert_eq!(
             primitive.params1[2].fract(),
@@ -1355,6 +1421,7 @@ struct SegmentEncoder<'a> {
     image_layers: u32,
     effect: u32,
     transform_slot: f32,
+    color_slot: u32,
     kinds: u16,
 }
 
@@ -1362,6 +1429,7 @@ impl SegmentEncoder<'_> {
     fn encode_chunk(
         &mut self,
         primitives: &[Primitive],
+        color_roles: &[u8],
         chunk_scope: Option<(crate::paint::geometry::GeometryId, u32)>,
         translate: u32,
         clip: ClipId,
@@ -1373,8 +1441,9 @@ impl SegmentEncoder<'_> {
         self.kinds = 0;
         *self.state = ClipState::unbounded();
         self.seed_clip(clip, bake, palette)?;
-        for primitive in primitives {
-            self.encode_primitive(primitive, LogicalPoint::ZERO)?;
+        for (index, primitive) in primitives.iter().enumerate() {
+            let role = color_roles.get(index).copied().unwrap_or(0);
+            self.encode_primitive(primitive, LogicalPoint::ZERO, role)?;
         }
         self.flush_run();
         Ok(())
@@ -1427,11 +1496,12 @@ impl SegmentEncoder<'_> {
         &mut self,
         primitive: &Primitive,
         offset: LogicalPoint,
+        role: u8,
     ) -> Result<(), EngineError> {
         match primitive {
             Primitive::Quad(quad) => {
-                if quad_visible(quad) {
-                    self.emit_quad(quad, offset);
+                if quad_visible(quad) || role & (COLOR_ROLE_FILL | COLOR_ROLE_BORDER) != 0 {
+                    self.emit_quad(quad, offset, role);
                 }
             }
             Primitive::Shadow(shadow) => {
@@ -1440,14 +1510,16 @@ impl SegmentEncoder<'_> {
                 }
             }
             Primitive::Image(image) => {
-                if !image.modulation.is_transparent() && !image.bounds.is_empty() {
-                    self.emit_image(image, offset);
+                if (!image.modulation.is_transparent() || role & COLOR_ROLE_FOREGROUND != 0)
+                    && !image.bounds.is_empty()
+                {
+                    self.emit_image(image, offset, role);
                 }
             }
             Primitive::GlyphRun(run) => {
-                if !run.color.is_transparent() {
+                if !run.color.is_transparent() || role & COLOR_ROLE_FOREGROUND != 0 {
                     let color0 = self.colors.resolve(&self.resolver, run.color);
-                    self.emit_glyphs(color0, &run.glyphs, offset);
+                    self.emit_glyphs(color0, &run.glyphs, offset, role);
                 }
             }
             Primitive::Text(_) => {}
@@ -1478,7 +1550,7 @@ impl SegmentEncoder<'_> {
                 let canvas_offset =
                     LogicalPoint::new(offset.x + draw.offset.x, offset.y + draw.offset.y);
                 for inner in draw.primitives() {
-                    self.encode_primitive(inner, canvas_offset)?;
+                    self.encode_primitive(inner, canvas_offset, 0)?;
                 }
             }
         }
@@ -1818,7 +1890,7 @@ impl SegmentEncoder<'_> {
         });
     }
 
-    fn emit_quad(&mut self, quad: &crate::paint::primitive::Quad, offset: LogicalPoint) {
+    fn emit_quad(&mut self, quad: &crate::paint::primitive::Quad, offset: LogicalPoint, role: u8) {
         self.ensure_clip();
         let bounds = device_bounds(self.device_rect(quad.bounds.translate(offset)));
         if bounds[2] <= 0.0 || bounds[3] <= 0.0 {
@@ -1871,6 +1943,7 @@ impl SegmentEncoder<'_> {
             ],
             uv: [0.0; 4],
             clip_rect: self.clip_rect(),
+            params2: color_params(self.color_slot, role),
         };
         self.instances.push(instance);
     }
@@ -1907,11 +1980,17 @@ impl SegmentEncoder<'_> {
             ],
             uv: [0.0; 4],
             clip_rect: self.clip_rect(),
+            params2: [0.0; 4],
         };
         self.instances.push(instance);
     }
 
-    fn emit_image(&mut self, image: &crate::paint::primitive::Image, offset: LogicalPoint) {
+    fn emit_image(
+        &mut self,
+        image: &crate::paint::primitive::Image,
+        offset: LogicalPoint,
+        role: u8,
+    ) {
         self.ensure_clip();
         if image.bounds.is_empty() {
             return;
@@ -1942,6 +2021,7 @@ impl SegmentEncoder<'_> {
             ],
             uv: image.tile.uv(),
             clip_rect: self.clip_rect(),
+            params2: color_params(self.color_slot, role),
         };
         self.instances.push(instance);
     }
@@ -1951,6 +2031,7 @@ impl SegmentEncoder<'_> {
         color0: LinearPremulRgba,
         glyphs: &[crate::paint::primitive::PositionedGlyph],
         offset: LogicalPoint,
+        role: u8,
     ) {
         self.ensure_clip();
         let clip_rect = self.clip_rect();
@@ -2023,6 +2104,11 @@ impl SegmentEncoder<'_> {
         }
         self.flush_run();
         let run_index = self.runs.len() as u32;
+        let run_color_patch = if self.color_slot != 0 && role & COLOR_ROLE_FOREGROUND != 0 {
+            [self.color_slot, u32::from(COLOR_ROLE_FOREGROUND)]
+        } else {
+            [0, 0]
+        };
         self.runs.push(GpuGlyphRun {
             color: color0.to_array(),
             clip_rect,
@@ -2032,6 +2118,7 @@ impl SegmentEncoder<'_> {
                         << GLYPH_RUN_META_CLIP_DEPTH_SHIFT),
                 count,
             ],
+            color_patch: run_color_patch,
         });
         flush_group(self.ops, self.group);
         self.ops.push(FrameOp::GlyphRun {
@@ -2465,10 +2552,10 @@ mod tests {
     }
 
     #[test]
-    fn layout_is_128_by_16() {
+    fn layout_is_144_by_16() {
         use std::mem::{align_of, offset_of, size_of};
 
-        assert_eq!(size_of::<GpuPrimitive>(), 128);
+        assert_eq!(size_of::<GpuPrimitive>(), 144);
         assert_eq!(align_of::<GpuPrimitive>(), 16);
         assert_eq!(offset_of!(GpuPrimitive, bounds), 0);
         assert_eq!(offset_of!(GpuPrimitive, corner_radius), 16);
@@ -2478,6 +2565,7 @@ mod tests {
         assert_eq!(offset_of!(GpuPrimitive, params1), 80);
         assert_eq!(offset_of!(GpuPrimitive, uv), 96);
         assert_eq!(offset_of!(GpuPrimitive, clip_rect), 112);
+        assert_eq!(offset_of!(GpuPrimitive, params2), 128);
     }
 
     #[test]
@@ -2493,6 +2581,85 @@ mod tests {
         for value in params1 {
             assert_eq!(value.fract(), 0.0, "params1 必须是整数值");
         }
+    }
+
+    #[test]
+    fn color_roles_stamp_the_instance_slot_and_channel_mask() {
+        let scene = scene_with(|scene, chunk| {
+            assert!(scene.push(chunk, quad_primitive(solid())));
+            scene
+                .set_chunk_color_roles(chunk, Arc::from([crate::paint::instance::COLOR_ROLE_FILL]));
+            scene.set_chunk_color_slot(chunk, 7);
+        });
+        let buffer = encode(&scene);
+        let instance = buffer.instances[0];
+        assert_eq!(
+            instance.params2,
+            [
+                7.0,
+                f32::from(crate::paint::instance::COLOR_ROLE_FILL),
+                0.0,
+                0.0
+            ],
+            "chunk 槽位与图元通道掩码必须写入实例参数块"
+        );
+    }
+
+    #[test]
+    fn color_roles_stamp_the_glyph_run_foreground_patch() {
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
+        assert!(scene.push(
+            chunk,
+            Primitive::GlyphRun(GlyphRun {
+                color: Color::BLACK,
+                glyphs: vec![],
+            }),
+        ));
+        scene.set_chunk_color_roles(
+            chunk,
+            Arc::from([crate::paint::instance::COLOR_ROLE_FOREGROUND]),
+        );
+        scene.set_chunk_color_slot(chunk, 3);
+        scene.set_order(&[chunk]);
+        let buffer = encode(&scene);
+        assert_eq!(buffer.runs.len(), 0, "空 glyph run 不得生成 run 头");
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
+        let glyph = crate::paint::primitive::PositionedGlyph {
+            tile: AtlasTile {
+                atlas: AtlasKind::Glyph,
+                page: 0,
+                u0: 0.0,
+                v0: 0.0,
+                u1: 1.0,
+                v1: 1.0,
+                generation: 1,
+                slot: 0,
+                slot_epoch: 0,
+            },
+            position: LogicalPoint::new(px(1.0), px(2.0)),
+            size: crate::math::LogicalSize::new(px(4.0), px(5.0)),
+        };
+        assert!(scene.push(
+            chunk,
+            Primitive::GlyphRun(GlyphRun {
+                color: Color::BLACK,
+                glyphs: vec![glyph],
+            }),
+        ));
+        scene.set_chunk_color_roles(
+            chunk,
+            Arc::from([crate::paint::instance::COLOR_ROLE_FOREGROUND]),
+        );
+        scene.set_chunk_color_slot(chunk, 3);
+        scene.set_order(&[chunk]);
+        let buffer = encode(&scene);
+        assert_eq!(
+            buffer.runs[0].color_patch,
+            [3, u32::from(crate::paint::instance::COLOR_ROLE_FOREGROUND)],
+            "glyph run 必须携带颜色槽位与前景通道掩码"
+        );
     }
 
     #[test]

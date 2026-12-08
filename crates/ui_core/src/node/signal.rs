@@ -219,13 +219,6 @@ impl SignalSlot {
         }
     }
 
-    pub(crate) fn transient_ref<T: 'static>(&self) -> Option<&T> {
-        match self.value.as_ref()? {
-            SignalValue::Transient(value) => value.downcast_ref::<T>(),
-            SignalValue::Owned(_) => None,
-        }
-    }
-
     pub(crate) fn read_owned<T: 'static>(&self, id: SignalId) -> SignalRef<T> {
         match self.expect_value() {
             SignalValue::Owned(value) => SignalRef::from_any(Rc::clone(value), id),
@@ -391,6 +384,15 @@ impl StateStore {
             .map_or(&[], |slot| slot.signals.as_slice())
     }
 
+    pub(crate) fn scope_live(&self, scope: SignalScope) -> bool {
+        if scope.index() == SignalScope::ROOT.index() {
+            return true;
+        }
+        self.scopes
+            .get(scope.index() as usize)
+            .is_some_and(|slot| !slot.released)
+    }
+
     pub(crate) fn release_scope(&mut self, scope: SignalScope) -> Option<Vec<SignalId>> {
         if scope.index() == SignalScope::ROOT.index() {
             return None;
@@ -502,10 +504,6 @@ impl StateStore {
     #[cfg(test)]
     pub(crate) fn owned_ref<T: 'static>(&self, id: SignalId) -> Option<&T> {
         self.slot_if_live(id)?.owned_ref::<T>()
-    }
-
-    pub(crate) fn transient_ref<T: 'static>(&self, id: SignalId) -> Option<&T> {
-        self.slot_if_live(id)?.transient_ref::<T>()
     }
 
     #[inline]

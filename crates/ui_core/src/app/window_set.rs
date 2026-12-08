@@ -647,7 +647,7 @@ pub(crate) fn close_window(app: &mut App, id: WindowId) -> bool {
         }
     }
     if let Some(scope) = app.window_set.scopes.remove(&id) {
-        super::signal_api::release_scope(app, scope);
+        let _ = app.release_scope(scope);
     }
     if app.caret_blink().owner().and_then(NodeId::window) == Some(id) {
         app.caret_blink_mut().release_owner();

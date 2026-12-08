@@ -6,8 +6,7 @@ use crate::{
     render::{
         DirtyRects,
         backend::compositor::GpuRenderer,
-        compositor::{FramePlan, Plan, plan},
-        damage::DamageSummary,
+        compositor::{FramePlan, Plan},
         timer::FrameTimings,
     },
     test_support::{
@@ -46,7 +45,7 @@ pub(crate) fn render_offscreen_scene(
     let mut renderer = offscreen_gpu(size)?;
     renderer.set_scale(scale.factor());
     upload_atlases(app, &mut renderer);
-    let expanded = crate::render::compose::expand_at(&scene, now, now)?;
+    let expanded = crate::render::compose::expand_at(&scene, now)?;
     let mut frame = FramePlan::new(Plan::Full, true);
     let mut timings = FrameTimings::new();
     renderer.submit_snapshot(
@@ -71,7 +70,6 @@ pub enum PixelFrame {
 pub struct PersistentPixels {
     renderer: GpuRenderer,
     surface: (u32, u32),
-    bounds: DeviceRect,
 }
 
 impl PersistentPixels {
@@ -87,7 +85,6 @@ impl PersistentPixels {
                 renderer
             },
             surface,
-            bounds: surface_bounds(surface),
         })
     }
 
@@ -107,6 +104,16 @@ impl PersistentPixels {
         window: WindowId,
         record: &FrameRecord,
     ) -> Result<PixelFrame, EngineError> {
+        self.present_record_at(app, window, record, app.frame_time())
+    }
+
+    pub(crate) fn present_record_at(
+        &mut self,
+        app: &App,
+        window: WindowId,
+        record: &FrameRecord,
+        at: std::time::Instant,
+    ) -> Result<PixelFrame, EngineError> {
         let target = app
             .window(window)
             .ok_or(EngineError::UnknownWindow { window })?;
@@ -121,20 +128,14 @@ impl PersistentPixels {
         let scene = target.pending_scene().ok_or(EngineError::PixelHarness {
             cause: PixelHarnessCause::NoCommittedFrame,
         })?;
-        let now = std::time::Instant::now();
-        let expanded = crate::render::compose::expand_at(scene, now, now)?;
-        let damage = record.damage.clone();
-        let plan = if record.damage_full {
-            Plan::Full
-        } else {
-            plan(
-                DamageSummary {
-                    full: false,
-                    rects: damage.len(),
-                },
-                &damage,
-                self.bounds,
-            )
+        let expanded = crate::render::compose::expand_at(scene, at)?;
+        let plan = match expanded.plan {
+            Plan::Idle => Plan::Full,
+            plan => plan,
+        };
+        let damage = match plan {
+            Plan::Partial(rects) => rects.as_slice().to_vec(),
+            Plan::Idle | Plan::Full => record.damage.clone(),
         };
         upload_atlases(app, &mut self.renderer);
         let fresh = self.renderer.is_fresh();
@@ -278,10 +279,6 @@ fn covering_size(window: &Window) -> Result<(u32, u32), EngineError> {
         .ok_or(EngineError::PixelHarness {
             cause: PixelHarnessCause::UnrepresentableSurface,
         })
-}
-
-fn surface_bounds(surface: (u32, u32)) -> DeviceRect {
-    DeviceRect::new(dp(0), dp(0), dp(surface.0 as i32), dp(surface.1 as i32))
 }
 
 fn readback(renderer: &mut GpuRenderer) -> Result<SnapshotImage, EngineError> {
@@ -442,21 +439,23 @@ pub fn describe_error(error: &SnapshotError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{
         PersistentPixels, PixelFrame, changed_pixels, compare_pixels, covering_size, offscreen_gpu,
-        pixel, readback, render_offscreen_scene, upload_atlases,
+        pixel, readback, region_diff, render_offscreen_scene, upload_atlases,
     };
     use crate::{
         interaction::{AnimationSpec, AnimationTarget, Easing},
-        math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, Vec2, px},
+        math::{
+            DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, LogicalSize, Vec2, dp, px,
+        },
         node::{builder::NodeBuilder, id::NodeId},
         paint::{
             canvas::Canvas,
             color::Color,
             geometry::{GeometryDesc, GeometryId, GeometryPipeline, IndexType, Topology},
-            primitive::Path,
+            primitive::{Border, Gradient, GradientKind, Path},
             style::{PaintSpec, ShadowSpec, Shadows, StylePatch},
             style_builder::StyleBuilder,
         },
@@ -479,6 +478,32 @@ mod tests {
     const RED: [u8; 4] = [255, 0, 0, 255];
     const DAMAGE_PAD: u32 = 1;
 
+    fn commit_frame_at(app: &mut TestApp, deadline: Instant) {
+        let window = app.window_id();
+        let period = Duration::from_millis(8);
+        let clock = app
+            .app()
+            .window(window)
+            .expect("窗口")
+            .frame_clock()
+            .clone();
+        assert!(clock.request_frame());
+        assert!(clock.note_vsync(deadline - period, period));
+        let built = app
+            .app_mut()
+            .begin_frame_tick()
+            .expect("begin frame tick")
+            .built;
+        assert!(built > 0, "显式 deadline 必须构建一帧");
+    }
+
+    fn attach_handoff_sink(app: &mut TestApp) {
+        let window = app.window_id();
+        app.app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .attach_frame_sink(crate::test_support::recording_sink::recording_sink());
+    }
     fn white() -> PaintSpec {
         PaintSpec {
             background: Color::WHITE,
@@ -542,6 +567,17 @@ mod tests {
 
     fn baseline(app: &TestApp) -> SnapshotImage {
         app.read_pixels().expect("WARP / Metal / lavapipe 离屏读回")
+    }
+
+    fn offscreen_at(
+        app: &TestApp,
+        window: crate::window::WindowId,
+        deadline: Instant,
+    ) -> SnapshotImage {
+        let window_ref = app.app().window(window).expect("窗口");
+        let size = covering_size(window_ref).expect("尺寸");
+        let scale = window_ref.device_pixel_ratio();
+        render_offscreen_scene(app.app(), window_ref, size, scale, deadline).expect("离屏读回")
     }
 
     fn harness(app: &TestApp) -> PersistentPixels {
@@ -619,17 +655,6 @@ mod tests {
         pixel(pixels, point.0, point.1)
     }
 
-    fn page_corner(app: &TestApp) -> LogicalRect {
-        let window = app.app().window(app.window_id()).expect("窗口");
-        let size = window.size();
-        LogicalRect::new(
-            px(size.width.value() - 40.0),
-            px(size.height.value() - 40.0),
-            px(20.0),
-            px(20.0),
-        )
-    }
-
     fn register_triangle_geometry(app: &mut TestApp, bounds: LogicalRect) -> GeometryId {
         let points = [[0.0f32, 0.0, -1.0], [20.0, 0.0, -1.0], [0.0, 10.0, -1.0]];
         let vertex_bytes: Vec<u8> = points
@@ -662,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn the_persistent_target_keeps_pixels_outside_a_narrow_damage_set() {
+    fn the_persistent_target_repaints_the_planned_damage_set() {
         let _guard = gpu_guard();
         let mut app = TestApp::new();
         backdrop(&mut app);
@@ -694,22 +719,9 @@ mod tests {
             removed.damage
         );
 
-        let mut narrowed = removed.clone();
-        narrowed.damage = vec![device_rect(&app, page_corner(&app))];
-        let stale = replay_record(&app, &mut pixels, &narrowed);
-        assert_incremental(&stale);
-        assert_eq!(
-            pixel_at(pixels_of(&stale), point_inside(box_bounds)),
-            BLUE,
-            "damage 未覆盖时旧像素必须残留在持久目标上（scissor 之外不重绘）"
-        );
-        assert!(
-            compare_pixels(&baseline(&app), pixels_of(&stale), &[]).span > 128,
-            "漏覆盖的帧必须与整帧基线明显不一致"
-        );
-
         let healed = replay_record(&app, &mut pixels, &removed);
         assert_incremental(&healed);
+        assert_changes_within_damage(&pixels_of(&first).clone(), &healed);
         assert_eq!(
             pixel_at(pixels_of(&healed), point_inside(box_bounds)),
             WHITE,
@@ -2561,6 +2573,231 @@ mod tests {
     }
 
     #[test]
+    fn a_rotated_box_under_a_clip_renders_like_the_palette_path_on_the_gpu() {
+        let _guard = gpu_guard();
+        let mut palette = TestApp::new();
+        let palette_window = palette.window_id();
+        let palette_root = palette
+            .app()
+            .window(palette_window)
+            .expect("窗口")
+            .tree()
+            .root();
+        let _palette_backdrop = backdrop(&mut palette);
+        let bounds = LogicalRect::new(px(100.0), px(100.0), px(80.0), px(40.0));
+        let palette_node = mount(&mut palette, palette_root, bounds, blue());
+        let _ = drain(&mut palette);
+        palette
+            .app_mut()
+            .animate(
+                palette_window,
+                palette_node,
+                AnimationTarget::Rotate(std::f32::consts::FRAC_PI_2),
+                AnimationSpec::Tween {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("palette 旋转");
+        let _ = drain(&mut palette);
+        {
+            let tree = palette.app().window(palette_window).expect("窗口").tree();
+            assert!(
+                tree.chunk_origin(palette_node).is_some(),
+                "前置：无裁剪的叶子必须走 palette 外部化路径"
+            );
+        }
+        let palette_pixels = baseline(&palette);
+
+        let mut baked = TestApp::new();
+        let baked_window = baked.window_id();
+        let baked_root = baked
+            .app()
+            .window(baked_window)
+            .expect("窗口")
+            .tree()
+            .root();
+        let _baked_backdrop = backdrop(&mut baked);
+        let baked_node = {
+            let tree = baked
+                .app_mut()
+                .window_mut(baked_window)
+                .expect("窗口")
+                .tree_mut();
+            let clip = NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(60.0))
+                        .top(px(60.0))
+                        .size(px(160.0), px(160.0))
+                        .overflow_hidden()
+                        .build(),
+                )
+                .build(tree, baked_root)
+                .expect("裁剪容器");
+            NodeBuilder::boxed()
+                .layout_override(LogicalRect::new(px(40.0), px(40.0), px(80.0), px(40.0)))
+                .paint(blue())
+                .build(tree, clip)
+                .expect("裁剪内叶子")
+        };
+        let _ = drain(&mut baked);
+        baked
+            .app_mut()
+            .animate(
+                baked_window,
+                baked_node,
+                AnimationTarget::Rotate(std::f32::consts::FRAC_PI_2),
+                AnimationSpec::Tween {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("烘焙旋转");
+        let _ = drain(&mut baked);
+        {
+            let tree = baked.app().window(baked_window).expect("窗口").tree();
+            assert!(
+                tree.chunk_origin(baked_node).is_none(),
+                "前置：裁剪子树里的叶子必须走烘焙路径"
+            );
+            let chunk = tree.chunk_of(baked_node).expect("chunk");
+            let index = tree.chunks.chunk_translate(chunk);
+            assert_ne!(
+                index,
+                crate::paint::scene::CHUNK_TRANSLATE_NONE,
+                "烘焙路径必须挂上旋转变换槽位"
+            );
+            assert_eq!(
+                tree.chains().palettes().slot_transform(index + 1),
+                [0.0, 0.0, 1.0, 1.0],
+                "烘焙旋转槽位必须是纯旋转"
+            );
+        }
+        let baked_pixels = baseline(&baked);
+        let span = region_diff(&palette_pixels, &baked_pixels, 124, 84, 156, 156);
+        assert_eq!(span, 0, "palette 与烘焙路径必须逐字节一致：span={span}");
+        for point in [(140u32, 85u32), (140, 120), (140, 155)] {
+            assert_eq!(
+                pixel_at(&palette_pixels, point),
+                BLUE,
+                "palette 路径旋转后的盒必须覆盖 {point:?}"
+            );
+            assert_eq!(
+                pixel_at(&baked_pixels, point),
+                pixel_at(&palette_pixels, point),
+                "烘焙路径在 {point:?} 必须与 palette 路径一致"
+            );
+        }
+        for point in [(105u32, 120u32), (175, 120)] {
+            assert_eq!(
+                pixel_at(&baked_pixels, point),
+                pixel_at(&palette_pixels, point),
+                "旋转后原盒左右端在 {point:?} 必须让出且两条路径一致"
+            );
+            assert_eq!(pixel_at(&baked_pixels, point), WHITE);
+        }
+    }
+
+    #[test]
+    fn a_rotated_box_under_a_scrolled_viewport_turns_about_its_screen_center() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let window = app.window_id();
+        let (viewport, handle) = mount_scrolled_viewport(&mut app);
+        let row = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            let clip = NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(20.0))
+                        .top(px(320.0))
+                        .size(px(240.0), px(120.0))
+                        .overflow_hidden()
+                        .build(),
+                )
+                .build(tree, viewport)
+                .expect("滚动内容里的裁剪容器");
+            NodeBuilder::boxed()
+                .layout_override(LogicalRect::new(px(20.0), px(20.0), px(80.0), px(40.0)))
+                .paint(blue())
+                .build(tree, clip)
+                .expect("滚动行")
+        };
+        app.app_mut()
+            .scroll_to(&handle, LogicalPoint::new(px(0.0), px(300.0)))
+            .expect("滚动");
+        let _ = drain(&mut app);
+        assert_eq!(
+            pixel_at(&baseline(&app), (180, 140)),
+            BLUE,
+            "前置：滚动 offset=300 时行中心在屏幕 (180,140)"
+        );
+        app.app_mut()
+            .animate(
+                window,
+                row,
+                AnimationTarget::Rotate(std::f32::consts::FRAC_PI_2),
+                AnimationSpec::Tween {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("滚动子树旋转");
+        let record = drain(&mut app);
+        {
+            let tree = app.app().window(window).expect("窗口").tree();
+            assert!(
+                tree.chunk_origin(row).is_none(),
+                "前置：滚动子树里的裁剪叶子必须走烘焙路径"
+            );
+            let chunk = tree.chunk_of(row).expect("chunk");
+            let index = tree.chunks.chunk_translate(chunk);
+            assert_ne!(
+                index,
+                crate::paint::scene::CHUNK_TRANSLATE_NONE,
+                "滚动父级下的旋转必须烘焙到变换槽位"
+            );
+            assert_eq!(
+                tree.chains().rotation_at(index).expect("烘焙旋转").pivot,
+                LogicalPoint::new(px(180.0), px(440.0)),
+                "烘焙枢轴必须是滚动内容坐标里的节点中心"
+            );
+        }
+        let swept = crate::math::DeviceRect::new(dp(135), dp(100), dp(225), dp(185));
+        assert!(
+            damage_covers(&record.damage, swept),
+            "damage 必须覆盖滚动+裁剪后的扫掠 AABB {swept:?}（实际 {:?}）",
+            record.damage
+        );
+        let pixels = baseline(&app);
+        assert_eq!(
+            pixel_at(&pixels, (180, 105)),
+            BLUE,
+            "90° 旋转后的行必须覆盖原位置上方（绕屏幕中心）"
+        );
+        assert_eq!(
+            pixel_at(&pixels, (180, 175)),
+            BLUE,
+            "90° 旋转后的行必须覆盖原位置下方"
+        );
+        assert_eq!(
+            pixel_at(&pixels, (150, 140)),
+            WHITE,
+            "旋转后原行左端必须让出"
+        );
+        assert_eq!(
+            pixel_at(&pixels, (210, 140)),
+            WHITE,
+            "旋转后原行右端必须让出"
+        );
+        assert_eq!(pixel_at(&pixels, (180, 140)), BLUE, "旋转中心必须仍被覆盖");
+    }
+
+    #[test]
     fn a_container_translate_animation_composites_the_whole_group() {
         let _guard = gpu_guard();
         let mut composite = TestApp::new();
@@ -3831,12 +4068,8 @@ mod tests {
             .pending_scene()
             .cloned()
             .expect("提交 Scene");
-        let merged = crate::render::compose::expand_at(
-            &scene,
-            std::time::Instant::now(),
-            std::time::Instant::now(),
-        )
-        .expect("expand merged");
+        let merged = crate::render::compose::expand_at(&scene, std::time::Instant::now())
+            .expect("expand merged");
         let glyph_batches = merged
             .payload
             .batches()
@@ -3852,12 +4085,8 @@ mod tests {
             batch.kind == crate::render::frame::BatchKind::GlyphRun && batch.op_len > 1
         });
         assert!(multi_run, "两个相邻文本节点必须合并为多 run glyph 批次");
-        let mut split = crate::render::compose::expand_at(
-            &scene,
-            std::time::Instant::now(),
-            std::time::Instant::now(),
-        )
-        .expect("expand split");
+        let mut split = crate::render::compose::expand_at(&scene, std::time::Instant::now())
+            .expect("expand split");
         split.payload.rebuild_batches_without_glyph_merge();
         assert!(
             split
@@ -4048,6 +4277,839 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_fill_palette_handoff_matches_the_ui_tier_pixels_on_warp() {
+        let _guard = gpu_guard();
+        let bounds = LogicalRect::new(px(120.0), px(90.0), px(120.0), px(80.0));
+        let from = Color::srgb(0.0, 0.0, 1.0, 1.0);
+        for (case, to) in [
+            ("opaque", Color::srgb(1.0, 0.0, 0.0, 1.0)),
+            ("translucent", Color::srgb(1.0, 0.0, 0.0, 0.5)),
+        ] {
+            let paint = PaintSpec {
+                background: from,
+                ..PaintSpec::default()
+            };
+            let duration = Duration::from_millis(400);
+            let fraction = 0.4;
+            let sample_after = duration.mul_f32(fraction);
+
+            let mut palette = TestApp::new();
+            let window = palette.window_id();
+            let sink = crate::test_support::recording_sink::recording_sink();
+            palette
+                .app_mut()
+                .window_mut(window)
+                .expect("窗口")
+                .attach_frame_sink(sink);
+            backdrop(&mut palette);
+            let root = palette.app().window(window).expect("窗口").tree().root();
+            let node = mount(&mut palette, root, bounds, paint.clone());
+            let _ = drain(&mut palette);
+            let start = palette.app().frame_time();
+            palette
+                .app_mut()
+                .animate(
+                    window,
+                    node,
+                    AnimationTarget::Fill(to),
+                    AnimationSpec::Tween {
+                        duration,
+                        easing: Easing::Linear,
+                    },
+                )
+                .expect("fill 动画");
+            let _ = drain(&mut palette);
+            assert!(
+                palette.app().palette_handoff_active(window),
+                "{case}: 无裁剪叶子必须走 palette 交棒"
+            );
+            let deadline = start + sample_after;
+            let palette_pixels = {
+                let window_ref = palette.app().window(window).expect("窗口");
+                let size = covering_size(window_ref).expect("尺寸");
+                let scale = window_ref.device_pixel_ratio();
+                render_offscreen_scene(palette.app(), window_ref, size, scale, deadline)
+                    .expect("palette 离屏读回")
+            };
+
+            let mut ui = TestApp::new();
+            let ui_window = ui.window_id();
+            backdrop(&mut ui);
+            let ui_root = ui.app().window(ui_window).expect("窗口").tree().root();
+            let size = ui.app().window(ui_window).expect("窗口").size();
+            let clip = {
+                let tree = ui.app_mut().window_mut(ui_window).expect("窗口").tree_mut();
+                NodeBuilder::boxed()
+                    .style(
+                        StyleBuilder::new()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .size(size.width, size.height)
+                            .overflow_hidden()
+                            .build(),
+                    )
+                    .build(tree, ui_root)
+                    .expect("裁剪容器")
+            };
+            let ui_node = mount(&mut ui, clip, bounds, paint);
+            let _ = drain(&mut ui);
+            let ui_start = ui.app().frame_time();
+            ui.app_mut()
+                .animate(
+                    ui_window,
+                    ui_node,
+                    AnimationTarget::Fill(to),
+                    AnimationSpec::Tween {
+                        duration,
+                        easing: Easing::Linear,
+                    },
+                )
+                .expect("UI 路径 fill 动画");
+            ui.advance(sample_after);
+            let _ = drain(&mut ui);
+            assert!(
+                !ui.app().palette_handoff_active(ui_window),
+                "{case}: 裁剪子树必须强制 UI 路径"
+            );
+            let ui_pixels = {
+                let window_ref = ui.app().window(ui_window).expect("窗口");
+                let size = covering_size(window_ref).expect("尺寸");
+                let scale = window_ref.device_pixel_ratio();
+                render_offscreen_scene(ui.app(), window_ref, size, scale, ui_start + sample_after)
+                    .expect("UI 离屏读回")
+            };
+
+            let device = device_rect(&palette, bounds);
+            let edges = [
+                device.x0.value().max(0) as u32,
+                device.x1.value().max(0) as u32,
+                device.y0.value().max(0) as u32,
+                device.y1.value().max(0) as u32,
+            ];
+            let (span, compared) = interior_span(&ui_pixels, &palette_pixels, &edges);
+            assert!(compared > 0, "{case}: 必须比较到节点内部的真实覆盖像素");
+            assert!(
+                span <= 1,
+                "{case}: palette 交棒与 UI 逐帧路径必须 ≤1 LSB（本机 WARP 实测 0）：span={span}"
+            );
+            assert_eq!(
+                pixel_at(&palette_pixels, (60, 60)),
+                WHITE,
+                "{case}: 补丁不得泄漏到节点之外的背景"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fill_palette_patch_leaves_the_border_color_untouched_on_warp() {
+        let _guard = gpu_guard();
+        let bounds = LogicalRect::new(px(120.0), px(90.0), px(120.0), px(80.0));
+        let paint = PaintSpec {
+            background: Color::srgb(0.0, 0.0, 1.0, 1.0),
+            border: Some(Border {
+                width: px(4.0),
+                color: Color::WHITE,
+            }),
+            ..PaintSpec::default()
+        };
+        let duration = Duration::from_millis(400);
+        let sample_after = duration.mul_f32(0.5);
+
+        let mut palette = TestApp::new();
+        let window = palette.window_id();
+        let sink = crate::test_support::recording_sink::recording_sink();
+        palette
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .attach_frame_sink(sink);
+        backdrop(&mut palette);
+        let root = palette.app().window(window).expect("窗口").tree().root();
+        let node = mount(&mut palette, root, bounds, paint);
+        let _ = drain(&mut palette);
+        let before = baseline(&palette);
+        assert_eq!(
+            pixel_at(&before, (121, 130)),
+            WHITE,
+            "前置：内圈边框像素必须是白色"
+        );
+        let start = palette.app().frame_time();
+        palette
+            .app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Fill(Color::srgb(1.0, 0.0, 0.0, 1.0)),
+                AnimationSpec::Tween {
+                    duration,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("fill 动画");
+        let _ = drain(&mut palette);
+        assert!(
+            palette.app().palette_handoff_active(window),
+            "有纯色填充的带边框叶子必须走 palette 交棒"
+        );
+        let mid = {
+            let window_ref = palette.app().window(window).expect("窗口");
+            let size = covering_size(window_ref).expect("尺寸");
+            let scale = window_ref.device_pixel_ratio();
+            render_offscreen_scene(palette.app(), window_ref, size, scale, start + sample_after)
+                .expect("离屏读回")
+        };
+        assert_ne!(
+            pixel_at(&mid, (180, 130)),
+            pixel_at(&before, (180, 130)),
+            "填充色必须真的被补丁重染色"
+        );
+        assert_eq!(
+            pixel_at(&mid, (121, 130)),
+            pixel_at(&before, (121, 130)),
+            "不透明边框的颜色不得被 fill 补丁染色"
+        );
+    }
+
+    #[test]
+    fn a_fill_on_a_shadowed_node_patches_the_render_thread_and_keeps_the_shadow_color() {
+        let _guard = gpu_guard();
+        let bounds = LogicalRect::new(px(120.0), px(90.0), px(120.0), px(80.0));
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let sink = crate::test_support::recording_sink::recording_sink();
+        app.app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .attach_frame_sink(sink);
+        backdrop(&mut app);
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let node = mount(
+            &mut app,
+            root,
+            bounds,
+            PaintSpec {
+                background: Color::srgb(0.0, 0.0, 1.0, 1.0),
+                shadows: Shadows::new([ShadowSpec {
+                    offset: LogicalPoint::new(px(0.0), px(6.0)),
+                    blur: px(10.0),
+                    spread: px(0.0),
+                    color: Color::BLACK.with_opacity(0.6),
+                }]),
+                ..PaintSpec::default()
+            },
+        );
+        let _ = drain(&mut app);
+        let before = baseline(&app);
+        assert_ne!(
+            pixel_at(&before, (180, 182)),
+            WHITE,
+            "前置：阴影必须真的落在节点下方像素"
+        );
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Fill(Color::srgb(1.0, 0.0, 0.0, 1.0)),
+                AnimationSpec::Tween {
+                    duration: Duration::from_millis(400),
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("fill 动画");
+        app.advance(Duration::from_millis(200));
+        let _ = drain(&mut app);
+        assert!(
+            app.app().palette_handoff_active(window),
+            "带阴影的 chunk 也必须走渲染线程颜色补丁（Fill 不再回退 UI）"
+        );
+        let after = offscreen_at(&app, window, app.app().frame_time());
+        assert_ne!(
+            pixel_at(&after, (180, 130)),
+            pixel_at(&before, (180, 130)),
+            "渲染线程补丁必须真的推进填充色"
+        );
+        assert_eq!(
+            pixel_at(&after, (180, 182)),
+            pixel_at(&before, (180, 182)),
+            "fill 通道只覆盖背景，不得改写阴影颜色"
+        );
+    }
+
+    #[test]
+    fn a_fill_animation_on_a_gradient_node_stays_pixel_identical_on_warp() {
+        let _guard = gpu_guard();
+        let bounds = LogicalRect::new(px(120.0), px(90.0), px(120.0), px(80.0));
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let sink = crate::test_support::recording_sink::recording_sink();
+        app.app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .attach_frame_sink(sink);
+        backdrop(&mut app);
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let node = mount(
+            &mut app,
+            root,
+            bounds,
+            PaintSpec {
+                gradient: Some(Gradient {
+                    from: Color::WHITE,
+                    to: Color::BLACK,
+                    kind: GradientKind::Horizontal,
+                }),
+                ..PaintSpec::default()
+            },
+        );
+        let _ = drain(&mut app);
+        let before = baseline(&app);
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Fill(Color::srgb(1.0, 0.0, 0.0, 1.0)),
+                AnimationSpec::Tween {
+                    duration: Duration::from_millis(400),
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("渐变 fill 动画");
+        app.advance(Duration::from_millis(160));
+        let _ = drain(&mut app);
+        assert!(
+            app.app().palette_handoff_active(window),
+            "渐变节点也必须交渲染线程（Fill 对渐变是 no-op，不得回退 UI）"
+        );
+        let after = offscreen_at(&app, window, app.app().frame_time());
+        let device = device_rect(&app, bounds);
+        let span = region_diff(
+            &before,
+            &after,
+            device.x0.value().max(0) as u32 + 1,
+            device.y0.value().max(0) as u32 + 1,
+            (device.x1.value() - 2).max(0) as u32,
+            (device.y1.value() - 2).max(0) as u32,
+        );
+        assert_eq!(
+            span, 0,
+            "Fill 对渐变节点必须是像素级 no-op（与 UI 语义一致）：span={span}"
+        );
+    }
+
+    fn color_parity_pixels(
+        bounds: LogicalRect,
+        paint: PaintSpec,
+        target: AnimationTarget,
+        duration: Duration,
+        fraction: f32,
+    ) -> (SnapshotImage, SnapshotImage, TestApp, TestApp) {
+        let sample_after = duration.mul_f32(fraction);
+        let mut palette = TestApp::new();
+        let window = palette.window_id();
+        let sink = crate::test_support::recording_sink::recording_sink();
+        palette
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .attach_frame_sink(sink);
+        backdrop(&mut palette);
+        let root = palette.app().window(window).expect("窗口").tree().root();
+        let node = mount(&mut palette, root, bounds, paint.clone());
+        let _ = drain(&mut palette);
+        let start = palette.app().frame_time();
+        palette
+            .app_mut()
+            .animate(
+                window,
+                node,
+                target,
+                AnimationSpec::Tween {
+                    duration,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("palette 路径动画");
+        let _ = drain(&mut palette);
+        assert!(
+            palette.app().palette_handoff_active(window),
+            "palette 路径必须建立渲染线程颜色补丁"
+        );
+        let palette_pixels = offscreen_at(&palette, window, start + sample_after);
+
+        let mut ui = TestApp::new();
+        let ui_window = ui.window_id();
+        backdrop(&mut ui);
+        let ui_root = ui.app().window(ui_window).expect("窗口").tree().root();
+        let ui_node = mount(&mut ui, ui_root, bounds, paint);
+        let _ = drain(&mut ui);
+        let ui_start = ui.app().frame_time();
+        ui.app_mut()
+            .animate(
+                ui_window,
+                ui_node,
+                target,
+                AnimationSpec::Tween {
+                    duration,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("UI 路径动画");
+        ui.advance(sample_after);
+        let _ = drain(&mut ui);
+        let ui_pixels = offscreen_at(&ui, ui_window, ui_start + sample_after);
+        (palette_pixels, ui_pixels, palette, ui)
+    }
+
+    fn assert_region_span(
+        reference: &SnapshotImage,
+        actual: &SnapshotImage,
+        region: DeviceRect,
+        label: &str,
+    ) -> u32 {
+        let x0 = region.x0.value().max(0) as u32;
+        let y0 = region.y0.value().max(0) as u32;
+        let x1 = (region.x1.value().max(0) as u32).min(reference.width);
+        let y1 = (region.y1.value().max(0) as u32).min(reference.height);
+        assert!(x1 > x0 && y1 > y0, "{label}: 比较区域必须非空");
+        let mut span = 0u8;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let left = pixel_at(reference, (x, y));
+                let right = pixel_at(actual, (x, y));
+                for channel in 0..4 {
+                    span = span.max(left[channel].abs_diff(right[channel]));
+                }
+            }
+        }
+        assert!(
+            span <= 1,
+            "{label}: 渲染线程补丁与 UI 参考必须 ≤1 LSB：span={span}"
+        );
+        u32::from(span)
+    }
+
+    #[test]
+    fn a_border_palette_handoff_matches_the_ui_tier_pixels_on_warp() {
+        let _guard = gpu_guard();
+        let bounds = LogicalRect::new(px(120.0), px(90.0), px(120.0), px(80.0));
+        for (case, to) in [
+            ("opaque", Color::srgb(1.0, 0.0, 0.0, 1.0)),
+            ("translucent", Color::srgb(1.0, 0.0, 0.0, 0.5)),
+        ] {
+            let paint = PaintSpec {
+                background: Color::srgb(0.0, 0.0, 1.0, 1.0),
+                border: Some(Border {
+                    width: px(6.0),
+                    color: Color::WHITE,
+                }),
+                ..PaintSpec::default()
+            };
+            let duration = Duration::from_millis(400);
+            let (palette_pixels, ui_pixels, palette, _ui) =
+                color_parity_pixels(bounds, paint, AnimationTarget::Border(to), duration, 0.4);
+            let device = device_rect(&palette, bounds);
+            assert_region_span(
+                &ui_pixels,
+                &palette_pixels,
+                device,
+                &format!("border/{case}"),
+            );
+            let center = (
+                device.x0.value().max(0) as u32 + 4,
+                (device.y0.value() + device.y1.value()) as u32 / 2,
+            );
+            assert_eq!(
+                pixel_at(&palette_pixels, center),
+                pixel_at(&ui_pixels, center),
+                "border/{case}: 边框像素必须逐字节一致"
+            );
+        }
+    }
+
+    #[test]
+    fn a_foreground_palette_handoff_matches_the_ui_tier_glyph_pixels_on_warp() {
+        let _guard = gpu_guard();
+        let bounds = LogicalRect::new(px(60.0), px(60.0), px(220.0), px(40.0));
+        let duration = Duration::from_millis(400);
+        let target = AnimationTarget::Foreground(Color::srgb(1.0, 0.0, 0.0, 1.0));
+        let sample_after = duration.mul_f32(0.4);
+
+        let mut palette = TestApp::new();
+        let window = palette.window_id();
+        let sink = crate::test_support::recording_sink::recording_sink();
+        palette
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .attach_frame_sink(sink);
+        backdrop(&mut palette);
+        let root = palette.app().window(window).expect("窗口").tree().root();
+        let node = {
+            let tree = palette
+                .app_mut()
+                .window_mut(window)
+                .expect("窗口")
+                .tree_mut();
+            NodeBuilder::text(
+                smol_str::SmolStr::new_static("Kytrix 前景"),
+                TextStylePatch {
+                    size: Some(px(28.0)),
+                    ..TextStylePatch::default()
+                },
+            )
+            .layout_override(bounds)
+            .build(tree, root)
+            .expect("文本节点")
+        };
+        let _ = drain(&mut palette);
+        let start = palette.app().frame_time();
+        palette
+            .app_mut()
+            .animate(
+                window,
+                node,
+                target,
+                AnimationSpec::Tween {
+                    duration,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("palette 前景动画");
+        let _ = drain(&mut palette);
+        assert!(
+            palette.app().palette_handoff_active(window),
+            "文本前景色必须走渲染线程补丁"
+        );
+        let palette_pixels = offscreen_at(&palette, window, start + sample_after);
+
+        let mut ui = TestApp::new();
+        let ui_window = ui.window_id();
+        backdrop(&mut ui);
+        let ui_root = ui.app().window(ui_window).expect("窗口").tree().root();
+        let ui_node = {
+            let tree = ui.app_mut().window_mut(ui_window).expect("窗口").tree_mut();
+            NodeBuilder::text(
+                smol_str::SmolStr::new_static("Kytrix 前景"),
+                TextStylePatch {
+                    size: Some(px(28.0)),
+                    ..TextStylePatch::default()
+                },
+            )
+            .layout_override(bounds)
+            .build(tree, ui_root)
+            .expect("文本节点")
+        };
+        let _ = drain(&mut ui);
+        let ui_start = ui.app().frame_time();
+        ui.app_mut()
+            .animate(
+                ui_window,
+                ui_node,
+                target,
+                AnimationSpec::Tween {
+                    duration,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("UI 前景动画");
+        ui.advance(sample_after);
+        let _ = drain(&mut ui);
+        let ui_pixels = offscreen_at(&ui, ui_window, ui_start + sample_after);
+        let region = palette
+            .app()
+            .window(window)
+            .expect("窗口")
+            .device_pixel_ratio()
+            .to_covering_device_rect(bounds);
+        assert_region_span(&ui_pixels, &palette_pixels, region, "text foreground");
+        assert_ne!(
+            pixel_at(&palette_pixels, (70, 75)),
+            pixel_at(&palette_pixels, (70, 130)),
+            "前景补丁不得越过文本/背景边界泄漏"
+        );
+    }
+
+    fn png_fixture(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+        let pixels: Vec<u8> = std::iter::repeat_n(color, (width * height) as usize)
+            .flatten()
+            .collect();
+        let image = image::RgbaImage::from_raw(width, height, pixels).expect("raw bitmap");
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .expect("encode png");
+        out.into_inner()
+    }
+
+    fn icon_parity_pixels(
+        bounds: LogicalRect,
+        duration: Duration,
+        fraction: f32,
+    ) -> (SnapshotImage, SnapshotImage) {
+        let sample_after = duration.mul_f32(fraction);
+        let target = AnimationTarget::Foreground(Color::srgb(1.0, 0.0, 0.0, 1.0));
+        let bytes = png_fixture(16, 16, [255, 255, 255, 255]);
+
+        let mut palette = TestApp::new();
+        let window = palette.window_id();
+        let sink = crate::test_support::recording_sink::recording_sink();
+        palette
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .attach_frame_sink(sink);
+        backdrop(&mut palette);
+        let node = {
+            let image = palette
+                .app_mut()
+                .insert_bitmap_for_window(window, &bytes)
+                .expect("插入位图");
+            let tree = palette
+                .app_mut()
+                .window_mut(window)
+                .expect("窗口")
+                .tree_mut();
+            let root = tree.root();
+            NodeBuilder::image(image.id(), crate::node::image::ImageFit::Fill)
+                .image_modulation(Color::WHITE)
+                .layout_override(bounds)
+                .build(tree, root)
+                .expect("图标节点")
+        };
+        let _ = drain(&mut palette);
+        let start = palette.app().frame_time();
+        palette
+            .app_mut()
+            .animate(
+                window,
+                node,
+                target,
+                AnimationSpec::Tween {
+                    duration,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("palette 图标前景动画");
+        let _ = drain(&mut palette);
+        assert!(
+            palette.app().palette_handoff_active(window),
+            "图标前景色必须走渲染线程补丁（Image modulation 通道）"
+        );
+        let palette_pixels = offscreen_at(&palette, window, start + sample_after);
+
+        let mut ui = TestApp::new();
+        let ui_window = ui.window_id();
+        backdrop(&mut ui);
+        let ui_node = {
+            let image = ui
+                .app_mut()
+                .insert_bitmap_for_window(ui_window, &bytes)
+                .expect("插入位图");
+            let tree = ui.app_mut().window_mut(ui_window).expect("窗口").tree_mut();
+            let root = tree.root();
+            NodeBuilder::image(image.id(), crate::node::image::ImageFit::Fill)
+                .image_modulation(Color::WHITE)
+                .layout_override(bounds)
+                .build(tree, root)
+                .expect("图标节点")
+        };
+        let _ = drain(&mut ui);
+        let ui_start = ui.app().frame_time();
+        ui.app_mut()
+            .animate(
+                ui_window,
+                ui_node,
+                target,
+                AnimationSpec::Tween {
+                    duration,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("UI 图标前景动画");
+        ui.advance(sample_after);
+        let _ = drain(&mut ui);
+        let ui_pixels = offscreen_at(&ui, ui_window, ui_start + sample_after);
+        (palette_pixels, ui_pixels)
+    }
+
+    #[test]
+    fn an_icon_foreground_palette_handoff_matches_the_ui_tier_pixels_on_warp() {
+        let _guard = gpu_guard();
+        let bounds = LogicalRect::new(px(140.0), px(110.0), px(64.0), px(64.0));
+        let (palette_pixels, ui_pixels) =
+            icon_parity_pixels(bounds, Duration::from_millis(400), 0.4);
+
+        let edges = [
+            bounds.origin.x.value() as u32,
+            (bounds.origin.x + bounds.size.width).value() as u32,
+            bounds.origin.y.value() as u32,
+            (bounds.origin.y + bounds.size.height).value() as u32,
+        ];
+        let (span, compared) = interior_span(&ui_pixels, &palette_pixels, &edges);
+        assert!(compared > 0, "图标区域必须有可比较像素");
+        assert!(span <= 1, "图标前景色补丁必须 ≤1 LSB：span={span}");
+        assert_ne!(
+            pixel_at(&palette_pixels, (170, 140)),
+            pixel_at(&ui_pixels, (0, 0)),
+            "图标调制色必须真的被前景补丁改变"
+        );
+    }
+
+    #[test]
+    fn a_clipped_multi_primitive_color_transition_matches_the_ui_tier_on_warp() {
+        let _guard = gpu_guard();
+        let duration = Duration::from_millis(400);
+        let sample_after = duration.mul_f32(0.4);
+        let paint = PaintSpec {
+            background: Color::srgb(0.0, 0.0, 1.0, 1.0),
+            border: Some(Border {
+                width: px(6.0),
+                color: Color::WHITE,
+            }),
+            ..PaintSpec::default()
+        };
+
+        let mut palette = TestApp::new();
+        let window = palette.window_id();
+        let sink = crate::test_support::recording_sink::recording_sink();
+        palette
+            .app_mut()
+            .window_mut(window)
+            .expect("窗口")
+            .attach_frame_sink(sink);
+        backdrop(&mut palette);
+        let node = {
+            let tree = palette
+                .app_mut()
+                .window_mut(window)
+                .expect("窗口")
+                .tree_mut();
+            let root = tree.root();
+            let clip = NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(140.0))
+                        .top(px(120.0))
+                        .size(px(160.0), px(120.0))
+                        .overflow_hidden()
+                        .build(),
+                )
+                .build(tree, root)
+                .expect("裁剪容器");
+            NodeBuilder::boxed()
+                .layout_override(LogicalRect::new(px(20.0), px(20.0), px(120.0), px(80.0)))
+                .paint(paint.clone())
+                .build(tree, clip)
+                .expect("交互块")
+        };
+        let _ = drain(&mut palette);
+        {
+            let tree = palette.app().window(window).expect("窗口").tree();
+            assert!(
+                tree.chunk_origin(node).is_none(),
+                "前置：裁剪祖先下的交互块必须走烘焙路径"
+            );
+        }
+        let start = palette.app().frame_time();
+        palette
+            .app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Fill(Color::srgb(1.0, 0.0, 0.0, 1.0)),
+                AnimationSpec::Tween {
+                    duration,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("palette fill");
+        palette
+            .app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Border(Color::srgb(0.0, 1.0, 0.0, 1.0)),
+                AnimationSpec::Tween {
+                    duration,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("palette border");
+        let _ = drain(&mut palette);
+        assert!(
+            palette.app().palette_handoff_active(window),
+            "裁剪的多图元交互块必须走渲染线程颜色补丁"
+        );
+        let palette_pixels = offscreen_at(&palette, window, start + sample_after);
+
+        let mut ui = TestApp::new();
+        let ui_window = ui.window_id();
+        backdrop(&mut ui);
+        let ui_node = {
+            let tree = ui.app_mut().window_mut(ui_window).expect("窗口").tree_mut();
+            let root = tree.root();
+            let clip = NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(140.0))
+                        .top(px(120.0))
+                        .size(px(160.0), px(120.0))
+                        .overflow_hidden()
+                        .build(),
+                )
+                .build(tree, root)
+                .expect("裁剪容器");
+            NodeBuilder::boxed()
+                .layout_override(LogicalRect::new(px(20.0), px(20.0), px(120.0), px(80.0)))
+                .paint(paint)
+                .build(tree, clip)
+                .expect("交互块")
+        };
+        let _ = drain(&mut ui);
+        let ui_start = ui.app().frame_time();
+        ui.app_mut()
+            .animate(
+                ui_window,
+                ui_node,
+                AnimationTarget::Fill(Color::srgb(1.0, 0.0, 0.0, 1.0)),
+                AnimationSpec::Tween {
+                    duration,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("UI fill");
+        ui.app_mut()
+            .animate(
+                ui_window,
+                ui_node,
+                AnimationTarget::Border(Color::srgb(0.0, 1.0, 0.0, 1.0)),
+                AnimationSpec::Tween {
+                    duration,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("UI border");
+        ui.advance(sample_after);
+        let _ = drain(&mut ui);
+        let ui_pixels = offscreen_at(&ui, ui_window, ui_start + sample_after);
+        let region = palette
+            .app()
+            .window(window)
+            .expect("窗口")
+            .device_pixel_ratio()
+            .to_covering_device_rect(LogicalRect::new(px(160.0), px(140.0), px(120.0), px(80.0)));
+        assert_region_span(
+            &ui_pixels,
+            &palette_pixels,
+            region,
+            "clipped multi-primitive",
+        );
+    }
+
     fn text_region(app: &TestApp, node: NodeId) -> DeviceRect {
         let window = app.app().window(app.window_id()).expect("窗口");
         let bounds = window.tree().get(node).expect("文本节点").layout().bounds;
@@ -4071,6 +5133,433 @@ mod tests {
             }
         }
         (min_x != u32::MAX).then_some((min_x, max_x))
+    }
+
+    #[test]
+    fn a_color_transition_keeps_advancing_after_an_unrelated_repaint_commits() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let target_bounds = LogicalRect::new(px(120.0), px(90.0), px(120.0), px(80.0));
+        let target = mount(&mut app, root, target_bounds, blue());
+        let other_bounds = LogicalRect::new(px(520.0), px(140.0), px(60.0), px(60.0));
+        let tint = app.app_mut().signal(Color::srgb(0.0, 0.0, 1.0, 1.0));
+        let source = tint;
+        let _other = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            NodeBuilder::boxed()
+                .layout_override(other_bounds)
+                .paint(blue())
+                .bind_style(move |cx| crate::paint::style::StylePatch {
+                    background: Some(*cx.read(&source)),
+                    ..crate::paint::style::StylePatch::default()
+                })
+                .build(tree, root)
+                .expect("无关节点")
+        };
+        let warm = drain(&mut app);
+        let mut pixels = harness(&app);
+        let first = replay_record(&app, &mut pixels, &warm);
+        assert!(matches!(first, PixelFrame::Full(_)), "首帧必须整帧建立");
+        assert_baseline_opaque(&app);
+        let center = point_inside(target_bounds);
+        let start_color = pixel_at(pixels_of(&first), center);
+        assert_eq!(start_color, BLUE);
+        attach_handoff_sink(&mut app);
+
+        app.app_mut()
+            .animate(
+                window,
+                target,
+                AnimationTarget::Fill(Color::srgb(1.0, 0.0, 0.0, 1.0)),
+                AnimationSpec::Tween {
+                    duration: Duration::from_millis(600),
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("fill 动画");
+        let start = app.app().frame_time();
+        let handoff_at = start + Duration::from_millis(16);
+        commit_frame_at(&mut app, handoff_at);
+        let handoff = app.frame_record().clone();
+        assert!(handoff.rendered, "handoff 帧必须提交");
+        let handoff_frame = pixels
+            .present_record_at(app.app(), window, &handoff, handoff_at)
+            .expect("handoff 帧");
+        assert_incremental(&handoff_frame);
+        let handoff_full = offscreen_at(&app, window, handoff_at);
+        let handoff_diff = compare_pixels(&handoff_full, pixels_of(&handoff_frame), &[]);
+        assert!(
+            handoff_diff.span <= DAMAGE_PAD as u8,
+            "handoff 增量帧必须与整帧基线一致：span={} at {:?}",
+            handoff_diff.span,
+            handoff_diff.at
+        );
+        let handoff_pixels = pixels_of(&handoff_frame).clone();
+        let handoff_color = pixel_at(&handoff_pixels, center);
+        assert_ne!(handoff_color, start_color, "handoff 帧必须采到颜色中间态");
+
+        app.advance(Duration::from_millis(120));
+        app.app_mut().write(&tint, Color::srgb(1.0, 0.0, 0.0, 1.0));
+        let repaint_at = start + Duration::from_millis(136);
+        commit_frame_at(&mut app, repaint_at);
+        let repaint = app.frame_record().clone();
+        assert!(repaint.rendered, "无关重绘帧必须提交");
+        assert!(
+            !damage_covers(&repaint.damage, device_rect(&app, target_bounds)),
+            "前置条件：无关重绘的 scene damage 不得覆盖颜色动画节点：{:?}",
+            repaint.damage
+        );
+        let frame = pixels
+            .present_record_at(app.app(), window, &repaint, repaint_at)
+            .expect("并发重绘帧");
+        assert_incremental(&frame);
+        let after_color = pixel_at(pixels_of(&frame), center);
+        assert_ne!(
+            after_color, handoff_color,
+            "并发重绘提交新 scene 后颜色补丁必须继续推进（实际冻结在 {handoff_color:?}）"
+        );
+        let reference = offscreen_at(&app, window, repaint_at);
+        let diff = compare_pixels(&reference, pixels_of(&frame), &[]);
+        assert!(
+            diff.span <= DAMAGE_PAD as u8,
+            "并发重绘后的颜色帧必须与整帧基线一致：span={} at {:?}",
+            diff.span,
+            diff.at
+        );
+        assert_changes_within_damage(&handoff_pixels, &frame);
+    }
+    fn group_with_color_child(
+        app: &mut TestApp,
+        origin: LogicalPoint,
+        opacity: f32,
+        child_bounds: LogicalRect,
+    ) -> (NodeId, NodeId) {
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let opacity = app.app_mut().signal(opacity);
+        let source = opacity;
+        let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+        let group = NodeBuilder::boxed()
+            .style(absolute_at(LogicalRect::new(
+                origin.x,
+                origin.y,
+                px(160.0),
+                px(160.0),
+            )))
+            .bind_style(move |cx| crate::paint::style::StylePatch {
+                opacity: Some(*cx.read(&source)),
+                ..crate::paint::style::StylePatch::default()
+            })
+            .build(tree, root)
+            .expect("层组");
+        let _filler = NodeBuilder::boxed()
+            .style(absolute_at(LogicalRect::new(
+                px(0.0),
+                px(0.0),
+                px(80.0),
+                px(80.0),
+            )))
+            .paint(PaintSpec {
+                background: Color::srgb(1.0, 0.0, 0.0, 1.0),
+                ..PaintSpec::default()
+            })
+            .build(tree, group)
+            .expect("组内静态子节点");
+        let child = NodeBuilder::boxed()
+            .style(absolute_at(child_bounds))
+            .paint(PaintSpec {
+                background: Color::srgb(0.0, 1.0, 0.0, 1.0),
+                ..PaintSpec::default()
+            })
+            .build(tree, group)
+            .expect("组内颜色子节点");
+        (group, child)
+    }
+
+    #[test]
+    fn a_color_transition_inside_a_composited_group_advances_on_the_render_thread() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let window = app.window_id();
+        let origin = LogicalPoint::new(px(300.0), px(120.0));
+        let child_bounds = LogicalRect::new(px(20.0), px(20.0), px(60.0), px(60.0));
+        let (group, child) = group_with_color_child(&mut app, origin, 0.5, child_bounds);
+        let _ = group;
+        let repaint_bounds = LogicalRect::new(px(600.0), px(300.0), px(40.0), px(40.0));
+        let repaint_tint = app.app_mut().signal(Color::srgb(0.0, 0.0, 1.0, 1.0));
+        let repaint_source = repaint_tint;
+        {
+            let root = app.app().window(window).expect("窗口").tree().root();
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            NodeBuilder::boxed()
+                .layout_override(repaint_bounds)
+                .paint(blue())
+                .bind_style(move |cx| crate::paint::style::StylePatch {
+                    background: Some(*cx.read(&repaint_source)),
+                    ..crate::paint::style::StylePatch::default()
+                })
+                .build(tree, root)
+                .expect("层外重绘节点");
+        }
+        let warm = drain(&mut app);
+        assert_eq!(published_layers(&app).len(), 1, "α 组必须真的产出一层");
+        let mut pixels = harness(&app);
+        let first = replay_record(&app, &mut pixels, &warm);
+        assert!(matches!(first, PixelFrame::Full(_)));
+        let center = (
+            (origin.x + child_bounds.origin.x + px(40.0)).value() as u32,
+            (origin.y + child_bounds.origin.y + px(40.0)).value() as u32,
+        );
+        let start_color = pixel_at(pixels_of(&first), center);
+        assert_ne!(start_color, WHITE, "层内子节点必须画出绿色");
+        attach_handoff_sink(&mut app);
+
+        app.app_mut()
+            .animate(
+                window,
+                child,
+                AnimationTarget::Fill(Color::srgb(0.0, 0.0, 1.0, 1.0)),
+                AnimationSpec::Tween {
+                    duration: Duration::from_millis(600),
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("层内 fill 动画");
+        let start = app.app().frame_time();
+        let handoff_at = start + Duration::from_millis(16);
+        commit_frame_at(&mut app, handoff_at);
+        let handoff = app.frame_record().clone();
+        assert!(handoff.rendered, "层内 handoff 帧必须提交");
+        let handoff_frame = pixels
+            .present_record_at(app.app(), window, &handoff, handoff_at)
+            .expect("层内 handoff 帧");
+        assert_incremental(&handoff_frame);
+        let handoff_pixels = pixels_of(&handoff_frame).clone();
+        let handoff_color = pixel_at(&handoff_pixels, center);
+        assert_ne!(handoff_color, start_color, "handoff 帧必须采到颜色中间态");
+
+        app.advance(Duration::from_millis(120));
+        app.app_mut()
+            .write(&repaint_tint, Color::srgb(1.0, 0.0, 0.0, 1.0));
+        let repaint_at = start + Duration::from_millis(136);
+        commit_frame_at(&mut app, repaint_at);
+        let repaint = app.frame_record().clone();
+        assert!(repaint.rendered, "层外重绘帧必须提交");
+        let frame = pixels
+            .present_record_at(app.app(), window, &repaint, repaint_at)
+            .expect("层内容重放帧");
+        assert_incremental(&frame);
+        let after_color = pixel_at(pixels_of(&frame), center);
+        assert_ne!(
+            after_color, handoff_color,
+            "层内颜色补丁必须让离屏层内容按新调色板重录（实际冻结在 {handoff_color:?}）"
+        );
+        let reference = offscreen_at(&app, window, repaint_at);
+        let diff = compare_pixels(&reference, pixels_of(&frame), &[]);
+        assert!(
+            diff.span <= DAMAGE_PAD as u8,
+            "层内颜色帧必须与整帧基线一致：span={} at {:?}",
+            diff.span,
+            diff.at
+        );
+        assert_changes_within_damage(&handoff_pixels, &frame);
+    }
+    #[test]
+    fn a_rotate_and_scale_ui_animation_damages_every_rendered_pixel() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let container = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            NodeBuilder::boxed()
+                .style(
+                    crate::paint::style_builder::StyleBuilder::new()
+                        .absolute()
+                        .left(px(40.0))
+                        .top(px(40.0))
+                        .size(px(360.0), px(360.0))
+                        .overflow_hidden()
+                        .build(),
+                )
+                .build(tree, root)
+                .expect("裁剪容器")
+        };
+        let leaf_bounds = LogicalRect::new(px(100.0), px(100.0), px(80.0), px(40.0));
+        let leaf = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            NodeBuilder::boxed()
+                .layout_override(leaf_bounds)
+                .paint(blue_fill())
+                .build(tree, container)
+                .expect("裁剪叶子")
+        };
+        let warm = drain(&mut app);
+        let mut pixels = harness(&app);
+        let first = replay_record(&app, &mut pixels, &warm);
+        assert!(matches!(first, PixelFrame::Full(_)));
+        assert_baseline_opaque(&app);
+
+        let spec = AnimationSpec::Tween {
+            duration: Duration::from_millis(800),
+            easing: Easing::Linear,
+        };
+        app.app_mut()
+            .animate(
+                window,
+                leaf,
+                AnimationTarget::Scale(Vec2::new(2.0, 2.0)),
+                spec,
+            )
+            .expect("scale");
+        app.app_mut()
+            .animate(
+                window,
+                leaf,
+                AnimationTarget::Rotate(std::f32::consts::FRAC_PI_2),
+                spec,
+            )
+            .expect("rotate");
+        for _ in 0..3 {
+            app.advance(Duration::from_millis(16));
+            let _ = drain(&mut app);
+        }
+        app.advance(Duration::from_millis(600));
+        let record = drain(&mut app);
+        assert!(!record.damage_full, "旋转+缩放帧必须是增量帧");
+        let at = app.app().frame_time();
+        let frame = pixels
+            .present_record_at(app.app(), window, &record, at)
+            .expect("重放旋转缩放帧");
+        assert_incremental(&frame);
+        let reference = offscreen_at(&app, window, at);
+        let diff = compare_pixels(&reference, pixels_of(&frame), &[]);
+        assert!(
+            diff.span <= DAMAGE_PAD as u8,
+            "rotate×scale 的 damage 必须覆盖全部渲染像素：span={} at {:?}",
+            diff.span,
+            diff.at
+        );
+    }
+
+    #[test]
+    fn a_rotated_leaf_inside_a_scaled_popup_turns_about_its_visual_center() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+        tree.set_popup_scale_baking(true);
+        let group = NodeBuilder::boxed()
+            .style(absolute_at(LogicalRect::new(
+                px(0.0),
+                px(0.0),
+                px(200.0),
+                px(200.0),
+            )))
+            .build(tree, root)
+            .expect("popup 组");
+        let leaf_bounds = LogicalRect::new(px(100.0), px(100.0), px(80.0), px(40.0));
+        let leaf = NodeBuilder::boxed()
+            .layout_override(leaf_bounds)
+            .paint(blue_fill())
+            .build(tree, group)
+            .expect("popup 叶子");
+        tree.set_popup_transform(
+            group,
+            Some(crate::node::tree::PopupTransform {
+                offset: LogicalPoint::ZERO,
+                opacity: 1.0,
+                scale: 0.5,
+                pivot: LogicalPoint::new(px(100.0), px(100.0)),
+                blocked: false,
+            }),
+        );
+        let _ = drain(&mut app);
+        app.app_mut()
+            .animate(
+                window,
+                leaf,
+                AnimationTarget::Rotate(std::f32::consts::FRAC_PI_2),
+                AnimationSpec::Tween {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("popup 内旋转");
+        let _ = drain(&mut app);
+        let pixels = baseline(&app);
+        assert_eq!(
+            pixel_at(&pixels, (115, 95)),
+            BLUE,
+            "反向旋转必须围绕缩放后的视觉中心：该点在新枢轴下应落在旋转矩形内"
+        );
+        assert_eq!(
+            pixel_at(&pixels, (105, 105)),
+            WHITE,
+            "缩放并旋转后原左上角必须回到背景"
+        );
+    }
+
+    #[test]
+    fn the_persistent_target_reports_the_expanded_plan_damage() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        backdrop(&mut app);
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let node = mount(
+            &mut app,
+            root,
+            LogicalRect::new(px(120.0), px(90.0), px(120.0), px(80.0)),
+            blue_fill(),
+        );
+        let warm = drain(&mut app);
+        let mut pixels = harness(&app);
+        assert!(matches!(
+            replay_record(&app, &mut pixels, &warm),
+            PixelFrame::Full(_)
+        ));
+        let before = pixels.readback().expect("读回");
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Fill(Color::srgb(1.0, 0.0, 0.0, 1.0)),
+                AnimationSpec::Tween {
+                    duration: Duration::from_millis(400),
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("fill");
+        app.advance(Duration::from_millis(16));
+        let _ = drain(&mut app);
+        app.advance(Duration::from_millis(100));
+        let record = drain(&mut app);
+        let at = app.app().frame_time();
+        let frame = pixels
+            .present_record_at(app.app(), window, &record, at)
+            .expect("重放颜色帧");
+        let PixelFrame::Incremental { damage, .. } = &frame else {
+            panic!("颜色补丁帧必须是增量帧");
+        };
+        assert!(
+            damage_covers(
+                damage,
+                device_rect(
+                    &app,
+                    LogicalRect::new(px(120.0), px(90.0), px(120.0), px(80.0))
+                )
+            ),
+            "展开计划 damage 必须覆盖颜色节点屏幕矩形：{damage:?}"
+        );
+        assert_changes_within_damage(&before, &frame);
     }
 
     #[test]

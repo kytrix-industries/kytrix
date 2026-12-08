@@ -1,8 +1,9 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ui_core::{
     a11y::A11yOverride,
     error::EngineError,
+    interaction::AnimationHandle,
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::HitFocusSkip},
     paint::{
@@ -18,7 +19,7 @@ use widget::cx::WidgetCx;
 
 use super::{
     model::{GroupedBook, GroupedLevel, WINDOW_SIZES, interpolated_ratio},
-    motion::depth_progress,
+    motion::{depth_progress, depth_settle_duration},
 };
 
 pub(super) const ROW_GAP: LogicalPx = px(1.0);
@@ -192,16 +193,14 @@ pub(super) struct BarsScroll {
 
 pub(super) struct DepthMotion {
     span: f32,
-    started_at: Option<Instant>,
-    last_progress: f32,
+    handle: Option<AnimationHandle>,
 }
 
 impl DepthMotion {
     pub(super) fn new() -> Self {
         Self {
             span: 0.0,
-            started_at: None,
-            last_progress: 1.0,
+            handle: None,
         }
     }
 
@@ -209,28 +208,36 @@ impl DepthMotion {
         self.span
     }
 
-    pub(super) fn last_progress(&self) -> f32 {
-        self.last_progress
+    pub(super) fn handle(&self) -> Option<AnimationHandle> {
+        self.handle.clone()
+    }
+
+    pub(super) fn progress(&self) -> f32 {
+        let value = self
+            .handle
+            .as_ref()
+            .map_or(0.0, |handle| handle.value().clamp(0.0, 1.0));
+        animated_progress(self.span, value)
     }
 
     pub(super) fn retarget(&mut self, span: f32) {
         self.span = span;
-        self.started_at = None;
-        self.last_progress = 0.0;
+        self.handle = None;
+    }
+
+    pub(super) fn install(&mut self, handle: AnimationHandle) {
+        self.handle = Some(handle);
     }
 
     pub(super) fn settle(&mut self) {
         self.span = 0.0;
-        self.started_at = None;
-        self.last_progress = 1.0;
+        self.handle = None;
     }
+}
 
-    fn sample(&mut self, frame_time: Instant) -> f32 {
-        let started_at = *self.started_at.get_or_insert(frame_time);
-        let progress = depth_progress(frame_time.saturating_duration_since(started_at), self.span);
-        self.last_progress = progress;
-        progress
-    }
+fn animated_progress(span: f32, value: f32) -> f32 {
+    let elapsed = depth_settle_duration(span).mul_f32(value.clamp(0.0, 1.0));
+    depth_progress(elapsed, span)
 }
 
 #[derive(Clone)]
@@ -313,8 +320,12 @@ impl SideCanvas {
                 }
                 let color = color_theme.role(read, role);
                 let levels = read.read(&levels);
-                let frame_time = read.frame_time();
-                let progress = motion.borrow_mut().sample(frame_time);
+                let (span, handle) = {
+                    let motion = motion.borrow();
+                    (motion.span(), motion.handle())
+                };
+                let value = handle.map_or(0.0, |handle| read.read_animation(handle));
+                let progress = animated_progress(span, value);
                 let level_slice: &[GroupedLevel] = if asks { &levels.ask } else { &levels.bid };
                 bars_canvas(size, level_slice, progress, font_size, offset, color, asks)
             })
@@ -366,8 +377,12 @@ impl Imbalance {
                     return Canvas::new(LogicalRect::default());
                 }
                 let levels = read.read(&levels);
-                let frame_time = read.frame_time();
-                let progress = motion.borrow_mut().sample(frame_time);
+                let (span, handle) = {
+                    let motion = motion.borrow();
+                    (motion.span(), motion.handle())
+                };
+                let value = handle.map_or(0.0, |handle| read.read_animation(handle));
+                let progress = animated_progress(span, value);
                 let ask_color = color_theme.role(read, ask_role);
                 let bid_color = color_theme.role(read, bid_role);
                 let ask_ratio = interpolated_ratio(
@@ -392,7 +407,6 @@ mod tests {
     use ui_core::paint::primitive::Primitive;
 
     use super::*;
-    use crate::motion::depth_is_active;
 
     const FONT_SIZE: LogicalPx = px(12.0);
 
@@ -585,17 +599,15 @@ mod tests {
     }
 
     #[test]
-    fn depth_motion_should_sample_from_the_frame_time_it_first_saw() {
-        let start = Instant::now();
+    fn depth_motion_starts_at_zero_and_settles_at_one() {
         let mut motion = DepthMotion::new();
+        assert_eq!(motion.progress(), 1.0);
+
         motion.retarget(1.0);
+        assert_eq!(motion.progress(), 0.0);
+        assert!(motion.handle().is_none());
 
-        let first = motion.sample(start);
-        let later = motion.sample(start + std::time::Duration::from_millis(150));
-
-        assert_eq!(first, 0.0);
-        assert!(later > 0.83 && later < 0.84, "the sampled curve: {later}");
-        assert_eq!(motion.last_progress(), later);
-        assert!(depth_is_active(motion.span()));
+        motion.settle();
+        assert_eq!(motion.progress(), 1.0);
     }
 }

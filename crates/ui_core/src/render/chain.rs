@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use smallvec::SmallVec;
 
+#[cfg(test)]
+use crate::render::motion::ColorChannel;
 use crate::{
     math::{DevicePixelRatio, DeviceRect, LogicalPoint, LogicalRect, PhysicalPx, Vec2, px},
     render::layer::LayerTarget,
@@ -242,6 +244,21 @@ impl ClipItem {
     }
 }
 
+const PALETTE_SLOT_ENTRIES: usize = 8;
+
+const PALETTE_IDENTITY: [[f32; 4]; PALETTE_SLOT_ENTRIES] = [
+    [0.0, 0.0, 1.0, 1.0],
+    [1.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 0.0],
+];
+
+pub(crate) const COLOR_SLOT_RETIRE_EPOCHS: u32 = 3;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Palettes {
     transforms: Arc<[[f32; 2]]>,
@@ -262,7 +279,7 @@ impl Default for Palettes {
     fn default() -> Self {
         Self {
             transforms: Arc::from([]),
-            device_transforms: Arc::from([[0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]]),
+            device_transforms: Arc::from(PALETTE_IDENTITY),
             clips: Arc::from([]),
             clip_nodes: Arc::from([]),
             clip_generations: Arc::from([]),
@@ -284,16 +301,32 @@ impl Palettes {
 
     pub(crate) fn slot_transform(&self, slot: u32) -> [f32; 4] {
         self.device_transforms
-            .get(slot as usize * 2)
+            .get(slot as usize * PALETTE_SLOT_ENTRIES)
             .copied()
             .unwrap_or([0.0, 0.0, 1.0, 1.0])
     }
 
     pub(crate) fn slot_rotation(&self, slot: u32) -> [f32; 4] {
         self.device_transforms
-            .get(slot as usize * 2 + 1)
+            .get(slot as usize * PALETTE_SLOT_ENTRIES + 1)
             .copied()
             .unwrap_or([1.0, 0.0, 0.0, 0.0])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_color(&self, slot: u32, channel: ColorChannel) -> ([f32; 4], [f32; 4]) {
+        let index = slot as usize * PALETTE_SLOT_ENTRIES;
+        let offset = index + channel.palette_offset();
+        (
+            self.device_transforms
+                .get(offset)
+                .copied()
+                .unwrap_or([1.0, 1.0, 1.0, 1.0]),
+            self.device_transforms
+                .get(offset + 1)
+                .copied()
+                .unwrap_or([0.0; 4]),
+        )
     }
 
     pub(crate) fn slot_translate(&self, slot: u32) -> [f32; 2] {
@@ -365,7 +398,7 @@ impl Palettes {
             return Vec2::ONE;
         }
         self.device_transforms
-            .get(id.index() as usize * 2 + 2)
+            .get(id.index() as usize * PALETTE_SLOT_ENTRIES + PALETTE_SLOT_ENTRIES)
             .map_or(Vec2::ONE, |transform| Vec2::new(transform[2], transform[3]))
     }
 
@@ -374,7 +407,7 @@ impl Palettes {
             return [0.0, 0.0];
         }
         self.device_transforms
-            .get(id.index() as usize * 2 + 2)
+            .get(id.index() as usize * PALETTE_SLOT_ENTRIES + PALETTE_SLOT_ENTRIES)
             .map_or([0.0, 0.0], |transform| [transform[0], transform[1]])
     }
 
@@ -465,7 +498,7 @@ impl Palettes {
     pub(crate) fn for_test(content_alpha: &[f32], layers: &[u32]) -> Self {
         Self {
             transforms: Arc::from(Vec::new()),
-            device_transforms: Arc::from([[0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]]),
+            device_transforms: Arc::from(PALETTE_IDENTITY),
             clips: Arc::from(Vec::new()),
             clip_nodes: Arc::from(Vec::new()),
             clip_generations: Arc::from(Vec::new()),
@@ -507,7 +540,7 @@ impl Palettes {
         let mut next = self.clone();
         let mut transforms: Vec<[f32; 4]> = self.device_transforms.to_vec();
         for (slot, value) in entries {
-            if let Some(entry) = transforms.get_mut(*slot as usize * 2) {
+            if let Some(entry) = transforms.get_mut(*slot as usize * PALETTE_SLOT_ENTRIES) {
                 entry[0] = value[0];
                 entry[1] = value[1];
             }
@@ -552,23 +585,41 @@ impl Palettes {
         if !evaluation.translates.is_empty()
             || !evaluation.scales.is_empty()
             || !evaluation.rotations.is_empty()
+            || !evaluation.colors.is_empty()
         {
             let mut transforms: Vec<[f32; 4]> = self.device_transforms.to_vec();
             for (slot, value) in evaluation.translates.iter() {
-                if let Some(entry) = transforms.get_mut(*slot as usize * 2) {
+                if let Some(entry) = transforms.get_mut(*slot as usize * PALETTE_SLOT_ENTRIES) {
                     entry[0] = value[0];
                     entry[1] = value[1];
                 }
             }
             for (slot, value) in evaluation.scales.iter() {
-                if let Some(entry) = transforms.get_mut(*slot as usize * 2) {
+                if let Some(entry) = transforms.get_mut(*slot as usize * PALETTE_SLOT_ENTRIES) {
                     entry[2] = value[0];
                     entry[3] = value[1];
                 }
             }
             for (slot, angle, pivot) in evaluation.rotations.iter() {
-                if let Some(entry) = transforms.get_mut(*slot as usize * 2 + 1) {
-                    *entry = [angle.cos(), angle.sin(), pivot[0], pivot[1]];
+                let base = *slot as usize * PALETTE_SLOT_ENTRIES;
+                let Some(affine) = transforms.get(base) else {
+                    continue;
+                };
+                let world = [
+                    affine[0] + pivot[0] * affine[2],
+                    affine[1] + pivot[1] * affine[3],
+                ];
+                if let Some(entry) = transforms.get_mut(base + 1) {
+                    *entry = [angle.cos(), angle.sin(), world[0], world[1]];
+                }
+            }
+            for (slot, channel, mul, add) in evaluation.colors.iter() {
+                let offset = *slot as usize * PALETTE_SLOT_ENTRIES + channel.palette_offset();
+                if let Some(entry) = transforms.get_mut(offset) {
+                    *entry = [*mul; 4];
+                }
+                if let Some(entry) = transforms.get_mut(offset + 1) {
+                    *entry = *add;
                 }
             }
             next.device_transforms = Arc::from(transforms);
@@ -610,11 +661,22 @@ fn device_transforms(
     scales: &[Vec2],
     rotations: &[[f32; 4]],
 ) -> Vec<[f32; 4]> {
-    let mut entries: Vec<[f32; 4]> = Vec::with_capacity(2 * (transforms.len() + 1));
-    entries.push([0.0, 0.0, 1.0, 1.0]);
-    entries.push([1.0, 0.0, 0.0, 0.0]);
+    let mut entries: Vec<[f32; 4]> =
+        Vec::with_capacity(PALETTE_SLOT_ENTRIES * (transforms.len() + 1));
+    entries.extend_from_slice(&PALETTE_IDENTITY);
     entries.extend(transforms.iter().zip(scales).zip(rotations).flat_map(
-        |(([x, y], scale), rotation)| [[x.round(), y.round(), scale.x, scale.y], *rotation],
+        |(([x, y], scale), rotation)| {
+            [
+                [x.round(), y.round(), scale.x, scale.y],
+                *rotation,
+                [1.0, 1.0, 1.0, 1.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0, 1.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0, 1.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ]
+        },
     ));
     entries
 }
@@ -817,6 +879,7 @@ pub(crate) struct ChainStore {
     pending: Option<PaletteUpdate>,
     alpha_dirty: SmallVec<[u32; 8]>,
     layer_alpha: SmallVec<[u32; 4]>,
+    retired_colors: SmallVec<[(u32, u32, u32); 8]>,
     epoch: u32,
     transform_epoch: u32,
     dirty: bool,
@@ -846,10 +909,67 @@ impl ChainStore {
             pending: None,
             alpha_dirty: SmallVec::new(),
             layer_alpha: SmallVec::new(),
+            retired_colors: SmallVec::new(),
             epoch: 0,
             transform_epoch: 0,
             dirty: true,
             palette_scale: 0.0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retired_color_count(&self) -> usize {
+        self.retired_colors.len()
+    }
+
+    pub(crate) fn alloc_color_slot(&mut self) -> (u32, u32) {
+        self.purge_retired_colors();
+        let node = TransformNode {
+            parent: TransformId::NONE,
+            translate: LogicalPoint::ZERO,
+            scale: Vec2::ONE,
+            base: LogicalPoint::ZERO,
+        };
+        let (index, generation) = self.transforms.alloc(node, 0);
+        self.dirty = true;
+        self.bump_transform_epoch();
+        (index.saturating_add(1), generation)
+    }
+
+    pub(crate) fn release_color_slot(&mut self, slot: u32, generation: u32) {
+        let Some(index) = slot.checked_sub(1) else {
+            return;
+        };
+        self.retired_colors.push((index, generation, self.epoch));
+    }
+
+    fn purge_retired_colors(&mut self) {
+        if self.retired_colors.is_empty() {
+            return;
+        }
+        let now = self.epoch;
+        let mut keep: SmallVec<[(u32, u32, u32); 8]> = SmallVec::new();
+        for (index, generation, retire_epoch) in std::mem::take(&mut self.retired_colors) {
+            if now.wrapping_sub(retire_epoch) >= COLOR_SLOT_RETIRE_EPOCHS {
+                self.release_color_slot_store(index, generation);
+            } else {
+                keep.push((index, generation, retire_epoch));
+            }
+        }
+        self.retired_colors = keep;
+    }
+
+    fn release_color_slot_store(&mut self, index: u32, generation: u32) {
+        let Some(node) = self.transforms.get(index, generation).copied() else {
+            return;
+        };
+        let key = transform_key(&node);
+        if self.transform_intern.get(&key) == Some(&(index, generation)) {
+            self.transform_intern.remove(&key);
+        }
+        self.transforms.release(index, generation);
+        if let Some(rotation) = self.rotations.get_mut(index as usize) {
+            *rotation = None;
         }
     }
 
@@ -1070,7 +1190,7 @@ impl ChainStore {
         self.rotations.get(index as usize).copied().flatten()
     }
 
-    pub(crate) fn rotation_pivot_device(
+    pub(crate) fn rotation_pivot_relative(
         &self,
         index: u32,
         pivot: LogicalPoint,
@@ -1081,11 +1201,21 @@ impl ChainStore {
             return None;
         }
         let factor = scale.factor();
+        Some([pivot.x.value() * factor, pivot.y.value() * factor])
+    }
+
+    pub(crate) fn rotation_pivot_device(
+        &self,
+        index: u32,
+        pivot: LogicalPoint,
+        scale: DevicePixelRatio,
+    ) -> Option<[f32; 2]> {
+        let relative = self.rotation_pivot_relative(index, pivot, scale)?;
         let [x, y] = self.accumulate_translate(index, scale);
         let accumulated = self.accumulate_scale(index);
         Some([
-            x + pivot.x.value() * factor * accumulated.x,
-            y + pivot.y.value() * factor * accumulated.y,
+            x + relative[0] * accumulated.x,
+            y + relative[1] * accumulated.y,
         ])
     }
 
@@ -1595,6 +1725,7 @@ impl ChainStore {
     }
 
     pub(crate) fn rebuild_palettes(&mut self, scale: DevicePixelRatio) -> bool {
+        self.purge_retired_colors();
         let factor = scale.factor();
         if !self.dirty && self.alpha_dirty.is_empty() && self.palette_scale == factor {
             return false;
@@ -1797,6 +1928,7 @@ impl ChainStore {
         self.chain_intern.clear();
         self.pending = None;
         self.alpha_dirty.clear();
+        self.retired_colors.clear();
         self.dirty = true;
     }
 }
@@ -3156,6 +3288,138 @@ mod motion_binding_tests {
     }
 
     #[test]
+    fn a_color_slot_is_retired_across_three_palette_epochs_before_reuse() {
+        use crate::math::{DevicePixelRatio, LogicalPoint};
+
+        let mut store = ChainStore::new();
+        let (slot, generation) = store.alloc_color_slot();
+        assert_eq!(slot, 1, "首个颜色槽位是 palette 槽 1（槽 0 是恒等入口）");
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        assert_eq!(store.palettes().device_transforms().len(), 8 * 2);
+        store.release_color_slot(slot, generation);
+        assert_eq!(store.retired_color_count(), 1, "释放必须先进入退休队列");
+        let (reused_immediately, reused_generation) = store.alloc_color_slot();
+        assert_ne!(
+            reused_immediately, slot,
+            "同一 palette epoch 内不得复用刚退休的槽位（旧场景可能仍在渲染）"
+        );
+        store.release_color_slot(reused_immediately, reused_generation);
+        for _ in 0..4 {
+            let dirty = store.alloc_translate(LogicalPoint::ZERO);
+            assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+            store.release_translate(dirty);
+        }
+        assert_eq!(
+            store.retired_color_count(),
+            0,
+            "退休满 3 个 palette epoch 后必须真正回收"
+        );
+        let mut recycled = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let (reused, _) = store.alloc_color_slot();
+            recycled.push(reused);
+        }
+        assert!(
+            recycled.contains(&slot) || recycled.contains(&reused_immediately),
+            "回收后的槽位必须进入可复用池（得到 {recycled:?}）"
+        );
+    }
+
+    #[test]
+    fn a_transform_slot_carries_identity_color_entries_and_accepts_channel_patches() {
+        use crate::{
+            math::{DevicePixelRatio, LogicalPoint, px},
+            render::motion::{ColorChannel, MotionEvaluation},
+        };
+
+        let mut store = ChainStore::new();
+        let first = store.alloc_translate(LogicalPoint::new(px(10.0), px(20.0)));
+        let second = store.alloc_translate(LogicalPoint::new(px(-4.0), px(6.0)));
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        let slots = [
+            super::translate_slot(first.index()).expect("slot"),
+            super::translate_slot(second.index()).expect("slot"),
+        ];
+        for slot in slots {
+            for channel in [
+                ColorChannel::Fill,
+                ColorChannel::Border,
+                ColorChannel::Foreground,
+            ] {
+                assert_eq!(
+                    store.palettes().slot_color(slot, channel),
+                    ([1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]),
+                    "{channel:?} 未补丁槽位的颜色通道必须恒等"
+                );
+            }
+        }
+        assert_eq!(
+            store.palettes().slot_color(0, ColorChannel::Fill),
+            ([1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]),
+            "槽 0 的颜色补丁入口是恒等"
+        );
+        assert_eq!(
+            store.palettes().device_transforms().len(),
+            8 * (second.index() as usize + 2),
+            "调色板是逐槽八条 float4：[仿射, 旋转, fill*, border*, foreground*]"
+        );
+        let evaluation = MotionEvaluation {
+            colors: smallvec::smallvec![(slots[0], ColorChannel::Fill, 0.25, [1.0, 0.0, 0.0, 0.5])],
+            ..MotionEvaluation::default()
+        };
+        assert!(!evaluation.is_empty(), "只有颜色补丁的求值也是非空 motion");
+        let patched = store
+            .palettes()
+            .with_motion(&evaluation, 88)
+            .expect("fill patch");
+        assert_eq!(patched.epoch(), 88, "epoch 必须变（否则 GPU 不重传）");
+        assert_eq!(
+            patched.slot_color(slots[0], ColorChannel::Fill),
+            ([0.25; 4], [1.0, 0.0, 0.0, 0.5]),
+            "颜色乘是逐通道标量、颜色加是逐通道绝对量"
+        );
+        for channel in [ColorChannel::Border, ColorChannel::Foreground] {
+            assert_eq!(
+                patched.slot_color(slots[0], channel),
+                ([1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]),
+                "{channel:?} 未被补丁的通道必须保持恒等"
+            );
+        }
+        assert_eq!(
+            patched.slot_transform(slots[0]),
+            store.palettes().slot_transform(slots[0]),
+            "颜色补丁不得改动仿射入口"
+        );
+        assert_eq!(
+            patched.slot_rotation(slots[0]),
+            store.palettes().slot_rotation(slots[0]),
+            "颜色补丁不得改动旋转入口"
+        );
+        for channel in [
+            ColorChannel::Fill,
+            ColorChannel::Border,
+            ColorChannel::Foreground,
+        ] {
+            assert_eq!(
+                patched.slot_color(slots[1], channel),
+                ([1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]),
+                "未绑定槽位的 {channel:?} 通道必须保持恒等"
+            );
+        }
+        assert_eq!(
+            store.palettes().slot_color(slots[0], ColorChannel::Fill),
+            ([1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]),
+            "权威调色板不得被补丁改写"
+        );
+        let rebuilt = store.palettes().with_motion(&evaluation, 88).expect("same");
+        assert_eq!(
+            rebuilt.slot_color(slots[0], ColorChannel::Fill),
+            patched.slot_color(slots[0], ColorChannel::Fill),
+            "同一补丁必须确定"
+        );
+    }
+
+    #[test]
     fn a_transform_slot_carries_an_interleaved_rotation_entry() {
         use crate::math::{DevicePixelRatio, LogicalPoint, px};
 
@@ -3190,8 +3454,8 @@ mod motion_binding_tests {
         );
         assert_eq!(
             store.palettes().device_transforms().len(),
-            2 * (index as usize + 2),
-            "调色板是逐槽两条 float4（仿射 + 旋转）"
+            8 * (index as usize + 2),
+            "调色板是逐槽八条 float4（仿射 + 旋转 + 三条颜色通道的乘/加）"
         );
         assert!(store.clear_rotation_at(index));
         assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
@@ -3234,8 +3498,8 @@ mod motion_binding_tests {
         );
         assert_eq!(
             [rotation[2], rotation[3]],
-            [50.0, 60.0],
-            "枢轴按设备像素写入"
+            [60.0, 80.0],
+            "相对枢轴必须叠加仿射平移后按设备像素写入：平移 (10,20) + 局部 (50,60)"
         );
         assert_eq!(
             patched.slot_transform(slots[0]),

@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     app::{AnimationCompletion, AnimationEndKind, App, TimerId},
-    interaction::{AnimatedValue, AnimationSpec, Easing},
+    interaction::{AnimationHandle, AnimationId, AnimationSpec, Easing},
     math::{LogicalRect, px},
     node::builder::NodeBuilder,
     paint::{
@@ -39,25 +39,29 @@ fn painted_node(app: &mut TestApp, background: Color) -> crate::node::id::NodeId
         .expect("mount painted node")
 }
 
+struct ScalarAnimation {
+    id: AnimationId,
+    handle: AnimationHandle,
+}
+
 fn animate_scalar(
     app: &mut TestApp,
-    target: crate::node::signal::Transient<f32>,
     nodes: &[crate::node::id::NodeId],
-    to: f32,
     millis: u64,
-) -> crate::interaction::AnimationId {
+) -> ScalarAnimation {
     let window = app.window_id();
-    app.app_mut()
-        .animate_values(
+    let (id, handle) = app
+        .app_mut()
+        .animate_progress(
             window,
-            AnimatedValue::Scalar { target, to },
             nodes,
             AnimationSpec::Tween {
                 duration: Duration::from_millis(millis),
                 easing: Easing::Linear,
             },
         )
-        .expect("animate")
+        .expect("animate");
+    ScalarAnimation { id, handle }
 }
 
 fn completion_log(app: &mut TestApp) -> Rc<RefCell<Vec<AnimationCompletion>>> {
@@ -82,24 +86,24 @@ fn a_finished_animation_notifies_in_the_same_frame_and_the_next_hook_sees_the_fi
     let mut app = TestApp::new();
     let window = app.window_id();
     let node = painted_node(&mut app, Color::from_rgba8([10, 20, 30, 255]));
-    let fade = app.app_mut().transient(0.0_f32);
     let log = completion_log(&mut app);
 
+    let animation = animate_scalar(&mut app, &[node], 100);
+    let id = animation.id;
     let hook_values: Rc<RefCell<Vec<f32>>> = Rc::new(RefCell::new(Vec::new()));
     let observed = Rc::clone(&hook_values);
+    let hook_handle = animation.handle.clone();
     app.app_mut()
-        .on_frame(move |app| observed.borrow_mut().push(*app.read_transient(&fade)));
-
-    let id = animate_scalar(&mut app, fade, &[node], 1.0, 100);
+        .on_frame(move |_app| observed.borrow_mut().push(hook_handle.value()));
 
     app.advance(Duration::from_millis(50));
     assert!(pump_round(&mut app), "动画 tick 必须提交一帧");
     assert!(log.borrow().is_empty(), "半程不得派发完成事件");
-    assert_eq!(*app.app().read_transient(&fade), 0.5);
+    assert_eq!(animation.handle.value(), 0.5);
 
     app.advance(Duration::from_millis(50));
     assert!(pump_round(&mut app), "终值帧必须提交（节点被标 PAINT）");
-    assert_eq!(*app.app().read_transient(&fade), 1.0);
+    assert_eq!(animation.handle.value(), 1.0);
     assert_eq!(kinds(&log), vec![(id, AnimationEndKind::Finished)]);
     assert_eq!(
         app.app().pending_animation_completions_for_test(),
@@ -139,9 +143,8 @@ fn a_finished_animation_notifies_in_the_same_frame_and_the_next_hook_sees_the_fi
 fn a_cancelled_animation_reports_cancelled_and_never_reports_finished() {
     let mut app = TestApp::new();
     let node = painted_node(&mut app, Color::from_rgba8([1, 2, 3, 255]));
-    let fade = app.app_mut().transient(0.0_f32);
     let log = completion_log(&mut app);
-    let id = animate_scalar(&mut app, fade, &[node], 1.0, 100);
+    let id = animate_scalar(&mut app, &[node], 100).id;
 
     app.advance(Duration::from_millis(50));
     assert!(pump_round(&mut app));
@@ -173,14 +176,14 @@ fn a_cancelled_animation_reports_cancelled_and_never_reports_finished() {
 fn a_replaced_animation_reports_replaced_and_the_replacement_still_finishes() {
     let mut app = TestApp::new();
     let node = painted_node(&mut app, Color::from_rgba8([4, 5, 6, 255]));
-    let fade = app.app_mut().transient(0.0_f32);
     let log = completion_log(&mut app);
 
-    let first = animate_scalar(&mut app, fade, &[node], 1.0, 100);
+    let first = animate_scalar(&mut app, &[node], 100).id;
     app.advance(Duration::from_millis(50));
     assert!(pump_round(&mut app));
 
-    let second = animate_scalar(&mut app, fade, &[node], 0.0, 100);
+    let replacement = animate_scalar(&mut app, &[node], 100);
+    let second = replacement.id;
     assert!(log.borrow().is_empty(), "替换事件同样在下一帧入口派发");
     let _ = pump_round(&mut app);
     assert_eq!(
@@ -199,43 +202,18 @@ fn a_replaced_animation_reports_replaced_and_the_replacement_still_finishes() {
         ],
         "新动画正常完成；旧动画不得再报告 Finished"
     );
-    assert_eq!(*app.app().read_transient(&fade), 0.0);
-}
-
-#[test]
-fn an_animation_whose_scope_is_released_reports_released() {
-    let mut app = TestApp::new();
-    let node = painted_node(&mut app, Color::from_rgba8([7, 8, 9, 255]));
-    let scope = app.app_mut().signal_scope();
-    let fade = app.app_mut().transient_scoped(scope, 0.0_f32);
-    let log = completion_log(&mut app);
-    let id = animate_scalar(&mut app, fade, &[node], 1.0, 100);
-
-    app.advance(Duration::from_millis(50));
-    assert!(pump_round(&mut app));
-
-    app.app_mut().release_scope(scope);
-    let _ = pump_round(&mut app);
-    assert_eq!(kinds(&log), vec![(id, AnimationEndKind::Released)]);
-
-    app.advance(Duration::from_millis(200));
-    let _ = pump_round(&mut app);
-    assert_eq!(
-        kinds(&log),
-        vec![(id, AnimationEndKind::Released)],
-        "释放后不得再报告 Finished（也不得写已回收的瞬态槽）"
-    );
+    assert_eq!(replacement.handle.value(), 1.0);
 }
 
 #[test]
 fn a_zero_duration_animation_reports_finished_before_the_next_frame() {
     let mut app = TestApp::new();
     let node = painted_node(&mut app, Color::from_rgba8([11, 12, 13, 255]));
-    let fade = app.app_mut().transient(0.0_f32);
     let log = completion_log(&mut app);
-    let id = animate_scalar(&mut app, fade, &[node], 1.0, 0);
+    let animation = animate_scalar(&mut app, &[node], 0);
+    let id = animation.id;
 
-    assert_eq!(*app.app().read_transient(&fade), 1.0, "零时长立即到位");
+    assert_eq!(animation.handle.value(), 1.0, "零时长立即到位");
     assert!(log.borrow().is_empty(), "事件不在此刻同步派发");
     assert_eq!(app.app().pending_animation_completions_for_test(), 1);
     let _ = pump_round(&mut app);
@@ -260,14 +238,13 @@ fn a_completion_callback_can_recolor_the_node_in_the_same_frame() {
             root,
         )
         .expect("mount bound node");
-    let fade = app.app_mut().transient(0.0_f32);
     let recolor = background;
     app.app_mut().on_animation_complete(move |app, event| {
         if event.kind == AnimationEndKind::Finished {
             app.write(&recolor, Color::from_rgba8([255, 255, 255, 255]));
         }
     });
-    let _id = animate_scalar(&mut app, fade, &[node], 1.0, 40);
+    let _animation = animate_scalar(&mut app, &[node], 40);
 
     app.advance(Duration::from_millis(40));
     assert!(pump_round(&mut app), "完成帧必须提交");
@@ -287,9 +264,8 @@ fn closing_a_window_drops_its_pending_completion_events() {
     let mut app = TestApp::new();
     let window = app.window_id();
     let node = painted_node(&mut app, Color::from_rgba8([14, 15, 16, 255]));
-    let fade = app.app_mut().transient(0.0_f32);
     let log = completion_log(&mut app);
-    let id = animate_scalar(&mut app, fade, &[node], 1.0, 100);
+    let id = animate_scalar(&mut app, &[node], 100).id;
     app.advance(Duration::from_millis(50));
     assert!(pump_round(&mut app));
 
@@ -310,9 +286,8 @@ fn closing_a_window_drops_its_pending_completion_events() {
 fn a_cancelled_animation_is_dispatched_at_the_next_frame_entry_without_a_pump_hook() {
     let mut app = TestApp::new();
     let node = painted_node(&mut app, Color::from_rgba8([17, 18, 19, 255]));
-    let fade = app.app_mut().transient(0.0_f32);
     let log = completion_log(&mut app);
-    let id = animate_scalar(&mut app, fade, &[node], 1.0, 100);
+    let id = animate_scalar(&mut app, &[node], 100).id;
     app.advance(Duration::from_millis(50));
     let _ = app.drain().expect("animation frame");
     assert!(app.app_mut().cancel_animation(&id));
@@ -325,25 +300,19 @@ fn a_completion_callback_can_register_a_new_animation_that_runs_to_completion() 
     let mut app = TestApp::new();
     let window = app.window_id();
     let node = painted_node(&mut app, Color::from_rgba8([43, 44, 45, 255]));
-    let first_value = app.app_mut().transient(0.0_f32);
-    let second_value = app.app_mut().transient(0.0_f32);
     let log: Rc<RefCell<Vec<AnimationCompletion>>> = Rc::new(RefCell::new(Vec::new()));
-    let nested: Rc<Cell<Option<crate::interaction::AnimationId>>> = Rc::new(Cell::new(None));
+    let nested: Rc<RefCell<Option<ScalarAnimation>>> = Rc::new(RefCell::new(None));
 
-    let first = animate_scalar(&mut app, first_value, &[node], 1.0, 100);
+    let first = animate_scalar(&mut app, &[node], 100).id;
     {
         let sink = Rc::clone(&log);
         let nested = Rc::clone(&nested);
         app.app_mut().on_animation_complete(move |app, event| {
             sink.borrow_mut().push(event);
             if event.kind == AnimationEndKind::Finished && event.id == first {
-                let id = app
-                    .animate_values(
+                let (id, handle) = app
+                    .animate_progress(
                         window,
-                        AnimatedValue::Scalar {
-                            target: second_value,
-                            to: 1.0,
-                        },
                         &[node],
                         AnimationSpec::Tween {
                             duration: Duration::from_millis(40),
@@ -351,7 +320,7 @@ fn a_completion_callback_can_register_a_new_animation_that_runs_to_completion() 
                         },
                     )
                     .expect("回调里再注册动画");
-                nested.set(Some(id));
+                *nested.borrow_mut() = Some(ScalarAnimation { id, handle });
             }
         });
     }
@@ -360,9 +329,10 @@ fn a_completion_callback_can_register_a_new_animation_that_runs_to_completion() 
     assert!(pump_round(&mut app), "第一条动画的终值帧必须提交");
     assert_eq!(kinds(&log), vec![(first, AnimationEndKind::Finished)]);
     let second = nested
-        .get()
+        .borrow_mut()
+        .take()
         .expect("回调里注册的动画必须真的进入动画表（M4 变异防线）");
-    assert_ne!(second, first);
+    assert_ne!(second.id, first);
 
     app.advance(Duration::from_millis(40));
     let _ = pump_round(&mut app);
@@ -370,15 +340,11 @@ fn a_completion_callback_can_register_a_new_animation_that_runs_to_completion() 
         kinds(&log),
         vec![
             (first, AnimationEndKind::Finished),
-            (second, AnimationEndKind::Finished)
+            (second.id, AnimationEndKind::Finished)
         ],
         "回调里注册的动画必须真的跑完并报告 Finished（收尾覆盖动画表时在这里变红）"
     );
-    assert_eq!(
-        *app.app().read_transient(&second_value),
-        1.0,
-        "嵌套动画的终值必须写入"
-    );
+    assert_eq!(second.handle.value(), 1.0, "嵌套动画的终值必须写入");
     assert!(!app.app().animations_running(window));
     assert_eq!(app.app().pending_animation_completions_for_test(), 0);
 }
@@ -387,14 +353,14 @@ fn a_completion_callback_can_register_a_new_animation_that_runs_to_completion() 
 fn a_completion_callback_can_cancel_another_animation_in_the_same_dispatch() {
     let mut app = TestApp::new();
     let window = app.window_id();
-    let node = painted_node(&mut app, Color::from_rgba8([46, 47, 48, 255]));
-    let finishing_value = app.app_mut().transient(0.0_f32);
-    let victim_value = app.app_mut().transient(0.0_f32);
+    let finishing_node = painted_node(&mut app, Color::from_rgba8([46, 47, 48, 255]));
+    let victim_node = painted_node(&mut app, Color::from_rgba8([47, 48, 49, 255]));
     let log: Rc<RefCell<Vec<AnimationCompletion>>> = Rc::new(RefCell::new(Vec::new()));
     let cancelled = Rc::new(Cell::new(false));
 
-    let finishing = animate_scalar(&mut app, finishing_value, &[node], 1.0, 40);
-    let victim = animate_scalar(&mut app, victim_value, &[node], 1.0, 500);
+    let finishing = animate_scalar(&mut app, &[finishing_node], 40).id;
+    let victim_animation = animate_scalar(&mut app, &[victim_node], 500);
+    let victim = victim_animation.id;
     {
         let sink = Rc::clone(&log);
         let cancelled = Rc::clone(&cancelled);
@@ -422,7 +388,7 @@ fn a_completion_callback_can_cancel_another_animation_in_the_same_dispatch() {
     );
     assert_eq!(app.app().pending_animation_completions_for_test(), 0);
     assert!(!app.app().animations_running(window));
-    let victim_value = *app.app().read_transient(&victim_value);
+    let victim_value = victim_animation.handle.value();
     assert!(
         (victim_value - 0.08).abs() < 1e-5,
         "取消发生在本帧 tick 之后：只保留 tick 已写入的中间值 0.08，不得推进到终值 1.0，实际 {victim_value}"
@@ -434,9 +400,8 @@ fn a_completion_callback_can_close_the_window_without_panicking() {
     let mut app = TestApp::new();
     let window = app.window_id();
     let node = painted_node(&mut app, Color::from_rgba8([49, 50, 51, 255]));
-    let value = app.app_mut().transient(0.0_f32);
     let closed = Rc::new(Cell::new(false));
-    let id = animate_scalar(&mut app, value, &[node], 1.0, 40);
+    let id = animate_scalar(&mut app, &[node], 40).id;
     {
         let closed = Rc::clone(&closed);
         app.app_mut().on_animation_complete(move |app, event| {
@@ -465,13 +430,12 @@ fn a_completion_callback_can_close_the_window_without_panicking() {
 #[test]
 fn a_reentrant_dispatch_completions_call_keeps_the_outer_batch_alive() {
     let mut app = TestApp::new();
-    let node = painted_node(&mut app, Color::from_rgba8([52, 53, 54, 255]));
-    let short_value = app.app_mut().transient(0.0_f32);
-    let long_value = app.app_mut().transient(0.0_f32);
+    let short_node = painted_node(&mut app, Color::from_rgba8([52, 53, 54, 255]));
+    let long_node = painted_node(&mut app, Color::from_rgba8([53, 54, 55, 255]));
     let log: Rc<RefCell<Vec<AnimationCompletion>>> = Rc::new(RefCell::new(Vec::new()));
 
-    let short = animate_scalar(&mut app, short_value, &[node], 1.0, 40);
-    let long = animate_scalar(&mut app, long_value, &[node], 1.0, 500);
+    let short = animate_scalar(&mut app, &[short_node], 40).id;
+    let long = animate_scalar(&mut app, &[long_node], 500).id;
     {
         let sink = Rc::clone(&log);
         app.app_mut().on_animation_complete(move |app, event| {
@@ -844,7 +808,6 @@ fn a_zero_delay_self_renewal_chain_advances_one_step_per_dispatch_and_stays_boun
 fn a_thousand_churn_rounds_leave_no_timer_or_completion_state_behind() {
     let mut app = TestApp::new();
     let window = app.window_id();
-    let fade = app.app_mut().transient(0.0_f32);
 
     for _ in 0..1000 {
         let id = app
@@ -858,7 +821,7 @@ fn a_thousand_churn_rounds_leave_no_timer_or_completion_state_behind() {
     assert_eq!(app.app().next_wake_deadline(), None);
 
     for _ in 0..1000 {
-        let id = animate_scalar(&mut app, fade, &[], 1.0, 5);
+        let id = animate_scalar(&mut app, &[], 5).id;
         assert!(app.app_mut().cancel_animation(&id));
         let _ = pump_round(&mut app);
         assert_eq!(app.app().pending_animation_completions_for_test(), 0);
@@ -869,27 +832,28 @@ fn a_thousand_churn_rounds_leave_no_timer_or_completion_state_behind() {
 }
 
 #[test]
-fn a_delayed_timer_then_a_transient_fade_drives_a_tooltip_like_sequence() {
+fn a_delayed_timer_then_a_progress_fade_drives_a_tooltip_like_sequence() {
     let mut app = TestApp::new();
     let window = app.window_id();
     let node = painted_node(&mut app, Color::from_rgba8([40, 41, 42, 255]));
-    let opacity = app.app_mut().transient(0.0_f32);
     let started = Rc::new(Cell::new(false));
     let fade_started = Rc::clone(&started);
-    let target = opacity;
+    let handle_slot: Rc<RefCell<Option<AnimationHandle>>> = Rc::new(RefCell::new(None));
+    let handle = Rc::clone(&handle_slot);
     app.app_mut()
         .after(window, Duration::from_millis(500), move |app| {
             fade_started.set(true);
-            app.animate_values(
-                window,
-                AnimatedValue::Scalar { target, to: 1.0 },
-                &[node],
-                AnimationSpec::Tween {
-                    duration: Duration::from_millis(150),
-                    easing: Easing::EaseOutCubic,
-                },
-            )
-            .expect("fade-in after the delay");
+            let (_id, animation) = app
+                .animate_progress(
+                    window,
+                    &[node],
+                    AnimationSpec::Tween {
+                        duration: Duration::from_millis(150),
+                        easing: Easing::EaseOutCubic,
+                    },
+                )
+                .expect("fade-in after the delay");
+            handle.borrow_mut().replace(animation);
         })
         .expect("tooltip delay timer");
 
@@ -915,8 +879,12 @@ fn a_delayed_timer_then_a_transient_fade_drives_a_tooltip_like_sequence() {
         fired_after >= Duration::from_millis(500),
         "不得早于登记延迟触发，实际 {fired_after:?}"
     );
+    let handle = handle_slot
+        .borrow()
+        .clone()
+        .expect("延迟后启动的动画必须存在");
     assert_eq!(
-        *app.app().read_transient(&opacity),
+        handle.value(),
         1.0,
         "延迟到点后启动的淡出动画必须真正跑完（终值写入）"
     );

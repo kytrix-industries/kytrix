@@ -153,7 +153,7 @@ impl Renderer {
             return RenderStats::default();
         }
         let request = match &self.target {
-            RenderTarget::Offscreen(_) => match request.expand(Instant::now()) {
+            RenderTarget::Offscreen(_) => match request.expand() {
                 Ok(request) => request,
                 Err(error) => {
                     self.error = Some(StickyError::capture(error));
@@ -847,8 +847,8 @@ fn run_gpu_loop(
     loop {
         if let Some(next) = shared.take_frame() {
             pending = Some(match pending.take() {
-                None => next.expand(Instant::now())?,
-                Some(older) => next.merge_dropped(older).expand(Instant::now())?,
+                None => next.expand()?,
+                Some(older) => next.merge_dropped(older).expand()?,
             });
         }
         drain_completed(renderer, shared, submitted)?;

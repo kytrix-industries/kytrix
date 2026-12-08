@@ -382,6 +382,14 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
         "scroll_slot_of 必须全部归零"
     );
     assert_eq!(
+        tree.color_patch_slots
+            .iter()
+            .filter(|slot| !slot.is_none())
+            .count(),
+        0,
+        "color_patch_slots 必须全部归零"
+    );
+    assert_eq!(
         tree.render_slots
             .iter()
             .filter(|slot| slot.order_pos != 0 || slot.chunk_head != ChunkId::NONE)
@@ -417,6 +425,7 @@ fn side_tables_are_reclaimed_after_randomized_slot_churn() {
             tree.popup_pointer_transparent.capacity(),
         ),
         ("scroll_slot_of", tree.scroll_slot_of.capacity()),
+        ("color_patch_slots", tree.color_patch_slots.capacity()),
         ("render_slots", tree.render_slots.capacity()),
         (
             "interaction_subscription",

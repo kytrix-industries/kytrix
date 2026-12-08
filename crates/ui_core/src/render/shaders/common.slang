@@ -4,6 +4,12 @@
 #define KYTRIX_KIND_MASK 0xFFu
 #define KYTRIX_KIND_PAGE_SHIFT 8u
 
+#define KYTRIX_COLOR_FILL 1u
+#define KYTRIX_COLOR_BORDER 2u
+#define KYTRIX_COLOR_FOREGROUND 4u
+#define KYTRIX_COLOR_MASK 7u
+#define KYTRIX_PALETTE_SLOT_ENTRIES 8u
+
 #define KYTRIX_GRADIENT_NONE 0u
 #define KYTRIX_GRADIENT_HORIZONTAL 1u
 #define KYTRIX_GRADIENT_VERTICAL 2u
@@ -52,6 +58,7 @@ struct GpuPrimitive {
     float4 params1;
     float4 uv;
     float4 clip_rect;
+    float4 params2;
 };
 
 struct GpuGlyphRun {
@@ -60,6 +67,7 @@ struct GpuGlyphRun {
     float2 clip_lo;
     float2 clip_hi;
     uint2 meta;
+    uint2 color_patch;
 };
 
 struct GpuGlyphQuad {
@@ -101,6 +109,16 @@ struct TransformEntry {
     float4 rotation;
 };
 
+struct ColorPatch {
+    uint mask;
+    float4 fill_mul;
+    float4 fill_add;
+    float4 border_mul;
+    float4 border_add;
+    float4 foreground_mul;
+    float4 foreground_add;
+};
+
 float2 apply_transform(float2 local_px, TransformEntry entry) {
     float2 world = local_px * entry.affine.zw + entry.affine.xy;
     float2 offset = world - entry.rotation.zw;
@@ -110,11 +128,57 @@ float2 apply_transform(float2 local_px, TransformEntry entry) {
 }
 
 TransformEntry primitive_transform(GpuPrimitive p, StructuredBuffer<float4> transform_palette) {
-    uint slot = uint(p.params1.y) * 2u;
+    uint slot = uint(p.params1.y) * KYTRIX_PALETTE_SLOT_ENTRIES;
     TransformEntry entry;
     entry.affine = transform_palette[slot];
     entry.rotation = transform_palette[slot + 1u];
     return entry;
+}
+
+uint palette_offset(uint slot) { return slot * KYTRIX_PALETTE_SLOT_ENTRIES; }
+
+ColorPatch identity_color_patch() {
+    ColorPatch patch;
+    patch.mask = 0u;
+    patch.fill_mul = float4(1.0, 1.0, 1.0, 1.0);
+    patch.fill_add = float4(0.0, 0.0, 0.0, 0.0);
+    patch.border_mul = patch.fill_mul;
+    patch.border_add = patch.fill_add;
+    patch.foreground_mul = patch.fill_mul;
+    patch.foreground_add = patch.fill_add;
+    return patch;
+}
+
+ColorPatch primitive_color(GpuPrimitive p, StructuredBuffer<float4> transform_palette) {
+    ColorPatch patch = identity_color_patch();
+    uint slot = uint(p.params2.x);
+    uint mask = uint(p.params2.y);
+    if (slot == 0u || mask == 0u) {
+        return patch;
+    }
+    uint base = palette_offset(slot);
+    patch.mask = mask;
+    patch.fill_mul = transform_palette[base + 2u];
+    patch.fill_add = transform_palette[base + 3u];
+    patch.border_mul = transform_palette[base + 4u];
+    patch.border_add = transform_palette[base + 5u];
+    patch.foreground_mul = transform_palette[base + 6u];
+    patch.foreground_add = transform_palette[base + 7u];
+    return patch;
+}
+
+ColorPatch glyph_color_patch(uint2 color_patch, StructuredBuffer<float4> transform_palette) {
+    ColorPatch patch = identity_color_patch();
+    uint slot = color_patch.x;
+    uint mask = color_patch.y & KYTRIX_COLOR_FOREGROUND;
+    if (slot == 0u || mask == 0u) {
+        return patch;
+    }
+    uint base = palette_offset(slot);
+    patch.mask = mask;
+    patch.foreground_mul = transform_palette[base + 6u];
+    patch.foreground_add = transform_palette[base + 7u];
+    return patch;
 }
 
 float palette_alpha(RootUniform root, StructuredBuffer<float4> effect_alpha) {

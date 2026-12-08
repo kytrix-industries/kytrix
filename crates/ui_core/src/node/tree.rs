@@ -62,6 +62,24 @@ use crate::{
     text_edit::{EditableSpec, EditableText},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ColorPatchSlot {
+    pub palette_slot: u32,
+    pub generation: u32,
+}
+
+impl ColorPatchSlot {
+    pub(crate) const NONE: Self = Self {
+        palette_slot: 0,
+        generation: 0,
+    };
+
+    #[must_use]
+    pub(crate) const fn is_none(self) -> bool {
+        self.palette_slot == 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MaxSize {
     pub width: Option<LogicalPx>,
@@ -956,6 +974,7 @@ pub struct NodeTree {
     geometry_bindings: ahash::HashMap<GeometryId, SmallVec<[NodeId; 1]>>,
     paint: paint::PaintState,
     scroll_slot_of: Vec<u32>,
+    color_patch_slots: Vec<ColorPatchSlot>,
     structure_epoch: u32,
     scroll_reg_epoch: u32,
     layers: crate::render::layer::LayerTable,
@@ -1017,6 +1036,17 @@ impl NodeTree {
     pub(crate) fn animated_fill_at(&self, index: usize) -> Option<crate::paint::color::Color> {
         paint_traits::fill_at(self, index)
     }
+    #[must_use]
+    pub(crate) fn animated_border_at(&self, index: usize) -> Option<crate::paint::color::Color> {
+        paint_traits::border_at(self, index)
+    }
+    #[must_use]
+    pub(crate) fn animated_foreground_at(
+        &self,
+        index: usize,
+    ) -> Option<crate::paint::color::Color> {
+        paint_traits::foreground_at(self, index)
+    }
     pub(crate) fn set_animated_opacity(&mut self, node: NodeId, opacity: f32) {
         paint_traits::set_opacity(self, node, opacity);
     }
@@ -1026,6 +1056,20 @@ impl NodeTree {
         fill: Option<crate::paint::color::Color>,
     ) {
         paint_traits::set_fill(self, node, fill);
+    }
+    pub(crate) fn set_animated_border(
+        &mut self,
+        node: NodeId,
+        border: Option<crate::paint::color::Color>,
+    ) {
+        paint_traits::set_border(self, node, border);
+    }
+    pub(crate) fn set_animated_foreground(
+        &mut self,
+        node: NodeId,
+        foreground: Option<crate::paint::color::Color>,
+    ) {
+        paint_traits::set_foreground(self, node, foreground);
     }
     #[must_use]
     pub(crate) fn animated_translate_at(&self, index: usize) -> LogicalPoint {
@@ -1922,6 +1966,28 @@ impl NodeTree {
             self.scroll_slot_of.resize(index + 1, 0);
         }
         self.scroll_slot_of[index] = slot;
+    }
+
+    #[must_use]
+    pub(crate) fn color_patch(&self, node: NodeId) -> ColorPatchSlot {
+        self.color_patch_slots
+            .get(node.index() as usize)
+            .copied()
+            .unwrap_or(ColorPatchSlot::NONE)
+    }
+
+    #[must_use]
+    pub(crate) fn color_patch_slot(&self, node: NodeId) -> u32 {
+        self.color_patch(node).palette_slot
+    }
+
+    pub(crate) fn set_color_patch(&mut self, node: NodeId, slot: ColorPatchSlot) {
+        let index = node.index() as usize;
+        if self.color_patch_slots.len() <= index {
+            self.color_patch_slots
+                .resize(index + 1, ColorPatchSlot::NONE);
+        }
+        self.color_patch_slots[index] = slot;
     }
 
     #[must_use]

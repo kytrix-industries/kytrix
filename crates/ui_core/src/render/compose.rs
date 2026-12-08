@@ -46,6 +46,20 @@ impl crate::paint::instance::ChunkSource for SceneSource<'_> {
         self.scene.order()
     }
 
+    fn chunk_color_roles(&self, id: crate::paint::scene::ChunkId) -> &[u8] {
+        self.scene
+            .chunk(id)
+            .map_or(&[], |chunk| chunk.color_roles.as_ref())
+    }
+
+    fn chunk_color_slot(&self, id: crate::paint::scene::ChunkId) -> u32 {
+        self.scene
+            .chunk(id)
+            .map_or(crate::paint::scene::CHUNK_COLOR_SLOT_NONE, |chunk| {
+                chunk.color_slot
+            })
+    }
+
     fn chunk_scroll(&self, id: crate::paint::scene::ChunkId) -> u32 {
         self.scene.chunk(id).map_or(0, |chunk| chunk.scroll)
     }
@@ -299,6 +313,53 @@ fn layer_world_rect(words: &[f32]) -> crate::math::DeviceRect {
     transformed_device_rect(target, [words[18], words[19]], [words[16], words[17]])
 }
 
+fn chunk_render_bounds(
+    scale: crate::math::DevicePixelRatio,
+    palette: &crate::render::chain::Palettes,
+    chunk: &crate::paint::scene::ChunkSnapshot,
+) -> Option<crate::math::DeviceRect> {
+    let slot = crate::render::chain::translate_slot(chunk.translate)?;
+    let local_logical = chunk
+        .painted_bounds_local
+        .translate(crate::math::LogicalPoint::new(
+            crate::math::px(-chunk.bake.x.value()),
+            crate::math::px(-chunk.bake.y.value()),
+        ));
+    let local = scale.to_covering_device_rect(local_logical);
+    if local.is_empty() {
+        return None;
+    }
+    let affine = palette.slot_transform(slot);
+    let world = transformed_device_rect(local, [affine[2], affine[3]], [affine[0], affine[1]]);
+    let rotation = palette.slot_rotation(slot);
+    Some(if rotation_is_identity(rotation) {
+        world
+    } else {
+        swept_rotation_bounds(world, rotation)
+    })
+}
+
+fn chunk_painted_screen_bounds(
+    scale: crate::math::DevicePixelRatio,
+    chunk: &crate::paint::scene::ChunkSnapshot,
+) -> Option<crate::math::DeviceRect> {
+    let logical = chunk.painted_bounds_local.translate(chunk.painted_shift);
+    let rect = scale.to_covering_device_rect(logical);
+    (!rect.is_empty()).then_some(rect)
+}
+
+fn push_color_damage(rects: &mut Vec<crate::math::DeviceRect>, rect: crate::math::DeviceRect) {
+    let padded = crate::math::DeviceRect::new(
+        rect.x0 - crate::math::dp(1),
+        rect.y0 - crate::math::dp(1),
+        rect.x1 + crate::math::dp(1),
+        rect.y1 + crate::math::dp(1),
+    );
+    if !padded.is_empty() && !rects.contains(&padded) {
+        rects.push(padded);
+    }
+}
+
 fn animated_bounds(
     scene: &crate::paint::scene::Scene,
     evaluation: &crate::render::motion::MotionEvaluation,
@@ -324,48 +385,21 @@ fn animated_bounds(
         let Some(slot) = crate::render::chain::translate_slot(chunk.translate) else {
             continue;
         };
-        let translate = evaluation
+        let animated = evaluation
             .translates
             .iter()
-            .find(|(index, _)| *index == slot)
-            .map(|(_, value)| *value);
-        let animated_scale = evaluation
-            .scales
-            .iter()
-            .find(|(index, _)| *index == slot)
-            .map(|(_, value)| *value);
-        let animated_rotation = evaluation
-            .rotations
-            .iter()
-            .find(|(index, _, _)| *index == slot)
-            .map(|(_, angle, pivot)| [angle.cos(), angle.sin(), pivot[0], pivot[1]]);
-        if translate.is_none() && animated_scale.is_none() && animated_rotation.is_none() {
+            .any(|(index, _)| *index == slot)
+            || evaluation.scales.iter().any(|(index, _)| *index == slot)
+            || evaluation
+                .rotations
+                .iter()
+                .any(|(index, _, _)| *index == slot);
+        if !animated {
             continue;
         }
-        let local_logical = chunk
-            .painted_bounds_local
-            .translate(crate::math::LogicalPoint::new(
-                crate::math::px(-chunk.bake.x.value()),
-                crate::math::px(-chunk.bake.y.value()),
-            ));
-        let local = scale.to_covering_device_rect(local_logical);
-        let base = palette.slot_transform(slot);
-        let base_world = transformed_device_rect(local, [base[2], base[3]], [base[0], base[1]]);
-        let base_rotation = palette.slot_rotation(slot);
-        include(if rotation_is_identity(base_rotation) {
-            base_world
-        } else {
-            swept_rotation_bounds(base_world, base_rotation)
-        });
-        let animated_world = transformed_device_rect(
-            local,
-            animated_scale.unwrap_or([base[2], base[3]]),
-            translate.unwrap_or([base[0], base[1]]),
-        );
-        include(match animated_rotation {
-            Some(rotation) => swept_rotation_bounds(animated_world, rotation),
-            None => animated_world,
-        });
+        if let Some(rect) = chunk_render_bounds(scale, patched, chunk) {
+            include(rect);
+        }
     }
     for layer in scene.layers() {
         if layer.transform.is_none() {
@@ -413,21 +447,11 @@ fn thumb_damage_rects(
     rects
 }
 
-#[cfg(test)]
-pub(crate) fn expand(
-    scene: &crate::paint::scene::Scene,
-    now: std::time::Instant,
-) -> Result<crate::render::frame::ExpandedFrame, crate::error::EngineError> {
-    expand_at(scene, now, now)
-}
-
 pub(crate) fn expand_at(
     scene: &crate::paint::scene::Scene,
-    now: std::time::Instant,
     present_deadline: std::time::Instant,
 ) -> Result<crate::render::frame::ExpandedFrame, crate::error::EngineError> {
     let scale = scene.meta().scale;
-    let _ = now;
     let mut encoder = crate::paint::instance::InstanceEncoder::new();
     encoder.set_image_layers(scene.image_layers());
     encoder.set_palette(Some(std::sync::Arc::clone(scene.palette())));
@@ -504,6 +528,80 @@ fn sample_scene(scene: &crate::paint::scene::Scene, at: std::time::Instant) -> S
     }
 }
 
+fn color_patch_damage(
+    scene: &crate::paint::scene::Scene,
+    evaluation: &crate::render::motion::MotionEvaluation,
+    patched: &crate::render::chain::Palettes,
+) -> Vec<crate::math::DeviceRect> {
+    if evaluation.colors.is_empty() {
+        return Vec::new();
+    }
+    let scale = scene.meta().scale;
+    let base = scene.palette();
+    let layers = scene.layers();
+    let mut affected_layers = vec![false; layers.len()];
+    let mut rects: Vec<crate::math::DeviceRect> = Vec::new();
+    for id in scene.order() {
+        let Some(chunk) = scene.chunk(*id) else {
+            continue;
+        };
+        if chunk.color_slot == crate::paint::scene::CHUNK_COLOR_SLOT_NONE
+            || !evaluation.color_slot_patched(chunk.color_slot)
+        {
+            continue;
+        }
+        for palette in [base.as_ref(), patched] {
+            if let Some(rect) = chunk_render_bounds(scale, palette, chunk) {
+                push_color_damage(&mut rects, rect);
+            }
+        }
+        if let Some(rect) = chunk_painted_screen_bounds(scale, chunk) {
+            push_color_damage(&mut rects, rect);
+        }
+        for (index, layer) in layers.iter().enumerate() {
+            if layer.content.iter().any(|entry| entry.chunk == *id) {
+                affected_layers[index] = true;
+            }
+        }
+    }
+    for index in 0..affected_layers.len() {
+        if !affected_layers[index] {
+            continue;
+        }
+        let mut parent = layers[index].parent;
+        let mut depth = 0u8;
+        while parent != 0 && depth < crate::render::chain::MAX_CHAIN_DEPTH {
+            let Some(ancestor) = layers
+                .iter()
+                .position(|layer| crate::render::layer::layer_slot(layer) == parent)
+            else {
+                break;
+            };
+            if affected_layers[ancestor] {
+                break;
+            }
+            affected_layers[ancestor] = true;
+            parent = layers[ancestor].parent;
+            depth = depth.saturating_add(1);
+        }
+    }
+    for (index, layer) in layers.iter().enumerate() {
+        if !affected_layers[index] || layer.transform.is_none() {
+            continue;
+        }
+        for palette in [base.as_ref(), patched] {
+            let words = crate::render::layer::layer_composite_words(
+                layer,
+                Some(palette),
+                [0, 0],
+                scale.factor(),
+            );
+            push_color_damage(&mut rects, layer_world_rect(&words));
+        }
+    }
+    rects
+}
+
 fn plan_extras(
     scene: &crate::paint::scene::Scene,
     sample: &SceneSample,
@@ -521,6 +619,7 @@ fn plan_extras(
     if let Some(bounds) = animated_bounds(scene, &sample.evaluation, palette, scale.factor()) {
         extras.push(bounds);
     }
+    extras.extend(color_patch_damage(scene, &sample.evaluation, palette));
     extras
 }
 
@@ -549,7 +648,7 @@ pub(crate) fn scene_plan_at(scene: &crate::paint::scene::Scene, at: std::time::I
 mod expand_equivalence {
     use std::time::Instant;
 
-    use super::expand;
+    use super::expand_at;
     use crate::{
         interaction::ScrollConfig,
         math::{LogicalPoint, LogicalRect, LogicalSize, px},
@@ -758,8 +857,8 @@ mod expand_equivalence {
             expected, expected_zero,
             "bake 非零 chunk 的 clip rect 必须与 bake=0 时不同（否则场景没有覆盖 B5）"
         );
-        let expanded = expand(scene, Instant::now()).expect("expand bake");
-        let expanded_zero = expand(&zero_baked_scene, Instant::now()).expect("expand 无 bake");
+        let expanded = expand_at(scene, Instant::now()).expect("expand bake");
+        let expanded_zero = expand_at(&zero_baked_scene, Instant::now()).expect("expand 无 bake");
         assert!(
             has_clip_rect(&expanded, expected),
             "bake 必须参与 clip 链：期望 clip rect {expected:?}，实际 {:?}",
@@ -795,7 +894,7 @@ mod expand_perf {
 
     use serde_json::json;
 
-    use super::{expand, expand_at};
+    use super::expand_at;
     use crate::{
         interaction::{AnimationSpec, AnimationTarget, Easing, ScrollConfig},
         math::{
@@ -1056,7 +1155,6 @@ mod expand_perf {
 
     fn expand_render_request(
         scene: &Arc<Scene>,
-        now: Instant,
         deadline: Instant,
     ) -> Result<crate::render::frame::FrameRequest, crate::error::EngineError> {
         let factor = scene.meta().scale.factor();
@@ -1075,13 +1173,12 @@ mod expand_perf {
             #[cfg(target_os = "linux")]
             1,
         );
-        request.expand(now)
+        request.expand()
     }
 
     fn measure(scene: &Arc<Scene>) -> Measured {
         for _ in 0..WARMUP {
-            let _ = expand_render_request(scene, Instant::now(), Instant::now())
-                .expect("warmup render expand");
+            let _ = expand_render_request(scene, Instant::now()).expect("warmup render expand");
         }
         let mut samples = Vec::with_capacity(SAMPLES);
         let mut stats = ExpandStats::default();
@@ -1089,7 +1186,7 @@ mod expand_perf {
         for _ in 0..SAMPLES {
             let now = Instant::now();
             let started = Instant::now();
-            let expanded = expand_render_request(scene, now, now).expect("render expand");
+            let expanded = expand_render_request(scene, now).expect("render expand");
             samples.push(started.elapsed().as_secs_f64() * 1000.0);
             stats = frame_stats(&expanded);
             geometry_draws = expanded.payload.geometry().len();
@@ -1105,14 +1202,14 @@ mod expand_perf {
 
     fn measure_animated(scene: &Arc<Scene>, deadline: Instant) -> Measured {
         for _ in 0..WARMUP {
-            let _ = expand_render_request(scene, deadline, deadline).expect("warmup render expand");
+            let _ = expand_render_request(scene, deadline).expect("warmup render expand");
         }
         let mut samples = Vec::with_capacity(SAMPLES);
         let mut stats = ExpandStats::default();
         let mut geometry_draws = 0;
         for _ in 0..SAMPLES {
             let started = Instant::now();
-            let expanded = expand_render_request(scene, deadline, deadline).expect("render expand");
+            let expanded = expand_render_request(scene, deadline).expect("render expand");
             samples.push(started.elapsed().as_secs_f64() * 1000.0);
             stats = frame_stats(&expanded);
             geometry_draws = expanded.payload.geometry().len();
@@ -1165,7 +1262,7 @@ mod expand_perf {
         let mut app = TestApp::new();
         let mixed = mixed_ui_scene(&mut app);
         assert!(!mixed.thumbs().is_empty(), "混合场景必须含滑轨 overlay");
-        let probe = expand(&mixed, Instant::now()).expect("混合场景 expand");
+        let probe = expand_at(&mixed, Instant::now()).expect("混合场景 expand");
         assert!(probe.payload.drawn_runs() > 0, "混合场景必须含 glyph runs");
         assert!(
             probe.payload.drawn_quads() > 0,
@@ -1250,7 +1347,7 @@ mod expand_perf {
         let mut app = TestApp::new();
         let (scene, start) = animated_mixed_scene(&mut app);
         let deadline = start + Duration::from_millis(400);
-        let probe = expand_at(&scene, deadline, deadline).expect("expand_at");
+        let probe = expand_at(&scene, deadline).expect("expand_at");
         assert_ne!(
             probe
                 .payload
@@ -1302,7 +1399,7 @@ mod expand_animation {
         time::{Duration, Instant},
     };
 
-    use super::{expand, expand_at};
+    use super::expand_at;
     use crate::{
         interaction::{AnimationSpec, AnimationTarget, Easing, MotionCurve, ScrollConfig},
         math::{DeviceRect, LogicalPoint, LogicalRect, LogicalSize, dp, px},
@@ -1497,7 +1594,7 @@ mod expand_animation {
     fn animated_damage_covers_the_real_screen_rect_at_the_deadline() {
         let (_app, scene, start, duration) = animated_scene();
         let t = start + duration / 2;
-        let expanded = expand_at(&scene, t, t).expect("expand_at");
+        let expanded = expand_at(&scene, t).expect("expand_at");
         let Plan::Partial(rects) = expanded.plan else {
             panic!(
                 "小场景的动画帧必须是 Partial plan，实际 {:?}",
@@ -1522,7 +1619,7 @@ mod expand_animation {
         let (_app, scene, start, duration) =
             animated_scene_with_target(AnimationTarget::Scale(crate::math::Vec2::new(2.0, 2.0)));
         let t = start + duration / 2;
-        let expanded = expand_at(&scene, t, t).expect("expand_at");
+        let expanded = expand_at(&scene, t).expect("expand_at");
         let Plan::Partial(rects) = expanded.plan else {
             panic!("scale 动画帧必须是 Partial plan");
         };
@@ -1534,12 +1631,77 @@ mod expand_animation {
         );
     }
 
+    fn color_slot_of(scene: &Scene) -> u32 {
+        scene
+            .order()
+            .iter()
+            .filter_map(|id| scene.chunk(*id))
+            .find_map(|chunk| {
+                (chunk.color_slot != crate::paint::scene::CHUNK_COLOR_SLOT_NONE)
+                    .then_some(chunk.color_slot)
+            })
+            .expect("场景必须至少有一个颜色补丁槽位")
+    }
+
+    #[test]
+    fn a_fill_patch_damages_the_node_rect_and_is_content_addressed() {
+        let (_app, scene, start, duration) =
+            animated_scene_with_target(AnimationTarget::Fill(Color::BLACK));
+        let slot = color_slot_of(&scene);
+        let t = start + duration / 2;
+        let expanded = expand_at(&scene, t).expect("fill 帧");
+        let Plan::Partial(rects) = expanded.plan else {
+            panic!("只有颜色补丁的动画帧必须是 Partial plan");
+        };
+        let rects = rects.as_slice().to_vec();
+        let expected = DeviceRect::new(dp(20), dp(30), dp(100), dp(70));
+        assert!(
+            rects.iter().any(|rect| rect_covers(*rect, expected)),
+            "颜色补丁帧的 damage 必须覆盖被重染色的节点矩形 {expected:?}，实际 {rects:?}"
+        );
+        let palette = expanded.payload.palette().expect("palette");
+        let (mul, add) = palette.slot_color(slot, crate::render::motion::ColorChannel::Fill);
+        assert!(
+            (mul[0] - 0.5).abs() < 1e-6,
+            "调色板颜色乘必须按 present_deadline 采样：{mul:?}"
+        );
+        assert_eq!(
+            add,
+            [0.0, 0.0, 0.0, 0.5],
+            "add = target * t（黑色目标的预乘 α）"
+        );
+        assert_eq!(
+            scene
+                .palette()
+                .slot_color(slot, crate::render::motion::ColorChannel::Fill),
+            ([1.0; 4], [0.0; 4]),
+            "权威调色板不带颜色补丁"
+        );
+        assert!(
+            expanded.payload.bounds_reliable(),
+            "颜色补丁不移动几何：bounds 必须仍然可靠"
+        );
+
+        let same = expand_at(&scene, t).expect("同一 deadline");
+        assert_eq!(
+            same.payload.palette().expect("palette").epoch(),
+            palette.epoch(),
+            "同一 deadline 的颜色补丁 epoch 必须稳定"
+        );
+        let later = expand_at(&scene, t + Duration::from_millis(10)).expect("更晚 deadline");
+        assert_ne!(
+            later.payload.palette().expect("palette").epoch(),
+            palette.epoch(),
+            "颜色补丁内容随 deadline 变化必须改变 epoch（GPU 重传）"
+        );
+    }
+
     #[test]
     fn animated_rotation_bounds_cover_the_swept_circle() {
         let (_app, scene, start, duration) =
             animated_scene_with_target(AnimationTarget::Rotate(std::f32::consts::FRAC_PI_2));
         let t = start + duration / 2;
-        let expanded = expand_at(&scene, t, t).expect("expand_at");
+        let expanded = expand_at(&scene, t).expect("expand_at");
         let Plan::Partial(rects) = expanded.plan else {
             panic!("rotation 动画帧必须是 Partial plan");
         };
@@ -1667,15 +1829,15 @@ mod expand_animation {
                 .with_thumbs_for_test(thumb(100.0)),
         );
         let t = start + Duration::from_millis(120);
-        let first = expand_at(&scene, t, t).expect("first");
-        let second = expand_at(&scene, t, t).expect("second");
+        let first = expand_at(&scene, t).expect("first");
+        let second = expand_at(&scene, t).expect("second");
         assert_eq!(
             first.payload.palette().expect("palette").epoch(),
             second.payload.palette().expect("palette").epoch(),
             "同一输入的 patch epoch 必须稳定"
         );
         let other_thumb = Arc::new(scene.with_thumbs_for_test(thumb(50.0)));
-        let third = expand_at(&other_thumb, t, t).expect("third");
+        let third = expand_at(&other_thumb, t).expect("third");
         assert_ne!(
             first.payload.palette().expect("palette").epoch(),
             third.payload.palette().expect("palette").epoch(),
@@ -1713,7 +1875,7 @@ mod expand_animation {
                 .with_thumbs_for_test(thumbs_b),
         );
         let t_b = start_b + Duration::from_millis(120);
-        let changed_base = expand_at(&scene_b, t_b, t_b).expect("changed base");
+        let changed_base = expand_at(&scene_b, t_b).expect("changed base");
         assert_ne!(
             first.payload.palette().expect("palette").epoch(),
             changed_base.payload.palette().expect("palette").epoch(),
@@ -1738,7 +1900,7 @@ mod expand_animation {
                 .with_motion_for_test(None)
                 .with_scroll_changed_for_test(false),
         );
-        let static_frame = expand_at(&static_scene, t, t).expect("static");
+        let static_frame = expand_at(&static_scene, t).expect("static");
         assert!(
             Arc::ptr_eq(
                 static_frame.payload.palette().expect("palette"),
@@ -1756,7 +1918,7 @@ mod expand_animation {
     fn motion_none_never_retains_a_previous_patch() {
         let (_app, scene, start, duration) = animated_scene();
         let t = start + duration / 2;
-        let patched = expand_at(&scene, t, t).expect("动画帧");
+        let patched = expand_at(&scene, t).expect("动画帧");
         let base_transforms = scene.palette().device_transforms().to_vec();
         assert_ne!(
             patched
@@ -1769,7 +1931,7 @@ mod expand_animation {
         );
 
         let restored_scene = Arc::new(scene.with_motion_for_test(None));
-        let restored = expand_at(&restored_scene, t, t).expect("取消后帧");
+        let restored = expand_at(&restored_scene, t).expect("取消后帧");
         assert_eq!(
             restored
                 .payload
@@ -1785,7 +1947,7 @@ mod expand_animation {
             "layer 表必须回到 Scene 快照"
         );
         assert!(restored.payload.bounds_reliable());
-        let plain = expand(&restored_scene, t).expect("无动画 expand");
+        let plain = expand_at(&restored_scene, t).expect("无动画 expand");
         assert_eq!(restored.plan, plain.plan, "无动画帧 plan 口径不变（F-05）");
         assert_eq!(
             restored.payload.instance_bytes(),
@@ -1794,7 +1956,7 @@ mod expand_animation {
 
         let empty_table =
             Arc::new(scene.with_motion_for_test(Some(Arc::new(MotionTable::default()))));
-        let empty = expand_at(&empty_table, t, t).expect("空表帧");
+        let empty = expand_at(&empty_table, t).expect("空表帧");
         assert_eq!(
             empty
                 .payload
@@ -1805,7 +1967,7 @@ mod expand_animation {
             "空 motion 表不得产生 patch"
         );
 
-        let repeated = expand_at(&scene, t, t).expect("再次动画帧");
+        let repeated = expand_at(&scene, t).expect("再次动画帧");
         assert_eq!(
             repeated
                 .payload
@@ -1886,7 +2048,7 @@ mod expand_animation {
                 if elapsed_ms > 940.0 {
                     break;
                 }
-                let expanded = expand_at(&scene, deadline, deadline).expect("expand_at");
+                let expanded = expand_at(&scene, deadline).expect("expand_at");
                 let value = expanded
                     .payload
                     .palette()
@@ -1918,9 +2080,8 @@ mod expand_animation {
             assert!(sampled > 40, "{hz}Hz 样本数 {sampled} 过少");
         }
 
-        let early = expand_at(&scene, start, start).expect("起点帧");
-        let late =
-            expand_at(&scene, start, start + Duration::from_millis(500)).expect("deadline 帧");
+        let early = expand_at(&scene, start).expect("起点帧");
+        let late = expand_at(&scene, start + Duration::from_millis(500)).expect("deadline 帧");
         assert!(
             (early
                 .payload
@@ -1948,8 +2109,8 @@ mod expand_animation {
     fn no_animation_frame_plan_does_not_depend_on_deadline() {
         let (app, scene) = scroll_scene();
         let now = app.app().clock();
-        let immediate = expand_at(&scene, now, now).expect("immediate");
-        let future = expand_at(&scene, now, now + Duration::from_millis(500)).expect("future");
+        let immediate = expand_at(&scene, now).expect("immediate");
+        let future = expand_at(&scene, now + Duration::from_millis(500)).expect("future");
         assert_eq!(
             immediate.plan, future.plan,
             "无动画帧的 plan 不得依赖 deadline（F-05 单源）"
@@ -1959,7 +2120,7 @@ mod expand_animation {
             future.payload.instance_bytes()
         );
         assert_eq!(immediate.payload.scroll(), future.payload.scroll());
-        let wrapped = expand(&scene, now).expect("expand 包装");
+        let wrapped = expand_at(&scene, now).expect("expand 包装");
         assert_eq!(wrapped.plan, immediate.plan);
         assert_eq!(
             immediate.payload.bounds_reliable(),
@@ -2056,7 +2217,7 @@ mod clip_table_limits {
     fn a_scene_beyond_the_clip_limit_degrades_conservatively_without_dropping_content() {
         let app = clipped_grid(MAX_CLIP_ENTRIES + 8);
         let scene = scene_of(&app);
-        let expanded = expand_at(&scene, Instant::now(), Instant::now()).expect("expand 超限场景");
+        let expanded = expand_at(&scene, Instant::now()).expect("expand 超限场景");
         let payload = &expanded.payload;
         assert!(
             payload.clip_limit_hits() > 0,
@@ -2084,7 +2245,7 @@ mod clip_table_limits {
             payload.drawn_instances()
         );
         assert_references_are_in_range(payload);
-        let again = expand_at(&scene, Instant::now(), Instant::now()).expect("再次 expand");
+        let again = expand_at(&scene, Instant::now()).expect("再次 expand");
         assert_eq!(
             again.payload.clips().len(),
             MAX_CLIP_ENTRIES,
@@ -2111,14 +2272,14 @@ mod clip_table_limits {
     fn a_scene_within_the_clip_limit_keeps_a_stable_rebuilt_table() {
         let app = clipped_grid(64);
         let scene = scene_of(&app);
-        let expanded = expand_at(&scene, Instant::now(), Instant::now()).expect("expand 场景");
+        let expanded = expand_at(&scene, Instant::now()).expect("expand 场景");
         let payload = &expanded.payload;
         assert_eq!(payload.clip_limit_hits(), 0, "上限内不得触发保守降级");
         assert_eq!(payload.clip_limit_dropped(), 0, "上限内不得截断 clip 表");
         assert!(payload.clips().len() > 1, "场景必须真的带 clip 链");
         assert!(payload.clips().len() < MAX_CLIP_ENTRIES);
         assert_references_are_in_range(payload);
-        let again = expand_at(&scene, Instant::now(), Instant::now()).expect("再次 expand");
+        let again = expand_at(&scene, Instant::now()).expect("再次 expand");
         assert_eq!(again.payload.clips().len(), payload.clips().len());
         assert_eq!(again.payload.clip_bytes(), payload.clip_bytes());
         assert_eq!(again.payload.clip_limit_hits(), 0);

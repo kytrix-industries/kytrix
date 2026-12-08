@@ -1071,7 +1071,7 @@ fn a_tick_during_a_running_pulse_should_not_restart_it() {
     );
     assert!(pane.widget.chart.pulse_active());
     harness.advance(Duration::from_millis(16));
-    let advanced = pane.widget.chart.pulse_phase_for_test(harness.app());
+    let advanced = pane.widget.chart.pulse_phase_for_test();
     assert!(
         advanced > 0.0 && advanced < 1.0,
         "one engine frame advanced the pulse: {advanced}"
@@ -1088,7 +1088,7 @@ fn a_tick_during_a_running_pulse_should_not_restart_it() {
     );
     sync(&mut harness, &mut pane);
     assert_eq!(
-        pane.widget.chart.pulse_phase_for_test(harness.app()),
+        pane.widget.chart.pulse_phase_for_test(),
         advanced,
         "a snapshot with the same newest point does not restart the breath"
     );
@@ -1170,7 +1170,7 @@ fn a_new_observation_after_a_finished_pulse_starts_from_zero() {
         "a newer observation after the pulse starts a fresh breath"
     );
     assert_eq!(
-        pane.widget.chart.pulse_phase_for_test(harness.app()),
+        pane.widget.chart.pulse_phase_for_test(),
         0.0,
         "the retriggered pulse starts at the beginning of its cycle"
     );

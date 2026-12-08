@@ -460,7 +460,6 @@ impl Select {
         let max_tags = self.inner.options.max_tags.max(1);
         let key = self.inner.key.clone();
         let clear_action = self.inner.actions.clear.clone();
-        let trigger_watch = trigger.clone();
         let current_icon = self.selected_icon(app);
         self.inner
             .icons
@@ -500,7 +499,7 @@ impl Select {
             icon_slot_inner.set(Some(icon));
             let theme_text = theme.clone();
             let text_placeholder = placeholder.clone();
-            let text = NodeBuilder::text(
+            NodeBuilder::text(
                 SmolStr::new_static(""),
                 TextStylePatch::new(size.text_size())
                     .with_wrap(TextWrap::NoWrap)
@@ -548,7 +547,6 @@ impl Select {
                     .tree_mut(),
                 parent,
             )?;
-            trigger_watch.watch(text);
             if multiple {
                 let row = NodeBuilder::boxed()
                     .style(

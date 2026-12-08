@@ -7,14 +7,14 @@ use ui_core::{
     interaction::ActionCtx,
     math::{LogicalPx, px},
     node::id::NodeId,
-    paint::{color::Color, style::StylePatch},
+    paint::color::Color,
     window::WindowId,
 };
 
 use crate::{
     kit::{
         icon::IconKind,
-        interactive::{Interactive, RolePalette, StateColor, StateRoles, mount_dynamic_icon},
+        interactive::{Interactive, RolePalette, StateColor, StateRoles, mount_foreground_icon},
     },
     theme::{components::InteractiveVariant, handle::ThemeHandle, role::Role},
 };
@@ -145,18 +145,11 @@ impl ChromeButton {
         }
         let icon = self.icon;
         let content = self.content.clone();
-        let for_icon = interactive.clone();
         let watcher = interactive.clone();
         let node = interactive.build(app, window, parent, move |app, window, parent| {
             if let Some(kind) = icon {
-                let icon_node =
-                    mount_dynamic_icon(app, window, parent, kind, CHROME_ICON_SIZE, move |cx| {
-                        StylePatch {
-                            foreground: Some(for_icon.foreground_color(cx)),
-                            ..StylePatch::default()
-                        }
-                    })?;
-                watcher.watch(icon_node);
+                let icon_node = mount_foreground_icon(app, window, parent, kind, CHROME_ICON_SIZE)?;
+                watcher.watch_foreground(icon_node);
             }
             if let Some(content) = content {
                 content(app, window, parent)?;
@@ -305,11 +298,10 @@ mod tests {
             .clone()
     }
 
-    fn icon_patch(harness: &Harness) -> ui_core::paint::style::StylePatch {
-        let window = harness.app.window_id();
-        let tree = harness.app.app().window(window).expect("window").tree();
-        let icon = tree.children_ids(harness.node).next().expect("the icon");
-        tree.get(icon).expect("the icon").style_patch().clone()
+    fn icon_color(harness: &Harness) -> Color {
+        let images = crate::kit::test_support::image_primitives(&harness.app);
+        assert_eq!(images.len(), 1, "期望恰好一个图标图元：{images:?}");
+        images[0].modulation
     }
 
     fn resolved(color: Color) -> [f32; 4] {
@@ -355,7 +347,7 @@ mod tests {
         let mut harness = harness(ChromeAccent::Brand);
         let theme = Theme::of(Appearance::Light);
         assert_color(
-            icon_patch(&harness).foreground,
+            Some(icon_color(&harness)),
             theme.role(Role::FgDefault),
             "normal state uses the theme foreground",
         );
@@ -363,7 +355,7 @@ mod tests {
 
         hover(&mut harness);
         assert_color(
-            icon_patch(&harness).foreground,
+            Some(icon_color(&harness)),
             theme.role(Role::BrandBase),
             "hover tints the icon with the brand color",
         );
@@ -382,7 +374,7 @@ mod tests {
         let _ = harness.button.sync(harness.app.app_mut());
         settle(&mut harness);
         assert_color(
-            icon_patch(&harness).foreground,
+            Some(icon_color(&harness)),
             theme.role(Role::BrandActive),
             "pressed tints the icon with the active brand color",
         );
@@ -399,7 +391,7 @@ mod tests {
         let mut harness = harness(ChromeAccent::Fixed(fixed));
         hover(&mut harness);
         assert_color(
-            icon_patch(&harness).foreground,
+            Some(icon_color(&harness)),
             fixed,
             "the fixed accent is used on hover",
         );
@@ -414,7 +406,7 @@ mod tests {
         let _ = harness.button.sync(harness.app.app_mut());
         settle(&mut harness);
         assert_color(
-            icon_patch(&harness).foreground,
+            Some(icon_color(&harness)),
             fixed,
             "the fixed accent does not follow the appearance",
         );
@@ -469,7 +461,7 @@ mod tests {
         });
         let theme = Theme::of(Appearance::Light);
         assert_color(
-            icon_patch(&harness).foreground,
+            Some(icon_color(&harness)),
             theme.role(Role::FgDisabled),
             "disabled uses the disabled foreground",
         );

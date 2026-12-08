@@ -4,7 +4,10 @@ use smallvec::SmallVec;
 
 use crate::{
     focus::visible::FocusStyle,
-    interaction::style::{HoverStyle, InteractionStyle, PressStyle},
+    interaction::{
+        AnimationHandle,
+        style::{HoverStyle, InteractionStyle, PressStyle},
+    },
     math::LogicalRect,
     node::{
         id::NodeId,
@@ -252,6 +255,10 @@ impl<'a> ReadCtx<'a> {
 
     pub fn frame_time(&self) -> Instant {
         self.frame_time
+    }
+
+    pub fn read_animation(&self, handle: AnimationHandle) -> f32 {
+        handle.value()
     }
 
     pub fn layout_bounds(&self) -> LogicalRect {

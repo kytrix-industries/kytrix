@@ -17,7 +17,7 @@ use ui_core::{
 use crate::{
     kit::{
         icon::IconKind,
-        interactive::{Interactive, RolePalette, StateRoles, mount_dynamic_icon},
+        interactive::{Interactive, RolePalette, StateRoles, mount_foreground_icon},
         join::joined_edges,
         size::{UnifiedSizable, UnifiedSize},
     },
@@ -287,19 +287,12 @@ impl Button {
         let icon = self.icon;
         let size = self.size;
         let icon_size = self.icon_size.unwrap_or_else(|| size.icon_size());
-        let for_icon = interactive.clone();
         let for_text = interactive.clone();
         let watcher = interactive.clone();
         let node = interactive.build(app, window, parent, move |app, window, parent| {
             if let Some(kind) = icon {
-                let icon_node =
-                    mount_dynamic_icon(app, window, parent, kind, icon_size, move |cx| {
-                        StylePatch {
-                            foreground: Some(for_icon.foreground_color(cx)),
-                            ..StylePatch::default()
-                        }
-                    })?;
-                watcher.watch(icon_node);
+                let icon_node = mount_foreground_icon(app, window, parent, kind, icon_size)?;
+                watcher.watch_foreground(icon_node);
             }
             if let Some(text) = label {
                 let tree = app
@@ -312,7 +305,7 @@ impl Button {
                         ..StylePatch::default()
                     })
                     .build(tree, parent)?;
-                watcher.watch(label_node);
+                watcher.watch_foreground(label_node);
             }
             Ok(())
         })?;
@@ -801,6 +794,90 @@ mod tests {
             ActionSource::Programmatic,
         );
         assert_eq!(calls.get(), 1, "禁用后程序化 click 不再触发");
+    }
+
+    #[test]
+    fn the_icon_foreground_animation_is_engine_driven_without_per_frame_sync() {
+        let mut harness = harness(|button| button.icon(IconKind::Check));
+        let window = harness.app.window_id();
+        assert!(
+            !harness.app.app().frame_hook_installed(),
+            "Button 不得安装应用级 frame hook"
+        );
+        let icon = harness
+            .app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .children_ids(harness.node)
+            .next()
+            .expect("icon");
+        assert!(harness.button.set_disabled(harness.app.app_mut(), true));
+        assert!(
+            harness.button.sync(harness.app.app_mut()).expect("sync"),
+            "程序化禁用必须启动图标前景动画"
+        );
+        assert!(
+            harness.app.app().animations_running(window),
+            "图标前景动画必须由引擎持有"
+        );
+        let components = light_theme().components().interactive.filled;
+        let from = resolved(components.normal.foreground);
+        let to = resolved(components.disabled.foreground);
+        assert_ne!(from, to, "前置：normal 与 disabled 前景色必须不同");
+        let mut seen_intermediate = false;
+        let mut final_modulation = None;
+        for _ in 0..40 {
+            harness.app.advance(std::time::Duration::from_millis(16));
+            let running = harness.app.app().animations_running(window);
+            let record = harness.app.drain().expect("animation frame").clone();
+            if let Some(modulation) = record.frame.as_ref().and_then(|frame| {
+                frame
+                    .primitives
+                    .iter()
+                    .find(|primitive| primitive.node == icon)
+                    .and_then(|primitive| primitive.image_modulation)
+            }) {
+                let actual = modulation.components;
+                assert!(
+                    actual.iter().enumerate().all(|(index, value)| {
+                        let low = from[index].min(to[index]) - 1.0e-4;
+                        let high = from[index].max(to[index]) + 1.0e-4;
+                        (low..=high).contains(value)
+                    }),
+                    "图标前景必须落在两端之间：{actual:?} vs {from:?} / {to:?}"
+                );
+                seen_intermediate |= actual
+                    .iter()
+                    .zip(from.iter())
+                    .any(|(actual, from)| (actual - from).abs() > 1.0e-4)
+                    && actual
+                        .iter()
+                        .zip(to.iter())
+                        .any(|(actual, to)| (actual - to).abs() > 1.0e-4);
+                final_modulation = Some(actual);
+            }
+            if running && !harness.app.app().animations_running(window) {
+                break;
+            }
+        }
+        assert!(
+            seen_intermediate,
+            "两次 sync 之间必须出现严格中间的图标前景色"
+        );
+        let modulation = final_modulation.expect("动画帧必须画出图标图元");
+        assert!(
+            modulation
+                .iter()
+                .zip(to.iter())
+                .all(|(actual, to)| (actual - to).abs() < 1.0e-4),
+            "收敛后的图标前景必须等于 disabled 配方：{modulation:?} vs {to:?}"
+        );
+        assert!(
+            !harness.app.app().animations_running(window),
+            "引擎帧推进必须自行收敛"
+        );
     }
 
     #[test]

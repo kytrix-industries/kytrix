@@ -87,7 +87,16 @@ const LAYER_PUSH_BYTES: usize = (FRAME_UNIFORM_DWORDS + LAYER_UNIFORM_DWORDS as 
 
 const PALETTE_BYTES: usize = 16;
 
-const PALETTE_IDENTITY: [[f32; 4]; 2] = [[0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]];
+const PALETTE_IDENTITY: [[f32; 4]; 8] = [
+    [0.0, 0.0, 1.0, 1.0],
+    [1.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 0.0, 0.0],
+];
 
 const TARGET_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm_sRGB;
 
@@ -1127,7 +1136,8 @@ impl UploadArena {
     fn new(device: &mut Device) -> Result<Self, EngineError> {
         let mut slots = Vec::with_capacity(MAX_FRAMES_IN_FLIGHT);
         for _ in 0..MAX_FRAMES_IN_FLIGHT {
-            let instances = create_upload(device, 256 * 128)?;
+            let instances =
+                create_upload(device, 256 * crate::paint::instance::PRIMITIVE_BYTES as u64)?;
             let instance_handle = device.allocate(GpuObject::Buffer(instances.clone()));
             let clips = create_upload(device, 8 * 48)?;
             let clip_handle = device.allocate(GpuObject::Buffer(clips.clone()));
@@ -1189,11 +1199,14 @@ impl UploadArena {
             .len()
             .min(crate::render::frame::MAX_CLIP_ENTRIES) as u32;
         let palette = payload.palette();
-        let palette_count = palette.map_or(2, |palette| palette.device_transforms().len() as u32);
+        let palette_count = palette.map_or(8, |palette| palette.device_transforms().len() as u32);
         let mut capacity_grew = false;
         if instance_count > self.slots[slot].instance_capacity {
             let capacity = instance_count.next_power_of_two().max(256);
-            let buffer = create_upload(device, u64::from(capacity) * 128)?;
+            let buffer = create_upload(
+                device,
+                u64::from(capacity) * crate::paint::instance::PRIMITIVE_BYTES as u64,
+            )?;
             let handle = device.allocate(GpuObject::Buffer(buffer.clone()));
             let old = self.slots[slot].instance_handle;
             self.slots[slot].instances = buffer;

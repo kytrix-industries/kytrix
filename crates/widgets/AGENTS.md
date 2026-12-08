@@ -45,7 +45,7 @@ header 声音按钮、`perpetual_statistics` 的一 crate 多 widget 布局）�
 8. **持久化选项自己读回（`config()`）并上报（`config_change.publish(app)`）**；改了字段不上报，改动只活在内存里。
 9. **应用设置只经注入的服务读**：语言 / 外观 / 数据时区 / 账户 / 目录 / 服务连接全部在 `WidgetServices` 里，不读进程全局、不
    自造 watch / 轮询。
-10. **动画归引擎，`sync` 只做状态对账，并尊重 `reduce_motion`**（见 §8 与根 `AGENTS.md` §7）：视觉进度必须由引擎动画通道提供（`AnimationTarget` / `AnimatedValue` 驱动 `bind_*`，含 `bind_canvas` 在帧时间求值）；禁止在 `sync` 里读动画进度写视觉、禁止用 `after`/`after_scoped`/自装 `on_frame`/逐帧 `sync` 实现动画；`reduce_motion` 为真直接落终值。
+10. **动画归引擎，`sync` 只做状态对账，并尊重 `reduce_motion`**（见 §8 与根 `AGENTS.md` §7）：视觉进度必须由引擎动画通道提供（`AnimationTarget` / `AnimationHandle` + `ReadCtx::read_animation` 驱动 `bind_*`，含 `bind_canvas` 在帧时间求值）；禁止在 `sync` 里读动画进度写视觉、禁止用 `after`/`after_scoped`/自装 `on_frame`/逐帧 `sync` 实现动画；`reduce_motion` 为真直接落终值。
 11. **kit 组件的 `key` / action 名必须经 `cx.unique_key(后缀)` 生成，禁止常量 key**：kit 的 key 派生调试 id 与节点上的
     action 身份（`"<key>.click"` 等 `Action::Custom` 只是节点派发键，不再有应用级 map）。两个 pane 用同一常量 key 时，
     两边节点各自持有自己的 handler（同节点同 Action 后写替换，跨节点不覆盖），但 action 身份在应用内不再唯一：程序化派发 /
@@ -444,7 +444,7 @@ if generation != self.seen {
   框架随后 `remove_node_with_scope` 先删子树、再释放 scope。自己持有、但不在 surface 子树里的节点 / 作用域，必须在
   `release` 里显式清理（`cx.app_mut().remove_node_with_scope(..)` 或 `release_scope`）。
 - 被隐藏的 spinner 不空转：占位切到正文时框架释放占位组件，widget 不需要操心；**widget 自己的动画**必须交给引擎动画通道
-  （`AnimationTarget` / `AnimatedValue` + `bind_*`/`bind_canvas`），由引擎按帧时间推帧、收敛即停；`sync` 只做状态对账，
+  （`AnimationTarget` / `AnimationHandle` + `bind_*`/`bind_canvas`），由引擎按帧时间推帧、收敛即停；`sync` 只做状态对账，
   不得读动画进度写视觉，也不得为动画逐帧 `request_frame`；`reduce_motion` 为真直接落终值。
 - 调试选择器：框架占用 `WIDGET_SURFACE` / `WIDGET_SLOT` / `WIDGET_CONTENT` / `WIDGET_PLACEHOLDER` / `WIDGET_BANNER` 与
   `widget.{placeholder,banner}.action.*`；富文本 notice 的根是 `MARKDOWN`；kit / ui_kit 组件有自己的选择器；widget 自媒体
@@ -544,7 +544,7 @@ if generation != self.seen {
     assert_eq!(harness.app().geometry().len(), baseline, "释放归还几何");
     ```
 
-    动画必须由引擎动画通道驱动（`AnimationTarget`/`AnimatedValue` + `bind_*`/`bind_canvas`）：测试用
+    动画必须由引擎动画通道驱动（`AnimationTarget`/`AnimationHandle` + `bind_*`/`bind_canvas`）：测试用
     `advance()` + `drain()` 推帧并断言中间态/终态与动画槽（`animations_running`）收敛，断言面不是
     `frame_requests()` 随动画轮次增长；`request_frame()` 只用于结构性状态变化（内容/高度晚一帧出现等），不能用来驱动动画。
 - **倒计时 / 定时器测试写法**（P3-1g；取代 W2c 自建的 `ClockHost`，补 W2b 的倒计时 timer 缺口）：

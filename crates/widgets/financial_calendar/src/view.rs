@@ -1633,6 +1633,16 @@ mod tests {
         }
     }
 
+    fn settle_engine_animations(harness: &mut WidgetTestApp) {
+        let window = harness.window();
+        let mut frames = 0;
+        while harness.app().animations_running(window) {
+            harness.advance(Duration::from_millis(16));
+            frames += 1;
+            assert!(frames < 64, "the engine's animations have to settle");
+        }
+    }
+
     fn report_snapshot(
         harness: &mut WidgetTestApp,
         pane: &mut Pane,
@@ -3426,6 +3436,7 @@ mod tests {
         build_body(&mut harness, &mut pane);
         let _ = build_header(&mut harness, &mut pane);
         settle_frames(&mut harness, &mut pane);
+        settle_engine_animations(&mut harness);
         let frames = harness.app().frame_requests();
 
         for _ in 0..2 {

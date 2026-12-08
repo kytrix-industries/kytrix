@@ -1,17 +1,18 @@
-use std::{cell::Cell, f32::consts::TAU, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    f32::consts::TAU,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     a11y::{A11yOverride, A11yRole},
-    app::App,
+    app::{AnimationCompletion, AnimationEndKind, App},
     error::EngineError,
-    interaction::{AnimatedValue, AnimationId, AnimationSpec},
+    interaction::{AnimationHandle, AnimationId, AnimationSpec, AnimationTarget, Easing},
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
-    node::{
-        builder::NodeBuilder,
-        id::NodeId,
-        signal::{Signal, SignalScope, Transient},
-    },
+    node::{builder::NodeBuilder, id::NodeId, signal::SignalScope},
     paint::{
         canvas::Canvas,
         color::Color,
@@ -30,6 +31,8 @@ const ROTATION_TICKS: u32 = 6;
 const DOTS: usize = 8;
 
 const MIN_DOT: f32 = 1.5;
+
+const MIN_TURN: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SpinnerColor {
@@ -52,14 +55,14 @@ struct SpinnerInner {
     theme: ThemeHandle,
     color: Cell<SpinnerColor>,
     spinning: Cell<bool>,
-    animating: Cell<bool>,
     released: Cell<bool>,
     animation: Cell<Option<AnimationId>>,
-    angle: Transient<f32>,
-    size: Signal<LogicalSize>,
-    color_state: Signal<SpinnerColor>,
-    angle_epoch: Signal<u64>,
-    geometry: std::cell::RefCell<Geometry>,
+    handle: RefCell<Option<AnimationHandle>>,
+    target: Cell<f32>,
+    turn_started: Cell<Option<Instant>>,
+    canvas_size: Cell<LogicalSize>,
+    canvas_color: Cell<Color>,
+    geometry: RefCell<Geometry>,
 }
 
 #[derive(Default)]
@@ -79,52 +82,36 @@ impl SpinnerInner {
     fn resolved_color(&self, app: &App, state: SpinnerColor) -> Color {
         self.color_from_read(self.theme.current(app), state)
     }
-
-    fn canvas(
-        &self,
-        appearance: Appearance,
-        size: LogicalSize,
-        angle: f32,
-        state: SpinnerColor,
-    ) -> Canvas {
-        spinner_canvas(size, angle, self.color_from_read(appearance, state))
-    }
-
-    fn bump_angle_epoch(&self, app: &mut App) {
-        let _ = app.write_with(&self.angle_epoch, |epoch| epoch.wrapping_add(1));
-    }
 }
 
 impl Spinner {
     pub fn new(app: &mut App, theme: ThemeHandle, key: impl Into<SmolStr>) -> Self {
         let scope = app.signal_scope();
-        let tick = theme.tokens().animation_tick;
         let size = ComponentTokens::standard().medium.icon_size;
-        let angle = app.transient_scoped(scope, 0.0_f32);
-        let size_signal = app.signal_scoped(scope, LogicalSize::new(size, size));
-        let color_state = app.signal_scoped(scope, SpinnerColor::Fixed(Color::WHITE));
-        let angle_epoch = app.signal_scoped(scope, 0_u64);
-        Self {
+        let duration = theme.tokens().animation_tick * ROTATION_TICKS;
+        let spinner = Self {
             inner: Rc::new(SpinnerInner {
                 key: key.into(),
-                duration: tick * ROTATION_TICKS,
+                duration,
                 scope,
                 theme,
                 color: Cell::new(SpinnerColor::Fixed(Color::WHITE)),
                 spinning: Cell::new(false),
-                animating: Cell::new(false),
                 released: Cell::new(false),
                 animation: Cell::new(None),
-                angle,
-                size: size_signal,
-                color_state,
-                angle_epoch,
-                geometry: std::cell::RefCell::new(Geometry::default()),
+                handle: RefCell::new(None),
+                target: Cell::new(0.0),
+                turn_started: Cell::new(None),
+                canvas_size: Cell::new(LogicalSize::new(size, size)),
+                canvas_color: Cell::new(Color::WHITE),
+                geometry: RefCell::new(Geometry::default()),
             }),
             size,
             label: None,
             spinning: true,
-        }
+        };
+        spinner.install_completion(app);
+        spinner
     }
 
     #[must_use]
@@ -164,15 +151,9 @@ impl Spinner {
         parent: NodeId,
     ) -> Result<NodeId, EngineError> {
         let size = LogicalSize::new(self.size, self.size);
-        let color = self.inner.color.get();
-        let _ = app.write(&self.inner.size, size);
-        let _ = app.write(&self.inner.color_state, color);
-        self.inner.spinning.set(self.spinning);
-        let initial = self.inner.resolved_color(app, color);
+        let color = self.inner.resolved_color(app, self.inner.color.get());
         let style = StyleBuilder::new().size(self.size, self.size).build();
-        let inner = Rc::clone(&self.inner);
-        let binder = Rc::clone(&self.inner);
-        let builder = NodeBuilder::canvas(spinner_canvas(size, 0.0, initial))
+        let builder = NodeBuilder::canvas(spinner_canvas(size, color))
             .id(format_smolstr!("{}:spinner", self.inner.key))
             .style(style)
             .a11y(match &self.label {
@@ -185,14 +166,6 @@ impl Spinner {
                     hidden: true,
                     ..A11yOverride::default()
                 },
-            })
-            .bind_canvas(move |read| {
-                let _epoch = *read.read(&binder.angle_epoch);
-                let angle = *read.read_transient(&binder.angle);
-                let size = *read.read(&binder.size);
-                let state = *read.read(&binder.color_state);
-                let appearance = binder.theme.appearance(read);
-                binder.canvas(appearance, size, angle, state)
             });
         let node = {
             let tree = app
@@ -202,12 +175,15 @@ impl Spinner {
             builder.build(tree, parent)?
         };
         {
-            let mut geometry = inner.geometry.borrow_mut();
+            let mut geometry = self.inner.geometry.borrow_mut();
             geometry.window = Some(window);
             geometry.node = Some(node);
         }
-        if self.spinning && !app.reduce_motion() {
-            self.start_loop(app, window, node)?;
+        self.inner.spinning.set(self.spinning);
+        self.inner.canvas_size.set(size);
+        self.inner.canvas_color.set(color);
+        if self.inner.spinning.get() && !app.reduce_motion() {
+            self.start_turn(app, window, node)?;
         }
         Ok(node)
     }
@@ -218,11 +194,12 @@ impl Spinner {
     }
 
     #[must_use]
-    pub fn angle(&self, app: &App) -> f32 {
-        if self.inner.released.get() {
-            return 0.0;
-        }
-        *app.read_transient(&self.inner.angle)
+    pub fn angle(&self, _app: &App) -> f32 {
+        self.inner
+            .handle
+            .borrow()
+            .as_ref()
+            .map_or(0.0, AnimationHandle::value)
     }
 
     #[must_use]
@@ -236,8 +213,18 @@ impl Spinner {
             return false;
         }
         self.inner.color.set(next);
-        let _ = app.write(&self.inner.color_state, next);
-        self.request_repaint(app);
+        let (window, node) = {
+            let geometry = self.inner.geometry.borrow();
+            (geometry.window, geometry.node)
+        };
+        if let (Some(window), Some(node)) = (window, node) {
+            let resolved = self.inner.resolved_color(app, next);
+            if resolved != self.inner.canvas_color.get() {
+                let size = self.inner.canvas_size.get();
+                let _ = self.rebuild_canvas(app, window, node, size, resolved);
+            }
+            self.request_repaint(app);
+        }
         true
     }
 
@@ -264,36 +251,43 @@ impl Spinner {
     }
 
     pub fn sync(&self, app: &mut App) -> Result<bool, EngineError> {
-        if self.inner.released.get() {
+        let inner = &self.inner;
+        if inner.released.get() {
             return Ok(false);
         }
         let (window, node) = {
-            let geometry = self.inner.geometry.borrow();
+            let geometry = inner.geometry.borrow();
             (geometry.window, geometry.node)
         };
         let (Some(window), Some(node)) = (window, node) else {
             return Ok(false);
         };
-        let size = app
+        let Some(target) = app
             .window(window)
             .ok_or(EngineError::UnknownWindow { window })?
             .tree()
             .get(node)
             .ok()
-            .map(|target| target.layout().bounds.size);
-        let mut changed = false;
-        if let Some(size) = size
-            && !size.is_empty()
-            && *app.read(&self.inner.size) != size
-        {
-            changed |= app.write(&self.inner.size, size);
+        else {
+            return Ok(false);
+        };
+        let layout = target.layout().bounds.size;
+        let mut canvas_size = inner.canvas_size.get();
+        if !layout.is_empty() && layout != canvas_size {
+            canvas_size = layout;
         }
-        let desired = self.inner.spinning.get() && !app.reduce_motion();
-        if desired != self.inner.animating.get() {
+        let color = inner.resolved_color(app, inner.color.get());
+        let mut changed = false;
+        if canvas_size != inner.canvas_size.get() || color != inner.canvas_color.get() {
+            self.rebuild_canvas(app, window, node, canvas_size, color)?;
+            changed = true;
+        }
+        let desired = inner.spinning.get() && !app.reduce_motion();
+        if desired != inner.animation.get().is_some() {
             if desired {
-                self.start_loop(app, window, node)?;
+                self.start_turn(app, window, node)?;
             } else {
-                self.stop_loop(app);
+                self.stop_turn(app, window, node)?;
             }
             changed = true;
         }
@@ -301,80 +295,154 @@ impl Spinner {
     }
 
     pub fn release(&self, app: &mut App) -> usize {
-        if self.inner.released.get() {
+        let inner = &self.inner;
+        if inner.released.get() {
             return 0;
         }
-        self.inner.released.set(true);
-        self.inner.animating.set(false);
-        if let Some(animation) = self.inner.animation.take() {
+        inner.released.set(true);
+        if let Some(animation) = inner.animation.take() {
             let _ = app.cancel_animation(&animation);
         }
+        inner.turn_started.set(None);
+        app.release_scope(inner.scope)
+    }
+
+    fn request_repaint(&self, app: &mut App) {
         let (window, node) = {
             let geometry = self.inner.geometry.borrow();
             (geometry.window, geometry.node)
         };
         if let (Some(window), Some(node)) = (window, node) {
-            let _ = app.clear_canvas_bind(window, node);
-        }
-        app.release_scope(self.inner.scope)
-    }
-
-    fn request_repaint(&self, app: &mut App) {
-        let geometry = self.inner.geometry.borrow();
-        if let (Some(window), Some(node)) = (geometry.window, geometry.node) {
             let _ = app.request_node_repaint(window, node);
         }
     }
 
-    fn start_loop(&self, app: &mut App, window: WindowId, node: NodeId) -> Result<(), EngineError> {
-        if self.inner.released.get() {
-            return Ok(());
+    fn install_completion(&self, app: &mut App) {
+        let spinner = self.clone();
+        app.on_animation_complete_scoped(self.inner.scope, move |app, completion| {
+            spinner.on_animation_complete(app, completion)
+        });
+    }
+
+    fn on_animation_complete(&self, app: &mut App, completion: AnimationCompletion) {
+        let inner = &self.inner;
+        if completion.kind != AnimationEndKind::Finished
+            || inner.released.get()
+            || !inner.spinning.get()
+            || inner.animation.get() != Some(completion.id)
+            || app.reduce_motion()
+        {
+            return;
         }
-        if *app.read_transient(&self.inner.angle) != 0.0 {
-            app.write_transient(&self.inner.angle, 0.0);
-            self.inner.bump_angle_epoch(app);
+        let (window, node) = {
+            let geometry = inner.geometry.borrow();
+            (geometry.window, geometry.node)
+        };
+        let (Some(window), Some(node)) = (window, node) else {
+            return;
+        };
+        let duration = inner.duration;
+        let elapsed = inner.turn_started.get().map_or(duration, |started| {
+            completion.finished_at.saturating_duration_since(started)
+        });
+        let remaining = if elapsed < duration.saturating_mul(2) {
+            duration
+                .saturating_mul(2)
+                .saturating_sub(elapsed)
+                .max(MIN_TURN)
+        } else {
+            duration
+        };
+        let to = inner.target.get() + TAU;
+        match self.animate_turn(app, window, node, to, remaining) {
+            Ok((animation, handle)) => {
+                inner.animation.set(Some(animation));
+                inner.handle.replace(Some(handle));
+            }
+            Err(_) => {
+                inner.animation.set(None);
+                inner.handle.replace(None);
+            }
         }
-        let animation = app.animate_values(
+    }
+
+    fn animate_turn(
+        &self,
+        app: &mut App,
+        window: WindowId,
+        node: NodeId,
+        to: f32,
+        duration: Duration,
+    ) -> Result<(AnimationId, AnimationHandle), EngineError> {
+        let turn = app.animate_scoped_with_handle(
+            self.inner.scope,
             window,
-            AnimatedValue::Scalar {
-                target: self.inner.angle,
-                to: TAU,
+            node,
+            AnimationTarget::Rotate(to),
+            AnimationSpec::Tween {
+                duration,
+                easing: Easing::Linear,
             },
-            &[node],
-            AnimationSpec::loop_tween(self.inner.duration),
         )?;
+        self.inner.target.set(to);
+        self.inner.turn_started.set(Some(app.frame_time()));
+        Ok(turn)
+    }
+
+    fn start_turn(&self, app: &mut App, window: WindowId, node: NodeId) -> Result<(), EngineError> {
+        let to = self.inner.target.get() + TAU;
+        let (animation, handle) = self.animate_turn(app, window, node, to, self.inner.duration)?;
         self.inner.animation.set(Some(animation));
-        self.inner.animating.set(true);
+        self.inner.handle.replace(Some(handle));
         Ok(())
     }
 
-    fn cancel_loop(&self, app: &mut App) {
-        if let Some(animation) = self.inner.animation.take() {
+    fn stop_turn(&self, app: &mut App, window: WindowId, node: NodeId) -> Result<(), EngineError> {
+        let inner = &self.inner;
+        if let Some(animation) = inner.animation.take() {
             let _ = app.cancel_animation(&animation);
         }
-        self.inner.animating.set(false);
+        inner.target.set(0.0);
+        inner.turn_started.set(None);
+        let (_, handle) = app.animate_scoped_with_handle(
+            inner.scope,
+            window,
+            node,
+            AnimationTarget::Rotate(0.0),
+            AnimationSpec::Tween {
+                duration: Duration::ZERO,
+                easing: Easing::Linear,
+            },
+        )?;
+        inner.handle.replace(Some(handle));
+        Ok(())
     }
 
-    fn stop_loop(&self, app: &mut App) {
-        self.cancel_loop(app);
-        if self.inner.released.get() {
-            return;
-        }
-        if *app.read_transient(&self.inner.angle) != 0.0 {
-            app.write_transient(&self.inner.angle, 0.0);
-        }
-        self.inner.bump_angle_epoch(app);
+    fn rebuild_canvas(
+        &self,
+        app: &mut App,
+        window: WindowId,
+        node: NodeId,
+        size: LogicalSize,
+        color: Color,
+    ) -> Result<(), EngineError> {
+        app.window_mut(window)
+            .ok_or(EngineError::UnknownWindow { window })?
+            .set_canvas(node, spinner_canvas(size, color))?;
+        self.inner.canvas_size.set(size);
+        self.inner.canvas_color.set(color);
+        Ok(())
     }
 }
 
-fn spinner_canvas(size: LogicalSize, angle: f32, color: Color) -> Canvas {
+fn spinner_canvas(size: LogicalSize, color: Color) -> Canvas {
     let bounds = LogicalRect::from_origin_size(LogicalPoint::ZERO, size);
     let mut canvas = Canvas::new(bounds);
     let center = LogicalPoint::new(size.width / 2.0, size.height / 2.0);
     let dot = (size.width.min(size.height) / 6.0).max(px(MIN_DOT));
     let radius = (size.width.min(size.height) / 2.0 - dot / 2.0).max(px(0.0));
     for index in 0..DOTS {
-        let phase = angle + index as f32 * TAU / DOTS as f32;
+        let phase = index as f32 * TAU / DOTS as f32;
         let alpha = 0.15 + 0.85 * (index as f32 / (DOTS - 1) as f32);
         let position = LogicalPoint::new(
             center.x + radius * phase.cos(),
@@ -394,22 +462,23 @@ fn spinner_canvas(size: LogicalSize, angle: f32, color: Color) -> Canvas {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{cell::RefCell, f32::consts::TAU, rc::Rc, sync::Arc, time::Duration};
 
     use ui_core::{
         a11y::A11yRole,
         interaction::ScrollConfig,
         layout::LayoutOverride,
         math::{LogicalPoint, LogicalRect, LogicalSize, px},
-        node::{builder::NodeBuilder, id::NodeId, tree::NodeKind},
+        node::{builder::NodeBuilder, dirty::DirtyFlags, id::NodeId, tree::NodeKind},
         paint::{canvas::Canvas, color::Color, style_builder::StyleBuilder},
         test_support::app::TestApp,
     };
 
     use super::Spinner;
-    use crate::theme::{appearance::Appearance, handle::ThemeHandle, resolved::Theme, role::Role};
-
-    const TAU: f32 = std::f32::consts::TAU;
+    use crate::{
+        kit::dialog::DialogBuilder,
+        theme::{appearance::Appearance, handle::ThemeHandle, resolved::Theme, role::Role},
+    };
 
     struct Harness {
         app: TestApp,
@@ -427,7 +496,6 @@ mod tests {
         let window = app.window_id();
         let root = app.app().window(window).expect("window").tree().root();
         let node = spinner.build(app.app_mut(), window, root).expect("build");
-        let _ = spinner.sync(app.app_mut()).expect("sync");
         let _ = app.drain().expect("frame");
         Harness { app, spinner, node }
     }
@@ -445,10 +513,21 @@ mod tests {
         harness.spinner.angle(harness.app.app())
     }
 
-    fn canvas_quads(harness: &Harness) -> Vec<LogicalRect> {
+    fn rotation(harness: &Harness, node: NodeId) -> f32 {
+        let window = harness.app.window_id();
+        harness
+            .app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .animated_rotation(node)
+    }
+
+    fn canvas_quads(harness: &Harness, node: NodeId) -> Vec<LogicalRect> {
         let window = harness.app.window_id();
         let tree = harness.app.app().window(window).expect("window").tree();
-        match tree.get(harness.node).expect("node").kind() {
+        match tree.get(node).expect("node").kind() {
             NodeKind::Canvas(canvas) => canvas
                 .primitives()
                 .iter()
@@ -461,10 +540,10 @@ mod tests {
         }
     }
 
-    fn canvas_dot_fills(harness: &Harness) -> Vec<Color> {
+    fn canvas_dot_fills(harness: &Harness, node: NodeId) -> Vec<Color> {
         let window = harness.app.window_id();
         let tree = harness.app.app().window(window).expect("window").tree();
-        match tree.get(harness.node).expect("node").kind() {
+        match tree.get(node).expect("node").kind() {
             NodeKind::Canvas(canvas) => canvas
                 .primitives()
                 .iter()
@@ -480,6 +559,15 @@ mod tests {
         }
     }
 
+    fn canvas_arc(harness: &Harness, node: NodeId) -> Arc<Canvas> {
+        let window = harness.app.window_id();
+        let tree = harness.app.app().window(window).expect("window").tree();
+        let NodeKind::Canvas(canvas) = tree.get(node).expect("node").kind() else {
+            panic!("spinner 必须是 Canvas 节点");
+        };
+        Arc::clone(canvas)
+    }
+
     fn dot_radius(harness: &Harness) -> f32 {
         let bounds = harness
             .app
@@ -491,13 +579,8 @@ mod tests {
         (width.min(height) / 6.0).max(1.5)
     }
 
-    fn canvas_arc(harness: &Harness) -> Arc<Canvas> {
-        let window = harness.app.window_id();
-        let tree = harness.app.app().window(window).expect("window").tree();
-        let NodeKind::Canvas(canvas) = tree.get(harness.node).expect("node").kind() else {
-            panic!("spinner 必须是 Canvas 节点");
-        };
-        Arc::clone(canvas)
+    fn dot_size(harness: &Harness) -> f32 {
+        canvas_quads(harness, harness.node)[0].size.width.value()
     }
 
     #[test]
@@ -511,7 +594,7 @@ mod tests {
             .size;
         assert!((size.width.value() - 24.0).abs() < 0.5);
         assert!((size.height.value() - 24.0).abs() < 0.5);
-        let quads = canvas_quads(&harness);
+        let quads = canvas_quads(&harness, harness.node);
         assert_eq!(quads.len(), 8, "8 个点");
         let radius = dot_radius(&harness);
         let center = LogicalPoint::new(size.width / 2.0, size.height / 2.0);
@@ -536,85 +619,166 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_advances_the_ring_without_a_per_frame_sync() {
+    fn the_canvas_ring_is_built_once_and_only_the_node_rotation_changes() {
+        let mut harness = harness(true);
+        let canvas_before = canvas_arc(&harness, harness.node);
+        let quads_before = canvas_quads(&harness, harness.node);
+        let fills_before = canvas_dot_fills(&harness, harness.node);
+        let angle_before = angle(&harness);
+        advance(&mut harness.app, 300);
+        let angle_after = angle(&harness);
+        assert!(
+            angle_after > angle_before + 1.0,
+            "节点动画旋转必须由引擎推进（{angle_before} -> {angle_after}）"
+        );
+        assert_eq!(
+            quads_before,
+            canvas_quads(&harness, harness.node),
+            "旋转期间画布几何必须保持静态"
+        );
+        assert_eq!(
+            fills_before,
+            canvas_dot_fills(&harness, harness.node),
+            "旋转期间画布颜色必须保持静态"
+        );
+        assert!(
+            Arc::ptr_eq(&canvas_before, &canvas_arc(&harness, harness.node)),
+            "旋转不得重建画布：固定内容只建一次，视觉由节点旋转提供"
+        );
+    }
+
+    #[test]
+    fn the_engine_rotates_the_node_without_a_per_frame_sync() {
         let mut harness = harness(true);
         let window = harness.app.window_id();
         assert!(
             harness.app.app().animations_running(window),
-            "旋转必须注册引擎循环动画"
+            "旋转必须注册引擎动画"
         );
         assert!(
             !harness.app.app().frame_hook_installed(),
             "spinner 不得安装逐帧应用 hook"
         );
-        let angle_before = angle(&harness);
-        let quads_before = canvas_quads(&harness);
+        let before = angle(&harness);
         advance(&mut harness.app, 300);
-        let angle_after = angle(&harness);
+        let after = angle(&harness);
         assert!(
-            angle_after > angle_before + 1.0,
-            "只靠引擎推帧，旋转必须前进（{angle_before} -> {angle_after}）"
-        );
-        assert_ne!(
-            quads_before,
-            canvas_quads(&harness),
-            "角度必须由 bind_canvas 在引擎帧时间下反映到画布内容"
+            after > before + 1.0,
+            "只靠引擎推帧，旋转必须前进（{before} -> {after}）"
         );
         assert!(
             !harness.spinner.sync(harness.app.app_mut()).expect("sync"),
-            "角度推进不是状态对账，sync 必须返回 false"
+            "旋转推进不是状态对账，sync 必须返回 false"
         );
     }
 
     #[test]
-    fn a_single_sync_after_build_starts_the_loop_before_layout() {
+    fn building_a_spinning_spinner_starts_its_rotation_without_a_sync() {
         let mut app = TestApp::new();
         let theme = ThemeHandle::new(app.app_mut(), Appearance::Light);
-        let mut spinner = Spinner::new(app.app_mut(), theme, "spin")
+        let spinner = Spinner::new(app.app_mut(), theme, "spin")
             .with_size(px(24.0))
-            .with_color(Color::WHITE)
-            .spinning(false);
+            .with_color(Color::WHITE);
         let window = app.window_id();
         let root = app.app().window(window).expect("window").tree().root();
         let node = spinner.build(app.app_mut(), window, root).expect("build");
-        assert!(!app.app().animations_running(window), "前置：构建态不旋转");
-        assert!(spinner.set_spinning(app.app_mut(), true));
-        let _ = spinner.sync(app.app_mut()).expect("single sync");
         assert!(
             app.app().animations_running(window),
-            "build 后只 sync 一次（尚未布局/出帧）也必须启动循环"
+            "build 时就必须启动引擎旋转，不依赖后续 sync"
         );
         advance(&mut app, 225);
         let harness = Harness { app, spinner, node };
         assert!(
             angle(&harness) > 0.1,
-            "单次 sync 之后只靠引擎推帧必须看到旋转"
+            "build 后只靠 advance/drain 必须看到旋转（实际 {}）",
+            angle(&harness)
         );
     }
 
     #[test]
-    fn the_loop_is_continuous_across_turns() {
+    fn the_rotation_is_continuous_across_turns() {
         let mut harness = harness(true);
         let window = harness.app.window_id();
-        advance(&mut harness.app, 675);
+        advance(&mut harness.app, 450);
         let phase = angle(&harness) / TAU;
         assert!(
-            (phase - 0.75).abs() < 0.02,
-            "1.5 个周期后应停在四分之三圈相位（实际 {phase:.3}）"
+            (phase - 0.5).abs() < 0.02,
+            "半圈后应停在半圈相位（实际 {phase:.3}）"
         );
-        advance(&mut harness.app, 900);
+        advance(&mut harness.app, 450);
         let phase = angle(&harness) / TAU;
         assert!(
-            (phase - 0.75).abs() < 0.02,
-            "再过一个整周期必须回到同一相位（实际 {phase:.3}）"
+            (phase.fract()).abs() < 0.002,
+            "整圈边界必须无缝回绕到 0 相位（实际 {phase:.4}）"
         );
         assert!(
             harness.app.app().animations_running(window),
-            "循环必须持续存活"
+            "整圈完成必须就地重新挂上下一圈"
+        );
+        advance(&mut harness.app, 450);
+        let phase = angle(&harness) / TAU;
+        assert!(
+            (phase.fract() - 0.5).abs() < 0.002,
+            "第二圈必须从边界继续（实际 {phase:.4}）"
         );
         assert!(
             !harness.spinner.sync(harness.app.app_mut()).expect("sync"),
-            "循环动画的稳态 sync 不得要求额外帧"
+            "旋转动画的稳态 sync 不得要求额外帧"
+        );
+    }
+
+    #[test]
+    fn the_rotation_keeps_a_constant_phase_velocity_across_many_turns() {
+        let mut harness = harness(true);
+        let window = harness.app.window_id();
+        let mut elapsed = 0u64;
+        let mut previous = 0.0f32;
+        for _ in 0..45 {
+            advance(&mut harness.app, 100);
+            elapsed += 100;
+            let raw = angle(&harness) / TAU;
+            let expected = (elapsed as f32 / 900.0).fract();
+            assert!(
+                (raw.fract() - expected).abs() < 0.002,
+                "t={elapsed}ms 相位必须精确等于 {expected}（实际 {}）",
+                raw.fract()
+            );
+            let delta = raw - previous;
+            assert!(
+                (delta - 100.0 / 900.0).abs() < 0.004,
+                "t={elapsed}ms 单帧相位增量必须恒定（{delta}）"
+            );
+            previous = raw;
+            assert!(
+                harness.app.app().animations_running(window),
+                "t={elapsed}ms 时旋转链必须持续存活"
+            );
+            assert!(
+                !harness.spinner.sync(harness.app.app_mut()).expect("sync"),
+                "t={elapsed}ms 稳态 sync 不得要求额外帧"
+            );
+        }
+    }
+
+    #[test]
+    fn a_completion_on_an_exact_turn_boundary_rearms_without_a_phase_jump() {
+        let mut harness = harness(true);
+        let window = harness.app.window_id();
+        advance(&mut harness.app, 900);
+        let raw = angle(&harness);
+        assert!(
+            (raw - TAU).abs() < 0.01,
+            "边界帧完成必须精确落到一整圈（实际 {raw}）"
+        );
+        assert!(
+            harness.app.app().animations_running(window),
+            "边界帧完成必须就地重新挂上新一圈"
+        );
+        advance(&mut harness.app, 450);
+        let raw = angle(&harness);
+        assert!(
+            (raw - TAU * 1.5).abs() < 0.01,
+            "重新挂上的这一圈必须从边界继续（实际 {raw}）"
         );
     }
 
@@ -636,7 +800,7 @@ mod tests {
         advance(&mut harness.app, 2);
         let wrapped = angle(&harness) / TAU;
         assert!(
-            wrapped < 0.02,
+            wrapped.fract() < 0.02,
             "越过 900 ms 后必须无缝回绕（实际 {wrapped:.3} 圈）"
         );
     }
@@ -652,7 +816,6 @@ mod tests {
         let window = app.window_id();
         let root = app.app().window(window).expect("window").tree().root();
         let node = spinner.build(app.app_mut(), window, root).expect("build");
-        let _ = spinner.sync(app.app_mut()).expect("sync");
         let _ = app.drain().expect("frame");
         let mut harness = Harness { app, spinner, node };
         assert!(
@@ -660,25 +823,33 @@ mod tests {
             "reduce_motion 下不得注册旋转动画"
         );
         assert_eq!(angle(&harness), 0.0, "静态圆环没有旋转");
-        assert_eq!(canvas_quads(&harness).len(), 8);
+        assert_eq!(canvas_quads(&harness, harness.node).len(), 8);
+        assert!(
+            !harness.spinner.sync(harness.app.app_mut()).expect("sync"),
+            "静态圆环的稳态 sync 必须返回 false"
+        );
         let frame = harness.app.drain().expect("idle frame").clone();
         assert!(!frame.rendered, "reduce_motion 稳态不得出帧");
     }
 
     #[test]
-    fn reduce_motion_switched_on_cancels_a_running_loop() {
+    fn reduce_motion_switched_on_cancels_a_running_rotation() {
         let mut harness = harness(true);
         let window = harness.app.window_id();
         advance(&mut harness.app, 225);
         assert!(angle(&harness) > 0.0);
         harness.app.app_mut().set_reduce_motion(true);
-        let _ = harness.spinner.sync(harness.app.app_mut()).expect("sync");
+        assert!(harness.spinner.sync(harness.app.app_mut()).expect("sync"));
         let _ = harness.app.drain().expect("frame");
         assert!(
             !harness.app.app().animations_running(window),
             "reduce_motion 打开后必须取消循环"
         );
         assert_eq!(angle(&harness), 0.0, "reduce_motion 必须回到静态角度");
+        assert!(
+            !harness.spinner.sync(harness.app.app_mut()).expect("sync"),
+            "取消后无进一步状态变化"
+        );
     }
 
     #[test]
@@ -688,22 +859,29 @@ mod tests {
         advance(&mut harness.app, 450);
         assert!(angle(&harness) > 0.0);
         assert!(harness.spinner.set_spinning(harness.app.app_mut(), false));
-        let _ = harness.spinner.sync(harness.app.app_mut()).expect("sync");
+        assert!(harness.spinner.sync(harness.app.app_mut()).expect("sync"));
         let _ = harness.app.drain().expect("frame");
         assert!(
             !harness.app.app().animations_running(window),
             "停止后不得有旋转动画槽"
         );
         assert_eq!(angle(&harness), 0.0, "停止后必须回到静态角度");
-        assert!(!harness.spinner.set_spinning(harness.app.app_mut(), false));
+        assert!(
+            !harness.spinner.set_spinning(harness.app.app_mut(), false),
+            "重复停止是 no-op"
+        );
+        assert!(
+            !harness.spinner.sync(harness.app.app_mut()).expect("sync"),
+            "停止稳态 sync 不得要求额外帧"
+        );
 
         assert!(harness.spinner.set_spinning(harness.app.app_mut(), true));
-        let _ = harness.spinner.sync(harness.app.app_mut()).expect("sync");
-        advance(&mut harness.app, 225);
+        assert!(harness.spinner.sync(harness.app.app_mut()).expect("sync"));
         assert!(
             harness.app.app().animations_running(window),
             "重新开启后必须重新挂上循环旋转"
         );
+        advance(&mut harness.app, 225);
         assert!(
             angle(&harness) > 0.1,
             "重新开启后旋转必须继续推进（{}）",
@@ -743,12 +921,11 @@ mod tests {
         let mut app = TestApp::new();
         let parent = container(&mut app, 40.0);
         let (spinner, node) = spinner_in(&mut app, parent);
-        let _ = spinner.sync(app.app_mut()).expect("sync");
         let _ = app.drain().expect("frame");
         let window = app.window_id();
         assert!(
             app.app().animations_running(window),
-            "裁剪子树里的 spinner 必须能启动引擎循环（P0：不再依赖 palette 外提）"
+            "裁剪子树里的 spinner 必须能启动引擎循环"
         );
         let before = spinner.angle(app.app());
         let mut harness = Harness { app, spinner, node };
@@ -757,6 +934,12 @@ mod tests {
             angle(&harness) > before + 1.0,
             "裁剪子树里的 spinner 必须继续旋转（{before} -> {}）",
             angle(&harness)
+        );
+        let canvas_before = canvas_arc(&harness, harness.node);
+        advance(&mut harness.app, 300);
+        assert!(
+            Arc::ptr_eq(&canvas_before, &canvas_arc(&harness, harness.node)),
+            "裁剪子树里的旋转也不得重建画布"
         );
     }
 
@@ -773,7 +956,6 @@ mod tests {
             .set_scroll_content(&scroll, LogicalSize::new(px(40.0), px(120.0)))
             .expect("scroll content");
         let (spinner, node) = spinner_in(&mut app, parent);
-        let _ = spinner.sync(app.app_mut()).expect("sync");
         let _ = app.drain().expect("frame");
         assert!(
             app.app().animations_running(window),
@@ -790,7 +972,7 @@ mod tests {
     }
 
     #[test]
-    fn a_role_coloured_spinner_follows_the_appearance_without_sync() {
+    fn a_role_coloured_spinner_follows_the_appearance_on_sync() {
         let mut app = TestApp::new();
         let theme = ThemeHandle::new(app.app_mut(), Appearance::Light);
         let spinner = Spinner::new(app.app_mut(), theme.clone(), "themed")
@@ -800,43 +982,51 @@ mod tests {
         let window = app.window_id();
         let root = app.app().window(window).expect("window").tree().root();
         let node = spinner.build(app.app_mut(), window, root).expect("build");
-        let _ = spinner.sync(app.app_mut()).expect("sync");
         let _ = app.drain().expect("frame");
         let mut harness = Harness { app, spinner, node };
 
         const FIRST_DOT_ALPHA: f32 = 0.15;
         let light = Theme::of(Appearance::Light).role(Role::BrandBase);
         assert_eq!(
-            canvas_dot_fills(&harness)[0],
+            canvas_dot_fills(&harness, harness.node)[0],
             light.with_opacity(FIRST_DOT_ALPHA),
             "浅色外观下取 brand.base"
         );
 
         assert!(theme.set_appearance(harness.app.app_mut(), Appearance::Dark));
+        assert!(
+            harness.spinner.sync(harness.app.app_mut()).expect("sync"),
+            "外观变化是状态对账，sync 必须发现并重建静态画布"
+        );
         let _ = harness.app.drain().expect("frame");
         let dark = Theme::of(Appearance::Dark).role(Role::BrandBase);
         assert_ne!(light, dark, "深浅两套调色板的 brand.base 不同");
         assert_eq!(
-            canvas_dot_fills(&harness)[0],
+            canvas_dot_fills(&harness, harness.node)[0],
             dark.with_opacity(FIRST_DOT_ALPHA),
-            "bind_canvas 必须依赖主题外观信号，无需 sync 就重画角色色"
+            "对账后画布必须换成深色外观的角色色"
         );
         assert!(
             !harness.spinner.sync(harness.app.app_mut()).expect("sync"),
-            "外观变化由绑定通道处理，sync 必须返回 false"
+            "外观对账完成后无进一步变化"
         );
     }
 
     #[test]
-    fn set_color_reconciles_the_ring_without_sync() {
+    fn set_color_reconciles_the_ring_when_the_value_changes() {
         let mut harness = harness(false);
+        let before = canvas_arc(&harness, harness.node);
         let red = Color::srgb(1.0, 0.0, 0.0, 1.0);
         assert!(harness.spinner.set_color(harness.app.app_mut(), red));
         let _ = harness.app.drain().expect("frame");
+        assert!(
+            !Arc::ptr_eq(&before, &canvas_arc(&harness, harness.node)),
+            "颜色变化必须重建静态画布"
+        );
         assert_eq!(
-            canvas_dot_fills(&harness)[0],
+            canvas_dot_fills(&harness, harness.node)[0],
             red.with_opacity(0.15),
-            "set_color 必须通过颜色信号更新画布"
+            "set_color 必须立即反映到画布"
         );
         assert!(
             !harness.spinner.sync(harness.app.app_mut()).expect("sync"),
@@ -860,8 +1050,46 @@ mod tests {
         assert!((size.width.value() - 48.0).abs() < 0.5);
         let radius = dot_radius(&harness);
         assert!((radius - 8.0).abs() < 0.5, "48px 节点的点半径是 8px");
-        assert_eq!(canvas_quads(&harness).len(), 8);
-        let _ = harness;
+        assert_eq!(canvas_quads(&harness, harness.node).len(), 8);
+    }
+
+    #[test]
+    fn a_layout_size_change_rebuilds_the_static_canvas() {
+        let mut harness = harness(false);
+        let before = canvas_arc(&harness, harness.node);
+        assert!((dot_size(&harness) - 4.0).abs() < 0.1, "24px 节点的点尺寸");
+        let window = harness.app.window_id();
+        harness
+            .app
+            .app_mut()
+            .window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_layout_override(
+                harness.node,
+                Some(LayoutOverride::new(LogicalRect::new(
+                    px(0.0),
+                    px(0.0),
+                    px(32.0),
+                    px(32.0),
+                ))),
+            )
+            .expect("layout override");
+        let _ = harness.app.drain().expect("layout frame");
+        assert!(
+            harness.spinner.sync(harness.app.app_mut()).expect("sync"),
+            "布局尺寸变化必须由 sync 对账"
+        );
+        let _ = harness.app.drain().expect("frame");
+        assert!(
+            !Arc::ptr_eq(&before, &canvas_arc(&harness, harness.node)),
+            "布局尺寸变化必须重建静态画布"
+        );
+        assert!(
+            (dot_size(&harness) - 32.0 / 6.0).abs() < 0.1,
+            "重建后的点尺寸必须跟随新布局尺寸（实际 {}）",
+            dot_size(&harness)
+        );
     }
 
     #[test]
@@ -886,7 +1114,7 @@ mod tests {
             .expect("node")
             .dirty();
         assert!(
-            !dirty.contains(ui_core::node::dirty::DirtyFlags::PAINT),
+            !dirty.contains(DirtyFlags::PAINT),
             "稳态 spinner 不得标 PAINT（实际 {dirty:?}）"
         );
         let record = harness.app.drain().expect("idle frame").clone();
@@ -921,43 +1149,53 @@ mod tests {
     }
 
     #[test]
-    fn releasing_the_spinner_stops_its_animation() {
+    fn releasing_the_spinner_stops_its_animation_and_is_idempotent() {
         let mut harness = harness(true);
         let window = harness.app.window_id();
         assert!(harness.app.app().animations_running(window));
-        let released = harness.spinner.release(harness.app.app_mut());
-        assert!(released > 0, "release 必须回收作用域内的信号");
+        assert_eq!(
+            harness.spinner.release(harness.app.app_mut()),
+            0,
+            "作用域里没有信号，release 只需要摘除完成回调"
+        );
         assert!(
             !harness.app.app().animations_running(window),
             "release 必须取消循环旋转"
         );
+        assert!(!harness.spinner.is_spinning());
         assert_eq!(harness.spinner.release(harness.app.app_mut()), 0);
+        assert!(
+            !harness.spinner.sync(harness.app.app_mut()).expect("sync"),
+            "release 后 sync 必须无操作"
+        );
+        let frozen = angle(&harness);
+        advance(&mut harness.app, 300);
+        assert_eq!(angle(&harness), frozen, "release 后不得再推进旋转");
     }
 
     #[test]
-    fn releasing_while_the_node_lives_detaches_the_canvas_bind_without_panicking() {
+    fn releasing_while_the_node_lives_keeps_the_frozen_static_ring() {
         let mut app = TestApp::new();
         let parent = container(&mut app, 80.0);
         let (spinner, node) = spinner_in(&mut app, parent);
-        let _ = spinner.sync(app.app_mut()).expect("sync");
         let _ = app.drain().expect("frame");
         advance(&mut app, 300);
         let mut harness = Harness { app, spinner, node };
         let window = harness.app.window_id();
         assert!(harness.app.app().animations_running(window));
-        let painted = canvas_arc(&harness);
-        assert!(harness.spinner.release(harness.app.app_mut()) > 0);
+        let painted = canvas_arc(&harness, harness.node);
+        let frozen = angle(&harness);
+        assert!(frozen > 0.0);
+        assert_eq!(harness.spinner.release(harness.app.app_mut()), 0);
         assert!(
             !harness.app.app().animations_running(window),
             "release 必须取消循环动画"
         );
         assert!(
-            !harness
-                .app
-                .app_mut()
-                .clear_canvas_bind(window, harness.node),
-            "release 必须在释放 scope 前显式摘除 canvas 绑定（而不是留给 style pass 惰性清理）"
+            Arc::ptr_eq(&painted, &canvas_arc(&harness, harness.node)),
+            "release 必须保留最后一次绘制的静态圆环"
         );
+        assert_eq!(angle(&harness), frozen, "release 不得再推进旋转");
 
         harness
             .app
@@ -978,23 +1216,107 @@ mod tests {
         let _ = harness
             .app
             .drain()
-            .expect("layout frame after release must not evaluate the stale bind");
-
-        assert!(
-            Arc::ptr_eq(&painted, &canvas_arc(&harness)),
-            "release 只能摘掉绑定，必须保留最后一次绘制的静态圆环"
-        );
+            .expect("layout frame after release must not touch the spinner");
         harness.app.advance(Duration::from_millis(300));
         let record = harness.app.drain().expect("steady frame").clone();
         assert!(!record.rendered, "release 后不得再推进 spinner 动画");
-        assert!(Arc::ptr_eq(&painted, &canvas_arc(&harness)));
-        assert_eq!(harness.spinner.angle(harness.app.app()), 0.0);
+        assert!(Arc::ptr_eq(&painted, &canvas_arc(&harness, harness.node)));
         assert!(
             !harness
                 .spinner
                 .sync(harness.app.app_mut())
                 .expect("post-release sync")
         );
+    }
+
+    #[test]
+    fn multiple_spinners_rotate_independently_through_their_own_scopes() {
+        let mut app = TestApp::new();
+        let theme = ThemeHandle::new(app.app_mut(), Appearance::Light);
+        let first = Spinner::new(app.app_mut(), theme.clone(), "first").with_size(px(20.0));
+        let second = Spinner::new(app.app_mut(), theme, "second").with_size(px(28.0));
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let first_node = first.build(app.app_mut(), window, root).expect("first");
+        let second_node = second.build(app.app_mut(), window, root).expect("second");
+        let _ = app.drain().expect("frame");
+        let mut first = first;
+        let mut harness = Harness {
+            app,
+            spinner: first.clone(),
+            node: first_node,
+        };
+        assert!(harness.app.app().animations_running(window));
+        advance(&mut harness.app, 225);
+        let first_before = rotation(&harness, first_node);
+        let second_before = rotation(&harness, second_node);
+        assert!(first_before > 0.1 && second_before > 0.1);
+
+        assert!(first.set_spinning(harness.app.app_mut(), false));
+        assert!(first.sync(harness.app.app_mut()).expect("sync"));
+        assert_eq!(
+            rotation(&harness, first_node),
+            0.0,
+            "停止的 spinner 必须回到静态圆环"
+        );
+        advance(&mut harness.app, 900);
+        assert!(
+            rotation(&harness, second_node) > second_before + 1.0,
+            "另一个 spinner 必须靠自己的完成回调继续旋转"
+        );
+        assert!(
+            harness.app.app().animations_running(window),
+            "第二个 spinner 的旋转链必须独立存活"
+        );
+        assert_eq!(rotation(&harness, first_node), 0.0);
+
+        assert!(first.set_spinning(harness.app.app_mut(), true));
+        assert!(first.sync(harness.app.app_mut()).expect("sync"));
+        advance(&mut harness.app, 225);
+        assert!(
+            rotation(&harness, first_node) > 0.1,
+            "重新开启的 spinner 必须独立于另一个重新旋转"
+        );
+        assert!(harness.app.app().animations_running(window));
+    }
+
+    #[test]
+    fn a_spinner_inside_a_dialog_keeps_rotating() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let theme = ThemeHandle::new(app.app_mut(), Appearance::Light);
+        let slot: Rc<RefCell<Option<Spinner>>> = Rc::new(RefCell::new(None));
+        let sink = Rc::clone(&slot);
+        let dialog_theme = theme.clone();
+        let dialog = DialogBuilder::new("Loading")
+            .content(move |app, window, parent| {
+                let spinner =
+                    Spinner::new(app, dialog_theme.clone(), "dialog.spinner").with_size(px(24.0));
+                spinner.build(app, window, parent)?;
+                *sink.borrow_mut() = Some(spinner);
+                Ok(())
+            })
+            .build(app.app_mut(), theme, "spinner-dialog");
+        assert!(dialog.open(app.app_mut(), window).expect("open"));
+        for _ in 0..6 {
+            let _ = dialog.sync(app.app_mut());
+            let _ = app.drain().expect("frame");
+        }
+        let spinner = slot.borrow().clone().expect("dialog spinner built");
+        let _ = spinner.sync(app.app_mut()).expect("sync");
+        assert!(
+            app.app().animations_running(window),
+            "弹层里的 spinner 必须注册旋转动画"
+        );
+        let before = spinner.angle(app.app());
+        advance(&mut app, 300);
+        assert!(
+            spinner.angle(app.app()) > before + 1.0,
+            "弹层里的 spinner 必须继续旋转（{before} -> {}）",
+            spinner.angle(app.app())
+        );
+        spinner.release(app.app_mut());
+        let _ = dialog.close(app.app_mut());
     }
 
     #[test]
@@ -1005,5 +1327,81 @@ mod tests {
         let stopped = spinner.clone().spinning(false);
         assert!(spinner.is_spinning(), "构建器不得改写共享状态");
         assert!(!stopped.is_spinning(), "克隆上的构建器只改自己的状态");
+    }
+
+    #[test]
+    fn the_spinner_raw_angle_stays_monotonic_across_turns() {
+        let mut harness = harness(true);
+        let mut previous = angle(&harness);
+        for _ in 0..10 {
+            advance(&mut harness.app, 200);
+            let current = angle(&harness);
+            assert!(
+                current > previous,
+                "spinner 的 raw 角度保持单调递增（证据 runner 依赖）：{previous} -> {current}"
+            );
+            previous = current;
+        }
+        assert!(
+            previous > TAU * 2.0,
+            "两秒后 raw 角度必须跨越两圈（实际 {previous}）"
+        );
+    }
+
+    #[test]
+    fn the_handle_angle_matches_the_applied_node_rotation() {
+        let mut harness = harness(true);
+        for _ in 0..6 {
+            advance(&mut harness.app, 137);
+            let from_handle = angle(&harness);
+            let applied = rotation(&harness, harness.node);
+            assert_eq!(
+                from_handle, applied,
+                "Spinner::angle 必须读取 handle，且与引擎应用的节点旋转一致"
+            );
+            assert!(from_handle > 0.0);
+        }
+        assert!(
+            angle(&harness) > 1.0,
+            "只靠引擎推帧，handle 角度必须持续前进"
+        );
+    }
+
+    #[test]
+    fn spinner_turn_completions_stay_out_of_the_global_handler() {
+        use ui_core::app::AnimationEndKind;
+
+        let mut harness = harness(true);
+        let window = harness.app.window_id();
+        let finished = Rc::new(std::cell::Cell::new(0u32));
+        {
+            let finished = Rc::clone(&finished);
+            harness
+                .app
+                .app_mut()
+                .on_animation_complete(move |_app, event| {
+                    if event.kind == AnimationEndKind::Finished {
+                        finished.set(finished.get() + 1);
+                    }
+                });
+        }
+        let before = angle(&harness);
+        for _ in 0..125 {
+            advance(&mut harness.app, 16);
+        }
+        let after = angle(&harness);
+        assert!(
+            after - before > TAU * 2.0,
+            "两秒内必须持续 re-arm 旋转（{before} -> {after}）"
+        );
+        assert!(
+            harness.app.app().animations_running(window),
+            "转弯后必须重新挂上下一圈"
+        );
+        assert_eq!(
+            finished.get(),
+            0,
+            "spinner 的每圈完成不得泄漏到全局 on_animation_complete"
+        );
     }
 }

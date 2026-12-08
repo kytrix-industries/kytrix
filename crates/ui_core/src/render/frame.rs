@@ -546,14 +546,14 @@ impl FrameRequest {
         }
     }
 
-    pub(crate) fn expand(mut self, now: Instant) -> Result<Self, crate::error::EngineError> {
+    pub(crate) fn expand(mut self) -> Result<Self, crate::error::EngineError> {
         let Some(scene) = self.scene.take() else {
             return Ok(self);
         };
-        let deadline = self.present_deadline.take().unwrap_or(now);
+        let deadline = self.present_deadline.take().unwrap_or_else(Instant::now);
         #[cfg(feature = "perf-probe")]
         let expand_started = Instant::now();
-        let expanded = crate::render::compose::expand_at(&scene, now, deadline)?;
+        let expanded = crate::render::compose::expand_at(&scene, deadline)?;
         self.payload = expanded.payload;
         #[cfg(feature = "perf-probe")]
         self.payload
@@ -1265,10 +1265,10 @@ mod tests {
 
         let scene = scene_with_quad();
         let first = scene_request(Arc::clone(&scene), 1)
-            .expand(Instant::now())
+            .expand()
             .expect("expand");
         let second = scene_request(Arc::clone(&scene), 2)
-            .expand(Instant::now())
+            .expand()
             .expect("expand");
         assert_eq!(
             first.content_epoch, second.content_epoch,
@@ -1309,8 +1309,8 @@ mod tests {
         );
         assert_eq!(
             first.payload.instance_bytes().len(),
-            first.payload.instance_count() as usize * 128,
-            "实例字节必须与实例数按 128 B/实例对齐"
+            first.payload.instance_count() as usize * crate::paint::instance::PRIMITIVE_BYTES,
+            "实例字节必须与实例数按 GpuPrimitive 步长对齐"
         );
         assert_eq!(
             first.payload.run_bytes().len(),
@@ -1428,11 +1428,7 @@ mod tests {
         let mut latest = LatestFrame::new();
         latest.publish(scene_request(dropped, 1));
         latest.publish(scene_request(Arc::clone(&kept), 2));
-        let expanded = latest
-            .take()
-            .expect("帧")
-            .expand(Instant::now())
-            .expect("expand");
+        let expanded = latest.take().expect("帧").expand().expect("expand");
         let rects = partial_rects(expanded.plan);
         assert!(rects.contains(&damage_rect(10.0, 10.0, 20.0, 20.0)));
         assert!(rects.contains(&damage_rect(40.0, 40.0, 50.0, 50.0)));
@@ -1449,11 +1445,7 @@ mod tests {
         let mut latest = LatestFrame::new();
         latest.publish(scene_request(Arc::clone(&dropped), 1));
         latest.publish(scene_request(Arc::clone(&kept), 2));
-        let expanded = latest
-            .take()
-            .expect("帧")
-            .expand(Instant::now())
-            .expect("expand");
+        let expanded = latest.take().expect("帧").expand().expect("expand");
         let rects = partial_rects(expanded.plan);
         assert!(rects.contains(&damage_rect(10.0, 10.0, 20.0, 20.0)));
         assert!(rects.contains(&damage_rect(40.0, 40.0, 50.0, 50.0)));
@@ -1469,11 +1461,7 @@ mod tests {
         latest.publish(scene_request(Arc::clone(&first), 1));
         latest.publish(scene_request(Arc::clone(&second), 2));
         latest.publish(scene_request(Arc::clone(&third), 3));
-        let expanded = latest
-            .take()
-            .expect("帧")
-            .expand(Instant::now())
-            .expect("expand");
+        let expanded = latest.take().expect("帧").expand().expect("expand");
         let rects = partial_rects(expanded.plan);
         assert!(rects.contains(&damage_rect(4.0, 4.0, 8.0, 8.0)));
         assert!(rects.contains(&damage_rect(20.0, 4.0, 24.0, 8.0)));
@@ -1483,13 +1471,10 @@ mod tests {
     #[test]
     fn an_expanded_replaced_frame_merges_its_plan_into_the_next_scene_expand() {
         let older = scene_request(scene_with_damage(damage_rect(6.0, 6.0, 12.0, 12.0)), 1)
-            .expand(Instant::now())
+            .expand()
             .expect("older expand");
         let newer = scene_request(scene_with_damage(damage_rect(30.0, 30.0, 36.0, 36.0)), 2);
-        let expanded = newer
-            .merge_dropped(older)
-            .expand(Instant::now())
-            .expect("expand");
+        let expanded = newer.merge_dropped(older).expand().expect("expand");
         let rects = partial_rects(expanded.plan);
         assert!(rects.contains(&damage_rect(6.0, 6.0, 12.0, 12.0)));
         assert!(rects.contains(&damage_rect(30.0, 30.0, 36.0, 36.0)));
@@ -1513,6 +1498,7 @@ mod tests {
             params1: [clip_index, 0.0, 0.0, 0.0],
             uv: [0.0; 4],
             clip_rect: [0.0; 4],
+            params2: [0.0; 4],
         }
     }
 
@@ -1539,6 +1525,7 @@ mod tests {
                     6 | (3 << crate::paint::instance::GLYPH_RUN_META_CLIP_DEPTH_SHIFT),
                     2,
                 ],
+                color_patch: [0, 0],
             }])
             .to_vec(),
         );

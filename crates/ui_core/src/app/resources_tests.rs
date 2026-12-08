@@ -869,7 +869,7 @@ fn image_layers_in_expanded_payload(
         .cloned()
         .expect("提交 Scene");
     let now = std::time::Instant::now();
-    let expanded = crate::render::compose::expand_at(&scene, now, now).expect("expand");
+    let expanded = crate::render::compose::expand_at(&scene, now).expect("expand");
     let mut layers: Vec<u16> = Vec::new();
     for instance in expanded.payload.instance_primitives() {
         if crate::paint::instance::encoded_kind(instance.params1[2])

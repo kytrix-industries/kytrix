@@ -723,36 +723,43 @@ mod tests {
     }
 
     #[test]
-    fn bind_canvas_recomputes_while_a_transient_animation_advances_then_stops() {
-        use std::{cell::Cell, rc::Rc};
+    fn bind_canvas_recomputes_while_a_progress_animation_advances_then_stops() {
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+        };
 
         let (_runtime, mut app) = new_app();
         let window = app.create_window(WindowOptions::default());
-        let progress = app.transient(0.0f32);
+        let handle_slot: Rc<RefCell<Option<crate::interaction::AnimationHandle>>> =
+            Rc::new(RefCell::new(None));
         let evaluations = Rc::new(Cell::new(0usize));
         let counter = Rc::clone(&evaluations);
+        let bind_handle = Rc::clone(&handle_slot);
         let node = canvas_node(&mut app, window, move |cx| {
             counter.set(counter.get() + 1);
-            canvas_of_width(*cx.read_transient(&progress) * 40.0)
+            let progress = bind_handle
+                .borrow()
+                .as_ref()
+                .map_or(0.0, |handle| cx.read_animation(handle.clone()));
+            canvas_of_width(progress * 40.0)
         });
         let _ = refresh_styles(&mut app, window).expect("style pass");
         let _ = app.frame(window).expect("window").expect("warm frame");
         let baseline = evaluations.get();
         assert_eq!(canvas_width(&app, window, node), 0.0);
 
-        app.animate_values(
-            window,
-            crate::interaction::AnimatedValue::Scalar {
-                target: progress,
-                to: 1.0,
-            },
-            &[node],
-            crate::interaction::AnimationSpec::tween(
-                std::time::Duration::from_millis(48),
-                crate::interaction::Easing::Linear,
-            ),
-        )
-        .expect("animate transient");
+        let (_id, handle) = app
+            .animate_progress(
+                window,
+                &[node],
+                crate::interaction::AnimationSpec::tween(
+                    std::time::Duration::from_millis(48),
+                    crate::interaction::Easing::Linear,
+                ),
+            )
+            .expect("animate progress");
+        handle_slot.replace(Some(handle));
         let mut observed = Vec::new();
         for _ in 0..3 {
             app.advance_clock(std::time::Duration::from_millis(16));

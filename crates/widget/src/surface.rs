@@ -631,7 +631,7 @@ mod tests {
     fn a_steady_surface_requests_no_frame() {
         let mut harness = WidgetTestApp::new();
         let mut surface = harness.build_surface();
-        harness.report(WidgetState::Ready);
+        harness.report(WidgetState::waiting(Notice::message("test.waiting")));
         harness.sync_surface(&mut surface, false);
         let requests = harness.app().frame_requests();
 

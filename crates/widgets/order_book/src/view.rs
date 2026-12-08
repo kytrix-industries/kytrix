@@ -23,13 +23,9 @@ use ui_core::{
     a11y::A11yPatch,
     app::App,
     error::EngineError,
-    interaction::{AnimatedValue, AnimationId, AnimationSpec, Easing},
+    interaction::{AnimationId, AnimationSpec, Easing},
     math::{LogicalPx, px},
-    node::{
-        builder::NodeBuilder,
-        id::NodeId,
-        signal::{Signal, Transient},
-    },
+    node::{builder::NodeBuilder, id::NodeId, signal::Signal},
     paint::{style::StylePatch, style_builder::StyleBuilder},
     text::{TextAlign, TextStylePatch},
     window::WindowId,
@@ -329,7 +325,6 @@ pub struct OrderBookWidget {
     mid_direction: Signal<MidDirection>,
     depth_levels: Signal<DepthLevels>,
     depth_scroll: Signal<BarsScroll>,
-    depth_pump: Transient<f32>,
     depth_epoch: Signal<u64>,
     depth_motion: Rc<RefCell<DepthMotion>>,
     depth_animation: Option<AnimationId>,
@@ -594,7 +589,6 @@ impl OrderBookWidget {
         let mid_direction = cx.signal(MidDirection::Flat);
         let depth_levels = cx.signal(DepthLevels::default());
         let depth_scroll = cx.signal(BarsScroll::default());
-        let depth_pump = cx.transient(1.0_f32);
         let depth_epoch = cx.signal(0_u64);
         let empty_text = cx.signal(SmolStr::new_static(""));
         let selection_requests = cx.signal(None::<InstrumentSelection>);
@@ -626,7 +620,6 @@ impl OrderBookWidget {
             mid_direction,
             depth_levels,
             depth_scroll,
-            depth_pump,
             depth_epoch,
             depth_motion: Rc::new(RefCell::new(DepthMotion::new())),
             depth_animation: None,
@@ -1406,7 +1399,7 @@ impl OrderBookWidget {
             return false;
         };
         let previous_mid_price = self.grouped.as_ref().and_then(|book| book.mid_price);
-        let progress = self.depth_motion.borrow().last_progress();
+        let progress = self.depth_motion.borrow().progress();
         let grouped = GroupedBook::build(
             snapshot,
             self.grouped.as_deref(),
@@ -1498,7 +1491,6 @@ impl OrderBookWidget {
 
     fn start_depth_animation(&mut self, cx: &mut WidgetCx<'_>) {
         self.stop_depth_animation(cx.app_mut());
-        cx.app_mut().write_transient(&self.depth_pump, 0.0);
         let span = self.depth_motion.borrow().span();
         let nodes = [
             self.ask_bars.node(),
@@ -1508,18 +1500,18 @@ impl OrderBookWidget {
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-        let window = cx.window();
         let spec = AnimationSpec::tween(depth_settle_duration(span), Easing::Linear);
-        match cx.app_mut().animate_values(
-            window,
-            AnimatedValue::Scalar {
-                target: self.depth_pump,
-                to: 1.0,
-            },
-            &nodes,
-            spec,
-        ) {
-            Ok(animation) => self.depth_animation = Some(animation),
+        let scope = cx.scope();
+        let window = cx.window();
+        let result = cx
+            .app_mut()
+            .animate_progress_scoped(scope, window, &nodes, spec);
+
+        match result {
+            Ok((animation, handle)) => {
+                self.depth_animation = Some(animation);
+                self.depth_motion.borrow_mut().install(handle);
+            }
             Err(error) => self.fail_depth_animation(cx, error),
         }
     }
@@ -1532,7 +1524,6 @@ impl OrderBookWidget {
     fn settle_depth_motion(&mut self, cx: &mut WidgetCx<'_>) {
         self.stop_depth_animation(cx.app_mut());
         self.depth_motion.borrow_mut().settle();
-        cx.app_mut().write_transient(&self.depth_pump, 1.0);
         let next = *cx.read(&self.depth_epoch) + 1;
         cx.write(&self.depth_epoch, next);
     }

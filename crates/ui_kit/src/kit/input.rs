@@ -3191,12 +3191,16 @@ mod tests {
         harness.drain();
         settle(&mut harness);
         let bar = harness.node.scrollbar.borrow().clone().expect("滚动条");
-        assert_eq!(bar.opacity(harness.app.app()), 0.0, "未聚焦未悬停时隐藏");
+        assert_eq!(
+            bar.opacity_target(harness.app.app()),
+            0.0,
+            "未聚焦未悬停时隐藏"
+        );
 
         harness.focus();
         settle(&mut harness);
         assert_eq!(
-            bar.opacity(harness.app.app()),
+            bar.opacity_target(harness.app.app()),
             0.0,
             "焦点不再驱动滚动条不透明度（§7：scroll_bar 无焦点视觉）"
         );
@@ -3213,9 +3217,16 @@ mod tests {
         ));
         settle(&mut harness);
         assert!(
-            bar.opacity(harness.app.app()) >= 0.99,
-            "hover 时淡入到 1.0，实际 {}",
-            bar.opacity(harness.app.app())
+            bar.opacity_target(harness.app.app()) >= 0.99,
+            "hover 时目标不透明度为 1.0，实际 {}",
+            bar.opacity_target(harness.app.app())
+        );
+        assert!(
+            !harness
+                .app
+                .app()
+                .animations_running(harness.app.window_id()),
+            "settle 后淡入必须由引擎帧推进收敛"
         );
     }
 

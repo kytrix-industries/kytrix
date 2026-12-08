@@ -266,7 +266,7 @@ impl Renderer {
             return RenderStats::default();
         }
         let request = match &self.target {
-            RenderTarget::Offscreen(_) => match request.expand(Instant::now()) {
+            RenderTarget::Offscreen(_) => match request.expand() {
                 Ok(request) => request,
                 Err(error) => {
                     self.error = Some(StickyError::capture(error));
@@ -1577,7 +1577,7 @@ fn frame_tick(
         renderer.release_upload_slot();
         return ControlFlow::Continue(());
     };
-    let request = match request.expand(Instant::now()) {
+    let request = match request.expand() {
         Ok(request) => request,
         Err(error) => {
             shared.publish_error(error);
