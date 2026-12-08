@@ -8,12 +8,9 @@ use super::workspace::tree::{PaneId, PaneOrientation, SplitId};
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Intent {
     ToggleSettings,
+    ToggleSidebar,
 
     SelectWorkspace(SmolStr),
-    SelectFirstWorkspace,
-    SelectPreviousWorkspace,
-    SelectNextWorkspace,
-    SelectLastWorkspace,
     AddWorkspace,
     RenameWorkspace(SmolStr),
     DeleteWorkspace(SmolStr),

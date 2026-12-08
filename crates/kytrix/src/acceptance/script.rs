@@ -23,12 +23,17 @@ use ui_kit::theme::appearance::Appearance as ThemeAppearance;
 use super::report::Report;
 use crate::{
     composition::Composition,
-    shell::footer::{FOOTER_MENU_PANEL, WORKSPACE_TAB},
+    shell::{
+        sidebar::{SIDEBAR_MENU_PANEL, WORKSPACE_ROW},
+        title_bar::TITLE_BAR_SIDEBAR,
+    },
 };
 
 const STARTUP_FRAMES: u32 = 3;
 
 const SETTLE_FRAMES: u32 = 2;
+
+const SIDEBAR_SETTLE: u32 = 24;
 
 const ESCAPE_SETTLE: u32 = 72;
 
@@ -84,7 +89,10 @@ pub(crate) struct Script {
     pointer_escape_sent: bool,
     pointer_precleared: bool,
     pointer_clicked: bool,
+    pointer_sidebar_opened: bool,
     language_escape_sent: bool,
+    language_sidebar_opened: bool,
+    language_sidebar_closed: bool,
 }
 
 impl Script {
@@ -111,7 +119,10 @@ impl Script {
             pointer_escape_sent: false,
             pointer_precleared: false,
             pointer_clicked: false,
+            pointer_sidebar_opened: false,
             language_escape_sent: false,
+            language_sidebar_opened: false,
+            language_sidebar_closed: false,
         }
     }
 
@@ -352,13 +363,24 @@ impl Script {
             self.pointer_precleared = true;
             return StepOutcome::Wait(POINTER_CLEAR_FRAMES);
         }
+        if !self.pointer_sidebar_opened {
+            if !open_sidebar(app, self.window) {
+                return StepOutcome::Fail(
+                    "pointer.click",
+                    SmolStr::new_static("the title bar draws no sidebar button"),
+                );
+            }
+            self.pointer_sidebar_opened = true;
+            move_pointer_away(app, self.window);
+            return StepOutcome::Wait(SIDEBAR_SETTLE);
+        }
         if !self.pointer_clicked {
-            let tab = format_smolstr!("{WORKSPACE_TAB}_0");
-            let Some((_, bounds)) = click_target_for_debug_id(app, self.window, tab.as_str())
+            let row = format_smolstr!("{WORKSPACE_ROW}_0");
+            let Some((_, bounds)) = click_target_for_debug_id(app, self.window, row.as_str())
             else {
                 return StepOutcome::Fail(
                     "pointer.click",
-                    format_smolstr!("{tab} draws no interactive box with an area"),
+                    format_smolstr!("{row} draws no interactive box with an area"),
                 );
             };
             let centre = centre_of(bounds);
@@ -377,16 +399,16 @@ impl Script {
         }
 
         if self.pointer_escape_sent {
-            if find_debug_id(app, self.window, FOOTER_MENU_PANEL).is_some() {
+            if find_debug_id(app, self.window, SIDEBAR_MENU_PANEL).is_some() {
                 return StepOutcome::Fail(
                     "pointer.click.settle",
-                    SmolStr::new_static("escape left the workspace tab menu open"),
+                    SmolStr::new_static("escape left the workspace menu open"),
                 );
             }
             self.report.pass(
                 "pointer.click",
                 format_smolstr!(
-                    "a right click on {WORKSPACE_TAB}_0 opened the tab menu in {} committed frame(s) and escape released it",
+                    "the sidebar button opened the drawer, a right click on {WORKSPACE_ROW}_0 opened the workspace menu in {} committed frame(s) and escape released it",
                     index.saturating_sub(self.index_before)
                 ),
             );
@@ -394,10 +416,10 @@ impl Script {
             return StepOutcome::Pass;
         }
 
-        if find_debug_id(app, self.window, FOOTER_MENU_PANEL).is_none() {
+        if find_debug_id(app, self.window, SIDEBAR_MENU_PANEL).is_none() {
             return StepOutcome::Fail(
                 "pointer.click.settle",
-                SmolStr::new_static("the workspace tab menu did not open"),
+                SmolStr::new_static("the workspace menu did not open"),
             );
         }
         let texts = app.texts(self.window);
@@ -408,7 +430,7 @@ impl Script {
         if !texts.iter().any(|text| text.as_str() == expected) {
             return StepOutcome::Fail(
                 "pointer.click.settle",
-                format_smolstr!("the tab menu draws no rename entry: {texts:?}"),
+                format_smolstr!("the workspace menu draws no rename entry: {texts:?}"),
             );
         }
         if index <= self.index_before {
@@ -466,13 +488,24 @@ impl Script {
                 ),
             );
         }
+        if !self.language_sidebar_opened {
+            if !open_sidebar(app, self.window) {
+                return StepOutcome::Fail(
+                    "language",
+                    SmolStr::new_static("the title bar draws no sidebar button"),
+                );
+            }
+            self.language_sidebar_opened = true;
+            move_pointer_away(app, self.window);
+            return StepOutcome::Wait(SIDEBAR_SETTLE);
+        }
         if !self.language_menu_opened {
-            let tab = format_smolstr!("{WORKSPACE_TAB}_0");
-            let Some((_, bounds)) = click_target_for_debug_id(app, self.window, tab.as_str())
+            let row = format_smolstr!("{WORKSPACE_ROW}_0");
+            let Some((_, bounds)) = click_target_for_debug_id(app, self.window, row.as_str())
             else {
                 return StepOutcome::Fail(
                     "language",
-                    format_smolstr!("{tab} draws no clickable box"),
+                    format_smolstr!("{row} draws no clickable box"),
                 );
             };
             let centre = centre_of(bounds);
@@ -490,12 +523,10 @@ impl Script {
             return StepOutcome::Wait(SETTLE_FRAMES);
         }
         if !self.language_escape_sent {
-            if find_debug_id(app, self.window, FOOTER_MENU_PANEL).is_none() {
+            if find_debug_id(app, self.window, SIDEBAR_MENU_PANEL).is_none() {
                 return StepOutcome::Fail(
                     "language",
-                    SmolStr::new_static(
-                        "the workspace tab menu did not open after the language write",
-                    ),
+                    SmolStr::new_static("the workspace menu did not open after the language write"),
                 );
             }
             let texts = app.texts(self.window);
@@ -524,16 +555,27 @@ impl Script {
             self.language_escape_sent = true;
             return StepOutcome::Wait(ESCAPE_SETTLE);
         }
-        if find_debug_id(app, self.window, FOOTER_MENU_PANEL).is_some() {
+        if find_debug_id(app, self.window, SIDEBAR_MENU_PANEL).is_some() {
             return StepOutcome::Fail(
                 "language",
-                SmolStr::new_static("escape left the workspace tab menu open"),
+                SmolStr::new_static("escape left the workspace menu open"),
             );
+        }
+        if !self.language_sidebar_closed {
+            if !open_sidebar(app, self.window) {
+                return StepOutcome::Fail(
+                    "language",
+                    SmolStr::new_static("the title bar lost its sidebar button"),
+                );
+            }
+            self.language_sidebar_closed = true;
+            move_pointer_away(app, self.window);
+            return StepOutcome::Wait(SIDEBAR_SETTLE);
         }
         self.report.pass(
             "language",
             format_smolstr!(
-                "{:?} -> {language:?}: the tab menu draws `{expected}` and escape releases it",
+                "{:?} -> {language:?}: the workspace menu draws `{expected}` and escape releases it",
                 self.language_before
             ),
         );
@@ -696,6 +738,22 @@ fn click_target_for_debug_id(
         .into_iter()
         .filter_map(|wrapper| click_target(app, window, wrapper))
         .max_by(|(_, left), (_, right)| area(left).total_cmp(&area(right)))
+}
+
+fn open_sidebar(app: &mut App, window: WindowId) -> bool {
+    let Some((_, bounds)) = click_target_for_debug_id(app, window, TITLE_BAR_SIDEBAR) else {
+        return false;
+    };
+    let centre = centre_of(bounds);
+    let _ = app.inject_input(
+        window,
+        InputEvent::pointer_down(centre, PointerButton::Primary, Modifiers::empty()),
+    );
+    let _ = app.inject_input(
+        window,
+        InputEvent::pointer_up(centre, PointerButton::Primary, Modifiers::empty()),
+    );
+    true
 }
 
 fn find_debug_id(app: &App, window: WindowId, debug_id: &str) -> Option<NodeId> {

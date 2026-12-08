@@ -377,18 +377,20 @@ mod tests {
     use download_provider::{request::DownloadRequest, task::DownloadId};
     use network::transport::http::HttpClientClass;
     use smol_str::format_smolstr;
-    use ui_core::paint::color::ColorResolver;
+    use ui_core::paint::color::{Color, ColorResolver};
+    use ui_kit::theme::role::Role;
 
     use super::*;
     use crate::shell::{
-        footer::{
-            FOOTER, FOOTER_ADD, FOOTER_FIRST, FOOTER_LAST, FOOTER_MENU_PANEL, FOOTER_NEXT,
-            FOOTER_PREVIOUS, FOOTER_STATUS, FOOTER_TABS, WORKSPACE_TAB, menu_entry_id,
-        },
         metrics,
-        root::BODY_PANEL,
+        root::{BODY_PANEL, FOOTER},
+        sidebar::{
+            SIDEBAR, SIDEBAR_ADD, SIDEBAR_DIVIDER, SIDEBAR_FUNCTIONS, SIDEBAR_HEADER, SIDEBAR_LIST,
+            SIDEBAR_MENU_PANEL, SIDEBAR_SCRIM, SIDEBAR_TITLE, WORKSPACE_ROW, menu_entry_id,
+        },
         title_bar::{
-            TITLE_BAR_SETTINGS, WINDOW_CLOSE, WINDOW_CLOSE_ACCENT, WINDOW_MAXIMIZE, WINDOW_MINIMIZE,
+            TITLE_BAR_SETTINGS, TITLE_BAR_SIDEBAR, WINDOW_CLOSE, WINDOW_CLOSE_ACCENT,
+            WINDOW_MAXIMIZE, WINDOW_MINIMIZE,
         },
     };
     fn command_modifiers() -> Modifiers {
@@ -407,19 +409,67 @@ mod tests {
         harness.click(&ok);
         harness.settle();
     }
-    fn tab_id(index: usize) -> SmolStr {
-        format_smolstr!("{WORKSPACE_TAB}_{index}")
+    fn row_id(index: usize) -> SmolStr {
+        format_smolstr!("{WORKSPACE_ROW}_{index}")
     }
-    fn open_tab_menu(harness: &mut Harness, index: usize) {
-        harness.right_click(&tab_id(index));
+    fn open_sidebar(harness: &mut Harness) {
+        harness.click(TITLE_BAR_SIDEBAR);
         assert!(
-            harness.exists(FOOTER_MENU_PANEL),
-            "the right click opens the workspace tab menu; ids: {:?}",
+            harness.shell.borrow().sidebar().is_open(),
+            "the title bar button opens the sidebar"
+        );
+        harness.settle();
+    }
+    fn open_row_menu(harness: &mut Harness, index: usize) {
+        let open = harness.shell.borrow().sidebar().is_open();
+        if !open {
+            open_sidebar(harness);
+        }
+        harness.right_click(&row_id(index));
+        assert!(
+            harness.exists(SIDEBAR_MENU_PANEL),
+            "the right click opens the workspace menu; ids: {:?}",
             harness.debug_ids()
         );
     }
     fn menu_labels(harness: &Harness) -> Vec<SmolStr> {
-        harness.texts_under(FOOTER_MENU_PANEL)
+        harness.texts_under(SIDEBAR_MENU_PANEL)
+    }
+    fn role_color(harness: &Harness, role: Role) -> [f32; 4] {
+        let theme = &harness.composition.theme;
+        ColorResolver
+            .resolve(theme.theme_for(theme.current(harness.app.app())).role(role))
+            .components
+    }
+    fn sidebar_button(harness: &Harness) -> NodeId {
+        let wrapper = harness.node(TITLE_BAR_SIDEBAR).expect("the sidebar button");
+        harness
+            .tree()
+            .children_ids(wrapper)
+            .next()
+            .expect("the button's control")
+    }
+    fn sidebar_button_background(harness: &Harness) -> [f32; 4] {
+        let background = harness
+            .tree()
+            .get(sidebar_button(harness))
+            .expect("the sidebar button")
+            .style_patch()
+            .background
+            .expect("the sidebar button paints a background");
+        ColorResolver.resolve(background).components
+    }
+    fn assert_background(harness: &Harness, expected: [f32; 4], message: &str) {
+        let actual = sidebar_button_background(harness);
+        for (channel, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() < 1.0e-4,
+                "{message}: channel {channel} is {actual} where {expected} is expected"
+            );
+        }
+    }
+    fn transparent() -> [f32; 4] {
+        ColorResolver.resolve(Color::TRANSPARENT).components
     }
     fn many_workspaces(count: usize) -> Config {
         let mut config = config();
@@ -456,15 +506,21 @@ mod tests {
         let harness = Harness::new();
         for selector in [
             "TITLE_BAR",
+            TITLE_BAR_SIDEBAR,
             BODY_PANEL,
             "ROOT_PAGE",
             "WORKSPACE_STAGE",
             "PANE_BODY",
             "WIDGET_SURFACE",
             FOOTER,
-            FOOTER_TABS,
-            FOOTER_ADD,
-            FOOTER_STATUS,
+            SIDEBAR,
+            SIDEBAR_SCRIM,
+            SIDEBAR_FUNCTIONS,
+            SIDEBAR_DIVIDER,
+            SIDEBAR_HEADER,
+            SIDEBAR_TITLE,
+            SIDEBAR_ADD,
+            SIDEBAR_LIST,
         ] {
             assert!(
                 harness.exists(selector),
@@ -473,20 +529,20 @@ mod tests {
             );
         }
         assert!(
-            harness.exists(&tab_id(0)),
-            "the footer draws the workspace tab"
+            harness.exists(&row_id(0)),
+            "the sidebar lists the workspace"
         );
         assert!(
-            !harness.exists("SIDEBAR"),
-            "the shell no longer draws a sidebar"
+            !harness.exists("FOOTER_TABS") && !harness.exists("WORKSPACE_TAB_0"),
+            "the footer no longer draws the workspace tabs"
         );
         assert!(
             !harness.exists("WORKSPACE_MENU") && !harness.exists("TITLE_BAR_WORKSPACE_MENU"),
             "the title bar no longer draws a workspace dropdown"
         );
         assert!(
-            !harness.exists(FOOTER_MENU_PANEL),
-            "the tab menu starts closed"
+            !harness.exists(SIDEBAR_MENU_PANEL),
+            "the workspace menu starts closed"
         );
         assert!(harness.node_count() > 0);
     }
@@ -504,92 +560,63 @@ mod tests {
             LogicalPoint::new(px(2.0), bar.origin.y + bar.size.height + px(2.0))
         );
         assert_eq!(body.size.width, size.width - px(4.0));
-        assert_eq!(body.origin.y + body.size.height, size.height - px(2.0));
-    }
-    #[test]
-    fn the_footer_should_place_the_add_button_before_the_tabs_and_status() {
-        let harness = Harness::new();
         let footer = harness.bounds(FOOTER).expect("the footer is drawn");
-        let body = harness.bounds(BODY_PANEL).expect("the body is drawn");
-        assert_eq!(footer.size.height, metrics::FOOTER_HEIGHT);
-        assert_eq!(
-            footer.origin.y + footer.size.height,
-            body.origin.y + body.size.height
-        );
         assert_eq!(footer.origin.x, body.origin.x);
         assert_eq!(footer.size.width, body.size.width);
-        let first = harness.bounds(FOOTER_FIRST).expect("the first button");
-        let previous = harness
-            .bounds(FOOTER_PREVIOUS)
-            .expect("the previous button");
-        let next = harness.bounds(FOOTER_NEXT).expect("the next button");
-        let last = harness.bounds(FOOTER_LAST).expect("the last button");
-        let tabs = harness.bounds(FOOTER_TABS).expect("the tab viewport");
-        let add = harness.bounds(FOOTER_ADD).expect("the add button");
-        let status = harness.bounds(FOOTER_STATUS).expect("the status area");
-        assert!(first.size.width > px(0.0));
-        assert!(first.origin.x < previous.origin.x);
-        assert!(previous.origin.x < next.origin.x);
-        assert!(next.origin.x < last.origin.x);
-        assert!(last.origin.x + last.size.width <= add.origin.x);
-        assert!(add.origin.x + add.size.width <= tabs.origin.x);
-        assert!(tabs.origin.x + tabs.size.width <= status.origin.x);
-        assert!(tabs.size.width > px(0.0));
-        let inner = footer.size.width.value() - metrics::FOOTER_PADDING.value() * 2.0;
-        let expected = px(inner * metrics::STATUS_FRACTION);
+        assert_eq!(footer.origin.y, body.origin.y + body.size.height + px(2.0));
+        assert_eq!(footer.origin.y + footer.size.height, size.height - px(2.0));
+    }
+    #[test]
+    fn the_footer_should_be_an_empty_twenty_four_pixel_strip() {
+        let harness = Harness::new();
+        let footer = harness.bounds(FOOTER).expect("the footer is drawn");
+        assert_eq!(footer.size.height, metrics::FOOTER_HEIGHT);
         assert!(
-            (status.size.width - expected).abs() <= px(1.0),
-            "the status area is 30% of the footer: {} vs {expected:?}",
-            status.size.width
+            harness.children_bounds(FOOTER).is_empty(),
+            "the footer reserves its space without drawing anything"
         );
+        let node = harness.node(FOOTER).expect("the footer node");
+        let patch = harness.tree().get(node).expect("the footer").style_patch();
         assert!(
-            (status.origin.x + status.size.width
-                - (footer.origin.x + footer.size.width - metrics::FOOTER_PADDING))
-                .abs()
-                <= px(1.0),
-            "the status area ends at the footer's right padding"
+            patch.background.is_none(),
+            "the footer paints no background"
         );
-        let tab = harness.bounds(&tab_id(0)).expect("the first tab");
-        assert!(tab.size.width <= metrics::TAB_MAX_WIDTH);
-        assert!(tab.size.height <= metrics::TAB_HEIGHT);
-        let body_node = harness.node(BODY_PANEL).expect("the body node");
+        assert!(patch.border.is_none(), "the footer paints no border");
+    }
+    #[test]
+    fn the_body_should_hold_the_page_alone() {
+        let harness = Harness::new();
+        let body = harness.node(BODY_PANEL).expect("the body node");
         let children: Vec<SmolStr> = harness
             .tree()
-            .children_ids(body_node)
+            .children_ids(body)
             .filter_map(|child| harness.tree().debug_id(child).map(SmolStr::from))
             .collect();
         assert_eq!(
             children,
-            vec![
-                SmolStr::new_static("ROOT_PAGE"),
-                SmolStr::new_static(FOOTER)
-            ],
-            "the page and the footer share the body without a divider"
+            vec![SmolStr::new_static("ROOT_PAGE")],
+            "the footer and the sidebar left the body"
         );
     }
     #[test]
-    fn the_footer_buttons_should_show_their_tooltips() {
+    fn the_sidebar_add_button_should_show_its_tooltip() {
         let mut harness = Harness::with_config(two_workspaces());
-        for (selector, label) in [
-            (FOOTER_FIRST, "First"),
-            (FOOTER_PREVIOUS, "Previous"),
-            (FOOTER_NEXT, "Next"),
-            (FOOTER_LAST, "Last"),
-            (FOOTER_ADD, "Add New Workspace"),
-        ] {
-            harness.hover(selector);
-            harness.app.advance(time::Duration::from_millis(700));
-            harness.settle();
-            harness.settle();
-            assert!(
-                harness.texts().iter().any(|text| text.as_str() == label),
-                "{selector} should show `{label}`: {:?}",
-                harness.texts()
-            );
-        }
+        open_sidebar(&mut harness);
+        harness.hover(SIDEBAR_ADD);
+        harness.app.advance(time::Duration::from_millis(700));
+        harness.settle();
+        harness.settle();
+        assert!(
+            harness
+                .texts()
+                .iter()
+                .any(|text| text.as_str() == "Add New Workspace"),
+            "the add button should show `Add New Workspace`: {:?}",
+            harness.texts()
+        );
     }
     #[test]
-    fn a_long_workspace_name_should_keep_the_tab_bounded() {
+    fn a_long_workspace_name_should_keep_the_row_bounded() {
         let mut config = config();
         config.workspaces = WorkspacesConfig {
             entries: vec![WorkspaceConfig {
@@ -599,9 +626,10 @@ mod tests {
             active: None,
         };
         let harness = Harness::with_config(config);
-        let tab = harness.bounds(&tab_id(0)).expect("the tab is drawn");
-        assert_eq!(tab.size.width, metrics::TAB_MAX_WIDTH);
-        assert!(tab.size.height <= metrics::TAB_HEIGHT);
+        let row = harness.bounds(&row_id(0)).expect("the row is drawn");
+        let list = harness.bounds(SIDEBAR_LIST).expect("the list viewport");
+        assert_eq!(row.size.height, metrics::WORKSPACE_ROW_HEIGHT);
+        assert_eq!(row.size.width, list.size.width);
     }
     #[test]
     fn the_title_bar_should_keep_a_drag_region_on_both_sides_of_its_centre() {
@@ -710,6 +738,18 @@ mod tests {
             Some(ui_core::paint::style::Cursor::Default),
             "the settings button uses the arrow cursor"
         );
+
+        let sidebar_node = harness
+            .node(TITLE_BAR_SIDEBAR)
+            .expect("the sidebar control is drawn");
+        let sidebar = harness
+            .tree()
+            .get(sidebar_node)
+            .expect("the sidebar control is drawn")
+            .layout()
+            .bounds;
+        assert_eq!(sidebar.size, square, "the sidebar control");
+        assert_eq!(icon_size(sidebar_node), icon, "the sidebar icon");
 
         if metrics::draws_system_buttons() {
             for selector in [WINDOW_MINIMIZE, WINDOW_MAXIMIZE, WINDOW_CLOSE] {
@@ -887,18 +927,26 @@ mod tests {
         let mut harness = Harness::with_config(two_workspaces());
         harness.click(TITLE_BAR_SETTINGS);
         assert!(harness.exists("SETTINGS_PAGE"));
-        harness.click(&tab_id(1));
+        open_sidebar(&mut harness);
+        harness.click(&row_id(1));
+        harness.settle();
         assert!(!harness.exists("SETTINGS_PAGE"));
         assert!(stage_visible(&harness));
         assert_eq!(
             harness.shell.borrow().workspaces().active_name().as_str(),
             "two"
         );
+        assert!(
+            !harness.shell.borrow().sidebar().is_open(),
+            "choosing a workspace collapses the sidebar"
+        );
     }
     #[test]
-    fn clicking_a_tab_should_switch_the_workspace() {
+    fn clicking_a_row_should_switch_the_workspace() {
         let mut harness = Harness::with_config(two_workspaces());
-        harness.click(&tab_id(1));
+        open_sidebar(&mut harness);
+        harness.click(&row_id(1));
+        harness.settle();
         assert_eq!(
             harness.shell.borrow().workspaces().active_name().as_str(),
             "two"
@@ -910,59 +958,19 @@ mod tests {
                 .read(|config| config.workspaces.active.clone()),
             Some(SmolStr::new_static("two"))
         );
-        harness.click(&tab_id(0));
+        open_sidebar(&mut harness);
+        harness.click(&row_id(0));
+        harness.settle();
         assert_eq!(
             harness.shell.borrow().workspaces().active_name().as_str(),
             "one"
         );
     }
     #[test]
-    fn the_navigation_buttons_should_walk_the_workspaces() {
-        let mut harness = Harness::with_config(many_workspaces(3));
-        harness.click(FOOTER_NEXT);
-        assert_eq!(
-            harness.shell.borrow().workspaces().active_name().as_str(),
-            "Workspace 2"
-        );
-        harness.click(FOOTER_LAST);
-        assert_eq!(
-            harness.shell.borrow().workspaces().active_name().as_str(),
-            "Workspace 3"
-        );
-        harness.click(FOOTER_PREVIOUS);
-        assert_eq!(
-            harness.shell.borrow().workspaces().active_name().as_str(),
-            "Workspace 2"
-        );
-        harness.click(FOOTER_FIRST);
-        assert_eq!(
-            harness.shell.borrow().workspaces().active_name().as_str(),
-            "Workspace 1"
-        );
-    }
-    #[test]
-    fn the_navigation_buttons_should_stop_at_the_ends() {
-        let mut harness = Harness::with_config(many_workspaces(3));
-        harness.click(FOOTER_FIRST);
-        harness.click(FOOTER_PREVIOUS);
-        assert_eq!(
-            harness.shell.borrow().workspaces().active_name().as_str(),
-            "Workspace 1",
-            "the first workspace has no earlier one"
-        );
-        harness.click(FOOTER_LAST);
-        harness.click(FOOTER_NEXT);
-        harness.click(FOOTER_LAST);
-        assert_eq!(
-            harness.shell.borrow().workspaces().active_name().as_str(),
-            "Workspace 3",
-            "the last workspace has no later one"
-        );
-    }
-    #[test]
     fn the_add_button_should_create_a_workspace() {
         let mut harness = Harness::new();
-        harness.click(FOOTER_ADD);
+        open_sidebar(&mut harness);
+        harness.click(SIDEBAR_ADD);
         assert!(
             harness.exists("shell.name-alert.root"),
             "the add button asks for a name"
@@ -980,20 +988,24 @@ mod tests {
                 .read(|config| config.workspaces.entries.len()),
             2
         );
-        assert!(harness.exists(&tab_id(1)), "the new workspace gets a tab");
+        assert!(harness.exists(&row_id(1)), "the new workspace gets a row");
         assert!(
             harness
                 .texts()
                 .iter()
                 .any(|text| text.as_str() == "Workspace 2"),
-            "the tab names the new workspace: {:?}",
+            "the row names the new workspace: {:?}",
             harness.texts()
+        );
+        assert!(
+            harness.shell.borrow().sidebar().is_open(),
+            "adding keeps the sidebar open"
         );
     }
     #[test]
-    fn the_tab_menu_should_rename_a_workspace() {
+    fn the_workspace_menu_should_rename_a_workspace() {
         let mut harness = Harness::with_config(two_workspaces());
-        open_tab_menu(&mut harness, 0);
+        open_row_menu(&mut harness, 0);
         let labels = menu_labels(&harness);
         assert!(labels.iter().any(|text| text.as_str() == "Rename"));
         assert!(labels.iter().any(|text| text.as_str() == "Delete"));
@@ -1031,9 +1043,9 @@ mod tests {
         );
     }
     #[test]
-    fn the_tab_menu_should_delete_a_workspace_after_confirmation() {
+    fn the_workspace_menu_should_delete_a_workspace_after_confirmation() {
         let mut harness = Harness::with_config(two_workspaces());
-        open_tab_menu(&mut harness, 0);
+        open_row_menu(&mut harness, 0);
         harness.click(&menu_entry_id(1));
         harness.tick();
         confirm_alert(&mut harness);
@@ -1056,13 +1068,13 @@ mod tests {
                 .read(|config| config.workspaces.entries.len()),
             1
         );
-        assert!(harness.exists(&tab_id(0)));
-        assert!(!harness.exists(&tab_id(1)), "the deleted tab is gone");
+        assert!(harness.exists(&row_id(0)));
+        assert!(!harness.exists(&row_id(1)), "the deleted tab is gone");
     }
     #[test]
-    fn the_tab_menu_should_act_on_a_non_active_workspace() {
+    fn the_workspace_menu_should_act_on_a_non_active_workspace() {
         let mut harness = Harness::with_config(two_workspaces());
-        open_tab_menu(&mut harness, 1);
+        open_row_menu(&mut harness, 1);
         harness.click(&menu_entry_id(0));
         harness.tick();
         assert_eq!(
@@ -1085,7 +1097,7 @@ mod tests {
             names,
             vec![SmolStr::new_static("one"), SmolStr::new_static("renamed")]
         );
-        open_tab_menu(&mut harness, 1);
+        open_row_menu(&mut harness, 1);
         harness.click(&menu_entry_id(1));
         harness.tick();
         confirm_alert(&mut harness);
@@ -1106,7 +1118,7 @@ mod tests {
     #[test]
     fn the_last_workspace_should_offer_no_delete_entry() {
         let mut harness = Harness::new();
-        open_tab_menu(&mut harness, 0);
+        open_row_menu(&mut harness, 0);
         let labels = menu_labels(&harness);
         assert!(labels.iter().any(|text| text.as_str() == "Rename"));
         assert!(
@@ -1116,38 +1128,213 @@ mod tests {
         assert!(!harness.exists(&menu_entry_id(1)));
     }
     #[test]
-    fn many_tabs_should_keep_the_add_button_visible_and_reveal_the_active_one() {
-        let mut harness = Harness::with_config(many_workspaces(20));
-        harness.settle();
-        let tabs = harness.bounds(FOOTER_TABS).expect("the tab viewport");
-        let add = harness.bounds(FOOTER_ADD).expect("the add button");
-        let status = harness.bounds(FOOTER_STATUS).expect("the status area");
-        assert!(add.size.width > px(0.0));
-        assert!(add.origin.x + add.size.width <= tabs.origin.x);
-        assert!(tabs.origin.x + tabs.size.width <= status.origin.x);
-        let last = harness
-            .bounds(&tab_id(19))
-            .expect("the last tab is laid out");
+    fn the_sidebar_should_start_closed_and_cover_the_body() {
+        let harness = Harness::new();
         assert!(
-            last.origin.x >= tabs.origin.x + tabs.size.width,
-            "the overflowing tabs are clipped by the strip: {last:?} vs {tabs:?}"
+            !harness.shell.borrow().sidebar().is_open(),
+            "the sidebar starts collapsed"
         );
-        harness.click(FOOTER_LAST);
-        harness.settle();
-        let tabs = harness.bounds(FOOTER_TABS).expect("the tab viewport");
-        let last = harness.bounds(&tab_id(19)).expect("the last tab");
-        assert!(
-            last.origin.x >= tabs.origin.x - px(1.0)
-                && last.origin.x + last.size.width <= tabs.origin.x + tabs.size.width + px(1.0),
-            "the active tab is scrolled into view: {last:?} vs {tabs:?}"
-        );
-        let add = harness.bounds(FOOTER_ADD).expect("the add button");
-        assert!(add.size.width > px(0.0), "the add button stays visible");
+        let body = harness.bounds(BODY_PANEL).expect("the body is drawn");
+        let sidebar = harness.bounds(SIDEBAR).expect("the sidebar is laid out");
+        assert_eq!(sidebar.origin.x, body.origin.x);
+        assert_eq!(sidebar.origin.y, body.origin.y);
+        assert_eq!(sidebar.size.height, body.size.height);
+        assert_eq!(sidebar.size.width, metrics::SIDEBAR_WIDTH);
     }
     #[test]
-    fn a_language_write_should_relabel_the_footer() {
+    fn the_sidebar_layout_should_stack_its_sections() {
         let mut harness = Harness::with_config(two_workspaces());
-        let first_before = harness.node(FOOTER_FIRST).expect("the first button");
+        open_sidebar(&mut harness);
+        let sidebar = harness.bounds(SIDEBAR).expect("the sidebar");
+        let functions = harness.bounds(SIDEBAR_FUNCTIONS).expect("the functions");
+        let divider = harness.bounds(SIDEBAR_DIVIDER).expect("the divider");
+        let header = harness.bounds(SIDEBAR_HEADER).expect("the header");
+        let title = harness.bounds(SIDEBAR_TITLE).expect("the title");
+        let add = harness.bounds(SIDEBAR_ADD).expect("the add button");
+        let list = harness.bounds(SIDEBAR_LIST).expect("the list");
+        let row = harness.bounds(&row_id(0)).expect("the first row");
+        assert_eq!(functions.size.height, metrics::SIDEBAR_FUNCTION_HEIGHT);
+        assert_eq!(divider.size.height, metrics::SIDEBAR_DIVIDER_HEIGHT);
+        assert_eq!(header.size.height, metrics::SIDEBAR_HEADER_HEIGHT);
+        assert!(functions.origin.y < divider.origin.y);
+        assert!(divider.origin.y < header.origin.y);
+        assert!(header.origin.y < list.origin.y);
+        assert!(
+            row.origin.y >= list.origin.y
+                && row.origin.y + row.size.height <= list.origin.y + list.size.height,
+            "the first row sits inside the list viewport: {row:?} vs {list:?}"
+        );
+        assert!(list.origin.y + list.size.height <= sidebar.origin.y + sidebar.size.height);
+        assert!(
+            title.origin.x < add.origin.x,
+            "the title sits left of the add button"
+        );
+        assert!(
+            (title.origin.y + title.size.height / 2.0
+                - (header.origin.y + header.size.height / 2.0))
+                .abs()
+                <= px(2.0),
+            "the title and the add button share the header row"
+        );
+        assert_eq!(
+            harness.texts_under(SIDEBAR_TITLE),
+            vec![SmolStr::new_static("Workspaces")]
+        );
+    }
+    #[test]
+    fn the_sidebar_button_should_toggle_the_sidebar() {
+        let mut harness = Harness::with_config(two_workspaces());
+        assert!(
+            !harness.app.app().animations_running(harness.window),
+            "nothing animates before the first press"
+        );
+        let _ = harness
+            .app
+            .move_pointer(LogicalPoint::new(px(600.0), px(600.0)));
+        harness.settle();
+        assert_background(
+            &harness,
+            transparent(),
+            "the collapsed sidebar leaves the button unchecked",
+        );
+        harness.click(TITLE_BAR_SIDEBAR);
+        assert!(harness.shell.borrow().sidebar().is_open());
+        assert!(
+            harness.app.app().animations_running(harness.window),
+            "opening runs the slide and fade"
+        );
+        harness.settle();
+        assert!(
+            !harness.app.app().animations_running(harness.window),
+            "the animation settles"
+        );
+        assert_background(
+            &harness,
+            role_color(&harness, Role::VeilActive),
+            "the open sidebar leaves the button checked",
+        );
+        let patch = harness
+            .tree()
+            .get(harness.node(SIDEBAR).expect("the sidebar"))
+            .expect("the sidebar")
+            .style_patch();
+        assert_eq!(patch.visible, Some(true), "the open sidebar is painted");
+        assert_eq!(
+            patch.pointer_events,
+            Some(true),
+            "the open sidebar takes the pointer"
+        );
+        let scrim = {
+            let node = harness.node(SIDEBAR_SCRIM).expect("the scrim");
+            harness.tree().get(node).expect("the scrim").style_patch()
+        };
+        assert_eq!(scrim.visible, Some(true), "the scrim covers the body");
+        assert_eq!(scrim.pointer_events, Some(true));
+
+        harness.click(TITLE_BAR_SIDEBAR);
+        harness.settle();
+        assert!(!harness.shell.borrow().sidebar().is_open());
+        let _ = harness
+            .app
+            .move_pointer(LogicalPoint::new(px(600.0), px(600.0)));
+        harness.settle();
+        assert_background(
+            &harness,
+            transparent(),
+            "closing returns the button to unchecked",
+        );
+        let patch = harness
+            .tree()
+            .get(harness.node(SIDEBAR).expect("the sidebar"))
+            .expect("the sidebar")
+            .style_patch();
+        assert_eq!(patch.visible, Some(false), "the closed sidebar is hidden");
+        assert_eq!(patch.pointer_events, Some(false));
+    }
+    #[test]
+    fn a_click_outside_the_sidebar_should_only_close_it() {
+        let mut harness = Harness::with_config(two_workspaces());
+        open_sidebar(&mut harness);
+        let button = harness
+            .bounds("PANE_WIDGET_BUTTON")
+            .expect("the pane widget button");
+        assert!(
+            button.origin.x > px(metrics::SIDEBAR_WIDTH.value()),
+            "the control sits right of the open sidebar: {button:?}"
+        );
+        let centre = LogicalPoint::new(
+            button.origin.x + button.size.width / 2.0,
+            button.origin.y + button.size.height / 2.0,
+        );
+        harness.click_at(centre);
+        harness.settle();
+        assert!(
+            !harness.shell.borrow().sidebar().is_open(),
+            "the press outside the sidebar closes it"
+        );
+        assert!(
+            !harness.shell.borrow().pages().stage().gallery_open(),
+            "the swallowed press never reaches the pane control"
+        );
+    }
+    #[test]
+    fn a_reduced_motion_shell_should_land_the_sidebar_at_once() {
+        let mut harness = Harness::with_config(two_workspaces());
+        harness.app.app_mut().set_reduce_motion(true);
+        harness.click(TITLE_BAR_SIDEBAR);
+        assert!(
+            !harness.app.app().animations_running(harness.window),
+            "reduce_motion registers no animation slot"
+        );
+        harness.tick();
+        let patch = harness
+            .tree()
+            .get(harness.node(SIDEBAR).expect("the sidebar"))
+            .expect("the sidebar")
+            .style_patch();
+        assert_eq!(patch.visible, Some(true));
+        harness.click(TITLE_BAR_SIDEBAR);
+        harness.tick();
+        let patch = harness
+            .tree()
+            .get(harness.node(SIDEBAR).expect("the sidebar"))
+            .expect("the sidebar")
+            .style_patch();
+        assert_eq!(patch.visible, Some(false));
+    }
+    #[test]
+    fn many_workspaces_should_scroll_the_active_row_into_view() {
+        let mut config = many_workspaces(40);
+        config.workspaces.active = Some(SmolStr::new_static("Workspace 40"));
+        let mut harness = Harness::with_config(config);
+        open_sidebar(&mut harness);
+        let list = harness.bounds(SIDEBAR_LIST).expect("the list viewport");
+        let offset = harness
+            .shell
+            .borrow()
+            .sidebar()
+            .scroll_offset(harness.app.app());
+        let step = metrics::WORKSPACE_ROW_HEIGHT.value() + metrics::WORKSPACE_ROW_GAP.value();
+        let top = step * 39.0;
+        let bottom = top + metrics::WORKSPACE_ROW_HEIGHT.value();
+        assert!(
+            offset.y.value() > 0.0,
+            "the overflowing list scrolled to the active row: {offset:?}"
+        );
+        assert!(
+            offset.y.value() <= top + 0.5,
+            "the active row's top stays inside the viewport: {offset:?}"
+        );
+        assert!(
+            offset.y.value() + list.size.height.value() >= bottom - 0.5,
+            "the active row's bottom stays inside the viewport: {offset:?}"
+        );
+    }
+    #[test]
+    fn a_language_write_should_relabel_the_sidebar() {
+        let mut harness = Harness::with_config(two_workspaces());
+        let title_before = harness.node(SIDEBAR_TITLE).expect("the title");
+        let row_before = harness.node(&row_id(0)).expect("the first row");
         harness
             .composition
             .hub
@@ -1157,66 +1344,84 @@ mod tests {
             .expect("the in-memory store stores the language");
         harness.tick();
         harness.settle();
-        let first_after = harness.node(FOOTER_FIRST).expect("the first button");
         assert_ne!(
-            first_before, first_after,
-            "the footer rebuilds its labels for the new language"
+            title_before,
+            harness.node(SIDEBAR_TITLE).expect("the title"),
+            "the sidebar rebuilds its labels for the new language"
         );
-        for selector in [FOOTER_FIRST, FOOTER_PREVIOUS, FOOTER_NEXT, FOOTER_LAST] {
-            assert!(harness.exists(selector), "the footer keeps {selector}");
-        }
-        open_tab_menu(&mut harness, 0);
+        assert_ne!(
+            row_before,
+            harness.node(&row_id(0)).expect("the first row"),
+            "the sidebar rebuilds the rows for the new language"
+        );
+        assert_eq!(
+            harness.texts_under(SIDEBAR_TITLE),
+            vec![SmolStr::new_static("工作区")]
+        );
+        open_row_menu(&mut harness, 0);
         let labels = menu_labels(&harness);
         assert!(labels.iter().any(|text| text.as_str() == "修改名称"));
         assert!(labels.iter().any(|text| text.as_str() == "删除"));
         harness.press_key(KeyCode::Escape, Modifiers::empty());
         harness.settle();
-        assert!(!harness.exists(FOOTER_MENU_PANEL));
+        assert!(!harness.exists(SIDEBAR_MENU_PANEL));
     }
     #[test]
-    fn the_tab_menu_should_open_upward_from_the_pointer() {
+    fn the_workspace_menu_should_open_at_the_pointer() {
         let mut harness = Harness::with_config(two_workspaces());
-        let tab = harness.bounds(&tab_id(0)).expect("the tab");
+        open_sidebar(&mut harness);
+        let row = harness.bounds(&row_id(0)).expect("the row");
         let point = LogicalPoint::new(
-            tab.origin.x + tab.size.width / 2.0,
-            tab.origin.y + tab.size.height / 2.0,
+            row.origin.x + row.size.width / 2.0,
+            row.origin.y + row.size.height / 2.0,
         );
-        harness.right_click(&tab_id(0));
-        assert!(harness.exists(FOOTER_MENU_PANEL));
-        let panel = harness.bounds(FOOTER_MENU_PANEL).expect("the menu panel");
+        harness.right_click(&row_id(0));
+        assert!(harness.exists(SIDEBAR_MENU_PANEL));
+        let panel = harness.bounds(SIDEBAR_MENU_PANEL).expect("the menu panel");
         assert!(
             (panel.origin.x - point.x).abs() <= px(1.0),
             "the menu's left edge sits on the pointer: {panel:?} vs {point:?}"
         );
         assert!(
-            (panel.origin.y + panel.size.height - point.y).abs() <= px(1.0),
-            "the menu's bottom edge sits on the pointer: {panel:?} vs {point:?}"
+            (panel.origin.y - point.y).abs() <= px(1.0),
+            "the menu's top edge sits on the pointer: {panel:?} vs {point:?}"
         );
     }
     #[test]
-    fn the_tab_menu_should_close_on_an_outside_press() {
+    fn the_workspace_menu_should_close_on_an_outside_press() {
         let mut harness = Harness::with_config(two_workspaces());
-        open_tab_menu(&mut harness, 0);
-        harness.click_at(LogicalPoint::new(px(10.0), px(10.0)));
+        open_row_menu(&mut harness, 0);
+        let functions = harness
+            .bounds(SIDEBAR_FUNCTIONS)
+            .expect("the functions area");
+        harness.click_at(LogicalPoint::new(
+            functions.origin.x + functions.size.width / 2.0,
+            functions.origin.y + functions.size.height / 2.0,
+        ));
         harness.settle();
         assert!(
-            !harness.exists(FOOTER_MENU_PANEL),
+            !harness.exists(SIDEBAR_MENU_PANEL),
             "a press outside the menu closes it"
+        );
+        assert!(
+            harness.shell.borrow().sidebar().is_open(),
+            "the press stays inside the sidebar"
         );
     }
     #[test]
     fn tab_and_enter_should_select_the_focused_workspace() {
         let mut harness = Harness::with_config(two_workspaces());
-        let target = tab_id(1);
+        open_sidebar(&mut harness);
+        let target = row_id(1);
         let mut reached = false;
-        for _ in 0..40 {
+        for _ in 0..60 {
             harness.press_key(KeyCode::Tab, Modifiers::empty());
             if harness.focused_id() == Some(target.clone()) {
                 reached = true;
                 break;
             }
         }
-        assert!(reached, "tab walks into the workspace tabs");
+        assert!(reached, "tab walks into the workspace rows");
         harness.press_key(KeyCode::Enter, Modifiers::empty());
         assert_eq!(
             harness.shell.borrow().workspaces().active_name().as_str(),
@@ -1698,9 +1903,73 @@ mod tests {
             assert_eq!(left, margin, "dpr {factor}: left gutter");
             assert_eq!(right, margin, "dpr {factor}: right gutter");
             assert_eq!(top, margin, "dpr {factor}: top gutter");
-            assert_eq!(bottom, margin, "dpr {factor}: bottom gutter");
+            let footer_strip = device_px(2.0 + metrics::FOOTER_HEIGHT.value() + 2.0, factor);
+            assert!(
+                (bottom as f32 - footer_strip as f32).abs() <= 1.0,
+                "dpr {factor}: the transparent footer and its gutters: {bottom} vs {footer_strip}"
+            );
             assert_eq!(gap, margin, "dpr {factor}: bar-body gap");
             assert_eq!(border_width, border, "dpr {factor}: border width");
+        }
+    }
+
+    #[test]
+    fn the_sidebar_should_follow_the_body_through_a_resize() {
+        for factor in [1.0f32, 1.25] {
+            let dpr = DevicePixelRatio::new(factor).expect("valid dpr");
+            let mut harness = Harness::with_config_scale(two_workspaces(), dpr);
+            harness
+                .app
+                .app_mut()
+                .window_mut(harness.window)
+                .expect("the window is alive")
+                .set_size(LogicalSize::new(px(1000.0), px(700.0)));
+            harness.tick();
+            let body = harness.bounds(BODY_PANEL).expect("the body is drawn");
+            let sidebar = harness.bounds(SIDEBAR).expect("the sidebar is laid out");
+            let tolerance = px(0.01);
+            assert!(
+                (sidebar.origin.y - body.origin.y).abs() <= tolerance
+                    && (sidebar.size.height - body.size.height).abs() <= tolerance,
+                "dpr {factor}: the resized sidebar is {sidebar:?} against {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sidebar_should_track_the_body_at_every_scale() {
+        for factor in [1.0f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let dpr = DevicePixelRatio::new(factor).expect("valid dpr");
+            let harness = Harness::with_config_scale(config(), dpr);
+            let body = harness.bounds(BODY_PANEL).expect("the body is drawn");
+            let sidebar = harness.bounds(SIDEBAR).expect("the sidebar is laid out");
+            let scrim = harness
+                .bounds(SIDEBAR_SCRIM)
+                .expect("the scrim is laid out");
+            let tolerance = px(0.01);
+            assert!(
+                (sidebar.origin.x - body.origin.x).abs() <= tolerance,
+                "dpr {factor}: the sidebar's left edge is {sidebar:?} against {body:?}"
+            );
+            assert!(
+                (sidebar.origin.y - body.origin.y).abs() <= tolerance,
+                "dpr {factor}: the sidebar's top edge is {sidebar:?} against {body:?}"
+            );
+            assert!(
+                (sidebar.size.height - body.size.height).abs() <= tolerance,
+                "dpr {factor}: the sidebar's height is {sidebar:?} against {body:?}"
+            );
+            assert_eq!(sidebar.size.width, metrics::SIDEBAR_WIDTH);
+            assert!(
+                (scrim.origin.x - body.origin.x).abs() <= tolerance
+                    && (scrim.origin.y - body.origin.y).abs() <= tolerance,
+                "dpr {factor}: the scrim covers the body: {scrim:?} against {body:?}"
+            );
+            assert!(
+                (scrim.size.width - body.size.width).abs() <= tolerance
+                    && (scrim.size.height - body.size.height).abs() <= tolerance,
+                "dpr {factor}: the scrim's size is {scrim:?} against {body:?}"
+            );
         }
     }
 }

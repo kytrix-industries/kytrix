@@ -1,8 +1,8 @@
 pub(crate) mod dialogs;
-pub(crate) mod footer;
 mod intent;
 pub(crate) mod metrics;
 pub(crate) mod pages;
+pub(crate) mod sidebar;
 pub(crate) mod title_bar;
 mod ui;
 mod workspace;

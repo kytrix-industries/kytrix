@@ -12,6 +12,7 @@ use ui_core::{
 };
 use ui_kit::{
     kit::{
+        button::Button,
         chrome::{ChromeAccent, ChromeButton},
         icon::IconKind,
     },
@@ -29,6 +30,7 @@ use crate::composition::Composition;
 pub(crate) const TITLE_BAR: &str = "TITLE_BAR";
 pub(crate) const TITLE_BAR_CENTER: &str = "TITLE_BAR_CENTER";
 pub(crate) const TITLE_BAR_SETTINGS: &str = "TITLE_BAR_SETTINGS";
+pub(crate) const TITLE_BAR_SIDEBAR: &str = "TITLE_BAR_SIDEBAR";
 
 pub(crate) const WINDOW_MINIMIZE: &str = "WINDOW_MINIMIZE";
 pub(crate) const WINDOW_MAXIMIZE: &str = "WINDOW_MAXIMIZE";
@@ -54,6 +56,9 @@ pub(crate) struct TitleBar {
     theme: ThemeHandle,
     translate: Translate,
     language: LanguageCode,
+    sidebar: Option<Button>,
+    sidebar_node: Option<NodeId>,
+    sidebar_open: bool,
     settings: Option<ChromeButton>,
     settings_node: Option<NodeId>,
     system_buttons: Vec<(SystemButton, ChromeButton, NodeId)>,
@@ -154,6 +159,9 @@ impl TitleBar {
             theme: composition.theme.clone(),
             translate: composition.translate.clone(),
             language: composition.translate.language(),
+            sidebar: None,
+            sidebar_node: None,
+            sidebar_open: false,
             settings: None,
             settings_node: None,
             system_buttons: Vec::new(),
@@ -168,6 +176,7 @@ impl TitleBar {
         bar.build_market_menu(app, composition)?;
         bar.build_updater(app, composition)?;
         bar.build_profile(app, composition)?;
+        bar.build_sidebar(app)?;
         bar.build_settings(app)?;
         if metrics::draws_system_buttons() {
             for which in [
@@ -268,6 +277,40 @@ impl TitleBar {
         self.build_settings_button(app, wrapper)
     }
 
+    fn build_sidebar(&mut self, app: &mut App) -> Result<(), EngineError> {
+        let wrapper = ui::named(
+            app,
+            self.window,
+            self.left,
+            TITLE_BAR_SIDEBAR,
+            StyleBuilder::new().flex_none().build(),
+        )?;
+        self.sidebar_node = Some(wrapper);
+        self.build_sidebar_button(app, wrapper)
+    }
+
+    fn build_sidebar_button(&mut self, app: &mut App, wrapper: NodeId) -> Result<(), EngineError> {
+        let label = t_smol!(self.translate, "window.sidebar");
+        let intents = self.intents.clone();
+        let button = Button::new(
+            app,
+            self.theme.clone(),
+            SmolStr::new_static("kytrix.titlebar.sidebar"),
+        )
+        .ghost()
+        .size(metrics::TITLE_BAR_CONTROL, metrics::TITLE_BAR_CONTROL)
+        .icon(IconKind::Sidebar)
+        .icon_size(metrics::TITLE_BAR_ICON)
+        .selected(self.sidebar_open)
+        .tooltip_text(label.clone())
+        .a11y_label(label)
+        .on_click(move |ctx| ui::report(ctx, &intents, Intent::ToggleSidebar));
+        button.build(app, self.window, wrapper)?;
+        self.sidebar = Some(button);
+
+        Ok(())
+    }
+
     fn build_settings_button(&mut self, app: &mut App, wrapper: NodeId) -> Result<(), EngineError> {
         let label = t_smol!(self.translate, "window.settings");
         let intents = self.intents.clone();
@@ -361,6 +404,11 @@ impl TitleBar {
         {
             log::error!("the account control could not be synchronized: {error}");
         }
+        if let Some(sidebar) = &self.sidebar
+            && let Err(error) = sidebar.sync(app)
+        {
+            log::error!("the sidebar button could not be synchronized: {error}");
+        }
         if let Some(settings) = &self.settings
             && let Err(error) = settings.sync(app)
         {
@@ -385,7 +433,26 @@ impl TitleBar {
         Ok(())
     }
 
+    pub(crate) fn set_sidebar_open(&mut self, app: &mut App, open: bool) {
+        if self.sidebar_open == open {
+            return;
+        }
+        self.sidebar_open = open;
+        if let Some(sidebar) = &self.sidebar {
+            sidebar.set_selected(app, open);
+        }
+    }
+
     fn rebuild_chrome(&mut self, app: &mut App) -> Result<(), EngineError> {
+        if let Some(sidebar) = self.sidebar.take() {
+            if let Some(node) = sidebar.node() {
+                let _ = app.remove_node(self.window, node);
+            }
+            sidebar.release(app);
+        }
+        if let Some(wrapper) = self.sidebar_node {
+            self.build_sidebar_button(app, wrapper)?;
+        }
         if let Some(settings) = self.settings.take() {
             if let Some(node) = settings.node() {
                 let _ = app.remove_node(self.window, node);
@@ -536,6 +603,12 @@ impl TitleBar {
         }
         if let Some(mut market) = self.market.take() {
             market.release(app);
+        }
+        if let Some(sidebar) = self.sidebar.take() {
+            sidebar.release(app);
+        }
+        if let Some(node) = self.sidebar_node.take() {
+            let _ = app.remove_node(self.window, node);
         }
         if let Some(settings) = self.settings.take() {
             settings.release(app);

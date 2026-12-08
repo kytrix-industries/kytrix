@@ -40,10 +40,6 @@ impl Workspaces {
         self.active
     }
 
-    pub(crate) fn count(&self) -> usize {
-        self.entries.len()
-    }
-
     pub(crate) fn active_layout(&self) -> &WorkspaceLayout {
         &self.entries[self.active].layout
     }

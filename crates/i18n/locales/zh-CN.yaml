@@ -1158,6 +1158,7 @@ window:
     split_keep_right: 拆分并保留右侧
     split_keep_top: 拆分并保留上方
   settings: 设置
+  sidebar: 侧边栏
   system:
     close: 关闭
     maximize: 最大化
@@ -1187,17 +1188,14 @@ window:
     delete: 删除
     delete_message: <p align="center">确定删除工作区「%{name}」吗？其中的面板布局也会一并删除。</p>
     delete_title: 删除工作区
-    first: 第一个
-    last: 最后一个
     menu: 工作区菜单
     name_exists: <p align="center">该名称已被其它工作区使用</p>
     name_placeholder: 工作区名称
     name_required: <p align="center">请输入工作区名称</p>
-    next: 后一个
-    previous: 前一个
     rename: 修改名称
     rename_message: <p align="center">输入「%{name}」的新名称。</p>
     rename_title: 重命名工作区
+    title: 工作区
 settings_ui:
   about:
     title: 关于
