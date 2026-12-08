@@ -66,6 +66,7 @@ pub(crate) fn set_style(
         != matches!(style.inner().display, taffy::style::Display::None);
     let hidden = matches!(style.inner().display, taffy::style::Display::None);
     *target.style_mut() = style;
+    tree.refresh_layout_style(node);
     tree.invalidate_layout(node);
     if clip_changed || (hidden_changed && !hidden) {
         tree.invalidate_context(node, LogicalPoint::ZERO);
@@ -132,6 +133,7 @@ pub(crate) fn set_max_size(
         target.style_mut().max_width(width).max_height(height);
         previous
     };
+    tree.refresh_layout_style(node);
     tree.invalidate_layout(node);
     if let Some(target) = tree.arena.get_mut(node) {
         target.set_damage(target.damage().union(previous));
@@ -159,6 +161,7 @@ pub(crate) fn set_virtual_row(
         )
         .width(taffy::style::Dimension::auto())
         .height(taffy::style::Dimension::length(height.value()));
+    tree.refresh_layout_style(node);
     tree.invalidate_layout(node)
 }
 
@@ -172,6 +175,7 @@ pub(crate) fn set_absolute_size(tree: &mut NodeTree, node: NodeId, size: Logical
         return false;
     }
     target.style_mut().width(width).height(height);
+    tree.refresh_layout_style(node);
     tree.invalidate_layout(node)
 }
 
@@ -188,19 +192,24 @@ pub(crate) fn set_absolute_inset(tree: &mut NodeTree, node: NodeId, origin: Logi
             taffy::style::LengthPercentageAuto::auto(),
             taffy::style::LengthPercentageAuto::length(origin.x.value()),
         );
+    tree.refresh_layout_style(node);
     tree.invalidate_layout(node)
 }
 
 pub(crate) fn taffy_style(tree: &NodeTree, slot: NodeSlot) -> &taffy::Style<SmolStr> {
     match tree.arena.get_at(slot.index()) {
-        Some(target) => target.style().inner(),
+        Some(target) => tree
+            .layout_styles
+            .get(slot.index() as usize)
+            .and_then(|style| style.as_deref())
+            .unwrap_or_else(|| target.style().inner()),
         None => {
             debug_assert!(false, "taffy queried a stale node's style");
-            tree.arena
-                .get(tree.root)
-                .expect("根节点恒存活")
-                .style()
-                .inner()
+            let root = tree.arena.get(tree.root).expect("根节点恒存活");
+            tree.layout_styles
+                .get(tree.root.index() as usize)
+                .and_then(|style| style.as_deref())
+                .unwrap_or_else(|| root.style().inner())
         }
     }
 }
@@ -288,12 +297,14 @@ pub(crate) fn layout_override_of(tree: &NodeTree, slot: NodeSlot) -> Option<Layo
     tree.arena
         .get_at(slot.index())
         .and_then(|target| target.layout_override())
+        .map(|value| crate::layout::quantize::layout_override(value, tree.layout_scale))
 }
 
 fn layout_override_of_node(tree: &NodeTree, node: NodeId) -> Option<LayoutOverride> {
     tree.arena
         .get(node)
         .and_then(|target| target.layout_override())
+        .map(|value| crate::layout::quantize::layout_override(value, tree.layout_scale))
 }
 
 pub(crate) fn is_out_of_flow_node(tree: &NodeTree, node: NodeId) -> bool {
@@ -357,9 +368,9 @@ pub(crate) fn place_subtree(
     let local = if hidden {
         LogicalRect::default()
     } else {
-        target
-            .layout_override()
-            .map_or(target.local, |over| over.rect)
+        target.layout_override().map_or(target.local, |over| {
+            crate::layout::quantize::layout_override(over, tree.layout_scale).rect
+        })
     };
     let abs = LogicalRect::from_origin_size(reference + local.origin, local.size);
     let old = target.layout;

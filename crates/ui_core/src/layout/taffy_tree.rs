@@ -276,10 +276,18 @@ mod tests {
 
     use crate::{
         layout::{LayoutOverride, LayoutReport},
-        math::{LogicalRect, LogicalSize, px},
+        math::{DevicePixelRatio, LogicalPx, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId, tree::NodeTree},
         paint::{canvas::Canvas, style::Style, style_builder::StyleBuilder},
     };
+
+    fn assert_px(actual: LogicalPx, expected: f32) {
+        assert!(
+            (actual.value() - expected).abs() < 1.0e-4,
+            "expected {expected}, got {}",
+            actual.value()
+        );
+    }
 
     fn style_with(width: Dimension, height: Dimension) -> Style {
         let mut style = Style::default();
@@ -308,6 +316,170 @@ mod tests {
 
     fn bounds(tree: &NodeTree, node: NodeId) -> LogicalRect {
         tree.get(node).expect("存在").layout().bounds
+    }
+
+    #[test]
+    fn device_grid_layout_keeps_symmetric_padding_and_gap() {
+        for (factor, pad, bar_height, gap) in [
+            (1.0f32, 2.0f32, 30.0f32, 2.0f32),
+            (1.25, 2.4, 30.4, 2.4),
+            (1.5, 2.0, 30.0, 2.0),
+            (1.75, 4.0 / 1.75, 53.0 / 1.75, 4.0 / 1.75),
+            (2.0, 2.0, 30.0, 2.0),
+        ] {
+            let mut tree = NodeTree::new();
+            let _ = tree.set_layout_scale(DevicePixelRatio::new(factor).expect("scale"));
+            let root = tree.root();
+            let frame = add(
+                &mut tree,
+                root,
+                StyleBuilder::new()
+                    .size(px(1280.0), px(960.0))
+                    .padding(px(2.0))
+                    .gap(px(2.0))
+                    .flex_col()
+                    .build(),
+            );
+            let bar = add(
+                &mut tree,
+                frame,
+                StyleBuilder::new().height(px(30.0)).flex_none().build(),
+            );
+            let body = add(&mut tree, frame, StyleBuilder::new().flex_1().build());
+            let _ = layout(&mut tree, 1280.0, 960.0);
+
+            let frame_bounds = bounds(&tree, frame);
+            let bar_bounds = bounds(&tree, bar);
+            let body_bounds = bounds(&tree, body);
+            assert_px(bar_bounds.origin.x, pad);
+            assert_px(bar_bounds.size.width, 1280.0 - 2.0 * pad);
+            assert_px(bar_bounds.origin.y, pad);
+            assert_px(bar_bounds.size.height, bar_height);
+            assert_px(body_bounds.origin.x, pad);
+            assert_px(body_bounds.size.width, 1280.0 - 2.0 * pad);
+            assert_px(body_bounds.origin.y, pad + bar_height + gap);
+            assert_px(
+                frame_bounds.origin.x + frame_bounds.size.width
+                    - (body_bounds.origin.x + body_bounds.size.width),
+                pad,
+            );
+            assert_px(
+                frame_bounds.origin.y + frame_bounds.size.height
+                    - (body_bounds.origin.y + body_bounds.size.height),
+                pad,
+            );
+        }
+    }
+
+    #[test]
+    fn fractional_lengths_round_at_one_x() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let node = add(
+            &mut tree,
+            root,
+            StyleBuilder::new()
+                .size(px(100.5), px(50.5))
+                .padding(px(2.5))
+                .build(),
+        );
+        let _ = layout(&mut tree, 200.0, 200.0);
+        let node_bounds = bounds(&tree, node);
+        assert_px(node_bounds.size.width, 101.0);
+        assert_px(node_bounds.size.height, 51.0);
+        assert!(node_bounds.size.width.value() > 100.0);
+    }
+
+    #[test]
+    fn percentages_stay_fractional_after_quantization() {
+        let mut tree = NodeTree::new();
+        assert!(tree.set_layout_scale(DevicePixelRatio::new(1.25).expect("scale")));
+        let root = tree.root();
+        let parent = add(
+            &mut tree,
+            root,
+            StyleBuilder::new().size(px(200.0), px(200.0)).build(),
+        );
+        let child = add(&mut tree, parent, {
+            let mut style = Style::default();
+            style.size_percent(0.5, 0.5);
+            style
+        });
+        let _ = layout(&mut tree, 200.0, 200.0);
+        let child_bounds = bounds(&tree, child);
+        assert_px(child_bounds.size.width, 100.0);
+        assert_px(child_bounds.size.height, 100.0);
+    }
+
+    #[test]
+    fn dpi_change_invalidates_layout_cache_and_rebuilds_bounds() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let child = add(&mut tree, root, fixed(10.0, 10.0));
+        let _ = layout(&mut tree, 100.0, 100.0);
+        assert_px(bounds(&tree, child).size.width, 10.0);
+        let next = DevicePixelRatio::new(1.25).expect("scale");
+        assert!(tree.set_layout_scale(next));
+        assert!(tree.has_layout_work());
+        let report = layout(&mut tree, 100.0, 100.0);
+        assert!(report.laid_out >= 1, "{report:?}");
+        assert_px(bounds(&tree, child).size.width, 10.4);
+        assert!(!tree.set_layout_scale(next));
+    }
+
+    #[test]
+    fn layout_scale_does_not_rewrite_the_app_style() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let node = add(&mut tree, root, fixed(10.5, 3.25));
+        assert!(tree.set_layout_scale(DevicePixelRatio::new(1.25).expect("scale")));
+        let _ = layout(&mut tree, 100.0, 100.0);
+        assert_eq!(
+            tree.get(node).expect("node").style().inner().size.width,
+            taffy::style::Dimension::length(10.5),
+            "应用可见 Style 不得被量化改写"
+        );
+        assert_px(bounds(&tree, node).size.width, 10.4);
+    }
+
+    #[test]
+    fn layout_scale_refreshes_live_slots_behind_a_hole() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let low = add(&mut tree, root, fixed(10.5, 7.5));
+        let high = add(&mut tree, root, fixed(10.5, 7.5));
+        let _ = layout(&mut tree, 100.0, 100.0);
+        assert_eq!(
+            bounds(&tree, high).size,
+            LogicalSize::new(px(11.0), px(8.0))
+        );
+
+        let _ = tree.remove(low).expect("删除低索引节点");
+        assert!(tree.set_layout_scale(DevicePixelRatio::new(1.25).expect("scale")));
+        let _ = layout(&mut tree, 100.0, 100.0);
+        assert_px(bounds(&tree, high).size.width, 10.4);
+        assert_px(bounds(&tree, high).size.height, 7.2);
+    }
+
+    #[test]
+    fn layout_scale_leaves_text_metrics_unquantized() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let node = NodeBuilder::text(
+            "x",
+            crate::text::TextStylePatch::new(px(13.5)).with_line_height(1.75),
+        )
+        .build(&mut tree, root)
+        .expect("text");
+        assert!(tree.set_layout_scale(DevicePixelRatio::new(1.25).expect("scale")));
+        let text = tree
+            .get(node)
+            .expect("text node")
+            .kind()
+            .text()
+            .expect("text content");
+        assert_eq!(text.style.size, Some(px(13.5)));
+        assert_eq!(text.style.line_height, Some(1.75));
     }
 
     #[test]
@@ -429,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn fractional_sizes_are_not_rounded() {
+    fn explicit_fractional_sizes_quantize_at_one_x() {
         let mut tree = NodeTree::new();
         let root = tree.root();
         let a = add(&mut tree, root, fixed(10.5, 3.25));
@@ -438,7 +610,7 @@ mod tests {
 
         assert_eq!(
             bounds(&tree, a),
-            LogicalRect::new(px(0.0), px(0.0), px(10.5), px(3.25))
+            LogicalRect::new(px(0.0), px(0.0), px(11.0), px(3.0))
         );
     }
 

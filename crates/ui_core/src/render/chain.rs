@@ -288,6 +288,14 @@ impl Palettes {
         [x, y]
     }
 
+    pub(crate) fn slot_translate_exact(&self, slot: u32) -> Option<[f32; 2]> {
+        if slot == 0 {
+            Some([0.0, 0.0])
+        } else {
+            self.transforms.get(slot as usize - 1).copied()
+        }
+    }
+
     pub(crate) fn slot_scale(&self, slot: u32) -> Vec2 {
         let [_, _, x, y] = self.slot_transform(slot);
         Vec2::new(x, y)
@@ -788,6 +796,7 @@ pub(crate) struct ChainStore {
     epoch: u32,
     transform_epoch: u32,
     dirty: bool,
+    palette_scale: f32,
 }
 
 impl Default for ChainStore {
@@ -815,6 +824,7 @@ impl ChainStore {
             epoch: 0,
             transform_epoch: 0,
             dirty: true,
+            palette_scale: 0.0,
         }
     }
 
@@ -1500,10 +1510,11 @@ impl ChainStore {
     }
 
     pub(crate) fn rebuild_palettes(&mut self, scale: DevicePixelRatio) -> bool {
-        if !self.dirty && self.alpha_dirty.is_empty() {
+        let factor = scale.factor();
+        if !self.dirty && self.alpha_dirty.is_empty() && self.palette_scale == factor {
             return false;
         }
-        if !self.dirty {
+        if !self.dirty && self.palette_scale == factor {
             let slots = self.effects.slots.len();
             let mut effects: Vec<EffectAlpha> = Vec::with_capacity(slots);
             let mut alpha: Vec<f32> = Vec::with_capacity(slots);
@@ -1582,6 +1593,7 @@ impl ChainStore {
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.palettes.epoch = self.epoch;
         self.palettes.transform_epoch = self.transform_epoch;
+        self.palette_scale = factor;
         self.dirty = false;
         self.pending = Some(PaletteUpdate {
             values: Arc::new(self.palettes.clone()),
@@ -2895,6 +2907,27 @@ mod motion_binding_tests {
         assert!(
             store.motion_binding(effect.index(), 0.5).is_none(),
             "没有 palette_subtree 标记的组没有调色板通道"
+        );
+    }
+
+    #[test]
+    fn palette_rebuilds_when_scale_changes_without_dirty() {
+        use crate::math::{DevicePixelRatio, LogicalPoint, px};
+
+        let mut store = ChainStore::new();
+        let translate = store.alloc_translate(LogicalPoint::new(px(3.0), px(2.0)));
+        let slot = translate.index() + 1;
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        assert_eq!(store.palettes().slot_translate(slot), [3.0, 2.0]);
+        assert_eq!(
+            store.palettes().slot_translate_exact(slot),
+            Some([3.0, 2.0])
+        );
+        assert!(store.rebuild_palettes(DevicePixelRatio::new(1.25).expect("scale")));
+        assert_eq!(store.palettes().slot_translate(slot), [4.0, 3.0]);
+        assert_eq!(
+            store.palettes().slot_translate_exact(slot),
+            Some([3.75, 2.5])
         );
     }
 

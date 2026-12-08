@@ -880,6 +880,8 @@ pub struct NodeTree {
     window: Option<crate::window::WindowId>,
     hit_test_skips: std::cell::Cell<u64>,
     layout_cache: Vec<taffy::Cache>,
+    layout_styles: Vec<Option<Box<taffy::Style<SmolStr>>>>,
+    layout_scale: crate::math::DevicePixelRatio,
     text_slots: Vec<Option<TextSlot>>,
     editable_slots: Vec<Option<Box<EditableText>>>,
     debug_ids: Vec<Option<SmolStr>>,
@@ -1445,6 +1447,38 @@ impl NodeTree {
         available: taffy::Size<Option<f32>>,
     ) -> Result<LayoutReport, EngineError> {
         layout::compute_layout(self, available)
+    }
+    pub(crate) fn set_layout_scale(&mut self, scale: crate::math::DevicePixelRatio) -> bool {
+        if self.layout_scale == scale {
+            return false;
+        }
+        self.layout_scale = scale;
+        for index in 0..self.arena.slots_len() as u32 {
+            if self.arena.get_at(index).is_some() {
+                self.refresh_layout_style_at(index);
+            }
+        }
+        for cache in &mut self.layout_cache {
+            cache.clear();
+        }
+        self.invalidate_layout(self.root);
+        true
+    }
+    pub(crate) fn refresh_layout_style(&mut self, node: NodeId) {
+        self.refresh_layout_style_at(node.index());
+    }
+    fn refresh_layout_style_at(&mut self, index: u32) {
+        let Some(target) = self.arena.get_at(index) else {
+            return;
+        };
+        let source = target.style().inner();
+        let aligned = crate::layout::quantize::layout_style(source, self.layout_scale);
+        let entry = (aligned != *source).then(|| Box::new(aligned));
+        let slot = index as usize;
+        if self.layout_styles.len() <= slot {
+            self.layout_styles.resize_with(slot + 1, || None);
+        }
+        self.layout_styles[slot] = entry;
     }
     pub(crate) fn invalidate_layout(&mut self, node: NodeId) -> bool {
         layout::invalidate_layout(self, node)

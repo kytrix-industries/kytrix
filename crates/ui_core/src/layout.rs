@@ -1,5 +1,6 @@
 pub mod hit_test;
 pub(crate) mod measure;
+pub(crate) mod quantize;
 pub(crate) mod taffy_tree;
 
 use crate::math::{LogicalRect, LogicalSize};

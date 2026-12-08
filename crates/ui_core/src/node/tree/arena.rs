@@ -62,6 +62,8 @@ pub(crate) fn new() -> NodeTree {
         window: None,
         hit_test_skips: std::cell::Cell::new(0),
         layout_cache: vec![taffy::Cache::default()],
+        layout_styles: vec![None],
+        layout_scale: crate::math::DevicePixelRatio::ONE,
         text_slots: vec![None],
         editable_slots: vec![None],
         debug_ids: vec![None],
@@ -221,6 +223,11 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
             Box::new(slot)
         });
     let style = style.map_or(StyleRef::Default, StyleRef::new);
+    let layout_style = {
+        let source = style.get().inner();
+        let aligned = crate::layout::quantize::layout_style(source, tree.layout_scale);
+        (aligned != *source).then(|| Box::new(aligned))
+    };
     let aux = (bind_style.is_some()
         || measure.is_some()
         || hit_shape.is_some()
@@ -279,6 +286,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
     let index = id.index() as usize;
     grow_slot_tables(tree, index);
     reset_slot_tables(tree, index);
+    tree.layout_styles[index] = layout_style;
     tree.editable_slots[index] = editable.map(|spec| Box::new(EditableText::new(spec)));
     if kind_tag.is_text() {
         tree.mark_text_dirty(id);
@@ -333,6 +341,9 @@ fn grow_slot_tables(tree: &mut NodeTree, index: usize) {
     }
     if tree.chunk_origins.len() < len {
         tree.chunk_origins.resize_with(len, || None);
+    }
+    if tree.layout_styles.len() < len {
+        tree.layout_styles.resize_with(len, || None);
     }
     if tree.paint_traits.len() < len {
         tree.paint_traits
@@ -394,6 +405,9 @@ fn reset_slot_tables(tree: &mut NodeTree, index: usize) {
         *slot = (1.0, LogicalPoint::ZERO);
     }
     if let Some(slot) = tree.chunk_origins.get_mut(index) {
+        *slot = None;
+    }
+    if let Some(slot) = tree.layout_styles.get_mut(index) {
         *slot = None;
     }
     if let Some(slot) = tree.popup_pointer_transparent.get_mut(index) {

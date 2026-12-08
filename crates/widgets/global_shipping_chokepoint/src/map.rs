@@ -1337,6 +1337,15 @@ mod tests {
         )
     }
 
+    fn quantized(rect: LogicalRect) -> LogicalRect {
+        LogicalRect::new(
+            px(rect.origin.x.value().round()),
+            px(rect.origin.y.value().round()),
+            px(rect.size.width.value().round()),
+            px(rect.size.height.value().round()),
+        )
+    }
+
     fn labelled_harness() -> CanvasHarness {
         let mut app = WidgetTestApp::with_translate(product_translate());
         let page = page(&mut app);
@@ -1583,7 +1592,7 @@ mod tests {
             );
             assert_eq!(
                 container.layout().bounds,
-                rect,
+                quantized(rect),
                 "segment {index} covers exactly the value box"
             );
             assert_eq!(

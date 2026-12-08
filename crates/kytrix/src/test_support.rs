@@ -10,7 +10,7 @@ use i18n::{language::codes::LanguageCode, translate::Translate};
 use smol_str::SmolStr;
 use ui_core::{
     event::{InputEvent, KeyCode, Modifiers, PointerButton},
-    math::{LogicalPoint, LogicalRect, LogicalSize, px},
+    math::{DevicePixelRatio, LogicalPoint, LogicalRect, LogicalSize, px},
     node::id::NodeId,
     test_support::app::TestApp,
     window::{WindowId, WindowOptions},
@@ -39,11 +39,15 @@ impl Harness {
         Self::with_config(config())
     }
     pub(crate) fn with_config(config: Config) -> Self {
+        Self::with_config_scale(config, DevicePixelRatio::ONE)
+    }
+    pub(crate) fn with_config_scale(config: Config, dpr: DevicePixelRatio) -> Self {
         let mut app = TestApp::with_options(WindowOptions {
             title: SmolStr::new_static("Kytrix test"),
             size: LogicalSize::new(px(1280.0), px(960.0)),
             ..WindowOptions::default()
         });
+        app.set_dpr(dpr);
         let window = app.window_id();
         let runtime = app.app().runtime_handle().clone();
         let composition = Composition::with_store_for_test(
@@ -1622,5 +1626,81 @@ mod tests {
             "a cancelled page chooses nothing"
         );
         assert_eq!(harness.count("WIDGET_SURFACE"), 1);
+    }
+
+    fn pixel_at(image: &ui_core::test_support::snapshot::SnapshotImage, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y * image.width + x) * 4) as usize;
+        [
+            image.rgba8[offset],
+            image.rgba8[offset + 1],
+            image.rgba8[offset + 2],
+            image.rgba8[offset + 3],
+        ]
+    }
+
+    fn device_px(value: f32, dpr: f32) -> u32 {
+        (value * dpr).round() as u32
+    }
+
+    #[test]
+    fn the_shell_frame_should_align_to_the_device_grid() {
+        let _guard = ui_core::test_support::snapshot::gpu_guard();
+        for factor in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let dpr = DevicePixelRatio::new(factor).expect("valid dpr");
+            let harness = Harness::with_config_scale(config(), dpr);
+            let image = harness.app.read_pixels().expect("readback");
+            let background = pixel_at(&image, 0, 0);
+            let bar = harness.bounds("TITLE_BAR").expect("title bar");
+            let body = harness.bounds(BODY_PANEL).expect("body");
+            let margin = device_px(2.0, factor);
+            let border = device_px(1.0, factor);
+            let bar_top = device_px(bar.origin.y.value(), factor);
+            let bar_height = device_px(bar.size.height.value(), factor);
+            let bar_middle = bar_top + bar_height / 2;
+
+            let mut left = 0u32;
+            while left < image.width && pixel_at(&image, left, bar_middle) == background {
+                left += 1;
+            }
+            let mut right = 0u32;
+            while right < image.width
+                && pixel_at(&image, image.width - 1 - right, bar_middle) == background
+            {
+                right += 1;
+            }
+            let mut top = 0u32;
+            while top < image.height && pixel_at(&image, image.width / 2, top) == background {
+                top += 1;
+            }
+            let mut bottom = 0u32;
+            while bottom < image.height
+                && pixel_at(&image, image.width / 2, image.height - 1 - bottom) == background
+            {
+                bottom += 1;
+            }
+            let mut border_width = 0u32;
+            let edge = pixel_at(&image, left, bar_middle);
+            while left + border_width < image.width
+                && pixel_at(&image, left + border_width, bar_middle) == edge
+                && border_width < border + 2
+            {
+                border_width += 1;
+            }
+            let bar_bottom = bar_top + bar_height;
+            let body_top = device_px(body.origin.y.value(), factor);
+            let mut gap = 0u32;
+            for y in bar_bottom..body_top {
+                if pixel_at(&image, image.width / 2, y) == background {
+                    gap += 1;
+                }
+            }
+
+            assert_eq!(left, margin, "dpr {factor}: left gutter");
+            assert_eq!(right, margin, "dpr {factor}: right gutter");
+            assert_eq!(top, margin, "dpr {factor}: top gutter");
+            assert_eq!(bottom, margin, "dpr {factor}: bottom gutter");
+            assert_eq!(gap, margin, "dpr {factor}: bar-body gap");
+            assert_eq!(border_width, border, "dpr {factor}: border width");
+        }
     }
 }

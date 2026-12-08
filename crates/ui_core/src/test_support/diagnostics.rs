@@ -707,8 +707,8 @@ mod tests {
         assert_eq!(rect_clip.parent, None, "矩形项是链根");
         assert_eq!(
             rect_clip.rect,
-            [8.0, 4.0, 41.0, 21.0],
-            "矩形项必须吸附到整数物理像素（floor(8.25)=8 / ceil(48.75)=49）"
+            [8.0, 5.0, 41.0, 20.0],
+            "矩形项必须等于量化后的布局矩形（4.5→5 / 40.5→41 / 20.25→20）"
         );
         let rounded = dump.clips[2];
         assert_eq!(

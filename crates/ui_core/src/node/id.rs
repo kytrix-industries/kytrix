@@ -317,6 +317,10 @@ impl<T, K: ArenaKey> Arena<T, K> {
             .saturating_sub(self.free.len() + self.retired)
     }
 
+    pub(crate) fn slots_len(&self) -> usize {
+        self.slots.len()
+    }
+
     #[cfg(test)]
     pub(crate) fn retired_slots(&self) -> usize {
         self.retired

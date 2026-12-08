@@ -970,6 +970,15 @@ impl InstanceEncoder {
             let geometry_chunk = source.chunk_geometry(*chunk_id);
             let shift = chunk_translate_shift(palette.as_deref(), translate);
             let chunk_scale = crate::render::chain::chunk_scale(palette.as_deref(), translate);
+            let exact_shift = if chunk_scale == crate::math::Vec2::ONE
+                && translate != crate::paint::scene::CHUNK_TRANSLATE_NONE
+            {
+                palette
+                    .as_ref()
+                    .and_then(|palette| palette.slot_translate_exact(translate.saturating_add(1)))
+            } else {
+                None
+            };
             let pad = translate_pads
                 .iter()
                 .find(|(index, _)| *index == translate)
@@ -992,6 +1001,7 @@ impl InstanceEncoder {
                     chunk_scroll: source.chunk_scroll(*chunk_id),
                     shift,
                     chunk_scale,
+                    exact_shift,
                     pad,
                     instance_base,
                     run_base,
@@ -1328,6 +1338,7 @@ struct SegmentEncoder<'a> {
     chunk_scroll: u32,
     shift: [i32; 2],
     chunk_scale: crate::math::Vec2,
+    exact_shift: Option<[f32; 2]>,
     pad: Option<[i32; 2]>,
     instance_base: u32,
     run_base: u32,
@@ -1367,6 +1378,23 @@ impl SegmentEncoder<'_> {
         }
         self.flush_run();
         Ok(())
+    }
+
+    fn device_rect(&self, bounds: LogicalRect) -> DeviceRect {
+        let Some(exact) = self.exact_shift else {
+            return self.scale.to_device_rect(bounds);
+        };
+        let exact_origin = LogicalPoint::new(
+            self.scale.to_logical(PhysicalPx::new(exact[0])),
+            self.scale.to_logical(PhysicalPx::new(exact[1])),
+        );
+        let absolute = self.scale.to_device_rect(bounds.translate(exact_origin));
+        DeviceRect::from_edges(
+            dp(absolute.x0.value() - self.shift[0]),
+            dp(absolute.y0.value() - self.shift[1]),
+            dp(absolute.x1.value() - self.shift[0]),
+            dp(absolute.y1.value() - self.shift[1]),
+        )
     }
 
     fn seed_clip(
@@ -1792,7 +1820,7 @@ impl SegmentEncoder<'_> {
 
     fn emit_quad(&mut self, quad: &crate::paint::primitive::Quad, offset: LogicalPoint) {
         self.ensure_clip();
-        let bounds = device_bounds(self.scale.to_device_rect(quad.bounds.translate(offset)));
+        let bounds = device_bounds(self.device_rect(quad.bounds.translate(offset)));
         if bounds[2] <= 0.0 || bounds[3] <= 0.0 {
             return;
         }
@@ -1897,7 +1925,7 @@ impl SegmentEncoder<'_> {
             return;
         }
         let page = image.tile.page.min(MAX_IMAGE_PAGES - 1);
-        let bounds = device_bounds(self.scale.to_device_rect(image.bounds.translate(offset)));
+        let bounds = device_bounds(self.device_rect(image.bounds.translate(offset)));
         let color0 = self.colors.resolve(&self.resolver, image.modulation);
         self.kinds |= kind_bit(KIND_IMAGE);
         let instance = GpuPrimitive {
@@ -4394,6 +4422,127 @@ mod tests {
         }
         scene.set_order(&chunks);
         (scene, chunks)
+    }
+
+    #[test]
+    fn externalized_translate_rounds_absolute_edges_once() {
+        let edge_round = |value: f32, factor: f32| (value * factor).round() as i32;
+        for factor in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            for (offset_x, offset_y) in [(3.0f32, 2.0f32), (-3.5, -2.5)] {
+                for image in [false, true] {
+                    let scale = DevicePixelRatio::new(factor).expect("scale");
+                    let mut chains = crate::render::chain::ChainStore::new();
+                    let translate =
+                        chains.alloc_translate(LogicalPoint::new(px(offset_x), px(offset_y)));
+                    let mut scene = ChunkStore::empty();
+                    let chunk = scene.new_chunk();
+                    let bounds = LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0));
+                    let primitive = if image {
+                        Primitive::Image(Image {
+                            bounds,
+                            tile: AtlasTile {
+                                atlas: AtlasKind::Image,
+                                page: 0,
+                                u0: 0.0,
+                                v0: 0.0,
+                                u1: 1.0,
+                                v1: 1.0,
+                                generation: 0,
+                                slot: 0,
+                                slot_epoch: 0,
+                            },
+                            modulation: Color::WHITE,
+                        })
+                    } else {
+                        Primitive::Quad(Quad {
+                            bounds,
+                            corner_radius: [px(0.0); 4],
+                            paint: solid(),
+                        })
+                    };
+                    assert!(scene.push(chunk, primitive));
+                    assert!(scene.set_chunk_translate(chunk, translate.index()));
+                    scene.set_order(&[chunk]);
+                    assert!(chains.rebuild_palettes(scale));
+                    let palette = std::sync::Arc::new(chains.palettes().clone());
+                    let mut encoder = InstanceEncoder::new();
+                    encoder.set_image_layers(1);
+                    encoder.set_palette(Some(std::sync::Arc::clone(&palette)));
+                    let buffer = encoder
+                        .encode(&scene, scale, resolver(), &empty_store())
+                        .expect("encode");
+                    let instance = buffer.instances[0];
+                    let shift = palette.slot_translate(translate.index() + 1);
+                    let shift = [shift[0] as i32, shift[1] as i32];
+                    let expected = [
+                        edge_round(offset_x, factor),
+                        edge_round(offset_y, factor),
+                        edge_round(offset_x + 10.0, factor),
+                        edge_round(offset_y + 10.0, factor),
+                    ];
+                    assert_eq!(
+                        [instance.bounds[2] as i32, instance.bounds[3] as i32,],
+                        [expected[2] - expected[0], expected[3] - expected[1]],
+                        "dpr {factor} translate ({offset_x}, {offset_y}) image={image}: local size"
+                    );
+                    assert_eq!(
+                        [
+                            instance.bounds[0] as i32 + shift[0],
+                            instance.bounds[1] as i32 + shift[1],
+                            instance.bounds[0] as i32 + instance.bounds[2] as i32 + shift[0],
+                            instance.bounds[1] as i32 + instance.bounds[3] as i32 + shift[1],
+                        ],
+                        expected,
+                        "dpr {factor} translate ({offset_x}, {offset_y}) image={image}: palette + local"
+                    );
+                    let expected_kind = if image {
+                        super::KIND_IMAGE as u32
+                    } else {
+                        super::KIND_QUAD as u32
+                    };
+                    assert_eq!(
+                        super::encoded_kind(instance.params1[2]),
+                        expected_kind,
+                        "dpr {factor} translate ({offset_x}, {offset_y}): encoded kind"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn externalized_quads_keep_shared_edges_coincident() {
+        let scale = DevicePixelRatio::new(1.25).expect("scale");
+        let mut chains = crate::render::chain::ChainStore::new();
+        let translate = chains.alloc_translate(LogicalPoint::new(px(3.0), px(2.0)));
+        let mut scene = ChunkStore::empty();
+        let chunk = scene.new_chunk();
+        for x in [0.0f32, 10.0] {
+            assert!(scene.push(
+                chunk,
+                Primitive::Quad(Quad {
+                    bounds: LogicalRect::new(px(x), px(0.0), px(10.0), px(10.0)),
+                    corner_radius: [px(0.0); 4],
+                    paint: solid(),
+                })
+            ));
+        }
+        assert!(scene.set_chunk_translate(chunk, translate.index()));
+        scene.set_order(&[chunk]);
+        assert!(chains.rebuild_palettes(scale));
+        let mut encoder = InstanceEncoder::new();
+        encoder.set_palette(Some(std::sync::Arc::new(chains.palettes().clone())));
+        let buffer = encoder
+            .encode(&scene, scale, resolver(), &empty_store())
+            .expect("encode");
+        let first = buffer.instances[0].bounds;
+        let second = buffer.instances[1].bounds;
+        assert_eq!(first[0] + first[2], second[0], "共享边必须在编码后仍重合");
+        assert_eq!(
+            first[1] + first[3],
+            second[1] + second[3],
+            "同高的相邻 quad 上下边必须一致"
+        );
     }
 
     #[test]

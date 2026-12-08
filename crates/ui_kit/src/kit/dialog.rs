@@ -1442,11 +1442,11 @@ mod tests {
         let panel = dialog.panel_node().expect("面板");
         let bounds = harness.bounds(panel);
         assert!(
-            (bounds.origin.x - (VIEWPORT.width - bounds.size.width) * 0.5).abs() < px(0.5),
+            (bounds.origin.x - (VIEWPORT.width - bounds.size.width) * 0.5).abs() <= px(0.5),
             "面板水平居中：{bounds:?}"
         );
         assert!(
-            (bounds.origin.y - (VIEWPORT.height - bounds.size.height) * 0.5).abs() < px(0.5),
+            (bounds.origin.y - (VIEWPORT.height - bounds.size.height) * 0.5).abs() <= px(0.5),
             "面板垂直居中：{bounds:?}"
         );
         assert_eq!(

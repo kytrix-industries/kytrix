@@ -41,29 +41,23 @@ fn scene_starts_without_chunks() {
 }
 
 #[test]
-fn dpi_change_does_not_invalidate_layout() {
+fn dpi_change_invalidates_layout_and_bumps_epoch() {
     let mut window = window();
     let root = window.tree().root();
     let _ = window.compute_layout().expect("布局成功");
     window.tree_mut().clear_all_dirty_for_test();
-    let bounds_before = window.tree().get(root).expect("root 存在").layout().bounds;
     let epoch = window.dpi_epoch();
 
     window.set_device_pixel_ratio(DevicePixelRatio::new(2.0).expect("合法比例"));
 
     let flags = window.tree().get(root).expect("root 存在").dirty();
     assert!(
-        !flags.contains(DirtyFlags::LAYOUT),
-        "DPI 变化不得标根 LAYOUT（实际 {flags:?}）"
+        flags.contains(DirtyFlags::LAYOUT),
+        "DPI 变化必须标根 LAYOUT（实际 {flags:?}）"
     );
     assert!(
-        !window.tree().has_layout_work(),
-        "DPI 变化不得留下待布局工作"
-    );
-    assert_eq!(
-        window.tree().get(root).expect("root 存在").layout().bounds,
-        bounds_before,
-        "DPI 变化不得改变 layout bounds"
+        window.tree().has_layout_work(),
+        "DPI 变化必须留下待布局工作"
     );
     assert!(window.full_damage_pending, "DPI 变化必须标整帧重绘");
     assert_eq!(window.dpi_epoch(), epoch + 1, "dpi_epoch 精确递增 1");
@@ -371,13 +365,13 @@ fn set_size_and_set_scale_keep_a_platform_written_surface() {
     );
     assert!(window.full_damage_pending, "DPI 变化仍必须整帧重绘");
     assert!(
-        !window
+        window
             .tree()
             .get(root)
             .expect("root 存在")
             .dirty()
             .contains(DirtyFlags::LAYOUT),
-        "DPI 变化不得标根 LAYOUT"
+        "DPI 变化必须标根 LAYOUT"
     );
     assert_eq!(window.dpi_epoch(), epoch + 1, "dpi_epoch 照常递增");
 
@@ -429,7 +423,7 @@ fn window_size_is_root_available_space() {
 }
 
 #[test]
-fn dpi_change_does_not_move_logical_boxes() {
+fn dpi_change_quantizes_logical_boxes() {
     use crate::{
         math::{LogicalPx, LogicalRect},
         node::builder::NodeBuilder,
@@ -438,6 +432,10 @@ fn dpi_change_does_not_move_logical_boxes() {
 
     fn fixed(width: LogicalPx, height: LogicalPx) -> Style {
         StyleBuilder::new().size(width, height).build()
+    }
+
+    fn quantized(value: f32, factor: f32) -> f32 {
+        (value * factor).round() / factor
     }
 
     let mut window = Window::new(
@@ -456,28 +454,29 @@ fn dpi_change_does_not_move_logical_boxes() {
     let before = window.tree().get(child).expect("存在").layout().bounds;
     assert_eq!(
         before,
-        LogicalRect::new(px(0.0), px(0.0), px(10.5), px(3.25))
+        LogicalRect::new(px(0.0), px(0.0), px(11.0), px(3.0)),
+        "1.0 下的显式小数长度也要量化"
     );
 
     for factor in [1.5f32, 2.0] {
         window.set_device_pixel_ratio(DevicePixelRatio::new(factor).expect("合法比例"));
-        assert!(
-            window.tree_mut().invalidate_layout(root),
-            "前置：必须真的请求重排，否则缓存命中下测不到 DPI 相关 measure"
-        );
         let report = window.compute_layout().expect("布局成功");
         assert!(report.laid_out > 0, "DPI {factor} 下必须真的重排过");
 
         let after = window.tree().get(child).expect("存在").layout().bounds;
-        assert_eq!(
-            after, before,
-            "DPI {factor} 下 layout bounds 必须逐位不变（{after:?} vs {before:?}）"
+        let expected = LogicalRect::new(
+            px(0.0),
+            px(0.0),
+            px(quantized(10.5, factor)),
+            px(quantized(3.25, factor)),
         );
+        assert_eq!(after, expected, "DPI {factor} 下必须量化到设备网格");
+        assert_ne!(after, before, "DPI {factor} 下显式尺寸必须随 DPI 变化");
     }
 }
 
 #[test]
-fn layout_is_identical_at_every_device_scale() {
+fn layout_is_device_aligned_at_every_scale() {
     use crate::{
         math::LogicalPx,
         node::builder::NodeBuilder,
@@ -508,28 +507,59 @@ fn layout_is_identical_at_every_device_scale() {
         .expect("挂载成功");
     let _ = window.compute_layout().expect("布局成功");
 
-    let snapshot = |window: &Window| -> Vec<crate::node::tree::LayoutBox> {
-        [root, column, child]
-            .map(|node| window.tree().get(node).expect("存在").layout())
-            .to_vec()
-    };
-    let reference = snapshot(&window);
-
-    for factor in [1.0f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+    let quantized = |value: f32, factor: f32| (value * factor).round() / factor;
+    {
+        let root_bounds = window.tree().get(root).expect("root").layout().bounds;
+        let column_bounds = window.tree().get(column).expect("column").layout().bounds;
+        let child_bounds = window.tree().get(child).expect("child").layout().bounds;
+        assert_eq!(root_bounds.size, LogicalSize::new(px(120.0), px(60.0)));
+        assert_eq!(column_bounds.size, LogicalSize::new(px(100.0), px(50.0)));
+        assert_eq!(
+            child_bounds.size,
+            LogicalSize::new(px(11.0), px(3.0)),
+            "1.0 下显式小数长度也量化"
+        );
+    }
+    for factor in [1.25f32, 1.5, 1.75, 2.0, 3.0] {
         window.set_device_pixel_ratio(DevicePixelRatio::new(factor).expect("合法比例"));
         let root = window.tree().root();
         assert!(
-            window.tree_mut().invalidate_layout(root),
-            "前置：必须真的请求重排，否则测不到 DPI 相关的 measure"
+            window.tree().has_layout_work(),
+            "DPI {factor} 变化必须让根进入待布局"
         );
         let report = window.compute_layout().expect("布局成功");
         assert!(report.laid_out > 0, "DPI {factor} 下必须真的重排过");
 
+        let root_bounds = window.tree().get(root).expect("root").layout().bounds;
+        let column_bounds = window.tree().get(column).expect("column").layout().bounds;
+        let child_bounds = window.tree().get(child).expect("child").layout().bounds;
         assert_eq!(
-            snapshot(&window),
-            reference,
-            "DPI {factor} 下 LayoutBox 必须逐位相同"
+            root_bounds.size,
+            LogicalSize::new(px(120.0), px(60.0)),
+            "根百分比尺寸不量化"
         );
+        assert_eq!(
+            column_bounds.size,
+            LogicalSize::new(px(quantized(100.0, factor)), px(quantized(50.0, factor))),
+            "DPI {factor} 下固定尺寸必须量化"
+        );
+        assert_eq!(
+            child_bounds.size,
+            LogicalSize::new(px(quantized(10.5, factor)), px(quantized(3.25, factor))),
+            "DPI {factor} 下子节点固定尺寸必须量化"
+        );
+        for value in [
+            column_bounds.size.width,
+            column_bounds.size.height,
+            child_bounds.size.width,
+            child_bounds.size.height,
+        ] {
+            let device = value.value() * factor;
+            assert!(
+                (device - device.round()).abs() < 1.0e-3,
+                "DPI {factor} 下 {value:?} 必须落在整数物理像素上"
+            );
+        }
     }
 }
 

@@ -252,11 +252,11 @@ fn scroll_thumb_overlays(
         let Some(track) = window.tree.parent(thumb) else {
             continue;
         };
-        let (Ok(track_node), Ok(thumb_node)) = (window.tree.get(track), window.tree.get(thumb))
+        let (Ok(track_node), Ok(_thumb_node)) = (window.tree.get(track), window.tree.get(thumb))
         else {
             continue;
         };
-        let Some(override_layout) = thumb_node.layout_override() else {
+        let Some(override_layout) = window.tree.layout_override_of(thumb.into()) else {
             continue;
         };
         let Some(chunk) = window.tree.chunk_of(thumb) else {

@@ -160,7 +160,8 @@ fn blank_lines_become_one_spacer_each() {
 
     let (app, node) = mount("a\n\nb");
     let spacer = node_of(&app, "MARKDOWN_SPACER");
-    assert!((bounds(&app, spacer).size.height - style().line_height()).abs() < px(0.01));
+    let line = px(style().line_height().value().round());
+    assert!((bounds(&app, spacer).size.height - line).abs() < px(0.01));
     let blocks = children(&app, node.root());
     assert_eq!(blocks.len(), 3);
     assert!(gap_after(&app, blocks[1], blocks[2]) < px(0.01));
@@ -1794,7 +1795,7 @@ fn overflow_rows_join_every_cell_including_empty_ones() {
 
 #[test]
 fn empty_list_items_keep_the_body_line_height() {
-    let line = style().line_height();
+    let line = px(style().line_height().value().round());
     let (app, node) = mount("- [ ]\n- [x]\n- c\n");
     let items = nodes_with_id(&app, node.root(), "MARKDOWN_LIST_ITEM");
     assert_eq!(items.len(), 3);

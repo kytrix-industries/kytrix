@@ -439,7 +439,7 @@ fn scale_change_relays_the_same_snapshot_at_the_new_ppem() {
 }
 
 #[test]
-fn dpi_change_rerasterizes_text_only() {
+fn dpi_change_rerasterizes_text_and_relayouts() {
     let (_rt, mut app, window, node) = text_app("hello world", Some(400.0));
     let _ = refresh(&mut app, window);
     let _ = layout(&mut app, window);
@@ -466,13 +466,17 @@ fn dpi_change_rerasterizes_text_only() {
         let window_ref = app.window(window).expect("窗口存在");
         let root = window_ref.tree().root();
         assert!(
-            !window_ref
+            window_ref
                 .tree()
                 .get(root)
                 .expect("root")
                 .dirty()
                 .contains(DirtyFlags::LAYOUT),
-            "DPI 变化本身不得标根 LAYOUT"
+            "DPI 变化必须标根 LAYOUT"
+        );
+        assert!(
+            window_ref.tree().has_layout_work(),
+            "DPI 变化必须留下待布局工作"
         );
     }
     let _ = refresh(&mut app, window);

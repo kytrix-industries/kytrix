@@ -2313,6 +2313,7 @@ pub(crate) fn set_style_for_test(tree: &mut NodeTree, node: NodeId, style: Style
     match tree.arena.get_mut(node) {
         Some(target) => {
             *target.style_mut() = style;
+            tree.refresh_layout_style(node);
             true
         }
         None => false,
@@ -2337,6 +2338,7 @@ pub(crate) fn edit_style_for_test(
     if let Some(target) = tree.arena.get_mut(node) {
         edit(target.style_mut());
     }
+    tree.refresh_layout_style(node);
 }
 
 pub(crate) struct TextDirtyQueue {

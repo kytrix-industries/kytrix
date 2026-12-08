@@ -1607,7 +1607,7 @@ fn bounds_of(tree: &NodeTree, node: NodeId) -> LogicalRect {
 }
 
 #[test]
-fn layout_bounds_equal_the_taffy_layout() {
+fn layout_bounds_are_device_aligned() {
     let mut tree = NodeTree::new();
     let root = tree.root();
     let child = NodeBuilder::boxed()
@@ -1618,8 +1618,8 @@ fn layout_bounds_equal_the_taffy_layout() {
 
     assert_eq!(
         bounds_of(&tree, child),
-        LogicalRect::new(px(0.0), px(0.0), px(10.3), px(4.4)),
-        "layout bounds 必须与 taffy 布局逐位相同（不得做设备像素吸附）"
+        LogicalRect::new(px(0.0), px(0.0), px(10.0), px(4.0)),
+        "布局边界必须落在设备网格上（1.0 下显式小数长度取整）"
     );
 }
 
@@ -1646,15 +1646,11 @@ fn a_layout_override_is_positioned_against_the_parents_logical_box() {
     layout_to(&mut tree, 100.0, 100.0);
 
     let parent_origin = bounds_of(&tree, parent).origin;
-    assert_eq!(
-        parent_origin.y,
-        px(10.25),
-        "父盒原点必须保留 taffy 的小数布局值"
-    );
+    assert_eq!(parent_origin.y, px(10.0), "父盒原点必须量化到设备网格");
     assert_eq!(
         bounds_of(&tree, child).origin,
-        parent_origin + over.origin,
-        "布局覆盖必须相对父的未吸附逻辑原点定位"
+        parent_origin + LogicalPoint::new(px(1.0), px(1.0)),
+        "布局覆盖必须相对父的量化逻辑原点定位"
     );
 }
 

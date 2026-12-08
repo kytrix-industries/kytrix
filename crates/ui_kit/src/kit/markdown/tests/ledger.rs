@@ -264,7 +264,10 @@ fn ordered_markers_have_a_layout_box() {
     assert_eq!(markers.len(), 1);
     let marker = bounds(&app, markers[0]);
     assert_eq!(marker.size.width, px(20.0));
-    assert_eq!(marker.size.height, style().line_height());
+    assert_eq!(
+        marker.size.height,
+        px(style().line_height().value().round())
+    );
     assert_eq!(texts(&app, node.root())[0].text, "3.");
 }
 
@@ -549,8 +552,8 @@ fn registered_deviation_29_nested_lists_keep_the_same_spacing() {
     );
     assert_eq!(
         tight,
-        (px(27.6), px(27.6), px(47.2), px(19.6)),
-        "the registered deviation 29 freezes one spacing for both list forms"
+        (px(27.6), px(27.6), px(47.6), px(20.0)),
+        "the registered deviation 29 freezes one device-aligned spacing for both list forms"
     );
 }
 

@@ -1348,7 +1348,7 @@ mod tests {
             .layout_override(crate::math::LogicalRect::new(
                 px(1.3),
                 px(0.0),
-                px(0.4),
+                px(0.9),
                 px(1.0),
             ))
             .build(&mut tree, root)

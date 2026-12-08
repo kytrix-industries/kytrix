@@ -3349,6 +3349,15 @@ mod tests {
         snapshot_of((0..count).map(|index| candle_with_prices(index as i64 + 1, 100, 110, 90, 100)))
     }
 
+    fn quantized(rect: LogicalRect) -> LogicalRect {
+        LogicalRect::new(
+            px(rect.origin.x.value().round()),
+            px(rect.origin.y.value().round()),
+            px(rect.size.width.value().round()),
+            px(rect.size.height.value().round()),
+        )
+    }
+
     fn snapshot_with_spacing(count: usize, step_seconds: i64) -> CandlestickSeriesSnapshot {
         const BASE_MILLIS: i64 = 1_700_000_000_000;
         snapshot_of((0..count).map(|index| {
@@ -3641,19 +3650,24 @@ mod tests {
         harness.paint(&frame);
 
         for segment in ChartSegment::all() {
-            let rect = harness
+            let raw = harness
                 .chart
                 .segment_rect(segment)
                 .expect("every segment has a slot");
             assert_eq!(
                 harness.segment_bounds(segment),
-                rect,
-                "the {segment:?} container is the clip the segment draws under"
+                quantized(raw),
+                "the {segment:?} container is the device-aligned clip the segment draws under"
+            );
+            let canvas = harness.segment_canvas(segment).bounds();
+            assert_eq!(
+                canvas.origin,
+                LogicalPoint::ZERO,
+                "the {segment:?} canvas starts at its clip origin"
             );
             assert_eq!(
-                harness.segment_canvas(segment).bounds(),
-                LogicalRect::from_origin_size(LogicalPoint::ZERO, rect.size),
-                "the {segment:?} canvas is the size of its clip"
+                canvas.size, raw.size,
+                "the {segment:?} canvas keeps the unquantized clip size"
             );
         }
     }
@@ -4512,7 +4526,7 @@ mod tests {
         );
         assert_eq!(layout.separators.len(), layout.sub_plots.len());
         for (index, sub_plot) in layout.sub_plots.iter().enumerate() {
-            let clip = axis_label_clip(sub_plot.axis);
+            let clip = quantized(axis_label_clip(sub_plot.axis));
             assert_eq!(
                 harness.segment_bounds(ChartSegment::SubPlotLabels(index)),
                 clip,

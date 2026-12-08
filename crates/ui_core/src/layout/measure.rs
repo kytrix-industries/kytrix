@@ -507,8 +507,9 @@ mod tests {
 
         let committed = bounds(&tree, node);
         assert_eq!(
-            committed.size.width, width,
-            "固定宽度节点的提交宽度 = 样式宽（measure 只决定内容尺寸）"
+            committed.size.width,
+            crate::math::px(width.value().round()),
+            "固定宽度节点的提交宽度 = 量化后的样式宽（measure 只决定内容尺寸）"
         );
         assert_eq!(
             committed.size.height, measured.height,

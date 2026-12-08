@@ -85,7 +85,7 @@ fn gate_two_a_repaint_only_frame_shapes_and_lays_out_nothing() {
 
 #[test]
 fn gate_three_the_release_notes_stay_inside_the_node_budget() {
-    let line_height = style().line_height();
+    let line_height = px(style().line_height().value().round());
     for source in [EN_RELEASE_NOTES, ZH_RELEASE_NOTES] {
         let (app, node) = mount(source);
         let total = node_count(&app, node.root());
@@ -282,7 +282,10 @@ fn the_blank_line_spacer_is_flex_fixed_at_one_line_height() {
         declared.size.height,
         taffy::style::Dimension::length(style().line_height().value())
     );
-    assert_eq!(bounds(&app, spacer).size.height, style().line_height());
+    assert_eq!(
+        bounds(&app, spacer).size.height,
+        px(style().line_height().value().round())
+    );
 }
 
 #[test]

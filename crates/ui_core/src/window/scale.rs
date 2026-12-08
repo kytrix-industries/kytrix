@@ -9,6 +9,7 @@ pub(crate) fn set_scale(window: &mut Window, scale: DevicePixelRatio) {
     window.scale = scale;
     window.dpi_epoch = window.dpi_epoch.wrapping_add(1);
     window.full_damage_pending = true;
+    window.tree.set_layout_scale(scale);
     window.tree.mark_all_text_dirty();
     window.a11y.note_bounds_changed();
     if !window.surface_from_platform {
