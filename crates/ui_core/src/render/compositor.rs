@@ -338,6 +338,7 @@ impl FramePlan {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub(crate) fn is_idle(self) -> bool {
         matches!(self.plan, Plan::Idle) && !self.fresh
     }

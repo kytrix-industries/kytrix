@@ -31,6 +31,7 @@ pub(crate) struct AnimationState {
     pub timers: Vec<super::timer::TimerEntry>,
     pub next_timer: u32,
     pub caret_blink: crate::text_edit::CaretBlink,
+    pub motion_tables: ahash::HashMap<WindowId, std::sync::Arc<MotionTable>>,
 }
 
 impl AnimationState {
@@ -47,13 +48,8 @@ impl AnimationState {
             timers: Vec::new(),
             next_timer: 1,
             caret_blink: crate::text_edit::CaretBlink::new(now),
+            motion_tables: ahash::HashMap::default(),
         }
-    }
-}
-
-impl Default for AnimationState {
-    fn default() -> Self {
-        Self::new(Instant::now())
     }
 }
 
@@ -110,14 +106,30 @@ fn slot_scale_at(slot: &AnimationSlot, now: Instant) -> Option<crate::math::Vec2
     ))
 }
 
+fn slot_rotation_at(slot: &AnimationSlot, now: Instant) -> Option<f32> {
+    let AnimationTrack::Node { target, from, .. } = &slot.track else {
+        return None;
+    };
+    let (AnimationTarget::Rotate(to), AnimatedFrom::Rotate(from)) = (target, from) else {
+        return None;
+    };
+    let progress = slot.curve.sample(now.saturating_duration_since(slot.start));
+    Some(anim::curve_lerp(*from, *to, progress))
+}
+
 fn current_motion_value(app: &App, slot: &AnimationSlot) -> Option<f32> {
     slot.handoff.as_ref()?;
-    slot_value_at(slot, app.clock)
+    slot_value_at(slot, app.frame_time)
 }
 
 fn current_motion_scale(app: &App, slot: &AnimationSlot) -> Option<crate::math::Vec2> {
     slot.handoff.as_ref()?;
-    slot_scale_at(slot, app.clock)
+    slot_scale_at(slot, app.frame_time)
+}
+
+fn current_motion_rotation(app: &App, slot: &AnimationSlot) -> Option<f32> {
+    slot.handoff.as_ref()?;
+    slot_rotation_at(slot, app.frame_time)
 }
 
 fn chunk_base_translate(app: &App, window: WindowId, node: NodeId) -> Option<LogicalPoint> {
@@ -133,7 +145,7 @@ fn chunk_base_translate(app: &App, window: WindowId, node: NodeId) -> Option<Log
 
 fn current_motion_translate(app: &App, slot: &AnimationSlot) -> Option<LogicalPoint> {
     slot.handoff.as_ref()?;
-    slot_translate_at(slot, app.clock)
+    slot_translate_at(slot, app.frame_time)
 }
 
 fn node_handoff_slot(app: &App, window: WindowId, node: NodeId) -> Option<&AnimationSlot> {
@@ -159,6 +171,32 @@ fn motion_visual_scale(app: &App, window: WindowId, node: NodeId) -> Option<crat
     current_motion_scale(app, slot)
 }
 
+fn motion_visual_rotation(app: &App, window: WindowId, node: NodeId) -> Option<f32> {
+    let slot = node_handoff_slot(app, window, node)?;
+    current_motion_rotation(app, slot)
+}
+
+fn chunk_rotation_pivot(chunk: &crate::paint::scene::Chunk) -> crate::math::LogicalPoint {
+    let bounds = chunk.painted_bounds_local;
+    crate::math::LogicalPoint::new(
+        px(bounds.origin.x.value() + bounds.size.width.value() * 0.5 - chunk.bake.x.value()),
+        px(bounds.origin.y.value() + bounds.size.height.value() * 0.5 - chunk.bake.y.value()),
+    )
+}
+
+fn rotation_pivot_device(app: &App, window: WindowId, node: NodeId) -> Option<[f32; 2]> {
+    let state = app.window_set.windows.get(&window)?;
+    let tree = state.tree();
+    let chunk = tree.chunk_of(node)?;
+    let data = tree.chunks.get(chunk)?;
+    let index = tree.chunks.chunk_translate(chunk);
+    if index == crate::paint::scene::CHUNK_TRANSLATE_NONE {
+        return None;
+    }
+    tree.chains()
+        .rotation_pivot_device(index, chunk_rotation_pivot(data), state.scale())
+}
+
 fn translate_device(
     app: &App,
     window: WindowId,
@@ -173,7 +211,7 @@ fn translate_device(
     ])
 }
 
-pub(crate) fn sync_motion_table(app: &mut App, window: WindowId) {
+pub(crate) fn sync_motion_table(app: &mut App, window: WindowId) -> bool {
     let mut tracks: Vec<MotionTrack> = Vec::new();
     for slot in app.animation_state.animations.iter() {
         if slot.window != window {
@@ -233,6 +271,20 @@ pub(crate) fn sync_motion_table(app: &mut App, window: WindowId) {
                 from: from.to_array(),
                 to: to.to_array(),
             },
+            (
+                MotionBinding::Rotate { .. },
+                AnimationTarget::Rotate(to),
+                AnimatedFrom::Rotate(from),
+            ) => {
+                let Some(pivot) = rotation_pivot_device(app, window, *node) else {
+                    continue;
+                };
+                MotionValue::Rotation {
+                    from: *from,
+                    to: *to,
+                    pivot,
+                }
+            }
             _ => continue,
         };
         tracks.push(MotionTrack {
@@ -242,14 +294,29 @@ pub(crate) fn sync_motion_table(app: &mut App, window: WindowId) {
             curve: slot.curve,
         });
     }
-    if let Some(state) = app.window_set.windows.get_mut(&window) {
-        state.set_motion(std::sync::Arc::new(MotionTable::new(tracks)));
+    let table = std::sync::Arc::new(MotionTable::new(tracks));
+    let changed = app
+        .animation_state
+        .motion_tables
+        .get(&window)
+        .is_none_or(|cached| cached.as_ref() != table.as_ref());
+    if table.is_empty() {
+        app.animation_state.motion_tables.remove(&window);
+    } else {
+        app.animation_state
+            .motion_tables
+            .insert(window, std::sync::Arc::clone(&table));
     }
+    if let Some(state) = app.window_set.windows.get_mut(&window) {
+        state.set_motion(table);
+    }
+    changed
 }
 pub(crate) fn sync_motion_visual(app: &mut App, window: WindowId) {
     let mut translates: smallvec::SmallVec<[(NodeId, LogicalPoint); 4]> = smallvec::SmallVec::new();
     let mut scales: smallvec::SmallVec<[(NodeId, crate::math::Vec2); 4]> =
         smallvec::SmallVec::new();
+    let mut rotations: smallvec::SmallVec<[(NodeId, f32); 4]> = smallvec::SmallVec::new();
     for slot in app.animation_state.animations.iter() {
         if slot.window != window {
             continue;
@@ -268,10 +335,15 @@ pub(crate) fn sync_motion_visual(app: &mut App, window: WindowId) {
                     scales.push((*node, value));
                 }
             }
+            AnimationTarget::Rotate(_) => {
+                if let Some(value) = current_motion_rotation(app, slot) {
+                    rotations.push((*node, value));
+                }
+            }
             _ => {}
         }
     }
-    if translates.is_empty() && scales.is_empty() {
+    if translates.is_empty() && scales.is_empty() && rotations.is_empty() {
         return;
     }
     if let Some(state) = app.window_set.windows.get_mut(&window) {
@@ -280,6 +352,9 @@ pub(crate) fn sync_motion_visual(app: &mut App, window: WindowId) {
         }
         for (node, value) in scales {
             state.tree_mut().set_animated_scale(node, value);
+        }
+        for (node, value) in rotations {
+            state.tree_mut().set_animated_rotation(node, value);
         }
     }
 }
@@ -315,6 +390,12 @@ fn catch_up_handoff(app: &mut App, slot: &AnimationSlot) {
     let Some(binding) = slot.handoff.clone() else {
         return;
     };
+    apply_handoff_value(app, slot);
+    sync_motion_table(app, slot.window);
+    release_layer_alpha_slot(app, slot.window, &binding);
+}
+
+fn apply_handoff_value(app: &mut App, slot: &AnimationSlot) {
     let AnimationTrack::Node { node, target, .. } = &slot.track else {
         return;
     };
@@ -337,10 +418,188 @@ fn catch_up_handoff(app: &mut App, slot: &AnimationSlot) {
             };
             let _ = apply_node_target(app, slot.window, *node, AnimationTarget::Scale(value));
         }
-        _ => return,
+        AnimationTarget::Rotate(_) => {
+            let Some(value) = current_motion_rotation(app, slot) else {
+                return;
+            };
+            let _ = apply_node_target(app, slot.window, *node, AnimationTarget::Rotate(value));
+        }
+        _ => {}
     }
-    sync_motion_table(app, slot.window);
-    release_layer_alpha_slot(app, slot.window, &binding);
+}
+
+fn same_motion_binding(stored: Option<&MotionBinding>, current: Option<&MotionBinding>) -> bool {
+    match (stored, current) {
+        (None, None) => true,
+        (
+            Some(MotionBinding::Alpha {
+                effect: stored_effect,
+                local: stored_local,
+                divisor: stored_divisor,
+                alpha: stored_alpha,
+                linear_up: stored_linear_up,
+            }),
+            Some(MotionBinding::Alpha {
+                effect: current_effect,
+                local: current_local,
+                divisor: current_divisor,
+                alpha: current_alpha,
+                linear_up: current_linear_up,
+            }),
+        ) => {
+            stored_effect == current_effect
+                && stored_local == current_local
+                && stored_divisor == current_divisor
+                && stored_alpha.as_ref() == current_alpha.as_ref()
+                && stored_linear_up.as_ref() == current_linear_up.as_ref()
+        }
+        (
+            Some(MotionBinding::LayerAlpha {
+                layer_slot: stored_slot,
+                alpha: stored_alpha,
+                local: stored_local,
+            }),
+            Some(MotionBinding::LayerAlpha {
+                layer_slot: current_slot,
+                alpha: current_alpha,
+                local: current_local,
+            }),
+        ) => {
+            stored_slot == current_slot
+                && stored_local == current_local
+                && stored_alpha.as_ref() == current_alpha.as_ref()
+        }
+        (
+            Some(MotionBinding::Translate { slot: stored }),
+            Some(MotionBinding::Translate { slot: current }),
+        )
+        | (
+            Some(MotionBinding::Scale { slot: stored }),
+            Some(MotionBinding::Scale { slot: current }),
+        )
+        | (
+            Some(MotionBinding::Rotate { slot: stored }),
+            Some(MotionBinding::Rotate { slot: current }),
+        )
+        | (
+            Some(MotionBinding::LayerTranslate { slot: stored }),
+            Some(MotionBinding::LayerTranslate { slot: current }),
+        )
+        | (
+            Some(MotionBinding::LayerScale { slot: stored }),
+            Some(MotionBinding::LayerScale { slot: current }),
+        ) => stored == current,
+        _ => false,
+    }
+}
+
+fn stored_handoff_is_current(app: &mut App, window: WindowId, slot: &AnimationSlot) -> bool {
+    let Some(binding) = slot.handoff.as_ref() else {
+        return true;
+    };
+    let AnimationTrack::Node { node, target, .. } = &slot.track else {
+        return false;
+    };
+    match (binding, target) {
+        (MotionBinding::Alpha { effect, .. }, AnimationTarget::Opacity(_)) => {
+            let Some(state) = app.window_set.windows.get_mut(&window) else {
+                return false;
+            };
+            let tree = state.tree_mut();
+            let chain = tree
+                .render_slots
+                .get(node.index() as usize)
+                .map_or(crate::paint::scene::ChainId::NONE, |slot| slot.chain);
+            let layer = tree.chains().chain_effect(chain);
+            if tree.chains().effect_is_layer(layer) {
+                return false;
+            }
+            tree.chunk_of(*node)
+                .is_some_and(|chunk| tree.chunks.chunk_effect(chunk) == *effect)
+        }
+        (MotionBinding::LayerAlpha { layer_slot, .. }, AnimationTarget::Opacity(_)) => {
+            let Some(state) = app.window_set.windows.get_mut(&window) else {
+                return false;
+            };
+            let tree = state.tree_mut();
+            let chain = tree
+                .render_slots
+                .get(node.index() as usize)
+                .map_or(crate::paint::scene::ChainId::NONE, |slot| slot.chain);
+            let layer = tree.chains().chain_effect(chain);
+            if !tree.chains().effect_is_layer(layer) {
+                return false;
+            }
+            crate::render::chain::layer_alpha_slot(layer.index()) == *layer_slot
+        }
+        (_, target) => {
+            let expected = handoff_binding(app, window, *node, *target);
+            same_motion_binding(Some(binding), expected.as_ref())
+        }
+    }
+}
+
+pub(crate) fn refresh_handoff_motion(app: &mut App, window: WindowId) {
+    let had_handoff = app
+        .animation_state
+        .animations
+        .iter()
+        .any(|slot| slot.window == window && slot.handoff.is_some());
+    if !had_handoff {
+        return;
+    }
+    let slots = std::mem::take(&mut app.animation_state.animations);
+    let mut keep = Vec::with_capacity(slots.len());
+    let mut invalidated = false;
+    let mut handoff_nodes: Vec<NodeId> = Vec::with_capacity(slots.len());
+    let mut invalidated_nodes: Vec<NodeId> = Vec::new();
+    for mut slot in slots {
+        if slot.window != window {
+            keep.push(slot);
+            continue;
+        }
+        let node = match &slot.track {
+            AnimationTrack::Node { node, .. } => Some(*node),
+            AnimationTrack::Transient { .. } => None,
+        };
+        if slot.handoff.is_none() {
+            keep.push(slot);
+            continue;
+        }
+        if stored_handoff_is_current(app, window, &slot) {
+            if let Some(node) = node {
+                handoff_nodes.push(node);
+            }
+            keep.push(slot);
+            continue;
+        }
+        let Some(binding) = slot.handoff.clone() else {
+            keep.push(slot);
+            continue;
+        };
+        apply_handoff_value(app, &slot);
+        slot.handoff = None;
+        release_layer_alpha_slot(app, window, &binding);
+        invalidated = true;
+        if let Some(node) = node {
+            invalidated_nodes.push(node);
+        }
+        keep.push(slot);
+    }
+    app.animation_state.animations = keep;
+    let table_changed = sync_motion_table(app, window);
+    if table_changed || invalidated {
+        if let Some(state) = app.window_set.windows.get_mut(&window) {
+            let tree = state.tree_mut();
+            for node in handoff_nodes {
+                tree.mark_paint(node);
+            }
+            for node in invalidated_nodes {
+                tree.mark_paint(node);
+            }
+        }
+        app.wake();
+    }
 }
 
 pub(crate) fn sync_handoff_completions(app: &mut App, window: WindowId, now: Instant) -> bool {
@@ -349,6 +608,10 @@ pub(crate) fn sync_handoff_completions(app: &mut App, window: WindowId, now: Ins
     let mut finished = Vec::new();
     for mut slot in slots {
         if slot.window != window || slot.handoff.is_none() {
+            keep.push(slot);
+            continue;
+        }
+        if slot.curve.is_loop() {
             keep.push(slot);
             continue;
         }
@@ -369,6 +632,9 @@ pub(crate) fn sync_handoff_completions(app: &mut App, window: WindowId, now: Ins
                 }
                 AnimationTarget::Scale(to) => {
                     let _ = apply_node_target(app, window, *node, AnimationTarget::Scale(*to));
+                }
+                AnimationTarget::Rotate(to) => {
+                    let _ = apply_node_target(app, window, *node, AnimationTarget::Rotate(*to));
                 }
                 _ => {}
             }
@@ -403,18 +669,42 @@ fn take_same_target_slots(app: &mut App, track: &AnimationTrack) -> Vec<Animatio
 }
 
 pub(crate) fn dispatch_completions(app: &mut App) {
+    dispatch_completions_filtered(app, None);
+}
+
+fn dispatch_completions_for_window(app: &mut App, window: WindowId) {
+    dispatch_completions_filtered(app, Some(window));
+}
+
+fn dispatch_completions_filtered(app: &mut App, window: Option<WindowId>) {
     if app.animation_state.dispatching_completions || app.animation_state.completions.is_empty() {
         return;
     }
     app.note_frame_hook_trigger(crate::app::frame_hook::FrameHookTrigger::AppDirty);
     app.animation_state.dispatching_completions = true;
     if let Some(mut handler) = app.animation_state.complete_handler.take() {
-        while let Some(event) = app.animation_state.completions.pop_front() {
-            handler(app, event);
+        let mut index = 0;
+        while index < app.animation_state.completions.len() {
+            let belongs = window
+                .is_none_or(|window| app.animation_state.completions[index].id.window() == window);
+            if belongs {
+                let event = app
+                    .animation_state
+                    .completions
+                    .remove(index)
+                    .expect("completion index is live");
+                handler(app, event);
+            } else {
+                index += 1;
+            }
         }
         if app.animation_state.complete_handler.is_none() {
             app.animation_state.complete_handler = Some(handler);
         }
+    } else if let Some(window) = window {
+        app.animation_state
+            .completions
+            .retain(|event| event.id.window() != window);
     } else {
         app.animation_state.completions.clear();
     }
@@ -535,7 +825,7 @@ pub(crate) fn animate_values(
     let animation = AnimationId::new(window, id);
     let curve = spec.curve();
     if app.reduce_motion() || curve.duration().is_zero() {
-        settle_immediately(app, &track, window, animation);
+        settle_immediately(app, &track, window, animation, curve.is_loop());
         return Ok(animation);
     }
     let replaced = take_same_target_slots(app, &track);
@@ -543,7 +833,7 @@ pub(crate) fn animate_values(
         id,
         window,
         track,
-        start: app.clock,
+        start: app.frame_time,
         curve,
         handoff: None,
     });
@@ -600,6 +890,16 @@ pub(crate) fn animate_node(
             ),
         });
     }
+    if matches!(target, AnimationTarget::Rotate(_))
+        && palette_transform_slot(app, window, node).is_none()
+    {
+        return Err(EngineError::AnimationTargetInvalid {
+            node,
+            detail: smol_str::SmolStr::new_static(
+                "rotation needs a childless single-chunk palette transform slot",
+            ),
+        });
+    }
     let from = match target {
         AnimationTarget::Opacity(_) => AnimatedFrom::Opacity(current_opacity(app, window, node)),
         AnimationTarget::Fill(_) => AnimatedFrom::Fill(current_fill(tree, node)),
@@ -607,17 +907,16 @@ pub(crate) fn animate_node(
             AnimatedFrom::Translate(current_translate(app, window, node))
         }
         AnimationTarget::Scale(_) => AnimatedFrom::Scale(current_scale(app, window, node)),
+        AnimationTarget::Rotate(_) => AnimatedFrom::Rotate(current_rotation(app, window, node)),
         AnimationTarget::Width(_) | AnimationTarget::Height(_) => {
             AnimatedFrom::Length(current_size(tree, node, target))
         }
         AnimationTarget::Padding(_) => AnimatedFrom::Length(current_padding(tree, node)),
         AnimationTarget::Gap(_) => AnimatedFrom::Length(current_gap(tree, node)),
-        AnimationTarget::Rotate(_) | AnimationTarget::Clip(_) => {
+        AnimationTarget::Clip(_) => {
             return Err(EngineError::AnimationTargetInvalid {
                 node,
-                detail: smol_str::SmolStr::new_static(
-                    "rotation and clip targets need the P6b-2b transform palette channel",
-                ),
+                detail: smol_str::SmolStr::new_static("clip targets are not implemented"),
             });
         }
     };
@@ -627,7 +926,7 @@ pub(crate) fn animate_node(
     let animation = AnimationId::new(window, id);
     let curve = spec.curve();
     if app.reduce_motion() || curve.duration().is_zero() {
-        settle_immediately(app, &track, window, animation);
+        settle_immediately(app, &track, window, animation, curve.is_loop());
         return Ok(animation);
     }
     let replaced = take_same_target_slots(app, &track);
@@ -635,7 +934,7 @@ pub(crate) fn animate_node(
         id,
         window,
         track,
-        start: app.clock,
+        start: app.frame_time,
         curve,
         handoff: None,
     });
@@ -692,6 +991,15 @@ fn current_scale(app: &App, window: WindowId, node: NodeId) -> crate::math::Vec2
         .map_or(crate::math::Vec2::ONE, |state| {
             state.tree().animated_scale_at(node.index() as usize)
         })
+}
+
+fn current_rotation(app: &App, window: WindowId, node: NodeId) -> f32 {
+    if let Some(value) = motion_visual_rotation(app, window, node) {
+        return value;
+    }
+    app.window_set.windows.get(&window).map_or(0.0, |state| {
+        state.tree().animated_rotation_at(node.index() as usize)
+    })
 }
 
 fn current_fill(tree: &crate::node::tree::NodeTree, node: NodeId) -> Option<Color> {
@@ -765,6 +1073,9 @@ fn interpolate(target: AnimationTarget, from: AnimatedFrom, eased: f32) -> Optio
                 crate::render::motion::scale_sample(from.x, to.x, eased),
                 crate::render::motion::scale_sample(from.y, to.y, eased),
             )))
+        }
+        (AnimationTarget::Rotate(to), AnimatedFrom::Rotate(from)) => {
+            Some(AnimationTarget::Rotate(anim::curve_lerp(from, to, eased)))
         }
         (AnimationTarget::Fill(to), AnimatedFrom::Fill(from)) => Some(AnimationTarget::Fill(
             anim::lerp_color(from.unwrap_or(Color::TRANSPARENT), to, eased),
@@ -906,6 +1217,56 @@ fn apply_node_target(
             }
             true
         }
+        AnimationTarget::Rotate(angle) => {
+            let old = tree.animated_rotation_at(node.index() as usize);
+            let Some(chunk) = tree.chunk_of(node) else {
+                return false;
+            };
+            let Some(data) = tree.chunks.get(chunk) else {
+                return false;
+            };
+            let pivot = chunk_rotation_pivot(data);
+            let index = tree.chunks.chunk_translate(chunk);
+            let stored = tree.chains().rotation_at(index);
+            if old == angle
+                && stored == Some(crate::render::chain::TransformRotation { angle, pivot })
+            {
+                return true;
+            }
+            let extent = tree.painted_extent(node).map_or_else(
+                || {
+                    tree.get(node)
+                        .map_or(crate::math::LogicalRect::default(), |target| {
+                            target.layout().bounds
+                        })
+                },
+                |extent| extent.layout_bounds(),
+            );
+            tree.set_animated_rotation(node, angle);
+            if index == crate::paint::scene::CHUNK_TRANSLATE_NONE {
+                tree.force_full_paint();
+                tree.mark_paint(node);
+                return false;
+            }
+            let base = tree
+                .chains()
+                .translate_base_at(index)
+                .unwrap_or(LogicalPoint::ZERO);
+            let scale = tree.animated_scale_at(node.index() as usize);
+            let pivot_world = LogicalPoint::new(
+                px(base.x.value() + pivot.x.value() * scale.x),
+                px(base.y.value() + pivot.y.value() * scale.y),
+            );
+            let damage = rotation_sweep_bounds(extent, pivot_world).union(extent);
+            if angle == 0.0 {
+                tree.chains_mut().clear_rotation_at(index);
+            } else {
+                tree.chains_mut().set_rotation_at(index, angle, pivot);
+            }
+            tree.note_damage(node, damage);
+            tree.mark_translate_change(node);
+            true
+        }
         AnimationTarget::Width(value) | AnimationTarget::Height(value) => {
             let Ok(current) = tree.get(node) else {
                 return false;
@@ -937,11 +1298,17 @@ fn apply_node_target(
             style.gap(value);
             tree.set_style(node, style).is_ok()
         }
-        AnimationTarget::Rotate(_) | AnimationTarget::Clip(_) => false,
+        AnimationTarget::Clip(_) => false,
     }
 }
 
-fn settle_immediately(app: &mut App, track: &AnimationTrack, window: WindowId, id: AnimationId) {
+fn settle_immediately(
+    app: &mut App,
+    track: &AnimationTrack,
+    window: WindowId,
+    id: AnimationId,
+    is_loop: bool,
+) {
     let replaced = take_same_target_slots(app, track);
     match track {
         AnimationTrack::Transient { target, nodes } => {
@@ -967,7 +1334,9 @@ fn settle_immediately(app: &mut App, track: &AnimationTrack, window: WindowId, i
     for id in replaced {
         queue_completion(app, id, AnimationEndKind::Replaced);
     }
-    queue_completion(app, id, AnimationEndKind::Finished);
+    if !is_loop {
+        queue_completion(app, id, AnimationEndKind::Finished);
+    }
 }
 
 pub(crate) fn cancel_animation(app: &mut App, id: &AnimationId) -> bool {
@@ -1026,6 +1395,9 @@ fn finish_at(start: Instant, duration: Duration) -> Option<Instant> {
 pub(crate) fn completion_deadline(app: &App) -> Option<Instant> {
     let mut deadline: Option<Instant> = None;
     for slot in app.animation_state.animations.iter() {
+        if slot.curve.is_loop() {
+            continue;
+        }
         let Some(finish_at) = finish_at(slot.start, slot.curve.duration()) else {
             continue;
         };
@@ -1034,25 +1406,40 @@ pub(crate) fn completion_deadline(app: &App) -> Option<Instant> {
     deadline
 }
 
-pub(crate) fn deadline_tick(app: &mut App, now: Instant) {
+pub(crate) fn deadline_tick(app: &mut App, clock_time: Instant) {
+    let previous = app.frame_time;
     let windows: Vec<WindowId> = app.window_set.windows.keys().copied().collect();
     let mut touched = false;
     for window in windows {
+        let frame_time = app
+            .window_set
+            .windows
+            .get(&window)
+            .and_then(|target| {
+                target
+                    .frame_clock()
+                    .peek_begin_frame()
+                    .map(|frame| frame.present_deadline())
+            })
+            .unwrap_or(clock_time);
         let due = app.animation_state.animations.iter().any(|slot| {
             slot.window == window
-                && now.saturating_duration_since(slot.start) >= slot.curve.duration()
+                && !slot.curve.is_loop()
+                && frame_time.saturating_duration_since(slot.start) >= slot.curve.duration()
         });
         if !due {
             continue;
         }
-        tick_animations(app, window);
-        sync_handoff_completions(app, window, now);
+        app.frame_time = frame_time;
+        tick_animations(app, window, frame_time);
+        sync_handoff_completions(app, window, frame_time);
+        dispatch_completions_for_window(app, window);
         touched = true;
     }
     if touched {
         app.wake();
-        dispatch_completions(app);
     }
+    app.frame_time = previous;
 }
 
 pub(crate) fn mark_nodes_paint(app: &mut App, window: WindowId, nodes: &[NodeId]) {
@@ -1064,7 +1451,7 @@ pub(crate) fn mark_nodes_paint(app: &mut App, window: WindowId, nodes: &[NodeId]
     }
 }
 
-pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
+pub(crate) fn tick_animations(app: &mut App, window: WindowId, frame_time: Instant) {
     if !app.animations_running(window) {
         return;
     }
@@ -1073,7 +1460,7 @@ pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
         .windows
         .get(&window)
         .is_some_and(crate::window::Window::frames_via_sink);
-    let now = app.clock;
+    let now = frame_time;
     let slots = std::mem::take(&mut app.animation_state.animations);
     let mut keep = Vec::with_capacity(slots.len());
     let mut finished: Vec<AnimationId> = Vec::new();
@@ -1090,7 +1477,7 @@ pub(crate) fn tick_animations(app: &mut App, window: WindowId) {
         let curve = slot.curve;
         let elapsed = now.saturating_duration_since(slot.start);
         let eased = curve.sample(elapsed);
-        let done = elapsed >= curve.duration();
+        let done = !curve.is_loop() && elapsed >= curve.duration();
         let mut alive = true;
         let trackable = match &slot.track {
             AnimationTrack::Node { node, target, .. } => Some((*node, *target)),
@@ -1169,8 +1556,42 @@ fn handoff_binding(
         AnimationTarget::Opacity(_) => opacity_handoff_binding(app, window, node),
         AnimationTarget::Translate(_) => translate_handoff_binding(app, window, node),
         AnimationTarget::Scale(_) => scale_handoff_binding(app, window, node),
+        AnimationTarget::Rotate(_) => Some(MotionBinding::Rotate {
+            slot: palette_transform_slot(app, window, node)?,
+        }),
         _ => None,
     }
+}
+
+fn rotation_sweep_bounds(
+    extent: crate::math::LogicalRect,
+    pivot: LogicalPoint,
+) -> crate::math::LogicalRect {
+    let corners = [
+        (extent.origin.x.value(), extent.origin.y.value()),
+        (
+            extent.origin.x.value() + extent.size.width.value(),
+            extent.origin.y.value(),
+        ),
+        (
+            extent.origin.x.value(),
+            extent.origin.y.value() + extent.size.height.value(),
+        ),
+        (
+            extent.origin.x.value() + extent.size.width.value(),
+            extent.origin.y.value() + extent.size.height.value(),
+        ),
+    ];
+    let radius = corners.iter().fold(0.0f32, |radius, (x, y)| {
+        radius.max((x - pivot.x.value()).hypot(y - pivot.y.value()))
+    });
+    let radius = px(radius.ceil());
+    crate::math::LogicalRect::new(
+        pivot.x - radius,
+        pivot.y - radius,
+        radius * 2.0,
+        radius * 2.0,
+    )
 }
 
 fn opacity_handoff_binding(app: &mut App, window: WindowId, node: NodeId) -> Option<MotionBinding> {
@@ -1214,7 +1635,9 @@ fn palette_transform_slot(app: &App, window: WindowId, node: NodeId) -> Option<u
     let tree = state.tree();
     if !matches!(
         tree.get(node).map(|target| target.kind()),
-        Ok(crate::node::tree::NodeKind::Box | crate::node::tree::NodeKind::Image(_))
+        Ok(crate::node::tree::NodeKind::Box
+            | crate::node::tree::NodeKind::Image(_)
+            | crate::node::tree::NodeKind::Canvas(_))
     ) {
         return None;
     }
@@ -1257,20 +1680,6 @@ fn scale_handoff_binding(app: &App, window: WindowId, node: NodeId) -> Option<Mo
     Some(MotionBinding::LayerScale {
         slot: layer_transform_slot(app, window, node)?,
     })
-}
-
-pub(crate) fn sync_clock(app: &mut App) {
-    app.clock = Instant::now();
-}
-
-pub(crate) fn sync_clock_live(app: &mut App) {
-    app.clock = Instant::now();
-    app.clock_live = true;
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) fn advance_clock(app: &mut App, by: Duration) {
-    app.clock += by;
 }
 
 #[cfg(all(test, feature = "test-support"))]
@@ -1395,6 +1804,8 @@ mod target_tests {
             AnimationTarget::scale(-1.0),
             AnimationTarget::Scale(crate::math::Vec2::new(-1.0, 2.0)),
             AnimationTarget::scale(f32::NAN),
+            AnimationTarget::Rotate(f32::NAN),
+            AnimationTarget::Rotate(f32::INFINITY),
         ] {
             let error = app
                 .app_mut()
@@ -1410,12 +1821,53 @@ mod target_tests {
             .animate_layout(window, node, AnimationTarget::Width(px(-1.0)), spec())
             .expect_err("负长度必须拒绝");
         assert!(matches!(error, EngineError::AnimationTargetInvalid { .. }));
+    }
 
+    #[test]
+    fn a_rotate_target_needs_a_childless_single_chunk_palette_slot() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let (container, _child) = {
+            let tree = app.app_mut().window_mut(window).expect("window").tree_mut();
+            let container = NodeBuilder::boxed()
+                .style(
+                    StyleBuilder::new()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .size(px(80.0), px(40.0))
+                        .build(),
+                )
+                .paint(PaintSpec {
+                    background: Color::WHITE,
+                    ..PaintSpec::default()
+                })
+                .build(tree, root)
+                .expect("container");
+            let child = NodeBuilder::boxed()
+                .layout_override(LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0)))
+                .paint(PaintSpec {
+                    background: Color::WHITE,
+                    ..PaintSpec::default()
+                })
+                .build(tree, container)
+                .expect("child");
+            (container, child)
+        };
+        let _ = app.drain().expect("warm frame");
         let error = app
             .app_mut()
-            .animate(window, node, AnimationTarget::Rotate(0.5), spec())
-            .expect_err("旋转目标仍必须显式拒绝");
-        assert!(matches!(error, EngineError::AnimationTargetInvalid { .. }));
+            .animate(
+                window,
+                container,
+                AnimationTarget::Rotate(std::f32::consts::FRAC_PI_2),
+                spec(),
+            )
+            .expect_err("有子节点的容器没有调色板旋转通道");
+        assert!(
+            matches!(error, EngineError::AnimationTargetInvalid { node: rejected, .. } if rejected == container)
+        );
     }
 
     #[test]
@@ -1786,6 +2238,67 @@ mod target_tests {
         app.app_mut().advance_clock(Duration::from_millis(100));
         let _ = app.drain().expect("end frame");
         assert_eq!(animated_scale(&app, node), target, "终值必须精确落位");
+        assert!(!app.app().animations_running(window), "结束后动画必须停止");
+    }
+
+    #[test]
+    fn a_rotate_animation_interpolates_about_the_node_center_and_holds_the_palette_entry() {
+        let (mut app, node) = app_with_box(PaintSpec {
+            background: Color::WHITE,
+            ..PaintSpec::default()
+        });
+        let window = app.window_id();
+        let chunk = {
+            let tree = app.app().window(window).expect("window").tree();
+            tree.chunk_of(node).expect("chunk")
+        };
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Rotate(std::f32::consts::PI),
+                spec(),
+            )
+            .expect("animate");
+        app.app_mut().advance_clock(Duration::from_millis(50));
+        let _ = app.drain().expect("mid frame");
+        let tree = app.app().window(window).expect("window").tree();
+        let rotation = tree.animated_rotation_at(node.index() as usize);
+        assert!(
+            (rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-4,
+            "旋转必须按线性曲线插值：{rotation}"
+        );
+        let index = tree.chunks.chunk_translate(chunk);
+        assert_ne!(index, crate::paint::scene::CHUNK_TRANSLATE_NONE);
+        let entry = tree.chains().palettes().slot_rotation(index + 1);
+        assert!(
+            entry[0].abs() < 1e-4 && (entry[1] - 1.0).abs() < 1e-4,
+            "调色板旋转入口必须携带 90° 的 cos/sin：{entry:?}"
+        );
+        assert_eq!(
+            [entry[2], entry[3]],
+            [20.0, 20.0],
+            "枢轴必须是节点盒中心的设备坐标"
+        );
+        assert_eq!(
+            tree.chains().palettes().slot_transform(index + 1),
+            [0.0, 0.0, 1.0, 1.0],
+            "旋转不得改动仿射入口"
+        );
+
+        app.app_mut().advance_clock(Duration::from_millis(60));
+        let _ = app.drain().expect("end frame");
+        let tree = app.app().window(window).expect("window").tree();
+        let rotation = tree.animated_rotation_at(node.index() as usize);
+        assert!(
+            (rotation - std::f32::consts::PI).abs() < 1e-4,
+            "终值必须精确落位：{rotation}"
+        );
+        let entry = tree.chains().palettes().slot_rotation(index + 1);
+        assert!(
+            (entry[0] + 1.0).abs() < 1e-4 && entry[1].abs() < 1e-4,
+            "终值调色板入口必须携带 180° 的 cos/sin：{entry:?}"
+        );
         assert!(!app.app().animations_running(window), "结束后动画必须停止");
     }
 
@@ -2232,6 +2745,14 @@ mod cpu_motion_tests {
             .unwrap_or_default()
     }
 
+    fn palette_slot_of(app: &TestApp, node: NodeId) -> u32 {
+        let window = app.window_id();
+        let tree = app.app().window(window).expect("window").tree();
+        let chunk = tree.chunk_of(node).expect("chunk");
+        crate::render::chain::translate_slot(tree.chunks.chunk_translate(chunk))
+            .expect("palette transform slot")
+    }
+
     fn evaluation(app: &TestApp) -> MotionEvaluation {
         motion_table(app).evaluate(app.app().clock())
     }
@@ -2247,6 +2768,34 @@ mod cpu_motion_tests {
 
     fn kinds(log: &CompletionLog) -> Vec<AnimationEndKind> {
         log.borrow().iter().map(|event| event.kind).collect()
+    }
+
+    fn slot_start(app: &TestApp, id: AnimationId) -> Instant {
+        app.app()
+            .animation_state
+            .animations
+            .iter()
+            .find(|slot| slot.window == app.window_id() && slot.id == id.generation())
+            .expect("animation slot")
+            .start
+    }
+
+    fn begin_frame_at(app: &mut TestApp, present_deadline: Instant) -> bool {
+        let window = app.window_id();
+        let period = Duration::from_millis(8);
+        let clock = app
+            .app()
+            .window(window)
+            .expect("window")
+            .frame_clock()
+            .clone();
+        assert!(clock.request_frame());
+        assert!(clock.note_vsync(present_deadline - period, period));
+        app.app_mut()
+            .begin_frame_tick()
+            .expect("begin frame tick")
+            .built
+            > 0
     }
 
     #[test]
@@ -2461,6 +3010,355 @@ mod cpu_motion_tests {
     }
 
     #[test]
+    fn a_rotate_animation_hands_off_and_samples_exactly_at_the_present_deadline() {
+        let (mut app, node, _sink, log) = setup();
+        let window = app.window_id();
+        let duration = Duration::from_millis(200);
+        let id = app
+            .app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Rotate(std::f32::consts::PI),
+                AnimationSpec::Tween {
+                    duration,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("animate");
+        assert!(drive_until(&mut app, has_handoff), "旋转必须交棒");
+        let start = slot_start(&app, id);
+        let slot = palette_slot_of(&app, node);
+        let expected = std::f32::consts::PI * 33.0 / 200.0;
+        let deadline = start + Duration::from_millis(33);
+        let table = motion_table(&app);
+        let (angle, pivot) = table
+            .evaluate(deadline)
+            .rotation_for(slot)
+            .expect("motion 表必须携带旋转轨道");
+        assert!(
+            (angle - expected).abs() < 1e-4,
+            "motion 表必须在任意帧时刻精确采样角（不取整）：{angle} vs {expected}"
+        );
+        assert_eq!(pivot, [20.0, 20.0], "枢轴在交棒时固定为节点盒中心设备坐标");
+        let scene = Arc::clone(app.pending_scene().expect("scene"));
+        let expanded =
+            crate::render::compose::expand_at(&scene, deadline, deadline).expect("expand_at");
+        let entry = expanded
+            .payload
+            .palette()
+            .expect("palette")
+            .slot_rotation(slot);
+        assert!(
+            (entry[0] - expected.cos()).abs() < 1e-4 && (entry[1] - expected.sin()).abs() < 1e-4,
+            "调色板 patched 入口必须按 present_deadline 写 cos/sin：{entry:?}"
+        );
+        assert_eq!([entry[2], entry[3]], [20.0, 20.0]);
+        assert!(
+            drive_until(&mut app, |_app| !kinds(&log).is_empty()),
+            "旋转必须完成"
+        );
+        assert_eq!(kinds(&log), vec![AnimationEndKind::Finished]);
+        let tree = app.app().window(window).expect("window").tree();
+        let rotation = tree.animated_rotation_at(node.index() as usize);
+        assert!(
+            (rotation - std::f32::consts::PI).abs() < 1e-4,
+            "完成后 UI 权威值必须落终值：{rotation}"
+        );
+    }
+
+    #[test]
+    fn a_loop_rotation_never_completes_and_wraps_seamlessly() {
+        let (mut app, node, _sink, log) = setup();
+        let window = app.window_id();
+        let period = Duration::from_millis(400);
+        let id = app
+            .app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Rotate(std::f32::consts::TAU),
+                AnimationSpec::loop_tween(period),
+            )
+            .expect("animate loop");
+        assert!(drive_until(&mut app, has_handoff), "循环旋转必须交棒");
+        let start = slot_start(&app, id);
+        assert!(
+            super::completion_deadline(app.app()).is_none(),
+            "循环动画不得产生完成期限（否则会伪造一次唤醒）"
+        );
+        for _ in 0..30 {
+            tick(&mut app, 16);
+        }
+        assert!(app.app().animations_running(window), "循环动画必须持续存活");
+        assert!(
+            kinds(&log).is_empty(),
+            "循环动画不得派发 Finished：{:?}",
+            kinds(&log)
+        );
+        let table = motion_table(&app);
+        let slot = palette_slot_of(&app, node);
+        let before = table
+            .evaluate(start + period - Duration::from_millis(1))
+            .rotation_for(slot)
+            .expect("loop rotation")
+            .0;
+        let after = table
+            .evaluate(start + period + Duration::from_millis(1))
+            .rotation_for(slot)
+            .expect("loop rotation")
+            .0;
+        assert!(
+            (before - std::f32::consts::TAU * 0.9975).abs() < 1.0e-3,
+            "周期末尾必须逼近一整圈：{before}"
+        );
+        assert!(
+            after < std::f32::consts::TAU * 0.01,
+            "越过周期终点必须无缝回绕：{after}"
+        );
+        let delta = (before - after).abs() % std::f32::consts::TAU;
+        let wrapped = delta.min(std::f32::consts::TAU - delta);
+        assert!(
+            wrapped < 0.05,
+            "回绕前后角度必须对模 TAU 连续：{before} -> {after}（模差 {wrapped}）"
+        );
+        assert!(app.app_mut().cancel_animation(&id));
+        let _ = app.drain().expect("cancel frame");
+        assert!(!app.app().animations_running(window), "取消后不得再服务");
+        assert_eq!(kinds(&log), vec![AnimationEndKind::Cancelled]);
+    }
+
+    #[test]
+    fn a_loop_settled_by_reduce_motion_does_not_report_finished() {
+        let (mut app, node, _sink, log) = setup();
+        let window = app.window_id();
+        app.app_mut().set_reduce_motion(true);
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Rotate(std::f32::consts::TAU),
+                AnimationSpec::loop_tween(Duration::from_millis(400)),
+            )
+            .expect("reduce-motion loop lands immediately");
+        super::dispatch_completions(app.app_mut());
+        assert!(
+            kinds(&log).is_empty(),
+            "无限循环在 reduce_motion 下落终值不得派发 Finished：{:?}",
+            kinds(&log)
+        );
+        assert!(
+            !app.app().animations_running(window),
+            "reduce_motion 的循环不得留下动画槽"
+        );
+        let tree = app.app().window(window).expect("window").tree();
+        let rotation = tree.animated_rotation_at(node.index() as usize);
+        assert!(
+            (rotation - std::f32::consts::TAU).abs() < 1.0e-4,
+            "reduce_motion 必须精确落到循环终值：{rotation}"
+        );
+    }
+
+    #[test]
+    fn a_rotate_handoff_catches_up_the_pivot_to_the_new_dpr() {
+        let (mut app, node, _sink, log) = setup();
+        let window = app.window_id();
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Rotate(std::f32::consts::PI),
+                AnimationSpec::Tween {
+                    duration: Duration::from_millis(400),
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("animate");
+        assert!(drive_until(&mut app, has_handoff), "旋转必须交棒");
+        let slot = palette_slot_of(&app, node);
+        app.set_dpr(DevicePixelRatio::new(2.0).expect("2x"));
+        let _ = app.drain().expect("dpi frame");
+        let table = motion_table(&app);
+        let evaluation = table.evaluate(app.app().clock());
+        let (_, pivot) = evaluation.rotation_for(slot).expect("rotation track");
+        assert_eq!(
+            pivot,
+            [40.0, 40.0],
+            "DPR 变更后旋转枢轴必须按新 DPR 重算（节点中心 20,20 × 2）"
+        );
+        assert!(
+            drive_until(&mut app, |_app| !kinds(&log).is_empty()),
+            "DPR 变更后旋转交棒必须收口且完成"
+        );
+        assert_eq!(kinds(&log), vec![AnimationEndKind::Finished]);
+    }
+
+    #[test]
+    fn a_rotate_handoff_follows_a_layout_move_without_drifting() {
+        let (mut app, node, _sink, _log) = setup();
+        let window = app.window_id();
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Rotate(std::f32::consts::TAU),
+                AnimationSpec::loop_tween(Duration::from_millis(400)),
+            )
+            .expect("animate loop");
+        assert!(drive_until(&mut app, has_handoff), "循环旋转必须交棒");
+        let slot = palette_slot_of(&app, node);
+        let pivot_before = motion_table(&app)
+            .evaluate(app.app().clock())
+            .rotation_for(slot)
+            .expect("rotation track")
+            .1;
+        assert_eq!(pivot_before, [20.0, 20.0], "交棒枢轴 = 节点中心");
+
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_layout_override(
+                node,
+                Some(crate::layout::LayoutOverride::new(LogicalRect::new(
+                    px(50.0),
+                    px(20.0),
+                    px(40.0),
+                    px(40.0),
+                ))),
+            )
+            .expect("move node");
+        tick(&mut app, 16);
+        tick(&mut app, 16);
+        let slot = palette_slot_of(&app, node);
+        let pivot_after = motion_table(&app)
+            .evaluate(app.app().clock())
+            .rotation_for(slot)
+            .expect("rotation track after move")
+            .1;
+        assert_eq!(
+            pivot_after,
+            [70.0, 40.0],
+            "布局移动后旋转枢轴必须跟随新的设备中心"
+        );
+        for _ in 0..4 {
+            tick(&mut app, 16);
+        }
+        let pivot_later = motion_table(&app)
+            .evaluate(app.app().clock())
+            .rotation_for(slot)
+            .expect("rotation track after loop")
+            .1;
+        assert_eq!(pivot_later, pivot_after, "循环旋转不得随帧漂移枢轴");
+    }
+
+    #[test]
+    fn a_rebaked_chunk_invalidates_its_palette_handoff() {
+        use crate::paint::style_builder::StyleBuilder;
+
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let sink = recording_sink();
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .attach_frame_sink(sink);
+        let container = {
+            let w = app.app_mut().window_mut(window).expect("window");
+            let root = w.tree().root();
+            NodeBuilder::boxed()
+                .style(StyleBuilder::new().size(px(200.0), px(200.0)).build())
+                .build(w.tree_mut(), root)
+                .expect("container")
+        };
+        let node = {
+            let w = app.app_mut().window_mut(window).expect("window");
+            NodeBuilder::boxed()
+                .style(StyleBuilder::new().size(px(40.0), px(40.0)).build())
+                .paint(crate::paint::style::PaintSpec {
+                    background: Color::WHITE,
+                    ..crate::paint::style::PaintSpec::default()
+                })
+                .build(w.tree_mut(), container)
+                .expect("node")
+        };
+        let _ = app.drain().expect("warm frame");
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Translate(LogicalPoint::new(px(40.0), px(0.0))),
+                AnimationSpec::loop_tween(Duration::from_millis(400)),
+            )
+            .expect("animate loop");
+        assert!(drive_until(&mut app, has_handoff), "平移循环必须交棒");
+        let chunk = app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .chunk_of(node)
+            .expect("chunk");
+        assert_ne!(
+            app.app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .chunks
+                .chunk_translate(chunk),
+            crate::paint::scene::CHUNK_TRANSLATE_NONE,
+            "交棒前提：chunk 必须已外部化"
+        );
+
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_style(
+                container,
+                StyleBuilder::new()
+                    .size(px(200.0), px(200.0))
+                    .overflow_hidden()
+                    .build(),
+            )
+            .expect("clip container");
+        let _ = app.drain().expect("rebake frame");
+        let _ = app.drain().expect("revalidate frame");
+
+        let tree = app.app().window(window).expect("window").tree();
+        assert_eq!(
+            tree.chunks.chunk_translate(chunk),
+            crate::paint::scene::CHUNK_TRANSLATE_NONE,
+            "祖先裁剪后 chunk 必须重烘焙为非外部"
+        );
+        assert!(
+            !has_handoff(&app),
+            "chunk 重烘焙后必须丢弃失效的 palette 绑定"
+        );
+        assert!(
+            app.app().animations_running(window),
+            "palette 绑定失效不得取消循环动画"
+        );
+        assert!(motion_table(&app).is_empty(), "失效绑定不得留在 motion 表");
+
+        let before = app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .animated_translate_at(node.index() as usize);
+        tick(&mut app, 16);
+        tick(&mut app, 16);
+        let after = app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .animated_translate_at(node.index() as usize);
+        assert_ne!(before, after, "绑定失效后 UI 回退路径必须继续推进循环动画");
+    }
+
+    #[test]
     fn a_dpi_change_catches_up_the_handoff_and_completes() {
         let (mut app, node, _sink, log) = setup();
         animate_opacity(&mut app, node, 0.25, 400);
@@ -2528,6 +3426,78 @@ mod cpu_motion_tests {
             "交棒动画在无帧窗口上必须由完成期限收口"
         );
         assert_eq!(sink.frames(), frames, "完成本身不得伪造动画面");
+    }
+
+    #[test]
+    fn an_animation_samples_exactly_at_the_begin_frame_present_deadline() {
+        let (mut app, node, _sink, _log) = setup();
+        let id = animate_opacity(&mut app, node, 0.0, 40_000);
+        let start = slot_start(&app, id);
+        let deadline = start + Duration::from_secs(10);
+        assert!(
+            begin_frame_at(&mut app, deadline),
+            "持 token 的窗口必须构建帧"
+        );
+        let opacity = animated_opacity(&app, node);
+        assert!(
+            (opacity - 0.75).abs() < 1e-4,
+            "40s 线性动画在 deadline=start+10s 时必须采样为 0.75，实际 {opacity}"
+        );
+    }
+
+    #[test]
+    fn an_animation_completes_at_the_present_deadline_not_at_the_wall_clock() {
+        let (mut app, node, _sink, log) = setup();
+        let id = animate_opacity(&mut app, node, 0.25, 100);
+        let start = slot_start(&app, id);
+        assert!(
+            begin_frame_at(&mut app, start + Duration::from_millis(99)),
+            "第一帧必须构建"
+        );
+        assert!(kinds(&log).is_empty(), "deadline 早于完成时刻不得判定完成");
+        assert!(
+            begin_frame_at(&mut app, start + Duration::from_millis(100)),
+            "完成帧必须构建"
+        );
+        assert_eq!(
+            kinds(&log),
+            vec![AnimationEndKind::Finished],
+            "完成必须在 present_deadline == 解析完成时刻的帧上判定"
+        );
+        let opacity = animated_opacity(&app, node);
+        assert!(
+            (opacity - 0.25).abs() < 1e-4,
+            "完成帧必须落在终值：{opacity}"
+        );
+    }
+
+    #[test]
+    fn the_deadline_pump_uses_the_pending_begin_frame_deadline() {
+        let (mut app, node, _sink, log) = setup();
+        let id = animate_opacity(&mut app, node, 0.25, 100);
+        let window = app.window_id();
+        let start = slot_start(&app, id);
+        let period = Duration::from_millis(8);
+        let deadline = start + Duration::from_secs(5) + period;
+        let clock = app
+            .app()
+            .window(window)
+            .expect("window")
+            .frame_clock()
+            .clone();
+        assert!(clock.request_frame());
+        assert!(clock.note_vsync(deadline - period, period));
+        app.app_mut().tick_animation_deadlines();
+        assert_eq!(
+            kinds(&log),
+            vec![AnimationEndKind::Finished],
+            "有 BeginFrame 时完成判定必须用其 present_deadline，而不是未推进的 wall clock"
+        );
+        assert_eq!(
+            app.app().clock(),
+            start,
+            "墙钟未推进也必须完成：完成判定不得读 wall clock"
+        );
     }
 
     #[test]
@@ -2628,6 +3598,85 @@ mod cpu_motion_tests {
                 .count(),
             2,
             "两个窗口的动画面板互不干扰且各自恰好完成一次"
+        );
+    }
+
+    #[test]
+    fn deadline_completion_callbacks_use_their_own_window_frame_time() {
+        use std::{cell::Cell, rc::Rc};
+
+        let mut app = TestApp::new();
+        let first = app.window_id();
+        let second = app
+            .app_mut()
+            .try_create_window(crate::window::WindowOptions::default())
+            .expect("second window");
+        for window in [first, second] {
+            let root = app.app().window(window).expect("window").tree().root();
+            NodeBuilder::boxed()
+                .layout_override(LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0)))
+                .paint(PaintSpec {
+                    background: Color::WHITE,
+                    ..PaintSpec::default()
+                })
+                .build(
+                    app.app_mut().window_mut(window).expect("window").tree_mut(),
+                    root,
+                )
+                .expect("node");
+        }
+        let start = app.app().clock();
+        for window in [first, second] {
+            let root = app.app().window(window).expect("window").tree().root();
+            let node = app
+                .app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .child_at(root, 0)
+                .expect("node");
+            app.app_mut()
+                .animate(
+                    window,
+                    node,
+                    AnimationTarget::Opacity(0.5),
+                    AnimationSpec::Tween {
+                        duration: Duration::from_millis(100),
+                        easing: Easing::Linear,
+                    },
+                )
+                .expect("animate");
+        }
+        let seen: Rc<Cell<(Option<Instant>, Option<Instant>)>> = Rc::new(Cell::new((None, None)));
+        let observed = Rc::clone(&seen);
+        app.app_mut().on_animation_complete(move |app, event| {
+            let recorded = app.frame_time();
+            let (mut first_seen, mut second_seen) = observed.get();
+            if event.id.window() == first {
+                first_seen = Some(recorded);
+            } else {
+                second_seen = Some(recorded);
+            }
+            observed.set((first_seen, second_seen));
+        });
+        let period = Duration::from_millis(8);
+        let first_deadline = start + Duration::from_secs(1);
+        let second_deadline = start + Duration::from_secs(9);
+        for (window, deadline) in [(first, first_deadline), (second, second_deadline)] {
+            let clock = app
+                .app()
+                .window(window)
+                .expect("window")
+                .frame_clock()
+                .clone();
+            assert!(clock.request_frame());
+            assert!(clock.note_vsync(deadline - period, period));
+        }
+        app.app_mut().tick_animation_deadlines();
+        assert_eq!(
+            seen.get(),
+            (Some(first_deadline), Some(second_deadline)),
+            "每个窗口的完成回调必须看到自己的 present_deadline"
         );
     }
 

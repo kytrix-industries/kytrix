@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    time::Duration,
 };
 
 use smol_str::SmolStr;
@@ -8,9 +9,9 @@ use ui_core::{
     a11y::{A11yOverride, A11yRole},
     app::App,
     error::EngineError,
-    interaction::ActionCtx,
+    interaction::{ActionCtx, AnimatedValue, AnimationSpec, AnimationTarget, Easing},
     layout::LayoutOverride,
-    math::{LogicalPx, LogicalRect, LogicalSize, px},
+    math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{
         builder::NodeBuilder,
         dependency::ReadCtx,
@@ -62,7 +63,15 @@ struct ToggleInner {
     checked: Signal<bool>,
     mix: Transient<f32>,
     mix_target: Cell<f32>,
+    knob: Cell<Option<KnobState>>,
     geometry: Rc<RefCell<Geometry>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct KnobState {
+    base: LogicalRect,
+    travel: LogicalPx,
+    checked: bool,
 }
 
 #[derive(Default)]
@@ -92,6 +101,7 @@ impl Toggle {
                 checked,
                 mix,
                 mix_target: Cell::new(0.0),
+                knob: Cell::new(None),
                 geometry: Rc::new(RefCell::new(Geometry::default())),
             }),
             kind: ToggleKind::Checkbox,
@@ -273,6 +283,28 @@ impl Toggle {
             geo.window = Some(window);
             geo.node = Some(node);
         }
+        if self.kind == ToggleKind::Switch
+            && let Some(knob) = inner.geometry.borrow().knob
+        {
+            let metrics = track_metrics(self.size);
+            let knob_size = metrics.height - metrics.inset * 2.0;
+            let travel = metrics.width - knob_size - metrics.inset * 2.0;
+            let progress = if self.initial_checked { 1.0f32 } else { 0.0f32 };
+            app.animate(
+                window,
+                knob,
+                AnimationTarget::Translate(LogicalPoint::new(travel * progress, px(0.0))),
+                AnimationSpec::Tween {
+                    duration: Duration::ZERO,
+                    easing: Easing::EaseOutCubic,
+                },
+            )?;
+            inner.knob.set(Some(KnobState {
+                base: LogicalRect::new(metrics.inset, metrics.inset, knob_size, knob_size),
+                travel,
+                checked: self.initial_checked,
+            }));
+        }
         Ok(node)
     }
 
@@ -288,22 +320,21 @@ impl Toggle {
             let nodes = self.inner.interactive.animation_nodes();
             app.animate_values(
                 window,
-                ui_core::interaction::AnimatedValue::Scalar {
+                AnimatedValue::Scalar {
                     target: self.inner.mix,
                     to: target,
                 },
                 &nodes,
-                ui_core::interaction::AnimationSpec::Tween {
+                AnimationSpec::Tween {
                     duration: self.inner.theme.tokens().animation_tick,
-                    easing: ui_core::interaction::Easing::EaseOutCubic,
+                    easing: Easing::EaseOutCubic,
                 },
             )?;
             changed = true;
         }
-        changed |= match self.kind {
-            ToggleKind::Switch => self.sync_knob(app)?,
-            ToggleKind::Checkbox | ToggleKind::Radio => false,
-        };
+        if self.kind == ToggleKind::Switch {
+            changed |= self.reconcile_knob(app, checked)?;
+        }
         Ok(changed)
     }
 
@@ -315,7 +346,7 @@ impl Toggle {
         self.inner.interactive.release(app) + app.release_scope(self.inner.scope)
     }
 
-    fn sync_knob(&self, app: &mut App) -> Result<bool, EngineError> {
+    fn reconcile_knob(&self, app: &mut App, checked: bool) -> Result<bool, EngineError> {
         let (Some(window), Some(track), Some(knob)) = (
             self.inner.geometry.borrow().window,
             self.inner.geometry.borrow().control,
@@ -330,17 +361,40 @@ impl Toggle {
         let knob_size = (bounds.size.height - inset * 2.0)
             .min(bounds.size.width - inset * 2.0)
             .max(px(1.0));
+        let base = LogicalRect::new(
+            inset,
+            inset.min((bounds.size.height - knob_size).max(px(0.0))),
+            knob_size,
+            knob_size,
+        );
         let travel = (bounds.size.width - knob_size - inset * 2.0).max(px(0.0));
-        let offset = (inset + travel * self.mix(app))
-            .value()
-            .clamp(0.0, (bounds.size.width - knob_size).max(px(0.0)).value());
-        let top = inset.min((bounds.size.height - knob_size).max(px(0.0)));
-        set_override(
-            app,
-            window,
-            knob,
-            LogicalRect::new(px(offset), top, knob_size, knob_size),
-        )
+        let progress = if checked { 1.0f32 } else { 0.0f32 };
+        let target = LogicalPoint::new(travel * progress, px(0.0));
+        let previous = self.inner.knob.get();
+        let geometry_changed =
+            previous.is_none_or(|previous| previous.base != base || previous.travel != travel);
+        let checked_changed = previous.is_none_or(|previous| previous.checked != checked);
+        if !geometry_changed && !checked_changed {
+            return Ok(false);
+        }
+        if geometry_changed {
+            write_knob_base(app, window, knob, base)?;
+        }
+        let spec = AnimationSpec::Tween {
+            duration: if geometry_changed {
+                Duration::ZERO
+            } else {
+                self.inner.theme.tokens().animation_tick
+            },
+            easing: Easing::EaseOutCubic,
+        };
+        app.animate(window, knob, AnimationTarget::Translate(target), spec)?;
+        self.inner.knob.set(Some(KnobState {
+            base,
+            travel,
+            checked,
+        }));
+        Ok(true)
     }
 }
 
@@ -353,12 +407,12 @@ fn layout_bounds(app: &App, window: WindowId, node: NodeId) -> Option<LogicalRec
         .filter(|bounds| !bounds.is_empty())
 }
 
-fn set_override(
+fn write_knob_base(
     app: &mut App,
     window: WindowId,
     node: NodeId,
     rect: LogicalRect,
-) -> Result<bool, EngineError> {
+) -> Result<(), EngineError> {
     let current = app
         .window(window)
         .ok_or(EngineError::UnknownWindow { window })?
@@ -368,13 +422,12 @@ fn set_override(
         .and_then(|target| target.layout_override())
         .map(|layout| layout.rect);
     if current == Some(rect) {
-        return Ok(false);
+        return Ok(());
     }
     app.window_mut(window)
         .ok_or(EngineError::UnknownWindow { window })?
         .tree_mut()
-        .set_layout_override(node, Some(LayoutOverride::new(rect)))?;
-    Ok(true)
+        .set_layout_override(node, Some(LayoutOverride::new(rect)))
 }
 
 impl UnifiedSizable for Toggle {
@@ -663,12 +716,12 @@ fn toggle_colors(
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, rc::Rc};
+    use std::{cell::Cell, rc::Rc, time::Duration};
 
     use ui_core::{
         a11y::A11yRole,
         event::{InputEvent, KeyCode, Modifiers, PointerButton},
-        math::{LogicalPoint, LogicalRect, LogicalSize, px},
+        math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
         node::{builder::NodeBuilder, id::NodeId},
         paint::{
             color::{Color, ColorResolver},
@@ -691,6 +744,7 @@ mod tests {
         app: TestApp,
         toggle: Toggle,
         node: NodeId,
+        parent: Option<NodeId>,
         reported: Rc<Cell<Option<bool>>>,
         theme: ThemeHandle,
     }
@@ -736,7 +790,7 @@ mod tests {
         let toggle = configure(toggle);
         let window = app.window_id();
         let root = app.app().window(window).expect("window").tree().root();
-        let parent = parent_width.map_or(root, |width| {
+        let narrow_parent = parent_width.map(|width| {
             NodeBuilder::boxed()
                 .style(
                     StyleBuilder::new()
@@ -751,6 +805,7 @@ mod tests {
                 )
                 .expect("窄容器")
         });
+        let parent = narrow_parent.unwrap_or(root);
         let node = toggle.build(app.app_mut(), window, parent).expect("build");
         let _ = app.drain().expect("frame");
         let _ = toggle.sync(app.app_mut());
@@ -759,6 +814,7 @@ mod tests {
             app,
             toggle,
             node,
+            parent: narrow_parent,
             reported,
             theme,
         }
@@ -769,15 +825,18 @@ mod tests {
     }
 
     fn settle(harness: &mut Harness) {
-        for _ in 0..4 {
-            harness.app.advance(std::time::Duration::from_millis(60));
+        for _ in 0..2 {
+            let _ = harness
+                .toggle
+                .sync(harness.app.app_mut())
+                .expect("endpoint sync");
+            for _ in 0..10 {
+                harness.app.advance(Duration::from_millis(16));
+                let _ = harness.app.drain().expect("frame");
+            }
+            harness.app.advance(Duration::from_millis(200));
             let _ = harness.app.drain().expect("frame");
-            let _ = harness.toggle.sync(harness.app.app_mut());
         }
-        harness.app.advance(std::time::Duration::from_millis(200));
-        let _ = harness.app.drain().expect("frame");
-        let _ = harness.toggle.sync(harness.app.app_mut());
-        let _ = harness.app.drain().expect("frame");
     }
 
     fn center(app: &TestApp, node: NodeId) -> LogicalPoint {
@@ -785,6 +844,33 @@ mod tests {
         LogicalPoint::new(
             bounds.origin.x + bounds.size.width / 2.0,
             bounds.origin.y + bounds.size.height / 2.0,
+        )
+    }
+
+    fn screen_rect(harness: &Harness, node: NodeId) -> LogicalRect {
+        let window = harness.app.window_id();
+        harness
+            .app
+            .app()
+            .window(window)
+            .expect("window")
+            .node_screen_rect(node)
+            .expect("screen rect")
+    }
+
+    fn knob_endpoints(harness: &Harness) -> (LogicalPx, LogicalPx) {
+        let inset = super::track_metrics(crate::kit::size::UnifiedSize::Medium).inset;
+        let track = harness
+            .app
+            .probe()
+            .bounds(harness.toggle.control_node().expect("track"))
+            .expect("track bounds");
+        let knob_size = (track.size.height - inset * 2.0)
+            .min(track.size.width - inset * 2.0)
+            .max(px(1.0));
+        (
+            track.origin.x + inset,
+            track.origin.x + track.size.width - inset - knob_size,
         )
     }
 
@@ -955,6 +1041,7 @@ mod tests {
     fn reduce_motion_lands_the_toggle_mark_without_an_animation_slot() {
         let mut harness = harness(ToggleKind::Switch, false);
         let window = harness.app.window_id();
+        let (_, right) = knob_endpoints(&harness);
         harness.app.app_mut().set_reduce_motion(true);
         click(&mut harness);
 
@@ -963,6 +1050,13 @@ mod tests {
             harness.toggle.mix(harness.app.app()),
             1.0,
             "reduce_motion 必须直接落终值"
+        );
+        assert_eq!(
+            screen_rect(&harness, harness.toggle.knob_node().expect("knob"))
+                .origin
+                .x,
+            right,
+            "reduce_motion 下滑块必须直接落终值"
         );
         assert!(
             !harness.app.app().animations_running(window),
@@ -1093,21 +1187,126 @@ mod tests {
     fn the_switch_knob_moves_from_left_to_right() {
         let mut harness = harness(ToggleKind::Switch, false);
         let knob = harness.toggle.knob_node().expect("knob");
-        let track = harness.toggle.control_node().expect("track");
-        let before = override_rect(&harness, knob);
-        assert_eq!(
-            before.origin.x,
-            super::track_metrics(crate::kit::size::UnifiedSize::Medium).inset,
-            "未选中滑块贴左"
-        );
+        let (left, right) = knob_endpoints(&harness);
+        assert_eq!(screen_rect(&harness, knob).origin.x, left, "未选中滑块贴左");
         click(&mut harness);
         settle(&mut harness);
-        let after = override_rect(&harness, knob);
-        assert!(after.origin.x > before.origin.x, "选中后滑块向右移动");
-        let track_bounds = harness.app.probe().bounds(track).expect("track");
+        assert_eq!(
+            screen_rect(&harness, knob).origin.x,
+            right,
+            "选中后滑块贴右"
+        );
+        assert_eq!(
+            override_rect(&harness, knob).origin.x,
+            super::track_metrics(crate::kit::size::UnifiedSize::Medium).inset,
+            "布局覆盖只保留静态基座"
+        );
+    }
+
+    #[test]
+    fn the_engine_animates_the_switch_knob_without_per_frame_sync() {
+        let mut harness = harness(ToggleKind::Switch, false);
+        let window = harness.app.window_id();
+        let knob = harness.toggle.knob_node().expect("knob");
+        let (left, right) = knob_endpoints(&harness);
+        assert_eq!(screen_rect(&harness, knob).origin.x, left, "未选中滑块贴左");
         assert!(
-            after.origin.x + after.size.width <= track_bounds.size.width + 0.5,
-            "滑块不得移出轨道"
+            !harness.app.app().frame_hook_installed(),
+            "Toggle 不得安装应用级 frame hook"
+        );
+        let hooks = harness.app.app().frame_hook_invocations();
+        click(&mut harness);
+        assert!(
+            harness.app.app().animations_running(window),
+            "一次状态 sync 后滑块动画必须由引擎持有"
+        );
+        let mut seen_intermediate = false;
+        let mut last = left.value();
+        for _ in 0..10 {
+            harness.app.advance(Duration::from_millis(16));
+            let _ = harness.app.drain().expect("animation frame");
+            let x = screen_rect(&harness, knob).origin.x.value();
+            assert!(x + 0.001 >= last, "滑块必须单调向右：{last} -> {x}");
+            last = x;
+            seen_intermediate |= x > left.value() + 0.5 && x < right.value() - 0.5;
+        }
+        assert!(
+            seen_intermediate,
+            "两次 sync 之间滑块必须出现过严格处于两端的中间位置"
+        );
+        assert!(
+            (last - right.value()).abs() < 0.5,
+            "滑块必须收敛到右端：{last} vs {}",
+            right.value()
+        );
+        assert_eq!(
+            harness.app.app().frame_hook_invocations(),
+            hooks,
+            "动画不得依赖应用级 frame hook"
+        );
+    }
+
+    #[test]
+    fn a_settled_switch_requests_no_further_frames() {
+        let mut harness = harness(ToggleKind::Switch, false);
+        let window = harness.app.window_id();
+        click(&mut harness);
+        settle(&mut harness);
+        assert!(
+            !harness.app.app().animations_running(window),
+            "settle 后不得残留动画槽"
+        );
+        let requests = harness.app.app().frame_requests();
+        let hooks = harness.app.app().frame_hook_invocations();
+        for _ in 0..3 {
+            harness.app.advance(Duration::from_millis(60));
+            let record = harness.app.drain().expect("idle frame");
+            assert!(!record.rendered, "settle 后不得再脏绘制");
+        }
+        assert_eq!(
+            harness.app.app().frame_requests(),
+            requests,
+            "settle 后不得再请求帧"
+        );
+        assert_eq!(harness.app.app().frame_hook_invocations(), hooks);
+    }
+
+    #[test]
+    fn a_narrowed_track_snaps_the_knob_inside_without_an_animation() {
+        let mut harness = harness_in(
+            test_app_with_scale(1.0),
+            Some(60.0),
+            ToggleKind::Switch,
+            true,
+            std::convert::identity,
+        );
+        let window = harness.app.window_id();
+        let parent = harness.parent.expect("narrow parent");
+        let tree = harness
+            .app
+            .app_mut()
+            .window_mut(window)
+            .expect("window")
+            .tree_mut();
+        let mut style = tree.get(parent).expect("parent").style().clone();
+        style.width(taffy::style::Dimension::length(20.0));
+        tree.set_style(parent, style).expect("narrow style");
+        let _ = harness.app.drain().expect("layout frame");
+        assert!(harness.toggle.sync(harness.app.app_mut()).expect("sync"));
+        let _ = harness.app.drain().expect("placement frame");
+        assert!(
+            !harness.app.app().animations_running(window),
+            "几何变化必须零时长重定向，不得注册动画槽"
+        );
+        let track = harness
+            .app
+            .probe()
+            .bounds(harness.toggle.control_node().expect("track"))
+            .expect("track bounds");
+        let knob = screen_rect(&harness, harness.toggle.knob_node().expect("knob"));
+        assert!(
+            knob.origin.x + knob.size.width <= track.origin.x + track.size.width + px(0.5),
+            "缩窄后滑块必须重定向到轨道内：{knob:?} vs {track:?}"
         );
     }
 
@@ -1356,7 +1555,12 @@ mod tests {
         assert_eq!(
             override_rect(&unchecked, knob),
             LogicalRect::new(px(4.0), px(4.0), px(12.0), px(12.0)),
-            "未选中滑块几何"
+            "未选中滑块静态基座"
+        );
+        assert_eq!(
+            screen_rect(&unchecked, knob).origin.x,
+            track.origin.x + px(4.0),
+            "未选中滑块视觉位置"
         );
 
         let mut checked = harness(ToggleKind::Switch, true);
@@ -1373,10 +1577,21 @@ mod tests {
             [px(10.0); 4],
             "switch 轨道圆角半径"
         );
+        let checked_knob = checked.toggle.knob_node().expect("knob");
+        let checked_track = checked
+            .app
+            .probe()
+            .bounds(checked.toggle.control_node().expect("track"))
+            .expect("track bounds");
         assert_eq!(
-            override_rect(&checked, checked.toggle.knob_node().expect("knob")),
-            LogicalRect::new(px(20.0), px(4.0), px(12.0), px(12.0)),
-            "选中滑块几何：inset 4 + travel 16"
+            override_rect(&checked, checked_knob),
+            LogicalRect::new(px(4.0), px(4.0), px(12.0), px(12.0)),
+            "选中滑块的静态基座不随状态变化"
+        );
+        assert_eq!(
+            screen_rect(&checked, checked_knob).origin.x,
+            checked_track.origin.x + px(20.0),
+            "选中滑块视觉位置：inset 4 + travel 16"
         );
 
         let checkbox = harness(ToggleKind::Checkbox, true);
@@ -1426,24 +1641,27 @@ mod tests {
                 .probe()
                 .bounds(harness.toggle.control_node().expect("track"))
                 .expect("track bounds");
-            let knob = override_rect(&harness, harness.toggle.knob_node().expect("knob"));
+            let knob = screen_rect(&harness, harness.toggle.knob_node().expect("knob"));
             assert!(
                 track.size.width.value() < 36.0,
                 "宽度 {width}: track 必须确实被压窄（实际 {}）",
                 track.size.width
             );
-            assert!(knob.origin.x.value() >= 0.0, "宽度 {width}: 滑块左缘越界");
             assert!(
-                knob.origin.x + knob.size.width <= track.size.width + 1e-4,
-                "宽度 {width}: 滑块右缘 {} 超出轨道宽 {}",
-                knob.origin.x + knob.size.width,
-                track.size.width
+                knob.origin.x.value() >= track.origin.x.value(),
+                "宽度 {width}: 滑块左缘越界"
             );
             assert!(
-                knob.origin.y + knob.size.height <= track.size.height + 1e-4,
-                "宽度 {width}: 滑块下缘 {} 超出轨道高 {}",
+                knob.origin.x + knob.size.width <= track.origin.x + track.size.width + px(1e-4),
+                "宽度 {width}: 滑块右缘 {} 超出轨道右缘 {}",
+                knob.origin.x + knob.size.width,
+                track.origin.x + track.size.width
+            );
+            assert!(
+                knob.origin.y + knob.size.height <= track.origin.y + track.size.height + px(1e-4),
+                "宽度 {width}: 滑块下缘 {} 超出轨道下缘 {}",
                 knob.origin.y + knob.size.height,
-                track.size.height
+                track.origin.y + track.size.height
             );
         }
     }

@@ -4,6 +4,8 @@ mod focus;
 mod frame;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 pub(crate) mod frame_clock;
+#[cfg(windows)]
+pub(crate) mod pacer;
 mod paint;
 pub(crate) mod record;
 pub mod resources;
@@ -713,7 +715,14 @@ impl Window {
         {
             renderer.note_refresh_hz(hz);
         }
-        if minimized {
+        #[cfg(windows)]
+        let occluded = self
+            .renderer
+            .as_ref()
+            .is_some_and(Renderer::window_occluded);
+        #[cfg(not(windows))]
+        let occluded = false;
+        if minimized || occluded {
             if self.frame_clock.pause() {
                 self.wake_renderer();
             }
@@ -721,7 +730,7 @@ impl Window {
         }
         let resumed = self.frame_clock.resume();
         let animating_changed = self.frame_clock.set_animating(animating);
-        let requested = wants_frame && self.frame_clock.request_frame();
+        let requested = (wants_frame || resumed) && self.frame_clock.request_frame();
         if resumed || requested || (animating_changed && animating) {
             self.wake_renderer();
         }

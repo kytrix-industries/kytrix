@@ -87,7 +87,7 @@ const LAYER_PUSH_BYTES: usize = (FRAME_UNIFORM_DWORDS + LAYER_UNIFORM_DWORDS as 
 
 const PALETTE_BYTES: usize = 16;
 
-const PALETTE_IDENTITY: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+const PALETTE_IDENTITY: [[f32; 4]; 2] = [[0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]];
 
 const TARGET_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm_sRGB;
 
@@ -1189,7 +1189,7 @@ impl UploadArena {
             .len()
             .min(crate::render::frame::MAX_CLIP_ENTRIES) as u32;
         let palette = payload.palette();
-        let palette_count = palette.map_or(0, |palette| palette.device_transforms().len() as u32);
+        let palette_count = palette.map_or(2, |palette| palette.device_transforms().len() as u32);
         let mut capacity_grew = false;
         if instance_count > self.slots[slot].instance_capacity {
             let capacity = instance_count.next_power_of_two().max(256);
@@ -1304,7 +1304,7 @@ impl UploadArena {
                 std::ptr::copy_nonoverlapping(
                     PALETTE_IDENTITY.as_ptr().cast::<u8>(),
                     self.slots[slot].palette.contents().as_ptr().cast::<u8>(),
-                    PALETTE_BYTES,
+                    PALETTE_IDENTITY.len() * PALETTE_BYTES,
                 );
             }
         }

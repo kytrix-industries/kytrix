@@ -64,7 +64,7 @@ fn app_subsystem_defaults_match_a_fresh_engine() {
     let a11y = A11yState::default();
     assert!(a11y.delivered.is_empty());
     assert!(a11y.handlers.is_empty());
-    let animation = AnimationState::default();
+    let animation = AnimationState::new(std::time::Instant::now());
     assert_eq!(animation.next_animation, 1);
     assert_eq!(animation.next_timer, 1);
     let windows = WindowSet::default();

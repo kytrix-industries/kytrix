@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
 use ui_core::{
     a11y::A11yOverride,
     error::EngineError,
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
-    node::{builder::NodeBuilder, id::NodeId, tree::HitFocusSkip},
+    node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::HitFocusSkip},
     paint::{
         canvas::Canvas,
         color::Color,
@@ -13,10 +13,13 @@ use ui_core::{
         style_builder::StyleBuilder,
     },
 };
-use ui_kit::theme::handle::ThemeHandle;
+use ui_kit::theme::{handle::ThemeHandle, role::Role};
 use widget::cx::WidgetCx;
 
-use super::model::{GroupedLevel, WINDOW_SIZES, interpolated_ratio};
+use super::{
+    model::{GroupedBook, GroupedLevel, WINDOW_SIZES, interpolated_ratio},
+    motion::depth_progress,
+};
 
 pub(super) const ROW_GAP: LogicalPx = px(1.0);
 
@@ -153,44 +156,93 @@ pub(super) fn imbalance_canvas(
     canvas
 }
 
-struct BarsKey {
-    levels: Arc<[GroupedLevel]>,
-    size: LogicalSize,
-    progress: f32,
-    font_size: LogicalPx,
-    offset: LogicalPx,
-    color: Color,
-    asks: bool,
+#[derive(Clone, Debug, Default)]
+pub(super) struct DepthLevels {
+    ask: Arc<[GroupedLevel]>,
+    bid: Arc<[GroupedLevel]>,
+    previous_imbalance: f32,
+    current_imbalance: f32,
 }
 
-impl BarsKey {
-    fn matches(
-        &self,
-        levels: &Arc<[GroupedLevel]>,
-        size: LogicalSize,
-        progress: f32,
-        font_size: LogicalPx,
-        offset: LogicalPx,
-        color: Color,
-        asks: bool,
-    ) -> bool {
-        Arc::ptr_eq(&self.levels, levels)
-            && self.size == size
-            && self.progress == progress
-            && self.font_size == font_size
-            && self.offset == offset
-            && self.color == color
-            && self.asks == asks
+impl DepthLevels {
+    pub(super) fn of(book: &GroupedBook) -> Self {
+        Self {
+            ask: book.asks.clone(),
+            bid: book.bids.clone(),
+            previous_imbalance: book.previous_imbalance,
+            current_imbalance: book.current_imbalance,
+        }
     }
 }
 
-fn build_clipped_canvas(
-    cx: &mut WidgetCx<'_>,
-    parent: NodeId,
-    selector: &'static str,
-    theme: ThemeHandle,
-) -> Result<NodeId, EngineError> {
-    let container = NodeBuilder::boxed()
+impl PartialEq for DepthLevels {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.ask, &other.ask)
+            && Arc::ptr_eq(&self.bid, &other.bid)
+            && self.previous_imbalance == other.previous_imbalance
+            && self.current_imbalance == other.current_imbalance
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct BarsScroll {
+    pub ask_offset: LogicalPx,
+    pub bid_offset: LogicalPx,
+}
+
+pub(super) struct DepthMotion {
+    span: f32,
+    started_at: Option<Instant>,
+    last_progress: f32,
+}
+
+impl DepthMotion {
+    pub(super) fn new() -> Self {
+        Self {
+            span: 0.0,
+            started_at: None,
+            last_progress: 1.0,
+        }
+    }
+
+    pub(super) fn span(&self) -> f32 {
+        self.span
+    }
+
+    pub(super) fn last_progress(&self) -> f32 {
+        self.last_progress
+    }
+
+    pub(super) fn retarget(&mut self, span: f32) {
+        self.span = span;
+        self.started_at = None;
+        self.last_progress = 0.0;
+    }
+
+    pub(super) fn settle(&mut self) {
+        self.span = 0.0;
+        self.started_at = None;
+        self.last_progress = 1.0;
+    }
+
+    fn sample(&mut self, frame_time: Instant) -> f32 {
+        let started_at = *self.started_at.get_or_insert(frame_time);
+        let progress = depth_progress(frame_time.saturating_duration_since(started_at), self.span);
+        self.last_progress = progress;
+        progress
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct DepthSources {
+    pub levels: Signal<DepthLevels>,
+    pub scroll: Signal<BarsScroll>,
+    pub epoch: Signal<u64>,
+    pub motion: Rc<RefCell<DepthMotion>>,
+}
+
+fn build_clip_container(cx: &mut WidgetCx<'_>, parent: NodeId) -> Result<NodeId, EngineError> {
+    NodeBuilder::boxed()
         .style(
             StyleBuilder::new()
                 .absolute()
@@ -205,28 +257,20 @@ fn build_clipped_canvas(
             hidden: true,
             ..A11yOverride::default()
         })
-        .build(cx.tree_mut(), parent)?;
-    NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
-        .id(selector)
-        .style(StyleBuilder::new().size_full().build())
-        .bind_style(move |read| {
-            let _ = theme.appearance(read);
-            StylePatch::default()
-        })
-        .build(cx.tree_mut(), container)
+        .build(cx.tree_mut(), parent)
 }
 
 pub(super) struct SideCanvas {
     canvas: Option<NodeId>,
-    prepared: Option<BarsKey>,
 }
 
 impl SideCanvas {
     pub(super) const fn new() -> Self {
-        Self {
-            canvas: None,
-            prepared: None,
-        }
+        Self { canvas: None }
+    }
+
+    pub(super) fn node(&self) -> Option<NodeId> {
+        self.canvas
     }
 
     pub(super) fn build(
@@ -235,85 +279,62 @@ impl SideCanvas {
         parent: NodeId,
         selector: &'static str,
         theme: ThemeHandle,
-    ) -> Result<(), EngineError> {
-        self.canvas = Some(build_clipped_canvas(cx, parent, selector, theme)?);
-        Ok(())
-    }
-
-    pub(super) fn sync(
-        &mut self,
-        cx: &mut WidgetCx<'_>,
-        levels: &Arc<[GroupedLevel]>,
-        progress: f32,
-        font_size: LogicalPx,
-        offset: LogicalPx,
-        color: Color,
+        role: Role,
         asks: bool,
+        font_size: LogicalPx,
+        sources: &DepthSources,
     ) -> Result<(), EngineError> {
-        let Some(canvas_node) = self.canvas else {
-            return Ok(());
-        };
-        let Ok(target) = cx.tree().get(canvas_node) else {
-            return Ok(());
-        };
-        let bounds = target.layout().bounds;
-        let size = bounds.size;
-        if size.width <= px(0.0) || size.height <= px(0.0) {
-            return Ok(());
-        }
-        if self.prepared.as_ref().is_some_and(|prepared| {
-            prepared.matches(levels, size, progress, font_size, offset, color, asks)
-        }) {
-            return Ok(());
-        }
-        let canvas = bars_canvas(size, levels, progress, font_size, offset, color, asks);
-        cx.set_canvas(canvas_node, canvas)?;
-        self.prepared = Some(BarsKey {
-            levels: levels.clone(),
-            size,
-            progress,
-            font_size,
-            offset,
-            color,
-            asks,
-        });
+        let container = build_clip_container(cx, parent)?;
+        let levels = sources.levels;
+        let scroll = sources.scroll;
+        let epoch = sources.epoch;
+        let motion = Rc::clone(&sources.motion);
+        let style_theme = theme.clone();
+        let color_theme = theme;
+        let canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+            .id(selector)
+            .style(StyleBuilder::new().size_full().build())
+            .bind_style(move |read| {
+                let _ = style_theme.appearance(read);
+                StylePatch::default()
+            })
+            .bind_canvas(move |read| {
+                let _epoch = *read.read(&epoch);
+                let bounds = read.layout_bounds();
+                let size = bounds.size;
+                let scroll = *read.read(&scroll);
+                let offset = if asks {
+                    scroll.ask_offset
+                } else {
+                    scroll.bid_offset
+                };
+                if size.width <= px(0.0) || size.height <= px(0.0) {
+                    return Canvas::new(LogicalRect::default());
+                }
+                let color = color_theme.role(read, role);
+                let levels = read.read(&levels);
+                let frame_time = read.frame_time();
+                let progress = motion.borrow_mut().sample(frame_time);
+                let level_slice: &[GroupedLevel] = if asks { &levels.ask } else { &levels.bid };
+                bars_canvas(size, level_slice, progress, font_size, offset, color, asks)
+            })
+            .build(cx.tree_mut(), container)?;
+        self.canvas = Some(canvas);
         Ok(())
-    }
-}
-
-struct ImbalanceKey {
-    size: LogicalSize,
-    ask_ratio: f32,
-    ask_color: Color,
-    bid_color: Color,
-}
-
-impl ImbalanceKey {
-    fn matches(
-        &self,
-        size: LogicalSize,
-        ask_ratio: f32,
-        ask_color: Color,
-        bid_color: Color,
-    ) -> bool {
-        self.size == size
-            && self.ask_ratio == ask_ratio
-            && self.ask_color == ask_color
-            && self.bid_color == bid_color
     }
 }
 
 pub(super) struct Imbalance {
     canvas: Option<NodeId>,
-    prepared: Option<ImbalanceKey>,
 }
 
 impl Imbalance {
     pub(super) const fn new() -> Self {
-        Self {
-            canvas: None,
-            prepared: None,
-        }
+        Self { canvas: None }
+    }
+
+    pub(super) fn node(&self) -> Option<NodeId> {
+        self.canvas
     }
 
     pub(super) fn build(
@@ -321,49 +342,43 @@ impl Imbalance {
         cx: &mut WidgetCx<'_>,
         parent: NodeId,
         theme: ThemeHandle,
+        ask_role: Role,
+        bid_role: Role,
+        sources: &DepthSources,
     ) -> Result<(), EngineError> {
-        self.canvas = Some(build_clipped_canvas(cx, parent, IMBALANCE_SELECTOR, theme)?);
-        Ok(())
-    }
-
-    pub(super) fn sync(
-        &mut self,
-        cx: &mut WidgetCx<'_>,
-        ask_ratio: f32,
-        ask_color: Color,
-        bid_color: Color,
-    ) -> Result<(), EngineError> {
-        let Some(canvas_node) = self.canvas else {
-            return Ok(());
-        };
-        let Ok(target) = cx.tree().get(canvas_node) else {
-            return Ok(());
-        };
-        let bounds = target.layout().bounds;
-        let size = bounds.size;
-        if size.width <= px(0.0) || size.height <= px(0.0) {
-            return Ok(());
-        }
-        let ask_ratio = if ask_ratio.is_finite() {
-            ask_ratio.clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-        if self
-            .prepared
-            .as_ref()
-            .is_some_and(|prepared| prepared.matches(size, ask_ratio, ask_color, bid_color))
-        {
-            return Ok(());
-        }
-        let canvas = imbalance_canvas(size, ask_ratio, ask_color, bid_color);
-        cx.set_canvas(canvas_node, canvas)?;
-        self.prepared = Some(ImbalanceKey {
-            size,
-            ask_ratio,
-            ask_color,
-            bid_color,
-        });
+        let container = build_clip_container(cx, parent)?;
+        let levels = sources.levels;
+        let epoch = sources.epoch;
+        let motion = Rc::clone(&sources.motion);
+        let style_theme = theme.clone();
+        let color_theme = theme;
+        let canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+            .id(IMBALANCE_SELECTOR)
+            .style(StyleBuilder::new().size_full().build())
+            .bind_style(move |read| {
+                let _ = style_theme.appearance(read);
+                StylePatch::default()
+            })
+            .bind_canvas(move |read| {
+                let _epoch = *read.read(&epoch);
+                let size = read.layout_bounds().size;
+                if size.width <= px(0.0) || size.height <= px(0.0) {
+                    return Canvas::new(LogicalRect::default());
+                }
+                let levels = read.read(&levels);
+                let frame_time = read.frame_time();
+                let progress = motion.borrow_mut().sample(frame_time);
+                let ask_color = color_theme.role(read, ask_role);
+                let bid_color = color_theme.role(read, bid_role);
+                let ask_ratio = interpolated_ratio(
+                    levels.previous_imbalance,
+                    levels.current_imbalance,
+                    progress,
+                );
+                imbalance_canvas(size, ask_ratio, ask_color, bid_color)
+            })
+            .build(cx.tree_mut(), container)?;
+        self.canvas = Some(canvas);
         Ok(())
     }
 }
@@ -377,6 +392,7 @@ mod tests {
     use ui_core::paint::primitive::Primitive;
 
     use super::*;
+    use crate::motion::depth_is_active;
 
     const FONT_SIZE: LogicalPx = px(12.0);
 
@@ -517,7 +533,7 @@ mod tests {
 
     #[test]
     fn bars_canvas_should_carry_one_quad_per_visible_level() {
-        let levels: Arc<[GroupedLevel]> = Arc::from([level(0.2), level(0.5), level(1.0)]);
+        let levels = [level(0.2), level(0.5), level(1.0)];
         let side = bounds(0.0, 0.0, 300.0, 100.0);
 
         let canvas = bars_canvas(side.size, &levels, 1.0, FONT_SIZE, px(0.0), color(), true);
@@ -529,7 +545,7 @@ mod tests {
     fn an_interpolated_bar_should_sit_between_the_two_ratios_it_eases() {
         let mut easing = level(0.0);
         easing.current_ratio = 1.0;
-        let levels: Arc<[GroupedLevel]> = Arc::from([easing]);
+        let levels = [easing];
         let side = bounds(0.0, 0.0, 300.0, 100.0);
 
         let canvas = bars_canvas(side.size, &levels, 0.5, FONT_SIZE, px(0.0), color(), true);
@@ -559,30 +575,27 @@ mod tests {
     }
 
     #[test]
-    fn a_prepared_side_should_be_reused_for_a_frame_with_the_same_inputs() {
-        let levels: Arc<[GroupedLevel]> = Arc::from([level(0.5)]);
-        let side = bounds(0.0, 0.0, 300.0, 100.0);
-        let key = BarsKey {
-            levels: levels.clone(),
-            size: side.size,
-            progress: 1.0,
-            font_size: FONT_SIZE,
-            offset: px(0.0),
-            color: color(),
-            asks: true,
-        };
+    fn an_empty_size_draws_nothing() {
+        let side = LogicalSize::default();
+        let levels = [level(1.0)];
 
-        assert!(key.matches(&levels, side.size, 1.0, FONT_SIZE, px(0.0), color(), true));
-        assert!(!key.matches(&levels, side.size, 0.5, FONT_SIZE, px(0.0), color(), true));
-        assert!(!key.matches(
-            &Arc::from([level(0.5)]),
-            side.size,
-            1.0,
-            FONT_SIZE,
-            px(0.0),
-            color(),
-            true
-        ));
-        assert!(!key.matches(&levels, side.size, 1.0, FONT_SIZE, px(8.0), color(), true));
+        let canvas = bars_canvas(side, &levels, 1.0, FONT_SIZE, px(0.0), color(), true);
+
+        assert!(canvas.primitives().is_empty());
+    }
+
+    #[test]
+    fn depth_motion_should_sample_from_the_frame_time_it_first_saw() {
+        let start = Instant::now();
+        let mut motion = DepthMotion::new();
+        motion.retarget(1.0);
+
+        let first = motion.sample(start);
+        let later = motion.sample(start + std::time::Duration::from_millis(150));
+
+        assert_eq!(first, 0.0);
+        assert!(later > 0.83 && later < 0.84, "the sampled curve: {later}");
+        assert_eq!(motion.last_progress(), later);
+        assert!(depth_is_active(motion.span()));
     }
 }

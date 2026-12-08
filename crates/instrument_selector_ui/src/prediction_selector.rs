@@ -1261,7 +1261,7 @@ impl<S: PredictionEventSource> SelectorState<S> {
             items,
             TabBarOptions {
                 size: UnifiedSize::Small,
-                indicator: IndicatorAnimation::Fade,
+                indicator: IndicatorAnimation::Fill,
                 closable: false,
             },
         )

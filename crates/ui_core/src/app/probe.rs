@@ -6,6 +6,21 @@ macro_rules! probe_methods {
             self.frame_hook_invocations
         }
 
+        #[cfg(feature = "perf-probe")]
+        #[must_use]
+        pub fn runtime_diagnostics(
+            &self,
+            window: crate::window::WindowId,
+        ) -> Option<crate::perf::diagnostics::RuntimeDiagnostics> {
+            crate::perf::diagnostics::collect(self, window)
+        }
+
+        #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
+        #[must_use]
+        pub fn frame_sample_time(&self) -> std::time::Instant {
+            self.frame_time
+        }
+
         #[cfg(feature = "test-support")]
         pub fn note_frame_hook_trigger_for_test(&mut self, trigger: frame_hook::FrameHookTrigger) {
             self.note_frame_hook_trigger(trigger);

@@ -293,7 +293,7 @@ impl SrvHeap {
             quad_count.max(1),
             u32::try_from(crate::paint::instance::GLYPH_QUAD_BYTES).unwrap_or(u32::MAX),
         );
-        let palette_srv = buffer_srv(palette_count.max(1), 16);
+        let palette_srv = buffer_srv(palette_count.max(2), 16);
         let first = window_base + slot as u32 * SLOT_SRVS;
         unsafe {
             device.CreateShaderResourceView(

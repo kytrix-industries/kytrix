@@ -5,9 +5,16 @@ use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui_core::{
     a11y::{A11yOverride, A11yPatch, A11yRole},
+    app::App,
     error::EngineError,
+    interaction::{AnimatedValue, AnimationId, AnimationSpec, Easing},
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
-    node::{builder::NodeBuilder, id::NodeId, tree::HitFocusSkip},
+    node::{
+        builder::NodeBuilder,
+        id::NodeId,
+        signal::{Signal, SignalScope, Transient},
+        tree::HitFocusSkip,
+    },
     paint::{
         canvas::Canvas,
         geometry::GeometryId,
@@ -24,8 +31,9 @@ use super::{
     },
     hover::{HoveredSample, nearest_timestamp},
     paint::{
-        ChartColors, ChartSegment, SEGMENT_COUNT, SERIES_HALO_WIDTH, SERIES_STROKE_WIDTH,
-        line_geometry, paint, segment_clip,
+        ChartColors, ChartSegment, EndpointDot, EndpointOverlay, PULSE_DURATION, SEGMENT_COUNT,
+        SERIES_HALO_WIDTH, SERIES_STROKE_WIDTH, endpoint_canvas as paint_endpoint_canvas,
+        endpoint_clip, line_geometry, paint, segment_clip,
     },
     text::{ChartTextCache, format_axis_labels, format_percent_integer},
 };
@@ -218,7 +226,6 @@ struct PaintedKey {
     language: LanguageCode,
     colors: ChartColors,
     hovered: Option<HoveredSample>,
-    pulse: Option<f32>,
     meshes: [SeriesMeshes; MAX_LINES],
 }
 
@@ -230,7 +237,6 @@ impl PartialEq for PaintedKey {
             && self.language == other.language
             && self.colors == other.colors
             && self.hovered == other.hovered
-            && self.pulse == other.pulse
             && self.meshes == other.meshes
     }
 }
@@ -246,6 +252,15 @@ pub(crate) struct ChartCanvas {
     segments: Vec<SegmentNodes>,
     rects: Vec<LogicalRect>,
     parent_bounds: LogicalRect,
+    endpoint_container: Option<NodeId>,
+    endpoint_canvas: Option<NodeId>,
+    endpoint_rect: LogicalRect,
+    endpoint_data: Option<Signal<Arc<EndpointOverlay>>>,
+    pulse_pump: Option<Transient<f32>>,
+    pulse_epoch: Option<Signal<u64>>,
+    pulse_animation: Option<AnimationId>,
+    pulse_active: bool,
+    scope: Option<SignalScope>,
     prepared: Option<(PreparedKey, PreparedChart)>,
     painted: Option<PaintedKey>,
     text: ChartTextCache,
@@ -263,6 +278,15 @@ impl ChartCanvas {
             segments: Vec::with_capacity(SEGMENT_COUNT),
             rects: vec![LogicalRect::default(); SEGMENT_COUNT],
             parent_bounds: LogicalRect::default(),
+            endpoint_container: None,
+            endpoint_canvas: None,
+            endpoint_rect: LogicalRect::default(),
+            endpoint_data: None,
+            pulse_pump: None,
+            pulse_epoch: None,
+            pulse_animation: None,
+            pulse_active: false,
+            scope: None,
             prepared: None,
             painted: None,
             text: ChartTextCache::default(),
@@ -337,6 +361,44 @@ impl ChartCanvas {
                 .build(cx.tree_mut(), container)?;
             self.segments.push(SegmentNodes { container, canvas });
         }
+        let scope = cx.app_mut().signal_scope();
+        let endpoint_data: Signal<Arc<EndpointOverlay>> = cx
+            .app_mut()
+            .signal_scoped(scope, Arc::new(EndpointOverlay::default()));
+        let pulse_pump: Transient<f32> = cx.app_mut().transient_scoped(scope, 1.0_f32);
+        let pulse_epoch: Signal<u64> = cx.app_mut().signal_scoped(scope, 0_u64);
+        let endpoint_container = NodeBuilder::boxed()
+            .id(format_smolstr!("{CHART_SELECTOR}.endpoints"))
+            .style(segment_style(LogicalRect::default(), true))
+            .hit_focus_skip(HitFocusSkip::Container)
+            .a11y(A11yOverride {
+                hidden: true,
+                ..A11yOverride::default()
+            })
+            .build(cx.tree_mut(), node)?;
+        let read_data = endpoint_data;
+        let read_pump = pulse_pump;
+        let read_epoch = pulse_epoch;
+        let endpoint_canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
+            .style(StyleBuilder::new().size_full().build())
+            .hit_focus_skip(HitFocusSkip::Container)
+            .a11y(A11yOverride {
+                hidden: true,
+                ..A11yOverride::default()
+            })
+            .bind_canvas(move |read| {
+                let _epoch = *read.read(&read_epoch);
+                let overlay = read.read(&read_data);
+                let phase = *read.read_transient(&read_pump);
+                paint_endpoint_canvas(&overlay, phase)
+            })
+            .build(cx.tree_mut(), endpoint_container)?;
+        self.endpoint_container = Some(endpoint_container);
+        self.endpoint_canvas = Some(endpoint_canvas);
+        self.endpoint_data = Some(endpoint_data);
+        self.pulse_pump = Some(pulse_pump);
+        self.pulse_epoch = Some(pulse_epoch);
+        self.scope = Some(scope);
         self.node = Some(node);
         Ok(node)
     }
@@ -361,7 +423,6 @@ impl ChartCanvas {
         cx: &mut WidgetCx<'_>,
         snapshot: &Arc<PredictionMarketSnapshot>,
         pointer: Option<LogicalPoint>,
-        pulse_phase: Option<f32>,
     ) -> Result<bool, EngineError> {
         let Some(node) = self.node else {
             return Ok(false);
@@ -408,6 +469,9 @@ impl ChartCanvas {
         let appearance = cx.theme().current(cx.app());
         let colors = ChartColors::resolve(cx.theme().theme_for(appearance));
         let hovered = pointer.and_then(|pointer| prepared.hover_at(pointer));
+        let overlay = endpoint_overlay(prepared, &colors, hovered);
+        let layout = prepared.layout;
+        let mut changed = self.apply_endpoint_overlay(cx, overlay)?;
         let painted = PaintedKey {
             snapshot: Arc::clone(snapshot),
             size,
@@ -415,14 +479,17 @@ impl ChartCanvas {
             language,
             colors,
             hovered,
-            pulse: pulse_phase,
             meshes: self.meshes,
         };
         if self.painted.as_ref() == Some(&painted) {
-            return Ok(false);
+            self.settle_pulse(cx);
+            return Ok(changed);
         }
 
         let translate = cx.translate().clone();
+        let Some((_, prepared)) = self.prepared.as_ref() else {
+            return Ok(changed);
+        };
         let segments = paint(
             cx.app_mut(),
             &mut self.text,
@@ -431,12 +498,10 @@ impl ChartCanvas {
             &self.meshes,
             &colors,
             hovered,
-            pulse_phase,
         );
-        let mut changed = false;
-        self.parent_bounds = prepared.layout.bounds;
+        self.parent_bounds = layout.bounds;
         for (segment, canvas) in segments {
-            let clip = segment_clip(segment, prepared.layout, hovered);
+            let clip = segment_clip(segment, layout, hovered);
             if self.rects[segment.index()] != clip {
                 self.rects[segment.index()] = clip;
                 let Some(nodes) = self.segments.get(segment.index()).copied() else {
@@ -456,7 +521,107 @@ impl ChartCanvas {
             self.hovered = hovered;
         }
         self.painted = Some(painted);
+        self.settle_pulse(cx);
         Ok(changed)
+    }
+
+    fn apply_endpoint_overlay(
+        &mut self,
+        cx: &mut WidgetCx<'_>,
+        overlay: EndpointOverlay,
+    ) -> Result<bool, EngineError> {
+        let Some(container) = self.endpoint_container else {
+            return Ok(false);
+        };
+        let clip = overlay.clip;
+        let mut changed = false;
+        if self.endpoint_rect != clip {
+            self.endpoint_rect = clip;
+            cx.tree_mut()
+                .set_style(container, segment_style(clip, true))?;
+            changed = true;
+        }
+        let changed_data = match self.endpoint_data {
+            Some(signal) => cx.write(&signal, Arc::new(overlay)),
+            None => false,
+        };
+        Ok(changed || changed_data)
+    }
+
+    fn settle_pulse(&mut self, cx: &mut WidgetCx<'_>) {
+        if !self.pulse_active {
+            return;
+        }
+        let Some(pump) = self.pulse_pump else {
+            self.pulse_active = false;
+            return;
+        };
+        let finished = *cx.app().read_transient(&pump) >= 1.0;
+        if finished || cx.app().reduce_motion() {
+            self.cancel_pulse_animation(cx.app_mut());
+            cx.app_mut().write_transient(&pump, 1.0);
+            self.pulse_active = false;
+            self.bump_pulse_epoch(cx);
+        }
+    }
+
+    pub(crate) fn start_pulse(&mut self, cx: &mut WidgetCx<'_>) -> bool {
+        if self.pulse_active || cx.app().reduce_motion() {
+            return false;
+        }
+        let (Some(canvas), Some(pump)) = (self.endpoint_canvas, self.pulse_pump) else {
+            return false;
+        };
+        self.cancel_pulse_animation(cx.app_mut());
+        cx.app_mut().write_transient(&pump, 0.0);
+        self.bump_pulse_epoch(cx);
+        let window = cx.window();
+        let spec = AnimationSpec::tween(PULSE_DURATION, Easing::Linear);
+        match cx.app_mut().animate_values(
+            window,
+            AnimatedValue::Scalar {
+                target: pump,
+                to: 1.0,
+            },
+            &[canvas],
+            spec,
+        ) {
+            Ok(animation) => {
+                self.pulse_animation = Some(animation);
+                self.pulse_active = true;
+                true
+            }
+            Err(error) => {
+                log::warn!("the prediction market endpoint pulse could not run: {error}");
+                false
+            }
+        }
+    }
+
+    pub(crate) fn cancel_pulse(&mut self, cx: &mut WidgetCx<'_>) {
+        self.cancel_pulse_animation(cx.app_mut());
+        if let Some(pump) = self.pulse_pump {
+            cx.app_mut().write_transient(&pump, 1.0);
+        }
+        self.pulse_active = false;
+        self.bump_pulse_epoch(cx);
+    }
+
+    fn bump_pulse_epoch(&mut self, cx: &mut WidgetCx<'_>) {
+        if let Some(epoch) = self.pulse_epoch {
+            let next = *cx.app().read(&epoch) + 1;
+            cx.app_mut().write(&epoch, next);
+        }
+    }
+
+    fn cancel_pulse_animation(&mut self, app: &mut App) -> bool {
+        self.pulse_animation
+            .take()
+            .is_some_and(|animation| app.cancel_animation(&animation))
+    }
+
+    pub(crate) fn pulse_active(&self) -> bool {
+        self.pulse_active
     }
 
     fn replace_meshes(&mut self, cx: &mut WidgetCx<'_>, prepared: &PreparedChart) {
@@ -475,6 +640,11 @@ impl ChartCanvas {
     }
 
     pub(crate) fn release(&mut self, cx: &mut WidgetCx<'_>) {
+        self.cancel_pulse_animation(cx.app_mut());
+        self.pulse_active = false;
+        if let Some(pump) = self.pulse_pump {
+            cx.app_mut().write_transient(&pump, 1.0);
+        }
         for pair in self.meshes.iter_mut() {
             let previous = std::mem::take(pair);
             for mesh in [previous.line, previous.halo].into_iter().flatten() {
@@ -487,8 +657,32 @@ impl ChartCanvas {
             let window = cx.window();
             let _ = cx.app_mut().remove_node(window, node);
         }
+        if let Some(scope) = self.scope.take() {
+            cx.app_mut().release_scope(scope);
+        }
         self.segments.clear();
+        self.endpoint_container = None;
+        self.endpoint_canvas = None;
+        self.endpoint_data = None;
+        self.pulse_pump = None;
+        self.pulse_epoch = None;
         self.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn endpoint_canvas_for_test(&self) -> Option<NodeId> {
+        self.endpoint_canvas
+    }
+
+    #[cfg(test)]
+    pub(crate) fn endpoint_clip_for_test(&self) -> LogicalRect {
+        self.endpoint_rect
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pulse_phase_for_test(&self, app: &App) -> f32 {
+        self.pulse_pump
+            .map_or(1.0, |pump| *app.read_transient(&pump))
     }
 
     #[cfg(test)]
@@ -575,4 +769,27 @@ fn whole_pixel_size(size: LogicalSize) -> LogicalSize {
         px(size.width.value().round()),
         px(size.height.value().round()),
     )
+}
+
+fn endpoint_overlay(
+    prepared: &PreparedChart,
+    colors: &ChartColors,
+    hovered: Option<HoveredSample>,
+) -> EndpointOverlay {
+    let clip = endpoint_clip(prepared.layout.plot);
+    let mut dots = Vec::with_capacity(prepared.series.len());
+    for series in prepared.series.iter() {
+        let Some(last) = series.last else {
+            continue;
+        };
+        dots.push(EndpointDot {
+            center: ScreenPoint {
+                x: last.x - clip.origin.x,
+                y: last.y - clip.origin.y,
+            },
+            color: colors.series(series.color),
+            dimmed: hovered.is_some_and(|hovered| last.x > hovered.x),
+        });
+    }
+    EndpointOverlay { clip, dots }
 }

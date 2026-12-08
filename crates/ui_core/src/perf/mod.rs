@@ -1,8 +1,10 @@
+pub mod diagnostics;
 pub mod gate;
 pub mod memory;
 pub mod probe;
 pub mod profile;
 
+pub(crate) use diagnostics::note_animation_tick;
 pub(crate) use probe::{
     IdleReason, StageGuard, apply_observation, apply_timings, atlas_sample_due, attach_atlas,
     begin_frame, begin_input_action_scope, end_input_action_scope, finish, forget_window, mark,

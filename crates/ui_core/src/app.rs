@@ -81,6 +81,7 @@ pub struct StylePassReport {
     pub follow_up: bool,
     pub text_evaluated: usize,
     pub text_changed: usize,
+    pub canvas_evaluated: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,6 +117,7 @@ pub struct App {
     frame_hook_invocations: u64,
 
     clock: Instant,
+    frame_time: Instant,
     clock_live: bool,
     animation_state: animation::AnimationState,
     a11y_state: a11y::A11yState,
@@ -173,6 +175,7 @@ enum AnimatedFrom {
     Length(LogicalPx),
     Translate(crate::math::LogicalPoint),
     Scale(crate::math::Vec2),
+    Rotate(f32),
 }
 
 enum TransientTrack {
@@ -346,6 +349,7 @@ impl App {
     #[must_use]
     pub fn new(runtime: tokio::runtime::Handle) -> Self {
         let dispatcher = Dispatcher::new();
+        let now = Instant::now();
 
         Self {
             store: StateStore::with_capacity(64),
@@ -369,9 +373,10 @@ impl App {
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             frame_hook_invocations: 0,
 
-            clock: Instant::now(),
+            clock: now,
+            frame_time: now,
             clock_live: true,
-            animation_state: animation::AnimationState::new(Instant::now()),
+            animation_state: animation::AnimationState::new(now),
             a11y_state: a11y::A11yState::new(),
 
             #[cfg(feature = "hud")]
@@ -828,6 +833,13 @@ impl App {
         node: NodeId,
     ) -> Result<bool, EngineError> {
         invalidate::request_node_repaint(self, window, node)
+    }
+
+    pub fn clear_canvas_bind(&mut self, window: WindowId, node: NodeId) -> bool {
+        let Some(target) = self.window_set.windows.get_mut(&window) else {
+            return false;
+        };
+        target.tree_mut().clear_canvas_bind(node)
     }
 
     #[must_use]
@@ -1639,8 +1651,7 @@ impl App {
     }
 
     pub(crate) fn tick_animation_deadlines(&mut self) {
-        let now = self.clock;
-        animation::deadline_tick(self, now);
+        animation::deadline_tick(self, self.clock);
     }
 
     #[cfg(all(test, feature = "test-support"))]
@@ -1685,15 +1696,19 @@ impl App {
     }
 
     fn tick_animations(&mut self, window: WindowId) {
-        animation::tick_animations(self, window)
+        let frame_time = self.frame_time;
+        animation::tick_animations(self, window, frame_time)
     }
 
     pub(crate) fn sync_clock(&mut self) {
-        animation::sync_clock(self)
+        self.clock = Instant::now();
+        self.frame_time = self.clock;
     }
 
     pub(crate) fn sync_clock_live(&mut self) {
-        animation::sync_clock_live(self)
+        self.clock = Instant::now();
+        self.frame_time = self.clock;
+        self.clock_live = true;
     }
 
     #[cfg(feature = "test-support")]
@@ -1703,7 +1718,8 @@ impl App {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn advance_clock(&mut self, by: Duration) {
-        animation::advance_clock(self, by)
+        self.clock += by;
+        self.frame_time = self.clock;
     }
 
     pub(crate) fn take_cursor_change(&mut self) -> Option<(WindowId, Cursor)> {
@@ -1712,6 +1728,11 @@ impl App {
 
     pub(crate) fn take_capture_requests(&mut self) -> Vec<(WindowId, bool)> {
         input::take_capture_requests(self)
+    }
+
+    #[must_use]
+    pub(crate) fn frame_time(&self) -> Instant {
+        self.frame_time
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1988,7 +2009,7 @@ impl App {
     }
 
     pub fn frame(&mut self, window: WindowId) -> Option<Result<FrameOutcome, EngineError>> {
-        frame::frame(self, window)
+        frame::frame(self, window, None)
     }
 
     #[must_use]

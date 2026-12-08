@@ -16,7 +16,7 @@ use windows::Win32::{
     Graphics::Dxgi::DXGI_FRAME_STATISTICS,
     System::{
         Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
-        Threading::{CreateEventW, GetCurrentThreadId, INFINITE, SetEvent, WaitForMultipleObjects},
+        Threading::{CreateEventW, GetCurrentThreadId, SetEvent},
     },
     UI::WindowsAndMessaging::{
         DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
@@ -53,13 +53,21 @@ use crate::{
         timer::GpuTimerSample,
         windows::{
             compositor::{FrameSubmitError, GpuRenderer, enter_gpu_thread},
+            compositor_clock::CompositorClock,
             device::init_error_from,
-            diagnostics::Diagnostics,
+            diagnostics::{self, Diagnostics},
             display,
             queue::WaitOutcome,
         },
     },
-    window::{FrameIndex, PresentFlip, frame_clock::FrameClock},
+    window::{
+        FrameIndex, PresentFlip,
+        frame_clock::FrameClock,
+        pacer::{
+            self, ClockTick, Pacer, PresentBudget, PresentBudgetDecision, TimelineSource,
+            WaitHandle, WaitPlan, WaitWake,
+        },
+    },
 };
 
 pub(crate) struct Renderer {
@@ -205,6 +213,13 @@ impl Renderer {
     pub(crate) fn wake(&self) {
         if let RenderTarget::Window(window) = &self.target {
             window.wake();
+        }
+    }
+
+    pub(crate) fn window_occluded(&self) -> bool {
+        match &self.target {
+            RenderTarget::Offscreen(_) => false,
+            RenderTarget::Window(window) => window.window_occluded(),
         }
     }
 
@@ -458,11 +473,22 @@ impl WindowRenderer {
                 return Err(init_error_from("CreateEventW(completion)", error));
             }
         };
+        let stop = match unsafe { CreateEventW(None, true, false, None) } {
+            Ok(event) => event,
+            Err(error) => {
+                unsafe {
+                    let _ = CloseHandle(completion);
+                    let _ = CloseHandle(work);
+                }
+                return Err(init_error_from("CreateEventW(stop)", error));
+            }
+        };
         let surface = (size.0.max(1), size.1.max(1));
         let shared = Arc::new(Shared {
             state: Mutex::new(State::new()),
             work,
             completion,
+            stop,
             hwnd,
             thread: unsafe { GetCurrentThreadId() },
             presented: AtomicU64::new(pack_size(surface)),
@@ -471,6 +497,7 @@ impl WindowRenderer {
             composition_rebuild: AtomicBool::new(false),
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
             atlas_participating: AtomicBool::new(true),
+            occluded: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: AtomicU64::new(0),
@@ -482,7 +509,7 @@ impl WindowRenderer {
             notify_ui_calls: AtomicU64::new(0),
             flips: Mutex::new(VecDeque::new()),
             clock: OnceLock::new(),
-            refresh_nanos: AtomicU64::new(DEFAULT_REFRESH_NANOS),
+            refresh_nanos: AtomicU64::new(pacer::DEFAULT_PERIOD_NANOS),
         });
         let worker = Arc::clone(&shared);
         let linear = background_linear(background);
@@ -535,6 +562,10 @@ impl WindowRenderer {
 
     fn wake(&self) {
         self.shared.wake();
+    }
+
+    fn window_occluded(&self) -> bool {
+        self.shared.occluded()
     }
 
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
@@ -691,6 +722,7 @@ struct Shared {
     state: Mutex<State>,
     work: HANDLE,
     completion: HANDLE,
+    stop: HANDLE,
     hwnd: isize,
     thread: u32,
     presented: AtomicU64,
@@ -699,6 +731,7 @@ struct Shared {
     composition_rebuild: AtomicBool,
     atlas_pending: [AtomicU32; 3],
     atlas_participating: AtomicBool,
+    occluded: AtomicBool,
     ready: AtomicBool,
     #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
     target_bytes: AtomicU64,
@@ -719,6 +752,7 @@ unsafe impl Sync for Shared {}
 impl Drop for Shared {
     fn drop(&mut self) {
         unsafe {
+            let _ = CloseHandle(self.stop);
             let _ = CloseHandle(self.completion);
             let _ = CloseHandle(self.work);
         }
@@ -869,14 +903,15 @@ impl Shared {
     }
 
     fn note_refresh_hz(&self, hz: f32) {
-        if !hz.is_finite() || hz <= 0.0 {
+        let Some(period) = pacer::period_from_hz(hz) else {
             return;
-        }
-        let nanos = (1.0 / f64::from(hz) * 1e9).round();
-        if !(1.0..=1e9).contains(&nanos) {
-            return;
-        }
-        self.refresh_nanos.store(nanos as u64, Ordering::Release);
+        };
+        self.note_clock_period(period);
+    }
+
+    fn note_clock_period(&self, period: Duration) {
+        let nanos = u64::try_from(period.as_nanos()).unwrap_or(u64::MAX).max(1);
+        self.refresh_nanos.store(nanos, Ordering::Release);
     }
 
     fn refresh_period(&self) -> Duration {
@@ -887,10 +922,19 @@ impl Shared {
         self.clock.get().is_some_and(FrameClock::needs_begin_frame)
     }
 
-    fn note_begin_frame(&self, vsync_at: Instant) -> bool {
+    fn note_begin_frame(&self, vsync_at: Instant, period: Duration) -> bool {
+        self.note_clock_period(period);
         self.clock
             .get()
-            .is_some_and(|clock| clock.note_vsync(vsync_at, self.refresh_period()))
+            .is_some_and(|clock| clock.note_vsync(vsync_at, period))
+    }
+
+    fn set_occluded(&self, occluded: bool) -> bool {
+        self.occluded.swap(occluded, Ordering::AcqRel) != occluded
+    }
+
+    fn occluded(&self) -> bool {
+        self.occluded.load(Ordering::Acquire)
     }
 
     fn set_atlas_participating(&self, participating: bool) {
@@ -1130,7 +1174,7 @@ impl Shared {
     fn request_shutdown(&self) {
         self.lock().shutdown = true;
         unsafe {
-            let _ = SetEvent(self.completion);
+            let _ = SetEvent(self.stop);
         }
         self.wake();
     }
@@ -1541,6 +1585,14 @@ fn run_gpu_loop(
     let mut force_present = false;
     let mut statistics = FrameStatisticsClock::new();
     let mut awaiting_flips: VecDeque<FlipAwaiter> = VecDeque::new();
+    let mut deferred_request: Option<FrameRequest> = None;
+    let mut pacer = Pacer::new(shared.refresh_period());
+    let mut clock = CompositorClock::new();
+    let mut last_tick_at: Option<Instant> = None;
+    let mut last_token_at: Option<Instant> = None;
+    let mut clock_failures = 0u32;
+    let mut present_budget = PresentBudget::default();
+    let hwnd = HWND(shared.hwnd as *mut core::ffi::c_void);
     loop {
         drain_completed(renderer, shared, submitted, &mut statistics);
         #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
@@ -1561,54 +1613,178 @@ fn run_gpu_loop(
                         return Err(composition_rebuild_exhausted());
                     }
                     renderer.rebuild_composition()?;
-                    crate::render::windows::diagnostics::composition_recovered();
+                    diagnostics::composition_recovered();
                     shared.note_renderer_rebuilt();
+                    clock.invalidate_display();
                     force_present = true;
                 }
             }
         }
         if recover_display_change(renderer, shared, &mut display_recovery)? {
+            clock.invalidate_display();
             force_present = true;
         }
         if let Some(rgba) = shared.take_background() {
             renderer.set_background_color(rgba);
             renderer.refresh_background()?;
         }
-        if shared.publish_atlas_participation(renderer.window_occluded(), force_present) {
-            crate::render::windows::diagnostics::occluded_skipped();
-            wait_for_work_or_completion(shared, Some(OCCLUDED_POLL_INTERVAL))?;
-            continue;
+        let occluded = renderer.window_occluded() || clock.suspended();
+        if shared.set_occluded(occluded) {
+            shared.notify_ui();
         }
-        let pending = shared.has_pending_frame();
-        if !pending && !shared.wants_begin_frame() {
-            if awaiting_flips.is_empty() {
-                wait_for_work_or_completion(shared, None)?;
-            } else {
-                wait_for_work_or_completion(shared, Some(PRESENT_FLIP_POLL))?;
+        if shared.publish_atlas_participation(occluded, force_present) {
+            diagnostics::occluded_skipped();
+            pacer.park();
+            let plan = pacer::occluded_wait_plan();
+            let handles = wait_handles(shared, renderer.waitable(), &plan);
+            let wake = clock.wait(&handles[..plan.handles().len()], &plan);
+            if matches!(wake, WaitWake::Stop) || shared.shutdown_requested() {
+                return Ok(());
+            }
+            if clock.suspended() {
+                clock.poll_resumed();
+            }
+            if let WaitWake::Failed(code) = wake {
+                return Err(EngineError::AppInit {
+                    detail: format_smolstr!(
+                        "WaitForMultipleObjects(occluded park) failed: {code:#010X}"
+                    ),
+                });
             }
             continue;
         }
         force_present = false;
-        let Some(vsync_at) =
-            wait_for_frame_opportunity(renderer, shared, submitted, &mut statistics)?
-        else {
-            continue;
-        };
-        if shared.shutdown_requested() {
+        let clock_active = pacer::clock_active(shared.wants_begin_frame(), true, false);
+        let plan = pacer::wait_plan(
+            clock_active,
+            renderer.waitable().is_some(),
+            shared.has_pending_frame() || deferred_request.is_some(),
+            !awaiting_flips.is_empty(),
+            pacer.last_period(),
+        );
+        if !plan.clock() && plan.timeout().is_none() {
+            pacer.park();
+        }
+        let handles = wait_handles(shared, renderer.waitable(), &plan);
+        if plan.clock() {
+            diagnostics::compositor_clock_used();
+        }
+        let wake = clock.wait(&handles[..plan.handles().len()], &plan);
+        clock.note_wake(wake);
+        if matches!(wake, WaitWake::Stop) || shared.shutdown_requested() {
             return Ok(());
         }
-        let emitted = shared.wants_begin_frame() && shared.note_begin_frame(vsync_at);
-        if emitted {
-            shared.notify_ui();
-        }
-        let Some(request) = shared.take_frame() else {
-            if emitted {
-                wait_for_work_or_completion(shared, Some(shared.refresh_period()))?;
+        match wake {
+            WaitWake::Stop => return Ok(()),
+            WaitWake::Completion => drain_completed(renderer, shared, submitted, &mut statistics),
+            WaitWake::Occluded => {
+                diagnostics::occluded_wait();
+                continue;
             }
+            WaitWake::Failed(code) => {
+                diagnostics::clock_anomaly();
+                if !plan.clock() {
+                    return Err(EngineError::AppInit {
+                        detail: format_smolstr!("WaitForMultipleObjects failed: {code:#010X}"),
+                    });
+                }
+                clock_failures = clock_failures.saturating_add(1);
+                if let Some(error) = renderer.check_device_lost() {
+                    return Err(error);
+                }
+                if clock_failures > MAX_CLOCK_FAILURES {
+                    return Err(EngineError::AppInit {
+                        detail: format_smolstr!(
+                            "DCompositionWaitForCompositorClock failed {clock_failures} times: {code:#010X}"
+                        ),
+                    });
+                }
+            }
+            WaitWake::Timeout if plan.clock() => {
+                clock_failures = 0;
+                diagnostics::clock_timeout();
+            }
+            WaitWake::Clock | WaitWake::Work | WaitWake::PresentBudget | WaitWake::Timeout => {
+                clock_failures = 0;
+            }
+        }
+        let mut advanced = false;
+        if let Some(frame_id) = clock.observe_created()
+            && pacer.observe_frame_id(frame_id).is_some()
+        {
+            advanced = true;
+            let gaps = pacer.take_frame_id_gaps();
+            if gaps > 0 {
+                diagnostics::frame_id_gaps(gaps);
+            }
+            diagnostics::compositor_clock_tick();
+        }
+        if shared.wants_begin_frame()
+            && let Some(frame_id) = clock.created()
+        {
+            let now = Instant::now();
+            let observation = clock.observe(hwnd, frame_id, now);
+            let choice = pacer::choose_timeline(
+                observation.presentation,
+                observation.global,
+                pacer.last_period(),
+                now,
+            );
+            if choice.source == TimelineSource::Fallback || observation.degraded {
+                diagnostics::clock_anomaly();
+            }
+            if choice.mismatch {
+                diagnostics::target_mismatch();
+            }
+            if let Some(tick) = pacer.tick(choice, now) {
+                if tick.late_advance > 0 {
+                    diagnostics::late_deadline();
+                }
+                emit_begin_frame(shared, &tick, &mut last_tick_at);
+                last_token_at = Some(now);
+            } else if last_token_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= pacer.last_period() * 2)
+                && let Some(tick) = pacer.timeout_tick(now)
+            {
+                diagnostics::synthetic_tick();
+                emit_begin_frame(shared, &tick, &mut last_tick_at);
+                last_token_at = Some(now);
+            }
+        }
+        if plan.clock()
+            && wake == WaitWake::Timeout
+            && !advanced
+            && shared.wants_begin_frame()
+            && let Some(tick) = pacer.timeout_tick(Instant::now())
+        {
+            diagnostics::synthetic_tick();
+            emit_begin_frame(shared, &tick, &mut last_tick_at);
+        }
+        if shared.has_pending_frame()
+            && let Some(request) = shared.take_frame()
+        {
+            drain_completed(renderer, shared, submitted, &mut statistics);
+            let request = request.expand(Instant::now())?;
+            deferred_request = Some(match deferred_request.take() {
+                Some(previous) => request.merge_dropped(previous),
+                None => request,
+            });
+        }
+        let Some(request) = deferred_request.take() else {
             continue;
         };
-        drain_completed(renderer, shared, submitted, &mut statistics);
-        let request = request.expand(Instant::now())?;
+        let budget_ready = wake == WaitWake::PresentBudget || renderer.present_budget_ready();
+        let decision = present_budget.observe(budget_ready);
+        if !budget_ready && wake == WaitWake::Timeout {
+            diagnostics::present_budget_timeout();
+            if let Some(error) = renderer.check_device_lost() {
+                return Err(error);
+            }
+        }
+        if decision == PresentBudgetDecision::Deferred {
+            deferred_request = Some(request);
+            continue;
+        }
         if let Some(rgba) = shared.take_background() {
             renderer.set_background_color(rgba);
             renderer.refresh_background()?;
@@ -1642,10 +1818,6 @@ fn run_gpu_loop(
                 }
             }
             let mut frame = FramePlan::new(draw_plan, renderer.is_fresh());
-            if frame.is_idle() {
-                debug_assert!(false, "idle frame consumed a waitable token");
-                break;
-            }
             match renderer.submit_frame(&request, &mut frame, slot, replace) {
                 Ok(submission) => {
                     for (index, awaiting) in atlas_awaiting.iter_mut().enumerate() {
@@ -1751,99 +1923,39 @@ fn drain_completed(
     }
 }
 
-fn wait_for_work_or_completion(
-    shared: &Shared,
-    timeout: Option<Duration>,
-) -> Result<(), EngineError> {
-    let millis = timeout.map(|timeout| {
-        u32::try_from(timeout.as_millis())
-            .unwrap_or(u32::MAX)
-            .max(1)
-    });
-    let wait = unsafe {
-        WaitForMultipleObjects(
-            &[shared.work, shared.completion],
-            false,
-            millis.unwrap_or(INFINITE),
-        )
-    };
-    match wait {
-        WAIT_OBJECT_0 => Ok(()),
-        wait if wait.0 == WAIT_OBJECT_0.0 + 1 => Ok(()),
-        WAIT_TIMEOUT => Ok(()),
-        _ => Err(EngineError::AppInit {
-            detail: format_smolstr!(
-                "WaitForMultipleObjects(work, completion) failed: {wait:?} ({})",
-                std::io::Error::last_os_error()
-            ),
-        }),
+fn wait_handles(shared: &Shared, budget: Option<HANDLE>, plan: &WaitPlan) -> [HANDLE; 4] {
+    let mut handles = [shared.work; 4];
+    for (slot, handle) in handles.iter_mut().zip(plan.handles()) {
+        *slot = match handle {
+            WaitHandle::Work => shared.work,
+            WaitHandle::Completion => shared.completion,
+            WaitHandle::PresentBudget => budget.expect("present budget waitable"),
+            WaitHandle::Stop => shared.stop,
+        };
+    }
+    handles
+}
+
+fn emit_begin_frame(shared: &Shared, tick: &ClockTick, last_tick_at: &mut Option<Instant>) {
+    let now = Instant::now();
+    if tick.synthetic {
+        *last_tick_at = Some(now);
+    } else if let Some(previous) = last_tick_at.replace(now) {
+        diagnostics::clock_tick_gap(now.saturating_duration_since(previous));
+    }
+    diagnostics::clock_period(tick.period);
+    if shared.note_begin_frame(tick.vsync_at, tick.period) {
+        shared.notify_ui();
     }
 }
 
-fn wait_for_frame_opportunity(
-    renderer: &mut GpuRenderer,
-    shared: &Shared,
-    submitted: &mut VecDeque<SubmittedFrame>,
-    statistics: &mut FrameStatisticsClock,
-) -> Result<Option<Instant>, EngineError> {
-    let Some(waitable) = renderer.waitable() else {
-        wait_for_work_or_completion(shared, Some(shared.refresh_period()))?;
-        if shared.shutdown_requested() || renderer.window_occluded() {
-            return Ok(None);
-        }
-        return Ok(Some(Instant::now()));
-    };
-    if !shared.wants_begin_frame() && renderer.take_first_present_skip() {
-        return Ok(Some(Instant::now()));
-    }
-    let millis = waitable_timeout(shared.refresh_period());
-    let wait = unsafe {
-        WaitForMultipleObjects(&[shared.work, shared.completion, waitable], false, millis)
-    };
-    match wait.0 {
-        0 => Ok(None),
-        1 => {
-            drain_completed(renderer, shared, submitted, statistics);
-            Ok(None)
-        }
-        2 => Ok(Some(Instant::now())),
-        timeout if timeout == WAIT_TIMEOUT.0 => {
-            crate::render::windows::diagnostics::present_waitable_timeout();
-            if let Some(error) = renderer.check_device_lost() {
-                return Err(error);
-            }
-            if shared.shutdown_requested() || renderer.window_occluded() {
-                return Ok(None);
-            }
-            Ok(Some(Instant::now()))
-        }
-        _ => Err(EngineError::AppInit {
-            detail: format_smolstr!(
-                "WaitForMultipleObjects(work, completion, waitable) failed: {wait:?} ({})",
-                std::io::Error::last_os_error()
-            ),
-        }),
-    }
-}
-
-const DEFAULT_REFRESH_NANOS: u64 = 16_666_667;
-
-fn waitable_timeout(period: Duration) -> u32 {
-    let timeout = period.saturating_mul(2);
-    let millis = timeout.as_nanos().div_ceil(1_000_000);
-    u32::try_from(millis.min(u128::from(u32::MAX)))
-        .unwrap_or(u32::MAX)
-        .max(1)
-}
-
-const OCCLUDED_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_CLOCK_FAILURES: u32 = 60;
 const DISPLAY_REBUILD_ATTEMPTS: u32 = 5;
 const DISPLAY_REBUILD_BACKOFF: Duration = Duration::from_millis(200);
 const RESIZE_ATTEMPTS: u32 = 2;
 const FULL_RECORD_ATTEMPTS: u32 = 1;
 const MAX_PENDING_FLIPS: usize = 32;
 const PRESENT_FLIP_TIMEOUT: Duration = Duration::from_millis(400);
-const PRESENT_FLIP_POLL: Duration = Duration::from_millis(4);
 
 const JOIN_TIMEOUT_MS: u32 = 250;
 const JOIN_HANG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1926,9 +2038,9 @@ mod tests {
     use smol_str::SmolStr;
 
     use super::{
-        AtlasSlots, CompositionRecovery, DEFAULT_REFRESH_NANOS, DisplayRecovery, FatalDisposition,
-        FrameSink, PanicGuard, Shared, State, StickyError, WindowFrameSink, fatal_disposition,
-        pack_size, recover_device, recover_display_change, unpack_size, waitable_timeout,
+        AtlasSlots, CompositionRecovery, DisplayRecovery, FatalDisposition, FrameSink, PanicGuard,
+        Shared, State, StickyError, WindowFrameSink, fatal_disposition, pack_size, recover_device,
+        recover_display_change, unpack_size, wait_handles,
     };
     use crate::{
         error::EngineError,
@@ -1940,7 +2052,7 @@ mod tests {
             frame::LatestFrame,
             windows::{compositor::GpuRenderer, display},
         },
-        window::frame_clock::FrameClock,
+        window::{frame_clock::FrameClock, pacer},
     };
 
     fn spec(page: u32, layers: u32) -> crate::render::AtlasArraySpec {
@@ -2278,10 +2390,14 @@ mod tests {
         let completion =
             unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }
                 .expect("completion event");
+        let stop =
+            unsafe { windows::Win32::System::Threading::CreateEventW(None, true, false, None) }
+                .expect("stop event");
         Arc::new(Shared {
             state: Mutex::new(State::new()),
             work,
             completion,
+            stop,
             hwnd: 0,
             thread: 0,
             presented: AtomicU64::new(pack_size((1, 1))),
@@ -2290,6 +2406,7 @@ mod tests {
             composition_rebuild: AtomicBool::new(false),
             atlas_pending: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)],
             atlas_participating: AtomicBool::new(true),
+            occluded: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support", feature = "perf-probe"))]
             target_bytes: AtomicU64::new(0),
@@ -2301,7 +2418,7 @@ mod tests {
             notify_ui_calls: AtomicU64::new(0),
             flips: Mutex::new(VecDeque::new()),
             clock: OnceLock::new(),
-            refresh_nanos: AtomicU64::new(DEFAULT_REFRESH_NANOS),
+            refresh_nanos: AtomicU64::new(pacer::DEFAULT_PERIOD_NANOS),
         })
     }
 
@@ -2329,6 +2446,17 @@ mod tests {
             shared.atlas_participating(),
             "放行的那一帧同样参与（与 take_frame 的实际行为一致）"
         );
+    }
+
+    #[test]
+    fn occlusion_is_published_to_the_ui_thread_only_on_change() {
+        let shared = test_shared();
+        assert!(!shared.occluded(), "初始必须可见");
+        assert!(shared.set_occluded(true), "进入遮挡必须唤醒 UI 停泊时钟");
+        assert!(shared.occluded());
+        assert!(!shared.set_occluded(true), "重复写入不得重复唤醒 UI");
+        assert!(shared.set_occluded(false), "恢复可见必须唤醒 UI 恢复时钟");
+        assert!(!shared.occluded());
     }
 
     #[test]
@@ -2566,15 +2694,15 @@ mod tests {
     }
 
     #[test]
-    fn request_shutdown_signals_the_completion_wait_set() {
+    fn request_shutdown_signals_the_stop_wait_set() {
         let shared = test_shared();
         shared.request_shutdown();
         let wait =
-            unsafe { windows::Win32::System::Threading::WaitForSingleObject(shared.completion, 0) };
+            unsafe { windows::Win32::System::Threading::WaitForSingleObject(shared.stop, 0) };
         assert_eq!(
             wait,
             windows::Win32::Foundation::WAIT_OBJECT_0,
-            "request_shutdown must signal completion"
+            "request_shutdown must break the GPU wait immediately"
         );
     }
 
@@ -2617,15 +2745,20 @@ mod tests {
         assert!(clock.request_frame());
         assert!(shared.wants_begin_frame());
         let vsync_at = Instant::now();
-        assert!(shared.note_begin_frame(vsync_at), "有请求时 vsync 必须产帧");
+        let period = Duration::from_nanos(8_333_333);
+        assert!(
+            shared.note_begin_frame(vsync_at, period),
+            "有请求时 vsync 必须产帧"
+        );
         let frame = clock.take_begin_frame().expect("必须产出 BeginFrame");
         assert_eq!(
             frame.present_deadline(),
-            vsync_at + shared.refresh_period(),
-            "present_deadline 必须等于 vsync + 刷新周期"
+            vsync_at + period,
+            "present_deadline 必须等于 vsync + 本拍周期"
         );
+        assert_eq!(shared.refresh_period(), period, "本拍周期必须被记住");
         assert!(
-            !shared.note_begin_frame(vsync_at + shared.refresh_period()),
+            !shared.note_begin_frame(vsync_at + period, period),
             "请求消费后无新请求不得再产帧"
         );
     }
@@ -2635,7 +2768,7 @@ mod tests {
         let shared = test_shared();
         assert_eq!(
             shared.refresh_period(),
-            Duration::from_nanos(DEFAULT_REFRESH_NANOS)
+            Duration::from_nanos(pacer::DEFAULT_PERIOD_NANOS)
         );
         shared.note_refresh_hz(144.0);
         let period = shared.refresh_period();
@@ -2672,35 +2805,46 @@ mod tests {
         shared.note_refresh_hz(1.0);
         assert_eq!(
             shared.refresh_period(),
-            Duration::from_secs(1),
-            "1s 周期是允许的上界"
+            pacer::MAX_PERIOD,
+            "低于 24Hz 的提示必须 clamp 到 24Hz 周期"
         );
         shared.note_refresh_hz(1e9);
         assert_eq!(
             shared.refresh_period(),
-            Duration::from_nanos(1),
-            "1ns 周期是允许的下界"
+            pacer::MIN_PERIOD,
+            "高于 480Hz 的提示必须 clamp 到 480Hz 周期"
         );
     }
 
     #[test]
-    fn the_begin_frame_wait_timeout_covers_at_least_two_refresh_periods() {
+    fn the_wait_set_never_budget_waits_while_parked() {
+        let shared = test_shared();
+        let parked = pacer::wait_plan(false, false, false, false, pacer::DEFAULT_PERIOD);
+        let handles = wait_handles(&shared, None, &parked);
         assert_eq!(
-            waitable_timeout(Duration::from_nanos(16_666_667)),
-            34,
-            "60Hz 兜底必须覆盖 2 个刷新周期"
+            &handles[..parked.handles().len()],
+            &[shared.work, shared.completion, shared.stop],
+            "Parked 只等工作/完成/停止，且 stop 必须在等待集合里"
         );
+        let pacing = pacer::wait_plan(true, true, true, false, pacer::DEFAULT_PERIOD);
+        let budget = shared.completion;
+        let handles = wait_handles(&shared, Some(budget), &pacing);
         assert_eq!(
-            waitable_timeout(Duration::from_nanos(6_944_444)),
-            14,
-            "144Hz 兜底必须覆盖 2 个刷新周期"
+            &handles[..pacing.handles().len()],
+            &[shared.work, shared.completion, budget, shared.stop],
+            "Pacing + 待呈现帧必须一次多路等待 [work, completion, present 预算, stop]"
         );
-        assert_eq!(waitable_timeout(Duration::from_millis(1)), 2);
-        assert!(waitable_timeout(Duration::from_secs(10)) >= 20_000);
+        assert!(pacing.clock(), "Pacing 才允许等合成器时钟");
         assert_eq!(
-            waitable_timeout(Duration::ZERO),
-            1,
-            "零周期也必须给出正超时"
+            pacing.timeout(),
+            Some(pacer::pacing_timeout(pacer::DEFAULT_PERIOD))
+        );
+        let clock_only = pacer::wait_plan(true, true, false, false, pacer::DEFAULT_PERIOD);
+        let handles = wait_handles(&shared, Some(budget), &clock_only);
+        assert_eq!(
+            &handles[..clock_only.handles().len()],
+            &[shared.work, shared.completion, shared.stop],
+            "没有待呈现帧时不得把预算 handle 放进等待集合（避免消费掉预算）"
         );
     }
 }

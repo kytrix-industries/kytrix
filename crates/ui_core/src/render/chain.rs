@@ -183,6 +183,12 @@ pub(crate) struct TransformNode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TransformRotation {
+    pub angle: f32,
+    pub pivot: LogicalPoint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ClipNode {
     pub parent: ClipId,
     pub rect: LogicalRect,
@@ -256,7 +262,7 @@ impl Default for Palettes {
     fn default() -> Self {
         Self {
             transforms: Arc::from([]),
-            device_transforms: Arc::from([[0.0, 0.0, 1.0, 1.0]]),
+            device_transforms: Arc::from([[0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]]),
             clips: Arc::from([]),
             clip_nodes: Arc::from([]),
             clip_generations: Arc::from([]),
@@ -278,9 +284,16 @@ impl Palettes {
 
     pub(crate) fn slot_transform(&self, slot: u32) -> [f32; 4] {
         self.device_transforms
-            .get(slot as usize)
+            .get(slot as usize * 2)
             .copied()
             .unwrap_or([0.0, 0.0, 1.0, 1.0])
+    }
+
+    pub(crate) fn slot_rotation(&self, slot: u32) -> [f32; 4] {
+        self.device_transforms
+            .get(slot as usize * 2 + 1)
+            .copied()
+            .unwrap_or([1.0, 0.0, 0.0, 0.0])
     }
 
     pub(crate) fn slot_translate(&self, slot: u32) -> [f32; 2] {
@@ -352,7 +365,7 @@ impl Palettes {
             return Vec2::ONE;
         }
         self.device_transforms
-            .get(id.index() as usize + 1)
+            .get(id.index() as usize * 2 + 2)
             .map_or(Vec2::ONE, |transform| Vec2::new(transform[2], transform[3]))
     }
 
@@ -361,7 +374,7 @@ impl Palettes {
             return [0.0, 0.0];
         }
         self.device_transforms
-            .get(id.index() as usize + 1)
+            .get(id.index() as usize * 2 + 2)
             .map_or([0.0, 0.0], |transform| [transform[0], transform[1]])
     }
 
@@ -452,7 +465,7 @@ impl Palettes {
     pub(crate) fn for_test(content_alpha: &[f32], layers: &[u32]) -> Self {
         Self {
             transforms: Arc::from(Vec::new()),
-            device_transforms: Arc::from([[0.0, 0.0, 1.0, 1.0]]),
+            device_transforms: Arc::from([[0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]]),
             clips: Arc::from(Vec::new()),
             clip_nodes: Arc::from(Vec::new()),
             clip_generations: Arc::from(Vec::new()),
@@ -494,7 +507,7 @@ impl Palettes {
         let mut next = self.clone();
         let mut transforms: Vec<[f32; 4]> = self.device_transforms.to_vec();
         for (slot, value) in entries {
-            if let Some(entry) = transforms.get_mut(*slot as usize) {
+            if let Some(entry) = transforms.get_mut(*slot as usize * 2) {
                 entry[0] = value[0];
                 entry[1] = value[1];
             }
@@ -536,18 +549,26 @@ impl Palettes {
             }
             next.alpha = Arc::from(alpha);
         }
-        if !evaluation.translates.is_empty() || !evaluation.scales.is_empty() {
+        if !evaluation.translates.is_empty()
+            || !evaluation.scales.is_empty()
+            || !evaluation.rotations.is_empty()
+        {
             let mut transforms: Vec<[f32; 4]> = self.device_transforms.to_vec();
             for (slot, value) in evaluation.translates.iter() {
-                if let Some(entry) = transforms.get_mut(*slot as usize) {
+                if let Some(entry) = transforms.get_mut(*slot as usize * 2) {
                     entry[0] = value[0];
                     entry[1] = value[1];
                 }
             }
             for (slot, value) in evaluation.scales.iter() {
-                if let Some(entry) = transforms.get_mut(*slot as usize) {
+                if let Some(entry) = transforms.get_mut(*slot as usize * 2) {
                     entry[2] = value[0];
                     entry[3] = value[1];
+                }
+            }
+            for (slot, angle, pivot) in evaluation.rotations.iter() {
+                if let Some(entry) = transforms.get_mut(*slot as usize * 2 + 1) {
+                    *entry = [angle.cos(), angle.sin(), pivot[0], pivot[1]];
                 }
             }
             next.device_transforms = Arc::from(transforms);
@@ -584,15 +605,17 @@ pub(crate) fn chunk_scale(palette: Option<&Palettes>, translate: u32) -> Vec2 {
     }
 }
 
-fn device_transforms(transforms: &[[f32; 2]], scales: &[Vec2]) -> Vec<[f32; 4]> {
-    let mut entries: Vec<[f32; 4]> = Vec::with_capacity(transforms.len() + 1);
+fn device_transforms(
+    transforms: &[[f32; 2]],
+    scales: &[Vec2],
+    rotations: &[[f32; 4]],
+) -> Vec<[f32; 4]> {
+    let mut entries: Vec<[f32; 4]> = Vec::with_capacity(2 * (transforms.len() + 1));
     entries.push([0.0, 0.0, 1.0, 1.0]);
-    entries.extend(
-        transforms
-            .iter()
-            .zip(scales)
-            .map(|([x, y], scale)| [x.round(), y.round(), scale.x, scale.y]),
-    );
+    entries.push([1.0, 0.0, 0.0, 0.0]);
+    entries.extend(transforms.iter().zip(scales).zip(rotations).flat_map(
+        |(([x, y], scale), rotation)| [[x.round(), y.round(), scale.x, scale.y], *rotation],
+    ));
     entries
 }
 
@@ -781,6 +804,7 @@ fn chain_key(chain: Chain) -> ChainKey {
 #[derive(Debug)]
 pub(crate) struct ChainStore {
     transforms: Store<TransformNode>,
+    rotations: Vec<Option<TransformRotation>>,
     clips: Store<ClipNode>,
     scrolls: Store<ScrollSlot>,
     effects: Store<EffectNode>,
@@ -809,6 +833,7 @@ impl ChainStore {
     pub(crate) fn new() -> Self {
         Self {
             transforms: Store::new(),
+            rotations: Vec::new(),
             clips: Store::new(),
             scrolls: Store::new(),
             effects: Store::new(),
@@ -1005,6 +1030,63 @@ impl ChainStore {
             return false;
         }
         self.set_scale(TransformId::new(index, generation), scale)
+    }
+
+    pub(crate) fn set_rotation_at(&mut self, index: u32, angle: f32, pivot: LogicalPoint) -> bool {
+        let Some(generation) = self.transforms.generations.get(index as usize).copied() else {
+            return false;
+        };
+        if generation == 0 {
+            return false;
+        }
+        let next = Some(TransformRotation { angle, pivot });
+        let slot = index as usize;
+        if self.rotations.len() <= slot {
+            self.rotations.resize_with(slot + 1, || None);
+        }
+        if self.rotations[slot] == next {
+            return false;
+        }
+        self.rotations[slot] = next;
+        self.dirty = true;
+        self.bump_transform_epoch();
+        true
+    }
+
+    pub(crate) fn clear_rotation_at(&mut self, index: u32) -> bool {
+        let slot = index as usize;
+        let Some(rotation) = self.rotations.get_mut(slot) else {
+            return false;
+        };
+        if rotation.take().is_none() {
+            return false;
+        }
+        self.dirty = true;
+        self.bump_transform_epoch();
+        true
+    }
+
+    pub(crate) fn rotation_at(&self, index: u32) -> Option<TransformRotation> {
+        self.rotations.get(index as usize).copied().flatten()
+    }
+
+    pub(crate) fn rotation_pivot_device(
+        &self,
+        index: u32,
+        pivot: LogicalPoint,
+        scale: DevicePixelRatio,
+    ) -> Option<[f32; 2]> {
+        let generation = self.transforms.generations.get(index as usize).copied()?;
+        if generation == 0 {
+            return None;
+        }
+        let factor = scale.factor();
+        let [x, y] = self.accumulate_translate(index, scale);
+        let accumulated = self.accumulate_scale(index);
+        Some([
+            x + pivot.x.value() * factor * accumulated.x,
+            y + pivot.y.value() * factor * accumulated.y,
+        ])
     }
 
     pub(crate) fn release_translate_at(&mut self, index: u32) {
@@ -1478,6 +1560,9 @@ impl ChainStore {
     fn release_transform(&mut self, id: TransformId) {
         if let Some(node) = self.transforms.release(id.index(), id.generation()) {
             self.transform_intern.remove(&transform_key(&node));
+            if let Some(rotation) = self.rotations.get_mut(id.index() as usize) {
+                *rotation = None;
+            }
             self.dirty = true;
             self.bump_transform_epoch();
         }
@@ -1536,9 +1621,26 @@ impl ChainStore {
         let transforms = self.transforms.live_count();
         let mut palette_transforms: Vec<[f32; 2]> = Vec::with_capacity(transforms);
         let mut palette_scales: Vec<Vec2> = Vec::with_capacity(transforms);
+        let mut palette_rotations: Vec<[f32; 4]> = Vec::with_capacity(transforms);
         for index in 0..self.transforms.slots.len() {
-            palette_transforms.push(self.accumulate_translate(index as u32, scale));
-            palette_scales.push(self.accumulate_scale(index as u32));
+            let translate = self.accumulate_translate(index as u32, scale);
+            let palette_scale = self.accumulate_scale(index as u32);
+            palette_transforms.push(translate);
+            palette_scales.push(palette_scale);
+            palette_rotations.push(self.rotations.get(index).copied().flatten().map_or(
+                [1.0, 0.0, 0.0, 0.0],
+                |rotation| {
+                    let pivot = self
+                        .rotation_pivot_device(index as u32, rotation.pivot, scale)
+                        .unwrap_or([0.0, 0.0]);
+                    [
+                        rotation.angle.cos(),
+                        rotation.angle.sin(),
+                        pivot[0],
+                        pivot[1],
+                    ]
+                },
+            ));
         }
         let clips = self.clips.live_count();
         let mut palette_clips: Vec<ClipItem> = Vec::with_capacity(clips);
@@ -1580,6 +1682,7 @@ impl ChainStore {
         self.palettes.device_transforms = Arc::from(device_transforms(
             &self.palettes.transforms,
             &palette_scales,
+            &palette_rotations,
         ));
         self.palettes.clips = Arc::from(palette_clips);
         self.palettes.clip_nodes = Arc::from(clip_nodes);
@@ -1683,6 +1786,7 @@ impl ChainStore {
     #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.transforms.clear();
+        self.rotations.clear();
         self.clips.clear();
         self.scrolls.clear();
         self.effects.clear();
@@ -3047,6 +3151,105 @@ mod motion_binding_tests {
         assert_eq!(
             store.palettes().slot_transform(slots[0]),
             [20.0, 40.0, 1.5, 1.5],
+            "权威调色板不得被 patch 改写"
+        );
+    }
+
+    #[test]
+    fn a_transform_slot_carries_an_interleaved_rotation_entry() {
+        use crate::math::{DevicePixelRatio, LogicalPoint, px};
+
+        let mut store = ChainStore::new();
+        let transform = store.alloc_translate(LogicalPoint::new(px(10.0), px(20.0)));
+        let index = transform.index();
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        let identity = store.palettes().slot_rotation(0);
+        assert_eq!(identity, [1.0, 0.0, 0.0, 0.0], "槽 0 的旋转是恒等");
+        assert_eq!(
+            store.palettes().slot_rotation(index + 1),
+            [1.0, 0.0, 0.0, 0.0],
+            "未旋转槽位的旋转入口是恒等"
+        );
+        assert_eq!(
+            store.palettes().slot_transform(index + 1),
+            [10.0, 20.0, 1.0, 1.0]
+        );
+        let pivot = LogicalPoint::new(px(30.0), px(40.0));
+        assert!(store.set_rotation_at(index, std::f32::consts::FRAC_PI_2, pivot));
+        assert!(!store.set_rotation_at(index, std::f32::consts::FRAC_PI_2, pivot));
+        assert!(store.rebuild_palettes(DevicePixelRatio::new(2.0).expect("scale")));
+        let rotation = store.palettes().slot_rotation(index + 1);
+        assert!(
+            (rotation[0] - 0.0).abs() < 1.0e-6 && (rotation[1] - 1.0).abs() < 1.0e-6,
+            "旋转入口必须是 (cos, sin)：{rotation:?}"
+        );
+        assert_eq!(
+            [rotation[2], rotation[3]],
+            [80.0, 120.0],
+            "枢轴是累计设备锚点：平移 (10,20) × DPR 2 + 局部 (30,40) × DPR 2"
+        );
+        assert_eq!(
+            store.palettes().device_transforms().len(),
+            2 * (index as usize + 2),
+            "调色板是逐槽两条 float4（仿射 + 旋转）"
+        );
+        assert!(store.clear_rotation_at(index));
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        assert_eq!(
+            store.palettes().slot_rotation(index + 1),
+            [1.0, 0.0, 0.0, 0.0],
+            "清除旋转必须回到恒等"
+        );
+    }
+
+    #[test]
+    fn the_rotation_patch_only_touches_the_bound_rotation_entry() {
+        use crate::{
+            math::{DevicePixelRatio, LogicalPoint, px},
+            render::motion::MotionEvaluation,
+        };
+
+        let mut store = ChainStore::new();
+        let first = store.alloc_translate(LogicalPoint::new(px(10.0), px(20.0)));
+        let second = store.alloc_translate(LogicalPoint::new(px(-4.0), px(6.0)));
+        assert!(store.rebuild_palettes(DevicePixelRatio::ONE));
+        let slots = [
+            super::translate_slot(first.index()).expect("slot"),
+            super::translate_slot(second.index()).expect("slot"),
+        ];
+        let evaluation = MotionEvaluation {
+            rotations: smallvec::smallvec![(slots[0], 1.0, [50.0, 60.0])],
+            ..MotionEvaluation::default()
+        };
+        assert!(!evaluation.is_empty(), "只有旋转的求值也是非空 motion");
+        let patched = store
+            .palettes()
+            .with_motion(&evaluation, 91)
+            .expect("rotation patch");
+        let rotation = patched.slot_rotation(slots[0]);
+        assert!(
+            (rotation[0] - 1.0f32.cos()).abs() < 1.0e-6
+                && (rotation[1] - 1.0f32.sin()).abs() < 1.0e-6,
+            "旋转 patch 必须写入 cos/sin：{rotation:?}"
+        );
+        assert_eq!(
+            [rotation[2], rotation[3]],
+            [50.0, 60.0],
+            "枢轴按设备像素写入"
+        );
+        assert_eq!(
+            patched.slot_transform(slots[0]),
+            [10.0, 20.0, 1.0, 1.0],
+            "旋转 patch 不得改动仿射入口"
+        );
+        assert_eq!(
+            patched.slot_rotation(slots[1]),
+            [1.0, 0.0, 0.0, 0.0],
+            "未绑定槽位的旋转入口必须逐字节保留"
+        );
+        assert_eq!(
+            store.palettes().slot_rotation(slots[0]),
+            [1.0, 0.0, 0.0, 0.0],
             "权威调色板不得被 patch 改写"
         );
     }

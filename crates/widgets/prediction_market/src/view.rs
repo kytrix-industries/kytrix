@@ -62,12 +62,6 @@ use crate::{
     },
 };
 
-const PULSE_DURATION_MS: u32 = 700;
-
-const FRAME_TICK_MS: u32 = 16;
-
-const FRAME_TICK: std::time::Duration = std::time::Duration::from_millis(16);
-
 const BOOK_SPLITTER_HEIGHT: LogicalPx = LogicalPx::new(7.0);
 
 const MIN_BOOK_HEIGHT: LogicalPx = LogicalPx::new(56.0);
@@ -157,18 +151,6 @@ impl PredictionMarketConfig {
 
 impl WidgetConfig for PredictionMarketConfig {
     const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::V1;
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Pulse {
-    elapsed_ms: u32,
-}
-
-impl Pulse {
-    fn phase(&self) -> Option<f32> {
-        (self.elapsed_ms < PULSE_DURATION_MS)
-            .then(|| self.elapsed_ms as f32 / PULSE_DURATION_MS as f32)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -295,10 +277,6 @@ pub struct PredictionMarketWidget {
     book_region: Signal<BookRegion>,
     empty_text: Signal<SmolStr>,
     requests: Signal<Option<HeaderRequest>>,
-    pulse_ticks: Signal<u64>,
-    pulse_seen_ticks: u64,
-    pulse: Option<Pulse>,
-    pulse_timer: Option<ui_core::app::TimerId>,
     pointer: Option<LogicalPoint>,
     chart: ChartCanvas,
     book_panel: PredictionBookPanel,
@@ -356,7 +334,6 @@ impl WidgetView for PredictionMarketWidget {
         let book_region = cx.signal(BookRegion::Empty);
         let empty_text = cx.signal(SmolStr::new_static(""));
         let requests = cx.signal(None::<HeaderRequest>);
-        let pulse_ticks = cx.signal(0_u64);
 
         let Some(connector) = cx.services().market_participants.clone() else {
             return Ok(Self::assemble(
@@ -376,7 +353,6 @@ impl WidgetView for PredictionMarketWidget {
                 book_region,
                 empty_text,
                 requests,
-                pulse_ticks,
             ));
         };
         let service = PredictionMarketService::new(connector.market());
@@ -402,7 +378,6 @@ impl WidgetView for PredictionMarketWidget {
             book_region,
             empty_text,
             requests,
-            pulse_ticks,
         ))
     }
 
@@ -699,8 +674,6 @@ impl WidgetView for PredictionMarketWidget {
             self.apply_request(request, cx);
         }
 
-        self.advance_pulse(cx);
-
         let snapshot_moved = match (&self.last_published_snapshot, &self.snapshot) {
             (None, None) => false,
             (Some(published), Some(current)) => !Arc::ptr_eq(published, current),
@@ -713,17 +686,13 @@ impl WidgetView for PredictionMarketWidget {
         self.publish_empty_text(cx);
 
         if let Some(snapshot) = self.snapshot.clone() {
-            let pulse_phase = self.pulse_phase(cx);
-            self.chart.sync(cx, &snapshot, self.pointer, pulse_phase)?;
+            self.chart.sync(cx, &snapshot, self.pointer)?;
         }
 
         self.ensure_book_region(cx)?;
         self.sync_book_region(cx)?;
         self.sync_header(cx)?;
 
-        if self.pulse.is_some() {
-            self.schedule_pulse_tick(cx)?;
-        }
         Ok(())
     }
 
@@ -811,9 +780,6 @@ impl WidgetView for PredictionMarketWidget {
         self.header = None;
         self.chart.release(cx);
         self.book_panel.release(cx);
-        if let Some(timer) = self.pulse_timer.take() {
-            cx.app_mut().cancel_timer(&timer);
-        }
         if let Some(chrome) = self.book_chrome.take() {
             let _ = chrome.strip_retry.release(cx.app_mut());
             let _ = chrome.status_retry.release(cx.app_mut());
@@ -845,7 +811,6 @@ impl PredictionMarketWidget {
         book_region: Signal<BookRegion>,
         empty_text: Signal<SmolStr>,
         requests: Signal<Option<HeaderRequest>>,
-        pulse_ticks: Signal<u64>,
     ) -> Self {
         Self {
             config,
@@ -865,10 +830,6 @@ impl PredictionMarketWidget {
             book_region,
             empty_text,
             requests,
-            pulse_ticks,
-            pulse_seen_ticks: 0,
-            pulse: None,
-            pulse_timer: None,
             pointer: None,
             chart: ChartCanvas::new(),
             book_panel: PredictionBookPanel::new(),
@@ -922,7 +883,6 @@ impl PredictionMarketWidget {
         let book_region = cx.signal(BookRegion::Empty);
         let empty_text = cx.signal(SmolStr::new_static(""));
         let requests = cx.signal(None::<HeaderRequest>);
-        let pulse_ticks = cx.signal(0_u64);
         let service = PredictionMarketService::new(source.clone());
         let binding = WidgetBinding::spawn(cx, service);
         let book_service = PredictionOrderBookService::new(source);
@@ -944,7 +904,6 @@ impl PredictionMarketWidget {
             book_region,
             empty_text,
             requests,
-            pulse_ticks,
         )
     }
 
@@ -1291,14 +1250,10 @@ impl PredictionMarketWidget {
         self.selection_title = Some(snapshot.title.clone());
         self.sync_book_target(cx);
         self.status.report(cx.app_mut(), WidgetState::Ready);
-        let breathing = self.pulse.and_then(|pulse| pulse.phase()).is_some();
-        let reduce_motion = cx.app().reduce_motion();
-        if !reduce_motion
-            && !breathing
-            && newest_before
-                .is_some_and(|previous| newest.is_some_and(|current| current > previous))
-        {
-            self.pulse = Some(Pulse { elapsed_ms: 0 });
+        let advanced =
+            newest_before.is_some_and(|previous| newest.is_some_and(|current| current > previous));
+        if advanced && !self.chart.pulse_active() {
+            self.chart.start_pulse(cx);
         }
     }
 
@@ -2227,60 +2182,9 @@ impl PredictionMarketWidget {
         Ok(button)
     }
 
-    fn pulse_phase(&mut self, cx: &WidgetCx<'_>) -> Option<f32> {
-        if cx.app().reduce_motion() {
-            self.pulse = None;
-            return None;
-        }
-        let pulse = self.pulse?;
-        if pulse.phase().is_none() {
-            self.pulse = None;
-            return None;
-        }
-        pulse.phase()
-    }
-
-    fn advance_pulse(&mut self, cx: &mut WidgetCx<'_>) {
-        let ticks = *cx.read(&self.pulse_ticks);
-        if ticks == self.pulse_seen_ticks {
-            return;
-        }
-        self.pulse_seen_ticks = ticks;
-        self.pulse_timer = None;
-        let Some(pulse) = self.pulse.as_mut() else {
-            return;
-        };
-        pulse.elapsed_ms = pulse.elapsed_ms.saturating_add(FRAME_TICK_MS);
-        if pulse.phase().is_none() {
-            self.pulse = None;
-        }
-    }
-
-    fn schedule_pulse_tick(&mut self, cx: &mut WidgetCx<'_>) -> Result<(), EngineError> {
-        if self.pulse_timer.is_some() {
-            return Ok(());
-        }
-        let Some(root) = self.body_root else {
-            return Ok(());
-        };
-        let window = cx.window();
-        let ticks = self.pulse_ticks;
-        let timer = cx
-            .app_mut()
-            .after_scoped(window, root, FRAME_TICK, move |app| {
-                app.update(&ticks, |ticks| *ticks += 1);
-                let _ = app.request_frame(window);
-            })?;
-        self.pulse_timer = Some(timer);
-        Ok(())
-    }
-
     fn forget_chart_state(&mut self, cx: &mut WidgetCx<'_>) {
         self.pointer = None;
-        self.pulse = None;
-        if let Some(timer) = self.pulse_timer.take() {
-            cx.app_mut().cancel_timer(&timer);
-        }
+        self.chart.cancel_pulse(cx);
         self.chart.clear();
     }
 

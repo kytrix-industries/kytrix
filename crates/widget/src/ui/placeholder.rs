@@ -313,6 +313,54 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_placeholder_spinner_rotates_inside_a_clipped_slot_without_per_frame_sync() {
+        use std::time::Duration;
+
+        use ui_core::{math::px, node::builder::NodeBuilder, paint::style_builder::StyleBuilder};
+
+        let mut harness = WidgetTestApp::new();
+        let root = harness.root();
+        let slot = harness.with_cx(|cx| {
+            NodeBuilder::boxed()
+                .id("TEST_CLIPPED_SLOT")
+                .style(
+                    StyleBuilder::new()
+                        .size(px(200.0), px(120.0))
+                        .overflow_hidden()
+                        .build(),
+                )
+                .build(cx.tree_mut(), root)
+                .expect("the clipped slot builds")
+        });
+        harness.with_cx(|cx| {
+            super::Placeholder::busy(cx, slot, Some(SmolStr::new_static("Loading")))
+                .expect("the spinner builds");
+        });
+        harness.drain();
+
+        let children: Vec<_> = harness.tree().children_ids(slot).collect();
+        let canvas = children
+            .into_iter()
+            .find(|child| {
+                matches!(
+                    harness.tree().get(*child).expect("child").kind(),
+                    NodeKind::Canvas(_)
+                )
+            })
+            .expect("the spinner is a canvas child of the clipped slot");
+        let before = harness.canvas_handle(canvas).expect("the spinner canvas");
+        assert!(
+            harness.advance(Duration::from_millis(300)),
+            "the engine must render spinner frames"
+        );
+        let after = harness.canvas_handle(canvas).expect("the spinner canvas");
+        assert!(
+            !std::sync::Arc::ptr_eq(&before, &after),
+            "裁剪过的 widget 槽位里的 spinner 必须在没有逐帧 sync 的情况下继续旋转"
+        );
+    }
+
+    #[test]
     fn a_failure_placeholder_draws_its_detail_and_its_recovery() {
         let mut harness = WidgetTestApp::new();
         let parent = harness.placeholder_parent();

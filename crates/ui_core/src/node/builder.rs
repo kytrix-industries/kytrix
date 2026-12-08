@@ -31,6 +31,7 @@ pub struct NodeBuilder {
     hit_shape: Option<HitShape>,
     layout_override: Option<LayoutOverride>,
     bind_text: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> SmolStr>>,
+    bind_canvas: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> Canvas>>,
     editable: Option<EditableSpec>,
     paint: Option<PaintSpec>,
     debug_id: Option<SmolStr>,
@@ -62,6 +63,7 @@ impl NodeBuilder {
             hit_shape: None,
             layout_override: None,
             bind_text: None,
+            bind_canvas: None,
             editable: None,
             paint: None,
             debug_id: None,
@@ -256,6 +258,14 @@ impl NodeBuilder {
     }
 
     #[must_use]
+    pub fn bind_canvas(self, bind_canvas: impl Fn(&mut ReadCtx<'_>) -> Canvas + 'static) -> Self {
+        Self {
+            bind_canvas: Some(Box::new(bind_canvas)),
+            ..self
+        }
+    }
+
+    #[must_use]
     pub fn style(mut self, style: Style) -> Self {
         self.style = Some(style);
         self
@@ -321,6 +331,14 @@ impl NodeBuilder {
                 ),
             });
         }
+        if self.bind_canvas.is_some() && !matches!(&self.kind, NodeKind::Canvas(_)) {
+            return Err(EngineError::NodeSpecInvalid {
+                parent,
+                detail: SmolStr::new_static(
+                    "bind_canvas needs a canvas node; set_canvas only replaces canvas node content",
+                ),
+            });
+        }
         let mut spec = NodeSpec::new(self.kind, self.style, self.bind_style);
         if let Some(measure) = self.measure {
             spec = spec.with_measure(measure);
@@ -333,6 +351,9 @@ impl NodeBuilder {
         }
         if let Some(bind_text) = self.bind_text {
             spec = spec.with_bind_text(bind_text);
+        }
+        if let Some(bind_canvas) = self.bind_canvas {
+            spec = spec.with_bind_canvas(bind_canvas);
         }
         if let Some(editable) = self.editable {
             spec = spec.with_editable(editable);
@@ -588,6 +609,48 @@ mod tests {
             &StylePatch::default(),
             "build 不预求值"
         );
+    }
+
+    #[test]
+    fn build_canvas_stores_bind_canvas_and_marks_bind() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let node = NodeBuilder::canvas(Canvas::new(LogicalRect::new(
+            px(0.0),
+            px(0.0),
+            px(4.0),
+            px(4.0),
+        )))
+        .bind_canvas(|cx| {
+            let _ = cx.frame_time();
+            Canvas::new(LogicalRect::new(px(0.0), px(0.0), px(8.0), px(8.0)))
+        })
+        .build(&mut tree, root)
+        .expect("挂载成功");
+
+        assert!(
+            tree.get(node)
+                .expect("存在")
+                .dirty()
+                .contains(DirtyFlags::BIND_CANVAS),
+            "带 bind_canvas 的节点必须待求值"
+        );
+        assert!(
+            tree.take_bind_canvas(node).is_some(),
+            "闭包必须存进节点（求值面见 style_pass 用例）"
+        );
+    }
+
+    #[test]
+    fn bind_canvas_requires_a_canvas_node() {
+        let mut tree = NodeTree::new();
+        let root = tree.root();
+        let error = NodeBuilder::boxed()
+            .bind_canvas(|_cx| Canvas::default())
+            .build(&mut tree, root)
+            .expect_err("bind_canvas 只能挂在 canvas 节点上");
+        assert!(matches!(error, EngineError::NodeSpecInvalid { .. }));
+        assert_eq!(tree.children(root).len(), 0, "非法节点不得挂载");
     }
 
     #[test]

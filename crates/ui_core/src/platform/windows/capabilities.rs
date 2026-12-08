@@ -36,29 +36,15 @@ pub(crate) struct OsVersion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum WindowsRelease {
     Windows11,
-    Windows10,
-    Legacy,
-}
-
-impl WindowsRelease {
-    #[must_use]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Windows11 => "Windows 11",
-            Self::Windows10 => "Windows 10 21H2/22H2",
-            Self::Legacy => "legacy Windows",
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn is_supported(self) -> bool {
-        matches!(self, Self::Windows11 | Self::Windows10)
-    }
+    Unsupported,
 }
 
 impl fmt::Display for WindowsRelease {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+        formatter.write_str(match self {
+            Self::Windows11 => "Windows 11",
+            Self::Unsupported => "unsupported Windows release",
+        })
     }
 }
 
@@ -67,10 +53,8 @@ impl OsVersion {
     pub(crate) const fn release(self) -> WindowsRelease {
         if self.major >= 10 && self.build >= 22_000 {
             WindowsRelease::Windows11
-        } else if self.major >= 10 && self.build >= 19_044 && self.build <= 19_045 {
-            WindowsRelease::Windows10
         } else {
-            WindowsRelease::Legacy
+            WindowsRelease::Unsupported
         }
     }
 }
@@ -151,9 +135,8 @@ impl CapabilityReport {
     #[must_use]
     pub(crate) fn summary(&self) -> SmolStr {
         format_smolstr!(
-            "windows {os}; release supported={supported}; D3D12 {d3d12}; DirectComposition {dcomp}",
+            "windows {os}; D3D12 {d3d12}; DirectComposition {dcomp}",
             os = self.os,
-            supported = self.os.release().is_supported(),
             d3d12 = capability_status(self.d3d12.as_ref().copied()),
             dcomp = capability_status(self.dcomp.as_ref().copied())
         )
@@ -164,6 +147,13 @@ impl CapabilityReport {
     }
 
     pub(crate) fn startup_error(&self) -> Option<EngineError> {
+        if self.os.release() == WindowsRelease::Unsupported {
+            return Some(EngineError::UnsupportedGpu {
+                os: "windows",
+                required: "Windows 11 (build 22000+)",
+                actual: format_smolstr!("{os}", os = self.os),
+            });
+        }
         self.d3d12
             .as_ref()
             .err()
@@ -289,16 +279,49 @@ mod tests {
     }
 
     #[test]
-    fn windows_10_21h2_and_22h2_are_supported_releases() {
-        for build in [19_044, 19_045] {
+    fn windows_11_builds_are_the_only_supported_release() {
+        for build in [22_000, 22_621, 26_100, 26_300] {
             let version = os(10, 0, build);
-            assert_eq!(version.release(), WindowsRelease::Windows10, "{version}");
-            assert!(version.release().is_supported(), "{version}");
+            assert_eq!(version.release(), WindowsRelease::Windows11, "{version}");
         }
-        for build in [19_041, 19_043, 20_348] {
-            assert_eq!(os(10, 0, build).release(), WindowsRelease::Legacy);
-            assert!(!os(10, 0, build).release().is_supported());
+        for build in [19_044, 19_045, 21_999] {
+            let version = os(10, 0, build);
+            assert_eq!(
+                version.release(),
+                WindowsRelease::Unsupported,
+                "Windows 10 与早期 Windows 11 必须在分类里明确不支持：{version}"
+            );
         }
+        assert_eq!(os(6, 1, 7_600).release(), WindowsRelease::Unsupported);
+    }
+
+    #[test]
+    fn unsupported_releases_carry_a_typed_startup_diagnostic() {
+        let report = CapabilityReport {
+            os: os(10, 0, 19_045),
+            d3d12: Ok(()),
+            dcomp: Ok(()),
+        };
+        let error = report.startup_error().expect("Win10 必须先给类型化诊断");
+        let EngineError::UnsupportedGpu {
+            os: reported_os,
+            required,
+            actual,
+        } = &error
+        else {
+            panic!("unsupported release must map to UnsupportedGpu, got {error:?}");
+        };
+        assert_eq!(*reported_os, "windows");
+        assert_eq!(*required, "Windows 11 (build 22000+)");
+        assert!(actual.contains("unsupported Windows release"), "{actual}");
+        assert!(report.summary().contains("unsupported Windows release"));
+
+        let supported = CapabilityReport {
+            os: os(10, 0, 22_621),
+            d3d12: Ok(()),
+            dcomp: Ok(()),
+        };
+        assert!(supported.startup_error().is_none());
     }
 
     #[test]
@@ -310,25 +333,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_11_builds_are_classified_by_build_number() {
-        for build in [22_000, 22_621, 26_100, 26_300] {
-            let version = os(10, 0, build);
-            assert_eq!(version.release(), WindowsRelease::Windows11, "{version}");
-            assert!(version.release().is_supported(), "{version}");
-        }
-        assert_eq!(os(10, 0, 21_999).release(), WindowsRelease::Legacy);
-        assert_eq!(os(6, 1, 7_600).release(), WindowsRelease::Legacy);
-    }
-
-    #[test]
-    fn legacy_windows_versions_are_not_rejected_by_the_classifier() {
-        let legacy = os(10, 0, 19_043);
-        assert!(!legacy.release().is_supported());
-        assert_eq!(legacy.release().as_str(), "legacy Windows");
-        assert!(legacy.to_string().contains("10.0.19043"));
-    }
-
-    #[test]
     fn the_os_version_info_layout_is_the_rtl_contract() {
         assert_eq!(
             std::mem::size_of::<windows::Win32::System::SystemInformation::OSVERSIONINFOW>(),
@@ -337,15 +341,15 @@ mod tests {
     }
 
     #[test]
-    fn the_host_runs_a_supported_windows_release() {
+    fn the_host_runs_windows_11_build_22000_or_later() {
         let version = os_version();
         assert_eq!(version.major, 10, "RtlGetVersion major mapping: {version}");
         assert_eq!(version.minor, 0, "RtlGetVersion minor mapping: {version}");
         assert!(
-            version.build >= 19_044,
-            "the test host must be Windows 10 21H2+ or Windows 11: {version}"
+            version.build >= 22_000,
+            "the test host must be Windows 11 build 22000+: {version}"
         );
-        assert!(version.release().is_supported(), "{version}");
+        assert_eq!(version.release(), WindowsRelease::Windows11, "{version}");
     }
 
     #[test]
@@ -417,14 +421,14 @@ mod tests {
     #[test]
     fn startup_errors_are_reported_only_for_missing_capabilities() {
         let report = CapabilityReport {
-            os: os(10, 0, 19_045),
+            os: os(10, 0, 22_621),
             d3d12: Ok(()),
             dcomp: Ok(()),
         };
         assert!(report.startup_error().is_none());
 
         let report = CapabilityReport {
-            os: os(10, 0, 19_045),
+            os: os(10, 0, 22_621),
             d3d12: Err(CapabilityIssue::new(Capability::D3d12, "no d3d12")),
             dcomp: Ok(()),
         };

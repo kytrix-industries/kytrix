@@ -17,7 +17,10 @@ use super::{
     canvas::ChartCanvas,
     geometry::{ChartLayout, RectExt, ValueAxis, y_for_percent},
     hover::LABEL_HEIGHT,
-    paint::{ChartSegment, SEGMENT_COUNT, TextRecord, reset_text_log, segment_clip, take_text_log},
+    paint::{
+        ChartSegment, PULSE_DURATION, SEGMENT_COUNT, TextRecord, reset_text_log, segment_clip,
+        take_text_log,
+    },
 };
 use crate::{
     model::PredictionMarketSnapshot,
@@ -44,7 +47,6 @@ struct ChartHarness {
     page: ui_core::node::id::NodeId,
     snapshot: Arc<PredictionMarketSnapshot>,
     pointer: Option<LogicalPoint>,
-    pulse: Option<f32>,
 }
 
 impl ChartHarness {
@@ -62,7 +64,6 @@ impl ChartHarness {
             page,
             snapshot,
             pointer: None,
-            pulse: None,
         };
         let page = harness.page;
         let node = harness
@@ -80,10 +81,9 @@ impl ChartHarness {
             chart,
             snapshot,
             pointer,
-            pulse,
             ..
         } = self;
-        app.with_cx(|cx| chart.sync(cx, snapshot, *pointer, *pulse))
+        app.with_cx(|cx| chart.sync(cx, snapshot, *pointer))
             .expect("the chart syncs")
     }
 
@@ -105,7 +105,7 @@ impl ChartHarness {
             .bounds;
         let layout = ChartLayout::new(bounds);
         let hovered = self.chart.hovered_sample();
-        let mut segments = Vec::with_capacity(SEGMENT_COUNT);
+        let mut segments = Vec::with_capacity(SEGMENT_COUNT + 1);
         let mut primitives = Vec::new();
         for segment in ChartSegment::all() {
             let Some(node) = self.chart.segment_node(segment) else {
@@ -123,7 +123,25 @@ impl ChartHarness {
                 .collect();
             primitives.extend(local.iter().copied());
             segments.push(SegmentFrame {
-                segment,
+                segment: Some(segment),
+                clip,
+                primitives: local,
+            });
+        }
+        if let Some(node) = self.chart.endpoint_canvas_for_test() {
+            let clip = self.chart.endpoint_clip_for_test();
+            let local: Vec<CanvasPrimitive> = self
+                .app
+                .canvas_primitives(node)
+                .into_iter()
+                .map(|primitive| CanvasPrimitive {
+                    bounds: primitive.bounds.map(|bounds| bounds.translate(clip.origin)),
+                    ..primitive
+                })
+                .collect();
+            primitives.extend(local.iter().copied());
+            segments.push(SegmentFrame {
+                segment: None,
                 clip,
                 primitives: local,
             });
@@ -136,12 +154,19 @@ impl ChartHarness {
         }
     }
 
-    fn set_pointer(&mut self, pointer: Option<LogicalPoint>) {
-        self.pointer = pointer;
+    fn pulse(&mut self, phase: f32) {
+        let chart = &mut self.chart;
+        self.app.with_cx(|cx| {
+            chart.cancel_pulse(cx);
+            chart.start_pulse(cx);
+        });
+        self.app
+            .advance(PULSE_DURATION.mul_f32(phase.clamp(0.0, 1.0)));
+        self.app.drain();
     }
 
-    fn set_pulse(&mut self, pulse: Option<f32>) {
-        self.pulse = pulse;
+    fn set_pointer(&mut self, pointer: Option<LogicalPoint>) {
+        self.pointer = pointer;
     }
 
     fn resize(&mut self, width: LogicalPx, height: LogicalPx) {
@@ -178,7 +203,7 @@ fn page(app: &mut WidgetTestApp, width: LogicalPx, height: LogicalPx) -> ui_core
 }
 
 struct SegmentFrame {
-    segment: ChartSegment,
+    segment: Option<ChartSegment>,
     clip: LogicalRect,
     primitives: Vec<CanvasPrimitive>,
 }
@@ -192,7 +217,13 @@ struct Frame {
 
 impl Frame {
     fn segment(&self, segment: ChartSegment) -> Option<&SegmentFrame> {
-        self.segments.iter().find(|frame| frame.segment == segment)
+        self.segments
+            .iter()
+            .find(|frame| frame.segment == Some(segment))
+    }
+
+    fn endpoints(&self) -> Option<&SegmentFrame> {
+        self.segments.iter().find(|frame| frame.segment.is_none())
     }
 
     fn plot(&self) -> LogicalRect {
@@ -760,7 +791,7 @@ fn a_pulse_starts_outside_the_endpoint_dot() {
     let mut harness = ChartHarness::new(snapshot());
     harness.draw();
 
-    harness.set_pulse(Some(0.0));
+    harness.pulse(0.0);
     let frame = harness.draw();
     let ring = frame
         .quads()
@@ -783,7 +814,7 @@ fn a_pulse_phase_draws_the_expanding_ring() {
     let mut harness = ChartHarness::new(snapshot());
     harness.draw();
 
-    harness.set_pulse(Some(0.25));
+    harness.pulse(0.25);
     let early = harness.draw();
     let early_ring = early
         .quads()
@@ -795,7 +826,7 @@ fn a_pulse_phase_draws_the_expanding_ring() {
         .count();
     assert_eq!(early_ring, 2, "one ring around each line's endpoint");
 
-    harness.set_pulse(Some(0.75));
+    harness.pulse(0.75);
     let late = harness.draw();
     let widest = late
         .quads()
@@ -1016,8 +1047,14 @@ fn a_hover_dot_on_the_plot_edge_is_not_cut_by_the_plot_mask() {
 #[test]
 fn the_endpoint_pulse_reaches_past_the_plot_edge_without_touching_the_labels() {
     let mut harness = ChartHarness::new(snapshot());
-    let plot = harness.draw().plot();
-    harness.set_pulse(Some(0.95));
+    let initial = harness.draw();
+    let plot = initial.plot();
+    let label_left = initial
+        .text("30%")
+        .expect("the axis labels its top tick")
+        .origin
+        .x;
+    harness.pulse(0.95);
     let frame = harness.draw();
 
     let (index, ring_quad) = frame
@@ -1056,12 +1093,10 @@ fn the_endpoint_pulse_reaches_past_the_plot_edge_without_touching_the_labels() {
         ring.right()
     );
 
-    let label = frame.text("30%").expect("the axis labels its top tick");
     assert!(
-        ring.right() <= label.origin.x,
-        "the pulse stays left of the y-label column: {} vs {}",
-        ring.right(),
-        label.origin.x
+        ring.right() <= label_left,
+        "the pulse stays left of the y-label column: {} vs {label_left}",
+        ring.right()
     );
 }
 
@@ -1069,7 +1104,7 @@ fn the_endpoint_pulse_reaches_past_the_plot_edge_without_touching_the_labels() {
 fn an_endpoint_pulse_at_the_axis_top_is_not_cut_by_its_mask() {
     let mut harness = ChartHarness::new(two_series(100.0, 50.0));
     let plot = harness.draw().plot();
-    harness.set_pulse(Some(0.95));
+    harness.pulse(0.95);
     let frame = harness.draw();
 
     let (index, ring_quad) = frame
@@ -1198,7 +1233,7 @@ fn every_clipped_segment_keeps_its_primitives_inside_its_clip() {
         plot.origin.x + plot.size.width / 2.0,
         plot.origin.y + plot.size.height / 2.0,
     )));
-    harness.set_pulse(Some(0.5));
+    harness.pulse(0.5);
     let frame = harness.draw();
 
     let unclipped = [ChartSegment::AxisLabels, ChartSegment::HoverTime];
@@ -1235,6 +1270,139 @@ fn every_clipped_segment_keeps_its_primitives_inside_its_clip() {
         verified > 0,
         "the frame draws primitives through a segment clip"
     );
+
+    let endpoints = frame
+        .endpoints()
+        .expect("the endpoint overlay draws into its own canvas");
+    for primitive in &endpoints.primitives {
+        let Some(bounds) = primitive.bounds else {
+            continue;
+        };
+        assert!(
+            contains(endpoints.clip, bounds, CLIP_SLACK),
+            "an endpoint primitive left the mask: {bounds:?} outside {:?}",
+            endpoints.clip
+        );
+    }
+}
+
+#[test]
+fn the_data_canvas_should_not_paint_the_endpoints_a_second_time() {
+    let mut harness = ChartHarness::new(snapshot());
+    let frame = harness.draw();
+    let plot = frame.plot();
+    let endpoints = frame
+        .endpoints()
+        .expect("the endpoints have their own canvas");
+
+    let dots = |primitives: &[CanvasPrimitive]| {
+        primitives
+            .iter()
+            .filter(|primitive| primitive.kind == PrimitiveKind::Quad)
+            .filter(|primitive| {
+                let bounds = bounds_of(**primitive);
+                (bounds.size.width - 8.0).abs() < px(0.01)
+                    && (bounds.origin.x + bounds.size.width / 2.0 - plot.right()).abs() < px(1.0)
+            })
+            .count()
+    };
+    assert_eq!(dots(&endpoints.primitives), 2, "one dot per line");
+    let data = frame.primitives.len() - endpoints.primitives.len();
+    assert_eq!(
+        dots(&frame.primitives[..data]),
+        0,
+        "the text-bearing data canvas must not paint the endpoints"
+    );
+}
+
+#[test]
+fn hovering_dims_the_endpoint_dots_to_the_right_of_the_pointer() {
+    let mut harness = ChartHarness::new(snapshot());
+    let plot = harness.draw().plot();
+    harness.set_pointer(Some(LogicalPoint::new(
+        plot.origin.x + plot.size.width / 2.0,
+        plot.origin.y + plot.size.height / 2.0,
+    )));
+    let frame = harness.draw();
+    let endpoints = frame
+        .endpoints()
+        .expect("the endpoints have their own canvas");
+    let faded = endpoints
+        .primitives
+        .iter()
+        .filter(|primitive| {
+            palette()
+                .iter()
+                .any(|color| primitive.color == Some(color.with_opacity(0.25)))
+        })
+        .count();
+
+    assert_eq!(
+        faded, 2,
+        "every endpoint to the right of the pointer fades with the hover"
+    );
+}
+
+#[test]
+fn an_ended_pulse_draws_only_the_static_endpoint_dots() {
+    let mut harness = ChartHarness::new(snapshot());
+    harness.pulse(1.0);
+    let frame = harness.draw();
+    let endpoints = frame
+        .endpoints()
+        .expect("the endpoints have their own canvas");
+
+    assert!(
+        endpoints
+            .primitives
+            .iter()
+            .all(|primitive| !is_faded(*primitive, ring_alpha(0.0))),
+        "a phase at the end of the cycle draws no ring"
+    );
+    assert_eq!(
+        endpoints.primitives.len(),
+        2,
+        "the static endpoint dot stays drawn after the pulse"
+    );
+}
+
+#[test]
+fn reduce_motion_lands_a_running_pulse_at_its_end_state() {
+    let mut harness = ChartHarness::new(snapshot());
+    harness.draw();
+    harness.pulse(0.25);
+    let running = harness.draw();
+    let endpoints = running
+        .endpoints()
+        .expect("the endpoints have their own canvas");
+    assert!(
+        endpoints
+            .primitives
+            .iter()
+            .any(|primitive| is_faded(*primitive, ring_alpha(0.25))),
+        "the pulse ring is drawn mid-cycle"
+    );
+
+    let reduce = harness.app.services().reduce_motion;
+    harness.app.app_mut().write(&reduce, true);
+    let landed = harness.draw();
+    let endpoints = landed
+        .endpoints()
+        .expect("the endpoints have their own canvas");
+
+    assert!(
+        endpoints
+            .primitives
+            .iter()
+            .all(|primitive| !is_faded(*primitive, ring_alpha(0.0))),
+        "reduce_motion cancels the ring instead of leaving a stale frame"
+    );
+    assert_eq!(
+        endpoints.primitives.len(),
+        2,
+        "the endpoint dots stay at their final state"
+    );
+    assert!(!harness.chart.pulse_active());
 }
 
 #[test]

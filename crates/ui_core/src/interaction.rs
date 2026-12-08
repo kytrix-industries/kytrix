@@ -616,6 +616,9 @@ pub(crate) enum MotionCurve {
         duration: Duration,
         easing: Easing,
     },
+    LoopTween {
+        duration: Duration,
+    },
     Spring {
         duration: Duration,
         spring: SpringCurve,
@@ -626,8 +629,15 @@ impl MotionCurve {
     #[must_use]
     pub(crate) const fn duration(self) -> Duration {
         match self {
-            Self::Tween { duration, .. } | Self::Spring { duration, .. } => duration,
+            Self::Tween { duration, .. }
+            | Self::LoopTween { duration }
+            | Self::Spring { duration, .. } => duration,
         }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_loop(self) -> bool {
+        matches!(self, Self::LoopTween { .. })
     }
 
     #[must_use]
@@ -635,6 +645,13 @@ impl MotionCurve {
         match self {
             Self::Tween { duration, easing } => {
                 easing.sample(crate::interaction::animation::progress(elapsed, duration))
+            }
+            Self::LoopTween { duration } => {
+                if duration.is_zero() {
+                    return 0.0;
+                }
+                let period = duration.as_secs_f64();
+                (elapsed.as_secs_f64() / period).fract() as f32
             }
             Self::Spring { duration, spring } => {
                 if elapsed.is_zero() {
@@ -652,6 +669,7 @@ impl MotionCurve {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AnimationSpec {
     Tween { duration: Duration, easing: Easing },
+    TweenLoop { duration: Duration },
     Spring { spring: Spring },
 }
 
@@ -670,6 +688,11 @@ impl AnimationSpec {
     }
 
     #[must_use]
+    pub const fn loop_tween(duration: Duration) -> Self {
+        Self::TweenLoop { duration }
+    }
+
+    #[must_use]
     pub const fn spring(spring: Spring) -> Self {
         Self::Spring { spring }
     }
@@ -677,7 +700,7 @@ impl AnimationSpec {
     #[must_use]
     pub fn duration(self) -> Duration {
         match self {
-            Self::Tween { duration, .. } => duration,
+            Self::Tween { duration, .. } | Self::TweenLoop { duration } => duration,
             Self::Spring { spring } => spring.settle_duration(),
         }
     }
@@ -686,6 +709,7 @@ impl AnimationSpec {
     pub(crate) fn curve(self) -> MotionCurve {
         match self {
             Self::Tween { duration, easing } => MotionCurve::Tween { duration, easing },
+            Self::TweenLoop { duration } => MotionCurve::LoopTween { duration },
             Self::Spring { spring } => MotionCurve::Spring {
                 duration: spring.settle_duration(),
                 spring: spring.curve(),
@@ -1331,5 +1355,29 @@ mod spring_tests {
             "既有 tween 必须仍是 tween 曲线"
         );
         assert_eq!(tween.duration(), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_loop_tween_wraps_each_period_and_is_always_linear() {
+        let period = Duration::from_millis(400);
+        let spec = AnimationSpec::loop_tween(period);
+        let curve = spec.curve();
+        assert!(curve.is_loop(), "loop spec 必须求值为循环曲线");
+        assert_eq!(spec.duration(), period, "循环时长就是一个周期");
+        assert_eq!(curve.sample(Duration::ZERO), 0.0);
+        assert_eq!(curve.sample(period / 4), 0.25, "循环按周期相位取模");
+        assert_eq!(curve.sample(period / 2), 0.5);
+        assert!(
+            (curve.sample(period - Duration::from_millis(1)) - 0.9975).abs() < 1.0e-3,
+            "周期末尾逼近 1"
+        );
+        assert!(
+            curve.sample(period) < 1.0e-3,
+            "越过周期终点必须无缝回绕到起点"
+        );
+        assert!(
+            (curve.sample(period + period / 4) - 0.25).abs() < 1.0e-4,
+            "第二个周期的相位必须重复"
+        );
     }
 }

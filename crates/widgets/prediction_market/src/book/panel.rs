@@ -1,9 +1,4 @@
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-    sync::Arc,
-    time::Duration,
-};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
 use ahash::AHashMap;
 use i18n::{language::codes::LanguageCode, t_smol, translate::Translate};
@@ -13,15 +8,15 @@ use market_participants_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
-    app::{App, TimerId},
+    app::App,
     error::EngineError,
-    interaction::ItemAlign,
+    interaction::{AnimatedValue, AnimationId, AnimationSpec, Easing, ItemAlign},
     math::{LogicalPoint, LogicalPx, LogicalRect, LogicalSize, px},
     node::{
         builder::NodeBuilder,
         dependency::ReadCtx,
         id::NodeId,
-        signal::{Signal, SignalScope},
+        signal::{Signal, SignalScope, Transient},
         tree::NodeTree,
     },
     paint::{
@@ -32,13 +27,11 @@ use ui_core::{
         style_builder::StyleBuilder,
     },
     text::{TextAlign, TextStylePatch},
-    window::WindowId,
 };
 use ui_kit::{
     kit::{
         empty_state::EmptyState,
         list::{List, ListOptions, SelectionMode},
-        motion::{DEPTH_ANIMATION_SETTLE_EPSILON, depth_animation_progress_after},
     },
     theme::{handle::ThemeHandle, role::Role},
 };
@@ -48,6 +41,7 @@ use super::model::{
     GroupedBook, GroupedLevel, clamp_ratio, format_cents, format_notional, format_shares, group,
     grouping_steps, settle_grouping,
 };
+use crate::motion::{depth_is_active, depth_progress, depth_settle_duration};
 
 const ROW_HEIGHT: LogicalPx = LogicalPx::new(22.0);
 
@@ -56,8 +50,6 @@ const HEADER_HEIGHT: LogicalPx = LogicalPx::new(20.0);
 const HEADER_TEXT_SIZE: LogicalPx = LogicalPx::new(11.0);
 
 const PANEL_PADDING_X: LogicalPx = LogicalPx::new(8.0);
-
-const DEPTH_ANIMATION_TICK: Duration = Duration::from_millis(16);
 
 const HEADER_SELECTOR: &str = "TEST_PREDICTION_MARKET_BOOK_HEADER";
 const LADDER_SELECTOR: &str = "TEST_PREDICTION_MARKET_BOOK_LADDER";
@@ -72,7 +64,9 @@ pub(crate) struct DepthAnimation {
     pub to: Rc<AHashMap<DepthKey, f32>>,
     pub span: f32,
     pub active: bool,
-    pub eased: f32,
+    generation: u64,
+    started_at: Option<Instant>,
+    eased: f32,
 }
 
 impl DepthAnimation {
@@ -82,6 +76,8 @@ impl DepthAnimation {
             to: Rc::new(AHashMap::new()),
             span: 0.0,
             active: false,
+            generation: 0,
+            started_at: None,
             eased: 1.0,
         }
     }
@@ -92,6 +88,8 @@ impl DepthAnimation {
         self.to = depths;
         self.span = 0.0;
         self.active = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.started_at = None;
         self.eased = 1.0;
     }
 
@@ -107,31 +105,39 @@ impl DepthAnimation {
         self.from = Rc::new(from);
         self.to = Rc::new(to);
         self.span = span;
-        self.eased = 0.0;
-        self.active = span > DEPTH_ANIMATION_SETTLE_EPSILON;
-        if !self.active {
-            self.eased = 1.0;
-        }
+        self.generation = self.generation.wrapping_add(1);
+        self.active = depth_is_active(span);
+        self.started_at = None;
+        self.eased = if self.active { 0.0 } else { 1.0 };
     }
 
-    fn advance(&mut self, reduce_motion: bool) -> bool {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eased(&self) -> f32 {
+        self.eased
+    }
+
+    pub(crate) fn settle(&mut self) {
+        self.active = false;
+        self.started_at = None;
+        self.eased = 1.0;
+    }
+
+    fn sample(&mut self, frame_time: Instant) -> f32 {
         if !self.active {
             self.eased = 1.0;
-            return false;
+            return 1.0;
         }
-        if reduce_motion {
-            self.eased = 1.0;
+        let started_at = *self.started_at.get_or_insert(frame_time);
+        let eased = depth_progress(frame_time.saturating_duration_since(started_at), self.span);
+        self.eased = eased;
+        if eased >= 1.0 {
             self.active = false;
-            return false;
         }
-        self.eased = depth_animation_progress_after(self.eased, self.span, DEPTH_ANIMATION_TICK);
-        if self.eased >= 1.0 {
-            self.eased = 1.0;
-            self.active = false;
-            false
-        } else {
-            true
-        }
+        eased
     }
 
     fn current_ratio(&self, key: DepthKey) -> f32 {
@@ -140,27 +146,9 @@ impl DepthAnimation {
         from + (to - from) * self.eased
     }
 
-    pub(crate) fn snapshot(&self) -> DepthSnapshot {
-        DepthSnapshot {
-            from: self.from.clone(),
-            to: self.to.clone(),
-            eased: self.eased,
-        }
-    }
-}
-
-pub(crate) struct DepthSnapshot {
-    from: Rc<AHashMap<DepthKey, f32>>,
-    to: Rc<AHashMap<DepthKey, f32>>,
-    eased: f32,
-}
-
-impl DepthSnapshot {
     pub(crate) fn ratio(&self, is_ask: bool, price: Fraction) -> f32 {
-        let key = (is_ask, price.ratio().inner());
-        let from = self.from.get(&key).copied().unwrap_or(0.0);
-        let to = self.to.get(&key).copied().unwrap_or(0.0);
-        (from + (to - from) * self.eased).clamp(0.0, 1.0)
+        self.current_ratio((is_ask, price.ratio().inner()))
+            .clamp(0.0, 1.0)
     }
 }
 
@@ -215,150 +203,74 @@ impl BookRows {
     }
 }
 
-struct DepthBarsKey {
-    grouped: Option<Arc<GroupedBook>>,
-    eased: f32,
-    size: LogicalSize,
-    offset: LogicalPx,
-    ask_color: Color,
-    bid_color: Color,
-}
-
-impl DepthBarsKey {
-    fn matches(
-        &self,
-        grouped: Option<&Arc<GroupedBook>>,
-        eased: f32,
-        size: LogicalSize,
-        offset: LogicalPx,
-        ask_color: Color,
-        bid_color: Color,
-    ) -> bool {
-        self.eased == eased
-            && self.size == size
-            && self.offset == offset
-            && self.ask_color == ask_color
-            && self.bid_color == bid_color
-            && match (&self.grouped, grouped) {
-                (None, None) => true,
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                _ => false,
-            }
-    }
-}
-
-struct DepthTicker {
-    window: WindowId,
-    node: NodeId,
-    pending: Cell<bool>,
-    timer: RefCell<Option<TimerId>>,
-    alive: Cell<bool>,
-}
-
-impl DepthTicker {
-    fn new(window: WindowId, node: NodeId) -> Rc<Self> {
-        Rc::new(Self {
-            window,
-            node,
-            pending: Cell::new(false),
-            timer: RefCell::new(None),
-            alive: Cell::new(true),
-        })
-    }
-
-    fn schedule(self: &Rc<Self>, app: &mut App) {
-        let state = Rc::clone(self);
-        let result = app.after_scoped(self.window, self.node, DEPTH_ANIMATION_TICK, move |app| {
-            if !state.alive.get() {
-                return;
-            }
-            state.timer.borrow_mut().take();
-            state.pending.set(true);
-            let _ = app.request_node_repaint(state.window, state.node);
-        });
-        match result {
-            Ok(timer) => *self.timer.borrow_mut() = Some(timer),
-            Err(error) => log::warn!("the book's depth tick could not be scheduled: {error}"),
-        }
-    }
-
-    fn take_pending(&self) -> bool {
-        self.pending.replace(false)
-    }
-
-    fn disarm(&self, app: &mut App) {
-        self.pending.set(false);
-        if let Some(timer) = self.timer.borrow_mut().take() {
-            app.cancel_timer(&timer);
-        }
-    }
-
-    fn release(&self, app: &mut App) {
-        self.alive.set(false);
-        self.disarm(app);
-    }
-}
-
 struct BuiltPanel {
     canvas: NodeId,
     list: List,
-    ticker: Rc<DepthTicker>,
-    prepared: Option<DepthBarsKey>,
     rows: Signal<BookRows>,
+    scroll: Signal<LogicalPx>,
+    animation: Rc<RefCell<DepthAnimation>>,
+    pump: Transient<f32>,
+    animation_id: Option<AnimationId>,
+    animation_generation: u64,
     empty: Signal<bool>,
     empty_text: Signal<SmolStr>,
     empty_text_language: Option<LanguageCode>,
     translate: Translate,
-    theme: ThemeHandle,
     scope: SignalScope,
     list_count: usize,
 }
 
 impl BuiltPanel {
-    fn sync_bars(
-        &mut self,
-        cx: &mut WidgetCx<'_>,
-        grouped: Option<&Arc<GroupedBook>>,
-        snapshot: &DepthSnapshot,
-    ) -> Result<bool, EngineError> {
-        let Ok(target) = cx.tree().get(self.canvas) else {
-            return Ok(false);
-        };
-        let bounds = target.layout().bounds;
-        let size = bounds.size;
-        if size.width <= px(0.0) || size.height <= px(0.0) {
-            return Ok(false);
-        }
+    fn sync_scroll(&mut self, cx: &mut WidgetCx<'_>) -> Result<bool, EngineError> {
         let offset = self.list.offset(cx.app()).unwrap_or(LogicalPx::ZERO);
-        let appearance = self.theme.current(cx.app());
-        let resolved = self.theme.theme_for(appearance);
-        let ask_color = resolved.role(Role::MarketDownWeak);
-        let bid_color = resolved.role(Role::MarketUpWeak);
-        if self.prepared.as_ref().is_some_and(|prepared| {
-            prepared.matches(grouped, snapshot.eased, size, offset, ask_color, bid_color)
-        }) {
+        Ok(cx.write(&self.scroll, offset))
+    }
+
+    fn sync_animation(&mut self, cx: &mut WidgetCx<'_>) -> Result<bool, EngineError> {
+        let reduce_motion = cx.app().reduce_motion();
+        let (generation, active, span) = {
+            let animation = self.animation.borrow();
+            (animation.generation(), animation.active, animation.span)
+        };
+        if reduce_motion || !active {
+            self.animation.borrow_mut().settle();
+            let cancelled = self.cancel_animation(cx.app_mut());
+            cx.app_mut().write_transient(&self.pump, 1.0);
+            self.animation_generation = generation;
+            return Ok(cancelled);
+        }
+        if generation == self.animation_generation && self.animation_id.is_some() {
             return Ok(false);
         }
-        let canvas = depth_canvas(
-            size,
-            offset,
-            grouped.map(|grouped| grouped.as_ref()),
-            snapshot,
-            ask_color,
-            bid_color,
-        );
-        if !cx.set_canvas(self.canvas, canvas)? {
-            return Ok(false);
+        self.cancel_animation(cx.app_mut());
+        cx.app_mut().write_transient(&self.pump, 0.0);
+        self.animation_generation = generation;
+        let window = cx.window();
+        let spec = AnimationSpec::tween(depth_settle_duration(span), Easing::Linear);
+        match cx.app_mut().animate_values(
+            window,
+            AnimatedValue::Scalar {
+                target: self.pump,
+                to: 1.0,
+            },
+            &[self.canvas],
+            spec,
+        ) {
+            Ok(animation) => {
+                self.animation_id = Some(animation);
+                Ok(true)
+            }
+            Err(error) => {
+                log::warn!("the prediction book depth animation could not run: {error}");
+                Ok(false)
+            }
         }
-        self.prepared = Some(DepthBarsKey {
-            grouped: grouped.cloned(),
-            eased: snapshot.eased,
-            size,
-            offset,
-            ask_color,
-            bid_color,
-        });
-        Ok(true)
+    }
+
+    fn cancel_animation(&mut self, app: &mut App) -> bool {
+        self.animation_id
+            .take()
+            .is_some_and(|animation| app.cancel_animation(&animation))
     }
 }
 
@@ -366,7 +278,7 @@ pub(crate) struct PredictionBookPanel {
     pub book: Option<Arc<PredictionOrderBook>>,
     pub grouped: Option<Arc<GroupedBook>>,
     pub multiplier: u32,
-    pub animation: DepthAnimation,
+    animation: Rc<RefCell<DepthAnimation>>,
     pub anchor_pending: bool,
     pub leg_label: Option<SmolStr>,
     built: Option<BuiltPanel>,
@@ -378,11 +290,16 @@ impl PredictionBookPanel {
             book: None,
             grouped: None,
             multiplier: 0,
-            animation: DepthAnimation::settled(),
+            animation: Rc::new(RefCell::new(DepthAnimation::settled())),
             anchor_pending: false,
             leg_label: None,
             built: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn animation(&self) -> std::cell::Ref<'_, DepthAnimation> {
+        self.animation.borrow()
     }
 
     pub(crate) fn build(
@@ -466,7 +383,13 @@ impl PredictionBookPanel {
             )
             .build(cx.tree_mut(), root)?;
 
+        let scroll: Signal<LogicalPx> = cx.app_mut().signal_scoped(scope, LogicalPx::ZERO);
+        let pump: Transient<f32> = cx.app_mut().transient_scoped(scope, 1.0_f32);
         let canvas_theme = theme.clone();
+        let color_theme = theme.clone();
+        let canvas_rows = rows;
+        let canvas_scroll = scroll;
+        let canvas_animation = Rc::clone(&self.animation);
         let canvas = NodeBuilder::canvas(Canvas::new(LogicalRect::default()))
             .id(DEPTH_SELECTOR)
             .style(
@@ -480,6 +403,24 @@ impl PredictionBookPanel {
             .bind_style(move |read| {
                 let _appearance = canvas_theme.appearance(read);
                 StylePatch::default()
+            })
+            .bind_canvas(move |read| {
+                let size = read.layout_bounds().size;
+                let bounds = LogicalRect::from_origin_size(LogicalPoint::ZERO, size);
+                if size.width <= px(0.0) || size.height <= px(0.0) {
+                    return Canvas::new(LogicalRect::default());
+                }
+                let rows = read.read(&canvas_rows);
+                let Some(grouped) = rows.grouped.as_deref() else {
+                    return Canvas::new(bounds);
+                };
+                let frame_time = read.frame_time();
+                let ask_color = color_theme.role(read, Role::MarketDownWeak);
+                let bid_color = color_theme.role(read, Role::MarketUpWeak);
+                let mut animation = canvas_animation.borrow_mut();
+                animation.sample(frame_time);
+                let offset = *read.read(&canvas_scroll);
+                depth_canvas(size, offset, grouped, &animation, ask_color, bid_color)
             })
             .build(cx.tree_mut(), ladder)?;
 
@@ -516,7 +457,6 @@ impl PredictionBookPanel {
         let window = cx.window();
         list.mount(cx.app_mut(), window, ladder)?;
 
-        let overlay_theme = theme.clone();
         let overlay_key = cx.unique_key("prediction_market.book.empty");
         let overlay = NodeBuilder::boxed()
             .id(EMPTY_SELECTOR)
@@ -536,21 +476,23 @@ impl PredictionBookPanel {
                 ..StylePatch::default()
             })
             .build(cx.tree_mut(), ladder)?;
-        EmptyState::new(overlay_theme, overlay_key)
+        EmptyState::new(theme, overlay_key)
             .bind_text(empty_text)
             .build(cx.tree_mut(), overlay)?;
 
         self.built = Some(BuiltPanel {
             canvas,
-            ticker: DepthTicker::new(window, canvas),
             list,
-            prepared: None,
             rows,
+            scroll,
+            animation: Rc::clone(&self.animation),
+            pump,
+            animation_id: None,
+            animation_generation: 0,
             empty,
             empty_text,
             empty_text_language: Some(*cx.read(&language)),
             translate,
-            theme,
             scope,
             list_count: count,
         });
@@ -572,10 +514,15 @@ impl PredictionBookPanel {
         self.multiplier = multiplier;
         self.book = Some(book);
         let previous_empty = self.grouped.as_ref().is_none_or(|held| held.is_empty());
-        if same_ladder && !previous_empty && has_levels {
-            self.animation.retarget(&grouped);
-        } else {
-            self.animation.jump(&grouped);
+        {
+            let mut animation = self.animation.borrow_mut();
+            if same_ladder && !previous_empty && has_levels {
+                animation.retarget(&grouped);
+            } else {
+                animation.jump(&grouped);
+            }
+        }
+        if !(same_ladder && !previous_empty && has_levels) {
             self.anchor_pending = true;
         }
         self.grouped = Some(grouped);
@@ -591,7 +538,7 @@ impl PredictionBookPanel {
         }
         let grouped = Arc::new(group(&book, multiplier));
         self.multiplier = multiplier;
-        self.animation.jump(&grouped);
+        self.animation.borrow_mut().jump(&grouped);
         self.anchor_pending = true;
         self.grouped = Some(grouped);
     }
@@ -600,7 +547,7 @@ impl PredictionBookPanel {
         self.book = None;
         self.grouped = None;
         self.leg_label = None;
-        self.animation = DepthAnimation::settled();
+        *self.animation.borrow_mut() = DepthAnimation::settled();
         self.anchor_pending = false;
     }
 
@@ -632,20 +579,7 @@ impl PredictionBookPanel {
         Some(label)
     }
 
-    pub(crate) fn advance(&mut self, reduce_motion: bool) -> bool {
-        self.animation.advance(reduce_motion)
-    }
-
     pub(crate) fn sync(&mut self, cx: &mut WidgetCx<'_>) -> Result<bool, EngineError> {
-        let reduce_motion = cx.app().reduce_motion();
-        let ticked = self
-            .built
-            .as_ref()
-            .is_some_and(|built| built.ticker.take_pending());
-        if self.animation.active && (ticked || reduce_motion) {
-            self.advance(reduce_motion);
-        }
-        let snapshot = self.animation.snapshot();
         let rows_now = BookRows {
             grouped: self.grouped.clone(),
             leg: self.leg_label.clone(),
@@ -657,7 +591,6 @@ impl PredictionBookPanel {
             return Ok(false);
         };
         let mut changed = false;
-
         if *cx.read(&built.rows) != rows_now {
             cx.write(&built.rows, rows_now.clone());
             changed = true;
@@ -672,7 +605,6 @@ impl PredictionBookPanel {
             cx.write(&built.empty_text, text);
             changed = true;
         }
-
         changed |= built.list.sync(cx.app_mut())?;
         if built.list_count != count {
             built.list.set_count(cx.app_mut(), count)?;
@@ -689,31 +621,29 @@ impl PredictionBookPanel {
             self.anchor_pending = false;
             changed = true;
         }
+        changed |= built.sync_scroll(cx)?;
+        changed |= built.sync_animation(cx)?;
 
-        let painted = built.sync_bars(cx, rows_now.grouped.as_ref(), &snapshot)?;
-        if self.animation.active && !reduce_motion {
-            let ticker = Rc::clone(&built.ticker);
-            if ticker.timer.borrow().is_none() {
-                ticker.schedule(cx.app_mut());
-            }
-        } else {
-            let ticker = Rc::clone(&built.ticker);
-            ticker.disarm(cx.app_mut());
-        }
-
-        if changed || painted {
+        if changed {
             cx.request_frame()?;
         }
-        Ok(painted)
+        Ok(changed)
     }
 
     pub(crate) fn release(&mut self, cx: &mut WidgetCx<'_>) {
-        let Some(built) = self.built.take() else {
+        let Some(mut built) = self.built.take() else {
             return;
         };
-        built.ticker.release(cx.app_mut());
+        built.cancel_animation(cx.app_mut());
         built.list.release(cx.app_mut());
         cx.app_mut().release_scope(built.scope);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn depth_animating(&self) -> bool {
+        self.built
+            .as_ref()
+            .is_some_and(|built| built.animation_id.is_some())
     }
 
     #[cfg(test)]
@@ -754,13 +684,6 @@ impl PredictionBookPanel {
             Some(built) => built.list.scroll_to_item(app, index, align),
             None => Ok(()),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn timer_armed(&self) -> bool {
-        self.built
-            .as_ref()
-            .is_some_and(|built| built.ticker.timer.borrow().is_some())
     }
 }
 
@@ -889,49 +812,47 @@ fn cell_role(read: &mut ReadCtx<'_>, rows: Signal<BookRows>, index: usize, colum
 fn depth_canvas(
     size: LogicalSize,
     offset: LogicalPx,
-    grouped: Option<&GroupedBook>,
-    snapshot: &DepthSnapshot,
+    grouped: &GroupedBook,
+    animation: &DepthAnimation,
     ask_color: Color,
     bid_color: Color,
 ) -> Canvas {
     let bounds = LogicalRect::from_origin_size(LogicalPoint::ZERO, size);
     let mut canvas = Canvas::new(bounds);
-    if let Some(grouped) = grouped {
-        let count = grouped.asks.len() + 1 + grouped.bids.len();
-        let first = (offset / ROW_HEIGHT).floor().max(0.0) as usize;
-        let visible = ((bounds.size.height / ROW_HEIGHT).ceil().max(1.0) as usize) + 1;
-        let last = (first + visible).min(count);
-        for index in first..last {
-            let top = bounds.origin.y + ROW_HEIGHT * index as f32 - offset;
-            let clipped_top = top.max(bounds.origin.y);
-            let clipped_bottom = (top + ROW_HEIGHT).min(bounds.origin.y + bounds.size.height);
-            if clipped_bottom <= clipped_top {
-                continue;
-            }
-            let row = LogicalRect::new(
-                bounds.origin.x,
-                clipped_top,
-                bounds.size.width,
-                clipped_bottom - clipped_top,
-            );
-            let (ratio, color) = match row_at(grouped, index) {
-                Some(PanelRow::Ask(level)) => (snapshot.ratio(true, level.price), ask_color),
-                Some(PanelRow::Bid(level)) => (snapshot.ratio(false, level.price), bid_color),
-                Some(PanelRow::Spread) | None => continue,
-            };
-            let width = row.size.width * ratio;
-            if width <= px(0.0) {
-                continue;
-            }
-            canvas.push_quad(Quad {
-                bounds: LogicalRect::new(row.origin.x, row.origin.y, width, row.size.height),
-                corner_radius: [px(0.0); 4],
-                paint: QuadPaint::Solid {
-                    fill: color,
-                    border: None,
-                },
-            });
+    let count = grouped.asks.len() + 1 + grouped.bids.len();
+    let first = (offset / ROW_HEIGHT).floor().max(0.0) as usize;
+    let visible = ((bounds.size.height / ROW_HEIGHT).ceil().max(1.0) as usize) + 1;
+    let last = (first + visible).min(count);
+    for index in first..last {
+        let top = bounds.origin.y + ROW_HEIGHT * index as f32 - offset;
+        let clipped_top = top.max(bounds.origin.y);
+        let clipped_bottom = (top + ROW_HEIGHT).min(bounds.origin.y + bounds.size.height);
+        if clipped_bottom <= clipped_top {
+            continue;
         }
+        let row = LogicalRect::new(
+            bounds.origin.x,
+            clipped_top,
+            bounds.size.width,
+            clipped_bottom - clipped_top,
+        );
+        let (ratio, color) = match row_at(grouped, index) {
+            Some(PanelRow::Ask(level)) => (animation.ratio(true, level.price), ask_color),
+            Some(PanelRow::Bid(level)) => (animation.ratio(false, level.price), bid_color),
+            Some(PanelRow::Spread) | None => continue,
+        };
+        let width = row.size.width * ratio;
+        if width <= px(0.0) {
+            continue;
+        }
+        canvas.push_quad(Quad {
+            bounds: LogicalRect::new(row.origin.x, row.origin.y, width, row.size.height),
+            corner_radius: [px(0.0); 4],
+            paint: QuadPaint::Solid {
+                fill: color,
+                border: None,
+            },
+        });
     }
     canvas
 }

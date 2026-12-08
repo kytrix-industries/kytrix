@@ -14,17 +14,17 @@ use ui_core::{
     paint::style_builder::StyleBuilder,
     test_support::record::PrimitiveKind,
 };
-use ui_kit::{
-    kit::motion::DEPTH_ANIMATION_RESPONSE_PER_SECOND,
-    theme::{appearance::Appearance, role::Role},
-};
+use ui_kit::theme::{appearance::Appearance, role::Role};
 use widget::test_support::{CanvasPrimitive, WidgetTestApp};
 
 use super::{
     model::{GroupedLevel, MAX_BOOK_RATIO, MIN_BOOK_RATIO},
     panel::{PanelRow, PredictionBookPanel, row_at, split_ratio},
 };
-use crate::test_support::{charted_market, event_ref, level, order_book};
+use crate::{
+    motion::DEPTH_ANIMATION_RESPONSE_PER_SECOND,
+    test_support::{charted_market, event_ref, level, order_book},
+};
 
 const PAGE: (LogicalPx, LogicalPx) = (px(400.0), px(400.0));
 
@@ -117,28 +117,32 @@ fn the_first_book_should_jump_and_place_every_bar_without_animating() {
 
     assert!(!panel.is_empty());
     assert!(
-        !panel.animation.active,
+        !panel.animation().active,
         "a first book does not move: it lands"
     );
-    assert_eq!(panel.animation.eased, 1.0);
-    assert_eq!(panel.animation.span, 0.0);
+    assert_eq!(panel.animation().eased(), 1.0);
+    assert_eq!(panel.animation().span, 0.0);
     assert_eq!(
-        panel.animation.from.as_ref(),
-        panel.animation.to.as_ref(),
+        panel.animation().from.as_ref(),
+        panel.animation().to.as_ref(),
         "there is no previous frame to move away from"
     );
     assert!(panel.anchor_pending);
     let grouped = panel.grouped.as_deref().expect("the book is grouped");
     for level in &grouped.asks {
         assert_eq!(
-            panel.animation.from.get(&level_key(true, level)).copied(),
+            panel.animation().from.get(&level_key(true, level)).copied(),
             Some(level.depth),
             "an ask bar is drawn at the depth the first book asks for"
         );
     }
     for level in &grouped.bids {
         assert_eq!(
-            panel.animation.from.get(&level_key(false, level)).copied(),
+            panel
+                .animation()
+                .from
+                .get(&level_key(false, level))
+                .copied(),
             Some(level.depth),
             "a bid bar is drawn at the depth the first book asks for"
         );
@@ -149,24 +153,24 @@ fn the_first_book_should_jump_and_place_every_bar_without_animating() {
 fn a_live_update_should_retarget_the_movement_from_the_painted_ratios() {
     let mut panel = PredictionBookPanel::new();
     panel.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "10")]), 1);
-    let painted = panel.animation.to.clone();
+    let painted = panel.animation().to.clone();
 
     panel.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "30")]), 1);
 
-    assert!(panel.animation.active, "a live update moves the bars");
-    assert_eq!(panel.animation.eased, 0.0, "the movement starts now");
+    assert!(panel.animation().active, "a live update moves the bars");
+    assert_eq!(panel.animation().eased(), 0.0, "the movement starts now");
     let before = painted
         .get(&key(true, "0.40"))
         .copied()
         .expect("the level was on screen");
     let from = panel
-        .animation
+        .animation()
         .from
         .get(&key(true, "0.40"))
         .copied()
         .expect("the level is in the new book");
     let to = panel
-        .animation
+        .animation()
         .to
         .get(&key(true, "0.40"))
         .copied()
@@ -177,32 +181,44 @@ fn a_live_update_should_retarget_the_movement_from_the_painted_ratios() {
     );
     assert!((to - 0.25).abs() < 1e-6);
     assert!(
-        (panel.animation.span - (before - to).abs()).abs() < 1e-6,
+        (panel.animation().span - (before - to).abs()).abs() < 1e-6,
         "the span is the largest distance any bar has to cover"
     );
 }
 
 #[test]
-fn the_bars_should_ease_partially_and_then_settle() {
-    let mut panel = PredictionBookPanel::new();
-    panel.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "10")]), 1);
-    panel.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "30")]), 1);
+fn the_bars_should_ease_on_engine_frames_and_then_settle() {
+    let mut fixture = Fixture::new();
+    fixture.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "10")]), 1);
+    fixture.draw();
+    fixture.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "30")]), 1);
+    fixture.draw();
 
-    assert!(panel.advance(false), "the first tick of the movement draws");
-    let expected = 1.0 - (-DEPTH_ANIMATION_RESPONSE_PER_SECOND * 0.016).exp();
     assert!(
-        (panel.animation.eased - expected).abs() < 1e-5,
-        "one tick is 16 ms of the old elapsed-time easing: {} vs {expected}",
-        panel.animation.eased
+        fixture.panel.animation().active,
+        "the live update starts the movement"
+    );
+    assert!(
+        fixture.panel.depth_animating(),
+        "the engine animation keeps the frame pump running"
     );
 
-    let mut ticks = 1;
-    while panel.advance(false) {
-        ticks += 1;
-        assert!(ticks < 200, "the movement has to settle");
+    fixture.harness.advance(TICK);
+    let expected = 1.0 - (-DEPTH_ANIMATION_RESPONSE_PER_SECOND * 0.016).exp();
+    assert!(
+        (fixture.panel.animation().eased() - expected).abs() < 1e-3,
+        "one 16 ms frame samples the reviewed easing: {} vs {expected}",
+        fixture.panel.animation().eased()
+    );
+
+    let mut frames = 1;
+    while fixture.panel.animation().active {
+        fixture.harness.advance(TICK);
+        frames += 1;
+        assert!(frames < 200, "the movement has to settle");
     }
-    assert_eq!(panel.animation.eased, 1.0);
-    assert!(!panel.animation.active);
+    assert_eq!(fixture.panel.animation().eased(), 1.0);
+    assert!(!fixture.panel.animation().active);
 }
 
 #[test]
@@ -214,13 +230,13 @@ fn a_level_that_appears_should_grow_from_zero() {
 
     let added = key(true, "0.50");
     assert_eq!(
-        panel.animation.from.get(&added).copied(),
+        panel.animation().from.get(&added).copied(),
         Some(0.0),
         "a level the previous book did not have starts empty"
     );
     assert!(
         panel
-            .animation
+            .animation()
             .to
             .get(&added)
             .copied()
@@ -231,28 +247,30 @@ fn a_level_that_appears_should_grow_from_zero() {
 
 #[test]
 fn reduce_motion_should_put_the_bars_where_they_belong() {
-    let mut panel = PredictionBookPanel::new();
-    panel.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "10")]), 1);
-    panel.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "30")]), 1);
-    assert!(panel.animation.active);
+    let mut fixture = Fixture::new();
+    fixture.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "10")]), 1);
+    fixture.draw();
+    fixture.reduce_motion(true);
+    fixture.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "30")]), 1);
+    fixture.draw();
 
+    assert_eq!(fixture.panel.animation().eased(), 1.0);
+    assert!(!fixture.panel.animation().active);
     assert!(
-        !panel.advance(true),
-        "a reader who asked for less movement is shown none, and no more frames are asked for"
+        !fixture.panel.depth_animating(),
+        "reduce_motion lands the movement without an engine animation"
     );
-    assert_eq!(panel.animation.eased, 1.0);
-    assert!(!panel.animation.active);
 }
 
 #[test]
 fn another_side_or_another_grouping_should_jump_instead_of_moving() {
     let mut panel = PredictionBookPanel::new();
     panel.set_book(book("0.001", &[], &[("0.341", "10"), ("0.342", "10")]), 1);
-    let initial = panel.animation.to.clone();
+    let initial = panel.animation().to.clone();
 
     panel.set_multiplier(10);
     assert_eq!(panel.multiplier, 10);
-    assert!(!panel.animation.active);
+    assert!(!panel.animation().active);
     assert!(panel.anchor_pending);
     assert_eq!(
         panel
@@ -265,15 +283,15 @@ fn another_side_or_another_grouping_should_jump_instead_of_moving() {
         "both ticks fall into the same ten-tick bucket"
     );
     assert!(
-        !Rc::ptr_eq(&initial, &panel.animation.to),
+        !Rc::ptr_eq(&initial, &panel.animation().to),
         "the grouped depths are rebuilt at the new step"
     );
 
     panel.clear();
     assert!(panel.is_empty());
     assert!(!panel.anchor_pending);
-    assert_eq!(panel.animation.eased, 1.0);
-    assert!(!panel.animation.active);
+    assert_eq!(panel.animation().eased(), 1.0);
+    assert!(!panel.animation().active);
     panel.set_book(
         Arc::new(order_book(
             leg(1),
@@ -283,41 +301,46 @@ fn another_side_or_another_grouping_should_jump_instead_of_moving() {
         )),
         1,
     );
-    assert!(!panel.animation.active);
+    assert!(!panel.animation().active);
     assert!(panel.anchor_pending);
 }
 
 #[test]
-fn the_depth_snapshot_should_interpolate_between_the_painted_and_target_ratios() {
-    let mut panel = PredictionBookPanel::new();
-    panel.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "10")]), 1);
-    panel.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "30")]), 1);
+fn the_animation_should_interpolate_between_the_painted_and_target_ratios() {
+    let mut fixture = Fixture::new();
+    fixture.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "10")]), 1);
+    fixture.draw();
+    fixture.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "30")]), 1);
+    fixture.draw();
     let price: Fraction = "0.40".parse().expect("the fixture price is a fraction");
-    let from = panel
-        .animation
+    let from = fixture
+        .panel
+        .animation()
         .from
         .get(&key(true, "0.40"))
         .copied()
         .expect("the level is in the movement");
-    let to = panel
-        .animation
+    let to = fixture
+        .panel
+        .animation()
         .to
         .get(&key(true, "0.40"))
         .copied()
         .expect("the level is in the movement");
     assert!(
-        (panel.animation.snapshot().ratio(true, price) - from).abs() < 1e-6,
-        "no tick means the frame still draws where the last one painted"
+        (fixture.panel.animation().ratio(true, price) - from).abs() < 1e-6,
+        "before a frame the bars stay where the last frame painted them"
     );
 
-    assert!(panel.advance(false));
-    let eased = panel.animation.eased;
+    fixture.harness.advance(TICK);
+    let eased = fixture.panel.animation().eased();
+    assert!(eased > 0.0 && eased < 1.0);
     let expected = from + (to - from) * eased;
     assert!(
-        (panel.animation.snapshot().ratio(true, price) - expected).abs() < 1e-6,
-        "a tick draws the interpolation of the same snapshot"
+        (fixture.panel.animation().ratio(true, price) - expected).abs() < 1e-6,
+        "a frame draws the interpolation of the same movement"
     );
-    assert_eq!(panel.animation.snapshot().ratio(false, price), 0.0);
+    assert_eq!(fixture.panel.animation().ratio(false, price), 0.0);
 }
 
 #[test]
@@ -387,6 +410,7 @@ fn split_ratio_should_follow_the_pointer_and_stay_inside_the_area() {
 struct Fixture {
     harness: WidgetTestApp,
     panel: PredictionBookPanel,
+    page: NodeId,
 }
 
 impl Fixture {
@@ -411,7 +435,11 @@ impl Fixture {
             .with_cx(|cx| panel.build(cx, page))
             .expect("the panel builds");
         harness.drain();
-        Self { harness, panel }
+        Self {
+            harness,
+            panel,
+            page,
+        }
     }
 
     fn set_book(&mut self, book: Arc<PredictionOrderBook>, multiplier: u32) {
@@ -511,13 +539,13 @@ fn the_first_book_should_anchor_the_spread_row_at_the_centre() {
     let mut fixture = Fixture::new();
     fixture.set_book(deep_book(60), 1);
     assert!(
-        !fixture.panel.animation.active,
+        !fixture.panel.animation().active,
         "a first book does not move: it lands"
     );
-    assert_eq!(fixture.panel.animation.eased, 1.0);
+    assert_eq!(fixture.panel.animation().eased(), 1.0);
     assert!(fixture.panel.anchor_pending);
     assert!(
-        fixture.panel.animation.from.as_ref() == fixture.panel.animation.to.as_ref(),
+        fixture.panel.animation().from.as_ref() == fixture.panel.animation().to.as_ref(),
         "there is no previous frame to move away from"
     );
 
@@ -661,7 +689,7 @@ fn a_steady_sync_should_write_no_canvas_and_ask_for_no_frame() {
     fixture.draw();
     fixture.draw();
     assert!(
-        !fixture.panel.animation.active,
+        !fixture.panel.animation().active,
         "reduced motion lands the retargeted movement at once"
     );
 
@@ -688,64 +716,58 @@ fn a_steady_sync_should_write_no_canvas_and_ask_for_no_frame() {
         requests,
         "a steady sync asks for no frame (I3)"
     );
-    assert!(!fixture.panel.timer_armed());
+    assert!(!fixture.panel.depth_animating());
 }
 
 #[test]
-fn a_live_update_should_ease_over_timer_ticks_and_stop_when_settled() {
+fn a_live_update_should_ease_on_engine_frames_and_stop_when_settled() {
     let mut fixture = Fixture::new();
     fixture.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "10")]), 1);
     fixture.draw();
     fixture.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "30")]), 1);
     fixture.draw();
     assert!(
-        fixture.panel.animation.active,
+        fixture.panel.animation().active,
         "a live update moves the bars"
     );
     assert!(
-        fixture.panel.timer_armed(),
-        "the movement schedules its next 16 ms tick"
+        fixture.panel.depth_animating(),
+        "the engine animation drives the frames instead of a timer"
     );
 
-    let mut rounds = 0;
-    while fixture.panel.animation.active {
+    let mut frames = 0;
+    while fixture.panel.animation().active {
         fixture.harness.advance(TICK);
-        fixture.sync();
-        fixture.harness.drain();
-        rounds += 1;
-        assert!(rounds < 200, "the movement has to settle");
+        frames += 1;
+        assert!(frames < 200, "the movement has to settle");
     }
-    assert_eq!(fixture.panel.animation.eased, 1.0);
-    assert!(
-        !fixture.panel.timer_armed(),
-        "a settled movement stops the timer chain"
-    );
+    assert_eq!(fixture.panel.animation().eased(), 1.0);
     let requests = fixture.harness.frame_requests();
     assert!(
         !fixture.harness.advance(TICK),
-        "and a settled panel schedules nothing more"
+        "a settled panel schedules nothing more"
     );
     assert_eq!(fixture.harness.frame_requests(), requests);
 }
 
 #[test]
-fn reduce_motion_should_land_the_easing_and_stop_the_timer() {
+fn reduce_motion_should_land_the_easing_and_stop_the_animation() {
     let mut fixture = Fixture::new();
     fixture.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "10")]), 1);
     fixture.draw();
     fixture.set_book(book("0.01", &[], &[("0.40", "10"), ("0.50", "30")]), 1);
     fixture.draw();
-    assert!(fixture.panel.animation.active);
-    assert!(fixture.panel.timer_armed());
+    assert!(fixture.panel.animation().active);
+    assert!(fixture.panel.depth_animating());
 
     fixture.reduce_motion(true);
     fixture.draw();
 
-    assert_eq!(fixture.panel.animation.eased, 1.0);
-    assert!(!fixture.panel.animation.active);
+    assert_eq!(fixture.panel.animation().eased(), 1.0);
+    assert!(!fixture.panel.animation().active);
     assert!(
-        !fixture.panel.timer_armed(),
-        "the timer chain is cancelled when motion is reduced"
+        !fixture.panel.depth_animating(),
+        "reduce_motion cancels the engine animation"
     );
     let requests = fixture.harness.frame_requests();
     fixture.harness.advance(TICK);
@@ -909,6 +931,71 @@ fn the_spread_row_should_show_the_leg_the_last_trade_and_the_spread() {
 }
 
 #[test]
+fn a_resize_should_resize_the_depth_canvas_without_an_extra_sync() {
+    let mut fixture = Fixture::new();
+    fixture.reduce_motion(true);
+    fixture.set_book(book("0.01", &[], &[("0.40", "10")]), 1);
+    fixture.draw();
+    let canvas = fixture.canvas();
+    let before = fixture
+        .harness
+        .tree()
+        .get(canvas)
+        .expect("the depth canvas")
+        .layout()
+        .bounds
+        .size
+        .width;
+    let page = fixture.page;
+    let height = fixture
+        .harness
+        .tree()
+        .get(page)
+        .expect("the page")
+        .layout()
+        .bounds
+        .size
+        .height;
+    fixture.harness.with_cx(|cx| {
+        let style = StyleBuilder::new()
+            .width(PAGE.0 - px(80.0))
+            .height(height)
+            .flex_col()
+            .build();
+        cx.tree_mut()
+            .set_style(page, style)
+            .expect("the page narrows");
+    });
+
+    fixture.harness.advance(Duration::from_millis(1));
+
+    let after = fixture
+        .harness
+        .tree()
+        .get(canvas)
+        .expect("the depth canvas")
+        .layout()
+        .bounds
+        .size
+        .width;
+    assert!(
+        after < before,
+        "the canvas followed the layout without a widget sync: {after} vs {before}"
+    );
+    assert_eq!(
+        fixture.quads().len(),
+        1,
+        "the one visible level still draws a bar"
+    );
+    let bar = fixture.quads()[0].bounds.expect("a bar has bounds");
+    assert!(
+        (bar.size.width - after).abs() < px(0.01),
+        "the single level fills the resized canvas: {} vs {after}",
+        bar.size.width
+    );
+}
+
+#[test]
 fn releasing_the_panel_should_return_its_value_slots() {
     let mut harness = WidgetTestApp::with_translate(product_translate(LanguageCode::En));
     let baseline = harness.signal_slot_stats();
@@ -934,7 +1021,10 @@ fn releasing_the_panel_should_return_its_value_slots() {
     harness
         .with_cx(|cx| panel.sync(cx))
         .expect("the panel syncs");
-    assert!(panel.timer_armed(), "the retargeted movement is ticking");
+    assert!(
+        panel.depth_animating(),
+        "the retargeted movement is driven by an engine animation"
+    );
     harness.drain();
 
     harness.with_cx(|cx| panel.release(cx));
@@ -943,11 +1033,15 @@ fn releasing_the_panel_should_return_its_value_slots() {
         baseline.live,
         "release hands every value slot back: the list's scope and the panel's own"
     );
+    assert!(
+        !panel.depth_animating(),
+        "release cancels the depth animation"
+    );
     let requests = harness.frame_requests();
     harness.advance(TICK);
     assert_eq!(
         harness.frame_requests(),
         requests,
-        "release cancels the depth tick with the resting timer"
+        "release cancels the depth animation with its frames"
     );
 }

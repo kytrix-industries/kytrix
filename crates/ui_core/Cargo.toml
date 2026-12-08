@@ -79,6 +79,7 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Devices_Display",
 ] }
 accesskit = { workspace = true }
 accesskit_windows = { workspace = true }

@@ -363,7 +363,7 @@ pub(crate) fn frame_tick(app: &mut App) -> Result<FrameTickReport, EngineError> 
             deferred += 1;
             continue;
         }
-        match super::frame::frame(app, id) {
+        match super::frame::frame(app, id, None) {
             Some(Ok(crate::window::FrameOutcome::Committed(_))) => built += 1,
             Some(Ok(crate::window::FrameOutcome::Idle)) | None => {}
             Some(Err(error)) => return Err(error),
@@ -417,13 +417,15 @@ pub(crate) fn begin_frame_tick(app: &mut App) -> Result<FrameTickReport, EngineE
             continue;
         };
         taken += 1;
+        let deadline = frame.present_deadline();
         if let Some(window) = app.window_set.windows.get_mut(&id) {
-            window.set_frame_present_deadline(frame.present_deadline());
+            window.set_frame_present_deadline(deadline);
         }
-        let result = super::frame::frame(app, id);
+        let result = super::frame::frame(app, id, Some(deadline));
         if let Some(window) = app.window_set.windows.get_mut(&id) {
             let _ = window.take_frame_present_deadline();
         }
+        app.frame_time = app.clock;
         match result {
             Some(Ok(crate::window::FrameOutcome::Committed(_))) => built += 1,
             Some(Ok(crate::window::FrameOutcome::Idle)) | None => {}
@@ -596,6 +598,7 @@ pub(crate) fn close_window(app: &mut App, id: WindowId) -> bool {
     app.animation_state
         .scroll_momenta
         .retain(|momentum| momentum.window() != id);
+    app.animation_state.motion_tables.remove(&id);
     super::timer::cancel_window(app, id);
     super::animation::drop_completions_for_window(app, id);
     app.input_state.held_keys.remove(&id);

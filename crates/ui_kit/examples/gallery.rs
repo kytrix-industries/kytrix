@@ -29,6 +29,10 @@ use ui_core::{
         style::{PaintSpec, Style, StylePatch},
         style_builder::{PaintBuilder, StyleBuilder},
     },
+    perf::diagnostics::{
+        DiagnosticsSampler, EVIDENCE_SCHEMA_VERSION, EvidenceCheck, EvidencePhase, EvidenceReport,
+        RuntimeDiagnostics,
+    },
     test_support::{
         app::TestApp,
         pixels::{
@@ -152,7 +156,7 @@ fn main() {
 行内图片：![icon](file://gallery-icon.png?size=24) 与 ![](file://icons/phosphoricons/graph.svg?size=16)
 "#;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Flags {
     auto_demo: bool,
     idle_check: bool,
@@ -164,10 +168,12 @@ struct Flags {
     pixel_check: bool,
     real_pixel_check: bool,
     wheel_check: bool,
+    anim_evidence: bool,
+    anim_evidence_out: Option<PathBuf>,
     scroll_to: Option<f32>,
 }
 
-const GALLERY_USAGE: &str = "gallery: usage: [--auto-demo] [--idle-check] [--theme-check] [--start-light] [--auto-close=<secs>] [--probe] [--wheel-check] [--debug-stack] [--pixel-check] [--real-pixel-check] [--scroll-to=<px>] [--help]; --pixel-check = headless persistent-incremental pixel gate (exit 0/3); --debug-stack = real-window popup stack/rect gate (exit 0/3); --wheel-check = real-window wheel routing/dual-axis/table gate G1-G5,G7-G9 (exit 0/3, 15s watchdog); --real-pixel-check = true-window full-screen screenshot pixel gate for ColorPicker/3-level MenuChain/Dialog+scrim (exit 0/3, evidence under target/real-pixels/<os>/); --auto-close is only a watchdog floor (>=30s) under --debug-stack, which exits 0/3 by itself when its final round completes";
+const GALLERY_USAGE: &str = "gallery: usage: [--auto-demo] [--idle-check] [--theme-check] [--start-light] [--auto-close=<secs>] [--probe] [--wheel-check] [--debug-stack] [--pixel-check] [--real-pixel-check] [--anim-evidence[=<out.json>]] [--scroll-to=<px>] [--help]; --pixel-check = headless persistent-incremental pixel gate (exit 0/3); --debug-stack = real-window popup stack/rect gate (exit 0/3); --wheel-check = real-window wheel routing/dual-axis/table gate G1-G5,G7-G9 (exit 0/3, 15s watchdog); --real-pixel-check = true-window full-screen screenshot pixel gate for ColorPicker/3-level MenuChain/Dialog+scrim (exit 0/3, evidence under target/real-pixels/<os>/); --anim-evidence[=<out.json>] = real-window C-track animation evidence run (typed JSON on stdout + optional file): phases warmup, toggle 3 s, tab 2 s, spinner 2 s (built, forced through layout/paint, engine loop started, rotation advance asserted), idle 3 s with 250 ms settle; exit 0 = every §6.3 check passed, exit 3 = threshold failure or 40 s evidence watchdog; --auto-close is only a watchdog floor (>=30s) under --debug-stack, which exits 0/3 by itself when its final round completes";
 
 fn parse_flags() -> Flags {
     let mut flags = Flags::default();
@@ -197,6 +203,11 @@ fn parse_flags() -> Flags {
             flags.real_pixel_check = true;
         } else if arg == "--wheel-check" {
             flags.wheel_check = true;
+        } else if arg == "--anim-evidence" {
+            flags.anim_evidence = true;
+        } else if let Some(value) = arg.strip_prefix("--anim-evidence=") {
+            flags.anim_evidence = true;
+            flags.anim_evidence_out = Some(PathBuf::from(value));
         } else if let Some(value) = arg.strip_prefix("--scroll-to=") {
             let Ok(offset) = value.parse::<f32>() else {
                 println!("gallery: invalid --scroll-to value {value:?}: expected pixel offset");
@@ -9056,6 +9067,900 @@ fn real_pixel_write_report(report: &RealPixelReport) -> Result<(), String> {
             );
         })
 }
+const EVIDENCE_WINDOW_W: f32 = 760.0;
+const EVIDENCE_WINDOW_H: f32 = 420.0;
+const EVIDENCE_SAMPLE_INTERVAL: Duration = Duration::from_millis(25);
+const EVIDENCE_WARMUP: Duration = Duration::from_millis(1_200);
+const EVIDENCE_TOGGLE_TRIGGER: Duration = Duration::from_millis(120);
+const EVIDENCE_TAB_TRIGGER: Duration = Duration::from_millis(150);
+const EVIDENCE_TOGGLE_PHASE: Duration = Duration::from_millis(3_000);
+const EVIDENCE_TAB_PHASE: Duration = Duration::from_millis(2_000);
+const EVIDENCE_SPINNER_PHASE: Duration = Duration::from_millis(2_000);
+const EVIDENCE_SPINNER_WARMUP: Duration = Duration::from_millis(150);
+const EVIDENCE_SPINNER_MIN_ADVANCE_RAD: f64 = 1.0;
+const EVIDENCE_IDLE_PHASE: Duration = Duration::from_millis(3_000);
+const EVIDENCE_IDLE_SETTLE: Duration = Duration::from_millis(250);
+const EVIDENCE_WATCHDOG: Duration = Duration::from_secs(40);
+const EVIDENCE_FALLBACK_REFRESH_HZ: f64 = 60.0;
+const EVIDENCE_MAX_TRIGGERS_PER_TICK: usize = 8;
+const EVIDENCE_INTERVAL_TOLERANCE_US: f64 = 750.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvidencePhaseKind {
+    Toggle,
+    Tab,
+    Spinner,
+    Idle,
+}
+
+impl EvidencePhaseKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Toggle => "toggle",
+            Self::Tab => "tab",
+            Self::Spinner => "spinner",
+            Self::Idle => "idle",
+        }
+    }
+
+    fn duration(self) -> Duration {
+        match self {
+            Self::Toggle => EVIDENCE_TOGGLE_PHASE,
+            Self::Tab => EVIDENCE_TAB_PHASE,
+            Self::Spinner => EVIDENCE_SPINNER_PHASE,
+            Self::Idle => EVIDENCE_IDLE_PHASE,
+        }
+    }
+
+    fn next(self) -> Option<Self> {
+        match self {
+            Self::Toggle => Some(Self::Tab),
+            Self::Tab => Some(Self::Spinner),
+            Self::Spinner => Some(Self::Idle),
+            Self::Idle => None,
+        }
+    }
+}
+
+struct EvidenceScene {
+    window: WindowId,
+    theme: ThemeHandle,
+    toggles: Vec<Toggle>,
+    tab_bar: TabBar,
+    spinner_host: NodeId,
+    spinner: Option<Spinner>,
+}
+
+struct AnimEvidenceState {
+    scene: EvidenceScene,
+    sampler: DiagnosticsSampler,
+    phases: Vec<EvidencePhase>,
+    phase: EvidencePhaseKind,
+    phase_started: Instant,
+    phase_diagnostics: RuntimeDiagnostics,
+    phase_presented: u64,
+    phase_committed: u32,
+    next_trigger_at: Instant,
+    next_toggle: usize,
+    next_tab: usize,
+    latency_armed: bool,
+    spinner_rotation_last: Option<f32>,
+    spinner_rotation_advance: f64,
+    refresh_hz: Option<f64>,
+    output: Option<PathBuf>,
+    report: Option<EvidenceReport>,
+    finished: bool,
+}
+
+#[derive(Clone)]
+struct AnimEvidence {
+    shared: Rc<RefCell<AnimEvidenceState>>,
+}
+
+impl AnimEvidence {
+    fn install(app: &mut App, flags: &Flags) -> Self {
+        let appearance = if flags.start_light {
+            Appearance::Light
+        } else {
+            Appearance::Dark
+        };
+        let theme = ThemeHandle::new(app, appearance);
+        let canvas = theme.theme_for(appearance).role(Role::SurfaceCanvas);
+        let window = app.create_window(WindowOptions {
+            title: SmolStr::new_static("Kytrix · C-track animation evidence"),
+            size: LogicalSize::new(px(EVIDENCE_WINDOW_W), px(EVIDENCE_WINDOW_H)),
+            background: canvas,
+            ..WindowOptions::default()
+        });
+        let root = tree(app, window).root();
+        tree(app, window)
+            .set_style(
+                root,
+                StyleBuilder::new()
+                    .relative()
+                    .flex_col()
+                    .size_full()
+                    .padding(px(24.0))
+                    .gap(px(18.0))
+                    .build(),
+            )
+            .expect("evidence root style");
+        let toggle_row = container(
+            app,
+            window,
+            root,
+            StyleBuilder::new()
+                .flex_row()
+                .items_center()
+                .gap(px(18.0))
+                .width_full()
+                .height(px(48.0))
+                .build(),
+        );
+        let mut toggles: Vec<Toggle> = Vec::with_capacity(4);
+        for index in 0..4usize {
+            let toggle = Toggle::new(
+                app,
+                theme.clone(),
+                format_smolstr!("gallery.evidence.toggle{index}"),
+            )
+            .switch()
+            .label(format_smolstr!("开关 {index}"))
+            .checked(index % 2 == 0);
+            toggle
+                .build(app, window, toggle_row)
+                .expect("evidence toggle");
+            toggles.push(toggle);
+        }
+        let tab_bar = TabBar::new(
+            app,
+            theme.clone(),
+            "gallery.evidence.tabs",
+            [
+                TabItem::new("概述"),
+                TabItem::new("组件"),
+                TabItem::new("日志"),
+                TabItem::new("设置"),
+            ],
+            TabBarOptions {
+                size: UnifiedSize::Medium,
+                indicator: IndicatorAnimation::Slide,
+                closable: false,
+            },
+        );
+        tab_bar.build(app, window, root).expect("evidence tab bar");
+        let spinner_host = container(
+            app,
+            window,
+            root,
+            StyleBuilder::new()
+                .flex_row()
+                .items_center()
+                .width_full()
+                .height(px(48.0))
+                .build(),
+        );
+        for toggle in &toggles {
+            let _ = toggle.sync(app);
+        }
+        let _ = tab_bar.sync(app);
+        let state = AnimEvidenceState {
+            scene: EvidenceScene {
+                window,
+                theme,
+                toggles,
+                tab_bar,
+                spinner_host,
+                spinner: None,
+            },
+            sampler: DiagnosticsSampler::new(),
+            phases: Vec::with_capacity(4),
+            phase: EvidencePhaseKind::Toggle,
+            phase_started: Instant::now(),
+            phase_diagnostics: RuntimeDiagnostics::default(),
+            phase_presented: 0,
+            phase_committed: 0,
+            next_trigger_at: Instant::now(),
+            next_toggle: 0,
+            next_tab: 0,
+            latency_armed: false,
+            spinner_rotation_last: None,
+            spinner_rotation_advance: 0.0,
+            refresh_hz: app.frame_refresh_hz(window).map(f64::from),
+            output: flags.anim_evidence_out.clone(),
+            report: None,
+            finished: false,
+        };
+        let shared = Rc::new(RefCell::new(state));
+        {
+            let first = Rc::clone(&shared);
+            let _ = app.after(window, EVIDENCE_WARMUP, move |app| {
+                animate_evidence_begin(app, &first, EvidencePhaseKind::Toggle);
+            });
+        }
+        {
+            let watchdog = Rc::clone(&shared);
+            let _ = app.after(window, EVIDENCE_WATCHDOG, move |app| {
+                if watchdog.borrow().finished {
+                    return;
+                }
+                let window = watchdog.borrow().scene.window;
+                println!(
+                    "gallery: anim-evidence FAIL (watchdog after {} ms; evidence run did not finish)",
+                    EVIDENCE_WATCHDOG.as_millis()
+                );
+                app.close_window(window);
+                std::process::exit(3);
+            });
+        }
+        println!(
+            "gallery: anim-evidence window {:?} created ({EVIDENCE_WINDOW_W}x{EVIDENCE_WINDOW_H} logical); phases toggle/tab/spinner/idle",
+            window
+        );
+        Self { shared }
+    }
+
+    fn pass(&self) -> bool {
+        self.shared
+            .borrow()
+            .report
+            .as_ref()
+            .is_some_and(|report| report.pass)
+    }
+}
+
+fn evidence_period_us(diagnostics: &RuntimeDiagnostics, refresh_hz: Option<f64>) -> u64 {
+    if diagnostics.compositor.period_us > 0 {
+        return diagnostics.compositor.period_us;
+    }
+    let hz = refresh_hz
+        .filter(|hz| hz.is_finite() && *hz > 1.0)
+        .unwrap_or(EVIDENCE_FALLBACK_REFRESH_HZ);
+    (1_000_000.0 / hz).round() as u64
+}
+
+fn evidence_micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
+fn push_evidence_check(
+    checks: &mut Vec<EvidenceCheck>,
+    name: String,
+    pass: bool,
+    measured: f64,
+    limit: f64,
+    unit: &'static str,
+) {
+    checks.push(EvidenceCheck {
+        name,
+        pass,
+        measured,
+        limit,
+        unit,
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvidenceWake {
+    Drive,
+    IdleSettle,
+    SpinnerStart,
+}
+
+fn schedule_evidence_wake(
+    app: &mut App,
+    shared: &Rc<RefCell<AnimEvidenceState>>,
+    delay: Duration,
+    wake: EvidenceWake,
+) {
+    let window = shared.borrow().scene.window;
+    let state = Rc::clone(shared);
+    let _ = app.after(window, delay, move |app| match wake {
+        EvidenceWake::Drive => animate_evidence_drive(app, &state),
+        EvidenceWake::IdleSettle => animate_evidence_idle_settle(app, &state),
+        EvidenceWake::SpinnerStart => animate_evidence_spinner_start(app, &state),
+    });
+}
+
+fn animate_evidence_idle_settle(app: &mut App, shared: &Rc<RefCell<AnimEvidenceState>>) {
+    let window = shared.borrow().scene.window;
+    if shared.borrow().finished || app.window(window).is_none() {
+        return;
+    }
+    {
+        let mut state = shared.borrow_mut();
+        if state.phase != EvidencePhaseKind::Idle {
+            return;
+        }
+        let Some(diagnostics) = state.sampler.sample(app, window) else {
+            return;
+        };
+        state.sampler.restart_present_intervals();
+        state.phase_started = Instant::now();
+        state.phase_diagnostics = diagnostics;
+        state.phase_presented = diagnostics.frames.presented;
+        state.phase_committed = diagnostics.frames.committed;
+    }
+    schedule_evidence_wake(app, shared, EVIDENCE_IDLE_PHASE, EvidenceWake::Drive);
+}
+
+fn animate_evidence_begin(
+    app: &mut App,
+    shared: &Rc<RefCell<AnimEvidenceState>>,
+    phase: EvidencePhaseKind,
+) {
+    let window = shared.borrow().scene.window;
+    if app.window(window).is_none() {
+        return;
+    }
+    {
+        let mut state = shared.borrow_mut();
+        let Some(diagnostics) = state.sampler.sample(app, window) else {
+            return;
+        };
+        state.sampler.restart_present_intervals();
+        state.phase = phase;
+        state.phase_started = Instant::now();
+        state.phase_diagnostics = diagnostics;
+        state.phase_presented = diagnostics.frames.presented;
+        state.phase_committed = diagnostics.frames.committed;
+        state.next_trigger_at = state.phase_started;
+        state.latency_armed = false;
+        if phase == EvidencePhaseKind::Spinner {
+            state.start_spinner(app, window);
+            let _ = app.request_frame(window);
+        }
+    }
+    match phase {
+        EvidencePhaseKind::Idle => {
+            schedule_evidence_wake(app, shared, EVIDENCE_IDLE_SETTLE, EvidenceWake::IdleSettle);
+        }
+        EvidencePhaseKind::Spinner => {
+            schedule_evidence_wake(
+                app,
+                shared,
+                EVIDENCE_SPINNER_WARMUP,
+                EvidenceWake::SpinnerStart,
+            );
+        }
+        _ => {
+            schedule_evidence_wake(app, shared, EVIDENCE_SAMPLE_INTERVAL, EvidenceWake::Drive);
+        }
+    }
+    println!("gallery: anim-evidence phase {} start", phase.label());
+}
+
+fn animate_evidence_spinner_start(app: &mut App, shared: &Rc<RefCell<AnimEvidenceState>>) {
+    let window = shared.borrow().scene.window;
+    if shared.borrow().finished || app.window(window).is_none() {
+        return;
+    }
+    let spinner = shared.borrow().scene.spinner.clone();
+    let Some(spinner) = spinner else {
+        return;
+    };
+    if let Err(error) = spinner.sync(app) {
+        println!("gallery: anim-evidence spinner sync failed: {error}");
+    }
+    {
+        let mut state = shared.borrow_mut();
+        if !state.begin_measurement(app, window) {
+            return;
+        }
+    }
+    println!(
+        "gallery: anim-evidence spinner engine loop started (angle {:?} rad)",
+        spinner.angle(app)
+    );
+    schedule_evidence_wake(app, shared, EVIDENCE_SAMPLE_INTERVAL, EvidenceWake::Drive);
+}
+fn animate_evidence_drive(app: &mut App, shared: &Rc<RefCell<AnimEvidenceState>>) {
+    let window = shared.borrow().scene.window;
+    if shared.borrow().finished || app.window(window).is_none() {
+        return;
+    }
+    {
+        let mut state = shared.borrow_mut();
+        let _ = state.sampler.sample(app, window);
+    }
+    let mut transition = None;
+    {
+        let mut state = shared.borrow_mut();
+        let now = Instant::now();
+        match state.phase {
+            EvidencePhaseKind::Toggle => {
+                for _ in 0..EVIDENCE_MAX_TRIGGERS_PER_TICK {
+                    if now < state.next_trigger_at {
+                        break;
+                    }
+                    let count = state.scene.toggles.len().max(1);
+                    let index = state.next_toggle % count;
+                    state.next_toggle = state.next_toggle.wrapping_add(1);
+                    let toggle = state.scene.toggles[index].clone();
+                    if !state.latency_armed {
+                        state.sampler.mark_latency_trigger(now);
+                        state.latency_armed = true;
+                    }
+                    let checked = !toggle.is_checked(app);
+                    let _ = toggle.set_checked(app, checked);
+                    let _ = toggle.sync(app);
+                    state.next_trigger_at += EVIDENCE_TOGGLE_TRIGGER;
+                }
+            }
+            EvidencePhaseKind::Tab => {
+                for _ in 0..EVIDENCE_MAX_TRIGGERS_PER_TICK {
+                    if now < state.next_trigger_at {
+                        break;
+                    }
+                    let count = state.scene.tab_bar.len().max(1);
+                    let index = state.next_tab % count;
+                    state.next_tab = state.next_tab.wrapping_add(1);
+                    let tab_bar = state.scene.tab_bar.clone();
+                    tab_bar.set_selected(app, index);
+                    let _ = tab_bar.sync(app);
+                    state.next_trigger_at += EVIDENCE_TAB_TRIGGER;
+                }
+            }
+            EvidencePhaseKind::Spinner => {
+                state.observe_spinner_rotation(app);
+            }
+            EvidencePhaseKind::Idle => {}
+        }
+        if now >= state.phase_started + state.phase.duration() {
+            state.finish_phase(app);
+            transition = Some(state.phase.next());
+        }
+    }
+    if let Some(next) = transition {
+        match next {
+            Some(phase) => animate_evidence_begin(app, shared, phase),
+            None => animate_evidence_finish(app, shared),
+        }
+        return;
+    }
+    schedule_evidence_wake(app, shared, EVIDENCE_SAMPLE_INTERVAL, EvidenceWake::Drive);
+}
+
+fn animate_evidence_finish(app: &mut App, shared: &Rc<RefCell<AnimEvidenceState>>) {
+    let window = shared.borrow().scene.window;
+    let report = {
+        let mut state = shared.borrow_mut();
+        state.build_report(app)
+    };
+    match serde_json::to_string(&report) {
+        Ok(json) => println!("GALLERY_ANIM_EVIDENCE_JSON {json}"),
+        Err(error) => println!("gallery: anim-evidence JSON serialization failed: {error}"),
+    }
+    {
+        let state = shared.borrow();
+        if let Some(path) = state.output.as_ref() {
+            match serde_json::to_string_pretty(&report) {
+                Ok(json) => match std::fs::write(path, format!("{json}\n")) {
+                    Ok(()) => {
+                        println!("gallery: anim-evidence evidence written {}", path.display())
+                    }
+                    Err(error) => println!(
+                        "gallery: anim-evidence failed to write {}: {error}",
+                        path.display()
+                    ),
+                },
+                Err(error) => println!("gallery: anim-evidence pretty JSON failed: {error}"),
+            }
+        }
+    }
+    let verdict = if report.pass { "PASS" } else { "FAIL" };
+    let code = if report.pass { 0 } else { 3 };
+    println!(
+        "gallery: anim-evidence {verdict} ({} phase(s), {} check(s), exit {code})",
+        report.phases.len(),
+        report.checks.len()
+    );
+    for check in report.checks.iter().filter(|check| !check.pass) {
+        println!(
+            "gallery: anim-evidence check FAIL {} measured={:.4} limit={:.4} {}",
+            check.name, check.measured, check.limit, check.unit
+        );
+    }
+    {
+        let mut state = shared.borrow_mut();
+        state.report = Some(report);
+        state.finished = true;
+    }
+    app.close_window(window);
+    app.handle().wake();
+}
+
+impl AnimEvidenceState {
+    fn begin_measurement(&mut self, app: &mut App, window: WindowId) -> bool {
+        let Some(diagnostics) = self.sampler.sample(app, window) else {
+            return false;
+        };
+        self.sampler.restart_present_intervals();
+        self.phase_started = Instant::now();
+        self.phase_diagnostics = diagnostics;
+        self.phase_presented = diagnostics.frames.presented;
+        self.phase_committed = diagnostics.frames.committed;
+        self.spinner_rotation_last = self
+            .scene
+            .spinner
+            .as_ref()
+            .map(|spinner| spinner.angle(app));
+        self.spinner_rotation_advance = 0.0;
+        true
+    }
+
+    fn observe_spinner_rotation(&mut self, app: &App) {
+        let Some(spinner) = self.scene.spinner.as_ref() else {
+            return;
+        };
+        let current = spinner.angle(app);
+        if let Some(previous) = self.spinner_rotation_last {
+            let mut delta = current - previous;
+            if delta < 0.0 {
+                delta += std::f32::consts::TAU;
+            }
+            if delta.is_finite() && delta < std::f32::consts::TAU * 0.5 {
+                self.spinner_rotation_advance += f64::from(delta);
+            }
+        }
+        self.spinner_rotation_last = Some(current);
+    }
+
+    fn start_spinner(&mut self, app: &mut App, window: WindowId) {
+        let spinner = Spinner::new(app, self.scene.theme.clone(), "gallery.evidence.spinner")
+            .with_size(px(22.0))
+            .with_role(Role::BrandBase)
+            .with_label("C 轨道动画证据")
+            .spinning(true);
+        match spinner.build(app, window, self.scene.spinner_host) {
+            Ok(_) => self.scene.spinner = Some(spinner),
+            Err(error) => println!("gallery: anim-evidence spinner build failed: {error}"),
+        }
+    }
+
+    fn stop_spinner(&mut self, app: &mut App) {
+        if let Some(spinner) = self.scene.spinner.take() {
+            spinner.release(app);
+        }
+    }
+
+    fn finish_phase(&mut self, app: &mut App) {
+        let window = self.scene.window;
+        let Some(diagnostics) = self.sampler.sample(app, window) else {
+            return;
+        };
+        let elapsed = self.phase_started.elapsed();
+        let period_us = evidence_period_us(&diagnostics, self.refresh_hz);
+        let profile = self.sampler.interval_profile(period_us);
+        let presented = diagnostics
+            .frames
+            .presented
+            .saturating_sub(self.phase_presented);
+        let committed = u64::from(
+            diagnostics
+                .frames
+                .committed
+                .saturating_sub(self.phase_committed),
+        );
+        let animation_advance = if self.phase == EvidencePhaseKind::Spinner {
+            self.observe_spinner_rotation(app);
+            Some(self.spinner_rotation_advance)
+        } else {
+            None
+        };
+        let latency = self.sampler.take_first_frame_latency().map(evidence_micros);
+        let duration_s = elapsed.as_secs_f64().max(1e-9);
+        let presented_fps = if diagnostics.present.samples >= 10 {
+            1_000_000.0 / diagnostics.present.p50_us.max(1) as f64
+        } else {
+            presented as f64 / duration_s
+        };
+        let drop_rate = if profile.samples == 0 {
+            0.0
+        } else {
+            profile.dropped as f64 / profile.samples as f64
+        };
+        if self.refresh_hz.is_none() {
+            self.refresh_hz = app.frame_refresh_hz(window).map(f64::from);
+        }
+        self.phases.push(EvidencePhase {
+            name: self.phase.label(),
+            duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            frames_committed: committed,
+            frames_presented: presented,
+            presented_fps,
+            present_interval: diagnostics.present,
+            drop_rate,
+            clustered_gaps: profile.clustered_runs,
+            first_frame_latency_us: latency,
+            animation_advance,
+            started: self.phase_diagnostics,
+            finished: diagnostics,
+        });
+        if self.phase == EvidencePhaseKind::Spinner {
+            self.stop_spinner(app);
+        }
+
+        println!(
+            "gallery: anim-evidence phase {} done (presented={presented} committed={committed} p95={}us max={}us drop={drop_rate:.4} clustered={} fps={:.2} latency={:?}us advance={:?}rad)",
+            self.phase.label(),
+            diagnostics.present.p95_us,
+            profile.max_us,
+            profile.clustered_runs,
+            presented_fps,
+            latency,
+            animation_advance
+        );
+    }
+
+    fn build_report(&mut self, app: &App) -> EvidenceReport {
+        let window = self.scene.window;
+        let (window_width, window_height) = app.window(window).map_or((0.0, 0.0), |target| {
+            (
+                f64::from(target.size().width.value()),
+                f64::from(target.size().height.value()),
+            )
+        });
+        if self.refresh_hz.is_none() {
+            self.refresh_hz = app.frame_refresh_hz(window).map(f64::from);
+        }
+        let checks = self.evaluate_checks();
+        let pass = checks.iter().all(|check| check.pass);
+        EvidenceReport {
+            schema_version: EVIDENCE_SCHEMA_VERSION,
+            platform: std::env::consts::OS,
+            profile: if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            },
+            process_id: std::process::id(),
+            window_width,
+            window_height,
+            refresh_hz: self.refresh_hz,
+            phases: self.phases.clone(),
+            checks,
+            pass,
+        }
+    }
+
+    fn evaluate_checks(&self) -> Vec<EvidenceCheck> {
+        let refresh_hz = self
+            .refresh_hz
+            .filter(|hz| hz.is_finite() && *hz > 1.0)
+            .unwrap_or(EVIDENCE_FALLBACK_REFRESH_HZ);
+        let mut checks: Vec<EvidenceCheck> = Vec::with_capacity(32);
+        let mut synthetic = 0u64;
+        let mut clock_ticks = 0u64;
+        let mut clock_timeouts = 0u64;
+        let mut clock_anomalies = 0u64;
+        let mut clock_used = 0u64;
+        let mut animation_ticks = 0u64;
+        let mut tokens_produced = 0u64;
+        for phase in self.phases.iter().filter(|phase| phase.name != "idle") {
+            let period_us = evidence_period_us(&phase.finished, self.refresh_hz);
+            let period = period_us as f64;
+            push_evidence_check(
+                &mut checks,
+                format!("{}.presented_fps_within_2pct", phase.name),
+                (phase.presented_fps - refresh_hz).abs() <= refresh_hz * 0.02,
+                phase.presented_fps,
+                refresh_hz * 0.02,
+                "fps",
+            );
+            push_evidence_check(
+                &mut checks,
+                format!("{}.present_interval_p95_le_1.5p", phase.name),
+                phase.present_interval.p95_us as f64 <= period * 1.5,
+                phase.present_interval.p95_us as f64,
+                period * 1.5,
+                "us",
+            );
+            push_evidence_check(
+                &mut checks,
+                format!("{}.present_interval_max_le_2p", phase.name),
+                phase.present_interval.max_us as f64
+                    <= period * 2.0 + EVIDENCE_INTERVAL_TOLERANCE_US,
+                phase.present_interval.max_us as f64,
+                period * 2.0 + EVIDENCE_INTERVAL_TOLERANCE_US,
+                "us",
+            );
+            push_evidence_check(
+                &mut checks,
+                format!("{}.drop_rate_lt_0.5pct", phase.name),
+                phase.drop_rate < 0.005,
+                phase.drop_rate,
+                0.005,
+                "ratio",
+            );
+            push_evidence_check(
+                &mut checks,
+                format!("{}.clustered_gaps_zero", phase.name),
+                phase.clustered_gaps == 0,
+                phase.clustered_gaps as f64,
+                0.0,
+                "count",
+            );
+            if let Some(latency_us) = phase.first_frame_latency_us {
+                push_evidence_check(
+                    &mut checks,
+                    format!("{}.first_frame_latency_le_2p", phase.name),
+                    latency_us as f64 <= period * 2.0,
+                    latency_us as f64,
+                    period * 2.0,
+                    "us",
+                );
+            }
+            if phase.name == "spinner" {
+                let advance = phase.animation_advance.unwrap_or(0.0);
+                push_evidence_check(
+                    &mut checks,
+                    String::from("spinner.rotation_advanced"),
+                    advance >= EVIDENCE_SPINNER_MIN_ADVANCE_RAD,
+                    advance,
+                    EVIDENCE_SPINNER_MIN_ADVANCE_RAD,
+                    "rad",
+                );
+                let loop_running = phase.started.animation.animations_running;
+                push_evidence_check(
+                    &mut checks,
+                    String::from("spinner.loop_animation_running"),
+                    loop_running,
+                    if loop_running { 1.0 } else { 0.0 },
+                    1.0,
+                    "bool",
+                );
+            }
+            synthetic += phase
+                .finished
+                .compositor
+                .ticks_synthetic
+                .saturating_sub(phase.started.compositor.ticks_synthetic);
+            clock_ticks += phase
+                .finished
+                .compositor
+                .compositor_clock_ticks
+                .saturating_sub(phase.started.compositor.compositor_clock_ticks);
+            clock_timeouts += phase
+                .finished
+                .compositor
+                .clock_timeouts
+                .saturating_sub(phase.started.compositor.clock_timeouts);
+            clock_anomalies += phase
+                .finished
+                .compositor
+                .clock_anomalies
+                .saturating_sub(phase.started.compositor.clock_anomalies);
+            clock_used += phase
+                .finished
+                .compositor
+                .compositor_clock_used
+                .saturating_sub(phase.started.compositor.compositor_clock_used);
+            animation_ticks += phase
+                .finished
+                .animation
+                .animation_ticks
+                .saturating_sub(phase.started.animation.animation_ticks);
+            tokens_produced += phase
+                .finished
+                .begin_frames
+                .produced
+                .saturating_sub(phase.started.begin_frames.produced);
+        }
+        let synthetic_total = clock_ticks + synthetic;
+        let synthetic_ratio = if synthetic_total == 0 {
+            0.0
+        } else {
+            synthetic as f64 / synthetic_total as f64
+        };
+        push_evidence_check(
+            &mut checks,
+            String::from("clock.ticks_synthetic_ratio_le_0.5pct"),
+            synthetic_ratio <= 0.005,
+            synthetic_ratio,
+            0.005,
+            "ratio",
+        );
+        push_evidence_check(
+            &mut checks,
+            String::from("clock.timeouts_zero"),
+            clock_timeouts == 0,
+            clock_timeouts as f64,
+            0.0,
+            "count",
+        );
+        push_evidence_check(
+            &mut checks,
+            String::from("clock.anomalies_zero"),
+            clock_anomalies == 0,
+            clock_anomalies as f64,
+            0.0,
+            "count",
+        );
+        push_evidence_check(
+            &mut checks,
+            String::from("clock.compositor_clock_used_positive"),
+            clock_used > 0,
+            clock_used as f64,
+            1.0,
+            "count",
+        );
+        push_evidence_check(
+            &mut checks,
+            String::from("animation.ticks_positive"),
+            animation_ticks > 0,
+            animation_ticks as f64,
+            1.0,
+            "count",
+        );
+        push_evidence_check(
+            &mut checks,
+            String::from("begin_frame.tokens_produced_positive"),
+            tokens_produced > 0,
+            tokens_produced as f64,
+            1.0,
+            "count",
+        );
+        if let Some(idle) = self.phases.iter().find(|phase| phase.name == "idle") {
+            let committed = u64::from(
+                idle.finished
+                    .frames
+                    .committed
+                    .saturating_sub(idle.started.frames.committed),
+            );
+            let wakeups = idle
+                .finished
+                .compositor
+                .compositor_clock_used
+                .saturating_sub(idle.started.compositor.compositor_clock_used);
+            let requests = idle
+                .finished
+                .animation
+                .frame_requests
+                .saturating_sub(idle.started.animation.frame_requests);
+            let ticks = idle
+                .finished
+                .animation
+                .animation_ticks
+                .saturating_sub(idle.started.animation.animation_ticks);
+            push_evidence_check(
+                &mut checks,
+                String::from("idle.committed_frames_zero"),
+                committed == 0,
+                committed as f64,
+                0.0,
+                "count",
+            );
+
+            push_evidence_check(
+                &mut checks,
+                String::from("idle.vsync_wakeups_zero"),
+                wakeups == 0,
+                wakeups as f64,
+                0.0,
+                "count",
+            );
+            push_evidence_check(
+                &mut checks,
+                String::from("idle.frame_requests_zero"),
+                requests == 0,
+                requests as f64,
+                0.0,
+                "count",
+            );
+            push_evidence_check(
+                &mut checks,
+                String::from("idle.animation_ticks_zero"),
+                ticks == 0,
+                ticks as f64,
+                0.0,
+                "count",
+            );
+        }
+        checks
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let flags = parse_flags();
     if flags.pixel_check {
@@ -9068,6 +9973,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
     let mut app = App::new(runtime.handle().clone());
+    if flags.anim_evidence {
+        let evidence = AnimEvidence::install(&mut app, &flags);
+        Application::new().run(app)?;
+        println!("gallery: anim-evidence event loop exited");
+        std::process::exit(if evidence.pass() { 0 } else { 3 });
+    }
     if flags.real_pixel_check {
         let acceptance = RealPixelAcceptance::build(&mut app);
         acceptance.install(&mut app);

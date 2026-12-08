@@ -628,12 +628,11 @@ fn canvas_bar_widths(harness: &WidgetTestApp, parent: NodeId, selector: &str) ->
         .collect()
 }
 
-fn depth_is_ticking(fixture: &Fixture) -> bool {
+fn depth_is_animating(fixture: &Fixture) -> bool {
     fixture
-        .widget
-        .depth_ticker
-        .as_ref()
-        .is_some_and(|state| state.ticking.get())
+        .harness
+        .app()
+        .animations_running(fixture.harness.window())
 }
 
 #[test]
@@ -1544,18 +1543,8 @@ fn reduce_motion_should_put_the_bars_where_they_belong() {
     fixture.accept(snapshot(1, &[("101", "1")], &[("100", "1")]));
     fixture.accept(snapshot(2, &[("101", "3")], &[("100", "3")]));
 
-    assert_eq!(
-        *fixture.harness.app().read(&fixture.widget.depth_progress),
-        1.0
-    );
-    assert!(
-        fixture
-            .widget
-            .depth_ticker
-            .as_ref()
-            .is_none_or(|state| !state.ticking.get()),
-        "nothing is left to animate"
-    );
+    assert_eq!(fixture.widget.depth_motion.borrow().last_progress(), 1.0);
+    assert!(!depth_is_animating(&fixture), "nothing is left to animate");
 }
 
 #[test]
@@ -1565,15 +1554,12 @@ fn an_imperceptible_movement_should_not_start_an_animation() {
 
     fixture.accept(snapshot(2, &[("101", "1")], &[("100", "1")]));
 
-    assert!(fixture.widget.depth_ticker.is_none());
-    assert!(!depth_is_active(
-        *fixture.harness.app().read(&fixture.widget.depth_progress),
-        0.0
-    ));
+    assert!(fixture.widget.depth_animation.is_none());
+    assert_eq!(fixture.widget.depth_motion.borrow().last_progress(), 1.0);
 }
 
 #[test]
-fn the_depth_animation_should_ease_the_bars_on_the_canvas_tick_by_tick() {
+fn the_depth_animation_should_ease_the_bars_on_engine_frames() {
     let mut fixture = pane(true);
     let reduce_motion = fixture.harness.services().reduce_motion;
     fixture.harness.app_mut().write(&reduce_motion, true);
@@ -1591,9 +1577,15 @@ fn the_depth_animation_should_ease_the_bars_on_the_canvas_tick_by_tick() {
     fixture.accept(snapshot(2, &[("101", "3"), ("102", "1")], &[("100", "2")]));
     fixture.sync();
     fixture.drain();
-    assert!(depth_is_ticking(&fixture), "the movement started a timer");
-    let progress = fixture.widget.depth_progress;
-    assert_eq!(*fixture.harness.app().read(&progress), 0.0);
+    assert!(
+        depth_is_animating(&fixture),
+        "the movement started an engine animation"
+    );
+    assert_eq!(
+        fixture.widget.depth_motion.borrow().last_progress(),
+        0.0,
+        "the animation starts where the previous frame drew the bars"
+    );
     assert_eq!(
         canvas_bar_widths(&fixture.harness, fixture.page, ASK_BARS_SELECTOR),
         settled,
@@ -1601,60 +1593,209 @@ fn the_depth_animation_should_ease_the_bars_on_the_canvas_tick_by_tick() {
     );
 
     fixture.harness.advance(Duration::from_millis(15));
-    assert_eq!(
-        *fixture.harness.app().read(&progress),
-        0.0,
-        "a partial tick moves the easing by nothing"
-    );
-    assert_eq!(
-        canvas_bar_widths(&fixture.harness, fixture.page, ASK_BARS_SELECTOR),
-        settled,
-        "a partial tick writes no canvas"
-    );
-    let before = fixture.harness.frame_requests();
-    fixture.harness.advance(Duration::from_millis(1));
     assert!(
-        fixture.harness.frame_requests() > before,
-        "the due tick requests the frame that draws the bars at the new progress"
+        depth_is_animating(&fixture),
+        "the engine keeps the animation alive between frames"
     );
-    let eased = *fixture.harness.app().read(&progress);
+    let eased = fixture.widget.depth_motion.borrow().last_progress();
     assert!(
         eased > 0.0 && eased < 1.0,
-        "one 16 ms tick is one step of the easing: {eased}"
+        "the frame-time easing has moved: {eased}"
     );
-    fixture.sync();
-    fixture.drain();
     let moved = canvas_bar_widths(&fixture.harness, fixture.page, ASK_BARS_SELECTOR);
     assert!(
         moved[0] > settled[0] && moved[0] < row_width * 0.75,
-        "the canvas follows the eased progress: {moved:?}"
+        "the canvas follows the engine-eased progress: {moved:?}"
     );
 
-    let mut ticks = 1;
-    while depth_is_ticking(&fixture) && ticks < 200 {
-        fixture.harness.advance(DEPTH_ANIMATION_TICK);
-        ticks += 1;
+    let mut frames = 1;
+    while depth_is_animating(&fixture) && frames < 200 {
+        fixture.harness.advance(Duration::from_millis(16));
+        frames += 1;
     }
     fixture.sync();
     fixture.drain();
     assert!(
-        ticks > 1 && ticks < 200,
-        "the chain settled after {ticks} ticks"
+        frames > 1 && frames < 200,
+        "the engine animation settled after {frames} frames"
     );
-    assert_eq!(*fixture.harness.app().read(&progress), 1.0);
+    assert_eq!(fixture.widget.depth_motion.borrow().last_progress(), 1.0);
     let arrived = canvas_bar_widths(&fixture.harness, fixture.page, ASK_BARS_SELECTOR);
     assert!(
         (arrived[0] / row_width - 0.75).abs() < 0.01,
         "the bars arrive where the new book puts them: {arrived:?}"
     );
-    assert!(
-        !depth_is_active(1.0, *fixture.harness.app().read(&fixture.widget.depth_span)),
-        "a settled movement asks for no more frames"
-    );
 
     let settled_requests = fixture.harness.frame_requests();
     fixture.harness.advance(Duration::from_millis(100));
-    assert_eq!(fixture.harness.frame_requests(), settled_requests);
+    assert_eq!(
+        fixture.harness.frame_requests(),
+        settled_requests,
+        "a settled ladder leaves no wakeup behind (I3)"
+    );
+}
+
+#[test]
+fn a_failed_depth_animation_should_land_on_the_final_bars() {
+    let mut fixture = pane(true);
+    let reduce_motion = fixture.harness.services().reduce_motion;
+    fixture.harness.app_mut().write(&reduce_motion, true);
+    fixture.accept(snapshot(1, &[("101", "1"), ("102", "3")], &[("100", "2")]));
+    fixture.draw();
+    fixture.harness.app_mut().write(&reduce_motion, false);
+    fixture.accept(snapshot(2, &[("101", "3"), ("102", "1")], &[("100", "2")]));
+    fixture.sync();
+    fixture.drain();
+    assert!(depth_is_animating(&fixture));
+
+    fixture.with_cx(|widget, cx| widget.fail_depth_animation_for_test(cx));
+    fixture.sync();
+    fixture.drain();
+
+    assert_eq!(
+        fixture.widget.depth_motion.borrow().last_progress(),
+        1.0,
+        "a failed animation settles at its final progress"
+    );
+    assert!(
+        fixture.widget.depth_animation.is_none(),
+        "a failed animation leaves no slot behind"
+    );
+    let arrived = canvas_bar_widths(&fixture.harness, fixture.page, ASK_BARS_SELECTOR);
+    assert_eq!(arrived.len(), 2);
+    let row_width = arrived[1];
+    assert!(
+        (arrived[0] / row_width - 0.75).abs() < 0.01,
+        "a failed animation still paints the target bars: {arrived:?}"
+    );
+}
+
+#[test]
+fn retargeting_the_depth_animation_mid_flight_should_continue_from_the_painted_bars() {
+    let mut fixture = pane(true);
+    let reduce_motion = fixture.harness.services().reduce_motion;
+    fixture.harness.app_mut().write(&reduce_motion, true);
+    fixture.accept(snapshot(1, &[("101", "1"), ("102", "3")], &[("100", "2")]));
+    fixture.draw();
+    fixture.harness.app_mut().write(&reduce_motion, false);
+    fixture.accept(snapshot(2, &[("101", "3"), ("102", "1")], &[("100", "2")]));
+    fixture.sync();
+    fixture.drain();
+    assert!(depth_is_animating(&fixture));
+
+    fixture.harness.advance(Duration::from_millis(150));
+    let painted = canvas_bar_widths(&fixture.harness, fixture.page, ASK_BARS_SELECTOR);
+    let painted_progress = fixture.widget.depth_motion.borrow().last_progress();
+    assert!(
+        painted_progress > 0.0 && painted_progress < 1.0,
+        "the movement is mid-flight: {painted_progress}"
+    );
+
+    fixture.accept(snapshot(3, &[("101", "1"), ("102", "2")], &[("100", "2")]));
+    fixture.sync();
+    fixture.drain();
+
+    assert_eq!(
+        fixture.widget.depth_motion.borrow().last_progress(),
+        0.0,
+        "the retargeted movement starts a fresh progress from the painted ratios"
+    );
+    let continued = canvas_bar_widths(&fixture.harness, fixture.page, ASK_BARS_SELECTOR);
+    assert!(
+        continued
+            .iter()
+            .zip(&painted)
+            .all(|(after, before)| (*after - *before).abs() < px(0.01)),
+        "retarget bookkeeping keeps the painted bars continuous: {continued:?} vs {painted:?}"
+    );
+}
+
+#[test]
+fn an_already_running_depth_animation_should_not_restart_from_ensure() {
+    let mut fixture = pane(true);
+    let reduce_motion = fixture.harness.services().reduce_motion;
+    fixture.harness.app_mut().write(&reduce_motion, true);
+    fixture.accept(snapshot(1, &[("101", "1"), ("102", "3")], &[("100", "2")]));
+    fixture.draw();
+    fixture.harness.app_mut().write(&reduce_motion, false);
+    fixture.accept(snapshot(2, &[("101", "3"), ("102", "1")], &[("100", "2")]));
+    fixture.sync();
+    fixture.drain();
+    fixture.harness.advance(Duration::from_millis(100));
+    let eased = fixture.widget.depth_motion.borrow().last_progress();
+    assert!(eased > 0.0 && eased < 1.0);
+
+    fixture.with_cx(|widget, cx| widget.ensure_depth_animation(cx));
+    fixture.sync();
+    fixture.drain();
+
+    assert!(
+        depth_is_animating(&fixture),
+        "ensure leaves the running animation in place"
+    );
+    assert!(
+        fixture.widget.depth_motion.borrow().last_progress() >= eased,
+        "ensure does not rewind a running animation"
+    );
+}
+
+#[test]
+fn a_resize_should_resize_the_depth_canvas_without_an_extra_sync() {
+    let mut fixture = pane(true);
+    let reduce_motion = fixture.harness.services().reduce_motion;
+    fixture.harness.app_mut().write(&reduce_motion, true);
+    fixture.accept(snapshot(1, &[("101", "1")], &[]));
+    fixture.draw();
+    let canvas = canvas_node(&fixture.harness, fixture.page, ASK_BARS_SELECTOR);
+    let before = fixture
+        .tree()
+        .get(canvas)
+        .expect("the ask bars canvas")
+        .layout()
+        .bounds
+        .size
+        .width;
+    let page = fixture.page;
+    let height = fixture
+        .tree()
+        .get(page)
+        .expect("the page")
+        .layout()
+        .bounds
+        .size
+        .height;
+    fixture.harness.with_cx(|cx| {
+        let style = ui_core::paint::style_builder::StyleBuilder::new()
+            .width(PAGE.0 - px(80.0))
+            .height(height)
+            .flex_col()
+            .build();
+        cx.tree_mut()
+            .set_style(page, style)
+            .expect("the page narrows");
+    });
+
+    fixture.harness.advance(Duration::from_millis(1));
+
+    let after = fixture
+        .tree()
+        .get(canvas)
+        .expect("the ask bars canvas")
+        .layout()
+        .bounds
+        .size
+        .width;
+    assert!(
+        after < before,
+        "the canvas followed the layout without a widget sync: {after} vs {before}"
+    );
+    let bars = canvas_bar_widths(&fixture.harness, fixture.page, ASK_BARS_SELECTOR);
+    assert_eq!(bars.len(), 1, "the one visible level still draws a bar");
+    assert!(
+        (bars[0] - after).abs() < px(0.01),
+        "the single level fills the resized canvas: {} vs {after}",
+        bars[0]
+    );
 }
 
 #[test]
@@ -2422,7 +2563,7 @@ fn releasing_the_pane_should_reclaim_its_value_slots_and_canvases() {
     );
     assert!(fixture.widget.ask_list.is_none());
     assert!(fixture.widget.bid_list.is_none());
-    assert!(fixture.widget.depth_ticker.is_none());
+    assert!(fixture.widget.depth_animation.is_none());
     let _ = page;
 }
 

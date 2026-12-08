@@ -189,6 +189,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         hit_shape,
         layout_override,
         bind_text,
+        bind_canvas,
         editable,
         paint,
         debug_id,
@@ -202,7 +203,8 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         focus_scope,
         hit_focus_skip,
     } = spec;
-    let bound = bind_style.is_some() || bind_text.is_some() || bind_a11y.is_some();
+    let bound =
+        bind_style.is_some() || bind_text.is_some() || bind_a11y.is_some() || bind_canvas.is_some();
     let interaction = (action.is_some()
         || secondary.is_some()
         || drag.is_some()
@@ -235,6 +237,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
         || focus != FocusBehavior::Never
         || paint.is_some()
         || bind_text.is_some()
+        || bind_canvas.is_some()
         || interaction.is_some())
     .then(|| {
         Box::new(NodeAux {
@@ -245,6 +248,7 @@ fn insert_prepared(tree: &mut NodeTree, parent: NodeId, spec: NodeSpec) -> NodeI
             focus,
             paint,
             text_bind: bind_text,
+            canvas_bind: bind_canvas,
             interaction,
             ..NodeAux::default()
         })
@@ -799,14 +803,15 @@ pub(crate) fn remove(
         for geometry in geometry_ids {
             super::content::unbind_geometry_node(tree, geometry, *id);
         }
-        let had_bind =
-            tree.arena.get(*id).is_some_and(|target| {
-                target.bind_style().is_some() || target.text_bind().is_some()
-            }) || tree
-                .a11y_slots
-                .get(id.index() as usize)
-                .and_then(|slot| slot.as_deref())
-                .is_some_and(|slot| slot.bind.is_some());
+        let had_bind = tree.arena.get(*id).is_some_and(|target| {
+            target.bind_style().is_some()
+                || target.text_bind().is_some()
+                || target.canvas_bind().is_some()
+        }) || tree
+            .a11y_slots
+            .get(id.index() as usize)
+            .and_then(|slot| slot.as_deref())
+            .is_some_and(|slot| slot.bind.is_some());
         if had_bind {
             tree.style.bound_nodes = tree.style.bound_nodes.saturating_sub(1);
         }
@@ -923,6 +928,7 @@ impl NodeSpec {
             hit_shape: None,
             layout_override: None,
             bind_text: None,
+            bind_canvas: None,
             editable: None,
             paint: None,
             debug_id: None,
@@ -1019,6 +1025,14 @@ impl NodeSpec {
         bind_text: Box<dyn Fn(&mut ReadCtx<'_>) -> SmolStr>,
     ) -> Self {
         self.bind_text = Some(bind_text);
+        self
+    }
+
+    pub(crate) fn with_bind_canvas(
+        mut self,
+        bind_canvas: Box<dyn Fn(&mut ReadCtx<'_>) -> crate::paint::canvas::Canvas>,
+    ) -> Self {
+        self.bind_canvas = Some(bind_canvas);
         self
     }
 

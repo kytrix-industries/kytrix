@@ -5,8 +5,9 @@ use std::{
 
 use persist::rtv_handle;
 use windows::Win32::{
-    Foundation::{HANDLE, HWND},
+    Foundation::{HANDLE, HWND, WAIT_OBJECT_0},
     Graphics::{Direct3D12::*, Dwm::*, Dxgi::DXGI_FRAME_STATISTICS},
+    System::Threading::WaitForSingleObject,
     UI::WindowsAndMessaging::{IsIconic, IsWindowVisible},
 };
 
@@ -92,7 +93,7 @@ pub(crate) struct GpuRenderer {
     clear_color: [f32; 4],
     buffer: (u32, u32),
     surface: (u32, u32),
-    waitable_primed: bool,
+    first_present_pending: bool,
     target: TargetState,
     buffer_syncs: BufferSyncs,
     op_buckets: OpBuckets,
@@ -251,7 +252,7 @@ impl GpuRenderer {
             clear_color: [0.0, 0.0, 0.0, 0.0],
             buffer: size,
             surface: size,
-            waitable_primed: false,
+            first_present_pending: true,
             target: TargetState::Fresh,
             buffer_syncs: BufferSyncs::new(),
             op_buckets: OpBuckets::new(),
@@ -332,13 +333,19 @@ impl GpuRenderer {
         self.swapchain.as_ref().map(Swapchain::waitable)
     }
 
-    pub(crate) fn take_first_present_skip(&mut self) -> bool {
-        if self.swapchain.is_some() && !self.waitable_primed {
-            self.waitable_primed = true;
-            true
-        } else {
-            false
+    pub(crate) fn present_budget_ready(&mut self) -> bool {
+        let Some(waitable) = self.waitable() else {
+            return true;
+        };
+        if unsafe { WaitForSingleObject(waitable, 0) } == WAIT_OBJECT_0 {
+            self.first_present_pending = false;
+            return true;
         }
+        if self.first_present_pending {
+            self.first_present_pending = false;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn acquire_slot(&mut self) -> FrameSlot {
@@ -401,21 +408,21 @@ impl GpuRenderer {
         let previous_buffer = self.buffer;
         persist::set_content_size(self, content)?;
         if self.buffer != previous_buffer {
-            self.waitable_primed = false;
+            self.first_present_pending = true;
         }
         Ok(())
     }
 
     pub(crate) fn resize_target(&mut self) -> Result<(), EngineError> {
         persist::resize_target(self, self.surface)?;
-        self.waitable_primed = false;
+        self.first_present_pending = true;
         Ok(())
     }
 
     pub(crate) fn rebuild_target(&mut self) -> Result<bool, EngineError> {
         let rebuilt = persist::rebuild_target(self)?;
         if rebuilt {
-            self.waitable_primed = false;
+            self.first_present_pending = true;
         }
         Ok(rebuilt)
     }

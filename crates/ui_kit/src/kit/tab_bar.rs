@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    time::Duration,
 };
 
 use smol_str::{SmolStr, format_smolstr};
@@ -11,13 +12,13 @@ use ui_core::{
     error::EngineError,
     event::{Action, KeyBinding, KeyCode, Modifiers},
     focus::{behavior::FocusBehavior, scope::FocusScopeSpec},
-    interaction::{ActionCtx, AnimatedValue, AnimationSpec, Easing},
-    layout::{Axis, LayoutOverride},
-    math::{LogicalPx, LogicalRect, px},
+    interaction::{ActionCtx, AnimationSpec, AnimationTarget, Easing},
+    layout::Axis,
+    math::{LogicalPoint, LogicalPx, LogicalRect, px},
     node::{
         builder::NodeBuilder,
         id::NodeId,
-        signal::{Signal, SignalScope, Transient},
+        signal::{Signal, SignalScope},
     },
     paint::{
         style::StylePatch,
@@ -45,7 +46,7 @@ const TAB_MAX_WIDTH: f32 = 160.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IndicatorAnimation {
     #[default]
-    Fade,
+    Fill,
     Slide,
 }
 
@@ -74,7 +75,7 @@ impl Default for TabBarOptions {
     fn default() -> Self {
         Self {
             size: UnifiedSize::Medium,
-            indicator: IndicatorAnimation::Fade,
+            indicator: IndicatorAnimation::Fill,
             closable: false,
         }
     }
@@ -97,12 +98,16 @@ struct TabBarInner {
     on_change: RefCell<Option<Rc<dyn Fn(usize, &mut App)>>>,
     on_close: RefCell<Option<Rc<dyn Fn(usize, &mut App)>>>,
     actions: TabActions,
-    indicator_left: Transient<f32>,
-    indicator_width: Transient<f32>,
-    indicator_height: Transient<f32>,
-    indicator_target: Cell<Option<(f32, f32, f32)>>,
-    indicator_started: Cell<bool>,
+    indicator: Cell<Option<IndicatorPlacement>>,
     geometry: RefCell<Geometry>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct IndicatorPlacement {
+    selected: usize,
+    left: f32,
+    width: f32,
+    height: f32,
 }
 
 struct TabActions {
@@ -132,11 +137,7 @@ impl TabBar {
         Self {
             inner: Rc::new(TabBarInner {
                 selected: app.signal_scoped(scope, 0usize),
-                indicator_left: app.transient_scoped(scope, 0.0f32),
-                indicator_width: app.transient_scoped(scope, 0.0f32),
-                indicator_height: app.transient_scoped(scope, 0.0f32),
-                indicator_target: Cell::new(None),
-                indicator_started: Cell::new(false),
+                indicator: Cell::new(None),
                 actions: TabActions {
                     left: Action::Custom(format_smolstr!("{key}.left")),
                     right: Action::Custom(format_smolstr!("{key}.right")),
@@ -202,12 +203,7 @@ impl TabBar {
         let geometry = self.inner.geometry.borrow();
         let window = geometry.window?;
         let indicator = geometry.indicator?;
-        app.window(window)?
-            .tree()
-            .get(indicator)
-            .ok()?
-            .layout_override()
-            .map(|layout| layout.rect)
+        app.window(window)?.node_screen_rect(indicator)
     }
 
     pub fn set_selected(&self, app: &mut App, index: usize) {
@@ -287,7 +283,13 @@ impl TabBar {
             Some(
                 NodeBuilder::boxed()
                     .id(format_smolstr!("{}:indicator", inner.key))
-                    .layout_override(LogicalRect::default())
+                    .style(
+                        StyleBuilder::new()
+                            .absolute()
+                            .left(LogicalPx::ZERO)
+                            .top(LogicalPx::ZERO)
+                            .build(),
+                    )
                     .paint(PaintBuilder::new().rounded(px(TRACK_RADIUS)).build())
                     .bind_style(move |cx| StylePatch {
                         background: Some(theme.role(cx, Role::SurfaceOverlay)),
@@ -403,9 +405,6 @@ impl TabBar {
             geometry.indicator = indicator;
             geometry.tabs = tab_nodes;
         }
-        if inner.options.indicator == IndicatorAnimation::Slide {
-            self.sync_indicator_direct(app)?;
-        }
         Ok(track)
     }
 
@@ -461,7 +460,7 @@ impl TabBar {
             changed |= close.sync(app)?;
         }
         if self.inner.options.indicator == IndicatorAnimation::Slide {
-            changed |= self.sync_indicator(app)?;
+            changed |= self.sync_indicator(app, selected)?;
         }
         Ok(changed)
     }
@@ -501,91 +500,57 @@ impl TabBar {
         select(&self.inner, ctx.app_mut(), next, true);
     }
 
-    fn sync_indicator_direct(&self, app: &mut App) -> Result<(), EngineError> {
+    fn sync_indicator(&self, app: &mut App, selected: usize) -> Result<bool, EngineError> {
         let Some((left, width, height)) = self.indicator_target(app) else {
-            return Ok(());
-        };
-        app.write_transient(&self.inner.indicator_left, left);
-        app.write_transient(&self.inner.indicator_width, width);
-        app.write_transient(&self.inner.indicator_height, height);
-        self.inner.indicator_target.set(Some((left, width, height)));
-        self.inner.indicator_started.set(true);
-        self.write_indicator_override(app)?;
-        Ok(())
-    }
-
-    fn sync_indicator(&self, app: &mut App) -> Result<bool, EngineError> {
-        let Some(target) = self.indicator_target(app) else {
             return Ok(false);
         };
-        let mut changed = false;
-        if self.inner.indicator_target.get() != Some(target) {
-            self.inner.indicator_target.set(Some(target));
-            let (left, width, height) = target;
-            let nodes: Vec<NodeId> = self.inner.geometry.borrow().indicator.into_iter().collect();
-            let spec = AnimationSpec::Tween {
+        let target = IndicatorPlacement {
+            selected,
+            left,
+            width,
+            height,
+        };
+        let previous = self.inner.indicator.get();
+        let spec = match previous {
+            None => AnimationSpec::Tween {
+                duration: Duration::ZERO,
+                easing: Easing::EaseOutCubic,
+            },
+            Some(previous) if previous.selected != selected => AnimationSpec::Tween {
                 duration: self.inner.theme.tokens().animation_tick,
                 easing: Easing::EaseOutCubic,
-            };
-            if self.inner.indicator_started.replace(true) {
-                let Some(window) = self.inner.geometry.borrow().window else {
-                    return Ok(changed);
-                };
-                for value in [
-                    AnimatedValue::Scalar {
-                        target: self.inner.indicator_left,
-                        to: left,
-                    },
-                    AnimatedValue::Scalar {
-                        target: self.inner.indicator_width,
-                        to: width,
-                    },
-                    AnimatedValue::Scalar {
-                        target: self.inner.indicator_height,
-                        to: height,
-                    },
-                ] {
-                    app.animate_values(window, value, &nodes, spec)?;
-                }
-            } else {
-                app.write_transient(&self.inner.indicator_left, left);
-                app.write_transient(&self.inner.indicator_width, width);
-                app.write_transient(&self.inner.indicator_height, height);
-            }
-            changed = true;
-        }
-        changed |= self.write_indicator_override(app)?;
-        Ok(changed)
-    }
-
-    fn write_indicator_override(&self, app: &mut App) -> Result<bool, EngineError> {
+            },
+            Some(previous) if previous != target => AnimationSpec::Tween {
+                duration: Duration::ZERO,
+                easing: Easing::EaseOutCubic,
+            },
+            Some(_) => return Ok(false),
+        };
         let (Some(window), Some(indicator)) = (
             self.inner.geometry.borrow().window,
             self.inner.geometry.borrow().indicator,
         ) else {
             return Ok(false);
         };
-        let rect = LogicalRect::new(
-            px(*app.read_transient(&self.inner.indicator_left)),
-            px(0.0),
-            px(*app.read_transient(&self.inner.indicator_width)),
-            px(*app.read_transient(&self.inner.indicator_height)),
-        );
-        let current = app
-            .window(window)
-            .ok_or(EngineError::UnknownWindow { window })?
-            .tree()
-            .get(indicator)
-            .ok()
-            .and_then(|target| target.layout_override())
-            .map(|layout| layout.rect);
-        if current == Some(rect) {
-            return Ok(false);
-        }
-        app.window_mut(window)
-            .ok_or(EngineError::UnknownWindow { window })?
-            .tree_mut()
-            .set_layout_override(indicator, Some(LayoutOverride::new(rect)))?;
+        app.animate_layout(
+            window,
+            indicator,
+            AnimationTarget::Width(px(target.width)),
+            spec,
+        )?;
+        app.animate_layout(
+            window,
+            indicator,
+            AnimationTarget::Height(px(target.height)),
+            spec,
+        )?;
+        app.animate(
+            window,
+            indicator,
+            AnimationTarget::Translate(LogicalPoint::new(px(target.left), px(0.0))),
+            spec,
+        )?;
+        self.inner.indicator.set(Some(target));
         Ok(true)
     }
 
@@ -785,15 +750,19 @@ mod tests {
     }
 
     fn settle(harness: &mut Harness) {
-        for _ in 0..5 {
-            harness.app.advance(Duration::from_millis(60));
+        for _ in 0..2 {
+            let _ = harness.app.drain().expect("layout frame");
+            let _ = harness
+                .bar
+                .sync(harness.app.app_mut())
+                .expect("endpoint sync");
+            for _ in 0..10 {
+                harness.app.advance(Duration::from_millis(16));
+                let _ = harness.app.drain().expect("frame");
+            }
+            harness.app.advance(Duration::from_millis(200));
             let _ = harness.app.drain().expect("frame");
-            let _ = harness.bar.sync(harness.app.app_mut());
         }
-        harness.app.advance(Duration::from_millis(200));
-        let _ = harness.app.drain().expect("frame");
-        let _ = harness.bar.sync(harness.app.app_mut());
-        let _ = harness.app.drain().expect("frame");
     }
 
     fn mount_probe(harness: &mut Harness, id: &'static str, rect: LogicalRect) -> NodeId {
@@ -886,7 +855,7 @@ mod tests {
 
     #[test]
     fn clicking_a_tab_selects_it_and_reports_the_index() {
-        let mut harness = harness(IndicatorAnimation::Fade, false, 3);
+        let mut harness = harness(IndicatorAnimation::Fill, false, 3);
         assert_eq!(harness.bar.selected_index(harness.app.app()), 0);
         let node = harness.bar.tab_nodes()[1];
         click(&mut harness.app, node);
@@ -897,7 +866,7 @@ mod tests {
 
     #[test]
     fn arrow_keys_move_the_selection_within_the_scoped_tab_bar() {
-        let mut harness = harness(IndicatorAnimation::Fade, false, 3);
+        let mut harness = harness(IndicatorAnimation::Fill, false, 3);
         let window = harness.app.window_id();
         let first = harness.bar.tab_nodes()[0];
         assert!(harness.app.app_mut().set_focus(window, Some(first)));
@@ -937,10 +906,6 @@ mod tests {
     #[test]
     fn the_slide_indicator_moves_to_the_selected_tab() {
         let mut harness = harness(IndicatorAnimation::Slide, false, 3);
-        let row = harness
-            .bar
-            .indicator_rect(harness.app.app())
-            .expect("indicator");
         let first = harness.bar.tab_nodes()[0];
         let row_node = harness
             .app
@@ -953,14 +918,20 @@ mod tests {
         let row_bounds = harness.app.probe().bounds(row_node).expect("row");
         let first_bounds = harness.app.probe().bounds(first).expect("tab");
         let expected_first = LogicalRect::new(
-            first_bounds.origin.x - row_bounds.origin.x,
-            px(0.0),
+            first_bounds.origin.x,
+            row_bounds.origin.y,
             first_bounds.size.width,
             first_bounds.size.height,
         );
+        let row = harness
+            .bar
+            .indicator_rect(harness.app.app())
+            .expect("indicator");
         assert!(
             (row.origin.x - expected_first.origin.x).abs() < px(0.5)
-                && (row.size.width - expected_first.size.width).abs() < px(0.5),
+                && (row.origin.y - expected_first.origin.y).abs() < px(0.5)
+                && (row.size.width - expected_first.size.width).abs() < px(0.5)
+                && (row.size.height - expected_first.size.height).abs() < px(0.5),
             "初始指示条应覆盖第一个标签（实际 {row:?} / 期望 {expected_first:?}）"
         );
 
@@ -973,8 +944,8 @@ mod tests {
         let last = harness.bar.tab_nodes()[2];
         let last_bounds = harness.app.probe().bounds(last).expect("tab");
         let expected_last = LogicalRect::new(
-            last_bounds.origin.x - row_bounds.origin.x,
-            px(0.0),
+            last_bounds.origin.x,
+            row_bounds.origin.y,
             last_bounds.size.width,
             last_bounds.size.height,
         );
@@ -988,11 +959,137 @@ mod tests {
             (rect.size.width - expected_last.size.width).abs() < px(0.5),
             "指示条宽度跟随标签"
         );
+        assert!(
+            (rect.size.height - expected_last.size.height).abs() < px(0.5),
+            "指示条高度跟随标签"
+        );
     }
 
     #[test]
-    fn fade_mode_paints_the_selected_tab_with_the_overlay_role() {
-        let mut harness = harness(IndicatorAnimation::Fade, false, 3);
+    fn the_engine_moves_the_indicator_without_per_frame_sync() {
+        let mut harness = harness(IndicatorAnimation::Slide, false, 2);
+        let window = harness.app.window_id();
+        let tabs = harness.bar.tab_nodes();
+        let first = harness.app.probe().bounds(tabs[0]).expect("first tab");
+        let second = harness.app.probe().bounds(tabs[1]).expect("second tab");
+        let start = harness
+            .bar
+            .indicator_rect(harness.app.app())
+            .expect("indicator");
+        assert!(
+            (start.origin.x - first.origin.x).abs() < px(0.5),
+            "初始指示条覆盖第一个标签：{start:?} vs {first:?}"
+        );
+        assert!(
+            !harness.app.app().frame_hook_installed(),
+            "TabBar 不得安装应用级 frame hook"
+        );
+        let hooks = harness.app.app().frame_hook_invocations();
+        harness.bar.set_selected(harness.app.app_mut(), 1);
+        let _ = harness
+            .bar
+            .sync(harness.app.app_mut())
+            .expect("one state-change sync");
+        assert!(
+            harness.app.app().animations_running(window),
+            "一次状态 sync 后指示条动画必须由引擎持有"
+        );
+        let mut seen_intermediate = false;
+        for _ in 0..10 {
+            harness.app.advance(Duration::from_millis(16));
+            let _ = harness.app.drain().expect("animation frame");
+            let rect = harness
+                .bar
+                .indicator_rect(harness.app.app())
+                .expect("indicator");
+            seen_intermediate |= rect.origin.x > first.origin.x + px(0.5)
+                && rect.origin.x < second.origin.x - px(0.5);
+        }
+        let end = harness
+            .bar
+            .indicator_rect(harness.app.app())
+            .expect("indicator");
+        assert!(
+            seen_intermediate,
+            "两次 sync 之间指示条必须出现过严格处于两端的中间位置"
+        );
+        assert!(
+            (end.origin.x - second.origin.x).abs() < px(0.5),
+            "指示条必须收敛到第二个标签：{end:?} vs {second:?}"
+        );
+        assert_eq!(
+            harness.app.app().frame_hook_invocations(),
+            hooks,
+            "动画不得依赖应用级 frame hook"
+        );
+    }
+
+    #[test]
+    fn a_settled_tab_bar_requests_no_further_frames() {
+        let mut harness = harness(IndicatorAnimation::Slide, false, 3);
+        let window = harness.app.window_id();
+        harness.bar.set_selected(harness.app.app_mut(), 2);
+        settle(&mut harness);
+        assert!(
+            !harness.app.app().animations_running(window),
+            "settle 后不得残留动画槽"
+        );
+        let requests = harness.app.app().frame_requests();
+        let hooks = harness.app.app().frame_hook_invocations();
+        for _ in 0..3 {
+            harness.app.advance(Duration::from_millis(60));
+            let record = harness.app.drain().expect("idle frame");
+            assert!(!record.rendered, "settle 后不得再脏绘制");
+        }
+        assert_eq!(
+            harness.app.app().frame_requests(),
+            requests,
+            "settle 后不得再请求帧"
+        );
+        assert_eq!(harness.app.app().frame_hook_invocations(), hooks);
+    }
+
+    #[test]
+    fn a_layout_change_snaps_the_indicator_to_the_new_target() {
+        let mut harness = harness(IndicatorAnimation::Slide, false, 3);
+        let window = harness.app.window_id();
+        harness.bar.set_selected(harness.app.app_mut(), 1);
+        settle(&mut harness);
+        let tab = harness.bar.tab_nodes()[1];
+        let tree = harness
+            .app
+            .app_mut()
+            .window_mut(window)
+            .expect("window")
+            .tree_mut();
+        let mut style = tree.get(tab).expect("tab").style().clone();
+        style.width(taffy::style::Dimension::length(120.0));
+        tree.set_style(tab, style).expect("widened tab");
+        let _ = harness.app.drain().expect("layout frame");
+        assert!(harness.bar.sync(harness.app.app_mut()).expect("sync"));
+        let _ = harness.app.drain().expect("placement frame");
+        assert!(
+            !harness.app.app().animations_running(window),
+            "几何变化必须零时长重定向，不得注册动画槽"
+        );
+        let bounds = harness.app.probe().bounds(tab).expect("tab");
+        let indicator = harness
+            .bar
+            .indicator_rect(harness.app.app())
+            .expect("indicator");
+        assert!(
+            (indicator.origin.x - bounds.origin.x).abs() < px(0.5),
+            "几何变化后指示条必须零时长重定向到新左缘：{indicator:?} vs {bounds:?}"
+        );
+        assert!(
+            (indicator.size.width - bounds.size.width).abs() < px(0.5),
+            "几何变化后指示条宽度必须跟随新标签：{indicator:?} vs {bounds:?}"
+        );
+    }
+
+    #[test]
+    fn fill_mode_paints_the_selected_tab_with_the_overlay_role() {
+        let mut harness = harness(IndicatorAnimation::Fill, false, 3);
         assert!(harness.bar.indicator_node().is_none());
         let theme = Theme::of(Appearance::Light);
         assert_eq!(
@@ -1031,7 +1128,7 @@ mod tests {
             ],
             TabBarOptions {
                 size: UnifiedSize::Medium,
-                indicator: IndicatorAnimation::Fade,
+                indicator: IndicatorAnimation::Fill,
                 closable: false,
             },
         );
@@ -1058,7 +1155,7 @@ mod tests {
 
     #[test]
     fn the_close_button_reports_the_index_without_selecting() {
-        let mut multi = harness(IndicatorAnimation::Fade, true, 3);
+        let mut multi = harness(IndicatorAnimation::Fill, true, 3);
         let window = multi.app.window_id();
         let tab = multi.bar.tab_nodes()[1];
         let close = multi
@@ -1074,7 +1171,7 @@ mod tests {
         assert_eq!(multi.closed.get(), Some(1));
         assert_eq!(multi.bar.selected_index(multi.app.app()), 0);
 
-        let single = harness(IndicatorAnimation::Fade, true, 1);
+        let single = harness(IndicatorAnimation::Fill, true, 1);
         let window = single.app.window_id();
         let children = single
             .app
@@ -1143,7 +1240,7 @@ mod tests {
 
     #[test]
     fn the_close_button_keeps_the_legacy_square_size_and_colors() {
-        let mut harness = harness(IndicatorAnimation::Fade, true, 3);
+        let mut harness = harness(IndicatorAnimation::Fill, true, 3);
         let tab = harness.bar.tab_nodes()[1];
         let window = harness.app.window_id();
         let (close, icon_size) = {
@@ -1279,7 +1376,7 @@ mod tests {
 
     #[test]
     fn tabbar_is_one_tab_stop() {
-        let mut harness = harness(IndicatorAnimation::Fade, true, 3);
+        let mut harness = harness(IndicatorAnimation::Fill, true, 3);
         let window = harness.app.window_id();
         let after = mount_probe(
             &mut harness,

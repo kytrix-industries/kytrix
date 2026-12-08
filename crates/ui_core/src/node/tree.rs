@@ -197,6 +197,7 @@ pub(crate) struct NodeSpec {
     hit_shape: Option<HitShape>,
     layout_override: Option<LayoutOverride>,
     bind_text: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> SmolStr>>,
+    bind_canvas: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> Canvas>>,
     editable: Option<EditableSpec>,
     paint: Option<PaintSpec>,
     debug_id: Option<SmolStr>,
@@ -297,12 +298,14 @@ struct NodeAux {
     paint: Option<PaintSpec>,
     content_offset: LogicalPoint,
     text_bind: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> SmolStr>>,
+    canvas_bind: Option<Box<dyn Fn(&mut ReadCtx<'_>) -> Canvas>>,
+    canvas_bind_bounds: Option<LogicalRect>,
     text_measured_size: LogicalSize,
     text_content_width: LogicalPx,
     canvas_generation: u32,
     damage: LogicalRect,
     deps: Option<Box<BindDeps>>,
-    channel_interactions: [InteractionSubscription; 3],
+    channel_interactions: [InteractionSubscription; 4],
     interaction: Option<Box<NodeInteraction>>,
     chunk_offset: LogicalPoint,
 }
@@ -312,6 +315,7 @@ pub(crate) struct BindDeps {
     style: SmallVec<[SignalId; 8]>,
     text: SmallVec<[SignalId; 8]>,
     a11y: SmallVec<[SignalId; 8]>,
+    canvas: SmallVec<[SignalId; 8]>,
 }
 
 impl BindDeps {
@@ -320,6 +324,7 @@ impl BindDeps {
             BindChannel::Style => &self.style,
             BindChannel::Text => &self.text,
             BindChannel::A11y => &self.a11y,
+            BindChannel::Canvas => &self.canvas,
         }
     }
 
@@ -328,6 +333,7 @@ impl BindDeps {
             BindChannel::Style => self.style = deps,
             BindChannel::Text => self.text = deps,
             BindChannel::A11y => self.a11y = deps,
+            BindChannel::Canvas => self.canvas = deps,
         }
     }
 }
@@ -344,12 +350,14 @@ impl Default for NodeAux {
             paint: None,
             content_offset: LogicalPoint::ZERO,
             text_bind: None,
+            canvas_bind: None,
+            canvas_bind_bounds: None,
             text_measured_size: LogicalSize::ZERO,
             text_content_width: LogicalPx::ZERO,
             canvas_generation: 0,
             damage: LogicalRect::default(),
             deps: None,
-            channel_interactions: [InteractionSubscription::EMPTY; 3],
+            channel_interactions: [InteractionSubscription::EMPTY; 4],
             interaction: None,
             chunk_offset: LogicalPoint::ZERO,
         }
@@ -678,6 +686,33 @@ impl Node {
     }
 
     #[must_use]
+    pub(crate) fn canvas_bind(&self) -> Option<&dyn Fn(&mut ReadCtx<'_>) -> Canvas> {
+        self.aux().and_then(|aux| aux.canvas_bind.as_deref())
+    }
+
+    pub(crate) fn take_canvas_bind(&mut self) -> Option<Box<dyn Fn(&mut ReadCtx<'_>) -> Canvas>> {
+        self.aux_update().and_then(|aux| aux.canvas_bind.take())
+    }
+
+    pub(crate) fn set_canvas_bind(&mut self, canvas_bind: Box<dyn Fn(&mut ReadCtx<'_>) -> Canvas>) {
+        self.aux_mut().canvas_bind = Some(canvas_bind);
+    }
+
+    #[must_use]
+    pub(crate) fn canvas_bind_bounds(&self) -> Option<LogicalRect> {
+        self.aux().and_then(|aux| aux.canvas_bind_bounds)
+    }
+
+    pub(crate) fn set_canvas_bind_bounds(&mut self, bounds: LogicalRect) {
+        self.aux_mut().canvas_bind_bounds = Some(bounds);
+    }
+
+    pub(crate) fn take_canvas_bind_bounds(&mut self) -> Option<LogicalRect> {
+        self.aux_update()
+            .and_then(|aux| aux.canvas_bind_bounds.take())
+    }
+
+    #[must_use]
     pub(crate) fn content_offset(&self) -> LogicalPoint {
         self.aux()
             .map_or(LogicalPoint::ZERO, |aux| aux.content_offset)
@@ -746,9 +781,9 @@ impl Node {
     }
 
     #[must_use]
-    pub(crate) fn channel_interactions(&self) -> [InteractionSubscription; 3] {
+    pub(crate) fn channel_interactions(&self) -> [InteractionSubscription; 4] {
         self.aux()
-            .map_or([InteractionSubscription::EMPTY; 3], |aux| {
+            .map_or([InteractionSubscription::EMPTY; 4], |aux| {
                 aux.channel_interactions
             })
     }
@@ -1005,6 +1040,18 @@ impl NodeTree {
     }
     pub(crate) fn set_animated_scale(&mut self, node: NodeId, scale: Vec2) -> bool {
         paint_traits::set_scale(self, node, scale)
+    }
+    #[must_use]
+    pub(crate) fn animated_rotation_at(&self, index: usize) -> f32 {
+        paint_traits::rotation_at(self, index)
+    }
+    pub(crate) fn set_animated_rotation(&mut self, node: NodeId, rotation: f32) -> bool {
+        paint_traits::set_rotation(self, node, rotation)
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn animated_rotation(&self, node: NodeId) -> f32 {
+        self.animated_rotation_at(node.index() as usize)
     }
     #[must_use]
     pub(crate) fn layer_scale(&self, node: NodeId) -> Option<LayerScale> {
@@ -2501,6 +2548,37 @@ impl NodeTree {
     ) -> bool {
         content::put_bind_style(self, node, bind_style)
     }
+    pub(crate) fn take_bind_canvas(
+        &mut self,
+        node: NodeId,
+    ) -> Option<Box<dyn Fn(&mut ReadCtx<'_>) -> Canvas>> {
+        content::take_bind_canvas(self, node)
+    }
+    pub(crate) fn put_bind_canvas(
+        &mut self,
+        node: NodeId,
+        bind_canvas: Box<dyn Fn(&mut ReadCtx<'_>) -> Canvas>,
+    ) -> bool {
+        content::put_bind_canvas(self, node, bind_canvas)
+    }
+    pub(crate) fn set_canvas_bind_bounds(&mut self, node: NodeId, bounds: LogicalRect) -> bool {
+        match self.arena.get_mut(node) {
+            Some(target) => {
+                target.set_canvas_bind_bounds(bounds);
+                true
+            }
+            None => false,
+        }
+    }
+    pub(crate) fn mark_canvas_binds_on_bounds_change(&mut self) -> usize {
+        dirty::mark_canvas_binds_on_bounds_change(self)
+    }
+    pub fn clear_canvas_bind(&mut self, node: NodeId) -> bool {
+        content::clear_canvas_bind(self, node)
+    }
+    pub(crate) fn clear_canvas_bind_bounds(&mut self, node: NodeId) -> bool {
+        content::clear_canvas_bind_bounds(self, node)
+    }
     pub(crate) fn channel_deps(&self, node: NodeId, channel: BindChannel) -> Option<&[SignalId]> {
         self.arena
             .get(node)
@@ -2545,9 +2623,9 @@ impl NodeTree {
         union
     }
     #[must_use]
-    pub(crate) fn channel_interactions(&self, node: NodeId) -> [InteractionSubscription; 3] {
+    pub(crate) fn channel_interactions(&self, node: NodeId) -> [InteractionSubscription; 4] {
         self.arena.get(node).map_or(
-            [InteractionSubscription::EMPTY; 3],
+            [InteractionSubscription::EMPTY; 4],
             Node::channel_interactions,
         )
     }

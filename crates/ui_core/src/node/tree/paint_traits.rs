@@ -9,6 +9,7 @@ use crate::{
 struct PaintExtra {
     animated_scale: Vec2,
     animated_translate: LogicalPoint,
+    animated_rotation: f32,
     animated_fill: Option<Color>,
     layer_scale: Option<LayerScale>,
     popup: Option<PopupTransform>,
@@ -19,6 +20,7 @@ impl Default for PaintExtra {
         Self {
             animated_scale: Vec2::ONE,
             animated_translate: LogicalPoint::ZERO,
+            animated_rotation: 0.0,
             animated_fill: None,
             layer_scale: None,
             popup: None,
@@ -47,8 +49,9 @@ impl PaintTraits {
     pub(crate) const ANIM_SCALE: u16 = 1 << 1;
     pub(crate) const ANIM_TRANSLATE: u16 = 1 << 2;
     pub(crate) const ANIM_FILL: u16 = 1 << 3;
-    pub(crate) const LAYER_SCALE: u16 = 1 << 4;
-    pub(crate) const POPUP: u16 = 1 << 5;
+    pub(crate) const ANIM_ROTATION: u16 = 1 << 4;
+    pub(crate) const LAYER_SCALE: u16 = 1 << 5;
+    pub(crate) const POPUP: u16 = 1 << 6;
     pub(crate) const VISUAL: u16 = Self::ANIM_SCALE | Self::ANIM_TRANSLATE | Self::LAYER_SCALE;
 
     #[must_use]
@@ -85,6 +88,16 @@ impl PaintTraits {
         self.extra
             .as_deref()
             .map_or(LogicalPoint::ZERO, |extra| extra.animated_translate)
+    }
+
+    #[must_use]
+    pub(crate) fn animated_rotation(&self) -> f32 {
+        if self.flags & Self::ANIM_ROTATION == 0 {
+            return 0.0;
+        }
+        self.extra
+            .as_deref()
+            .map_or(0.0, |extra| extra.animated_rotation)
     }
 
     #[must_use]
@@ -135,6 +148,19 @@ impl PaintTraits {
         }
         self.flags |= Self::ANIM_TRANSLATE;
         self.extra_mut().animated_translate = translate;
+    }
+
+    fn set_animated_rotation(&mut self, rotation: f32) {
+        if rotation == 0.0 {
+            self.flags &= !Self::ANIM_ROTATION;
+            if let Some(extra) = self.extra.as_mut() {
+                extra.animated_rotation = 0.0;
+            }
+            self.prune();
+            return;
+        }
+        self.flags |= Self::ANIM_ROTATION;
+        self.extra_mut().animated_rotation = rotation;
     }
 
     fn set_animated_fill(&mut self, fill: Option<Color>) {
@@ -245,6 +271,11 @@ pub(crate) fn scale_at(tree: &NodeTree, index: usize) -> Vec2 {
     at(tree, index).animated_scale()
 }
 
+#[must_use]
+pub(crate) fn rotation_at(tree: &NodeTree, index: usize) -> f32 {
+    at(tree, index).animated_rotation()
+}
+
 pub(crate) fn set_opacity(tree: &mut NodeTree, node: NodeId, opacity: f32) {
     at_mut(tree, node.index() as usize).animated_opacity = opacity;
 }
@@ -268,6 +299,15 @@ pub(crate) fn set_scale(tree: &mut NodeTree, node: NodeId, scale: Vec2) -> bool 
         return false;
     }
     at_mut(tree, index).set_animated_scale(scale);
+    true
+}
+
+pub(crate) fn set_rotation(tree: &mut NodeTree, node: NodeId, rotation: f32) -> bool {
+    let index = node.index() as usize;
+    if rotation_at(tree, index) == rotation {
+        return false;
+    }
+    at_mut(tree, index).set_animated_rotation(rotation);
     true
 }
 

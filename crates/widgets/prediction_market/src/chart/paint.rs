@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use i18n::translate::Translate;
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
@@ -77,9 +79,11 @@ const ENDPOINT_MASK_VERTICAL: LogicalPx = PULSE_MAX_RADIUS;
 const TIME_LABEL_TOP_INSET: LogicalPx = LogicalPx::new(1.0);
 const TIME_LABEL_LINE_HEIGHT: LogicalPx = LogicalPx::new(16.0);
 
-const FIXED_SEGMENTS: usize = 8;
+const FIXED_SEGMENTS: usize = 7;
 
 pub(crate) const SEGMENT_COUNT: usize = FIXED_SEGMENTS + 3 * MAX_LINES;
+
+pub(crate) const PULSE_DURATION: Duration = Duration::from_millis(700);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChartSegment {
@@ -93,7 +97,6 @@ pub(crate) enum ChartSegment {
     HoverDots,
     LabelColumn,
     HoverTime,
-    Endpoints,
 }
 
 impl ChartSegment {
@@ -113,7 +116,6 @@ impl ChartSegment {
                 Self::HoverDots,
                 Self::LabelColumn,
                 Self::HoverTime,
-                Self::Endpoints,
             ])
     }
 
@@ -129,7 +131,6 @@ impl ChartSegment {
             Self::HoverDots => 4 + 3 * MAX_LINES,
             Self::LabelColumn => 5 + 3 * MAX_LINES,
             Self::HoverTime => 6 + 3 * MAX_LINES,
-            Self::Endpoints => 7 + 3 * MAX_LINES,
         }
     }
 }
@@ -169,7 +170,7 @@ impl ChartColors {
         }
     }
 
-    fn series(self, index: usize) -> Color {
+    pub(crate) fn series(self, index: usize) -> Color {
         self.palette[index % self.palette.len()]
     }
 }
@@ -188,13 +189,53 @@ pub(crate) fn segment_clip(
             hovered.map_or(layout.plot, |hovered| fade_masks(layout.plot, hovered.x).0)
         }
         ChartSegment::HoverDots => dot_mask(layout.plot),
-        ChartSegment::Endpoints => endpoint_mask(layout.plot),
         ChartSegment::GridBounds
         | ChartSegment::AxisLabels
         | ChartSegment::Crosshair
         | ChartSegment::LabelColumn
         | ChartSegment::HoverTime => layout.bounds,
     }
+}
+
+pub(crate) fn endpoint_clip(plot: LogicalRect) -> LogicalRect {
+    endpoint_mask(plot)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EndpointDot {
+    pub center: ScreenPoint,
+    pub color: Color,
+    pub dimmed: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct EndpointOverlay {
+    pub clip: LogicalRect,
+    pub dots: Vec<EndpointDot>,
+}
+
+pub(crate) fn endpoint_canvas(overlay: &EndpointOverlay, phase: f32) -> Canvas {
+    let bounds = LogicalRect::from_origin_size(LogicalPoint::ZERO, overlay.clip.size);
+    let mut canvas = Canvas::new(bounds);
+    let ring = pulse_ring(phase);
+    let scale = dot_scale(phase);
+    for dot in &overlay.dots {
+        if let Some((radius, alpha)) = ring {
+            paint_circle(
+                &mut canvas,
+                dot.center,
+                radius,
+                dot.color.with_opacity(alpha),
+            );
+        }
+        let color = if dot.dimmed {
+            dot.color.with_opacity(SERIES_FADE_ALPHA)
+        } else {
+            dot.color
+        };
+        paint_circle(&mut canvas, dot.center, ENDPOINT_RADIUS * scale, color);
+    }
+    canvas
 }
 
 pub(crate) fn paint(
@@ -205,7 +246,6 @@ pub(crate) fn paint(
     meshes: &[super::canvas::SeriesMeshes],
     colors: &ChartColors,
     hovered: Option<HoveredSample>,
-    pulse_phase: Option<f32>,
 ) -> Vec<(ChartSegment, Canvas)> {
     let layout = prepared.layout;
     let drawable = prepared.domain.is_some()
@@ -267,9 +307,6 @@ pub(crate) fn paint(
                     if let Some(hovered) = hovered {
                         paint_hover_time(&mut canvas, prepared, hovered, &mut context);
                     }
-                }
-                ChartSegment::Endpoints => {
-                    paint_endpoints(&mut canvas, prepared, hovered, pulse_phase, &mut context);
                 }
             }
         }
@@ -528,33 +565,6 @@ fn endpoint_mask(plot: LogicalRect) -> LogicalRect {
             plot.size.height + ENDPOINT_MASK_VERTICAL * 2.0,
         ),
     )
-}
-
-fn paint_endpoints(
-    canvas: &mut Canvas,
-    prepared: &PreparedChart,
-    hovered: Option<HoveredSample>,
-    pulse_phase: Option<f32>,
-    context: &mut PaintContext<'_>,
-) {
-    let pulse = pulse_phase.and_then(pulse_ring);
-    let scale = pulse_phase.map_or(1.0, dot_scale);
-    for series in prepared.series.iter() {
-        let Some(last) = series.last else {
-            continue;
-        };
-        let color = context.colors.series(series.color);
-        if let Some((radius, alpha)) = pulse {
-            paint_circle(canvas, last, radius, color.with_opacity(alpha));
-        }
-        let dimmed = hovered.is_some_and(|hovered| last.x > hovered.x);
-        let dot = if dimmed {
-            color.with_opacity(SERIES_FADE_ALPHA)
-        } else {
-            color
-        };
-        paint_circle(canvas, last, ENDPOINT_RADIUS * scale, dot);
-    }
 }
 
 fn pulse_ring(phase: f32) -> Option<(LogicalPx, f32)> {

@@ -255,6 +255,40 @@ fn transformed_device_rect(
     )
 }
 
+fn rotation_is_identity(rotation: [f32; 4]) -> bool {
+    rotation[0] == 1.0 && rotation[1] == 0.0
+}
+
+fn rect_corners(rect: crate::math::DeviceRect) -> [(f32, f32); 4] {
+    [
+        (rect.x0.value() as f32, rect.y0.value() as f32),
+        (rect.x1.value() as f32, rect.y0.value() as f32),
+        (rect.x0.value() as f32, rect.y1.value() as f32),
+        (rect.x1.value() as f32, rect.y1.value() as f32),
+    ]
+}
+
+fn swept_rotation_bounds(
+    rect: crate::math::DeviceRect,
+    rotation: [f32; 4],
+) -> crate::math::DeviceRect {
+    if rotation_is_identity(rotation) {
+        return rect;
+    }
+    let pivot = (rotation[2], rotation[3]);
+    let mut radius = 0.0f32;
+    for (x, y) in rect_corners(rect) {
+        radius = radius.max((x - pivot.0).hypot(y - pivot.1));
+    }
+    let radius = radius.ceil();
+    crate::math::DeviceRect::new(
+        crate::math::dp((pivot.0 - radius).floor() as i32),
+        crate::math::dp((pivot.1 - radius).floor() as i32),
+        crate::math::dp((pivot.0 + radius).ceil() as i32),
+        crate::math::dp((pivot.1 + radius).ceil() as i32),
+    )
+}
+
 fn layer_world_rect(words: &[f32]) -> crate::math::DeviceRect {
     let target = crate::math::DeviceRect::new(
         crate::math::dp(words[0].floor() as i32),
@@ -271,7 +305,10 @@ fn animated_bounds(
     patched: &crate::render::chain::Palettes,
     scale_factor: f32,
 ) -> Option<crate::math::DeviceRect> {
-    if evaluation.translates.is_empty() && evaluation.scales.is_empty() {
+    if evaluation.translates.is_empty()
+        && evaluation.scales.is_empty()
+        && evaluation.rotations.is_empty()
+    {
         return None;
     }
     let scale = scene.meta().scale;
@@ -297,7 +334,12 @@ fn animated_bounds(
             .iter()
             .find(|(index, _)| *index == slot)
             .map(|(_, value)| *value);
-        if translate.is_none() && animated_scale.is_none() {
+        let animated_rotation = evaluation
+            .rotations
+            .iter()
+            .find(|(index, _, _)| *index == slot)
+            .map(|(_, angle, pivot)| [angle.cos(), angle.sin(), pivot[0], pivot[1]]);
+        if translate.is_none() && animated_scale.is_none() && animated_rotation.is_none() {
             continue;
         }
         let local_logical = chunk
@@ -308,16 +350,22 @@ fn animated_bounds(
             ));
         let local = scale.to_covering_device_rect(local_logical);
         let base = palette.slot_transform(slot);
-        include(transformed_device_rect(
-            local,
-            [base[2], base[3]],
-            [base[0], base[1]],
-        ));
-        include(transformed_device_rect(
+        let base_world = transformed_device_rect(local, [base[2], base[3]], [base[0], base[1]]);
+        let base_rotation = palette.slot_rotation(slot);
+        include(if rotation_is_identity(base_rotation) {
+            base_world
+        } else {
+            swept_rotation_bounds(base_world, base_rotation)
+        });
+        let animated_world = transformed_device_rect(
             local,
             animated_scale.unwrap_or([base[2], base[3]]),
             translate.unwrap_or([base[0], base[1]]),
-        ));
+        );
+        include(match animated_rotation {
+            Some(rotation) => swept_rotation_bounds(animated_world, rotation),
+            None => animated_world,
+        });
     }
     for layer in scene.layers() {
         if layer.transform.is_none() {
@@ -419,7 +467,9 @@ pub(crate) fn expand_at(
     payload.set_palette(Some(std::sync::Arc::clone(&palette)));
     payload.set_layers(Some(layers));
     payload.set_bounds_reliable(
-        sample.evaluation.translates.is_empty() && sample.evaluation.scales.is_empty(),
+        sample.evaluation.translates.is_empty()
+            && sample.evaluation.scales.is_empty()
+            && sample.evaluation.rotations.is_empty(),
     );
     let extras = plan_extras(scene, &sample, &palette, scale);
     let plan = apply_extras(scene_base_plan(scene), &extras);
@@ -1481,6 +1531,40 @@ mod expand_animation {
         assert!(
             rects.iter().any(|rect| rect_covers(*rect, expected)),
             "scale 动画 bbox 必须覆盖手工世界矩形 {expected:?}（原点偏移 + 1.5x），实际 {rects:?}"
+        );
+    }
+
+    #[test]
+    fn animated_rotation_bounds_cover_the_swept_circle() {
+        let (_app, scene, start, duration) =
+            animated_scene_with_target(AnimationTarget::Rotate(std::f32::consts::FRAC_PI_2));
+        let t = start + duration / 2;
+        let expanded = expand_at(&scene, t, t).expect("expand_at");
+        let Plan::Partial(rects) = expanded.plan else {
+            panic!("rotation 动画帧必须是 Partial plan");
+        };
+        let rects = rects.as_slice().to_vec();
+        let expected = DeviceRect::new(dp(15), dp(5), dp(105), dp(95));
+        assert!(
+            rects.iter().any(|rect| rect_covers(*rect, expected)),
+            "旋转动画 damage 必须覆盖节点包围盒绕自身中心的完整扫掠区域 {expected:?}，实际 {rects:?}"
+        );
+        let (slot, _) = translate_slot_of(&scene);
+        let rotation = expanded
+            .payload
+            .palette()
+            .expect("palette")
+            .slot_rotation(slot);
+        let quarter = std::f32::consts::FRAC_PI_4;
+        assert!(
+            (rotation[0] - quarter.cos()).abs() < 1e-4
+                && (rotation[1] - quarter.sin()).abs() < 1e-4,
+            "动画中途调色板旋转入口必须携带按 present_deadline 采样的 cos/sin：{rotation:?}"
+        );
+        assert_eq!(
+            [rotation[2], rotation[3]],
+            [60.0, 50.0],
+            "旋转枢轴是节点盒中心的设备坐标"
         );
     }
 

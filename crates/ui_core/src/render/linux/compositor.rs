@@ -95,7 +95,7 @@ const PALETTE_BYTES: usize = 16;
 
 const ALPHA_BYTES: usize = 16;
 
-const PALETTE_IDENTITY: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+const PALETTE_IDENTITY: [[f32; 4]; 2] = [[0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]];
 
 const ALPHA_IDENTITY: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 
@@ -2035,7 +2035,7 @@ impl UploadArena {
             .len()
             .min(crate::render::frame::MAX_CLIP_ENTRIES) as u32;
         let palette = payload.palette();
-        let palette_count = palette.map_or(0, |palette| palette.device_transforms().len() as u32);
+        let palette_count = palette.map_or(2, |palette| palette.device_transforms().len() as u32);
         let alpha_count = palette.map_or(1, |palette| palette.alpha_table_len());
         let alpha_token = match palette {
             Some(palette) => alpha_token(palette.epoch()),
@@ -2176,7 +2176,7 @@ impl UploadArena {
                 std::ptr::copy_nonoverlapping(
                     PALETTE_IDENTITY.as_ptr().cast::<u8>(),
                     base.add(regions.palette as usize),
-                    PALETTE_BYTES,
+                    PALETTE_IDENTITY.len() * PALETTE_BYTES,
                 );
             }
             if alpha_write {

@@ -6869,6 +6869,7 @@ dependencies = [
  "criterion",
  "image",
  "pulldown-cmark",
+ "serde_json",
  "smol_str",
  "taffy",
  "tokio",

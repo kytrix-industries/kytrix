@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -28,8 +31,26 @@ struct FrameClockState {
     sequence: u64,
 }
 
+#[derive(Debug, Default)]
+struct FrameClockCounters {
+    produced: AtomicU64,
+    superseded: AtomicU64,
+    taken: AtomicU64,
+}
+
+#[cfg(any(test, feature = "perf-probe"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FrameClockCounterSnapshot {
+    pub produced: u64,
+    pub superseded: u64,
+    pub taken: u64,
+}
+
 #[derive(Clone, Debug, Default)]
-pub(crate) struct FrameClock(Arc<Mutex<FrameClockState>>);
+pub(crate) struct FrameClock {
+    state: Arc<Mutex<FrameClockState>>,
+    counters: Arc<FrameClockCounters>,
+}
 
 impl FrameClock {
     pub(crate) fn request_frame(&self) -> bool {
@@ -70,12 +91,16 @@ impl FrameClock {
         if state.paused || (!state.requested && !state.animating) {
             return false;
         }
+        if state.pending.is_some() {
+            self.counters.superseded.fetch_add(1, Ordering::Relaxed);
+        }
         state.requested = false;
         state.sequence = state.sequence.saturating_add(1);
         state.pending = Some(BeginFrame {
             present_deadline: vsync_at + period,
             sequence: state.sequence,
         });
+        self.counters.produced.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -84,7 +109,20 @@ impl FrameClock {
     }
 
     pub(crate) fn take_begin_frame(&self) -> Option<BeginFrame> {
-        self.lock().pending.take()
+        let pending = self.lock().pending.take();
+        if pending.is_some() {
+            self.counters.taken.fetch_add(1, Ordering::Relaxed);
+        }
+        pending
+    }
+
+    #[cfg(any(test, feature = "perf-probe"))]
+    pub(crate) fn counters(&self) -> FrameClockCounterSnapshot {
+        FrameClockCounterSnapshot {
+            produced: self.counters.produced.load(Ordering::Relaxed),
+            superseded: self.counters.superseded.load(Ordering::Relaxed),
+            taken: self.counters.taken.load(Ordering::Relaxed),
+        }
     }
 
     pub(crate) fn pause(&self) -> bool {
@@ -104,7 +142,7 @@ impl FrameClock {
     }
 
     fn lock(&self) -> MutexGuard<'_, FrameClockState> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -112,7 +150,7 @@ impl FrameClock {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::FrameClock;
+    use super::{FrameClock, FrameClockCounterSnapshot};
     use crate::{
         interaction::{AnimationSpec, Easing},
         render::motion::{MotionBinding, MotionTable, MotionTrack, MotionValue},
@@ -457,5 +495,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_token_counters_separate_produced_superseded_and_taken_frames() {
+        let clock = FrameClock::default();
+        let t0 = Instant::now();
+        let before = clock.counters();
+        clock.set_animating(true);
+        clock.note_vsync(t0, PERIOD);
+        clock.note_vsync(t0 + PERIOD, PERIOD);
+        let superseded_once = clock.counters();
+        assert_eq!(superseded_once.produced - before.produced, 2);
+        assert_eq!(superseded_once.superseded - before.superseded, 1);
+        assert_eq!(superseded_once.taken - before.taken, 0);
+        assert!(clock.take_begin_frame().is_some());
+        let taken_once = clock.counters();
+        assert_eq!(taken_once.taken - before.taken, 1);
+        assert_eq!(
+            taken_once.produced - before.produced,
+            2,
+            "取走 token 不得改变产出计数"
+        );
+        assert_eq!(
+            FrameClockCounterSnapshot::default().produced,
+            0,
+            "默认计数必须从零开始"
+        );
     }
 }

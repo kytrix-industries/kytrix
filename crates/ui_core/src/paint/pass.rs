@@ -327,9 +327,11 @@ fn offset_between(total: LogicalPoint, slot_offset: LogicalPoint) -> LogicalPoin
 }
 
 fn chunk_is_quad_image(primitives: &[Primitive]) -> bool {
-    primitives
-        .iter()
-        .all(|primitive| matches!(primitive, Primitive::Quad(_) | Primitive::Image(_)))
+    primitives.iter().all(|primitive| match primitive {
+        Primitive::Quad(_) | Primitive::Image(_) => true,
+        Primitive::Canvas(draw) => chunk_is_quad_image(draw.primitives()),
+        _ => false,
+    })
 }
 
 fn shift_primitive(primitive: &mut Primitive, delta: LogicalPoint) {
@@ -2355,7 +2357,7 @@ fn rebuild_chunk(
     let bake = offset_between(total, slot_offset);
     let external_candidate = matches!(
         context.tree.get(node).map(|target| target.kind()),
-        Ok(NodeKind::Box | NodeKind::Image(_))
+        Ok(NodeKind::Box | NodeKind::Image(_) | NodeKind::Canvas(_))
     ) && chain == ChainId::NONE
         && popup_scale.is_none();
 
@@ -3678,9 +3680,11 @@ impl PrimitiveEmitter {
                     }),
                 );
                 context.unresolved_canvas_text += skipped;
-                context
-                    .damage
-                    .push_logical(extent, physical_px(1.0), self.clip);
+                context.damage.push_logical(
+                    extent.translate(self.damage_shift),
+                    physical_px(1.0),
+                    self.clip,
+                );
             }
             Content::Text(laid) => {
                 if laid {
@@ -5133,6 +5137,27 @@ mod tests {
         rects[0]
     }
 
+    fn palette_translate(harness: &Harness, node: NodeId) -> [f32; 2] {
+        let chunk = harness.tree.chunk_of(node).expect("chunk");
+        let translate = harness.tree.chunks.chunk_translate(chunk);
+        assert_ne!(
+            translate,
+            crate::paint::scene::CHUNK_TRANSLATE_NONE,
+            "外提布局平移的 chunk 必须带调色板平移槽位"
+        );
+        harness
+            .tree
+            .chains()
+            .palettes()
+            .slot_translate(translate.saturating_add(1))
+    }
+
+    fn world_instance_rect(harness: &Harness, node: NodeId) -> [f32; 4] {
+        let rect = only_instance_rect(harness);
+        let [x, y] = palette_translate(harness, node);
+        [rect[0] + x, rect[1] + y, rect[2], rect[3]]
+    }
+
     fn quad_bounds(primitives: &[Primitive]) -> LogicalRect {
         primitives
             .iter()
@@ -5162,8 +5187,13 @@ mod tests {
         let draw = canvas_draw(&h, node);
         assert_eq!(
             draw.offset,
-            LogicalPoint::new(px(40.0), px(24.0)),
-            "Canvas 内容的偏移 = 节点内容原点（屏幕坐标）"
+            LogicalPoint::ZERO,
+            "外提平移的 Canvas chunk 内容保持节点局部坐标（节点偏移由调色板槽位施加）"
+        );
+        assert_eq!(
+            palette_translate(&h, node),
+            [40.0, 24.0],
+            "节点屏幕偏移必须由调色板平移槽位携带"
         );
         assert_eq!(draw.bounds(), local, "Canvas 自身 bounds 保持节点局部坐标");
         assert_eq!(
@@ -5172,9 +5202,9 @@ mod tests {
             "内部图元不得被引擎改写"
         );
         assert_eq!(
-            only_instance_rect(&h),
+            world_instance_rect(&h, node),
             [40.0, 24.0, 10.0, 10.0],
-            "编码结果 = 节点局部坐标 + 节点屏幕偏移"
+            "编码结果 = 节点局部坐标 + 节点屏幕偏移（调色板槽位）"
         );
 
         let stable = h.paint();
@@ -5196,7 +5226,7 @@ mod tests {
             LogicalRect::new(px(20.0), px(10.0), px(60.0), px(40.0)),
         );
         let _ = h.paint();
-        assert_eq!(only_instance_rect(&h), [20.0, 10.0, 60.0, 40.0]);
+        assert_eq!(world_instance_rect(&h, node), [20.0, 10.0, 60.0, 40.0]);
 
         set_layout(
             &mut h.tree,
@@ -5207,10 +5237,11 @@ mod tests {
         let report = h.paint();
         assert!(report.rebuilt >= 1, "移动必须重建 Canvas 的 chunk");
         assert_eq!(
-            canvas_draw(&h, node).offset,
-            LogicalPoint::new(px(200.0), px(150.0))
+            palette_translate(&h, node),
+            [200.0, 150.0],
+            "移动后的节点偏移由调色板平移槽位携带"
         );
-        assert_eq!(only_instance_rect(&h), [200.0, 150.0, 60.0, 40.0]);
+        assert_eq!(world_instance_rect(&h, node), [200.0, 150.0, 60.0, 40.0]);
 
         let damage = h.damage.rects().to_vec();
         for corner in [
@@ -5241,7 +5272,7 @@ mod tests {
             LogicalRect::new(px(10.0), px(10.0), px(10.0), px(10.0)),
         );
         let _ = h.paint();
-        assert_eq!(only_instance_rect(&h), [10.0, 10.0, 10.0, 10.0]);
+        assert_eq!(world_instance_rect(&h, node), [10.0, 10.0, 10.0, 10.0]);
 
         set_layout(
             &mut h.tree,
@@ -5255,11 +5286,11 @@ mod tests {
             "布局位置变化必须让 Canvas 的复用失效（否则沿用旧坐标）"
         );
         assert_eq!(
-            canvas_draw(&h, node).offset,
-            LogicalPoint::new(px(90.0), px(70.0)),
-            "布局变化后的首帧必须用新位置"
+            palette_translate(&h, node),
+            [90.0, 70.0],
+            "布局变化后的首帧必须用新位置的调色板平移槽位"
         );
-        assert_eq!(only_instance_rect(&h), [90.0, 70.0, 10.0, 10.0]);
+        assert_eq!(world_instance_rect(&h, node), [90.0, 70.0, 10.0, 10.0]);
     }
 
     #[test]
@@ -5350,9 +5381,27 @@ mod tests {
 
         let _ = h.paint();
         assert_eq!(
-            only_instance_rect(&h),
+            world_instance_rect(&h, node),
             [106.0, 59.0, 4.0, 4.0],
-            "节点偏移 + 嵌套画布局部偏移必须叠加"
+            "节点偏移（调色板槽位）+ 嵌套画布局部偏移必须叠加"
+        );
+        assert_eq!(
+            canvas_draw(&h, node).offset,
+            LogicalPoint::ZERO,
+            "顶层画布偏移是节点局部原点（节点屏幕偏移走调色板槽位）"
+        );
+        let nested = canvas_draw(&h, node)
+            .primitives()
+            .iter()
+            .find_map(|primitive| match primitive {
+                Primitive::Canvas(draw) => Some(draw.offset),
+                _ => None,
+            })
+            .expect("嵌套画布图元");
+        assert_eq!(
+            nested,
+            LogicalPoint::new(px(5.0), px(7.0)),
+            "嵌套画布偏移是节点局部坐标"
         );
     }
 
@@ -5371,7 +5420,7 @@ mod tests {
             LogicalRect::new(px(50.0), px(40.0), px(20.0), px(20.0)),
         );
         let _ = h.paint();
-        assert_eq!(only_instance_rect(&h), [50.0, 40.0, 90.0, 60.0]);
+        assert_eq!(world_instance_rect(&h, node), [50.0, 40.0, 90.0, 60.0]);
 
         let small = LogicalRect::new(px(0.0), px(0.0), px(20.0), px(20.0));
         assert!(
@@ -5381,7 +5430,7 @@ mod tests {
         );
         h.mark_paint(node);
         let _ = h.paint();
-        assert_eq!(only_instance_rect(&h), [50.0, 40.0, 20.0, 20.0]);
+        assert_eq!(world_instance_rect(&h, node), [50.0, 40.0, 20.0, 20.0]);
 
         let damage = h.damage.rects().to_vec();
         assert!(
@@ -5727,11 +5776,11 @@ mod tests {
         );
 
         let _ = h.paint();
-        let rect = only_instance_rect(&h);
+        let rect = world_instance_rect(&h, node);
         assert_eq!(
             rect,
-            [13.0, 6.0, 13.0, 7.0],
-            "1.25 DPR 下物理边必须取整：{rect:?}"
+            [14.0, 6.0, 12.0, 7.0],
+            "1.25 DPR 下物理边必须取整（局部物理坐标 + 调色板设备平移）：{rect:?}"
         );
         assert!(rect.iter().all(|value| value.fract() == 0.0));
     }

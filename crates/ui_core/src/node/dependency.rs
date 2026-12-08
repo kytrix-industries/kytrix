@@ -1,8 +1,11 @@
+use std::time::Instant;
+
 use smallvec::SmallVec;
 
 use crate::{
     focus::visible::FocusStyle,
     interaction::style::{HoverStyle, InteractionStyle, PressStyle},
+    math::LogicalRect,
     node::{
         id::NodeId,
         signal::{Signal, SignalId, SignalRef, SignalSlot, Transient},
@@ -15,16 +18,18 @@ pub enum BindChannel {
     Style,
     Text,
     A11y,
+    Canvas,
 }
 
 impl BindChannel {
-    pub(crate) const ALL: [Self; 3] = [Self::Style, Self::Text, Self::A11y];
+    pub(crate) const ALL: [Self; 4] = [Self::Style, Self::Text, Self::A11y, Self::Canvas];
 
     pub(crate) const fn index(self) -> usize {
         match self {
             Self::Style => 0,
             Self::Text => 1,
             Self::A11y => 2,
+            Self::Canvas => 3,
         }
     }
 
@@ -33,6 +38,7 @@ impl BindChannel {
             Self::Style => crate::node::dirty::DirtyFlags::BIND_STYLE,
             Self::Text => crate::node::dirty::DirtyFlags::BIND_TEXT,
             Self::A11y => crate::node::dirty::DirtyFlags::BIND_A11Y,
+            Self::Canvas => crate::node::dirty::DirtyFlags::BIND_CANVAS,
         }
     }
 }
@@ -220,6 +226,8 @@ pub struct ReadCtx<'a> {
     values: &'a [SignalSlot],
     focus: FocusStyle,
     interaction: InteractionStyle<'a>,
+    frame_time: Instant,
+    layout_bounds: LogicalRect,
     tracker: &'a mut ReadTracker,
 }
 
@@ -228,14 +236,26 @@ impl<'a> ReadCtx<'a> {
         values: &'a [SignalSlot],
         focus: FocusStyle,
         interaction: InteractionStyle<'a>,
+        frame_time: Instant,
+        layout_bounds: LogicalRect,
         tracker: &'a mut ReadTracker,
     ) -> Self {
         Self {
             values,
             focus,
             interaction,
+            frame_time,
+            layout_bounds,
             tracker,
         }
+    }
+
+    pub fn frame_time(&self) -> Instant {
+        self.frame_time
+    }
+
+    pub fn layout_bounds(&self) -> LogicalRect {
+        self.layout_bounds
     }
 
     pub fn focus(&mut self) -> FocusStyle {
@@ -427,6 +447,8 @@ mod tests {
                 press: crate::interaction::style::PressStyle::default(),
                 hover_chain: &[],
             },
+            std::time::Instant::now(),
+            crate::math::LogicalRect::default(),
             &mut tracker,
         );
 

@@ -2447,6 +2447,120 @@ mod tests {
     }
 
     #[test]
+    fn a_rotated_childless_box_renders_about_its_center_on_the_gpu() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let _backdrop = backdrop(&mut app);
+        let bounds = LogicalRect::new(px(100.0), px(100.0), px(80.0), px(40.0));
+        let node = mount(&mut app, root, bounds, blue());
+        let _ = drain(&mut app);
+        let before = baseline(&app);
+        assert_eq!(
+            pixel_at(&before, (140, 105)),
+            BLUE,
+            "前置：旋转前盒内中心上方必须是蓝色"
+        );
+        assert_eq!(
+            pixel_at(&before, (140, 85)),
+            WHITE,
+            "前置：旋转前盒上方必须是背景"
+        );
+
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Rotate(std::f32::consts::FRAC_PI_2),
+                AnimationSpec::Tween {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("旋转动画");
+        let _ = drain(&mut app);
+        let after = baseline(&app);
+        assert_eq!(
+            pixel_at(&after, (140, 85)),
+            BLUE,
+            "90° 旋转后的盒必须覆盖原盒上方的扫掠区域（绕节点中心）"
+        );
+        assert_eq!(
+            pixel_at(&after, (140, 155)),
+            BLUE,
+            "90° 旋转后的盒必须覆盖原盒下方的扫掠区域"
+        );
+        assert_eq!(
+            pixel_at(&after, (105, 120)),
+            WHITE,
+            "90° 旋转后原盒左端必须让出（绕中心而不是绕原点）"
+        );
+        assert_eq!(
+            pixel_at(&after, (175, 120)),
+            WHITE,
+            "90° 旋转后原盒右端必须让出"
+        );
+        assert_eq!(pixel_at(&after, (140, 120)), BLUE, "旋转中心必须仍被盒覆盖");
+    }
+
+    #[test]
+    fn a_rotated_canvas_renders_about_its_center_on_the_gpu() {
+        let _guard = gpu_guard();
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("窗口").tree().root();
+        let _backdrop = backdrop(&mut app);
+        let bounds = LogicalRect::new(px(100.0), px(100.0), px(80.0), px(40.0));
+        let mut canvas = Canvas::new(LogicalRect::new(px(0.0), px(0.0), px(80.0), px(40.0)));
+        canvas.push_quad(crate::paint::primitive::Quad {
+            bounds: LogicalRect::new(px(0.0), px(0.0), px(80.0), px(40.0)),
+            corner_radius: [px(0.0); 4],
+            paint: crate::paint::primitive::QuadPaint::Solid {
+                fill: Color::srgb(0.0, 0.0, 1.0, 1.0),
+                border: None,
+            },
+        });
+        let node = {
+            let tree = app.app_mut().window_mut(window).expect("窗口").tree_mut();
+            NodeBuilder::canvas(canvas)
+                .layout_override(bounds)
+                .build(tree, root)
+                .expect("Canvas 节点")
+        };
+        let _ = drain(&mut app);
+        assert_eq!(
+            pixel_at(&baseline(&app), (140, 105)),
+            BLUE,
+            "前置：旋转前画布内容在节点盒内"
+        );
+
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Rotate(std::f32::consts::FRAC_PI_2),
+                AnimationSpec::Tween {
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+            )
+            .expect("旋转动画");
+        let _ = drain(&mut app);
+        let after = baseline(&app);
+        assert_eq!(
+            pixel_at(&after, (140, 85)),
+            BLUE,
+            "画布 chunk 外提平移后必须能作为整体绕节点中心旋转"
+        );
+        assert_eq!(
+            pixel_at(&after, (105, 120)),
+            WHITE,
+            "旋转后画布原左端必须让出"
+        );
+    }
+
+    #[test]
     fn a_container_translate_animation_composites_the_whole_group() {
         let _guard = gpu_guard();
         let mut composite = TestApp::new();

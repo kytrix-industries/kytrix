@@ -6,7 +6,7 @@ use crate::interaction::{MotionCurve, animation as anim};
 
 pub(crate) const MOTION_EPOCH_BASE: u32 = 1 << 31;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum MotionBinding {
     Alpha {
         effect: u32,
@@ -26,6 +26,9 @@ pub(crate) enum MotionBinding {
     Scale {
         slot: u32,
     },
+    Rotate {
+        slot: u32,
+    },
     LayerTranslate {
         slot: u32,
     },
@@ -42,6 +45,7 @@ impl MotionBinding {
             Self::LayerAlpha { .. }
             | Self::Translate { .. }
             | Self::Scale { .. }
+            | Self::Rotate { .. }
             | Self::LayerTranslate { .. }
             | Self::LayerScale { .. } => None,
         }
@@ -53,6 +57,7 @@ pub(crate) enum MotionValue {
     Scalar { from: f32, to: f32 },
     DevicePair { from: [f32; 2], to: [f32; 2] },
     ScalePair { from: [f32; 2], to: [f32; 2] },
+    Rotation { from: f32, to: f32, pivot: [f32; 2] },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,6 +65,7 @@ pub(crate) enum MotionSample {
     Scalar(f32),
     DevicePair([f32; 2]),
     ScalePair([f32; 2]),
+    Rotation { angle: f32, pivot: [f32; 2] },
 }
 
 pub(crate) fn scale_sample(from: f32, to: f32, progress: f32) -> f32 {
@@ -78,11 +84,15 @@ impl MotionValue {
                 scale_sample(from[0], to[0], progress),
                 scale_sample(from[1], to[1], progress),
             ]),
+            Self::Rotation { from, to, pivot } => MotionSample::Rotation {
+                angle: anim::curve_lerp(from, to, progress),
+                pivot,
+            },
         }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MotionTrack {
     pub binding: MotionBinding,
     pub value: MotionValue,
@@ -100,11 +110,11 @@ impl MotionTrack {
     }
 
     pub(crate) fn finished_at(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.start) >= self.curve.duration()
+        !self.curve.is_loop() && now.saturating_duration_since(self.start) >= self.curve.duration()
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct MotionTable {
     tracks: Arc<[MotionTrack]>,
 }
@@ -128,7 +138,9 @@ impl MotionTable {
             }
             match track.sample_at(now) {
                 MotionSample::Scalar(value) => Some(value),
-                MotionSample::DevicePair(_) | MotionSample::ScalePair(_) => None,
+                MotionSample::DevicePair(_)
+                | MotionSample::ScalePair(_)
+                | MotionSample::Rotation { .. } => None,
             }
         })
     }
@@ -181,18 +193,30 @@ impl MotionTable {
                 | (MotionBinding::LayerScale { slot }, MotionSample::ScalePair(value)) => {
                     evaluation.scales.push((*slot, value));
                 }
+                (MotionBinding::Rotate { slot }, MotionSample::Rotation { angle, pivot }) => {
+                    evaluation.rotations.push((*slot, angle, pivot));
+                }
                 (MotionBinding::Alpha { .. }, MotionSample::DevicePair(_))
                 | (MotionBinding::Alpha { .. }, MotionSample::ScalePair(_))
+                | (MotionBinding::Alpha { .. }, MotionSample::Rotation { .. })
                 | (MotionBinding::LayerAlpha { .. }, MotionSample::DevicePair(_))
                 | (MotionBinding::LayerAlpha { .. }, MotionSample::ScalePair(_))
+                | (MotionBinding::LayerAlpha { .. }, MotionSample::Rotation { .. })
                 | (MotionBinding::Translate { .. }, MotionSample::Scalar(_))
                 | (MotionBinding::Translate { .. }, MotionSample::ScalePair(_))
+                | (MotionBinding::Translate { .. }, MotionSample::Rotation { .. })
                 | (MotionBinding::Scale { .. }, MotionSample::Scalar(_))
                 | (MotionBinding::Scale { .. }, MotionSample::DevicePair(_))
+                | (MotionBinding::Scale { .. }, MotionSample::Rotation { .. })
+                | (MotionBinding::Rotate { .. }, MotionSample::Scalar(_))
+                | (MotionBinding::Rotate { .. }, MotionSample::DevicePair(_))
+                | (MotionBinding::Rotate { .. }, MotionSample::ScalePair(_))
                 | (MotionBinding::LayerTranslate { .. }, MotionSample::Scalar(_))
                 | (MotionBinding::LayerTranslate { .. }, MotionSample::ScalePair(_))
+                | (MotionBinding::LayerTranslate { .. }, MotionSample::Rotation { .. })
                 | (MotionBinding::LayerScale { .. }, MotionSample::Scalar(_))
-                | (MotionBinding::LayerScale { .. }, MotionSample::DevicePair(_)) => {}
+                | (MotionBinding::LayerScale { .. }, MotionSample::DevicePair(_))
+                | (MotionBinding::LayerScale { .. }, MotionSample::Rotation { .. }) => {}
             }
             evaluation.active |= active;
         }
@@ -205,6 +229,7 @@ pub(crate) struct MotionEvaluation {
     pub values: SmallVec<[(u32, f32); 4]>,
     pub translates: SmallVec<[(u32, [f32; 2]); 8]>,
     pub scales: SmallVec<[(u32, [f32; 2]); 8]>,
+    pub rotations: SmallVec<[(u32, f32, [f32; 2]); 8]>,
     pub alpha_factor: SmallVec<[(u32, f32); 8]>,
     pub local: SmallVec<[(u32, f32); 8]>,
     pub linear_up_factor: SmallVec<[(u32, f32); 8]>,
@@ -230,6 +255,14 @@ impl MotionEvaluation {
     }
 
     #[cfg(test)]
+    pub(crate) fn rotation_for(&self, slot: u32) -> Option<(f32, [f32; 2])> {
+        self.rotations
+            .iter()
+            .find(|(index, _, _)| *index == slot)
+            .map(|(_, angle, pivot)| (*angle, *pivot))
+    }
+
+    #[cfg(test)]
     pub(crate) fn value_for(&self, effect: u32) -> Option<f32> {
         self.values
             .iter()
@@ -238,7 +271,10 @@ impl MotionEvaluation {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.values.is_empty() && self.translates.is_empty() && self.scales.is_empty()
+        self.values.is_empty()
+            && self.translates.is_empty()
+            && self.scales.is_empty()
+            && self.rotations.is_empty()
     }
 }
 
@@ -295,6 +331,24 @@ mod tests {
         }
     }
 
+    fn rotation_track(
+        slot: u32,
+        from: f32,
+        to: f32,
+        pivot: [f32; 2],
+        start: Instant,
+    ) -> MotionTrack {
+        MotionTrack {
+            binding: MotionBinding::Rotate { slot },
+            value: MotionValue::Rotation { from, to, pivot },
+            start,
+            curve: crate::interaction::MotionCurve::Tween {
+                duration: Duration::from_millis(100),
+                easing: Easing::Linear,
+            },
+        }
+    }
+
     #[test]
     fn the_curve_hits_its_endpoints_and_the_linear_midpoint() {
         let start = Instant::now();
@@ -321,6 +375,48 @@ mod tests {
         );
         assert!(!track.finished_at(start));
         assert!(track.finished_at(start + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn a_rotation_track_samples_the_angle_exactly_and_keeps_its_pivot() {
+        let start = Instant::now();
+        let pivot = [120.0, 64.0];
+        let table = MotionTable::new(vec![rotation_track(6, 0.0, 2.0, pivot, start)]);
+        let quarter = table.evaluate(start + Duration::from_millis(25));
+        let (angle, sampled_pivot) = quarter.rotation_for(6).expect("rotation 槽位");
+        assert_eq!(angle, 0.5, "旋转轨道按曲线直接求值，不做整像素取整");
+        assert_eq!(sampled_pivot, pivot, "枢轴必须随采样原样带出");
+        assert_eq!(quarter.translates.len(), 0, "旋转轨道不得改动平移槽位");
+        assert_eq!(quarter.scales.len(), 0, "旋转轨道不得改动缩放槽位");
+        assert_eq!(quarter.values.len(), 0, "旋转轨道不得写 α 报告值");
+        assert_eq!(
+            table
+                .evaluate(start + Duration::from_millis(100))
+                .rotation_for(6),
+            Some((2.0, pivot)),
+            "结束后必须精确钉在终值"
+        );
+        assert_eq!(
+            table
+                .evaluate(start - Duration::from_millis(5))
+                .rotation_for(6),
+            Some((0.0, pivot)),
+            "开始前必须精确钉在初值"
+        );
+        assert!(!quarter.is_empty(), "只有旋转的求值也属于非空 motion");
+        assert!(!table.evaluate(start + Duration::from_millis(100)).active);
+    }
+
+    #[test]
+    fn a_rounding_sensitive_angle_stays_unrounded() {
+        let start = Instant::now();
+        let table = MotionTable::new(vec![rotation_track(2, 0.0, 1.0, [0.0, 0.0], start)]);
+        let seventh = table.evaluate(start + Duration::from_millis(100) / 7);
+        let (angle, _) = seventh.rotation_for(2).expect("rotation 槽位");
+        assert!(
+            (angle - 1.0 / 7.0).abs() < 1.0e-6,
+            "角度不得被取整或量化：{angle}"
+        );
     }
 
     #[test]

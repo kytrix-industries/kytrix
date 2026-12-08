@@ -50,7 +50,7 @@ struct QuadVsOut {
     float4 position : SV_Position;
     float2 local_px : TEXCOORD0;
     float2 uv : TEXCOORD1;
-    nointerpolation float2 center : TEXCOORD2;
+    float2 world_px : TEXCOORD2;
     nointerpolation float2 half_size : TEXCOORD3;
     nointerpolation float4 radii : TEXCOORD4;
     nointerpolation float4 params0 : TEXCOORD5;
@@ -151,14 +151,14 @@ QuadVsOut vs_main(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID
     float2 world_px = lerp(lo, hi, corner);
     float2 center = origin + size * 0.5;
     float2 uv_t = (world_px - full_lo) / max(full_hi - full_lo, float2(1e-6, 1e-6));
+    float2 transformed_px =
+        apply_transform(world_px, primitive_transform(p, transform_palette));
 
     QuadVsOut o;
-    o.position = float4(to_ndc(apply_transform(world_px, primitive_transform(p, transform_palette)) +
-                                   root.frame.params.yz,
-                               root.frame), 0.0, 1.0);
+    o.position = float4(to_ndc(transformed_px + root.frame.params.yz, root.frame), 0.0, 1.0);
     o.local_px = world_px - center;
     o.uv = lerp(p.uv.xy, p.uv.zw, uv_t);
-    o.center = center;
+    o.world_px = transformed_px;
     o.half_size = size * 0.5;
     o.radii = p.corner_radius;
     o.params0 = p.params0;
@@ -203,7 +203,7 @@ float4 ps_main(QuadVsOut input) : SV_Target {
         }
     }
 
-    float2 world_px = input.local_px + input.center;
+    float2 world_px = input.world_px;
     float mask = input.clip_depth > 1u
                      ? clip_mask_frag(world_px, input.clip_index, input.clip_depth,
                                       input.position.xy, clips)

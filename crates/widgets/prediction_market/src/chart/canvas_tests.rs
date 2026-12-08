@@ -119,7 +119,7 @@ impl ChartHarness {
             snapshot,
             ..
         } = self;
-        app.with_cx(|cx| chart.sync(cx, snapshot, None, None))
+        app.with_cx(|cx| chart.sync(cx, snapshot, None))
             .expect("the chart syncs")
     }
 
@@ -130,7 +130,7 @@ impl ChartHarness {
             snapshot,
             ..
         } = self;
-        app.with_cx(|cx| chart.sync(cx, snapshot, Some(pointer), None))
+        app.with_cx(|cx| chart.sync(cx, snapshot, Some(pointer)))
             .expect("the chart syncs")
     }
 
@@ -425,7 +425,7 @@ fn a_chart_should_not_draw_before_it_is_laid_out() {
         .expect("the chart builds");
 
     assert!(
-        !app.with_cx(|cx| chart.sync(cx, &snapshot(), None, None))
+        !app.with_cx(|cx| chart.sync(cx, &snapshot(), None))
             .expect("the chart syncs"),
         "a chart that was not laid out draws nothing"
     );
@@ -570,11 +570,7 @@ fn a_pointer_should_resolve_to_a_sample_without_preparing_again() {
 
     let changed = harness
         .app
-        .with_cx(|cx| {
-            harness
-                .chart
-                .sync(cx, &harness.snapshot, Some(pointer), None)
-        })
+        .with_cx(|cx| harness.chart.sync(cx, &harness.snapshot, Some(pointer)))
         .expect("the chart syncs");
 
     assert!(changed, "the hovered sample is another drawing");
@@ -594,9 +590,7 @@ fn a_pointer_should_resolve_to_a_sample_without_preparing_again() {
     assert!(
         !harness
             .app
-            .with_cx(|cx| harness
-                .chart
-                .sync(cx, &harness.snapshot, Some(pointer), None))
+            .with_cx(|cx| harness.chart.sync(cx, &harness.snapshot, Some(pointer)))
             .expect("the chart syncs"),
         "a pointer that did not move is a steady frame"
     );
@@ -867,9 +861,7 @@ fn a_pointer_in_a_scrolled_ancestor_should_still_resolve_to_the_same_sample() {
     assert!(
         harness
             .app
-            .with_cx(|cx| harness
-                .chart
-                .sync(cx, &harness.snapshot, Some(window), None))
+            .with_cx(|cx| harness.chart.sync(cx, &harness.snapshot, Some(window)))
             .expect("the chart syncs"),
         "hovering after the scroll is a new drawing"
     );

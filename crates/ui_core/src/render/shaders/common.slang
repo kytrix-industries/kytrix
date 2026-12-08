@@ -96,12 +96,25 @@ struct LayerPush {
 
 float2 mix2(float2 a, float2 b, float t) { return a + (b - a) * t; }
 
-float2 apply_transform(float2 local_px, float4 transform) {
-    return local_px * transform.zw + transform.xy;
+struct TransformEntry {
+    float4 affine;
+    float4 rotation;
+};
+
+float2 apply_transform(float2 local_px, TransformEntry entry) {
+    float2 world = local_px * entry.affine.zw + entry.affine.xy;
+    float2 offset = world - entry.rotation.zw;
+    return float2(offset.x * entry.rotation.x - offset.y * entry.rotation.y,
+                  offset.x * entry.rotation.y + offset.y * entry.rotation.x) +
+           entry.rotation.zw;
 }
 
-float4 primitive_transform(GpuPrimitive p, StructuredBuffer<float4> transform_palette) {
-    return transform_palette[uint(p.params1.y)];
+TransformEntry primitive_transform(GpuPrimitive p, StructuredBuffer<float4> transform_palette) {
+    uint slot = uint(p.params1.y) * 2u;
+    TransformEntry entry;
+    entry.affine = transform_palette[slot];
+    entry.rotation = transform_palette[slot + 1u];
+    return entry;
 }
 
 float palette_alpha(RootUniform root, StructuredBuffer<float4> effect_alpha) {

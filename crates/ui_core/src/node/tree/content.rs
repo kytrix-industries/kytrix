@@ -1150,6 +1150,45 @@ pub(crate) fn put_bind_text(
     }
 }
 
+pub(crate) fn take_bind_canvas(
+    tree: &mut NodeTree,
+    node: NodeId,
+) -> Option<Box<dyn Fn(&mut ReadCtx<'_>) -> crate::paint::canvas::Canvas>> {
+    tree.arena.get_mut(node)?.take_canvas_bind()
+}
+
+pub(crate) fn put_bind_canvas(
+    tree: &mut NodeTree,
+    node: NodeId,
+    bind_canvas: Box<dyn Fn(&mut ReadCtx<'_>) -> crate::paint::canvas::Canvas>,
+) -> bool {
+    match tree.arena.get_mut(node) {
+        Some(target) => {
+            target.set_canvas_bind(bind_canvas);
+            true
+        }
+        None => false,
+    }
+}
+
+pub(crate) fn clear_canvas_bind(tree: &mut NodeTree, node: NodeId) -> bool {
+    let Some(target) = tree.arena.get_mut(node) else {
+        return false;
+    };
+    if target.take_canvas_bind().is_none() {
+        return false;
+    }
+    let _ = target.take_canvas_bind_bounds();
+    tree.mark_bind_channel(node, crate::node::dependency::BindChannel::Canvas)
+}
+
+pub(crate) fn clear_canvas_bind_bounds(tree: &mut NodeTree, node: NodeId) -> bool {
+    let Some(target) = tree.arena.get_mut(node) else {
+        return false;
+    };
+    target.take_canvas_bind_bounds().is_some()
+}
+
 pub(crate) fn take_geometry_damage_escalation(tree: &mut NodeTree) -> bool {
     std::mem::take(&mut tree.geometry_damage_escalation)
 }

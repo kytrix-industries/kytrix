@@ -30,7 +30,7 @@ fn slide_origin(side: Side) -> LogicalPoint {
 }
 
 pub(crate) fn start_open(app: &mut App, window: WindowId, id: PopupId) {
-    let now = app.now();
+    let now = app.frame_time();
     let reduce_motion = app.reduce_motion();
     let Some(target) = app.window_mut(window) else {
         return;
@@ -103,7 +103,11 @@ fn interpolate(from: f32, to: f32, t: f32) -> f32 {
     from + (to - from) * t
 }
 
-pub(crate) fn tick(app: &mut App, window: WindowId) -> PopupAnimationTick {
+pub(crate) fn tick(
+    app: &mut App,
+    window: WindowId,
+    frame_time: std::time::Instant,
+) -> PopupAnimationTick {
     let mut report = PopupAnimationTick::default();
     let Some(target) = app.window(window) else {
         return report;
@@ -111,7 +115,7 @@ pub(crate) fn tick(app: &mut App, window: WindowId) -> PopupAnimationTick {
     if !target.popups().animating() {
         return report;
     }
-    let now = app.now();
+    let now = frame_time;
     let reduce_motion = app.reduce_motion();
     let records: SmallVec<[PopupAnimationState; 8]> =
         target.popups().animations().iter().copied().collect();
@@ -227,4 +231,118 @@ pub(crate) fn tick(app: &mut App, window: WindowId) -> PopupAnimationTick {
         app.wake();
     }
     report
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use std::time::Duration;
+
+    use crate::{
+        math::{LogicalRect, px},
+        node::builder::NodeBuilder,
+        popup::{
+            Anchor, FocusPolicy, POPUP_OPEN_DURATION, PlacementSpec, PopupAnimation, PopupId,
+            PopupSpec, PopupState,
+        },
+        test_support::app::TestApp,
+    };
+
+    fn open_fade_popup(app: &mut TestApp) -> PopupId {
+        let window = app.window_id();
+        let mut spec = PopupSpec::new(
+            Anchor::WindowRect(LogicalRect::new(px(100.0), px(100.0), px(60.0), px(20.0))),
+            PlacementSpec::default(),
+        );
+        spec.animation = PopupAnimation::Fade;
+        spec.focus = FocusPolicy::None;
+        app.app_mut()
+            .open_popup(
+                window,
+                spec,
+                |app, window, node| {
+                    let tree = app.window_mut(window).expect("window").tree_mut();
+                    NodeBuilder::boxed()
+                        .style(
+                            crate::paint::style_builder::StyleBuilder::new()
+                                .size(px(120.0), px(80.0))
+                                .build(),
+                        )
+                        .build(tree, node)?;
+                    Ok(())
+                },
+                None,
+            )
+            .expect("popup")
+    }
+
+    fn begin_frame_at(app: &mut TestApp, present_deadline: std::time::Instant) -> bool {
+        let window = app.window_id();
+        let period = Duration::from_millis(8);
+        let clock = app
+            .app()
+            .window(window)
+            .expect("window")
+            .frame_clock()
+            .clone();
+        assert!(clock.request_frame());
+        assert!(clock.note_vsync(present_deadline - period, period));
+        app.app_mut()
+            .begin_frame_tick()
+            .expect("begin frame tick")
+            .built
+            > 0
+    }
+
+    #[test]
+    fn popup_open_animation_samples_and_completes_at_the_present_deadline() {
+        let mut app = TestApp::new();
+        let id = open_fade_popup(&mut app);
+        let window = app.window_id();
+        let start = app.app().frame_time();
+        let node = app
+            .app()
+            .popup_stack(window)
+            .expect("stack")
+            .entries
+            .last()
+            .expect("entry")
+            .node;
+
+        assert!(
+            begin_frame_at(&mut app, start + POPUP_OPEN_DURATION / 2),
+            "第一帧必须构建"
+        );
+        let transform = app
+            .app()
+            .window(window)
+            .expect("window")
+            .tree()
+            .popup_transform(node)
+            .expect("未完成的 popup 必须带开合变换");
+        assert!(
+            transform.opacity > 0.0 && transform.opacity < 1.0,
+            "popup 中途透明度必须严格介于两端：{}",
+            transform.opacity
+        );
+        assert_eq!(
+            app.app().clock(),
+            start,
+            "popup 采样不得推进墙钟（时间源必须是 present_deadline）"
+        );
+
+        assert!(
+            begin_frame_at(&mut app, start + POPUP_OPEN_DURATION),
+            "完成帧必须构建"
+        );
+        assert!(
+            app.app()
+                .window(window)
+                .expect("window")
+                .tree()
+                .popup_transform(node)
+                .is_none(),
+            "到达 present_deadline == 动画时长时必须落到终态"
+        );
+        assert_eq!(app.app().popup_state(id), Some(PopupState::Open));
+    }
 }

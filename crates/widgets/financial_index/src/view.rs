@@ -1,8 +1,8 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use ahash::{HashMap, HashMapExt};
@@ -16,10 +16,16 @@ use serde::{Deserialize, Deserializer, Serialize};
 use smol_str::SmolStr;
 use ui_core::{
     a11y::A11yPatch,
-    app::{App, TimerId},
+    app::App,
     error::EngineError,
+    interaction::{AnimatedValue, AnimationId, AnimationSpec, Easing},
     math::{LogicalPx, px},
-    node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
+    node::{
+        builder::NodeBuilder,
+        id::NodeId,
+        signal::{Signal, Transient},
+        tree::NodeTree,
+    },
     paint::{primitive::Border, style::StylePatch, style_builder::StyleBuilder},
     text::{TextAlign, TextOverflow, TextStylePatch, TextWrap},
 };
@@ -64,7 +70,6 @@ use super::{
 
 const FLASH_DURATION: Duration = Duration::from_millis(350);
 const FLASH_PEAK: Duration = Duration::from_millis(100);
-const FLASH_TICK: Duration = Duration::from_millis(16);
 const GRID_FLASH_HEIGHT: f32 = 6.0;
 const GRID_CELL_WIDTH: f32 = 160.0;
 const GRID_CELL_HEIGHT: LogicalPx = px(88.0);
@@ -149,26 +154,24 @@ struct FinancialIndexRow {
     quote: Option<FinancialIndexQuote>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct QuoteFlash {
-    direction: FinancialIndexDirection,
-    started_at: Instant,
-}
-
-impl QuoteFlash {
-    fn is_active(self, now: Instant) -> bool {
-        now.saturating_duration_since(self.started_at) < FLASH_DURATION
-    }
-
-    fn opacity(self, now: Instant) -> f32 {
-        flash_opacity(now.saturating_duration_since(self.started_at))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy)]
 struct FlashVisual {
     direction: FinancialIndexDirection,
-    opacity: f32,
+    progress: Transient<f32>,
+}
+
+impl PartialEq for FlashVisual {
+    fn eq(&self, other: &Self) -> bool {
+        self.direction == other.direction
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FlashEntry {
+    direction: FinancialIndexDirection,
+    progress: Transient<f32>,
+    animation: Option<AnimationId>,
+    node: Option<NodeId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -283,10 +286,10 @@ pub struct FinancialIndexWidget {
     busy: bool,
     busy_signal: Signal<bool>,
     rows_dirty: bool,
-    flashes: HashMap<FinancialIndexTopic, QuoteFlash>,
+    flashes: HashMap<FinancialIndexTopic, FlashEntry>,
+    flash_pool: HashMap<FinancialIndexTopic, Transient<f32>>,
     flash_signal: Signal<Arc<HashMap<FinancialIndexTopic, FlashVisual>>>,
-    flash_timer: Option<TimerId>,
-    flash_timer_fired: Rc<Cell<bool>>,
+    flash_nodes: Rc<RefCell<HashMap<usize, NodeId>>>,
     content_slot: Option<NodeId>,
     content: Option<BodyContent>,
     built_mode: Option<FinancialIndexDisplayMode>,
@@ -419,7 +422,7 @@ impl WidgetView for FinancialIndexWidget {
             self.publish_rows_to_content(cx)?;
         }
         self.sync_grid_columns(cx)?;
-        self.settle_flashes(cx);
+        self.sync_flashes(cx);
         self.sync_header(cx)?;
 
         if self.has_content() && self.content.is_none() {
@@ -448,7 +451,7 @@ impl WidgetView for FinancialIndexWidget {
     }
 
     fn release(&mut self, cx: &mut WidgetCx<'_>) {
-        self.stop_flash_timer(cx.app_mut());
+        self.clear_flashes(cx);
         if let Some(mut selector) = self.selector.take() {
             selector.release(cx);
         }
@@ -550,9 +553,9 @@ impl FinancialIndexWidget {
             busy_signal,
             rows_dirty: false,
             flashes: HashMap::new(),
+            flash_pool: HashMap::new(),
             flash_signal,
-            flash_timer: None,
-            flash_timer_fired: Rc::new(Cell::new(false)),
+            flash_nodes: Rc::new(RefCell::new(HashMap::new())),
             content_slot: None,
             content: None,
             built_mode: None,
@@ -571,7 +574,7 @@ impl FinancialIndexWidget {
 
     fn start(&mut self, retry: bool, cx: &mut WidgetCx<'_>) {
         self.ready = false;
-        self.flashes.clear();
+        self.clear_flashes(cx);
         if self.current_scope().is_none() {
             self.manifest_pending.clear();
             self.follow(retry, cx);
@@ -638,7 +641,7 @@ impl FinancialIndexWidget {
         self.quotes = None;
         self.accepted = None;
         self.ready = false;
-        self.flashes.clear();
+        self.clear_flashes(cx);
         self.publish_rows(cx);
     }
 
@@ -815,14 +818,13 @@ impl FinancialIndexWidget {
         quotes: &HashMap<FinancialIndexTopic, FinancialIndexQuote>,
         cx: &mut WidgetCx<'_>,
     ) {
-        let Some(previous) = self.quotes.as_deref() else {
-            return;
-        };
-        let reduce_motion = cx.app().reduce_motion();
-        if reduce_motion || self.config.mode != FinancialIndexDisplayMode::Grid {
+        if cx.app().reduce_motion() || self.config.mode != FinancialIndexDisplayMode::Grid {
             return;
         }
-        let now = Instant::now();
+        let Some(previous) = self.quotes.clone() else {
+            return;
+        };
+        let mut moved = Vec::with_capacity(quotes.len());
         for (topic, quote) in quotes {
             let Some(previous) = previous.get(topic) else {
                 continue;
@@ -832,14 +834,166 @@ impl FinancialIndexWidget {
                 std::cmp::Ordering::Equal => continue,
                 std::cmp::Ordering::Greater => FinancialIndexDirection::Up,
             };
-            self.flashes.insert(
-                topic.clone(),
-                QuoteFlash {
-                    direction,
-                    started_at: now,
-                },
-            );
+            moved.push((topic.clone(), direction));
         }
+        for (topic, direction) in moved {
+            self.start_flash(topic, direction, cx);
+        }
+    }
+
+    fn start_flash(
+        &mut self,
+        topic: FinancialIndexTopic,
+        direction: FinancialIndexDirection,
+        cx: &mut WidgetCx<'_>,
+    ) {
+        let window = cx.window();
+        let node = self.flash_node_for(&topic);
+        let progress = if let Some(entry) = self.flashes.get(&topic).copied() {
+            if let Some(animation) = entry.animation {
+                let _ = cx.app_mut().cancel_animation(&animation);
+            }
+            cx.app_mut().write_transient(&entry.progress, 0.0);
+            entry.progress
+        } else {
+            let progress = self.flash_pool.get(&topic).copied().unwrap_or_else(|| {
+                let progress = cx.transient(0.0_f32);
+                self.flash_pool.insert(topic.clone(), progress);
+                progress
+            });
+            cx.app_mut().write_transient(&progress, 0.0);
+            progress
+        };
+        self.flashes.insert(
+            topic.clone(),
+            FlashEntry {
+                direction,
+                progress,
+                animation: None,
+                node,
+            },
+        );
+        self.publish_flashes(cx);
+        let animation = cx.app_mut().animate_values(
+            window,
+            AnimatedValue::Scalar {
+                target: progress,
+                to: 1.0,
+            },
+            &node.into_iter().collect::<Vec<_>>(),
+            AnimationSpec::tween(FLASH_DURATION, Easing::Linear),
+        );
+        match animation {
+            Ok(animation) => {
+                if let Some(entry) = self.flashes.get_mut(&topic) {
+                    entry.animation = Some(animation);
+                }
+            }
+            Err(error) => {
+                log::error!("the financial index flash could not animate: {error}");
+                self.flashes.remove(&topic);
+                self.publish_flashes(cx);
+            }
+        }
+    }
+
+    fn sync_flashes(&mut self, cx: &mut WidgetCx<'_>) {
+        let mut changed = false;
+        let finished = self
+            .flashes
+            .iter()
+            .filter(|(_, entry)| *cx.app().read_transient(&entry.progress) >= 1.0)
+            .map(|(topic, _)| topic.clone())
+            .collect::<Vec<_>>();
+        for topic in finished {
+            self.flashes.remove(&topic);
+            changed = true;
+        }
+        let pending = self
+            .flashes
+            .iter()
+            .filter(|(topic, entry)| self.flash_node_for(topic) != entry.node)
+            .map(|(topic, _)| topic.clone())
+            .collect::<Vec<_>>();
+        for topic in pending {
+            self.resume_flash(&topic, cx);
+            changed = true;
+        }
+        if changed {
+            self.publish_flashes(cx);
+        }
+    }
+
+    fn resume_flash(&mut self, topic: &FinancialIndexTopic, cx: &mut WidgetCx<'_>) {
+        let Some(entry) = self.flashes.get(topic).copied() else {
+            return;
+        };
+        let window = cx.window();
+        let node = self.flash_node_for(topic);
+        let progress = *cx.app().read_transient(&entry.progress);
+        if progress >= 1.0 {
+            self.flashes.remove(topic);
+            return;
+        }
+        if let Some(animation) = entry.animation {
+            let _ = cx.app_mut().cancel_animation(&animation);
+        }
+        let remaining = FLASH_DURATION.mul_f32((1.0 - progress).clamp(0.0, 1.0));
+        let animation = cx.app_mut().animate_values(
+            window,
+            AnimatedValue::Scalar {
+                target: entry.progress,
+                to: 1.0,
+            },
+            &node.into_iter().collect::<Vec<_>>(),
+            AnimationSpec::tween(remaining, Easing::Linear),
+        );
+        match animation {
+            Ok(animation) => {
+                if let Some(entry) = self.flashes.get_mut(topic) {
+                    entry.node = node;
+                    entry.animation = Some(animation);
+                }
+            }
+            Err(error) => {
+                log::error!("the financial index flash could not resume: {error}");
+                self.flashes.remove(topic);
+            }
+        }
+    }
+
+    fn flash_node_for(&self, topic: &FinancialIndexTopic) -> Option<NodeId> {
+        self.rows
+            .iter()
+            .position(|row| row.index.topic == *topic)
+            .and_then(|index| self.flash_nodes.borrow().get(&index).copied())
+    }
+
+    fn publish_flashes(&self, cx: &mut WidgetCx<'_>) {
+        let visuals = self
+            .flashes
+            .iter()
+            .map(|(topic, entry)| {
+                (
+                    topic.clone(),
+                    FlashVisual {
+                        direction: entry.direction,
+                        progress: entry.progress,
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        cx.write(&self.flash_signal, Arc::new(visuals));
+    }
+
+    fn clear_flashes(&mut self, cx: &mut WidgetCx<'_>) {
+        let entries = std::mem::take(&mut self.flashes);
+        for entry in entries.values() {
+            if let Some(animation) = entry.animation {
+                let _ = cx.app_mut().cancel_animation(&animation);
+            }
+        }
+        self.publish_flashes(cx);
     }
 
     fn publish_rows(&mut self, cx: &mut WidgetCx<'_>) {
@@ -871,6 +1025,7 @@ impl FinancialIndexWidget {
                 grid.columns.set(layout.columns.max(1));
                 grid.built_columns = layout.columns;
                 grid.built_lines = layout.lines;
+                self.flash_nodes.borrow_mut().clear();
                 grid.list.set_count(cx.app_mut(), layout.lines)?;
                 grid.list.sync(cx.app_mut())?;
             }
@@ -904,6 +1059,7 @@ impl FinancialIndexWidget {
         grid.built_lines = layout.lines;
         grid.count.set(rows);
         grid.columns.set(layout.columns.max(1));
+        self.flash_nodes.borrow_mut().clear();
         grid.list.set_count(cx.app_mut(), layout.lines)?;
         grid.list.sync(cx.app_mut())?;
         let _ = cx.request_frame();
@@ -914,51 +1070,6 @@ impl FinancialIndexWidget {
         self.content_slot
             .and_then(|slot| cx.tree().get(slot).ok())
             .map_or(0.0, |node| f32::from(node.layout().bounds.size.width))
-    }
-
-    fn settle_flashes(&mut self, cx: &mut WidgetCx<'_>) {
-        let now = Instant::now();
-        self.flashes.retain(|_, flash| flash.is_active(now));
-        let mut visuals = HashMap::with_capacity(self.flashes.len());
-        for (topic, flash) in &self.flashes {
-            visuals.insert(
-                topic.clone(),
-                FlashVisual {
-                    direction: flash.direction,
-                    opacity: flash.opacity(now),
-                },
-            );
-        }
-        cx.write(&self.flash_signal, Arc::new(visuals));
-        if self.flashes.is_empty() {
-            self.stop_flash_timer(cx.app_mut());
-        } else {
-            self.arm_flash_timer(cx);
-        }
-    }
-
-    fn arm_flash_timer(&mut self, cx: &mut WidgetCx<'_>) {
-        if self.flash_timer.is_some() && !self.flash_timer_fired.get() {
-            return;
-        }
-        self.flash_timer_fired.set(false);
-        self.flash_timer = None;
-        let fired = Rc::clone(&self.flash_timer_fired);
-        let window = cx.window();
-        let app = cx.app_mut();
-        match app.after(window, FLASH_TICK, move |app| {
-            fired.set(true);
-            let _ = app.request_frame(window);
-        }) {
-            Ok(timer) => self.flash_timer = Some(timer),
-            Err(error) => log::warn!("the financial index flash could not be timed: {error}"),
-        }
-    }
-
-    fn stop_flash_timer(&mut self, app: &mut App) {
-        if let Some(timer) = self.flash_timer.take() {
-            app.cancel_timer(&timer);
-        }
     }
 
     fn apply_request(
@@ -1050,6 +1161,8 @@ impl FinancialIndexWidget {
         let Some(content) = self.content.take() else {
             return;
         };
+        self.clear_flashes(cx);
+        self.flash_nodes.borrow_mut().clear();
         let wrapper = content.wrapper();
         if cx.tree().get(wrapper).is_ok() {
             let window = cx.window();
@@ -1092,6 +1205,7 @@ impl FinancialIndexWidget {
         let count_for_rows = Rc::clone(&count);
         let rows = self.rows_signal;
         let flash = self.flash_signal;
+        let flash_nodes = Rc::clone(&self.flash_nodes);
         let language = self.language;
         let translate = self.translate.clone();
         let cell_theme = self.theme.clone();
@@ -1114,6 +1228,7 @@ impl FinancialIndexWidget {
                     count: Rc::clone(&count_for_rows),
                     columns: Rc::clone(&columns_for_rows),
                     flash,
+                    flash_nodes: Rc::clone(&flash_nodes),
                     language,
                     translate: translate.clone(),
                     theme: cell_theme.clone(),
@@ -1668,6 +1783,7 @@ struct GridSink {
     count: Rc<Cell<usize>>,
     columns: Rc<Cell<usize>>,
     flash: Signal<Arc<HashMap<FinancialIndexTopic, FlashVisual>>>,
+    flash_nodes: Rc<RefCell<HashMap<usize, NodeId>>>,
     language: Signal<LanguageCode>,
     translate: Translate,
     theme: ThemeHandle,
@@ -1938,7 +2054,8 @@ impl GridSink {
         let rows = self.rows;
         let theme = self.theme.clone();
         let flash = self.flash;
-        NodeBuilder::boxed()
+        let flash_nodes = Rc::clone(&self.flash_nodes);
+        let bar = NodeBuilder::boxed()
             .id("TEST_INDICES_GRID_FLASH")
             .style(
                 StyleBuilder::new()
@@ -1950,19 +2067,25 @@ impl GridSink {
                     .build(),
             )
             .bind_style(move |read| {
-                let flashes = read.read(&flash);
                 let rows = read.read(&rows);
-                let topic = rows.get(index).map(|row| row.index.topic.clone());
-                let visual = topic.and_then(|topic| flashes.get(&topic).copied());
+                let visuals = read.read(&flash);
+                let visual = rows
+                    .get(index)
+                    .map(|row| row.index.topic.clone())
+                    .and_then(|topic| visuals.get(&topic).copied());
                 let direction =
                     visual.map_or(FinancialIndexDirection::Flat, |visual| visual.direction);
+                let progress = visual.map_or(1.0, |visual| *read.read_transient(&visual.progress));
                 StylePatch {
                     background: Some(theme.role(read, direction_role(direction))),
-                    opacity: Some(visual.map_or(0.0, |visual| visual.opacity)),
+                    opacity: Some(flash_opacity(
+                        FLASH_DURATION.mul_f32(progress.clamp(0.0, 1.0)),
+                    )),
                     ..StylePatch::default()
                 }
             })
             .build(tree, parent)?;
+        flash_nodes.borrow_mut().insert(index, bar);
         Ok(())
     }
 }
@@ -2543,20 +2666,6 @@ mod tests {
     }
 
     #[test]
-    fn a_flash_should_be_active_until_it_has_faded() {
-        let flash = QuoteFlash {
-            direction: FinancialIndexDirection::Up,
-            started_at: Instant::now(),
-        };
-        let now = flash.started_at;
-
-        assert!(flash.is_active(now));
-        assert!(flash.is_active(now + FLASH_PEAK));
-        assert!(!flash.is_active(now + FLASH_DURATION));
-        assert_eq!(flash.opacity(now + FLASH_PEAK), 1.0);
-    }
-
-    #[test]
     fn a_grid_layout_should_use_every_column_the_whole_width_fits() {
         let narrow = grid_layout(640.0, 12);
         assert_eq!(narrow.columns, 4, "640 px fits four 160 px cells");
@@ -2979,56 +3088,150 @@ mod tests {
         );
     }
 
+    fn flash_bar(harness: &WidgetTestApp, pane: &Pane) -> NodeId {
+        let grid = find(harness, pane.parent, "TEST_INDICES_GRID").expect("the grid is drawn");
+        let cell = find(harness, grid, "TEST_INDICES_GRID_CELL").expect("a cell is drawn");
+        find(harness, cell, "TEST_INDICES_GRID_FLASH").expect("the moving cell draws its bar")
+    }
+
+    fn flash_bar_opacity(harness: &WidgetTestApp, pane: &Pane) -> f32 {
+        let bar = flash_bar(harness, pane);
+        harness
+            .tree()
+            .get(bar)
+            .expect("the bar is in the tree")
+            .style_patch()
+            .opacity
+            .expect("the bar binds its opacity")
+    }
+
+    #[test]
+    fn a_flash_started_before_its_row_is_built_should_show_once_the_row_appears() {
+        let source = FakeSource::with_session(4);
+        let mut harness = test_support::harness();
+        let mut pane = pane(&mut harness, source.clone(), config(&[selected("HSI")]));
+        follow(&mut harness, &mut pane, &source);
+        report_quotes(&mut harness, &mut pane, &[("HSI", 101)]);
+        report_quotes(&mut harness, &mut pane, &[("HSI", 102)]);
+        assert!(
+            !pane.widget.flashes.is_empty(),
+            "the flash is running before its row exists"
+        );
+
+        build_body(&mut harness, &mut pane);
+        let Pane { widget, scope, .. } = pane;
+        let widget = Rc::new(RefCell::new(widget));
+        let bar = widget
+            .borrow()
+            .flash_nodes
+            .borrow()
+            .get(&0)
+            .copied()
+            .expect("the first row built its flash bar");
+        let services = Rc::clone(harness.services_rc());
+        let window = harness.window();
+        let route_widget = Rc::clone(&widget);
+        let route = harness.router().register(move |app| {
+            let mut view = route_widget.borrow_mut();
+            let mut cx = WidgetCx::new(app, window, &services, scope);
+            view.sync(&mut cx)
+        });
+
+        let mut frames = 0;
+        loop {
+            harness.advance(Duration::from_millis(16));
+            frames += 1;
+            let opacity = harness
+                .tree()
+                .get(bar)
+                .expect("the flash bar is in the tree")
+                .style_patch()
+                .opacity
+                .unwrap_or(0.0);
+            if opacity > 0.0 {
+                break;
+            }
+            assert!(
+                frames < 60,
+                "a flash started before its row must show once the row appears"
+            );
+        }
+
+        harness.router().unregister(route);
+        harness.with_cx(|cx| widget.borrow_mut().release(cx));
+        harness.app_mut().release_scope(scope);
+    }
+
     #[test]
     fn a_price_that_moved_should_flash_and_the_first_quotes_should_not() {
         let source = FakeSource::with_session(4);
         let mut harness = test_support::harness();
         let mut pane = pane(&mut harness, source.clone(), config(&[selected("HSI")]));
         follow(&mut harness, &mut pane, &source);
-
         report_quotes(&mut harness, &mut pane, &[("HSI", 101)]);
+        build_body(&mut harness, &mut pane);
+
         assert!(
             pane.widget.flashes.is_empty(),
             "the first quotes of a scope are where it starts, not a move"
         );
 
         report_quotes(&mut harness, &mut pane, &[("HSI", 102)]);
-        let flash = *pane
+        let flash = pane
             .widget
             .flashes
             .get(&topic("HSI"))
+            .copied()
             .expect("a move should flash");
         assert_eq!(flash.direction, FinancialIndexDirection::Up);
-        assert!(flash.is_active(Instant::now()));
+        assert!(
+            harness.app().animations_running(harness.window()),
+            "the flash is driven by an engine animation, not a timer"
+        );
     }
 
     #[test]
-    fn a_flash_should_be_forgotten_once_it_has_faded() {
+    fn a_flash_should_fade_on_the_engine_clock() {
         let source = FakeSource::with_session(4);
         let mut harness = test_support::harness();
         let mut pane = pane(&mut harness, source.clone(), config(&[selected("HSI")]));
         follow(&mut harness, &mut pane, &source);
         report_quotes(&mut harness, &mut pane, &[("HSI", 101)]);
-        report_quotes(&mut harness, &mut pane, &[("HSI", 102)]);
         build_body(&mut harness, &mut pane);
-        assert_eq!(pane.widget.flashes.len(), 1, "a visible flash is kept");
-
-        pane.widget.flashes.insert(
-            topic("HSI"),
-            QuoteFlash {
-                direction: FinancialIndexDirection::Up,
-                started_at: Instant::now() - FLASH_DURATION - Duration::from_millis(1),
-            },
-        );
         settle_frames(&mut harness, &mut pane);
+        report_quotes(&mut harness, &mut pane, &[("HSI", 102)]);
 
+        harness.advance(FLASH_PEAK);
+        assert!(
+            flash_bar_opacity(&harness, &pane) > 0.99,
+            "the flash rises to its peak"
+        );
+
+        harness.advance(FLASH_DURATION - FLASH_PEAK + Duration::from_millis(1));
+        assert!(
+            !harness.app().animations_running(harness.window()),
+            "the flash ends on the engine clock without any per-frame timer"
+        );
+        assert_eq!(
+            flash_bar_opacity(&harness, &pane),
+            0.0,
+            "a faded flash draws nothing"
+        );
+        sync(&mut harness, &mut pane);
         assert!(
             pane.widget.flashes.is_empty(),
-            "a flash that has run its course asks for no more frames"
+            "a finished flash is purged from the active map"
         );
         assert!(
             harness.with_cx(|cx| cx.read(&pane.widget.flash_signal).is_empty()),
-            "the drawn flash map is emptied with it"
+            "the bind dependency sees the purged flash map"
+        );
+        let requests = harness.frame_requests();
+        harness.drain();
+        assert_eq!(
+            harness.frame_requests(),
+            requests,
+            "a faded flash leaves no wakeup behind (I3)"
         );
     }
 
@@ -3048,18 +3251,8 @@ mod tests {
             "a reader who asked for less movement is not shown a market's worth of it"
         );
         assert!(
-            pane.widget.flash_timer.is_none(),
-            "reduce_motion 直接落终值：没有闪烁就没有动画定时器"
-        );
-        let requests = harness.app().frame_requests();
-        settle_frames(&mut harness, &mut pane);
-        assert!(
-            pane.widget.flashes.is_empty(),
-            "reduce_motion 下偏移了一轮的行情不得再留下闪烁状态"
-        );
-        assert!(
-            harness.with_cx(|cx| cx.read(&pane.widget.flash_signal).is_empty()),
-            "reduce_motion 直接落终值：没有闪烁帧可画（首轮 {requests}）"
+            !harness.app().animations_running(harness.window()),
+            "reduce_motion 直接落终值：没有闪烁就没有动画"
         );
 
         harness.app_mut().set_reduce_motion(false);
@@ -3077,32 +3270,20 @@ mod tests {
         let mut pane = pane(&mut harness, source.clone(), config(&[selected("HSI")]));
         follow(&mut harness, &mut pane, &source);
         report_quotes(&mut harness, &mut pane, &[("HSI", 101)]);
-        report_quotes(&mut harness, &mut pane, &[("HSI", 102)]);
-        pane.widget.flashes.insert(
-            topic("HSI"),
-            QuoteFlash {
-                direction: FinancialIndexDirection::Up,
-                started_at: Instant::now() - FLASH_PEAK,
-            },
-        );
         build_body(&mut harness, &mut pane);
         settle_frames(&mut harness, &mut pane);
-        harness.drain();
+        report_quotes(&mut harness, &mut pane, &[("HSI", 102)]);
+        harness.advance(FLASH_PEAK);
 
         let grid_node =
             find(&harness, pane.parent, "TEST_INDICES_GRID").expect("the grid is drawn");
         let cell = find(&harness, grid_node, "TEST_INDICES_GRID_CELL").expect("a cell is drawn");
-        let bar =
-            find(&harness, cell, "TEST_INDICES_GRID_FLASH").expect("the moving cell draws its bar");
-        let tree = harness.tree();
-        let opacity = tree
-            .get(bar)
-            .expect("the bar is in the tree")
-            .style_patch()
-            .opacity
-            .expect("the bar binds its opacity");
+        let bar = flash_bar(&harness, &pane);
 
-        assert!(opacity > 0.0, "a visible flash is drawn");
+        assert!(
+            flash_bar_opacity(&harness, &pane) > 0.0,
+            "a visible flash is drawn"
+        );
         let (cell_x, cell_y, cell_width, cell_height) = place(&harness, cell);
         let (bar_x, bar_y, bar_width, bar_height) = place(&harness, bar);
         assert_eq!(cell_width, GRID_CELL_WIDTH);
@@ -3122,75 +3303,53 @@ mod tests {
     }
 
     #[test]
-    fn a_visible_flash_should_ask_for_frames_only_until_it_fades() {
+    fn a_visible_flash_should_keep_asking_for_frames_until_it_fades() {
         let source = FakeSource::with_session(4);
         let mut harness = test_support::harness();
         let mut pane = pane(&mut harness, source.clone(), config(&[selected("HSI")]));
         follow(&mut harness, &mut pane, &source);
         report_quotes(&mut harness, &mut pane, &[("HSI", 101)]);
-        report_quotes(&mut harness, &mut pane, &[("HSI", 102)]);
         build_body(&mut harness, &mut pane);
-        let first = pane.widget.flash_timer.expect("a visible flash is timed");
+        settle_frames(&mut harness, &mut pane);
+        report_quotes(&mut harness, &mut pane, &[("HSI", 102)]);
 
-        harness.advance(FLASH_TICK);
-        sync(&mut harness, &mut pane);
-        let next = pane
-            .widget
-            .flash_timer
-            .expect("a flash still visible keeps asking for frames");
-        assert_ne!(
-            next, first,
-            "the pane armed the next tick instead of leaving the dispatched one behind"
-        );
-
-        harness.advance(FLASH_TICK);
-        sync(&mut harness, &mut pane);
-        let third = pane
-            .widget
-            .flash_timer
-            .expect("every visible tick is followed by the next one");
-        assert_ne!(
-            third, next,
-            "a flash that is still moving keeps the pane timed"
-        );
-
-        pane.widget.flashes.insert(
-            topic("HSI"),
-            QuoteFlash {
-                direction: FinancialIndexDirection::Up,
-                started_at: Instant::now() - FLASH_DURATION - Duration::from_millis(1),
-            },
-        );
-        sync(&mut harness, &mut pane);
-
-        assert!(pane.widget.flashes.is_empty());
         assert!(
-            pane.widget.flash_timer.is_none(),
+            harness.advance(FLASH_DURATION / 2),
+            "a flash mid-flight commits a frame"
+        );
+        assert!(
+            harness.app().animations_running(harness.window()),
+            "a flash that is still moving keeps the pane animated"
+        );
+
+        assert!(
+            harness.advance(FLASH_DURATION),
+            "the frame that ends the flash commits"
+        );
+        assert!(
+            !harness.app().animations_running(harness.window()),
             "a pane with nothing moving leaves no wakeup behind (I3)"
         );
     }
 
     #[test]
-    fn releasing_a_flashing_pane_should_cancel_its_timer() {
+    fn releasing_a_flashing_pane_should_cancel_its_animation() {
         let source = FakeSource::with_session(4);
         let mut harness = test_support::harness();
         let mut pane = pane(&mut harness, source.clone(), config(&[selected("HSI")]));
         follow(&mut harness, &mut pane, &source);
         report_quotes(&mut harness, &mut pane, &[("HSI", 101)]);
-        report_quotes(&mut harness, &mut pane, &[("HSI", 102)]);
         build_body(&mut harness, &mut pane);
-        let timer = pane
-            .widget
-            .flash_timer
-            .expect("the pane is timed while the flash is visible");
+        settle_frames(&mut harness, &mut pane);
+        report_quotes(&mut harness, &mut pane, &[("HSI", 102)]);
+        assert!(harness.app().animations_running(harness.window()));
 
         drive(&mut harness, &mut pane, |widget, cx| widget.release(cx));
 
-        let cancelled = harness.app_mut().cancel_timer(&timer);
-        assert!(pane.widget.flash_timer.is_none());
+        assert!(pane.widget.flashes.is_empty());
         assert!(
-            !cancelled,
-            "the released pane cancelled the timer it had armed"
+            !harness.app().animations_running(harness.window()),
+            "the released pane cancelled the animation it had started"
         );
     }
 
@@ -3528,6 +3687,10 @@ mod tests {
         report_status(&mut harness, &mut pane, FinancialIndexStatus::Ready);
         build_body(&mut harness, &mut pane);
         assert!(matches!(pane.widget.content, Some(BodyContent::Grid(_))));
+        assert!(
+            !pane.widget.flash_nodes.borrow().is_empty(),
+            "the grid built its flash bars"
+        );
 
         drive(&mut harness, &mut pane, |widget, cx| {
             widget.set_mode(FinancialIndexDisplayMode::Table, cx)
@@ -3535,6 +3698,10 @@ mod tests {
         settle_frames(&mut harness, &mut pane);
 
         assert!(matches!(pane.widget.content, Some(BodyContent::Table(_))));
+        assert!(
+            pane.widget.flash_nodes.borrow().is_empty(),
+            "rebuilding the grid drops the stale flash node handles"
+        );
         assert_eq!(
             cell_text(&harness, &pane, 0, 1),
             "1.01",
@@ -4078,7 +4245,7 @@ mod tests {
         assert!(pane.widget.content.is_none());
         assert!(pane.widget.header_left.is_none());
         assert!(pane.widget.header_right.is_none());
-        assert!(pane.widget.flash_timer.is_none());
+        assert!(pane.widget.flashes.is_empty());
         assert!(pane.widget.selector.is_none());
         assert!(
             !harness.app().node_handler_registered(&choose_action),

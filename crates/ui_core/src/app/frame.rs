@@ -20,7 +20,12 @@ pub(crate) fn request_frame(app: &mut App) {
     app.dispatcher.wake();
 }
 
-pub(crate) fn frame(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, EngineError>> {
+pub(crate) fn frame(
+    app: &mut App,
+    window: WindowId,
+    frame_time: Option<Instant>,
+) -> Option<Result<FrameOutcome, EngineError>> {
+    app.frame_time = frame_time.unwrap_or(app.clock);
     app.text_runtime.begin_frame();
     app.text_runtime.atlas_fanout = 0;
     let in_screen: ahash::HashSet<crate::paint::atlas::AtlasPageKey> = app
@@ -97,13 +102,14 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
         .animations
         .iter()
         .any(|slot| slot.handoff.is_some());
-    let now = app.clock;
+    let frame_time = app.frame_time;
     if ui_handoff {
-        super::animation::sync_handoff_completions(app, window, now);
+        super::animation::sync_handoff_completions(app, window, frame_time);
         super::animation::catch_up_handoffs_on_scale_change(app, window);
+        super::animation::refresh_handoff_motion(app, window);
         super::animation::sync_motion_visual(app, window);
     }
-    super::scroll::advance_momentum(app, window, now);
+    super::scroll::advance_momentum(app, window, app.clock);
     super::animation::dispatch_completions(app);
     if !app.window_set.windows.contains_key(&window) {
         return None;
@@ -115,8 +121,14 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     app.normalize_scroll_offsets(window);
     crate::focus::repair::repair(app, window);
     let wake = app.take_wake_request();
+    #[cfg(feature = "perf-probe")]
+    let animating = app.animations_running(window);
     app.tick_animations(window);
-    let popup_tick = crate::popup::animation::tick(app, window);
+    #[cfg(feature = "perf-probe")]
+    if animating {
+        crate::perf::note_animation_tick(app.frame_time);
+    }
+    let popup_tick = crate::popup::animation::tick(app, window, frame_time);
     note_popup_frame_work(app, window, popup_tick);
     let (has_text, has_canvas) =
         app.window_set
@@ -260,6 +272,20 @@ fn frame_impl(app: &mut App, window: WindowId) -> Option<Result<FrameOutcome, En
     let clamped = perf_stage!(Layout, app.clamp_scroll_offsets(window));
     if clamped {
         app.wake();
+    }
+    if layout.is_some() {
+        let marked = app.window_set.windows.get_mut(&window).map_or(0, |target| {
+            target.tree_mut().mark_canvas_binds_on_bounds_change()
+        });
+        if marked > 0 {
+            match perf_stage!(Styles, app.refresh_styles(window)) {
+                Some(extra) => merge_style_report(&mut styles, extra),
+                None => {
+                    app.abort_frame(window, ticket);
+                    return None;
+                }
+            }
+        }
     }
     let resolution = if has_canvas {
         match perf_stage!(Text, app.resolve_canvas_text(window)) {
@@ -541,6 +567,7 @@ fn merge_style_report(
     target.paint_dirty |= extra.paint_dirty;
     target.wake_requested = extra.wake_requested;
     target.follow_up |= extra.follow_up;
+    target.canvas_evaluated += extra.canvas_evaluated;
 }
 
 fn merge_layout_report(
@@ -747,7 +774,7 @@ mod perf_tests {
             None,
         )
         .expect("popup");
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        app.advance_clock(std::time::Duration::from_millis(1));
         let full_frames = app
             .window(window)
             .expect("窗口存在")

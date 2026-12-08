@@ -180,7 +180,7 @@ fn begin_close_inner(app: &mut App, window: WindowId, id: PopupId, chain: bool) 
     for descendant in cascaded {
         notify_dismiss(app, window, descendant, DismissReason::ParentClosed);
     }
-    let now = app.now();
+    let now = app.frame_time();
     let mut animated = false;
     for (current, state, animation) in candidates {
         if matches!(state, PopupState::Closing) {

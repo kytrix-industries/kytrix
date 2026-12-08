@@ -1,11 +1,4 @@
-use std::{
-    cell::{Cell, RefCell},
-    convert::Infallible,
-    mem,
-    rc::Rc,
-    sync::Arc,
-    time::Duration,
-};
+use std::{cell::RefCell, convert::Infallible, mem, rc::Rc, sync::Arc};
 
 use app_config::widget::{WidgetConfig, WidgetConfigSchemaVersion};
 use i18n::{language::codes::LanguageCode, t_smol, translate::Translate};
@@ -28,10 +21,15 @@ use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     a11y::A11yPatch,
-    app::{App, TimerId},
+    app::App,
     error::EngineError,
+    interaction::{AnimatedValue, AnimationId, AnimationSpec, Easing},
     math::{LogicalPx, px},
-    node::{builder::NodeBuilder, id::NodeId, signal::Signal},
+    node::{
+        builder::NodeBuilder,
+        id::NodeId,
+        signal::{Signal, Transient},
+    },
     paint::{style::StylePatch, style_builder::StyleBuilder},
     text::{TextAlign, TextStylePatch},
     window::WindowId,
@@ -41,7 +39,6 @@ use ui_kit::{
         empty_state::EmptyState,
         icon::{IconKind, IconSpec},
         list::{List, ListOptions},
-        motion::{DEPTH_ANIMATION_SETTLE_EPSILON, depth_animation_progress_after},
         select::{Select, SelectItem, SelectOptions},
         separator::Separator,
         size::UnifiedSize,
@@ -66,11 +63,13 @@ use super::{
     },
     model::{
         GroupedBook, GroupedLevel, OrderBookMetadata, OrderBookSnapshot, PRICE_MULTIPLIERS,
-        WINDOW_SIZES, default_window_size, interpolated_ratio, is_after, price_step_label,
-        price_step_labels, window_sizes,
+        WINDOW_SIZES, default_window_size, is_after, price_step_label, price_step_labels,
+        window_sizes,
     },
+    motion::{depth_is_active, depth_settle_duration},
     paint::{
-        ASK_BARS_SELECTOR, BID_BARS_SELECTOR, Imbalance, SideCanvas, drawable_rows, row_stride,
+        ASK_BARS_SELECTOR, BID_BARS_SELECTOR, BarsScroll, DepthLevels, DepthMotion, DepthSources,
+        Imbalance, SideCanvas, drawable_rows, row_stride,
     },
     service::{
         OrderBookProtocol, OrderBookRequest, OrderBookResponse, OrderBookService, OrderBookStatus,
@@ -79,8 +78,6 @@ use super::{
 };
 
 const SNAPSHOT_DEPTH: u16 = 5_000;
-
-const DEPTH_ANIMATION_TICK: Duration = Duration::from_millis(16);
 
 const INSTRUMENT_KEY_SUFFIX: &str = "order_book.header.instrument";
 const PRICE_STEP_KEY_SUFFIX: &str = "order_book.header.price_step";
@@ -229,51 +226,6 @@ fn mid_direction_of(current: Option<Price>, previous: Option<Price>) -> MidDirec
     }
 }
 
-fn depth_is_active(progress: f32, span: f32) -> bool {
-    span * (1.0 - progress) > DEPTH_ANIMATION_SETTLE_EPSILON
-}
-
-struct DepthTickerState {
-    progress: Signal<f32>,
-    span: Signal<f32>,
-    ticking: Cell<bool>,
-    alive: Cell<bool>,
-    window: WindowId,
-    scope: NodeId,
-    timer: RefCell<Option<TimerId>>,
-}
-
-impl DepthTickerState {
-    fn schedule(self: &Rc<Self>, app: &mut App) {
-        let state = Rc::clone(self);
-        match app.after_scoped(self.window, self.scope, DEPTH_ANIMATION_TICK, move |app| {
-            tick_depth(app, state);
-        }) {
-            Ok(timer) => *self.timer.borrow_mut() = Some(timer),
-            Err(error) => {
-                log::warn!("the order book's depth animation could not schedule a tick: {error}");
-                self.ticking.set(false);
-            }
-        }
-    }
-}
-
-fn tick_depth(app: &mut App, state: Rc<DepthTickerState>) {
-    if !state.alive.get() {
-        return;
-    }
-    let progress = *app.read(&state.progress);
-    let span = *app.read(&state.span);
-    let next = depth_animation_progress_after(progress, span, DEPTH_ANIMATION_TICK);
-    app.write(&state.progress, next);
-    let _ = app.request_frame(state.window);
-    if !depth_is_active(next, span) {
-        state.ticking.set(false);
-        return;
-    }
-    state.schedule(app);
-}
-
 #[derive(Clone, Default)]
 struct PublishedBook {
     book: Option<Arc<GroupedBook>>,
@@ -375,8 +327,12 @@ pub struct OrderBookWidget {
     book: Signal<PublishedBook>,
     unit_labels: Signal<OrderBookUnitLabels>,
     mid_direction: Signal<MidDirection>,
-    depth_progress: Signal<f32>,
-    depth_span: Signal<f32>,
+    depth_levels: Signal<DepthLevels>,
+    depth_scroll: Signal<BarsScroll>,
+    depth_pump: Transient<f32>,
+    depth_epoch: Signal<u64>,
+    depth_motion: Rc<RefCell<DepthMotion>>,
+    depth_animation: Option<AnimationId>,
     empty_text: Signal<SmolStr>,
     selection_requests: Signal<Option<InstrumentSelection>>,
     header_requests: Signal<Option<HeaderRequest>>,
@@ -396,7 +352,6 @@ pub struct OrderBookWidget {
     market_reloaded: bool,
     seen_generation: u64,
     built_language: Option<LanguageCode>,
-    depth_ticker: Option<Rc<DepthTickerState>>,
     header_left: Option<HeaderLeft>,
     header_right: Option<HeaderRight>,
 }
@@ -517,7 +472,7 @@ impl WidgetView for OrderBookWidget {
         self.publish_book(cx)?;
         self.publish_unit_labels(cx);
         self.publish_empty_text(cx);
-        self.ensure_depth_ticker(cx);
+        self.ensure_depth_animation(cx);
         Ok(())
     }
 
@@ -611,7 +566,7 @@ impl WidgetView for OrderBookWidget {
         if let Some(list) = self.bid_list.take() {
             list.release(cx.app_mut());
         }
-        self.stop_depth_animation(cx.app_mut());
+        self.settle_depth_motion(cx);
         if let Some(mut binding) = self.binding.take() {
             binding.cancel();
         }
@@ -637,8 +592,10 @@ impl OrderBookWidget {
             quantity: SmolStr::new_static("--"),
         });
         let mid_direction = cx.signal(MidDirection::Flat);
-        let depth_progress = cx.signal(1.0_f32);
-        let depth_span = cx.signal(0.0_f32);
+        let depth_levels = cx.signal(DepthLevels::default());
+        let depth_scroll = cx.signal(BarsScroll::default());
+        let depth_pump = cx.transient(1.0_f32);
+        let depth_epoch = cx.signal(0_u64);
         let empty_text = cx.signal(SmolStr::new_static(""));
         let selection_requests = cx.signal(None::<InstrumentSelection>);
         let header_requests = cx.signal(None::<HeaderRequest>);
@@ -667,8 +624,12 @@ impl OrderBookWidget {
             book,
             unit_labels,
             mid_direction,
-            depth_progress,
-            depth_span,
+            depth_levels,
+            depth_scroll,
+            depth_pump,
+            depth_epoch,
+            depth_motion: Rc::new(RefCell::new(DepthMotion::new())),
+            depth_animation: None,
             empty_text,
             selection_requests,
             header_requests,
@@ -688,7 +649,6 @@ impl OrderBookWidget {
             market_reloaded: false,
             seen_generation,
             built_language: None,
-            depth_ticker: None,
             header_left: None,
             header_right: None,
         }
@@ -812,9 +772,28 @@ impl OrderBookWidget {
             RowSide::Ask => ASK_BARS_SELECTOR,
             RowSide::Bid => BID_BARS_SELECTOR,
         };
+        let sources = self.depth_sources();
         match side {
-            RowSide::Ask => self.ask_bars.build(cx, area, selector, theme.clone())?,
-            RowSide::Bid => self.bid_bars.build(cx, area, selector, theme.clone())?,
+            RowSide::Ask => self.ask_bars.build(
+                cx,
+                area,
+                selector,
+                theme.clone(),
+                side.depth_role(),
+                true,
+                font_size,
+                &sources,
+            )?,
+            RowSide::Bid => self.bid_bars.build(
+                cx,
+                area,
+                selector,
+                theme.clone(),
+                side.depth_role(),
+                false,
+                font_size,
+                &sources,
+            )?,
         }
 
         let book = self.book;
@@ -961,7 +940,15 @@ impl OrderBookWidget {
             )
             .build(cx.tree_mut(), parent)?;
         let theme = self.theme.clone();
-        self.imbalance.build(cx, row, theme.clone())?;
+        let sources = self.depth_sources();
+        self.imbalance.build(
+            cx,
+            row,
+            theme.clone(),
+            RowSide::Ask.depth_role(),
+            RowSide::Bid.depth_role(),
+            &sources,
+        )?;
         let overlay = NodeBuilder::boxed()
             .style(
                 StyleBuilder::new()
@@ -1042,6 +1029,12 @@ impl OrderBookWidget {
         let direction = published.direction_against(self.previous_mid_price);
         let changed = cx.write(&self.book, published);
         cx.write(&self.mid_direction, direction);
+        cx.write(
+            &self.depth_levels,
+            self.grouped
+                .as_deref()
+                .map_or_else(DepthLevels::default, DepthLevels::of),
+        );
         let ask_keys = side_level_keys(self.grouped.as_deref(), RowSide::Ask);
         let bid_keys = side_level_keys(self.grouped.as_deref(), RowSide::Bid);
         if let Some(list) = self.ask_list.as_ref() {
@@ -1087,49 +1080,29 @@ impl OrderBookWidget {
     }
 
     fn sync_bars(&mut self, cx: &mut WidgetCx<'_>) -> Result<(), EngineError> {
-        let Some(book) = self.grouped.clone() else {
-            return Ok(());
+        let scroll = BarsScroll {
+            ask_offset: self
+                .ask_list
+                .as_ref()
+                .and_then(|list| list.offset(cx.app()))
+                .unwrap_or(LogicalPx::ZERO),
+            bid_offset: self
+                .bid_list
+                .as_ref()
+                .and_then(|list| list.offset(cx.app()))
+                .unwrap_or(LogicalPx::ZERO),
         };
-        let progress = *cx.read(&self.depth_progress);
-        let font_size = self.theme.tokens().small.font_size;
-        let appearance = self.theme.current(cx.app());
-        let resolved = self.theme.theme_for(appearance);
-        let ask_color = resolved.role(RowSide::Ask.depth_role());
-        let bid_color = resolved.role(RowSide::Bid.depth_role());
-        let ask_levels = book.asks.clone();
-        let ask_offset = self
-            .ask_list
-            .as_ref()
-            .and_then(|list| list.offset(cx.app()))
-            .unwrap_or(LogicalPx::ZERO);
-        self.ask_bars.sync(
-            cx,
-            &ask_levels,
-            progress,
-            font_size,
-            ask_offset,
-            ask_color,
-            true,
-        )?;
-        let bid_levels = book.bids.clone();
-        let bid_offset = self
-            .bid_list
-            .as_ref()
-            .and_then(|list| list.offset(cx.app()))
-            .unwrap_or(LogicalPx::ZERO);
-        self.bid_bars.sync(
-            cx,
-            &bid_levels,
-            progress,
-            font_size,
-            bid_offset,
-            bid_color,
-            false,
-        )?;
-        let ask_ratio =
-            interpolated_ratio(book.previous_imbalance, book.current_imbalance, progress);
-        self.imbalance.sync(cx, ask_ratio, ask_color, bid_color)?;
+        cx.write(&self.depth_scroll, scroll);
         Ok(())
+    }
+
+    fn depth_sources(&self) -> DepthSources {
+        DepthSources {
+            levels: self.depth_levels,
+            scroll: self.depth_scroll,
+            epoch: self.depth_epoch,
+            motion: Rc::clone(&self.depth_motion),
+        }
     }
 
     fn sync_lists(&mut self, cx: &mut WidgetCx<'_>) -> Result<(), EngineError> {
@@ -1281,9 +1254,7 @@ impl OrderBookWidget {
         self.price_step_labels = price_step_labels(None);
         self.previous_mid_price = None;
         self.ready = None;
-        self.stop_depth_animation(cx.app_mut());
-        cx.write(&self.depth_progress, 1.0);
-        cx.write(&self.depth_span, 0.0);
+        self.settle_depth_motion(cx);
         cx.write(
             &self.unit_labels,
             OrderBookUnitLabels {
@@ -1435,7 +1406,7 @@ impl OrderBookWidget {
             return false;
         };
         let previous_mid_price = self.grouped.as_ref().and_then(|book| book.mid_price);
-        let progress = *cx.read(&self.depth_progress);
+        let progress = self.depth_motion.borrow().last_progress();
         let grouped = GroupedBook::build(
             snapshot,
             self.grouped.as_deref(),
@@ -1497,62 +1468,84 @@ impl OrderBookWidget {
     }
 
     fn restart_depth_animation(&mut self, cx: &mut WidgetCx<'_>) {
-        let reduce_motion = cx.app().reduce_motion();
         let span = self
             .grouped
             .as_ref()
             .map_or(0.0, |book| book.animation_span());
-        if reduce_motion || !depth_is_active(0.0, span) {
-            cx.write(&self.depth_progress, 1.0);
-            cx.write(&self.depth_span, 0.0);
-            self.stop_depth_animation(cx.app_mut());
+        if self.body_root.is_none() || cx.app().reduce_motion() || !depth_is_active(span) {
+            self.settle_depth_motion(cx);
             return;
         }
-        cx.write(&self.depth_span, span);
-        cx.write(&self.depth_progress, 0.0);
-        self.ensure_depth_ticker(cx);
+        self.depth_motion.borrow_mut().retarget(span);
+        self.start_depth_animation(cx);
     }
 
-    fn ensure_depth_ticker(&mut self, cx: &mut WidgetCx<'_>) {
-        let Some(scope) = self.body_root else {
-            return;
-        };
-        let progress = *cx.read(&self.depth_progress);
-        let span = *cx.read(&self.depth_span);
-        if !depth_is_active(progress, span) {
+    fn ensure_depth_animation(&mut self, cx: &mut WidgetCx<'_>) {
+        if self.body_root.is_none() || self.depth_animation.is_some() {
             return;
         }
-        if cx.app().reduce_motion() {
-            return;
-        }
-        if self
-            .depth_ticker
+        let span = self
+            .grouped
             .as_ref()
-            .is_some_and(|state| state.alive.get() && state.ticking.get())
-        {
+            .map_or(0.0, |book| book.animation_span());
+        if cx.app().reduce_motion() || !depth_is_active(span) {
+            self.settle_depth_motion(cx);
             return;
         }
-        let state = Rc::new(DepthTickerState {
-            progress: self.depth_progress,
-            span: self.depth_span,
-            ticking: Cell::new(true),
-            alive: Cell::new(true),
-            window: cx.window(),
-            scope,
-            timer: RefCell::new(None),
-        });
-        state.schedule(cx.app_mut());
-        self.depth_ticker = Some(state);
+        self.depth_motion.borrow_mut().retarget(span);
+        self.start_depth_animation(cx);
+    }
+
+    fn start_depth_animation(&mut self, cx: &mut WidgetCx<'_>) {
+        self.stop_depth_animation(cx.app_mut());
+        cx.app_mut().write_transient(&self.depth_pump, 0.0);
+        let span = self.depth_motion.borrow().span();
+        let nodes = [
+            self.ask_bars.node(),
+            self.bid_bars.node(),
+            self.imbalance.node(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        let window = cx.window();
+        let spec = AnimationSpec::tween(depth_settle_duration(span), Easing::Linear);
+        match cx.app_mut().animate_values(
+            window,
+            AnimatedValue::Scalar {
+                target: self.depth_pump,
+                to: 1.0,
+            },
+            &nodes,
+            spec,
+        ) {
+            Ok(animation) => self.depth_animation = Some(animation),
+            Err(error) => self.fail_depth_animation(cx, error),
+        }
+    }
+
+    fn fail_depth_animation(&mut self, cx: &mut WidgetCx<'_>, error: EngineError) {
+        log::error!("the order book depth animation could not be registered: {error}");
+        self.settle_depth_motion(cx);
+    }
+
+    fn settle_depth_motion(&mut self, cx: &mut WidgetCx<'_>) {
+        self.stop_depth_animation(cx.app_mut());
+        self.depth_motion.borrow_mut().settle();
+        cx.app_mut().write_transient(&self.depth_pump, 1.0);
+        let next = *cx.read(&self.depth_epoch) + 1;
+        cx.write(&self.depth_epoch, next);
+    }
+
+    #[cfg(test)]
+    fn fail_depth_animation_for_test(&mut self, cx: &mut WidgetCx<'_>) {
+        let window = cx.window();
+        self.fail_depth_animation(cx, EngineError::UnknownWindow { window });
     }
 
     fn stop_depth_animation(&mut self, app: &mut App) {
-        let Some(state) = self.depth_ticker.take() else {
-            return;
-        };
-        state.alive.set(false);
-        state.ticking.set(false);
-        if let Some(timer) = state.timer.borrow_mut().take() {
-            let _ = app.cancel_timer(&timer);
+        if let Some(animation) = self.depth_animation.take() {
+            let _ = app.cancel_animation(&animation);
         }
     }
 

@@ -54,6 +54,27 @@ pub(crate) fn mark_bind_channel(
     tree.touch(node, channel.bind_flag())
 }
 
+pub(crate) fn mark_canvas_binds_on_bounds_change(tree: &mut NodeTree) -> usize {
+    let nodes: Vec<NodeId> = tree.canvas_nodes().to_vec();
+    let mut marked = 0;
+    for node in nodes {
+        let Some(target) = tree.arena.get(node) else {
+            continue;
+        };
+        if target.canvas_bind().is_none() {
+            continue;
+        }
+        let bounds = target.layout().bounds;
+        if target.canvas_bind_bounds() == Some(bounds) {
+            continue;
+        }
+        if mark_bind_channel(tree, node, crate::node::dependency::BindChannel::Canvas) {
+            marked += 1;
+        }
+    }
+    marked
+}
+
 pub(crate) fn mark_interaction_channels(
     tree: &mut NodeTree,
     node: NodeId,
@@ -67,7 +88,11 @@ pub(crate) fn mark_interaction_channels(
         }
         let channel = crate::node::dependency::BindChannel::ALL[index];
         let mut flags = channel.bind_flag();
-        if channel != crate::node::dependency::BindChannel::A11y {
+        if matches!(
+            channel,
+            crate::node::dependency::BindChannel::Style
+                | crate::node::dependency::BindChannel::Text
+        ) {
             flags |= DirtyFlags::PAINT;
         }
         if tree.touch(node, flags) {

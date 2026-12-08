@@ -15,6 +15,7 @@ use ui_core::{
     interaction::ScrollHandle,
     math::{LogicalPoint, LogicalSize, px},
     node::signal::Signal,
+    perf::diagnostics::{DiagnosticsSampler, RuntimeDiagnostics},
     window::WindowId,
 };
 
@@ -61,6 +62,7 @@ const SOURCE_DROP_RATE: &str = "drop_rate = dropped_frames / (presented_frames -
 const SOURCE_EXPECTED_FRAMES: &str = "round(duration_s x requested_refresh_hz) when drives_frames, null otherwise; presented_frames counts frames with presentation evidence in the measurement window";
 const SOURCE_REFRESH_HZ: &str = "requested_refresh_hz is the CLI value used for drop threshold and expected_frames; measured_refresh_hz is the window display refresh used by the frame ticker. They may differ slightly; warnings lists mismatches >= 0.5 Hz, and when measured_refresh_hz is unavailable the ticker falls back to requested_refresh_hz";
 const SOURCE_IDLE: &str = "idle waits at least duration_s with the frame ticker disarmed and no frame requests; frames_committed/drives_frames=false/ticker_armed=false/frame_hook_invocations are deltas over the measurement window; wake_reason is not exposed by the public API";
+const SOURCE_RUNTIME_DIAGNOSTICS: &str = "ui_core perf::diagnostics snapshot sampled during the run (last sample): compositor clock counters come from the Windows renderer diagnostics (cumulative since process start; zero on non-Windows), animation counts from the engine animation tick probe, begin_frames from the per-window FrameClock token counters, frames.presented/present intervals from observed FramePresentation.presented_at timestamps";
 const SOURCE_BATCHES: &str = "perf-probe FrameProfile.batches: RenderStats.batches = payload DrawBatch count for the presented frame (recorded batch/payload count that drives draw calls, not a GPU submission count)";
 const SOURCE_DRAWN_RUNS: &str = "perf-probe FrameProfile.drawn_runs: payload.drawn_runs() glyph run count after glyph-run batching (recorded payload count, not a submitted-command count)";
 const SOURCE_DRAWN_QUADS: &str = "perf-probe FrameProfile.drawn_quads: payload.drawn_quads() glyph quad payload count (recorded payload count, not a submitted-command count)";
@@ -81,6 +83,7 @@ const SCHEMA_NOTES: &[&str] = &[
     "every metric block is an object with p50/p95/p99/max over the measurement window; *_ms values are milliseconds, *_bytes values are bytes, expand_ms is render-thread RenderRequest::expand timing carried via FramePayload/RenderStats.expand_ns (not a UI-thread segment)",
     "static/idle stay cadence-free (null cadence blocks) while draw/batch/upload blocks remain available for static frames when present",
     "text blocks are additive: text_pass_ms/text_fanout_ms/text_shape_ms/text_regen_ms/text_upload_ms plus text_shaped/laid/reused/rasterized/stale counters; --text-load selects cjk/digits/edit10k/scroll load for the text scenario",
+    "diagnostics is an additive C-track observability block: compositor clock / animation tick / begin-frame token counters and present-interval stats sampled once more at run end; its counters are cumulative for the process (see sources.runtime_diagnostics)",
 ];
 const PRESENTED_SOURCE: &str = "presented_at";
 const COMPLETED_SOURCE: &str = "completed_at_fallback";
@@ -346,6 +349,7 @@ struct BaselineReport {
     text_load: Option<&'static str>,
     window: WindowJson,
     scenarios: ScenariosReport,
+    diagnostics: Option<RuntimeDiagnostics>,
     sources: SourcesJson,
     schema_notes: Vec<&'static str>,
 }
@@ -381,6 +385,7 @@ struct SourcesJson {
     refresh_hz: &'static str,
     startup: &'static str,
     idle: &'static str,
+    runtime_diagnostics: &'static str,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -946,6 +951,8 @@ struct RunState {
     ticker: FrameTicker,
     ticker_started: bool,
     measured_refresh_hz: Option<f32>,
+    sampler: DiagnosticsSampler,
+    diagnostics: Option<RuntimeDiagnostics>,
 }
 
 impl RunState {
@@ -1001,6 +1008,8 @@ impl RunState {
             ticker: FrameTicker::new(),
             ticker_started: false,
             measured_refresh_hz: None,
+            sampler: DiagnosticsSampler::new(),
+            diagnostics: None,
         }
     }
 
@@ -1032,10 +1041,13 @@ impl RunState {
     }
 
     fn advance(&mut self, app: &mut App) {
+        self.advance_at(app, Instant::now());
+    }
+
+    fn advance_at(&mut self, app: &mut App, now: Instant) {
         if self.finished {
             return;
         }
-        let now = Instant::now();
         self.capture(app);
         match self.phase {
             Phase::IdleStart => self.start(app, now),
@@ -1259,6 +1271,7 @@ impl RunState {
                 checks: self.startup_checks,
             });
         }
+        self.diagnostics = self.sampler.sample(app, self.window);
         self.phase = Phase::Done;
         self.finished = true;
         self.ticker.stop();
@@ -1345,6 +1358,7 @@ impl RunState {
                 height: f64::from(size.height.value()),
             },
             scenarios: self.results.clone(),
+            diagnostics: self.diagnostics,
             sources: SourcesJson {
                 frame_cpu_ms: SOURCE_FRAME_CPU,
                 frame_present_interval_ms: SOURCE_FRAME_PRESENT_INTERVAL,
@@ -1369,6 +1383,7 @@ impl RunState {
                 refresh_hz: SOURCE_REFRESH_HZ,
                 startup: SOURCE_STARTUP,
                 idle: SOURCE_IDLE,
+                runtime_diagnostics: SOURCE_RUNTIME_DIAGNOSTICS,
             },
             schema_notes: SCHEMA_NOTES.to_vec(),
         }
@@ -1378,6 +1393,7 @@ impl RunState {
         let Some(window) = app.window(self.window) else {
             return;
         };
+        self.diagnostics = self.sampler.sample(app, self.window);
         let process_started = self.process_started;
         if self.startup_observed_ms.is_none() && window.frame_index().get() > 0 {
             let observed_ms = millis_since(process_started, Instant::now());
@@ -2128,43 +2144,107 @@ mod tests {
         started.elapsed()
     }
 
+    fn startup_contract_harness() -> (TestApp, WindowId, Rc<RefCell<RunState>>, Instant) {
+        let (test, window, state) = scheduler_harness(ScenarioSelection::Startup);
+        let base = Instant::now();
+        {
+            let mut run = state.borrow_mut();
+            run.startup_started = base;
+            run.startup_next_check = base + Duration::from_millis(1);
+            run.phase_end = base + STARTUP_TIMEOUT;
+            run.phase = Phase::Startup;
+        }
+        (test, window, state, base)
+    }
+
     #[test]
-    fn startup_scheduler_completes_within_one_second_once_frames_commit() {
+    fn startup_scheduler_completes_once_frames_commit() {
         let (mut test, window, state) = scheduler_harness(ScenarioSelection::Startup);
-        let elapsed = drive_scheduler(&mut test, window, &state, true, Duration::from_secs(2));
+        let _ = drive_scheduler(&mut test, window, &state, true, Duration::from_secs(3));
         let run = state.borrow();
         assert!(run.finished, "startup 场景必须在调度器驱动下自行收尾");
-        assert!(
-            elapsed < Duration::from_secs(1),
-            "startup 墙钟必须 ≤1s（实际 {elapsed:?}），不得等满 10s 超时"
-        );
         let startup = run.results.startup.expect("startup 场景");
-        assert!(!startup.timeout);
+        assert!(!startup.timeout, "有 committed 帧时不得走超时路径");
         assert!(startup.first_committed_frame_ms.is_some());
         assert!(startup.checks >= 1);
-        assert!(startup.waited_ms <= 900.0);
         assert!(test.app().window(window).is_none());
     }
 
     #[test]
-    fn startup_scheduler_retries_and_times_out_without_committed_frames() {
+    fn startup_scheduler_times_out_without_committed_frames() {
         let (mut test, window, state) = scheduler_harness(ScenarioSelection::Startup);
-        let elapsed = drive_scheduler(&mut test, window, &state, false, Duration::from_secs(3));
+        let _ = drive_scheduler(&mut test, window, &state, false, Duration::from_secs(3));
         let run = state.borrow();
         assert!(run.finished, "无 committed 帧时必须按超时收尾");
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "超时路径必须按 STARTUP_TIMEOUT 收尾（实际 {elapsed:?}）"
-        );
         let startup = run.results.startup.expect("startup 场景");
         assert!(startup.timeout);
         assert!(startup.first_committed_frame_ms.is_none());
-        assert!(
-            startup.checks >= 2,
-            "无 committed 时必须每 ≤500ms 重新 arm：实际 checks={}",
-            startup.checks
-        );
+        assert!(startup.checks >= 1, "至少必须 arm 一次启动检查");
         assert!(startup.waited_ms >= 600.0);
+        assert!(test.app().window(window).is_none());
+    }
+
+    #[test]
+    fn startup_retry_and_timeout_follow_the_contract_in_controlled_time() {
+        let (mut test, window, state, base) = startup_contract_harness();
+        let app = test.app_mut();
+        let mut run = state.borrow_mut();
+        run.advance_at(app, base + Duration::from_millis(1));
+        assert_eq!(run.startup_checks, 1, "首个检查点必须 arm 一次");
+        assert_eq!(run.phase, Phase::Startup, "未到超时不得提前收尾");
+        assert_eq!(
+            run.startup_next_check,
+            base + Duration::from_millis(1) + STARTUP_RETRY,
+            "重试点必须是 上一次 + STARTUP_RETRY"
+        );
+        run.advance_at(app, base + Duration::from_millis(1) + STARTUP_RETRY);
+        assert_eq!(run.startup_checks, 2, "必须按 STARTUP_RETRY 重新 arm");
+        assert_eq!(run.startup_next_check, base + STARTUP_TIMEOUT);
+        assert_eq!(run.phase, Phase::Startup);
+        run.advance_at(app, base + STARTUP_TIMEOUT);
+        assert_eq!(run.startup_checks, 3);
+        assert!(run.startup_timed_out, "到达 STARTUP_TIMEOUT 必须判超时");
+        assert_eq!(run.phase, Phase::Drain);
+        run.advance_at(app, base + STARTUP_TIMEOUT + Duration::from_millis(1));
+        assert!(run.finished, "超时收尾后必须完成场景");
+        let startup = run.results.startup.expect("startup 场景");
+        assert!(startup.timeout);
+        assert!(startup.first_committed_frame_ms.is_none());
+        assert!(startup.waited_ms >= 600.0);
+        assert_eq!(run.startup_checks, 3);
+        assert!(test.app().window(window).is_none());
+    }
+
+    #[test]
+    fn startup_completion_after_commit_follows_the_contract_in_controlled_time() {
+        let (mut test, window, state, base) = startup_contract_harness();
+        {
+            let app = test.app_mut();
+            let _ = app.request_frame(window);
+            let _ = app.frame(window);
+        }
+        let app = test.app_mut();
+        let mut run = state.borrow_mut();
+        run.advance_at(app, base + Duration::from_millis(1));
+        assert_eq!(run.startup_checks, 1);
+        assert!(
+            run.startup.committed_frame_ms.is_some(),
+            "已提交帧必须被 startup 观测记录"
+        );
+        assert!(!run.finished, "present grace 未过时不得提前收尾");
+        assert_eq!(run.phase, Phase::Startup);
+        run.advance_at(app, base + STARTUP_PRESENT_GRACE + Duration::from_millis(1));
+        assert_eq!(run.startup_checks, 2);
+        assert!(!run.startup_timed_out);
+        assert_eq!(run.phase, Phase::Drain, "present grace 过后必须进入收尾");
+        run.advance_at(
+            app,
+            base + STARTUP_PRESENT_GRACE + DRAIN_LIMIT + Duration::from_millis(1),
+        );
+        assert!(run.finished, "drain 到期限后必须完成场景");
+        let startup = run.results.startup.expect("startup 场景");
+        assert!(!startup.timeout);
+        assert!(startup.first_committed_frame_ms.is_some());
         assert!(test.app().window(window).is_none());
     }
 
@@ -2432,6 +2512,7 @@ mod tests {
                 }),
                 ..ScenariosReport::default()
             },
+            diagnostics: None,
             sources: SourcesJson {
                 frame_cpu_ms: SOURCE_FRAME_CPU,
                 frame_present_interval_ms: SOURCE_FRAME_PRESENT_INTERVAL,
@@ -2456,6 +2537,7 @@ mod tests {
                 refresh_hz: SOURCE_REFRESH_HZ,
                 startup: SOURCE_STARTUP,
                 idle: SOURCE_IDLE,
+                runtime_diagnostics: SOURCE_RUNTIME_DIAGNOSTICS,
             },
             schema_notes: SCHEMA_NOTES.to_vec(),
         };

@@ -527,7 +527,7 @@ pub(super) fn pump_loop(
 
         {
             let mut app = app_cell.borrow_mut();
-            sync_begin_frame_clocks(&mut app, windows.as_slice());
+            sync_begin_frame_clocks(&mut app, windows.as_mut_slice());
         }
 
         {
@@ -608,16 +608,17 @@ pub(super) fn retarget_wake(windows: &[NativeWindow], dispatcher: &Arc<Dispatche
     }
 }
 
-fn sync_begin_frame_clocks(app: &mut App, windows: &[NativeWindow]) {
+fn sync_begin_frame_clocks(app: &mut App, windows: &mut [NativeWindow]) {
     for native in windows {
         let id = native.id();
         let minimized = native.is_minimized();
+        let moved_refresh_hz = native.sync_monitor();
         let Some(window) = app.window(id) else {
             continue;
         };
         let animating = app.window_needs_service(id);
         let wants_frame = window.wants_frame();
-        let refresh_hz = window.frame_refresh_hz();
+        let refresh_hz = moved_refresh_hz.or_else(|| window.frame_refresh_hz());
         window.sync_begin_frame_clock(minimized, animating, wants_frame, refresh_hz);
     }
 }

@@ -6,19 +6,21 @@ use crate::node::{id::NodeId, tree::Node};
 bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct DirtyFlags: u8 {
-        const BIND_STYLE = 0b00_0001;
-        const BIND_TEXT = 0b00_0010;
-        const BIND_A11Y = 0b00_0100;
-        const LAYOUT = 0b00_1000;
-        const PAINT = 0b01_0000;
-        const A11Y = 0b10_0000;
+        const BIND_STYLE = 0b000_0001;
+        const BIND_TEXT = 0b000_0010;
+        const BIND_A11Y = 0b000_0100;
+        const LAYOUT = 0b000_1000;
+        const PAINT = 0b001_0000;
+        const A11Y = 0b010_0000;
+        const BIND_CANVAS = 0b100_0000;
     }
 }
 
 impl DirtyFlags {
     pub(crate) const BIND: Self = Self::BIND_STYLE
         .union(Self::BIND_TEXT)
-        .union(Self::BIND_A11Y);
+        .union(Self::BIND_A11Y)
+        .union(Self::BIND_CANVAS);
 
     #[cfg(test)]
     pub(crate) fn has_bind_and(self, other: Self) -> bool {
@@ -244,17 +246,22 @@ mod tests {
 
     #[test]
     fn dirty_flag_bit_values() {
-        assert_eq!(DirtyFlags::BIND_STYLE.bits(), 0b00_0001);
-        assert_eq!(DirtyFlags::BIND_TEXT.bits(), 0b00_0010);
-        assert_eq!(DirtyFlags::BIND_A11Y.bits(), 0b00_0100);
-        assert_eq!(DirtyFlags::LAYOUT.bits(), 0b00_1000);
-        assert_eq!(DirtyFlags::PAINT.bits(), 0b01_0000);
-        assert_eq!(DirtyFlags::A11Y.bits(), 0b10_0000);
+        assert_eq!(DirtyFlags::BIND_STYLE.bits(), 0b000_0001);
+        assert_eq!(DirtyFlags::BIND_TEXT.bits(), 0b000_0010);
+        assert_eq!(DirtyFlags::BIND_A11Y.bits(), 0b000_0100);
+        assert_eq!(DirtyFlags::LAYOUT.bits(), 0b000_1000);
+        assert_eq!(DirtyFlags::PAINT.bits(), 0b001_0000);
+        assert_eq!(DirtyFlags::A11Y.bits(), 0b010_0000);
+        assert_eq!(DirtyFlags::BIND_CANVAS.bits(), 0b100_0000);
         assert_eq!(
             DirtyFlags::BIND.bits(),
-            (DirtyFlags::BIND_STYLE | DirtyFlags::BIND_TEXT | DirtyFlags::BIND_A11Y).bits()
+            (DirtyFlags::BIND_STYLE
+                | DirtyFlags::BIND_TEXT
+                | DirtyFlags::BIND_A11Y
+                | DirtyFlags::BIND_CANVAS)
+                .bits()
         );
-        assert_eq!(DirtyFlags::all().bits(), 0b11_1111);
+        assert_eq!(DirtyFlags::all().bits(), 0b111_1111);
         assert_eq!(size_of::<DirtyFlags>(), 1, "u8 位表恰为 1 B");
     }
 

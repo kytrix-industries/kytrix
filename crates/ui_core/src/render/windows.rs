@@ -1,5 +1,6 @@
 pub(crate) mod atlas;
 pub(crate) mod compositor;
+pub(crate) mod compositor_clock;
 pub(crate) mod debug;
 pub(crate) mod device;
 pub(crate) mod diagnostics;

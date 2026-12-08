@@ -45,7 +45,7 @@ header 声音按钮、`perpetual_statistics` 的一 crate 多 widget 布局）�
 8. **持久化选项自己读回（`config()`）并上报（`config_change.publish(app)`）**；改了字段不上报，改动只活在内存里。
 9. **应用设置只经注入的服务读**：语言 / 外观 / 数据时区 / 账户 / 目录 / 服务连接全部在 `WidgetServices` 里，不读进程全局、不
    自造 watch / 轮询。
-10. **动画由 widget 自己请求帧、收敛即停，并尊重 `reduce_motion`**（见 §8）。
+10. **动画归引擎，`sync` 只做状态对账，并尊重 `reduce_motion`**（见 §8 与根 `AGENTS.md` §7）：视觉进度必须由引擎动画通道提供（`AnimationTarget` / `AnimatedValue` 驱动 `bind_*`，含 `bind_canvas` 在帧时间求值）；禁止在 `sync` 里读动画进度写视觉、禁止用 `after`/`after_scoped`/自装 `on_frame`/逐帧 `sync` 实现动画；`reduce_motion` 为真直接落终值。
 11. **kit 组件的 `key` / action 名必须经 `cx.unique_key(后缀)` 生成，禁止常量 key**：kit 的 key 派生调试 id 与节点上的
     action 身份（`"<key>.click"` 等 `Action::Custom` 只是节点派发键，不再有应用级 map）。两个 pane 用同一常量 key 时，
     两边节点各自持有自己的 handler（同节点同 Action 后写替换，跨节点不覆盖），但 action 身份在应用内不再唯一：程序化派发 /
@@ -150,7 +150,7 @@ pub trait WidgetView: Sized + 'static {
 | `new(app, …)` | `WidgetView::new` | `AnyWidget::mount` | 建信号与协作者；**不启动工作** |
 | `build(tree, parent)` | `WidgetView::body` / `header` | 框架（body 首次有内容时）/ pane | 只建节点 |
 | `mount` / `attach` | —（框架） | 框架 | 建 surface 壳，把正文槽交给 widget |
-| `sync(app)` | `WidgetView::sync` + `WidgetSurface::sync` | `FrameRouter`（每帧） | 自绘重画 / 倒计时 / 行同步 + 展示规则 |
+| `sync(app)` | `WidgetView::sync` + `WidgetSurface::sync` | `FrameRouter`（有触发的泵轮） | 自绘重画 / 倒计时 / 行同步 + 展示规则（不驱动动画进度） |
 | `dispatch(app, &Event)` | `WidgetView::dispatch`（经冻结契约入口 `AnyWidget::dispatch`） | `WidgetView::dispatch` 只能经冻结契约入口 `AnyWidget::dispatch` 到达，后者当前无调用者（P6 已知边界） | 框架控件先消费 |
 | `release(app)` | `WidgetView::release` | `AnyWidget::release` | 释放 kit 组件 / 解绑 / 取消定时器 |
 
@@ -337,7 +337,7 @@ cx.handle() / cx.spawn(future) / cx.runtime()
 | `open_url: Rc<dyn Fn(&str)>` | 打开外部链接 | 调用即可，不碰浏览器 / shell |
 | `sound: Rc<dyn Fn(&'static str) -> Option<Bytes>>` | 应用层音效字节 | `None` = 本宿主无音频（测试通常如此），不是错误 |
 | `reduce_motion: Signal<bool>` | 无障碍减弱动效（引擎 flag 的唯一来源：builder 绑定后与 `App::reduce_motion()` 同源） | 动画前读 `cx.app().reduce_motion()`，为真直接落终值 |
-| `frame_router: Rc<FrameRouter>` | 应用级唯一的每帧扇出 | 经 `cx.frame_router()` 取；框架的 widget 路由已在上面。widget 自建 router 装不上单槽、路由永不跑 |
+| `frame_router: Rc<FrameRouter>` | 应用级唯一的触发扇出（`App::on_frame` 单槽；只有输入/资源/状态等触发时才跑，动画帧不依赖它） | 经 `cx.frame_router()` 取；框架的 widget 路由已在上面。widget 自建 router 装不上单槽、路由永不跑 |
 | `runtime: tokio::runtime::Handle` | stream / RPC 的运行时 | 不自己建 runtime |
 
 **数据时区与账户**：画的那一帧读 `cx.data_time_zone()` / `cx.account()`（由设置快照派生，不缓存、不格式化后存快照）；
@@ -443,8 +443,9 @@ if generation != self.seen {
 - **释放顺序**：`WidgetView::release` 里 release 自己建的 kit 组件（节点仍在，可解绑 / 停动画），**不要自己删 surface 节点**；
   框架随后 `remove_node_with_scope` 先删子树、再释放 scope。自己持有、但不在 surface 子树里的节点 / 作用域，必须在
   `release` 里显式清理（`cx.app_mut().remove_node_with_scope(..)` 或 `release_scope`）。
-- 被隐藏的 spinner 不空转：占位切到正文时框架释放占位组件，widget 不需要操心；**widget 自己动画**时只在有可见位移时
-  `request_frame`，收敛立刻停，`reduce_motion` 为真直接落终值。
+- 被隐藏的 spinner 不空转：占位切到正文时框架释放占位组件，widget 不需要操心；**widget 自己的动画**必须交给引擎动画通道
+  （`AnimationTarget` / `AnimatedValue` + `bind_*`/`bind_canvas`），由引擎按帧时间推帧、收敛即停；`sync` 只做状态对账，
+  不得读动画进度写视觉，也不得为动画逐帧 `request_frame`；`reduce_motion` 为真直接落终值。
 - 调试选择器：框架占用 `WIDGET_SURFACE` / `WIDGET_SLOT` / `WIDGET_CONTENT` / `WIDGET_PLACEHOLDER` / `WIDGET_BANNER` 与
   `widget.{placeholder,banner}.action.*`；富文本 notice 的根是 `MARKDOWN`；kit / ui_kit 组件有自己的选择器；widget 自媒体
   用 `TEST_*` 或自有前缀。
@@ -543,8 +544,9 @@ if generation != self.seen {
     assert_eq!(harness.app().geometry().len(), baseline, "释放归还几何");
     ```
 
-    动画帧必须 `cx.request_frame()`：headless 的 `drain()` 每轮都跑 `sync`，只 `set_canvas` 不请求帧仍会提交，所以
-    「动画会不会停」的断言面是 `frame_requests()` 随动画轮次增长，不是 `rendered()`。
+    动画必须由引擎动画通道驱动（`AnimationTarget`/`AnimatedValue` + `bind_*`/`bind_canvas`）：测试用
+    `advance()` + `drain()` 推帧并断言中间态/终态与动画槽（`animations_running`）收敛，断言面不是
+    `frame_requests()` 随动画轮次增长；`request_frame()` 只用于结构性状态变化（内容/高度晚一帧出现等），不能用来驱动动画。
 - **倒计时 / 定时器测试写法**（P3-1g；取代 W2c 自建的 `ClockHost`，补 W2b 的倒计时 timer 缺口）：
 
   ```rust

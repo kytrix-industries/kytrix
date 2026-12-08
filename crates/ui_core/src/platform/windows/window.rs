@@ -34,7 +34,7 @@ use crate::{
         windows::{
             chrome,
             composition::{self, Composition},
-            dark_mode, dpi,
+            dark_mode, display_config, dpi,
             event_loop::{ResizeFrameDriver, WndProcState, wndproc},
             icon, ime, placement,
         },
@@ -76,6 +76,7 @@ pub(crate) struct NativeWindow {
     composition: Arc<Mutex<Composition>>,
     state: *mut WndProcState,
     composition_geometry: Option<((u32, u32), (u32, u32))>,
+    monitor: isize,
     scale: DevicePixelRatio,
     logical_size: LogicalSize,
     ime_area: Option<(LogicalRect, DevicePixelRatio)>,
@@ -197,6 +198,7 @@ impl NativeWindow {
             composition,
             state,
             composition_geometry: None,
+            monitor: display_config::monitor_handle(hwnd),
             scale: DevicePixelRatio::ONE,
             logical_size: options.size,
             ime_area: None,
@@ -232,6 +234,21 @@ impl NativeWindow {
     }
 
     pub(crate) fn refresh_hz(&self) -> Option<f32> {
+        display_config::display_source(self.hwnd)
+            .and_then(display_config::DisplaySource::valid_refresh_hz)
+            .or_else(|| self.devmode_refresh_hz())
+    }
+
+    pub(crate) fn sync_monitor(&mut self) -> Option<f32> {
+        let monitor = display_config::monitor_handle(self.hwnd);
+        if monitor == self.monitor {
+            return None;
+        }
+        self.monitor = monitor;
+        self.refresh_hz()
+    }
+
+    fn devmode_refresh_hz(&self) -> Option<f32> {
         let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
         let mut info = MONITORINFOEXW {
             monitorInfo: MONITORINFO {
@@ -520,6 +537,7 @@ impl NativeWindow {
     }
 
     pub(crate) fn requery_display(&mut self, app: &mut App) {
+        self.monitor = display_config::monitor_handle(self.hwnd);
         let dpi = dpi::window_dpi(self.hwnd);
         let Some(scale) = dpi::scale_from_dpi(dpi) else {
             return;
@@ -873,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn a_real_window_reports_a_plausible_refresh_rate() {
+    fn a_real_window_reports_a_refresh_rate_consistent_with_the_monitor_mode() {
         let options = WindowOptions::default();
         let native = NativeWindow::create(
             crate::window::WindowId::for_test(1),
@@ -884,18 +902,19 @@ mod tests {
             crate::a11y::adapter::A11yBridge::new().consumer_epoch(),
         )
         .expect("NativeWindow::create");
-        match native.refresh_hz() {
-            None => {}
-            Some(hz) => {
-                assert!(
-                    (24.0..=480.0).contains(&hz),
-                    "刷新率提示必须是真实量级：{hz}"
-                );
-                assert!(
-                    hz.fract() == 0.0,
-                    "EnumDisplaySettings 的频率是整数 Hz：{hz}"
-                );
-            }
+        let Some(hz) = native.refresh_hz() else {
+            return;
+        };
+        assert!(
+            (24.0..=480.0).contains(&hz),
+            "刷新率提示必须是真实量级：{hz}"
+        );
+        if let Some(mode_hz) = native.devmode_refresh_hz() {
+            let drift = (hz - mode_hz).abs() / mode_hz;
+            assert!(
+                drift < 0.005,
+                "分数刷新率提示必须与当前显示模式一致（±0.5%）：{hz} vs {mode_hz}"
+            );
         }
     }
 

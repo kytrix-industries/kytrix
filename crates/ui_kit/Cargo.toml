@@ -22,8 +22,9 @@ harness = false
 
 [dev-dependencies]
 criterion = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
-ui_core = { workspace = true, features = ["test-support", "automation"] }
+ui_core = { workspace = true, features = ["test-support", "automation", "perf-probe"] }
 
 [lints]
 workspace = true

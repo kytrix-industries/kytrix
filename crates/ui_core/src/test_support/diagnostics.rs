@@ -33,6 +33,7 @@ pub struct InstanceDump {
     pub kind: u32,
     pub atlas_page: u32,
     pub bounds: [f32; 4],
+    pub rotation: [f32; 4],
     pub corner_radius: [f32; 4],
     pub color0: [f32; 4],
     pub color1: [f32; 4],
@@ -85,13 +86,17 @@ impl fmt::Display for FrameDump {
         for (index, instance) in self.instances.iter().enumerate() {
             writeln!(
                 f,
-                "  inst {index} kind={} page={} bounds={:.4},{:.4},{:.4},{:.4} clip={} uv={:.4},{:.4},{:.4},{:.4}",
+                "  inst {index} kind={} page={} bounds={:.4},{:.4},{:.4},{:.4} rotation={:.4},{:.4},{:.4},{:.4} clip={} uv={:.4},{:.4},{:.4},{:.4}",
                 instance.kind,
                 instance.atlas_page,
                 instance.bounds[0],
                 instance.bounds[1],
                 instance.bounds[2],
                 instance.bounds[3],
+                instance.rotation[0],
+                instance.rotation[1],
+                instance.rotation[2],
+                instance.rotation[3],
                 instance.clip_index,
                 instance.uv[0],
                 instance.uv[1],
@@ -155,8 +160,9 @@ pub fn frame_dump(app: &TestApp) -> FrameDump {
     let Some(scene) = window.pending_scene().cloned() else {
         return dump;
     };
-    let now = std::time::Instant::now();
-    let expanded = crate::render::compose::expand_at(&scene, now, now).expect("frame_dump expand");
+    let sample_at = app.app().frame_sample_time();
+    let expanded =
+        crate::render::compose::expand_at(&scene, sample_at, sample_at).expect("frame_dump expand");
     let payload = &expanded.payload;
     let Some(palette) = payload.palette() else {
         return dump;
@@ -168,8 +174,11 @@ pub fn frame_dump(app: &TestApp) -> FrameDump {
         };
         for index in start..start.saturating_add(len) {
             if let Some(instance) = primitives.get(index as usize) {
-                let transform = palette.slot_transform(instance.params1[1] as u32);
-                dump.instances.push(instance_dump(instance, transform));
+                let slot = instance.params1[1] as u32;
+                let transform = palette.slot_transform(slot);
+                let rotation = palette.slot_rotation(slot);
+                dump.instances
+                    .push(instance_dump(instance, transform, rotation));
             }
         }
     }
@@ -178,30 +187,48 @@ pub fn frame_dump(app: &TestApp) -> FrameDump {
     dump
 }
 
-fn instance_dump(instance: &GpuPrimitive, transform: [f32; 4]) -> InstanceDump {
-    let [translate_x, translate_y, scale_x, scale_y] = transform;
+fn instance_dump(instance: &GpuPrimitive, transform: [f32; 4], rotation: [f32; 4]) -> InstanceDump {
     InstanceDump {
         kind: quantize(crate::paint::instance::encoded_kind(instance.params1[2]) as f32),
         atlas_page: quantize(crate::paint::instance::encoded_page(instance.params1[2]) as f32),
-        bounds: [
-            instance.bounds[0] * scale_x + translate_x,
-            instance.bounds[1] * scale_y + translate_y,
-            instance.bounds[2] * scale_x,
-            instance.bounds[3] * scale_y,
-        ],
+        bounds: transformed_rect(instance.bounds, transform, rotation),
+        rotation,
         corner_radius: instance.corner_radius,
         color0: instance.color0,
         color1: instance.color1,
         params0: instance.params0,
         clip_index: quantize(instance.params1[0]),
         uv: instance.uv,
-        clip_rect: [
-            instance.clip_rect[0] * scale_x + translate_x,
-            instance.clip_rect[1] * scale_y + translate_y,
-            instance.clip_rect[2] * scale_x,
-            instance.clip_rect[3] * scale_y,
-        ],
+        clip_rect: transformed_rect(instance.clip_rect, transform, rotation),
     }
+}
+
+fn transformed_rect(rect: [f32; 4], transform: [f32; 4], rotation: [f32; 4]) -> [f32; 4] {
+    let [translate_x, translate_y, scale_x, scale_y] = transform;
+    let [cos, sin, pivot_x, pivot_y] = rotation;
+    let corners = [
+        (rect[0], rect[1]),
+        (rect[0] + rect[2], rect[1]),
+        (rect[0], rect[1] + rect[3]),
+        (rect[0] + rect[2], rect[1] + rect[3]),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (x, y) in corners {
+        let world_x = x * scale_x + translate_x;
+        let world_y = y * scale_y + translate_y;
+        let offset_x = world_x - pivot_x;
+        let offset_y = world_y - pivot_y;
+        let rotated_x = offset_x * cos - offset_y * sin + pivot_x;
+        let rotated_y = offset_x * sin + offset_y * cos + pivot_y;
+        min_x = min_x.min(rotated_x);
+        min_y = min_y.min(rotated_y);
+        max_x = max_x.max(rotated_x);
+        max_y = max_y.max(rotated_y);
+    }
+    [min_x, min_y, max_x - min_x, max_y - min_y]
 }
 
 fn op_dump(op: &FrameOp) -> OpDump {
@@ -374,6 +401,7 @@ impl fmt::Display for DependencyGraphDump {
                         crate::node::dependency::BindChannel::Style => "style",
                         crate::node::dependency::BindChannel::Text => "text",
                         crate::node::dependency::BindChannel::A11y => "a11y",
+                        crate::node::dependency::BindChannel::Canvas => "canvas",
                     }
                 )?;
             }
@@ -622,6 +650,80 @@ mod tests {
         );
         assert!(first.contains("clips 1"), "{first}");
         assert!(first.ends_with('\n'), "{first}");
+    }
+
+    #[test]
+    fn frame_dump_reports_the_palette_rotation_and_transforms_bounds() {
+        use std::time::Duration;
+
+        use crate::interaction::{AnimationSpec, AnimationTarget, Easing};
+
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let node = NodeBuilder::boxed()
+            .style(
+                crate::paint::style_builder::StyleBuilder::new()
+                    .absolute()
+                    .left(px(20.0))
+                    .top(px(30.0))
+                    .size(px(60.0), px(40.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(app.app_mut().window_mut(window).unwrap().tree_mut(), root)
+            .expect("box");
+        let _ = app.drain().expect("warm frame");
+        app.app_mut()
+            .animate(
+                window,
+                node,
+                AnimationTarget::Rotate(std::f32::consts::FRAC_PI_2),
+                AnimationSpec::tween(Duration::from_millis(100), Easing::Linear),
+            )
+            .expect("rotate");
+        app.advance(Duration::from_millis(50));
+        let _ = app.drain().expect("rotation frame");
+
+        let dump = frame_dump(&app);
+        assert_eq!(dump.instances.len(), 1, "一个着色 box 必须导出一个实例");
+        let instance = dump.instances[0];
+        let quarter = std::f32::consts::FRAC_PI_4;
+        assert!(
+            (instance.rotation[0] - quarter.cos()).abs() < 1e-3,
+            "dump 必须带出调色板旋转 cos：{:?}",
+            instance.rotation
+        );
+        assert!(
+            (instance.rotation[1].abs() - quarter.sin()).abs() < 1e-3,
+            "dump 必须带出调色板旋转 sin：{:?}",
+            instance.rotation
+        );
+        let bounds = app.probe().bounds(node).expect("bounds");
+        let center_x = bounds.origin.x.value() + bounds.size.width.value() / 2.0;
+        let center_y = bounds.origin.y.value() + bounds.size.height.value() / 2.0;
+        assert!(
+            (instance.rotation[2] - center_x).abs() < 0.5
+                && (instance.rotation[3] - center_y).abs() < 0.5,
+            "旋转枢轴必须是节点盒中心的设备坐标：{:?} vs ({center_x},{center_y})",
+            instance.rotation
+        );
+        let extent = 30.0 * quarter.cos() + 20.0 * quarter.sin();
+        assert!(
+            (instance.bounds[2] - extent * 2.0).abs() < 0.5
+                && (instance.bounds[3] - extent * 2.0).abs() < 0.5,
+            "45° 旋转后的包围盒必须覆盖扫掠范围：{:?}",
+            instance.bounds
+        );
+        assert!(
+            (instance.bounds[0] - (center_x - extent)).abs() < 0.5
+                && (instance.bounds[1] - (center_y - extent)).abs() < 0.5,
+            "包围盒原点必须按旋转后的 AABB 计算：{:?}",
+            instance.bounds
+        );
     }
 
     #[test]
@@ -914,5 +1016,326 @@ mod tests {
         assert_static::<A11yNodeDump>();
         assert_static::<DamageOverlay>();
         let _ = A11yNodeId::from_stable(1);
+    }
+}
+
+#[cfg(test)]
+mod behavior_gates {
+    use std::{cell::Cell, rc::Rc, time::Duration};
+
+    use crate::{
+        interaction::{AnimatedValue, AnimationSpec, AnimationTarget, Easing},
+        math::{LogicalSize, px},
+        node::{builder::NodeBuilder, id::NodeId},
+        paint::{color::Color, style::PaintSpec, style_builder::StyleBuilder},
+        test_support::app::TestApp,
+    };
+
+    const TICK: Duration = Duration::from_millis(16);
+    const TWEEN: Duration = Duration::from_millis(100);
+
+    fn app_with_styled_box() -> (TestApp, NodeId) {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let root = app.app().window(window).expect("window").tree().root();
+        let node = NodeBuilder::boxed()
+            .style(
+                StyleBuilder::new()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .size(px(40.0), px(40.0))
+                    .build(),
+            )
+            .paint(PaintSpec {
+                background: Color::WHITE,
+                ..PaintSpec::default()
+            })
+            .build(
+                app.app_mut().window_mut(window).expect("window").tree_mut(),
+                root,
+            )
+            .expect("node");
+        let _ = app.drain().expect("warm frame");
+        (app, node)
+    }
+
+    fn pump_round(app: &mut TestApp) {
+        app.app_mut().run_frame_hook_for_test();
+        let _ = app.drain().expect("frame");
+    }
+
+    #[test]
+    fn animation_advances_without_frame_hook_triggers_or_per_frame_sync() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let transient = app.app_mut().transient(0.0_f32);
+        let hooks = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&hooks);
+        app.app_mut().on_frame(move |_| {
+            observed.set(observed.get() + 1);
+        });
+        pump_round(&mut app);
+        let hooks_before = hooks.get();
+        app.app_mut()
+            .animate_values(
+                window,
+                AnimatedValue::Scalar {
+                    target: transient,
+                    to: 1.0,
+                },
+                &[],
+                AnimationSpec::tween(TWEEN, Easing::Linear),
+            )
+            .expect("animate");
+        let mut seen_intermediate = false;
+        for _ in 0..3 {
+            app.advance(TICK);
+            pump_round(&mut app);
+            let value = *app.app().read_transient(&transient);
+            seen_intermediate |= value > 0.0 && value < 1.0;
+        }
+        assert!(
+            seen_intermediate,
+            "两次 sync 之间动画必须出现过严格介于两端的中间态"
+        );
+        assert_eq!(
+            hooks.get(),
+            hooks_before,
+            "动画帧不得触发应用级 frame hook（hook 不是动画驱动）"
+        );
+        app.advance(TWEEN);
+        pump_round(&mut app);
+        assert!(
+            (*app.app().read_transient(&transient) - 1.0).abs() < 1e-6,
+            "只靠引擎推帧必须收敛到终值"
+        );
+        assert!(!app.app().animations_running(window));
+    }
+
+    #[test]
+    fn a_settled_animation_leaves_no_frame_requests_or_dirty_paint() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let transient = app.app_mut().transient(0.0_f32);
+        app.app_mut()
+            .animate_values(
+                window,
+                AnimatedValue::Scalar {
+                    target: transient,
+                    to: 1.0,
+                },
+                &[],
+                AnimationSpec::tween(TWEEN, Easing::Linear),
+            )
+            .expect("animate");
+        app.advance(TWEEN * 2);
+        pump_round(&mut app);
+        assert!(!app.app().animations_running(window), "动画必须自然结束");
+        for _ in 0..3 {
+            app.advance(TICK);
+            pump_round(&mut app);
+        }
+        let requests = app.app().frame_requests();
+        let hooks = app.app().frame_hook_invocations();
+        let frames = app.app().window(window).expect("window").frame_index();
+        for _ in 0..8 {
+            app.advance(TICK * 4);
+            pump_round(&mut app);
+            assert!(!app.frame_record().rendered, "稳态不得再产生脏绘制帧");
+        }
+        assert_eq!(app.app().frame_requests(), requests, "稳态不得请求帧");
+        assert_eq!(
+            app.app().frame_hook_invocations(),
+            hooks,
+            "稳态不得再触发应用 frame hook"
+        );
+        assert_eq!(
+            app.app().window(window).expect("window").frame_index(),
+            frames,
+            "稳态不得再提交帧"
+        );
+    }
+
+    #[test]
+    fn an_idle_window_submits_zero_frames_over_simulated_seconds() {
+        let (mut app, _node) = app_with_styled_box();
+        let window = app.window_id();
+        let requests = app.app().frame_requests();
+        let hooks = app.app().frame_hook_invocations();
+        let frames = app.app().window(window).expect("window").frame_index();
+        for _ in 0..125 {
+            app.advance(TICK);
+            app.app_mut().run_frame_hook_for_test();
+            let record = app.drain().expect("idle frame");
+            assert!(!record.rendered, "空闲窗口不得出帧");
+        }
+        assert_eq!(
+            app.app().window(window).expect("window").frame_index(),
+            frames,
+            "2 秒模拟空闲必须提交零帧（I1/I3）"
+        );
+        assert_eq!(app.app().frame_requests(), requests, "空闲不得请求帧");
+        assert_eq!(
+            app.app().frame_hook_invocations(),
+            hooks,
+            "空闲不得触发 hook"
+        );
+    }
+
+    #[test]
+    fn the_headless_drain_path_bypasses_begin_frame_tokens_by_design() {
+        let mut app = TestApp::new();
+        let window = app.window_id();
+        let transient = app.app_mut().transient(0.0_f32);
+        let clock = app
+            .app()
+            .window(window)
+            .expect("window")
+            .frame_clock()
+            .counters();
+        assert_eq!(clock.produced, 0, "headless 起始不得有 BeginFrame token");
+        app.app_mut()
+            .animate_values(
+                window,
+                AnimatedValue::Scalar {
+                    target: transient,
+                    to: 1.0,
+                },
+                &[],
+                AnimationSpec::tween(TWEEN, Easing::Linear),
+            )
+            .expect("animate");
+        for _ in 0..8 {
+            app.advance(TICK);
+            let _ = app.drain().expect("animation frame");
+        }
+        let committed = app.app().window(window).expect("window").frame_index();
+        let clock = app
+            .app()
+            .window(window)
+            .expect("window")
+            .frame_clock()
+            .counters();
+        assert!(
+            committed.get() > 0,
+            "headless drain 必须真实提交动画帧（{committed:?}）"
+        );
+        assert_eq!(
+            clock.produced, 0,
+            "headless pump 直接调用 App::frame，不经过合成器时钟，BeginFrame token 必须为零"
+        );
+        assert_eq!(clock.taken, 0, "没有 token 可被消费");
+        assert_eq!(
+            clock.superseded, 0,
+            "headless 路径不存在 token 替换（该断言记录设计边界，而非缺陷）"
+        );
+    }
+
+    fn in_flight_layout_width(app: &TestApp, node: NodeId) -> crate::math::LogicalPx {
+        app.probe().bounds(node).expect("bounds").size.width
+    }
+
+    #[test]
+    fn a_resize_during_a_layout_animation_keeps_the_engine_target() {
+        let (mut app, node) = app_with_styled_box();
+        let window = app.window_id();
+        app.app_mut()
+            .animate_layout(
+                window,
+                node,
+                AnimationTarget::Width(px(120.0)),
+                AnimationSpec::tween(TWEEN, Easing::Linear),
+            )
+            .expect("animate_layout");
+        app.advance(TICK * 2);
+        let _ = app.drain().expect("mid frame");
+        let mid = in_flight_layout_width(&app, node);
+        assert!(
+            mid > px(40.0) && mid < px(120.0),
+            "动画过程中宽度必须严格介于两端：{mid:?}"
+        );
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .set_size(LogicalSize::new(px(320.0), px(240.0)));
+        app.advance(TICK);
+        let _ = app.drain().expect("resize frame");
+        let after_resize = in_flight_layout_width(&app, node);
+        assert!(
+            app.app().animations_running(window),
+            "resize 不得取消动画槽（布局变化必须由引擎继续推帧）"
+        );
+        assert!(
+            after_resize >= mid,
+            "resize 帧宽度不得回退：{mid:?} -> {after_resize:?}"
+        );
+        assert!(
+            after_resize < px(120.0),
+            "resize 帧宽度不得瞬间吸附到目标：{after_resize:?}"
+        );
+        app.advance(TICK);
+        let _ = app.drain().expect("post-resize frame");
+        let continuing = in_flight_layout_width(&app, node);
+        assert!(
+            continuing > after_resize && continuing < px(120.0),
+            "resize 后动画必须继续插值到原目标：{after_resize:?} -> {continuing:?}"
+        );
+        assert!(
+            app.app().animations_running(window),
+            "resize 后原动画槽必须仍在运行"
+        );
+        app.app_mut()
+            .animate_layout(
+                window,
+                node,
+                AnimationTarget::Width(px(90.0)),
+                AnimationSpec::tween(TWEEN, Easing::Linear),
+            )
+            .expect("redirect after resize");
+        app.advance(TWEEN * 2);
+        let _ = app.drain().expect("settle frame");
+        let settled = in_flight_layout_width(&app, node);
+        assert!(
+            (settled.value() - 90.0).abs() < 0.5,
+            "resize 后重定向必须在新布局下收敛到新目标：{settled:?}"
+        );
+        assert!(
+            !app.app().animations_running(window),
+            "resize 重定向后动画必须正常结束"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_layout_animation_fails_the_resize_gate_predicate() {
+        let (mut app, node) = app_with_styled_box();
+        let window = app.window_id();
+        let id = app
+            .app_mut()
+            .animate_layout(
+                window,
+                node,
+                AnimationTarget::Width(px(120.0)),
+                AnimationSpec::tween(TWEEN, Easing::Linear),
+            )
+            .expect("animate_layout");
+        app.advance(TICK * 2);
+        let _ = app.drain().expect("mid frame");
+        let mid = in_flight_layout_width(&app, node);
+        app.app_mut()
+            .window_mut(window)
+            .expect("window")
+            .set_size(LogicalSize::new(px(320.0), px(240.0)));
+        app.advance(TICK);
+        let _ = app.drain().expect("resize frame");
+        assert!(app.app_mut().cancel_animation(&id), "取消在飞动画必须成功");
+        app.advance(TICK);
+        let _ = app.drain().expect("cancelled frame");
+        let width = in_flight_layout_width(&app, node);
+        let running = app.app().animations_running(window);
+        assert!(
+            !(running && width > mid && width < px(120.0)),
+            "若 resize 取消了动画，闸门谓词（仍在运行且严格介于两端）必须为假：{width:?} running={running}"
+        );
     }
 }

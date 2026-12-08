@@ -101,6 +101,7 @@ pub(crate) fn unbind_key(app: &mut App, key: KeyCode, modifiers: Modifiers) -> b
 }
 
 pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePassReport> {
+    let frame_time = app.frame_time;
     let App {
         store,
         graph,
@@ -122,6 +123,7 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
     let mut evaluated = 0usize;
     let mut text_evaluated = 0usize;
     let mut text_changed = 0usize;
+    let mut canvas_evaluated = 0usize;
     let mut follow_up = false;
     let nodes = tree.take_dirty_bind();
     for node in nodes.iter().copied() {
@@ -133,8 +135,10 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
             tree.clear_bind(node);
             continue;
         }
+        let layout_bounds = target.layout().bounds;
         let mut bind_style = tree.take_bind_style(node);
         let mut bind_text = tree.take_bind_text(node);
+        let mut bind_canvas = tree.take_bind_canvas(node);
         let mut bind_a11y = tree.take_bind_a11y(node);
         let values = store.values();
         let focus = visible::style(tree, node, focus_target, focus_visible);
@@ -151,8 +155,15 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
                         clear_channel(tree, graph, window, node, channel);
                         continue;
                     };
-                    let (patch, tracker) =
-                        read_channel(values, focus, interaction, tracker, |ctx| compute(ctx));
+                    let (patch, tracker) = read_channel(
+                        values,
+                        focus,
+                        interaction,
+                        frame_time,
+                        layout_bounds,
+                        tracker,
+                        |ctx| compute(ctx),
+                    );
                     evaluated += 1;
                     follow_up |= commit_channel(tree, graph, window, node, channel, tracker);
                     tree.set_style_patch(node, patch);
@@ -162,8 +173,15 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
                         clear_channel(tree, graph, window, node, channel);
                         continue;
                     };
-                    let (value, tracker) =
-                        read_channel(values, focus, interaction, tracker, |ctx| bind(ctx));
+                    let (value, tracker) = read_channel(
+                        values,
+                        focus,
+                        interaction,
+                        frame_time,
+                        layout_bounds,
+                        tracker,
+                        |ctx| bind(ctx),
+                    );
                     text_evaluated += 1;
                     follow_up |= commit_channel(tree, graph, window, node, channel, tracker);
                     let style = tree
@@ -196,10 +214,50 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
                         clear_channel(tree, graph, window, node, channel);
                         continue;
                     };
-                    let (value, tracker) =
-                        read_channel(values, focus, interaction, tracker, |ctx| bind(ctx));
+                    let (value, tracker) = read_channel(
+                        values,
+                        focus,
+                        interaction,
+                        frame_time,
+                        layout_bounds,
+                        tracker,
+                        |ctx| bind(ctx),
+                    );
                     follow_up |= commit_channel(tree, graph, window, node, channel, tracker);
                     let _ = crate::a11y::tree::write_a11y_patch(tree, node, value);
+                }
+                BindChannel::Canvas => {
+                    let Some(bind) = bind_canvas.as_ref() else {
+                        clear_channel(tree, graph, window, node, channel);
+                        continue;
+                    };
+                    let stale_deps = tree
+                        .channel_deps(node, BindChannel::Canvas)
+                        .is_some_and(|deps| deps.iter().any(|signal| !store.is_live(*signal)));
+                    if stale_deps {
+                        bind_canvas = None;
+                        tree.clear_canvas_bind_bounds(node);
+                        clear_channel(tree, graph, window, node, channel);
+                        continue;
+                    }
+                    let (value, tracker) = read_channel(
+                        values,
+                        focus,
+                        interaction,
+                        frame_time,
+                        layout_bounds,
+                        tracker,
+                        |ctx| bind(ctx),
+                    );
+                    canvas_evaluated += 1;
+                    follow_up |= commit_channel(tree, graph, window, node, channel, tracker);
+                    let changed = tree
+                        .canvas(node)
+                        .is_none_or(|existing| existing.as_ref() != &value);
+                    if changed {
+                        tree.set_canvas(node, value);
+                    }
+                    tree.set_canvas_bind_bounds(node, layout_bounds);
                 }
             }
         }
@@ -208,6 +266,9 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
         }
         if let Some(bind) = bind_text.take() {
             tree.put_bind_text(node, bind);
+        }
+        if let Some(bind) = bind_canvas.take() {
+            tree.put_bind_canvas(node, bind);
         }
         if let Some(bind) = bind_a11y.take() {
             tree.put_bind_a11y(node, bind);
@@ -226,10 +287,11 @@ pub(crate) fn refresh_styles(app: &mut App, window: WindowId) -> Option<StylePas
         follow_up,
         text_evaluated,
         text_changed,
+        canvas_evaluated,
     })
 }
 
-fn bind_channels(flags: DirtyFlags) -> SmallVec<[BindChannel; 3]> {
+fn bind_channels(flags: DirtyFlags) -> SmallVec<[BindChannel; 4]> {
     let mut channels = SmallVec::new();
     for channel in BindChannel::ALL {
         if flags.contains(channel.bind_flag()) {
@@ -243,11 +305,20 @@ fn read_channel<T>(
     values: &[crate::node::signal::SignalSlot],
     focus: crate::focus::visible::FocusStyle,
     interaction: style::InteractionStyle<'_>,
+    frame_time: std::time::Instant,
+    layout_bounds: crate::math::LogicalRect,
     mut tracker: ReadTracker,
     read: impl FnOnce(&mut ReadCtx<'_>) -> T,
 ) -> (T, ReadTracker) {
     let value = {
-        let mut ctx = ReadCtx::new(values, focus, interaction, &mut tracker);
+        let mut ctx = ReadCtx::new(
+            values,
+            focus,
+            interaction,
+            frame_time,
+            layout_bounds,
+            &mut tracker,
+        );
         read(&mut ctx)
     };
     (value, tracker)
@@ -482,5 +553,558 @@ mod tests {
         assert_eq!(content.text, "a b");
         assert_eq!(content.runs().len(), 1);
         assert_eq!(content.inline_boxes.len(), 1);
+    }
+
+    fn canvas_of_width(width: f32) -> crate::paint::canvas::Canvas {
+        let bounds = crate::math::LogicalRect::new(px(0.0), px(0.0), px(width), px(40.0));
+        let mut canvas = crate::paint::canvas::Canvas::new(bounds);
+        canvas.push_quad(crate::paint::primitive::Quad {
+            bounds,
+            corner_radius: [px(0.0); 4],
+            paint: crate::paint::primitive::QuadPaint::Solid {
+                fill: crate::paint::color::Color::WHITE,
+                border: None,
+            },
+        });
+        canvas
+    }
+
+    fn canvas_node(
+        app: &mut App,
+        window: crate::window::WindowId,
+        bind: impl Fn(&mut crate::node::dependency::ReadCtx<'_>) -> crate::paint::canvas::Canvas
+        + 'static,
+    ) -> crate::node::id::NodeId {
+        let w = app.window_mut(window).expect("window");
+        let root = w.tree().root();
+        NodeBuilder::canvas(crate::paint::canvas::Canvas::default())
+            .layout_override(crate::math::LogicalRect::new(
+                px(0.0),
+                px(0.0),
+                px(40.0),
+                px(40.0),
+            ))
+            .bind_canvas(bind)
+            .build(w.tree_mut(), root)
+            .expect("build")
+    }
+
+    fn canvas_width(
+        app: &App,
+        window: crate::window::WindowId,
+        node: crate::node::id::NodeId,
+    ) -> f32 {
+        app.window(window)
+            .expect("window")
+            .tree()
+            .canvas(node)
+            .expect("canvas")
+            .bounds()
+            .size
+            .width
+            .value()
+    }
+
+    #[test]
+    fn bind_canvas_evaluates_once_and_recomputes_only_on_dependency_change() {
+        use std::{cell::Cell, rc::Rc};
+
+        let (_runtime, mut app) = new_app();
+        let window = app.create_window(WindowOptions::default());
+        let signal = app.signal(20.0f32);
+        let evaluations = Rc::new(Cell::new(0usize));
+        let counter = Rc::clone(&evaluations);
+        let node = canvas_node(&mut app, window, move |cx| {
+            counter.set(counter.get() + 1);
+            let width = *cx.read(&signal);
+            canvas_of_width(width)
+        });
+        let first = refresh_styles(&mut app, window).expect("style pass");
+        assert_eq!(first.canvas_evaluated, 1, "首次求值必须走 canvas 通道");
+        assert_eq!(evaluations.get(), 1);
+        assert_eq!(canvas_width(&app, window, node), 20.0);
+        assert_eq!(
+            app.window(window)
+                .expect("window")
+                .tree()
+                .canvas_generation(node),
+            Some(1),
+            "首次求值必须写入 canvas"
+        );
+
+        let steady = refresh_styles(&mut app, window).expect("style pass");
+        assert_eq!(steady.canvas_evaluated, 0, "干净通道不得重算");
+        assert_eq!(evaluations.get(), 1, "干净通道不得调用闭包");
+        assert_eq!(
+            app.window(window)
+                .expect("window")
+                .tree()
+                .canvas_generation(node),
+            Some(1),
+            "干净通道不得重写 canvas"
+        );
+
+        assert!(app.write(&signal, 30.0));
+        let changed = refresh_styles(&mut app, window).expect("style pass");
+        assert_eq!(changed.canvas_evaluated, 1);
+        assert_eq!(evaluations.get(), 2);
+        assert_eq!(canvas_width(&app, window, node), 30.0);
+        assert_eq!(
+            app.window(window)
+                .expect("window")
+                .tree()
+                .canvas_generation(node),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn bind_canvas_writes_only_when_content_differs_and_manual_set_canvas_still_applies() {
+        use std::{cell::Cell, rc::Rc};
+
+        let (_runtime, mut app) = new_app();
+        let window = app.create_window(WindowOptions::default());
+        let evaluations = Rc::new(Cell::new(0usize));
+        let counter = Rc::clone(&evaluations);
+        let node = canvas_node(&mut app, window, move |_cx| {
+            counter.set(counter.get() + 1);
+            canvas_of_width(25.0)
+        });
+        let _ = refresh_styles(&mut app, window).expect("style pass");
+        assert_eq!(evaluations.get(), 1);
+        let tree = app.window_mut(window).expect("window").tree_mut();
+        assert!(tree.mark_bind(node));
+        let again = refresh_styles(&mut app, window).expect("style pass");
+        assert_eq!(again.canvas_evaluated, 1);
+        assert_eq!(evaluations.get(), 2);
+        assert_eq!(
+            app.window(window)
+                .expect("window")
+                .tree()
+                .canvas_generation(node),
+            Some(1),
+            "产出内容相同时不得重写 canvas"
+        );
+
+        assert!(
+            app.window_mut(window)
+                .expect("window")
+                .set_canvas(node, canvas_of_width(55.0))
+                .expect("set_canvas")
+        );
+        assert_eq!(canvas_width(&app, window, node), 55.0);
+        let manual = app
+            .window(window)
+            .expect("window")
+            .tree()
+            .canvas_generation(node);
+        let _ = refresh_styles(&mut app, window).expect("style pass");
+        assert_eq!(
+            canvas_width(&app, window, node),
+            55.0,
+            "干净通道不得覆盖手动 canvas"
+        );
+        assert_eq!(
+            app.window(window)
+                .expect("window")
+                .tree()
+                .canvas_generation(node),
+            manual
+        );
+
+        let tree = app.window_mut(window).expect("window").tree_mut();
+        assert!(tree.mark_bind(node));
+        let _ = refresh_styles(&mut app, window).expect("style pass");
+        assert_eq!(
+            canvas_width(&app, window, node),
+            25.0,
+            "通道重新求值后必须写回 bind 产出的 canvas"
+        );
+    }
+
+    #[test]
+    fn bind_canvas_recomputes_while_a_transient_animation_advances_then_stops() {
+        use std::{cell::Cell, rc::Rc};
+
+        let (_runtime, mut app) = new_app();
+        let window = app.create_window(WindowOptions::default());
+        let progress = app.transient(0.0f32);
+        let evaluations = Rc::new(Cell::new(0usize));
+        let counter = Rc::clone(&evaluations);
+        let node = canvas_node(&mut app, window, move |cx| {
+            counter.set(counter.get() + 1);
+            canvas_of_width(*cx.read_transient(&progress) * 40.0)
+        });
+        let _ = refresh_styles(&mut app, window).expect("style pass");
+        let _ = app.frame(window).expect("window").expect("warm frame");
+        let baseline = evaluations.get();
+        assert_eq!(canvas_width(&app, window, node), 0.0);
+
+        app.animate_values(
+            window,
+            crate::interaction::AnimatedValue::Scalar {
+                target: progress,
+                to: 1.0,
+            },
+            &[node],
+            crate::interaction::AnimationSpec::tween(
+                std::time::Duration::from_millis(48),
+                crate::interaction::Easing::Linear,
+            ),
+        )
+        .expect("animate transient");
+        let mut observed = Vec::new();
+        for _ in 0..3 {
+            app.advance_clock(std::time::Duration::from_millis(16));
+            let _ = app.frame(window).expect("window").expect("frame");
+            observed.push(canvas_width(&app, window, node));
+        }
+        assert_eq!(evaluations.get() - baseline, 3, "动画帧必须逐帧重算 canvas");
+        assert!(
+            observed[0] > 0.0 && observed[0] < 40.0,
+            "中间帧必须出现介于两端之间的 canvas：{observed:?}"
+        );
+        assert!(
+            observed.windows(2).all(|pair| pair[1] >= pair[0]),
+            "canvas 宽度必须单调上升：{observed:?}"
+        );
+        assert!(!app.animations_running(window));
+        assert_eq!(canvas_width(&app, window, node), 40.0);
+
+        let settled = evaluations.get();
+        for _ in 0..3 {
+            app.advance_clock(std::time::Duration::from_millis(16));
+            let _ = app.frame(window).expect("window").expect("frame");
+        }
+        assert_eq!(
+            evaluations.get(),
+            settled,
+            "动画结束后稳态帧不得再重算 canvas"
+        );
+    }
+
+    #[test]
+    fn read_ctx_frame_time_is_the_begin_frame_present_deadline_and_falls_back_to_the_clock() {
+        use std::{cell::Cell, rc::Rc, time::Duration};
+
+        let (_runtime, mut app) = new_app();
+        let window = app.create_window(WindowOptions::default());
+        let recorded = Rc::new(Cell::new(None));
+        let sink = Rc::clone(&recorded);
+        {
+            let w = app.window_mut(window).expect("window");
+            let root = w.tree().root();
+            NodeBuilder::boxed()
+                .bind_style(move |cx| {
+                    sink.set(Some(cx.frame_time()));
+                    crate::paint::style::StylePatch::default()
+                })
+                .build(w.tree_mut(), root)
+                .expect("build");
+        }
+        let clock_time = app.clock();
+        let deadline = clock_time + Duration::from_secs(5);
+        let period = Duration::from_millis(8);
+        let frame_clock = app.window(window).expect("window").frame_clock().clone();
+        assert!(frame_clock.request_frame());
+        assert!(frame_clock.note_vsync(deadline - period, period));
+        let _ = app.begin_frame_tick().expect("begin frame tick");
+        assert_eq!(
+            recorded.get(),
+            Some(deadline),
+            "ReadCtx::frame_time 必须是当前 BeginFrame.present_deadline"
+        );
+
+        let node = app
+            .window(window)
+            .expect("window")
+            .tree()
+            .child_at(app.window(window).expect("window").tree().root(), 0)
+            .expect("node");
+        app.window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .mark_bind(node);
+        let _ = refresh_styles(&mut app, window).expect("style pass");
+        assert_eq!(
+            recorded.get(),
+            Some(app.clock()),
+            "无帧路径必须回退到 app.clock"
+        );
+    }
+
+    #[test]
+    fn each_window_frame_uses_its_own_begin_frame_present_deadline() {
+        use std::{cell::Cell, rc::Rc, time::Duration};
+
+        let (_runtime, mut app) = new_app();
+        let first = app.create_window(WindowOptions::default());
+        let second = app.create_window(WindowOptions::default());
+        let first_seen = Rc::new(Cell::new(None));
+        let second_seen = Rc::new(Cell::new(None));
+        for (window, observed) in [
+            (first, Rc::clone(&first_seen)),
+            (second, Rc::clone(&second_seen)),
+        ] {
+            let w = app.window_mut(window).expect("window");
+            let root = w.tree().root();
+            NodeBuilder::boxed()
+                .bind_style(move |cx| {
+                    observed.set(Some(cx.frame_time()));
+                    crate::paint::style::StylePatch::default()
+                })
+                .build(w.tree_mut(), root)
+                .expect("build");
+        }
+        let base = app.clock();
+        let first_deadline = base + Duration::from_secs(3);
+        let second_deadline = base + Duration::from_secs(9);
+        let period = Duration::from_millis(8);
+        for (window, deadline) in [(first, first_deadline), (second, second_deadline)] {
+            let frame_clock = app.window(window).expect("window").frame_clock().clone();
+            assert!(frame_clock.request_frame());
+            assert!(frame_clock.note_vsync(deadline - period, period));
+        }
+        let report = app.begin_frame_tick().expect("begin frame tick");
+        assert_eq!(report.built, 2, "两个窗口都必须构建帧");
+        assert_eq!(first_seen.get(), Some(first_deadline));
+        assert_eq!(second_seen.get(), Some(second_deadline));
+        assert_eq!(
+            app.frame_time(),
+            app.clock(),
+            "帧构建结束后 frame_time 必须回落到时钟，不得跨窗口泄漏"
+        );
+    }
+
+    #[test]
+    fn a_bound_canvas_paints_like_a_manual_canvas() {
+        let mut app = crate::test_support::app::TestApp::new();
+        let window = app.window_id();
+        let signal = app.app_mut().signal(24.0f32);
+        let node = {
+            let w = app.app_mut().window_mut(window).expect("window");
+            let root = w.tree().root();
+            NodeBuilder::canvas(crate::paint::canvas::Canvas::default())
+                .style(
+                    crate::paint::style_builder::StyleBuilder::new()
+                        .size(px(40.0), px(40.0))
+                        .build(),
+                )
+                .bind_canvas(move |cx| canvas_of_width(*cx.read(&signal)))
+                .build(w.tree_mut(), root)
+                .expect("build")
+        };
+        let _ = app.drain().expect("frame");
+        assert!(
+            app.probe()
+                .bounds(node)
+                .is_some_and(|bounds| bounds.size.width != px(0.0)),
+            "bind 产出的 canvas 节点必须参与布局"
+        );
+        let rendered = app.rendered().expect("committed frame");
+        let record = rendered
+            .canvases
+            .iter()
+            .find(|record| record.node == node)
+            .expect("bind 产出的 canvas 必须进入绘制");
+        assert!(
+            !record.canvas.primitives().is_empty(),
+            "bind 产出的 canvas 内容必须被绘制"
+        );
+        assert_eq!(record.canvas.bounds().size.width.value(), 24.0);
+
+        assert!(app.app_mut().write(&signal, 32.0));
+        let _ = app.drain().expect("repaint frame");
+        let rendered = app.rendered().expect("committed frame");
+        let record = rendered
+            .canvases
+            .iter()
+            .find(|record| record.node == node)
+            .expect("canvas record");
+        assert_eq!(
+            record.canvas.bounds().size.width.value(),
+            32.0,
+            "依赖变化后绘制内容必须更新"
+        );
+    }
+
+    fn set_canvas_layout_width(
+        app: &mut App,
+        window: crate::window::WindowId,
+        node: crate::node::id::NodeId,
+        width: f32,
+    ) {
+        app.window_mut(window)
+            .expect("window")
+            .tree_mut()
+            .set_layout_override(
+                node,
+                Some(crate::layout::LayoutOverride::new(
+                    crate::math::LogicalRect::new(px(0.0), px(0.0), px(width), px(40.0)),
+                )),
+            )
+            .expect("layout override");
+    }
+
+    #[test]
+    fn bind_canvas_reads_layout_bounds_and_recomputes_after_layout_changes() {
+        let (_runtime, mut app) = new_app();
+        let window = app.create_window(WindowOptions::default());
+        let node = canvas_node(&mut app, window, |cx| {
+            canvas_of_width(cx.layout_bounds().size.width.value())
+        });
+        let first = refresh_styles(&mut app, window).expect("style pass");
+        assert_eq!(first.canvas_evaluated, 1);
+        assert_eq!(
+            canvas_width(&app, window, node),
+            0.0,
+            "布局前的 bounds 必须按零尺寸求值"
+        );
+
+        let _ = app.frame(window).expect("window").expect("frame");
+        assert_eq!(
+            canvas_width(&app, window, node),
+            40.0,
+            "首帧布局后必须在同一帧用真实 bounds 重算 canvas"
+        );
+
+        let steady = refresh_styles(&mut app, window).expect("style pass");
+        assert_eq!(steady.canvas_evaluated, 0, "bounds 未变时不得重算 canvas");
+
+        set_canvas_layout_width(&mut app, window, node, 80.0);
+        let _ = app.frame(window).expect("window").expect("frame");
+        assert_eq!(
+            canvas_width(&app, window, node),
+            80.0,
+            "布局变化后必须在同一帧用新 bounds 重算 canvas"
+        );
+    }
+
+    #[test]
+    fn clear_canvas_bind_keeps_the_painted_canvas_and_stops_evaluation() {
+        let (_runtime, mut app) = new_app();
+        let window = app.create_window(WindowOptions::default());
+        let scope = app.signal_scope();
+        let width = app.signal_scoped(scope, 24.0f32);
+        let node = canvas_node(&mut app, window, move |cx| {
+            canvas_of_width(*cx.read(&width))
+        });
+        let _ = app.frame(window).expect("window").expect("warm frame");
+        assert_eq!(canvas_width(&app, window, node), 24.0);
+        assert!(app.clear_canvas_bind(window, node));
+        assert!(
+            !app.clear_canvas_bind(window, node),
+            "重复解除 canvas 绑定必须返回 false"
+        );
+        app.release_scope(scope);
+        set_canvas_layout_width(&mut app, window, node, 80.0);
+        let _ = app
+            .frame(window)
+            .expect("window")
+            .expect("post-release frame");
+        assert_eq!(
+            canvas_width(&app, window, node),
+            24.0,
+            "解除绑定后必须保留最后绘制的 canvas"
+        );
+        let tree = app.window_mut(window).expect("window").tree_mut();
+        assert!(tree.mark_bind(node));
+        let report = refresh_styles(&mut app, window).expect("style pass");
+        assert_eq!(report.canvas_evaluated, 0, "解除绑定后不得再求值 canvas");
+    }
+
+    #[test]
+    fn a_released_scope_detaches_a_stale_canvas_bind_without_panicking() {
+        let (_runtime, mut app) = new_app();
+        let window = app.create_window(WindowOptions::default());
+        let scope = app.signal_scope();
+        let width = app.signal_scoped(scope, 24.0f32);
+        let node = canvas_node(&mut app, window, move |cx| {
+            canvas_of_width(*cx.read(&width))
+        });
+        let _ = app.frame(window).expect("window").expect("warm frame");
+        assert_eq!(canvas_width(&app, window, node), 24.0);
+        app.release_scope(scope);
+        set_canvas_layout_width(&mut app, window, node, 80.0);
+        let _ = app
+            .frame(window)
+            .expect("window")
+            .expect("stale-bind frame");
+        assert_eq!(
+            canvas_width(&app, window, node),
+            24.0,
+            "作用域释放后必须保留最后绘制的 canvas"
+        );
+        let tree = app.window_mut(window).expect("window").tree_mut();
+        assert!(tree.mark_bind(node));
+        let report = refresh_styles(&mut app, window).expect("style pass");
+        assert_eq!(
+            report.canvas_evaluated, 0,
+            "失效依赖的 canvas 绑定必须被引擎解除，不得再求值"
+        );
+    }
+
+    #[test]
+    fn clear_canvas_bind_reports_absent_binds() {
+        let (_runtime, mut app) = new_app();
+        let window = app.create_window(WindowOptions::default());
+        let root = app.window(window).expect("window").tree().root();
+        let plain = NodeBuilder::boxed()
+            .build(app.window_mut(window).expect("window").tree_mut(), root)
+            .expect("box");
+        assert!(
+            !app.clear_canvas_bind(window, plain),
+            "无 canvas 绑定必须返回 false"
+        );
+        assert!(
+            !app.clear_canvas_bind(crate::window::WindowId::for_test(999), plain),
+            "未知窗口必须返回 false"
+        );
+    }
+
+    #[test]
+    fn a_bound_canvas_paints_its_post_layout_bounds_within_the_same_frame() {
+        let mut app = crate::test_support::app::TestApp::new();
+        let window = app.window_id();
+        let node = {
+            let w = app.app_mut().window_mut(window).expect("window");
+            let root = w.tree().root();
+            NodeBuilder::canvas(crate::paint::canvas::Canvas::default())
+                .layout_override(crate::math::LogicalRect::new(
+                    px(0.0),
+                    px(0.0),
+                    px(40.0),
+                    px(40.0),
+                ))
+                .bind_canvas(|cx| canvas_of_width(cx.layout_bounds().size.width.value()))
+                .build(w.tree_mut(), root)
+                .expect("build")
+        };
+        let _ = app.drain().expect("frame");
+        let rendered = app.rendered().expect("committed frame");
+        let record = rendered
+            .canvases
+            .iter()
+            .find(|record| record.node == node)
+            .expect("canvas record");
+        assert_eq!(
+            record.canvas.bounds().size.width.value(),
+            40.0,
+            "首帧绘制必须使用布局后的 bounds"
+        );
+
+        set_canvas_layout_width(app.app_mut(), window, node, 80.0);
+        let _ = app.drain().expect("resize frame");
+        let rendered = app.rendered().expect("committed frame");
+        let record = rendered
+            .canvases
+            .iter()
+            .find(|record| record.node == node)
+            .expect("canvas record");
+        assert_eq!(
+            record.canvas.bounds().size.width.value(),
+            80.0,
+            "resize 帧的绘制必须使用新 bounds，不能等下一次 hook"
+        );
     }
 }

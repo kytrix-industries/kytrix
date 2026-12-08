@@ -200,8 +200,13 @@ fn with_pane_cx<R>(
 
 fn release_pane(harness: &mut WidgetTestApp, pane: &mut Pane) {
     let scope = pane.scope;
+    let page = pane.page;
     with_pane_cx(harness, pane, |cx, widget| widget.release(cx));
     harness.app_mut().release_scope(scope);
+    if harness.tree().get(page).is_ok() {
+        let window = harness.window();
+        let _ = harness.app_mut().remove_node(window, page);
+    }
 }
 
 fn page(harness: &mut WidgetTestApp) -> NodeId {
@@ -1017,33 +1022,37 @@ fn a_reading_with_points_should_draw_the_legend_above_the_chart() {
 fn a_live_reading_should_pulse_only_when_the_newest_point_advances() {
     let mut harness = harness();
     let directory = FixtureDirectory::loaded(&[VenueId::Polymarket]);
-    let mut pane = pane(&mut harness, &directory);
-    select_event(&mut pane);
-    load(&mut harness, &mut pane);
+    let mut pane = ready_pane(&mut harness, &directory);
+
+    assert!(
+        !pane.widget.chart.pulse_active(),
+        "the first reading is not a new observation"
+    );
 
     report_snapshot(
         &mut harness,
         &mut pane,
-        reading(PredictionRange::Day1, 1, &[(1_000, "0.4")]),
+        reading(
+            PredictionRange::Day1,
+            2,
+            &[(1_000, "0.40"), (2_000, "0.60")],
+        ),
+    );
+    assert!(!pane.widget.chart.pulse_active());
+
+    report_snapshot(
+        &mut harness,
+        &mut pane,
+        reading(
+            PredictionRange::Day1,
+            3,
+            &[(1_000, "0.40"), (2_000, "0.60"), (3_000, "0.50")],
+        ),
     );
     assert!(
-        pane.widget.pulse.is_none(),
-        "a first reading is not a new observation"
+        pane.widget.chart.pulse_active(),
+        "the newest point advanced: the engine pulse started"
     );
-
-    report_snapshot(
-        &mut harness,
-        &mut pane,
-        reading(PredictionRange::Day1, 2, &[(1_000, "0.4")]),
-    );
-    assert!(pane.widget.pulse.is_none());
-
-    report_snapshot(
-        &mut harness,
-        &mut pane,
-        reading(PredictionRange::Day1, 3, &[(1_000, "0.4"), (2_000, "0.5")]),
-    );
-    assert!(pane.widget.pulse.is_some(), "the newest point advanced");
 }
 
 #[test]
@@ -1060,13 +1069,12 @@ fn a_tick_during_a_running_pulse_should_not_restart_it() {
             &[(1_000, "0.4"), (2_000, "0.5"), (3_000, "0.6")],
         ),
     );
-    assert!(pane.widget.pulse.is_some());
-    sync(&mut harness, &mut pane);
-    advance(&mut harness, &mut pane, Duration::from_millis(16));
-    assert!(pane.widget.pulse.is_some());
-    assert_eq!(
-        pane.widget.pulse_seen_ticks, 1,
-        "one tick advanced the breath"
+    assert!(pane.widget.chart.pulse_active());
+    harness.advance(Duration::from_millis(16));
+    let advanced = pane.widget.chart.pulse_phase_for_test(harness.app());
+    assert!(
+        advanced > 0.0 && advanced < 1.0,
+        "one engine frame advanced the pulse: {advanced}"
     );
 
     report_snapshot(
@@ -1079,7 +1087,11 @@ fn a_tick_during_a_running_pulse_should_not_restart_it() {
         ),
     );
     sync(&mut harness, &mut pane);
-    assert_eq!(pane.widget.pulse_seen_ticks, 1);
+    assert_eq!(
+        pane.widget.chart.pulse_phase_for_test(harness.app()),
+        advanced,
+        "a snapshot with the same newest point does not restart the breath"
+    );
 }
 
 #[test]
@@ -1096,17 +1108,118 @@ fn the_endpoint_pulse_should_run_one_cycle_and_then_end() {
             &[(1_000, "0.4"), (2_000, "0.5"), (3_000, "0.6")],
         ),
     );
-    assert!(pane.widget.pulse.is_some());
+    assert!(pane.widget.chart.pulse_active());
 
-    for _ in 0..(PULSE_DURATION_MS / FRAME_TICK_MS + 2) {
+    let mut frames = 0;
+    while pane.widget.chart.pulse_active() {
         advance(&mut harness, &mut pane, Duration::from_millis(16));
+        frames += 1;
+        assert!(frames < 200, "the pulse has to end");
     }
 
-    assert!(pane.widget.pulse.is_none(), "the effect ended");
     assert!(
-        pane.widget.pulse_timer.is_none(),
-        "and stopped asking for frames"
+        !pane.widget.chart.pulse_active(),
+        "the 700 ms pulse ended on the engine clock"
     );
+    let requests = harness.frame_requests();
+    harness.advance(Duration::from_millis(16));
+    assert_eq!(
+        harness.frame_requests(),
+        requests,
+        "an ended pulse asks for no further frames"
+    );
+}
+
+#[test]
+fn a_new_observation_after_a_finished_pulse_starts_from_zero() {
+    let mut harness = harness();
+    let directory = FixtureDirectory::loaded(&[VenueId::Polymarket]);
+    let mut pane = ready_pane(&mut harness, &directory);
+    report_snapshot(
+        &mut harness,
+        &mut pane,
+        reading(
+            PredictionRange::Day1,
+            2,
+            &[(1_000, "0.4"), (2_000, "0.5"), (3_000, "0.6")],
+        ),
+    );
+    let mut frames = 0;
+    while pane.widget.chart.pulse_active() {
+        advance(&mut harness, &mut pane, Duration::from_millis(16));
+        frames += 1;
+        assert!(frames < 200, "the first pulse has to end");
+    }
+
+    report_snapshot(
+        &mut harness,
+        &mut pane,
+        reading(
+            PredictionRange::Day1,
+            3,
+            &[
+                (1_000, "0.4"),
+                (2_000, "0.5"),
+                (3_000, "0.6"),
+                (4_000, "0.7"),
+            ],
+        ),
+    );
+    assert!(
+        pane.widget.chart.pulse_active(),
+        "a newer observation after the pulse starts a fresh breath"
+    );
+    assert_eq!(
+        pane.widget.chart.pulse_phase_for_test(harness.app()),
+        0.0,
+        "the retriggered pulse starts at the beginning of its cycle"
+    );
+}
+
+#[test]
+fn the_pulse_should_settle_through_the_normal_router_cycle() {
+    let mut harness = harness();
+    let directory = FixtureDirectory::loaded(&[VenueId::Polymarket]);
+    let mut pane = ready_pane(&mut harness, &directory);
+    report_snapshot(
+        &mut harness,
+        &mut pane,
+        reading(
+            PredictionRange::Day1,
+            2,
+            &[(1_000, "0.4"), (2_000, "0.5"), (3_000, "0.6")],
+        ),
+    );
+    assert!(pane.widget.chart.pulse_active());
+
+    let Pane { widget, scope, .. } = pane;
+    let widget = Rc::new(RefCell::new(widget));
+    let services = Rc::clone(harness.services_rc());
+    let window = harness.window();
+    let route_widget = Rc::clone(&widget);
+    let route = harness.router().register(move |app| {
+        let mut view = route_widget.borrow_mut();
+        let mut cx = WidgetCx::new(app, window, &services, scope);
+        view.sync(&mut cx)
+    });
+
+    let mut frames = 0;
+    while widget.borrow().chart.pulse_active() {
+        harness.advance(Duration::from_millis(16));
+        frames += 1;
+        assert!(
+            frames < 200,
+            "the pulse has to end through the router cycle"
+        );
+    }
+    assert!(
+        !widget.borrow().chart.pulse_active(),
+        "settle_pulse ran from the router-driven sync, not a direct chart.sync"
+    );
+
+    harness.router().unregister(route);
+    harness.with_cx(|cx| widget.borrow_mut().release(cx));
+    harness.app_mut().release_scope(scope);
 }
 
 #[test]
@@ -1116,7 +1229,6 @@ fn reduce_motion_should_skip_the_pulse() {
     assert!(harness.app_mut().write(&reduce, true));
     let directory = FixtureDirectory::loaded(&[VenueId::Polymarket]);
     let mut pane = ready_pane(&mut harness, &directory);
-
     report_snapshot(
         &mut harness,
         &mut pane,
@@ -1124,7 +1236,7 @@ fn reduce_motion_should_skip_the_pulse() {
     );
 
     assert!(
-        pane.widget.pulse.is_none(),
+        !pane.widget.chart.pulse_active(),
         "a reader who asked for less motion is shown the final state"
     );
 }
@@ -2256,7 +2368,7 @@ fn releasing_the_pane_should_reclaim_every_value_slot() {
 }
 
 #[test]
-fn releasing_a_reading_pane_should_cancel_its_timer_and_hand_back_geometry() {
+fn releasing_a_reading_pane_should_cancel_its_pulse_and_hand_back_geometry() {
     let mut harness = harness();
     let baseline = harness.app().geometry().len();
     let directory = FixtureDirectory::loaded(&[VenueId::Polymarket]);
@@ -2272,15 +2384,24 @@ fn releasing_a_reading_pane_should_cancel_its_timer_and_hand_back_geometry() {
     );
     sync(&mut harness, &mut pane);
     harness.drain();
-    let timer = pane.widget.pulse_timer.expect("the pulse is running");
+    assert!(
+        pane.widget.chart.pulse_active(),
+        "the pulse is running before the release"
+    );
     assert!(harness.app().geometry().len() >= baseline);
 
     release_pane(&mut harness, &mut pane);
 
-    assert!(pane.widget.pulse_timer.is_none());
     assert!(
-        !harness.app_mut().cancel_timer(&timer),
-        "release cancelled the timer it owned"
+        !pane.widget.chart.pulse_active(),
+        "release cancelled the engine pulse"
+    );
+    let requests = harness.frame_requests();
+    harness.advance(Duration::from_millis(16));
+    assert_eq!(
+        harness.frame_requests(),
+        requests,
+        "the released pane leaves no pulse wakeup behind"
     );
     assert_eq!(
         harness.app().geometry().len(),

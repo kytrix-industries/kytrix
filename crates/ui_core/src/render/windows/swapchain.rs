@@ -337,7 +337,7 @@ mod tests {
         );
         assert_eq!(
             desc.Flags, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
-            "waitable 是呈现节奏的唯一原语（SetMaximumFrameLatency 需要它）"
+            "frame-latency waitable 只表示 present 预算（SetMaximumFrameLatency 需要它），帧时钟不派生自它"
         );
     }
 
