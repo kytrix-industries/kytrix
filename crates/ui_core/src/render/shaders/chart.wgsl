@@ -104,7 +104,13 @@ fn vs_chart(in: ChartVsIn) -> ChartVsOut {
 
 @fragment
 fn fs_chart(in: ChartVsOut) -> @location(0) vec4<f32> {
-    let edge = 1.0 - smoothstep(max(0.0, 1.0 - in.aa_feather), 1.0, abs(in.aa_coord));
+    let d = abs(in.aa_coord);
+    var edge: f32;
+    if in.aa_feather < 0.0 {
+        edge = exp(in.aa_feather * d * d) * (1.0 - smoothstep(0.85, 1.0, d));
+    } else {
+        edge = 1.0 - smoothstep(max(0.0, 1.0 - in.aa_feather), 1.0, d);
+    }
     if edge <= 0.0001 {
         discard;
     }

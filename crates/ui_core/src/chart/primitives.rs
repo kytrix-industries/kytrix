@@ -3,6 +3,18 @@ use crate::{
     math::{LogicalPoint, LogicalPx, LogicalRect, Vec2},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ChartGlow {
+    pub width: f32,
+    pub alpha: f32,
+}
+
+impl ChartGlow {
+    pub const fn new(width: f32, alpha: f32) -> Self {
+        Self { width, alpha }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BarInstance {
     pub x_center: f32,
@@ -15,6 +27,7 @@ pub struct BarInstance {
     pub body_color: Color,
     pub wick_color: Color,
     pub corner_radius: f32,
+    pub glow: Option<ChartGlow>,
 }
 
 impl BarInstance {
@@ -38,6 +51,7 @@ impl BarInstance {
             body_color: color,
             wick_color: color,
             corner_radius: 0.0,
+            glow: None,
         }
     }
 
@@ -59,7 +73,13 @@ impl BarInstance {
             body_color: color,
             wick_color: Color::TRANSPARENT,
             corner_radius: 0.0,
+            glow: None,
         }
+    }
+
+    pub const fn with_glow(mut self, width: f32, alpha: f32) -> Self {
+        self.glow = Some(ChartGlow::new(width, alpha));
+        self
     }
 }
 
@@ -88,6 +108,7 @@ pub struct PolylineLayer {
     pub cap: LineCap,
     pub miter_limit: f32,
     pub closed: bool,
+    pub glow: Option<ChartGlow>,
 }
 
 impl PolylineLayer {
@@ -100,7 +121,42 @@ impl PolylineLayer {
             cap: LineCap::Round,
             miter_limit: 4.0,
             closed: false,
+            glow: None,
         }
+    }
+
+    pub fn with_glow(mut self, width: f32, alpha: f32) -> Self {
+        self.glow = Some(ChartGlow::new(width, alpha));
+        self
+    }
+
+    pub fn closed(mut self, closed: bool) -> Self {
+        self.closed = closed;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiscInstance {
+    pub center: LogicalPoint,
+    pub radius: f32,
+    pub color: Color,
+    pub glow: Option<ChartGlow>,
+}
+
+impl DiscInstance {
+    pub const fn new(center: LogicalPoint, radius: f32, color: Color) -> Self {
+        Self {
+            center,
+            radius,
+            color,
+            glow: None,
+        }
+    }
+
+    pub const fn with_glow(mut self, width: f32, alpha: f32) -> Self {
+        self.glow = Some(ChartGlow::new(width, alpha));
+        self
     }
 }
 
@@ -195,6 +251,7 @@ pub enum ChartLayer {
     Polyline(PolylineLayer),
     Heatmap(HeatmapGrid),
     Mesh(ColoredMesh),
+    Discs(Vec<DiscInstance>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

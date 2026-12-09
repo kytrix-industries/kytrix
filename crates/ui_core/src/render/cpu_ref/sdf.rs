@@ -18,6 +18,30 @@ pub fn sd_rounded_rect(px: f32, py: f32, half_w: f32, half_h: f32, radii: [f32; 
     qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - r
 }
 
+pub fn sd_rounded_rect_normal(
+    px: f32,
+    py: f32,
+    half_w: f32,
+    half_h: f32,
+    radii: [f32; 4],
+) -> (f32, f32) {
+    let sx = if px < 0.0 { -1.0 } else { 1.0 };
+    let sy = if py < 0.0 { -1.0 } else { 1.0 };
+    let max_r = half_w.min(half_h).max(0.0);
+    let r = corner_radius_for(px, py, radii).clamp(0.0, max_r);
+    let qx = px.abs() - half_w + r;
+    let qy = py.abs() - half_h + r;
+    if qx > 0.0 && qy > 0.0 {
+        let gx = sx * qx;
+        let gy = sy * qy;
+        let len = gx.hypot(gy);
+        if len > 0.0001 {
+            return (gx / len, gy / len);
+        }
+    }
+    if qx > qy { (sx, 0.0) } else { (0.0, sy) }
+}
+
 pub fn apply_motion(x: f32, y: f32, slot: GpuMotionSlot) -> (f32, f32) {
     (
         slot.affine_row0[0] * x + slot.affine_row0[1] * y + slot.affine_row0[2],

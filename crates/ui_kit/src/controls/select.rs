@@ -1,0 +1,309 @@
+use smol_str::SmolStr;
+use ui_core::{
+    interaction::{PopupId, PopupKind, PopupPlacement, PopupSide},
+    math::{LogicalEdges, LogicalPx, LogicalRect, px},
+    style::{Cursor, LayoutStyle, VisualStyle},
+    tree::{FocusPolicy, NodeId},
+};
+
+use crate::{
+    controls::TextInput,
+    kit::{GlassOverlay, Icon, IconName, UiContext},
+    theme::{ControlSize, SurfaceRole, TextRole},
+};
+
+#[derive(Clone, Debug)]
+pub struct SelectOption {
+    pub id: SmolStr,
+    pub label: SmolStr,
+    pub meta: Option<SmolStr>,
+}
+
+impl SelectOption {
+    pub fn new(id: impl Into<SmolStr>, label: impl Into<SmolStr>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            meta: None,
+        }
+    }
+
+    pub fn meta(mut self, meta: impl Into<SmolStr>) -> Self {
+        self.meta = Some(meta.into());
+        self
+    }
+}
+
+pub struct Select {
+    pub options: Vec<SelectOption>,
+    pub selected: Option<usize>,
+    pub placeholder: SmolStr,
+    pub size: ControlSize,
+    pub width: LogicalPx,
+    pub open: bool,
+    pub anchor: LogicalRect,
+}
+
+impl Select {
+    pub fn new(options: Vec<SelectOption>, selected: Option<usize>) -> Self {
+        Self {
+            options,
+            selected,
+            placeholder: SmolStr::new_static("Select..."),
+            size: ControlSize::Sm,
+            width: px(140.0),
+            open: false,
+            anchor: LogicalRect::ZERO,
+        }
+    }
+
+    pub fn placeholder(mut self, text: impl Into<SmolStr>) -> Self {
+        self.placeholder = text.into();
+        self
+    }
+
+    pub const fn size(mut self, size: ControlSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub const fn width(mut self, width: LogicalPx) -> Self {
+        self.width = width;
+        self
+    }
+
+    pub const fn open(mut self, open: bool, anchor: LogicalRect) -> Self {
+        self.open = open;
+        self.anchor = anchor;
+        self
+    }
+
+    pub fn mount(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+    ) -> (NodeId, Option<(NodeId, PopupId)>) {
+        let h = ctx.theme.density.control_height(self.size);
+        let trigger = ctx.mount_surface(
+            parent,
+            SurfaceRole::Sunken,
+            LayoutStyle::default()
+                .row()
+                .size(self.width, h)
+                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                .align_center()
+                .justify_between()
+                .gap(px(6.0), px(0.0)),
+        );
+        let current_label = self
+            .selected
+            .and_then(|i| self.options.get(i))
+            .map(|o| o.label.clone())
+            .unwrap_or_else(|| self.placeholder.clone());
+        let fg = if self.selected.is_some() {
+            ctx.theme.palette.text_primary
+        } else {
+            ctx.theme.palette.text_muted
+        };
+        ctx.set_a11y(
+            trigger,
+            accesskit::Role::ComboBox,
+            current_label.clone(),
+            None,
+        );
+        ctx.set_focusable(trigger, FocusPolicy::TabStop);
+        ctx.set_cursor(trigger, Cursor::Pointer);
+
+        ctx.mount_text(
+            trigger,
+            current_label,
+            TextRole::Body,
+            fg,
+            LayoutStyle::default().flex_grow(1.0),
+        );
+        Icon::new(if self.open {
+            IconName::ChevronUp
+        } else {
+            IconName::ChevronDown
+        })
+        .size(px(11.0))
+        .color(ctx.theme.palette.text_muted)
+        .mount(ctx, trigger);
+
+        let popup = if self.open {
+            let root = ctx.root();
+            let list = GlassOverlay::new()
+                .layout(
+                    LayoutStyle::default()
+                        .absolute()
+                        .width(self.width)
+                        .padding(LogicalEdges::all(px(4.0)))
+                        .gap(px(0.0), px(2.0)),
+                )
+                .z_index(120)
+                .mount(ctx, root);
+            ctx.set_a11y(
+                list,
+                accesskit::Role::ListBox,
+                SmolStr::new_static("options"),
+                None,
+            );
+            for (idx, opt) in self.options.iter().enumerate() {
+                let is_sel = self.selected == Some(idx);
+                let row = ctx.mount_box(
+                    list,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .height(ctx.theme.density.row_height)
+                        .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                        .align_center()
+                        .justify_between(),
+                    if is_sel {
+                        VisualStyle::default()
+                            .with_background(ctx.theme.palette.accent_soft)
+                            .with_radius(ctx.theme.radius.control)
+                    } else {
+                        VisualStyle::default().with_radius(ctx.theme.radius.control)
+                    },
+                );
+                ctx.set_a11y(row, accesskit::Role::ListBoxOption, opt.label.clone(), None);
+                ctx.set_cursor(row, Cursor::Pointer);
+                ctx.mount_text(
+                    row,
+                    opt.label.clone(),
+                    TextRole::Body,
+                    if is_sel {
+                        ctx.theme.palette.accent
+                    } else {
+                        ctx.theme.palette.text_primary
+                    },
+                    LayoutStyle::default(),
+                );
+                if let Some(meta) = &opt.meta {
+                    ctx.mount_text(
+                        row,
+                        meta.clone(),
+                        TextRole::Micro,
+                        ctx.theme.palette.text_muted,
+                        LayoutStyle::default(),
+                    );
+                }
+            }
+            let pid = ctx.window.interaction.popups.open(
+                list,
+                PopupKind::Popover,
+                Some(PopupPlacement {
+                    anchor: self.anchor,
+                    side: PopupSide::Bottom,
+                    offset: 4.0,
+                    margin: 6.0,
+                }),
+                None,
+            );
+            Some((list, pid))
+        } else {
+            None
+        };
+
+        (trigger, popup)
+    }
+}
+
+pub struct Combobox {
+    pub query: SmolStr,
+    pub placeholder: SmolStr,
+    pub options: Vec<SelectOption>,
+    pub highlighted: usize,
+    pub width: LogicalPx,
+}
+
+impl Combobox {
+    pub fn new(query: impl Into<SmolStr>, options: Vec<SelectOption>) -> Self {
+        Self {
+            query: query.into(),
+            placeholder: SmolStr::new_static("Search symbol..."),
+            options,
+            highlighted: 0,
+            width: px(240.0),
+        }
+    }
+
+    pub fn filtered(&self) -> Vec<&SelectOption> {
+        let q = self.query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return self.options.iter().collect();
+        }
+        self.options
+            .iter()
+            .filter(|o| {
+                o.label.to_ascii_lowercase().contains(&q)
+                    || o.id.to_ascii_lowercase().contains(&q)
+                    || o.meta
+                        .as_ref()
+                        .is_some_and(|m| m.to_ascii_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, NodeId, Vec<NodeId>) {
+        let panel = GlassOverlay::new()
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .width(self.width)
+                    .padding(LogicalEdges::all(px(6.0)))
+                    .gap(px(0.0), px(4.0)),
+            )
+            .z_index(130)
+            .mount(ctx, parent);
+        let (_, input_node) = TextInput::new(self.query.clone())
+            .placeholder(self.placeholder.clone())
+            .leading_icon(IconName::Search)
+            .focused(true)
+            .mount(ctx, panel);
+
+        let matches = self.filtered();
+        let mut item_nodes = Vec::with_capacity(matches.len());
+        for (idx, opt) in matches.into_iter().enumerate() {
+            let active = idx == self.highlighted;
+            let row = ctx.mount_box(
+                panel,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .height(ctx.theme.density.row_height)
+                    .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                    .align_center()
+                    .justify_between(),
+                if active {
+                    VisualStyle::default()
+                        .with_background(ctx.theme.palette.accent_soft)
+                        .with_radius(ctx.theme.radius.control)
+                } else {
+                    VisualStyle::default().with_radius(ctx.theme.radius.control)
+                },
+            );
+            ctx.set_a11y(row, accesskit::Role::ListBoxOption, opt.label.clone(), None);
+            ctx.set_cursor(row, Cursor::Pointer);
+            ctx.mount_text(
+                row,
+                opt.label.clone(),
+                TextRole::Body,
+                ctx.theme.palette.text_primary,
+                LayoutStyle::default(),
+            );
+            if let Some(meta) = &opt.meta {
+                ctx.mount_text(
+                    row,
+                    meta.clone(),
+                    TextRole::Micro,
+                    ctx.theme.palette.text_muted,
+                    LayoutStyle::default(),
+                );
+            }
+            item_nodes.push(row);
+        }
+        (panel, input_node, item_nodes)
+    }
+}

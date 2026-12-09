@@ -19,6 +19,7 @@ pub enum RenderBatch {
     },
     Chart(u32),
     Image(u32),
+    BackdropBlur(u32),
     PushLayer {
         bounds: [f32; 4],
         opacity: f32,
@@ -191,6 +192,16 @@ impl BatchPlan {
                         &mut pending_glyphs,
                     );
                     plan.batches.push(RenderBatch::Image(idx));
+                    plan.draw_call_count += 1;
+                }
+                DrawItem::BackdropBlur(idx) => {
+                    flush_all(
+                        &mut plan,
+                        &mut pending_solids,
+                        &mut pending_effects,
+                        &mut pending_glyphs,
+                    );
+                    plan.batches.push(RenderBatch::BackdropBlur(idx));
                     plan.draw_call_count += 1;
                 }
                 DrawItem::PushLayer {

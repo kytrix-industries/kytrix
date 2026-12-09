@@ -2,7 +2,7 @@ use ahash::AHashMap;
 
 use crate::{
     chart::primitives::{
-        BarInstance, ChartContent, ChartLayer, ColoredMesh, LineJoin, PolylineLayer,
+        BarInstance, ChartContent, ChartLayer, ColoredMesh, DiscInstance, LineJoin, PolylineLayer,
     },
     math::{LogicalPoint, ScaleFactor, Vec2},
     tree::NodeId,
@@ -81,12 +81,35 @@ impl TessellatedChart {
                 ChartLayer::Mesh(mesh) => {
                     self.push_mesh(mesh, ox, oy, dpr);
                 }
+                ChartLayer::Discs(discs) => {
+                    for disc in discs {
+                        self.push_disc(disc, ox, oy, dpr);
+                    }
+                }
             }
         }
     }
 
     fn push_bar(&mut self, bar: &BarInstance, ox: f32, oy: f32, dpr: f32) {
         let cx = (ox + bar.x_center) * dpr;
+        if let Some(glow) = bar.glow
+            && glow.width > 0.0
+            && glow.alpha > 0.0
+            && bar.body_width > 0.0
+            && bar.body_color.alpha() > 0.0
+        {
+            let hw = (bar.body_width * dpr * 0.5).max(0.5);
+            let x0 = (cx - hw).round();
+            let x1 = (cx + hw).round().max(x0 + 1.0);
+            let y0 = ((oy + bar.body_top) * dpr).round();
+            let y1 = ((oy + bar.body_bottom) * dpr).round().max(y0 + 1.0);
+            let gcol = bar
+                .body_color
+                .with_opacity(bar.body_color.alpha() * glow.alpha.clamp(0.0, 1.0))
+                .to_premul_linear()
+                .0;
+            self.push_rect_glow(x0, y0, x1, y1, glow.width * dpr, gcol);
+        }
         if bar.wick_width > 0.0 && bar.wick_color.alpha() > 0.0 && bar.wick_bottom > bar.wick_top {
             let hw = (bar.wick_width * dpr * 0.5).max(0.5);
             let x0 = (cx - hw).round();
@@ -102,6 +125,160 @@ impl TessellatedChart {
             let y0 = ((oy + bar.body_top) * dpr).round();
             let y1 = ((oy + bar.body_bottom) * dpr).round().max(y0 + 1.0);
             self.push_solid_rect(x0, y0, x1, y1, bar.body_color.to_premul_linear().0);
+        }
+    }
+
+    fn push_rect_glow(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, pad: f32, color: [f32; 4]) {
+        let ox0 = x0 - pad;
+        let oy0 = y0 - pad;
+        let ox1 = x1 + pad;
+        let oy1 = y1 + pad;
+        let feather = -3.2;
+        let base = self.vertices.len() as u32;
+        self.vertices.extend_from_slice(&[
+            GpuChartVertex {
+                pos: [x0, y0],
+                color,
+                aa_coord: 0.0,
+                aa_feather: feather,
+            },
+            GpuChartVertex {
+                pos: [x1, y0],
+                color,
+                aa_coord: 0.0,
+                aa_feather: feather,
+            },
+            GpuChartVertex {
+                pos: [x1, y1],
+                color,
+                aa_coord: 0.0,
+                aa_feather: feather,
+            },
+            GpuChartVertex {
+                pos: [x0, y1],
+                color,
+                aa_coord: 0.0,
+                aa_feather: feather,
+            },
+            GpuChartVertex {
+                pos: [ox0, oy0],
+                color,
+                aa_coord: 1.0,
+                aa_feather: feather,
+            },
+            GpuChartVertex {
+                pos: [ox1, oy0],
+                color,
+                aa_coord: 1.0,
+                aa_feather: feather,
+            },
+            GpuChartVertex {
+                pos: [ox1, oy1],
+                color,
+                aa_coord: 1.0,
+                aa_feather: feather,
+            },
+            GpuChartVertex {
+                pos: [ox0, oy1],
+                color,
+                aa_coord: 1.0,
+                aa_feather: feather,
+            },
+        ]);
+        self.indices.extend_from_slice(&[
+            base,
+            base + 1,
+            base + 2,
+            base,
+            base + 2,
+            base + 3,
+            base + 4,
+            base + 5,
+            base + 1,
+            base + 4,
+            base + 1,
+            base,
+            base + 1,
+            base + 5,
+            base + 6,
+            base + 1,
+            base + 6,
+            base + 2,
+            base + 3,
+            base + 2,
+            base + 6,
+            base + 3,
+            base + 6,
+            base + 7,
+            base + 4,
+            base,
+            base + 3,
+            base + 4,
+            base + 3,
+            base + 7,
+        ]);
+    }
+
+    fn push_disc(&mut self, disc: &DiscInstance, ox: f32, oy: f32, dpr: f32) {
+        let cx = (ox + disc.center.x.value()) * dpr;
+        let cy = (oy + disc.center.y.value()) * dpr;
+        let r = (disc.radius * dpr).max(0.5);
+        if let Some(glow) = disc.glow
+            && glow.width > 0.0
+            && glow.alpha > 0.0
+            && disc.color.alpha() > 0.0
+        {
+            let gcol = disc
+                .color
+                .with_opacity(disc.color.alpha() * glow.alpha.clamp(0.0, 1.0))
+                .to_premul_linear()
+                .0;
+            self.push_radial_fan(cx, cy, r + glow.width * dpr, gcol, -3.0, 20);
+        }
+        if disc.color.alpha() > 0.0 {
+            let pad = 0.75;
+            let outer_r = r + pad;
+            let feather = (pad / outer_r).clamp(0.01, 1.0);
+            self.push_radial_fan(
+                cx,
+                cy,
+                outer_r,
+                disc.color.to_premul_linear().0,
+                feather,
+                20,
+            );
+        }
+    }
+
+    fn push_radial_fan(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        color: [f32; 4],
+        feather: f32,
+        segments: u32,
+    ) {
+        let base = self.vertices.len() as u32;
+        self.vertices.push(GpuChartVertex {
+            pos: [cx, cy],
+            color,
+            aa_coord: 0.0,
+            aa_feather: feather,
+        });
+        for i in 0..segments {
+            let a = (i as f32 / segments as f32) * std::f32::consts::TAU;
+            self.vertices.push(GpuChartVertex {
+                pos: [cx + radius * a.cos(), cy + radius * a.sin()],
+                color,
+                aa_coord: 1.0,
+                aa_feather: feather,
+            });
+        }
+        for i in 0..segments {
+            let next = if i + 1 == segments { 0 } else { i + 1 };
+            self.indices
+                .extend_from_slice(&[base, base + 1 + i, base + 1 + next]);
         }
     }
 
@@ -141,18 +318,48 @@ impl TessellatedChart {
         if line.points.len() < 2 || line.stroke_width.value() <= 0.0 || line.color.alpha() <= 0.0 {
             return;
         }
-        let color = line.color.to_premul_linear().0;
-        let half_w = (line.stroke_width.value() * dpr * 0.5).max(0.5);
-        let aa_pad = 0.75;
-        let outer_hw = half_w + aa_pad;
-        let feather = aa_pad / outer_hw;
         let pts: Vec<Vec2> = line
             .points
             .iter()
             .map(|p| Vec2::new((ox + p.x.value()) * dpr, (oy + p.y.value()) * dpr))
             .collect();
+        let half_w = (line.stroke_width.value() * dpr * 0.5).max(0.5);
+        if let Some(glow) = line.glow
+            && glow.width > 0.0
+            && glow.alpha > 0.0
+        {
+            let gcol = line
+                .color
+                .with_opacity(line.color.alpha() * glow.alpha.clamp(0.0, 1.0))
+                .to_premul_linear()
+                .0;
+            self.push_polyline_strip(
+                &pts,
+                line.closed,
+                line.join,
+                half_w + glow.width * dpr,
+                gcol,
+                -3.0,
+            );
+        }
+        let color = line.color.to_premul_linear().0;
+        let aa_pad = 0.75;
+        let outer_hw = half_w + aa_pad;
+        let feather = aa_pad / outer_hw;
+        self.push_polyline_strip(&pts, line.closed, line.join, outer_hw, color, feather);
+    }
+
+    fn push_polyline_strip(
+        &mut self,
+        pts: &[Vec2],
+        closed: bool,
+        join: LineJoin,
+        outer_hw: f32,
+        color: [f32; 4],
+        feather: f32,
+    ) {
         let count = pts.len();
-        let seg_count = if line.closed { count } else { count - 1 };
+        let seg_count = if closed { count } else { count - 1 };
 
         let mut prev_right_a = Vec2::ZERO;
         let mut prev_right_b = Vec2::ZERO;
@@ -212,16 +419,7 @@ impl TessellatedChart {
             ]);
 
             if has_prev {
-                self.push_join(
-                    a,
-                    prev_right_a,
-                    prev_right_b,
-                    p0,
-                    p1,
-                    line.join,
-                    color,
-                    feather,
-                );
+                self.push_join(a, prev_right_a, prev_right_b, p0, p1, join, color, feather);
             }
             prev_right_a = p2;
             prev_right_b = p3;

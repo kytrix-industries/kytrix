@@ -113,7 +113,8 @@ impl WgpuRenderer {
             .or_else(|| caps.alpha_modes.first().copied())
             .unwrap_or(wgpu::CompositeAlphaMode::Auto);
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | (caps.usages & wgpu::TextureUsages::COPY_SRC),
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: width.max(1),
@@ -209,6 +210,7 @@ impl WgpuRenderer {
             &self.device,
             &self.queue,
             &mut encoder,
+            &frame_tex.texture,
             &view,
             dl,
             &plan,
@@ -279,16 +281,16 @@ impl RendererBackend for WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ui_core_headless_encoder"),
             });
-        let target_view = &self
+        let offscreen = self
             .offscreen
             .as_ref()
-            .ok_or_else(|| RenderError::Surface("missing offscreen target".into()))?
-            .view;
+            .ok_or_else(|| RenderError::Surface("missing offscreen target".into()))?;
         let chart_tris = self.pipelines.record_frame(
             &self.device,
             &self.queue,
             &mut encoder,
-            target_view,
+            &offscreen.texture,
+            &offscreen.view,
             dl,
             &plan,
             motion,
@@ -435,7 +437,9 @@ fn create_offscreen_target(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::TEXTURE_BINDING,
         texture_binding_view_dimension: None,
         view_formats: &[],
     });

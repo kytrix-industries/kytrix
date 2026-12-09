@@ -1,334 +1,295 @@
-use ui_core::paint::color::Color;
+use ui_core::{
+    color::Color,
+    math::{LogicalPoint, px},
+    style::{RimLightStyle, ShadowStyle},
+};
 
-use super::appearance::Appearance;
+use crate::theme::tokens::{Appearance, GlassParams, MarketColorScheme};
 
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct StatusPalette {
-    pub danger: Color,
-    pub warning: Color,
-    pub success: Color,
-    pub info: Color,
-    pub elevated: Color,
+pub const OPTICAL_LIGHT_ANGLE_DEG: f32 = 120.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChartGlowTokens {
+    pub candle_width: f32,
+    pub candle_alpha: f32,
+    pub active_candle_width: f32,
+    pub active_candle_alpha: f32,
+    pub line_width: f32,
+    pub line_alpha: f32,
+    pub depth_width: f32,
+    pub depth_alpha: f32,
+    pub beacon_width: f32,
+    pub beacon_alpha: f32,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct MarketPalette {
-    pub up: Color,
-    pub down: Color,
-}
-
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct FearGreedPalette {
-    pub extreme_fear: Color,
-    pub fear: Color,
-    pub neutral: Color,
-    pub greed: Color,
-    pub extreme_greed: Color,
-}
-
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct Palette {
-    pub appearance: Appearance,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObsidianPalette {
     pub canvas: Color,
-    pub surface_raised: Color,
-    pub surface_sunken: Color,
-    pub overlay: Color,
-    pub control: Color,
-    pub text: Color,
-    pub brand: Color,
-    pub status: StatusPalette,
-    pub market: MarketPalette,
-    pub fear_greed: FearGreedPalette,
-    pub series: [Color; 6],
-    pub map_ocean: Color,
-    pub map_land: Color,
-    pub map_border: Color,
-    pub map_road: Color,
-    pub map_road_minor: Color,
-    pub on_brand: Color,
-    pub on_inverse: Color,
-    pub scrim_alpha: f32,
-    pub veil_hover: f32,
-    pub veil_active: f32,
+    pub ambient_primary: Color,
+    pub ambient_secondary: Color,
+    pub glass_panel: Color,
+    pub glass_raised: Color,
+    pub glass_overlay: Color,
+    pub sunken: Color,
+    pub hover_veil: Color,
+    pub active_veil: Color,
+    pub divider: Color,
+    pub scrim: Color,
+    pub text_primary: Color,
+    pub text_secondary: Color,
+    pub text_muted: Color,
+    pub text_dim: Color,
+    pub accent: Color,
+    pub accent_soft: Color,
+    pub accent_border: Color,
+    pub on_accent: Color,
+    pub focus_ring: Color,
+    pub market_up: Color,
+    pub market_up_soft: Color,
+    pub market_up_border: Color,
+    pub market_down: Color,
+    pub market_down_soft: Color,
+    pub market_down_border: Color,
+    pub warning: Color,
+    pub warning_soft: Color,
+    pub danger: Color,
+    pub danger_soft: Color,
+    pub info: Color,
+    pub info_soft: Color,
+    pub chart_series: [Color; 6],
+    pub grid_line: Color,
+    pub panel_rim: RimLightStyle,
+    pub overlay_rim: RimLightStyle,
+    pub control_rim: RimLightStyle,
+    pub panel_shadow: ShadowStyle,
+    pub overlay_shadow: ShadowStyle,
+    pub glow: ChartGlowTokens,
 }
 
-impl Palette {
-    pub fn light() -> Self {
-        let opacity = 1.0;
+impl ObsidianPalette {
+    pub fn resolve(appearance: Appearance, market: MarketColorScheme, glass: GlassParams) -> Self {
+        let rm = glass.rim_scale;
+        let gm = glass.glow_scale;
+        let ashift = glass.alpha_shift;
 
-        Self {
-            appearance: Appearance::Light,
-            canvas: Color::oklch(0.978, 0.0, 0.0, opacity),
-            surface_raised: Color::oklch(1.0, 0.0, 0.0, opacity),
-            surface_sunken: Color::oklch(0.948, 0.0, 0.0, opacity),
-            overlay: Color::oklch(1.0, 0.0, 0.0, opacity),
-            control: Color::oklch(1.0, 0.0, 0.0, opacity),
-            text: Color::oklch(0.245, 0.028, 278.0, opacity),
-            brand: Color::oklch(0.526, 0.152, 249.5, opacity),
-            status: StatusPalette {
-                danger: Color::oklch(0.532, 0.190, 26.0, opacity),
-                warning: Color::oklch(0.545, 0.116, 76.0, opacity),
-                success: Color::oklch(0.520, 0.124, 154.0, opacity),
-                info: Color::oklch(0.530, 0.104, 232.0, opacity),
-                elevated: Color::oklch(0.545, 0.148, 45.0, opacity),
-            },
-            market: MarketPalette {
-                up: Color::oklch(0.514, 0.128, 152.0, opacity),
-                down: Color::oklch(0.542, 0.180, 22.0, opacity),
-            },
-            fear_greed: FearGreedPalette {
-                extreme_fear: Color::oklch(0.4958, 0.1905, 22.83, opacity),
-                fear: Color::oklch(0.6529, 0.2110, 18.20, opacity),
-                neutral: Color::oklch(0.8724, 0.1636, 94.59, opacity),
-                greed: Color::oklch(0.8148, 0.1705, 161.41, opacity),
-                extreme_greed: Color::oklch(0.6306, 0.1263, 162.21, opacity),
-            },
-            series: [
-                Color::oklch(0.620, 0.140, 62.0, opacity),
-                Color::oklch(0.500, 0.150, 276.0, opacity),
-                Color::oklch(0.560, 0.130, 194.0, opacity),
-                Color::oklch(0.560, 0.170, 350.0, opacity),
-                Color::oklch(0.540, 0.130, 120.0, opacity),
-                Color::oklch(0.500, 0.010, 0.0, opacity),
-            ],
-            map_ocean: Color::oklch(0.841, 0.046, 217.5, opacity),
-            map_land: Color::oklch(0.953, 0.009, 84.6, opacity),
-            map_border: Color::oklch(0.647, 0.133, 311.1, opacity),
-            map_road: Color::oklch(0.591, 0.213, 7.2, opacity),
-            map_road_minor: Color::oklch(0.570, 0.120, 74.9, opacity),
-            on_brand: Color::oklch(0.978, 0.0, 0.0, opacity),
-            on_inverse: Color::oklch(0.978, 0.0, 0.0, opacity),
-            scrim_alpha: 0.42,
-            veil_hover: 0.06,
-            veil_active: 0.10,
-        }
-    }
-
-    pub fn dark() -> Self {
-        let opacity = 1.0;
-
-        Self {
-            appearance: Appearance::Dark,
-            canvas: Color::oklch(0.215, 0.016, 252.4, opacity),
-            surface_raised: Color::oklch(0.262, 0.016, 252.4, opacity),
-            surface_sunken: Color::oklch(0.176, 0.016, 252.4, opacity),
-            overlay: Color::oklch(0.278, 0.016, 252.4, opacity),
-            control: Color::oklch(0.245, 0.016, 252.4, opacity),
-            text: Color::oklch(0.955, 0.012, 255.0, opacity),
-            brand: Color::oklch(0.722, 0.130, 242.0, opacity),
-            status: StatusPalette {
-                danger: Color::oklch(0.708, 0.170, 20.0, opacity),
-                warning: Color::oklch(0.822, 0.150, 84.0, opacity),
-                success: Color::oklch(0.762, 0.150, 160.0, opacity),
-                info: Color::oklch(0.752, 0.118, 226.0, opacity),
-                elevated: Color::oklch(0.760, 0.150, 52.0, opacity),
-            },
-            market: MarketPalette {
-                up: Color::oklch(0.782, 0.158, 150.0, opacity),
-                down: Color::oklch(0.702, 0.186, 20.0, opacity),
-            },
-            fear_greed: FearGreedPalette {
-                extreme_fear: Color::oklch(0.5600, 0.1900, 22.83, opacity),
-                fear: Color::oklch(0.7000, 0.1800, 18.20, opacity),
-                neutral: Color::oklch(0.8724, 0.1636, 94.59, opacity),
-                greed: Color::oklch(0.8148, 0.1705, 161.41, opacity),
-                extreme_greed: Color::oklch(0.6800, 0.1263, 162.21, opacity),
-            },
-            series: [
-                Color::oklch(0.800, 0.150, 78.0, opacity),
-                Color::oklch(0.720, 0.130, 282.0, opacity),
-                Color::oklch(0.780, 0.120, 196.0, opacity),
-                Color::oklch(0.740, 0.170, 350.0, opacity),
-                Color::oklch(0.700, 0.140, 120.0, opacity),
-                Color::oklch(0.660, 0.010, 0.0, opacity),
-            ],
-            map_ocean: Color::oklch(0.150, 0.000, 0.0, opacity),
-            map_land: Color::oklch(0.283, 0.000, 0.0, opacity),
-            map_border: Color::oklch(0.813, 0.090, 311.0, opacity),
-            map_road: Color::oklch(0.633, 0.000, 0.0, opacity),
-            map_road_minor: Color::oklch(0.530, 0.000, 0.0, opacity),
-            on_brand: Color::oklch(0.176, 0.020, 245.0, opacity),
-            on_inverse: Color::oklch(0.176, 0.016, 252.4, opacity),
-            scrim_alpha: 0.55,
-            veil_hover: 0.08,
-            veil_active: 0.14,
-        }
-    }
-
-    pub fn of(appearance: Appearance) -> Self {
         match appearance {
-            Appearance::Light => Self::light(),
-            Appearance::Dark => Self::dark(),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Appearance, Palette};
-    use crate::theme::color::oklch_components;
-
-    const LIGHT_LEGACY: [(&str, [f32; 4]); 35] = [
-        ("canvas", [0.978, 0.0, 0.0, 1.0]),
-        ("surface_raised", [1.0, 0.0, 0.0, 1.0]),
-        ("surface_sunken", [0.948, 0.0, 0.0, 1.0]),
-        ("overlay", [1.0, 0.0, 0.0, 1.0]),
-        ("control", [1.0, 0.0, 0.0, 1.0]),
-        ("text", [0.245, 0.028, 278.0, 1.0]),
-        ("brand", [0.526, 0.152, 249.5, 1.0]),
-        ("status.danger", [0.532, 0.19, 26.0, 1.0]),
-        ("status.warning", [0.545, 0.116, 76.0, 1.0]),
-        ("status.success", [0.52, 0.124, 154.0, 1.0]),
-        ("status.info", [0.53, 0.104, 232.0, 1.0]),
-        ("status.elevated", [0.545, 0.148, 45.0, 1.0]),
-        ("market.up", [0.514, 0.128, 152.0, 1.0]),
-        ("market.down", [0.542, 0.18, 22.0, 1.0]),
-        ("fear_greed.extreme_fear", [0.4958, 0.1905, 22.83, 1.0]),
-        ("fear_greed.fear", [0.6529, 0.211, 18.2, 1.0]),
-        ("fear_greed.neutral", [0.8724, 0.1636, 94.59, 1.0]),
-        ("fear_greed.greed", [0.8148, 0.1705, 161.41, 1.0]),
-        ("fear_greed.extreme_greed", [0.6306, 0.1263, 162.21, 1.0]),
-        ("series[0]", [0.62, 0.14, 62.0, 1.0]),
-        ("series[1]", [0.5, 0.15, 276.0, 1.0]),
-        ("series[2]", [0.56, 0.13, 194.0, 1.0]),
-        ("series[3]", [0.56, 0.17, 350.0, 1.0]),
-        ("series[4]", [0.54, 0.13, 120.0, 1.0]),
-        ("series[5]", [0.5, 0.01, 0.0, 1.0]),
-        ("map_ocean", [0.841, 0.046, 217.5, 1.0]),
-        ("map_land", [0.953, 0.009, 84.6, 1.0]),
-        ("map_border", [0.647, 0.133, 311.1, 1.0]),
-        ("map_road", [0.591, 0.213, 7.2, 1.0]),
-        ("map_road_minor", [0.57, 0.12, 74.9, 1.0]),
-        ("on_brand", [0.978, 0.0, 0.0, 1.0]),
-        ("on_inverse", [0.978, 0.0, 0.0, 1.0]),
-        ("scrim_alpha", [0.42, 0.0, 0.0, 0.0]),
-        ("veil_hover", [0.06, 0.0, 0.0, 0.0]),
-        ("veil_active", [0.1, 0.0, 0.0, 0.0]),
-    ];
-
-    const DARK_LEGACY: [(&str, [f32; 4]); 35] = [
-        ("canvas", [0.215, 0.016, 252.4, 1.0]),
-        ("surface_raised", [0.262, 0.016, 252.4, 1.0]),
-        ("surface_sunken", [0.176, 0.016, 252.4, 1.0]),
-        ("overlay", [0.278, 0.016, 252.4, 1.0]),
-        ("control", [0.245, 0.016, 252.4, 1.0]),
-        ("text", [0.955, 0.012, 255.0, 1.0]),
-        ("brand", [0.722, 0.13, 242.0, 1.0]),
-        ("status.danger", [0.708, 0.17, 20.0, 1.0]),
-        ("status.warning", [0.822, 0.15, 84.0, 1.0]),
-        ("status.success", [0.762, 0.15, 160.0, 1.0]),
-        ("status.info", [0.752, 0.118, 226.0, 1.0]),
-        ("status.elevated", [0.76, 0.15, 52.0, 1.0]),
-        ("market.up", [0.782, 0.158, 150.0, 1.0]),
-        ("market.down", [0.702, 0.186, 20.0, 1.0]),
-        ("fear_greed.extreme_fear", [0.56, 0.19, 22.83, 1.0]),
-        ("fear_greed.fear", [0.7, 0.18, 18.2, 1.0]),
-        ("fear_greed.neutral", [0.8724, 0.1636, 94.59, 1.0]),
-        ("fear_greed.greed", [0.8148, 0.1705, 161.41, 1.0]),
-        ("fear_greed.extreme_greed", [0.68, 0.1263, 162.21, 1.0]),
-        ("series[0]", [0.8, 0.15, 78.0, 1.0]),
-        ("series[1]", [0.72, 0.13, 282.0, 1.0]),
-        ("series[2]", [0.78, 0.12, 196.0, 1.0]),
-        ("series[3]", [0.74, 0.17, 350.0, 1.0]),
-        ("series[4]", [0.7, 0.14, 120.0, 1.0]),
-        ("series[5]", [0.66, 0.01, 0.0, 1.0]),
-        ("map_ocean", [0.15, 0.0, 0.0, 1.0]),
-        ("map_land", [0.283, 0.0, 0.0, 1.0]),
-        ("map_border", [0.813, 0.09, 311.0, 1.0]),
-        ("map_road", [0.633, 0.0, 0.0, 1.0]),
-        ("map_road_minor", [0.53, 0.0, 0.0, 1.0]),
-        ("on_brand", [0.176, 0.02, 245.0, 1.0]),
-        ("on_inverse", [0.176, 0.016, 252.4, 1.0]),
-        ("scrim_alpha", [0.55, 0.0, 0.0, 0.0]),
-        ("veil_hover", [0.08, 0.0, 0.0, 0.0]),
-        ("veil_active", [0.14, 0.0, 0.0, 0.0]),
-    ];
-
-    fn components(palette: &Palette) -> [(&'static str, [f32; 4]); 35] {
-        [
-            ("canvas", oklch_components(palette.canvas)),
-            ("surface_raised", oklch_components(palette.surface_raised)),
-            ("surface_sunken", oklch_components(palette.surface_sunken)),
-            ("overlay", oklch_components(palette.overlay)),
-            ("control", oklch_components(palette.control)),
-            ("text", oklch_components(palette.text)),
-            ("brand", oklch_components(palette.brand)),
-            ("status.danger", oklch_components(palette.status.danger)),
-            ("status.warning", oklch_components(palette.status.warning)),
-            ("status.success", oklch_components(palette.status.success)),
-            ("status.info", oklch_components(palette.status.info)),
-            ("status.elevated", oklch_components(palette.status.elevated)),
-            ("market.up", oklch_components(palette.market.up)),
-            ("market.down", oklch_components(palette.market.down)),
-            (
-                "fear_greed.extreme_fear",
-                oklch_components(palette.fear_greed.extreme_fear),
-            ),
-            ("fear_greed.fear", oklch_components(palette.fear_greed.fear)),
-            (
-                "fear_greed.neutral",
-                oklch_components(palette.fear_greed.neutral),
-            ),
-            (
-                "fear_greed.greed",
-                oklch_components(palette.fear_greed.greed),
-            ),
-            (
-                "fear_greed.extreme_greed",
-                oklch_components(palette.fear_greed.extreme_greed),
-            ),
-            ("series[0]", oklch_components(palette.series[0])),
-            ("series[1]", oklch_components(palette.series[1])),
-            ("series[2]", oklch_components(palette.series[2])),
-            ("series[3]", oklch_components(palette.series[3])),
-            ("series[4]", oklch_components(palette.series[4])),
-            ("series[5]", oklch_components(palette.series[5])),
-            ("map_ocean", oklch_components(palette.map_ocean)),
-            ("map_land", oklch_components(palette.map_land)),
-            ("map_border", oklch_components(palette.map_border)),
-            ("map_road", oklch_components(palette.map_road)),
-            ("map_road_minor", oklch_components(palette.map_road_minor)),
-            ("on_brand", oklch_components(palette.on_brand)),
-            ("on_inverse", oklch_components(palette.on_inverse)),
-            ("scrim_alpha", [palette.scrim_alpha, 0.0, 0.0, 0.0]),
-            ("veil_hover", [palette.veil_hover, 0.0, 0.0, 0.0]),
-            ("veil_active", [palette.veil_active, 0.0, 0.0, 0.0]),
-        ]
-    }
-
-    #[test]
-    fn every_palette_value_matches_the_frozen_legacy_table() {
-        for (appearance, legacy) in [
-            (Appearance::Light, LIGHT_LEGACY),
-            (Appearance::Dark, DARK_LEGACY),
-        ] {
-            let new = Palette::of(appearance);
-            for ((legacy_name, old), (name, new)) in legacy.into_iter().zip(components(&new)) {
-                assert_eq!(legacy_name, name, "{appearance:?} 的字段顺序漂移");
-                for index in 0..4 {
-                    assert!(
-                        (old[index] - new[index]).abs() < 1e-6,
-                        "{appearance:?} {name} 分量 {index}: 旧 {} vs 新 {}",
-                        old[index],
-                        new[index]
-                    );
+            Appearance::Dark => {
+                let green = Color::hex(0x34E0A1);
+                let red = Color::hex(0xF75C6E);
+                let (up, down) = match market {
+                    MarketColorScheme::International => (green, red),
+                    MarketColorScheme::Asia => (red, green),
+                };
+                let accent = Color::hex(0xDCE5F2);
+                let hairline = Color::srgb(0.90, 0.93, 0.96, (0.048 * rm).clamp(0.02, 0.16));
+                Self {
+                    canvas: Color::hex(0x090A0C),
+                    ambient_primary: Color::srgb(0.84, 0.88, 0.95, 0.018),
+                    ambient_secondary: Color::srgb(0.58, 0.65, 0.74, 0.012),
+                    glass_panel: Color::srgb(
+                        18.0 / 255.0,
+                        19.0 / 255.0,
+                        22.0 / 255.0,
+                        (0.80 + ashift).clamp(0.62, 0.94),
+                    ),
+                    glass_raised: Color::srgb(
+                        26.0 / 255.0,
+                        28.0 / 255.0,
+                        32.0 / 255.0,
+                        (0.84 + ashift).clamp(0.66, 0.96),
+                    ),
+                    glass_overlay: Color::srgb(
+                        22.0 / 255.0,
+                        24.0 / 255.0,
+                        28.0 / 255.0,
+                        (0.86 + ashift).clamp(0.70, 0.96),
+                    ),
+                    sunken: Color::srgb(5.0 / 255.0, 6.0 / 255.0, 8.0 / 255.0, 0.66),
+                    hover_veil: Color::srgb(1.0, 1.0, 1.0, 0.016),
+                    active_veil: Color::srgb(1.0, 1.0, 1.0, 0.032),
+                    divider: Color::srgb(1.0, 1.0, 1.0, 0.026),
+                    scrim: Color::srgb(0.0, 0.0, 0.0, 0.56),
+                    text_primary: Color::hex(0xF2F4F7),
+                    text_secondary: Color::hex(0xA4AAB4),
+                    text_muted: Color::hex(0x767D89),
+                    text_dim: Color::hex(0x545B66),
+                    accent,
+                    accent_soft: accent.with_opacity(0.038),
+                    accent_border: accent.with_opacity(0.24),
+                    on_accent: Color::hex(0x090A0C),
+                    focus_ring: accent.with_opacity(0.65),
+                    market_up: up,
+                    market_up_soft: up.with_opacity(0.055),
+                    market_up_border: up.with_opacity(0.26),
+                    market_down: down,
+                    market_down_soft: down.with_opacity(0.055),
+                    market_down_border: down.with_opacity(0.26),
+                    warning: Color::hex(0xEAB349),
+                    warning_soft: Color::hex(0xEAB349).with_opacity(0.052),
+                    danger: Color::hex(0xF75C6E),
+                    danger_soft: Color::hex(0xF75C6E).with_opacity(0.055),
+                    info: Color::hex(0x8AB8F5),
+                    info_soft: Color::hex(0x8AB8F5).with_opacity(0.055),
+                    chart_series: [
+                        Color::hex(0x8AB8F5),
+                        Color::hex(0xEAB349),
+                        Color::hex(0xB794F4),
+                        Color::hex(0x4FD1C5),
+                        Color::hex(0xF687B3),
+                        Color::hex(0xA0AEC0),
+                    ],
+                    grid_line: Color::srgb(0.90, 0.93, 0.96, 0.020),
+                    panel_rim: RimLightStyle::new(
+                        OPTICAL_LIGHT_ANGLE_DEG,
+                        Color::srgb(1.0, 1.0, 1.0, (0.64 * rm).clamp(0.22, 0.90)),
+                        Color::srgb(1.0, 1.0, 1.0, (0.42 * rm).clamp(0.15, 0.72)),
+                        hairline,
+                        Color::srgb(1.0, 1.0, 1.0, (0.015 * rm).clamp(0.005, 0.04)),
+                        76.0,
+                    ),
+                    overlay_rim: RimLightStyle::new(
+                        OPTICAL_LIGHT_ANGLE_DEG,
+                        Color::srgb(1.0, 1.0, 1.0, (0.76 * rm).clamp(0.30, 0.96)),
+                        Color::srgb(1.0, 1.0, 1.0, (0.50 * rm).clamp(0.18, 0.80)),
+                        Color::srgb(0.92, 0.95, 0.98, (0.07 * rm).clamp(0.03, 0.20)),
+                        Color::srgb(1.0, 1.0, 1.0, (0.020 * rm).clamp(0.008, 0.05)),
+                        68.0,
+                    ),
+                    control_rim: RimLightStyle::new(
+                        OPTICAL_LIGHT_ANGLE_DEG,
+                        Color::srgb(1.0, 1.0, 1.0, (0.52 * rm).clamp(0.18, 0.82)),
+                        Color::srgb(1.0, 1.0, 1.0, (0.34 * rm).clamp(0.12, 0.62)),
+                        Color::srgb(0.90, 0.93, 0.96, (0.065 * rm).clamp(0.03, 0.18)),
+                        Color::srgb(1.0, 1.0, 1.0, (0.012 * rm).clamp(0.004, 0.035)),
+                        28.0,
+                    ),
+                    panel_shadow: ShadowStyle {
+                        offset: LogicalPoint::new(px(0.0), px(4.0)),
+                        blur: px(16.0),
+                        spread: px(-6.0),
+                        color: Color::srgb(0.0, 0.0, 0.0, 0.56),
+                    },
+                    overlay_shadow: ShadowStyle {
+                        offset: LogicalPoint::new(px(0.0), px(10.0)),
+                        blur: px(28.0),
+                        spread: px(-6.0),
+                        color: Color::srgb(0.0, 0.0, 0.0, 0.72),
+                    },
+                    glow: ChartGlowTokens {
+                        candle_width: 4.5 * gm,
+                        candle_alpha: (0.16 * gm).clamp(0.04, 0.40),
+                        active_candle_width: 9.0 * gm,
+                        active_candle_alpha: (0.34 * gm).clamp(0.10, 0.60),
+                        line_width: 4.5 * gm,
+                        line_alpha: (0.26 * gm).clamp(0.08, 0.50),
+                        depth_width: 4.0 * gm,
+                        depth_alpha: (0.30 * gm).clamp(0.08, 0.55),
+                        beacon_width: 6.5 * gm,
+                        beacon_alpha: (0.34 * gm).clamp(0.10, 0.60),
+                    },
+                }
+            }
+            Appearance::Light => {
+                let green = Color::hex(0x067A54);
+                let red = Color::hex(0xC51F3E);
+                let (up, down) = match market {
+                    MarketColorScheme::International => (green, red),
+                    MarketColorScheme::Asia => (red, green),
+                };
+                let accent = Color::hex(0x18202C);
+                let hairline = Color::srgb(0.09, 0.11, 0.15, (0.20 * rm).clamp(0.10, 0.34));
+                Self {
+                    canvas: Color::hex(0xD4DAE3),
+                    ambient_primary: Color::srgb(0.56, 0.64, 0.78, 0.14),
+                    ambient_secondary: Color::srgb(0.72, 0.77, 0.85, 0.16),
+                    glass_panel: Color::srgb(1.0, 1.0, 1.0, (0.76 + ashift).clamp(0.60, 0.92)),
+                    glass_raised: Color::srgb(1.0, 1.0, 1.0, (0.86 + ashift).clamp(0.70, 0.96)),
+                    glass_overlay: Color::srgb(1.0, 1.0, 1.0, (0.91 + ashift).clamp(0.76, 0.98)),
+                    sunken: Color::srgb(15.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0, 0.055),
+                    hover_veil: Color::srgb(18.0 / 255.0, 22.0 / 255.0, 30.0 / 255.0, 0.05),
+                    active_veil: Color::srgb(18.0 / 255.0, 22.0 / 255.0, 30.0 / 255.0, 0.09),
+                    divider: Color::srgb(18.0 / 255.0, 22.0 / 255.0, 30.0 / 255.0, 0.095),
+                    scrim: Color::srgb(12.0 / 255.0, 16.0 / 255.0, 24.0 / 255.0, 0.34),
+                    text_primary: Color::hex(0x111318),
+                    text_secondary: Color::hex(0x464D5B),
+                    text_muted: Color::hex(0x636B7A),
+                    text_dim: Color::hex(0x8C94A3),
+                    accent,
+                    accent_soft: accent.with_opacity(0.09),
+                    accent_border: accent.with_opacity(0.28),
+                    on_accent: Color::hex(0xFFFFFF),
+                    focus_ring: Color::hex(0x2563EB).with_opacity(0.75),
+                    market_up: up,
+                    market_up_soft: up.with_opacity(0.11),
+                    market_up_border: up.with_opacity(0.30),
+                    market_down: down,
+                    market_down_soft: down.with_opacity(0.11),
+                    market_down_border: down.with_opacity(0.30),
+                    warning: Color::hex(0x9A5B04),
+                    warning_soft: Color::hex(0xB87308).with_opacity(0.12),
+                    danger: Color::hex(0xC51F3E),
+                    danger_soft: Color::hex(0xC51F3E).with_opacity(0.11),
+                    info: Color::hex(0x1D5ED4),
+                    info_soft: Color::hex(0x1D5ED4).with_opacity(0.11),
+                    chart_series: [
+                        Color::hex(0x1D5ED4),
+                        Color::hex(0xB46A06),
+                        Color::hex(0x6D28D9),
+                        Color::hex(0x0D7D72),
+                        Color::hex(0xBE185D),
+                        Color::hex(0x4B5563),
+                    ],
+                    grid_line: Color::srgb(18.0 / 255.0, 22.0 / 255.0, 30.0 / 255.0, 0.075),
+                    panel_rim: RimLightStyle::new(
+                        OPTICAL_LIGHT_ANGLE_DEG,
+                        Color::srgb(1.0, 1.0, 1.0, (0.98 * rm).clamp(0.50, 1.0)),
+                        Color::srgb(1.0, 1.0, 1.0, (0.76 * rm).clamp(0.38, 0.95)),
+                        hairline,
+                        Color::srgb(1.0, 1.0, 1.0, (0.24 * rm).clamp(0.08, 0.42)),
+                        76.0,
+                    ),
+                    overlay_rim: RimLightStyle::new(
+                        OPTICAL_LIGHT_ANGLE_DEG,
+                        Color::srgb(1.0, 1.0, 1.0, 1.0),
+                        Color::srgb(1.0, 1.0, 1.0, (0.86 * rm).clamp(0.45, 1.0)),
+                        Color::srgb(0.09, 0.11, 0.15, (0.20 * rm).clamp(0.10, 0.34)),
+                        Color::srgb(1.0, 1.0, 1.0, (0.30 * rm).clamp(0.10, 0.48)),
+                        68.0,
+                    ),
+                    control_rim: RimLightStyle::new(
+                        OPTICAL_LIGHT_ANGLE_DEG,
+                        Color::srgb(1.0, 1.0, 1.0, (0.95 * rm).clamp(0.48, 1.0)),
+                        Color::srgb(1.0, 1.0, 1.0, (0.72 * rm).clamp(0.35, 0.92)),
+                        Color::srgb(0.09, 0.11, 0.15, (0.18 * rm).clamp(0.10, 0.30)),
+                        Color::srgb(1.0, 1.0, 1.0, (0.20 * rm).clamp(0.06, 0.36)),
+                        28.0,
+                    ),
+                    panel_shadow: ShadowStyle {
+                        offset: LogicalPoint::new(px(0.0), px(3.0)),
+                        blur: px(14.0),
+                        spread: px(-5.0),
+                        color: Color::srgb(0.06, 0.08, 0.12, 0.13),
+                    },
+                    overlay_shadow: ShadowStyle {
+                        offset: LogicalPoint::new(px(0.0), px(10.0)),
+                        blur: px(26.0),
+                        spread: px(-6.0),
+                        color: Color::srgb(0.06, 0.08, 0.12, 0.22),
+                    },
+                    glow: ChartGlowTokens {
+                        candle_width: 3.0 * gm,
+                        candle_alpha: (0.07 * gm).clamp(0.02, 0.20),
+                        active_candle_width: 6.5 * gm,
+                        active_candle_alpha: (0.16 * gm).clamp(0.05, 0.32),
+                        line_width: 3.5 * gm,
+                        line_alpha: (0.13 * gm).clamp(0.04, 0.26),
+                        depth_width: 3.5 * gm,
+                        depth_alpha: (0.15 * gm).clamp(0.04, 0.30),
+                        beacon_width: 5.5 * gm,
+                        beacon_alpha: (0.18 * gm).clamp(0.06, 0.36),
+                    },
                 }
             }
         }
-    }
-
-    #[test]
-    fn both_appearances_have_the_same_shape_and_their_own_values() {
-        let light = Palette::light();
-        let dark = Palette::dark();
-
-        assert_eq!(light.appearance, Appearance::Light);
-        assert_eq!(dark.appearance, Appearance::Dark);
-        assert_ne!(
-            oklch_components(light.canvas),
-            oklch_components(dark.canvas)
-        );
-        assert_ne!(light.scrim_alpha, dark.scrim_alpha);
-        assert_eq!(light.series.len(), 6);
     }
 }

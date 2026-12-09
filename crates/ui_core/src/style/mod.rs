@@ -103,13 +103,50 @@ impl TransformStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RimLightStyle {
+    pub light_angle_deg: f32,
+    pub peak_primary: Color,
+    pub peak_secondary: Color,
+    pub base_hairline: Color,
+    pub interior_sheen: Color,
+    pub falloff_px: f32,
+}
+
+impl RimLightStyle {
+    pub const fn new(
+        light_angle_deg: f32,
+        peak_primary: Color,
+        peak_secondary: Color,
+        base_hairline: Color,
+        interior_sheen: Color,
+        falloff_px: f32,
+    ) -> Self {
+        Self {
+            light_angle_deg,
+            peak_primary,
+            peak_secondary,
+            base_hairline,
+            interior_sheen,
+            falloff_px,
+        }
+    }
+
+    pub fn light_dir(self) -> Vec2 {
+        let rad = self.light_angle_deg.to_radians();
+        Vec2::new(rad.cos(), -rad.sin())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct VisualStyle {
     pub background: Color,
     pub gradient: Option<GradientStyle>,
     pub border: BorderStyle,
+    pub rim: Option<RimLightStyle>,
     pub corner_radius: CornerRadii,
     pub shadow: Option<ShadowStyle>,
+    pub backdrop_blur: LogicalPx,
     pub opacity: f32,
     pub transform: TransformStyle,
     pub focus_ring: Option<FocusRingStyle>,
@@ -121,8 +158,10 @@ impl Default for VisualStyle {
             background: Color::TRANSPARENT,
             gradient: None,
             border: BorderStyle::default(),
+            rim: None,
             corner_radius: CornerRadii::ZERO,
             shadow: None,
+            backdrop_blur: LogicalPx::ZERO,
             opacity: 1.0,
             transform: TransformStyle::default(),
             focus_ring: None,
@@ -143,6 +182,20 @@ impl VisualStyle {
 
     pub fn with_border(mut self, width: LogicalPx, color: Color) -> Self {
         self.border = BorderStyle { width, color };
+        self
+    }
+
+    pub fn with_rim(mut self, rim: RimLightStyle) -> Self {
+        self.rim = Some(rim);
+        if self.border.width.value() <= 0.0 {
+            self.border.width = px(1.0);
+        }
+        self.border.color = rim.base_hairline;
+        self
+    }
+
+    pub fn with_backdrop_blur(mut self, blur: LogicalPx) -> Self {
+        self.backdrop_blur = px(blur.value().max(0.0));
         self
     }
 
@@ -239,6 +292,11 @@ impl LayoutStyle {
         self
     }
 
+    pub fn relative(mut self) -> Self {
+        self.taffy.position = Position::Relative;
+        self
+    }
+
     pub fn absolute(mut self) -> Self {
         self.taffy.position = Position::Absolute;
         self
@@ -247,6 +305,23 @@ impl LayoutStyle {
     pub fn inset_xy(mut self, x: LogicalPx, y: LogicalPx) -> Self {
         self.taffy.inset.left = LengthPercentageAuto::length(x.value());
         self.taffy.inset.top = LengthPercentageAuto::length(y.value());
+        self
+    }
+
+    pub fn inset_right_top(mut self, right: LogicalPx, top: LogicalPx) -> Self {
+        self.taffy.inset.right = LengthPercentageAuto::length(right.value());
+        self.taffy.inset.top = LengthPercentageAuto::length(top.value());
+        self
+    }
+
+    pub fn inset_all(mut self, inset: LogicalPx) -> Self {
+        let v = LengthPercentageAuto::length(inset.value());
+        self.taffy.inset = TaffyRect {
+            left: v,
+            right: v,
+            top: v,
+            bottom: v,
+        };
         self
     }
 
@@ -356,8 +431,28 @@ impl LayoutStyle {
         self
     }
 
+    pub fn justify_center(mut self) -> Self {
+        self.taffy.justify_content = JustifyContent::CENTER;
+        self
+    }
+
+    pub fn justify_between(mut self) -> Self {
+        self.taffy.justify_content = JustifyContent::SPACE_BETWEEN;
+        self
+    }
+
+    pub fn justify_end(mut self) -> Self {
+        self.taffy.justify_content = JustifyContent::FLEX_END;
+        self
+    }
+
     pub fn align_items(mut self, value: AlignItems) -> Self {
         self.taffy.align_items = value;
+        self
+    }
+
+    pub fn align_center(mut self) -> Self {
+        self.taffy.align_items = AlignItems::CENTER;
         self
     }
 

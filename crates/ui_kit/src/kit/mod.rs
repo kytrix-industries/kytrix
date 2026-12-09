@@ -1,37 +1,16 @@
-pub mod alert;
-pub mod animation;
-pub mod assets;
-pub mod badge;
-pub mod brand;
-pub mod button;
-pub mod chrome;
-pub mod color_picker;
-pub mod context_menu;
-pub mod dialog;
-pub mod dropdown;
-pub mod empty_state;
+pub mod context;
 pub mod format;
 pub mod icon;
-pub mod input;
 pub mod interactive;
-pub mod join;
-pub mod list;
-pub mod markdown;
-pub mod menu;
-pub mod menu_chain;
-pub mod popup_panel;
-pub mod progress;
-pub mod scroll_bar;
-pub mod select;
-pub mod separator;
-pub mod size;
-pub mod spinner;
-pub mod tab_bar;
-pub mod table;
-pub mod text_value;
-pub mod toggle;
-pub mod tooltip;
-pub mod tree;
+pub mod surface;
 
-#[cfg(test)]
-pub mod test_support;
+pub use context::UiContext;
+pub use format::{
+    NumericParts, format_compact_volume, format_funding_rate, format_percent, format_price,
+    format_quantity_split, format_signed_delta, split_trailing_zeros,
+};
+pub use icon::{Icon, IconName};
+pub use interactive::{InteractiveState, wire_click_handler};
+pub use surface::{
+    CanvasRoot, EmptyState, GlassOverlay, GlassPanel, PanelHeader, Separator, Skeleton, SunkenBox,
+};

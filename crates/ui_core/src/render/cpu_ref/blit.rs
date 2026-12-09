@@ -1,10 +1,13 @@
 use crate::{
     animation::MotionTable,
     render::cpu_ref::sdf::{
-        apply_motion, eval_clip, over_premul, sd_rounded_rect, shadow_coverage, smoothstep,
-        srgb_u8_to_linear,
+        apply_motion, corner_radius_for, eval_clip, over_premul, sd_rounded_rect,
+        sd_rounded_rect_normal, shadow_coverage, smoothstep, srgb_u8_to_linear,
     },
-    scene::{ChartDrawItem, EffectQuad, GlyphQuad, GlyphRunMeta, GpuClipEntry, SolidQuad},
+    scene::{
+        BackdropBlurItem, ChartDrawItem, EffectQuad, GlyphQuad, GlyphRunMeta, GpuClipEntry,
+        SolidQuad,
+    },
     text::GlyphAtlas,
 };
 
@@ -233,7 +236,7 @@ pub fn raster_effect_quad(
             let outer_d = sd_rounded_rect(lx, ly, half_w, half_h, q.radii);
             let outer_cov = (0.5 - outer_d).clamp(0.0, 1.0);
             if outer_cov > 0.0001 {
-                let fill_col = if m.params[1] > 0.5 {
+                let mut fill_col = if m.params[1] > 0.5 {
                     m.color_override
                 } else if q.gradient_kind == 1 {
                     let t = ((lx + half_w) / q.rect[2].max(1.0)).clamp(0.0, 1.0);
@@ -251,7 +254,34 @@ pub fn raster_effect_quad(
                     q.fill_a
                 };
 
-                if q.border_width > 0.0 && q.border_color[3] > 0.0001 {
+                let has_rim = q.rim_params[3] > 0.5;
+                let mut tl_spec = 0.0f32;
+                let mut br_spec = 0.0f32;
+                if has_rim {
+                    let ldx = q.rim_params[0];
+                    let ldy = q.rim_params[1];
+                    let max_r = half_w.min(half_h).max(0.0);
+                    let r_tl = q.radii[0].clamp(0.0, max_r);
+                    let r_br = q.radii[2].clamp(0.0, max_r);
+                    let tl_ax = -half_w + r_tl + ldx * r_tl;
+                    let tl_ay = -half_h + r_tl + ldy * r_tl;
+                    let br_ax = half_w - r_br - ldx * r_br;
+                    let br_ay = half_h - r_br - ldy * r_br;
+                    let box_scale = q.rect[2].max(q.rect[3]) * 0.42;
+                    let decay = q.rim_params[2].min(box_scale).max(8.0);
+                    let fall_tl = (-(lx - tl_ax).hypot(ly - tl_ay) / decay).exp();
+                    let fall_br = (-(lx - br_ax).hypot(ly - br_ay) / decay).exp();
+                    let (nx, ny) = sd_rounded_rect_normal(lx, ly, half_w, half_h, q.radii);
+                    let ndotl = nx * ldx + ny * ldy;
+                    tl_spec = ndotl.max(0.0).powf(1.7) * (0.14 + 0.86 * fall_tl);
+                    br_spec = (-ndotl).max(0.0).powf(1.9) * (0.12 + 0.88 * fall_br);
+                    if q.rim_sheen[3] > 0.0001 {
+                        let sheen_k = (fall_tl * 0.78 + fall_br * 0.36).clamp(0.0, 1.0);
+                        fill_col = over_premul(scale4(q.rim_sheen, sheen_k), fill_col);
+                    }
+                }
+
+                if q.border_width > 0.0 && (q.border_color[3] > 0.0001 || has_rim) {
                     let ihw = (half_w - q.border_width).max(0.0);
                     let ihh = (half_h - q.border_width).max(0.0);
                     let ir = [
@@ -265,13 +295,16 @@ pub fn raster_effect_quad(
                     let border_cov = (outer_cov - inner_cov).max(0.0);
                     let bcol = if m.params[2] > 0.5 {
                         m.border_override
+                    } else if has_rim {
+                        let c1 = over_premul(scale4(q.rim_secondary, br_spec), q.border_color);
+                        over_premul(scale4(q.rim_primary, tl_spec), c1)
                     } else {
                         q.border_color
                     };
                     if inner_cov > 0.0001 && fill_col[3] > 0.0001 {
                         accum = over_premul(scale4(fill_col, inner_cov), accum);
                     }
-                    if border_cov > 0.0001 {
+                    if border_cov > 0.0001 && bcol[3] > 0.0001 {
                         accum = over_premul(scale4(bcol, border_cov), accum);
                     }
                 } else if fill_col[3] > 0.0001 {
@@ -421,7 +454,12 @@ pub fn raster_chart(
                 }
                 let aa_coord = w0 * v0.aa_coord + w1 * v1.aa_coord + w2 * v2.aa_coord;
                 let aa_feather = w0 * v0.aa_feather + w1 * v1.aa_feather + w2 * v2.aa_feather;
-                let edge = 1.0 - smoothstep((1.0 - aa_feather).max(0.0), 1.0, aa_coord.abs());
+                let d = aa_coord.abs();
+                let edge = if aa_feather < 0.0 {
+                    (aa_feather * d * d).exp() * (1.0 - smoothstep(0.85, 1.0, d))
+                } else {
+                    1.0 - smoothstep((1.0 - aa_feather).max(0.0), 1.0, d)
+                };
                 if edge <= 0.0001 {
                     continue;
                 }
@@ -438,6 +476,172 @@ pub fn raster_chart(
                 ];
                 dst.blend_pixel(px, py, c);
             }
+        }
+    }
+}
+
+pub fn raster_backdrop_blur(
+    dst: &mut LinearSurface,
+    item: &BackdropBlurItem,
+    clips: &[GpuClipEntry],
+    motion: &MotionTable,
+) {
+    let radius = (item.blur_px * 0.5).round().clamp(1.0, 24.0) as i32;
+    let m = motion.get(item.motion_id);
+    let half_w = item.rect[2] * 0.5;
+    let half_h = item.rect[3] * 0.5;
+    let cx = item.rect[0] + half_w;
+    let cy = item.rect[1] + half_h;
+
+    let corners = [
+        apply_motion(item.rect[0] - 1.0, item.rect[1] - 1.0, m),
+        apply_motion(item.rect[0] + item.rect[2] + 1.0, item.rect[1] - 1.0, m),
+        apply_motion(
+            item.rect[0] + item.rect[2] + 1.0,
+            item.rect[1] + item.rect[3] + 1.0,
+            m,
+        ),
+        apply_motion(item.rect[0] - 1.0, item.rect[1] + item.rect[3] + 1.0, m),
+    ];
+    let min_x = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::INFINITY, f32::min)
+        .floor()
+        .max(0.0) as u32;
+    let min_y = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::INFINITY, f32::min)
+        .floor()
+        .max(0.0) as u32;
+    let max_x = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil()
+        .min(dst.width as f32) as u32;
+    let max_y = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil()
+        .min(dst.height as f32) as u32;
+    if min_x >= max_x || min_y >= max_y {
+        return;
+    }
+
+    let pad = (radius * 2) as u32;
+    let sx0 = min_x.saturating_sub(pad);
+    let sy0 = min_y.saturating_sub(pad);
+    let sx1 = (max_x + pad).min(dst.width);
+    let sy1 = (max_y + pad).min(dst.height);
+    let rw = (sx1 - sx0) as usize;
+    let rh = (sy1 - sy0) as usize;
+
+    let mut buf_a = vec![[0.0f32; 4]; rw * rh];
+    let mut buf_b = vec![[0.0f32; 4]; rw * rh];
+    for y in 0..rh {
+        let src_row = ((sy0 as usize) + y) * (dst.width as usize) + (sx0 as usize);
+        let dst_row = y * rw;
+        buf_a[dst_row..dst_row + rw].copy_from_slice(&dst.pixels[src_row..src_row + rw]);
+    }
+
+    for _ in 0..2 {
+        box_blur_h(&buf_a, &mut buf_b, rw, rh, radius as usize);
+        box_blur_v(&buf_b, &mut buf_a, rw, rh, radius as usize);
+    }
+
+    let inv_aff = m
+        .affine()
+        .inverse()
+        .unwrap_or(crate::math::Affine2D::IDENTITY);
+    let _ = corner_radius_for;
+    for py in min_y..max_y {
+        let wy = py as f32 + 0.5;
+        for px in min_x..max_x {
+            let wx = px as f32 + 0.5;
+            let local_pt = inv_aff.transform_point(crate::math::LogicalPoint::new(
+                crate::math::px(wx),
+                crate::math::px(wy),
+            ));
+            let d = sd_rounded_rect(
+                local_pt.x.value() - cx,
+                local_pt.y.value() - cy,
+                half_w,
+                half_h,
+                item.radii,
+            );
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.0001 {
+                continue;
+            }
+            let mask = cov * eval_clip(wx, wy, item.clip_id, clips);
+            if mask <= 0.0001 {
+                continue;
+            }
+            let blurred = buf_a[((py - sy0) as usize) * rw + ((px - sx0) as usize)];
+            let idx = (py as usize) * (dst.width as usize) + (px as usize);
+            dst.pixels[idx] = lerp4(dst.pixels[idx], blurred, mask);
+        }
+    }
+}
+
+fn box_blur_h(src: &[[f32; 4]], dst: &mut [[f32; 4]], w: usize, h: usize, r: usize) {
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let r_i = r as isize;
+    let w_i = w as isize;
+    for y in 0..h {
+        let row = y * w;
+        let mut acc = [0.0f32; 4];
+        for k in -r_i..=r_i {
+            let cx = k.clamp(0, w_i - 1) as usize;
+            let p = src[row + cx];
+            acc[0] += p[0];
+            acc[1] += p[1];
+            acc[2] += p[2];
+            acc[3] += p[3];
+        }
+        dst[row] = scale4(acc, inv);
+        for x in 1..w {
+            let add_x = (x as isize + r_i).min(w_i - 1) as usize;
+            let sub_x = (x as isize - r_i - 1).max(0) as usize;
+            let pa = src[row + add_x];
+            let ps = src[row + sub_x];
+            acc[0] += pa[0] - ps[0];
+            acc[1] += pa[1] - ps[1];
+            acc[2] += pa[2] - ps[2];
+            acc[3] += pa[3] - ps[3];
+            dst[row + x] = scale4(acc, inv);
+        }
+    }
+}
+
+fn box_blur_v(src: &[[f32; 4]], dst: &mut [[f32; 4]], w: usize, h: usize, r: usize) {
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let r_i = r as isize;
+    let h_i = h as isize;
+    for x in 0..w {
+        let mut acc = [0.0f32; 4];
+        for k in -r_i..=r_i {
+            let cy = k.clamp(0, h_i - 1) as usize;
+            let p = src[cy * w + x];
+            acc[0] += p[0];
+            acc[1] += p[1];
+            acc[2] += p[2];
+            acc[3] += p[3];
+        }
+        dst[x] = scale4(acc, inv);
+        for y in 1..h {
+            let add_y = (y as isize + r_i).min(h_i - 1) as usize;
+            let sub_y = (y as isize - r_i - 1).max(0) as usize;
+            let pa = src[add_y * w + x];
+            let ps = src[sub_y * w + x];
+            acc[0] += pa[0] - ps[0];
+            acc[1] += pa[1] - ps[1];
+            acc[2] += pa[2] - ps[2];
+            acc[3] += pa[3] - ps[3];
+            dst[y * w + x] = scale4(acc, inv);
         }
     }
 }

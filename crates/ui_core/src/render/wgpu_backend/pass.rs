@@ -37,6 +37,72 @@ struct LayerCompositeUniform {
     pad2: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct BackdropUniform {
+    rect: [f32; 4],
+    radii: [f32; 4],
+    texel_offset: [f32; 2],
+    clip_id: u32,
+    motion_id: u32,
+}
+
+struct BackdropTextures {
+    width: u32,
+    height: u32,
+    snap_tex: wgpu::Texture,
+    snap_view: wgpu::TextureView,
+    half_view: wgpu::TextureView,
+    quarter_view: wgpu::TextureView,
+    up_view: wgpu::TextureView,
+}
+
+impl BackdropTextures {
+    fn new(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        let hw = (w / 2).max(1);
+        let hh = (h / 2).max(1);
+        let qw = (w / 4).max(1);
+        let qh = (h / 4).max(1);
+        let mk = |label: &str, tw: u32, th: u32, extra: wgpu::TextureUsages| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: tw,
+                    height: th,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | extra,
+                texture_binding_view_dimension: None,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let (snap_tex, snap_view) = mk("ui_core_bd_snap", w, h, wgpu::TextureUsages::COPY_DST);
+        let (_half_tex, half_view) = mk("ui_core_bd_half", hw, hh, wgpu::TextureUsages::empty());
+        let (_quarter_tex, quarter_view) =
+            mk("ui_core_bd_quarter", qw, qh, wgpu::TextureUsages::empty());
+        let (_up_tex, up_view) = mk("ui_core_bd_up", hw, hh, wgpu::TextureUsages::empty());
+        Self {
+            width: w,
+            height: h,
+            snap_tex,
+            snap_view,
+            half_view,
+            quarter_view,
+            up_view,
+        }
+    }
+}
+
 struct DynamicStorageBuffer {
     buffer: wgpu::Buffer,
     capacity_bytes: u64,
@@ -96,6 +162,9 @@ pub struct RenderPipelines {
     glyph_color_pipeline: wgpu::RenderPipeline,
     chart_pipeline: wgpu::RenderPipeline,
     layer_pipeline: wgpu::RenderPipeline,
+    kawase_down_pipeline: wgpu::RenderPipeline,
+    kawase_up_pipeline: wgpu::RenderPipeline,
+    backdrop_comp_pipeline: wgpu::RenderPipeline,
     layer_sampler: wgpu::Sampler,
     frame_uniform: wgpu::Buffer,
     clips_buf: DynamicStorageBuffer,
@@ -104,6 +173,7 @@ pub struct RenderPipelines {
     effects_buf: DynamicStorageBuffer,
     glyphs_buf: DynamicStorageBuffer,
     runs_buf: DynamicStorageBuffer,
+    backdrop_textures: Option<BackdropTextures>,
 }
 
 impl RenderPipelines {
@@ -261,6 +331,10 @@ impl RenderPipelines {
         let layer_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ui_core_layer_wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/layer.wgsl").into()),
+        });
+        let backdrop_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ui_core_backdrop_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/backdrop.wgsl").into()),
         });
 
         let blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
@@ -446,6 +520,76 @@ impl RenderPipelines {
             cache: None,
         });
 
+        let replace_target = [Some(wgpu::ColorTargetState {
+            format,
+            blend: Some(wgpu::BlendState::REPLACE),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let kawase_down_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui_core_kawase_down_pipeline"),
+            layout: Some(&layer_pl),
+            vertex: wgpu::VertexState {
+                module: &backdrop_shader,
+                entry_point: Some("vs_fullscreen"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &backdrop_shader,
+                entry_point: Some("fs_kawase_down"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &replace_target,
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let kawase_up_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui_core_kawase_up_pipeline"),
+            layout: Some(&layer_pl),
+            vertex: wgpu::VertexState {
+                module: &backdrop_shader,
+                entry_point: Some("vs_fullscreen"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &backdrop_shader,
+                entry_point: Some("fs_kawase_up"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &replace_target,
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let backdrop_comp_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ui_core_backdrop_comp_pipeline"),
+                layout: Some(&layer_pl),
+                vertex: wgpu::VertexState {
+                    module: &backdrop_shader,
+                    entry_point: Some("vs_backdrop_composite"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &backdrop_shader,
+                    entry_point: Some("fs_backdrop_composite"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &color_target,
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
         let layer_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ui_core_layer_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -474,6 +618,9 @@ impl RenderPipelines {
             glyph_color_pipeline,
             chart_pipeline,
             layer_pipeline,
+            kawase_down_pipeline,
+            kawase_up_pipeline,
+            backdrop_comp_pipeline,
             layer_sampler,
             frame_uniform,
             clips_buf: DynamicStorageBuffer::new(
@@ -512,6 +659,7 @@ impl RenderPipelines {
                 std::mem::size_of::<GlyphRunMeta>() as u64 * 128,
                 s_usage,
             ),
+            backdrop_textures: None,
         }
     }
 
@@ -540,6 +688,7 @@ impl RenderPipelines {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
+        target_texture: &wgpu::Texture,
         target_view: &wgpu::TextureView,
         dl: &DisplayList,
         plan: &BatchPlan,
@@ -726,8 +875,9 @@ impl RenderPipelines {
             .batches
             .iter()
             .any(|b| matches!(b, RenderBatch::PushLayer { .. }));
+        let has_backdrop = !dl.backdrop_blurs.is_empty();
 
-        if !has_layers {
+        if !has_layers && !has_backdrop {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ui_core_main_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -763,6 +913,20 @@ impl RenderPipelines {
             return chart_tris;
         }
 
+        if has_backdrop {
+            let need_recreate = self.backdrop_textures.as_ref().is_none_or(|t| {
+                t.width != dl.viewport_px[0].max(1) || t.height != dl.viewport_px[1].max(1)
+            });
+            if need_recreate {
+                self.backdrop_textures = Some(BackdropTextures::new(
+                    device,
+                    dl.viewport_px[0].max(1),
+                    dl.viewport_px[1].max(1),
+                    self.format,
+                ));
+            }
+        }
+
         let mut layer_stack: Vec<(wgpu::Texture, wgpu::TextureView, f32)> = Vec::new();
         let mut root_cleared = false;
         let mut cursor = 0usize;
@@ -781,7 +945,8 @@ impl RenderPipelines {
                         dimension: wgpu::TextureDimension::D2,
                         format: self.format,
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_SRC,
                         texture_binding_view_dimension: None,
                         view_formats: &[],
                     });
@@ -877,12 +1042,220 @@ impl RenderPipelines {
                     }
                     cursor += 1;
                 }
+                RenderBatch::BackdropBlur(idx) => {
+                    if layer_stack.is_empty() && !root_cleared {
+                        root_cleared = true;
+                        let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("ui_core_bd_pre_clear"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: target_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                                        r: clear_premul[0] as f64,
+                                        g: clear_premul[1] as f64,
+                                        b: clear_premul[2] as f64,
+                                        a: clear_premul[3] as f64,
+                                    }),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                    }
+                    if let (Some(bd_item), Some(bd_tex)) = (
+                        dl.backdrop_blurs.get(idx as usize),
+                        self.backdrop_textures.as_ref(),
+                    ) {
+                        let active_tex = layer_stack.last().map_or(target_texture, |(t, _, _)| t);
+                        let active_view = layer_stack.last().map_or(target_view, |(_, v, _)| v);
+                        let copy_w = bd_tex.width;
+                        let copy_h = bd_tex.height;
+                        encoder.copy_texture_to_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: active_tex,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &bd_tex.snap_tex,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::Extent3d {
+                                width: copy_w,
+                                height: copy_h,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+
+                        let scale_offset = (bd_item.blur_px * 0.22).clamp(0.6, 3.0);
+                        let hw = (copy_w / 2).max(1) as f32;
+                        let hh = (copy_h / 2).max(1) as f32;
+                        let qw = (copy_w / 4).max(1) as f32;
+                        let qh = (copy_h / 4).max(1) as f32;
+
+                        let run_kawase = |encoder: &mut wgpu::CommandEncoder,
+                                          pipeline: &wgpu::RenderPipeline,
+                                          src_view: &wgpu::TextureView,
+                                          dst_view: &wgpu::TextureView,
+                                          offset: [f32; 2],
+                                          label: &str| {
+                            let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("ui_core_kawase_u"),
+                                size: std::mem::size_of::<BackdropUniform>() as u64,
+                                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            });
+                            let u = BackdropUniform {
+                                rect: [0.0; 4],
+                                radii: [0.0; 4],
+                                texel_offset: offset,
+                                clip_id: 0,
+                                motion_id: 0,
+                            };
+                            queue.write_buffer(&ubuf, 0, bytemuck::bytes_of(&u));
+                            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some(label),
+                                layout: &self.layer_bgl,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: ubuf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::TextureView(src_view),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: wgpu::BindingResource::Sampler(
+                                            &self.layer_sampler,
+                                        ),
+                                    },
+                                ],
+                            });
+                            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some(label),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: dst_view,
+                                    depth_slice: None,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Load,
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            });
+                            pass.set_pipeline(pipeline);
+                            pass.set_bind_group(0, &frame_bg, &[]);
+                            pass.set_bind_group(1, &bg, &[]);
+                            pass.draw(0..3, 0..1);
+                        };
+
+                        run_kawase(
+                            encoder,
+                            &self.kawase_down_pipeline,
+                            &bd_tex.snap_view,
+                            &bd_tex.half_view,
+                            [scale_offset / vp_w, scale_offset / vp_h],
+                            "ui_core_kawase_down1",
+                        );
+                        let final_blur_view = if bd_item.blur_px > 5.0 {
+                            run_kawase(
+                                encoder,
+                                &self.kawase_down_pipeline,
+                                &bd_tex.half_view,
+                                &bd_tex.quarter_view,
+                                [scale_offset / hw, scale_offset / hh],
+                                "ui_core_kawase_down2",
+                            );
+                            run_kawase(
+                                encoder,
+                                &self.kawase_up_pipeline,
+                                &bd_tex.quarter_view,
+                                &bd_tex.up_view,
+                                [scale_offset / qw, scale_offset / qh],
+                                "ui_core_kawase_up1",
+                            );
+                            &bd_tex.up_view
+                        } else {
+                            &bd_tex.half_view
+                        };
+
+                        let comp_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("ui_core_bd_comp_u"),
+                            size: std::mem::size_of::<BackdropUniform>() as u64,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        let comp_u = BackdropUniform {
+                            rect: bd_item.rect,
+                            radii: bd_item.radii,
+                            texel_offset: [0.0, 0.0],
+                            clip_id: bd_item.clip_id,
+                            motion_id: bd_item.motion_id,
+                        };
+                        queue.write_buffer(&comp_ubuf, 0, bytemuck::bytes_of(&comp_u));
+                        let comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("ui_core_bd_comp_bg"),
+                            layout: &self.layer_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: comp_ubuf.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(final_blur_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Sampler(&self.layer_sampler),
+                                },
+                            ],
+                        });
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("ui_core_bd_composite"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: active_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(&self.backdrop_comp_pipeline);
+                        pass.set_bind_group(0, &frame_bg, &[]);
+                        pass.set_bind_group(1, &comp_bg, &[]);
+                        pass.draw(0..6, 0..1);
+                    }
+                    cursor += 1;
+                }
                 _ => {
                     let start = cursor;
                     while cursor < plan.batches.len()
                         && !matches!(
                             plan.batches[cursor],
-                            RenderBatch::PushLayer { .. } | RenderBatch::PopLayer
+                            RenderBatch::PushLayer { .. }
+                                | RenderBatch::PopLayer
+                                | RenderBatch::BackdropBlur(_)
                         )
                     {
                         cursor += 1;
@@ -994,7 +1367,10 @@ impl RenderPipelines {
                     pass.draw_indexed(0..*index_count, 0, 0..1);
                 }
             }
-            RenderBatch::Image(_) | RenderBatch::PushLayer { .. } | RenderBatch::PopLayer => {}
+            RenderBatch::Image(_)
+            | RenderBatch::BackdropBlur(_)
+            | RenderBatch::PushLayer { .. }
+            | RenderBatch::PopLayer => {}
         }
     }
 }

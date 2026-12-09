@@ -1,160 +1,141 @@
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 
-#[must_use]
-pub fn group_digits(text: &str) -> SmolStr {
-    let (sign, rest) = match text.strip_prefix('-') {
-        Some(rest) => ("-", rest),
-        None => ("", text),
-    };
-    let (integer, tail) = match rest.find(['.', 'e', 'E']) {
-        Some(at) => rest.split_at(at),
-        None => (rest, ""),
-    };
-    if integer.len() <= 3 || !integer.bytes().all(|byte| byte.is_ascii_digit()) {
-        return SmolStr::new(text);
-    }
-    let mut grouped = String::with_capacity(text.len() + integer.len() / 3);
-    grouped.push_str(sign);
-    for (index, digit) in integer.bytes().enumerate() {
-        if index > 0 && (integer.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(char::from(digit));
-    }
-    grouped.push_str(tail);
-    SmolStr::new(grouped)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NumericParts {
+    pub main: SmolStr,
+    pub trailing_zeros: SmolStr,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::group_digits;
-
-    const HAND_PICKED: [(&str, &str); 20] = [
-        ("", ""),
-        ("0", "0"),
-        ("999", "999"),
-        ("1000", "1,000"),
-        ("1234", "1,234"),
-        ("1234567.00", "1,234,567.00"),
-        ("-12345.5", "-12,345.5"),
-        ("-999", "-999"),
-        ("-0.5", "-0.5"),
-        ("1.50e18", "1.50e18"),
-        ("1e5", "1e5"),
-        ("12e3", "12e3"),
-        ("1234e5", "1,234e5"),
-        ("--", "--"),
-        ("abc", "abc"),
-        ("1,234", "1,234"),
-        ("+1234", "+1234"),
-        ("12 34", "12 34"),
-        ("12345678901234567890", "12,345,678,901,234,567,890"),
-        ("1234.5678", "1,234.5678"),
-    ];
-
-    const GENERATED: [(&str, &str); 72] = [
-        ("9", "9"),
-        ("9.5", "9.5"),
-        ("-9.5", "-9.5"),
-        ("9.00", "9.00"),
-        ("-9.00", "-9.00"),
-        ("9e3", "9e3"),
-        ("-9e3", "-9e3"),
-        ("9e-7", "9e-7"),
-        ("-9e-7", "-9e-7"),
-        ("99", "99"),
-        ("99.5", "99.5"),
-        ("-99.5", "-99.5"),
-        ("99.00", "99.00"),
-        ("-99.00", "-99.00"),
-        ("99e3", "99e3"),
-        ("-99e3", "-99e3"),
-        ("99e-7", "99e-7"),
-        ("-99e-7", "-99e-7"),
-        ("999", "999"),
-        ("999.5", "999.5"),
-        ("-999.5", "-999.5"),
-        ("999.00", "999.00"),
-        ("-999.00", "-999.00"),
-        ("999e3", "999e3"),
-        ("-999e3", "-999e3"),
-        ("999e-7", "999e-7"),
-        ("-999e-7", "-999e-7"),
-        ("9999", "9,999"),
-        ("9999.5", "9,999.5"),
-        ("-9999.5", "-9,999.5"),
-        ("9999.00", "9,999.00"),
-        ("-9999.00", "-9,999.00"),
-        ("9999e3", "9,999e3"),
-        ("-9999e3", "-9,999e3"),
-        ("9999e-7", "9,999e-7"),
-        ("-9999e-7", "-9,999e-7"),
-        ("99999", "99,999"),
-        ("99999.5", "99,999.5"),
-        ("-99999.5", "-99,999.5"),
-        ("99999.00", "99,999.00"),
-        ("-99999.00", "-99,999.00"),
-        ("99999e3", "99,999e3"),
-        ("-99999e3", "-99,999e3"),
-        ("99999e-7", "99,999e-7"),
-        ("-99999e-7", "-99,999e-7"),
-        ("999999", "999,999"),
-        ("999999.5", "999,999.5"),
-        ("-999999.5", "-999,999.5"),
-        ("999999.00", "999,999.00"),
-        ("-999999.00", "-999,999.00"),
-        ("999999e3", "999,999e3"),
-        ("-999999e3", "-999,999e3"),
-        ("999999e-7", "999,999e-7"),
-        ("-999999e-7", "-999,999e-7"),
-        ("9999999", "9,999,999"),
-        ("9999999.5", "9,999,999.5"),
-        ("-9999999.5", "-9,999,999.5"),
-        ("9999999.00", "9,999,999.00"),
-        ("-9999999.00", "-9,999,999.00"),
-        ("9999999e3", "9,999,999e3"),
-        ("-9999999e3", "-9,999,999e3"),
-        ("9999999e-7", "9,999,999e-7"),
-        ("-9999999e-7", "-9,999,999e-7"),
-        ("99999999", "99,999,999"),
-        ("99999999.5", "99,999,999.5"),
-        ("-99999999.5", "-99,999,999.5"),
-        ("99999999.00", "99,999,999.00"),
-        ("-99999999.00", "-99,999,999.00"),
-        ("99999999e3", "99,999,999e3"),
-        ("-99999999e3", "-99,999,999e3"),
-        ("99999999e-7", "99,999,999e-7"),
-        ("-99999999e-7", "-99,999,999e-7"),
-    ];
-
-    #[test]
-    fn hand_picked_numbers_are_grouped_like_the_frozen_baseline() {
-        for (input, expected) in HAND_PICKED {
-            assert_eq!(
-                group_digits(input).as_str(),
-                expected,
-                "输入 `{input}` 的分组结果与冻结基线不一致"
-            );
-        }
-        assert_eq!(group_digits("1234567.00"), "1,234,567.00");
-        assert_eq!(group_digits("-12345.5"), "-12,345.5");
-        assert_eq!(group_digits("1.50e18"), "1.50e18");
-        assert_eq!(group_digits(""), "");
+pub fn format_price(value: f64, decimals: usize) -> SmolStr {
+    if !value.is_finite() {
+        return SmolStr::new_static("--");
     }
-
-    #[test]
-    fn generated_numbers_match_the_frozen_baseline() {
-        for (input, expected) in GENERATED {
-            assert_eq!(
-                group_digits(input).as_str(),
-                expected,
-                "输入 `{input}` 的分组结果与冻结基线不一致"
-            );
-        }
-        assert!(
-            GENERATED.len() >= 20,
-            "抽样数必须 ≥ 20（实际 {}）",
-            GENERATED.len()
-        );
+    let sign = if value < 0.0 { "-" } else { "" };
+    let abs = value.abs();
+    let raw = format!("{abs:.decimals$}");
+    let (int_part, frac_part) = match raw.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (raw.as_str(), None),
+    };
+    let grouped = group_thousands(int_part);
+    match frac_part {
+        Some(f) => format_smolstr!("{sign}{grouped}.{f}"),
+        None => format_smolstr!("{sign}{grouped}"),
     }
+}
+
+pub fn format_signed_delta(value: f64, decimals: usize) -> SmolStr {
+    if !value.is_finite() {
+        return SmolStr::new_static("--");
+    }
+    let sign = if value > 0.0 {
+        "+"
+    } else if value < 0.0 {
+        "-"
+    } else {
+        ""
+    };
+    let abs = value.abs();
+    let formatted = format_price(abs, decimals);
+    format_smolstr!("{sign}{formatted}")
+}
+
+pub fn format_percent(value: f64, decimals: usize, signed: bool) -> SmolStr {
+    if !value.is_finite() {
+        return SmolStr::new_static("--");
+    }
+    if signed {
+        let sign = if value > 0.0 {
+            "+"
+        } else if value < 0.0 {
+            "-"
+        } else {
+            ""
+        };
+        let abs = value.abs();
+        format_smolstr!("{sign}{abs:.decimals$}%")
+    } else {
+        format_smolstr!("{value:.decimals$}%")
+    }
+}
+
+pub fn format_compact_volume(value: f64) -> SmolStr {
+    if !value.is_finite() {
+        return SmolStr::new_static("--");
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    let abs = value.abs();
+    if abs >= 1_000_000_000_000.0 {
+        format_smolstr!("{sign}{:.2}T", abs / 1_000_000_000_000.0)
+    } else if abs >= 1_000_000_000.0 {
+        format_smolstr!("{sign}{:.2}B", abs / 1_000_000_000.0)
+    } else if abs >= 1_000_000.0 {
+        format_smolstr!("{sign}{:.2}M", abs / 1_000_000.0)
+    } else if abs >= 1_000.0 {
+        format_smolstr!("{sign}{:.2}K", abs / 1_000.0)
+    } else {
+        format_smolstr!("{sign}{abs:.2}")
+    }
+}
+
+pub fn format_funding_rate(rate_percent: f64) -> SmolStr {
+    if !rate_percent.is_finite() {
+        return SmolStr::new_static("--");
+    }
+    let sign = if rate_percent > 0.0 {
+        "+"
+    } else if rate_percent < 0.0 {
+        "-"
+    } else {
+        ""
+    };
+    let abs = rate_percent.abs();
+    format_smolstr!("{sign}{abs:.4}%")
+}
+
+pub fn split_trailing_zeros(formatted: &str) -> NumericParts {
+    let Some((int_part, frac_part)) = formatted.split_once('.') else {
+        return NumericParts {
+            main: SmolStr::new(formatted),
+            trailing_zeros: SmolStr::new_static(""),
+        };
+    };
+    let trimmed = frac_part.trim_end_matches('0');
+    let zero_count = frac_part.len() - trimmed.len();
+    if zero_count == 0 {
+        return NumericParts {
+            main: SmolStr::new(formatted),
+            trailing_zeros: SmolStr::new_static(""),
+        };
+    }
+    if trimmed.is_empty() {
+        return NumericParts {
+            main: format_smolstr!("{int_part}."),
+            trailing_zeros: SmolStr::new(frac_part),
+        };
+    }
+    NumericParts {
+        main: format_smolstr!("{int_part}.{trimmed}"),
+        trailing_zeros: SmolStr::new(&frac_part[trimmed.len()..]),
+    }
+}
+
+pub fn format_quantity_split(value: f64, decimals: usize) -> NumericParts {
+    let full = format_price(value, decimals);
+    split_trailing_zeros(full.as_str())
+}
+
+fn group_thousands(digits: &str) -> String {
+    let len = digits.len();
+    if len <= 3 {
+        return digits.to_owned();
+    }
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }

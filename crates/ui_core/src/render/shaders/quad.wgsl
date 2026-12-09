@@ -37,6 +37,10 @@ struct EffectQuad {
     fill_b: vec4<f32>,
     border_color: vec4<f32>,
     shadow_color: vec4<f32>,
+    rim_primary: vec4<f32>,
+    rim_secondary: vec4<f32>,
+    rim_sheen: vec4<f32>,
+    rim_params: vec4<f32>,
     border_width: f32,
     shadow_blur: f32,
     shadow_spread: f32,
@@ -223,6 +227,30 @@ fn shadow_coverage(p: vec2<f32>, half: vec2<f32>, radii: vec4<f32>, blur: f32, s
     return clamp(0.5 * (1.0 - erf_approx(d / (sigma * 1.41421356))), 0.0, 1.0);
 }
 
+fn sign_nz(v: f32) -> f32 {
+    if v < 0.0 {
+        return -1.0;
+    }
+    return 1.0;
+}
+
+fn sd_rounded_rect_normal(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> vec2<f32> {
+    let max_r = min(half_size.x, half_size.y);
+    let r = clamp(corner_radius_for(p, radii), 0.0, max_r);
+    let q = abs(p) - half_size + vec2<f32>(r, r);
+    if q.x > 0.0 && q.y > 0.0 {
+        let g = vec2<f32>(sign_nz(p.x) * q.x, sign_nz(p.y) * q.y);
+        let l = length(g);
+        if l > 0.0001 {
+            return g / l;
+        }
+    }
+    if q.x > q.y {
+        return vec2<f32>(sign_nz(p.x), 0.0);
+    }
+    return vec2<f32>(0.0, sign_nz(p.y));
+}
+
 fn over_premul(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
     return src + dst * (1.0 - src.a);
 }
@@ -272,7 +300,33 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
             fill_col = mix(q.fill_a, q.fill_b, t);
         }
 
-        if q.border_width > 0.0 && q.border_color.a > 0.0001 {
+        let has_rim = q.rim_params.w > 0.5;
+        var fall_tl = 0.0;
+        var fall_br = 0.0;
+        var tl_spec = 0.0;
+        var br_spec = 0.0;
+        if has_rim {
+            let light_dir = q.rim_params.xy;
+            let max_r = min(half.x, half.y);
+            let r_tl = clamp(q.radii.x, 0.0, max_r);
+            let r_br = clamp(q.radii.z, 0.0, max_r);
+            let tl_anchor = vec2<f32>(-half.x + r_tl, -half.y + r_tl) + light_dir * r_tl;
+            let br_anchor = vec2<f32>(half.x - r_br, half.y - r_br) - light_dir * r_br;
+            let box_scale = max(q.rect.z, q.rect.w) * 0.42;
+            let decay = max(min(q.rim_params.z, box_scale), 8.0);
+            fall_tl = exp(-length(in.local_pos - tl_anchor) / decay);
+            fall_br = exp(-length(in.local_pos - br_anchor) / decay);
+            let n = sd_rounded_rect_normal(in.local_pos, half, q.radii);
+            let ndotl = dot(n, light_dir);
+            tl_spec = pow(max(ndotl, 0.0), 1.7) * (0.14 + 0.86 * fall_tl);
+            br_spec = pow(max(-ndotl, 0.0), 1.9) * (0.12 + 0.88 * fall_br);
+            if q.rim_sheen.a > 0.0001 {
+                let sheen_k = clamp(fall_tl * 0.78 + fall_br * 0.36, 0.0, 1.0);
+                fill_col = over_premul(q.rim_sheen * sheen_k, fill_col);
+            }
+        }
+
+        if q.border_width > 0.0 && (q.border_color.a > 0.0001 || has_rim) {
             let inner_half = max(half - vec2<f32>(q.border_width, q.border_width), vec2<f32>(0.0, 0.0));
             let inner_radii = max(q.radii - vec4<f32>(q.border_width), vec4<f32>(0.0));
             let inner_d = sd_rounded_rect(in.local_pos, inner_half, inner_radii);
@@ -281,11 +335,14 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
             var bcol = q.border_color;
             if m.params.z > 0.5 {
                 bcol = m.border_override;
+            } else if has_rim {
+                bcol = over_premul(q.rim_secondary * br_spec, bcol);
+                bcol = over_premul(q.rim_primary * tl_spec, bcol);
             }
             if inner_cov > 0.0001 && fill_col.a > 0.0001 {
                 accum = over_premul(fill_col * inner_cov, accum);
             }
-            if border_cov > 0.0001 {
+            if border_cov > 0.0001 && bcol.a > 0.0001 {
                 accum = over_premul(bcol * border_cov, accum);
             }
         } else if fill_col.a > 0.0001 {

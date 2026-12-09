@@ -32,6 +32,10 @@ pub struct EffectQuad {
     pub fill_b: [f32; 4],
     pub border_color: [f32; 4],
     pub shadow_color: [f32; 4],
+    pub rim_primary: [f32; 4],
+    pub rim_secondary: [f32; 4],
+    pub rim_sheen: [f32; 4],
+    pub rim_params: [f32; 4],
     pub border_width: f32,
     pub shadow_blur: f32,
     pub shadow_spread: f32,
@@ -42,6 +46,17 @@ pub struct EffectQuad {
     pub motion_id: u32,
     pub flags: u32,
     pub _pad: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct BackdropBlurItem {
+    pub rect: [f32; 4],
+    pub radii: [f32; 4],
+    pub blur_px: f32,
+    pub clip_id: u32,
+    pub motion_id: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
@@ -160,6 +175,7 @@ pub enum DrawItem {
     },
     Chart(u32),
     Image(u32),
+    BackdropBlur(u32),
     PushLayer {
         bounds: [f32; 4],
         opacity: f32,
@@ -180,6 +196,7 @@ pub struct DisplayList {
     pub glyph_runs: Vec<GlyphRunMeta>,
     pub charts: Vec<ChartDrawItem>,
     pub images: Vec<ImageDrawItem>,
+    pub backdrop_blurs: Vec<BackdropBlurItem>,
     pub items: Vec<DrawItem>,
     clip_stack: Vec<u32>,
 }
@@ -196,6 +213,7 @@ impl DisplayList {
             glyph_runs: Vec::with_capacity(128),
             charts: Vec::with_capacity(8),
             images: Vec::with_capacity(16),
+            backdrop_blurs: Vec::with_capacity(16),
             items: Vec::with_capacity(512),
             clip_stack: Vec::with_capacity(32),
         };
@@ -213,6 +231,7 @@ impl DisplayList {
         self.glyph_runs.clear();
         self.charts.clear();
         self.images.clear();
+        self.backdrop_blurs.clear();
         self.items.clear();
         self.clip_stack.clear();
         self.clips.push(GpuClipEntry {
@@ -318,6 +337,12 @@ impl DisplayList {
         let idx = self.images.len() as u32;
         self.images.push(img);
         self.items.push(DrawItem::Image(idx));
+    }
+
+    pub fn emit_backdrop_blur(&mut self, item: BackdropBlurItem) {
+        let idx = self.backdrop_blurs.len() as u32;
+        self.backdrop_blurs.push(item);
+        self.items.push(DrawItem::BackdropBlur(idx));
     }
 
     pub fn push_layer(&mut self, bounds: [f32; 4], opacity: f32, motion_id: u32) {

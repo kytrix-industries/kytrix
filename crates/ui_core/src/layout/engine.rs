@@ -1,10 +1,11 @@
 use smol_str::SmolStr;
 use taffy::{
-    AvailableSpace, Cache, CacheTree, Layout, LayoutBlockContainer, LayoutFlexboxContainer,
-    LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree, NodeId as TaffyNodeId,
-    RequestedAxis, RunMode, Size, SizingMode, TraversePartialTree, TraverseTree,
-    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
-    compute_hidden_layout, compute_leaf_layout, prelude::TaffyMaxContent, style::Display,
+    AvailableSpace, Cache, CacheTree, Layout, LayoutBlockContainer, LayoutContainingBlock,
+    LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
+    NodeId as TaffyNodeId, RequestedAxis, RunMode, Size, SizingMode, TraversePartialTree,
+    TraverseTree, compute_block_layout, compute_cached_layout, compute_flexbox_layout,
+    compute_grid_layout, compute_hidden_layout, compute_leaf_layout, compute_root_layout,
+    prelude::TaffyMaxContent, style::Display,
 };
 
 use crate::{
@@ -33,6 +34,7 @@ struct LayoutSlot {
     last_available: Size<AvailableSpace>,
     has_constraints: bool,
     taffy_layout: Layout,
+    hoisted: Vec<TaffyNodeId>,
 }
 
 impl Default for LayoutSlot {
@@ -43,6 +45,7 @@ impl Default for LayoutSlot {
             last_available: Size::MAX_CONTENT,
             has_constraints: false,
             taffy_layout: Layout::new(),
+            hoisted: Vec::new(),
         }
     }
 }
@@ -175,31 +178,8 @@ impl LayoutStore {
                 cache_hits: 0,
                 cache_misses: 0,
             };
-            let inputs = LayoutInput {
-                run_mode: RunMode::PerformLayout,
-                sizing_mode: SizingMode::InherentSize,
-                axis: RequestedAxis::Both,
-                known_dimensions: root_known,
-                known_dimensions_are_definite: Size {
-                    width: true,
-                    height: true,
-                },
-                parent_size: root_known,
-                available_space: root_avail,
-                vertical_margins_are_collapsible: taffy::Line::FALSE,
-            };
-            let output = adapter.compute_child_layout(root_id.to_taffy(), inputs);
+            compute_root_layout(&mut adapter, root_id.to_taffy(), root_avail);
             let root_idx = root_id.index() as usize;
-            adapter.slots[root_idx].taffy_layout = Layout {
-                order: 0,
-                location: taffy::Point::ZERO,
-                size: output.size,
-                scrollable_overflow_rect: output.scrollable_overflow_rect,
-                scrollbar_size: Size::ZERO,
-                border: taffy::Rect::ZERO,
-                padding: taffy::Rect::ZERO,
-                margin: taffy::Rect::ZERO,
-            };
             adapter.slots[root_idx].last_known = root_known;
             adapter.slots[root_idx].last_available = root_avail;
             adapter.slots[root_idx].has_constraints = true;
@@ -280,12 +260,12 @@ impl LayoutStore {
             geom.content_size = LogicalSize::new(
                 px(layout
                     .scrollable_overflow_rect
-                    .right
+                    .right()
                     .max(layout.size.width)
                     .max(0.0)),
                 px(layout
                     .scrollable_overflow_rect
-                    .bottom
+                    .bottom()
                     .max(layout.size.height)
                     .max(0.0)),
             );
@@ -395,9 +375,9 @@ impl<M: LeafMeasurer> TraversePartialTree for TaffyAdapter<'_, M> {
 impl<M: LeafMeasurer> TraverseTree for TaffyAdapter<'_, M> {}
 
 impl<M: LeafMeasurer> CacheTree for TaffyAdapter<'_, M> {
-    fn cache_get(&mut self, node_id: TaffyNodeId, input: &LayoutInput) -> Option<LayoutOutput> {
+    fn cache_get(&self, node_id: TaffyNodeId, input: &LayoutInput) -> Option<LayoutOutput> {
         let idx = u64::from(node_id) as usize;
-        self.slots.get_mut(idx)?.cache.get(input)
+        self.slots.get(idx)?.cache.get(input)
     }
 
     fn cache_store(
@@ -439,7 +419,7 @@ impl<M: LeafMeasurer> LayoutPartialTree for TaffyAdapter<'_, M> {
         }
     }
 
-    fn resolve_calc_value(&self, _val: *const (), _basis: f32) -> f32 {
+    fn resolve_calc_value(&self, _val: taffy::CalcHandle, _basis: f32) -> f32 {
         0.0
     }
 
@@ -483,6 +463,31 @@ impl<M: LeafMeasurer> LayoutPartialTree for TaffyAdapter<'_, M> {
                 }
             }
         })
+    }
+}
+
+impl<M: LeafMeasurer> LayoutContainingBlock for TaffyAdapter<'_, M> {
+    type OofItemStyle<'a>
+        = &'a taffy::Style<SmolStr>
+    where
+        Self: 'a;
+
+    fn get_oof_item_style(&self, node_id: TaffyNodeId) -> Self::OofItemStyle<'_> {
+        self.style_of(node_id)
+    }
+
+    fn clear_hoisted_children(&mut self, node_id: TaffyNodeId) {
+        let idx = u64::from(node_id) as usize;
+        if let Some(slot) = self.slots.get_mut(idx) {
+            slot.hoisted.clear();
+        }
+    }
+
+    fn add_hoisted_children(&mut self, node_id: TaffyNodeId, hoisted: &[TaffyNodeId]) {
+        let idx = u64::from(node_id) as usize;
+        if let Some(slot) = self.slots.get_mut(idx) {
+            slot.hoisted.extend_from_slice(hoisted);
+        }
     }
 }
 

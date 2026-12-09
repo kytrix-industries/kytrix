@@ -10,8 +10,8 @@ use crate::{
         RenderStats, RendererBackend, RgbaImage,
         cpu_ref::{
             blit::{
-                LinearSurface, composite_layer, raster_chart, raster_effect_quad,
-                raster_glyph_quad, raster_solid_quad,
+                LinearSurface, composite_layer, raster_backdrop_blur, raster_chart,
+                raster_effect_quad, raster_glyph_quad, raster_solid_quad,
             },
             sdf::linear_to_srgb_u8,
         },
@@ -90,6 +90,10 @@ impl RendererBackend for CpuReferenceRenderer {
                     raster_chart(target, chart, &dl.clips, motion);
                 }
                 RenderBatch::Image(_) => {}
+                RenderBatch::BackdropBlur(idx) => {
+                    let bd = &dl.backdrop_blurs[idx as usize];
+                    raster_backdrop_blur(target, bd, &dl.clips, motion);
+                }
                 RenderBatch::PushLayer { opacity, .. } => {
                     layer_stack.push((
                         LinearSurface::new(dl.viewport_px[0], dl.viewport_px[1]),

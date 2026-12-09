@@ -3,8 +3,8 @@ pub mod display_list;
 
 pub use batch::{BatchPlan, RenderBatch};
 pub use display_list::{
-    ChartDrawItem, DisplayList, DrawItem, EffectQuad, GlyphQuad, GlyphRunMeta, GpuClipEntry,
-    ImageDrawItem, SolidQuad,
+    BackdropBlurItem, ChartDrawItem, DisplayList, DrawItem, EffectQuad, GlyphQuad, GlyphRunMeta,
+    GpuClipEntry, ImageDrawItem, SolidQuad,
 };
 use smallvec::SmallVec;
 
@@ -189,14 +189,25 @@ fn paint_node(
     }
 
     if let Some(vis) = visual {
+        if vis.backdrop_blur.value() > 0.0 && dev_rect[2] > 0.5 && dev_rect[3] > 0.5 {
+            dl.emit_backdrop_blur(BackdropBlurItem {
+                rect: dev_rect,
+                radii: dev_radii,
+                blur_px: vis.backdrop_blur.value() * dpr,
+                clip_id: clip_id_before,
+                motion_id,
+                _pad: 0,
+            });
+        }
         let has_shadow = vis.shadow.is_some_and(|s| {
             !s.color.is_transparent() && (s.blur.value() > 0.0 || s.spread.value() != 0.0)
         });
         let has_border = vis.border.width.value() > 0.0 && !vis.border.color.is_transparent();
+        let has_rim = vis.rim.is_some();
         let is_gradient = vis.gradient.is_some();
         let fill_override = snap.fill;
 
-        if has_shadow || has_border || is_gradient {
+        if has_shadow || has_border || has_rim || is_gradient {
             let (fill_a, fill_b, grad_kind, grad_angle) = if let Some(c) = fill_override {
                 (
                     c.with_opacity(effective_opacity).to_premul_linear().0,
@@ -231,12 +242,49 @@ fn paint_node(
             };
 
             let border = vis.border;
-            let border_color = snap
-                .border_color
-                .unwrap_or(border.color)
-                .with_opacity(effective_opacity)
-                .to_premul_linear()
-                .0;
+            let (rim_primary, rim_secondary, rim_sheen, rim_params, base_border_color, bw_px) =
+                if let Some(rim) = vis.rim {
+                    let dir = rim.light_dir();
+                    let bw = if border.width.value() > 0.0 {
+                        border.width.value() * dpr
+                    } else {
+                        1.0 * dpr
+                    };
+                    (
+                        rim.peak_primary
+                            .with_opacity(effective_opacity)
+                            .to_premul_linear()
+                            .0,
+                        rim.peak_secondary
+                            .with_opacity(effective_opacity)
+                            .to_premul_linear()
+                            .0,
+                        rim.interior_sheen
+                            .with_opacity(effective_opacity)
+                            .to_premul_linear()
+                            .0,
+                        [dir.x, dir.y, (rim.falloff_px * dpr).max(4.0), 1.0],
+                        snap.border_color
+                            .unwrap_or(rim.base_hairline)
+                            .with_opacity(effective_opacity)
+                            .to_premul_linear()
+                            .0,
+                        bw,
+                    )
+                } else {
+                    (
+                        [0.0; 4],
+                        [0.0; 4],
+                        [0.0; 4],
+                        [0.0; 4],
+                        snap.border_color
+                            .unwrap_or(border.color)
+                            .with_opacity(effective_opacity)
+                            .to_premul_linear()
+                            .0,
+                        border.width.value() * dpr,
+                    )
+                };
             let shadow = vis.shadow.unwrap_or_default();
             let shadow_color = shadow
                 .color
@@ -248,9 +296,13 @@ fn paint_node(
                 radii: dev_radii,
                 fill_a,
                 fill_b,
-                border_color,
+                border_color: base_border_color,
                 shadow_color,
-                border_width: border.width.value() * dpr,
+                rim_primary,
+                rim_secondary,
+                rim_sheen,
+                rim_params,
+                border_width: bw_px,
                 shadow_blur: shadow.blur.value() * dpr,
                 shadow_spread: shadow.spread.value() * dpr,
                 gradient_angle: grad_angle,
