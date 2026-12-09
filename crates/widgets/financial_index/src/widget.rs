@@ -1,0 +1,705 @@
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+use ahash::AHashMap;
+use app_config::widget::WidgetConfig;
+use i18n::language::codes::LanguageCode;
+use kytrix_service_provider::service::{
+    connector::KytrixServiceConnector, engine::FinancialIndexTopic,
+};
+use smol_str::SmolStr;
+use ui_core::tree::NodeId;
+use ui_kit::kit::IconName;
+use widget::prelude::*;
+
+use crate::{
+    config::{FinancialIndexConfig, FinancialIndexDisplayMode},
+    dialog::IndexSelector,
+    model::{
+        FinancialIndexCatalog, FinancialIndexDirection, FinancialIndexError, FinancialIndexQuote,
+        FinancialIndexWarm, SelectedFinancialIndex, empty_selection_notice, logged_out_notice,
+        normalize_selection, reconcile_selection,
+    },
+    service::{FinancialIndexService, ManifestSlot, QuoteStreamEvent},
+    ui::{
+        BodyRenderState, UiAction, UiActionQueue, clear_children_and_layout_cache, render_body,
+        render_toolbar,
+    },
+};
+
+pub struct FinancialIndexWidget {
+    body_slot: NodeId,
+    toolbar_slot: NodeId,
+    config: FinancialIndexConfig,
+    connector: Option<Arc<KytrixServiceConnector>>,
+    service: Option<FinancialIndexService>,
+    actions: UiActionQueue,
+    account_id: Option<SmolStr>,
+    last_account_gen: u64,
+    last_language: LanguageCode,
+    last_viewport_size: (u32, u32),
+    catalog: Option<FinancialIndexCatalog>,
+    session_limit: Option<u32>,
+    quotes: AHashMap<FinancialIndexTopic, FinancialIndexQuote>,
+    pending_flashes: AHashMap<FinancialIndexTopic, FinancialIndexDirection>,
+    stream_active: bool,
+    error: Option<FinancialIndexError>,
+    scroll_y: f32,
+    selector: Option<IndexSelector>,
+    toolbar_dirty: bool,
+    body_dirty: bool,
+    status_dirty: bool,
+}
+
+impl FinancialIndexWidget {
+    fn ensure_service(&mut self, ctx: &WidgetContext<'_>) -> bool {
+        if self.connector.is_none() {
+            self.connector = ctx.host.service::<KytrixServiceConnector>();
+        }
+        if self.service.is_none()
+            && let Some(connector) = &self.connector
+        {
+            self.service = Some(FinancialIndexService::new(
+                Arc::clone(connector),
+                ctx.host.runtime.clone(),
+                ctx.host.dispatcher.clone(),
+            ));
+        }
+        self.service.is_some()
+    }
+
+    fn current_topics(&self) -> Arc<[FinancialIndexTopic]> {
+        let mut topics = Vec::with_capacity(self.config.selection().len());
+        topics.extend(
+            self.config
+                .selection()
+                .iter()
+                .map(|selected| selected.topic.clone()),
+        );
+        topics.into()
+    }
+
+    fn current_status(&self, lang: &LanguageState) -> (WidgetStatusState, bool) {
+        if self.account_id.is_none() {
+            return (WidgetStatusState::Waiting(logged_out_notice(lang)), false);
+        }
+        if let Some(error) = &self.error {
+            let has_content = !error.is_entitlement_required()
+                && !self.config.selection().is_empty()
+                && (self.stream_active || !self.quotes.is_empty());
+            return (
+                WidgetStatusState::Failed(error.to_failure_spec(lang)),
+                has_content,
+            );
+        }
+        if self.config.selection().is_empty() {
+            return (
+                WidgetStatusState::Waiting(empty_selection_notice(lang)),
+                false,
+            );
+        }
+        if self.stream_active || !self.quotes.is_empty() {
+            (WidgetStatusState::Ready, true)
+        } else {
+            (WidgetStatusState::Connecting, false)
+        }
+    }
+
+    fn start_for_current_state(&mut self, ctx: &mut WidgetContext<'_>, preserve_quotes: bool) {
+        if let Some(service) = self.service.as_mut() {
+            service.stop_quotes();
+            service.cancel_manifest(ManifestSlot::Reconcile);
+        }
+        self.error = None;
+        self.stream_active = false;
+        self.pending_flashes.clear();
+        if !preserve_quotes {
+            self.quotes.clear();
+        }
+
+        if self.account_id.is_none() {
+            if let Some(service) = self.service.as_mut() {
+                service.stop_all();
+            }
+            self.quotes.clear();
+            self.catalog = None;
+            self.session_limit = None;
+            if let Some(mut selector) = self.selector.take() {
+                selector.close(&mut ctx.ui);
+            }
+            self.toolbar_dirty = true;
+            self.body_dirty = true;
+            self.status_dirty = true;
+            return;
+        }
+
+        if !self.ensure_service(ctx) {
+            if !self.config.selection().is_empty() {
+                self.error = Some(FinancialIndexError::Unavailable);
+            }
+            self.toolbar_dirty = true;
+            self.body_dirty = true;
+            self.status_dirty = true;
+            return;
+        }
+
+        if let Some(service) = self.service.as_mut() {
+            service.start_session_watch();
+            if let Some(limit) = service.current_session_limit() {
+                self.session_limit = Some(limit);
+            }
+            if !self.config.selection().is_empty() {
+                service.fetch_manifest(ManifestSlot::Reconcile);
+            }
+        }
+
+        self.toolbar_dirty = true;
+        self.body_dirty = true;
+        self.status_dirty = true;
+    }
+
+    fn start_quote_stream_only(&mut self, ctx: &mut WidgetContext<'_>) {
+        if let Some(service) = self.service.as_mut() {
+            service.stop_quotes();
+        }
+        self.error = None;
+        self.stream_active = false;
+        self.pending_flashes.clear();
+
+        if self.account_id.is_none() || self.config.selection().is_empty() {
+            self.quotes.clear();
+            self.body_dirty = true;
+            self.status_dirty = true;
+            return;
+        }
+
+        if !self.ensure_service(ctx) {
+            self.error = Some(FinancialIndexError::Unavailable);
+            self.body_dirty = true;
+            self.status_dirty = true;
+            return;
+        }
+
+        let topics = self.current_topics();
+        if let Some(service) = self.service.as_mut() {
+            service.start_session_watch();
+            service.start_quotes(topics);
+        }
+        self.body_dirty = true;
+        self.status_dirty = true;
+    }
+
+    fn drain_service_updates(&mut self, ctx: &mut WidgetContext<'_>) {
+        let Some(service) = self.service.as_mut() else {
+            return;
+        };
+
+        let limits = service.drain_session_limits();
+        let manifest_results = service.drain_manifest_results();
+        let quote_events = service.drain_quote_events();
+        let latest_quotes = service.take_latest_quotes();
+
+        for limit in limits {
+            if self.session_limit != limit {
+                self.session_limit = limit;
+                if let Some(selector) = self.selector.as_mut() {
+                    selector.update_limit(limit);
+                }
+            }
+        }
+
+        for completion in manifest_results {
+            match completion.slot {
+                ManifestSlot::Reconcile => {
+                    self.handle_reconcile_manifest(completion.result, ctx);
+                }
+                ManifestSlot::Selector => {
+                    self.handle_selector_manifest(completion.result);
+                }
+            }
+        }
+
+        for event in quote_events {
+            match event {
+                QuoteStreamEvent::Connecting => {
+                    self.stream_active = false;
+                    self.status_dirty = true;
+                }
+                QuoteStreamEvent::Active => {
+                    self.stream_active = true;
+                    self.error = None;
+                    self.body_dirty = true;
+                    self.status_dirty = true;
+                }
+                QuoteStreamEvent::Failed(error) => {
+                    self.stream_active = false;
+                    if error.is_entitlement_required() {
+                        self.quotes.clear();
+                        self.body_dirty = true;
+                    }
+                    self.error = Some(error);
+                    self.status_dirty = true;
+                }
+            }
+        }
+
+        if !latest_quotes.is_empty() {
+            let mut updated_any = false;
+            for (topic, quote) in latest_quotes {
+                if !self
+                    .config
+                    .selection()
+                    .iter()
+                    .any(|selected| selected.topic == topic)
+                {
+                    continue;
+                }
+                if let Some(previous) = self.quotes.get(&topic) {
+                    if previous.timestamp > quote.timestamp || *previous == quote {
+                        continue;
+                    }
+                    if quote.latest != previous.latest {
+                        let direction = if quote.latest > previous.latest {
+                            FinancialIndexDirection::Up
+                        } else {
+                            FinancialIndexDirection::Down
+                        };
+                        self.pending_flashes.insert(topic.clone(), direction);
+                    }
+                }
+                self.quotes.insert(topic, quote);
+                updated_any = true;
+            }
+            if updated_any {
+                self.body_dirty = true;
+                self.status_dirty = true;
+            }
+        }
+    }
+
+    fn handle_reconcile_manifest(
+        &mut self,
+        result: Result<crate::service::ManifestPayload, FinancialIndexError>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        if self.account_id.is_none() {
+            return;
+        }
+        match result {
+            Ok(payload) => {
+                if payload.limit.is_some() {
+                    self.session_limit = payload.limit;
+                    if let Some(selector) = self.selector.as_mut() {
+                        selector.update_limit(payload.limit);
+                    }
+                }
+                let (reconciled, changed) =
+                    reconcile_selection(self.config.selection(), &payload.catalog);
+                self.catalog = Some(payload.catalog);
+                if changed {
+                    self.config.set_selection(reconciled);
+                    self.quotes.retain(|topic, _| {
+                        self.config
+                            .selection()
+                            .iter()
+                            .any(|selected| &selected.topic == topic)
+                    });
+                    ctx.mark_config_dirty();
+                    self.scroll_y = 0.0;
+                    self.body_dirty = true;
+                }
+                if self.config.selection().is_empty() {
+                    if let Some(service) = self.service.as_mut() {
+                        service.stop_quotes();
+                    }
+                    self.stream_active = false;
+                    self.error = None;
+                    self.status_dirty = true;
+                } else {
+                    self.start_quote_stream_only(ctx);
+                }
+            }
+            Err(error) => {
+                if error.is_entitlement_required() {
+                    self.quotes.clear();
+                    self.catalog = None;
+                    self.stream_active = false;
+                    self.body_dirty = true;
+                }
+                self.error = Some(error);
+                self.status_dirty = true;
+            }
+        }
+    }
+
+    fn handle_selector_manifest(
+        &mut self,
+        result: Result<crate::service::ManifestPayload, FinancialIndexError>,
+    ) {
+        match result {
+            Ok(payload) => {
+                if payload.limit.is_some() {
+                    self.session_limit = payload.limit;
+                }
+                self.catalog = Some(payload.catalog.clone());
+                if let Some(selector) = self.selector.as_mut() {
+                    selector.accept_catalog(payload.catalog, self.session_limit);
+                }
+            }
+            Err(error) => {
+                if let Some(selector) = self.selector.as_mut() {
+                    selector.fail(error);
+                }
+            }
+        }
+    }
+
+    fn process_actions(&mut self, ctx: &mut WidgetContext<'_>) {
+        let actions: Vec<UiAction> = std::mem::take(&mut *self.actions.borrow_mut());
+        for action in actions {
+            match action {
+                UiAction::OpenSelector => self.open_selector(ctx),
+                UiAction::CloseSelector => self.close_selector(ctx),
+                UiAction::ConfirmSelector => self.confirm_selector(ctx),
+                UiAction::RetrySelectorManifest => self.retry_selector_manifest(ctx),
+                UiAction::SelectCategory(category) => {
+                    if let Some(selector) = self.selector.as_mut() {
+                        selector.select_category(category);
+                    }
+                }
+                UiAction::FilterSelector(query) => {
+                    if let Some(selector) = self.selector.as_mut() {
+                        selector.set_filter(query);
+                    }
+                }
+                UiAction::ToggleIndex(topic) => {
+                    if let Some(selector) = self.selector.as_mut() {
+                        selector.toggle_index(&topic);
+                    }
+                }
+                UiAction::ScrollSelectorCategories(delta_y) => {
+                    if let Some(selector) = self.selector.as_mut() {
+                        selector.scroll_categories(delta_y);
+                    }
+                }
+                UiAction::ScrollSelectorList(delta_y) => {
+                    if let Some(selector) = self.selector.as_mut() {
+                        selector.scroll_list(delta_y);
+                    }
+                }
+                UiAction::SetMode(mode) => self.set_mode(mode, ctx),
+                UiAction::ScrollBody(delta_y) => {
+                    self.scroll_y = (self.scroll_y - delta_y).max(0.0);
+                    self.body_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn open_selector(&mut self, ctx: &mut WidgetContext<'_>) {
+        if self.account_id.is_none() || self.selector.is_some() {
+            return;
+        }
+        let service_available = self.ensure_service(ctx);
+        if let Some(service) = self.service.as_mut() {
+            service.start_session_watch();
+            if let Some(limit) = service.current_session_limit() {
+                self.session_limit = Some(limit);
+            }
+            service.fetch_manifest(ManifestSlot::Selector);
+        }
+        self.selector = Some(IndexSelector::new(
+            self.config.selection(),
+            self.session_limit,
+            service_available,
+        ));
+    }
+
+    fn close_selector(&mut self, ctx: &mut WidgetContext<'_>) {
+        if let Some(service) = self.service.as_mut() {
+            service.cancel_manifest(ManifestSlot::Selector);
+        }
+        if let Some(mut selector) = self.selector.take() {
+            selector.close(&mut ctx.ui);
+        }
+    }
+
+    fn confirm_selector(&mut self, ctx: &mut WidgetContext<'_>) {
+        let Some(selection) = self
+            .selector
+            .as_ref()
+            .and_then(IndexSelector::confirmed_selection)
+        else {
+            return;
+        };
+        self.close_selector(ctx);
+        self.apply_selection(selection, ctx);
+    }
+
+    fn retry_selector_manifest(&mut self, ctx: &mut WidgetContext<'_>) {
+        if self.selector.is_none() {
+            return;
+        }
+        if !self.ensure_service(ctx) {
+            if let Some(selector) = self.selector.as_mut() {
+                selector.fail(FinancialIndexError::Unavailable);
+            }
+            return;
+        }
+        if let Some(selector) = self.selector.as_mut() {
+            selector.begin_reload();
+        }
+        if let Some(service) = self.service.as_mut() {
+            service.start_session_watch();
+            if let Some(limit) = service.current_session_limit() {
+                self.session_limit = Some(limit);
+            }
+            service.fetch_manifest(ManifestSlot::Selector);
+        }
+    }
+
+    fn apply_selection(
+        &mut self,
+        indices: Vec<SelectedFinancialIndex>,
+        ctx: &mut WidgetContext<'_>,
+    ) {
+        let normalized = match normalize_selection(&indices) {
+            Ok(selection) => selection,
+            Err(error) => {
+                self.error = Some(FinancialIndexError::Data(error));
+                self.status_dirty = true;
+                return;
+            }
+        };
+        if normalized == self.config.selection() {
+            return;
+        }
+        self.config.set_selection(normalized);
+        self.quotes.retain(|topic, _| {
+            self.config
+                .selection()
+                .iter()
+                .any(|selected| &selected.topic == topic)
+        });
+        self.scroll_y = 0.0;
+        ctx.mark_config_dirty();
+        self.start_quote_stream_only(ctx);
+    }
+
+    fn set_mode(&mut self, mode: FinancialIndexDisplayMode, ctx: &mut WidgetContext<'_>) {
+        if self.config.mode() == mode {
+            return;
+        }
+        self.config.set_mode(mode);
+        self.scroll_y = 0.0;
+        ctx.mark_config_dirty();
+        self.toolbar_dirty = true;
+        self.body_dirty = true;
+    }
+
+    fn sync_viewport_size(&mut self, ctx: &WidgetContext<'_>) {
+        if let Some(geom) = ctx.ui.window.tree.geometry(self.body_slot) {
+            let w = geom.world_rect.size.width.value().round().max(0.0) as u32;
+            let h = geom.world_rect.size.height.value().round().max(0.0) as u32;
+            if w > 0 && h > 0 && (w, h) != self.last_viewport_size {
+                self.last_viewport_size = (w, h);
+                self.body_dirty = true;
+                if let Some(selector) = self.selector.as_mut() {
+                    selector.mark_theme_or_locale_dirty();
+                }
+            }
+        }
+    }
+
+    fn flush_ui(&mut self, ctx: &mut WidgetContext<'_>) {
+        if self.status_dirty {
+            let (status, has_content) = self.current_status(&ctx.host.language);
+            ctx.set_status(status, has_content);
+            self.status_dirty = false;
+        }
+        if self.toolbar_dirty {
+            render_toolbar(
+                &mut ctx.ui,
+                self.toolbar_slot,
+                self.config.mode(),
+                self.account_id.is_none(),
+                &self.actions,
+                &ctx.host.dispatcher,
+                &ctx.host.language,
+            );
+            self.toolbar_dirty = false;
+        }
+        if self.body_dirty {
+            let mut body_state = BodyRenderState {
+                selection: self.config.selection(),
+                quotes: &self.quotes,
+                mode: self.config.mode(),
+                scroll_y: &mut self.scroll_y,
+                pending_flashes: &self.pending_flashes,
+                actions: &self.actions,
+                dispatcher: &ctx.host.dispatcher,
+                lang: &ctx.host.language,
+            };
+            render_body(&mut ctx.ui, self.body_slot, &mut body_state);
+            self.pending_flashes.clear();
+            self.body_dirty = false;
+        }
+        if let Some(selector) = self.selector.as_mut() {
+            selector.sync_ui(
+                &mut ctx.ui,
+                &self.actions,
+                &ctx.host.dispatcher,
+                &ctx.host.language,
+            );
+        }
+    }
+}
+
+impl Widget for FinancialIndexWidget {
+    type Config = FinancialIndexConfig;
+    type Warm = FinancialIndexWarm;
+
+    const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
+        WidgetId::new_static("kytrix.financial_index"),
+        "widget.names.financial_index",
+        WidgetCategory::Market,
+        IconName::Activity,
+        FinancialIndexConfig::SCHEMA_VERSION,
+    )
+    .with_description("widget.descriptions.financial_index")
+    .with_min_size(260.0, 180.0);
+
+    fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
+        let account_id = ctx.host.account.current();
+        let last_account_gen = ctx.host.account.generation();
+        let last_language = ctx.host.language.current();
+
+        let matching_warm = init
+            .warm
+            .filter(|warm| account_id.as_ref() == Some(&warm.account_id));
+
+        let mut catalog = None;
+        let mut session_limit = None;
+        let mut quotes = AHashMap::new();
+        if let Some(warm) = matching_warm {
+            catalog = warm.catalog;
+            session_limit = warm.limit;
+            for selected in init.config.selection() {
+                if let Some(quote) = warm.quotes.get(&selected.topic) {
+                    quotes.insert(selected.topic.clone(), *quote);
+                }
+            }
+        }
+        let has_warm_quotes = !quotes.is_empty();
+
+        let mut widget = Self {
+            body_slot: init.body_slot,
+            toolbar_slot: init.toolbar_slot,
+            config: init.config,
+            connector: None,
+            service: None,
+            actions: Rc::new(RefCell::new(Vec::new())),
+            account_id,
+            last_account_gen,
+            last_language,
+            last_viewport_size: (0, 0),
+            catalog,
+            session_limit,
+            quotes,
+            pending_flashes: AHashMap::new(),
+            stream_active: false,
+            error: None,
+            scroll_y: 0.0,
+            selector: None,
+            toolbar_dirty: true,
+            body_dirty: true,
+            status_dirty: true,
+        };
+
+        widget.start_for_current_state(ctx, has_warm_quotes);
+        widget.flush_ui(ctx);
+        widget
+    }
+
+    fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
+        let account_gen = ctx.host.account.generation();
+        if account_gen != self.last_account_gen {
+            self.last_account_gen = account_gen;
+            let next_account = ctx.host.account.current();
+            if next_account != self.account_id {
+                self.account_id = next_account;
+                self.start_for_current_state(ctx, false);
+            }
+        }
+
+        if self.connector.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
+            self.start_for_current_state(ctx, false);
+        }
+
+        let current_lang = ctx.host.language.current();
+        if current_lang != self.last_language {
+            self.last_language = current_lang;
+            self.toolbar_dirty = true;
+            self.body_dirty = true;
+            self.status_dirty = true;
+            if let Some(selector) = self.selector.as_mut() {
+                selector.mark_theme_or_locale_dirty();
+            }
+        }
+
+        self.sync_viewport_size(ctx);
+        self.drain_service_updates(ctx);
+        self.process_actions(ctx);
+        self.flush_ui(ctx);
+    }
+
+    fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.start_for_current_state(ctx, false);
+        self.flush_ui(ctx);
+    }
+
+    fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
+        self.last_language = ctx.host.language.current();
+        self.toolbar_dirty = true;
+        self.body_dirty = true;
+        self.status_dirty = true;
+        if let Some(selector) = self.selector.as_mut() {
+            selector.mark_theme_or_locale_dirty();
+        }
+        self.flush_ui(ctx);
+    }
+
+    fn config(&self) -> Self::Config {
+        self.config.clone()
+    }
+
+    fn dehydrate(&mut self) -> Option<Self::Warm> {
+        let account_id = self.account_id.clone()?;
+        if self.catalog.is_none() && self.quotes.is_empty() {
+            return None;
+        }
+        let selection_topics = self
+            .config
+            .selection()
+            .iter()
+            .map(|selected| selected.topic.clone())
+            .collect();
+        Some(FinancialIndexWarm {
+            account_id,
+            catalog: self.catalog.clone(),
+            limit: self.session_limit,
+            quotes: self.quotes.clone(),
+            selection_topics,
+        })
+    }
+
+    fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
+        if let Some(mut selector) = self.selector.take() {
+            selector.close(&mut ctx.ui);
+        }
+        if let Some(service) = self.service.as_mut() {
+            service.shutdown();
+        }
+        clear_children_and_layout_cache(&mut ctx.ui, self.toolbar_slot);
+        clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
+    }
+}

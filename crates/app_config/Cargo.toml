@@ -20,6 +20,7 @@ serde_json.workspace = true
 smol_str = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
 url = { workspace = true, features = ["serde"] }
+uuid.workspace = true
 
 [dev-dependencies]
 # The crate's own integration test drives the fixture seam `test-support` exposes, and a

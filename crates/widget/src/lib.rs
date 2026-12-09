@@ -1,26 +1,50 @@
-pub mod account;
-pub mod any;
-pub mod binding;
-pub mod category;
-pub mod config;
-pub mod cx;
+pub mod async_bridge;
+pub mod contract;
 pub mod descriptor;
-pub mod error;
-pub mod frame;
+pub mod follow;
 pub mod identity;
-pub mod instrument_link;
-pub mod protocol;
-pub mod rpc;
-pub mod runtime;
+pub mod pane;
+pub mod registry;
 pub mod services;
 pub mod status;
-pub mod stream;
-pub mod surface;
-pub mod time_zone;
-pub mod ui;
-pub mod util;
-pub mod venue;
-pub mod view;
-
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub mod warm_cache;
+
+pub mod prelude {
+    pub use crate::{
+        async_bridge::{
+            CausalEvent, ChannelSender, KeyedRpcRunner, LatestSlot, RpcCompletion, RpcRequestId,
+            StreamEpoch, StreamScope, WidgetChannel,
+        },
+        contract::{
+            ExtractedTab, InstrumentTabWidget, TabHeaderItem, TabSlot, TabbedInstrumentHost,
+            Widget, WidgetContext, WidgetInit, WidgetOutbox,
+        },
+        descriptor::{
+            DEFAULT_PANE_MIN_HEIGHT, DEFAULT_PANE_MIN_WIDTH, InstrumentCapabilitySpec,
+            InstrumentKindFilter, InstrumentRole, WidgetCategory, WidgetDescriptor,
+        },
+        follow::{
+            FollowBroadcast, FollowGroupBadgeColors, FollowMissingTabPolicy, FollowOutcome,
+            InstrumentFollowHub, follow_group_colors, follow_group_label,
+        },
+        identity::{
+            FollowGroup, InvalidWidgetId, PaneId, SplitId, TabId, WidgetId, WidgetInstanceId,
+            WorkspaceId,
+        },
+        pane::{
+            ChromeAction, DockZone, DragOrigin, DropPreviewOverlay, DropTarget, PaneChrome,
+            PaneDragController, SplitNode, SplitPlacement, SplitTree, StageEnv, WorkspaceManager,
+            WorkspaceStage,
+        },
+        registry::{WidgetRegistration, WidgetRegistry, WidgetRegistryError},
+        services::{
+            AccountState, CatalogState, HostActions, InstrumentPickerPurpose,
+            InstrumentPickerRequest, LanguageState, NetworkConfigState, PickerHandle, ServiceMap,
+            WidgetHost,
+        },
+        status::{FailureSpec, LocalizedText, NoticeSpec, WidgetStatusState, WidgetSurface},
+        warm_cache::{WarmKey, WarmPayload, WorkspaceWarmCache},
+    };
+}

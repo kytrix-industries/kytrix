@@ -1,717 +1,570 @@
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc};
 
-use ahash::HashMap;
-use i18n::{language::codes::LanguageCode, t_smol, translate::Translate};
-use market_participants_connector::catalog::{display::catalog::DisplaySnapshot, store::Catalog};
+use ahash::AHashMap;
 use market_participants_model::{
-    asset::AssetId,
-    market::units::{MarketQuantity, QuantityUnit},
+    listing::route::VenueListingKey, market::selection::InstrumentSelection,
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
-    app::App,
-    error::EngineError,
-    math::{LogicalPx, px},
-    node::{builder::NodeBuilder, id::NodeId, signal::Signal, tree::NodeTree},
-    paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::TextStylePatch,
+    color::Color,
+    math::{LogicalEdges, LogicalPx, px},
+    platform::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
+    text::{TextAlign, TextOverflow, TextWrap},
+    tree::NodeId,
 };
 use ui_kit::{
-    kit::{
-        list::SelectionMode,
-        markdown,
-        table::{Column, ColumnAlign, Table, TableOptions},
-    },
-    theme::{handle::ThemeHandle, role::Role},
+    finance::data_grid::{GridScrollCallback, RowClickCallback},
+    prelude::*,
 };
-use widget::{
-    cx::WidgetCx,
-    error::{ListingErrorPresentation, TranslatedError},
-    venue::{VenueDisplay, route_display_string},
+use widget::services::LanguageState;
+
+use crate::model::{
+    EntryState, MarketTableKind, PriceDirection, format_ticker_metrics, unloaded_route_notice,
 };
-
-use super::model::{
-    PriceDirection, WatchListMarket, WatchListRow, WatchListRowState, WatchListStatus,
-    format_volume,
-};
-
-pub(super) const COLUMN_COUNT: usize = 8;
-
-const COLUMN_WEIGHTS: [f32; COLUMN_COUNT] = [0.09, 0.18, 0.12, 0.12, 0.12, 0.155, 0.155, 0.06];
-
-const COLUMN_ALIGNS: [ColumnAlign; COLUMN_COUNT] = [
-    ColumnAlign::Start,
-    ColumnAlign::Start,
-    ColumnAlign::End,
-    ColumnAlign::End,
-    ColumnAlign::End,
-    ColumnAlign::End,
-    ColumnAlign::End,
-    ColumnAlign::End,
-];
-
-pub(super) const MISSING_MARKET_COLUMN: usize = 1;
-
-pub(super) const ACTIONS_COLUMN: usize = COLUMN_COUNT - 1;
-
-pub(super) const MISSING_VALUE: &str = "—";
 
 #[derive(Clone, Debug)]
-pub(super) struct TableRows(Arc<[Arc<WatchListRow>]>);
-
-impl TableRows {
-    pub(super) fn empty() -> Self {
-        Self(Arc::from(Vec::new()))
-    }
-
-    pub(super) fn new(rows: Arc<[Arc<WatchListRow>]>) -> Self {
-        Self(rows)
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub(super) fn row(&self, index: usize) -> Option<&Arc<WatchListRow>> {
-        self.0.get(index)
-    }
-
-    pub(super) fn as_slice(&self) -> &[Arc<WatchListRow>] {
-        &self.0
-    }
+pub enum UiAction {
+    OpenPicker,
+    AddPicked(InstrumentSelection),
+    DismissBanner,
+    SelectRow(VenueListingKey),
+    RetryEntry(VenueListingKey),
+    RemoveEntry(VenueListingKey),
+    ScrollTable { kind: MarketTableKind, delta_y: f32 },
 }
 
-impl PartialEq for TableRows {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
+pub type UiActionQueue = Rc<RefCell<Vec<UiAction>>>;
+
+#[derive(Clone, Debug, Default)]
+pub struct TableScrollOffsets {
+    pub continuous_y: f32,
+    pub us_session_y: f32,
 }
 
-impl Eq for TableRows {}
-
-pub(super) type ActionSlots = Rc<RefCell<BTreeMap<usize, NodeId>>>;
-
-#[derive(Clone)]
-pub(super) struct TableSignals {
-    pub catalog: Rc<RefCell<Arc<Catalog>>>,
-    pub catalog_revision: Signal<u64>,
-    pub language: Signal<LanguageCode>,
-    pub translate: Translate,
-}
-
-struct CellSink {
-    table_key: SmolStr,
-    rows: Signal<TableRows>,
-    row_mirror: Rc<RefCell<TableRows>>,
-    catalog: Rc<RefCell<Arc<Catalog>>>,
-    catalog_revision: Signal<u64>,
-    language: Signal<LanguageCode>,
-    translate: Translate,
-    theme: ThemeHandle,
-    font_size: LogicalPx,
-    small_font_size: LogicalPx,
-    slots: ActionSlots,
-}
-
-impl CellSink {
-    fn build(&self, tree: &mut NodeTree, parent: NodeId, row: usize, column: usize) {
-        if let Err(error) = self.build_cell(tree, parent, row, column) {
-            log::error!("a watch-list cell could not be built: {error}");
+impl TableScrollOffsets {
+    pub fn get(&self, kind: MarketTableKind) -> f32 {
+        match kind {
+            MarketTableKind::Continuous => self.continuous_y,
+            MarketTableKind::UsSession => self.us_session_y,
         }
     }
 
-    fn build_cell(
-        &self,
-        tree: &mut NodeTree,
-        parent: NodeId,
-        row: usize,
-        column: usize,
-    ) -> Result<(), EngineError> {
-        if self.is_awaiting_market(row) && column == MISSING_MARKET_COLUMN {
-            return self.build_missing_market(tree, parent, row);
-        }
-        match column {
-            0 => self.build_route(tree, parent, row),
-            1 => self.build_instrument(tree, parent, row),
-            2 => self.build_price(tree, parent, row),
-            3 => self.build_number(tree, parent, row, NumberColumn::Change),
-            4 => self.build_number(tree, parent, row, NumberColumn::ChangePercent),
-            5 => self.build_traded(tree, parent, row, TradedColumn::Quantity),
-            6 => self.build_traded(tree, parent, row, TradedColumn::Notional),
-            ACTIONS_COLUMN => self.build_actions_slot(tree, parent, row),
-            _ => Ok(()),
+    pub fn set(&mut self, kind: MarketTableKind, value: f32) {
+        match kind {
+            MarketTableKind::Continuous => self.continuous_y = value,
+            MarketTableKind::UsSession => self.us_session_y = value,
         }
     }
-
-    fn is_awaiting_market(&self, row: usize) -> bool {
-        self.row_mirror
-            .borrow()
-            .row(row)
-            .is_some_and(|row| matches!(row.state(), WatchListRowState::AwaitingMarket))
-    }
-
-    fn build_route(
-        &self,
-        tree: &mut NodeTree,
-        parent: NodeId,
-        row: usize,
-    ) -> Result<(), EngineError> {
-        let rows = self.rows;
-        let language = self.language;
-        let translate = self.translate.clone();
-        let theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(self.font_size))
-            .bind_text(move |read| {
-                let _language = *read.read(&language);
-                let rows = read.read(&rows);
-                rows.row(row).map_or_else(SmolStr::default, |row| {
-                    route_display_string(&row.key().route, &translate)
-                })
-            })
-            .bind_style(move |read| StylePatch {
-                foreground: Some(theme.role(read, Role::FgDefault)),
-                ..StylePatch::default()
-            })
-            .build(tree, parent)?;
-        Ok(())
-    }
-
-    fn build_instrument(
-        &self,
-        tree: &mut NodeTree,
-        parent: NodeId,
-        row: usize,
-    ) -> Result<(), EngineError> {
-        let cell = NodeBuilder::boxed()
-            .style(
-                StyleBuilder::new()
-                    .flex_row()
-                    .items_center()
-                    .width_full()
-                    .min_width_0()
-                    .build(),
-            )
-            .build(tree, parent)?;
-
-        let rows = self.rows;
-        let catalog = Rc::clone(&self.catalog);
-        let revision = self.catalog_revision;
-        let language = self.language;
-        let translate = self.translate.clone();
-        let theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(self.font_size))
-            .bind_text(move |read| {
-                let _language = *read.read(&language);
-                let _catalog = *read.read(&revision);
-                let catalog = Arc::clone(&catalog.borrow());
-                let rows = read.read(&rows);
-                rows.row(row).map_or_else(SmolStr::default, |row| {
-                    listing_label(&catalog, row, &translate)
-                })
-            })
-            .bind_style(move |read| StylePatch {
-                foreground: Some(theme.role(read, Role::FgDefault)),
-                ..StylePatch::default()
-            })
-            .build(tree, cell)?;
-
-        let rows = self.rows;
-        let language = self.language;
-        let translate = self.translate.clone();
-        let theme = self.theme.clone();
-        NodeBuilder::text(
-            SmolStr::default(),
-            TextStylePatch::new(self.small_font_size),
-        )
-        .bind_text(move |read| {
-            let _language = *read.read(&language);
-            let rows = read.read(&rows);
-            rows.row(row)
-                .map_or_else(SmolStr::default, |row| status_text(row, &translate))
-        })
-        .bind_style(move |read| {
-            let rows = read.read(&rows);
-            let visible = rows.row(row).is_some_and(|row| status_visible(row));
-            let role = status_role(rows.row(row));
-            StylePatch {
-                foreground: Some(theme.role(read, role)),
-                visible: Some(visible),
-                ..StylePatch::default()
-            }
-        })
-        .build(tree, cell)?;
-        Ok(())
-    }
-
-    fn build_price(
-        &self,
-        tree: &mut NodeTree,
-        parent: NodeId,
-        row: usize,
-    ) -> Result<(), EngineError> {
-        let rows = self.rows;
-        let catalog = Rc::clone(&self.catalog);
-        let revision = self.catalog_revision;
-        let language = self.language;
-        let translate = self.translate.clone();
-        let theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(self.font_size))
-            .bind_text(move |read| {
-                let _language = *read.read(&language);
-                let _catalog = *read.read(&revision);
-                let catalog = Arc::clone(&catalog.borrow());
-                let rows = read.read(&rows);
-                rows.row(row).map_or_else(SmolStr::default, |row| {
-                    price_text(row, &catalog, &translate)
-                })
-            })
-            .bind_style(move |read| {
-                let rows = read.read(&rows);
-                let role = rows.row(row).map_or(Role::FgMuted, |row| price_role(row));
-                StylePatch {
-                    foreground: Some(theme.role(read, role)),
-                    ..StylePatch::default()
-                }
-            })
-            .build(tree, parent)?;
-        Ok(())
-    }
-
-    fn build_number(
-        &self,
-        tree: &mut NodeTree,
-        parent: NodeId,
-        row: usize,
-        column: NumberColumn,
-    ) -> Result<(), EngineError> {
-        let rows = self.rows;
-        let language = self.language;
-        let theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(self.font_size))
-            .bind_text(move |read| {
-                let _language = *read.read(&language);
-                let rows = read.read(&rows);
-                rows.row(row)
-                    .map_or_else(SmolStr::default, |row| number_text(row, column))
-            })
-            .bind_style(move |read| {
-                let rows = read.read(&rows);
-                let role = rows
-                    .row(row)
-                    .map_or(Role::FgDefault, |row| number_role(row, column));
-                StylePatch {
-                    foreground: Some(theme.role(read, role)),
-                    ..StylePatch::default()
-                }
-            })
-            .build(tree, parent)?;
-        Ok(())
-    }
-
-    fn build_traded(
-        &self,
-        tree: &mut NodeTree,
-        parent: NodeId,
-        row: usize,
-        column: TradedColumn,
-    ) -> Result<(), EngineError> {
-        let rows = self.rows;
-        let catalog = Rc::clone(&self.catalog);
-        let revision = self.catalog_revision;
-        let language = self.language;
-        let translate = self.translate.clone();
-        let theme = self.theme.clone();
-        NodeBuilder::text(SmolStr::default(), TextStylePatch::new(self.font_size))
-            .bind_text(move |read| {
-                let _language = *read.read(&language);
-                let _catalog = *read.read(&revision);
-                let catalog = Arc::clone(&catalog.borrow());
-                let rows = read.read(&rows);
-                rows.row(row).map_or_else(SmolStr::default, |row| {
-                    traded_text(row, column, &catalog, &translate)
-                })
-            })
-            .bind_style(move |read| StylePatch {
-                foreground: Some(theme.role(read, Role::FgDefault)),
-                ..StylePatch::default()
-            })
-            .build(tree, parent)?;
-        Ok(())
-    }
-
-    fn build_missing_market(
-        &self,
-        tree: &mut NodeTree,
-        parent: NodeId,
-        row: usize,
-    ) -> Result<(), EngineError> {
-        let Some(venue) = self
-            .row_mirror
-            .borrow()
-            .row(row)
-            .map(|row| row.key().route.venue)
-        else {
-            return Ok(());
-        };
-
-        let cell = NodeBuilder::boxed()
-            .style(
-                StyleBuilder::new()
-                    .width_full()
-                    .min_width_0()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .build(),
-            )
-            .build(tree, parent)?;
-        let translate = self.translate.clone();
-        let language = self.language;
-        let rows = self.rows;
-        let cache: Rc<RefCell<HashMap<LanguageCode, SmolStr>>> =
-            Rc::new(RefCell::new(HashMap::default()));
-        let text_cache = Rc::clone(&cache);
-        let text_translate = translate.clone();
-        let theme = self.theme.clone();
-        NodeBuilder::text(
-            market_not_loaded_text(&translate, venue),
-            TextStylePatch::new(self.font_size),
-        )
-        .bind_text(move |read| {
-            let language = *read.read(&language);
-            let _rows = read.read(&rows);
-            let mut cache = text_cache.borrow_mut();
-            cache
-                .entry(language)
-                .or_insert_with(|| market_not_loaded_text(&text_translate, venue))
-                .clone()
-        })
-        .bind_style(move |read| StylePatch {
-            foreground: Some(theme.role(read, Role::FgMuted)),
-            ..StylePatch::default()
-        })
-        .build(tree, cell)?;
-        Ok(())
-    }
-
-    fn build_actions_slot(
-        &self,
-        tree: &mut NodeTree,
-        parent: NodeId,
-        row: usize,
-    ) -> Result<(), EngineError> {
-        let slot = NodeBuilder::boxed()
-            .id(format_smolstr!("{}:actions:{row}", self.table_key))
-            .style(
-                StyleBuilder::new()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(2.0))
-                    .build(),
-            )
-            .build(tree, parent)?;
-        self.slots.borrow_mut().insert(row, slot);
-        Ok(())
-    }
 }
 
-pub(super) fn column_span(rows: &TableRows, row: usize, column: usize) -> usize {
-    let awaiting_market = rows
-        .row(row)
-        .is_some_and(|row| matches!(row.state(), WatchListRowState::AwaitingMarket));
-    if awaiting_market && column == MISSING_MARKET_COLUMN {
-        COLUMN_COUNT - MISSING_MARKET_COLUMN - 1
-    } else {
-        1
-    }
-}
-
-#[derive(Clone, Copy)]
-enum NumberColumn {
-    Change,
-    ChangePercent,
-}
-
-#[derive(Clone, Copy)]
-enum TradedColumn {
-    Quantity,
-    Notional,
-}
-
-fn number_text(row: &WatchListRow, column: NumberColumn) -> SmolStr {
-    let Some(display) = row.display() else {
-        return SmolStr::new_static(MISSING_VALUE);
+pub fn build_columns(kind: MarketTableKind, lang: &LanguageState) -> Vec<GridColumn> {
+    let (change_key, change_pct_key, volume_key, notional_key) = match kind {
+        MarketTableKind::Continuous => (
+            "widget.watch_list.change_24h",
+            "widget.watch_list.change_percent_24h",
+            "widget.watch_list.traded_quantity_24h",
+            "widget.watch_list.traded_notional_24h",
+        ),
+        MarketTableKind::UsSession => (
+            "widget.watch_list.us.change",
+            "widget.watch_list.us.change_percent",
+            "widget.watch_list.us.traded_quantity",
+            "widget.watch_list.us.traded_notional",
+        ),
     };
-    match column {
-        NumberColumn::Change => display.change.clone(),
-        NumberColumn::ChangePercent => display.change_percent.clone(),
+    vec![
+        GridColumn::new("route", lang.text("common.route"), 1.1),
+        GridColumn::new("instrument", lang.text("common.instrument"), 2.2),
+        GridColumn::new("price", lang.text("common.price"), 1.2).numeric(),
+        GridColumn::new("change", lang.text(change_key), 1.2).numeric(),
+        GridColumn::new("change_percent", lang.text(change_pct_key), 0.9).numeric(),
+        GridColumn::new("volume", lang.text(volume_key), 1.3).numeric(),
+        GridColumn::new("notional", lang.text(notional_key), 1.3).numeric(),
+        GridColumn::new("actions", SmolStr::new_static(""), 0.0)
+            .fixed(px(56.0))
+            .right(),
+    ]
+}
+
+pub struct BodyRenderContext<'a> {
+    pub entries: &'a [EntryState],
+    pub highlighted: Option<&'a VenueListingKey>,
+    pub feedback_banner: Option<&'a SmolStr>,
+    pub scroll: &'a mut TableScrollOffsets,
+    pub pending_flashes: &'a AHashMap<VenueListingKey, PriceDirection>,
+    pub actions: &'a UiActionQueue,
+    pub dispatcher: &'a Dispatcher,
+    pub lang: &'a LanguageState,
+}
+
+pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) {
+    let children: Vec<NodeId> = ctx.window.tree.children(parent).collect();
+    for child in children {
+        clear_subtree_layout_cache(ctx, child);
+        ctx.window.remove_node(child);
     }
+    invalidate_ancestors_layout(ctx, parent);
 }
 
-fn number_role(row: &WatchListRow, column: NumberColumn) -> Role {
-    match (row.display(), column) {
-        (Some(display), NumberColumn::Change | NumberColumn::ChangePercent) => {
-            direction_role(display.direction)
-        }
-        _ => Role::FgDefault,
-    }
-}
-
-fn direction_role(direction: PriceDirection) -> Role {
-    match direction {
-        PriceDirection::Up => Role::MarketUp,
-        PriceDirection::Flat => Role::MarketFlat,
-        PriceDirection::Down => Role::MarketDown,
-    }
-}
-
-fn price_text(row: &WatchListRow, catalog: &Catalog, translate: &Translate) -> SmolStr {
-    let Some(display) = row.display() else {
-        return pending_text(row.status(), translate);
-    };
-    let generation = catalog.cached_display();
-    format_smolstr!(
-        "{} {}",
-        display.price,
-        asset_display(&generation, &display.quote_asset, translate)
-    )
-}
-
-fn price_role(row: &WatchListRow) -> Role {
-    match row.display() {
-        Some(display) => direction_role(display.direction),
-        None => Role::FgMuted,
-    }
-}
-
-fn traded_text(
-    row: &WatchListRow,
-    column: TradedColumn,
-    catalog: &Catalog,
-    translate: &Translate,
-) -> SmolStr {
-    let Some(display) = row.display() else {
-        return SmolStr::new_static(MISSING_VALUE);
-    };
-    let quantity: Option<&MarketQuantity> = match column {
-        TradedColumn::Quantity => display.traded_quantity.as_ref(),
-        TradedColumn::Notional => display.traded_notional.as_ref(),
-    };
-    let Some(quantity) = quantity else {
-        return SmolStr::new_static(MISSING_VALUE);
-    };
-    let generation = catalog.cached_display();
-    format_smolstr!(
-        "{} {}",
-        format_volume(quantity.value),
-        unit_label(&generation, &quantity.unit, translate)
-    )
-}
-
-fn asset_display(display: &DisplaySnapshot, asset: &AssetId, translate: &Translate) -> SmolStr {
-    display.resolver().asset_code(asset).map_or_else(
-        |_| t_smol!(translate, "error.display.unknown_asset"),
-        |code| SmolStr::new(code.as_str()),
-    )
-}
-
-fn unit_label(display: &DisplaySnapshot, unit: &QuantityUnit, translate: &Translate) -> SmolStr {
-    match unit {
-        QuantityUnit::AssetUnits { asset } | QuantityUnit::Notional { asset } => {
-            asset_display(display, asset, translate)
-        }
-        QuantityUnit::Contracts => t_smol!(translate, "widget.watch_list.contracts"),
-        QuantityUnit::OutcomeTokens { .. } => {
-            t_smol!(translate, "widget.watch_list.outcome_tokens")
+pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        ctx.window.layout.clear_cache(node);
+        let mut child = ctx.window.tree.first_child(node);
+        while let Some(next) = child {
+            stack.push(next);
+            child = ctx.window.tree.next_sibling(next);
         }
     }
+    invalidate_ancestors_layout(ctx, root);
 }
 
-fn listing_label(catalog: &Catalog, row: &WatchListRow, translate: &Translate) -> SmolStr {
-    ListingErrorPresentation::of(catalog.cached_listing_instrument(row.key()))
-        .translated_message(translate)
-}
-
-fn pending_text(status: WatchListStatus, translate: &Translate) -> SmolStr {
-    match status {
-        WatchListStatus::Connecting => t_smol!(translate, "common.connecting"),
-        WatchListStatus::LoadingSnapshot => {
-            t_smol!(translate, "widget.watch_list.loading_snapshot")
-        }
-        WatchListStatus::Error => t_smol!(translate, "widget.watch_list.ticker_unavailable"),
-        WatchListStatus::Ready => SmolStr::new_static(MISSING_VALUE),
+fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
+    let mut cursor = Some(start);
+    while let Some(node) = cursor {
+        ctx.window.layout.clear_cache(node);
+        cursor = ctx.window.tree.parent(node);
     }
+    let root = ctx.window.tree.root();
+    ctx.window
+        .tree
+        .mark_dirty(root, ui_core::tree::DirtyFlags::LAYOUT);
 }
 
-fn status_text(row: &WatchListRow, translate: &Translate) -> SmolStr {
-    if status_visible(row) {
-        pending_text(row.status(), translate)
-    } else {
-        SmolStr::default()
-    }
-}
+pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, state: &mut BodyRenderContext<'_>) {
+    clear_children_and_layout_cache(ctx, body_slot);
 
-fn status_visible(row: &WatchListRow) -> bool {
-    match row.status() {
-        WatchListStatus::Error => true,
-        WatchListStatus::Connecting | WatchListStatus::LoadingSnapshot => row.has_ticker(),
-        WatchListStatus::Ready => false,
-    }
-}
-
-fn status_role(row: Option<&Arc<WatchListRow>>) -> Role {
-    match row.map(|row| row.status()) {
-        Some(WatchListStatus::Error) => Role::StatusDangerBase,
-        _ => Role::FgMuted,
-    }
-}
-
-fn market_not_loaded_text(
-    translate: &Translate,
-    venue: market_participants_model::identifier::VenueId,
-) -> SmolStr {
-    let source = t_smol!(
-        translate,
-        "widget.watch_list.market_metadata_not_loaded",
-        logo = venue.asset_path(),
-        market = venue.display_string(translate)
+    let surface_bg = blend_over(ctx.theme.palette.glass_panel, ctx.theme.palette.canvas);
+    let container = ctx.mount_box(
+        body_slot,
+        LayoutStyle::default()
+            .column()
+            .fill()
+            .min_size(px(0.0), px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default().with_background(surface_bg),
     );
-    markdown::plain_text(&source)
-}
 
-pub(super) fn columns(market: WatchListMarket, translate: &Translate) -> Vec<Column> {
-    let [change, change_percent, traded_quantity, traded_notional] = market.column_keys();
-    let headers = [
-        t_smol!(translate, "common.route"),
-        t_smol!(translate, "common.instrument"),
-        t_smol!(translate, "common.price"),
-        t_smol!(translate, change),
-        t_smol!(translate, change_percent),
-        t_smol!(translate, traded_quantity),
-        t_smol!(translate, traded_notional),
-        SmolStr::default(),
-    ];
-    headers
-        .into_iter()
-        .zip(COLUMN_WEIGHTS)
-        .zip(COLUMN_ALIGNS)
-        .map(|((header, weight), align)| Column::flex(header, weight, LogicalPx::ZERO).align(align))
-        .collect()
-}
-
-pub(super) fn table_options(row_height: LogicalPx) -> TableOptions {
-    TableOptions::fixed(row_height).selection(SelectionMode::None)
-}
-
-#[derive(Clone)]
-pub(super) struct TableHandle {
-    pub rows: Signal<TableRows>,
-    pub mirror: Rc<RefCell<TableRows>>,
-    pub slots: ActionSlots,
-}
-
-impl TableHandle {
-    pub(super) fn new(cx: &mut WidgetCx<'_>) -> Self {
-        Self {
-            rows: cx.signal(TableRows::empty()),
-            mirror: Rc::new(RefCell::new(TableRows::empty())),
-            slots: Rc::new(RefCell::new(BTreeMap::new())),
-        }
-    }
-}
-
-pub(super) struct TablePane {
-    pub table: Table,
-    pub node: NodeId,
-    pub rows: TableRows,
-    row_signal: Signal<TableRows>,
-    pub row_mirror: Rc<RefCell<TableRows>>,
-    pub slots: ActionSlots,
-}
-
-impl TablePane {
-    pub(super) fn build(
-        cx: &mut WidgetCx<'_>,
-        parent: NodeId,
-        market: WatchListMarket,
-        key_suffix: &str,
-        signals: TableSignals,
-        handle: TableHandle,
-    ) -> Result<Self, EngineError> {
-        let theme = cx.theme().clone();
-        let font_size = theme.tokens().medium.font_size;
-        let small_font_size = theme.tokens().small.font_size;
-        let row_height = theme.tokens().medium.height;
-        let key = cx.unique_key(key_suffix);
-        let rows = handle.rows;
-        let row_mirror = Rc::clone(&handle.mirror);
-        let slots = Rc::clone(&handle.slots);
-        let sink = CellSink {
-            table_key: key.clone(),
-            rows,
-            row_mirror: Rc::clone(&row_mirror),
-            catalog: Rc::clone(&signals.catalog),
-            catalog_revision: signals.catalog_revision,
-            language: signals.language,
-            translate: signals.translate.clone(),
-            theme: theme.clone(),
-            font_size,
-            small_font_size,
-            slots: Rc::clone(&slots),
-        };
-        let cells = move |tree: &mut NodeTree, parent: NodeId, row: usize, column: usize| {
-            sink.build(tree, parent, row, column);
-        };
-        let column_span = {
-            let row_mirror = Rc::clone(&row_mirror);
-            move |row: usize, column: usize| column_span(&row_mirror.borrow(), row, column)
-        };
-        let table = Table::new(
-            cx.app_mut(),
-            theme,
-            key,
-            columns(market, &signals.translate),
-            table_options(row_height),
-            cells,
-            t_smol!(signals.translate, "common.no_data"),
+    if let Some(message) = state.feedback_banner {
+        let banner_wrap = ctx.mount_box(
+            container,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(px(6.0), px(4.0))),
+            VisualStyle::default(),
         );
-        table.set_column_span(column_span);
-        table.set_initial_rows(cx.app_mut(), 0);
-        let window = cx.window();
-        let node = table.mount(cx.app_mut(), window, parent)?;
-        Ok(Self {
-            table,
-            node,
-            rows: TableRows::empty(),
-            row_signal: rows,
-            row_mirror,
-            slots,
-        })
+        let banner = AlertBanner::new(message.clone(), AlertTone::Warning).mount(ctx, banner_wrap);
+        let actions = Rc::clone(state.actions);
+        let dispatcher = state.dispatcher.clone();
+        IconButton::new(IconName::Close, state.lang.text("common.close"))
+            .tone(ButtonTone::Ghost)
+            .size(ControlSize::Xs)
+            .mount_with(ctx, banner, move || {
+                actions.borrow_mut().push(UiAction::DismissBanner);
+                dispatcher.wake();
+            });
     }
 
-    pub(super) fn publish(
-        &mut self,
-        cx: &mut WidgetCx<'_>,
-        rows: TableRows,
-        rebuild: bool,
-    ) -> Result<(), EngineError> {
-        *self.row_mirror.borrow_mut() = rows.clone();
-        cx.write(&self.row_signal, rows.clone());
-        self.rows = rows;
-        if rebuild {
-            self.table.set_rows(cx.app_mut(), self.rows.len())?;
+    let mut continuous_indices: Vec<usize> = Vec::with_capacity(state.entries.len());
+    let mut session_indices: Vec<usize> = Vec::new();
+    for (idx, entry) in state.entries.iter().enumerate() {
+        match entry.table_kind() {
+            MarketTableKind::Continuous => continuous_indices.push(idx),
+            MarketTableKind::UsSession => session_indices.push(idx),
         }
-        Ok(())
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.rows.len()
+    let show_continuous = !continuous_indices.is_empty() || session_indices.is_empty();
+    let show_session = !session_indices.is_empty();
+
+    let total_body_h = ctx
+        .window
+        .tree
+        .geometry(body_slot)
+        .map(|g| g.world_rect.size.height.value())
+        .filter(|h| *h > 40.0)
+        .unwrap_or(600.0);
+    let table_count = usize::from(show_continuous) + usize::from(show_session);
+    let base_viewport_h = if table_count > 1 {
+        ((total_body_h - 32.0) * 0.5).max(160.0)
+    } else {
+        (total_body_h - 24.0).max(240.0)
+    };
+
+    if show_continuous {
+        let section_weight = if show_session {
+            (continuous_indices.len().max(1) as f32).clamp(1.0, 5.0)
+        } else {
+            1.0
+        };
+        let section = ctx.mount_box(
+            container,
+            LayoutStyle::default()
+                .column()
+                .flex_grow(section_weight)
+                .width_percent(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        mount_market_table(
+            ctx,
+            section,
+            MarketTableKind::Continuous,
+            &continuous_indices,
+            px(base_viewport_h),
+            state,
+        );
     }
 
-    pub(super) fn release(&mut self, app: &mut App) -> usize {
-        let released = self.table.release(app);
-        self.slots.borrow_mut().clear();
-        released
+    if show_continuous && show_session {
+        Separator::horizontal().mount(ctx, container);
     }
+
+    if show_session {
+        let section_weight = if show_continuous {
+            (session_indices.len().max(1) as f32).clamp(1.0, 5.0)
+        } else {
+            1.0
+        };
+        let section = ctx.mount_box(
+            container,
+            LayoutStyle::default()
+                .column()
+                .flex_grow(section_weight)
+                .width_percent(1.0)
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+        mount_market_table(
+            ctx,
+            section,
+            MarketTableKind::UsSession,
+            &session_indices,
+            px(base_viewport_h),
+            state,
+        );
+    }
+
+    clear_subtree_layout_cache(ctx, body_slot);
+}
+
+fn mount_market_table(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    kind: MarketTableKind,
+    indices: &[usize],
+    viewport_height: LogicalPx,
+    state: &mut BodyRenderContext<'_>,
+) {
+    let columns = build_columns(kind, state.lang);
+    let row_height = ctx.theme.density.row_height;
+    let empty_placeholder = indices.is_empty();
+    let row_count = if empty_placeholder { 1 } else { indices.len() };
+
+    let mut model = DataGridModel::uniform(row_count, row_height, viewport_height);
+    let clamped_scroll = px(state.scroll.get(kind));
+    model.scroll_to(clamped_scroll);
+    state.scroll.set(kind, model.scroll_y.value());
+
+    if !empty_placeholder && let Some(highlighted) = state.highlighted {
+        model.selected_row = indices
+            .iter()
+            .position(|&entry_idx| &state.entries[entry_idx].key == highlighted);
+    }
+
+    let row_keys: Vec<VenueListingKey> = indices
+        .iter()
+        .map(|&entry_idx| state.entries[entry_idx].key.clone())
+        .collect();
+    let on_row_click: Option<RowClickCallback> = if empty_placeholder {
+        None
+    } else {
+        let actions = Rc::clone(state.actions);
+        let dispatcher = state.dispatcher.clone();
+        Some(Rc::new(RefCell::new(move |row_idx: usize| {
+            if let Some(key) = row_keys.get(row_idx) {
+                actions.borrow_mut().push(UiAction::SelectRow(key.clone()));
+                dispatcher.wake();
+            }
+        })))
+    };
+
+    let on_scroll: Option<GridScrollCallback> = {
+        let actions = Rc::clone(state.actions);
+        let dispatcher = state.dispatcher.clone();
+        Some(Rc::new(RefCell::new(move |delta_y: f32| {
+            actions
+                .borrow_mut()
+                .push(UiAction::ScrollTable { kind, delta_y });
+            dispatcher.wake();
+        })))
+    };
+
+    let cell_env = CellRenderEnv {
+        actions: state.actions,
+        dispatcher: state.dispatcher,
+        lang: state.lang,
+    };
+    let lang = state.lang;
+    let entries = state.entries;
+    let pending_flashes = state.pending_flashes;
+    let empty_notice = lang.text("common.no_data");
+
+    let grid = DataGrid::new(columns);
+    let _ = grid.mount_virtual_with(
+        ctx,
+        parent,
+        &model,
+        on_row_click,
+        on_scroll,
+        |row_idx| {
+            if empty_placeholder {
+                return DataGridRowKind::SpanNotice(empty_notice.clone());
+            }
+            let entry = &entries[indices[row_idx]];
+            if !entry.route_loaded {
+                DataGridRowKind::SpanNotice(unloaded_route_notice(&entry.key.route, lang))
+            } else {
+                DataGridRowKind::Cells
+            }
+        },
+        |ctx, cell, row_idx, col_idx, _col| {
+            if empty_placeholder {
+                return;
+            }
+            let entry = &entries[indices[row_idx]];
+            render_cell(
+                ctx,
+                cell,
+                entry,
+                col_idx,
+                pending_flashes.get(&entry.key).copied(),
+                &cell_env,
+            );
+        },
+    );
+}
+
+struct CellRenderEnv<'a> {
+    actions: &'a UiActionQueue,
+    dispatcher: &'a Dispatcher,
+    lang: &'a LanguageState,
+}
+
+fn render_cell(
+    ctx: &mut UiContext<'_>,
+    cell: NodeId,
+    entry: &EntryState,
+    col_idx: usize,
+    tick_flash: Option<PriceDirection>,
+    env: &CellRenderEnv<'_>,
+) {
+    let actions = env.actions;
+    let dispatcher = env.dispatcher;
+    let lang = env.lang;
+    let palette = ctx.theme.palette;
+    match col_idx {
+        0 => {
+            mount_single_line_text(
+                ctx,
+                cell,
+                entry.route_label.clone(),
+                TextRole::Meta,
+                palette.text_secondary,
+                TextAlign::Start,
+            );
+        }
+        1 => {
+            let inner = ctx.mount_box(
+                cell,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .min_width(px(0.0))
+                    .align_center()
+                    .gap(px(6.0), px(0.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            );
+            mount_single_line_text(
+                ctx,
+                inner,
+                entry.instrument_label.clone(),
+                TextRole::Label,
+                palette.text_primary,
+                TextAlign::Start,
+            );
+            if entry.error.is_some() {
+                Badge::new(lang.text("widget.watch_list.ticker_unavailable"))
+                    .tone(BadgeTone::Danger)
+                    .mount(ctx, inner);
+            } else if entry.last_ticker.is_none() {
+                Badge::new(lang.text("widget.watch_list.loading_snapshot"))
+                    .tone(BadgeTone::Info)
+                    .mount(ctx, inner);
+            }
+        }
+        2..=6 => {
+            let Some(ticker) = &entry.last_ticker else {
+                mount_cell_numeric(
+                    ctx,
+                    cell,
+                    SmolStr::new_static("--"),
+                    None,
+                    palette.text_muted,
+                );
+                return;
+            };
+            let metrics = format_ticker_metrics(
+                ticker,
+                entry.precision,
+                &entry.quote_code,
+                &entry.quantity_unit_label,
+            );
+            let price_color = direction_color(metrics.direction, palette.text_primary, palette);
+            let delta_color = direction_color(metrics.direction, palette.text_secondary, palette);
+            match col_idx {
+                2 => {
+                    mount_cell_numeric(ctx, cell, metrics.price, metrics.price_unit, price_color);
+                    if let Some(flash_dir) = tick_flash
+                        && !matches!(flash_dir, PriceDirection::Flat)
+                    {
+                        ctx.trigger_tick_flash(cell, matches!(flash_dir, PriceDirection::Up));
+                    }
+                }
+                3 => {
+                    mount_cell_numeric(ctx, cell, metrics.change, metrics.change_unit, delta_color);
+                }
+                4 => {
+                    mount_cell_numeric(ctx, cell, metrics.change_percent, None, delta_color);
+                }
+                5 => {
+                    let color = if metrics.volume == "--" {
+                        palette.text_muted
+                    } else {
+                        palette.text_primary
+                    };
+                    mount_cell_numeric(ctx, cell, metrics.volume, metrics.volume_unit, color);
+                }
+                6 => {
+                    let color = if metrics.notional == "--" {
+                        palette.text_muted
+                    } else {
+                        palette.text_primary
+                    };
+                    mount_cell_numeric(ctx, cell, metrics.notional, metrics.notional_unit, color);
+                }
+                _ => {}
+            }
+        }
+        7 => {
+            let group = ctx.mount_box(
+                cell,
+                LayoutStyle::default()
+                    .row()
+                    .align_center()
+                    .justify_end()
+                    .gap(px(4.0), px(0.0)),
+                VisualStyle::default(),
+            );
+            if entry.error.is_some() {
+                let retry_actions = Rc::clone(actions);
+                let retry_dispatcher = dispatcher.clone();
+                let retry_key = entry.key.clone();
+                let retry_label =
+                    format_smolstr!("{} {}", lang.text("common.retry"), entry.instrument_label);
+                IconButton::new(IconName::Refresh, retry_label)
+                    .tone(ButtonTone::Ghost)
+                    .size(ControlSize::Xs)
+                    .mount_with(ctx, group, move || {
+                        retry_actions
+                            .borrow_mut()
+                            .push(UiAction::RetryEntry(retry_key.clone()));
+                        retry_dispatcher.wake();
+                    });
+            }
+            let remove_actions = Rc::clone(actions);
+            let remove_dispatcher = dispatcher.clone();
+            let remove_key = entry.key.clone();
+            let remove_label = format_smolstr!(
+                "{} {}",
+                lang.text("widget.watch_list.remove"),
+                entry.instrument_label
+            );
+            IconButton::new(IconName::Close, remove_label)
+                .tone(ButtonTone::Ghost)
+                .size(ControlSize::Xs)
+                .mount_with(ctx, group, move || {
+                    remove_actions
+                        .borrow_mut()
+                        .push(UiAction::RemoveEntry(remove_key.clone()));
+                    remove_dispatcher.wake();
+                });
+        }
+        _ => {}
+    }
+}
+
+fn direction_color(
+    direction: PriceDirection,
+    flat_color: Color,
+    palette: ObsidianPalette,
+) -> Color {
+    match direction {
+        PriceDirection::Up => palette.market_up,
+        PriceDirection::Down => palette.market_down,
+        PriceDirection::Flat => flat_color,
+    }
+}
+
+fn mount_single_line_text(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    text: SmolStr,
+    role: TextRole,
+    color: Color,
+    align: TextAlign,
+) -> NodeId {
+    let mut style = ctx.theme.text_style(role, color);
+    style.align = align;
+    style.wrap = TextWrap::NoWrap;
+    style.overflow = TextOverflow::Ellipsis;
+    style.max_lines = Some(1);
+    ctx.mount_text_styled(
+        parent,
+        text,
+        style,
+        LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0),
+    )
+}
+
+fn mount_cell_numeric(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    value: SmolStr,
+    unit: Option<SmolStr>,
+    color: Color,
+) -> NodeId {
+    let mut numeric = NumericText::raw(value).color(color).align(TextAlign::End);
+    if let Some(u) = unit {
+        numeric = numeric.unit(u);
+    }
+    let node = numeric.mount(
+        ctx,
+        parent,
+        LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0),
+    );
+    if let Some(content) = ctx.window.texts.get_mut(node)
+        && let Some(style) = content.style_override.as_mut()
+    {
+        style.wrap = TextWrap::NoWrap;
+        style.overflow = TextOverflow::Ellipsis;
+        style.max_lines = Some(1);
+    }
+    node
 }

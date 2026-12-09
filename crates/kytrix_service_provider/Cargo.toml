@@ -10,7 +10,7 @@ edition.workspace = true
 production = []
 # Exposes the signed-out in-memory auth session a UI test installs a connector
 # over. Never enabled for a release build: it is a dev-dependency feature only.
-test-support = []
+test-support = ["dep:hyper", "dep:hyper-util"]
 
 [dependencies]
 ahash.workspace = true
@@ -20,6 +20,8 @@ base64.workspace = true
 bs58.workspace = true
 bytes.workspace = true
 futures.workspace = true
+hyper = { workspace = true, features = ["http1", "server"], optional = true }
+hyper-util = { workspace = true, features = ["tokio"], optional = true }
 keyring.workspace = true
 kytrix_proto.workspace = true
 log.workspace = true

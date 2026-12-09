@@ -1,22 +1,26 @@
 use std::sync::Arc;
 
-use ahash::{HashSet, HashSetExt};
-use i18n::{language::codes::LanguageCode, t_smol, translate::Translate};
+use ahash::{AHashMap, AHashSet};
+use i18n::{language::codes::LanguageCode, t_smol};
 use kytrix_proto::types::v1 as proto_types;
-use kytrix_service_provider::service::engine::{FinancialIndexEvent, FinancialIndexTopic};
+use kytrix_service_provider::service::engine::{
+    ErrorCode, FinancialIndexEvent, FinancialIndexTopic, KytrixServiceError, KytrixSessionState,
+};
+use network::transport::error::{TransportError, UpgradeFailure};
 use serde::{Deserialize, Deserializer, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
-use widget::error::TranslatedError;
+use ui_kit::kit::IconName;
+use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
 
-pub(super) const MAX_SELECTED_INDICES: usize = 256;
-const MAX_MANIFEST_CATEGORIES: usize = 256;
-const MAX_MANIFEST_INDICES: usize = 4_096;
-const MAX_CODE_CHARS: usize = 64;
-pub(super) const MAX_NAME_CHARS: usize = 120;
+pub const MAX_SELECTED_INDICES: usize = 256;
+pub const MAX_MANIFEST_CATEGORIES: usize = 256;
+pub const MAX_MANIFEST_INDICES: usize = 4_096;
+pub const MAX_CODE_CHARS: usize = 64;
+pub const MAX_NAME_CHARS: usize = 120;
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
-pub(super) enum FinancialIndexDataError {
+pub enum FinancialIndexDataError {
     #[error("the selection holds more than {limit} indices")]
     SelectionCapacity { limit: usize },
     #[error("the manifest holds more than {limit} entries")]
@@ -25,8 +29,35 @@ pub(super) enum FinancialIndexDataError {
     Invalid(FinancialIndexInvalidReason),
 }
 
+impl FinancialIndexDataError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::SelectionCapacity { .. } => "selection_capacity",
+            Self::ManifestCapacity { .. } => "manifest_capacity",
+            Self::Invalid(reason) => reason.code(),
+        }
+    }
+
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        let translate = lang.translate();
+        match self {
+            Self::SelectionCapacity { limit } => t_smol!(
+                translate,
+                "error.financial_index.selection_capacity",
+                limit = limit
+            ),
+            Self::ManifestCapacity { limit } => t_smol!(
+                translate,
+                "error.financial_index.manifest_too_large",
+                limit = limit
+            ),
+            Self::Invalid(reason) => reason.localized_message(lang),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
-pub(super) enum FinancialIndexInvalidReason {
+pub enum FinancialIndexInvalidReason {
     #[error("the manifest carries an invalid code")]
     InvalidCode,
     #[error("the manifest repeats the category {code}")]
@@ -41,79 +72,150 @@ pub(super) enum FinancialIndexInvalidReason {
     NameFormat,
 }
 
-impl TranslatedError for FinancialIndexDataError {
-    fn translated_message(&self, translate: &Translate) -> SmolStr {
+impl FinancialIndexInvalidReason {
+    pub const fn code(&self) -> &'static str {
         match self {
-            Self::SelectionCapacity { limit } => {
-                t_smol!(
-                    translate,
-                    "error.financial_index.selection_capacity",
-                    limit = limit
-                )
-            }
-            Self::ManifestCapacity { limit } => {
-                t_smol!(
-                    translate,
-                    "error.financial_index.manifest_too_large",
-                    limit = limit
-                )
-            }
-            Self::Invalid(reason) => reason.translated_message(translate),
+            Self::InvalidCode => "invalid_code",
+            Self::DuplicateCategory { .. } => "duplicate_category",
+            Self::DuplicateFinancialIndex { .. } => "duplicate_index",
+            Self::UnknownCategory { .. } => "unknown_category",
+            Self::MissingName => "missing_name",
+            Self::NameFormat => "name_format",
         }
     }
-}
 
-impl TranslatedError for FinancialIndexInvalidReason {
-    fn translated_message(&self, translate: &Translate) -> SmolStr {
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        let translate = lang.translate();
         match self {
-            Self::InvalidCode => t_smol!(translate, "error.financial_index.invalid_code"),
-            Self::DuplicateCategory { code } => {
-                t_smol!(
-                    translate,
-                    "error.financial_index.duplicate_category",
-                    code = code
-                )
-            }
-            Self::DuplicateFinancialIndex { code } => {
-                t_smol!(
-                    translate,
-                    "error.financial_index.duplicate_index",
-                    code = code
-                )
-            }
+            Self::InvalidCode => lang.text("error.financial_index.invalid_code"),
+            Self::DuplicateCategory { code } => t_smol!(
+                translate,
+                "error.financial_index.duplicate_category",
+                code = code
+            ),
+            Self::DuplicateFinancialIndex { code } => t_smol!(
+                translate,
+                "error.financial_index.duplicate_index",
+                code = code
+            ),
             Self::UnknownCategory { index, category } => t_smol!(
                 translate,
                 "error.financial_index.unknown_category",
                 index = index,
                 category = category
             ),
-            Self::MissingName => t_smol!(translate, "error.financial_index.missing_name"),
-            Self::NameFormat => {
-                t_smol!(
-                    translate,
-                    "error.financial_index.name_format",
-                    limit = MAX_NAME_CHARS
-                )
-            }
+            Self::MissingName => lang.text("error.financial_index.missing_name"),
+            Self::NameFormat => t_smol!(
+                translate,
+                "error.financial_index.name_format",
+                limit = MAX_NAME_CHARS
+            ),
         }
     }
 }
 
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum FinancialIndexError {
+    #[error("the current account is not entitled to Financial Index")]
+    EntitlementRequired,
+    #[error("the Financial Index service is unavailable")]
+    Unavailable,
+    #[error("the selection exceeds the financial index limit")]
+    IndexLimit { limit: Option<u32> },
+    #[error("the Financial Index service request failed: {0}")]
+    Service(KytrixServiceError),
+    #[error("the Financial Index stream failed: {0}")]
+    Transport(#[from] TransportError),
+    #[error("the Financial Index data was invalid: {0}")]
+    Data(#[from] FinancialIndexDataError),
+}
+
+impl FinancialIndexError {
+    pub fn from_service(error: KytrixServiceError, limit: Option<u32>) -> Self {
+        match error {
+            KytrixServiceError::Server(ErrorCode::EntitlementRequired) => Self::EntitlementRequired,
+            KytrixServiceError::Server(ErrorCode::FinancialIndexTopicLimitExceeded) => {
+                Self::IndexLimit { limit }
+            }
+            other => Self::Service(other),
+        }
+    }
+
+    pub const fn is_entitlement_required(&self) -> bool {
+        matches!(self, Self::EntitlementRequired)
+    }
+
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::EntitlementRequired => "entitlement_required",
+            Self::Unavailable => "unavailable",
+            Self::IndexLimit { .. } => "index_limit",
+            Self::Data(data) => data.code(),
+            Self::Transport(_) => "transport",
+            Self::Service(service) => kytrix_service_error_code(service),
+        }
+    }
+
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        let translate = lang.translate();
+        match self {
+            Self::EntitlementRequired => lang.text("error.kytrix.server_entitlement_required"),
+            Self::Unavailable => lang.text("error.kytrix.closed"),
+            Self::IndexLimit { limit: Some(limit) } => {
+                if *limit == 1 {
+                    t_smol!(
+                        translate,
+                        "error.financial_index.index_limit_one",
+                        limit = limit
+                    )
+                } else {
+                    t_smol!(
+                        translate,
+                        "error.financial_index.index_limit",
+                        limit = limit
+                    )
+                }
+            }
+            Self::IndexLimit { limit: None } => {
+                lang.text("error.financial_index.index_limit_unknown")
+            }
+            Self::Data(data) => data.localized_message(lang),
+            Self::Transport(transport) => localize_transport_error(transport, lang),
+            Self::Service(service) => localize_kytrix_service_error(service, lang),
+        }
+    }
+
+    pub fn to_failure_spec(&self, lang: &LanguageState) -> FailureSpec {
+        FailureSpec::new(
+            SmolStr::new_static(self.code()),
+            LocalizedText::literal(self.localized_message(lang)),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
-pub(super) struct LocalizedFinancialIndexName {
+pub struct LocalizedFinancialIndexName {
+    #[serde(rename = "en")]
     pub en: SmolStr,
+    #[serde(rename = "zh")]
     pub zh: SmolStr,
 }
 
 impl LocalizedFinancialIndexName {
-    pub(super) fn get(&self, language: LanguageCode) -> &str {
+    pub fn new(en: SmolStr, zh: SmolStr) -> Result<Self, FinancialIndexDataError> {
+        let name = Self { en, zh };
+        name.validate()?;
+        Ok(name)
+    }
+
+    pub fn get(&self, language: LanguageCode) -> &str {
         match language {
             LanguageCode::ZhCn => &self.zh,
             _ => &self.en,
         }
     }
 
-    fn validate(&self) -> Result<(), FinancialIndexDataError> {
+    pub fn validate(&self) -> Result<(), FinancialIndexDataError> {
         validate_name(&self.en)?;
         validate_name(&self.zh)
     }
@@ -126,7 +228,9 @@ impl<'de> Deserialize<'de> for LocalizedFinancialIndexName {
     {
         #[derive(Deserialize)]
         struct Wire {
+            #[serde(rename = "en")]
             en: SmolStr,
+            #[serde(rename = "zh")]
             zh: SmolStr,
         }
 
@@ -141,58 +245,74 @@ impl<'de> Deserialize<'de> for LocalizedFinancialIndexName {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-pub(super) struct SelectedFinancialIndex {
+pub struct SelectedFinancialIndex {
+    #[serde(rename = "topic")]
     pub topic: FinancialIndexTopic,
+    #[serde(rename = "name")]
     pub name: LocalizedFinancialIndexName,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct FinancialIndexCategory {
+pub struct FinancialIndexCategory {
     pub code: SmolStr,
     pub name: LocalizedFinancialIndexName,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct FinancialIndexDescriptor {
+pub struct FinancialIndexDescriptor {
     pub index: SelectedFinancialIndex,
     pub category: SmolStr,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct FinancialIndexCatalog {
+pub struct FinancialIndexCatalog {
     pub categories: Arc<[FinancialIndexCategory]>,
     pub indices: Arc<[FinancialIndexDescriptor]>,
 }
 
 impl FinancialIndexCatalog {
-    pub(super) fn descriptors_for(
+    pub fn descriptors_for(
         &self,
         category: Option<&SmolStr>,
         filter: Option<&str>,
-    ) -> Arc<[FinancialIndexDescriptor]> {
+    ) -> Vec<FinancialIndexDescriptor> {
         let Some(category) = category else {
-            return Arc::from([]);
+            return Vec::new();
         };
-        let filter = filter
+        let normalized_filter = filter
             .map(str::trim)
-            .filter(|filter| !filter.is_empty())
+            .filter(|value| !value.is_empty())
             .map(str::to_lowercase);
-        let mut descriptors = Vec::with_capacity(self.indices.len());
-        descriptors.extend(
-            self.indices
-                .iter()
-                .filter(|descriptor| &descriptor.category == category)
-                .filter(|descriptor| match filter.as_deref() {
-                    Some(filter) => matches_filter(descriptor, filter),
-                    None => true,
-                })
-                .cloned(),
-        );
-        descriptors.into()
+        let mut matches = Vec::with_capacity(self.indices.len());
+        for descriptor in self.indices.iter() {
+            if &descriptor.category != category {
+                continue;
+            }
+            if let Some(needle) = normalized_filter.as_deref()
+                && !matches_filter(descriptor, needle)
+            {
+                continue;
+            }
+            matches.push(descriptor.clone());
+        }
+        matches
+    }
+
+    pub fn selected_count_in_category(
+        &self,
+        category: &SmolStr,
+        selected: &AHashSet<FinancialIndexTopic>,
+    ) -> usize {
+        self.indices
+            .iter()
+            .filter(|descriptor| {
+                &descriptor.category == category && selected.contains(&descriptor.index.topic)
+            })
+            .count()
     }
 }
 
-fn matches_filter(descriptor: &FinancialIndexDescriptor, filter: &str) -> bool {
+fn matches_filter(descriptor: &FinancialIndexDescriptor, needle: &str) -> bool {
     let index = &descriptor.index;
     [
         index.topic.code(),
@@ -200,18 +320,18 @@ fn matches_filter(descriptor: &FinancialIndexDescriptor, filter: &str) -> bool {
         index.name.zh.as_str(),
     ]
     .into_iter()
-    .any(|field| field.to_lowercase().contains(filter))
+    .any(|field| field.to_lowercase().contains(needle))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum FinancialIndexDirection {
+pub enum FinancialIndexDirection {
     Down,
     Flat,
     Up,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct FinancialIndexQuote {
+pub struct FinancialIndexQuote {
     pub latest: u32,
     pub open: u32,
     pub is_trading: bool,
@@ -219,15 +339,15 @@ pub(super) struct FinancialIndexQuote {
 }
 
 impl FinancialIndexQuote {
-    pub(super) const fn change(self) -> i64 {
+    pub const fn change(self) -> i64 {
         self.latest as i64 - self.open as i64
     }
 
-    pub(super) fn change_percent(self) -> Option<f64> {
+    pub fn change_percent(self) -> Option<f64> {
         (self.open != 0).then(|| self.change() as f64 * 100.0 / f64::from(self.open))
     }
 
-    pub(super) const fn direction(self) -> FinancialIndexDirection {
+    pub const fn direction(self) -> FinancialIndexDirection {
         if self.latest < self.open {
             FinancialIndexDirection::Down
         } else if self.latest > self.open {
@@ -237,7 +357,7 @@ impl FinancialIndexQuote {
         }
     }
 
-    pub(super) const fn from_event(event: &FinancialIndexEvent) -> Self {
+    pub const fn from_event(event: &FinancialIndexEvent) -> Self {
         Self {
             latest: event.last_price,
             open: event.open_price,
@@ -247,20 +367,37 @@ impl FinancialIndexQuote {
     }
 }
 
-pub(super) fn prepare_catalog(
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FinancialIndexWarm {
+    pub account_id: SmolStr,
+    pub catalog: Option<FinancialIndexCatalog>,
+    pub limit: Option<u32>,
+    pub quotes: AHashMap<FinancialIndexTopic, FinancialIndexQuote>,
+    pub selection_topics: Vec<FinancialIndexTopic>,
+}
+
+pub fn prepare_catalog(
     manifest: proto_types::FinancialIndices,
 ) -> Result<FinancialIndexCatalog, FinancialIndexDataError> {
-    ensure_manifest_capacity(manifest.categories.len(), MAX_MANIFEST_CATEGORIES)?;
-    ensure_manifest_capacity(manifest.indices.len(), MAX_MANIFEST_INDICES)?;
+    if manifest.categories.len() > MAX_MANIFEST_CATEGORIES {
+        return Err(FinancialIndexDataError::ManifestCapacity {
+            limit: MAX_MANIFEST_CATEGORIES,
+        });
+    }
+    if manifest.indices.len() > MAX_MANIFEST_INDICES {
+        return Err(FinancialIndexDataError::ManifestCapacity {
+            limit: MAX_MANIFEST_INDICES,
+        });
+    }
 
-    let mut category_codes = HashSet::with_capacity(manifest.categories.len());
+    let mut category_codes = AHashSet::with_capacity(manifest.categories.len());
     let mut categories = Vec::with_capacity(manifest.categories.len());
     for category in manifest.categories {
         let code = validate_code(&category.code)?;
         if !category_codes.insert(code.clone()) {
-            return Err(invalid(FinancialIndexInvalidReason::DuplicateCategory {
-                code,
-            }));
+            return Err(FinancialIndexDataError::Invalid(
+                FinancialIndexInvalidReason::DuplicateCategory { code },
+            ));
         }
         categories.push(FinancialIndexCategory {
             code,
@@ -268,14 +405,15 @@ pub(super) fn prepare_catalog(
         });
     }
 
-    let mut index_codes = HashSet::with_capacity(manifest.indices.len());
+    let mut index_codes = AHashSet::with_capacity(manifest.indices.len());
     let mut indices = Vec::with_capacity(manifest.indices.len());
     for index in manifest.indices {
         validate_code(&index.request_code)?;
-        let topic = FinancialIndexTopic::from_code(&index.code)
-            .ok_or_else(|| invalid(FinancialIndexInvalidReason::InvalidCode))?;
+        let topic = FinancialIndexTopic::from_code(&index.code).ok_or(
+            FinancialIndexDataError::Invalid(FinancialIndexInvalidReason::InvalidCode),
+        )?;
         if !index_codes.insert(topic.clone()) {
-            return Err(invalid(
+            return Err(FinancialIndexDataError::Invalid(
                 FinancialIndexInvalidReason::DuplicateFinancialIndex {
                     code: SmolStr::new(topic.code()),
                 },
@@ -283,10 +421,12 @@ pub(super) fn prepare_catalog(
         }
         let category = validate_code(&index.category)?;
         if !category_codes.contains(&category) {
-            return Err(invalid(FinancialIndexInvalidReason::UnknownCategory {
-                index: SmolStr::new(topic.code()),
-                category,
-            }));
+            return Err(FinancialIndexDataError::Invalid(
+                FinancialIndexInvalidReason::UnknownCategory {
+                    index: SmolStr::new(topic.code()),
+                    category,
+                },
+            ));
         }
         indices.push(FinancialIndexDescriptor {
             index: SelectedFinancialIndex {
@@ -303,7 +443,7 @@ pub(super) fn prepare_catalog(
     })
 }
 
-pub(super) fn normalize_selection(
+pub fn normalize_selection(
     selection: &[SelectedFinancialIndex],
 ) -> Result<Vec<SelectedFinancialIndex>, FinancialIndexDataError> {
     if selection.len() > MAX_SELECTED_INDICES {
@@ -315,7 +455,7 @@ pub(super) fn normalize_selection(
         index.name.validate()?;
     }
 
-    let mut seen = HashSet::with_capacity(selection.len());
+    let mut seen = AHashSet::with_capacity(selection.len());
     let mut normalized = Vec::with_capacity(selection.len());
     for index in selection {
         if seen.insert(index.topic.clone()) {
@@ -325,19 +465,49 @@ pub(super) fn normalize_selection(
     Ok(normalized)
 }
 
-pub(super) fn selection_topics(selection: &[SelectedFinancialIndex]) -> Arc<[FinancialIndexTopic]> {
-    let mut topics = Vec::with_capacity(selection.len());
-    topics.extend(selection.iter().map(|index| index.topic.clone()));
-    topics.into()
+pub fn reconcile_selection(
+    selection: &[SelectedFinancialIndex],
+    catalog: &FinancialIndexCatalog,
+) -> (Vec<SelectedFinancialIndex>, bool) {
+    let mut by_topic: AHashMap<&str, &SelectedFinancialIndex> =
+        AHashMap::with_capacity(catalog.indices.len());
+    for descriptor in catalog.indices.iter() {
+        by_topic.insert(descriptor.index.topic.code(), &descriptor.index);
+    }
+
+    let mut reconciled = Vec::with_capacity(selection.len());
+    let mut changed = false;
+    for selected in selection {
+        if let Some(live) = by_topic.get(selected.topic.code()) {
+            if live.name != selected.name {
+                changed = true;
+            }
+            reconciled.push((*live).clone());
+        } else {
+            changed = true;
+        }
+    }
+    (reconciled, changed)
 }
 
-pub(super) fn format_price(cents: u32) -> SmolStr {
+pub fn extract_session_limit(state: &KytrixSessionState) -> u32 {
+    state
+        .entitlements
+        .get("financial_indices")
+        .and_then(|entitlement| entitlement.value.as_ref())
+        .map_or(0, |value| match value {
+            proto_types::entitlement_feature_value::Value::Limit(limit) => *limit,
+            proto_types::entitlement_feature_value::Value::Enabled(_) => 0,
+        })
+}
+
+pub fn format_price(cents: u32) -> SmolStr {
     let major = cents / 100;
     let minor = cents % 100;
     format_smolstr!("{major}.{minor:02}")
 }
 
-pub(super) fn format_signed_cents(cents: i64) -> SmolStr {
+pub fn format_signed_cents(cents: i64) -> SmolStr {
     let magnitude = cents.unsigned_abs();
     let major = magnitude / 100;
     let minor = magnitude % 100;
@@ -351,7 +521,7 @@ pub(super) fn format_signed_cents(cents: i64) -> SmolStr {
     format_smolstr!("{sign}{major}.{minor:02}")
 }
 
-pub(super) fn format_percent(percent: Option<f64>) -> SmolStr {
+pub fn format_percent(percent: Option<f64>) -> SmolStr {
     match percent {
         Some(value) if value > 0.0 => format_smolstr!("+{value:.2}%"),
         Some(value) => format_smolstr!("{value:.2}%"),
@@ -359,28 +529,43 @@ pub(super) fn format_percent(percent: Option<f64>) -> SmolStr {
     }
 }
 
-fn ensure_manifest_capacity(len: usize, limit: usize) -> Result<(), FinancialIndexDataError> {
-    if len > limit {
-        Err(FinancialIndexDataError::ManifestCapacity { limit })
-    } else {
-        Ok(())
-    }
+pub fn strip_paragraph_markup(raw: &str) -> SmolStr {
+    let trimmed = raw.trim();
+    let without_open = trimmed
+        .strip_prefix("<p align=\"center\">")
+        .or_else(|| trimmed.strip_prefix("<p>"))
+        .unwrap_or(trimmed);
+    let without_close = without_open.strip_suffix("</p>").unwrap_or(without_open);
+    SmolStr::new(without_close.trim())
 }
 
-fn invalid(reason: FinancialIndexInvalidReason) -> FinancialIndexDataError {
-    FinancialIndexDataError::Invalid(reason)
+pub fn logged_out_notice(lang: &LanguageState) -> NoticeSpec {
+    let clean = strip_paragraph_markup(lang.text("widget.financial_index.logged_out").as_str());
+    NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(IconName::Lock))
+}
+
+pub fn empty_selection_notice(lang: &LanguageState) -> NoticeSpec {
+    let clean = strip_paragraph_markup(
+        lang.text("widget.financial_index.select_at_least_one")
+            .as_str(),
+    );
+    NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(IconName::Activity))
 }
 
 fn validate_code(code: &str) -> Result<SmolStr, FinancialIndexDataError> {
     if code.is_empty() || code.trim() != code || code.chars().count() > MAX_CODE_CHARS {
-        return Err(invalid(FinancialIndexInvalidReason::InvalidCode));
+        return Err(FinancialIndexDataError::Invalid(
+            FinancialIndexInvalidReason::InvalidCode,
+        ));
     }
     Ok(SmolStr::new(code))
 }
 
 fn validate_name(value: &str) -> Result<(), FinancialIndexDataError> {
     if value.is_empty() || value.trim() != value || value.chars().count() > MAX_NAME_CHARS {
-        return Err(invalid(FinancialIndexInvalidReason::NameFormat));
+        return Err(FinancialIndexDataError::Invalid(
+            FinancialIndexInvalidReason::NameFormat,
+        ));
     }
     Ok(())
 }
@@ -388,366 +573,158 @@ fn validate_name(value: &str) -> Result<(), FinancialIndexDataError> {
 fn parse_name(
     name: Option<proto_types::FinancialIndexLocalizedName>,
 ) -> Result<LocalizedFinancialIndexName, FinancialIndexDataError> {
-    let name = name.ok_or_else(|| invalid(FinancialIndexInvalidReason::MissingName))?;
-    let name = LocalizedFinancialIndexName {
-        en: SmolStr::new(name.en),
-        zh: SmolStr::new(name.zh),
-    };
-    name.validate()?;
-    Ok(name)
+    let name = name.ok_or(FinancialIndexDataError::Invalid(
+        FinancialIndexInvalidReason::MissingName,
+    ))?;
+    LocalizedFinancialIndexName::new(SmolStr::new(name.en), SmolStr::new(name.zh))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn topic(code: &str) -> FinancialIndexTopic {
-        FinancialIndexTopic::from_code(code).expect("a test index code should be valid")
+const fn kytrix_service_error_code(service: &KytrixServiceError) -> &'static str {
+    match service {
+        KytrixServiceError::InvalidUrl(_) => "invalid_url",
+        KytrixServiceError::Connect(_) => "connect",
+        KytrixServiceError::Authentication(_) => "authentication",
+        KytrixServiceError::Read(_) => "read",
+        KytrixServiceError::Write(_) => "write",
+        KytrixServiceError::Timeout => "timeout",
+        KytrixServiceError::Closed => "closed",
+        KytrixServiceError::Protocol(_) => "protocol",
+        KytrixServiceError::Disconnected => "disconnected",
+        KytrixServiceError::SlowSubscriber => "slow_subscriber",
+        KytrixServiceError::AccountChanged => "account_changed",
+        KytrixServiceError::RouteChanged => "route_changed",
+        KytrixServiceError::Server(code) => match code {
+            ErrorCode::Unspecified => "server_unspecified",
+            ErrorCode::RateLimit => "server_rate_limit",
+            ErrorCode::EntitlementRequired => "entitlement_required",
+            ErrorCode::FinancialIndexTopicLimitExceeded => "server_index_limit",
+            ErrorCode::InvalidTopic => "server_invalid_topic",
+            ErrorCode::AuthenticationUnavailable => "server_authentication_unavailable",
+            ErrorCode::InvalidRequest => "server_invalid_request",
+            ErrorCode::NotReady => "server_not_ready",
+            ErrorCode::InvalidArgument => "server_invalid_argument",
+            ErrorCode::NotFound => "server_not_found",
+            ErrorCode::QuotaExceeded => "server_quota_exceeded",
+            ErrorCode::ProtectedAccount => "server_protected_account",
+            ErrorCode::UpstreamUnavailable => "server_upstream_unavailable",
+            ErrorCode::Timeout => "server_timeout",
+            ErrorCode::MutationUnknown => "server_mutation_unknown",
+            ErrorCode::Protocol => "server_protocol",
+        },
     }
+}
 
-    fn name(en: &str, zh: &str) -> Option<proto_types::FinancialIndexLocalizedName> {
-        Some(proto_types::FinancialIndexLocalizedName {
-            en: en.to_owned(),
-            zh: zh.to_owned(),
-        })
-    }
-
-    fn manifest() -> proto_types::FinancialIndices {
-        proto_types::FinancialIndices {
-            categories: vec![proto_types::FinancialIndexCategory {
-                code: "asia".to_owned(),
-                name: name("Asia", "亚洲"),
-            }],
-            indices: vec![proto_types::FinancialIndexDefinition {
-                code: "HSI".to_owned(),
-                category: "asia".to_owned(),
-                name: name("Hang Seng Index", "恒生指数"),
-                request_code: ".HSI".to_owned(),
-            }],
+fn localize_kytrix_service_error(error: &KytrixServiceError, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        KytrixServiceError::InvalidUrl(detail) => {
+            t_smol!(translate, "error.kytrix.invalid_url", detail = detail)
         }
-    }
-
-    fn selected(code: &str) -> SelectedFinancialIndex {
-        SelectedFinancialIndex {
-            topic: topic(code),
-            name: LocalizedFinancialIndexName {
-                en: SmolStr::new(format_smolstr!("{code} English")),
-                zh: SmolStr::new(format_smolstr!("{code} Chinese")),
-            },
+        KytrixServiceError::Connect(detail) => {
+            t_smol!(translate, "error.kytrix.connect", detail = detail)
         }
-    }
-
-    fn quote(latest: u32, open: u32) -> FinancialIndexQuote {
-        FinancialIndexQuote {
-            latest,
-            open,
-            is_trading: true,
-            timestamp: 1,
+        KytrixServiceError::Authentication(detail) => {
+            t_smol!(translate, "error.kytrix.authentication", detail = detail)
         }
-    }
-
-    #[test]
-    fn a_quote_should_measure_its_move_against_the_open() {
-        let event = FinancialIndexEvent {
-            topic: topic("HSI"),
-            last_price: 10_500,
-            open_price: 10_000,
-            high_price: 11_000,
-            low_price: 9_500,
-            close_price: 9_900,
-            is_trading: true,
-            timestamp: 123,
-        };
-        let quote = FinancialIndexQuote::from_event(&event);
-
-        assert_eq!(
-            quote,
-            FinancialIndexQuote {
-                latest: 10_500,
-                open: 10_000,
-                is_trading: true,
-                timestamp: 123,
+        KytrixServiceError::Read(detail) => {
+            t_smol!(translate, "error.kytrix.read", detail = detail)
+        }
+        KytrixServiceError::Write(detail) => {
+            t_smol!(translate, "error.kytrix.write", detail = detail)
+        }
+        KytrixServiceError::Timeout => lang.text("error.kytrix.timeout"),
+        KytrixServiceError::Closed => lang.text("error.kytrix.closed"),
+        KytrixServiceError::Protocol(detail) => {
+            t_smol!(translate, "error.kytrix.protocol", detail = detail)
+        }
+        KytrixServiceError::Disconnected => lang.text("error.kytrix.disconnected"),
+        KytrixServiceError::SlowSubscriber => lang.text("error.kytrix.slow_subscriber"),
+        KytrixServiceError::AccountChanged => lang.text("error.kytrix.account_changed"),
+        KytrixServiceError::RouteChanged => lang.text("error.kytrix.route_changed"),
+        KytrixServiceError::Server(code) => lang.text(match code {
+            ErrorCode::Unspecified => "error.kytrix.server_unspecified",
+            ErrorCode::RateLimit => "error.kytrix.server_rate_limit",
+            ErrorCode::EntitlementRequired => "error.kytrix.server_entitlement_required",
+            ErrorCode::FinancialIndexTopicLimitExceeded => "error.kytrix.server_index_limit",
+            ErrorCode::InvalidTopic => "error.kytrix.server_invalid_topic",
+            ErrorCode::AuthenticationUnavailable => {
+                "error.kytrix.server_authentication_unavailable"
             }
-        );
-        assert_eq!(quote.change(), 500);
-        assert_eq!(quote.change_percent(), Some(5.0));
-        assert_eq!(quote.direction(), FinancialIndexDirection::Up);
+            ErrorCode::InvalidRequest => "error.kytrix.server_invalid_request",
+            ErrorCode::NotReady => "error.kytrix.server_not_ready",
+            ErrorCode::InvalidArgument => "error.kytrix.server_invalid_argument",
+            ErrorCode::NotFound => "error.kytrix.server_not_found",
+            ErrorCode::QuotaExceeded => "error.kytrix.server_quota_exceeded",
+            ErrorCode::ProtectedAccount => "error.kytrix.server_protected_account",
+            ErrorCode::UpstreamUnavailable => "error.kytrix.server_upstream_unavailable",
+            ErrorCode::Timeout => "error.kytrix.server_timeout",
+            ErrorCode::MutationUnknown => "error.kytrix.server_mutation_unknown",
+            ErrorCode::Protocol => "error.kytrix.server_protocol",
+        }),
     }
+}
 
-    #[test]
-    fn a_zero_open_should_have_no_percentage_and_a_valid_direction() {
-        let flat = quote(1, 0);
-
-        assert_eq!(flat.change_percent(), None);
-        assert_eq!(flat.direction(), FinancialIndexDirection::Up);
-        assert_eq!(quote(0, 0).direction(), FinancialIndexDirection::Flat);
-        assert_eq!(quote(0, 1).direction(), FinancialIndexDirection::Down);
+fn localize_transport_error(error: &TransportError, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        TransportError::ProxyConfiguration => lang.text("error.transport.proxy"),
+        TransportError::HttpClientConfiguration => lang.text("error.transport.http_client"),
+        TransportError::ClientPoolUnavailable => lang.text("error.transport.client_pool"),
+        TransportError::RequestTimedOut => lang.text("error.transport.timeout"),
+        TransportError::ResponseReadFailed => lang.text("error.transport.response_read"),
+        TransportError::ResponseBodyTooLarge { limit } => {
+            t_smol!(
+                translate,
+                "error.transport.response_too_large",
+                limit = limit
+            )
+        }
+        TransportError::Cancelled => lang.text("error.transport.cancelled"),
+        TransportError::Disconnected => lang.text("error.transport.disconnected"),
+        TransportError::SlowSubscriber => lang.text("error.transport.slow_subscriber"),
+        TransportError::RouteChanged => lang.text("error.transport.route_changed"),
+        TransportError::CredentialChanged => lang.text("error.transport.credential_changed"),
+        TransportError::ResyncFailed => lang.text("error.transport.resync_failed"),
+        TransportError::Protocol { operation } => {
+            t_smol!(translate, "error.transport.protocol", operation = operation)
+        }
+        TransportError::SubscriptionRejected { code, message } => t_smol!(
+            translate,
+            "error.transport.rejected",
+            code = code,
+            message = message
+        ),
+        TransportError::Closed => lang.text("error.transport.closed"),
+        TransportError::InvalidSubscriptionCapacity => {
+            lang.text("error.transport.invalid_capacity")
+        }
+        TransportError::InvalidWebSocketEndpoint => {
+            lang.text("error.transport.invalid_websocket_endpoint")
+        }
+        TransportError::WebSocketConnect { failure } => {
+            let cause = localize_upgrade_failure(failure, lang);
+            t_smol!(
+                translate,
+                "error.transport.websocket_connect",
+                cause = cause
+            )
+        }
+        TransportError::WebSocketIo => lang.text("error.transport.websocket_io"),
     }
+}
 
-    #[test]
-    fn catalog_should_keep_manifest_order_and_reject_invalid_references() {
-        let catalog = prepare_catalog(manifest()).expect("the fixture manifest should be valid");
-        assert_eq!(catalog.categories[0].code, "asia");
-        assert_eq!(catalog.indices[0].index.topic.code(), "HSI");
-        assert_eq!(catalog.categories[0].name.get(LanguageCode::ZhCn), "亚洲");
-        assert_eq!(
-            catalog.indices[0].index.name.get(LanguageCode::En),
-            "Hang Seng Index"
-        );
-
-        let mut duplicate = manifest();
-        duplicate.indices.push(duplicate.indices[0].clone());
-        assert!(matches!(
-            prepare_catalog(duplicate),
-            Err(FinancialIndexDataError::Invalid(
-                FinancialIndexInvalidReason::DuplicateFinancialIndex { code }
-            )) if code == "HSI"
-        ));
-
-        let mut unknown = manifest();
-        unknown.indices[0].category = "missing".to_owned();
-        assert!(matches!(
-            prepare_catalog(unknown),
-            Err(FinancialIndexDataError::Invalid(
-                FinancialIndexInvalidReason::UnknownCategory { index, category }
-            )) if index == "HSI" && category == "missing"
-        ));
-
-        let mut duplicate_category = manifest();
-        duplicate_category
-            .categories
-            .push(proto_types::FinancialIndexCategory {
-                code: "asia".to_owned(),
-                name: name("Asia again", "亚洲"),
-            });
-        assert!(matches!(
-            prepare_catalog(duplicate_category),
-            Err(FinancialIndexDataError::Invalid(
-                FinancialIndexInvalidReason::DuplicateCategory { code }
-            )) if code == "asia"
-        ));
-    }
-
-    #[test]
-    fn catalog_should_reject_a_code_the_service_could_not_use() {
-        let mut untrimmed = manifest();
-        untrimmed.indices[0].request_code = " .HSI".to_owned();
-        assert!(matches!(
-            prepare_catalog(untrimmed),
-            Err(FinancialIndexDataError::Invalid(
-                FinancialIndexInvalidReason::InvalidCode
-            ))
-        ));
-
-        let mut overlong = manifest();
-        overlong.indices[0].code = "x".repeat(MAX_CODE_CHARS + 1);
-        assert!(matches!(
-            prepare_catalog(overlong),
-            Err(FinancialIndexDataError::Invalid(
-                FinancialIndexInvalidReason::InvalidCode
-            ))
-        ));
-    }
-
-    #[test]
-    fn catalog_should_reject_a_missing_or_overlong_name() {
-        let mut missing = manifest();
-        missing.indices[0].name = None;
-        assert!(matches!(
-            prepare_catalog(missing),
-            Err(FinancialIndexDataError::Invalid(
-                FinancialIndexInvalidReason::MissingName
-            ))
-        ));
-
-        let mut overlong = manifest();
-        overlong.indices[0].name = name(&"x".repeat(MAX_NAME_CHARS + 1), "valid");
-        assert!(matches!(
-            prepare_catalog(overlong),
-            Err(FinancialIndexDataError::Invalid(
-                FinancialIndexInvalidReason::NameFormat
-            ))
-        ));
-    }
-
-    #[test]
-    fn catalog_should_accept_the_category_limit_and_reject_the_next_item() {
-        let categories = (0..MAX_MANIFEST_CATEGORIES)
-            .map(|index| proto_types::FinancialIndexCategory {
-                code: format!("category_{index}"),
-                name: name("Category", "分类"),
-            })
-            .collect::<Vec<_>>();
-        let at_limit = prepare_catalog(proto_types::FinancialIndices {
-            categories: categories.clone(),
-            indices: Vec::new(),
-        })
-        .expect("the category limit should be accepted");
-        assert_eq!(at_limit.categories.len(), MAX_MANIFEST_CATEGORIES);
-
-        let mut over_limit = categories;
-        over_limit.push(proto_types::FinancialIndexCategory {
-            code: "one_too_many".to_owned(),
-            name: name("Category", "分类"),
-        });
-        assert_eq!(
-            prepare_catalog(proto_types::FinancialIndices {
-                categories: over_limit,
-                indices: Vec::new(),
-            }),
-            Err(FinancialIndexDataError::ManifestCapacity {
-                limit: MAX_MANIFEST_CATEGORIES,
-            })
-        );
-    }
-
-    #[test]
-    fn selection_should_preserve_first_seen_order_and_drop_duplicates() {
-        let normalized = normalize_selection(&[
-            selected("SPX"),
-            selected("HSI"),
-            selected("SPX"),
-            selected("GOLD"),
-        ])
-        .expect("the selection should fit");
-
-        assert_eq!(
-            normalized
-                .iter()
-                .map(|index| index.topic.code())
-                .collect::<Vec<_>>(),
-            ["SPX", "HSI", "GOLD"]
-        );
-        assert_eq!(
-            selection_topics(&normalized)
-                .iter()
-                .map(FinancialIndexTopic::code)
-                .collect::<Vec<_>>(),
-            ["SPX", "HSI", "GOLD"]
-        );
-    }
-
-    #[test]
-    fn selection_should_accept_the_hard_limit_and_reject_the_next_item() {
-        let at_limit = (0..MAX_SELECTED_INDICES)
-            .map(|index| selected(&format!("INDEX_{index}")))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            normalize_selection(&at_limit)
-                .expect("the hard limit should be accepted")
-                .len(),
-            MAX_SELECTED_INDICES
-        );
-
-        let mut over_limit = at_limit;
-        over_limit.push(selected("ONE_TOO_MANY"));
-        assert_eq!(
-            normalize_selection(&over_limit),
-            Err(FinancialIndexDataError::SelectionCapacity {
-                limit: MAX_SELECTED_INDICES,
-            })
-        );
-    }
-
-    #[test]
-    fn selection_should_reject_a_persisted_name_the_manifest_could_not_carry() {
-        let mut broken = selected("SPX");
-        broken.name.en = SmolStr::new(" leading");
-
-        assert!(matches!(
-            normalize_selection(&[broken]),
-            Err(FinancialIndexDataError::Invalid(
-                FinancialIndexInvalidReason::NameFormat
-            ))
-        ));
-    }
-
-    #[test]
-    fn catalog_should_list_only_the_indices_of_the_selected_category() {
-        let mut manifest = manifest();
-        manifest
-            .categories
-            .push(proto_types::FinancialIndexCategory {
-                code: "america".to_owned(),
-                name: name("America", "美洲"),
-            });
-        manifest
-            .indices
-            .push(proto_types::FinancialIndexDefinition {
-                code: "SPX".to_owned(),
-                category: "america".to_owned(),
-                name: name("S&P 500", "标普 500"),
-                request_code: ".SPX".to_owned(),
-            });
-        let catalog = prepare_catalog(manifest).expect("the fixture manifest should be valid");
-
-        let america = catalog.descriptors_for(Some(&SmolStr::new_static("america")), None);
-        assert_eq!(america.len(), 1);
-        assert_eq!(america[0].index.topic.code(), "SPX");
-        assert!(catalog.descriptors_for(None, None).is_empty());
-        assert!(
-            catalog
-                .descriptors_for(Some(&SmolStr::new_static("missing")), None)
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_search_should_match_an_index_by_its_code_or_either_of_its_names() {
-        let catalog = prepare_catalog(manifest()).expect("the fixture manifest should be valid");
-        let codes = |category: &str, filter: &str| {
-            let category = SmolStr::new(category);
-            catalog
-                .descriptors_for(Some(&category), Some(filter))
-                .iter()
-                .map(|descriptor| descriptor.index.topic.code().to_owned())
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(codes("asia", "hsi"), ["HSI"], "a code matches in any case");
-        assert_eq!(codes("asia", "Hang"), ["HSI"], "the English name matches");
-        assert_eq!(codes("asia", "恒生"), ["HSI"], "the Chinese name matches");
-        assert_eq!(
-            codes("asia", "  hsi  "),
-            ["HSI"],
-            "an untrimmed search matches"
-        );
-        assert!(
-            codes("asia", "SPX").is_empty(),
-            "a search narrows the category rather than the catalogue: the S&P is an American index"
-        );
-        assert_eq!(
-            codes("asia", ""),
-            ["HSI"],
-            "an empty search leaves the category it was typed in"
-        );
-        assert_eq!(codes("asia", "   "), ["HSI"], "so does a blank one");
-    }
-
-    #[test]
-    fn a_search_should_leave_nothing_when_no_index_of_the_category_matches() {
-        let catalog = prepare_catalog(manifest()).expect("the fixture manifest should be valid");
-
-        assert!(
-            catalog
-                .descriptors_for(Some(&SmolStr::new_static("asia")), Some("nothing"))
-                .is_empty()
-        );
-        assert!(
-            catalog.descriptors_for(None, Some("hsi")).is_empty(),
-            "a catalogue with no category selected offers nothing to search"
-        );
-    }
-
-    #[test]
-    fn formatting_should_keep_cents_and_explicit_signs() {
-        assert_eq!(format_price(420_001), "4200.01");
-        assert_eq!(format_price(7), "0.07");
-        assert_eq!(format_signed_cents(500), "+5.00");
-        assert_eq!(format_signed_cents(-500), "-5.00");
-        assert_eq!(format_signed_cents(0), "0.00");
-        assert_eq!(format_percent(Some(5.0)), "+5.00%");
-        assert_eq!(format_percent(Some(-5.0)), "-5.00%");
-        assert_eq!(format_percent(None), "--");
+fn localize_upgrade_failure(failure: &UpgradeFailure, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match failure {
+        UpgradeFailure::Timeout => lang.text("error.upgrade.timeout"),
+        UpgradeFailure::Transport { detail } => {
+            t_smol!(translate, "error.upgrade.transport", detail = detail)
+        }
+        UpgradeFailure::Rejected { status } => {
+            t_smol!(translate, "error.upgrade.rejected", status = status)
+        }
+        UpgradeFailure::Handshake { detail } => {
+            t_smol!(translate, "error.upgrade.handshake", detail = detail)
+        }
     }
 }

@@ -7,11 +7,12 @@ use crate::{
     app::{hud::DebugHud, pacer::FramePacer},
     chart::ChartStore,
     color::Color,
-    event::InputKind,
+    event::{InputKind, KeyCode, KeyState, Modifiers},
     interaction::{DispatchOutcome, InteractionEngine},
     layout::{LayoutReport, LayoutStore, LeafMeasurer},
-    math::{LogicalSize, ScaleFactor, px},
+    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     render::{RenderStats, RendererBackend},
+    resources::ImageStore,
     scene::{DisplayList, PaintContext, paint_scene},
     style::cascade::resolve_dirty_subtrees,
     text::{GlyphAtlas, RasterMode, TextEditor, TextShaper, TextStore, TextStyle},
@@ -42,6 +43,7 @@ pub struct Window {
     pub scroll: ScrollStore,
     pub texts: TextStore,
     pub charts: ChartStore,
+    pub images: ImageStore,
     pub editors: AHashMap<NodeId, TextEditor>,
     pub timeline: AnimationTimeline,
     pub motion: MotionTable,
@@ -79,6 +81,7 @@ impl Window {
             scroll: ScrollStore::new(),
             texts: TextStore::new(),
             charts: ChartStore::new(),
+            images: ImageStore::new(),
             editors: AHashMap::new(),
             timeline: AnimationTimeline::new(),
             motion: MotionTable::new(),
@@ -129,8 +132,10 @@ impl Window {
         if let Ok(removed) = self.tree.remove_subtree(node) {
             for n in removed.nodes {
                 self.timeline.cancel_node(n);
+                self.layout.remove_node(n);
                 self.texts.remove(n);
                 self.charts.remove(n);
+                self.images.remove(n);
                 self.editors.remove(&n);
                 self.scroll.remove_node(n);
             }
@@ -139,9 +144,79 @@ impl Window {
     }
 
     pub fn handle_input(&mut self, input: &InputKind) -> DispatchOutcome {
-        let outcome =
+        let mut editor_changed = false;
+        if let InputKind::Key {
+            code,
+            state: KeyState::Down,
+            modifiers,
+            text,
+            ..
+        } = input
+            && let Some(focused) = self.interaction.focus.focused()
+            && let Some(editor) = self.editors.get_mut(&focused)
+        {
+            let ts_ms = (self.timeline.now_s() * 1000.0) as u64;
+            let shift = modifiers.contains(Modifiers::SHIFT);
+            let word = modifiers.contains(Modifiers::CTRL);
+            let cmd = modifiers.primary_command();
+            let mutated = match code {
+                KeyCode::Backspace => editor.backspace(word, ts_ms),
+                KeyCode::Delete => editor.delete_forward(word, ts_ms),
+                KeyCode::ArrowLeft => {
+                    editor.move_left(word, shift);
+                    true
+                }
+                KeyCode::ArrowRight => {
+                    editor.move_right(word, shift);
+                    true
+                }
+                KeyCode::Home => {
+                    editor.move_home(shift);
+                    true
+                }
+                KeyCode::End => {
+                    editor.move_end(shift);
+                    true
+                }
+                KeyCode::KeyA if cmd => {
+                    editor.select_all();
+                    true
+                }
+                KeyCode::KeyZ if cmd && shift => editor.redo(),
+                KeyCode::KeyZ if cmd => editor.undo(),
+                KeyCode::KeyY if cmd => editor.redo(),
+                _ => {
+                    if !cmd
+                        && !modifiers.contains(Modifiers::ALT)
+                        && let Some(t) = text.as_ref()
+                        && !t.is_empty()
+                        && !t.chars().all(|c| c.is_control())
+                    {
+                        editor.insert_text(t.as_str(), ts_ms)
+                    } else {
+                        false
+                    }
+                }
+            };
+            if mutated {
+                let (display, spans) = editor.display_text_and_spans();
+                let mut content = self.texts.get(focused).cloned().unwrap_or_default();
+                content.text = display.into();
+                content.spans = spans;
+                content.version = content.version.wrapping_add(1);
+                self.texts.set(focused, content);
+                self.tree
+                    .mark_dirty(focused, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+                self.mark_scene_dirty();
+                editor_changed = true;
+            }
+        }
+        let mut outcome =
             self.interaction
                 .dispatch_input(&self.tree, &self.hitboxes, &mut self.scroll, input);
+        if editor_changed {
+            outcome.handled = true;
+        }
         if outcome.scroll_changed
             || outcome.focus_changed
             || outcome.hovered_changed
@@ -169,6 +244,30 @@ impl Window {
         outcome
     }
 
+    pub fn text_byte_index_at(
+        &self,
+        node: NodeId,
+        world_point: LogicalPoint,
+        shaper: &mut TextShaper,
+    ) -> Option<usize> {
+        let content = self.texts.get(node)?;
+        let geom = self.tree.geometry(node)?;
+        let style = content.style_override.clone().unwrap_or_else(|| {
+            self.tree
+                .inherited_style(node)
+                .map(|s| TextStyle::from_inherited(s.as_ref()))
+                .unwrap_or_default()
+        });
+        let max_w = (geom.world_rect.size.width.value() > 0.0)
+            .then_some(geom.world_rect.size.width.value());
+        let shaped = shaper.shape(&content.text, &content.spans, &style, max_w);
+        let local = LogicalPoint::new(
+            px(world_point.x.value() - geom.world_rect.origin.x.value()),
+            px(world_point.y.value() - geom.world_rect.origin.y.value()),
+        );
+        Some(shaped.hit_test(local).byte_index)
+    }
+
     pub fn needs_work(&self) -> bool {
         let tree_dirty = self.tree.dirty.paint_dirty
             || self.tree.dirty.layout_dirty
@@ -189,6 +288,7 @@ impl Window {
         atlas: &mut GlyphAtlas,
         renderer: &mut dyn RendererBackend,
     ) -> Result<FrameOutcome, crate::error::RenderError> {
+        self.interaction.set_clock(now_s);
         let anim_updated = self.timeline.advance(now_s);
         let inertia_moved = self.scroll.step_inertia(dt_s as f32);
         if !inertia_moved.is_empty() {
@@ -239,6 +339,7 @@ impl Window {
             let mut text_sizes = collect_text_measure_cache(&self.tree, &self.texts, shaper);
             let mut cached_measurer = CachedTextMeasurer {
                 sizes: &mut text_sizes,
+                images: &self.images,
             };
             self.layout.compute(
                 &mut self.tree,
@@ -261,6 +362,7 @@ impl Window {
                 scroll: &self.scroll,
                 texts: &self.texts,
                 charts: &self.charts,
+                images: &self.images,
                 shaper,
                 atlas,
                 timeline: &self.timeline,
@@ -398,6 +500,7 @@ fn collect_text_measure_cache<'a>(
 
 struct CachedTextMeasurer<'a> {
     sizes: &'a mut (AHashMap<NodeId, TextMeasureRecord>, &'a mut TextShaper),
+    images: &'a ImageStore,
 }
 
 impl LeafMeasurer for CachedTextMeasurer<'_> {
@@ -431,14 +534,35 @@ impl LeafMeasurer for CachedTextMeasurer<'_> {
 
     fn measure_image(
         &mut self,
-        _node: NodeId,
+        node: NodeId,
         _image_id: crate::tree::ImageNodeId,
         known: taffy::Size<Option<f32>>,
         _available: taffy::Size<AvailableSpace>,
     ) -> LogicalSize {
-        LogicalSize::new(
-            px(known.width.unwrap_or(0.0)),
-            px(known.height.unwrap_or(0.0)),
-        )
+        let intrinsic = self
+            .images
+            .get(node)
+            .map(|c| (c.image.width as f32, c.image.height as f32))
+            .unwrap_or((0.0, 0.0));
+        match (known.width, known.height) {
+            (Some(w), Some(h)) => LogicalSize::new(px(w), px(h)),
+            (Some(w), None) => {
+                let h = if intrinsic.0 > 0.0 {
+                    w * (intrinsic.1 / intrinsic.0)
+                } else {
+                    0.0
+                };
+                LogicalSize::new(px(w), px(h))
+            }
+            (None, Some(h)) => {
+                let w = if intrinsic.1 > 0.0 {
+                    h * (intrinsic.0 / intrinsic.1)
+                } else {
+                    0.0
+                };
+                LogicalSize::new(px(w), px(h))
+            }
+            (None, None) => LogicalSize::new(px(intrinsic.0), px(intrinsic.1)),
+        }
     }
 }

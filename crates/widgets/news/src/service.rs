@@ -1,856 +1,240 @@
-use std::{convert::Infallible, future::Future};
+use std::{sync::Arc, time::Duration};
 
-use i18n::{t_smol, translate::Translate};
-use kytrix_service_provider::service::{
-    connector::KytrixServiceConnector,
-    engine::{ErrorCode, KytrixServiceError, NewsEvent},
-};
-use network::transport::{
-    error::TransportError,
-    subscription::{Subscription, SubscriptionStatus},
-};
-use smol_str::SmolStr;
-use tokio::time::Instant;
-use widget::{
-    error::TranslatedError,
-    protocol::WidgetProtocol,
-    rpc::RpcRequestContext,
-    runtime::{ServiceContext, WidgetService},
-    stream::{StreamPublishError, StreamPublisher},
-};
+use kytrix_service_provider::service::connector::KytrixServiceConnector;
+use network::transport::{error::TransportError, subscription::SubscriptionStatus};
+use tokio::{runtime::Handle, time::Instant as TokioInstant};
+use tokio_util::sync::CancellationToken;
+use ui_core::platform::Dispatcher;
+use widget::prelude::{ChannelSender, StreamScope, WidgetChannel};
 
-use super::model::{MAX_NEWS_ITEMS, NewsSnapshot, NewsState};
+use crate::model::{MAX_NEWS_ITEMS, NewsError, NewsFeed, NewsItem, NewsSnapshot};
+
+const STREAM_EVENT_CAPACITY: usize = 32;
+const INITIAL_BURST_COALESCE: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum NewsRequest {
-    Load(NewsScope),
-    Retry(NewsScope),
-    Stop,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum NewsResponse {
-    StreamStarted,
-    Stopped,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) struct NewsScope {
-    account_id: SmolStr,
-}
-
-impl NewsScope {
-    pub(super) fn new(account_id: Option<&SmolStr>) -> Option<Self> {
-        let account_id = account_id.filter(|account_id| !account_id.is_empty())?;
-        Some(Self {
-            account_id: account_id.clone(),
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum NewsStatus {
+pub enum NewsStreamEvent {
     Connecting,
-    Ready,
-    Failed(NewsStreamError),
+    Active,
+    Failed(NewsError),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum NewsStreamError {
-    Service(KytrixServiceError),
-    EntitlementRequired,
-    Transport(TransportError),
+pub struct NewsStreamService {
+    connector: Arc<KytrixServiceConnector>,
+    scope: StreamScope<()>,
+    channel: WidgetChannel<NewsStreamEvent, (), NewsSnapshot>,
 }
 
-impl TranslatedError for NewsStreamError {
-    fn translated_message(&self, translate: &Translate) -> SmolStr {
-        match self {
-            Self::Service(error) => error.translated_message(translate),
-            Self::EntitlementRequired => t_smol!(translate, "error.news.entitlement_required"),
-            Self::Transport(error) => error.translated_message(translate),
+impl NewsStreamService {
+    pub fn new(
+        connector: Arc<KytrixServiceConnector>,
+        runtime: Handle,
+        dispatcher: Dispatcher,
+    ) -> Self {
+        Self {
+            connector,
+            scope: StreamScope::new(runtime),
+            channel: WidgetChannel::new(STREAM_EVENT_CAPACITY, dispatcher),
         }
     }
-}
 
-#[derive(Clone, Debug)]
-pub(super) enum NewsStreamMessage {
-    Status(NewsStatus),
-    Snapshot(NewsSnapshot),
-}
+    pub fn start(&mut self, seed_items: Vec<NewsItem>) {
+        self.stop();
+        let epoch = self.channel.advance_epoch();
+        let sender = self.channel.sender_for_epoch(epoch);
+        let connector = Arc::clone(&self.connector);
+        self.scope
+            .start_or_replace((), move |_epoch, token| async move {
+                run_stream(connector, seed_items, sender, token).await;
+            });
+    }
 
-pub(super) struct NewsProtocol;
+    pub fn stop(&mut self) {
+        self.scope.stop_all();
+        let _ = self.channel.advance_epoch();
+    }
 
-impl WidgetProtocol for NewsProtocol {
-    type Request = NewsRequest;
-    type Response = NewsResponse;
-    type StreamKey = NewsScope;
-    type StreamMessage = NewsStreamMessage;
-    type Error = Infallible;
-}
+    pub fn drain_events(&mut self) -> Vec<NewsStreamEvent> {
+        self.channel.drain_events()
+    }
 
-pub(super) trait NewsSource: Clone + Send + Sync + 'static {
-    type Subscription: NewsEventSubscription;
+    pub fn take_latest_snapshot(&self) -> Option<NewsSnapshot> {
+        self.channel
+            .take_latest()
+            .into_iter()
+            .map(|(_, snapshot)| snapshot)
+            .next_back()
+    }
 
-    fn subscribe_news(
-        &self,
-    ) -> impl Future<Output = Result<Self::Subscription, KytrixServiceError>> + Send;
-}
-
-pub(super) trait NewsEventSubscription: Send + 'static {
-    fn observe_status(&self) -> tokio::sync::watch::Receiver<SubscriptionStatus>;
-
-    fn recv(&mut self) -> impl Future<Output = Result<NewsEvent, TransportError>> + Send;
-}
-
-impl NewsSource for KytrixServiceConnector {
-    type Subscription = Subscription<NewsEvent>;
-
-    async fn subscribe_news(&self) -> Result<Self::Subscription, KytrixServiceError> {
-        KytrixServiceConnector::subscribe_news(self).await
+    pub fn shutdown(&mut self) {
+        self.stop();
     }
 }
 
-impl NewsEventSubscription for Subscription<NewsEvent> {
-    fn observe_status(&self) -> tokio::sync::watch::Receiver<SubscriptionStatus> {
-        Subscription::observe_status(self)
-    }
-
-    fn recv(&mut self) -> impl Future<Output = Result<NewsEvent, TransportError>> + Send {
-        Subscription::recv(self)
-    }
-}
-
-pub(super) struct NewsService<S = KytrixServiceConnector> {
-    source: S,
-}
-
-impl<S> NewsService<S> {
-    pub(super) const fn new(source: S) -> Self {
-        Self { source }
-    }
-}
-
-impl<S> WidgetService<NewsProtocol> for NewsService<S>
-where
-    S: NewsSource,
-{
-    async fn run(self, mut context: ServiceContext<NewsProtocol>) {
-        let mut active: Option<NewsScope> = None;
-
-        while let Some(request) = context.next_rpc().await {
-            let (reply, request) = request.into_parts();
-            match request {
-                NewsRequest::Stop => {
-                    if let Some(scope) = active.take() {
-                        context.cancel_stream(&scope);
-                    }
-                    let _ = reply.respond(Ok(NewsResponse::Stopped));
-                }
-                request @ (NewsRequest::Load(_) | NewsRequest::Retry(_)) => {
-                    let (scope, retry) = match request {
-                        NewsRequest::Load(scope) => (scope, false),
-                        NewsRequest::Retry(scope) => (scope, true),
-                        NewsRequest::Stop => continue,
-                    };
-                    if reply.deadline() <= Instant::now() || reply.is_cancelled() {
-                        continue;
-                    }
-
-                    if (retry || active.as_ref().is_some_and(|active| active != &scope))
-                        && let Some(active) = active.take()
-                    {
-                        context.cancel_stream(&active);
-                    }
-                    if context.stream_generation(&scope).is_some() {
-                        let _ = reply.respond(Ok(NewsResponse::StreamStarted));
-                        continue;
-                    }
-
-                    let source = self.source.clone();
-                    context.start_stream(scope.clone(), move |publisher| async move {
-                        run_stream(source, publisher, reply).await;
-                    });
-                    active = Some(scope);
-                }
-            }
-        }
-    }
-}
-
-async fn run_stream<S>(
-    source: S,
-    publisher: StreamPublisher<NewsProtocol>,
-    mut reply: RpcRequestContext<NewsProtocol>,
-) where
-    S: NewsSource,
-{
-    let mut published = NewsStatus::Connecting;
-    if publish_status(&publisher, NewsStatus::Connecting)
+async fn run_stream(
+    connector: Arc<KytrixServiceConnector>,
+    seed_items: Vec<NewsItem>,
+    sender: ChannelSender<NewsStreamEvent, (), NewsSnapshot>,
+    token: CancellationToken,
+) {
+    if sender
+        .send_event(NewsStreamEvent::Connecting)
         .await
         .is_err()
     {
         return;
     }
 
-    let deadline = reply.deadline();
     let setup = tokio::select! {
         biased;
-        () = publisher.cancelled() => return,
-        () = reply.cancelled() => return,
-        () = tokio::time::sleep_until(deadline) => return,
-        result = source.subscribe_news() => result,
+        () = token.cancelled() => return,
+        result = connector.subscribe_news() => result,
     };
+
     let mut subscription = match setup {
         Ok(subscription) => subscription,
         Err(error) => {
-            let _ = reply.respond(Ok(NewsResponse::StreamStarted));
-            publish_failure(&publisher, stream_error(&error)).await;
+            let _ = sender
+                .send_event(NewsStreamEvent::Failed(NewsError::from(error)))
+                .await;
             return;
         }
     };
-    if reply.respond(Ok(NewsResponse::StreamStarted)).is_err() {
-        return;
-    }
 
-    let mut status = subscription.observe_status();
-    let mut state = NewsState::new(MAX_NEWS_ITEMS);
-    let mut feed_published = false;
+    let mut status_rx = subscription.observe_status();
+    let mut feed = NewsFeed::from_items(seed_items);
+    let mut initial_batch_flushed = !feed.is_empty();
+    let mut burst_deadline: Option<TokioInstant> = None;
+    let mut published_active = false;
 
-    let current = status.borrow_and_update().clone();
-    if !apply_subscription_status(
-        &publisher,
-        current,
-        &state,
-        &mut feed_published,
-        &mut published,
-    )
-    .await
-    {
+    let initial_status = status_rx.borrow_and_update().clone();
+    if !handle_subscription_status(initial_status, &sender, &mut published_active).await {
         return;
     }
 
     loop {
-        tokio::select! {
-            biased;
-            () = publisher.cancelled() => return,
-            changed = status.changed() => {
-                let next = if changed.is_err() {
-                    SubscriptionStatus::Closed
-                } else {
-                    status.borrow_and_update().clone()
-                };
-                if !apply_subscription_status(
-                    &publisher,
-                    next,
-                    &state,
-                    &mut feed_published,
-                    &mut published,
-                )
-                .await
-                {
-                    return;
+        match burst_deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    () = token.cancelled() => return,
+                    changed = status_rx.changed() => {
+                        let next_status = if changed.is_err() {
+                            SubscriptionStatus::Closed
+                        } else {
+                            status_rx.borrow_and_update().clone()
+                        };
+                        if !handle_subscription_status(next_status, &sender, &mut published_active).await {
+                            return;
+                        }
+                    }
+                    received = subscription.recv() => {
+                        match received {
+                            Ok(event) => {
+                                if feed.push(event) {
+                                    if feed.len() >= MAX_NEWS_ITEMS {
+                                        sender.publish_latest((), feed.snapshot());
+                                        burst_deadline = None;
+                                        initial_batch_flushed = true;
+                                    } else {
+                                        burst_deadline = Some(TokioInstant::now() + INITIAL_BURST_COALESCE);
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                let _ = sender
+                                    .send_event(NewsStreamEvent::Failed(NewsError::from(error)))
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+                    () = tokio::time::sleep_until(deadline) => {
+                        sender.publish_latest((), feed.snapshot());
+                        burst_deadline = None;
+                        initial_batch_flushed = true;
+                    }
                 }
             }
-            event = subscription.recv() => {
-                let event = match event {
-                    Ok(event) => event,
-                    Err(error) => {
-                        publish_failure(&publisher, NewsStreamError::Transport(error)).await;
-                        return;
+            None => {
+                tokio::select! {
+                    biased;
+                    () = token.cancelled() => return,
+                    changed = status_rx.changed() => {
+                        let next_status = if changed.is_err() {
+                            SubscriptionStatus::Closed
+                        } else {
+                            status_rx.borrow_and_update().clone()
+                        };
+                        if !handle_subscription_status(next_status, &sender, &mut published_active).await {
+                            return;
+                        }
                     }
-                };
-                if !state.push(event) {
-                    continue;
+                    received = subscription.recv() => {
+                        match received {
+                            Ok(event) => {
+                                if !feed.push(event) {
+                                    continue;
+                                }
+                                if !initial_batch_flushed {
+                                    if feed.len() >= MAX_NEWS_ITEMS {
+                                        sender.publish_latest((), feed.snapshot());
+                                        initial_batch_flushed = true;
+                                    } else {
+                                        burst_deadline = Some(TokioInstant::now() + INITIAL_BURST_COALESCE);
+                                    }
+                                } else {
+                                    sender.publish_latest((), feed.snapshot());
+                                }
+                            }
+                            Err(error) => {
+                                let _ = sender
+                                    .send_event(NewsStreamEvent::Failed(NewsError::from(error)))
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
                 }
-                if publisher
-                    .publish_latest(NewsStreamMessage::Snapshot(state.snapshot()))
-                    .is_err()
-                {
-                    return;
-                }
-                feed_published = true;
             }
         }
     }
 }
 
-async fn apply_subscription_status(
-    publisher: &StreamPublisher<NewsProtocol>,
+async fn handle_subscription_status(
     status: SubscriptionStatus,
-    state: &NewsState,
-    feed_published: &mut bool,
-    published: &mut NewsStatus,
+    sender: &ChannelSender<NewsStreamEvent, (), NewsSnapshot>,
+    published_active: &mut bool,
 ) -> bool {
     match status {
         SubscriptionStatus::Connecting | SubscriptionStatus::Reconnecting => {
-            publish_change(publisher, NewsStatus::Connecting, published)
-                .await
-                .is_ok()
+            if *published_active {
+                *published_active = false;
+                return sender.send_event(NewsStreamEvent::Connecting).await.is_ok();
+            }
+            true
         }
         SubscriptionStatus::Active => {
-            if !*feed_published {
-                if publisher
-                    .publish_latest(NewsStreamMessage::Snapshot(state.snapshot()))
-                    .is_err()
-                {
-                    return false;
-                }
-                *feed_published = true;
+            if !*published_active {
+                *published_active = true;
+                return sender.send_event(NewsStreamEvent::Active).await.is_ok();
             }
-            publish_change(publisher, NewsStatus::Ready, published)
-                .await
-                .is_ok()
+            true
         }
         SubscriptionStatus::Closing => true,
         SubscriptionStatus::Closed => {
-            publish_failure(
-                publisher,
-                NewsStreamError::Transport(TransportError::Closed),
-            )
-            .await;
+            let _ = sender
+                .send_event(NewsStreamEvent::Failed(NewsError::Transport(
+                    TransportError::Closed,
+                )))
+                .await;
             false
         }
         SubscriptionStatus::Failed(error) => {
-            publish_failure(publisher, NewsStreamError::Transport(error)).await;
+            let _ = sender
+                .send_event(NewsStreamEvent::Failed(NewsError::Transport(error)))
+                .await;
             false
         }
-    }
-}
-
-fn stream_error(error: &KytrixServiceError) -> NewsStreamError {
-    match error {
-        KytrixServiceError::Server(ErrorCode::EntitlementRequired) => {
-            NewsStreamError::EntitlementRequired
-        }
-        _ => NewsStreamError::Service(error.clone()),
-    }
-}
-
-async fn publish_status(
-    publisher: &StreamPublisher<NewsProtocol>,
-    status: NewsStatus,
-) -> Result<(), StreamPublishError> {
-    publisher
-        .publish_reliable(NewsStreamMessage::Status(status))
-        .await
-}
-
-async fn publish_change(
-    publisher: &StreamPublisher<NewsProtocol>,
-    status: NewsStatus,
-    published: &mut NewsStatus,
-) -> Result<(), StreamPublishError> {
-    if *published == status {
-        return Ok(());
-    }
-    publish_status(publisher, status.clone()).await?;
-    *published = status;
-    Ok(())
-}
-
-async fn publish_failure(publisher: &StreamPublisher<NewsProtocol>, error: NewsStreamError) {
-    let _ = publish_status(publisher, NewsStatus::Failed(error)).await;
-    publisher.cancelled().await;
-}
-
-#[cfg(test)]
-mod tests {
-
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "a test drives its subject on its own runtime so the paused clock it advances is the one the subject reads"
-    )]
-    fn current_test_handle() -> &'static tokio::runtime::Handle {
-        Box::leak(Box::new(tokio::runtime::Handle::current()))
-    }
-    use std::{sync::atomic::Ordering, time::Duration};
-
-    use widget::{
-        runtime::WidgetRuntime,
-        stream::{LatestStream, ReliableStream},
-    };
-
-    use super::*;
-    use crate::test_support::{ACCOUNT, FakeSource, event};
-
-    fn account(name: &'static str) -> NewsScope {
-        NewsScope::new(Some(&SmolStr::new_static(name))).expect("an account should be a scope")
-    }
-
-    fn scope() -> NewsScope {
-        account(ACCOUNT)
-    }
-
-    fn runtime(source: &FakeSource) -> WidgetRuntime<NewsProtocol> {
-        WidgetRuntime::spawn(current_test_handle(), NewsService::new(source.clone()))
-    }
-
-    async fn load(runtime: &WidgetRuntime<NewsProtocol>, scope: NewsScope) {
-        let response = runtime
-            .client()
-            .call(NewsRequest::Load(scope))
-            .await
-            .expect("the stream should start")
-            .into_value();
-        assert_eq!(response, NewsResponse::StreamStarted);
-    }
-
-    async fn next_reliable(
-        reliable: &mut ReliableStream<NewsProtocol>,
-        predicate: impl Fn(&NewsStreamMessage) -> bool,
-    ) -> NewsStreamMessage {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let envelope = reliable
-                    .recv()
-                    .await
-                    .expect("the reliable stream should stay open");
-                if predicate(envelope.message().as_ref()) {
-                    return envelope.message().as_ref().clone();
-                }
-            }
-        })
-        .await
-        .expect("the expected reliable state should arrive")
-    }
-
-    async fn receive_status(reliable: &mut ReliableStream<NewsProtocol>, expected: NewsStatus) {
-        let status = next_reliable(
-            reliable,
-            |message| matches!(message, NewsStreamMessage::Status(status) if *status == expected),
-        )
-        .await;
-        assert!(matches!(status, NewsStreamMessage::Status(_)));
-    }
-
-    async fn receive_failure(reliable: &mut ReliableStream<NewsProtocol>) -> NewsStreamError {
-        let failure = next_reliable(reliable, |message| {
-            matches!(message, NewsStreamMessage::Status(NewsStatus::Failed(_)))
-        })
-        .await;
-        let NewsStreamMessage::Status(NewsStatus::Failed(error)) = failure else {
-            panic!("the stream should have reported a failure");
-        };
-        error
-    }
-
-    async fn next_feed(
-        latest: &mut LatestStream<NewsProtocol>,
-        predicate: impl Fn(&NewsSnapshot) -> bool,
-    ) -> NewsSnapshot {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                latest
-                    .changed()
-                    .await
-                    .expect("the latest stream should stay open");
-                while let Some(envelope) = latest.next_unseen() {
-                    if let NewsStreamMessage::Snapshot(snapshot) = envelope.message().as_ref()
-                        && predicate(snapshot)
-                    {
-                        return snapshot.clone();
-                    }
-                }
-            }
-        })
-        .await
-        .expect("the expected feed should arrive")
-    }
-
-    fn contents(snapshot: &NewsSnapshot) -> Vec<String> {
-        snapshot
-            .items()
-            .iter()
-            .map(|item| item.content().to_string())
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn the_stream_should_publish_the_feed_and_let_its_subscription_go_on_shutdown() {
-        let source = FakeSource::default();
-        let control = source.subscribe();
-        let mut runtime = runtime(&source);
-        let mut latest = runtime.latest_stream();
-        let mut reliable = runtime
-            .take_reliable_stream()
-            .expect("the reliable stream should be available");
-
-        load(&runtime, scope()).await;
-        receive_status(&mut reliable, NewsStatus::Ready).await;
-        let live = latest
-            .next_unseen()
-            .expect("a live feed is published with the readiness it comes with");
-        let NewsStreamMessage::Snapshot(live) = live.message().as_ref() else {
-            panic!("the latest stream should hold the feed");
-        };
-        assert!(
-            live.items().is_empty(),
-            "a live feed is published even before it holds anything"
-        );
-
-        control
-            .events
-            .send(Ok(event(1)))
-            .await
-            .expect("the live subscription should accept news");
-        let feed = next_feed(&mut latest, |snapshot| !snapshot.items().is_empty()).await;
-        assert_eq!(contents(&feed), ["News 1"]);
-
-        for timestamp in 2..=(MAX_NEWS_ITEMS as i64 + 2) {
-            control
-                .events
-                .send(Ok(event(timestamp)))
-                .await
-                .expect("newer news should be accepted");
-        }
-        let feed = next_feed(&mut latest, |snapshot| {
-            snapshot.items().len() == MAX_NEWS_ITEMS
-        })
-        .await;
-        assert_eq!(
-            contents(&feed)[0],
-            format!("News {}", MAX_NEWS_ITEMS + 2),
-            "the feed reads newest first and holds only what it may"
-        );
-
-        control
-            .events
-            .send(Ok(event(0)))
-            .await
-            .expect("older news should reach the service");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), latest.changed())
-                .await
-                .is_err(),
-            "news older than the whole feed is refused rather than published"
-        );
-
-        runtime.shutdown().await;
-        assert_eq!(
-            control.drops.load(Ordering::SeqCst),
-            1,
-            "shutdown should let the subscription go"
-        );
-    }
-
-    #[tokio::test]
-    async fn another_account_should_replace_the_stream_and_let_the_old_subscription_go() {
-        let source = FakeSource::default();
-        let first = source.subscribe();
-        let second = source.subscribe();
-        let mut runtime = runtime(&source);
-        let mut reliable = runtime
-            .take_reliable_stream()
-            .expect("the reliable stream should be available");
-
-        load(&runtime, account("first")).await;
-        receive_status(&mut reliable, NewsStatus::Ready).await;
-        load(&runtime, account("second")).await;
-        receive_status(&mut reliable, NewsStatus::Ready).await;
-
-        assert_eq!(source.subscriptions(), 2);
-        assert_eq!(
-            first.drops.load(Ordering::SeqCst),
-            1,
-            "the subscription of an account the pane left is not left running"
-        );
-        assert!(
-            first.events.send(Ok(event(i64::MAX))).await.is_err(),
-            "a retired subscription accepts nothing more"
-        );
-        assert_eq!(second.drops.load(Ordering::SeqCst), 0);
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_reconnect_should_return_to_live() {
-        let source = FakeSource::default();
-        let control = source.subscribe();
-        let mut runtime = runtime(&source);
-        let mut reliable = runtime
-            .take_reliable_stream()
-            .expect("the reliable stream should be available");
-        let mut latest = runtime.latest_stream();
-
-        load(&runtime, scope()).await;
-        receive_status(&mut reliable, NewsStatus::Ready).await;
-
-        control
-            .status
-            .send_replace(SubscriptionStatus::Reconnecting);
-        receive_status(&mut reliable, NewsStatus::Connecting).await;
-
-        control.status.send_replace(SubscriptionStatus::Active);
-        receive_status(&mut reliable, NewsStatus::Ready).await;
-
-        control
-            .events
-            .send(Ok(event(2)))
-            .await
-            .expect("the re-established subscription should accept news");
-        let feed = next_feed(&mut latest, |snapshot| !snapshot.items().is_empty()).await;
-        assert_eq!(
-            contents(&feed),
-            ["News 2"],
-            "the news a pane kept across a reconnect is not republished as new"
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_status_the_pane_already_has_should_not_be_published_twice() {
-        let source = FakeSource::default();
-        let control = source.subscribe();
-        control.status.send_replace(SubscriptionStatus::Connecting);
-        let mut runtime = runtime(&source);
-        let mut reliable = runtime
-            .take_reliable_stream()
-            .expect("the reliable stream should be available");
-
-        load(&runtime, scope()).await;
-        control.status.send_replace(SubscriptionStatus::Active);
-        for expected in [NewsStatus::Connecting, NewsStatus::Ready] {
-            receive_status(&mut reliable, expected).await;
-        }
-
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), reliable.recv())
-                .await
-                .is_err(),
-            "a status the pane already reads must not be repeated"
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_missing_entitlement_should_be_named_as_a_refusal() {
-        let source = FakeSource::default();
-        source.refuse_entitlement();
-        let mut runtime = runtime(&source);
-        let mut reliable = runtime
-            .take_reliable_stream()
-            .expect("the reliable stream should be available");
-        let mut latest = runtime.latest_stream();
-
-        load(&runtime, scope()).await;
-
-        assert_eq!(
-            receive_failure(&mut reliable).await,
-            NewsStreamError::EntitlementRequired
-        );
-        assert!(
-            latest.next_unseen().is_none(),
-            "a subscription that was refused publishes no feed"
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_failed_setup_should_report_the_service_error() {
-        let source = FakeSource::default();
-        source.refuse(KytrixServiceError::Closed);
-        let mut runtime = runtime(&source);
-        let mut reliable = runtime
-            .take_reliable_stream()
-            .expect("the reliable stream should be available");
-
-        load(&runtime, scope()).await;
-
-        assert_eq!(
-            receive_failure(&mut reliable).await,
-            NewsStreamError::Service(KytrixServiceError::Closed)
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn an_initial_closed_status_should_publish_a_failure_without_a_feed() {
-        let source = FakeSource::default();
-        let control = source.subscribe();
-        control.status.send_replace(SubscriptionStatus::Closed);
-        let mut runtime = runtime(&source);
-        let mut reliable = runtime
-            .take_reliable_stream()
-            .expect("the reliable stream should be available");
-        let mut latest = runtime.latest_stream();
-
-        load(&runtime, scope()).await;
-
-        assert_eq!(
-            receive_failure(&mut reliable).await,
-            NewsStreamError::Transport(TransportError::Closed)
-        );
-        assert!(
-            latest.next_unseen().is_none(),
-            "a subscription that never came up publishes no feed"
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn retry_should_replace_the_stream_of_a_failed_account() {
-        let source = FakeSource::default();
-        source.refuse(KytrixServiceError::Closed);
-        let recovered = source.subscribe();
-        let mut runtime = runtime(&source);
-        let mut reliable = runtime
-            .take_reliable_stream()
-            .expect("the reliable stream should be available");
-
-        load(&runtime, scope()).await;
-        assert_eq!(
-            receive_failure(&mut reliable).await,
-            NewsStreamError::Service(KytrixServiceError::Closed)
-        );
-
-        let response = runtime
-            .client()
-            .call(NewsRequest::Retry(scope()))
-            .await
-            .expect("the retry should open a new stream")
-            .into_value();
-        assert_eq!(response, NewsResponse::StreamStarted);
-        assert_eq!(source.subscriptions(), 2);
-        assert_eq!(recovered.drops.load(Ordering::SeqCst), 0);
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn loading_an_account_twice_should_keep_the_stream_it_already_has() {
-        let source = FakeSource::default();
-        let control = source.subscribe();
-        let runtime = runtime(&source);
-
-        load(&runtime, scope()).await;
-        load(&runtime, scope()).await;
-
-        assert_eq!(source.subscriptions(), 1);
-        assert_eq!(control.drops.load(Ordering::SeqCst), 0);
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn stop_should_release_the_subscription_and_be_idempotent() {
-        let source = FakeSource::default();
-        let control = source.subscribe();
-        let runtime = runtime(&source);
-
-        load(&runtime, scope()).await;
-        for _ in 0..2 {
-            let response = runtime
-                .client()
-                .call(NewsRequest::Stop)
-                .await
-                .expect("stopping should be answered")
-                .into_value();
-            assert_eq!(response, NewsResponse::Stopped);
-        }
-
-        assert_eq!(control.drops.load(Ordering::SeqCst), 1);
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_caller_that_went_away_should_not_leave_a_stream_behind() {
-        let source = FakeSource::default();
-        let block = source.block();
-        let replacement = source.subscribe();
-        let runtime = runtime(&source);
-        let mut latest = runtime.latest_stream();
-
-        let client = runtime.client();
-        let pending =
-            tokio::spawn(async move { client.call(NewsRequest::Load(account("first"))).await });
-        block.wait_started().await;
-        pending.abort();
-        let _ = pending.await;
-        block.wait_dropped().await;
-
-        assert!(
-            latest.next_unseen().is_none(),
-            "a setup nobody waited for publishes no feed"
-        );
-
-        let response = runtime
-            .client()
-            .call(NewsRequest::Retry(account("first")))
-            .await
-            .expect("a retry should open the stream the abandoned setup never did")
-            .into_value();
-        assert_eq!(response, NewsResponse::StreamStarted);
-        assert_eq!(
-            source.subscriptions(),
-            2,
-            "the retry asks for a subscription of its own"
-        );
-        assert_eq!(
-            replacement.drops.load(Ordering::SeqCst),
-            0,
-            "the stream the retry opened keeps its subscription"
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_expired_setup_should_not_reach_a_live_subscription() {
-        let source = FakeSource::default();
-        let block = source.block();
-        let control = source.subscribe();
-        let runtime = runtime(&source);
-        let mut latest = runtime.latest_stream();
-        let client = runtime.client();
-        let load = tokio::spawn(async move {
-            client
-                .call_with_timeout(NewsRequest::Load(account("first")), Duration::from_secs(1))
-                .await
-        });
-
-        block.wait_started().await;
-        tokio::time::advance(Duration::from_secs(1)).await;
-        let result = load.await.expect("the expired setup should finish");
-        assert!(matches!(
-            result,
-            Err(widget::rpc::RpcCallError::DeadlineExceeded { .. })
-        ));
-        block.wait_dropped().await;
-        assert!(latest.next_unseen().is_none());
-
-        let response = runtime
-            .client()
-            .call(NewsRequest::Retry(account("first")))
-            .await
-            .expect("a retry should open the stream the expired setup never did")
-            .into_value();
-        assert_eq!(response, NewsResponse::StreamStarted);
-        assert_eq!(source.subscriptions(), 2);
-        assert_eq!(control.drops.load(Ordering::SeqCst), 0);
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_coalesced_feed_should_still_hold_every_item() {
-        let source = FakeSource::default();
-        let control = source.subscribe();
-        let runtime = runtime(&source);
-        let mut latest = runtime.latest_stream();
-
-        load(&runtime, scope()).await;
-        let _ = next_feed(&mut latest, |snapshot| snapshot.items().is_empty()).await;
-
-        for timestamp in 1..=8 {
-            control
-                .events
-                .send(Ok(event(timestamp)))
-                .await
-                .expect("the subscription should accept news");
-        }
-
-        let feed = next_feed(&mut latest, |snapshot| snapshot.items().len() == 8).await;
-        assert_eq!(
-            contents(&feed).first().map(String::as_str),
-            Some("News 8"),
-            "the feed the pane is handed holds every item that arrived"
-        );
-        runtime.shutdown().await;
     }
 }

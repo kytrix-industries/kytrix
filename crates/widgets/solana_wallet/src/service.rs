@@ -1,378 +1,347 @@
-use std::future::Future;
+use std::sync::Arc;
 
 use kytrix_service_provider::service::{
     connector::KytrixServiceConnector,
-    engine::{KytrixAccountSession, KytrixServiceError, SolanaWalletTransfer},
-    solana_wallet::{
-        SolanaWalletApiError, SolanaWalletMutationOutcome, SolanaWalletSelection,
-        SolanaWalletSelectionsResponse,
-    },
+    engine::{KytrixAccountSession, KytrixServiceError, KytrixSessionState, SolanaWalletTransfer},
+    solana_wallet::{SolanaWalletApiError, SolanaWalletMutationOutcome, SolanaWalletSelection},
 };
-use network::transport::{
-    error::TransportError,
-    subscription::{Subscription, SubscriptionStatus},
-};
+use network::transport::{error::TransportError, subscription::SubscriptionStatus};
 use smol_str::SmolStr;
-use tokio::{sync::watch, time::Instant};
-use widget::{
-    error::TranslatedError,
-    protocol::WidgetProtocol,
-    runtime::{ServiceContext, WidgetService},
-    stream::{StreamPublishError, StreamPublisher},
-};
+use tokio::{runtime::Handle, sync::watch};
+use tokio_util::sync::CancellationToken;
+use ui_core::platform::Dispatcher;
+use widget::prelude::{ChannelSender, KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel};
 
-use super::model::{SelectionData, TransferSnapshot, TransferState};
+use crate::model::{SelectionData, SessionQuota, SolanaWalletError, extract_solana_wallet_limit};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum SolanaWalletRequest {
-    Load(SolanaWalletScope),
-    Retry(SolanaWalletScope),
-    Stop,
-    FetchSelections(SolanaWalletScope),
-    AddSelection {
-        scope: SolanaWalletScope,
-        address: SmolStr,
-    },
-    DeleteSelection {
-        scope: SolanaWalletScope,
-        address: SmolStr,
-    },
+const TRANSFER_EVENT_CAPACITY: usize = 256;
+const SESSION_EVENT_CAPACITY: usize = 16;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum StreamSlot {
+    Session,
+    Transfers,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum SolanaWalletResponse {
-    StreamStarted,
-    Stopped,
-    Selections(SelectionData),
-    Added(SolanaWalletMutationOutcome<SolanaWalletSelection>),
-    Deleted(SolanaWalletMutationOutcome<()>),
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) struct SolanaWalletScope {
-    account_id: SmolStr,
-}
-
-impl SolanaWalletScope {
-    pub(super) fn new(account_id: Option<&SmolStr>) -> Option<Self> {
-        let account_id = account_id.filter(|account_id| !account_id.is_empty())?;
-        Some(Self {
-            account_id: account_id.clone(),
-        })
-    }
-
-    pub(super) fn account_id(&self) -> &str {
-        &self.account_id
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum SolanaWalletStatus {
-    Connecting,
-    Ready,
-    Failed(SolanaWalletStreamError),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum SolanaWalletStreamError {
-    Service(KytrixServiceError),
-    Transport(TransportError),
-}
-
-impl TranslatedError for SolanaWalletStreamError {
-    fn translated_message(&self, translate: &i18n::translate::Translate) -> SmolStr {
-        match self {
-            Self::Service(error) => error.translated_message(translate),
-            Self::Transport(error) => error.translated_message(translate),
-        }
-    }
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum SelectionRpcSlot {
+    Fetch,
+    Mutate,
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum SolanaWalletStreamMessage {
-    Status(SolanaWalletStatus),
-    Snapshot(TransferSnapshot),
+pub enum SelectionRpcResult {
+    Fetched(Result<SelectionData, SolanaWalletError>),
+    Added {
+        requested: SmolStr,
+        outcome: SolanaWalletMutationOutcome<SolanaWalletSelection>,
+    },
+    Deleted {
+        requested: SmolStr,
+        outcome: SolanaWalletMutationOutcome<()>,
+    },
 }
 
-pub(super) struct SolanaWalletProtocol;
-
-impl WidgetProtocol for SolanaWalletProtocol {
-    type Request = SolanaWalletRequest;
-    type Response = SolanaWalletResponse;
-    type StreamKey = SolanaWalletScope;
-    type StreamMessage = SolanaWalletStreamMessage;
-    type Error = SolanaWalletApiError;
+pub enum TransferStreamEvent {
+    Connecting,
+    SessionReady(KytrixAccountSession),
+    Active,
+    Transfer(SolanaWalletTransfer),
+    Failed(SolanaWalletError),
 }
 
-pub(super) trait SolanaWalletSource: Clone + Send + Sync + 'static {
-    type Session: SolanaWalletSession;
-
-    fn acquire_session(
-        &self,
-        account_id: &str,
-    ) -> impl Future<Output = Result<Self::Session, KytrixServiceError>> + Send;
+pub struct SolanaWalletService {
+    connector: Arc<KytrixServiceConnector>,
+    rpc: KeyedRpcRunner<SelectionRpcSlot, SelectionRpcResult>,
+    streams: StreamScope<StreamSlot>,
+    transfer_channel: WidgetChannel<TransferStreamEvent, (), ()>,
+    session_channel: WidgetChannel<Option<SessionQuota>, (), ()>,
 }
 
-pub(super) trait SolanaWalletSession: Clone + Send + Sync + 'static {
-    type Subscription: SolanaWalletEventSubscription;
-
-    fn account_id(&self) -> &str;
-
-    fn subscribe_solana_wallet(
-        &self,
-    ) -> impl Future<Output = Result<Self::Subscription, KytrixServiceError>> + Send;
-
-    fn fetch_selections(
-        &self,
-    ) -> impl Future<Output = Result<SolanaWalletSelectionsResponse, SolanaWalletApiError>> + Send;
-
-    fn add_selection(
-        &self,
-        address: &str,
-    ) -> impl Future<Output = SolanaWalletMutationOutcome<SolanaWalletSelection>> + Send;
-
-    fn delete_selection(
-        &self,
-        address: &str,
-    ) -> impl Future<Output = SolanaWalletMutationOutcome<()>> + Send;
-}
-
-pub(super) trait SolanaWalletEventSubscription: Send + 'static {
-    fn observe_status(&self) -> watch::Receiver<SubscriptionStatus>;
-
-    fn recv(&mut self)
-    -> impl Future<Output = Result<SolanaWalletTransfer, TransportError>> + Send;
-}
-
-impl SolanaWalletSource for KytrixServiceConnector {
-    type Session = KytrixAccountSession;
-
-    async fn acquire_session(&self, account_id: &str) -> Result<Self::Session, KytrixServiceError> {
-        self.acquire_account_session(account_id).await
-    }
-}
-
-impl SolanaWalletSession for KytrixAccountSession {
-    type Subscription = Subscription<SolanaWalletTransfer>;
-
-    fn account_id(&self) -> &str {
-        self.profile().account_id()
+impl SolanaWalletService {
+    pub fn new(
+        connector: Arc<KytrixServiceConnector>,
+        runtime: Handle,
+        dispatcher: Dispatcher,
+    ) -> Self {
+        Self {
+            connector,
+            rpc: KeyedRpcRunner::new(runtime.clone(), dispatcher.clone()),
+            streams: StreamScope::new(runtime),
+            transfer_channel: WidgetChannel::new(TRANSFER_EVENT_CAPACITY, dispatcher.clone()),
+            session_channel: WidgetChannel::new(SESSION_EVENT_CAPACITY, dispatcher),
+        }
     }
 
-    async fn subscribe_solana_wallet(&self) -> Result<Self::Subscription, KytrixServiceError> {
-        KytrixAccountSession::subscribe_solana_wallet(self).await
+    pub fn current_session_quota(&self) -> Option<SessionQuota> {
+        let rx = self.connector.subscribe_session_state();
+        read_session_quota(&rx)
     }
 
-    async fn fetch_selections(
-        &self,
-    ) -> Result<SolanaWalletSelectionsResponse, SolanaWalletApiError> {
-        KytrixAccountSession::fetch_solana_wallet_selections(self).await
+    pub fn start_session_watch(&mut self) {
+        if self.streams.is_active(&StreamSlot::Session) {
+            return;
+        }
+        let epoch = self.session_channel.advance_epoch();
+        let sender = self.session_channel.sender_for_epoch(epoch);
+        let connector = Arc::clone(&self.connector);
+        self.streams
+            .start_or_replace(StreamSlot::Session, move |_epoch, token| async move {
+                run_session_watch(connector, sender, token).await;
+            });
     }
 
-    async fn add_selection(
-        &self,
-        address: &str,
-    ) -> SolanaWalletMutationOutcome<SolanaWalletSelection> {
-        KytrixAccountSession::add_solana_wallet_selection(self, address).await
+    pub fn start_transfers(&mut self, account_id: SmolStr) {
+        self.stop_transfers();
+        let epoch = self.transfer_channel.advance_epoch();
+        let sender = self.transfer_channel.sender_for_epoch(epoch);
+        let connector = Arc::clone(&self.connector);
+        self.streams
+            .start_or_replace(StreamSlot::Transfers, move |_epoch, token| async move {
+                run_transfer_stream(connector, account_id, sender, token).await;
+            });
     }
 
-    async fn delete_selection(&self, address: &str) -> SolanaWalletMutationOutcome<()> {
-        KytrixAccountSession::delete_solana_wallet_selection(self, address).await
-    }
-}
-
-impl SolanaWalletEventSubscription for Subscription<SolanaWalletTransfer> {
-    fn observe_status(&self) -> watch::Receiver<SubscriptionStatus> {
-        Subscription::observe_status(self)
+    pub fn stop_transfers(&mut self) {
+        self.streams.stop(&StreamSlot::Transfers);
+        let _ = self.transfer_channel.advance_epoch();
     }
 
-    async fn recv(&mut self) -> Result<SolanaWalletTransfer, TransportError> {
-        Subscription::recv(self).await
+    pub fn fetch_selections(
+        &mut self,
+        account_id: SmolStr,
+        cached_session: Option<KytrixAccountSession>,
+    ) {
+        let connector = Arc::clone(&self.connector);
+        self.rpc.call(SelectionRpcSlot::Fetch, move |token| async move {
+            let session = match resolve_session(&connector, &account_id, cached_session, &token).await
+            {
+                Ok(session) => session,
+                Err(error) => return SelectionRpcResult::Fetched(Err(error)),
+            };
+            let result = tokio::select! {
+                biased;
+                () = token.cancelled() => return SelectionRpcResult::Fetched(Err(SolanaWalletError::Unavailable)),
+                result = session.fetch_solana_wallet_selections() => result,
+            };
+            let mapped = result
+                .map(SelectionData::from_response)
+                .map_err(SolanaWalletError::from_api);
+            SelectionRpcResult::Fetched(mapped)
+        });
     }
-}
 
-pub(super) struct SolanaWalletService<S = KytrixServiceConnector> {
-    source: S,
-}
-
-impl<S> SolanaWalletService<S> {
-    pub(super) const fn new(source: S) -> Self {
-        Self { source }
-    }
-}
-
-struct ActiveSession<S> {
-    scope: SolanaWalletScope,
-    session: S,
-}
-
-impl<S> WidgetService<SolanaWalletProtocol> for SolanaWalletService<S>
-where
-    S: SolanaWalletSource,
-{
-    async fn run(self, mut context: ServiceContext<SolanaWalletProtocol>) {
-        let mut active: Option<ActiveSession<S::Session>> = None;
-
-        while let Some(request) = context.next_rpc().await {
-            let (mut reply, request) = request.into_parts();
-            match request {
-                SolanaWalletRequest::Stop => {
-                    if let Some(active) = active.take() {
-                        context.cancel_stream(&active.scope);
-                    }
-                    let _ = reply.respond(Ok(SolanaWalletResponse::Stopped));
+    pub fn add_selection(
+        &mut self,
+        account_id: SmolStr,
+        cached_session: Option<KytrixAccountSession>,
+        address: SmolStr,
+    ) {
+        let connector = Arc::clone(&self.connector);
+        self.rpc.call(SelectionRpcSlot::Mutate, move |token| async move {
+            let session = match resolve_session(&connector, &account_id, cached_session, &token).await
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    return SelectionRpcResult::Added {
+                        requested: address,
+                        outcome: SolanaWalletMutationOutcome::Rejected(map_session_error(error)),
+                    };
                 }
-                request @ (SolanaWalletRequest::Load(_) | SolanaWalletRequest::Retry(_)) => {
-                    let (scope, retry) = match request {
-                        SolanaWalletRequest::Load(scope) => (scope, false),
-                        SolanaWalletRequest::Retry(scope) => (scope, true),
-                        SolanaWalletRequest::Stop
-                        | SolanaWalletRequest::FetchSelections(_)
-                        | SolanaWalletRequest::AddSelection { .. }
-                        | SolanaWalletRequest::DeleteSelection { .. } => continue,
-                    };
-                    if reply.deadline() <= Instant::now() || reply.is_cancelled() {
-                        continue;
-                    }
+            };
+            let outcome = tokio::select! {
+                biased;
+                () = token.cancelled() => SolanaWalletMutationOutcome::Rejected(SolanaWalletApiError::Closed),
+                outcome = session.add_solana_wallet_selection(address.as_str()) => outcome,
+            };
+            SelectionRpcResult::Added {
+                requested: address,
+                outcome,
+            }
+        });
+    }
 
-                    if !retry
-                        && active.as_ref().is_some_and(|active| active.scope == scope)
-                        && context.stream_generation(&scope).is_some()
-                    {
-                        let _ = reply.respond(Ok(SolanaWalletResponse::StreamStarted));
-                        continue;
-                    }
+    pub fn delete_selection(
+        &mut self,
+        account_id: SmolStr,
+        cached_session: Option<KytrixAccountSession>,
+        address: SmolStr,
+    ) {
+        let connector = Arc::clone(&self.connector);
+        self.rpc.call(SelectionRpcSlot::Mutate, move |token| async move {
+            let session = match resolve_session(&connector, &account_id, cached_session, &token).await
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    return SelectionRpcResult::Deleted {
+                        requested: address,
+                        outcome: SolanaWalletMutationOutcome::Rejected(map_session_error(error)),
+                    };
+                }
+            };
+            let outcome = tokio::select! {
+                biased;
+                () = token.cancelled() => SolanaWalletMutationOutcome::Rejected(SolanaWalletApiError::Closed),
+                outcome = session.delete_solana_wallet_selection(address.as_str()) => outcome,
+            };
+            SelectionRpcResult::Deleted {
+                requested: address,
+                outcome,
+            }
+        });
+    }
 
-                    let acquire = self.source.acquire_session(scope.account_id());
-                    tokio::pin!(acquire);
-                    let session = tokio::select! {
-                        biased;
-                        () = reply.cancelled() => continue,
-                        result = &mut acquire => match result {
-                            Ok(session) => session,
-                            Err(error) => {
-                                let _ = reply.respond(Err(session_failure(error)));
-                                continue;
-                            }
-                        },
-                    };
-                    if session.account_id() != scope.account_id() {
-                        let _ = reply.respond(Err(SolanaWalletApiError::AccountChanged));
-                        continue;
-                    }
+    pub fn stop_all(&mut self) {
+        self.rpc.cancel_all();
+        self.streams.stop_all();
+        let _ = self.transfer_channel.advance_epoch();
+        let _ = self.session_channel.advance_epoch();
+    }
 
-                    if let Some(previous) = active.take() {
-                        context.cancel_stream(&previous.scope);
+    pub fn drain_rpc_results(
+        &mut self,
+    ) -> Vec<RpcCompletion<SelectionRpcSlot, SelectionRpcResult>> {
+        self.rpc.drain()
+    }
+
+    pub fn drain_transfer_events(&mut self) -> Vec<TransferStreamEvent> {
+        self.transfer_channel.drain_events()
+    }
+
+    pub fn drain_session_quotas(&mut self) -> Vec<Option<SessionQuota>> {
+        self.session_channel.drain_events()
+    }
+
+    pub fn shutdown(&mut self) {
+        self.stop_all();
+    }
+}
+
+fn read_session_quota(rx: &watch::Receiver<Option<KytrixSessionState>>) -> Option<SessionQuota> {
+    rx.borrow().as_ref().map(|state| SessionQuota {
+        revision: state.entitlement_revision,
+        limit: extract_solana_wallet_limit(state),
+    })
+}
+
+async fn resolve_session(
+    connector: &KytrixServiceConnector,
+    account_id: &str,
+    cached: Option<KytrixAccountSession>,
+    token: &CancellationToken,
+) -> Result<KytrixAccountSession, SolanaWalletError> {
+    if let Some(session) = cached
+        && session.profile().account_id() == account_id
+    {
+        return Ok(session);
+    }
+    let session = tokio::select! {
+        biased;
+        () = token.cancelled() => return Err(SolanaWalletError::Unavailable),
+        result = connector.acquire_account_session(account_id) => result,
+    }
+    .map_err(SolanaWalletError::from_service)?;
+    if session.profile().account_id() != account_id {
+        return Err(SolanaWalletError::Service(
+            KytrixServiceError::AccountChanged,
+        ));
+    }
+    Ok(session)
+}
+
+fn map_session_error(error: SolanaWalletError) -> SolanaWalletApiError {
+    match error {
+        SolanaWalletError::Api(api) => api,
+        SolanaWalletError::Unavailable => SolanaWalletApiError::Closed,
+        SolanaWalletError::EntitlementRequired => SolanaWalletApiError::Unavailable,
+        SolanaWalletError::Transport(transport) => SolanaWalletApiError::Transport(transport),
+        SolanaWalletError::Service(service) => match service {
+            KytrixServiceError::Authentication(_) => SolanaWalletApiError::Authentication,
+            KytrixServiceError::AccountChanged => SolanaWalletApiError::AccountChanged,
+            KytrixServiceError::Timeout => SolanaWalletApiError::Timeout,
+            KytrixServiceError::Closed => SolanaWalletApiError::Closed,
+            other => SolanaWalletApiError::Service(other),
+        },
+    }
+}
+
+async fn run_session_watch(
+    connector: Arc<KytrixServiceConnector>,
+    sender: ChannelSender<Option<SessionQuota>, (), ()>,
+    token: CancellationToken,
+) {
+    let mut rx = connector.subscribe_session_state();
+    let mut last = rx.borrow_and_update().as_ref().map(|state| SessionQuota {
+        revision: state.entitlement_revision,
+        limit: extract_solana_wallet_limit(state),
+    });
+    if last.is_some() && sender.send_event(last).await.is_err() {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => return,
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let next = rx.borrow_and_update().as_ref().map(|state| SessionQuota {
+                    revision: state.entitlement_revision,
+                    limit: extract_solana_wallet_limit(state),
+                });
+                if next != last {
+                    last = next;
+                    if sender.send_event(next).await.is_err() {
+                        return;
                     }
-                    let streaming = session.clone();
-                    context.start_stream(scope.clone(), move |publisher| async move {
-                        run_stream(streaming, publisher).await;
-                    });
-                    active = Some(ActiveSession {
-                        scope: scope.clone(),
-                        session,
-                    });
-                    if reply
-                        .respond(Ok(SolanaWalletResponse::StreamStarted))
-                        .is_err()
-                    {
-                        context.cancel_stream(&scope);
-                        active = None;
-                    }
-                }
-                SolanaWalletRequest::FetchSelections(scope) => {
-                    let session = match matching_session(&active, &scope) {
-                        Ok(session) => session,
-                        Err(error) => {
-                            let _ = reply.respond(Err(error));
-                            continue;
-                        }
-                    };
-                    let fetch = session.fetch_selections();
-                    tokio::pin!(fetch);
-                    let response = tokio::select! {
-                        biased;
-                        () = reply.cancelled() => continue,
-                        response = &mut fetch => match response {
-                            Ok(response) => response,
-                            Err(error) => {
-                                let _ = reply.respond(Err(error));
-                                continue;
-                            }
-                        },
-                    };
-                    let _ = reply.respond(Ok(SolanaWalletResponse::Selections(
-                        SelectionData::new(response),
-                    )));
-                }
-                SolanaWalletRequest::AddSelection { scope, address } => {
-                    let session = match matching_session(&active, &scope) {
-                        Ok(session) => session,
-                        Err(error) => {
-                            let _ = reply.respond(Err(error));
-                            continue;
-                        }
-                    };
-                    let add = session.add_selection(&address);
-                    tokio::pin!(add);
-                    let outcome = tokio::select! {
-                        biased;
-                        () = reply.cancelled() => continue,
-                        outcome = &mut add => outcome,
-                    };
-                    let _ = reply.respond(Ok(SolanaWalletResponse::Added(outcome)));
-                }
-                SolanaWalletRequest::DeleteSelection { scope, address } => {
-                    let session = match matching_session(&active, &scope) {
-                        Ok(session) => session,
-                        Err(error) => {
-                            let _ = reply.respond(Err(error));
-                            continue;
-                        }
-                    };
-                    let delete = session.delete_selection(&address);
-                    tokio::pin!(delete);
-                    let outcome = tokio::select! {
-                        biased;
-                        () = reply.cancelled() => continue,
-                        outcome = &mut delete => outcome,
-                    };
-                    let _ = reply.respond(Ok(SolanaWalletResponse::Deleted(outcome)));
                 }
             }
         }
     }
 }
 
-fn matching_session<'a, S>(
-    active: &'a Option<ActiveSession<S>>,
-    scope: &SolanaWalletScope,
-) -> Result<&'a S, SolanaWalletApiError> {
-    let Some(active) = active.as_ref() else {
-        return Err(SolanaWalletApiError::NotReady);
+async fn run_transfer_stream(
+    connector: Arc<KytrixServiceConnector>,
+    account_id: SmolStr,
+    sender: ChannelSender<TransferStreamEvent, (), ()>,
+    token: CancellationToken,
+) {
+    if sender
+        .send_event(TransferStreamEvent::Connecting)
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let session = tokio::select! {
+        biased;
+        () = token.cancelled() => return,
+        result = connector.acquire_account_session(account_id.as_str()) => result,
     };
-    if &active.scope != scope {
-        return Err(SolanaWalletApiError::AccountChanged);
+    let session = match session {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = sender
+                .send_event(TransferStreamEvent::Failed(
+                    SolanaWalletError::from_service(error),
+                ))
+                .await;
+            return;
+        }
+    };
+    if session.profile().account_id() != account_id.as_str() {
+        let _ = sender
+            .send_event(TransferStreamEvent::Failed(SolanaWalletError::Service(
+                KytrixServiceError::AccountChanged,
+            )))
+            .await;
+        return;
     }
-    Ok(&active.session)
-}
-
-fn session_failure(error: KytrixServiceError) -> SolanaWalletApiError {
-    match error {
-        KytrixServiceError::Authentication(_) => SolanaWalletApiError::Authentication,
-        KytrixServiceError::AccountChanged => SolanaWalletApiError::AccountChanged,
-        KytrixServiceError::Timeout => SolanaWalletApiError::Timeout,
-        KytrixServiceError::Closed => SolanaWalletApiError::Closed,
-        error => SolanaWalletApiError::Service(error),
-    }
-}
-
-async fn run_stream<S>(session: S, publisher: StreamPublisher<SolanaWalletProtocol>)
-where
-    S: SolanaWalletSession,
-{
-    let mut published = SolanaWalletStatus::Connecting;
-    if publish_status(&publisher, SolanaWalletStatus::Connecting)
+    if sender
+        .send_event(TransferStreamEvent::SessionReady(session.clone()))
         .await
         .is_err()
     {
@@ -381,930 +350,107 @@ where
 
     let subscription = tokio::select! {
         biased;
-        () = publisher.cancelled() => return,
+        () = token.cancelled() => return,
         result = session.subscribe_solana_wallet() => result,
     };
     let mut subscription = match subscription {
         Ok(subscription) => subscription,
         Err(error) => {
-            publish_failure(&publisher, SolanaWalletStreamError::Service(error)).await;
+            let _ = sender
+                .send_event(TransferStreamEvent::Failed(
+                    SolanaWalletError::from_service(error),
+                ))
+                .await;
             return;
         }
     };
 
-    let mut status = subscription.observe_status();
-    let mut state = TransferState::new();
-    let mut feed_published = false;
+    let mut status_rx = subscription.observe_status();
+    let mut published_active = false;
 
-    let current = status.borrow_and_update().clone();
-    if !apply_subscription_status(
-        &publisher,
-        &current,
-        &state,
-        &mut feed_published,
-        &mut published,
-    )
-    .await
-    {
+    let initial_status = status_rx.borrow_and_update().clone();
+    if !handle_subscription_status(initial_status, &sender, &mut published_active).await {
         return;
     }
 
     loop {
         tokio::select! {
             biased;
-            () = publisher.cancelled() => return,
-            changed = status.changed() => {
-                let next = if changed.is_err() {
+            () = token.cancelled() => return,
+            changed = status_rx.changed() => {
+                let next_status = if changed.is_err() {
                     SubscriptionStatus::Closed
                 } else {
-                    status.borrow_and_update().clone()
+                    status_rx.borrow_and_update().clone()
                 };
-                if !apply_subscription_status(
-                    &publisher,
-                    &next,
-                    &state,
-                    &mut feed_published,
-                    &mut published,
-                )
-                .await
-                {
+                if !handle_subscription_status(next_status, &sender, &mut published_active).await {
                     return;
                 }
             }
             event = subscription.recv() => {
-                if publisher.is_cancelled() {
-                    return;
-                }
-                let current = status.borrow_and_update().clone();
-                if let Some(error) = ended_subscription(&current) {
-                    publish_failure(&publisher, error).await;
-                    return;
-                }
-                let transfer = match event {
-                    Ok(transfer) => transfer,
+                match event {
+                    Ok(transfer) => {
+                        if sender
+                            .send_event(TransferStreamEvent::Transfer(transfer))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     Err(error) => {
-                        publish_failure(&publisher, SolanaWalletStreamError::Transport(error)).await;
+                        let _ = sender
+                            .send_event(TransferStreamEvent::Failed(
+                                SolanaWalletError::Transport(error),
+                            ))
+                            .await;
                         return;
                     }
-                };
-                if !state.push(transfer) {
-                    continue;
                 }
-                if publisher
-                    .publish_latest(SolanaWalletStreamMessage::Snapshot(state.snapshot()))
-                    .is_err()
-                {
-                    return;
-                }
-                feed_published = true;
             }
         }
     }
 }
 
-async fn apply_subscription_status(
-    publisher: &StreamPublisher<SolanaWalletProtocol>,
-    status: &SubscriptionStatus,
-    state: &TransferState,
-    feed_published: &mut bool,
-    published: &mut SolanaWalletStatus,
+async fn handle_subscription_status(
+    status: SubscriptionStatus,
+    sender: &ChannelSender<TransferStreamEvent, (), ()>,
+    published_active: &mut bool,
 ) -> bool {
-    if let Some(error) = ended_subscription(status) {
-        publish_failure(publisher, error).await;
-        return false;
-    }
-
     match status {
-        SubscriptionStatus::Closing => true,
         SubscriptionStatus::Connecting | SubscriptionStatus::Reconnecting => {
-            publish_change(publisher, SolanaWalletStatus::Connecting, published)
-                .await
-                .is_ok()
+            if *published_active {
+                *published_active = false;
+                return sender
+                    .send_event(TransferStreamEvent::Connecting)
+                    .await
+                    .is_ok();
+            }
+            true
         }
         SubscriptionStatus::Active => {
-            if !*feed_published {
-                if publisher
-                    .publish_latest(SolanaWalletStreamMessage::Snapshot(state.snapshot()))
-                    .is_err()
-                {
-                    return false;
-                }
-                *feed_published = true;
+            if !*published_active {
+                *published_active = true;
+                return sender.send_event(TransferStreamEvent::Active).await.is_ok();
             }
-            publish_change(publisher, SolanaWalletStatus::Ready, published)
-                .await
-                .is_ok()
+            true
         }
-        SubscriptionStatus::Closed | SubscriptionStatus::Failed(_) => false,
-    }
-}
-
-fn ended_subscription(status: &SubscriptionStatus) -> Option<SolanaWalletStreamError> {
-    match status {
+        SubscriptionStatus::Closing => true,
         SubscriptionStatus::Closed => {
-            Some(SolanaWalletStreamError::Transport(TransportError::Closed))
+            let _ = sender
+                .send_event(TransferStreamEvent::Failed(SolanaWalletError::Transport(
+                    TransportError::Closed,
+                )))
+                .await;
+            false
         }
         SubscriptionStatus::Failed(error) => {
-            Some(SolanaWalletStreamError::Transport(error.clone()))
+            let _ = sender
+                .send_event(TransferStreamEvent::Failed(SolanaWalletError::Transport(
+                    error,
+                )))
+                .await;
+            false
         }
-        SubscriptionStatus::Connecting
-        | SubscriptionStatus::Active
-        | SubscriptionStatus::Reconnecting
-        | SubscriptionStatus::Closing => None,
-    }
-}
-
-async fn publish_status(
-    publisher: &StreamPublisher<SolanaWalletProtocol>,
-    status: SolanaWalletStatus,
-) -> Result<(), StreamPublishError> {
-    publisher
-        .publish_reliable(SolanaWalletStreamMessage::Status(status))
-        .await
-}
-
-async fn publish_change(
-    publisher: &StreamPublisher<SolanaWalletProtocol>,
-    status: SolanaWalletStatus,
-    published: &mut SolanaWalletStatus,
-) -> Result<(), StreamPublishError> {
-    if *published == status {
-        return Ok(());
-    }
-    publish_status(publisher, status.clone()).await?;
-    *published = status;
-    Ok(())
-}
-
-async fn publish_failure(
-    publisher: &StreamPublisher<SolanaWalletProtocol>,
-    error: SolanaWalletStreamError,
-) {
-    let _ = publish_status(publisher, SolanaWalletStatus::Failed(error)).await;
-    publisher.cancelled().await;
-}
-
-#[cfg(test)]
-mod tests {
-
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "a test drives its subject on its own runtime so the paused clock it advances is the one the subject reads"
-    )]
-    fn current_test_handle() -> &'static tokio::runtime::Handle {
-        Box::leak(Box::new(tokio::runtime::Handle::current()))
-    }
-    use std::{sync::atomic::Ordering, time::Duration};
-
-    use kytrix_service_provider::service::solana_wallet::SolanaWalletMutationUnknown;
-    use widget::{
-        rpc::RpcCallError,
-        runtime::WidgetRuntime,
-        stream::{LatestStream, ReliableStream},
-    };
-
-    use super::*;
-    use crate::test_support::{ACCOUNT, FakeSource, selection, selections, transfer};
-
-    fn account(name: &'static str) -> SolanaWalletScope {
-        SolanaWalletScope::new(Some(&SmolStr::new_static(name)))
-            .expect("an account should be a scope")
-    }
-
-    fn scope() -> SolanaWalletScope {
-        account(ACCOUNT)
-    }
-
-    fn runtime(source: &FakeSource) -> WidgetRuntime<SolanaWalletProtocol> {
-        WidgetRuntime::spawn(
-            current_test_handle(),
-            SolanaWalletService::new(source.clone()),
-        )
-    }
-
-    async fn load(runtime: &WidgetRuntime<SolanaWalletProtocol>, scope: SolanaWalletScope) {
-        let response = runtime
-            .client()
-            .call(SolanaWalletRequest::Load(scope))
-            .await
-            .expect("the stream should start")
-            .into_value();
-        assert_eq!(response, SolanaWalletResponse::StreamStarted);
-    }
-
-    async fn retry(runtime: &WidgetRuntime<SolanaWalletProtocol>, scope: SolanaWalletScope) {
-        let response = runtime
-            .client()
-            .call(SolanaWalletRequest::Retry(scope))
-            .await
-            .expect("the stream should start again")
-            .into_value();
-        assert_eq!(response, SolanaWalletResponse::StreamStarted);
-    }
-
-    async fn fetch(
-        runtime: &WidgetRuntime<SolanaWalletProtocol>,
-        scope: SolanaWalletScope,
-    ) -> Result<SolanaWalletResponse, RpcCallError<SolanaWalletApiError>> {
-        runtime
-            .client()
-            .call(SolanaWalletRequest::FetchSelections(scope))
-            .await
-            .map(widget::rpc::RpcResponse::into_value)
-    }
-
-    fn addresses(response: &SolanaWalletResponse) -> Vec<&str> {
-        let SolanaWalletResponse::Selections(data) = response else {
-            panic!("the answer should be the addresses");
-        };
-        data.selections()
-            .iter()
-            .map(|selection| selection.address.as_str())
-            .collect()
-    }
-
-    async fn next_reliable(
-        reliable: &mut ReliableStream<SolanaWalletProtocol>,
-        predicate: impl Fn(&SolanaWalletStreamMessage) -> bool,
-    ) -> SolanaWalletStreamMessage {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let envelope = reliable
-                    .recv()
-                    .await
-                    .expect("the reliable stream should stay open");
-                if predicate(envelope.message().as_ref()) {
-                    return envelope.message().as_ref().clone();
-                }
-            }
-        })
-        .await
-        .expect("the expected reliable state should arrive")
-    }
-
-    async fn receive_status(
-        reliable: &mut ReliableStream<SolanaWalletProtocol>,
-        expected: SolanaWalletStatus,
-    ) {
-        let status = next_reliable(
-            reliable,
-            |message| matches!(message, SolanaWalletStreamMessage::Status(status) if *status == expected),
-        )
-        .await;
-        assert!(matches!(status, SolanaWalletStreamMessage::Status(_)));
-    }
-
-    async fn receive_failure(
-        reliable: &mut ReliableStream<SolanaWalletProtocol>,
-    ) -> SolanaWalletStreamError {
-        let failure = next_reliable(reliable, |message| {
-            matches!(
-                message,
-                SolanaWalletStreamMessage::Status(SolanaWalletStatus::Failed(_))
-            )
-        })
-        .await;
-        let SolanaWalletStreamMessage::Status(SolanaWalletStatus::Failed(error)) = failure else {
-            panic!("the stream should have reported a failure");
-        };
-        error
-    }
-
-    async fn next_feed(
-        latest: &mut LatestStream<SolanaWalletProtocol>,
-        predicate: impl Fn(&TransferSnapshot) -> bool,
-    ) -> TransferSnapshot {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                latest
-                    .changed()
-                    .await
-                    .expect("the latest stream should stay open");
-                while let Some(envelope) = latest.next_unseen() {
-                    if let SolanaWalletStreamMessage::Snapshot(snapshot) =
-                        envelope.message().as_ref()
-                        && predicate(snapshot)
-                    {
-                        return snapshot.clone();
-                    }
-                }
-            }
-        })
-        .await
-        .expect("the expected feed should arrive")
-    }
-
-    fn contents(snapshot: &TransferSnapshot) -> Vec<String> {
-        snapshot
-            .items()
-            .iter()
-            .map(|item| item.event_id().to_owned())
-            .collect()
-    }
-
-    async fn live(
-        source: &FakeSource,
-    ) -> (
-        WidgetRuntime<SolanaWalletProtocol>,
-        ReliableStream<SolanaWalletProtocol>,
-        LatestStream<SolanaWalletProtocol>,
-    ) {
-        let mut runtime = runtime(source);
-        let reliable = runtime
-            .take_reliable_stream()
-            .expect("the reliable stream should be available");
-        let latest = runtime.latest_stream();
-        load(&runtime, scope()).await;
-        (runtime, reliable, latest)
-    }
-
-    #[tokio::test]
-    async fn the_stream_should_publish_transfers_and_call_itself_live() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let control = session.subscribe();
-        let (runtime, mut reliable, mut latest) = live(&source).await;
-
-        receive_status(&mut reliable, SolanaWalletStatus::Ready).await;
-        let live = latest
-            .next_unseen()
-            .expect("a live feed is published with the readiness it comes with");
-        let SolanaWalletStreamMessage::Snapshot(live) = live.message().as_ref() else {
-            panic!("the latest stream should hold the feed");
-        };
-        assert!(
-            live.items().is_empty(),
-            "a live feed is published even before it holds anything"
-        );
-
-        control
-            .events
-            .send(Ok(transfer("one", 1)))
-            .await
-            .expect("the live subscription should accept a transfer");
-        let feed = next_feed(&mut latest, |snapshot| !snapshot.items().is_empty()).await;
-        assert_eq!(contents(&feed), ["one"]);
-
-        runtime.shutdown().await;
-        assert_eq!(
-            control.drops.load(Ordering::SeqCst),
-            1,
-            "shutdown should let the subscription go"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_transfer_the_feed_already_holds_should_not_move_it() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let control = session.subscribe();
-        let (runtime, mut reliable, mut latest) = live(&source).await;
-        receive_status(&mut reliable, SolanaWalletStatus::Ready).await;
-
-        control
-            .events
-            .send(Ok(transfer("one", 1)))
-            .await
-            .expect("the live subscription should accept a transfer");
-        _ = next_feed(&mut latest, |snapshot| !snapshot.items().is_empty()).await;
-
-        control
-            .events
-            .send(Ok(transfer("one", 1)))
-            .await
-            .expect("the duplicate should reach the service");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), latest.changed())
-                .await
-                .is_err(),
-            "a transfer the feed already holds is the same event reported twice"
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_status_the_pane_already_has_should_not_be_published_twice() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let control = session.subscribe();
-        let (runtime, mut reliable, _) = live(&source).await;
-        receive_status(&mut reliable, SolanaWalletStatus::Ready).await;
-
-        control.status.send_replace(SubscriptionStatus::Active);
-
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), reliable.recv())
-                .await
-                .is_err(),
-            "a status the pane already reads must not be repeated"
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_session_that_could_not_be_taken_should_be_answered_as_the_service_said() {
-        let source = FakeSource::default();
-        source.refuse(KytrixServiceError::Authentication(SmolStr::new_static(
-            "expired",
-        )));
-        let runtime = runtime(&source);
-
-        let error = runtime
-            .client()
-            .call(SolanaWalletRequest::Load(scope()))
-            .await
-            .expect_err("an account whose credentials are gone cannot be streamed");
-
-        assert!(matches!(
-            error,
-            RpcCallError::Service {
-                source: SolanaWalletApiError::Authentication,
-                ..
-            }
-        ));
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_subscription_that_could_not_be_opened_should_report_why_without_a_feed() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        session.refuse_subscription(KytrixServiceError::Closed);
-        let (runtime, mut reliable, mut latest) = live(&source).await;
-
-        assert_eq!(
-            receive_failure(&mut reliable).await,
-            SolanaWalletStreamError::Service(KytrixServiceError::Closed)
-        );
-        assert!(
-            latest.next_unseen().is_none(),
-            "a subscription that never came up publishes no transfers"
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_subscription_that_closed_should_report_a_transport_failure() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let control = session.subscribe();
-        control.status.send_replace(SubscriptionStatus::Closed);
-        let (runtime, mut reliable, mut latest) = live(&source).await;
-
-        assert_eq!(
-            receive_failure(&mut reliable).await,
-            SolanaWalletStreamError::Transport(TransportError::Closed)
-        );
-        assert!(latest.next_unseen().is_none());
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_transfer_that_arrived_after_the_credentials_changed_should_not_be_published() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let control = session.subscribe();
-        let (runtime, mut reliable, mut latest) = live(&source).await;
-        receive_status(&mut reliable, SolanaWalletStatus::Ready).await;
-        let _ = next_feed(&mut latest, |snapshot| snapshot.items().is_empty()).await;
-
-        control
-            .events
-            .send(Ok(transfer("stale", 9)))
-            .await
-            .expect("the transfer should reach the subscription");
-        control.fail_on_delivery(TransportError::CredentialChanged);
-
-        assert_eq!(
-            receive_failure(&mut reliable).await,
-            SolanaWalletStreamError::Transport(TransportError::CredentialChanged)
-        );
-        assert!(
-            latest.next_unseen().is_none(),
-            "a transfer of credentials the pane no longer reads as is not shown"
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn an_account_that_signed_out_should_release_its_subscription() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let control = session.subscribe();
-        let (runtime, mut reliable, _) = live(&source).await;
-        receive_status(&mut reliable, SolanaWalletStatus::Ready).await;
-
-        for _ in 0..2 {
-            let response = runtime
-                .client()
-                .call(SolanaWalletRequest::Stop)
-                .await
-                .expect("stopping should be answered")
-                .into_value();
-            assert_eq!(response, SolanaWalletResponse::Stopped);
-        }
-
-        assert_eq!(
-            control.drops.load(Ordering::SeqCst),
-            1,
-            "signing out gives up the subscription rather than keeping a seat"
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn another_account_should_replace_the_stream_and_let_the_old_subscription_go() {
-        let source = FakeSource::default();
-        let first = source.session("first");
-        let first_subscription = first.subscribe();
-        let second = source.session("second");
-        let second_subscription = second.subscribe();
-        let mut runtime = runtime(&source);
-        let mut reliable = runtime
-            .take_reliable_stream()
-            .expect("the reliable stream should be available");
-
-        load(&runtime, account("first")).await;
-        receive_status(&mut reliable, SolanaWalletStatus::Ready).await;
-        load(&runtime, account("second")).await;
-        receive_status(&mut reliable, SolanaWalletStatus::Ready).await;
-
-        assert_eq!(source.sessions(), 2);
-        assert_eq!(
-            source.requested(),
-            [SmolStr::new_static("first"), SmolStr::new_static("second")],
-            "a session is taken for the account the pane asked about"
-        );
-        assert_eq!(
-            first_subscription.drops.load(Ordering::SeqCst),
-            1,
-            "the subscription of an account the pane left is not left running"
-        );
-        assert_eq!(second_subscription.drops.load(Ordering::SeqCst), 0);
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn loading_an_account_twice_should_keep_the_stream_it_already_has() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let control = session.subscribe();
-        let runtime = runtime(&source);
-
-        load(&runtime, scope()).await;
-        load(&runtime, scope()).await;
-
-        assert_eq!(source.sessions(), 1);
-        assert_eq!(session.state().subscribes, 1);
-        assert_eq!(control.drops.load(Ordering::SeqCst), 0);
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_retry_should_replace_the_stream_of_a_failed_account() {
-        let source = FakeSource::default();
-        let failed = source.session(ACCOUNT);
-        failed.refuse_subscription(KytrixServiceError::Closed);
-        let recovered = source.session(ACCOUNT);
-        let control = recovered.subscribe();
-        let mut runtime = runtime(&source);
-        let mut reliable = runtime
-            .take_reliable_stream()
-            .expect("the reliable stream should be available");
-
-        load(&runtime, scope()).await;
-        assert_eq!(
-            receive_failure(&mut reliable).await,
-            SolanaWalletStreamError::Service(KytrixServiceError::Closed)
-        );
-
-        retry(&runtime, scope()).await;
-        receive_status(&mut reliable, SolanaWalletStatus::Ready).await;
-
-        assert_eq!(source.sessions(), 2, "a retry takes the account again");
-        assert_eq!(control.drops.load(Ordering::SeqCst), 0);
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_session_of_another_account_should_be_answered_rather_than_streamed() {
-        let source = FakeSource::default();
-        let other = source.session("other");
-        let runtime = runtime(&source);
-        let mut latest = runtime.latest_stream();
-
-        let error = runtime
-            .client()
-            .call(SolanaWalletRequest::Load(scope()))
-            .await
-            .expect_err("a stream is keyed by the account it was asked for");
-
-        assert!(matches!(
-            error,
-            RpcCallError::Service {
-                source: SolanaWalletApiError::AccountChanged,
-                ..
-            }
-        ));
-        assert_eq!(
-            other.state().subscribes,
-            0,
-            "a session for another account is never subscribed with"
-        );
-        assert!(latest.next_unseen().is_none());
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn the_addresses_should_be_read_through_the_account_the_stream_is_holding() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let _control = session.subscribe();
-        let (runtime, _, _) = live(&source).await;
-        session.answer_selections(selections(
-            vec![selection("So11111111111111111111111111111111111111112")],
-            3,
-        ));
-
-        let response = fetch(&runtime, scope())
-            .await
-            .expect("the account is taken, so a read is answered");
-
-        assert_eq!(
-            addresses(&response),
-            ["So11111111111111111111111111111111111111112"]
-        );
-        assert_eq!(session.state().fetches, 1);
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_read_before_the_account_is_taken_should_be_answered_as_not_ready() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let runtime = runtime(&source);
-
-        let error = fetch(&runtime, scope())
-            .await
-            .expect_err("there is no session to answer a read yet");
-
-        assert!(matches!(
-            error,
-            RpcCallError::Service {
-                source: SolanaWalletApiError::NotReady,
-                ..
-            }
-        ));
-        assert_eq!(session.state().fetches, 0);
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_change_for_an_account_the_service_is_not_holding_should_be_refused() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let _control = session.subscribe();
-        let (runtime, _, _) = live(&source).await;
-
-        let error = runtime
-            .client()
-            .call(SolanaWalletRequest::DeleteSelection {
-                scope: account("other"),
-                address: SmolStr::new_static("So11111111111111111111111111111111111111112"),
-            })
-            .await
-            .expect_err("another account's addresses are not this pane's to change");
-
-        assert!(matches!(
-            error,
-            RpcCallError::Service {
-                source: SolanaWalletApiError::AccountChanged,
-                ..
-            }
-        ));
-        assert_eq!(
-            session.state().delete_calls,
-            0,
-            "a refused request never reaches the account"
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_change_should_be_answered_with_what_the_service_confirmed() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let _control = session.subscribe();
-        let (runtime, _, _) = live(&source).await;
-        session
-            .state()
-            .adds
-            .push_back(SolanaWalletMutationOutcome::Confirmed(selection(
-                "So11111111111111111111111111111111111111112",
-            )));
-
-        let response = runtime
-            .client()
-            .call(SolanaWalletRequest::AddSelection {
-                scope: scope(),
-                address: SmolStr::new_static("So11111111111111111111111111111111111111112"),
-            })
-            .await
-            .expect("the account is taken, so the change is sent")
-            .into_value();
-
-        assert_eq!(
-            response,
-            SolanaWalletResponse::Added(SolanaWalletMutationOutcome::Confirmed(selection(
-                "So11111111111111111111111111111111111111112"
-            )))
-        );
-        assert_eq!(session.state().add_calls, 1);
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_change_the_service_refused_should_be_answered_as_refused() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let _control = session.subscribe();
-        let (runtime, _, _) = live(&source).await;
-        session
-            .state()
-            .adds
-            .push_back(SolanaWalletMutationOutcome::Rejected(
-                SolanaWalletApiError::Conflict,
-            ));
-
-        let response = runtime
-            .client()
-            .call(SolanaWalletRequest::AddSelection {
-                scope: scope(),
-                address: SmolStr::new_static("So11111111111111111111111111111111111111112"),
-            })
-            .await
-            .expect("a refusal is an answer rather than a failed call")
-            .into_value();
-
-        assert_eq!(
-            response,
-            SolanaWalletResponse::Added(SolanaWalletMutationOutcome::Rejected(
-                SolanaWalletApiError::Conflict
-            ))
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_change_the_caller_gave_up_on_should_leave_the_service_answering() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let _control = session.subscribe();
-        let (runtime, _, _) = live(&source).await;
-        let block = session.block_mutation();
-
-        let client = runtime.client();
-        let pending = tokio::spawn(async move {
-            client
-                .call(SolanaWalletRequest::AddSelection {
-                    scope: scope(),
-                    address: SmolStr::new_static("So11111111111111111111111111111111111111112"),
-                })
-                .await
-        });
-        block.wait_started().await;
-        pending.abort();
-        let _ = pending.await;
-        block.wait_dropped().await;
-
-        assert_eq!(session.state().add_calls, 1);
-        session.answer_selections(selections(Vec::new(), 3));
-        let response = fetch(&runtime, scope())
-            .await
-            .expect("the service should be free to answer the next request");
-        assert!(addresses(&response).is_empty());
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_caller_that_went_away_should_not_leave_a_stream_behind() {
-        let source = FakeSource::default();
-        let block = source.block();
-        let session = source.session(ACCOUNT);
-        let _control = session.subscribe();
-        let runtime = runtime(&source);
-        let mut latest = runtime.latest_stream();
-
-        let client = runtime.client();
-        let pending =
-            tokio::spawn(async move { client.call(SolanaWalletRequest::Load(scope())).await });
-        block.wait_started().await;
-        pending.abort();
-        let _ = pending.await;
-        block.wait_dropped().await;
-
-        assert!(
-            latest.next_unseen().is_none(),
-            "a stream nobody waited for publishes nothing"
-        );
-        assert_eq!(
-            session.state().subscribes,
-            0,
-            "a subscription nobody waited for is never asked for"
-        );
-
-        load(&runtime, scope()).await;
-        assert_eq!(source.sessions(), 2);
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_reconnect_should_return_to_live_without_republishing_the_feed() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let control = session.subscribe();
-        let (runtime, mut reliable, mut latest) = live(&source).await;
-        receive_status(&mut reliable, SolanaWalletStatus::Ready).await;
-
-        control
-            .events
-            .send(Ok(transfer("one", 1)))
-            .await
-            .expect("the live subscription should accept a transfer");
-        _ = next_feed(&mut latest, |snapshot| !snapshot.items().is_empty()).await;
-
-        control
-            .status
-            .send_replace(SubscriptionStatus::Reconnecting);
-        receive_status(&mut reliable, SolanaWalletStatus::Connecting).await;
-        control.status.send_replace(SubscriptionStatus::Active);
-        receive_status(&mut reliable, SolanaWalletStatus::Ready).await;
-
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), latest.changed())
-                .await
-                .is_err(),
-            "the transfers a pane kept across a reconnect are not republished as new"
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_mutation_of_an_unknown_outcome_should_be_answered_as_unknown() {
-        let source = FakeSource::default();
-        let session = source.session(ACCOUNT);
-        let _control = session.subscribe();
-        let (runtime, _, _) = live(&source).await;
-        session
-            .state()
-            .deletes
-            .push_back(SolanaWalletMutationOutcome::Unknown(
-                SolanaWalletMutationUnknown::Timeout,
-            ));
-
-        let response = runtime
-            .client()
-            .call(SolanaWalletRequest::DeleteSelection {
-                scope: scope(),
-                address: SmolStr::new_static("So11111111111111111111111111111111111111112"),
-            })
-            .await
-            .expect("an unknown outcome is an answer rather than a failed call")
-            .into_value();
-
-        assert_eq!(
-            response,
-            SolanaWalletResponse::Deleted(SolanaWalletMutationOutcome::Unknown(
-                SolanaWalletMutationUnknown::Timeout
-            ))
-        );
-        runtime.shutdown().await;
-    }
-
-    #[test]
-    fn a_subscription_status_should_say_which_ones_end_a_stream() {
-        for status in [
-            SubscriptionStatus::Connecting,
-            SubscriptionStatus::Active,
-            SubscriptionStatus::Reconnecting,
-            SubscriptionStatus::Closing,
-        ] {
-            assert!(
-                ended_subscription(&status).is_none(),
-                "{status:?} is a subscription a transfer may still be read from"
-            );
-        }
-        assert_eq!(
-            ended_subscription(&SubscriptionStatus::Closed),
-            Some(SolanaWalletStreamError::Transport(TransportError::Closed))
-        );
-        assert_eq!(
-            ended_subscription(&SubscriptionStatus::Failed(
-                TransportError::CredentialChanged
-            )),
-            Some(SolanaWalletStreamError::Transport(
-                TransportError::CredentialChanged
-            ))
-        );
     }
 }

@@ -124,6 +124,7 @@ pub struct Dialog {
     pub confirm_label: SmolStr,
     pub cancel_label: SmolStr,
     pub confirm_tone: ButtonTone,
+    pub show_confirm: bool,
     pub width: LogicalPx,
     pub dismissible: bool,
 }
@@ -136,9 +137,15 @@ impl Dialog {
             confirm_label: SmolStr::new_static("Confirm"),
             cancel_label: SmolStr::new_static("Cancel"),
             confirm_tone: ButtonTone::Primary,
+            show_confirm: true,
             width: px(380.0),
             dismissible: true,
         }
+    }
+
+    pub const fn show_confirm(mut self, show: bool) -> Self {
+        self.show_confirm = show;
+        self
     }
 
     pub fn description(mut self, desc: impl Into<SmolStr>) -> Self {
@@ -264,6 +271,116 @@ impl Dialog {
             on_dismiss,
         );
         (modal, body_slot, pid)
+    }
+
+    pub fn mount_with(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_confirm: impl FnMut() + 'static,
+        on_cancel: impl FnMut() + 'static,
+        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+    ) -> (NodeId, NodeId, PopupId) {
+        let scrim = ctx.mount_box(
+            parent,
+            LayoutStyle::default()
+                .absolute()
+                .inset_all(px(0.0))
+                .align_center()
+                .justify_center(),
+            VisualStyle::default().with_background(ctx.theme.palette.scrim),
+        );
+        ctx.set_z_index(scrim, 220);
+
+        let modal = GlassOverlay::new()
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .width(self.width)
+                    .padding(LogicalEdges::all(ctx.theme.spacing.xl))
+                    .gap(px(0.0), ctx.theme.spacing.lg),
+            )
+            .z_index(221)
+            .mount(ctx, scrim);
+        ctx.set_a11y(modal, accesskit::Role::Dialog, self.title.clone(), None);
+        if let Ok(rare) = ctx.window.tree.rare_mut(modal) {
+            rare.is_popup_root = true;
+            rare.is_focus_scope = true;
+            rare.is_focus_trap = true;
+        }
+
+        let cancel_shared = std::rc::Rc::new(std::cell::RefCell::new(on_cancel));
+        let hdr = ctx.mount_box(
+            modal,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .align_center()
+                .justify_between(),
+            VisualStyle::default(),
+        );
+        ctx.mount_text(
+            hdr,
+            self.title.clone(),
+            TextRole::Heading,
+            ctx.theme.palette.text_primary,
+            LayoutStyle::default(),
+        );
+        if self.dismissible {
+            let cb = std::rc::Rc::clone(&cancel_shared);
+            IconButton::new(IconName::Close, "Close dialog").mount_with(ctx, hdr, move || {
+                (cb.borrow_mut())();
+            });
+        }
+
+        let body_slot = ctx.mount_box(
+            modal,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .gap(px(0.0), ctx.theme.spacing.sm),
+            VisualStyle::default(),
+        );
+        if let Some(desc) = &self.description {
+            ctx.mount_text(
+                body_slot,
+                desc.clone(),
+                TextRole::Body,
+                ctx.theme.palette.text_secondary,
+                LayoutStyle::default(),
+            );
+        }
+
+        let footer = ctx.mount_box(
+            modal,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .justify_end()
+                .gap(ctx.theme.spacing.md, px(0.0)),
+            VisualStyle::default(),
+        );
+        let cb_cancel = std::rc::Rc::clone(&cancel_shared);
+        Button::new(self.cancel_label.clone())
+            .tone(ButtonTone::Glass)
+            .mount_with(ctx, footer, move || {
+                (cb_cancel.borrow_mut())();
+            });
+        if self.show_confirm {
+            Button::new(self.confirm_label.clone())
+                .tone(self.confirm_tone)
+                .mount_with(ctx, footer, on_confirm);
+        }
+
+        let pid = ctx.window.interaction.popups.open(
+            modal,
+            PopupKind::Modal {
+                dismissible: self.dismissible,
+            },
+            None,
+            on_dismiss,
+        );
+        (scrim, body_slot, pid)
     }
 }
 

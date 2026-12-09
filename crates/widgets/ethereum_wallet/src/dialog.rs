@@ -1,2174 +1,659 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
-    rc::{Rc, Weak},
-    sync::Arc,
+    rc::Rc,
 };
 
-use i18n::{language::codes::LanguageCode, t_smol, translate::Translate};
-use kytrix_service_provider::service::ethereum_wallet::{
-    EthereumWalletSelection, ethereum_wallet_address,
-};
+use i18n::t_smol;
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
-    app::App,
-    error::EngineError,
-    event::Action,
-    interaction::ActionCtx,
-    math::{LogicalPx, px},
-    node::{
-        builder::NodeBuilder,
-        dependency::ReadCtx,
-        id::NodeId,
-        signal::{Signal, SignalScope},
-        tree::NodeTree,
+    interaction::PopupId,
+    math::{LogicalEdges, px},
+    platform::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
+    text::{TextOverflow, TextWrap},
+    tree::NodeId,
+};
+use ui_kit::{controls::virtual_list::ScrollCallback, prelude::*};
+use widget::services::LanguageState;
+
+use crate::{
+    model::{
+        DialogError, DialogNotice, SelectionData, explorer_url_for_address, strip_paragraph_markup,
     },
-    paint::{style::StylePatch, style_builder::StyleBuilder},
-    text::{TextOverflow, TextStylePatch},
-    window::WindowId,
-};
-use ui_kit::{
-    kit::{
-        assets,
-        button::Button,
-        dialog::{Dialog, DialogBuilder},
-        icon::IconKind,
-        input::{self, InputNode, InputSpec, InputState},
-        list::{List, ListOptions, SelectionMode},
-        markdown::{MarkdownAssets, MarkdownNode},
-        separator::Separator,
-        size::{UnifiedSizable, UnifiedSize},
-        spinner::Spinner,
-    },
-    theme::{components::ControlSize, handle::ThemeHandle, role::Role},
-};
-use widget::{
-    cx::WidgetCx,
-    error::{TranslatedError, dialog_engine_error},
-    status::WidgetAction,
+    ui::{UiAction, UiActionQueue, clear_children_and_layout_cache, clear_subtree_layout_cache},
 };
 
-use super::{
-    model::SelectionData,
-    view::{SelectionNotice, SelectionOperation},
-};
+const ADDRESS_ROW_HEIGHT_PX: f32 = 34.0;
 
-const DIALOG_WIDTH: f32 = 620.0;
-
-const CONTENT_HEIGHT: f32 = 400.0;
-
-const MESSAGE_WIDTH: f32 = 420.0;
-
-#[derive(Clone)]
-pub(super) struct DialogView {
+pub struct DialogRenderContext<'a> {
     pub signed_in: bool,
-    pub ready: bool,
-    pub selections: Option<SelectionData>,
-    pub operation: Option<SelectionOperation>,
-    pub notice: Option<SelectionNotice>,
-    pub recovery: WidgetAction,
+    pub stream_ready: bool,
+    pub selections: Option<&'a SelectionData>,
+    pub effective_limit: Option<usize>,
+    pub fetching: bool,
+    pub mutating: bool,
+    pub load_error: Option<&'a DialogError>,
+    pub actions: &'a UiActionQueue,
+    pub dispatcher: &'a Dispatcher,
+    pub lang: &'a LanguageState,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum DialogRequest {
-    Reload,
-    Add(SmolStr),
-    Delete(SmolStr),
+struct MountedDialog {
+    scrim_node: NodeId,
+    body_slot: NodeId,
+    popup_id: PopupId,
+    input_text_node: Option<NodeId>,
+    ignore_dismiss: Rc<Cell<bool>>,
 }
 
-pub(super) struct EthereumWalletDialog {
-    inner: Rc<RefCell<DialogState>>,
+pub struct ManageAddressesDialog {
+    draft_address: SmolStr,
+    notice: Option<DialogNotice>,
+    list_scroll_y: f32,
+    mounted: Option<MountedDialog>,
+    shell_dirty: bool,
+    body_dirty: bool,
 }
 
-impl EthereumWalletDialog {
-    pub(super) fn open(cx: &mut WidgetCx<'_>) -> Result<Self, EngineError> {
-        let inner = Rc::new(RefCell::new(DialogState::new(cx)));
-        inner.borrow_mut().create_kit(cx)?;
-
-        let dialog = {
-            let weak = Rc::downgrade(&inner);
-            DialogState::build_dialog(&weak, cx)
-        };
-        inner.borrow_mut().dialog = Some(dialog.clone());
-
-        let window = cx.window();
-        if let Err(error) = dialog.open(cx.app_mut(), window) {
-            let (components, scope) = {
-                let mut state = inner.borrow_mut();
-                state.released = true;
-                (state.take_components(), state.scope)
-            };
-            release_components(cx.app_mut(), components);
-            let _ = cx.app_mut().release_scope(scope);
-            return Err(dialog_engine_error(error));
-        }
-
-        let _ = cx.request_frame();
-        Ok(Self { inner })
-    }
-
-    pub(super) fn sync(
-        &mut self,
-        cx: &mut WidgetCx<'_>,
-        view: &DialogView,
-    ) -> Result<(), EngineError> {
-        if self.finished() {
-            return Ok(());
-        }
-        let result = self.inner.borrow_mut().frame(cx, view);
-        if let Err(error) = result {
-            log::warn!("the ethereum wallet address dialog could not be synced: {error}");
-            self.release(cx);
-        }
-        Ok(())
-    }
-
-    pub(super) fn take_requests(&mut self, cx: &mut WidgetCx<'_>) -> Vec<DialogRequest> {
-        if self.finished() {
-            return Vec::new();
-        }
-        let (add_request, delete_request, reload_request, seen_reload) = {
-            let state = self.inner.borrow();
-            (
-                state.add_request,
-                state.delete_request,
-                state.reload_request,
-                state.seen_reload,
-            )
-        };
-
-        let mut requests = Vec::new();
-        let add = cx.read(&add_request).clone();
-        if let Some(address) = add {
-            cx.write(&add_request, None);
-            requests.push(DialogRequest::Add(address));
-        }
-        let delete = cx.read(&delete_request).clone();
-        if let Some(address) = delete {
-            cx.write(&delete_request, None);
-            requests.push(DialogRequest::Delete(address));
-        }
-        let reload = *cx.read(&reload_request);
-        if reload != seen_reload {
-            self.inner.borrow_mut().seen_reload = reload;
-            requests.push(DialogRequest::Reload);
-        }
-
-        requests
-    }
-
-    pub(super) fn finished(&self) -> bool {
-        let state = self.inner.borrow();
-        state.released || state.closed.get()
-    }
-
-    pub(super) fn release(&mut self, cx: &mut WidgetCx<'_>) {
-        let (components, scope) = {
-            let mut state = self.inner.borrow_mut();
-            if state.released {
-                return;
-            }
-            state.released = true;
-            (state.take_components(), state.scope)
-        };
-        release_components(cx.app_mut(), components);
-        let _ = cx.app_mut().release_scope(scope);
+impl Default for ManageAddressesDialog {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-#[cfg(test)]
-impl EthereumWalletDialog {
-    pub(super) fn test_dialog(&self) -> Option<Dialog> {
-        self.inner.borrow().dialog.clone()
-    }
-
-    pub(super) fn test_input(&self) -> Option<InputNode> {
-        self.inner.borrow().input.clone()
-    }
-
-    pub(super) fn test_close_button(&self) -> Option<Button> {
-        self.inner.borrow().close.clone()
-    }
-
-    pub(super) fn test_add_button(&self) -> Option<Button> {
-        self.inner.borrow().add.clone()
-    }
-
-    pub(super) fn test_recover_button(&self) -> Option<Button> {
-        self.inner.borrow().recover.clone()
-    }
-
-    pub(super) fn test_retry_button(&self) -> Option<Button> {
-        self.inner.borrow().retry.clone()
-    }
-
-    pub(super) fn test_delete_button(&self, index: usize) -> Option<Button> {
-        self.inner
-            .borrow()
-            .delete_buttons
-            .get(&index)
-            .map(|entry| entry.button.clone())
-    }
-
-    pub(super) fn test_spinner(&self) -> Option<Spinner> {
-        self.inner.borrow().spinner.clone()
-    }
-
-    pub(super) fn test_submit_action(&self) -> Action {
-        self.inner.borrow().submit.clone()
-    }
-}
-
-struct DialogState {
-    scope: SignalScope,
-    theme: ThemeHandle,
-    translate: Translate,
-    language: Signal<LanguageCode>,
-    keys: DialogKeys,
-    built_language: Option<LanguageCode>,
-    submit: Action,
-    dialog: Option<Dialog>,
-    list: Option<List>,
-    input: Option<InputNode>,
-    input_slot: Rc<RefCell<Option<InputNode>>>,
-    spinner: Option<Spinner>,
-    spinner_parent: Option<NodeId>,
-    refresh: Option<Button>,
-    add: Option<Button>,
-    retry: Option<Button>,
-    recover: Option<Button>,
-    close: Option<Button>,
-    delete_buttons: BTreeMap<usize, DeleteButton>,
-    slots: Rc<RefCell<BTreeMap<usize, NodeId>>>,
-    refresh_parent: Option<NodeId>,
-    add_parent: Option<NodeId>,
-    retry_parent: Option<NodeId>,
-    recover_parent: Option<NodeId>,
-    close_parent: Option<NodeId>,
-    signed_out_parent: Option<NodeId>,
-    empty_parent: Option<NodeId>,
-    signed_out_markdown: Option<MarkdownMessage>,
-    empty_markdown: Option<MarkdownMessage>,
-    shown_addresses: Option<usize>,
-    recover_built: Option<WidgetAction>,
-    last_view: Option<DialogView>,
-    addresses: Signal<Arc<[EthereumWalletSelection]>>,
-    limit: Signal<Option<usize>>,
-    signed_in: Signal<bool>,
-    ready: Signal<bool>,
-    known: Signal<bool>,
-    operation: Signal<Option<SelectionOperation>>,
-    notice: Signal<Option<SelectionNotice>>,
-    input_state: Signal<InputState>,
-    input_placeholder: Signal<SmolStr>,
-    add_request: Signal<Option<SmolStr>>,
-    delete_request: Signal<Option<SmolStr>>,
-    reload_request: Signal<u64>,
-    seen_reload: u64,
-    released: bool,
-    closed: Rc<Cell<bool>>,
-}
-
-#[derive(Clone)]
-struct DialogKeys {
-    dialog: SmolStr,
-    list: SmolStr,
-    input: SmolStr,
-    submit: SmolStr,
-    refresh: SmolStr,
-    add: SmolStr,
-    retry: SmolStr,
-    recover: SmolStr,
-    close: SmolStr,
-}
-
-struct DeleteButton {
-    slot: NodeId,
-    language: LanguageCode,
-    button: Button,
-}
-
-struct MarkdownMessage {
-    node: MarkdownNode,
-}
-
-struct DialogComponents {
-    dialog: Option<Dialog>,
-    input: Option<InputNode>,
-    list: Option<List>,
-    spinner: Option<Spinner>,
-    refresh: Option<Button>,
-    add: Option<Button>,
-    retry: Option<Button>,
-    recover: Option<Button>,
-    close: Option<Button>,
-    delete_buttons: Vec<Button>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DialogButtonKind {
-    Refresh,
-    Add,
-    Retry,
-    Recover,
-    Close,
-}
-
-impl DialogState {
-    fn new(cx: &mut WidgetCx<'_>) -> Self {
-        let scope = cx.app_mut().signal_scope();
-        let language = cx.language();
-        let theme = cx.theme().clone();
-        let translate = cx.translate().clone();
-        let keys = DialogKeys {
-            dialog: cx.unique_key("ethereum_wallet.dialog"),
-            list: cx.unique_key("ethereum_wallet.dialog.addresses"),
-            input: cx.unique_key("ethereum_wallet.dialog.field"),
-            submit: cx.unique_key("ethereum_wallet.dialog.field.submit"),
-            refresh: cx.unique_key("ethereum_wallet.dialog.refresh"),
-            add: cx.unique_key("ethereum_wallet.dialog.add"),
-            retry: cx.unique_key("ethereum_wallet.dialog.retry"),
-            recover: cx.unique_key("ethereum_wallet.dialog.recover"),
-            close: cx.unique_key("ethereum_wallet.dialog.close"),
-        };
-        let placeholder = t_smol!(translate, "widget.ethereum_wallet.address_placeholder");
-        let submit = Action::Custom(format_smolstr!("{}.submit", keys.submit));
-        let addresses: Arc<[EthereumWalletSelection]> = Arc::from([]);
+impl ManageAddressesDialog {
+    pub fn new() -> Self {
         Self {
-            scope,
-            theme,
-            translate,
-            language,
-            keys,
-            built_language: Some(*cx.read(&language)),
-            submit,
-            dialog: None,
-            list: None,
-            input: None,
-            input_slot: Rc::new(RefCell::new(None)),
-            spinner: None,
-            spinner_parent: None,
-            refresh: None,
-            add: None,
-            retry: None,
-            recover: None,
-            close: None,
-            delete_buttons: BTreeMap::new(),
-            slots: Rc::new(RefCell::new(BTreeMap::new())),
-            refresh_parent: None,
-            add_parent: None,
-            retry_parent: None,
-            recover_parent: None,
-            close_parent: None,
-            signed_out_parent: None,
-            empty_parent: None,
-            signed_out_markdown: None,
-            empty_markdown: None,
-            shown_addresses: None,
-            recover_built: None,
-            last_view: None,
-            addresses: cx.app_mut().signal_scoped(scope, addresses),
-            limit: cx.app_mut().signal_scoped(scope, None),
-            signed_in: cx.app_mut().signal_scoped(scope, false),
-            ready: cx.app_mut().signal_scoped(scope, false),
-            known: cx.app_mut().signal_scoped(scope, false),
-            operation: cx.app_mut().signal_scoped(scope, None),
-            notice: cx.app_mut().signal_scoped(scope, None),
-            input_state: cx.app_mut().signal_scoped(scope, InputState::new("")),
-            input_placeholder: cx.app_mut().signal_scoped(scope, placeholder),
-            add_request: cx.app_mut().signal_scoped(scope, None),
-            delete_request: cx.app_mut().signal_scoped(scope, None),
-            reload_request: cx.app_mut().signal_scoped(scope, 0_u64),
-            seen_reload: 0,
-            released: false,
-            closed: Rc::new(Cell::new(false)),
-        }
-    }
-
-    fn create_kit(&mut self, cx: &mut WidgetCx<'_>) -> Result<(), EngineError> {
-        let addresses = self.addresses;
-        let slots = Rc::clone(&self.slots);
-        let theme = self.theme.clone();
-        let key = self.keys.list.clone();
-        let row_height = UnifiedSize::Medium.h();
-        let list = List::new(
-            cx.app_mut(),
-            theme.clone(),
-            key.clone(),
-            ListOptions::fixed(row_height)
-                .selection(SelectionMode::None)
-                .padding(LogicalPx::ZERO, LogicalPx::ZERO),
-            move |tree: &mut NodeTree, parent: NodeId, index: usize| {
-                build_address_row(tree, parent, index, &key, &addresses, &slots, &theme)
-            },
-        );
-        let count = cx.read(&addresses).len();
-        list.set_initial_count(cx.app_mut(), count);
-        self.shown_addresses = Some(count);
-        self.list = Some(list);
-
-        Ok(())
-    }
-
-    fn build_dialog(inner: &Weak<RefCell<DialogState>>, cx: &mut WidgetCx<'_>) -> Dialog {
-        let (theme, key, title, closed) = {
-            let state = inner
-                .upgrade()
-                .expect("the dialog is built while its state is alive");
-            let state = state.borrow();
-            (
-                state.theme.clone(),
-                state.keys.dialog.clone(),
-                t_smol!(state.translate, "widget.ethereum_wallet.dialog_title"),
-                Rc::clone(&state.closed),
-            )
-        };
-        let content_weak = Weak::clone(inner);
-        DialogBuilder::new(title)
-            .width(DIALOG_WIDTH)
-            .close_button(false)
-            .content(move |app, window, body| {
-                let Some(state) = content_weak.upgrade() else {
-                    return Ok(());
-                };
-                state.borrow_mut().build_content(app, window, body)
-            })
-            .on_close(move |_reason, _app| closed.set(true))
-            .build(cx.app_mut(), theme, key)
-    }
-
-    fn publish(&mut self, cx: &mut WidgetCx<'_>, view: &DialogView) {
-        let addresses = view
-            .selections
-            .as_ref()
-            .map(SelectionData::shared_selections)
-            .unwrap_or_default();
-        let limit = view.selections.as_ref().map(SelectionData::limit);
-        let _ = cx.write(&self.signed_in, view.signed_in);
-        let _ = cx.write(&self.ready, view.ready);
-        let _ = cx.write(&self.known, view.selections.is_some());
-        let _ = cx.write(&self.operation, view.operation);
-        let _ = cx.write(&self.notice, view.notice.clone());
-        let _ = cx.write(&self.addresses, addresses);
-        let _ = cx.write(&self.limit, limit);
-        self.last_view = Some(view.clone());
-    }
-
-    fn show_addresses(&mut self, cx: &mut WidgetCx<'_>) -> Result<(), EngineError> {
-        let count = cx.read(&self.addresses).len();
-        if self.shown_addresses == Some(count) {
-            return Ok(());
-        }
-        let Some(list) = self.list.as_ref() else {
-            return Ok(());
-        };
-        list.set_items(cx.app_mut(), count)?;
-        self.shown_addresses = Some(count);
-        let _ = cx.request_frame();
-        Ok(())
-    }
-
-    fn rebuild_static_copy(&mut self, cx: &mut WidgetCx<'_>) -> Result<(), EngineError> {
-        let language = *cx.read(&self.language);
-        if self.built_language == Some(language) {
-            return Ok(());
-        }
-        let placeholder = t_smol!(self.translate, "widget.ethereum_wallet.address_placeholder");
-        if let Some(input) = self.input.as_ref() {
-            input.update_placeholder(cx.app_mut(), placeholder);
-        }
-        let window = cx.window();
-        let app = cx.app_mut();
-        for (parent, kind) in [
-            (self.refresh_parent, DialogButtonKind::Refresh),
-            (self.add_parent, DialogButtonKind::Add),
-            (self.retry_parent, DialogButtonKind::Retry),
-            (self.recover_parent, DialogButtonKind::Recover),
-            (self.close_parent, DialogButtonKind::Close),
-        ] {
-            let Some(parent) = parent else {
-                continue;
-            };
-            if app
-                .window(window)
-                .is_none_or(|target| target.tree().get(parent).is_err())
-            {
-                continue;
-            }
-            if let Some(button) = self.take_button(kind) {
-                remove_button_node(app, window, &button)?;
-                let _ = button.release(app);
-            }
-            self.build_button(app, window, parent, kind)?;
-        }
-        self.rebuild_markdown(cx)?;
-        self.built_language = Some(language);
-        Ok(())
-    }
-
-    fn rebuild_button(
-        &mut self,
-        cx: &mut WidgetCx<'_>,
-        parent: NodeId,
-        kind: DialogButtonKind,
-    ) -> Result<(), EngineError> {
-        if cx.tree().get(parent).is_err() {
-            return Ok(());
-        }
-        if let Some(button) = self.take_button(kind) {
-            let window = cx.window();
-            remove_button_node(cx.app_mut(), window, &button)?;
-            let _ = button.release(cx.app_mut());
-        }
-        let window = cx.window();
-        self.build_button(cx.app_mut(), window, parent, kind)
-    }
-
-    fn build_button(
-        &mut self,
-        app: &mut App,
-        window: WindowId,
-        parent: NodeId,
-        kind: DialogButtonKind,
-    ) -> Result<(), EngineError> {
-        let theme = self.theme.clone();
-        let translate = self.translate.clone();
-        match kind {
-            DialogButtonKind::Refresh => {
-                let label = t_smol!(translate, "widget.ethereum_wallet.refresh");
-                let reload = self.reload_request;
-                let ready = self.ready;
-                let operation = self.operation;
-                let button = Button::new(app, theme, self.keys.refresh.clone())
-                    .ghost()
-                    .small()
-                    .icon(IconKind::ArrowsClockwise)
-                    .a11y_label(label.clone())
-                    .tooltip_text(label)
-                    .on_click(move |ctx| {
-                        if *ctx.read(&ready) && ctx.read(&operation).is_none() {
-                            ctx.update(&reload, |requests| *requests += 1);
-                            let window = ctx.window();
-                            let _ = ctx.app_mut().request_frame(window);
-                        }
-                    });
-                button.build(app, window, parent)?;
-                self.refresh = Some(button);
-            }
-            DialogButtonKind::Add => {
-                let label = t_smol!(translate, "widget.ethereum_wallet.add_address");
-                let input = self.input.clone();
-                let addresses = self.addresses;
-                let limit = self.limit;
-                let ready = self.ready;
-                let known = self.known;
-                let operation = self.operation;
-                let add_request = self.add_request;
-                let button = Button::new(app, theme, self.keys.add.clone())
-                    .primary()
-                    .small()
-                    .icon(IconKind::Plus)
-                    .a11y_label(label.clone())
-                    .tooltip_text(label)
-                    .on_click(move |ctx| {
-                        let Some(input) = input.clone() else {
-                            return;
-                        };
-                        let text = input.value(ctx.app_mut());
-                        let address = addable_from(
-                            ctx,
-                            text.as_str(),
-                            &addresses,
-                            &limit,
-                            &ready,
-                            &known,
-                            &operation,
-                        );
-                        if let Some(address) = address {
-                            ctx.write(&add_request, Some(address));
-                            let window = ctx.window();
-                            let _ = ctx.app_mut().request_frame(window);
-                        }
-                    });
-                button.build(app, window, parent)?;
-                self.add = Some(button);
-            }
-            DialogButtonKind::Retry => {
-                let label = t_smol!(translate, "common.retry");
-                let reload = self.reload_request;
-                let button = Button::new(app, theme, self.keys.retry.clone())
-                    .outline()
-                    .small()
-                    .label(label)
-                    .on_click(move |ctx| {
-                        ctx.update(&reload, |requests| *requests += 1);
-                        let window = ctx.window();
-                        let _ = ctx.app_mut().request_frame(window);
-                    });
-                button.build(app, window, parent)?;
-                self.retry = Some(button);
-            }
-            DialogButtonKind::Recover => {
-                let action = self
-                    .last_view
-                    .as_ref()
-                    .map(|view| view.recovery.clone())
-                    .unwrap_or_else(|| WidgetAction::new("common.retry", |_| {}));
-                let label = action.label(&translate);
-                let button = Button::new(app, theme, self.keys.recover.clone())
-                    .outline()
-                    .small()
-                    .label(label)
-                    .disabled(!action.is_enabled())
-                    .on_click(move |ctx| action.run(ctx.app_mut()));
-                button.build(app, window, parent)?;
-                self.recover = Some(button);
-                self.recover_built = self.last_view.as_ref().map(|view| view.recovery.clone());
-            }
-            DialogButtonKind::Close => {
-                let label = t_smol!(translate, "common.close");
-                let dialog = self
-                    .dialog
-                    .as_ref()
-                    .cloned()
-                    .expect("the dialog is built before its content");
-                let button = Button::new(app, theme, self.keys.close.clone())
-                    .secondary()
-                    .medium()
-                    .label(label)
-                    .on_click(move |ctx| {
-                        dialog.close(ctx.app_mut());
-                        let window = ctx.window();
-                        let _ = ctx.app_mut().request_frame(window);
-                    });
-                button.build(app, window, parent)?;
-                self.close = Some(button);
-            }
-        }
-        Ok(())
-    }
-
-    fn take_button(&mut self, kind: DialogButtonKind) -> Option<Button> {
-        match kind {
-            DialogButtonKind::Refresh => self.refresh.take(),
-            DialogButtonKind::Add => self.add.take(),
-            DialogButtonKind::Retry => self.retry.take(),
-            DialogButtonKind::Recover => self.recover.take(),
-            DialogButtonKind::Close => self.close.take(),
-        }
-    }
-
-    fn addable_now(&self, cx: &WidgetCx<'_>) -> Option<SmolStr> {
-        let text = SmolStr::new(cx.read(&self.input_state).text().trim());
-        let typed = canonical_address(&text)?;
-        ethereum_wallet_address(&typed)?;
-        if !(*cx.read(&self.ready) && *cx.read(&self.known) && cx.read(&self.operation).is_none()) {
-            return None;
-        }
-        let limit = (*cx.read(&self.limit))?;
-        let addresses = cx.read(&self.addresses);
-        if addresses.len() >= limit || addresses.iter().any(|current| current.address == typed) {
-            return None;
-        }
-        Some(typed)
-    }
-
-    fn may_change(&self) -> bool {
-        self.last_view
-            .as_ref()
-            .is_some_and(|view| view.ready && view.selections.is_some() && view.operation.is_none())
-    }
-
-    fn frame(&mut self, cx: &mut WidgetCx<'_>, view: &DialogView) -> Result<(), EngineError> {
-        if self.released || self.closed.get() {
-            return Ok(());
-        }
-        if let Some(input) = &self.input {
-            let _ = input.sync(cx.app_mut());
-        }
-        self.rebuild_static_copy(cx)?;
-        self.publish(cx, view);
-        self.sync_recover_button(cx)?;
-        self.show_addresses(cx)?;
-        self.sync_components(cx)?;
-        if !self
-            .dialog
-            .as_ref()
-            .is_some_and(|dialog| dialog.is_open(cx.app()))
-        {
-            self.closed.set(true);
-        }
-        Ok(())
-    }
-
-    fn sync_recover_button(&mut self, cx: &mut WidgetCx<'_>) -> Result<(), EngineError> {
-        let current = self.last_view.as_ref().map(|view| view.recovery.clone());
-        if self.recover_built == current {
-            return Ok(());
-        }
-        self.recover_built = current;
-        let Some(parent) = self.recover_parent else {
-            return Ok(());
-        };
-        self.rebuild_button(cx, parent, DialogButtonKind::Recover)
-    }
-
-    fn sync_components(&mut self, cx: &mut WidgetCx<'_>) -> Result<(), EngineError> {
-        if let Some(dialog) = self.dialog.as_ref() {
-            dialog.sync(cx.app_mut()).map_err(dialog_engine_error)?;
-        }
-        if let Some(list) = self.list.as_ref() {
-            list.sync(cx.app_mut())?;
-        }
-        if let Some(input) = self.input.as_ref() {
-            input.sync(cx.app_mut());
-        }
-        self.sync_spinner(cx)?;
-        self.sync_delete_buttons(cx)?;
-        self.sync_button_states(cx);
-        self.sync_markdown(cx);
-        Ok(())
-    }
-
-    fn sync_spinner(&mut self, cx: &mut WidgetCx<'_>) -> Result<(), EngineError> {
-        let loading = self.last_view.as_ref().is_some_and(|view| {
-            view.signed_in
-                && view.selections.is_none()
-                && view.operation.is_some_and(SelectionOperation::is_read)
-        });
-        if loading {
-            if let Some(spinner) = self.spinner.as_ref() {
-                spinner.sync(cx.app_mut())?;
-            } else if let Some(parent) = self.spinner_parent {
-                let key = format_smolstr!("{}:spinner", self.keys.dialog);
-                let label = t_smol!(self.translate, "widget.ethereum_wallet.loading_addresses");
-                let spinner = Spinner::new(cx.app_mut(), self.theme.clone(), key).with_label(label);
-                let window = cx.window();
-                spinner.build(cx.app_mut(), window, parent)?;
-                self.spinner = Some(spinner);
-            }
-        } else if let Some(spinner) = self.spinner.take() {
-            spinner.release(cx.app_mut());
-        }
-        Ok(())
-    }
-
-    fn sync_button_states(&self, cx: &mut WidgetCx<'_>) {
-        let operation = self.last_view.as_ref().and_then(|view| view.operation);
-        let ready = self.last_view.as_ref().is_some_and(|view| view.ready);
-        if let Some(refresh) = self.refresh.as_ref() {
-            let _ = refresh.set_disabled(cx.app_mut(), !ready || operation.is_some());
-        }
-        if let Some(add) = self.add.as_ref() {
-            let enabled = self.addable_now(cx);
-            let _ = add.set_disabled(cx.app_mut(), enabled.is_none());
-        }
-        if let Some(recover) = self.recover.as_ref() {
-            let enabled = self
-                .last_view
-                .as_ref()
-                .is_none_or(|view| view.recovery.is_enabled());
-            let _ = recover.set_disabled(cx.app_mut(), !enabled);
-        }
-    }
-
-    fn sync_delete_buttons(&mut self, cx: &mut WidgetCx<'_>) -> Result<(), EngineError> {
-        let Some(list) = self.list.as_ref() else {
-            return Ok(());
-        };
-        let mounted: BTreeSet<usize> = list
-            .mounted_rows(cx.app())
-            .into_iter()
-            .map(|(index, _)| index)
-            .collect();
-        let language = *cx.read(&self.language);
-        let enabled = self.may_change();
-
-        let stale: Vec<usize> = self
-            .delete_buttons
-            .keys()
-            .copied()
-            .filter(|index| !mounted.contains(index))
-            .collect();
-        for index in stale {
-            if let Some(entry) = self.delete_buttons.remove(&index) {
-                let window = cx.window();
-                remove_button_node(cx.app_mut(), window, &entry.button)?;
-                let _ = entry.button.release(cx.app_mut());
-            }
-        }
-
-        let addresses = self.addresses;
-        let delete_request = self.delete_request;
-        let translate = self.translate.clone();
-        let theme = self.theme.clone();
-        let window = cx.window();
-        for index in mounted {
-            let slot = { self.slots.borrow().get(&index).copied() };
-            let Some(slot) = slot else {
-                continue;
-            };
-            let replace = self
-                .delete_buttons
-                .get(&index)
-                .is_none_or(|entry| entry.slot != slot || entry.language != language);
-            if replace {
-                if let Some(entry) = self.delete_buttons.remove(&index) {
-                    remove_button_node(cx.app_mut(), window, &entry.button)?;
-                    let _ = entry.button.release(cx.app_mut());
-                }
-                let label = t_smol!(translate, "widget.ethereum_wallet.delete_address");
-                let key = cx.unique_key(&format_smolstr!("ethereum_wallet.dialog.delete.{index}"));
-                let button = Button::new(cx.app_mut(), theme.clone(), key)
-                    .ghost()
-                    .small()
-                    .icon(IconKind::Trash)
-                    .a11y_label(label.clone())
-                    .tooltip_text(label)
-                    .disabled(!enabled)
-                    .on_click(move |ctx| {
-                        let address = ctx
-                            .read(&addresses)
-                            .get(index)
-                            .map(|selection| selection.address.clone());
-                        if let Some(address) = address {
-                            ctx.write(&delete_request, Some(address));
-                            let window = ctx.window();
-                            let _ = ctx.app_mut().request_frame(window);
-                        }
-                    });
-                button.build(cx.app_mut(), window, slot)?;
-                self.delete_buttons.insert(
-                    index,
-                    DeleteButton {
-                        slot,
-                        language,
-                        button,
-                    },
-                );
-            } else if let Some(entry) = self.delete_buttons.get(&index) {
-                let _ = entry.button.set_disabled(cx.app_mut(), !enabled);
-            }
-        }
-        Ok(())
-    }
-
-    fn rebuild_markdown(&mut self, cx: &mut WidgetCx<'_>) -> Result<(), EngineError> {
-        if let Some(message) = self.signed_out_markdown.take() {
-            remove_markdown(cx, message)?;
-        }
-        if let Some(message) = self.empty_markdown.take() {
-            remove_markdown(cx, message)?;
-        }
-        if let Some(parent) = self.signed_out_parent {
-            let text = t_smol!(self.translate, "widget.ethereum_wallet.logged_out");
-            self.signed_out_markdown = Some(mount_markdown(cx, parent, &self.theme, &text)?);
-        }
-        if let Some(parent) = self.empty_parent {
-            let text = t_smol!(self.translate, "widget.ethereum_wallet.empty_addresses");
-            self.empty_markdown = Some(mount_markdown(cx, parent, &self.theme, &text)?);
-        }
-        Ok(())
-    }
-
-    fn sync_markdown(&mut self, cx: &mut WidgetCx<'_>) {
-        if let Some(message) = self.signed_out_markdown.as_mut() {
-            message.node.sync(cx.app_mut());
-        }
-        if let Some(message) = self.empty_markdown.as_mut() {
-            message.node.sync(cx.app_mut());
-        }
-    }
-
-    fn build_content(
-        &mut self,
-        app: &mut App,
-        window: WindowId,
-        body: NodeId,
-    ) -> Result<(), EngineError> {
-        let Some(list) = self.list.clone() else {
-            return Ok(());
-        };
-        let key = self.keys.dialog.clone();
-        let theme = self.theme.clone();
-        let translate = self.translate.clone();
-        let text_size = UnifiedSize::Small.text_size();
-
-        let panel = build_node(app, window, body, |tree, body| {
-            NodeBuilder::boxed()
-                .id(format_smolstr!("{key}:panel"))
-                .style(
-                    StyleBuilder::new()
-                        .width_full()
-                        .height(px(CONTENT_HEIGHT))
-                        .flex_col()
-                        .gap(px(8.0))
-                        .min_width_0()
-                        .min_height_0()
-                        .build(),
-                )
-                .build(tree, body)
-        })?;
-
-        let header = build_node(app, window, panel, |tree, panel| {
-            NodeBuilder::boxed()
-                .id(format_smolstr!("{key}:header"))
-                .style(
-                    StyleBuilder::new()
-                        .width_full()
-                        .flex_none()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .min_width_0()
-                        .build(),
-                )
-                .build(tree, panel)
-        })?;
-        self.heading_node(app, window, header, &key, text_size)?;
-        let refresh_holder = build_node(app, window, header, |tree, header| {
-            NodeBuilder::boxed()
-                .id(format_smolstr!("{key}:refresh"))
-                .style(StyleBuilder::new().flex_none().build())
-                .build(tree, header)
-        })?;
-        self.refresh_parent = Some(refresh_holder);
-        self.build_button(app, window, refresh_holder, DialogButtonKind::Refresh)?;
-
-        let toolbar = build_node(app, window, panel, |tree, panel| {
-            NodeBuilder::boxed()
-                .id(format_smolstr!("{key}:toolbar"))
-                .style(
-                    StyleBuilder::new()
-                        .width_full()
-                        .flex_none()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .min_width_0()
-                        .build(),
-                )
-                .build(tree, panel)
-        })?;
-        let field_holder = build_node(app, window, toolbar, |tree, toolbar| {
-            NodeBuilder::boxed()
-                .id(format_smolstr!("{key}:field-holder"))
-                .style(StyleBuilder::new().flex_1().min_width_0().build())
-                .build(tree, toolbar)
-        })?;
-        let spec = Arc::new(InputSpec {
-            name: self.keys.input.clone(),
-            label: None,
-            placeholder: SmolStr::default(),
-            masked: false,
-            multiline: false,
-            readonly: false,
-            disabled: false,
-            max_length: None,
-            visible_lines: None,
-            size: ControlSize::Medium,
-            submit: Some(self.submit.clone()),
-        });
-        let input = {
-            let tree = app
-                .window_mut(window)
-                .ok_or(EngineError::UnknownWindow { window })?
-                .tree_mut();
-            input::build(
-                tree,
-                field_holder,
-                spec,
-                &theme,
-                &self.input_state,
-                &self.input_placeholder,
-            )
-        };
-        input.install(app)?;
-        self.input = Some(input.clone());
-        *self.input_slot.borrow_mut() = Some(input);
-
-        let add_holder = build_node(app, window, toolbar, |tree, toolbar| {
-            NodeBuilder::boxed()
-                .id(format_smolstr!("{key}:add"))
-                .style(StyleBuilder::new().flex_none().build())
-                .build(tree, toolbar)
-        })?;
-        self.add_parent = Some(add_holder);
-        self.build_button(app, window, add_holder, DialogButtonKind::Add)?;
-
-        let notice = self.notice;
-        let notice_language = self.language;
-        let notice_translate = translate;
-        let notice_theme = theme.clone();
-        build_node(app, window, panel, |tree, panel| {
-            NodeBuilder::text(
-                SmolStr::default(),
-                TextStylePatch::new(text_size).with_overflow(TextOverflow::Ellipsis, 1),
-            )
-            .id(format_smolstr!("{key}:notice"))
-            .style(
-                StyleBuilder::new()
-                    .width_full()
-                    .flex_none()
-                    .min_width_0()
-                    .build(),
-            )
-            .bind_style(move |cx| {
-                let notice = cx.read(&notice);
-                let (visible, foreground) = match notice.as_ref() {
-                    Some(SelectionNotice::Added) => {
-                        (true, Some(notice_theme.role(cx, Role::StatusSuccessBase)))
-                    }
-                    Some(SelectionNotice::Problem(_)) => {
-                        (true, Some(notice_theme.role(cx, Role::StatusDangerBase)))
-                    }
-                    None => (false, Some(notice_theme.role(cx, Role::FgMuted))),
-                };
-                StylePatch {
-                    foreground,
-                    visible: Some(visible),
-                    ..StylePatch::default()
-                }
-            })
-            .bind_text(move |cx| {
-                let _language = cx.read(&notice_language);
-                match cx.read(&notice).as_ref() {
-                    Some(SelectionNotice::Added) => {
-                        t_smol!(notice_translate, "widget.ethereum_wallet.add_success")
-                    }
-                    Some(SelectionNotice::Problem(failure)) => {
-                        failure.translated_message(&notice_translate)
-                    }
-                    None => SmolStr::default(),
-                }
-            })
-            .build(tree, panel)
-        })?;
-
-        let area = build_node(app, window, panel, |tree, panel| {
-            NodeBuilder::boxed()
-                .id(format_smolstr!("{key}:area"))
-                .style(
-                    StyleBuilder::new()
-                        .flex_1()
-                        .min_width_0()
-                        .min_height_0()
-                        .relative()
-                        .overflow_hidden()
-                        .build(),
-                )
-                .build(tree, panel)
-        })?;
-
-        let signed_in = self.signed_in;
-        let known = self.known;
-        let addresses = self.addresses;
-        let list_holder = build_node(app, window, area, |tree, area| {
-            NodeBuilder::boxed()
-                .id(format_smolstr!("{key}:addresses"))
-                .style(
-                    StyleBuilder::new()
-                        .size_full()
-                        .min_width_0()
-                        .min_height_0()
-                        .build(),
-                )
-                .bind_style(move |cx| StylePatch {
-                    visible: Some(
-                        *cx.read(&signed_in) && *cx.read(&known) && !cx.read(&addresses).is_empty(),
-                    ),
-                    ..StylePatch::default()
-                })
-                .build(tree, area)
-        })?;
-        list.mount(app, window, list_holder)?;
-
-        self.build_message_blocks(app, window, area, &key, text_size)?;
-
-        let footer = build_node(app, window, panel, |tree, panel| {
-            NodeBuilder::boxed()
-                .id(format_smolstr!("{key}:footer"))
-                .style(
-                    StyleBuilder::new()
-                        .width_full()
-                        .flex_none()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .build(),
-                )
-                .build(tree, panel)
-        })?;
-        build_node(app, window, footer, |tree, footer| {
-            Separator::horizontal(theme.clone()).build(tree, footer)
-        })?;
-        let close_holder = build_node(app, window, footer, |tree, footer| {
-            NodeBuilder::boxed()
-                .id(format_smolstr!("{key}:close"))
-                .style(
-                    StyleBuilder::new()
-                        .width_full()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
-                        .build(),
-                )
-                .build(tree, footer)
-        })?;
-        self.close_parent = Some(close_holder);
-        self.build_button(app, window, close_holder, DialogButtonKind::Close)?;
-        let addresses = self.addresses;
-        let limit = self.limit;
-        let ready = self.ready;
-        let known = self.known;
-        let operation = self.operation;
-        let add_request = self.add_request;
-        let input_slot = Rc::clone(&self.input_slot);
-        app.set_action_handler(window, body, self.submit.clone(), move |ctx| {
-            let Some(input) = input_slot.borrow().clone() else {
-                return;
-            };
-            let text = input.value(ctx.app_mut());
-            let address = addable_from(
-                ctx,
-                text.as_str(),
-                &addresses,
-                &limit,
-                &ready,
-                &known,
-                &operation,
-            );
-            if let Some(address) = address {
-                ctx.write(&add_request, Some(address));
-                let window = ctx.window();
-                let _ = ctx.app_mut().request_frame(window);
-            }
-        })?;
-        Ok(())
-    }
-
-    fn heading_node(
-        &self,
-        app: &mut App,
-        window: WindowId,
-        parent: NodeId,
-        key: &str,
-        text_size: LogicalPx,
-    ) -> Result<NodeId, EngineError> {
-        let addresses = self.addresses;
-        let limit = self.limit;
-        let known = self.known;
-        let language = self.language;
-        let translate = self.translate.clone();
-        let theme = self.theme.clone();
-        build_node(app, window, parent, |tree, parent| {
-            NodeBuilder::text(
-                SmolStr::default(),
-                TextStylePatch::new(text_size).with_overflow(TextOverflow::Ellipsis, 1),
-            )
-            .id(format_smolstr!("{key}:heading"))
-            .style(StyleBuilder::new().flex_1().min_width_0().build())
-            .bind_style(move |cx| StylePatch {
-                foreground: Some(theme.role(cx, Role::FgDefault)),
-                ..StylePatch::default()
-            })
-            .bind_text(move |cx| {
-                let _language = cx.read(&language);
-                let limit = *cx.read(&limit);
-                let count = cx.read(&addresses).len();
-                match (limit, *cx.read(&known)) {
-                    (Some(limit), true) => t_smol!(
-                        translate,
-                        "widget.ethereum_wallet.monitored_addresses",
-                        current = count,
-                        limit = limit
-                    ),
-                    _ => t_smol!(translate, "widget.ethereum_wallet.dialog_title"),
-                }
-            })
-            .build(tree, parent)
-        })
-    }
-
-    fn build_message_blocks(
-        &mut self,
-        app: &mut App,
-        window: WindowId,
-        area: NodeId,
-        key: &str,
-        text_size: LogicalPx,
-    ) -> Result<(), EngineError> {
-        let signed_in = self.signed_in;
-        let ready = self.ready;
-        let known = self.known;
-        let operation = self.operation;
-        let addresses = self.addresses;
-
-        let signed_out = message_block(
-            app,
-            window,
-            area,
-            format_smolstr!("{key}:signed-out"),
-            move |cx| StylePatch {
-                visible: Some(!*cx.read(&signed_in)),
-                ..StylePatch::default()
-            },
-        )?;
-        self.signed_out_parent = Some(signed_out);
-        let signed_out_text = t_smol!(self.translate, "widget.ethereum_wallet.logged_out");
-        self.signed_out_markdown = Some(mount_markdown_from(
-            app,
-            window,
-            signed_out,
-            &self.theme,
-            &signed_out_text,
-        )?);
-
-        let loading = message_block(
-            app,
-            window,
-            area,
-            format_smolstr!("{key}:loading"),
-            move |cx| StylePatch {
-                visible: Some(
-                    *cx.read(&signed_in)
-                        && !*cx.read(&known)
-                        && cx.read(&operation).is_some_and(SelectionOperation::is_read),
-                ),
-                ..StylePatch::default()
-            },
-        )?;
-        let spinner_holder = build_node(app, window, loading, |tree, loading| {
-            NodeBuilder::boxed()
-                .id(format_smolstr!("{key}:spinner-slot"))
-                .style(StyleBuilder::new().flex_none().build())
-                .build(tree, loading)
-        })?;
-        self.spinner_parent = Some(spinner_holder);
-        self.message_text(
-            app,
-            window,
-            loading,
-            text_size,
-            "widget.ethereum_wallet.loading_addresses",
-        )?;
-
-        let unavailable = message_block(
-            app,
-            window,
-            area,
-            format_smolstr!("{key}:unavailable"),
-            move |cx| StylePatch {
-                visible: Some(
-                    *cx.read(&signed_in)
-                        && !*cx.read(&known)
-                        && !cx.read(&operation).is_some_and(SelectionOperation::is_read)
-                        && !*cx.read(&ready),
-                ),
-                ..StylePatch::default()
-            },
-        )?;
-        self.message_text(
-            app,
-            window,
-            unavailable,
-            text_size,
-            "widget.ethereum_wallet.stream_unavailable",
-        )?;
-        let recover_holder = build_node(app, window, unavailable, |tree, parent| {
-            NodeBuilder::boxed()
-                .style(StyleBuilder::new().flex_none().build())
-                .build(tree, parent)
-        })?;
-        self.recover_parent = Some(recover_holder);
-        self.build_button(app, window, recover_holder, DialogButtonKind::Recover)?;
-
-        let failed = message_block(
-            app,
-            window,
-            area,
-            format_smolstr!("{key}:failed"),
-            move |cx| StylePatch {
-                visible: Some(
-                    *cx.read(&signed_in)
-                        && !*cx.read(&known)
-                        && !cx.read(&operation).is_some_and(SelectionOperation::is_read)
-                        && *cx.read(&ready),
-                ),
-                ..StylePatch::default()
-            },
-        )?;
-        self.message_text(
-            app,
-            window,
-            failed,
-            text_size,
-            "widget.ethereum_wallet.load_failed",
-        )?;
-        let retry_holder = build_node(app, window, failed, |tree, parent| {
-            NodeBuilder::boxed()
-                .style(StyleBuilder::new().flex_none().build())
-                .build(tree, parent)
-        })?;
-        self.retry_parent = Some(retry_holder);
-        self.build_button(app, window, retry_holder, DialogButtonKind::Retry)?;
-
-        let empty = message_block(
-            app,
-            window,
-            area,
-            format_smolstr!("{key}:empty"),
-            move |cx| StylePatch {
-                visible: Some(
-                    *cx.read(&signed_in) && *cx.read(&known) && cx.read(&addresses).is_empty(),
-                ),
-                ..StylePatch::default()
-            },
-        )?;
-        self.empty_parent = Some(empty);
-        let empty_text = t_smol!(self.translate, "widget.ethereum_wallet.empty_addresses");
-        self.empty_markdown = Some(mount_markdown_from(
-            app,
-            window,
-            empty,
-            &self.theme,
-            &empty_text,
-        )?);
-
-        Ok(())
-    }
-
-    fn message_text(
-        &self,
-        app: &mut App,
-        window: WindowId,
-        parent: NodeId,
-        text_size: LogicalPx,
-        key: &'static str,
-    ) -> Result<NodeId, EngineError> {
-        let language = self.language;
-        let translate = self.translate.clone();
-        let theme = self.theme.clone();
-        build_node(app, window, parent, |tree, parent| {
-            NodeBuilder::text(
-                SmolStr::default(),
-                TextStylePatch::new(text_size).with_overflow(TextOverflow::Ellipsis, 2),
-            )
-            .style(
-                StyleBuilder::new()
-                    .max_width(px(MESSAGE_WIDTH))
-                    .min_width_0()
-                    .build(),
-            )
-            .bind_style(move |cx| StylePatch {
-                foreground: Some(theme.role(cx, Role::FgMuted)),
-                ..StylePatch::default()
-            })
-            .bind_text(move |cx| {
-                let _language = cx.read(&language);
-                t_smol!(translate, key)
-            })
-            .build(tree, parent)
-        })
-    }
-
-    fn take_components(&mut self) -> DialogComponents {
-        *self.input_slot.borrow_mut() = None;
-        let delete_buttons = std::mem::take(&mut self.delete_buttons)
-            .into_values()
-            .map(|entry| entry.button)
-            .collect();
-        DialogComponents {
-            dialog: self.dialog.take(),
-            input: self.input.take(),
-            list: self.list.take(),
-            spinner: self.spinner.take(),
-            refresh: self.refresh.take(),
-            add: self.add.take(),
-            retry: self.retry.take(),
-            recover: self.recover.take(),
-            close: self.close.take(),
-            delete_buttons,
-        }
-    }
-}
-
-fn canonical_address(typed: &SmolStr) -> Option<SmolStr> {
-    let typed = typed.trim();
-    if typed.is_empty() {
-        return None;
-    }
-    Some(match typed.strip_prefix("0x") {
-        Some(hex) => format_smolstr!("0x{}", hex.to_ascii_lowercase()),
-        None => SmolStr::new(typed),
-    })
-}
-
-fn addable_from(
-    ctx: &ActionCtx<'_>,
-    typed_text: &str,
-    addresses: &Signal<Arc<[EthereumWalletSelection]>>,
-    limit: &Signal<Option<usize>>,
-    ready: &Signal<bool>,
-    known: &Signal<bool>,
-    operation: &Signal<Option<SelectionOperation>>,
-) -> Option<SmolStr> {
-    let typed = canonical_address(&SmolStr::new(typed_text.trim()))?;
-    ethereum_wallet_address(&typed)?;
-    if !(*ctx.read(ready) && *ctx.read(known) && ctx.read(operation).is_none()) {
-        return None;
-    }
-    let limit = (*ctx.read(limit))?;
-    let addresses = ctx.read(addresses);
-    if addresses.len() >= limit || addresses.iter().any(|current| current.address == typed) {
-        return None;
-    }
-    Some(typed)
-}
-
-fn build_address_row(
-    tree: &mut NodeTree,
-    parent: NodeId,
-    index: usize,
-    key: &str,
-    addresses: &Signal<Arc<[EthereumWalletSelection]>>,
-    slots: &Rc<RefCell<BTreeMap<usize, NodeId>>>,
-    theme: &ThemeHandle,
-) -> Result<(), EngineError> {
-    let row_theme = theme.clone();
-    let row = NodeBuilder::boxed()
-        .id(format_smolstr!("{key}:row:{index}"))
-        .style(
-            StyleBuilder::new()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .width_full()
-                .min_width_0()
-                .build(),
-        )
-        .build(tree, parent)?;
-
-    let text_addresses = *addresses;
-    let text_theme = row_theme;
-    NodeBuilder::text(
-        SmolStr::default(),
-        TextStylePatch::new(UnifiedSize::Medium.text_size())
-            .with_overflow(TextOverflow::Ellipsis, 1),
-    )
-    .id(format_smolstr!("{key}:row:{index}:address"))
-    .style(StyleBuilder::new().flex_1().min_width_0().build())
-    .bind_text(move |cx| {
-        cx.read(&text_addresses)
-            .get(index)
-            .map_or_else(SmolStr::default, |selection| selection.address.clone())
-    })
-    .bind_style(move |cx| StylePatch {
-        foreground: Some(text_theme.role(cx, Role::FgDefault)),
-        ..StylePatch::default()
-    })
-    .build(tree, row)?;
-
-    let slot = NodeBuilder::boxed()
-        .id(format_smolstr!("{key}:row:{index}:actions"))
-        .style(
-            StyleBuilder::new()
-                .width(UnifiedSize::Small.h())
-                .height_full()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .build(),
-        )
-        .build(tree, row)?;
-    slots.borrow_mut().insert(index, slot);
-
-    Ok(())
-}
-
-fn message_block(
-    app: &mut App,
-    window: WindowId,
-    area: NodeId,
-    id: SmolStr,
-    visible: impl Fn(&mut ReadCtx<'_>) -> StylePatch + 'static,
-) -> Result<NodeId, EngineError> {
-    build_node(app, window, area, |tree, area| {
-        NodeBuilder::boxed()
-            .id(id)
-            .style(
-                StyleBuilder::new()
-                    .absolute()
-                    .top(px(0.0))
-                    .right(px(0.0))
-                    .bottom(px(0.0))
-                    .left(px(0.0))
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.0))
-                    .padding(px(8.0))
-                    .build(),
-            )
-            .bind_style(visible)
-            .build(tree, area)
-    })
-}
-
-fn mount_markdown(
-    cx: &mut WidgetCx<'_>,
-    parent: NodeId,
-    theme: &ThemeHandle,
-    source: &str,
-) -> Result<MarkdownMessage, EngineError> {
-    let window = cx.window();
-    mount_markdown_from(cx.app_mut(), window, parent, theme, source)
-}
-
-fn mount_markdown_from(
-    app: &mut App,
-    window: WindowId,
-    parent: NodeId,
-    theme: &ThemeHandle,
-    source: &str,
-) -> Result<MarkdownMessage, EngineError> {
-    let node = MarkdownNode::mount(app, window, parent, theme.clone(), source, EmbeddedAssets)?;
-    Ok(MarkdownMessage { node })
-}
-
-fn remove_markdown(cx: &mut WidgetCx<'_>, message: MarkdownMessage) -> Result<(), EngineError> {
-    let root = message.node.root();
-    if cx.tree().get(root).is_err() {
-        return Ok(());
-    }
-    let window = cx.window();
-    cx.app_mut().remove_node(window, root).map(|_| ())
-}
-
-fn remove_button_node(app: &mut App, window: WindowId, button: &Button) -> Result<(), EngineError> {
-    let Some(node) = button.node() else {
-        return Ok(());
-    };
-    if app
-        .window(window)
-        .is_none_or(|target| target.tree().get(node).is_err())
-    {
-        return Ok(());
-    }
-    app.remove_node(window, node).map(|_| ())
-}
-
-fn release_components(app: &mut App, components: DialogComponents) {
-    if let Some(dialog) = components.dialog {
-        dialog.release(app);
-    }
-
-    if let Some(input) = components.input {
-        input.release(app);
-    }
-    if let Some(list) = components.list {
-        list.release(app);
-    }
-    if let Some(spinner) = components.spinner {
-        spinner.release(app);
-    }
-    for button in [
-        components.refresh,
-        components.add,
-        components.retry,
-        components.recover,
-        components.close,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        button.release(app);
-    }
-    for button in components.delete_buttons {
-        button.release(app);
-    }
-}
-
-struct EmbeddedAssets;
-
-impl MarkdownAssets for EmbeddedAssets {
-    fn load(&self, path: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
-        assets::bytes(path).map(std::borrow::Cow::Borrowed)
-    }
-}
-
-fn build_node(
-    app: &mut App,
-    window: WindowId,
-    parent: NodeId,
-    build: impl FnOnce(&mut NodeTree, NodeId) -> Result<NodeId, EngineError>,
-) -> Result<NodeId, EngineError> {
-    let tree = app
-        .window_mut(window)
-        .ok_or(EngineError::UnknownWindow { window })?
-        .tree_mut();
-    build(tree, parent)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::{Duration, Instant};
-
-    use i18n::{language::codes::LanguageCode, t_smol};
-    use kytrix_service_provider::service::ethereum_wallet::{
-        EthereumWalletSelection, EthereumWalletSelectionsResponse,
-    };
-    use ui_core::event::{ActionSource, Event, InputEvent, KeyCode, Modifiers};
-    use widget::{protocol::RequestId, rpc::RpcCallError, test_support::WidgetTestApp};
-
-    use super::*;
-    use crate::view::{SelectionFailure, SelectionNotice};
-
-    const FIRST: &str = "0x1111111111111111111111111111111111111111";
-    const SECOND: &str = "0x2222222222222222222222222222222222222222";
-    const CHECKSUMMED: &str = "0x52908400098527886E0F7030069857D2E4169EE7";
-    const CANONICAL: &str = "0x52908400098527886e0f7030069857d2e4169ee7";
-    const SOLANA: &str = "So11111111111111111111111111111111111111112";
-    const SETTLE_FRAMES: usize = 8;
-
-    fn translate(language: LanguageCode) -> Translate {
-        Translate::new(
-            Rc::new(i18n::embedded::load().expect("the embedded locales load")),
-            language,
-        )
-    }
-
-    fn harness() -> WidgetTestApp {
-        WidgetTestApp::with_translate(translate(LanguageCode::En))
-    }
-
-    fn address(address: &str) -> EthereumWalletSelection {
-        EthereumWalletSelection {
-            address: SmolStr::new(address),
-            created_at: 1,
-        }
-    }
-
-    fn data(addresses: Vec<EthereumWalletSelection>, limit: usize) -> SelectionData {
-        SelectionData::new(EthereumWalletSelectionsResponse {
-            selections: addresses,
-            ethereum_wallet_monitor_address_limit: limit,
-        })
-    }
-
-    fn view(signed_in: bool, ready: bool, selections: Option<SelectionData>) -> DialogView {
-        DialogView {
-            signed_in,
-            ready,
-            selections,
-            operation: None,
+            draft_address: SmolStr::default(),
             notice: None,
-            recovery: WidgetAction::new("common.retry", |_| {}),
+            list_scroll_y: 0.0,
+            mounted: None,
+            shell_dirty: true,
+            body_dirty: true,
         }
     }
 
-    fn open(harness: &mut WidgetTestApp) -> EthereumWalletDialog {
-        harness
-            .with_cx(EthereumWalletDialog::open)
-            .expect("the dialog opens")
+    pub fn draft_address(&self) -> &SmolStr {
+        &self.draft_address
     }
 
-    fn sync(harness: &mut WidgetTestApp, dialog: &mut EthereumWalletDialog, view: &DialogView) {
-        harness
-            .with_cx(|cx| dialog.sync(cx, view))
-            .expect("the dialog syncs");
+    pub fn set_draft_address(&mut self, value: SmolStr) {
+        if self.draft_address == value {
+            return;
+        }
+        self.draft_address = value;
+        if matches!(self.notice, Some(DialogNotice::Error(_))) {
+            self.notice = None;
+        }
+        self.body_dirty = true;
     }
 
-    fn settle_frames(
-        harness: &mut WidgetTestApp,
-        dialog: &mut EthereumWalletDialog,
-        view: &DialogView,
-    ) {
-        for _ in 0..SETTLE_FRAMES {
-            sync(harness, dialog, view);
-            harness.drain();
+    pub fn clear_draft(&mut self) {
+        if !self.draft_address.is_empty() {
+            self.draft_address = SmolStr::default();
+            self.body_dirty = true;
         }
     }
 
-    fn overlay(dialog: &EthereumWalletDialog) -> NodeId {
-        dialog
-            .test_dialog()
-            .expect("the kit dialog is built")
-            .popup_node()
-            .expect("the dialog is open")
+    pub fn set_notice(&mut self, notice: Option<DialogNotice>) {
+        if self.notice != notice {
+            self.notice = notice;
+            self.body_dirty = true;
+        }
     }
 
-    fn key(dialog: &EthereumWalletDialog) -> SmolStr {
-        SmolStr::new(dialog.test_dialog().expect("the kit dialog is built").key())
+    pub fn scroll_list(&mut self, delta_y: f32) {
+        self.list_scroll_y = (self.list_scroll_y + delta_y).max(0.0);
+        self.body_dirty = true;
     }
 
-    fn list_key(dialog: &EthereumWalletDialog) -> SmolStr {
-        dialog.inner.borrow().keys.list.clone()
+    pub fn mark_body_dirty(&mut self) {
+        self.body_dirty = true;
     }
 
-    fn find(
-        harness: &WidgetTestApp,
-        dialog: &EthereumWalletDialog,
-        suffix: &str,
+    pub fn mark_shell_dirty(&mut self) {
+        self.shell_dirty = true;
+        self.body_dirty = true;
+    }
+
+    pub fn is_externally_dismissed(&self, ctx: &UiContext<'_>) -> bool {
+        let Some(mounted) = self.mounted.as_ref() else {
+            return false;
+        };
+        !ctx.window
+            .interaction
+            .popups
+            .top()
+            .is_some_and(|entry| entry.id == mounted.popup_id)
+    }
+
+    pub fn close(&mut self, ctx: &mut UiContext<'_>) {
+        let Some(mounted) = self.mounted.take() else {
+            return;
+        };
+        mounted.ignore_dismiss.set(true);
+        ctx.window.interaction.popups.close(mounted.popup_id);
+        if ctx.window.tree.is_alive(mounted.scrim_node) {
+            clear_subtree_layout_cache(ctx, mounted.scrim_node);
+            ctx.window.remove_node(mounted.scrim_node);
+        }
+        ctx.window.mark_scene_dirty();
+    }
+
+    pub fn sync_ui(&mut self, ctx: &mut UiContext<'_>, state: &DialogRenderContext<'_>) {
+        let needs_shell = self.mounted.is_none() || self.shell_dirty;
+        let mut restore_input_focus = self
+            .mounted
+            .as_ref()
+            .and_then(|mounted| mounted.input_text_node)
+            .is_some_and(|node| ctx.window.interaction.focus.focused() == Some(node));
+
+        if needs_shell {
+            self.close(ctx);
+            let (win_w, _win_h) = root_window_size(ctx);
+            let dialog_w = (win_w - 40.0).clamp(340.0, 620.0);
+
+            let close_actions = Rc::clone(state.actions);
+            let close_wake = state.dispatcher.clone();
+            let ignore_dismiss = Rc::new(Cell::new(false));
+            let dismiss_flag = Rc::clone(&ignore_dismiss);
+            let dismiss_actions = Rc::clone(state.actions);
+            let dismiss_wake = state.dispatcher.clone();
+
+            let root = ctx.root();
+            let (scrim_node, body_slot, popup_id) =
+                Dialog::new(state.lang.text("widget.ethereum_wallet.dialog_title"))
+                    .width(px(dialog_w))
+                    .cancel_label(state.lang.text("common.close"))
+                    .show_confirm(false)
+                    .dismissible(true)
+                    .mount_with(
+                        ctx,
+                        root,
+                        || {},
+                        move || {
+                            close_actions.borrow_mut().push(UiAction::CloseManageDialog);
+                            close_wake.wake();
+                        },
+                        Some(Box::new(move |_| {
+                            if !dismiss_flag.get() {
+                                dismiss_actions
+                                    .borrow_mut()
+                                    .push(UiAction::CloseManageDialog);
+                                dismiss_wake.wake();
+                            }
+                        })),
+                    );
+            clear_subtree_layout_cache(ctx, scrim_node);
+
+            self.mounted = Some(MountedDialog {
+                scrim_node,
+                body_slot,
+                popup_id,
+                input_text_node: None,
+                ignore_dismiss,
+            });
+            self.shell_dirty = false;
+            self.body_dirty = true;
+        }
+
+        if self.body_dirty
+            && let Some(mounted) = self.mounted.as_ref()
+        {
+            if !needs_shell {
+                restore_input_focus = mounted
+                    .input_text_node
+                    .is_some_and(|node| ctx.window.interaction.focus.focused() == Some(node));
+            }
+            let body_slot = mounted.body_slot;
+            let input_node = self.render_body(ctx, body_slot, restore_input_focus, state);
+            if let Some(mounted) = self.mounted.as_mut() {
+                mounted.input_text_node = input_node;
+            }
+            if restore_input_focus && let Some(node) = input_node {
+                ctx.window
+                    .interaction
+                    .focus
+                    .focus(&ctx.window.tree, node, false);
+            }
+            self.body_dirty = false;
+        }
+    }
+
+    fn render_body(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        body_slot: NodeId,
+        input_focused: bool,
+        state: &DialogRenderContext<'_>,
     ) -> Option<NodeId> {
-        harness.find_by_debug_prefix(
-            overlay(dialog),
-            &format_smolstr!("{}:{suffix}", key(dialog)),
-        )
-    }
+        clear_children_and_layout_cache(ctx, body_slot);
 
-    fn find_row(
-        harness: &WidgetTestApp,
-        dialog: &EthereumWalletDialog,
-        suffix: &str,
-    ) -> Option<NodeId> {
-        harness.find_by_debug_prefix(
-            overlay(dialog),
-            &format_smolstr!("{}:{suffix}", list_key(dialog)),
-        )
-    }
+        let (_win_w, win_h) = root_window_size(ctx);
+        let panel_h = (win_h - 210.0).clamp(180.0, 360.0);
 
-    fn text_at(harness: &WidgetTestApp, dialog: &EthereumWalletDialog, suffix: &str) -> String {
-        let node = find(harness, dialog, suffix)
-            .unwrap_or_else(|| panic!("the dialog draws its {suffix} node"));
-        harness.text_of(node)
-    }
-
-    fn click(harness: &mut WidgetTestApp, button: &Button) {
-        let node = button.node().expect("the control is built");
-        let action = button
-            .action_identity()
-            .expect("the control registered a click handler");
-        let window = harness.window();
-        assert!(
-            harness
-                .app_mut()
-                .dispatch_action(window, node, action, ActionSource::Programmatic),
-            "the control is registered"
-        );
-    }
-
-    fn requests(
-        harness: &mut WidgetTestApp,
-        dialog: &mut EthereumWalletDialog,
-    ) -> Vec<DialogRequest> {
-        harness.with_cx(|cx| dialog.take_requests(cx))
-    }
-
-    fn type_address(harness: &mut WidgetTestApp, dialog: &EthereumWalletDialog, text: &str) {
-        let input = dialog.test_input().expect("the address field is built");
-        let window = harness.window();
-        let _ = harness.app_mut().set_focus(window, Some(input.editable));
-        harness.dispatch_event(Event::Input(InputEvent::Text {
-            text: SmolStr::new(text),
-            timestamp: Instant::now(),
-        }));
-    }
-
-    fn press_enter(harness: &mut WidgetTestApp, dialog: &EthereumWalletDialog) {
-        let input = dialog.test_input().expect("the address field is built");
-        let window = harness.window();
-        let _ = harness.app_mut().set_focus(window, Some(input.editable));
-        harness.dispatch_event(Event::Input(InputEvent::key_down(
-            KeyCode::Enter,
-            Modifiers::empty(),
-        )));
-    }
-
-    #[test]
-    fn an_address_should_be_read_as_the_address_it_names() {
-        assert_eq!(
-            ethereum_wallet_address(CHECKSUMMED),
-            None,
-            "the checksum case is not the case the service holds an address in"
-        );
-        assert_eq!(
-            ethereum_wallet_address(SOLANA),
-            None,
-            "a Solana address is not an Ethereum one"
+        let container = ctx.mount_box(
+            body_slot,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .height(px(panel_h))
+                .gap(px(0.0), px(8.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
         );
 
-        assert_eq!(
-            canonical_address(&SmolStr::new_static(CHECKSUMMED)),
-            Some(SmolStr::new_static(CANONICAL)),
-            "an Ethereum address is the address it names in either case"
-        );
-        assert_eq!(
-            canonical_address(&SmolStr::new_static(CANONICAL)),
-            Some(SmolStr::new_static(CANONICAL)),
-            "an address already written the way the service holds it is left alone"
-        );
-        assert_eq!(
-            canonical_address(&SmolStr::new_static(
-                "  0x2222222222222222222222222222222222222222  "
-            )),
-            Some(SmolStr::new_static(SECOND)),
-            "whitespace around an address is not part of one"
-        );
-        assert_eq!(
-            canonical_address(&SmolStr::new_static(SOLANA)),
-            Some(SmolStr::new_static(SOLANA)),
-            "an address that is not written in hex is left as it was typed"
-        );
-        assert_eq!(canonical_address(&SmolStr::new_static("")), None);
-        assert_eq!(canonical_address(&SmolStr::new_static("   ")), None);
-    }
-
-    #[test]
-    fn a_dialog_should_draw_the_heading_and_the_addresses_the_pane_holds() {
-        let mut harness = harness();
-        let mut dialog = open(&mut harness);
-        let view = view(true, true, Some(data(vec![address(FIRST)], 3)));
-        settle_frames(&mut harness, &mut dialog, &view);
-
-        assert!(
-            text_at(&harness, &dialog, "heading").contains("Selected addresses: 1/3"),
-            "the heading reads the addresses against the quota"
-        );
-        let row = find_row(&harness, &dialog, "row:0:address")
-            .expect("the list draws the address the pane holds");
-        assert_eq!(harness.text_of(row), FIRST);
-        assert!(
-            dialog.test_delete_button(0).is_some(),
-            "the row carries the control that stops monitoring it"
-        );
-    }
-
-    #[test]
-    fn typing_an_address_should_offer_it_to_the_pane() {
-        let mut harness = harness();
-        let mut dialog = open(&mut harness);
-        let view = view(true, true, Some(data(vec![address(FIRST)], 3)));
-        settle_frames(&mut harness, &mut dialog, &view);
-
-        type_address(&mut harness, &dialog, SECOND);
-        settle_frames(&mut harness, &mut dialog, &view);
-        let add = dialog
-            .test_add_button()
-            .expect("the toolbar draws the add control");
-        click(&mut harness, &add);
-        assert_eq!(
-            requests(&mut harness, &mut dialog),
-            vec![DialogRequest::Add(SmolStr::new_static(SECOND))],
-            "the address the field holds is the one that was asked for"
+        let header = ctx.mount_box(
+            container,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .flex_shrink(0.0)
+                .align_center()
+                .gap(px(8.0), px(0.0))
+                .min_width(px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
         );
 
-        type_address(&mut harness, &dialog, FIRST);
-        settle_frames(&mut harness, &mut dialog, &view);
-        click(&mut harness, &add);
-        assert!(
-            requests(&mut harness, &mut dialog).is_empty(),
-            "an address already monitored is not offered"
-        );
-    }
-
-    #[test]
-    fn pressing_enter_in_the_address_field_should_offer_the_typed_address() {
-        let mut harness = harness();
-        let mut dialog = open(&mut harness);
-        let view = view(true, true, Some(data(vec![address(FIRST)], 3)));
-        settle_frames(&mut harness, &mut dialog, &view);
-
-        press_enter(&mut harness, &dialog);
-        assert!(
-            requests(&mut harness, &mut dialog).is_empty(),
-            "an empty field has nothing to offer"
-        );
-
-        type_address(&mut harness, &dialog, SECOND);
-        settle_frames(&mut harness, &mut dialog, &view);
-        press_enter(&mut harness, &dialog);
-        assert_eq!(
-            requests(&mut harness, &mut dialog),
-            vec![DialogRequest::Add(SmolStr::new_static(SECOND))],
-            "Enter offers the address the field holds, as the add control does"
-        );
-    }
-
-    #[test]
-    fn a_full_quota_should_refuse_another_address() {
-        let mut harness = harness();
-        let mut dialog = open(&mut harness);
-        let view = view(true, true, Some(data(vec![address(FIRST)], 1)));
-        settle_frames(&mut harness, &mut dialog, &view);
-
-        type_address(&mut harness, &dialog, SECOND);
-        settle_frames(&mut harness, &mut dialog, &view);
-        let add = dialog
-            .test_add_button()
-            .expect("the toolbar draws the add control");
-        click(&mut harness, &add);
-
-        assert!(
-            requests(&mut harness, &mut dialog).is_empty(),
-            "the address past the quota is not one the account may monitor"
-        );
-        assert!(
-            dialog.test_delete_button(0).is_some(),
-            "a full quota is not a reason to refuse leaving one"
-        );
-    }
-
-    #[test]
-    fn removing_an_address_should_ask_the_pane() {
-        let mut harness = harness();
-        let mut dialog = open(&mut harness);
-        let view = view(
-            true,
-            true,
-            Some(data(vec![address(FIRST), address(SECOND)], 3)),
-        );
-        settle_frames(&mut harness, &mut dialog, &view);
-
-        let delete = dialog
-            .test_delete_button(0)
-            .expect("the first row carries its control");
-        click(&mut harness, &delete);
-
-        assert_eq!(
-            requests(&mut harness, &mut dialog),
-            vec![DialogRequest::Delete(SmolStr::new_static(FIRST))],
-            "the address of the row that was clicked is the one that was asked to leave"
-        );
-    }
-
-    #[test]
-    fn a_shrunk_address_list_should_release_the_controls_it_no_longer_shows() {
-        let mut harness = harness();
-        let mut dialog = open(&mut harness);
-        let two_rows = view(
-            true,
-            true,
-            Some(data(vec![address(FIRST), address(SECOND)], 3)),
-        );
-        settle_frames(&mut harness, &mut dialog, &two_rows);
-        let before = harness.signal_slot_stats();
-        assert!(
-            dialog.test_delete_button(1).is_some(),
-            "the second row carries its control"
-        );
-
-        let one_row = view(true, true, Some(data(vec![address(FIRST)], 3)));
-        settle_frames(&mut harness, &mut dialog, &one_row);
-
-        assert!(
-            dialog.test_delete_button(1).is_none(),
-            "the control of the row that is gone is let go"
-        );
-        assert!(
-            dialog.test_delete_button(0).is_some(),
-            "the row still shown keeps its control"
-        );
-        assert!(
-            harness.signal_slot_stats().live < before.live,
-            "the released control returns its value slots"
-        );
-    }
-
-    #[test]
-    fn the_row_controls_should_follow_the_language() {
-        let mut harness = harness();
-        let mut dialog = open(&mut harness);
-        let view = view(true, true, Some(data(vec![address(FIRST)], 3)));
-        settle_frames(&mut harness, &mut dialog, &view);
-
-        let english = t_smol!(
-            translate(LanguageCode::En),
-            "widget.ethereum_wallet.delete_address"
-        );
-        assert_eq!(
-            dialog
-                .test_delete_button(0)
-                .expect("the row carries its control")
-                .a11y_label_text(),
-            Some(english.as_str()),
-            "the row control names what it does"
-        );
-
-        harness.switch_language(LanguageCode::ZhCn);
-        settle_frames(&mut harness, &mut dialog, &view);
-
-        let chinese = t_smol!(
-            translate(LanguageCode::ZhCn),
-            "widget.ethereum_wallet.delete_address"
-        );
-        assert_eq!(
-            dialog
-                .test_delete_button(0)
-                .expect("the row control is rebuilt")
-                .a11y_label_text(),
-            Some(chinese.as_str()),
-            "the control is rebuilt in the language showing now"
-        );
-    }
-
-    #[test]
-    fn a_loading_address_list_should_be_announced_as_a_progress() {
-        let mut harness = harness();
-        let mut dialog = open(&mut harness);
-        let mut view = view(true, true, None);
-        view.operation = Some(SelectionOperation::Loading);
-        settle_frames(&mut harness, &mut dialog, &view);
-
-        let spinner = dialog
-            .test_spinner()
-            .expect("the loading block draws its spinner");
-        let node = spinner.node().expect("the spinner is mounted");
-        harness.enable_a11y_capture();
-        harness.drain();
-
-        assert!(
-            !harness.a11y_hidden(node),
-            "the progress indicator is announced with the loading sentence"
-        );
-    }
-
-    #[test]
-    fn a_dialog_should_follow_the_language() {
-        let mut harness = harness();
-        let mut dialog = open(&mut harness);
-        let view = view(false, false, None);
-        settle_frames(&mut harness, &mut dialog, &view);
-
-        let add = dialog.test_add_button().expect("the toolbar is built");
-        assert_eq!(
-            add.a11y_label_text(),
-            Some(
-                t_smol!(
-                    translate(LanguageCode::En),
-                    "widget.ethereum_wallet.add_address"
-                )
-                .as_str()
-            )
-        );
-        let markdown = harness
-            .find_by_debug_prefix(overlay(&dialog), "MARKDOWN")
-            .expect("the signed-out sentence is drawn as rich text");
-        let english = harness.text_of(markdown);
-        assert!(
-            english.contains("register or log in"),
-            "the sentence is resolved and drawn: {english}"
-        );
-        assert!(
-            !english.contains("<p"),
-            "the markup never reaches the user: {english}"
-        );
-
-        harness.switch_language(LanguageCode::ZhCn);
-        settle_frames(&mut harness, &mut dialog, &view);
-
-        let add = dialog.test_add_button().expect("the toolbar is rebuilt");
-        assert_eq!(
-            add.a11y_label_text(),
-            Some(
-                t_smol!(
-                    translate(LanguageCode::ZhCn),
-                    "widget.ethereum_wallet.add_address"
-                )
-                .as_str()
+        let count = state.selections.map_or(0, SelectionData::len);
+        let heading_text = match (state.selections.is_some(), state.effective_limit) {
+            (true, Some(limit)) => t_smol!(
+                state.lang.translate(),
+                "widget.ethereum_wallet.monitored_addresses",
+                current = count,
+                limit = limit
             ),
-            "the control is rebuilt in the language showing now"
-        );
-        let markdown = harness
-            .find_by_debug_prefix(overlay(&dialog), "MARKDOWN")
-            .expect("the sentence is parsed again");
-        let chinese = harness.text_of(markdown);
-        assert!(
-            chinese.contains("需要注册"),
-            "the sentence is in the language showing now: {chinese}"
-        );
-        assert!(
-            !chinese.contains("<p"),
-            "the markup never reaches the user: {chinese}"
-        );
-    }
+            (false, _) if state.fetching => {
+                state.lang.text("widget.ethereum_wallet.loading_addresses")
+            }
+            (_, Some(limit)) => t_smol!(
+                state.lang.translate(),
+                "widget.ethereum_wallet.monitored_addresses",
+                current = count,
+                limit = limit
+            ),
+            _ => state.lang.text("widget.ethereum_wallet.dialog_title"),
+        };
 
-    #[test]
-    fn a_dialog_without_a_stream_should_offer_the_panes_recovery() {
-        let mut harness = harness();
-        let mut dialog = open(&mut harness);
-        let ran = Rc::new(Cell::new(false));
-        let ran_in_action = Rc::clone(&ran);
-        let mut view = view(true, false, None);
-        view.recovery = WidgetAction::new("common.retry", move |_| ran_in_action.set(true));
-        settle_frames(&mut harness, &mut dialog, &view);
-
-        assert!(
-            text_at(&harness, &dialog, "unavailable").contains("not connected"),
-            "the dialog says the stream is not connected"
-        );
-        let recover = dialog
-            .test_recover_button()
-            .expect("the unavailable block draws the pane's recovery control");
-        click(&mut harness, &recover);
-        assert!(ran.get(), "the pane's recovery runs");
-    }
-
-    #[test]
-    fn a_read_that_failed_should_offer_another_read() {
-        let mut harness = harness();
-        let mut dialog = open(&mut harness);
-        let mut view = view(true, true, None);
-        view.notice = Some(SelectionNotice::Problem(SelectionFailure::Rpc(
-            RpcCallError::ServiceClosed {
-                request_id: RequestId::new(2),
-            },
-        )));
-        settle_frames(&mut harness, &mut dialog, &view);
-
-        assert!(
-            text_at(&harness, &dialog, "failed").contains("Could not load wallet addresses"),
-            "the dialog says the read failed"
-        );
-        let retry = dialog
-            .test_retry_button()
-            .expect("the failed read offers another read");
-        let node = retry.node().expect("the retry control is built");
-        assert!(harness.visible(node), "the retry control is on screen");
-        click(&mut harness, &retry);
-        assert_eq!(
-            requests(&mut harness, &mut dialog),
-            vec![DialogRequest::Reload],
-            "the control asks the pane to read again"
-        );
-    }
-
-    #[test]
-    fn closing_the_dialog_should_release_it() {
-        let mut harness = harness();
-        let baseline = harness.signal_slot_stats();
-        let mut dialog = open(&mut harness);
-        let view = view(true, true, Some(data(vec![address(FIRST)], 3)));
-        settle_frames(&mut harness, &mut dialog, &view);
-        assert!(
-            harness.signal_slot_stats().live > baseline.live,
-            "the dialog mints its own values"
-        );
-        let submit = dialog.test_submit_action();
-        assert!(
-            harness.app().node_handler_registered(&submit),
-            "the address field's submit action is registered"
+        let mut heading_style = ctx
+            .theme
+            .text_style(TextRole::Label, ctx.theme.palette.text_primary);
+        heading_style.wrap = TextWrap::NoWrap;
+        heading_style.overflow = TextOverflow::Ellipsis;
+        heading_style.max_lines = Some(1);
+        ctx.mount_text_styled(
+            header,
+            heading_text.clone(),
+            heading_style,
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .min_width(px(0.0))
+                .flex_shrink(1.0),
         );
 
-        let close = dialog.test_close_button().expect("the footer is built");
-        click(&mut harness, &close);
-        for _ in 0..SETTLE_FRAMES {
-            harness.advance(Duration::from_millis(40));
-            sync(&mut harness, &mut dialog, &view);
-            if dialog.finished() {
-                break;
+        let header_right = ctx.mount_box(
+            header,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(px(6.0), px(0.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+
+        if let Some(limit) = state.effective_limit {
+            let quota_badge_text = format_smolstr!("{count}/{limit}");
+            let tone = if count >= limit {
+                BadgeTone::Warning
+            } else {
+                BadgeTone::Neutral
+            };
+            let badge = Badge::new(quota_badge_text.clone())
+                .tone(tone)
+                .mount(ctx, header_right);
+            ctx.set_a11y(
+                badge,
+                accesskit::Role::Status,
+                heading_text,
+                Some(quota_badge_text),
+            );
+        }
+
+        let can_refresh = state.signed_in && !state.fetching && !state.mutating;
+        let refresh_queue = Rc::clone(state.actions);
+        let refresh_wake = state.dispatcher.clone();
+        IconButton::new(
+            IconName::Refresh,
+            state.lang.text("widget.ethereum_wallet.refresh"),
+        )
+        .tone(ButtonTone::Ghost)
+        .size(ControlSize::Xs)
+        .disabled(!can_refresh)
+        .mount_with(ctx, header_right, move || {
+            refresh_queue.borrow_mut().push(UiAction::RefreshSelections);
+            refresh_wake.wake();
+        });
+
+        let controls_enabled =
+            state.signed_in && state.selections.is_some() && !state.fetching && !state.mutating;
+        let input_row = ctx.mount_box(
+            container,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .flex_shrink(0.0)
+                .align_center()
+                .gap(px(8.0), px(0.0))
+                .min_width(px(0.0)),
+            VisualStyle::default(),
+        );
+
+        let input_wrap = ctx.mount_box(
+            input_row,
+            LayoutStyle::default()
+                .row()
+                .flex_grow(1.0)
+                .min_width(px(0.0))
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let placeholder = state
+            .lang
+            .text("widget.ethereum_wallet.address_placeholder");
+        let is_invalid = matches!(
+            self.notice,
+            Some(DialogNotice::Error(DialogError::InvalidAddress))
+        );
+        let change_queue = Rc::clone(state.actions);
+        let change_wake = state.dispatcher.clone();
+        let submit_queue = Rc::clone(state.actions);
+        let submit_wake = state.dispatcher.clone();
+        let (_, input_text_node) = TextInput::new(self.draft_address.clone())
+            .placeholder(placeholder.clone())
+            .size(ControlSize::Sm)
+            .a11y_label(placeholder)
+            .disabled(!controls_enabled)
+            .invalid(is_invalid)
+            .focused(input_focused)
+            .mount_with(
+                ctx,
+                input_wrap,
+                move |next| {
+                    change_queue
+                        .borrow_mut()
+                        .push(UiAction::SetDraftAddress(next));
+                    change_wake.wake();
+                },
+                move |_| {
+                    submit_queue.borrow_mut().push(UiAction::SubmitAddAddress);
+                    submit_wake.wake();
+                },
+            );
+
+        let add_wrap = ctx.mount_box(
+            input_row,
+            LayoutStyle::default().row().flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        let add_queue = Rc::clone(state.actions);
+        let add_wake = state.dispatcher.clone();
+        Button::new(state.lang.text("widget.ethereum_wallet.add_address"))
+            .tone(ButtonTone::Primary)
+            .size(ControlSize::Sm)
+            .leading_icon(IconName::Plus)
+            .disabled(!controls_enabled)
+            .mount_with(ctx, add_wrap, move || {
+                add_queue.borrow_mut().push(UiAction::SubmitAddAddress);
+                add_wake.wake();
+            });
+
+        if let Some(notice) = &self.notice {
+            match notice {
+                DialogNotice::Added => {
+                    AlertBanner::new(
+                        state.lang.text("widget.ethereum_wallet.add_success"),
+                        AlertTone::Success,
+                    )
+                    .mount(ctx, container);
+                }
+                DialogNotice::Error(error) => {
+                    let mut banner =
+                        AlertBanner::new(error.localized_message(state.lang), AlertTone::Danger);
+                    if let Some(detail) = error.detail() {
+                        banner = banner.detail(detail);
+                    }
+                    banner.mount(ctx, container);
+                }
             }
         }
-        assert!(dialog.finished(), "the close control ends the dialog");
 
-        harness.with_cx(|cx| dialog.release(cx));
-        assert_eq!(
-            harness.signal_slot_stats().live,
-            baseline.live,
-            "releasing the dialog reclaims its values"
-        );
-        assert!(
-            !harness.app().node_handler_registered(&submit),
-            "releasing the dialog unregisters the address field's submit action"
-        );
+        let list_panel = SunkenBox::new()
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .flex_grow(1.0)
+                    .width_percent(1.0)
+                    .min_size(px(0.0), px(0.0))
+                    .padding(LogicalEdges::all(px(4.0)))
+                    .overflow_hidden(),
+            )
+            .mount(ctx, container);
+
+        if !state.signed_in {
+            let text =
+                strip_paragraph_markup(&state.lang.text("widget.ethereum_wallet.logged_out"));
+            EmptyState::new(text)
+                .icon(Some(IconName::Lock))
+                .mount(ctx, list_panel);
+        } else if state.selections.is_none() && state.fetching {
+            let loading_box = ctx.mount_box(
+                list_panel,
+                LayoutStyle::default()
+                    .column()
+                    .fill()
+                    .align_center()
+                    .justify_center()
+                    .gap(px(0.0), px(8.0)),
+                VisualStyle::default(),
+            );
+            Spinner::new(px(18.0)).mount(ctx, loading_box);
+            ctx.mount_text(
+                loading_box,
+                state.lang.text("widget.ethereum_wallet.loading_addresses"),
+                TextRole::Meta,
+                ctx.theme.palette.text_muted,
+                LayoutStyle::default(),
+            );
+        } else if let (None, Some(error)) = (state.selections, state.load_error) {
+            let failed_box = ctx.mount_box(
+                list_panel,
+                LayoutStyle::default()
+                    .column()
+                    .fill()
+                    .align_center()
+                    .justify_center()
+                    .gap(px(0.0), px(8.0))
+                    .padding(LogicalEdges::all(px(10.0))),
+                VisualStyle::default(),
+            );
+            EmptyState::new(state.lang.text("widget.ethereum_wallet.load_failed"))
+                .description(error.localized_message(state.lang))
+                .icon(Some(IconName::AlertTriangle))
+                .mount(ctx, failed_box);
+            let retry_queue = Rc::clone(state.actions);
+            let retry_wake = state.dispatcher.clone();
+            Button::new(state.lang.text("common.retry"))
+                .tone(ButtonTone::Glass)
+                .size(ControlSize::Sm)
+                .mount_with(ctx, failed_box, move || {
+                    retry_queue.borrow_mut().push(UiAction::RefreshSelections);
+                    retry_wake.wake();
+                });
+        } else if let Some(data) = state.selections {
+            if data.is_empty() {
+                let text = strip_paragraph_markup(
+                    &state.lang.text("widget.ethereum_wallet.empty_addresses"),
+                );
+                EmptyState::new(text)
+                    .icon(Some(IconName::Wallet))
+                    .mount(ctx, list_panel);
+            } else {
+                let list_viewport_h = (panel_h - 110.0).max(ADDRESS_ROW_HEIGHT_PX * 3.0);
+                self.render_address_list(ctx, list_panel, data, list_viewport_h, state);
+            }
+        } else if !state.stream_ready {
+            let loading_box = ctx.mount_box(
+                list_panel,
+                LayoutStyle::default()
+                    .column()
+                    .fill()
+                    .align_center()
+                    .justify_center()
+                    .gap(px(0.0), px(8.0)),
+                VisualStyle::default(),
+            );
+            Spinner::new(px(18.0)).mount(ctx, loading_box);
+            ctx.mount_text(
+                loading_box,
+                state.lang.text("common.connecting"),
+                TextRole::Meta,
+                ctx.theme.palette.text_muted,
+                LayoutStyle::default(),
+            );
+        }
+
+        clear_subtree_layout_cache(ctx, body_slot);
+        Some(input_text_node)
     }
+
+    fn render_address_list(
+        &mut self,
+        ctx: &mut UiContext<'_>,
+        list_panel: NodeId,
+        data: &SelectionData,
+        viewport_h: f32,
+        state: &DialogRenderContext<'_>,
+    ) {
+        let mut model = VirtualListModel::uniform(
+            data.len(),
+            px(ADDRESS_ROW_HEIGHT_PX),
+            px(viewport_h.max(ADDRESS_ROW_HEIGHT_PX)),
+        );
+        model.scroll_by(self.list_scroll_y);
+        self.list_scroll_y = model.scroll_y.value();
+
+        let on_scroll: Option<ScrollCallback> = {
+            let queue = Rc::clone(state.actions);
+            let wake = state.dispatcher.clone();
+            Some(Rc::new(RefCell::new(move |delta_y: f32| {
+                queue
+                    .borrow_mut()
+                    .push(UiAction::ScrollDialogAddresses(delta_y));
+                wake.wake();
+            })))
+        };
+
+        let delete_disabled = !state.signed_in || state.fetching || state.mutating;
+        let copy_label = state.lang.text("window.account.copy_wallet_address");
+        let delete_label = state.lang.text("widget.ethereum_wallet.delete_address");
+
+        VirtualList::new(state.lang.text("widget.ethereum_wallet.dialog_title"))
+            .separators(true)
+            .mount(ctx, list_panel, &model, on_scroll, |ctx, slot, idx| {
+                let Some(selection) = data.selections().get(idx) else {
+                    return;
+                };
+                let address = selection.address.clone();
+                ctx.set_a11y(slot, accesskit::Role::ListItem, address.clone(), None);
+
+                let row = ctx.mount_box(
+                    slot,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .height(px(ADDRESS_ROW_HEIGHT_PX))
+                        .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                        .align_center()
+                        .justify_between()
+                        .gap(px(6.0), px(0.0))
+                        .min_width(px(0.0))
+                        .overflow_hidden(),
+                    ctx.theme.surface_visual(SurfaceRole::FlatRow),
+                );
+
+                let mut addr_style = ctx
+                    .theme
+                    .text_style(TextRole::Code, ctx.theme.palette.text_primary);
+                addr_style.wrap = TextWrap::NoWrap;
+                addr_style.overflow = TextOverflow::Ellipsis;
+                addr_style.max_lines = Some(1);
+                ctx.mount_text_styled(
+                    row,
+                    address.clone(),
+                    addr_style,
+                    LayoutStyle::default()
+                        .flex_grow(1.0)
+                        .min_width(px(0.0))
+                        .flex_shrink(1.0),
+                );
+
+                let actions_box = ctx.mount_box(
+                    row,
+                    LayoutStyle::default()
+                        .row()
+                        .align_center()
+                        .gap(px(4.0), px(0.0))
+                        .flex_shrink(0.0),
+                    VisualStyle::default(),
+                );
+
+                let copy_addr = address.clone();
+                let copy_queue = Rc::clone(state.actions);
+                let copy_wake = state.dispatcher.clone();
+                IconButton::new(IconName::Copy, format_smolstr!("{copy_label} {address}"))
+                    .tone(ButtonTone::Ghost)
+                    .size(ControlSize::Xs)
+                    .mount_with(ctx, actions_box, move || {
+                        copy_queue
+                            .borrow_mut()
+                            .push(UiAction::CopyText(copy_addr.clone()));
+                        copy_wake.wake();
+                    });
+
+                let url = explorer_url_for_address(&address);
+                let url_queue = Rc::clone(state.actions);
+                let url_wake = state.dispatcher.clone();
+                IconButton::new(
+                    IconName::ExternalLink,
+                    format_smolstr!("Etherscan {address}"),
+                )
+                .tone(ButtonTone::Ghost)
+                .size(ControlSize::Xs)
+                .mount_with(ctx, actions_box, move || {
+                    url_queue.borrow_mut().push(UiAction::OpenUrl(url.clone()));
+                    url_wake.wake();
+                });
+
+                let delete_addr = address.clone();
+                let delete_queue = Rc::clone(state.actions);
+                let delete_wake = state.dispatcher.clone();
+                IconButton::new(IconName::Trash, format_smolstr!("{delete_label} {address}"))
+                    .tone(ButtonTone::Danger)
+                    .size(ControlSize::Xs)
+                    .disabled(delete_disabled)
+                    .mount_with(ctx, actions_box, move || {
+                        delete_queue
+                            .borrow_mut()
+                            .push(UiAction::DeleteAddress(delete_addr.clone()));
+                        delete_wake.wake();
+                    });
+            });
+    }
+}
+
+fn root_window_size(ctx: &UiContext<'_>) -> (f32, f32) {
+    let vp = ctx.window.viewport;
+    (vp.width.value().max(360.0), vp.height.value().max(260.0))
 }

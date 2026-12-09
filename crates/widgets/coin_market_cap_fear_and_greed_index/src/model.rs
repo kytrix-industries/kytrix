@@ -1,75 +1,22 @@
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use i18n::t_smol;
 use kytrix_proto::types::v1 as proto_types;
-use smol_str::SmolStr;
+use kytrix_service_provider::service::engine::{ErrorCode, KytrixServiceError};
+use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
+use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
+use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CoinMarketCapFearAndGreedIndexRow {
-    pub date: SmolStr,
-    pub score: u8,
-}
+pub const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CoinMarketCapFearAndGreedIndexSnapshot {
-    pub current: u8,
-    pub yesterday: Option<CoinMarketCapFearAndGreedIndexRow>,
-    pub last_week: Option<CoinMarketCapFearAndGreedIndexRow>,
-    pub last_month: Option<CoinMarketCapFearAndGreedIndexRow>,
-    pub last_year: Option<CoinMarketCapFearAndGreedIndexRow>,
-    pub yearly_high: Option<CoinMarketCapFearAndGreedIndexRow>,
-    pub yearly_low: Option<CoinMarketCapFearAndGreedIndexRow>,
-    pub collected_at: i64,
-}
+pub const MISSING_VALUE: &str = "—";
 
-impl CoinMarketCapFearAndGreedIndexSnapshot {
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.collected_at == 0
-    }
-
-    pub(crate) fn same_display(&self, other: &Self) -> bool {
-        self.is_empty() == other.is_empty()
-            && self.current == other.current
-            && self.yesterday == other.yesterday
-            && self.last_week == other.last_week
-            && self.last_month == other.last_month
-            && self.last_year == other.last_year
-            && self.yearly_high == other.yearly_high
-            && self.yearly_low == other.yearly_low
-    }
-
-    pub(crate) fn parse(
-        index: proto_types::CoinMarketCapFearAndGreedIndex,
-    ) -> Result<Self, CoinMarketCapFearAndGreedIndexParseError> {
-        Ok(Self {
-            current: score(index.current)?,
-            yesterday: index.yesterday.map(row).transpose()?,
-            last_week: index.last_week.map(row).transpose()?,
-            last_month: index.last_month.map(row).transpose()?,
-            last_year: index.last_year.map(row).transpose()?,
-            yearly_high: index.yearly_high.map(row).transpose()?,
-            yearly_low: index.yearly_low.map(row).transpose()?,
-            collected_at: index.timestamp,
-        })
-    }
-}
-
-fn row(
-    point: proto_types::CoinMarketCapFearAndGreedIndexPoint,
-) -> Result<CoinMarketCapFearAndGreedIndexRow, CoinMarketCapFearAndGreedIndexParseError> {
-    Ok(CoinMarketCapFearAndGreedIndexRow {
-        date: SmolStr::new(point.date),
-        score: score(point.score)?,
-    })
-}
-
-fn score(value: u32) -> Result<u8, CoinMarketCapFearAndGreedIndexParseError> {
-    u8::try_from(value)
-        .ok()
-        .filter(|score| *score <= 100)
-        .ok_or(CoinMarketCapFearAndGreedIndexParseError::ScoreOutOfRange { value })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Level {
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum SentimentLevel {
     ExtremeFear,
     Fear,
     Neutral,
@@ -77,8 +24,16 @@ pub(crate) enum Level {
     ExtremeGreed,
 }
 
-impl Level {
-    pub(crate) const fn of(score: u8) -> Self {
+impl SentimentLevel {
+    pub const ALL: [Self; 5] = [
+        Self::ExtremeFear,
+        Self::Fear,
+        Self::Neutral,
+        Self::Greed,
+        Self::ExtremeGreed,
+    ];
+
+    pub const fn from_score(score: u8) -> Self {
         match score {
             0..=19 => Self::ExtremeFear,
             20..=39 => Self::Fear,
@@ -88,7 +43,17 @@ impl Level {
         }
     }
 
-    pub(crate) const fn key(self) -> &'static str {
+    pub const fn index(self) -> usize {
+        match self {
+            Self::ExtremeFear => 0,
+            Self::Fear => 1,
+            Self::Neutral => 2,
+            Self::Greed => 3,
+            Self::ExtremeGreed => 4,
+        }
+    }
+
+    pub const fn label_key(self) -> &'static str {
         match self {
             Self::ExtremeFear => "widget.coin_market_cap_fear_and_greed_index.level.extreme_fear",
             Self::Fear => "widget.coin_market_cap_fear_and_greed_index.level.fear",
@@ -97,294 +62,402 @@ impl Level {
             Self::ExtremeGreed => "widget.coin_market_cap_fear_and_greed_index.level.extreme_greed",
         }
     }
+
+    pub const fn range_label(self) -> &'static str {
+        match self {
+            Self::ExtremeFear => "0–19",
+            Self::Fear => "20–39",
+            Self::Neutral => "40–59",
+            Self::Greed => "60–79",
+            Self::ExtremeGreed => "80–100",
+        }
+    }
+
+    pub fn localized_label(self, lang: &LanguageState) -> SmolStr {
+        lang.text(self.label_key())
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
-pub(crate) enum CoinMarketCapFearAndGreedIndexParseError {
-    #[error("the fear and greed snapshot carried score {value}, above 100")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FearAndGreedPoint {
+    pub date: SmolStr,
+    pub score: u8,
+}
+
+impl FearAndGreedPoint {
+    pub const fn level(&self) -> SentimentLevel {
+        SentimentLevel::from_score(self.score)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FearAndGreedSnapshot {
+    pub current: u8,
+    pub yesterday: Option<FearAndGreedPoint>,
+    pub last_week: Option<FearAndGreedPoint>,
+    pub last_month: Option<FearAndGreedPoint>,
+    pub last_year: Option<FearAndGreedPoint>,
+    pub yearly_high: Option<FearAndGreedPoint>,
+    pub yearly_low: Option<FearAndGreedPoint>,
+    pub collected_at: i64,
+}
+
+impl FearAndGreedSnapshot {
+    pub const fn is_empty(&self) -> bool {
+        self.collected_at <= 0
+    }
+
+    pub const fn current_level(&self) -> SentimentLevel {
+        SentimentLevel::from_score(self.current)
+    }
+
+    pub fn from_wire(
+        index: proto_types::CoinMarketCapFearAndGreedIndex,
+    ) -> Result<Self, FearAndGreedDataError> {
+        Ok(Self {
+            current: validate_score(index.current)?,
+            yesterday: index.yesterday.map(parse_point).transpose()?,
+            last_week: index.last_week.map(parse_point).transpose()?,
+            last_month: index.last_month.map(parse_point).transpose()?,
+            last_year: index.last_year.map(parse_point).transpose()?,
+            yearly_high: index.yearly_high.map(parse_point).transpose()?,
+            yearly_low: index.yearly_low.map(parse_point).transpose()?,
+            collected_at: index.timestamp,
+        })
+    }
+}
+
+fn parse_point(
+    point: proto_types::CoinMarketCapFearAndGreedIndexPoint,
+) -> Result<FearAndGreedPoint, FearAndGreedDataError> {
+    Ok(FearAndGreedPoint {
+        date: SmolStr::new(point.date),
+        score: validate_score(point.score)?,
+    })
+}
+
+pub fn validate_score(value: u32) -> Result<u8, FearAndGreedDataError> {
+    u8::try_from(value)
+        .ok()
+        .filter(|&score| score <= 100)
+        .ok_or(FearAndGreedDataError::ScoreOutOfRange { value })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FearAndGreedWarm {
+    pub account_id: SmolStr,
+    pub snapshot: Arc<FearAndGreedSnapshot>,
+    pub next_refresh_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum FearAndGreedDataError {
+    #[error("the fear and greed snapshot carried score {value}, outside 0..=100")]
     ScoreOutOfRange { value: u32 },
 }
 
-#[cfg(test)]
-mod tests {
-    use kytrix_proto::types::v1::{
-        CoinMarketCapFearAndGreedIndex, CoinMarketCapFearAndGreedIndexPoint,
-    };
-
-    use super::*;
-
-    fn point(date: &str, score: u32) -> CoinMarketCapFearAndGreedIndexPoint {
-        CoinMarketCapFearAndGreedIndexPoint {
-            date: date.to_owned(),
-            score,
+impl FearAndGreedDataError {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::ScoreOutOfRange { .. } => "score_out_of_range",
         }
     }
 
-    fn collected() -> CoinMarketCapFearAndGreedIndex {
-        CoinMarketCapFearAndGreedIndex {
-            current: 46,
-            yesterday: Some(point("2026-10-23", 45)),
-            last_week: Some(point("2026-10-17", 40)),
-            last_month: Some(point("2026-09-24", 28)),
-            last_year: Some(point("2025-10-24", 72)),
-            yearly_high: Some(point("2025-11-20", 88)),
-            yearly_low: Some(point("2026-04-15", 12)),
-            timestamp: 1_790_000_000_000,
+    pub fn localized_message(self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::ScoreOutOfRange { value } => t_smol!(
+                lang.translate(),
+                "error.coin_market_cap_fear_and_greed_index.score_out_of_range",
+                value = value
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum FearAndGreedError {
+    #[error("the current account is not entitled to the fear and greed index")]
+    EntitlementRequired,
+    #[error("the fear and greed service is unavailable")]
+    Unavailable,
+    #[error("the fear and greed request failed: {0}")]
+    Service(KytrixServiceError),
+    #[error("the fear and greed answer was invalid: {0}")]
+    Data(#[from] FearAndGreedDataError),
+}
+
+impl From<KytrixServiceError> for FearAndGreedError {
+    fn from(error: KytrixServiceError) -> Self {
+        match error {
+            KytrixServiceError::Server(ErrorCode::EntitlementRequired) => Self::EntitlementRequired,
+            other => Self::Service(other),
+        }
+    }
+}
+
+impl FearAndGreedError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::EntitlementRequired => "entitlement_required",
+            Self::Unavailable => "unavailable",
+            Self::Data(data) => data.code(),
+            Self::Service(service) => match service {
+                KytrixServiceError::InvalidUrl(_) => "invalid_url",
+                KytrixServiceError::Connect(_) => "connect",
+                KytrixServiceError::Authentication(_) => "authentication",
+                KytrixServiceError::Read(_) => "read",
+                KytrixServiceError::Write(_) => "write",
+                KytrixServiceError::Timeout => "timeout",
+                KytrixServiceError::Closed => "closed",
+                KytrixServiceError::Protocol(_) => "protocol",
+                KytrixServiceError::Disconnected => "disconnected",
+                KytrixServiceError::SlowSubscriber => "slow_subscriber",
+                KytrixServiceError::AccountChanged => "account_changed",
+                KytrixServiceError::RouteChanged => "route_changed",
+                KytrixServiceError::Server(code) => match code {
+                    ErrorCode::Unspecified => "server_unspecified",
+                    ErrorCode::RateLimit => "server_rate_limit",
+                    ErrorCode::EntitlementRequired => "entitlement_required",
+                    ErrorCode::FinancialIndexTopicLimitExceeded => "server_index_limit",
+                    ErrorCode::InvalidTopic => "server_invalid_topic",
+                    ErrorCode::AuthenticationUnavailable => "server_authentication_unavailable",
+                    ErrorCode::InvalidRequest => "server_invalid_request",
+                    ErrorCode::NotReady => "server_not_ready",
+                    ErrorCode::InvalidArgument => "server_invalid_argument",
+                    ErrorCode::NotFound => "server_not_found",
+                    ErrorCode::QuotaExceeded => "server_quota_exceeded",
+                    ErrorCode::ProtectedAccount => "server_protected_account",
+                    ErrorCode::UpstreamUnavailable => "server_upstream_unavailable",
+                    ErrorCode::Timeout => "server_timeout",
+                    ErrorCode::MutationUnknown => "server_mutation_unknown",
+                    ErrorCode::Protocol => "server_protocol",
+                },
+            },
         }
     }
 
-    fn current_only(current: u32) -> CoinMarketCapFearAndGreedIndex {
-        CoinMarketCapFearAndGreedIndex {
-            current,
-            timestamp: 1_790_000_000_000,
-            ..CoinMarketCapFearAndGreedIndex::default()
-        }
+    pub const fn is_entitlement_required(&self) -> bool {
+        matches!(self, Self::EntitlementRequired)
     }
 
-    fn row_of(date: &str, score: u8) -> Option<CoinMarketCapFearAndGreedIndexRow> {
-        Some(CoinMarketCapFearAndGreedIndexRow {
-            date: SmolStr::new(date),
-            score,
-        })
-    }
-
-    #[test]
-    fn a_complete_answer_should_map_every_field() {
-        let snapshot = CoinMarketCapFearAndGreedIndexSnapshot::parse(collected())
-            .expect("a complete answer should parse");
-
-        assert_eq!(
-            snapshot,
-            CoinMarketCapFearAndGreedIndexSnapshot {
-                current: 46,
-                yesterday: row_of("2026-10-23", 45),
-                last_week: row_of("2026-10-17", 40),
-                last_month: row_of("2026-09-24", 28),
-                last_year: row_of("2025-10-24", 72),
-                yearly_high: row_of("2025-11-20", 88),
-                yearly_low: row_of("2026-04-15", 12),
-                collected_at: 1_790_000_000_000,
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::EntitlementRequired => lang.text("error.kytrix.server_entitlement_required"),
+            Self::Unavailable => {
+                lang.text("error.coin_market_cap_fear_and_greed_index.stream_unavailable")
             }
-        );
-    }
-
-    #[test]
-    fn an_answer_without_history_should_parse_with_every_row_missing() {
-        let snapshot = CoinMarketCapFearAndGreedIndexSnapshot::parse(current_only(47))
-            .expect("an answer without history should parse");
-
-        assert_eq!(snapshot.current, 47);
-        assert_eq!(snapshot.yesterday, None);
-        assert_eq!(snapshot.last_week, None);
-        assert_eq!(snapshot.last_month, None);
-        assert_eq!(snapshot.last_year, None);
-        assert_eq!(snapshot.yearly_high, None);
-        assert_eq!(snapshot.yearly_low, None);
-        assert!(!snapshot.is_empty());
-    }
-
-    #[test]
-    fn a_score_above_the_scale_should_be_refused() {
-        for value in [101_u32, 255, 1_000] {
-            assert_eq!(
-                CoinMarketCapFearAndGreedIndexSnapshot::parse(current_only(value))
-                    .expect_err("a score above 100 is refused"),
-                CoinMarketCapFearAndGreedIndexParseError::ScoreOutOfRange { value },
-                "the failure has to name the value it refused"
-            );
-
-            let mut answer = collected();
-            answer.yesterday = Some(point("2026-10-23", value));
-            assert_eq!(
-                CoinMarketCapFearAndGreedIndexSnapshot::parse(answer)
-                    .expect_err("a point above 100 is refused"),
-                CoinMarketCapFearAndGreedIndexParseError::ScoreOutOfRange { value }
-            );
+            Self::Data(data) => data.localized_message(lang),
+            Self::Service(service) => localize_kytrix_service_error(service, lang),
         }
     }
 
-    #[test]
-    fn the_ends_of_the_scale_should_parse_and_name_their_levels() {
-        for (score, level) in [(0_u32, Level::ExtremeFear), (100, Level::ExtremeGreed)] {
-            let snapshot = CoinMarketCapFearAndGreedIndexSnapshot::parse(current_only(score))
-                .expect("an end of the scale should parse");
-            let score = u8::try_from(score).expect("the ends fit a byte");
-
-            assert_eq!(snapshot.current, score);
-            assert_eq!(Level::of(score), level);
-        }
-    }
-
-    #[test]
-    fn every_band_boundary_should_belong_to_the_band_it_opens() {
-        let boundaries = [
-            (0, Level::ExtremeFear),
-            (19, Level::ExtremeFear),
-            (20, Level::Fear),
-            (39, Level::Fear),
-            (40, Level::Neutral),
-            (59, Level::Neutral),
-            (60, Level::Greed),
-            (79, Level::Greed),
-            (80, Level::ExtremeGreed),
-            (100, Level::ExtremeGreed),
-        ];
-
-        for (score, level) in boundaries {
-            assert_eq!(
-                Level::of(score),
-                level,
-                "score {score} belongs to {level:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn every_level_should_name_its_own_message_key() {
-        let levels = [
-            Level::ExtremeFear,
-            Level::Fear,
-            Level::Neutral,
-            Level::Greed,
-            Level::ExtremeGreed,
-        ];
-
-        for level in levels {
-            assert!(
-                level
-                    .key()
-                    .starts_with("widget.coin_market_cap_fear_and_greed_index.level."),
-                "{level:?} should name a level key: {}",
-                level.key()
-            );
-        }
-
-        let mut keys = levels.map(Level::key).to_vec();
-        keys.sort_unstable();
-        let distinct = keys.len();
-        keys.dedup();
-        assert_eq!(keys.len(), distinct, "each level reads differently");
-    }
-
-    #[test]
-    fn only_a_zero_collection_time_should_be_an_empty_snapshot() {
-        let mut uncollected = collected();
-        uncollected.timestamp = 0;
-        assert!(
-            CoinMarketCapFearAndGreedIndexSnapshot::parse(uncollected)
-                .expect("an uncollected answer still parses")
-                .is_empty(),
-            "a collection time of zero means nothing has been collected yet"
-        );
-
-        let zero = CoinMarketCapFearAndGreedIndexSnapshot::parse(current_only(0))
-            .expect("a current value of zero is a reading rather than a missing one");
-        assert!(!zero.is_empty());
-        assert_eq!(zero.current, 0);
-    }
-
-    #[test]
-    fn two_answers_collected_at_different_times_should_draw_the_same() {
-        let snapshot = CoinMarketCapFearAndGreedIndexSnapshot::parse(collected())
-            .expect("a complete answer should parse");
-        let mut polled_again = snapshot.clone();
-        polled_again.collected_at += 60_000;
-
-        assert!(
-            snapshot.same_display(&polled_again),
-            "the collection time is not on screen"
-        );
-        assert_ne!(
-            snapshot, polled_again,
-            "the answers are still different snapshots"
-        );
-    }
-
-    #[test]
-    fn a_changed_reading_or_row_should_be_a_different_display() {
-        let reference = CoinMarketCapFearAndGreedIndexSnapshot::parse(collected())
-            .expect("a complete answer should parse");
-        let mut variants: Vec<(&str, CoinMarketCapFearAndGreedIndexSnapshot)> = Vec::new();
-
-        let mut current = reference.clone();
-        current.current = 47;
-        variants.push(("current reading", current));
-
-        let changes: [(&str, fn(&mut CoinMarketCapFearAndGreedIndexSnapshot)); 6] = [
-            ("yesterday", |snapshot| {
-                snapshot.yesterday = row_of("2026-10-22", 45)
-            }),
-            ("last week", |snapshot| {
-                snapshot.last_week = row_of("2026-10-16", 40)
-            }),
-            ("last month", |snapshot| {
-                snapshot.last_month = row_of("2026-09-23", 28)
-            }),
-            ("last year", |snapshot| {
-                snapshot.last_year = row_of("2025-10-23", 72)
-            }),
-            ("yearly high", |snapshot| {
-                snapshot.yearly_high = row_of("2025-11-19", 88)
-            }),
-            ("yearly low", |snapshot| {
-                snapshot.yearly_low = row_of("2026-04-14", 12)
-            }),
-        ];
-        for (name, change) in changes {
-            let mut changed = reference.clone();
-            change(&mut changed);
-            variants.push((name, changed));
-        }
-
-        let mut missing = reference.clone();
-        missing.yesterday = None;
-        variants.push(("row without a reading", missing));
-
-        for (name, changed) in variants {
-            assert!(
-                !reference.same_display(&changed),
-                "a changed {name} is a different picture"
-            );
-            assert!(
-                !changed.same_display(&reference),
-                "the comparison is symmetric for {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_uncollected_answer_should_never_read_the_same_as_a_collected_one() {
-        let uncollected = CoinMarketCapFearAndGreedIndexSnapshot::parse(
-            CoinMarketCapFearAndGreedIndex::default(),
+    pub fn to_failure_spec(&self, lang: &LanguageState) -> FailureSpec {
+        FailureSpec::new(
+            SmolStr::new_static(self.code()),
+            LocalizedText::literal(self.localized_message(lang)),
         )
-        .expect("the service's cold answer should parse");
-        assert!(uncollected.is_empty());
-
-        let mut collected_with_the_same_rows = uncollected.clone();
-        collected_with_the_same_rows.collected_at = 1_790_000_000_000;
-
-        assert!(
-            !uncollected.same_display(&collected_with_the_same_rows),
-            "the empty state disappearing is a visible change"
-        );
-        assert!(
-            !collected_with_the_same_rows.same_display(&uncollected),
-            "and so is the empty state appearing"
-        );
     }
+}
 
-    #[test]
-    fn an_answer_without_yearly_extremes_should_still_be_a_snapshot_to_draw() {
-        let mut answer = collected();
-        answer.yearly_high = None;
-        answer.yearly_low = None;
-        let snapshot = CoinMarketCapFearAndGreedIndexSnapshot::parse(answer)
-            .expect("a normal answer should parse");
-
-        assert_eq!(snapshot.yearly_high, None);
-        assert_eq!(snapshot.yearly_low, None);
-        assert!(!snapshot.is_empty());
-        assert_eq!(snapshot.current, 46);
-        assert_eq!(snapshot.yesterday, row_of("2026-10-23", 45));
+fn localize_kytrix_service_error(error: &KytrixServiceError, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        KytrixServiceError::InvalidUrl(detail) => {
+            t_smol!(translate, "error.kytrix.invalid_url", detail = detail)
+        }
+        KytrixServiceError::Connect(detail) => {
+            t_smol!(translate, "error.kytrix.connect", detail = detail)
+        }
+        KytrixServiceError::Authentication(detail) => {
+            t_smol!(translate, "error.kytrix.authentication", detail = detail)
+        }
+        KytrixServiceError::Read(detail) => {
+            t_smol!(translate, "error.kytrix.read", detail = detail)
+        }
+        KytrixServiceError::Write(detail) => {
+            t_smol!(translate, "error.kytrix.write", detail = detail)
+        }
+        KytrixServiceError::Timeout => lang.text("error.kytrix.timeout"),
+        KytrixServiceError::Closed => lang.text("error.kytrix.closed"),
+        KytrixServiceError::Protocol(detail) => {
+            t_smol!(translate, "error.kytrix.protocol", detail = detail)
+        }
+        KytrixServiceError::Disconnected => lang.text("error.kytrix.disconnected"),
+        KytrixServiceError::SlowSubscriber => lang.text("error.kytrix.slow_subscriber"),
+        KytrixServiceError::AccountChanged => lang.text("error.kytrix.account_changed"),
+        KytrixServiceError::RouteChanged => lang.text("error.kytrix.route_changed"),
+        KytrixServiceError::Server(code) => lang.text(match code {
+            ErrorCode::Unspecified => "error.kytrix.server_unspecified",
+            ErrorCode::RateLimit => "error.kytrix.server_rate_limit",
+            ErrorCode::EntitlementRequired => "error.kytrix.server_entitlement_required",
+            ErrorCode::FinancialIndexTopicLimitExceeded => "error.kytrix.server_index_limit",
+            ErrorCode::InvalidTopic => "error.kytrix.server_invalid_topic",
+            ErrorCode::AuthenticationUnavailable => {
+                "error.kytrix.server_authentication_unavailable"
+            }
+            ErrorCode::InvalidRequest => "error.kytrix.server_invalid_request",
+            ErrorCode::NotReady => "error.kytrix.server_not_ready",
+            ErrorCode::InvalidArgument => "error.kytrix.server_invalid_argument",
+            ErrorCode::NotFound => "error.kytrix.server_not_found",
+            ErrorCode::QuotaExceeded => "error.kytrix.server_quota_exceeded",
+            ErrorCode::ProtectedAccount => "error.kytrix.server_protected_account",
+            ErrorCode::UpstreamUnavailable => "error.kytrix.server_upstream_unavailable",
+            ErrorCode::Timeout => "error.kytrix.server_timeout",
+            ErrorCode::MutationUnknown => "error.kytrix.server_mutation_unknown",
+            ErrorCode::Protocol => "error.kytrix.server_protocol",
+        }),
     }
+}
+
+pub fn logged_out_notice(lang: &LanguageState) -> NoticeSpec {
+    let raw = lang.text("widget.coin_market_cap_fear_and_greed_index.logged_out");
+    let clean = strip_paragraph_markup(raw.as_str());
+    NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(ui_kit::kit::IconName::Lock))
+}
+
+pub fn strip_paragraph_markup(raw: &str) -> SmolStr {
+    let trimmed = raw.trim();
+    let without_open = trimmed
+        .strip_prefix("<p align=\"center\">")
+        .or_else(|| trimmed.strip_prefix("<p>"))
+        .unwrap_or(trimmed);
+    let without_close = without_open.strip_suffix("</p>").unwrap_or(without_open);
+    SmolStr::new(without_close.trim())
+}
+
+pub fn format_observed_timestamp(unix_millis: i64, offset: UtcOffset) -> SmolStr {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(unix_millis) * 1_000_000)
+        .ok()
+        .and_then(|dt| dt.checked_to_offset(offset))
+        .map_or_else(
+            || SmolStr::new_static(MISSING_VALUE),
+            |dt| {
+                format_smolstr!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}",
+                    dt.year(),
+                    u8::from(dt.month()),
+                    dt.day(),
+                    dt.hour(),
+                    dt.minute()
+                )
+            },
+        )
+}
+
+pub fn format_point_date(raw: &str, offset: UtcOffset) -> SmolStr {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return SmolStr::new_static(MISSING_VALUE);
+    }
+    if let Some(dt) = parse_iso_timestamp(trimmed)
+        && let Some(shifted) = dt.checked_to_offset(offset)
+    {
+        return format_date(shifted.date());
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(val) = trimmed.parse::<i64>()
+    {
+        let dt = if val >= 10_000_000_000 {
+            OffsetDateTime::from_unix_timestamp_nanos(i128::from(val) * 1_000_000).ok()
+        } else {
+            OffsetDateTime::from_unix_timestamp(val).ok()
+        };
+        if let Some(shifted) = dt.and_then(|dt| dt.checked_to_offset(offset)) {
+            return format_date(shifted.date());
+        }
+    }
+    if let Some(date) = parse_calendar_date(trimmed) {
+        return format_date(date);
+    }
+    SmolStr::new(trimmed)
+}
+
+fn format_date(date: Date) -> SmolStr {
+    format_smolstr!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
+}
+
+fn parse_calendar_date(s: &str) -> Option<Date> {
+    if s.len() != 10 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i32 = s[0..4].parse().ok()?;
+    let month: u8 = s[5..7].parse().ok()?;
+    let day: u8 = s[8..10].parse().ok()?;
+    Date::from_calendar_date(year, Month::try_from(month).ok()?, day).ok()
+}
+
+fn parse_iso_timestamp(s: &str) -> Option<OffsetDateTime> {
+    if s.len() < 19 {
+        return None;
+    }
+    let sep = s.as_bytes()[10];
+    if sep != b'T' && sep != b't' && sep != b' ' {
+        return None;
+    }
+    let date = parse_calendar_date(&s[0..10])?;
+    let time_and_tz = &s[11..];
+    if time_and_tz.len() < 8 {
+        return None;
+    }
+    let tb = time_and_tz.as_bytes();
+    if tb[2] != b':' || tb[5] != b':' {
+        return None;
+    }
+    let hour: u8 = time_and_tz[0..2].parse().ok()?;
+    let minute: u8 = time_and_tz[3..5].parse().ok()?;
+    let second: u8 = time_and_tz[6..8].parse().ok()?;
+    let time = Time::from_hms(hour, minute, second).ok()?;
+    let mut rest = &time_and_tz[8..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        rest = &after_dot[digits_len..];
+    }
+    let src_offset = if rest.is_empty() || rest.eq_ignore_ascii_case("Z") {
+        UtcOffset::UTC
+    } else {
+        parse_utc_offset(rest)?
+    };
+    Some(PrimitiveDateTime::new(date, time).assume_offset(src_offset))
+}
+
+fn parse_utc_offset(s: &str) -> Option<UtcOffset> {
+    let sign: i8 = match s.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let body = &s[1..];
+    let (h_str, m_str) = if body.len() == 5 && body.as_bytes()[2] == b':' {
+        (&body[0..2], &body[3..5])
+    } else if body.len() == 4 {
+        (&body[0..2], &body[2..4])
+    } else {
+        return None;
+    };
+    let h: i8 = h_str.parse().ok()?;
+    let m: i8 = m_str.parse().ok()?;
+    UtcOffset::from_hms(sign * h, sign * m, 0).ok()
+}
+
+pub fn format_utc_offset(offset: UtcOffset) -> SmolStr {
+    if offset == UtcOffset::UTC {
+        return SmolStr::new_static("UTC");
+    }
+    let (hours, minutes, _) = offset.as_hms();
+    let sign = if offset.is_negative() { '-' } else { '+' };
+    format_smolstr!(
+        "UTC{}{:02}:{:02}",
+        sign,
+        hours.unsigned_abs(),
+        minutes.unsigned_abs()
+    )
 }

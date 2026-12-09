@@ -21,7 +21,6 @@ use crate::{
     network::{Config as NetworkConfig, NetworkRouteGeneration, NetworkRuntimeGenerations},
     time_zone::DataTimeZone,
     translation::TranslationConfig,
-    workspace::WorkspacesConfig,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,8 +86,6 @@ pub struct Config {
     #[serde(rename = "venues", deserialize_with = "deserialize_venues")]
     pub venues: BTreeMap<VenueId, VenueSettings>,
     #[serde(default)]
-    pub workspaces: WorkspacesConfig,
-    #[serde(default)]
     pub translation: TranslationConfig,
     #[serde(skip)]
     network_generations: NetworkRuntimeGenerations,
@@ -105,7 +102,6 @@ impl PartialEq for Config {
             && self.proxy_default == other.proxy_default
             && self.proxy_applications == other.proxy_applications
             && self.venues == other.venues
-            && self.workspaces == other.workspaces
             && self.translation == other.translation
     }
 }
@@ -430,7 +426,6 @@ impl Config {
             proxy_default: previous_proxy_default,
             proxy_applications: previous_proxy_applications,
             venues: previous_venues,
-            workspaces: WorkspacesConfig { .. },
             translation: TranslationConfig { .. },
             network_generations: NetworkRuntimeGenerations { .. },
         } = previous;
@@ -508,7 +503,6 @@ impl Default for Config {
             proxy_default: ProxyRoute::Direct,
             proxy_applications: BTreeMap::new(),
             venues: default_venues(),
-            workspaces: WorkspacesConfig::default(),
             translation: TranslationConfig::default(),
             network_generations: NetworkRuntimeGenerations::default(),
         }
@@ -548,7 +542,6 @@ mod tests {
             AccountConfig, AccountWalletKind, Appearance, Config, Language, ReplaceProxyError,
         },
         time_zone::DataTimeZone,
-        workspace::{WorkspaceConfig, WorkspaceLayout, WorkspacesConfig},
     };
 
     fn venue(name: &str) -> VenueId {
@@ -1895,45 +1888,6 @@ mod tests {
     }
 
     #[test]
-    fn a_config_without_workspaces_should_decode_as_none() {
-        let mut json = serde_json::to_value(configured_settings())
-            .expect("configured settings should serialize");
-        json.as_object_mut()
-            .expect("config should serialize as an object")
-            .remove("workspaces");
-
-        let decoded: Config =
-            serde_json::from_value(json).expect("a config without workspaces should deserialize");
-
-        assert_eq!(decoded.workspaces, WorkspacesConfig::default());
-        assert!(decoded.workspaces.entries.is_empty());
-        assert_eq!(decoded.workspaces.active, None);
-    }
-
-    #[test]
-    fn config_equality_should_notice_a_workspace_change() {
-        let with_workspace = |active: &'static str| Config {
-            workspaces: WorkspacesConfig {
-                entries: vec![
-                    WorkspaceConfig {
-                        name: SmolStr::new_static("Workspace 1"),
-                        layout: WorkspaceLayout::single_pane(),
-                    },
-                    WorkspaceConfig {
-                        name: SmolStr::new_static("Workspace 2"),
-                        layout: WorkspaceLayout::single_pane(),
-                    },
-                ],
-                active: Some(SmolStr::new_static(active)),
-            },
-            ..Config::default()
-        };
-
-        assert_ne!(with_workspace("Workspace 1"), with_workspace("Workspace 2"));
-        assert_ne!(Config::default(), with_workspace("Workspace 1"));
-    }
-
-    #[test]
     fn config_equality_should_notice_a_venue_change() {
         let configured = Config {
             venues: configured_venues(),
@@ -2403,22 +2357,6 @@ mod tests {
             },
             "a line edit is its venue once"
         );
-    }
-
-    #[test]
-    fn a_workspace_only_change_should_report_nothing() {
-        let previous = configured_settings();
-        let mut changed = previous.clone();
-        changed.workspaces = WorkspacesConfig {
-            entries: vec![WorkspaceConfig {
-                name: SmolStr::new_static("Workspace 1"),
-                layout: WorkspaceLayout::single_pane(),
-            }],
-            active: Some(SmolStr::new_static("Workspace 1")),
-        };
-
-        assert_ne!(changed, previous, "a workspace write is a real difference");
-        assert_eq!(changed.changes_since(&previous), ConfigChangeSet::default());
     }
 
     #[test]

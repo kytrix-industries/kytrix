@@ -6,7 +6,7 @@ use crate::{
     },
     scene::{
         BackdropBlurItem, ChartDrawItem, EffectQuad, GlyphQuad, GlyphRunMeta, GpuClipEntry,
-        SolidQuad,
+        ImageDrawItem, SolidQuad,
     },
     text::GlyphAtlas,
 };
@@ -643,6 +643,157 @@ fn box_blur_v(src: &[[f32; 4]], dst: &mut [[f32; 4]], w: usize, h: usize, r: usi
             acc[3] += pa[3] - ps[3];
             dst[y * w + x] = scale4(acc, inv);
         }
+    }
+}
+
+pub fn raster_image(
+    dst: &mut LinearSurface,
+    item: &ImageDrawItem,
+    clips: &[GpuClipEntry],
+    motion: &MotionTable,
+) {
+    if item.image.width == 0 || item.image.height == 0 || item.rect[2] <= 0.5 || item.rect[3] <= 0.5
+    {
+        return;
+    }
+    let m = motion.get(item.motion_id);
+    let op = m.params[0];
+    if op <= 0.0001 || item.tint[3] <= 0.0001 {
+        return;
+    }
+
+    let half_w = item.rect[2] * 0.5;
+    let half_h = item.rect[3] * 0.5;
+    let cx = item.rect[0] + half_w;
+    let cy = item.rect[1] + half_h;
+
+    let corners = [
+        apply_motion(item.rect[0] - 1.0, item.rect[1] - 1.0, m),
+        apply_motion(item.rect[0] + item.rect[2] + 1.0, item.rect[1] - 1.0, m),
+        apply_motion(
+            item.rect[0] + item.rect[2] + 1.0,
+            item.rect[1] + item.rect[3] + 1.0,
+            m,
+        ),
+        apply_motion(item.rect[0] - 1.0, item.rect[1] + item.rect[3] + 1.0, m),
+    ];
+    let min_x = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::INFINITY, f32::min)
+        .floor()
+        .max(0.0) as u32;
+    let min_y = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::INFINITY, f32::min)
+        .floor()
+        .max(0.0) as u32;
+    let max_x = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil()
+        .min(dst.width as f32) as u32;
+    let max_y = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil()
+        .min(dst.height as f32) as u32;
+
+    let inv_aff = m
+        .affine()
+        .inverse()
+        .unwrap_or(crate::math::Affine2D::IDENTITY);
+    let iw = item.image.width as f32;
+    let ih = item.image.height as f32;
+    let src = item.image.pixels.as_ref();
+    let sample_texel = |tx: u32, ty: u32| -> [f32; 4] {
+        let x = tx.min(item.image.width - 1) as usize;
+        let y = ty.min(item.image.height - 1) as usize;
+        let off = (y * item.image.width as usize + x) * 4;
+        if off + 3 >= src.len() {
+            return [0.0; 4];
+        }
+        [
+            src[off] as f32 / 255.0,
+            src[off + 1] as f32 / 255.0,
+            src[off + 2] as f32 / 255.0,
+            src[off + 3] as f32 / 255.0,
+        ]
+    };
+
+    for py in min_y..max_y {
+        let wy = py as f32 + 0.5;
+        for px in min_x..max_x {
+            let wx = px as f32 + 0.5;
+            let local_pt = inv_aff.transform_point(crate::math::LogicalPoint::new(
+                crate::math::px(wx),
+                crate::math::px(wy),
+            ));
+            let lx = local_pt.x.value();
+            let ly = local_pt.y.value();
+            let d = sd_rounded_rect(lx - cx, ly - cy, half_w, half_h, item.radii);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.0001 {
+                continue;
+            }
+            let clip_cov = eval_clip(wx, wy, item.clip_id, clips);
+            let mask = cov * clip_cov * op;
+            if mask <= 0.0001 {
+                continue;
+            }
+            let u_norm = ((lx - item.rect[0]) / item.rect[2]).clamp(0.0, 1.0);
+            let v_norm = ((ly - item.rect[1]) / item.rect[3]).clamp(0.0, 1.0);
+            let u = item.uv[0] + (item.uv[2] - item.uv[0]) * u_norm;
+            let v = item.uv[1] + (item.uv[3] - item.uv[1]) * v_norm;
+
+            let fx = (u * iw - 0.5).clamp(0.0, (iw - 1.0).max(0.0));
+            let fy = (v * ih - 0.5).clamp(0.0, (ih - 1.0).max(0.0));
+            let x0 = fx.floor() as u32;
+            let y0 = fy.floor() as u32;
+            let x1 = (x0 + 1).min(item.image.width - 1);
+            let y1 = (y0 + 1).min(item.image.height - 1);
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let c00 = sample_texel(x0, y0);
+            let c10 = sample_texel(x1, y0);
+            let c01 = sample_texel(x0, y1);
+            let c11 = sample_texel(x1, y1);
+            let top = lerp4(c00, c10, tx);
+            let bot = lerp4(c01, c11, tx);
+            let s = lerp4(top, bot, ty);
+            let a = s[3].clamp(0.0, 1.0);
+            if a <= 0.0001 {
+                continue;
+            }
+            let sr = (s[0] / a).clamp(0.0, 1.0);
+            let sg = (s[1] / a).clamp(0.0, 1.0);
+            let sb = (s[2] / a).clamp(0.0, 1.0);
+            let lin = [
+                srgb_f32_to_linear(sr) * a,
+                srgb_f32_to_linear(sg) * a,
+                srgb_f32_to_linear(sb) * a,
+                a,
+            ];
+            let tinted = [
+                lin[0] * item.tint[0] * mask,
+                lin[1] * item.tint[1] * mask,
+                lin[2] * item.tint[2] * mask,
+                lin[3] * item.tint[3] * mask,
+            ];
+            dst.blend_pixel(px, py, tinted);
+        }
+    }
+}
+
+#[inline]
+fn srgb_f32_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
     }
 }
 

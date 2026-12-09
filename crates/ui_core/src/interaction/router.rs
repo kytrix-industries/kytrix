@@ -1,4 +1,5 @@
 use ahash::AHashMap;
+use smol_str::SmolStr;
 
 use crate::{
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta},
@@ -40,6 +41,7 @@ pub enum RoutedEvent {
         position: LogicalPoint,
         button: PointerButton,
         modifiers: Modifiers,
+        click_count: u8,
     },
     PointerUp {
         position: LogicalPoint,
@@ -51,11 +53,13 @@ pub enum RoutedEvent {
         position: LogicalPoint,
         button: PointerButton,
         modifiers: Modifiers,
+        click_count: u8,
     },
     KeyDown {
         key: KeyCode,
         modifiers: Modifiers,
         repeat: bool,
+        text: Option<SmolStr>,
     },
     KeyUp {
         key: KeyCode,
@@ -64,8 +68,10 @@ pub enum RoutedEvent {
     FocusIn,
     FocusOut,
     Scroll {
+        position: LogicalPoint,
         delta_x: f32,
         delta_y: f32,
+        modifiers: Modifiers,
     },
 }
 
@@ -97,12 +103,21 @@ pub struct InteractionEngine {
     pointer_capture: Option<NodeId>,
     pressed_node: Option<NodeId>,
     last_pointer_pos: LogicalPoint,
+    clock_s: f64,
+    last_down_time_s: f64,
+    last_down_pos: LogicalPoint,
+    last_down_button: Option<PointerButton>,
+    click_count: u8,
     handlers: AHashMap<NodeId, Vec<(EventPhase, EventHandler)>>,
 }
 
 impl InteractionEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_clock(&mut self, now_s: f64) {
+        self.clock_s = now_s;
     }
 
     pub fn on_event(
@@ -244,6 +259,22 @@ impl InteractionEngine {
                         self.emit_focus_diff(tree, prev_focus, self.focus.focused());
                     }
                 }
+                let dt = (self.clock_s - self.last_down_time_s).max(0.0);
+                let dx = position.x.value() - self.last_down_pos.x.value();
+                let dy = position.y.value() - self.last_down_pos.y.value();
+                if self.last_down_button == Some(*button)
+                    && dt <= 0.45
+                    && (dx * dx + dy * dy) <= 25.0
+                {
+                    self.click_count = self.click_count.saturating_add(1).min(3);
+                } else {
+                    self.click_count = 1;
+                }
+                self.last_down_time_s = self.clock_s;
+                self.last_down_pos = *position;
+                self.last_down_button = Some(*button);
+                let click_count = self.click_count;
+
                 let handled = target.is_some_and(|t| {
                     self.dispatch_path(
                         tree,
@@ -252,6 +283,7 @@ impl InteractionEngine {
                             position: *position,
                             button: *button,
                             modifiers: *modifiers,
+                            click_count,
                         },
                     )
                 });
@@ -295,6 +327,7 @@ impl InteractionEngine {
                             position: *position,
                             button: *button,
                             modifiers: *modifiers,
+                            click_count: self.click_count.max(1),
                         },
                     );
                 }
@@ -317,28 +350,36 @@ impl InteractionEngine {
                 }
             }
             InputKind::Scroll {
-                position, delta, ..
+                position,
+                delta,
+                modifiers,
+                ..
             } => {
                 let (dx, dy) = match *delta {
                     ScrollDelta::Pixels(p) => (p.x.value(), p.y.value()),
                     ScrollDelta::Lines { x, y } => (x * 40.0, y * 40.0),
                 };
                 let target = hitboxes.hit_test(*position).map(|h| h.node);
-                let scroll_changed = self.route_scroll(tree, scroll, target, dx, dy);
-                let handled = scroll_changed
-                    || target.is_some_and(|t| {
-                        self.dispatch_path(
-                            tree,
-                            t,
-                            RoutedEvent::Scroll {
-                                delta_x: dx,
-                                delta_y: dy,
-                            },
-                        )
-                    });
+                let handled_event = target.is_some_and(|t| {
+                    self.dispatch_path(
+                        tree,
+                        t,
+                        RoutedEvent::Scroll {
+                            position: *position,
+                            delta_x: dx,
+                            delta_y: dy,
+                            modifiers: *modifiers,
+                        },
+                    )
+                });
+                let scroll_changed = if handled_event {
+                    false
+                } else {
+                    self.route_scroll(tree, scroll, target, dx, dy)
+                };
                 DispatchOutcome {
                     target,
-                    handled,
+                    handled: handled_event || scroll_changed,
                     scroll_changed,
                     ..Default::default()
                 }
@@ -348,7 +389,7 @@ impl InteractionEngine {
                 state: KeyState::Down,
                 modifiers,
                 repeat,
-                ..
+                text,
             } => {
                 if *code == KeyCode::Escape && !self.popups.is_empty() {
                     let dismissed = self.popups.dismiss_top();
@@ -387,6 +428,7 @@ impl InteractionEngine {
                             key: *code,
                             modifiers: *modifiers,
                             repeat: *repeat,
+                            text: text.clone(),
                         },
                     )
                 });

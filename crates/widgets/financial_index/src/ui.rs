@@ -1,0 +1,752 @@
+use std::{cell::RefCell, rc::Rc};
+
+use ahash::AHashMap;
+use kytrix_service_provider::service::engine::FinancialIndexTopic;
+use smol_str::{SmolStr, format_smolstr};
+use ui_core::{
+    color::Color,
+    math::{LogicalEdges, LogicalPx, px},
+    platform::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
+    text::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    tree::{DirtyFlags, NodeId},
+};
+use ui_kit::{
+    controls::virtual_list::ScrollCallback, finance::data_grid::GridScrollCallback, prelude::*,
+};
+use widget::services::LanguageState;
+
+use crate::{
+    config::FinancialIndexDisplayMode,
+    model::{
+        FinancialIndexDirection, FinancialIndexQuote, SelectedFinancialIndex, format_percent,
+        format_price, format_signed_cents,
+    },
+};
+
+const GRID_CARD_MIN_WIDTH: f32 = 176.0;
+const GRID_CARD_GAP: f32 = 8.0;
+const GRID_HORIZONTAL_PADDING: f32 = 20.0;
+const GRID_LINE_HEIGHT: f32 = 98.0;
+
+#[derive(Clone, Debug)]
+pub enum UiAction {
+    OpenSelector,
+    CloseSelector,
+    ConfirmSelector,
+    RetrySelectorManifest,
+    SelectCategory(SmolStr),
+    FilterSelector(SmolStr),
+    ToggleIndex(FinancialIndexTopic),
+    ScrollSelectorCategories(f32),
+    ScrollSelectorList(f32),
+    SetMode(FinancialIndexDisplayMode),
+    ScrollBody(f32),
+}
+
+pub type UiActionQueue = Rc<RefCell<Vec<UiAction>>>;
+
+pub fn grid_columns(viewport_width: f32, item_count: usize) -> usize {
+    if item_count == 0 {
+        return 0;
+    }
+    let usable = (viewport_width - GRID_HORIZONTAL_PADDING).max(GRID_CARD_MIN_WIDTH);
+    let cols = ((usable + GRID_CARD_GAP) / (GRID_CARD_MIN_WIDTH + GRID_CARD_GAP)).floor() as usize;
+    cols.clamp(1, item_count)
+}
+
+pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) {
+    let children: Vec<NodeId> = ctx.window.tree.children(parent).collect();
+    for child in children {
+        clear_subtree_layout_cache(ctx, child);
+        ctx.window.remove_node(child);
+    }
+    invalidate_ancestors_layout(ctx, parent);
+}
+
+pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        ctx.window.layout.clear_cache(node);
+        let mut child = ctx.window.tree.first_child(node);
+        while let Some(next) = child {
+            stack.push(next);
+            child = ctx.window.tree.next_sibling(next);
+        }
+    }
+    invalidate_ancestors_layout(ctx, root);
+}
+
+pub fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
+    let mut cursor = Some(start);
+    while let Some(node) = cursor {
+        ctx.window.layout.clear_cache(node);
+        cursor = ctx.window.tree.parent(node);
+    }
+    let root = ctx.window.tree.root();
+    ctx.window.tree.mark_dirty(root, DirtyFlags::LAYOUT);
+}
+
+pub fn render_toolbar(
+    ctx: &mut UiContext<'_>,
+    toolbar_slot: NodeId,
+    mode: FinancialIndexDisplayMode,
+    choose_disabled: bool,
+    actions: &UiActionQueue,
+    dispatcher: &Dispatcher,
+    lang: &LanguageState,
+) {
+    clear_children_and_layout_cache(ctx, toolbar_slot);
+
+    let choose_actions = Rc::clone(actions);
+    let choose_wake = dispatcher.clone();
+    IconButton::new(IconName::Plus, lang.text("widget.financial_index.choose"))
+        .tone(ButtonTone::Primary)
+        .size(ControlSize::Xs)
+        .disabled(choose_disabled)
+        .mount_with(ctx, toolbar_slot, move || {
+            choose_actions.borrow_mut().push(UiAction::OpenSelector);
+            choose_wake.wake();
+        });
+
+    let options = vec![
+        SegmentedOption::new("grid", lang.text("widget.financial_index.grid")),
+        SegmentedOption::new("table", lang.text("widget.financial_index.table")),
+    ];
+    let selected_idx = match mode {
+        FinancialIndexDisplayMode::Grid => 0,
+        FinancialIndexDisplayMode::Table => 1,
+    };
+    let mode_actions = Rc::clone(actions);
+    let mode_wake = dispatcher.clone();
+    SegmentedControl::new(options, selected_idx)
+        .size(ControlSize::Xs)
+        .mount_with(ctx, toolbar_slot, move |idx| {
+            let next_mode = if idx == 0 {
+                FinancialIndexDisplayMode::Grid
+            } else {
+                FinancialIndexDisplayMode::Table
+            };
+            mode_actions.borrow_mut().push(UiAction::SetMode(next_mode));
+            mode_wake.wake();
+        });
+
+    clear_subtree_layout_cache(ctx, toolbar_slot);
+}
+
+pub struct BodyRenderState<'a> {
+    pub selection: &'a [SelectedFinancialIndex],
+    pub quotes: &'a AHashMap<FinancialIndexTopic, FinancialIndexQuote>,
+    pub mode: FinancialIndexDisplayMode,
+    pub scroll_y: &'a mut f32,
+    pub pending_flashes: &'a AHashMap<FinancialIndexTopic, FinancialIndexDirection>,
+    pub actions: &'a UiActionQueue,
+    pub dispatcher: &'a Dispatcher,
+    pub lang: &'a LanguageState,
+}
+
+pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, state: &mut BodyRenderState<'_>) {
+    clear_children_and_layout_cache(ctx, body_slot);
+
+    let palette = ctx.theme.palette;
+    let surface_bg = blend_over(palette.glass_panel, palette.canvas);
+    let root = ctx.mount_box(
+        body_slot,
+        LayoutStyle::default()
+            .column()
+            .fill()
+            .min_size(px(0.0), px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default().with_background(surface_bg),
+    );
+    ctx.set_a11y(
+        root,
+        accesskit::Role::Region,
+        state.lang.text("widget.names.financial_index"),
+        None,
+    );
+
+    if state.selection.is_empty() {
+        clear_subtree_layout_cache(ctx, body_slot);
+        return;
+    }
+
+    let (viewport_w, viewport_h) = ctx
+        .window
+        .tree
+        .geometry(body_slot)
+        .map(|g| {
+            (
+                g.world_rect.size.width.value(),
+                g.world_rect.size.height.value(),
+            )
+        })
+        .filter(|&(w, h)| w > 40.0 && h > 40.0)
+        .unwrap_or((640.0, 480.0));
+
+    match state.mode {
+        FinancialIndexDisplayMode::Grid => {
+            render_grid(ctx, root, viewport_w, viewport_h, state);
+        }
+        FinancialIndexDisplayMode::Table => {
+            render_table(ctx, root, viewport_h, state);
+        }
+    }
+
+    clear_subtree_layout_cache(ctx, body_slot);
+}
+
+fn render_grid(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    viewport_w: f32,
+    viewport_h: f32,
+    state: &mut BodyRenderState<'_>,
+) {
+    let cols = grid_columns(viewport_w, state.selection.len()).max(1);
+    let line_count = state.selection.len().div_ceil(cols);
+    let mut model = VirtualListModel::uniform(
+        line_count,
+        px(GRID_LINE_HEIGHT),
+        px((viewport_h - 8.0).max(GRID_LINE_HEIGHT)),
+    );
+    model.scroll_by(*state.scroll_y);
+    *state.scroll_y = model.scroll_y.value();
+
+    let on_scroll: Option<ScrollCallback> = {
+        let actions = Rc::clone(state.actions);
+        let dispatcher = state.dispatcher.clone();
+        Some(Rc::new(RefCell::new(move |delta_y: f32| {
+            actions.borrow_mut().push(UiAction::ScrollBody(delta_y));
+            dispatcher.wake();
+        })))
+    };
+
+    let list_wrap = ctx.mount_box(
+        parent,
+        LayoutStyle::default()
+            .column()
+            .fill()
+            .min_size(px(0.0), px(0.0))
+            .padding(LogicalEdges::xy(px(0.0), px(4.0)))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+
+    let selection = state.selection;
+    let quotes = state.quotes;
+    let pending_flashes = state.pending_flashes;
+    let lang = state.lang;
+
+    VirtualList::new(lang.text("widget.names.financial_index"))
+        .separators(false)
+        .mount(ctx, list_wrap, &model, on_scroll, |ctx, slot, line_idx| {
+            let row = ctx.mount_box(
+                slot,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .height(px(GRID_LINE_HEIGHT))
+                    .padding(LogicalEdges::xy(px(10.0), px(4.0)))
+                    .gap(px(GRID_CARD_GAP), px(0.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            );
+            for col in 0..cols {
+                let item_idx = line_idx * cols + col;
+                if let Some(selected) = selection.get(item_idx) {
+                    let quote = quotes.get(&selected.topic).copied();
+                    let flash = pending_flashes.get(&selected.topic).copied();
+                    mount_grid_card(ctx, row, selected, quote, flash, lang);
+                } else {
+                    ctx.mount_box(
+                        row,
+                        LayoutStyle::default()
+                            .flex_grow(1.0)
+                            .flex_basis(px(0.0))
+                            .min_width(px(0.0)),
+                        VisualStyle::default(),
+                    );
+                }
+            }
+        });
+}
+
+fn mount_grid_card(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    selected: &SelectedFinancialIndex,
+    quote: Option<FinancialIndexQuote>,
+    flash: Option<FinancialIndexDirection>,
+    lang: &LanguageState,
+) {
+    let palette = ctx.theme.palette;
+    let direction = quote.map_or(
+        FinancialIndexDirection::Flat,
+        FinancialIndexQuote::direction,
+    );
+    let (accent, card_bg, border_color, pill_bg) = match direction {
+        FinancialIndexDirection::Up => (
+            palette.market_up,
+            blend_over(palette.market_up_soft, palette.sunken),
+            palette.market_up_border,
+            palette.market_up_soft,
+        ),
+        FinancialIndexDirection::Down => (
+            palette.market_down,
+            blend_over(palette.market_down_soft, palette.sunken),
+            palette.market_down_border,
+            palette.market_down_soft,
+        ),
+        FinancialIndexDirection::Flat => (
+            palette.divider,
+            palette.sunken,
+            palette.divider,
+            palette.hover_veil,
+        ),
+    };
+
+    let card = ctx.mount_box(
+        parent,
+        LayoutStyle::default()
+            .column()
+            .flex_grow(1.0)
+            .flex_basis(px(0.0))
+            .min_width(px(0.0))
+            .height_percent(1.0)
+            .overflow_hidden(),
+        VisualStyle::default()
+            .with_background(card_bg)
+            .with_radius(ctx.theme.radius.panel)
+            .with_border(px(1.0), border_color),
+    );
+
+    let display_name = SmolStr::new(selected.name.get(lang.current()));
+    let code = SmolStr::new(selected.topic.code());
+    let price_text = quote.map_or_else(|| SmolStr::new_static("--"), |q| format_price(q.latest));
+    ctx.set_a11y(
+        card,
+        accesskit::Role::Group,
+        format_smolstr!("{display_name} ({code})"),
+        Some(price_text.clone()),
+    );
+
+    ctx.mount_box(
+        card,
+        LayoutStyle::default()
+            .width_percent(1.0)
+            .height(px(3.0))
+            .flex_shrink(0.0),
+        VisualStyle::default().with_background(accent),
+    );
+
+    let body = ctx.mount_box(
+        card,
+        LayoutStyle::default()
+            .column()
+            .flex_grow(1.0)
+            .width_percent(1.0)
+            .min_size(px(0.0), px(0.0))
+            .padding(LogicalEdges::xy(px(10.0), px(7.0)))
+            .justify_between()
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+
+    if let Some(flash_dir) = flash
+        && !ctx.theme.config.reduce_motion
+    {
+        match flash_dir {
+            FinancialIndexDirection::Up => {
+                ctx.trigger_tick_flash(body, true);
+            }
+            FinancialIndexDirection::Down => {
+                ctx.trigger_tick_flash(body, false);
+            }
+            FinancialIndexDirection::Flat => {}
+        }
+    }
+
+    let top_row = ctx.mount_box(
+        body,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .min_width(px(0.0))
+            .align_center()
+            .justify_between()
+            .gap(px(6.0), px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    mount_single_line_text(
+        ctx,
+        top_row,
+        display_name,
+        TextRole::Label,
+        palette.text_primary,
+        TextAlign::Start,
+        true,
+    );
+    mount_mono_text(
+        ctx,
+        top_row,
+        code,
+        MonoTextSpec {
+            size: px(10.5),
+            weight: 500,
+            color: palette.text_muted,
+            align: TextAlign::End,
+            grow: false,
+        },
+    );
+
+    let price_row = ctx.mount_box(
+        body,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .min_width(px(0.0))
+            .align_center()
+            .justify_between()
+            .gap(px(6.0), px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    let price_color = match quote {
+        Some(q) => direction_color(q.direction(), palette.text_primary, palette),
+        None => palette.text_muted,
+    };
+    mount_mono_text(
+        ctx,
+        price_row,
+        price_text,
+        MonoTextSpec {
+            size: px(16.5),
+            weight: 700,
+            color: price_color,
+            align: TextAlign::Start,
+            grow: true,
+        },
+    );
+    if quote.is_some_and(|q| !q.is_trading) {
+        Badge::new(lang.text("widget.financial_index.market_closed"))
+            .tone(BadgeTone::Neutral)
+            .mount(ctx, price_row);
+    }
+
+    let delta_row = ctx.mount_box(
+        body,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .min_width(px(0.0))
+            .align_center()
+            .justify_between()
+            .gap(px(6.0), px(0.0))
+            .overflow_hidden(),
+        VisualStyle::default(),
+    );
+    let delta_color = match quote {
+        Some(q) => direction_color(q.direction(), palette.text_secondary, palette),
+        None => palette.text_muted,
+    };
+    let change_text = quote.map_or_else(
+        || SmolStr::new_static("--"),
+        |q| format_signed_cents(q.change()),
+    );
+    let pct_text = quote.map_or_else(
+        || SmolStr::new_static("--"),
+        |q| format_percent(q.change_percent()),
+    );
+    mount_mono_text(
+        ctx,
+        delta_row,
+        change_text,
+        MonoTextSpec {
+            size: px(11.5),
+            weight: 500,
+            color: delta_color,
+            align: TextAlign::Start,
+            grow: true,
+        },
+    );
+
+    let pct_pill = ctx.mount_box(
+        delta_row,
+        LayoutStyle::default()
+            .row()
+            .padding(LogicalEdges::xy(px(5.0), px(1.0)))
+            .align_center()
+            .flex_shrink(0.0),
+        VisualStyle::default()
+            .with_background(pill_bg)
+            .with_radius(ctx.theme.radius.control),
+    );
+    mount_mono_text(
+        ctx,
+        pct_pill,
+        pct_text,
+        MonoTextSpec {
+            size: px(11.0),
+            weight: 600,
+            color: delta_color,
+            align: TextAlign::End,
+            grow: false,
+        },
+    );
+}
+
+fn render_table(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    viewport_h: f32,
+    state: &mut BodyRenderState<'_>,
+) {
+    let columns = build_table_columns(state.lang);
+    let row_height = ctx.theme.density.row_height;
+    let body_viewport_h = px((viewport_h - 26.0).max(row_height.value()));
+
+    let mut model = DataGridModel::uniform(state.selection.len(), row_height, body_viewport_h);
+    model.scroll_to(px(*state.scroll_y));
+    *state.scroll_y = model.scroll_y.value();
+
+    let on_scroll: Option<GridScrollCallback> = {
+        let actions = Rc::clone(state.actions);
+        let dispatcher = state.dispatcher.clone();
+        Some(Rc::new(RefCell::new(move |delta_y: f32| {
+            actions.borrow_mut().push(UiAction::ScrollBody(delta_y));
+            dispatcher.wake();
+        })))
+    };
+
+    let selection = state.selection;
+    let quotes = state.quotes;
+    let pending_flashes = state.pending_flashes;
+    let lang = state.lang;
+
+    let grid = DataGrid::new(columns);
+    let _ = grid.mount_virtual_with(
+        ctx,
+        parent,
+        &model,
+        None,
+        on_scroll,
+        |_| DataGridRowKind::Cells,
+        |ctx, cell, row_idx, col_idx, _col| {
+            let Some(selected) = selection.get(row_idx) else {
+                return;
+            };
+            let quote = quotes.get(&selected.topic).copied();
+            let flash = pending_flashes.get(&selected.topic).copied();
+            render_table_cell(ctx, cell, selected, quote, col_idx, flash, lang);
+        },
+    );
+}
+
+pub fn build_table_columns(lang: &LanguageState) -> Vec<GridColumn> {
+    vec![
+        GridColumn::new("index", lang.text("widget.financial_index.index"), 2.2),
+        GridColumn::new("latest", lang.text("widget.financial_index.latest"), 1.0).numeric(),
+        GridColumn::new("change", lang.text("widget.financial_index.change"), 1.0).numeric(),
+        GridColumn::new(
+            "change_percent",
+            lang.text("widget.financial_index.change_percent"),
+            1.0,
+        )
+        .numeric(),
+    ]
+}
+
+fn render_table_cell(
+    ctx: &mut UiContext<'_>,
+    cell: NodeId,
+    selected: &SelectedFinancialIndex,
+    quote: Option<FinancialIndexQuote>,
+    col_idx: usize,
+    flash: Option<FinancialIndexDirection>,
+    lang: &LanguageState,
+) {
+    let palette = ctx.theme.palette;
+    match col_idx {
+        0 => {
+            let inner = ctx.mount_box(
+                cell,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .min_width(px(0.0))
+                    .align_center()
+                    .gap(px(6.0), px(0.0))
+                    .overflow_hidden(),
+                VisualStyle::default(),
+            );
+            mount_single_line_text(
+                ctx,
+                inner,
+                SmolStr::new(selected.name.get(lang.current())),
+                TextRole::Label,
+                palette.text_primary,
+                TextAlign::Start,
+                true,
+            );
+            mount_mono_text(
+                ctx,
+                inner,
+                SmolStr::new(selected.topic.code()),
+                MonoTextSpec {
+                    size: px(10.5),
+                    weight: 500,
+                    color: palette.text_muted,
+                    align: TextAlign::End,
+                    grow: false,
+                },
+            );
+            if quote.is_some_and(|q| !q.is_trading) {
+                Badge::new(lang.text("widget.financial_index.market_closed"))
+                    .tone(BadgeTone::Neutral)
+                    .mount(ctx, inner);
+            }
+        }
+        1 => {
+            let (text, color) = match quote {
+                Some(q) => (
+                    format_price(q.latest),
+                    direction_color(q.direction(), palette.text_primary, palette),
+                ),
+                None => (SmolStr::new_static("--"), palette.text_muted),
+            };
+            mount_cell_numeric(ctx, cell, text, color);
+            if let Some(flash_dir) = flash
+                && !ctx.theme.config.reduce_motion
+            {
+                match flash_dir {
+                    FinancialIndexDirection::Up => {
+                        ctx.trigger_tick_flash(cell, true);
+                    }
+                    FinancialIndexDirection::Down => {
+                        ctx.trigger_tick_flash(cell, false);
+                    }
+                    FinancialIndexDirection::Flat => {}
+                }
+            }
+        }
+        2 => {
+            let (text, color) = match quote {
+                Some(q) => (
+                    format_signed_cents(q.change()),
+                    direction_color(q.direction(), palette.text_secondary, palette),
+                ),
+                None => (SmolStr::new_static("--"), palette.text_muted),
+            };
+            mount_cell_numeric(ctx, cell, text, color);
+        }
+        3 => {
+            let (text, color) = match quote {
+                Some(q) => (
+                    format_percent(q.change_percent()),
+                    direction_color(q.direction(), palette.text_secondary, palette),
+                ),
+                None => (SmolStr::new_static("--"), palette.text_muted),
+            };
+            mount_cell_numeric(ctx, cell, text, color);
+        }
+        _ => {}
+    }
+}
+
+fn direction_color(
+    direction: FinancialIndexDirection,
+    flat_color: Color,
+    palette: ObsidianPalette,
+) -> Color {
+    match direction {
+        FinancialIndexDirection::Up => palette.market_up,
+        FinancialIndexDirection::Down => palette.market_down,
+        FinancialIndexDirection::Flat => flat_color,
+    }
+}
+
+fn mount_single_line_text(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    text: SmolStr,
+    role: TextRole,
+    color: Color,
+    align: TextAlign,
+    grow: bool,
+) -> NodeId {
+    let mut style = ctx.theme.text_style(role, color);
+    style.align = align;
+    style.wrap = TextWrap::NoWrap;
+    style.overflow = TextOverflow::Ellipsis;
+    style.max_lines = Some(1);
+    let layout = if grow {
+        LayoutStyle::default()
+            .flex_grow(1.0)
+            .min_width(px(0.0))
+            .flex_shrink(1.0)
+    } else {
+        LayoutStyle::default().flex_shrink(0.0)
+    };
+    ctx.mount_text_styled(parent, text, style, layout)
+}
+
+struct MonoTextSpec {
+    size: LogicalPx,
+    weight: u16,
+    color: Color,
+    align: TextAlign,
+    grow: bool,
+}
+
+fn mount_mono_text(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    text: SmolStr,
+    spec: MonoTextSpec,
+) -> NodeId {
+    let mut style = TextStyle::default()
+        .with_size(spec.size)
+        .with_weight(spec.weight)
+        .with_color(spec.color)
+        .with_tabular_nums(true)
+        .with_wrap(TextWrap::NoWrap);
+    style.font_family = SmolStr::new_static("monospace");
+    style.align = spec.align;
+    style.overflow = TextOverflow::Ellipsis;
+    style.max_lines = Some(1);
+    let layout = if spec.grow {
+        LayoutStyle::default()
+            .flex_grow(1.0)
+            .min_width(px(0.0))
+            .flex_shrink(1.0)
+    } else {
+        LayoutStyle::default().flex_shrink(0.0)
+    };
+    ctx.mount_text_styled(parent, text, style, layout)
+}
+
+fn mount_cell_numeric(
+    ctx: &mut UiContext<'_>,
+    parent: NodeId,
+    value: SmolStr,
+    color: Color,
+) -> NodeId {
+    let node = NumericText::raw(value)
+        .color(color)
+        .align(TextAlign::End)
+        .mount(
+            ctx,
+            parent,
+            LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0),
+        );
+    if let Some(content) = ctx.window.texts.get_mut(node)
+        && let Some(style) = content.style_override.as_mut()
+    {
+        style.wrap = TextWrap::NoWrap;
+        style.overflow = TextOverflow::Ellipsis;
+        style.max_lines = Some(1);
+    }
+    node
+}

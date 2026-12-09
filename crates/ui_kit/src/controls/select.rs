@@ -1,3 +1,5 @@
+use std::{cell::RefCell, rc::Rc};
+
 use smol_str::SmolStr;
 use ui_core::{
     interaction::{PopupId, PopupKind, PopupPlacement, PopupSide},
@@ -8,7 +10,7 @@ use ui_core::{
 
 use crate::{
     controls::TextInput,
-    kit::{GlassOverlay, Icon, IconName, UiContext},
+    kit::{GlassOverlay, Icon, IconName, UiContext, wire_click_handler},
     theme::{ControlSize, SurfaceRole, TextRole},
 };
 
@@ -41,6 +43,7 @@ pub struct Select {
     pub size: ControlSize,
     pub width: LogicalPx,
     pub open: bool,
+    pub disabled: bool,
     pub anchor: LogicalRect,
 }
 
@@ -53,8 +56,14 @@ impl Select {
             size: ControlSize::Sm,
             width: px(140.0),
             open: false,
+            disabled: false,
             anchor: LogicalRect::ZERO,
         }
+    }
+
+    pub const fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     pub fn placeholder(mut self, text: impl Into<SmolStr>) -> Self {
@@ -206,6 +215,163 @@ impl Select {
             None
         };
 
+        (trigger, popup)
+    }
+
+    pub fn mount_with(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_toggle: impl FnMut() + 'static,
+        on_select: impl FnMut(usize) + 'static,
+    ) -> (NodeId, Option<(NodeId, PopupId)>) {
+        let h = ctx.theme.density.control_height(self.size);
+        let mut vis = ctx.theme.surface_visual(SurfaceRole::Sunken);
+        if self.disabled {
+            vis = vis.with_opacity(0.45);
+        }
+        let trigger = ctx.mount_box(
+            parent,
+            LayoutStyle::default()
+                .row()
+                .size(self.width, h)
+                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                .align_center()
+                .justify_between()
+                .gap(px(6.0), px(0.0)),
+            vis,
+        );
+        let current_label = self
+            .selected
+            .and_then(|i| self.options.get(i))
+            .map(|o| o.label.clone())
+            .unwrap_or_else(|| self.placeholder.clone());
+        let fg = if self.selected.is_some() {
+            ctx.theme.palette.text_primary
+        } else {
+            ctx.theme.palette.text_muted
+        };
+        ctx.set_a11y(
+            trigger,
+            accesskit::Role::ComboBox,
+            current_label.clone(),
+            None,
+        );
+        ctx.set_focusable(
+            trigger,
+            if self.disabled {
+                FocusPolicy::None
+            } else {
+                FocusPolicy::TabStop
+            },
+        );
+        ctx.set_cursor(
+            trigger,
+            if self.disabled {
+                Cursor::NotAllowed
+            } else {
+                Cursor::Pointer
+            },
+        );
+        ctx.set_enabled(trigger, !self.disabled);
+        wire_click_handler(ctx, trigger, self.disabled, on_toggle);
+
+        ctx.mount_text(
+            trigger,
+            current_label,
+            TextRole::Body,
+            fg,
+            LayoutStyle::default().flex_grow(1.0),
+        );
+        Icon::new(if self.open {
+            IconName::ChevronUp
+        } else {
+            IconName::ChevronDown
+        })
+        .size(px(11.0))
+        .color(ctx.theme.palette.text_muted)
+        .mount(ctx, trigger);
+
+        let popup = if self.open && !self.disabled {
+            let root = ctx.root();
+            let list = GlassOverlay::new()
+                .layout(
+                    LayoutStyle::default()
+                        .absolute()
+                        .width(self.width)
+                        .padding(LogicalEdges::all(px(4.0)))
+                        .gap(px(0.0), px(2.0)),
+                )
+                .z_index(160)
+                .mount(ctx, root);
+            ctx.set_a11y(
+                list,
+                accesskit::Role::ListBox,
+                SmolStr::new_static("options"),
+                None,
+            );
+            let shared_select = Rc::new(RefCell::new(on_select));
+            for (idx, opt) in self.options.iter().enumerate() {
+                let is_sel = self.selected == Some(idx);
+                let row = ctx.mount_box(
+                    list,
+                    LayoutStyle::default()
+                        .row()
+                        .width_percent(1.0)
+                        .height(ctx.theme.density.row_height)
+                        .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                        .align_center()
+                        .justify_between(),
+                    if is_sel {
+                        VisualStyle::default()
+                            .with_background(ctx.theme.palette.accent_soft)
+                            .with_radius(ctx.theme.radius.control)
+                    } else {
+                        VisualStyle::default().with_radius(ctx.theme.radius.control)
+                    },
+                );
+                ctx.set_a11y(row, accesskit::Role::ListBoxOption, opt.label.clone(), None);
+                ctx.set_cursor(row, Cursor::Pointer);
+                let cb = Rc::clone(&shared_select);
+                wire_click_handler(ctx, row, false, move || {
+                    (cb.borrow_mut())(idx);
+                });
+                ctx.mount_text(
+                    row,
+                    opt.label.clone(),
+                    TextRole::Body,
+                    if is_sel {
+                        ctx.theme.palette.accent
+                    } else {
+                        ctx.theme.palette.text_primary
+                    },
+                    LayoutStyle::default(),
+                );
+                if let Some(meta) = &opt.meta {
+                    ctx.mount_text(
+                        row,
+                        meta.clone(),
+                        TextRole::Micro,
+                        ctx.theme.palette.text_muted,
+                        LayoutStyle::default(),
+                    );
+                }
+            }
+            let pid = ctx.window.interaction.popups.open(
+                list,
+                PopupKind::Popover,
+                Some(PopupPlacement {
+                    anchor: self.anchor,
+                    side: PopupSide::Bottom,
+                    offset: 4.0,
+                    margin: 6.0,
+                }),
+                None,
+            );
+            Some((list, pid))
+        } else {
+            None
+        };
         (trigger, popup)
     }
 }

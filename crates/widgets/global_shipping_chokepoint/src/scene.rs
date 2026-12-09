@@ -8,38 +8,25 @@ use lyon::{
     },
 };
 
-#[cfg(test)]
-use crate::model::CellSpan;
-use crate::model::{self, GRID_COLS, GRID_ROWS, LAND_TIERS};
+use crate::model::{self, CellSpan, GRID_COLS, GRID_ROWS, LAND_TIERS};
 
 static MAP_ASSET: &[u8] = include_bytes!("../assets/hormuz_map.bin");
 
 const MAGIC: [u8; 4] = *b"KHL2";
-
 const VERSION: u32 = 3;
-
 const SECTION_COUNT: u32 = 6;
-
 const HEADER_LEN: usize = 36;
-
 const SECTION_HEADER_LEN: usize = 16;
-
 const POINT_LEN: usize = 8;
-
 const PIECE_LEN: usize = 12;
-
 const CELL_LEN: usize = 8;
-
 const MIN_RING_POINTS: usize = 3;
-
 const BBOX_EPSILON: f32 = 1e-5;
-
-const ROAD_FLAGS: u8 = 0b1111;
-
+const ROAD_FLAGS_MASK: u8 = 0b1111;
 const TESSELLATION_TOLERANCE: f32 = 1e-6;
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-pub(super) enum SceneError {
+pub enum SceneError {
     #[error("map asset has an invalid magic")]
     InvalidMagic,
     #[error("map asset has an unsupported version")]
@@ -72,33 +59,34 @@ pub(super) enum SceneError {
     Tessellation,
 }
 
-pub(super) struct Scene {
+pub struct MapScene {
     pub land: [LandLayer; LAND_TIERS],
     pub borders: LineLayer,
     pub roads: LineLayer,
 }
 
-pub(super) struct LandLayer {
+pub struct LandLayer {
     pub triangles: Vec<[f32; 6]>,
     pub cells: Vec<Range<u32>>,
     pub wide: Vec<[f32; 6]>,
 }
 
-pub(super) struct LineLayer {
+pub struct LineLayer {
     pub points: Vec<[f32; 2]>,
     pub pieces: Vec<Piece>,
     pub cells: Vec<Range<u32>>,
 }
 
-pub(super) struct Piece {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Piece {
     pub start: u32,
     pub len: u16,
     pub flags: u8,
     pub length_m: u32,
 }
 
-impl Scene {
-    pub(super) fn parse(bytes: &[u8]) -> Result<Self, SceneError> {
+impl MapScene {
+    pub fn parse(bytes: &[u8]) -> Result<Self, SceneError> {
         parse_header(bytes)?;
 
         let mut offset = HEADER_LEN;
@@ -129,14 +117,13 @@ impl Scene {
         })
     }
 
-    pub(super) fn land(&self, metres_per_pixel: f32) -> &LandLayer {
+    pub fn land(&self, metres_per_pixel: f32) -> &LandLayer {
         &self.land[model::land_tier(metres_per_pixel)]
     }
 }
 
 impl LandLayer {
-    #[cfg(test)]
-    pub(super) fn visible(
+    pub fn visible_triangles(
         &self,
         cells: CellSpan,
         visible: [f32; 4],
@@ -209,16 +196,23 @@ impl LandLayer {
             return Err(SceneError::Empty);
         }
 
-        let (triangles, cells, wide) = bucket(triangles);
-        Ok(Self {
-            triangles,
-            cells,
-            wide,
-        })
+        Ok(bucket(triangles))
     }
 }
 
 impl LineLayer {
+    pub fn visible_pieces(&self, cells: CellSpan) -> impl Iterator<Item = &Piece> {
+        cells.indices().flat_map(move |cell| {
+            let range = &self.cells[cell as usize];
+            self.pieces[range.start as usize..range.end as usize].iter()
+        })
+    }
+
+    pub fn piece_points(&self, piece: &Piece) -> &[[f32; 2]] {
+        let start = piece.start as usize;
+        &self.points[start..start + usize::from(piece.len)]
+    }
+
     fn parse(section: &RawSection<'_>) -> Result<Self, SceneError> {
         let mut points = Vec::with_capacity(section.points.len() / POINT_LEN);
         for chunk in section.points.as_chunks::<POINT_LEN>().0 {
@@ -283,11 +277,11 @@ impl LineLayer {
                 return Err(SceneError::PointCountOverflow);
             }
 
-            let metadata_is_defined = match kind {
+            let metadata_valid = match kind {
                 LineKind::Borders => piece.flags == 0 && piece.length_m == 0,
-                LineKind::Roads => piece.flags & !ROAD_FLAGS == 0,
+                LineKind::Roads => piece.flags & !ROAD_FLAGS_MASK == 0,
             };
-            if !metadata_is_defined {
+            if !metadata_valid {
                 return Err(SceneError::BadPiece);
             }
         }
@@ -296,10 +290,10 @@ impl LineLayer {
     }
 }
 
-pub(super) fn scene() -> Result<&'static Scene, SceneError> {
-    static SCENE: OnceLock<Result<Scene, SceneError>> = OnceLock::new();
+pub fn map_scene() -> Result<&'static MapScene, SceneError> {
+    static SCENE: OnceLock<Result<MapScene, SceneError>> = OnceLock::new();
     SCENE
-        .get_or_init(|| Scene::parse(MAP_ASSET))
+        .get_or_init(|| MapScene::parse(MAP_ASSET))
         .as_ref()
         .map_err(Clone::clone)
 }
@@ -417,7 +411,7 @@ fn take<'a>(bytes: &'a [u8], offset: &mut usize, len: usize) -> Result<&'a [u8],
     Ok(slice)
 }
 
-fn bucket(triangles: Vec<[f32; 6]>) -> (Vec<[f32; 6]>, Vec<Range<u32>>, Vec<[f32; 6]>) {
+fn bucket(triangles: Vec<[f32; 6]>) -> LandLayer {
     let mut buckets: Vec<Vec<[f32; 6]>> = vec![Vec::new(); (GRID_COLS * GRID_ROWS) as usize];
     let mut wide = Vec::new();
     for triangle in triangles {
@@ -434,7 +428,11 @@ fn bucket(triangles: Vec<[f32; 6]>) -> (Vec<[f32; 6]>, Vec<Range<u32>>, Vec<[f32
         sorted.extend(bucket);
         cells.push(start..sorted.len() as u32);
     }
-    (sorted, cells, wide)
+    LandLayer {
+        triangles: sorted,
+        cells,
+        wide,
+    }
 }
 
 fn cell_of(triangle: &[f32; 6]) -> Option<u32> {
@@ -498,1260 +496,4 @@ fn read_array(bytes: &[u8], offset: usize) -> [u8; 4] {
         bytes[offset + 2],
         bytes[offset + 3],
     ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const LAND_POINTS: [u32; LAND_TIERS] = [25_446, 15_767, 12_113, 8_099];
-    const LAND_PIECES: [u32; LAND_TIERS] = [854, 805, 790, 785];
-    const BORDER_POINTS: u32 = 1_630;
-    const BORDER_PIECES: u32 = 201;
-    const ROAD_POINTS: u32 = 60_240;
-    const ROAD_PIECES: u32 = 21_748;
-    const CELLS: u32 = GRID_COLS * GRID_ROWS;
-
-    const LAND_TRIANGLES: [usize; LAND_TIERS] = [22_876, 13_347, 9_736, 5_744];
-    const LAND_CELL_TRIANGLES: [usize; LAND_TIERS] = [19_487, 11_277, 8_145, 4_786];
-    const LAND_WIDE_TRIANGLES: [usize; LAND_TIERS] = [3_389, 2_070, 1_591, 958];
-    const LAND_RING_POINTS: usize = 24_592;
-    const LAND_TRIANGLE_POINTS: usize = 24_590;
-    const LAND_SKIPPED_POINTS: usize = LAND_RING_POINTS - LAND_TRIANGLE_POINTS;
-
-    const MERCATOR_EPSILON: f32 = 1e-6;
-
-    const DEGREES_EPSILON: f64 = 2e-6;
-
-    const GRID_BOX: [f64; 4] = [47.802, 21.443, 61.875, 30.042];
-
-    #[derive(Default)]
-    struct SectionSpec {
-        kind: u32,
-        points: Vec<[f32; 2]>,
-        pieces: Vec<(u32, u16, u8, u32)>,
-        cells: Vec<(u32, u32)>,
-        reserved: u8,
-    }
-
-    fn land_section(kind: SectionKind, points: &[[f32; 2]], pieces: &[(u32, u16)]) -> SectionSpec {
-        SectionSpec {
-            kind: kind as u32,
-            points: points.to_vec(),
-            pieces: pieces
-                .iter()
-                .map(|&(start, len)| (start, len, 0, 0))
-                .collect(),
-            ..SectionSpec::default()
-        }
-    }
-
-    fn land_tiers(points: &[[f32; 2]], pieces: &[(u32, u16)]) -> [SectionSpec; LAND_TIERS] {
-        [
-            land_section(SectionKind::LandFinest, points, pieces),
-            land_section(SectionKind::LandFine, points, pieces),
-            land_section(SectionKind::LandMiddle, points, pieces),
-            land_section(SectionKind::LandCoarse, points, pieces),
-        ]
-    }
-
-    fn line_section(
-        kind: SectionKind,
-        points: &[[f32; 2]],
-        pieces: &[(u32, u16, u8, u32)],
-        cells: Vec<(u32, u32)>,
-    ) -> SectionSpec {
-        SectionSpec {
-            kind: kind as u32,
-            points: points.to_vec(),
-            pieces: pieces.to_vec(),
-            cells,
-            ..SectionSpec::default()
-        }
-    }
-
-    fn one_cell(pieces: u32) -> Vec<(u32, u32)> {
-        let mut cells = vec![(pieces, 0); CELLS as usize];
-        cells[0] = (0, pieces);
-        cells
-    }
-
-    fn empty_line_section(kind: SectionKind) -> SectionSpec {
-        line_section(kind, &[], &[], vec![(0, 0); CELLS as usize])
-    }
-
-    fn asset(land: [SectionSpec; LAND_TIERS], borders: SectionSpec, roads: SectionSpec) -> Vec<u8> {
-        let mut bytes = MAGIC.to_vec();
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
-        for edge in [
-            model::MAP_WEST,
-            model::MAP_SOUTH,
-            model::MAP_EAST,
-            model::MAP_NORTH,
-        ] {
-            bytes.extend_from_slice(&edge.to_le_bytes());
-        }
-        bytes.extend_from_slice(&GRID_COLS.to_le_bytes());
-        bytes.extend_from_slice(&GRID_ROWS.to_le_bytes());
-        bytes.extend_from_slice(&SECTION_COUNT.to_le_bytes());
-
-        for section in land.into_iter().chain([borders, roads]) {
-            bytes.extend_from_slice(&section.kind.to_le_bytes());
-            bytes.extend_from_slice(&(section.points.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(&(section.pieces.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(&(section.cells.len() as u32).to_le_bytes());
-            for [longitude, latitude] in section.points {
-                bytes.extend_from_slice(&longitude.to_le_bytes());
-                bytes.extend_from_slice(&latitude.to_le_bytes());
-            }
-            for (start, len, flags, length_m) in section.pieces {
-                bytes.extend_from_slice(&start.to_le_bytes());
-                bytes.extend_from_slice(&len.to_le_bytes());
-                bytes.push(flags);
-                bytes.push(section.reserved);
-                bytes.extend_from_slice(&length_m.to_le_bytes());
-            }
-            for (start, count) in section.cells {
-                bytes.extend_from_slice(&start.to_le_bytes());
-                bytes.extend_from_slice(&count.to_le_bytes());
-            }
-        }
-        bytes
-    }
-
-    fn land_triangle() -> [SectionSpec; LAND_TIERS] {
-        land_tiers(
-            &[[50.0, 25.0], [51.0, 25.0], [50.0, 26.0], [50.0, 25.0]],
-            &[(0, 4)],
-        )
-    }
-
-    fn ring_asset(points: &[[f32; 2]]) -> Vec<u8> {
-        asset(
-            land_tiers(points, &[(0, points.len() as u16)]),
-            empty_line_section(SectionKind::Borders),
-            empty_line_section(SectionKind::Roads),
-        )
-    }
-
-    fn triangle_asset() -> Vec<u8> {
-        asset(
-            land_triangle(),
-            empty_line_section(SectionKind::Borders),
-            empty_line_section(SectionKind::Roads),
-        )
-    }
-
-    fn line_asset() -> Vec<u8> {
-        let borders = line_section(
-            SectionKind::Borders,
-            &[[50.0, 25.0], [51.0, 25.0], [52.0, 25.0]],
-            &[(0, 2, 0, 0), (2, 1, 0, 0)],
-            one_cell(2),
-        );
-        let roads = line_section(
-            SectionKind::Roads,
-            &[[50.0, 25.0], [51.0, 25.0], [52.0, 25.0]],
-            &[(0, 2, 0, 1_000), (2, 1, 1, 500)],
-            one_cell(2),
-        );
-        asset(land_triangle(), borders, roads)
-    }
-
-    const ALL: [SectionKind; SECTION_COUNT as usize] = [
-        SectionKind::LandFinest,
-        SectionKind::LandFine,
-        SectionKind::LandMiddle,
-        SectionKind::LandCoarse,
-        SectionKind::Borders,
-        SectionKind::Roads,
-    ];
-
-    fn raw_sections() -> [RawSection<'static>; SECTION_COUNT as usize] {
-        let mut offset = HEADER_LEN;
-        ALL.map(|kind| {
-            RawSection::parse(MAP_ASSET, &mut offset, kind)
-                .unwrap_or_else(|error| panic!("{kind:?} section: {error}"))
-        })
-    }
-
-    fn land_extent(land: &LandLayer) -> [[f32; 2]; 2] {
-        let mut extent = [[f32::INFINITY; 2], [f32::NEG_INFINITY; 2]];
-        for triangle in land.triangles.iter().chain(land.wide.iter()) {
-            for pair in triangle.as_chunks::<2>().0 {
-                let [x, y] = *pair;
-                extent[0][0] = extent[0][0].min(x);
-                extent[0][1] = extent[0][1].min(y);
-                extent[1][0] = extent[1][0].max(x);
-                extent[1][1] = extent[1][1].max(y);
-            }
-        }
-        extent
-    }
-
-    fn cell_box(index: u32) -> [f64; 4] {
-        let [west, south, east, north] = GRID_BOX;
-        let column = f64::from(index % GRID_COLS);
-        let row = f64::from(index / GRID_COLS);
-        [
-            west + (east - west) * column / f64::from(GRID_COLS),
-            south + (north - south) * row / f64::from(GRID_ROWS),
-            west + (east - west) * (column + 1.0) / f64::from(GRID_COLS),
-            south + (north - south) * (row + 1.0) / f64::from(GRID_ROWS),
-        ]
-    }
-
-    #[test]
-    fn the_asset_declares_the_measured_shape() {
-        assert_eq!(&MAP_ASSET[..MAGIC.len()], &MAGIC);
-        assert_eq!(read_u32(MAP_ASSET, 4), VERSION);
-        assert_eq!(read_u32(MAP_ASSET, 24), GRID_COLS);
-        assert_eq!(read_u32(MAP_ASSET, 28), GRID_ROWS);
-        assert_eq!(read_u32(MAP_ASSET, 32), SECTION_COUNT);
-
-        let raw = raw_sections();
-        for (tier, section) in raw[..LAND_TIERS].iter().enumerate() {
-            assert_eq!(section.points.len() / POINT_LEN, LAND_POINTS[tier] as usize);
-            assert_eq!(section.pieces.len() / PIECE_LEN, LAND_PIECES[tier] as usize);
-            assert_eq!(section.cells.len(), 0, "the land is binned at run time");
-        }
-        assert_eq!(raw[4].points.len() / POINT_LEN, BORDER_POINTS as usize);
-        assert_eq!(raw[4].pieces.len() / PIECE_LEN, BORDER_PIECES as usize);
-        assert_eq!(raw[4].cells.len() / CELL_LEN, CELLS as usize);
-        assert_eq!(raw[5].points.len() / POINT_LEN, ROAD_POINTS as usize);
-        assert_eq!(raw[5].pieces.len() / PIECE_LEN, ROAD_PIECES as usize);
-        assert_eq!(raw[5].cells.len() / CELL_LEN, CELLS as usize);
-
-        let scene = scene().expect("the checked-in asset parses");
-        for (tier, land) in scene.land.iter().enumerate() {
-            assert_eq!(
-                land.triangles.len(),
-                LAND_CELL_TRIANGLES[tier],
-                "tier {tier}"
-            );
-            assert_eq!(land.wide.len(), LAND_WIDE_TRIANGLES[tier], "tier {tier}");
-            assert_eq!(
-                land.triangles.len() + land.wide.len(),
-                LAND_TRIANGLES[tier],
-                "every triangle of tier {tier} is either bucketed or kept for the viewport test",
-            );
-            assert_eq!(land.cells.len(), CELLS as usize);
-        }
-        assert_eq!(scene.borders.points.len(), BORDER_POINTS as usize);
-        assert_eq!(scene.borders.pieces.len(), BORDER_PIECES as usize);
-        assert_eq!(scene.borders.cells.len(), CELLS as usize);
-        assert_eq!(scene.roads.points.len(), ROAD_POINTS as usize);
-        assert_eq!(scene.roads.pieces.len(), ROAD_PIECES as usize);
-        assert_eq!(scene.roads.cells.len(), CELLS as usize);
-    }
-
-    #[test]
-    fn the_land_tiers_get_strictly_cheaper() {
-        let scene = scene().expect("the checked-in asset parses");
-        for pair in LAND_TRIANGLES.windows(2) {
-            assert!(
-                pair[0] > pair[1],
-                "the tiers are not ordered coarse-last: {LAND_TRIANGLES:?}",
-            );
-        }
-        for pair in LAND_PIECES.windows(2) {
-            assert!(
-                pair[0] > pair[1],
-                "a coarser tier has at least as many rings: {LAND_PIECES:?}",
-            );
-        }
-        for pair in LAND_POINTS.windows(2) {
-            assert!(
-                pair[0] > pair[1],
-                "a coarser tier has at least as many points: {LAND_POINTS:?}",
-            );
-        }
-        assert_eq!(
-            scene
-                .land
-                .iter()
-                .map(|land| land.triangles.len() + land.wide.len())
-                .collect::<Vec<_>>(),
-            LAND_TRIANGLES,
-            "the parsed layers hold the counts this module pins",
-        );
-        assert!(
-            LAND_TRIANGLES[LAND_TIERS - 1] * 3 < LAND_TRIANGLES[0],
-            "the coarsest tier is not the cheap one: {LAND_TRIANGLES:?}",
-        );
-    }
-
-    fn all_land_triangles(scene: &Scene) -> impl Iterator<Item = &[f32; 6]> {
-        scene
-            .land
-            .iter()
-            .flat_map(|land| land.triangles.iter().chain(land.wide.iter()))
-    }
-
-    #[test]
-    fn the_land_covers_the_map_box_and_no_more() {
-        let scene = scene().expect("the checked-in asset parses");
-        let [west, south, east, north] = model::mercator_bounds();
-        for (tier, land) in scene.land.iter().enumerate() {
-            let [min, max] = land_extent(land);
-            assert!(
-                (min[0] - west).abs() <= MERCATOR_EPSILON,
-                "tier {tier} starts {min:?} from the west edge",
-            );
-            assert!((min[1] - south).abs() <= MERCATOR_EPSILON, "tier {tier}");
-            assert!((max[0] - east).abs() <= MERCATOR_EPSILON, "tier {tier}");
-            assert!((max[1] - north).abs() <= MERCATOR_EPSILON, "tier {tier}");
-        }
-    }
-
-    #[test]
-    fn every_land_triangle_is_finite_and_inside_the_map_box() {
-        let scene = scene().expect("the checked-in asset parses");
-        let [west, south, east, north] = model::mercator_bounds();
-        for triangle in all_land_triangles(scene) {
-            for pair in triangle.as_chunks::<2>().0 {
-                let [x, y] = *pair;
-                assert!(x.is_finite() && y.is_finite());
-                assert!(x >= west - MERCATOR_EPSILON && x <= east + MERCATOR_EPSILON);
-                assert!(y >= south - MERCATOR_EPSILON && y <= north + MERCATOR_EPSILON);
-            }
-        }
-    }
-
-    #[test]
-    fn every_line_piece_belongs_to_exactly_one_cell() {
-        let scene = scene().expect("the checked-in asset parses");
-        for (layer, name) in [(&scene.borders, "borders"), (&scene.roads, "roads")] {
-            let mut covered = vec![0u32; layer.pieces.len()];
-            for range in &layer.cells {
-                for index in range.clone() {
-                    covered[index as usize] += 1;
-                }
-            }
-            for (index, count) in covered.iter().enumerate() {
-                assert_eq!(*count, 1, "{name} piece {index} is in {count} cells");
-            }
-        }
-    }
-
-    #[test]
-    fn every_line_piece_stays_inside_its_cells_box() {
-        let scene = scene().expect("the checked-in asset parses");
-        let raw = raw_sections();
-        for (layer, section, name) in [
-            (&scene.borders, &raw[4], "borders"),
-            (&scene.roads, &raw[5], "roads"),
-        ] {
-            for (index, range) in layer.cells.iter().enumerate() {
-                let [west, south, east, north] = cell_box(index as u32);
-                for piece in &layer.pieces[range.start as usize..range.end as usize] {
-                    for offset in 0..usize::from(piece.len) {
-                        let at = (piece.start as usize + offset) * POINT_LEN;
-                        let [longitude, latitude] = read_point(section.points, at);
-                        let longitude = f64::from(longitude);
-                        let latitude = f64::from(latitude);
-                        assert!(
-                            longitude >= west - DEGREES_EPSILON
-                                && longitude <= east + DEGREES_EPSILON,
-                            "{name} piece in cell {index} reaches {longitude}°, \
-                             outside {west}..{east}°",
-                        );
-                        assert!(
-                            latitude >= south - DEGREES_EPSILON
-                                && latitude <= north + DEGREES_EPSILON,
-                            "{name} piece in cell {index} reaches {latitude}°, \
-                             outside {south}..{north}°",
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_road_pieces_carry_the_expected_flags_and_lengths() {
-        let scene = scene().expect("the checked-in asset parses");
-        let roads = &scene.roads;
-
-        for piece in &scene.borders.pieces {
-            assert_eq!(piece.flags, 0, "a border carries no road flags");
-            assert_eq!(piece.length_m, 0, "a border carries no length");
-        }
-
-        let mut bits = [[false; 2]; 4];
-        let mut longest = 0;
-        for piece in &roads.pieces {
-            for (slot, bit) in [0usize, 1, 2, 3].into_iter().enumerate() {
-                bits[slot][usize::from(piece.flags >> bit & 1)] = true;
-            }
-            longest = longest.max(piece.length_m);
-        }
-        assert_eq!(
-            bits, [[true; 2]; 4],
-            "every defined road bit is set and cleared",
-        );
-        assert!(
-            longest >= 30_000,
-            "length_m is metres, not kilometres: the longest piece is {longest}",
-        );
-
-        fn lod(pieces: &[Piece], keep: fn(&Piece) -> bool) -> (usize, u32, usize) {
-            let mut count = 0;
-            let mut points = 0;
-            for piece in pieces.iter().filter(|piece| keep(piece)) {
-                count += 1;
-                points += u32::from(piece.len);
-            }
-            (count, points, 2 * (points as usize - count))
-        }
-
-        assert_eq!(
-            lod(&roads.pieces, |piece| piece.flags & 0b100 != 0),
-            (4_288, 10_596, 12_616),
-            "COARSE: the chains at least the build's 0.3 km threshold long",
-        );
-        assert_eq!(
-            lod(&roads.pieces, |piece| piece.flags & 0b10 != 0),
-            (4_389, 12_593, 16_408),
-            "MIDDLE: the same chains at 0.004°",
-        );
-        assert_eq!(
-            lod(&roads.pieces, |piece| piece.flags & 0b111 == 0),
-            (7_728, 22_283, 29_110),
-            "FINE: every class-0 chain, including the short ones the runtime gates",
-        );
-        assert_eq!(
-            lod(&roads.pieces, |piece| piece.flags & 0b110 == 0),
-            (13_071, 37_051, 47_960),
-            "DE: the fine copy plus the primary roads",
-        );
-    }
-
-    #[test]
-    fn no_ring_point_is_merged_away_by_the_tessellator() {
-        let scene = scene().expect("the checked-in asset parses");
-        let raw = raw_sections();
-
-        let mut ring: Vec<[u32; 2]> = raw[0]
-            .points
-            .as_chunks::<POINT_LEN>()
-            .0
-            .iter()
-            .map(|chunk| {
-                let [longitude, latitude] = read_point(chunk, 0);
-                let [x, y] = model::project(longitude, latitude);
-                [x.to_bits(), y.to_bits()]
-            })
-            .collect();
-        ring.sort_unstable();
-        ring.dedup();
-
-        let mut vertices: Vec<[u32; 2]> = scene.land[0]
-            .triangles
-            .iter()
-            .chain(scene.land[0].wide.iter())
-            .flat_map(|triangle| triangle.as_chunks::<2>().0)
-            .map(|pair| [pair[0].to_bits(), pair[1].to_bits()])
-            .collect();
-        vertices.sort_unstable();
-        vertices.dedup();
-
-        assert_eq!(
-            ring.len(),
-            LAND_RING_POINTS,
-            "one closing point per ring is stored twice",
-        );
-        assert_eq!(
-            vertices.len(),
-            LAND_TRIANGLE_POINTS,
-            "the tessellator skipped a different number of ring points",
-        );
-        assert!(
-            vertices
-                .iter()
-                .all(|point| ring.binary_search(point).is_ok()),
-            "the tessellator invented a vertex that is not a ring point",
-        );
-
-        let mut skipped = 0;
-        for piece in raw[0].pieces.as_chunks::<PIECE_LEN>().0 {
-            let start = read_u32(piece, 0) as usize;
-            let len = usize::from(read_u16(piece, 4));
-            let projected: Vec<[f32; 2]> = (start..start + len)
-                .map(|index| {
-                    let [longitude, latitude] = read_point(raw[0].points, index * POINT_LEN);
-                    model::project(longitude, latitude)
-                })
-                .collect();
-            for (index, point) in projected.iter().enumerate() {
-                let key = [point[0].to_bits(), point[1].to_bits()];
-                if vertices.binary_search(&key).is_ok() {
-                    continue;
-                }
-                skipped += 1;
-                let previous = projected[(index + len - 1) % len];
-                let next = projected[(index + 1) % len];
-                let distance = distance_to_line(*point, previous, next);
-                assert!(
-                    distance <= 2.0 * TESSELLATION_TOLERANCE,
-                    "a ring point was merged away instead of skipped as collinear: \
-                     {distance} rad from the line through its neighbours",
-                );
-            }
-        }
-        assert_eq!(skipped, LAND_SKIPPED_POINTS);
-    }
-
-    fn distance_to_line(point: [f32; 2], from: [f32; 2], to: [f32; 2]) -> f32 {
-        let span = [to[0] - from[0], to[1] - from[1]];
-        let length = (span[0] * span[0] + span[1] * span[1]).sqrt();
-        if length == 0.0 {
-            return 0.0;
-        }
-        let cross = (point[0] - from[0]) * span[1] - (point[1] - from[1]) * span[0];
-        (cross / length).abs()
-    }
-
-    fn strait_viewport() -> [f32; 4] {
-        let scale = model::fit_px_per_merc([1_600.0, 866.0]) * model::MAX_ZOOM;
-        let centre = model::project(56.30, 26.55);
-        let half = [800.0 / scale, 433.0 / scale];
-        [
-            centre[0] - half[0],
-            centre[1] - half[1],
-            centre[0] + half[0],
-            centre[1] + half[1],
-        ]
-    }
-
-    #[test]
-    fn a_bucketed_triangle_stays_within_one_cell_of_every_cell_its_box_touches() {
-        let scene = scene().expect("the checked-in asset parses");
-        let [west, _, east, _] = model::mercator_bounds();
-        for land in &scene.land {
-            for triangle in &land.triangles {
-                let [min_x, min_y, max_x, max_y] = triangle_bounds(triangle);
-                let centroid = row_of((triangle[1] + triangle[3] + triangle[5]) / 3.0) * GRID_COLS
-                    + column_of((triangle[0] + triangle[2] + triangle[4]) / 3.0, west, east);
-                for (x, y) in [
-                    (min_x, min_y),
-                    (max_x, max_y),
-                    (min_x, max_y),
-                    (max_x, min_y),
-                ] {
-                    assert!(
-                        model::visible_cells([x, y, x, y])
-                            .grown()
-                            .indices()
-                            .any(|cell| cell == centroid),
-                        "a bucketed triangle's centroid cell is more than one cell from a \
-                         corner of its box",
-                    );
-                }
-            }
-        }
-        assert!(
-            !scene.land[0].triangles.is_empty() && !scene.land[0].wide.is_empty(),
-            "both halves of the finest layer are exercised",
-        );
-    }
-
-    #[test]
-    fn a_triangle_the_viewport_touches_is_drawn_even_when_its_centroid_cell_is_not() {
-        let scene = scene().expect("the checked-in asset parses");
-        let visible = strait_viewport();
-        let cells = model::visible_cells(visible).grown();
-        let [west, _, east, _] = model::mercator_bounds();
-
-        for (tier, land) in scene.land.iter().enumerate() {
-            assert!(!land.wide.is_empty(), "tier {tier} has no wide triangles");
-
-            let mut drawn: Vec<*const [f32; 6]> = land
-                .visible(cells, visible)
-                .map(|triangle| triangle as *const [f32; 6])
-                .collect();
-            drawn.sort_unstable();
-
-            let mut overlapping = 0;
-            for triangle in land.triangles.iter().chain(land.wide.iter()) {
-                let [west, south, east, north] = triangle_bounds(triangle);
-                if west <= visible[2]
-                    && east >= visible[0]
-                    && south <= visible[3]
-                    && north >= visible[1]
-                {
-                    overlapping += 1;
-                    assert!(
-                        drawn.binary_search(&(triangle as *const [f32; 6])).is_ok(),
-                        "tier {tier}: the viewport touches a triangle the frame would not draw",
-                    );
-                }
-            }
-            assert!(overlapping > 0, "tier {tier}: the viewport shows some land");
-
-            let escaped = land.wide.iter().find(|triangle| {
-                let centroid = [
-                    (triangle[0] + triangle[2] + triangle[4]) / 3.0,
-                    (triangle[1] + triangle[3] + triangle[5]) / 3.0,
-                ];
-                let centroid_cell =
-                    row_of(centroid[1]) * GRID_COLS + column_of(centroid[0], west, east);
-                !cells.indices().any(|cell| cell == centroid_cell)
-                    && drawn.binary_search(&(*triangle as *const [f32; 6])).is_ok()
-            });
-            assert!(
-                escaped.is_some(),
-                "tier {tier}: no wide triangle is drawn from outside the visited cells",
-            );
-        }
-
-        let whole = model::mercator_bounds();
-        let all = model::visible_cells(whole).grown();
-        for (tier, land) in scene.land.iter().enumerate() {
-            assert_eq!(
-                land.visible(all, whole).count(),
-                LAND_TRIANGLES[tier],
-                "a frame that sees the whole map draws every triangle of tier {tier} once",
-            );
-        }
-    }
-
-    #[test]
-    fn every_truncated_prefix_of_the_asset_is_rejected() {
-        let mut cuts: Vec<usize> = (0..MAP_ASSET.len()).step_by(512).collect();
-        cuts.extend(MAP_ASSET.len().saturating_sub(1_024)..MAP_ASSET.len());
-        for cut in cuts {
-            assert_eq!(
-                Scene::parse(&MAP_ASSET[..cut]).err(),
-                Some(SceneError::Truncated),
-                "a prefix of {cut} bytes should be truncated",
-            );
-        }
-    }
-
-    #[test]
-    fn a_flipped_header_never_panics() {
-        let raw = raw_sections();
-        let base = MAP_ASSET.as_ptr() as usize;
-        let mut positions: Vec<usize> = (0..HEADER_LEN).collect();
-        for section in &raw {
-            let points = section.points.as_ptr() as usize - base;
-            positions.extend(points - SECTION_HEADER_LEN..points);
-        }
-        assert_eq!(
-            positions.len(),
-            HEADER_LEN + SECTION_COUNT as usize * SECTION_HEADER_LEN,
-        );
-
-        let mut bytes = MAP_ASSET.to_vec();
-        for position in positions {
-            for flip in [0x01, 0xff] {
-                bytes[position] ^= flip;
-                let _ = Scene::parse(&bytes);
-                bytes[position] ^= flip;
-            }
-        }
-    }
-
-    #[test]
-    fn a_flipped_asset_never_panics() {
-        let asset = line_asset();
-        let mut bytes = asset.clone();
-        for position in (0..asset.len()).step_by(16) {
-            for flip in [0x01, 0xff] {
-                bytes[position] ^= flip;
-                let _ = Scene::parse(&bytes);
-                bytes[position] ^= flip;
-            }
-        }
-    }
-
-    #[test]
-    fn mercator_is_monotonic_over_the_map() {
-        let south = model::project(model::MAP_WEST, model::MAP_SOUTH);
-        let north = model::project(model::MAP_WEST, model::MAP_NORTH);
-        assert!(north[1] > south[1]);
-
-        let west = model::project(model::MAP_WEST, model::MAP_SOUTH);
-        let east = model::project(model::MAP_EAST, model::MAP_SOUTH);
-        assert!(east[0] > west[0]);
-
-        let mut previous = model::MAP_WEST;
-        for step in 1..=32 {
-            let longitude =
-                model::MAP_WEST + (model::MAP_EAST - model::MAP_WEST) * step as f32 / 32.0;
-            let [x, _] = model::project(longitude, model::MAP_SOUTH);
-            let [previous_x, _] = model::project(previous, model::MAP_SOUTH);
-            assert!(x > previous_x);
-            previous = longitude;
-        }
-
-        let mut previous = model::MAP_SOUTH;
-        for step in 1..=32 {
-            let latitude =
-                model::MAP_SOUTH + (model::MAP_NORTH - model::MAP_SOUTH) * step as f32 / 32.0;
-            let [_, y] = model::project(model::MAP_WEST, latitude);
-            let [_, previous_y] = model::project(model::MAP_WEST, previous);
-            assert!(y > previous_y);
-            previous = latitude;
-        }
-    }
-
-    #[test]
-    fn repeated_loads_share_one_scene() {
-        let first = scene().expect("the checked-in asset parses");
-        let second = scene().expect("the checked-in asset parses");
-        assert!(std::ptr::eq(first, second));
-    }
-
-    #[test]
-    fn a_bad_magic_is_rejected() {
-        let mut bytes = triangle_asset();
-        bytes[3] = b'0';
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::InvalidMagic));
-    }
-
-    #[test]
-    fn an_unknown_version_is_rejected() {
-        for version in [1u32, 2, 4, u32::MAX] {
-            let mut bytes = triangle_asset();
-            bytes[4..8].copy_from_slice(&version.to_le_bytes());
-            assert_eq!(
-                Scene::parse(&bytes).err(),
-                Some(SceneError::UnsupportedVersion),
-                "version {version} should be rejected",
-            );
-        }
-    }
-
-    #[test]
-    fn a_bbox_that_is_not_the_map_box_is_rejected() {
-        let mut bytes = triangle_asset();
-        bytes[8..12].copy_from_slice(&47.9f32.to_le_bytes());
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::BboxMismatch));
-
-        let mut bytes = triangle_asset();
-        bytes[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::BboxMismatch));
-    }
-
-    #[test]
-    fn a_grid_that_is_not_the_map_grid_is_rejected() {
-        let mut bytes = triangle_asset();
-        bytes[24..28].copy_from_slice(&32u32.to_le_bytes());
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::GridMismatch));
-    }
-
-    #[test]
-    fn the_previous_asset_version_is_rejected_at_the_header() {
-        for version in [1u32, 2, 0] {
-            let mut bytes = MAP_ASSET.to_vec();
-            bytes[4..8].copy_from_slice(&version.to_le_bytes());
-            assert_eq!(
-                Scene::parse(&bytes).err(),
-                Some(SceneError::UnsupportedVersion),
-                "the asset rewritten as version {version} should be rejected",
-            );
-        }
-        assert!(Scene::parse(MAP_ASSET).is_ok(), "the asset itself parses");
-    }
-
-    #[test]
-    fn a_missing_section_is_rejected() {
-        let mut bytes = triangle_asset();
-        bytes[32..36].copy_from_slice(&4u32.to_le_bytes());
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::MissingSection));
-
-        let raw = raw_sections();
-        let base = MAP_ASSET.as_ptr() as usize;
-        for (index, section) in raw.iter().enumerate() {
-            let section_offset = section.points.as_ptr() as usize - base - SECTION_HEADER_LEN;
-            let wrong = ALL[(index + 1) % SECTION_COUNT as usize] as u32;
-            let mut swapped = MAP_ASSET.to_vec();
-            swapped[section_offset..section_offset + 4].copy_from_slice(&wrong.to_le_bytes());
-            assert_eq!(
-                Scene::parse(&swapped).err(),
-                Some(SceneError::MissingSection),
-                "section {index} reading as kind {wrong} should be rejected",
-            );
-        }
-
-        let mut bytes = triangle_asset();
-        bytes[32..36].copy_from_slice(&7u32.to_le_bytes());
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::MissingSection));
-    }
-
-    fn section_ranges() -> Vec<Range<usize>> {
-        let raw = raw_sections();
-        let base = MAP_ASSET.as_ptr() as usize;
-        let starts: Vec<usize> = raw
-            .iter()
-            .map(|section| section.points.as_ptr() as usize - base - SECTION_HEADER_LEN)
-            .collect();
-        starts
-            .iter()
-            .copied()
-            .zip(starts.iter().copied().skip(1).chain([MAP_ASSET.len()]))
-            .map(|(start, end)| start..end)
-            .collect()
-    }
-
-    #[test]
-    fn a_physically_missing_section_is_rejected() {
-        let ranges = section_ranges();
-        assert_eq!(ranges.len(), SECTION_COUNT as usize);
-
-        let mut missing_middle = MAP_ASSET.to_vec();
-        missing_middle.drain(ranges[2].clone());
-        assert_eq!(
-            Scene::parse(&missing_middle).err(),
-            Some(SceneError::MissingSection),
-            "a file without its third section is read as a different map",
-        );
-
-        let mut missing_last = MAP_ASSET.to_vec();
-        missing_last.truncate(ranges[5].start);
-        assert_eq!(
-            Scene::parse(&missing_last).err(),
-            Some(SceneError::Truncated),
-            "a file that ends before its sixth section was never packed whole",
-        );
-    }
-
-    #[test]
-    fn a_land_section_with_a_cell_table_is_rejected() {
-        let mut land = land_triangle();
-        land[1].cells = vec![(0, 1)];
-        let bytes = asset(
-            land,
-            empty_line_section(SectionKind::Borders),
-            empty_line_section(SectionKind::Roads),
-        );
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::LandHasCells));
-    }
-
-    #[test]
-    fn every_truncated_prefix_is_rejected() {
-        let bytes = triangle_asset();
-        assert!(
-            Scene::parse(&bytes).is_ok(),
-            "the fixture itself is a valid asset",
-        );
-        for cut in 0..bytes.len() {
-            assert_eq!(
-                Scene::parse(&bytes[..cut]).err(),
-                Some(SceneError::Truncated),
-                "a prefix of {cut} bytes should be truncated",
-            );
-        }
-    }
-
-    #[test]
-    fn trailing_bytes_are_rejected() {
-        let mut bytes = triangle_asset();
-        bytes.push(0);
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::TrailingBytes));
-    }
-
-    #[test]
-    fn an_asset_without_land_is_empty() {
-        let bytes = asset(
-            land_tiers(&[], &[]),
-            empty_line_section(SectionKind::Borders),
-            empty_line_section(SectionKind::Roads),
-        );
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::Empty));
-    }
-
-    #[test]
-    fn an_asset_that_tessellates_to_nothing_is_empty() {
-        let bytes = ring_asset(&[[50.0, 25.0], [50.0, 25.0], [50.0, 25.0]]);
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::Empty));
-    }
-
-    #[test]
-    fn a_non_finite_coordinate_is_rejected() {
-        let points = [[50.0f32, 25.0], [51.0, 25.0], [50.0, 26.0], [50.0, 25.0]];
-        for [longitude, latitude] in [
-            [f32::NAN, 25.0],
-            [50.0, f32::NAN],
-            [f32::INFINITY, 25.0],
-            [50.0, f32::INFINITY],
-        ] {
-            let mut malformed = points;
-            malformed[0] = [longitude, latitude];
-            assert_eq!(
-                Scene::parse(&ring_asset(&malformed)).err(),
-                Some(SceneError::NonFiniteCoordinate),
-            );
-        }
-
-        let borders = line_section(
-            SectionKind::Borders,
-            &[[50.0, 25.0], [f32::NAN, 25.0]],
-            &[(0, 2, 0, 0)],
-            one_cell(1),
-        );
-        let bytes = asset(
-            land_triangle(),
-            borders,
-            empty_line_section(SectionKind::Roads),
-        );
-        assert_eq!(
-            Scene::parse(&bytes).err(),
-            Some(SceneError::NonFiniteCoordinate),
-        );
-    }
-
-    #[test]
-    fn a_piece_that_reaches_past_its_points_is_rejected() {
-        let bytes = asset(
-            land_tiers(&[[50.0, 25.0], [51.0, 25.0], [50.0, 26.0]], &[(0, 4)]),
-            empty_line_section(SectionKind::Borders),
-            empty_line_section(SectionKind::Roads),
-        );
-        assert_eq!(
-            Scene::parse(&bytes).err(),
-            Some(SceneError::PointCountOverflow),
-        );
-
-        let borders = line_section(
-            SectionKind::Borders,
-            &[[50.0, 25.0], [51.0, 25.0]],
-            &[(1, 2, 0, 0)],
-            one_cell(1),
-        );
-        let bytes = asset(
-            land_triangle(),
-            borders,
-            empty_line_section(SectionKind::Roads),
-        );
-        assert_eq!(
-            Scene::parse(&bytes).err(),
-            Some(SceneError::PointCountOverflow),
-        );
-    }
-
-    #[test]
-    fn a_bad_cell_table_is_rejected() {
-        let roads = line_section(
-            SectionKind::Roads,
-            &[[50.0, 25.0], [51.0, 25.0]],
-            &[(0, 2, 0, 1_000)],
-            vec![(0, 1)],
-        );
-        let bytes = asset(
-            land_triangle(),
-            empty_line_section(SectionKind::Borders),
-            roads,
-        );
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::BadCellRange));
-
-        let mut cells = vec![(0, 0); CELLS as usize];
-        cells[0] = (0, 1);
-        cells[1] = (2, 0);
-        let roads = line_section(
-            SectionKind::Roads,
-            &[[50.0, 25.0], [51.0, 25.0], [52.0, 25.0]],
-            &[(0, 2, 0, 1_000), (2, 1, 0, 500)],
-            cells,
-        );
-        let bytes = asset(
-            land_triangle(),
-            empty_line_section(SectionKind::Borders),
-            roads,
-        );
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::BadCellRange));
-
-        let mut cells = vec![(0, 0); CELLS as usize];
-        cells[0] = (0, 2);
-        cells[1] = (1, 1);
-        let roads = line_section(
-            SectionKind::Roads,
-            &[[50.0, 25.0], [51.0, 25.0], [52.0, 25.0]],
-            &[(0, 2, 0, 1_000), (2, 1, 0, 500)],
-            cells,
-        );
-        let bytes = asset(
-            land_triangle(),
-            empty_line_section(SectionKind::Borders),
-            roads,
-        );
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::BadCellRange));
-    }
-
-    #[test]
-    fn a_piece_in_no_cell_is_rejected() {
-        let roads = line_section(
-            SectionKind::Roads,
-            &[[50.0, 25.0], [51.0, 25.0], [52.0, 25.0]],
-            &[(0, 2, 0, 1_000), (2, 1, 0, 500)],
-            one_cell(1),
-        );
-        let bytes = asset(
-            land_triangle(),
-            empty_line_section(SectionKind::Borders),
-            roads,
-        );
-        assert_eq!(
-            Scene::parse(&bytes).err(),
-            Some(SceneError::PieceNotInAnyCell),
-        );
-    }
-
-    #[test]
-    fn a_piece_with_undefined_metadata_is_rejected() {
-        let borders = line_section(
-            SectionKind::Borders,
-            &[[50.0, 25.0], [51.0, 25.0]],
-            &[(0, 2, 1, 0)],
-            one_cell(1),
-        );
-        let bytes = asset(
-            land_triangle(),
-            borders,
-            empty_line_section(SectionKind::Roads),
-        );
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::BadPiece));
-
-        for flags in [16, 32] {
-            let roads = line_section(
-                SectionKind::Roads,
-                &[[50.0, 25.0], [51.0, 25.0]],
-                &[(0, 2, flags, 1_000)],
-                one_cell(1),
-            );
-            let bytes = asset(
-                land_triangle(),
-                empty_line_section(SectionKind::Borders),
-                roads,
-            );
-            assert_eq!(
-                Scene::parse(&bytes).err(),
-                Some(SceneError::BadPiece),
-                "flags {flags:#04b}",
-            );
-        }
-
-        let mut land = land_triangle();
-        land[0].reserved = 1;
-        let bytes = asset(
-            land,
-            empty_line_section(SectionKind::Borders),
-            empty_line_section(SectionKind::Roads),
-        );
-        assert_eq!(Scene::parse(&bytes).err(), Some(SceneError::BadPiece));
-    }
-
-    fn viewport_rect(centre: [f32; 2], viewport: [f32; 2], zoom: f32) -> [f32; 4] {
-        let scale = model::fit_px_per_merc(viewport) * zoom;
-        let half = [viewport[0] / (2.0 * scale), viewport[1] / (2.0 * scale)];
-        [
-            centre[0] - half[0],
-            centre[1] - half[1],
-            centre[0] + half[0],
-            centre[1] + half[1],
-        ]
-    }
-
-    fn column_edge(column: u32) -> f32 {
-        let [west, _, east, _] = model::mercator_bounds();
-        west + (east - west) * column as f32 / GRID_COLS as f32
-    }
-
-    fn row_edge(row: u32) -> f32 {
-        let latitude = model::MAP_SOUTH
-            + (model::MAP_NORTH - model::MAP_SOUTH) * row as f32 / GRID_ROWS as f32;
-        model::project(model::MAP_WEST, latitude)[1]
-    }
-
-    fn touches(triangle: &[f32; 6], visible: [f32; 4]) -> bool {
-        let [west, south, east, north] = triangle_bounds(triangle);
-        west <= visible[2] && east >= visible[0] && south <= visible[3] && north >= visible[1]
-    }
-
-    fn index_of(land: &LandLayer, triangle: &[f32; 6]) -> Option<usize> {
-        let offset = |slice: &[[f32; 6]]| {
-            let base = slice.as_ptr() as usize;
-            let address = triangle.as_ptr() as usize;
-            let size = std::mem::size_of::<[f32; 6]>();
-            let inside = address >= base && address < base + std::mem::size_of_val(slice);
-            (inside && (address - base).is_multiple_of(size)).then(|| (address - base) / size)
-        };
-        offset(&land.triangles)
-            .or_else(|| offset(&land.wide).map(|index| index + land.triangles.len()))
-    }
-
-    fn sweep_viewports() -> Vec<(String, [f32; 4])> {
-        let viewport = [1_600.0, 866.0];
-        let [west, south, east, north] = model::mercator_bounds();
-        let centre = [(west + east) / 2.0, (south + north) / 2.0];
-        let at = |longitude: f32, latitude: f32| model::project(longitude, latitude);
-
-        let mut rects = vec![
-            (
-                "1x whole map".to_owned(),
-                viewport_rect(centre, viewport, 1.0),
-            ),
-            ("2x centre".to_owned(), viewport_rect(centre, viewport, 2.0)),
-            ("4x centre".to_owned(), viewport_rect(centre, viewport, 4.0)),
-            (
-                "4x dubai".to_owned(),
-                viewport_rect(at(55.30, 25.20), viewport, 4.0),
-            ),
-            (
-                "4x strait".to_owned(),
-                viewport_rect(at(56.30, 26.55), viewport, 4.0),
-            ),
-            (
-                "4x south-west corner".to_owned(),
-                viewport_rect(at(model::MAP_WEST, model::MAP_SOUTH), viewport, 4.0),
-            ),
-            (
-                "4x south-east corner".to_owned(),
-                viewport_rect(at(model::MAP_EAST, model::MAP_SOUTH), viewport, 4.0),
-            ),
-            (
-                "4x north-west corner".to_owned(),
-                viewport_rect(at(model::MAP_WEST, model::MAP_NORTH), viewport, 4.0),
-            ),
-            (
-                "4x north-east corner".to_owned(),
-                viewport_rect(at(model::MAP_EAST, model::MAP_NORTH), viewport, 4.0),
-            ),
-            (
-                "grid-aligned".to_owned(),
-                [column_edge(16), row_edge(8), column_edge(20), row_edge(13)],
-            ),
-            (
-                "one cell".to_owned(),
-                [column_edge(32), row_edge(16), column_edge(33), row_edge(17)],
-            ),
-            (
-                "half-cell sliver".to_owned(),
-                [
-                    column_edge(32),
-                    row_edge(16),
-                    column_edge(32) + (east - west) / 128.0,
-                    row_edge(16) + (north - south) / 64.0,
-                ],
-            ),
-        ];
-
-        for (column, row) in [(0, 0), (32, 16), (63, 31), (17, 9), (48, 24)] {
-            rects.push((
-                format!("4x centred on grid line {column}/{row}"),
-                viewport_rect([column_edge(column), row_edge(row)], viewport, 4.0),
-            ));
-        }
-
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 11) as f32 / (1u64 << 53) as f32
-        };
-        for index in 0..120 {
-            let centre = [
-                west - 0.1 + (east - west + 0.2) * next(),
-                south - 0.1 + (north - south + 0.2) * next(),
-            ];
-            let size = [200.0 + 1_600.0 * next(), 120.0 + 900.0 * next()];
-            rects.push((
-                format!("sweep {index}"),
-                viewport_rect(centre, size, 1.0 + 3.0 * next()),
-            ));
-        }
-        rects
-    }
-
-    #[test]
-    fn every_viewport_draws_every_triangle_it_touches_and_draws_none_twice() {
-        let scene = scene().expect("the checked-in asset parses");
-        let mut viewports = 0;
-        for (tier, land) in scene.land.iter().enumerate() {
-            let all: Vec<(&[f32; 6], [f32; 4])> = land
-                .triangles
-                .iter()
-                .chain(land.wide.iter())
-                .map(|triangle| (triangle, triangle_bounds(triangle)))
-                .collect();
-            assert_eq!(all.len(), LAND_TRIANGLES[tier]);
-
-            let mut draws = vec![0u32; LAND_TRIANGLES[tier]];
-            for (label, visible) in sweep_viewports() {
-                viewports += 1;
-                let cells = model::visible_cells(visible);
-                for triangle in land.visible(cells.grown(), visible) {
-                    let index = index_of(land, triangle).expect("a triangle of the layer");
-                    draws[index] += 1;
-                }
-
-                for (index, (triangle, _)) in all.iter().enumerate() {
-                    if touches(triangle, visible) {
-                        assert!(
-                            draws[index] > 0,
-                            "{label} touches a triangle it does not draw (tier {tier})",
-                        );
-                    }
-                    assert!(
-                        draws[index] <= 1,
-                        "{label} draws a triangle of tier {tier} {} times",
-                        draws[index],
-                    );
-                    draws[index] = 0;
-                }
-            }
-        }
-        assert!(viewports >= 100, "the sweep lost viewports");
-    }
-
-    #[test]
-    fn every_line_piece_sits_in_the_cell_the_build_packed_it_into() {
-        const ROUND_TRIP_EPSILON_ROWS: f64 = 5e-5;
-
-        let scene = scene().expect("the checked-in asset parses");
-        let raw = raw_sections();
-        let [west, _, east, _] = model::mercator_bounds();
-        let mut pieces = 0;
-        for (layer, section, name) in [
-            (&scene.borders, &raw[4], "borders"),
-            (&scene.roads, &raw[5], "roads"),
-        ] {
-            for (cell, range) in layer.cells.iter().enumerate() {
-                for piece in &layer.pieces[range.start as usize..range.end as usize] {
-                    pieces += 1;
-                    let mut longitude = 0.0f64;
-                    let mut latitude = 0.0f64;
-                    for offset in 0..usize::from(piece.len) {
-                        let at = (piece.start as usize + offset) * POINT_LEN;
-                        let [lon, lat] = read_point(section.points, at);
-                        longitude += f64::from(lon);
-                        latitude += f64::from(lat);
-                    }
-                    let count = f64::from(piece.len);
-                    let [x, y] =
-                        model::project((longitude / count) as f32, (latitude / count) as f32);
-                    let row = row_of(y);
-                    let packed_row = cell as u32 / GRID_COLS;
-                    let row_is_the_packed_one_or_its_neighbour = if row == packed_row {
-                        true
-                    } else {
-                        let fraction = (latitude / count - f64::from(model::MAP_SOUTH))
-                            / f64::from(model::MAP_NORTH - model::MAP_SOUTH)
-                            * f64::from(GRID_ROWS);
-                        (fraction - fraction.round()).abs() <= ROUND_TRIP_EPSILON_ROWS
-                            && row.abs_diff(packed_row) == 1
-                    };
-                    assert!(
-                        row_is_the_packed_one_or_its_neighbour
-                            && column_of(x, west, east) == cell as u32 % GRID_COLS,
-                        "{name} piece in cell {cell} is read as another cell",
-                    );
-                }
-            }
-        }
-        assert_eq!(pieces, (BORDER_PIECES + ROAD_PIECES) as usize);
-    }
 }

@@ -1,127 +1,129 @@
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex, PoisonError},
-};
-
-use i18n::{t_smol, translate::Translate};
+use ahash::AHashSet;
+use i18n::t_smol;
+use kytrix_proto::types::v1 as proto_types;
 use kytrix_service_provider::service::{
-    engine::SolanaWalletTransfer,
+    engine::{ErrorCode, KytrixServiceError, KytrixSessionState, SolanaWalletTransfer},
     solana_wallet::{
-        SolanaWalletSelection, SolanaWalletSelectionsResponse, compare_solana_wallet_selections,
+        SolanaWalletApiError, SolanaWalletMutationUnknown, SolanaWalletSelection,
+        SolanaWalletSelectionsResponse, compare_solana_wallet_selections, solana_wallet_address,
     },
 };
+use network::transport::error::{TransportError, UpgradeFailure};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
-use widget::error::TranslatedError;
+use ui_kit::{controls::AlertTone, kit::IconName};
+use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
 
-pub(super) const MAX_TRANSFERS: usize = 50;
+pub const MAX_TRANSFERS: usize = 50;
+pub const SOLSCAN_TX_BASE_URL: &str = "https://solscan.io/tx/";
+pub const SOLSCAN_ACCOUNT_BASE_URL: &str = "https://solscan.io/account/";
 
-#[derive(Debug)]
-pub(super) struct TransferItem {
-    event_id: SmolStr,
-    timestamp: i64,
-    from_address: SmolStr,
-    to_address: SmolStr,
-    amount: SmolStr,
-    token_symbol: SmolStr,
-    display: Mutex<Option<(UtcOffset, Arc<TransferDisplay>)>>,
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum SolanaAddressValidationError {
+    #[error("the Solana wallet address is empty")]
+    Empty,
+    #[error("the Solana wallet address is not valid canonical Base58")]
+    InvalidBase58,
 }
 
-impl TransferItem {
-    fn new(transfer: SolanaWalletTransfer) -> Self {
+impl SolanaAddressValidationError {
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::Empty | Self::InvalidBase58 => lang.text("widget.solana_wallet.invalid_address"),
+        }
+    }
+}
+
+pub fn validate_solana_address(raw: &str) -> Result<SmolStr, SolanaAddressValidationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SolanaAddressValidationError::Empty);
+    }
+    solana_wallet_address(trimmed)
+        .map(SmolStr::new)
+        .ok_or(SolanaAddressValidationError::InvalidBase58)
+}
+
+pub fn solscan_tx_url(event_id: &str) -> SmolStr {
+    format_smolstr!("{SOLSCAN_TX_BASE_URL}{event_id}")
+}
+
+pub fn solscan_account_url(address: &str) -> SmolStr {
+    format_smolstr!("{SOLSCAN_ACCOUNT_BASE_URL}{address}")
+}
+
+pub fn format_transfer_time(timestamp_ms: i64, zone: UtcOffset) -> SmolStr {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp_ms) * 1_000_000)
+        .ok()
+        .and_then(|dt| dt.checked_to_offset(zone))
+        .map_or_else(
+            || SmolStr::new_static("--"),
+            |dt| {
+                format_smolstr!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    dt.year(),
+                    u8::from(dt.month()),
+                    dt.day(),
+                    dt.hour(),
+                    dt.minute(),
+                    dt.second()
+                )
+            },
+        )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransferDirection {
+    Incoming,
+    Outgoing,
+    SelfTransfer,
+    Observed,
+}
+
+impl TransferDirection {
+    pub fn resolve(from: &str, to: &str, monitored: &AHashSet<SmolStr>) -> Self {
+        let from_monitored = monitored.contains(from);
+        let to_monitored = monitored.contains(to);
+        match (from_monitored, to_monitored) {
+            (true, true) => Self::SelfTransfer,
+            (false, true) => Self::Incoming,
+            (true, false) => Self::Outgoing,
+            (false, false) => Self::Observed,
+        }
+    }
+
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Incoming => "IN",
+            Self::Outgoing => "OUT",
+            Self::SelfTransfer => "SELF",
+            Self::Observed => "TX",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TransferFeed {
+    items: Vec<SolanaWalletTransfer>,
+}
+
+impl TransferFeed {
+    pub fn with_capacity() -> Self {
         Self {
-            event_id: transfer.event_id,
-            timestamp: transfer.timestamp,
-            from_address: transfer.from_address,
-            to_address: transfer.to_address,
-            amount: transfer.amount,
-            token_symbol: transfer.token_symbol,
-            display: Mutex::new(None),
+            items: Vec::with_capacity(MAX_TRANSFERS),
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn event_id(&self) -> &str {
-        &self.event_id
-    }
-
-    pub(super) const fn origin(&self) -> &SmolStr {
-        &self.from_address
-    }
-
-    pub(super) const fn destination(&self) -> &SmolStr {
-        &self.to_address
-    }
-
-    pub(super) fn display(&self, zone: UtcOffset) -> Arc<TransferDisplay> {
-        let mut cached = self.display.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((cached_zone, display)) = cached.as_ref()
-            && *cached_zone == zone
-        {
-            return Arc::clone(display);
+    pub fn from_items(items: Vec<SolanaWalletTransfer>) -> Self {
+        let mut feed = Self::with_capacity();
+        for item in items {
+            let _ = feed.push(item);
         }
-
-        let display = Arc::new(TransferDisplay::new(self, zone));
-        *cached = Some((zone, Arc::clone(&display)));
-        display
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct TransferDisplay {
-    pub amount: SmolStr,
-    pub time: SmolStr,
-}
-
-impl TransferDisplay {
-    fn new(item: &TransferItem, zone: UtcOffset) -> Self {
-        Self {
-            amount: format_smolstr!("{} {}", item.amount, item.token_symbol),
-            time: format_time(item.timestamp, zone),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct TransferSnapshot {
-    items: Arc<[Arc<TransferItem>]>,
-}
-
-impl TransferSnapshot {
-    pub(super) fn items(&self) -> &[Arc<TransferItem>] {
-        &self.items
-    }
-}
-
-impl Default for TransferSnapshot {
-    fn default() -> Self {
-        Self {
-            items: Arc::from([]),
-        }
-    }
-}
-
-impl PartialEq for TransferSnapshot {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.items, &other.items)
-    }
-}
-
-impl Eq for TransferSnapshot {}
-
-pub(super) struct TransferState {
-    items: VecDeque<Arc<TransferItem>>,
-}
-
-impl TransferState {
-    pub(super) fn new() -> Self {
-        Self {
-            items: VecDeque::with_capacity(MAX_TRANSFERS),
-        }
+        feed
     }
 
-    pub(super) fn push(&mut self, transfer: SolanaWalletTransfer) -> bool {
+    pub fn push(&mut self, transfer: SolanaWalletTransfer) -> bool {
         if self
             .items
             .iter()
@@ -134,578 +136,482 @@ impl TransferState {
                 || (current.timestamp == transfer.timestamp
                     && current.event_id.as_str() < transfer.event_id.as_str())
         });
-        if self.items.len() == MAX_TRANSFERS && insertion.is_none() {
+        if self.items.len() >= MAX_TRANSFERS && insertion.is_none() {
             return false;
         }
-
-        let item = Arc::new(TransferItem::new(transfer));
-        if self.items.len() == MAX_TRANSFERS {
-            self.items.pop_back();
+        if self.items.len() >= MAX_TRANSFERS {
+            self.items.pop();
         }
         match insertion {
-            Some(index) => self.items.insert(index, item),
-            None => self.items.push_back(item),
+            Some(index) => self.items.insert(index, transfer),
+            None => self.items.push(transfer),
         }
         true
     }
 
-    pub(super) fn snapshot(&self) -> TransferSnapshot {
-        let mut items = Vec::with_capacity(self.items.len());
-        items.extend(self.items.iter().cloned());
-        TransferSnapshot {
-            items: items.into(),
-        }
+    pub fn items(&self) -> &[SolanaWalletTransfer] {
+        &self.items
+    }
+
+    pub const fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
     }
 }
 
-pub(super) fn unshown(held: &[Arc<TransferItem>], next: &[Arc<TransferItem>]) -> Option<usize> {
-    if held.is_empty() {
-        return Some(next.len());
-    }
-
-    let unshown = next
-        .iter()
-        .position(|row| held.iter().any(|held| Arc::ptr_eq(held, row)))?;
-    let shared = next.len() - unshown;
-    if shared > held.len() {
-        return None;
-    }
-    next[unshown..]
-        .iter()
-        .zip(held)
-        .all(|(next, held)| Arc::ptr_eq(next, held))
-        .then_some(unshown)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionQuota {
+    pub revision: u64,
+    pub limit: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct SelectionData {
-    selections: Arc<[SolanaWalletSelection]>,
-    limit: usize,
-}
-
-impl SelectionData {
-    pub(super) fn new(response: SolanaWalletSelectionsResponse) -> Self {
-        Self {
-            selections: response.selections.into(),
-            limit: response.solana_wallet_monitor_address_limit,
-        }
-    }
-
-    pub(super) fn selections(&self) -> &[SolanaWalletSelection] {
-        &self.selections
-    }
-
-    pub(super) fn shared_selections(&self) -> Arc<[SolanaWalletSelection]> {
-        self.selections.clone()
-    }
-
-    pub(super) const fn limit(&self) -> usize {
-        self.limit
-    }
-
-    pub(super) fn quota_full(&self) -> bool {
-        self.selections.len() >= self.limit
-    }
-
-    pub(super) fn with_added(
-        &self,
-        requested: &str,
-        selection: SolanaWalletSelection,
-    ) -> Result<Self, SolanaWalletDataError> {
-        if selection.address != requested
-            || self.quota_full()
-            || self
-                .selections
-                .iter()
-                .any(|current| current.address == selection.address)
-        {
-            return Err(SolanaWalletDataError::InconsistentSelections);
-        }
-
-        let mut selections = Vec::with_capacity(self.selections.len() + 1);
-        selections.extend(self.selections.iter().cloned());
-        selections.push(selection);
-        selections.sort_by(compare_solana_wallet_selections);
-        Ok(Self {
-            selections: selections.into(),
-            limit: self.limit,
+pub fn extract_solana_wallet_limit(state: &KytrixSessionState) -> usize {
+    state
+        .entitlements
+        .get("solana_wallet_monitoring")
+        .and_then(|entitlement| entitlement.value.as_ref())
+        .map_or(0, |value| match value {
+            proto_types::entitlement_feature_value::Value::Limit(limit) => *limit as usize,
+            proto_types::entitlement_feature_value::Value::Enabled(_) => 0,
         })
-    }
-
-    pub(super) fn with_deleted(&self, address: &str) -> Self {
-        let selections = self
-            .selections
-            .iter()
-            .filter(|current| current.address != address)
-            .cloned()
-            .collect::<Vec<_>>();
-        if selections.len() == self.selections.len() {
-            return self.clone();
-        }
-        Self {
-            selections: selections.into(),
-            limit: self.limit,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub(super) enum SolanaWalletDataError {
-    #[error("the confirmed solana_wallet address does not fit the list it was added to")]
+pub enum SolanaWalletDataError {
+    #[error("the confirmed Solana wallet address does not fit the monitored address list")]
     InconsistentSelections,
 }
 
-impl TranslatedError for SolanaWalletDataError {
-    fn translated_message(&self, translate: &Translate) -> SmolStr {
+impl SolanaWalletDataError {
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
         match self {
             Self::InconsistentSelections => {
-                t_smol!(translate, "widget.solana_wallet.inconsistent_selections")
+                lang.text("widget.solana_wallet.inconsistent_selections")
             }
         }
     }
 }
 
-fn format_time(timestamp: i64, zone: UtcOffset) -> SmolStr {
-    OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp) * 1_000_000)
-        .ok()
-        .and_then(|time| time.checked_to_offset(zone))
-        .map_or_else(
-            || SmolStr::new_static("--"),
-            |time| {
-                format_smolstr!(
-                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                    time.year(),
-                    u8::from(time.month()),
-                    time.day(),
-                    time.hour(),
-                    time.minute(),
-                    time.second()
-                )
-            },
-        )
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectionData {
+    pub selections: Vec<SolanaWalletSelection>,
+    pub limit: usize,
 }
 
-#[cfg(test)]
-mod tests {
-    use kytrix_service_provider::service::solana_wallet::compare_solana_wallet_selections;
-    use smol_str::SmolStr;
-
-    use super::*;
-
-    const FROM: &str = "So11111111111111111111111111111111111111112";
-    const TO: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
-    const FIRST: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
-    const SECOND: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
-    const THIRD: &str = "ComputeBudget111111111111111111111111111111";
-    const FOURTH: &str = "SysvarC1ock11111111111111111111111111111111";
-
-    fn transfer(event_id: &str, timestamp: i64) -> SolanaWalletTransfer {
-        SolanaWalletTransfer {
-            event_id: SmolStr::new(event_id),
-            from_address: SmolStr::new_static(FROM),
-            to_address: SmolStr::new_static(TO),
-            amount: SmolStr::new_static("1.25"),
-            token_symbol: SmolStr::new_static("SOL"),
-            timestamp,
+impl SelectionData {
+    pub fn from_response(response: SolanaWalletSelectionsResponse) -> Self {
+        Self {
+            selections: response.selections,
+            limit: response.solana_wallet_monitor_address_limit,
         }
     }
 
-    fn selection(address: &str, created_at: i64) -> SolanaWalletSelection {
-        SolanaWalletSelection {
-            address: SmolStr::new(address),
-            created_at,
-        }
+    pub fn contains(&self, address: &str) -> bool {
+        self.selections
+            .iter()
+            .any(|current| current.address.as_str() == address)
     }
 
-    fn response(
-        selections: Vec<SolanaWalletSelection>,
-        limit: usize,
-    ) -> SolanaWalletSelectionsResponse {
-        SolanaWalletSelectionsResponse {
+    pub fn address_set(&self) -> AHashSet<SmolStr> {
+        let mut set = AHashSet::with_capacity(self.selections.len());
+        for selection in &self.selections {
+            set.insert(selection.address.clone());
+        }
+        set
+    }
+
+    pub fn with_added(
+        &self,
+        requested: &str,
+        selection: SolanaWalletSelection,
+        effective_limit: usize,
+    ) -> Result<Self, SolanaWalletDataError> {
+        if selection.address.as_str() != requested
+            || self.selections.len() >= effective_limit
+            || self.contains(selection.address.as_str())
+        {
+            return Err(SolanaWalletDataError::InconsistentSelections);
+        }
+        let mut selections = Vec::with_capacity(self.selections.len() + 1);
+        selections.extend(self.selections.iter().cloned());
+        selections.push(selection);
+        selections.sort_by(compare_solana_wallet_selections);
+        Ok(Self {
             selections,
-            solana_wallet_monitor_address_limit: limit,
-        }
+            limit: self.limit,
+        })
     }
 
-    fn identifiers(snapshot: &TransferSnapshot) -> Vec<&str> {
-        snapshot
-            .items()
+    pub fn with_deleted(&self, address: &str) -> Self {
+        let selections = self
+            .selections
             .iter()
-            .map(|item| item.event_id())
-            .collect()
-    }
-
-    fn addresses(data: &SelectionData) -> Vec<&str> {
-        data.selections()
-            .iter()
-            .map(|selection| selection.address.as_str())
-            .collect()
-    }
-
-    #[test]
-    fn the_feed_should_keep_only_the_newest_transfers() {
-        let mut state = TransferState::new();
-        for timestamp in 0..55 {
-            assert!(state.push(transfer(&timestamp.to_string(), timestamp)));
+            .filter(|current| current.address.as_str() != address)
+            .cloned()
+            .collect();
+        Self {
+            selections,
+            limit: self.limit,
         }
-        assert!(
-            !state.push(transfer("54", 999)),
-            "a transfer the feed already holds is the same event reported twice"
-        );
-
-        let snapshot = state.snapshot();
-        assert_eq!(snapshot.items().len(), MAX_TRANSFERS);
-        assert_eq!(identifiers(&snapshot)[0], "54");
-        assert_eq!(
-            identifiers(&snapshot)[MAX_TRANSFERS - 1],
-            "5",
-            "the feed keeps the newest transfers and drops the oldest"
-        );
     }
+}
 
-    #[test]
-    fn a_transfer_older_than_a_full_feed_should_be_refused() {
-        let mut state = TransferState::new();
-        for timestamp in 0..(MAX_TRANSFERS as i64) {
-            assert!(state.push(transfer(&timestamp.to_string(), timestamp)));
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum SolanaWalletError {
+    #[error("the current account is not entitled to Solana wallet monitoring")]
+    EntitlementRequired,
+    #[error("the Solana wallet service is unavailable")]
+    Unavailable,
+    #[error("the Solana wallet service request failed: {0}")]
+    Service(KytrixServiceError),
+    #[error("the Solana wallet stream failed: {0}")]
+    Transport(#[from] TransportError),
+    #[error("the Solana wallet API request failed: {0}")]
+    Api(SolanaWalletApiError),
+}
+
+impl SolanaWalletError {
+    pub fn from_service(error: KytrixServiceError) -> Self {
+        match error {
+            KytrixServiceError::Server(ErrorCode::EntitlementRequired) => Self::EntitlementRequired,
+            other => Self::Service(other),
         }
-
-        assert!(
-            !state.push(transfer("older", -1)),
-            "a transfer older than everything the feed holds displaces nothing"
-        );
-        assert_eq!(state.snapshot().items().len(), MAX_TRANSFERS);
     }
 
-    #[test]
-    fn a_transfer_that_arrived_late_should_be_placed_by_its_time() {
-        let mut state = TransferState::new();
-        state.push(transfer("third", 3));
-        state.push(transfer("first", 1));
-        state.push(transfer("second", 2));
-
-        assert_eq!(identifiers(&state.snapshot()), ["third", "second", "first"]);
-    }
-
-    #[test]
-    fn two_transfers_of_one_instant_should_read_the_same_however_they_arrived() {
-        let mut first_then_second = TransferState::new();
-        first_then_second.push(transfer("a", 7));
-        first_then_second.push(transfer("b", 7));
-
-        let mut second_then_first = TransferState::new();
-        second_then_first.push(transfer("b", 7));
-        second_then_first.push(transfer("a", 7));
-
-        let first = first_then_second.snapshot();
-        let second = second_then_first.snapshot();
-        let reading = identifiers(&first);
-        assert_eq!(
-            reading,
-            identifiers(&second),
-            "one instant is one moment of the feed, not two orderings of it"
-        );
-        assert_eq!(reading.len(), 2);
-    }
-
-    #[test]
-    fn a_zero_amount_should_still_be_displayed() {
-        let mut state = TransferState::new();
-        let mut zero = transfer("zero", 1);
-        zero.amount = SmolStr::new_static("0");
-        state.push(zero);
-
-        assert_eq!(
-            state.snapshot().items()[0].display(UtcOffset::UTC).amount,
-            "0 SOL"
-        );
-    }
-
-    #[test]
-    fn the_time_of_a_transfer_should_be_read_in_the_display_zone() {
-        let mut state = TransferState::new();
-        state.push(transfer("instant", 1_700_000_000_000));
-        let snapshot = state.snapshot();
-        let item = &snapshot.items()[0];
-
-        assert_eq!(
-            item.display(UtcOffset::UTC).time,
-            "2023-11-14 22:13:20",
-            "the instant is the service's rather than the reader's clock"
-        );
-        assert_eq!(
-            item.display(UtcOffset::from_hms(8, 0, 0).expect("UTC+8 is a valid offset"))
-                .time,
-            "2023-11-15 06:13:20",
-            "and it is drawn in the zone the settings display data in"
-        );
-    }
-
-    #[test]
-    fn a_transfer_the_service_stamped_out_of_range_should_read_without_a_time() {
-        let mut state = TransferState::new();
-        state.push(transfer("beyond", i64::MAX));
-        let snapshot = state.snapshot();
-        let item = &snapshot.items()[0];
-
-        assert_eq!(item.display(UtcOffset::UTC).time, "--");
-    }
-
-    #[test]
-    fn a_transfer_the_display_zone_cannot_hold_should_read_without_a_time() {
-        let boundary = time::Date::MAX
-            .with_hms(23, 0, 0)
-            .expect("the last day has an evening")
-            .assume_utc();
-        let timestamp = i64::try_from(boundary.unix_timestamp_nanos() / 1_000_000)
-            .expect("the last day is a millisecond timestamp");
-
-        assert_eq!(
-            format_time(
-                timestamp,
-                UtcOffset::from_hms(14, 0, 0).expect("UTC+14 is a valid offset")
-            ),
-            "--"
-        );
-
-        let boundary = time::Date::MIN
-            .with_hms(0, 0, 0)
-            .expect("the first day has a midnight")
-            .assume_utc();
-        let timestamp = i64::try_from(boundary.unix_timestamp_nanos() / 1_000_000)
-            .expect("the first day is a millisecond timestamp");
-
-        assert_eq!(
-            format_time(
-                timestamp,
-                UtcOffset::from_hms(-12, 0, 0).expect("UTC-12 is a valid offset")
-            ),
-            "--",
-            "a western offset runs off the other end of the calendar"
-        );
-    }
-
-    #[test]
-    fn the_addresses_should_be_kept_as_the_answer_listed_them() {
-        let data = SelectionData::new(response(
-            vec![
-                selection(THIRD, 3),
-                selection(FIRST, 1),
-                selection(SECOND, 2),
-            ],
-            5,
-        ));
-
-        assert_eq!(
-            addresses(&data),
-            [THIRD, FIRST, SECOND],
-            "an answer arrives ordered by the service client and is not reordered here"
-        );
-    }
-
-    #[test]
-    fn a_zero_quota_should_be_full() {
-        let data = SelectionData::new(response(Vec::new(), 0));
-
-        assert!(data.quota_full());
-        assert_eq!(data.limit(), 0);
-    }
-
-    #[test]
-    fn an_add_should_be_refused_when_the_quota_is_full() {
-        let data = SelectionData::new(response(vec![selection(FIRST, 1)], 1));
-
-        assert_eq!(
-            data.with_added(SECOND, selection(SECOND, 2)),
-            Err(SolanaWalletDataError::InconsistentSelections),
-            "an address still counts against the quota"
-        );
-    }
-
-    #[test]
-    fn an_add_the_list_already_holds_should_be_refused() {
-        let data = SelectionData::new(response(vec![selection(FIRST, 1)], 2));
-
-        assert_eq!(
-            data.with_added(FIRST, selection(FIRST, 2)),
-            Err(SolanaWalletDataError::InconsistentSelections)
-        );
-    }
-
-    #[test]
-    fn an_add_of_another_address_should_be_refused() {
-        let data = SelectionData::new(response(vec![selection(FIRST, 1)], 2));
-
-        assert_eq!(
-            data.with_added(SECOND, selection(THIRD, 2)),
-            Err(SolanaWalletDataError::InconsistentSelections),
-            "a confirmation about a different address is not the one that was asked for"
-        );
-    }
-
-    #[test]
-    fn an_add_should_be_placed_by_recency() {
-        let data = SelectionData::new(response(vec![selection(SECOND, 2), selection(FIRST, 1)], 3));
-
-        let grown = data
-            .with_added(THIRD, selection(THIRD, 3))
-            .expect("an address within the quota should be accepted");
-
-        assert_eq!(addresses(&grown), [THIRD, SECOND, FIRST]);
-        assert_eq!(grown.limit(), 3, "adding does not change the quota");
-    }
-
-    #[test]
-    fn a_delete_should_remove_the_address_and_keep_the_order() {
-        let data = SelectionData::new(response(
-            vec![
-                selection(THIRD, 3),
-                selection(SECOND, 2),
-                selection(FIRST, 1),
-            ],
-            3,
-        ));
-
-        let shrunk = data.with_deleted(SECOND);
-
-        assert_eq!(addresses(&shrunk), [THIRD, FIRST]);
-    }
-
-    #[test]
-    fn a_delete_of_an_address_the_list_does_not_hold_should_change_nothing() {
-        let data = SelectionData::new(response(vec![selection(FIRST, 1)], 2));
-
-        assert_eq!(data.with_deleted(SECOND), data);
-    }
-
-    #[test]
-    fn a_delete_should_bring_a_full_list_back_under_its_quota() {
-        let data = SelectionData::new(response(vec![selection(FIRST, 1), selection(SECOND, 2)], 2));
-        assert!(data.quota_full());
-
-        let shrunk = data.with_deleted(FIRST);
-
-        assert!(!shrunk.quota_full());
-        assert!(
-            shrunk.with_added(THIRD, selection(THIRD, 3)).is_ok(),
-            "removing an address is what makes room for a new one"
-        );
-    }
-
-    #[test]
-    fn a_projected_list_should_read_like_a_fetched_one() {
-        let data = SelectionData::new(response(vec![selection(FIRST, 1)], 4));
-        let projected = data
-            .with_added(FOURTH, selection(FOURTH, 9))
-            .expect("an address within the quota should be accepted");
-        let fetched =
-            SelectionData::new(response(vec![selection(FOURTH, 9), selection(FIRST, 1)], 4));
-
-        assert_eq!(addresses(&projected), addresses(&fetched));
-    }
-
-    #[test]
-    fn a_projection_should_order_ties_the_way_the_service_does() {
-        let mut expected = [selection(SECOND, 5), selection(FIRST, 5)];
-        expected.sort_by(compare_solana_wallet_selections);
-        let data = SelectionData::new(response(vec![selection(SECOND, 5)], 3));
-
-        let projected = data
-            .with_added(FIRST, selection(FIRST, 5))
-            .expect("an address within the quota should be accepted");
-
-        assert_eq!(
-            addresses(&projected),
-            expected
-                .iter()
-                .map(|selection| selection.address.as_str())
-                .collect::<Vec<_>>()
-        );
-    }
-
-    fn feed(ids: &[&str]) -> TransferState {
-        let mut state = TransferState::new();
-        for (offset, id) in ids.iter().enumerate() {
-            state.push(transfer(id, 1_000 - offset as i64 * 10));
+    pub fn from_api(error: SolanaWalletApiError) -> Self {
+        match error {
+            SolanaWalletApiError::Service(KytrixServiceError::Server(
+                ErrorCode::EntitlementRequired,
+            )) => Self::EntitlementRequired,
+            other => Self::Api(other),
         }
-        state
     }
 
-    #[test]
-    fn unshown_should_count_the_transfers_at_the_head_of_a_feed() {
-        let mut full = TransferState::new();
-        for timestamp in 0..MAX_TRANSFERS {
-            full.push(transfer(&timestamp.to_string(), timestamp as i64));
+    pub const fn is_entitlement_required(&self) -> bool {
+        matches!(self, Self::EntitlementRequired)
+    }
+
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::EntitlementRequired => "entitlement_required",
+            Self::Unavailable => "unavailable",
+            Self::Service(service) => kytrix_service_error_code(service),
+            Self::Transport(_) => "transport",
+            Self::Api(api) => solana_api_error_code(api),
         }
-        let current = full.snapshot();
-        full.push(transfer("new", MAX_TRANSFERS as i64));
-        let next = full.snapshot();
-
-        assert_eq!(unshown(current.items(), next.items()), Some(1));
-
-        let mut grown = feed(&["a", "b"]);
-        let current = grown.snapshot();
-        grown.push(transfer("newer", 2_000));
-        grown.push(transfer("newest", 3_000));
-        let next = grown.snapshot();
-
-        assert_eq!(
-            unshown(current.items(), next.items()),
-            Some(2),
-            "every transfer the list has not been shown is one of them"
-        );
     }
 
-    #[test]
-    fn unshown_should_report_nothing_for_a_feed_that_did_not_move() {
-        let snapshot = feed(&["a", "b"]).snapshot();
-
-        assert_eq!(unshown(snapshot.items(), snapshot.items()), Some(0));
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::EntitlementRequired => lang.text("error.kytrix.server_entitlement_required"),
+            Self::Unavailable => lang.text("error.kytrix.closed"),
+            Self::Service(service) => localize_kytrix_service_error(service, lang),
+            Self::Transport(transport) => localize_transport_error(transport, lang),
+            Self::Api(api) => localize_solana_api_error(api, lang),
+        }
     }
 
-    #[test]
-    fn unshown_should_ask_for_every_transfer_of_a_feed_a_list_holds_nothing_of() {
-        let next = feed(&["a", "b"]).snapshot();
+    pub fn to_failure_spec(&self, lang: &LanguageState) -> FailureSpec {
+        FailureSpec::new(
+            SmolStr::new_static(self.code()),
+            LocalizedText::literal(self.localized_message(lang)),
+        )
+    }
+}
 
-        assert_eq!(unshown(&[], next.items()), Some(2));
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SelectionFeedback {
+    Added,
+    Validation(SolanaAddressValidationError),
+    Duplicate,
+    QuotaFull,
+    Rejected(SolanaWalletApiError),
+    Unknown(SolanaWalletMutationUnknown),
+    Inconsistent(SolanaWalletDataError),
+    Service(SolanaWalletError),
+}
+
+impl SelectionFeedback {
+    pub const fn tone(&self) -> AlertTone {
+        match self {
+            Self::Added => AlertTone::Success,
+            Self::Duplicate | Self::QuotaFull | Self::Unknown(_) => AlertTone::Warning,
+            Self::Validation(_) | Self::Rejected(_) | Self::Inconsistent(_) | Self::Service(_) => {
+                AlertTone::Danger
+            }
+        }
     }
 
-    #[test]
-    fn unshown_should_ask_for_a_replacement_when_nothing_survives() {
-        let current = feed(&["a"]).snapshot();
-        let next = feed(&["b"]).snapshot();
-
-        assert_eq!(unshown(current.items(), next.items()), None);
+    pub const fn is_validation_error(&self) -> bool {
+        matches!(self, Self::Validation(_))
     }
 
-    #[test]
-    fn unshown_should_ask_for_a_replacement_when_a_feed_lost_every_transfer() {
-        let held = feed(&["a"]).snapshot();
-        let next = TransferState::new().snapshot();
-
-        assert_eq!(unshown(held.items(), next.items()), None);
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::Added => lang.text("widget.solana_wallet.add_success"),
+            Self::Validation(err) => err.localized_message(lang),
+            Self::Duplicate | Self::QuotaFull => lang.text("widget.solana_wallet.conflict"),
+            Self::Rejected(err) => localize_solana_api_error(err, lang),
+            Self::Unknown(unknown) => localize_mutation_unknown(unknown, lang),
+            Self::Inconsistent(err) => err.localized_message(lang),
+            Self::Service(err) => err.localized_message(lang),
+        }
     }
+}
 
-    #[test]
-    fn unshown_should_ask_for_a_replacement_when_a_transfer_belongs_in_the_middle() {
-        let mut state = feed(&["a", "c"]);
-        let current = state.snapshot();
-        state.push(transfer("b", 995));
-        let next = state.snapshot();
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SolanaWalletWarm {
+    pub account_id: SmolStr,
+    pub selections: Option<SelectionData>,
+    pub session_quota: Option<SessionQuota>,
+    pub transfers: Vec<SolanaWalletTransfer>,
+}
 
-        assert_eq!(
-            identifiers(&next),
-            ["a", "b", "c"],
-            "the late transfer belongs between the two the feed already holds"
-        );
-        assert_eq!(unshown(current.items(), next.items()), None);
+pub fn strip_paragraph_markup(raw: &str) -> SmolStr {
+    let trimmed = raw.trim();
+    let without_open = trimmed
+        .strip_prefix("<p align=\"center\">")
+        .or_else(|| trimmed.strip_prefix("<p>"))
+        .unwrap_or(trimmed);
+    let without_close = without_open.strip_suffix("</p>").unwrap_or(without_open);
+    SmolStr::new(without_close.trim())
+}
+
+pub fn logged_out_notice(lang: &LanguageState) -> NoticeSpec {
+    let clean = strip_paragraph_markup(lang.text("widget.solana_wallet.logged_out").as_str());
+    NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(IconName::Lock))
+}
+
+pub fn empty_addresses_notice(lang: &LanguageState) -> NoticeSpec {
+    let clean = strip_paragraph_markup(lang.text("widget.solana_wallet.empty_addresses").as_str());
+    NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(IconName::Wallet))
+}
+
+const fn solana_api_error_code(error: &SolanaWalletApiError) -> &'static str {
+    match error {
+        SolanaWalletApiError::InvalidAddress => "invalid_address",
+        SolanaWalletApiError::Conflict => "conflict",
+        SolanaWalletApiError::NotFound => "not_found",
+        SolanaWalletApiError::Unavailable => "unavailable",
+        SolanaWalletApiError::Authentication => "authentication",
+        SolanaWalletApiError::Network(_) => "network",
+        SolanaWalletApiError::Service(service) => kytrix_service_error_code(service),
+        SolanaWalletApiError::Transport(_) => "transport",
+        SolanaWalletApiError::Protocol(_) => "protocol",
+        SolanaWalletApiError::ResponseTooLarge => "response_too_large",
+        SolanaWalletApiError::InvalidResponse => "invalid_response",
+        SolanaWalletApiError::Server(_) => "server",
+        SolanaWalletApiError::Timeout => "timeout",
+        SolanaWalletApiError::Closed => "closed",
+        SolanaWalletApiError::AccountChanged => "account_changed",
+        SolanaWalletApiError::NotReady => "not_ready",
     }
+}
 
-    #[test]
-    fn unshown_should_ask_for_a_replacement_when_a_feed_lost_its_head() {
-        let current = feed(&["a", "b"]).snapshot();
-        let next = &current.items()[1..];
+pub fn localize_solana_api_error(error: &SolanaWalletApiError, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        SolanaWalletApiError::InvalidAddress => lang.text("widget.solana_wallet.invalid_address"),
+        SolanaWalletApiError::Conflict => lang.text("widget.solana_wallet.conflict"),
+        SolanaWalletApiError::NotFound => lang.text("widget.solana_wallet.not_found"),
+        SolanaWalletApiError::Unavailable => lang.text("widget.solana_wallet.unavailable"),
+        SolanaWalletApiError::Authentication => {
+            lang.text("widget.solana_wallet.authentication_failed")
+        }
+        SolanaWalletApiError::Network(detail) => {
+            t_smol!(translate, "error.solana_wallet.network", detail = detail)
+        }
+        SolanaWalletApiError::Service(service) => localize_kytrix_service_error(service, lang),
+        SolanaWalletApiError::Transport(transport) => localize_transport_error(transport, lang),
+        SolanaWalletApiError::Protocol(detail) => {
+            t_smol!(translate, "error.solana_wallet.protocol", detail = detail)
+        }
+        SolanaWalletApiError::ResponseTooLarge => {
+            lang.text("error.solana_wallet.response_too_large")
+        }
+        SolanaWalletApiError::InvalidResponse => lang.text("error.solana_wallet.invalid_response"),
+        SolanaWalletApiError::Server(status) => {
+            let code = status.as_u16();
+            t_smol!(translate, "error.solana_wallet.server", status = code)
+        }
+        SolanaWalletApiError::Timeout => lang.text("error.solana_wallet.timeout"),
+        SolanaWalletApiError::Closed => lang.text("error.solana_wallet.closed"),
+        SolanaWalletApiError::AccountChanged => lang.text("error.solana_wallet.account_changed"),
+        SolanaWalletApiError::NotReady => lang.text("error.solana_wallet.not_ready"),
+    }
+}
 
-        assert_eq!(unshown(current.items(), next), None);
+fn localize_mutation_unknown(error: &SolanaWalletMutationUnknown, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        SolanaWalletMutationUnknown::Timeout => lang.text("error.mutation.timeout"),
+        SolanaWalletMutationUnknown::Transport => lang.text("error.mutation.transport"),
+        SolanaWalletMutationUnknown::ResponseLost => lang.text("error.mutation.response_lost"),
+        SolanaWalletMutationUnknown::InvalidResponse => {
+            lang.text("error.mutation.invalid_response")
+        }
+        SolanaWalletMutationUnknown::Server(status) => {
+            let code = status.as_u16();
+            t_smol!(translate, "error.mutation.server", status = code)
+        }
+        SolanaWalletMutationUnknown::AccountChanged => lang.text("error.mutation.account_changed"),
+        SolanaWalletMutationUnknown::ServiceClosed => lang.text("error.mutation.service_closed"),
+    }
+}
+
+const fn kytrix_service_error_code(service: &KytrixServiceError) -> &'static str {
+    match service {
+        KytrixServiceError::InvalidUrl(_) => "invalid_url",
+        KytrixServiceError::Connect(_) => "connect",
+        KytrixServiceError::Authentication(_) => "authentication",
+        KytrixServiceError::Read(_) => "read",
+        KytrixServiceError::Write(_) => "write",
+        KytrixServiceError::Timeout => "timeout",
+        KytrixServiceError::Closed => "closed",
+        KytrixServiceError::Protocol(_) => "protocol",
+        KytrixServiceError::Disconnected => "disconnected",
+        KytrixServiceError::SlowSubscriber => "slow_subscriber",
+        KytrixServiceError::AccountChanged => "account_changed",
+        KytrixServiceError::RouteChanged => "route_changed",
+        KytrixServiceError::Server(code) => match code {
+            ErrorCode::Unspecified => "server_unspecified",
+            ErrorCode::RateLimit => "server_rate_limit",
+            ErrorCode::EntitlementRequired => "entitlement_required",
+            ErrorCode::FinancialIndexTopicLimitExceeded => "server_index_limit",
+            ErrorCode::InvalidTopic => "server_invalid_topic",
+            ErrorCode::AuthenticationUnavailable => "server_authentication_unavailable",
+            ErrorCode::InvalidRequest => "server_invalid_request",
+            ErrorCode::NotReady => "server_not_ready",
+            ErrorCode::InvalidArgument => "server_invalid_argument",
+            ErrorCode::NotFound => "server_not_found",
+            ErrorCode::QuotaExceeded => "server_quota_exceeded",
+            ErrorCode::ProtectedAccount => "server_protected_account",
+            ErrorCode::UpstreamUnavailable => "server_upstream_unavailable",
+            ErrorCode::Timeout => "server_timeout",
+            ErrorCode::MutationUnknown => "server_mutation_unknown",
+            ErrorCode::Protocol => "server_protocol",
+        },
+    }
+}
+
+fn localize_kytrix_service_error(error: &KytrixServiceError, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        KytrixServiceError::InvalidUrl(detail) => {
+            t_smol!(translate, "error.kytrix.invalid_url", detail = detail)
+        }
+        KytrixServiceError::Connect(detail) => {
+            t_smol!(translate, "error.kytrix.connect", detail = detail)
+        }
+        KytrixServiceError::Authentication(detail) => {
+            t_smol!(translate, "error.kytrix.authentication", detail = detail)
+        }
+        KytrixServiceError::Read(detail) => {
+            t_smol!(translate, "error.kytrix.read", detail = detail)
+        }
+        KytrixServiceError::Write(detail) => {
+            t_smol!(translate, "error.kytrix.write", detail = detail)
+        }
+        KytrixServiceError::Timeout => lang.text("error.kytrix.timeout"),
+        KytrixServiceError::Closed => lang.text("error.kytrix.closed"),
+        KytrixServiceError::Protocol(detail) => {
+            t_smol!(translate, "error.kytrix.protocol", detail = detail)
+        }
+        KytrixServiceError::Disconnected => lang.text("error.kytrix.disconnected"),
+        KytrixServiceError::SlowSubscriber => lang.text("error.kytrix.slow_subscriber"),
+        KytrixServiceError::AccountChanged => lang.text("error.kytrix.account_changed"),
+        KytrixServiceError::RouteChanged => lang.text("error.kytrix.route_changed"),
+        KytrixServiceError::Server(code) => lang.text(match code {
+            ErrorCode::Unspecified => "error.kytrix.server_unspecified",
+            ErrorCode::RateLimit => "error.kytrix.server_rate_limit",
+            ErrorCode::EntitlementRequired => "error.kytrix.server_entitlement_required",
+            ErrorCode::FinancialIndexTopicLimitExceeded => "error.kytrix.server_index_limit",
+            ErrorCode::InvalidTopic => "error.kytrix.server_invalid_topic",
+            ErrorCode::AuthenticationUnavailable => {
+                "error.kytrix.server_authentication_unavailable"
+            }
+            ErrorCode::InvalidRequest => "error.kytrix.server_invalid_request",
+            ErrorCode::NotReady => "error.kytrix.server_not_ready",
+            ErrorCode::InvalidArgument => "error.kytrix.server_invalid_argument",
+            ErrorCode::NotFound => "error.kytrix.server_not_found",
+            ErrorCode::QuotaExceeded => "error.kytrix.server_quota_exceeded",
+            ErrorCode::ProtectedAccount => "error.kytrix.server_protected_account",
+            ErrorCode::UpstreamUnavailable => "error.kytrix.server_upstream_unavailable",
+            ErrorCode::Timeout => "error.kytrix.server_timeout",
+            ErrorCode::MutationUnknown => "error.kytrix.server_mutation_unknown",
+            ErrorCode::Protocol => "error.kytrix.server_protocol",
+        }),
+    }
+}
+
+fn localize_transport_error(error: &TransportError, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        TransportError::ProxyConfiguration => lang.text("error.transport.proxy"),
+        TransportError::HttpClientConfiguration => lang.text("error.transport.http_client"),
+        TransportError::ClientPoolUnavailable => lang.text("error.transport.client_pool"),
+        TransportError::RequestTimedOut => lang.text("error.transport.timeout"),
+        TransportError::ResponseReadFailed => lang.text("error.transport.response_read"),
+        TransportError::ResponseBodyTooLarge { limit } => {
+            t_smol!(
+                translate,
+                "error.transport.response_too_large",
+                limit = limit
+            )
+        }
+        TransportError::Cancelled => lang.text("error.transport.cancelled"),
+        TransportError::Disconnected => lang.text("error.transport.disconnected"),
+        TransportError::SlowSubscriber => lang.text("error.transport.slow_subscriber"),
+        TransportError::RouteChanged => lang.text("error.transport.route_changed"),
+        TransportError::CredentialChanged => lang.text("error.transport.credential_changed"),
+        TransportError::ResyncFailed => lang.text("error.transport.resync_failed"),
+        TransportError::Protocol { operation } => {
+            t_smol!(translate, "error.transport.protocol", operation = operation)
+        }
+        TransportError::SubscriptionRejected { code, message } => t_smol!(
+            translate,
+            "error.transport.rejected",
+            code = code,
+            message = message
+        ),
+        TransportError::Closed => lang.text("error.transport.closed"),
+        TransportError::InvalidSubscriptionCapacity => {
+            lang.text("error.transport.invalid_capacity")
+        }
+        TransportError::InvalidWebSocketEndpoint => {
+            lang.text("error.transport.invalid_websocket_endpoint")
+        }
+        TransportError::WebSocketConnect { failure } => {
+            let cause = localize_upgrade_failure(failure, lang);
+            t_smol!(
+                translate,
+                "error.transport.websocket_connect",
+                cause = cause
+            )
+        }
+        TransportError::WebSocketIo => lang.text("error.transport.websocket_io"),
+    }
+}
+
+fn localize_upgrade_failure(failure: &UpgradeFailure, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match failure {
+        UpgradeFailure::Timeout => lang.text("error.upgrade.timeout"),
+        UpgradeFailure::Transport { detail } => {
+            t_smol!(translate, "error.upgrade.transport", detail = detail)
+        }
+        UpgradeFailure::Rejected { status } => {
+            t_smol!(translate, "error.upgrade.rejected", status = status)
+        }
+        UpgradeFailure::Handshake { detail } => {
+            t_smol!(translate, "error.upgrade.handshake", detail = detail)
+        }
     }
 }

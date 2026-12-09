@@ -9,15 +9,18 @@ use ui_core::{
     app::Window,
     chart::ChartContent,
     color::{Color, ColorSpace},
+    math::LogicalPx,
+    resources::ImageContent,
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     text::{TextContent, TextStyle},
-    tree::{ChartNodeId, FocusPolicy, NodeId, NodeKind, TextNodeId},
+    tree::{ChartNodeId, FocusPolicy, ImageNodeId, NodeId, NodeKind, TextNodeId},
 };
 
 use crate::theme::{SurfaceRole, TextRole, Theme};
 
 static NEXT_TEXT_ID: AtomicU32 = AtomicU32::new(1);
 static NEXT_CHART_ID: AtomicU32 = AtomicU32::new(1);
+static NEXT_IMAGE_ID: AtomicU32 = AtomicU32::new(1);
 
 pub struct UiContext<'a> {
     pub window: &'a mut Window,
@@ -47,6 +50,10 @@ impl<'a> UiContext<'a> {
 
     pub fn alloc_chart_id() -> ChartNodeId {
         ChartNodeId(NEXT_CHART_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn alloc_image_id() -> ImageNodeId {
+        ImageNodeId(NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed))
     }
 
     pub fn mount_box(
@@ -125,6 +132,32 @@ impl<'a> UiContext<'a> {
             )
             .expect("mount_chart requires live non-leaf parent");
         self.window.charts.set(node, content);
+        self.window.mark_scene_dirty();
+        node
+    }
+
+    pub fn mount_image(
+        &mut self,
+        parent: NodeId,
+        content: ImageContent,
+        layout: LayoutStyle,
+        radius: LogicalPx,
+    ) -> NodeId {
+        let mut visual = VisualStyle::default();
+        if radius.value() > 0.0 {
+            visual = visual.with_radius(radius);
+        }
+        let node = self
+            .window
+            .tree
+            .create_node(
+                parent,
+                NodeKind::Image(Self::alloc_image_id()),
+                Arc::new(layout),
+                Arc::new(visual),
+            )
+            .expect("mount_image requires live non-leaf parent");
+        self.window.images.set(node, content);
         self.window.mark_scene_dirty();
         node
     }

@@ -383,6 +383,7 @@ dependencies = [
  "smol_str",
  "thiserror 2.0.21",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -1082,20 +1083,18 @@ dependencies = [
 name = "candlestick"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
+ "ahash",
  "app_config",
  "app_config_provider",
  "futures",
  "i18n",
- "instrument_selector_ui",
- "log",
  "market_participants_connector",
  "market_participants_model",
  "network",
  "serde",
  "serde_json",
- "smallvec",
  "smol_str",
- "thiserror 2.0.21",
  "time",
  "tokio",
  "ui_core",
@@ -1242,16 +1241,18 @@ dependencies = [
 name = "coin_market_cap_fear_and_greed_index"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "app_config",
- "bytes",
  "i18n",
  "kytrix_proto",
  "kytrix_service_provider",
- "log",
  "serde",
+ "serde_json",
  "smol_str",
  "thiserror 2.0.21",
+ "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -1534,16 +1535,18 @@ dependencies = [
 name = "cryptocurrency_etf"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "app_config",
  "i18n",
  "kytrix_proto",
  "kytrix_service_provider",
- "log",
  "serde",
+ "serde_json",
  "smol_str",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -1953,17 +1956,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "empty"
-version = "0.0.3"
-dependencies = [
- "app_config",
- "i18n",
- "serde",
- "ui_core",
- "widget",
-]
-
-[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2085,16 +2077,20 @@ dependencies = [
 name = "ethereum_wallet"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
+ "ahash",
  "app_config",
  "i18n",
+ "kytrix_proto",
  "kytrix_service_provider",
- "log",
  "network",
  "serde",
+ "serde_json",
  "smol_str",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -2191,16 +2187,18 @@ dependencies = [
 name = "financial_calendar"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "app_config",
  "i18n",
  "kytrix_proto",
  "kytrix_service_provider",
- "log",
  "serde",
+ "serde_json",
  "smol_str",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -2210,6 +2208,7 @@ dependencies = [
 name = "financial_index"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "ahash",
  "app_config",
  "i18n",
@@ -2222,6 +2221,7 @@ dependencies = [
  "smol_str",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -2330,16 +2330,23 @@ dependencies = [
 name = "force_order"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "ahash",
  "app_config",
+ "app_config_provider",
  "futures",
  "i18n",
  "market_participants_connector",
  "market_participants_model",
+ "network",
+ "parking_lot 0.13.0",
  "serde",
+ "serde_json",
  "smol_str",
+ "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -2564,19 +2571,21 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 name = "global_shipping_chokepoint"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "ahash",
  "app_config",
- "bytes",
  "i18n",
+ "kytrix_proto",
  "kytrix_service_provider",
- "log",
  "lyon",
  "network",
  "serde",
+ "serde_json",
  "smol_str",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -2854,19 +2863,23 @@ dependencies = [
 name = "hyperliquid_wallet"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "ahash",
  "app_config",
+ "app_config_provider",
  "futures",
  "i18n",
- "log",
  "market_participants_connector",
  "market_participants_model",
+ "network",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "smol_str",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -3785,15 +3798,17 @@ dependencies = [
 name = "market_trade"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
+ "ahash",
  "app_config",
+ "app_config_provider",
  "futures",
  "i18n",
- "instrument_selector_ui",
- "log",
  "market_participants_connector",
  "market_participants_model",
+ "network",
+ "parking_lot 0.13.0",
  "serde",
- "serde_json",
  "smol_str",
  "time",
  "tokio",
@@ -3986,17 +4001,22 @@ dependencies = [
 name = "news"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "app_config",
  "bytes",
  "i18n",
+ "kytrix_proto",
  "kytrix_service_provider",
  "log",
  "network",
  "rodio",
  "serde",
+ "serde_json",
  "smol_str",
+ "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -4533,18 +4553,23 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 name = "order_book"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
+ "ahash",
  "app_config",
+ "app_config_provider",
  "futures",
  "i18n",
- "instrument_selector_ui",
  "log",
  "market_participants_connector",
  "market_participants_model",
+ "network",
  "serde",
  "serde_json",
  "smol_str",
  "thiserror 2.0.21",
+ "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -4730,16 +4755,18 @@ dependencies = [
 name = "pentagon_pizza_index"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "app_config",
  "i18n",
  "kytrix_proto",
  "kytrix_service_provider",
- "log",
  "serde",
+ "serde_json",
  "smol_str",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -4755,18 +4782,21 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 name = "perpetual_statistics"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "app_config",
+ "app_config_provider",
  "i18n",
- "instrument_selector_ui",
  "log",
  "market_participants_connector",
  "market_participants_model",
+ "network",
  "serde",
  "serde_json",
  "smol_str",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -5004,21 +5034,23 @@ dependencies = [
 name = "prediction_market"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "ahash",
  "app_config",
+ "app_config_provider",
  "futures",
  "i18n",
- "instrument_selector_ui",
  "log",
  "market_participants_connector",
  "market_participants_model",
+ "network",
  "serde",
  "serde_json",
  "smol_str",
- "taffy",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -6283,16 +6315,20 @@ dependencies = [
 name = "solana_wallet"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
+ "ahash",
  "app_config",
  "i18n",
+ "kytrix_proto",
  "kytrix_service_provider",
- "log",
  "network",
  "serde",
+ "serde_json",
  "smol_str",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -7118,17 +7154,23 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "volume_heatmap"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "ahash",
  "app_config",
+ "app_config_provider",
  "futures",
  "i18n",
- "log",
  "market_participants_connector",
  "market_participants_model",
+ "network",
+ "parking_lot 0.13.0",
  "serde",
+ "serde_json",
  "smol_str",
  "thiserror 2.0.21",
+ "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -7279,19 +7321,23 @@ dependencies = [
 name = "watch_list"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "ahash",
  "app_config",
+ "app_config_provider",
  "futures",
  "i18n",
- "instrument_selector_ui",
- "log",
  "market_participants_connector",
  "market_participants_model",
+ "network",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "smol_str",
  "thiserror 2.0.21",
+ "time",
  "tokio",
+ "tokio-util",
  "ui_core",
  "ui_kit",
  "widget",
@@ -7583,25 +7629,27 @@ dependencies = [
 name = "widget"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "ahash",
  "app_config",
  "app_config_provider",
  "bytes",
  "i18n",
- "kytrix_service_provider",
+ "image",
  "log",
- "market_participants_connector",
  "market_participants_model",
- "network",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "smol_str",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
  "tokio-util",
  "ui_core",
  "ui_kit",
+ "uuid",
 ]
 
 [[package]]
@@ -7621,11 +7669,12 @@ dependencies = [
 name = "widget_registry"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "app_config",
+ "app_config_provider",
  "candlestick",
  "coin_market_cap_fear_and_greed_index",
  "cryptocurrency_etf",
- "empty",
  "ethereum_wallet",
  "financial_calendar",
  "financial_index",
@@ -7633,18 +7682,25 @@ dependencies = [
  "global_shipping_chokepoint",
  "hyperliquid_wallet",
  "i18n",
+ "image",
+ "kytrix_proto",
+ "kytrix_service_provider",
+ "market_participants_connector",
+ "market_participants_model",
  "market_trade",
+ "network",
  "news",
  "order_book",
  "pentagon_pizza_index",
  "perpetual_statistics",
  "prediction_market",
- "serde",
  "serde_json",
  "smol_str",
  "solana_wallet",
- "thiserror 2.0.21",
+ "time",
+ "tokio",
  "ui_core",
+ "ui_kit",
  "volume_heatmap",
  "watch_list",
  "widget",
@@ -7984,17 +8040,20 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 name = "x"
 version = "0.0.3"
 dependencies = [
+ "accesskit",
  "ahash",
  "app_config",
  "bytes",
  "const-hex",
  "dirs 7.0.0",
  "i18n",
+ "image",
+ "kytrix_proto",
  "kytrix_service_provider",
- "log",
  "network",
  "reqwest 0.13.5",
  "serde",
+ "serde_json",
  "sha2",
  "smol_str",
  "tempfile",

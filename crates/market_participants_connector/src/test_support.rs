@@ -1015,3 +1015,180 @@ pub(crate) fn loopback_execution(
         Arc::new(crate::connection::ConnectionPool::with_transport(transport)),
     )
 }
+
+use crate::adapter::{
+    AdapterLimits, ProtocolEvent, ProtocolRequest, ProtocolResponse, SubscriptionHandle,
+};
+
+pub type FakeExecuteFn = Arc<
+    dyn Fn(
+            market_participants_model::listing::route::VenueRoute,
+            ProtocolRequest,
+        ) -> Result<ProtocolResponse, crate::error::MarketParticipantError>
+        + Send
+        + Sync,
+>;
+
+pub type FakeSubscribeFn = Arc<
+    dyn Fn(
+            market_participants_model::listing::route::VenueRoute,
+            ProtocolRequest,
+        ) -> Result<SubscriptionHandle, crate::error::MarketParticipantError>
+        + Send
+        + Sync,
+>;
+
+pub struct FakeMarketAdapter {
+    venue: VenueId,
+    default_limits: RwLock<AdapterLimits>,
+    route_limits:
+        RwLock<AHashMap<market_participants_model::listing::route::VenueRoute, AdapterLimits>>,
+    execute_fn: RwLock<Option<FakeExecuteFn>>,
+    subscribe_fn: RwLock<Option<FakeSubscribeFn>>,
+}
+
+impl FakeMarketAdapter {
+    pub fn new(venue: VenueId) -> Self {
+        use crate::market::timeframe::{Adjustment, TimeFrame};
+        Self {
+            venue,
+            default_limits: RwLock::new(AdapterLimits {
+                order_book_depth_limit: 5_000,
+                timeframes: vec![
+                    TimeFrame::Second1,
+                    TimeFrame::Minute1,
+                    TimeFrame::Minute3,
+                    TimeFrame::Minute5,
+                    TimeFrame::Minute15,
+                    TimeFrame::Minute30,
+                    TimeFrame::Hour1,
+                    TimeFrame::Hour2,
+                    TimeFrame::Hour4,
+                    TimeFrame::Hour6,
+                    TimeFrame::Hour8,
+                    TimeFrame::Hour12,
+                    TimeFrame::Day1,
+                    TimeFrame::Week1,
+                    TimeFrame::Month1,
+                ],
+                adjustments: vec![Adjustment::None],
+            }),
+            route_limits: RwLock::new(AHashMap::new()),
+            execute_fn: RwLock::new(None),
+            subscribe_fn: RwLock::new(None),
+        }
+    }
+
+    pub fn set_default_limits(&self, limits: AdapterLimits) {
+        *self.default_limits.write() = limits;
+    }
+
+    pub fn set_route_limits(
+        &self,
+        route: market_participants_model::listing::route::VenueRoute,
+        limits: AdapterLimits,
+    ) {
+        self.route_limits.write().insert(route, limits);
+    }
+
+    pub fn on_execute<F>(&self, handler: F)
+    where
+        F: Fn(
+                market_participants_model::listing::route::VenueRoute,
+                ProtocolRequest,
+            ) -> Result<ProtocolResponse, crate::error::MarketParticipantError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        *self.execute_fn.write() = Some(Arc::new(handler));
+    }
+
+    pub fn on_subscribe<F>(&self, handler: F)
+    where
+        F: Fn(
+                market_participants_model::listing::route::VenueRoute,
+                ProtocolRequest,
+            ) -> Result<SubscriptionHandle, crate::error::MarketParticipantError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        *self.subscribe_fn.write() = Some(Arc::new(handler));
+    }
+}
+
+impl crate::adapter::MarketParticipantAdapter for FakeMarketAdapter {
+    fn venue(&self) -> &VenueId {
+        &self.venue
+    }
+
+    fn limits(
+        &self,
+        route: &market_participants_model::listing::route::VenueRoute,
+    ) -> AdapterLimits {
+        self.route_limits
+            .read()
+            .get(route)
+            .cloned()
+            .unwrap_or_else(|| self.default_limits.read().clone())
+    }
+
+    fn execute(
+        &self,
+        context: crate::adapter::ExecutionContext,
+        request: crate::adapter::PreparedRequest,
+    ) -> futures::future::BoxFuture<
+        'static,
+        Result<ProtocolResponse, crate::error::MarketParticipantError>,
+    > {
+        let route = context.identity().route().clone();
+        let req = request.request().clone();
+        let handler = self.execute_fn.read().clone();
+        Box::pin(async move {
+            match handler {
+                Some(f) => f(route, req),
+                None => Err(crate::error::MarketParticipantError::Configuration(
+                    "no fake execute handler registered".into(),
+                )),
+            }
+        })
+    }
+
+    fn subscribe(
+        &self,
+        context: crate::adapter::ExecutionContext,
+        request: crate::adapter::PreparedRequest,
+    ) -> futures::future::BoxFuture<
+        'static,
+        Result<SubscriptionHandle, crate::error::MarketParticipantError>,
+    > {
+        let route = context.identity().route().clone();
+        let req = request.request().clone();
+        let handler = self.subscribe_fn.read().clone();
+        Box::pin(async move {
+            match handler {
+                Some(f) => f(route, req),
+                None => Err(crate::error::MarketParticipantError::Configuration(
+                    "no fake subscribe handler registered".into(),
+                )),
+            }
+        })
+    }
+}
+
+pub fn subscription_channel() -> (
+    tokio::sync::mpsc::UnboundedSender<Result<ProtocolEvent, crate::error::MarketParticipantError>>,
+    SubscriptionHandle,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let stream_cancel = cancel.clone();
+    let stream = futures::stream::unfold((rx, stream_cancel), |(mut rx, cancel)| async move {
+        tokio::select! {
+            () = cancel.cancelled() => None,
+            item = rx.recv() => item.map(|v| (v, (rx, cancel))),
+        }
+    });
+    (tx, SubscriptionHandle::new(Box::pin(stream), cancel))
+}

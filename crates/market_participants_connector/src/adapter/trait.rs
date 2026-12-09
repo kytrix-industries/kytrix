@@ -19,7 +19,7 @@ pub struct AdapterLimits {
     pub adjustments: Vec<Adjustment>,
 }
 
-pub trait MarketParticipantAdapter: Send + Sync {
+pub(crate) trait MarketParticipantAdapter: Send + Sync {
     fn venue(&self) -> &VenueId;
 
     fn limits(&self, route: &VenueRoute) -> AdapterLimits;

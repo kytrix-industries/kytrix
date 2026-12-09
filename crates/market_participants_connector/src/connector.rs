@@ -541,9 +541,34 @@ impl MarketParticipantsConnector {
         Self::build(input, catalog)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_with_fake_adapters(
+        input: MarketParticipantsConnectorInput,
+        catalog: Arc<Catalog>,
+        adapters: Vec<Arc<crate::test_support::FakeMarketAdapter>>,
+    ) -> Result<Self, MarketParticipantsConnectorError> {
+        let dyn_adapters: Vec<Arc<dyn crate::adapter::MarketParticipantAdapter>> = adapters
+            .into_iter()
+            .map(|a| a as Arc<dyn crate::adapter::MarketParticipantAdapter>)
+            .collect();
+        let router = crate::capability::router::CapabilityRouter::new(dyn_adapters);
+        Self::build_with_router(input, catalog, router)
+    }
+
     fn build(
         input: MarketParticipantsConnectorInput,
         catalog: Arc<Catalog>,
+    ) -> Result<Self, MarketParticipantsConnectorError> {
+        let initial_snapshot = input.snapshot.current();
+        let router = MarketParticipantGateway::adapter_router(&initial_snapshot)
+            .map_err(MarketParticipantsConnectorError::from_internal)?;
+        Self::build_with_router(input, catalog, router)
+    }
+
+    fn build_with_router(
+        input: MarketParticipantsConnectorInput,
+        catalog: Arc<Catalog>,
+        router: crate::capability::router::CapabilityRouter,
     ) -> Result<Self, MarketParticipantsConnectorError> {
         let mut input = input;
         let transport = Arc::clone(&input.transport);
@@ -554,12 +579,9 @@ impl MarketParticipantsConnector {
             .ok_or(MarketParticipantsConnectorError::RuntimeUnavailable)?;
         drop(input);
         catalog.set_runtime(runtime.clone());
-        let initial_snapshot = snapshot.current();
         let pool = Arc::new(ConnectionPool::with_transport(Arc::clone(&transport)));
         let config_notification = snapshot.clone();
         let task_runtime = runtime.clone();
-        let router = MarketParticipantGateway::adapter_router(&initial_snapshot)
-            .map_err(MarketParticipantsConnectorError::from_internal)?;
         let gateway = MarketParticipantGateway::with_shared_resources(
             router,
             transport,

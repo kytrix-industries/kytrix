@@ -11,7 +11,7 @@ use crate::{
         cpu_ref::{
             blit::{
                 LinearSurface, composite_layer, raster_backdrop_blur, raster_chart,
-                raster_effect_quad, raster_glyph_quad, raster_solid_quad,
+                raster_effect_quad, raster_glyph_quad, raster_image, raster_solid_quad,
             },
             sdf::linear_to_srgb_u8,
         },
@@ -89,7 +89,11 @@ impl RendererBackend for CpuReferenceRenderer {
                     chart_tris += chart.indices.len() / 3;
                     raster_chart(target, chart, &dl.clips, motion);
                 }
-                RenderBatch::Image(_) => {}
+                RenderBatch::Image(idx) => {
+                    if let Some(img) = dl.images.get(idx as usize) {
+                        raster_image(target, img, &dl.clips, motion);
+                    }
+                }
                 RenderBatch::BackdropBlur(idx) => {
                     let bd = &dl.backdrop_blurs[idx as usize];
                     raster_backdrop_blur(target, bd, &dl.clips, motion);

@@ -360,6 +360,77 @@ impl DomTree {
         Ok(())
     }
 
+    pub fn reparent_at(
+        &mut self,
+        child: NodeId,
+        new_parent: NodeId,
+        index: usize,
+    ) -> Result<(), NodeError> {
+        self.validate(child)?;
+        self.validate(new_parent)?;
+        if child == self.root {
+            return Err(NodeError::Cycle);
+        }
+        if self.slot(new_parent).is_some_and(|p| p.kind.is_leaf()) {
+            return Err(NodeError::LeafParent);
+        }
+        if child == new_parent || self.is_ancestor(child, new_parent) {
+            return Err(NodeError::Cycle);
+        }
+        let old_parent = self.parent(child);
+        self.detach_from_parent(child);
+        if let Some(old_p) = old_parent {
+            self.mark_dirty(
+                old_p,
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
+            );
+        }
+        self.attach_child_at(new_parent, child, index);
+        self.mark_dirty(
+            new_parent,
+            DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
+        );
+        self.mark_dirty(
+            child,
+            DirtyFlags::STYLE_CASCADE | DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::A11Y,
+        );
+        self.structure_version = self.structure_version.wrapping_add(1).max(1);
+        self.order_version = self.order_version.wrapping_add(1).max(1);
+        Ok(())
+    }
+
+    fn attach_child_at(&mut self, parent: NodeId, child: NodeId, index: usize) {
+        let count = self.child_count(parent);
+        if index >= count {
+            self.attach_child_tail(parent, child);
+            return;
+        }
+        let Some(next_node) = self.child_at(parent, index) else {
+            self.attach_child_tail(parent, child);
+            return;
+        };
+        let prev_node = self.prev_sibling(next_node);
+        if let Some(prev) = prev_node
+            && let Some(prev_core) = self.slot_mut(prev)
+        {
+            prev_core.next_sibling = Some(child);
+        }
+        if let Some(next_core) = self.slot_mut(next_node) {
+            next_core.prev_sibling = Some(child);
+        }
+        if let Some(child_core) = self.slot_mut(child) {
+            child_core.parent = Some(parent);
+            child_core.prev_sibling = prev_node;
+            child_core.next_sibling = Some(next_node);
+        }
+        if let Some(parent_core) = self.slot_mut(parent) {
+            if prev_node.is_none() {
+                parent_core.first_child = Some(child);
+            }
+            parent_core.child_count += 1;
+        }
+    }
+
     pub fn detach_node(&mut self, node: NodeId) -> Result<(), NodeError> {
         self.validate(node)?;
         if node == self.root {
@@ -693,9 +764,8 @@ impl DomTree {
         }
         if flags.contains(DirtyFlags::LAYOUT) {
             self.dirty.layout_dirty = true;
-            let boundary = self.find_relayout_boundary(id);
-            if !self.dirty.layout_roots.contains(&boundary) {
-                self.dirty.layout_roots.push(boundary);
+            if !self.dirty.layout_roots.contains(&id) {
+                self.dirty.layout_roots.push(id);
             }
         }
     }

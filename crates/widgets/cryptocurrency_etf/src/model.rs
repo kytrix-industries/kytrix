@@ -1,18 +1,36 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
+use i18n::t_smol;
 use kytrix_proto::types::v1 as proto_types;
+use kytrix_service_provider::service::engine::{ErrorCode, KytrixServiceError};
 use serde::{Deserialize, Serialize};
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{Date, Month};
+use ui_kit::kit::IconName;
+use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
 
-pub(crate) const MAX_ETF_DAYS_PER_ASSET: usize = 16_384;
+pub const REFRESH_INTERVAL: Duration = Duration::from_secs(8 * 60 * 60);
+pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MAX_ETF_DAYS_PER_ASSET: usize = 16_384;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(crate) enum CryptocurrencyEtfAsset {
+const NOT_A_READING: SmolStr = SmolStr::new_static("--");
+
+const BTC_FUNDS: [&str; 12] = [
+    "IBIT", "FBTC", "BITB", "ARKB", "BTCO", "EZBC", "BRRR", "HODL", "BTCW", "MSBT", "GBTC", "BTC",
+];
+const ETH_FUNDS: [&str; 10] = [
+    "ETHA", "ETHB", "FETH", "ETHW", "TETH", "ETHV", "QETH", "EZET", "ETHE", "ETH",
+];
+const SOL_FUNDS: [&str; 6] = ["BSOL", "VSOL", "FSOL", "TSOL", "SOEZ", "GSOL"];
+const HYPE_FUNDS: [&str; 3] = ["BHYP", "THYP", "HYPG"];
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum EtfAsset {
     #[default]
     #[serde(rename = "btc")]
     Btc,
@@ -21,33 +39,42 @@ pub(crate) enum CryptocurrencyEtfAsset {
     #[serde(rename = "sol")]
     Sol,
     #[serde(rename = "hype")]
-    Hyp,
+    Hype,
 }
 
-impl CryptocurrencyEtfAsset {
-    pub(crate) const ALL: [Self; 4] = [Self::Btc, Self::Eth, Self::Sol, Self::Hyp];
+impl EtfAsset {
+    pub const ALL: [Self; 4] = [Self::Btc, Self::Eth, Self::Sol, Self::Hype];
 
-    pub(crate) const fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         match self {
             Self::Btc => 0,
             Self::Eth => 1,
             Self::Sol => 2,
-            Self::Hyp => 3,
+            Self::Hype => 3,
         }
     }
 
-    pub(crate) const fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Btc => "BTC",
             Self::Eth => "ETH",
             Self::Sol => "SOL",
-            Self::Hyp => "HYPE",
+            Self::Hype => "HYPE",
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Btc => "btc",
+            Self::Eth => "eth",
+            Self::Sol => "sol",
+            Self::Hype => "hype",
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(crate) enum CryptocurrencyEtfWindow {
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum EtfWindow {
     #[default]
     #[serde(rename = "days_30")]
     Days30,
@@ -61,8 +88,8 @@ pub(crate) enum CryptocurrencyEtfWindow {
     All,
 }
 
-impl CryptocurrencyEtfWindow {
-    pub(crate) const ALL: [Self; 5] = [
+impl EtfWindow {
+    pub const ALL: [Self; 5] = [
         Self::Days30,
         Self::Days90,
         Self::Days180,
@@ -70,7 +97,7 @@ impl CryptocurrencyEtfWindow {
         Self::All,
     ];
 
-    const fn day_limit(self) -> Option<usize> {
+    pub const fn day_limit(self) -> Option<usize> {
         match self {
             Self::Days30 => Some(30),
             Self::Days90 => Some(90),
@@ -79,10 +106,31 @@ impl CryptocurrencyEtfWindow {
             Self::All => None,
         }
     }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Days30 => "days_30",
+            Self::Days90 => "days_90",
+            Self::Days180 => "days_180",
+            Self::Days360 => "days_360",
+            Self::All => "all",
+        }
+    }
+
+    pub fn localized_label(self, lang: &LanguageState) -> SmolStr {
+        match self.day_limit() {
+            Some(count) => t_smol!(
+                lang.translate(),
+                "widget.cryptocurrency_etf.days",
+                count = count
+            ),
+            None => lang.text("widget.cryptocurrency_etf.all"),
+        }
+    }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(crate) enum CryptocurrencyEtfFundSelection {
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum EtfFundSelection {
     #[default]
     #[serde(rename = "all")]
     All,
@@ -90,8 +138,21 @@ pub(crate) enum CryptocurrencyEtfFundSelection {
     Named(SmolStr),
 }
 
+impl EtfFundSelection {
+    pub fn localized_label(&self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::All => lang.text("widget.cryptocurrency_etf.all"),
+            Self::Named(ticker) => ticker.clone(),
+        }
+    }
+
+    pub const fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CryptocurrencyEtfDay {
+pub struct EtfDay {
     pub date: Date,
     pub fund_flows: Arc<[f64]>,
     pub total_flow: f64,
@@ -99,111 +160,461 @@ pub(crate) struct CryptocurrencyEtfDay {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CryptocurrencyEtfDataset {
-    pub asset: CryptocurrencyEtfAsset,
+pub struct EtfDataset {
+    pub asset: EtfAsset,
     pub funds: Arc<[SmolStr]>,
-    pub days: Arc<[CryptocurrencyEtfDay]>,
+    pub days: Arc<[EtfDay]>,
 }
 
-impl CryptocurrencyEtfDataset {
-    pub(crate) fn days_for_window(
-        &self,
-        window: CryptocurrencyEtfWindow,
-    ) -> &[CryptocurrencyEtfDay] {
+impl EtfDataset {
+    pub fn is_empty(&self) -> bool {
+        self.days.is_empty()
+    }
+
+    pub fn days_for_window(&self, window: EtfWindow) -> &[EtfDay] {
         let start = window
             .day_limit()
             .map_or(0, |limit| self.days.len().saturating_sub(limit));
         &self.days[start..]
     }
 
-    pub(crate) fn fund_index(&self, name: &str) -> Option<usize> {
+    pub fn fund_index(&self, name: &str) -> Option<usize> {
         self.funds.iter().position(|fund| fund == name)
     }
 
-    pub(crate) fn flow_for(
-        &self,
-        day: &CryptocurrencyEtfDay,
-        selection: &CryptocurrencyEtfFundSelection,
-    ) -> Option<f64> {
+    pub fn flow_for(&self, day: &EtfDay, selection: &EtfFundSelection) -> Option<f64> {
         match selection {
-            CryptocurrencyEtfFundSelection::All => Some(day.total_flow),
-            CryptocurrencyEtfFundSelection::Named(name) => self
+            EtfFundSelection::All => Some(day.total_flow),
+            EtfFundSelection::Named(name) => self
                 .fund_index(name.as_str())
-                .and_then(|index| day.fund_flows.get(index).copied()),
+                .and_then(|idx| day.fund_flows.get(idx).copied()),
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CryptocurrencyEtfSnapshot {
-    pub datasets: [Arc<CryptocurrencyEtfDataset>; 4],
+pub struct EtfSnapshot {
+    pub datasets: [Arc<EtfDataset>; 4],
+    pub timestamp: i64,
 }
 
-impl CryptocurrencyEtfSnapshot {
-    pub(crate) fn dataset(&self, asset: CryptocurrencyEtfAsset) -> Arc<CryptocurrencyEtfDataset> {
-        self.datasets[asset.index()].clone()
+impl EtfSnapshot {
+    pub fn dataset(&self, asset: EtfAsset) -> Arc<EtfDataset> {
+        Arc::clone(&self.datasets[asset.index()])
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.datasets.iter().all(|ds| ds.is_empty())
     }
 }
 
-#[derive(Clone, Debug, Error, PartialEq, Eq)]
-pub(crate) enum CryptocurrencyEtfParseError {
-    #[error("{asset:?} ETF response contains no dated rows")]
-    EmptyAssetMap { asset: CryptocurrencyEtfAsset },
-    #[error("invalid {asset:?} ETF trading date `{value}`; expected `YYYY-MM-DD`")]
-    InvalidDate {
-        asset: CryptocurrencyEtfAsset,
-        value: SmolStr,
-    },
-    #[error("{asset:?} ETF response contains duplicate trading date `{date}`")]
-    DuplicateDate {
-        asset: CryptocurrencyEtfAsset,
-        date: Date,
-    },
-    #[error("{asset:?} ETF response exceeds the {maximum}-day safety limit")]
-    TooManyRows {
-        asset: CryptocurrencyEtfAsset,
-        maximum: usize,
-    },
+#[derive(Clone, Debug)]
+pub struct EtfWarm {
+    pub account_id: SmolStr,
+    pub snapshot: Arc<EtfSnapshot>,
+    pub asset: EtfAsset,
+    pub fund: EtfFundSelection,
+    pub window: EtfWindow,
+    pub next_refresh_at: Option<Instant>,
+}
+
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum EtfParseError {
+    #[error("invalid {asset:?} ETF trading date `{value}`")]
+    InvalidDate { asset: EtfAsset, value: SmolStr },
+    #[error("duplicate {asset:?} ETF trading date `{date}`")]
+    DuplicateDate { asset: EtfAsset, date: Date },
+    #[error("{asset:?} ETF response exceeds {maximum}-day limit")]
+    TooManyRows { asset: EtfAsset, maximum: usize },
     #[error("invalid {asset:?} ETF number `{value}` on `{date}` for `{fund}`")]
     InvalidNumber {
-        asset: CryptocurrencyEtfAsset,
+        asset: EtfAsset,
         date: SmolStr,
         fund: SmolStr,
         value: SmolStr,
     },
     #[error("{asset:?} ETF total flow became non-finite on `{date}`")]
-    NonFiniteTotal {
-        asset: CryptocurrencyEtfAsset,
-        date: Date,
-    },
-    #[error("{asset:?} ETF net assets became non-finite at `{date}`")]
-    NonFiniteAssets {
-        asset: CryptocurrencyEtfAsset,
-        date: Date,
-    },
+    NonFiniteTotal { asset: EtfAsset, date: Date },
+    #[error("{asset:?} ETF net assets became non-finite on `{date}`")]
+    NonFiniteAssets { asset: EtfAsset, date: Date },
 }
 
-struct ParsedDay {
-    fund_flows: Arc<[f64]>,
+impl EtfParseError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidDate { .. } => "invalid_date",
+            Self::DuplicateDate { .. } => "duplicate_date",
+            Self::TooManyRows { .. } => "too_many_rows",
+            Self::InvalidNumber { .. } => "invalid_number",
+            Self::NonFiniteTotal { .. } | Self::NonFiniteAssets { .. } => "non_finite",
+        }
+    }
+
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        let tr = lang.translate();
+        match self {
+            Self::InvalidDate { value, .. } => {
+                t_smol!(
+                    tr,
+                    "error.cryptocurrency_etf.invalid_date",
+                    value = value.as_str()
+                )
+            }
+            Self::DuplicateDate { date, .. } => t_smol!(
+                tr,
+                "error.cryptocurrency_etf.duplicate_date",
+                value = format_header_date(*date)
+            ),
+            Self::TooManyRows { maximum, .. } => t_smol!(
+                tr,
+                "error.cryptocurrency_etf.too_many_rows",
+                maximum = maximum
+            ),
+            Self::InvalidNumber { value, .. } => t_smol!(
+                tr,
+                "error.cryptocurrency_etf.invalid_number",
+                value = value.as_str()
+            ),
+            Self::NonFiniteTotal { .. } | Self::NonFiniteAssets { .. } => {
+                lang.text("error.cryptocurrency_etf.non_finite")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum EtfError {
+    #[error("the current account is not entitled to cryptocurrency ETF data")]
+    EntitlementRequired,
+    #[error("the cryptocurrency ETF service is unavailable")]
+    Unavailable,
+    #[error("the cryptocurrency ETF request timed out after {0:?}")]
+    Timeout(Duration),
+    #[error("the cryptocurrency ETF request failed: {0}")]
+    Service(KytrixServiceError),
+    #[error("the cryptocurrency ETF payload was invalid: {0}")]
+    Parse(#[from] EtfParseError),
+}
+
+impl From<KytrixServiceError> for EtfError {
+    fn from(error: KytrixServiceError) -> Self {
+        match error {
+            KytrixServiceError::Server(ErrorCode::EntitlementRequired) => Self::EntitlementRequired,
+            other => Self::Service(other),
+        }
+    }
+}
+
+impl EtfError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::EntitlementRequired => "entitlement_required",
+            Self::Unavailable => "unavailable",
+            Self::Timeout(_) => "timeout",
+            Self::Parse(parse) => parse.code(),
+            Self::Service(service) => match service {
+                KytrixServiceError::InvalidUrl(_) => "invalid_url",
+                KytrixServiceError::Connect(_) => "connect",
+                KytrixServiceError::Authentication(_) => "authentication",
+                KytrixServiceError::Read(_) => "read",
+                KytrixServiceError::Write(_) => "write",
+                KytrixServiceError::Timeout => "timeout",
+                KytrixServiceError::Closed => "closed",
+                KytrixServiceError::Protocol(_) => "protocol",
+                KytrixServiceError::Disconnected => "disconnected",
+                KytrixServiceError::SlowSubscriber => "slow_subscriber",
+                KytrixServiceError::AccountChanged => "account_changed",
+                KytrixServiceError::RouteChanged => "route_changed",
+                KytrixServiceError::Server(code) => match code {
+                    ErrorCode::Unspecified => "server_unspecified",
+                    ErrorCode::RateLimit => "server_rate_limit",
+                    ErrorCode::EntitlementRequired => "entitlement_required",
+                    ErrorCode::FinancialIndexTopicLimitExceeded => "server_index_limit",
+                    ErrorCode::InvalidTopic => "server_invalid_topic",
+                    ErrorCode::AuthenticationUnavailable => "server_authentication_unavailable",
+                    ErrorCode::InvalidRequest => "server_invalid_request",
+                    ErrorCode::NotReady => "server_not_ready",
+                    ErrorCode::InvalidArgument => "server_invalid_argument",
+                    ErrorCode::NotFound => "server_not_found",
+                    ErrorCode::QuotaExceeded => "server_quota_exceeded",
+                    ErrorCode::ProtectedAccount => "server_protected_account",
+                    ErrorCode::UpstreamUnavailable => "server_upstream_unavailable",
+                    ErrorCode::Timeout => "server_timeout",
+                    ErrorCode::MutationUnknown => "server_mutation_unknown",
+                    ErrorCode::Protocol => "server_protocol",
+                },
+            },
+        }
+    }
+
+    pub const fn is_entitlement_required(&self) -> bool {
+        matches!(self, Self::EntitlementRequired)
+    }
+
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::EntitlementRequired => lang.text("error.kytrix.server_entitlement_required"),
+            Self::Unavailable => lang.text("error.cryptocurrency_etf.stream_unavailable"),
+            Self::Timeout(timeout) => t_smol!(
+                lang.translate(),
+                "error.cryptocurrency_etf.timeout",
+                seconds = timeout.as_secs()
+            ),
+            Self::Parse(parse) => parse.localized_message(lang),
+            Self::Service(service) => localize_kytrix_service_error(service, lang),
+        }
+    }
+
+    pub fn to_failure_spec(&self, lang: &LanguageState) -> FailureSpec {
+        FailureSpec::new(
+            SmolStr::new_static(self.code()),
+            LocalizedText::literal(self.localized_message(lang)),
+        )
+    }
+}
+
+fn localize_kytrix_service_error(error: &KytrixServiceError, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        KytrixServiceError::InvalidUrl(detail) => {
+            t_smol!(translate, "error.kytrix.invalid_url", detail = detail)
+        }
+        KytrixServiceError::Connect(detail) => {
+            t_smol!(translate, "error.kytrix.connect", detail = detail)
+        }
+        KytrixServiceError::Authentication(detail) => {
+            t_smol!(translate, "error.kytrix.authentication", detail = detail)
+        }
+        KytrixServiceError::Read(detail) => {
+            t_smol!(translate, "error.kytrix.read", detail = detail)
+        }
+        KytrixServiceError::Write(detail) => {
+            t_smol!(translate, "error.kytrix.write", detail = detail)
+        }
+        KytrixServiceError::Timeout => lang.text("error.kytrix.timeout"),
+        KytrixServiceError::Closed => lang.text("error.kytrix.closed"),
+        KytrixServiceError::Protocol(detail) => {
+            t_smol!(translate, "error.kytrix.protocol", detail = detail)
+        }
+        KytrixServiceError::Disconnected => lang.text("error.kytrix.disconnected"),
+        KytrixServiceError::SlowSubscriber => lang.text("error.kytrix.slow_subscriber"),
+        KytrixServiceError::AccountChanged => lang.text("error.kytrix.account_changed"),
+        KytrixServiceError::RouteChanged => lang.text("error.kytrix.route_changed"),
+        KytrixServiceError::Server(code) => lang.text(match code {
+            ErrorCode::Unspecified => "error.kytrix.server_unspecified",
+            ErrorCode::RateLimit => "error.kytrix.server_rate_limit",
+            ErrorCode::EntitlementRequired => "error.kytrix.server_entitlement_required",
+            ErrorCode::FinancialIndexTopicLimitExceeded => "error.kytrix.server_index_limit",
+            ErrorCode::InvalidTopic => "error.kytrix.server_invalid_topic",
+            ErrorCode::AuthenticationUnavailable => {
+                "error.kytrix.server_authentication_unavailable"
+            }
+            ErrorCode::InvalidRequest => "error.kytrix.server_invalid_request",
+            ErrorCode::NotReady => "error.kytrix.server_not_ready",
+            ErrorCode::InvalidArgument => "error.kytrix.server_invalid_argument",
+            ErrorCode::NotFound => "error.kytrix.server_not_found",
+            ErrorCode::QuotaExceeded => "error.kytrix.server_quota_exceeded",
+            ErrorCode::ProtectedAccount => "error.kytrix.server_protected_account",
+            ErrorCode::UpstreamUnavailable => "error.kytrix.server_upstream_unavailable",
+            ErrorCode::Timeout => "error.kytrix.server_timeout",
+            ErrorCode::MutationUnknown => "error.kytrix.server_mutation_unknown",
+            ErrorCode::Protocol => "error.kytrix.server_protocol",
+        }),
+    }
+}
+
+pub fn logged_out_notice(lang: &LanguageState) -> NoticeSpec {
+    let raw = lang.text("widget.cryptocurrency_etf.logged_out");
+    let clean = strip_paragraph_markup(raw.as_str());
+    NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(IconName::Lock))
+}
+
+pub fn empty_data_notice(lang: &LanguageState) -> NoticeSpec {
+    NoticeSpec::new(LocalizedText::literal(
+        lang.text("error.cryptocurrency_etf.no_data"),
+    ))
+    .with_icon(Some(IconName::Info))
+}
+
+pub fn strip_paragraph_markup(raw: &str) -> SmolStr {
+    let trimmed = raw.trim();
+    let without_open = trimmed
+        .strip_prefix("<p align=\"center\">")
+        .or_else(|| trimmed.strip_prefix("<p>"))
+        .unwrap_or(trimmed);
+    let without_close = without_open.strip_suffix("</p>").unwrap_or(without_open);
+    SmolStr::new(without_close.trim())
+}
+
+pub fn parse_accounting_number(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return Some(0.0);
+    }
+    let (negative, inner) = if let Some(after_open) = trimmed.strip_prefix('(') {
+        let inside = after_open.strip_suffix(')')?.trim();
+        if inside.is_empty()
+            || inside == "-"
+            || inside.contains('(')
+            || inside.contains(')')
+            || inside.starts_with('-')
+            || inside.starts_with('+')
+        {
+            return None;
+        }
+        (true, inside)
+    } else {
+        if trimmed.contains('(') || trimmed.contains(')') {
+            return None;
+        }
+        (false, trimmed)
+    };
+    let cleaned = inner.replace(',', "");
+    if cleaned.is_empty() || cleaned == "-" || cleaned == "+" {
+        return None;
+    }
+    let parsed = cleaned.parse::<f64>().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    let signed = if negative { -parsed } else { parsed };
+    Some(if signed == 0.0 { 0.0 } else { signed })
+}
+
+fn is_missing_cell(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty() || trimmed == "-"
+}
+
+fn parse_iso_date(asset: EtfAsset, value: &str) -> Result<Date, EtfParseError> {
+    let invalid = || EtfParseError::InvalidDate {
+        asset,
+        value: SmolStr::new(value),
+    };
+    let bytes = value.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4]
+            .iter()
+            .chain(&bytes[5..7])
+            .chain(&bytes[8..])
+            .all(u8::is_ascii_digit)
+    {
+        return Err(invalid());
+    }
+    let parse_u16 =
+        |start: usize, end: usize| value[start..end].parse::<u16>().map_err(|_| invalid());
+    let year = i32::from(parse_u16(0, 4)?);
+    let month_u8 = u8::try_from(parse_u16(5, 7)?).map_err(|_| invalid())?;
+    let month = Month::try_from(month_u8).map_err(|_| invalid())?;
+    let day = u8::try_from(parse_u16(8, 10)?).map_err(|_| invalid())?;
+    Date::from_calendar_date(year, month, day).map_err(|_| invalid())
+}
+
+struct ParsedRow<const N: usize> {
+    flows: [f64; N],
     total_flow: f64,
 }
 
-const BTC_FUNDS: [&str; 12] = [
-    "IBIT", "FBTC", "BITB", "ARKB", "BTCO", "EZBC", "BRRR", "HODL", "BTCW", "MSBT", "GBTC", "BTC",
-];
-const ETH_FUNDS: [&str; 10] = [
-    "ETHA", "ETHB", "FETH", "ETHW", "TETH", "ETHV", "QETH", "EZET", "ETHE", "ETH",
-];
-const SOL_FUNDS: [&str; 6] = ["BSOL", "VSOL", "FSOL", "TSOL", "SOEZ", "GSOL"];
-const HYPE_FUNDS: [&str; 3] = ["BHYP", "THYP", "HYPG"];
+fn parse_asset_rows<'a, I, const N: usize>(
+    asset: EtfAsset,
+    canonical_funds: &[&'static str; N],
+    rows: I,
+) -> Result<EtfDataset, EtfParseError>
+where
+    I: IntoIterator<Item = (&'a str, [&'a str; N])>,
+{
+    let mut parsed_days: BTreeMap<Date, ParsedRow<N>> = BTreeMap::new();
+    let mut present_mask = [false; N];
 
-pub(crate) fn parse_etf(
-    snapshot: proto_types::CryptocurrencyEtf,
-) -> Result<CryptocurrencyEtfSnapshot, CryptocurrencyEtfParseError> {
-    let btc = parse_rows(
-        CryptocurrencyEtfAsset::Btc,
+    for (date_text, values) in rows {
+        let date = parse_iso_date(asset, date_text)?;
+        let mut flows = [0.0f64; N];
+        let mut total_flow = 0.0f64;
+        for idx in 0..N {
+            let raw = values[idx];
+            if !is_missing_cell(raw) {
+                present_mask[idx] = true;
+            }
+            let flow =
+                parse_accounting_number(raw).ok_or_else(|| EtfParseError::InvalidNumber {
+                    asset,
+                    date: SmolStr::new(date_text),
+                    fund: SmolStr::new_static(canonical_funds[idx]),
+                    value: SmolStr::new(raw),
+                })?;
+            total_flow += flow;
+            if !total_flow.is_finite() {
+                return Err(EtfParseError::NonFiniteTotal { asset, date });
+            }
+            flows[idx] = flow;
+        }
+        let at_capacity = parsed_days.len() == MAX_ETF_DAYS_PER_ASSET;
+        match parsed_days.entry(date) {
+            Entry::Occupied(_) => return Err(EtfParseError::DuplicateDate { asset, date }),
+            Entry::Vacant(entry) => {
+                if at_capacity {
+                    return Err(EtfParseError::TooManyRows {
+                        asset,
+                        maximum: MAX_ETF_DAYS_PER_ASSET,
+                    });
+                }
+                entry.insert(ParsedRow { flows, total_flow });
+            }
+        }
+    }
+
+    if parsed_days.is_empty() {
+        return Ok(EtfDataset {
+            asset,
+            funds: Arc::from([]),
+            days: Arc::from([]),
+        });
+    }
+
+    let any_present = present_mask.iter().any(|&present| present);
+    let mut active_indices = Vec::with_capacity(N);
+    let mut funds = Vec::with_capacity(N);
+    for (idx, &ticker) in canonical_funds.iter().enumerate() {
+        if !any_present || present_mask[idx] {
+            active_indices.push(idx);
+            funds.push(SmolStr::new_static(ticker));
+        }
+    }
+
+    let mut cumulative = 0.0f64;
+    let mut days = Vec::with_capacity(parsed_days.len());
+    for (date, row) in parsed_days {
+        cumulative += row.total_flow;
+        if !cumulative.is_finite() {
+            return Err(EtfParseError::NonFiniteAssets { asset, date });
+        }
+        let fund_flows: Arc<[f64]> = active_indices
+            .iter()
+            .map(|&idx| row.flows[idx])
+            .collect::<Vec<_>>()
+            .into();
+        days.push(EtfDay {
+            date,
+            fund_flows,
+            total_flow: row.total_flow,
+            net_assets: cumulative,
+        });
+    }
+
+    Ok(EtfDataset {
+        asset,
+        funds: funds.into(),
+        days: days.into(),
+    })
+}
+
+pub fn parse_etf(wire: proto_types::CryptocurrencyEtf) -> Result<EtfSnapshot, EtfParseError> {
+    let btc = parse_asset_rows(
+        EtfAsset::Btc,
         &BTC_FUNDS,
-        snapshot.btc.iter().map(|(date, row)| {
+        wire.btc.iter().map(|(date, row)| {
             (
                 date.as_str(),
                 [
@@ -223,10 +634,10 @@ pub(crate) fn parse_etf(
             )
         }),
     )?;
-    let eth = parse_rows(
-        CryptocurrencyEtfAsset::Eth,
+    let eth = parse_asset_rows(
+        EtfAsset::Eth,
         &ETH_FUNDS,
-        snapshot.eth.iter().map(|(date, row)| {
+        wire.eth.iter().map(|(date, row)| {
             (
                 date.as_str(),
                 [
@@ -244,10 +655,10 @@ pub(crate) fn parse_etf(
             )
         }),
     )?;
-    let sol = parse_rows(
-        CryptocurrencyEtfAsset::Sol,
+    let sol = parse_asset_rows(
+        EtfAsset::Sol,
         &SOL_FUNDS,
-        snapshot.sol.iter().map(|(date, row)| {
+        wire.sol.iter().map(|(date, row)| {
             (
                 date.as_str(),
                 [
@@ -261,10 +672,10 @@ pub(crate) fn parse_etf(
             )
         }),
     )?;
-    let hype = parse_rows(
-        CryptocurrencyEtfAsset::Hyp,
+    let hype = parse_asset_rows(
+        EtfAsset::Hype,
         &HYPE_FUNDS,
-        snapshot.hype.iter().map(|(date, row)| {
+        wire.hype.iter().map(|(date, row)| {
             (
                 date.as_str(),
                 [row.bhyp.as_str(), row.thyp.as_str(), row.hypg.as_str()],
@@ -272,387 +683,112 @@ pub(crate) fn parse_etf(
         }),
     )?;
 
-    Ok(CryptocurrencyEtfSnapshot {
+    Ok(EtfSnapshot {
         datasets: [Arc::new(btc), Arc::new(eth), Arc::new(sol), Arc::new(hype)],
+        timestamp: wire.timestamp,
     })
 }
 
-fn parse_rows<'a, I, const N: usize>(
-    asset: CryptocurrencyEtfAsset,
-    funds: &[&'static str; N],
-    rows: I,
-) -> Result<CryptocurrencyEtfDataset, CryptocurrencyEtfParseError>
-where
-    I: IntoIterator<Item = (&'a str, [&'a str; N])>,
-{
-    let mut parsed_days = BTreeMap::new();
-    for (date_text, values) in rows {
-        let date = parse_date(asset, date_text)?;
-        let mut fund_flows = Vec::with_capacity(funds.len());
-        let mut total_flow = 0.0;
-        for (fund, value) in funds.iter().zip(values) {
-            let flow =
-                parse_number(value).ok_or_else(|| CryptocurrencyEtfParseError::InvalidNumber {
-                    asset,
-                    date: date_text.into(),
-                    fund: (*fund).into(),
-                    value: value.into(),
-                })?;
-            total_flow += flow;
-            if !total_flow.is_finite() {
-                return Err(CryptocurrencyEtfParseError::NonFiniteTotal { asset, date });
-            }
-            fund_flows.push(flow);
-        }
-        let at_capacity = parsed_days.len() == MAX_ETF_DAYS_PER_ASSET;
-        match parsed_days.entry(date) {
-            Entry::Occupied(_) => {
-                return Err(CryptocurrencyEtfParseError::DuplicateDate { asset, date });
-            }
-            Entry::Vacant(entry) => {
-                if at_capacity {
-                    return Err(CryptocurrencyEtfParseError::TooManyRows {
-                        asset,
-                        maximum: MAX_ETF_DAYS_PER_ASSET,
-                    });
-                }
-                entry.insert(ParsedDay {
-                    fund_flows: fund_flows.into(),
-                    total_flow,
-                });
-            }
-        }
+pub fn format_money(millions: f64) -> SmolStr {
+    if !millions.is_finite() {
+        return NOT_A_READING;
     }
-    if parsed_days.is_empty() {
-        return Err(CryptocurrencyEtfParseError::EmptyAssetMap { asset });
-    }
-
-    let mut net_assets = 0.0;
-    let mut days = Vec::with_capacity(parsed_days.len());
-    for (date, parsed) in parsed_days {
-        net_assets += parsed.total_flow;
-        if !net_assets.is_finite() {
-            return Err(CryptocurrencyEtfParseError::NonFiniteAssets { asset, date });
-        }
-        days.push(CryptocurrencyEtfDay {
-            date,
-            fund_flows: parsed.fund_flows,
-            total_flow: parsed.total_flow,
-            net_assets,
-        });
-    }
-
-    Ok(CryptocurrencyEtfDataset {
-        asset,
-        funds: Arc::from((*funds).map(SmolStr::new_static)),
-        days: days.into(),
-    })
-}
-
-fn parse_date(
-    asset: CryptocurrencyEtfAsset,
-    value: &str,
-) -> Result<Date, CryptocurrencyEtfParseError> {
-    let invalid_date = || CryptocurrencyEtfParseError::InvalidDate {
-        asset,
-        value: value.into(),
-    };
-    let bytes = value.as_bytes();
-    if bytes.len() != 10
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !bytes[..4]
-            .iter()
-            .chain(&bytes[5..7])
-            .chain(&bytes[8..])
-            .all(u8::is_ascii_digit)
-    {
-        return Err(invalid_date());
-    }
-
-    let parse =
-        |start: usize, end: usize| value[start..end].parse::<u16>().map_err(|_| invalid_date());
-    let year = i32::from(parse(0, 4)?);
-    let month = Month::try_from(u8::try_from(parse(5, 7)?).map_err(|_| invalid_date())?)
-        .map_err(|_| invalid_date())?;
-    let day = u8::try_from(parse(8, 10)?).map_err(|_| invalid_date())?;
-    Date::from_calendar_date(year, month, day).map_err(|_| invalid_date())
-}
-
-fn parse_number(value: &str) -> Option<f64> {
-    let value = value.trim();
-    if value.is_empty() || value == "-" {
-        return Some(0.0);
-    }
-    let (negative, value) = if let Some(value) = value.strip_prefix('(') {
-        let value = value.strip_suffix(')')?;
-        (true, value.trim())
+    let abs = millions.abs();
+    let (scaled, suffix) = if abs >= 1_000_000.0 {
+        (millions / 1_000_000.0, "T")
+    } else if abs >= 1_000.0 {
+        (millions / 1_000.0, "B")
     } else {
-        if value.contains('(') || value.contains(')') {
-            return None;
-        }
-        (false, value)
+        (millions, "M")
     };
-    if value.is_empty() || value == "-" {
-        return None;
+    if scaled < 0.0 {
+        format_smolstr!("-${:.2}{}", scaled.abs(), suffix)
+    } else {
+        format_smolstr!("${:.2}{}", scaled, suffix)
     }
-    let value = value.replace(',', "");
-    let parsed = value.parse::<f64>().ok()?;
-    if !parsed.is_finite() {
-        return None;
-    }
-    Some(if negative { -parsed } else { parsed })
 }
 
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use kytrix_proto::types::v1::cryptocurrency_etf;
-
-    use super::*;
-
-    fn date(year: i32, month: Month, day: u8) -> Date {
-        Date::from_calendar_date(year, month, day).expect("fixture date should be valid")
+pub fn format_signed_money(millions: f64) -> SmolStr {
+    if !millions.is_finite() {
+        return NOT_A_READING;
     }
+    let abs_text = format_money(millions.abs());
+    if millions > 0.0 {
+        format_smolstr!("+{abs_text}")
+    } else if millions < 0.0 {
+        format_smolstr!("-{abs_text}")
+    } else {
+        abs_text
+    }
+}
 
-    fn valid_snapshot() -> proto_types::CryptocurrencyEtf {
-        let mut btc = HashMap::new();
-        btc.insert(
-            "2024-01-03".into(),
-            cryptocurrency_etf::Btc {
-                ibit: "(50.0)".into(),
-                fbtc: "-".into(),
-                ..Default::default()
-            },
-        );
-        btc.insert(
-            "2024-01-02".into(),
-            cryptocurrency_etf::Btc {
-                ibit: "1,200.5".into(),
-                fbtc: "-200.5".into(),
-                ..Default::default()
-            },
-        );
-        proto_types::CryptocurrencyEtf {
-            btc,
-            eth: HashMap::from([("2024-01-04".into(), cryptocurrency_etf::Eth::default())]),
-            sol: HashMap::from([("2024-01-05".into(), cryptocurrency_etf::Sol::default())]),
-            hype: HashMap::from([("2024-01-06".into(), cryptocurrency_etf::Hype::default())]),
-            timestamp: 0,
+pub fn format_axis_tick(value: f64, step: f64) -> SmolStr {
+    if !value.is_finite() {
+        return NOT_A_READING;
+    }
+    let clean = if value.abs() < 1e-9 { 0.0 } else { value };
+    let abs = clean.abs();
+    if abs >= 1_000_000.0 {
+        let scaled = clean / 1_000_000.0;
+        return format_compact_suffix(scaled, "T");
+    }
+    if abs >= 10_000.0 {
+        let scaled = clean / 1_000.0;
+        return format_compact_suffix(scaled, "B");
+    }
+    let abs_step = step.abs();
+    let precision = if abs_step >= 1.0 {
+        0
+    } else {
+        (-abs_step.log10()).ceil().clamp(1.0, 2.0) as usize
+    };
+    format_smolstr!("{clean:.precision$}")
+}
+
+fn format_compact_suffix(value: f64, suffix: &str) -> SmolStr {
+    let rounded = (value * 10.0).round() / 10.0;
+    if (rounded - rounded.round()).abs() < 1e-6 {
+        format_smolstr!("{:.0}{suffix}", rounded)
+    } else {
+        format_smolstr!("{rounded:.1}{suffix}")
+    }
+}
+
+pub fn format_header_date(date: Date) -> SmolStr {
+    format_smolstr!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
+}
+
+pub fn format_short_date(date: Date) -> SmolStr {
+    format_smolstr!("{:02}-{:02}", u8::from(date.month()), date.day())
+}
+
+pub fn format_countdown(remaining_secs: u64) -> SmolStr {
+    if remaining_secs > 60 {
+        let total_mins = remaining_secs.div_ceil(60);
+        if total_mins >= 60 {
+            let hours = total_mins / 60;
+            let minutes = total_mins % 60;
+            format_smolstr!("{hours}h{minutes:02}m")
+        } else {
+            format_smolstr!("{total_mins}m")
         }
+    } else {
+        format_smolstr!("{remaining_secs}s")
     }
+}
 
-    #[test]
-    fn parse_should_use_fixed_ticker_order_and_sorted_dates() {
-        let snapshot = parse_etf(valid_snapshot()).expect("valid protobuf snapshot should parse");
-        let btc = snapshot.dataset(CryptocurrencyEtfAsset::Btc);
-
-        assert_eq!(
-            btc.funds.as_ref(),
-            BTC_FUNDS.map(SmolStr::new_static).as_slice()
-        );
-        assert_eq!(btc.days[0].date, date(2024, Month::January, 2));
-        assert_eq!(btc.days[0].fund_flows[0], 1_200.5);
-        assert_eq!(btc.days[0].fund_flows[1], -200.5);
-        assert_eq!(btc.days[0].total_flow, 1_000.0);
-        assert_eq!(btc.days[0].net_assets, 1_000.0);
-        assert_eq!(btc.days[1].date, date(2024, Month::January, 3));
-        assert_eq!(btc.days[1].net_assets, 950.0);
-        assert_eq!(
-            snapshot.dataset(CryptocurrencyEtfAsset::Eth).funds[0],
-            "ETHA"
-        );
-        assert_eq!(
-            snapshot.dataset(CryptocurrencyEtfAsset::Sol).funds[0],
-            "BSOL"
-        );
-        assert_eq!(
-            snapshot.dataset(CryptocurrencyEtfAsset::Hyp).funds[0],
-            "BHYP"
-        );
-    }
-
-    #[test]
-    fn parse_should_accept_empty_dash_thousands_and_parenthesized_values() {
-        assert_eq!(parse_number(""), Some(0.0));
-        assert_eq!(parse_number("-"), Some(0.0));
-        assert_eq!(parse_number("1,234.5"), Some(1_234.5));
-        assert_eq!(parse_number("(1,234.5)"), Some(-1_234.5));
-    }
-
-    #[test]
-    fn parse_should_reject_invalid_dates_numbers_and_empty_maps() {
-        let mut snapshot = valid_snapshot();
-        snapshot.btc = HashMap::from([("2024-02-30".into(), cryptocurrency_etf::Btc::default())]);
-        assert!(matches!(
-            parse_etf(snapshot.clone()),
-            Err(CryptocurrencyEtfParseError::InvalidDate {
-                asset: CryptocurrencyEtfAsset::Btc,
-                ..
-            })
-        ));
-
-        snapshot.btc = HashMap::from([(
-            "2024-01-01".into(),
-            cryptocurrency_etf::Btc {
-                ibit: "NaN".into(),
-                ..Default::default()
-            },
-        )]);
-        assert!(matches!(
-            parse_etf(snapshot.clone()),
-            Err(CryptocurrencyEtfParseError::InvalidNumber {
-                asset: CryptocurrencyEtfAsset::Btc,
-                ..
-            })
-        ));
-
-        snapshot.btc.clear();
-        assert!(matches!(
-            parse_etf(snapshot),
-            Err(CryptocurrencyEtfParseError::EmptyAssetMap {
-                asset: CryptocurrencyEtfAsset::Btc
-            })
-        ));
-    }
-
-    #[test]
-    fn parse_should_reject_non_finite_totals_and_assets() {
-        let mut snapshot = valid_snapshot();
-        snapshot.btc = HashMap::from([(
-            "2024-01-01".into(),
-            cryptocurrency_etf::Btc {
-                ibit: "1e308".into(),
-                fbtc: "1e308".into(),
-                ..Default::default()
-            },
-        )]);
-        assert!(matches!(
-            parse_etf(snapshot.clone()),
-            Err(CryptocurrencyEtfParseError::NonFiniteTotal {
-                asset: CryptocurrencyEtfAsset::Btc,
-                ..
-            })
-        ));
-
-        snapshot.btc = HashMap::from([
-            (
-                "2024-01-01".into(),
-                cryptocurrency_etf::Btc {
-                    ibit: "1e308".into(),
-                    ..Default::default()
-                },
-            ),
-            (
-                "2024-01-02".into(),
-                cryptocurrency_etf::Btc {
-                    ibit: "1e308".into(),
-                    ..Default::default()
-                },
-            ),
-        ]);
-        assert!(matches!(
-            parse_etf(snapshot),
-            Err(CryptocurrencyEtfParseError::NonFiniteAssets {
-                asset: CryptocurrencyEtfAsset::Btc,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn parse_rows_should_enforce_the_per_asset_history_limit() {
-        let dates = |count: usize| {
-            (0..count)
-                .map(|offset| {
-                    Date::from_julian_day(2_451_545 + offset as i32)
-                        .expect("fixture date should be valid")
-                        .to_string()
-                })
-                .collect::<Vec<_>>()
-        };
-        let accepted_dates = dates(MAX_ETF_DAYS_PER_ASSET);
-        let accepted = parse_rows(
-            CryptocurrencyEtfAsset::Hyp,
-            &HYPE_FUNDS,
-            accepted_dates
-                .iter()
-                .map(|date| (date.as_str(), ["0"; HYPE_FUNDS.len()])),
-        )
-        .expect("the configured history limit should be accepted");
-        assert_eq!(accepted.days.len(), MAX_ETF_DAYS_PER_ASSET);
-
-        let oversized_dates = dates(MAX_ETF_DAYS_PER_ASSET + 1);
-        assert!(matches!(
-            parse_rows(
-                CryptocurrencyEtfAsset::Hyp,
-                &HYPE_FUNDS,
-                oversized_dates
-                    .iter()
-                    .map(|date| (date.as_str(), ["0"; HYPE_FUNDS.len()])),
-            ),
-            Err(CryptocurrencyEtfParseError::TooManyRows {
-                asset: CryptocurrencyEtfAsset::Hyp,
-                maximum: MAX_ETF_DAYS_PER_ASSET,
-            })
-        ));
-    }
-
-    #[test]
-    fn days_for_window_should_take_latest_rows_without_allocating() {
-        let days = (1..=35)
-            .map(|ordinal| CryptocurrencyEtfDay {
-                date: Date::from_ordinal_date(2024, ordinal).expect("test ordinal should be valid"),
-                fund_flows: Arc::from([f64::from(ordinal)]),
-                total_flow: f64::from(ordinal),
-                net_assets: f64::from(ordinal),
-            })
-            .collect::<Vec<_>>();
-        let dataset = CryptocurrencyEtfDataset {
-            asset: CryptocurrencyEtfAsset::Btc,
-            funds: Arc::from([SmolStr::new_static("IBIT")]),
-            days: days.into(),
-        };
-
-        let window = dataset.days_for_window(CryptocurrencyEtfWindow::Days30);
-        assert_eq!(
-            (window.len(), window.first().map(|day| day.date.ordinal())),
-            (30, Some(6))
-        );
-    }
-
-    #[test]
-    fn a_named_fund_the_asset_does_not_have_should_have_no_flow() {
-        let dataset = CryptocurrencyEtfDataset {
-            asset: CryptocurrencyEtfAsset::Btc,
-            funds: Arc::from([SmolStr::new_static("IBIT")]),
-            days: Arc::from([CryptocurrencyEtfDay {
-                date: date(2024, Month::January, 2),
-                fund_flows: Arc::from([3.0]),
-                total_flow: 3.0,
-                net_assets: 3.0,
-            }]),
-        };
-        let day = &dataset.days[0];
-
-        assert_eq!(
-            dataset.flow_for(day, &CryptocurrencyEtfFundSelection::All),
-            Some(3.0)
-        );
-        assert_eq!(
-            dataset.flow_for(
-                day,
-                &CryptocurrencyEtfFundSelection::Named(SmolStr::new_static("IBIT"))
-            ),
-            Some(3.0)
-        );
-        assert_eq!(
-            dataset.flow_for(
-                day,
-                &CryptocurrencyEtfFundSelection::Named(SmolStr::new_static("FBTC"))
-            ),
-            None
-        );
+pub fn flow_caption(lang: &LanguageState, value: f64, name: &str) -> SmolStr {
+    let tr = lang.translate();
+    if value > 0.0 {
+        t_smol!(tr, "widget.cryptocurrency_etf.net_inflow", name = name)
+    } else if value < 0.0 {
+        t_smol!(tr, "widget.cryptocurrency_etf.net_outflow", name = name)
+    } else {
+        t_smol!(tr, "widget.cryptocurrency_etf.net_flow", name = name)
     }
 }

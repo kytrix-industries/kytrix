@@ -324,6 +324,40 @@ impl TessellatedChart {
             .map(|p| Vec2::new((ox + p.x.value()) * dpr, (oy + p.y.value()) * dpr))
             .collect();
         let half_w = (line.stroke_width.value() * dpr * 0.5).max(0.5);
+        if let Some((dash_px, gap_px)) = line.dash
+            && dash_px > 0.0
+            && gap_px > 0.0
+        {
+            let segments = split_dashed_polyline(&pts, line.closed, dash_px * dpr, gap_px * dpr);
+            if let Some(glow) = line.glow
+                && glow.width > 0.0
+                && glow.alpha > 0.0
+            {
+                let gcol = line
+                    .color
+                    .with_opacity(line.color.alpha() * glow.alpha.clamp(0.0, 1.0))
+                    .to_premul_linear()
+                    .0;
+                for seg in &segments {
+                    self.push_polyline_strip(
+                        seg,
+                        false,
+                        line.join,
+                        half_w + glow.width * dpr,
+                        gcol,
+                        -3.0,
+                    );
+                }
+            }
+            let color = line.color.to_premul_linear().0;
+            let aa_pad = 0.75;
+            let outer_hw = half_w + aa_pad;
+            let feather = aa_pad / outer_hw;
+            for seg in &segments {
+                self.push_polyline_strip(seg, false, line.join, outer_hw, color, feather);
+            }
+            return;
+        }
         if let Some(glow) = line.glow
             && glow.width > 0.0
             && glow.alpha > 0.0
@@ -496,6 +530,66 @@ impl TessellatedChart {
             }
         }
     }
+}
+
+fn split_dashed_polyline(pts: &[Vec2], closed: bool, dash: f32, gap: f32) -> Vec<Vec<Vec2>> {
+    let count = pts.len();
+    if count < 2 {
+        return Vec::new();
+    }
+    let seg_count = if closed { count } else { count - 1 };
+    let period = dash + gap;
+    let mut out = Vec::new();
+    let mut dist = 0.0f32;
+    let mut current: Vec<Vec2> = Vec::new();
+
+    for i in 0..seg_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % count];
+        let d = b - a;
+        let len = d.length();
+        if len <= 1e-4 {
+            continue;
+        }
+        let mut cursor = 0.0f32;
+        while cursor < len - 1e-4 {
+            let phase = (dist + cursor) % period;
+            let in_dash = phase < dash;
+            let rem_phase = if in_dash {
+                dash - phase
+            } else {
+                period - phase
+            };
+            let step = rem_phase.min(len - cursor);
+            let t0 = cursor / len;
+            let t1 = (cursor + step) / len;
+            let p0 = Vec2::new(a.x + d.x * t0, a.y + d.y * t0);
+            let p1 = Vec2::new(a.x + d.x * t1, a.y + d.y * t1);
+            if in_dash {
+                if current.is_empty() {
+                    current.push(p0);
+                }
+                current.push(p1);
+                if phase + step >= dash - 1e-4 {
+                    if current.len() >= 2 {
+                        out.push(std::mem::take(&mut current));
+                    } else {
+                        current.clear();
+                    }
+                }
+            } else if current.len() >= 2 {
+                out.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            cursor += step;
+        }
+        dist += len;
+    }
+    if current.len() >= 2 {
+        out.push(current);
+    }
+    out
 }
 
 #[derive(Default)]

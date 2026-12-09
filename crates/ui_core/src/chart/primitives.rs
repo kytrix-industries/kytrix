@@ -109,6 +109,7 @@ pub struct PolylineLayer {
     pub miter_limit: f32,
     pub closed: bool,
     pub glow: Option<ChartGlow>,
+    pub dash: Option<(f32, f32)>,
 }
 
 impl PolylineLayer {
@@ -122,11 +123,19 @@ impl PolylineLayer {
             miter_limit: 4.0,
             closed: false,
             glow: None,
+            dash: None,
         }
     }
 
     pub fn with_glow(mut self, width: f32, alpha: f32) -> Self {
         self.glow = Some(ChartGlow::new(width, alpha));
+        self
+    }
+
+    pub fn with_dash(mut self, dash_px: f32, gap_px: f32) -> Self {
+        if dash_px > 0.0 && gap_px > 0.0 {
+            self.dash = Some((dash_px, gap_px));
+        }
         self
     }
 

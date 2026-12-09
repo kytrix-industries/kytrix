@@ -1,5 +1,14 @@
+#[cfg(feature = "test-support")]
+pub mod account;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod account;
+#[cfg(feature = "test-support")]
+pub mod hyperliquid;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod hyperliquid;
+#[cfg(feature = "test-support")]
+pub mod query;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod query;
 
 pub(crate) use account::*;

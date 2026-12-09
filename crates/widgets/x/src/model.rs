@@ -1,44 +1,60 @@
-use std::{collections::VecDeque, ops::Range, path::PathBuf, sync::Arc};
+use std::{collections::VecDeque, ops::Range, sync::Arc};
 
-use ahash::{AHashMap as HashMap, AHashSet as HashSet};
+use ahash::{AHashMap, AHashSet};
+use i18n::t_smol;
+use kytrix_proto::types::v1 as proto_types;
 use kytrix_service_provider::service::{
-    engine::{TweetReference, XProfileEvent, XTweetEvent, XTweetMedia, XTweetTextSegment},
-    x::{MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, XSelection, XSelectionsResponse},
+    engine::{
+        ErrorCode, KytrixServiceError, KytrixSessionState, TweetReference, XProfileEvent,
+        XTweetBatch, XTweetEvent, XTweetMedia, XTweetTextSegment,
+    },
+    x::{
+        MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, XApiError, XMutationUnknown, XProfile, XSelection,
+        XSelectionStatus, XSelectionsResponse,
+    },
 };
+use network::transport::error::TransportError;
 use smol_str::{SmolStr, format_smolstr};
+use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
+use ui_core::resources::{DecodedImage, ResourceId};
+use ui_kit::kit::IconName;
+use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
 
-pub(super) const MAX_TWEETS: usize = 50;
+use crate::media::plausible_media_url;
 
-const MAX_TWEET_AUTHORS: usize = 3;
-
-pub(super) const MAX_MEDIA_URLS: usize =
+pub const MAX_TWEETS: usize = 50;
+pub const MAX_TWEET_AUTHORS: usize = 3;
+pub const MAX_SEARCH_QUERY_BYTES: usize = 100;
+pub const MAX_MEDIA_URLS: usize =
     MAX_TWEETS * MAX_TWEET_AUTHORS * 5 + MAX_X_SELECTIONS + MAX_X_SEARCH_PROFILES;
+pub const X_ENTITLEMENT_KEY: &str = "x";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum MediaState {
+#[derive(Clone, Debug)]
+pub enum MediaEntry {
     Loading,
-    Ready(PathBuf),
+    Ready {
+        resource_id: ResourceId,
+        image: Arc<DecodedImage>,
+    },
     Failed,
 }
 
-pub(super) type MediaStates = Arc<HashMap<SmolStr, MediaState>>;
-
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct TweetAuthor {
+pub struct TweetAuthor {
     pub username: SmolStr,
     pub display_name: SmolStr,
     pub avatar_url: SmolStr,
     pub verified: bool,
-    revision: u64,
+    pub revision: u64,
 }
 
 impl From<XProfileEvent> for TweetAuthor {
     fn from(profile: XProfileEvent) -> Self {
         Self {
-            username: SmolStr::new(profile.username.as_str()),
-            display_name: SmolStr::new(profile.display_name.as_str()),
-            avatar_url: SmolStr::new(profile.avatar_url.as_str()),
+            username: profile.username,
+            display_name: profile.display_name,
+            avatar_url: profile.avatar_url,
             verified: profile.verified,
             revision: profile.revision,
         }
@@ -46,7 +62,7 @@ impl From<XProfileEvent> for TweetAuthor {
 }
 
 impl TweetAuthor {
-    pub(super) fn fallback(x_user_id: &str) -> Self {
+    pub fn fallback(x_user_id: &str) -> Self {
         Self {
             username: SmolStr::new(x_user_id),
             display_name: format_smolstr!("@{x_user_id}"),
@@ -57,50 +73,28 @@ impl TweetAuthor {
     }
 }
 
-#[derive(Debug)]
-pub(super) enum TweetReferenceItem {
-    Repost(Arc<TweetItem>),
-    Quote(Arc<TweetItem>),
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TweetMediaKind {
+    Image,
+    Video,
+    Gif,
 }
 
-#[derive(Debug)]
-pub(super) enum TweetMediaItem {
-    Image {
-        image_url: SmolStr,
-        width: u32,
-        height: u32,
-    },
-    Video {
-        thumbnail_url: SmolStr,
-        width: u32,
-        height: u32,
-    },
-    Gif {
-        image_url: SmolStr,
-        width: u32,
-        height: u32,
-        poster_only: bool,
-    },
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TweetMediaItem {
+    pub kind: TweetMediaKind,
+    pub url: SmolStr,
+    pub width: u32,
+    pub height: u32,
+    pub poster_only: bool,
 }
 
 impl TweetMediaItem {
-    pub(super) fn aspect_ratio(&self) -> f32 {
-        let (width, height) = match self {
-            Self::Image { width, height, .. }
-            | Self::Video { width, height, .. }
-            | Self::Gif { width, height, .. } => (*width, *height),
-        };
-        if width == 0 || height == 0 {
+    pub fn aspect_ratio(&self) -> f32 {
+        if self.width == 0 || self.height == 0 {
             16.0 / 9.0
         } else {
-            width as f32 / height as f32
-        }
-    }
-
-    pub(super) fn url(&self) -> &SmolStr {
-        match self {
-            Self::Image { image_url, .. } | Self::Gif { image_url, .. } => image_url,
-            Self::Video { thumbnail_url, .. } => thumbnail_url,
+            (self.width as f32 / self.height as f32).clamp(0.5, 2.5)
         }
     }
 }
@@ -112,105 +106,111 @@ impl From<XTweetMedia> for TweetMediaItem {
                 image_url,
                 width,
                 height,
-            } => Self::Image {
-                image_url: SmolStr::new(image_url.as_str()),
+            } => Self {
+                kind: TweetMediaKind::Image,
+                url: image_url,
                 width,
                 height,
+                poster_only: false,
             },
             XTweetMedia::Video {
                 thumbnail_url,
                 width,
                 height,
                 ..
-            } => Self::Video {
-                thumbnail_url: SmolStr::new(thumbnail_url.as_str()),
+            } => Self {
+                kind: TweetMediaKind::Video,
+                url: thumbnail_url,
                 width,
                 height,
+                poster_only: false,
             },
             XTweetMedia::Gif {
                 animation_url,
                 image_url,
                 width,
                 height,
-            } => Self::Gif {
-                poster_only: animation_url != image_url && !is_animated_image_url(&image_url),
-                image_url: SmolStr::new(image_url.as_str()),
-                width,
-                height,
-            },
+            } => {
+                let poster_only =
+                    animation_url != image_url && !is_animated_image_url(image_url.as_str());
+                Self {
+                    kind: TweetMediaKind::Gif,
+                    url: image_url,
+                    width,
+                    height,
+                    poster_only,
+                }
+            }
         }
     }
 }
 
-#[derive(Debug)]
-pub(super) struct TweetTextLink {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TweetTextLink {
     pub range: Range<usize>,
     pub url: SmolStr,
 }
 
-#[derive(Debug)]
-pub(super) struct TweetText {
-    text: SmolStr,
-    links: Box<[TweetTextLink]>,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TweetText {
+    pub text: SmolStr,
+    pub links: Arc<[TweetTextLink]>,
 }
 
 impl TweetText {
-    fn from_segments(segments: Vec<XTweetTextSegment>) -> Self {
-        let mut text =
-            String::with_capacity(segments.iter().map(|segment| segment.text.len()).sum());
+    pub fn from_segments(segments: Vec<XTweetTextSegment>) -> Self {
+        let capacity = segments.iter().map(|segment| segment.text.len()).sum();
+        let mut text = String::with_capacity(capacity);
         let mut links = Vec::with_capacity(segments.len());
         for segment in segments {
             let start = text.len();
-            text.push_str(&segment.text);
+            text.push_str(segment.text.as_str());
             if let Some(url) = segment.url {
                 links.push(TweetTextLink {
                     range: start..text.len(),
-                    url: SmolStr::new(url.as_str()),
+                    url,
                 });
             }
         }
         Self {
             text: SmolStr::new(text),
-            links: links.into_boxed_slice(),
+            links: links.into(),
         }
     }
 
-    pub(super) fn shared(&self) -> SmolStr {
-        self.text.clone()
-    }
-
-    pub(super) fn links(&self) -> &[TweetTextLink] {
-        &self.links
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
 }
 
-#[derive(Debug)]
-pub(super) struct TweetItem {
-    tweet_id: SmolStr,
-    timestamp: i64,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TweetReferenceItem {
+    Repost(Arc<TweetItem>),
+    Quote(Arc<TweetItem>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TweetItem {
+    pub tweet_id: SmolStr,
+    pub timestamp: i64,
     pub x_user_id: SmolStr,
     pub text: TweetText,
     pub reference: Option<TweetReferenceItem>,
-    pub media: Box<[TweetMediaItem]>,
+    pub media: Arc<[TweetMediaItem]>,
 }
 
 impl TweetItem {
-    pub(super) fn tweet_id(&self) -> &str {
-        &self.tweet_id
-    }
-
-    pub(super) const fn timestamp(&self) -> i64 {
-        self.timestamp
-    }
-
-    pub(super) fn displayed(&self) -> (&Self, bool) {
+    pub fn displayed(&self) -> (&Self, bool) {
         match self.reference.as_ref() {
-            Some(TweetReferenceItem::Repost(tweet)) => (tweet, true),
+            Some(TweetReferenceItem::Repost(inner)) => (inner, true),
             Some(TweetReferenceItem::Quote(_)) | None => (self, false),
+        }
+    }
+
+    pub fn quoted(&self) -> Option<&Arc<Self>> {
+        match self.reference.as_ref() {
+            Some(TweetReferenceItem::Quote(quoted)) => Some(quoted),
+            Some(TweetReferenceItem::Repost(_)) | None => None,
         }
     }
 }
@@ -222,102 +222,118 @@ impl From<XTweetEvent> for TweetItem {
             timestamp: tweet.timestamp,
             x_user_id: tweet.x_user_id,
             text: TweetText::from_segments(tweet.text_segments),
-            media: tweet.media.into_iter().map(TweetMediaItem::from).collect(),
+            media: tweet
+                .media
+                .into_iter()
+                .map(TweetMediaItem::from)
+                .collect::<Vec<_>>()
+                .into(),
             reference: tweet.reference.map(|reference| match reference {
-                TweetReference::Repost(tweet) => {
-                    TweetReferenceItem::Repost(Arc::new(TweetItem::from(*tweet)))
+                TweetReference::Repost(inner) => {
+                    TweetReferenceItem::Repost(Arc::new(TweetItem::from(*inner)))
                 }
-                TweetReference::Quote(tweet) => {
-                    TweetReferenceItem::Quote(Arc::new(TweetItem::from(*tweet)))
+                TweetReference::Quote(inner) => {
+                    TweetReferenceItem::Quote(Arc::new(TweetItem::from(*inner)))
                 }
             }),
         }
     }
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct TweetSnapshot {
-    items: Arc<[Arc<TweetItem>]>,
-    profiles: Arc<HashMap<SmolStr, TweetAuthor>>,
-}
-
-impl TweetSnapshot {
-    fn new(items: Arc<[Arc<TweetItem>]>, profiles: Arc<HashMap<SmolStr, TweetAuthor>>) -> Self {
-        Self { items, profiles }
-    }
-
-    pub(super) fn items(&self) -> &[Arc<TweetItem>] {
-        &self.items
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    pub(super) fn author(&self, x_user_id: &str) -> TweetAuthor {
-        self.profiles
-            .get(x_user_id)
-            .cloned()
-            .unwrap_or_else(|| TweetAuthor::fallback(x_user_id))
-    }
-}
-
-pub(super) struct TweetState {
+#[derive(Clone, Debug, Default)]
+pub struct TweetFeed {
     items: VecDeque<Arc<TweetItem>>,
-    profiles: HashMap<SmolStr, TweetAuthor>,
+    profiles: AHashMap<SmolStr, TweetAuthor>,
     pending_profiles: VecDeque<SmolStr>,
-    snapshot: Arc<[Arc<TweetItem>]>,
-    snapshot_profiles: Arc<HashMap<SmolStr, TweetAuthor>>,
-    dirty: bool,
 }
 
-impl TweetState {
-    pub(super) fn new() -> Self {
+impl TweetFeed {
+    pub fn new() -> Self {
         Self {
             items: VecDeque::with_capacity(MAX_TWEETS),
-            profiles: HashMap::with_capacity(MAX_TWEETS * MAX_TWEET_AUTHORS),
+            profiles: AHashMap::with_capacity(MAX_TWEETS * MAX_TWEET_AUTHORS),
             pending_profiles: VecDeque::with_capacity(MAX_TWEET_AUTHORS),
-            snapshot: Arc::from([]),
-            snapshot_profiles: Arc::new(HashMap::with_capacity(0)),
-            dirty: false,
         }
     }
 
-    pub(super) fn push(&mut self, tweet: XTweetEvent) -> bool {
+    pub fn from_warm(
+        tweets: Vec<Arc<TweetItem>>,
+        profiles: AHashMap<SmolStr, TweetAuthor>,
+    ) -> Self {
+        let mut feed = Self::new();
+        feed.profiles = profiles;
+        for item in tweets.into_iter().take(MAX_TWEETS) {
+            let _ = feed.push_item(item);
+        }
+        let _ = feed.prune_profiles();
+        feed
+    }
+
+    pub fn accept_batch(&mut self, batch: XTweetBatch) -> bool {
+        let mut changed = false;
+        for tweet in batch.tweets {
+            if self.push(tweet).is_some() {
+                changed = true;
+            }
+        }
+        if self.prune_profiles() {
+            changed = true;
+        }
+        for profile in batch.profiles {
+            if self.upsert_profile(profile) {
+                changed = true;
+            }
+        }
+        if self.prune_profiles() {
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn push(&mut self, tweet: XTweetEvent) -> Option<usize> {
+        self.push_item(Arc::new(TweetItem::from(tweet)))
+    }
+
+    pub fn push_item(&mut self, item: Arc<TweetItem>) -> Option<usize> {
         if self
             .items
             .iter()
-            .any(|current| current.tweet_id == tweet.tweet_id)
+            .any(|current| current.tweet_id == item.tweet_id)
         {
-            return false;
+            return None;
         }
-        let item = Arc::new(TweetItem::from(tweet));
         let insertion = self.items.iter().position(|current| {
             current.timestamp < item.timestamp
                 || (current.timestamp == item.timestamp
                     && numeric_id_gt(item.tweet_id.as_str(), current.tweet_id.as_str()))
         });
         if self.items.len() == MAX_TWEETS && insertion.is_none() {
-            return false;
+            return None;
         }
         if self.items.len() == MAX_TWEETS {
             self.items.pop_back();
         }
-        match insertion {
-            Some(index) => self.items.insert(index, item),
-            None => self.items.push_back(item),
-        }
-        self.dirty = true;
-        true
+        let index = match insertion {
+            Some(index) => {
+                self.items.insert(index, item);
+                index
+            }
+            None => {
+                let index = self.items.len();
+                self.items.push_back(item);
+                index
+            }
+        };
+        Some(index)
     }
 
-    pub(super) fn upsert_profile(&mut self, profile: XProfileEvent) -> bool {
+    pub fn upsert_profile(&mut self, profile: XProfileEvent) -> bool {
         let x_user_id = profile.x_user_id.clone();
-        let profile = TweetAuthor::from(profile);
+        let author = TweetAuthor::from(profile);
         let evicted = if self
             .items
             .iter()
-            .any(|tweet| contains_author(tweet, &x_user_id))
+            .any(|tweet| contains_author(tweet, x_user_id.as_str()))
         {
             if let Some(index) = self
                 .pending_profiles
@@ -331,14 +347,13 @@ impl TweetState {
             self.track_pending_profile(&x_user_id)
         };
         if let Some(current) = self.profiles.get(&x_user_id)
-            && (current == &profile
-                || profile.revision < current.revision
-                || (profile.revision != 0 && profile.revision == current.revision))
+            && (current == &author
+                || author.revision < current.revision
+                || (author.revision != 0 && author.revision == current.revision))
         {
             return evicted;
         }
-        self.profiles.insert(x_user_id, profile);
-        self.dirty = true;
+        self.profiles.insert(x_user_id, author);
         true
     }
 
@@ -357,46 +372,60 @@ impl TweetState {
         let Some(evicted) = self.pending_profiles.pop_front() else {
             return false;
         };
-        if self.profiles.remove(&evicted).is_none() {
-            return false;
-        }
-        self.dirty = true;
-        true
+        self.profiles.remove(&evicted).is_some()
     }
 
-    pub(super) fn prune_profiles(&mut self) -> bool {
-        let mut visible = HashSet::with_capacity(MAX_TWEETS * MAX_TWEET_AUTHORS);
+    pub fn prune_profiles(&mut self) -> bool {
+        let mut visible = AHashSet::with_capacity(MAX_TWEETS * MAX_TWEET_AUTHORS);
         for item in &self.items {
             collect_author_ids(item, &mut visible);
         }
-        let previous_len = self.profiles.len();
+        let prev = self.profiles.len();
         self.profiles
             .retain(|x_user_id, _| visible.contains(x_user_id.as_str()));
         self.pending_profiles.clear();
-        if self.profiles.len() == previous_len {
-            return false;
-        }
-        self.dirty = true;
-        true
+        self.profiles.len() != prev
     }
 
-    pub(super) fn snapshot(&mut self) -> TweetSnapshot {
-        if self.dirty {
-            let mut items = Vec::with_capacity(self.items.len());
-            items.extend(self.items.iter().cloned());
-            self.snapshot = items.into();
-            self.snapshot_profiles = Arc::new(self.profiles.clone());
-            self.dirty = false;
-        }
-        TweetSnapshot::new(self.snapshot.clone(), self.snapshot_profiles.clone())
+    pub fn author(&self, x_user_id: &str) -> TweetAuthor {
+        self.profiles
+            .get(x_user_id)
+            .cloned()
+            .unwrap_or_else(|| TweetAuthor::fallback(x_user_id))
     }
 
-    pub(super) fn media_urls(&self) -> Vec<SmolStr> {
-        let mut urls = Vec::with_capacity(MAX_MEDIA_URLS);
-        let mut seen = HashSet::with_capacity(MAX_MEDIA_URLS);
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&Arc<TweetItem>> {
+        self.items.get(index)
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.profiles.clear();
+        self.pending_profiles.clear();
+    }
+
+    pub fn to_vec(&self) -> Vec<Arc<TweetItem>> {
+        self.items.iter().cloned().collect()
+    }
+
+    pub fn profiles_clone(&self) -> AHashMap<SmolStr, TweetAuthor> {
+        self.profiles.clone()
+    }
+
+    pub fn media_urls(&self) -> Vec<SmolStr> {
+        let mut urls = Vec::with_capacity(self.items.len() * 4);
+        let mut seen = AHashSet::with_capacity(self.items.len() * 4);
         for tweet in &self.items {
             collect_media_urls(tweet, &self.profiles, &mut urls, &mut seen);
-            if urls.len() == MAX_MEDIA_URLS {
+            if urls.len() >= MAX_MEDIA_URLS {
                 break;
             }
         }
@@ -404,12 +433,12 @@ impl TweetState {
     }
 }
 
-fn collect_author_ids<'a>(tweet: &'a TweetItem, ids: &mut HashSet<&'a str>) {
+fn collect_author_ids<'a>(tweet: &'a TweetItem, ids: &mut AHashSet<&'a str>) {
     ids.insert(tweet.x_user_id.as_str());
-    if let Some(TweetReferenceItem::Repost(tweet) | TweetReferenceItem::Quote(tweet)) =
+    if let Some(TweetReferenceItem::Repost(inner) | TweetReferenceItem::Quote(inner)) =
         tweet.reference.as_ref()
     {
-        collect_author_ids(tweet, ids);
+        collect_author_ids(inner, ids);
     }
 }
 
@@ -418,8 +447,8 @@ fn contains_author(tweet: &TweetItem, x_user_id: &str) -> bool {
         return true;
     }
     match tweet.reference.as_ref() {
-        Some(TweetReferenceItem::Repost(tweet) | TweetReferenceItem::Quote(tweet)) => {
-            contains_author(tweet, x_user_id)
+        Some(TweetReferenceItem::Repost(inner) | TweetReferenceItem::Quote(inner)) => {
+            contains_author(inner, x_user_id)
         }
         None => false,
     }
@@ -427,33 +456,33 @@ fn contains_author(tweet: &TweetItem, x_user_id: &str) -> bool {
 
 fn collect_media_urls(
     tweet: &TweetItem,
-    profiles: &HashMap<SmolStr, TweetAuthor>,
+    profiles: &AHashMap<SmolStr, TweetAuthor>,
     urls: &mut Vec<SmolStr>,
-    seen: &mut HashSet<SmolStr>,
+    seen: &mut AHashSet<SmolStr>,
 ) {
     if let Some(author) = profiles.get(&tweet.x_user_id) {
-        push_media_url(author.avatar_url.as_str(), urls, seen);
+        push_plausible_url(author.avatar_url.as_str(), urls, seen);
     }
-    for media in &tweet.media {
-        if urls.len() == MAX_MEDIA_URLS {
+    for media in tweet.media.iter() {
+        if urls.len() >= MAX_MEDIA_URLS {
             return;
         }
-        push_media_url(media.url().as_str(), urls, seen);
+        push_plausible_url(media.url.as_str(), urls, seen);
     }
-    if let Some(TweetReferenceItem::Repost(tweet) | TweetReferenceItem::Quote(tweet)) =
+    if let Some(TweetReferenceItem::Repost(inner) | TweetReferenceItem::Quote(inner)) =
         tweet.reference.as_ref()
     {
-        collect_media_urls(tweet, profiles, urls, seen);
+        collect_media_urls(inner, profiles, urls, seen);
     }
 }
 
-fn push_media_url(url: &str, urls: &mut Vec<SmolStr>, seen: &mut HashSet<SmolStr>) {
-    if url.is_empty() || urls.len() == MAX_MEDIA_URLS || !crate::media::plausible_media_url(url) {
+pub fn push_plausible_url(url: &str, urls: &mut Vec<SmolStr>, seen: &mut AHashSet<SmolStr>) {
+    if urls.len() >= MAX_MEDIA_URLS || !plausible_media_url(url) {
         return;
     }
-    let url = SmolStr::new(url);
-    if seen.insert(url.clone()) {
-        urls.push(url);
+    let key = SmolStr::new(url);
+    if seen.insert(key.clone()) {
+        urls.push(key);
     }
 }
 
@@ -462,52 +491,30 @@ fn numeric_id_gt(left: &str, right: &str) -> bool {
 }
 
 fn is_animated_image_url(value: &str) -> bool {
-    let value = value.to_ascii_lowercase();
-    let path = value.split(['?', '#']).next().unwrap_or_default();
+    let lower = value.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or_default();
     path.ends_with(".gif")
         || path.ends_with(".webp")
-        || value.split_once('?').is_some_and(|(_, query)| {
+        || lower.split_once('?').is_some_and(|(_, query)| {
             query
                 .split('&')
                 .any(|field| matches!(field.split_once('='), Some(("format", "gif" | "webp"))))
         })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum TweetAge {
-    Seconds(u64),
-    Minutes(u64),
-    Hours(u64),
-    Date { month: u8, day: u8 },
-    FullDate { year: i32, month: u8, day: u8 },
-    Unknown,
+pub fn tweet_url(username: &str, tweet_id: &str) -> SmolStr {
+    format_smolstr!("https://x.com/{username}/status/{tweet_id}")
 }
 
-pub(super) fn tweet_age(timestamp: i64, now: OffsetDateTime, zone: UtcOffset) -> TweetAge {
-    let Ok(time) = OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp) * 1_000_000)
-    else {
-        return TweetAge::Unknown;
-    };
-    let seconds = (now - time).whole_seconds().max(0);
-    let published = || time.checked_to_offset(zone);
-    match seconds {
-        0..60 => TweetAge::Seconds(seconds.unsigned_abs()),
-        60..3_600 => TweetAge::Minutes(seconds.unsigned_abs() / 60),
-        3_600..86_400 => TweetAge::Hours(seconds.unsigned_abs() / 3_600),
-        86_400..31_536_000 => published().map_or(TweetAge::Unknown, |published| TweetAge::Date {
-            month: u8::from(published.month()),
-            day: published.day(),
-        }),
-        _ => published().map_or(TweetAge::Unknown, |published| TweetAge::FullDate {
-            year: published.year(),
-            month: u8::from(published.month()),
-            day: published.day(),
-        }),
-    }
+pub fn valid_search_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= MAX_SEARCH_QUERY_BYTES
+        && !trimmed.chars().any(char::is_control)
 }
 
-pub(super) fn absolute_time(timestamp: i64, zone: UtcOffset) -> SmolStr {
-    OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp) * 1_000_000)
+pub fn format_absolute_time(timestamp_ms: i64, zone: UtcOffset) -> SmolStr {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp_ms) * 1_000_000)
         .ok()
         .and_then(|time| time.checked_to_offset(zone))
         .map_or_else(
@@ -526,9 +533,57 @@ pub(super) fn absolute_time(timestamp: i64, zone: UtcOffset) -> SmolStr {
         )
 }
 
-pub(super) fn selection_name<'a>(
+pub fn format_tweet_time(timestamp_ms: i64, zone: UtcOffset) -> SmolStr {
+    format_absolute_time(timestamp_ms, zone)
+}
+
+pub fn format_count(value: u64) -> SmolStr {
+    let digits = value.to_string();
+    if digits.len() <= 3 {
+        return SmolStr::new(digits);
+    }
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        let remaining = digits.len() - idx;
+        if idx > 0 && remaining.is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    SmolStr::new(out)
+}
+
+pub fn format_followers_following(profile: &XProfile, lang: &LanguageState) -> SmolStr {
+    let followers = format_count(profile.followers_count);
+    let following = format_count(profile.following_count);
+    if profile.followers_count == 1 {
+        t_smol!(
+            lang.translate(),
+            "widget.x.followers_following_one_follower",
+            followers = followers,
+            following = following
+        )
+    } else {
+        t_smol!(
+            lang.translate(),
+            "widget.x.followers_following",
+            followers = followers,
+            following = following
+        )
+    }
+}
+
+pub fn selection_status_label(status: XSelectionStatus, lang: &LanguageState) -> SmolStr {
+    match status {
+        XSelectionStatus::Active => lang.text("widget.x.active"),
+        XSelectionStatus::Pending => lang.text("widget.x.pending"),
+        XSelectionStatus::Paused => lang.text("widget.x.paused"),
+    }
+}
+
+pub fn selection_username<'a>(
     selection: &'a XSelection,
-    hints: &'a HashMap<SmolStr, SmolStr>,
+    hints: &'a AHashMap<SmolStr, SmolStr>,
 ) -> Option<&'a str> {
     match selection.profile.as_ref() {
         Some(profile) => Some(profile.username.as_str()),
@@ -536,802 +591,455 @@ pub(super) fn selection_name<'a>(
     }
 }
 
-pub(super) fn retained_hints(
-    hints: &HashMap<SmolStr, SmolStr>,
+pub fn selection_matches_filter(
+    selection: &XSelection,
+    hints: &AHashMap<SmolStr, SmolStr>,
+    filter: &str,
+) -> bool {
+    let query = filter.trim();
+    if query.is_empty() {
+        return true;
+    }
+    let needle = query.to_ascii_lowercase();
+    if selection.x_user_id.to_ascii_lowercase().contains(&needle) {
+        return true;
+    }
+    if let Some(profile) = selection.profile.as_ref()
+        && (profile.username.to_ascii_lowercase().contains(&needle)
+            || profile.display_name.to_ascii_lowercase().contains(&needle))
+    {
+        return true;
+    }
+    if let Some(hint) = hints.get(&selection.x_user_id)
+        && hint.to_ascii_lowercase().contains(&needle)
+    {
+        return true;
+    }
+    false
+}
+
+pub fn retain_unnamed_hints(
+    hints: &AHashMap<SmolStr, SmolStr>,
     selections: &[XSelection],
-) -> HashMap<SmolStr, SmolStr> {
-    let mut retained = HashMap::with_capacity(hints.len());
-    retained.extend(hints.iter().filter_map(|(x_user_id, name)| {
+) -> AHashMap<SmolStr, SmolStr> {
+    let mut retained = AHashMap::with_capacity(hints.len());
+    for (x_user_id, username) in hints {
         let unnamed = selections
             .iter()
             .any(|selection| selection.profile.is_none() && selection.x_user_id == *x_user_id);
-        unnamed.then(|| (x_user_id.clone(), name.clone()))
-    }));
+        if unnamed {
+            retained.insert(x_user_id.clone(), username.clone());
+        }
+    }
     retained
 }
 
+pub fn extract_session_limit(state: &KytrixSessionState) -> Option<u32> {
+    let value = state.entitlements.get(X_ENTITLEMENT_KEY)?.value.as_ref()?;
+    match value {
+        proto_types::entitlement_feature_value::Value::Limit(limit) => Some(*limit),
+        proto_types::entitlement_feature_value::Value::Enabled(false) => Some(0),
+        proto_types::entitlement_feature_value::Value::Enabled(true) => None,
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct SelectionData {
+pub struct SelectionData {
     selections: Arc<[XSelection]>,
     limit: usize,
 }
 
 impl SelectionData {
-    pub(super) fn new(response: XSelectionsResponse) -> Self {
+    pub fn from_response(response: XSelectionsResponse) -> Self {
         Self {
             selections: response.selections.into(),
             limit: response.x_account_limit,
         }
     }
 
-    pub(super) fn selections(&self) -> &[XSelection] {
+    pub fn selections(&self) -> &[XSelection] {
         &self.selections
     }
 
-    pub(super) fn shared_selections(&self) -> Arc<[XSelection]> {
-        self.selections.clone()
+    pub fn len(&self) -> usize {
+        self.selections.len()
     }
 
-    pub(super) const fn limit(&self) -> usize {
+    pub fn is_empty(&self) -> bool {
+        self.selections.is_empty()
+    }
+
+    pub const fn limit(&self) -> usize {
         self.limit
     }
 
-    pub(super) fn quota_full(&self) -> bool {
-        self.selections.len() >= self.limit
-    }
-
-    pub(super) fn contains_username(
-        &self,
-        username: &str,
-        hints: &HashMap<SmolStr, SmolStr>,
-    ) -> bool {
+    pub fn contains_username(&self, username: &str, hints: &AHashMap<SmolStr, SmolStr>) -> bool {
         self.selections.iter().any(|selection| {
-            selection_name(selection, hints).is_some_and(|name| name.eq_ignore_ascii_case(username))
+            selection_username(selection, hints)
+                .is_some_and(|name| name.eq_ignore_ascii_case(username))
         })
     }
 
-    pub(super) fn with_added(&self, selection: XSelection) -> Self {
-        let mut selections = Vec::with_capacity(self.selections.len() + 1);
-        selections.extend(
+    pub fn contains_user_id(&self, x_user_id: &str) -> bool {
+        self.selections
+            .iter()
+            .any(|selection| selection.x_user_id == x_user_id)
+    }
+
+    pub fn with_added(&self, selection: XSelection) -> Self {
+        let mut next = Vec::with_capacity(self.selections.len() + 1);
+        next.extend(
             self.selections
                 .iter()
                 .filter(|current| current.x_user_id != selection.x_user_id)
                 .cloned(),
         );
-        selections.push(selection);
+        next.push(selection);
         Self {
-            selections: selections.into(),
+            selections: next.into(),
             limit: self.limit,
         }
     }
 
-    pub(super) fn with_deleted(&self, x_user_id: &str) -> Self {
-        let selections = self
+    pub fn with_deleted(&self, x_user_id: &str) -> Self {
+        let next: Vec<XSelection> = self
             .selections
             .iter()
             .filter(|current| current.x_user_id != x_user_id)
             .cloned()
-            .collect::<Vec<_>>();
+            .collect();
         Self {
-            selections: selections.into(),
+            selections: next.into(),
             limit: self.limit,
         }
     }
 }
 
-pub(super) fn unshown(held: &[Arc<TweetItem>], next: &[Arc<TweetItem>]) -> Option<usize> {
-    if held.is_empty() {
-        return Some(next.len());
-    }
-
-    let unshown = next
-        .iter()
-        .position(|row| held.iter().any(|held| Arc::ptr_eq(held, row)))?;
-    let shared = next.len() - unshown;
-    if shared > held.len() {
-        return None;
-    }
-    next[unshown..]
-        .iter()
-        .zip(held)
-        .all(|(next, held)| Arc::ptr_eq(next, held))
-        .then_some(unshown)
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DialogPage {
+    #[default]
+    Monitored,
+    Add,
 }
 
-#[cfg(test)]
-mod tests {
-    use kytrix_service_provider::service::x::{XProfile, XSelectionStatus};
+#[derive(Clone, Debug)]
+pub struct XWarm {
+    pub account_id: SmolStr,
+    pub selections: Option<SelectionData>,
+    pub session_limit: Option<u32>,
+    pub session_limit_override: Option<u32>,
+    pub tweets: Vec<Arc<TweetItem>>,
+    pub profiles: AHashMap<SmolStr, TweetAuthor>,
+    pub scroll_y: f32,
+}
 
-    use super::*;
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum XWidgetError {
+    #[error("the current account is not entitled to X monitoring")]
+    EntitlementRequired,
+    #[error("the X timeline stream is unavailable")]
+    Unavailable,
+    #[error("the X service failed: {0}")]
+    Service(KytrixServiceError),
+    #[error("the X transport failed: {0}")]
+    Transport(TransportError),
+    #[error("the X API failed: {0}")]
+    Api(XApiError),
+}
 
-    fn tweet(id: &str, timestamp: i64) -> XTweetEvent {
-        XTweetEvent {
-            tweet_id: id.into(),
-            timestamp,
-            x_user_id: "42".into(),
-            text_segments: vec![XTweetTextSegment {
-                text: "hello".into(),
-                url: None,
-            }],
-            reference: None,
-            media: Vec::new(),
+impl XWidgetError {
+    pub fn from_service(error: KytrixServiceError) -> Self {
+        match error {
+            KytrixServiceError::Server(ErrorCode::EntitlementRequired) => Self::EntitlementRequired,
+            other => Self::Service(other),
         }
     }
 
-    fn profile(display_name: &str, verified: bool, revision: u64) -> XProfileEvent {
-        XProfileEvent {
-            x_user_id: "42".into(),
-            username: "kytrix".into(),
-            display_name: display_name.into(),
-            avatar_url: "https://pbs.twimg.com/avatar.jpg".into(),
-            verified,
-            revision,
-        }
-    }
-
-    fn now() -> OffsetDateTime {
-        OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("the test clock is a time")
-    }
-
-    #[test]
-    fn state_should_deduplicate_sort_and_keep_only_fifty_tweets() {
-        let mut state = TweetState::new();
-        for timestamp in 0..55 {
-            assert!(state.push(tweet(&timestamp.to_string(), timestamp)));
-        }
-        assert!(!state.push(tweet("54", 999)));
-
-        let snapshot = state.snapshot();
-        assert_eq!(snapshot.items().len(), MAX_TWEETS);
-        assert_eq!(snapshot.items()[0].tweet_id(), "54");
-        assert_eq!(snapshot.items()[MAX_TWEETS - 1].tweet_id(), "5");
-    }
-
-    #[test]
-    fn state_should_insert_late_tweets_in_timestamp_order() {
-        let mut state = TweetState::new();
-        state.push(tweet("3", 3));
-        state.push(tweet("1", 1));
-        state.push(tweet("2", 2));
-
-        assert_eq!(
-            state
-                .snapshot()
-                .items()
-                .iter()
-                .map(|item| item.tweet_id())
-                .collect::<Vec<_>>(),
-            ["3", "2", "1"]
-        );
-    }
-
-    #[test]
-    fn state_should_sort_same_second_tweet_ids_numerically() {
-        let mut state = TweetState::new();
-        state.push(tweet("99", 1));
-        state.push(tweet("100", 1));
-
-        assert_eq!(state.snapshot().items()[0].tweet_id(), "100");
-    }
-
-    #[test]
-    fn profile_upserts_should_refresh_existing_tweets() {
-        let mut state = TweetState::new();
-        state.push(tweet("1", 1));
-        assert_eq!(state.snapshot().author("42").display_name, "@42");
-
-        assert!(state.upsert_profile(profile("Kytrix", false, 1)));
-        assert!(!state.upsert_profile(profile("Kytrix", false, 1)));
-        assert_eq!(state.snapshot().author("42").display_name, "Kytrix");
-
-        assert!(state.upsert_profile(profile("Kytrix Labs", true, 2)));
-        let snapshot = state.snapshot();
-        let author = snapshot.author("42");
-        assert_eq!(author.display_name, "Kytrix Labs");
-        assert!(author.verified);
-        assert_eq!(snapshot.items()[0].tweet_id(), "1");
-    }
-
-    #[test]
-    fn profile_upserts_reject_stale_and_conflicting_versioned_values() {
-        let mut state = TweetState::new();
-        assert!(state.upsert_profile(profile("Current", true, 2)));
-        assert!(!state.upsert_profile(profile("Stale", false, 1)));
-        assert!(!state.upsert_profile(profile("Conflict", false, 2)));
-        assert_eq!(state.snapshot().author("42").display_name, "Current");
-
-        let mut unversioned = TweetState::new();
-        assert!(unversioned.upsert_profile(profile("First", false, 0)));
-        assert!(unversioned.upsert_profile(profile("Second", false, 0)));
-        assert_eq!(unversioned.snapshot().author("42").display_name, "Second");
-    }
-
-    #[test]
-    fn profiles_should_be_pruned_to_current_tweet_authors() {
-        let mut state = TweetState::new();
-        for index in 0..MAX_TWEETS + 10 {
-            let root_id = (index * 2).to_string();
-            let quote_id = (index * 2 + 1).to_string();
-            let mut root = tweet(&root_id, i64::try_from(index).unwrap());
-            root.x_user_id = root_id.clone().into();
-            let mut quote = tweet(&quote_id, i64::try_from(index).unwrap());
-            quote.x_user_id = quote_id.clone().into();
-            root.reference = Some(TweetReference::Quote(Box::new(quote)));
-
-            let mut root_profile = profile("root", false, 1);
-            root_profile.x_user_id = root_id.into();
-            let mut quote_profile = profile("quote", false, 1);
-            quote_profile.x_user_id = quote_id.into();
-            state.upsert_profile(root_profile);
-            state.upsert_profile(quote_profile);
-            state.push(root);
-            state.prune_profiles();
-        }
-
-        let snapshot = state.snapshot();
-        assert_eq!(snapshot.profiles.len(), MAX_TWEETS * 2);
-        for item in snapshot.items() {
-            assert_ne!(snapshot.author(&item.x_user_id).revision, 0);
-            let Some(TweetReferenceItem::Quote(quote)) = item.reference.as_ref() else {
-                panic!("test Tweet should quote another Tweet");
-            };
-            assert_ne!(snapshot.author(&quote.x_user_id).revision, 0);
-        }
-    }
-
-    #[test]
-    fn pending_profiles_should_be_bounded_to_one_live_tweet() {
-        let mut state = TweetState::new();
-        for id in 0..10 {
-            let id = id.to_string();
-            let mut author = profile(&id, false, 1);
-            author.x_user_id = id.into();
-            state.upsert_profile(author);
-        }
-        assert_eq!(state.profiles.len(), MAX_TWEET_AUTHORS);
-
-        let mut leaf = tweet("12", 1);
-        leaf.x_user_id = "9".into();
-        let mut middle = tweet("11", 1);
-        middle.x_user_id = "8".into();
-        middle.reference = Some(TweetReference::Quote(Box::new(leaf)));
-        let mut root = tweet("10", 1);
-        root.x_user_id = "7".into();
-        root.reference = Some(TweetReference::Quote(Box::new(middle)));
-        state.push(root);
-        state.prune_profiles();
-
-        let snapshot = state.snapshot();
-        assert_eq!(snapshot.profiles.len(), MAX_TWEET_AUTHORS);
-        for id in ["7", "8", "9"] {
-            assert_ne!(snapshot.author(id).revision, 0);
-        }
-    }
-
-    #[test]
-    fn tweet_references_should_keep_repost_and_quote_semantics() {
-        let mut repost = tweet("2", 2);
-        repost.reference = Some(TweetReference::Repost(Box::new(tweet("1", 1))));
-        let mut quote = tweet("4", 4);
-        quote.reference = Some(TweetReference::Quote(Box::new(tweet("3", 3))));
-
-        let repost = TweetItem::from(repost);
-        let quote = TweetItem::from(quote);
-        assert!(matches!(
-            repost.reference,
-            Some(TweetReferenceItem::Repost(_))
-        ));
-        assert!(matches!(
-            quote.reference,
-            Some(TweetReferenceItem::Quote(_))
-        ));
-        assert_eq!(repost.displayed().0.tweet_id(), "1");
-        assert!(repost.displayed().1);
-        assert_eq!(quote.displayed().0.tweet_id(), "4");
-        assert!(!quote.displayed().1);
-    }
-
-    #[test]
-    fn tweet_text_should_join_segments_and_keep_link_byte_ranges() {
-        let item = TweetItem::from(XTweetEvent {
-            tweet_id: "1".into(),
-            timestamp: 1,
-            x_user_id: "42".into(),
-            text_segments: vec![
-                XTweetTextSegment {
-                    text: "😀 ".into(),
-                    url: None,
-                },
-                XTweetTextSegment {
-                    text: "@a".into(),
-                    url: Some("https://x.com/a".into()),
-                },
-                XTweetTextSegment {
-                    text: " ".into(),
-                    url: None,
-                },
-                XTweetTextSegment {
-                    text: "x.test".into(),
-                    url: Some("https://t.co/a".into()),
-                },
-            ],
-            reference: None,
-            media: Vec::new(),
-        });
-
-        assert_eq!(item.text.shared().as_str(), "😀 @a x.test");
-        assert_eq!(
-            item.text
-                .links()
-                .iter()
-                .map(|link| (link.range.clone(), link.url.as_str()))
-                .collect::<Vec<_>>(),
-            [(5..7, "https://x.com/a"), (8..14, "https://t.co/a")]
-        );
-    }
-
-    #[test]
-    fn media_urls_should_cover_authors_pictures_and_references_once() {
-        let mut state = TweetState::new();
-        let mut root = tweet("1", 1);
-        root.media = vec![
-            XTweetMedia::Image {
-                image_url: "https://pbs.twimg.com/media/one.jpg".into(),
-                width: 10,
-                height: 10,
-            },
-            XTweetMedia::Video {
-                playback_url: "https://video.twimg.com/playback.mp4".into(),
-                thumbnail_url: "https://pbs.twimg.com/media/thumb.jpg".into(),
-                width: 10,
-                height: 10,
-            },
-            XTweetMedia::Gif {
-                animation_url: "https://video.twimg.com/animation.mp4".into(),
-                image_url: "https://pbs.twimg.com/media/poster.jpg".into(),
-                width: 10,
-                height: 10,
-            },
-        ];
-        let mut quoted = tweet("2", 1);
-        quoted.media = vec![XTweetMedia::Image {
-            image_url: "https://pbs.twimg.com/media/one.jpg".into(),
-            width: 10,
-            height: 10,
-        }];
-        root.reference = Some(TweetReference::Quote(Box::new(quoted)));
-        state.push(root);
-        state.upsert_profile(profile("Kytrix", true, 1));
-
-        assert_eq!(
-            state.media_urls(),
-            [
-                "https://pbs.twimg.com/avatar.jpg",
-                "https://pbs.twimg.com/media/one.jpg",
-                "https://pbs.twimg.com/media/thumb.jpg",
-                "https://pbs.twimg.com/media/poster.jpg",
-            ]
-            .map(SmolStr::new)
-        );
-    }
-
-    #[test]
-    fn media_urls_should_refuse_urls_this_pane_may_not_fetch() {
-        let mut state = TweetState::new();
-        let mut root = tweet("1", 1);
-        root.media = vec![
-            XTweetMedia::Image {
-                image_url: "https://example.com/one.jpg".into(),
-                width: 10,
-                height: 10,
-            },
-            XTweetMedia::Image {
-                image_url: "http://pbs.twimg.com/media/insecure.jpg".into(),
-                width: 10,
-                height: 10,
-            },
-            XTweetMedia::Image {
-                image_url: "".into(),
-                width: 10,
-                height: 10,
-            },
-        ];
-        state.push(root);
-
-        assert!(state.media_urls().is_empty());
-    }
-
-    #[test]
-    fn ages_should_cover_every_boundary() {
-        let now = now();
-        let ago = |seconds: i64| now.unix_timestamp() * 1_000 - seconds * 1_000;
-
-        assert_eq!(
-            tweet_age(ago(-1), now, UtcOffset::UTC),
-            TweetAge::Seconds(0)
-        );
-        assert_eq!(
-            tweet_age(ago(59), now, UtcOffset::UTC),
-            TweetAge::Seconds(59)
-        );
-        assert_eq!(
-            tweet_age(ago(60), now, UtcOffset::UTC),
-            TweetAge::Minutes(1)
-        );
-        assert_eq!(
-            tweet_age(ago(3_599), now, UtcOffset::UTC),
-            TweetAge::Minutes(59)
-        );
-        assert_eq!(
-            tweet_age(ago(3_600), now, UtcOffset::UTC),
-            TweetAge::Hours(1)
-        );
-        assert_eq!(
-            tweet_age(ago(86_399), now, UtcOffset::UTC),
-            TweetAge::Hours(23)
-        );
-
-        let day = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ago(86_400)) * 1_000_000)
-            .expect("a day ago is a time");
-        assert_eq!(
-            tweet_age(ago(86_400), now, UtcOffset::UTC),
-            TweetAge::Date {
-                month: u8::from(day.month()),
-                day: day.day(),
+    pub fn from_api(error: XApiError) -> Self {
+        match error {
+            XApiError::Service(KytrixServiceError::Server(ErrorCode::EntitlementRequired)) => {
+                Self::EntitlementRequired
             }
-        );
-        let year = OffsetDateTime::from_unix_timestamp_nanos(
-            i128::from(ago(365 * 24 * 60 * 60)) * 1_000_000,
+            other => Self::Api(other),
+        }
+    }
+
+    pub const fn is_entitlement_required(&self) -> bool {
+        matches!(self, Self::EntitlementRequired)
+    }
+
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::EntitlementRequired => "entitlement_required",
+            Self::Unavailable => "unavailable",
+            Self::Service(service) => service_error_code(service),
+            Self::Transport(_) => "transport",
+            Self::Api(api) => api_error_code(api),
+        }
+    }
+
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::EntitlementRequired => lang.text("error.kytrix.server_entitlement_required"),
+            Self::Unavailable => lang.text("widget.x.stream_unavailable"),
+            Self::Service(service) => localize_kytrix_service_error(service, lang),
+            Self::Transport(transport) => localize_transport_error(transport, lang),
+            Self::Api(api) => localize_x_api_error(api, lang),
+        }
+    }
+
+    pub fn to_failure_spec(&self, lang: &LanguageState) -> FailureSpec {
+        FailureSpec::new(
+            SmolStr::new_static(self.code()),
+            LocalizedText::literal(self.localized_message(lang)),
         )
-        .expect("a year ago is a time");
-        assert_eq!(
-            tweet_age(ago(365 * 24 * 60 * 60), now, UtcOffset::UTC),
-            TweetAge::FullDate {
-                year: year.year(),
-                month: u8::from(year.month()),
-                day: year.day(),
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DialogError {
+    InvalidSearchQuery,
+    AlreadyMonitored,
+    ProtectedAccount,
+    QuotaFull { current: usize, limit: usize },
+    StreamUnavailable,
+    Api(XApiError),
+    Unknown(XMutationUnknown),
+}
+
+impl DialogError {
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::InvalidSearchQuery => lang.text("widget.x_monitor.invalid_search_query"),
+            Self::AlreadyMonitored => lang.text("widget.x.already_monitored"),
+            Self::ProtectedAccount => lang.text("widget.x_monitor.protected_account"),
+            Self::QuotaFull { .. } => lang.text("widget.x_monitor.quota_exceeded"),
+            Self::StreamUnavailable => lang.text("widget.x.stream_unavailable"),
+            Self::Api(error) => localize_x_api_error(error, lang),
+            Self::Unknown(error) => localize_mutation_unknown(error, lang),
+        }
+    }
+
+    pub fn detail(&self) -> Option<SmolStr> {
+        match self {
+            Self::QuotaFull { current, limit } => Some(format_smolstr!("{current}/{limit}")),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DialogNotice {
+    Added,
+    Error(DialogError),
+}
+
+const fn service_error_code(error: &KytrixServiceError) -> &'static str {
+    match error {
+        KytrixServiceError::InvalidUrl(_) => "invalid_url",
+        KytrixServiceError::Connect(_) => "connect",
+        KytrixServiceError::Authentication(_) => "authentication",
+        KytrixServiceError::Read(_) => "read",
+        KytrixServiceError::Write(_) => "write",
+        KytrixServiceError::Timeout => "timeout",
+        KytrixServiceError::Closed => "closed",
+        KytrixServiceError::Protocol(_) => "protocol",
+        KytrixServiceError::Disconnected => "disconnected",
+        KytrixServiceError::SlowSubscriber => "slow_subscriber",
+        KytrixServiceError::AccountChanged => "account_changed",
+        KytrixServiceError::RouteChanged => "route_changed",
+        KytrixServiceError::Server(code) => match code {
+            ErrorCode::Unspecified => "server_unspecified",
+            ErrorCode::RateLimit => "server_rate_limit",
+            ErrorCode::EntitlementRequired => "entitlement_required",
+            ErrorCode::FinancialIndexTopicLimitExceeded => "server_index_limit",
+            ErrorCode::InvalidTopic => "server_invalid_topic",
+            ErrorCode::AuthenticationUnavailable => "server_authentication_unavailable",
+            ErrorCode::InvalidRequest => "server_invalid_request",
+            ErrorCode::NotReady => "server_not_ready",
+            ErrorCode::InvalidArgument => "server_invalid_argument",
+            ErrorCode::NotFound => "server_not_found",
+            ErrorCode::QuotaExceeded => "server_quota_exceeded",
+            ErrorCode::ProtectedAccount => "server_protected_account",
+            ErrorCode::UpstreamUnavailable => "server_upstream_unavailable",
+            ErrorCode::Timeout => "server_timeout",
+            ErrorCode::MutationUnknown => "server_mutation_unknown",
+            ErrorCode::Protocol => "server_protocol",
+        },
+    }
+}
+
+const fn api_error_code(error: &XApiError) -> &'static str {
+    match error {
+        XApiError::InvalidSearchQuery => "invalid_search_query",
+        XApiError::InvalidUsername => "invalid_username",
+        XApiError::AccountNotFound => "account_not_found",
+        XApiError::QuotaExceeded => "quota_exceeded",
+        XApiError::ProtectedAccount => "protected_account",
+        XApiError::Authentication => "authentication",
+        XApiError::AccountChanged => "account_changed",
+        XApiError::NotReady => "not_ready",
+        XApiError::Service(service) => service_error_code(service),
+        XApiError::Protocol(_) => "protocol",
+        XApiError::Server(_) => "server",
+        XApiError::Timeout => "timeout",
+        XApiError::Closed => "closed",
+    }
+}
+
+pub fn localize_kytrix_service_error(error: &KytrixServiceError, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        KytrixServiceError::InvalidUrl(detail) => {
+            t_smol!(translate, "error.kytrix.invalid_url", detail = detail)
+        }
+        KytrixServiceError::Connect(detail) => {
+            t_smol!(translate, "error.kytrix.connect", detail = detail)
+        }
+        KytrixServiceError::Authentication(detail) => {
+            t_smol!(translate, "error.kytrix.authentication", detail = detail)
+        }
+        KytrixServiceError::Read(detail) => {
+            t_smol!(translate, "error.kytrix.read", detail = detail)
+        }
+        KytrixServiceError::Write(detail) => {
+            t_smol!(translate, "error.kytrix.write", detail = detail)
+        }
+        KytrixServiceError::Timeout => lang.text("error.kytrix.timeout"),
+        KytrixServiceError::Closed => lang.text("error.kytrix.closed"),
+        KytrixServiceError::Protocol(detail) => {
+            t_smol!(translate, "error.kytrix.protocol", detail = detail)
+        }
+        KytrixServiceError::Disconnected => lang.text("error.kytrix.disconnected"),
+        KytrixServiceError::SlowSubscriber => lang.text("error.kytrix.slow_subscriber"),
+        KytrixServiceError::AccountChanged => lang.text("error.kytrix.account_changed"),
+        KytrixServiceError::RouteChanged => lang.text("error.kytrix.route_changed"),
+        KytrixServiceError::Server(code) => lang.text(match code {
+            ErrorCode::Unspecified => "error.kytrix.server_unspecified",
+            ErrorCode::RateLimit => "error.kytrix.server_rate_limit",
+            ErrorCode::EntitlementRequired => "error.kytrix.server_entitlement_required",
+            ErrorCode::FinancialIndexTopicLimitExceeded => "error.kytrix.server_index_limit",
+            ErrorCode::InvalidTopic => "error.kytrix.server_invalid_topic",
+            ErrorCode::AuthenticationUnavailable => {
+                "error.kytrix.server_authentication_unavailable"
             }
-        );
-        assert_eq!(tweet_age(i64::MAX, now, UtcOffset::UTC), TweetAge::Unknown);
+            ErrorCode::InvalidRequest => "error.kytrix.server_invalid_request",
+            ErrorCode::NotReady => "error.kytrix.server_not_ready",
+            ErrorCode::InvalidArgument => "error.kytrix.server_invalid_argument",
+            ErrorCode::NotFound => "error.kytrix.server_not_found",
+            ErrorCode::QuotaExceeded => "error.kytrix.server_quota_exceeded",
+            ErrorCode::ProtectedAccount => "error.kytrix.server_protected_account",
+            ErrorCode::UpstreamUnavailable => "error.kytrix.server_upstream_unavailable",
+            ErrorCode::Timeout => "error.kytrix.server_timeout",
+            ErrorCode::MutationUnknown => "error.kytrix.server_mutation_unknown",
+            ErrorCode::Protocol => "error.kytrix.server_protocol",
+        }),
     }
+}
 
-    #[test]
-    fn a_dated_age_should_read_the_day_in_the_display_zone() {
-        let timestamp = 1_704_150_000_000;
-        let now = OffsetDateTime::from_unix_timestamp(1_704_150_000 + 86_400)
-            .expect("the fixture is a time");
-
-        assert_eq!(
-            tweet_age(timestamp, now, UtcOffset::UTC),
-            TweetAge::Date { month: 1, day: 1 }
-        );
-        assert_eq!(
-            tweet_age(
-                timestamp,
-                now,
-                UtcOffset::from_hms(14, 0, 0).expect("UTC+14 is a valid offset")
-            ),
-            TweetAge::Date { month: 1, day: 2 }
-        );
-    }
-
-    #[test]
-    fn absolute_time_should_be_read_in_the_display_zone_to_the_second() {
-        assert_eq!(
-            absolute_time(1_800_000_000_000, UtcOffset::UTC).as_str(),
-            "2027-01-15 08:00:00"
-        );
-        assert_eq!(
-            absolute_time(
-                1_800_000_000_000,
-                UtcOffset::from_hms(8, 0, 0).expect("UTC+8 is a valid offset")
+pub fn localize_transport_error(error: &TransportError, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        TransportError::ProxyConfiguration => lang.text("error.transport.proxy"),
+        TransportError::HttpClientConfiguration => lang.text("error.transport.http_client"),
+        TransportError::ClientPoolUnavailable => lang.text("error.transport.client_pool"),
+        TransportError::RequestTimedOut => lang.text("error.transport.timeout"),
+        TransportError::ResponseReadFailed => lang.text("error.transport.response_read"),
+        TransportError::ResponseBodyTooLarge { limit } => {
+            t_smol!(
+                translate,
+                "error.transport.response_too_large",
+                limit = limit
             )
-            .as_str(),
-            "2027-01-15 16:00:00"
-        );
-        assert_eq!(absolute_time(i64::MAX, UtcOffset::UTC).as_str(), "--");
-    }
-
-    #[test]
-    fn a_tweet_the_display_zone_cannot_hold_should_read_without_a_date() {
-        let boundary = time::Date::MAX
-            .with_hms(23, 0, 0)
-            .expect("the last day has an evening")
-            .assume_utc();
-        let timestamp = i64::try_from(boundary.unix_timestamp_nanos() / 1_000_000)
-            .expect("the last day is a millisecond timestamp");
-        let zone = UtcOffset::from_hms(14, 0, 0).expect("UTC+14 is a valid offset");
-
-        assert_eq!(absolute_time(timestamp, zone).as_str(), "--");
-        assert_eq!(
-            tweet_age(timestamp, OffsetDateTime::now_utc(), zone),
-            TweetAge::Seconds(0),
-            "a stamp in the future is now, and that is a duration rather than a date"
-        );
-
-        let boundary = time::Date::MIN
-            .with_hms(0, 0, 0)
-            .expect("the first day has a midnight")
-            .assume_utc();
-        let timestamp = i64::try_from(boundary.unix_timestamp_nanos() / 1_000_000)
-            .expect("the first day is a millisecond timestamp");
-        let zone = UtcOffset::from_hms(-12, 0, 0).expect("UTC-12 is a valid offset");
-
-        assert_eq!(
-            absolute_time(timestamp, zone).as_str(),
-            "--",
-            "a western offset runs off the other end of the calendar"
-        );
-        assert_eq!(
-            tweet_age(timestamp, OffsetDateTime::now_utc(), zone),
-            TweetAge::Unknown,
-            "an age that needs a date the calendar cannot give it has no answer"
-        );
-    }
-
-    #[test]
-    fn a_relative_age_should_not_depend_on_the_display_zone() {
-        let now = time::Date::MAX
-            .with_hms(23, 59, 59)
-            .expect("the last day has a last second")
-            .assume_utc();
-        let timestamp = i64::try_from(now.unix_timestamp_nanos() / 1_000_000)
-            .expect("the last second is a millisecond timestamp")
-            - 30_000;
-
-        assert_eq!(
-            tweet_age(
-                timestamp,
-                now,
-                UtcOffset::from_hms(14, 0, 0).expect("UTC+14 is a valid offset")
-            ),
-            TweetAge::Seconds(30),
-            "the offset has no date to give this instant, and a duration needs none"
-        );
-    }
-
-    #[test]
-    fn selection_projection_should_add_replace_and_remove_rows() {
-        let data = SelectionData::new(XSelectionsResponse {
-            selections: vec![selection("1", Some("one")), selection("2", None)],
-            x_account_limit: 3,
-        });
-        assert_eq!(data.limit(), 3);
-        assert!(!data.quota_full());
-        assert!(data.contains_username("one", &HashMap::new()));
-        assert!(!data.contains_username("two", &HashMap::new()));
-
-        let added = data.with_added(selection("3", Some("three")));
-        assert_eq!(
-            added
-                .selections()
-                .iter()
-                .map(|selection| selection.x_user_id.as_str())
-                .collect::<Vec<_>>(),
-            ["1", "2", "3"]
-        );
-        assert!(added.quota_full());
-
-        let replaced = added.with_added(selection("2", Some("two")));
-        assert_eq!(
-            replaced
-                .selections()
-                .iter()
-                .map(|selection| selection.x_user_id.as_str())
-                .collect::<Vec<_>>(),
-            ["1", "3", "2"]
-        );
-        assert_eq!(replaced.selections().len(), 3);
-
-        let removed = replaced.with_deleted("3");
-        assert_eq!(
-            removed
-                .selections()
-                .iter()
-                .map(|selection| selection.x_user_id.as_str())
-                .collect::<Vec<_>>(),
-            ["1", "2"]
-        );
-        assert!(!removed.quota_full());
-    }
-
-    #[test]
-    fn contains_username_should_name_pending_rows_by_the_remembered_hint() {
-        let data = SelectionData::new(XSelectionsResponse {
-            selections: vec![
-                selection("1", Some("one")),
-                pending_selection("2"),
-                pending_selection("3"),
-            ],
-            x_account_limit: 3,
-        });
-        let hints = HashMap::from([
-            (SmolStr::new_static("1"), SmolStr::new_static("stale")),
-            (SmolStr::new_static("2"), SmolStr::new_static("two")),
-            (SmolStr::new_static("9"), SmolStr::new_static("nine")),
-        ]);
-
-        assert!(
-            data.contains_username("ONE", &hints),
-            "a row with a profile should be named by it whatever case it is asked in"
-        );
-        assert!(
-            data.contains_username("two", &hints),
-            "a row with no profile should be named by the hint the pane remembers for its id"
-        );
-        assert!(
-            !data.contains_username("three", &hints),
-            "a row with no profile and no hint should be named by nothing"
-        );
-        assert!(
-            !data.contains_username("nine", &hints),
-            "a hint for an account that is not monitored should name nothing"
-        );
-        assert!(
-            !data.contains_username("stale", &hints),
-            "a row with a profile should be named by it rather than by the hint for its id"
-        );
-    }
-
-    #[test]
-    fn a_row_should_be_named_by_its_profile_or_by_what_is_remembered_for_its_id() {
-        let hints = HashMap::from([(SmolStr::new_static("2"), SmolStr::new_static("two"))]);
-
-        assert_eq!(
-            selection_name(&selection("1", Some("one")), &hints),
-            Some("one")
-        );
-        assert_eq!(
-            selection_name(&selection("1", Some("one")), &HashMap::new()),
-            Some("one")
-        );
-        assert_eq!(selection_name(&pending_selection("2"), &hints), Some("two"));
-        assert_eq!(selection_name(&pending_selection("3"), &hints), None);
-        assert_eq!(
-            selection_name(&pending_selection("2"), &HashMap::new()),
-            None,
-            "nothing is known about a row that has no profile and no remembered name"
-        );
-    }
-
-    #[test]
-    fn remembered_hints_should_be_pruned_to_the_rows_they_still_name() {
-        let hints = HashMap::from([
-            (SmolStr::new_static("1"), SmolStr::new_static("stale")),
-            (SmolStr::new_static("2"), SmolStr::new_static("two")),
-            (SmolStr::new_static("3"), SmolStr::new_static("gone")),
-        ]);
-
-        let read = [
-            selection("1", Some("one")),
-            pending_selection("2"),
-            selection("3", Some("three")),
-        ];
-        let retained = retained_hints(&hints, &read);
-
-        assert_eq!(
-            retained.get("2").map(SmolStr::as_str),
-            Some("two"),
-            "a hint for a row that is still waiting to be activated should be kept"
-        );
-        assert!(
-            !retained.contains_key("1"),
-            "a row a profile names should not keep the name it was remembered by"
-        );
-        assert!(
-            !retained.contains_key("3"),
-            "a row whose profile replaced the remembered name should not keep it either"
-        );
-        assert!(
-            retained_hints(&hints, &[pending_selection("9")]).is_empty(),
-            "a hint for a row the read no longer holds should be dropped"
-        );
-    }
-
-    #[test]
-    fn unshown_should_count_the_tweets_at_the_head_of_a_feed() {
-        let mut state = TweetState::new();
-        let mut timestamp = 0;
-        let mut push = |state: &mut TweetState, id: &str| {
-            timestamp += 10;
-            state.push(tweet(id, timestamp));
-        };
-        for id in ["a", "b", "c"] {
-            push(&mut state, id);
         }
-        let first = state.snapshot().items().to_vec();
-
-        push(&mut state, "d");
-        let second = state.snapshot().items().to_vec();
-        assert_eq!(
-            unshown(&first, &second),
-            Some(1),
-            "every tweet the list has not been shown is one of them"
-        );
-
-        let mut full = TweetState::new();
-        for index in 0..MAX_TWEETS as i64 {
-            full.push(tweet(&index.to_string(), index));
+        TransportError::Cancelled => lang.text("error.transport.cancelled"),
+        TransportError::Disconnected => lang.text("error.transport.disconnected"),
+        TransportError::SlowSubscriber => lang.text("error.transport.slow_subscriber"),
+        TransportError::RouteChanged => lang.text("error.transport.route_changed"),
+        TransportError::CredentialChanged => lang.text("error.transport.credential_changed"),
+        TransportError::ResyncFailed => lang.text("error.transport.resync_failed"),
+        TransportError::Protocol { operation } => {
+            t_smol!(translate, "error.transport.protocol", operation = operation)
         }
-        let before = full.snapshot().items().to_vec();
-        full.push(tweet("new", MAX_TWEETS as i64));
-        let after = full.snapshot().items().to_vec();
-
-        assert_eq!(
-            unshown(&before, &after),
-            Some(1),
-            "the tweet that arrived at the head is the one the list has not been shown"
-        );
-    }
-
-    #[test]
-    fn unshown_should_ask_for_every_tweet_of_a_feed_a_list_holds_nothing_of() {
-        let mut state = TweetState::new();
-        state.push(tweet("2", 2));
-        state.push(tweet("1", 1));
-        let next = state.snapshot().items().to_vec();
-
-        assert_eq!(unshown(&[], &next), Some(2));
-    }
-
-    #[test]
-    fn unshown_should_report_nothing_for_a_feed_that_did_not_move() {
-        let mut state = TweetState::new();
-        state.push(tweet("2", 2));
-        state.push(tweet("1", 1));
-        let snapshot = state.snapshot().items().to_vec();
-
-        assert_eq!(unshown(&snapshot, &snapshot), Some(0));
-    }
-
-    #[test]
-    fn unshown_should_ask_for_a_replacement_when_nothing_survives() {
-        let mut state = TweetState::new();
-        state.push(tweet("1", 1));
-        let held = state.snapshot().items().to_vec();
-        let next = vec![Arc::new(TweetItem::from(tweet("other", 99)))];
-
-        assert_eq!(unshown(&held, &next), None);
-    }
-
-    #[test]
-    fn unshown_should_ask_for_a_replacement_when_a_tweet_belongs_in_the_middle() {
-        let mut state = TweetState::new();
-        state.push(tweet("3", 3));
-        state.push(tweet("1", 1));
-        let held = state.snapshot().items().to_vec();
-
-        state.push(tweet("2", 2));
-        let next = state.snapshot().items().to_vec();
-        assert_eq!(next.len(), 3);
-
-        assert_eq!(unshown(&held, &next), None);
-    }
-
-    fn selection(x_user_id: &str, username: Option<&str>) -> XSelection {
-        XSelection {
-            x_user_id: x_user_id.into(),
-            status: XSelectionStatus::Active,
-            created_at: 1,
-            updated_at: 2,
-            profile: username.map(|username| XProfile {
-                x_user_id: x_user_id.into(),
-                username: username.into(),
-                display_name: username.into(),
-                avatar_url: "https://pbs.twimg.com/42.jpg".into(),
-                description: SmolStr::new_static(""),
-                followers_count: 0,
-                following_count: 0,
-                protected: false,
-                verified: false,
-            }),
+        TransportError::SubscriptionRejected { code, message } => t_smol!(
+            translate,
+            "error.transport.rejected",
+            code = code,
+            message = message
+        ),
+        TransportError::Closed => lang.text("error.transport.closed"),
+        TransportError::InvalidSubscriptionCapacity => {
+            lang.text("error.transport.invalid_capacity")
         }
-    }
-
-    fn pending_selection(x_user_id: &str) -> XSelection {
-        XSelection {
-            status: XSelectionStatus::Pending,
-            ..selection(x_user_id, None)
+        TransportError::InvalidWebSocketEndpoint => {
+            lang.text("error.transport.invalid_websocket_endpoint")
         }
+        TransportError::WebSocketConnect { failure } => {
+            let cause = format_smolstr!("{failure}");
+            t_smol!(
+                translate,
+                "error.transport.websocket_connect",
+                cause = cause
+            )
+        }
+        TransportError::WebSocketIo => lang.text("error.transport.websocket_io"),
     }
+}
+
+pub fn localize_x_api_error(error: &XApiError, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        XApiError::InvalidSearchQuery => lang.text("widget.x_monitor.invalid_search_query"),
+        XApiError::InvalidUsername => lang.text("widget.x_monitor.invalid_username"),
+        XApiError::AccountNotFound => lang.text("widget.x_monitor.account_not_found"),
+        XApiError::QuotaExceeded => lang.text("widget.x_monitor.quota_exceeded"),
+        XApiError::ProtectedAccount => lang.text("widget.x_monitor.protected_account"),
+        XApiError::Authentication => lang.text("widget.x_monitor.authentication_failed"),
+        XApiError::AccountChanged => lang.text("error.x.account_changed"),
+        XApiError::NotReady => lang.text("error.x.not_ready"),
+        XApiError::Service(service) => localize_kytrix_service_error(service, lang),
+        XApiError::Protocol(detail) => t_smol!(translate, "error.x.protocol", detail = detail),
+        XApiError::Server(status) => {
+            t_smol!(translate, "error.x.server", status = status.as_u16())
+        }
+        XApiError::Timeout => lang.text("error.x.timeout"),
+        XApiError::Closed => lang.text("error.x.closed"),
+    }
+}
+
+pub fn localize_mutation_unknown(error: &XMutationUnknown, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        XMutationUnknown::Timeout => lang.text("error.mutation.timeout"),
+        XMutationUnknown::Transport => lang.text("error.mutation.transport"),
+        XMutationUnknown::ResponseLost => lang.text("error.mutation.response_lost"),
+        XMutationUnknown::InvalidResponse => lang.text("error.mutation.invalid_response"),
+        XMutationUnknown::Server(status) => {
+            t_smol!(translate, "error.mutation.server", status = status.as_u16())
+        }
+        XMutationUnknown::AccountChanged => lang.text("error.mutation.account_changed"),
+        XMutationUnknown::ServiceClosed => lang.text("error.mutation.service_closed"),
+    }
+}
+
+pub fn strip_paragraph_markup(raw: &str) -> SmolStr {
+    let trimmed = raw.trim();
+    let without_open = trimmed
+        .strip_prefix("<p align=\"center\">")
+        .or_else(|| trimmed.strip_prefix("<p>"))
+        .unwrap_or(trimmed);
+    let without_close = without_open.strip_suffix("</p>").unwrap_or(without_open);
+    SmolStr::new(without_close.trim())
+}
+
+pub fn logged_out_notice(lang: &LanguageState) -> NoticeSpec {
+    let raw = lang.text("widget.x.logged_out");
+    let clean = strip_paragraph_markup(raw.as_str());
+    NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(IconName::Lock))
+}
+
+pub fn empty_accounts_notice() -> NoticeSpec {
+    NoticeSpec::new(LocalizedText::key("widget.x.empty_accounts"))
+        .with_description(LocalizedText::key("widget.x.manage"))
+        .with_icon(Some(IconName::Globe))
 }

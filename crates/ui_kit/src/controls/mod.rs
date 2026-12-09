@@ -8,6 +8,7 @@ pub mod overlay;
 pub mod select;
 pub mod tabs;
 pub mod toggle;
+pub mod virtual_list;
 
 pub use button::{Button, ButtonTone, IconButton, SegmentedControl, SegmentedOption};
 pub use feedback::{
@@ -22,3 +23,4 @@ pub use overlay::{Dialog, Popover, ToastItem, ToastStack, Tooltip};
 pub use select::{Combobox, Select, SelectOption};
 pub use tabs::{TabBar, TabItem, TabStyle};
 pub use toggle::{CheckState, Checkbox, RadioGroup, RadioOption, Slider, Switch};
+pub use virtual_list::{VirtualList, VirtualListModel};

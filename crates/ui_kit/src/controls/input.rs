@@ -1,5 +1,9 @@
+use std::{cell::RefCell, rc::Rc};
+
 use smol_str::SmolStr;
 use ui_core::{
+    event::KeyCode,
+    interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPx, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::{TextAlign, TextEditor},
@@ -173,6 +177,71 @@ impl TextInput {
             );
         }
 
+        (container, text_node)
+    }
+
+    pub fn mount_with(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        mut on_change: impl FnMut(SmolStr) + 'static,
+        mut on_submit: impl FnMut(SmolStr) + 'static,
+    ) -> (NodeId, NodeId) {
+        let (container, text_node) = self.mount(ctx, parent);
+        if self.disabled {
+            return (container, text_node);
+        }
+        let current = Rc::new(RefCell::new(self.value.clone()));
+        let cur_for_key = Rc::clone(&current);
+        ctx.window
+            .interaction
+            .on_event(text_node, EventPhase::Target, move |ev| {
+                if let RoutedEvent::KeyDown {
+                    key,
+                    modifiers,
+                    text,
+                    ..
+                } = &ev.event
+                {
+                    if *key == KeyCode::Enter {
+                        on_submit(cur_for_key.borrow().clone());
+                        return Propagation::Stop;
+                    }
+                    let mut buf = cur_for_key.borrow_mut();
+                    let mut changed = false;
+                    match key {
+                        KeyCode::Backspace => {
+                            if !buf.is_empty() {
+                                let mut s = buf.to_string();
+                                s.pop();
+                                *buf = SmolStr::from(s);
+                                changed = true;
+                            }
+                        }
+                        KeyCode::Delete => {}
+                        _ => {
+                            if !modifiers.primary_command()
+                                && !modifiers.contains(ui_core::event::Modifiers::ALT)
+                                && let Some(t) = text.as_ref()
+                                && !t.is_empty()
+                                && !t.chars().all(|c| c.is_control())
+                            {
+                                let mut s = buf.to_string();
+                                s.push_str(t.as_str());
+                                *buf = SmolStr::from(s);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        let next = buf.clone();
+                        drop(buf);
+                        on_change(next);
+                        return Propagation::Stop;
+                    }
+                }
+                Propagation::Continue
+            });
         (container, text_node)
     }
 }

@@ -5,35 +5,27 @@ publish.workspace = true
 edition.workspace = true
 
 [dependencies]
+accesskit = { workspace = true }
 app_config = { workspace = true }
-ui_kit = { workspace = true }
 i18n = { workspace = true }
 log = { workspace = true }
+market_participants_connector = { workspace = true }
+market_participants_model = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 smol_str = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
 ui_core = { workspace = true }
-
-# Workspace members
-instrument_selector_ui = { workspace = true }
-market_participants_connector = { workspace = true }
-market_participants_model = { workspace = true }
+ui_kit = { workspace = true }
 widget = { workspace = true }
 
 [dev-dependencies]
-# The connection seam a widget test connects a venue through: the crate's own
-# `test-support` feature, which is never enabled for a release build.
+app_config_provider = { workspace = true }
 market_participants_connector = { workspace = true, features = ["test-support"] }
-# The framework's headless host (`WidgetTestApp`), which every interface test of this
-# crate drives the widget through.
-widget = { workspace = true, features = ["test-support"] }
-# The engine's headless host (`TestApp`), whose clock is the only one `App::after`
-# reads in a test.
-ui_core = { workspace = true, features = ["test-support"] }
+network = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-
-[lints]
-workspace = true
+ui_core = { workspace = true, features = ["test-support"] }
+widget = { workspace = true, features = ["test-support"] }

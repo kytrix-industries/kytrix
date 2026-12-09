@@ -103,6 +103,26 @@ impl LayoutStore {
         }
     }
 
+    pub fn remove_node(&mut self, node: NodeId) {
+        if let Some(slot) = self.slots.get_mut(node.index() as usize) {
+            *slot = LayoutSlot::default();
+        }
+    }
+
+    fn clear_subtree_caches(&mut self, tree: &DomTree, root: NodeId) {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if let Some(slot) = self.slots.get_mut(node.index() as usize) {
+                slot.cache.clear();
+            }
+            let mut c = tree.first_child(node);
+            while let Some(child) = c {
+                stack.push(child);
+                c = tree.next_sibling(child);
+            }
+        }
+    }
+
     pub fn compute<M: LeafMeasurer>(
         &mut self,
         tree: &mut DomTree,
@@ -127,25 +147,32 @@ impl LayoutStore {
         let root_id = tree.root();
         let mut run_full_root = viewport_changed || raw_roots.contains(&root_id);
         let mut boundaries: Vec<NodeId> = Vec::new();
-        if !run_full_root {
-            for node in raw_roots {
-                if !tree.is_alive(node) {
-                    continue;
-                }
-                let boundary = self.invalidate_up_to_boundary(tree, node);
-                if boundary == root_id {
-                    run_full_root = true;
-                    break;
-                }
-                if !boundaries.contains(&boundary) {
-                    boundaries.push(boundary);
-                }
+        if viewport_changed {
+            for slot in &mut self.slots {
+                slot.cache.clear();
             }
-        } else {
+        }
+        for &node in &raw_roots {
+            if !tree.is_alive(node) {
+                continue;
+            }
+            let idx = node.index() as usize;
+            let prev_size = self.slots[idx].taffy_layout.size;
+            if prev_size.width <= 0.0 || prev_size.height <= 0.0 {
+                self.clear_subtree_caches(tree, node);
+            }
+            let boundary = self.invalidate_up_to_boundary(tree, node);
+            if boundary == root_id {
+                run_full_root = true;
+            } else if !boundaries.contains(&boundary) {
+                boundaries.push(boundary);
+            }
+        }
+        if run_full_root {
             self.slots[root_id.index() as usize].cache.clear();
-            for node in &raw_roots {
-                if tree.is_alive(*node) {
-                    let mut c = *node;
+            for &node in &raw_roots {
+                if tree.is_alive(node) {
+                    let mut c = node;
                     loop {
                         self.slots[c.index() as usize].cache.clear();
                         if c == root_id {
@@ -439,6 +466,9 @@ impl<M: LeafMeasurer> LayoutPartialTree for TaffyAdapter<'_, M> {
         }
         self.cache_misses += 1;
         compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
+            if inputs.run_mode == RunMode::PerformHiddenLayout {
+                return compute_hidden_layout(tree, node_id);
+            }
             let Some(dom_id) = tree.node_id(node_id) else {
                 return compute_hidden_layout(tree, node_id);
             };

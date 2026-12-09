@@ -1,3 +1,5 @@
+use std::{cell::RefCell, rc::Rc};
+
 use smol_str::SmolStr;
 use ui_core::{
     math::{LogicalEdges, px},
@@ -7,7 +9,7 @@ use ui_core::{
 
 use crate::{
     controls::{Badge, BadgeTone},
-    kit::{SunkenBox, UiContext},
+    kit::{SunkenBox, UiContext, wire_click_handler},
     theme::TextRole,
 };
 
@@ -169,6 +171,23 @@ impl TabBar {
                 );
             }
             tab_nodes.push(tab);
+        }
+        (bar, tab_nodes)
+    }
+
+    pub fn mount_with(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_select: impl FnMut(usize) + 'static,
+    ) -> (NodeId, Vec<NodeId>) {
+        let (bar, tab_nodes) = self.mount(ctx, parent);
+        let shared = Rc::new(RefCell::new(on_select));
+        for (idx, &node) in tab_nodes.iter().enumerate() {
+            let cb = Rc::clone(&shared);
+            wire_click_handler(ctx, node, false, move || {
+                (cb.borrow_mut())(idx);
+            });
         }
         (bar, tab_nodes)
     }

@@ -1,7 +1,5 @@
-#[cfg(test)]
-use std::sync::Arc;
 pub(crate) use std::sync::atomic::Ordering;
-use std::sync::{Mutex, atomic::AtomicBool};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 #[cfg(test)]
 use std::{
     collections::VecDeque,
@@ -16,7 +14,6 @@ pub(crate) use app_config_provider::notification::ConfigNotification;
 pub(crate) use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 pub(crate) use bytes::Bytes;
 pub(crate) use futures::future::BoxFuture;
-#[cfg(test)]
 pub(crate) use network::transport::hub::{TransportHub, TransportPolicy};
 #[cfg(test)]
 pub(crate) use p256::{ecdsa::SigningKey, elliptic_curve::Generate};
@@ -43,7 +40,6 @@ pub(crate) use crate::auth::session::AuthSession;
 #[cfg(test)]
 use crate::test_support::test_handle;
 
-#[cfg(test)]
 pub(crate) fn test_transport_policy() -> TransportPolicy {
     TransportPolicy {
         allow_plaintext: true,
@@ -51,7 +47,6 @@ pub(crate) fn test_transport_policy() -> TransportPolicy {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn test_transport() -> Arc<TransportHub> {
     Arc::new(TransportHub::new(test_transport_policy()))
 }
@@ -131,7 +126,6 @@ impl AuthAuthority for ServiceTestAuthority {
     }
 }
 
-#[cfg(test)]
 pub(crate) const TEST_USER_ID: &str = "11111111-1111-4111-8111-111111111111";
 #[cfg(test)]
 pub(crate) const TEST_REPLACEMENT_USER_ID: &str = "22222222-2222-4222-8222-222222222222";
@@ -692,7 +686,6 @@ impl AuthAuthority for StallingRefreshAuthority {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn credential_payload(user_id: &str, refresh_token: &str, key: &DpopKey) -> Bytes {
     serde_json::to_vec(&StoredCredential::Active {
         user_id: user_id.to_owned(),

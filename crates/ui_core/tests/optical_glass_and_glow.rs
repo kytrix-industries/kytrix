@@ -266,3 +266,266 @@ fn backdrop_blur_softens_stripes_on_cpu_and_gpu() {
         );
     }
 }
+
+fn render_image_scene(backend: HeadlessBackend) -> RgbaImage {
+    let mut app = HeadlessApp::new(backend);
+    let win = app
+        .create_window(
+            "image",
+            LogicalSize::new(px(160.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let mut rgba = vec![0u8; 32 * 32 * 4];
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let off = ((y * 32 + x) * 4) as usize;
+            let checker = ((x / 8) + (y / 8)) % 2 == 0;
+            rgba[off] = if checker { 235 } else { 40 };
+            rgba[off + 1] = if checker { 95 } else { 195 };
+            rgba[off + 2] = if checker { 60 } else { 245 };
+            rgba[off + 3] = 255;
+        }
+    }
+    let decoded =
+        Arc::new(ui_core::resources::DecodedImage::from_rgba8_unpremultiplied(32, 32, rgba));
+    {
+        let w = app.window_mut(win).expect("w");
+        w.clear_color = Color::hex(0x0B0E14);
+        let root = w.tree.root();
+        let node = w
+            .tree
+            .create_node(
+                root,
+                NodeKind::Image(ui_core::tree::ImageNodeId(1)),
+                Arc::new(
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(20.0), px(20.0))
+                        .size(px(120.0), px(80.0)),
+                ),
+                Arc::new(VisualStyle::default().with_radius(px(8.0))),
+            )
+            .expect("img node");
+        w.images.set(
+            node,
+            ui_core::resources::ImageContent::new(ui_core::resources::ResourceId(42), decoded)
+                .with_fit(ui_core::resources::ImageFit::Cover),
+        );
+    }
+    app.step_window(win, 16.0).expect("step");
+    app.readback(win).expect("readback")
+}
+
+#[test]
+fn image_pipeline_cpu_vs_wgpu_parity_and_cover_fit() {
+    let cpu = render_image_scene(HeadlessBackend::CpuReference);
+    let gpu = render_image_scene(HeadlessBackend::WgpuAuto);
+    let diff = cpu.diff(&gpu, 6).expect("diff");
+    assert!(
+        diff.differing_ratio() < 0.02,
+        "CPU vs WGPU image parity exceeded 2%: {:?}",
+        diff
+    );
+    let center = cpu.pixel_at(80, 60);
+    let bg = cpu.pixel_at(4, 4);
+    assert_ne!(center, bg, "expected rendered image inside target rect");
+}
+
+#[test]
+fn dashed_polyline_keyboard_editor_double_click_and_pointer_transparent() {
+    use std::{cell::Cell, rc::Rc};
+
+    use ui_core::{
+        event::{InputKind, KeyCode, KeyState, Modifiers, ScrollDelta, ScrollPhase},
+        interaction::{EventPhase, Propagation, RoutedEvent},
+        text::{TextContent, TextEditor},
+        tree::FocusPolicy,
+    };
+
+    let mut app = HeadlessApp::new(HeadlessBackend::CpuReference);
+    let win = app
+        .create_window(
+            "interact",
+            LogicalSize::new(px(300.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let clicked_counts = Rc::new(Cell::new(0u8));
+    let scroll_seen = Rc::new(Cell::new(false));
+    let (btn_node, editor_node) = {
+        let w = app.window_mut(win).expect("w");
+        let root = w.tree.root();
+        let chart_node = w
+            .tree
+            .create_node(
+                root,
+                NodeKind::Chart(ui_core::tree::ChartNodeId(1)),
+                Arc::new(
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(0.0), px(0.0))
+                        .size(px(300.0), px(60.0)),
+                ),
+                VisualStyle::default_arc(),
+            )
+            .expect("chart");
+        let mut chart = ChartContent::default();
+        chart.layers.push(ChartLayer::Polyline(
+            PolylineLayer::new(
+                vec![
+                    LogicalPoint::new(px(10.0), px(30.0)),
+                    LogicalPoint::new(px(290.0), px(30.0)),
+                ],
+                px(2.0),
+                Color::hex(0x38BDF8),
+            )
+            .with_dash(6.0, 4.0),
+        ));
+        w.charts.set(chart_node, chart);
+
+        let btn = w
+            .tree
+            .create_node(
+                root,
+                NodeKind::Box,
+                Arc::new(
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(10.0), px(70.0))
+                        .size(px(120.0), px(40.0)),
+                ),
+                Arc::new(VisualStyle::default().with_background(Color::hex(0x223344))),
+            )
+            .expect("btn");
+        let cc = Rc::clone(&clicked_counts);
+        let ss = Rc::clone(&scroll_seen);
+        w.interaction
+            .on_event(btn, EventPhase::Target, move |ev| match &ev.event {
+                RoutedEvent::Click { click_count, .. } => {
+                    cc.set(*click_count);
+                    Propagation::Stop
+                }
+                RoutedEvent::Scroll { modifiers, .. } => {
+                    if modifiers.contains(Modifiers::CTRL) {
+                        ss.set(true);
+                        Propagation::Stop
+                    } else {
+                        Propagation::Continue
+                    }
+                }
+                _ => Propagation::Continue,
+            });
+
+        let overlay = w
+            .tree
+            .create_node(
+                root,
+                NodeKind::Box,
+                Arc::new(
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(10.0), px(70.0))
+                        .size(px(120.0), px(40.0)),
+                ),
+                VisualStyle::default_arc(),
+            )
+            .expect("overlay");
+        w.tree.rare_mut(overlay).expect("rare").pointer_transparent = true;
+
+        let ed = w
+            .tree
+            .create_node(
+                root,
+                NodeKind::Text(ui_core::tree::TextNodeId(1)),
+                Arc::new(
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(10.0), px(120.0))
+                        .size(px(200.0), px(30.0)),
+                ),
+                VisualStyle::default_arc(),
+            )
+            .expect("ed");
+        w.tree.rare_mut(ed).expect("rare").focus_policy = FocusPolicy::TabStop;
+        w.editors.insert(ed, TextEditor::new(false));
+        w.texts.set(ed, TextContent::default());
+        (btn, ed)
+    };
+
+    app.step_window(win, 16.0).expect("step");
+    let img = app.readback(win).expect("readback");
+    let mut lit = 0usize;
+    let mut gap = 0usize;
+    for x in 12..280 {
+        let p = img.pixel_at(x, 30);
+        if p[2] > 100 {
+            lit += 1;
+        } else {
+            gap += 1;
+        }
+    }
+    assert!(
+        lit > 40 && gap > 40,
+        "expected dashed polyline, lit={lit} gap={gap}"
+    );
+
+    app.click(win, 50.0, 90.0);
+    app.step_window(win, 100.0).expect("step2");
+    assert_eq!(clicked_counts.get(), 1);
+    app.click(win, 50.0, 90.0);
+    app.step_window(win, 16.0).expect("step3");
+    assert_eq!(clicked_counts.get(), 2);
+
+    app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: LogicalPoint::new(px(50.0), px(90.0)),
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(12.0))),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::CTRL,
+        },
+    );
+    assert!(scroll_seen.get());
+
+    app.click(win, 40.0, 135.0);
+    assert_eq!(
+        app.window(win).expect("w").interaction.focus.focused(),
+        Some(editor_node)
+    );
+    for (code, ch) in [
+        (KeyCode::KeyB, "B"),
+        (KeyCode::KeyT, "T"),
+        (KeyCode::KeyC, "C"),
+    ] {
+        app.inject_input(
+            win,
+            InputKind::Key {
+                code,
+                state: KeyState::Down,
+                modifiers: Modifiers::empty(),
+                repeat: false,
+                text: Some(ch.into()),
+            },
+        );
+    }
+    app.inject_input(
+        win,
+        InputKind::Key {
+            code: KeyCode::Backspace,
+            state: KeyState::Down,
+            modifiers: Modifiers::empty(),
+            repeat: false,
+            text: None,
+        },
+    );
+    let _ = btn_node;
+    let text = app
+        .window(win)
+        .expect("w")
+        .editors
+        .get(&editor_node)
+        .expect("editor")
+        .text();
+    assert_eq!(text, "BT");
+}

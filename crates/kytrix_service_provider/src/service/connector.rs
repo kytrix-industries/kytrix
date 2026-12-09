@@ -28,7 +28,7 @@ use network::transport::{
     subscription::{Subscription, subscription_channel_with_wake},
     websocket::WsSessionKey,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use smol_str::SmolStr;
 use tokio::{
     runtime::Handle,
@@ -55,7 +55,7 @@ use super::{
         XSelectionsResponse,
     },
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use crate::auth::test_support::test_transport;
 #[cfg(test)]
 use crate::service::engine::{ErrorCode, PendingRpc, XProfileEvent};
@@ -605,6 +605,25 @@ impl KytrixServiceConnector {
             transport,
             auth,
         ))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn spawn_for_test_server(runtime: &Handle, websocket_url: Url) -> (Self, SmolStr) {
+        let transport = test_transport();
+        let auth = AuthSession::for_test(Arc::clone(&transport));
+        let credential_invalidations = auth.session_changes();
+        let connector = Self::spawn_with_config(
+            runtime,
+            websocket_url,
+            ConfigNotification::new(Arc::new(Config::default())),
+            credential_invalidations,
+            transport,
+            auth,
+        );
+        (
+            connector,
+            SmolStr::new_static(crate::auth::test_support::TEST_USER_ID),
+        )
     }
 
     #[cfg(feature = "test-support")]

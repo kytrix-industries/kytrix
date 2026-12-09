@@ -1,36 +1,119 @@
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::{collections::VecDeque, sync::Arc};
 
-use i18n::{t_smol, translate::Translate};
+use ahash::AHashSet;
+use i18n::t_smol;
+use kytrix_proto::types::v1 as proto_types;
 use kytrix_service_provider::service::{
-    engine::EthereumWalletTransfer,
+    engine::{ErrorCode, EthereumWalletTransfer, KytrixServiceError, KytrixSessionState},
     ethereum_wallet::{
-        EthereumWalletSelection, EthereumWalletSelectionsResponse,
-        compare_ethereum_wallet_selections,
+        EthereumWalletApiError, EthereumWalletMutationUnknown, EthereumWalletSelection,
+        EthereumWalletSelectionsResponse, compare_ethereum_wallet_selections,
+        ethereum_wallet_address,
     },
 };
+use network::transport::error::TransportError;
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
-use widget::error::TranslatedError;
+use ui_kit::kit::IconName;
+use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
 
-pub(super) const MAX_TRANSFERS: usize = 50;
+pub const MAX_TRANSFERS: usize = 50;
+pub const ETHEREUM_WALLET_ENTITLEMENT_KEY: &str = "ethereum_wallet_monitoring";
+const TX_HASH_LEN: usize = 66;
 
-#[derive(Debug)]
-pub(super) struct TransferItem {
-    event_id: SmolStr,
-    timestamp: i64,
-    from_address: SmolStr,
-    to_address: SmolStr,
-    amount: SmolStr,
-    token_symbol: SmolStr,
-    display: Mutex<Option<(UtcOffset, Arc<TransferDisplay>)>>,
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum AddressValidationError {
+    #[error("the Ethereum wallet address is empty")]
+    Empty,
+    #[error("the Ethereum wallet address is invalid")]
+    InvalidFormat,
+}
+
+impl AddressValidationError {
+    pub fn localized_message(self, lang: &LanguageState) -> SmolStr {
+        let _ = self;
+        lang.text("widget.ethereum_wallet.invalid_address")
+    }
+}
+
+pub fn canonicalize_ethereum_address(input: &str) -> Result<SmolStr, AddressValidationError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(AddressValidationError::Empty);
+    }
+    let Some(hex_body) = trimmed.strip_prefix("0x") else {
+        return Err(AddressValidationError::InvalidFormat);
+    };
+    if hex_body.len() != 40 || !hex_body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(AddressValidationError::InvalidFormat);
+    }
+    let canonical = format_smolstr!("0x{}", hex_body.to_ascii_lowercase());
+    if ethereum_wallet_address(&canonical).is_none() {
+        return Err(AddressValidationError::InvalidFormat);
+    }
+    Ok(canonical)
+}
+
+pub fn extract_session_limit(state: &KytrixSessionState) -> u32 {
+    state
+        .entitlements
+        .get(ETHEREUM_WALLET_ENTITLEMENT_KEY)
+        .and_then(|entitlement| entitlement.value.as_ref())
+        .map_or(0, |value| match value {
+            proto_types::entitlement_feature_value::Value::Limit(limit) => *limit,
+            proto_types::entitlement_feature_value::Value::Enabled(_) => 0,
+        })
+}
+
+pub fn explorer_url_for_address(address: &str) -> SmolStr {
+    format_smolstr!("https://etherscan.io/address/{address}")
+}
+
+pub fn extract_tx_hash(event_id: &str) -> Option<SmolStr> {
+    for segment in event_id.split(':') {
+        let trimmed = segment.trim();
+        if trimmed.len() == TX_HASH_LEN
+            && let Some(hex) = trimmed.strip_prefix("0x")
+            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Some(format_smolstr!("0x{}", hex.to_ascii_lowercase()));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransferDirection {
+    Incoming,
+    Outgoing,
+    Internal,
+    Transfer,
+}
+
+impl TransferDirection {
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Incoming => "IN",
+            Self::Outgoing => "OUT",
+            Self::Internal => "SELF",
+            Self::Transfer => "TX",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransferItem {
+    pub event_id: SmolStr,
+    pub timestamp: i64,
+    pub from_address: SmolStr,
+    pub to_address: SmolStr,
+    pub amount: SmolStr,
+    pub token_symbol: SmolStr,
 }
 
 impl TransferItem {
-    fn new(transfer: EthereumWalletTransfer) -> Self {
+    pub fn from_transfer(transfer: EthereumWalletTransfer) -> Self {
         Self {
             event_id: transfer.event_id,
             timestamp: transfer.timestamp,
@@ -38,675 +121,583 @@ impl TransferItem {
             to_address: transfer.to_address,
             amount: transfer.amount,
             token_symbol: transfer.token_symbol,
-            display: Mutex::new(None),
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn event_id(&self) -> &str {
-        &self.event_id
+    pub fn formatted_amount(&self) -> SmolStr {
+        format_smolstr!("{} {}", self.amount, self.token_symbol)
     }
 
-    pub(super) const fn origin(&self) -> &SmolStr {
-        &self.from_address
+    pub fn formatted_time(&self, zone: UtcOffset) -> SmolStr {
+        format_time(self.timestamp, zone)
     }
 
-    pub(super) const fn destination(&self) -> &SmolStr {
-        &self.to_address
-    }
-
-    pub(super) fn display(&self, zone: UtcOffset) -> Arc<TransferDisplay> {
-        let mut cached = self.display.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((cached_zone, display)) = cached.as_ref()
-            && *cached_zone == zone
-        {
-            return Arc::clone(display);
+    pub fn direction(&self, monitored: &AHashSet<SmolStr>) -> TransferDirection {
+        let from_watched = monitored.contains(&self.from_address);
+        let to_watched = monitored.contains(&self.to_address);
+        match (from_watched, to_watched) {
+            (false, true) => TransferDirection::Incoming,
+            (true, false) => TransferDirection::Outgoing,
+            (true, true) => TransferDirection::Internal,
+            (false, false) => TransferDirection::Transfer,
         }
-
-        let display = Arc::new(TransferDisplay::new(self, zone));
-        *cached = Some((zone, Arc::clone(&display)));
-        display
     }
-}
 
-#[derive(Debug)]
-pub(super) struct TransferDisplay {
-    pub amount: SmolStr,
-    pub time: SmolStr,
-}
+    pub fn primary_address(&self, monitored: &AHashSet<SmolStr>) -> &SmolStr {
+        if monitored.contains(&self.from_address) {
+            &self.from_address
+        } else if monitored.contains(&self.to_address) {
+            &self.to_address
+        } else {
+            &self.from_address
+        }
+    }
 
-impl TransferDisplay {
-    fn new(item: &TransferItem, zone: UtcOffset) -> Self {
-        Self {
-            amount: format_smolstr!("{} {}", item.amount, item.token_symbol),
-            time: format_time(item.timestamp, zone),
+    pub fn explorer_url(&self, monitored: &AHashSet<SmolStr>) -> SmolStr {
+        if let Some(tx_hash) = extract_tx_hash(&self.event_id) {
+            format_smolstr!("https://etherscan.io/tx/{tx_hash}")
+        } else {
+            explorer_url_for_address(self.primary_address(monitored))
         }
     }
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct TransferSnapshot {
-    items: Arc<[Arc<TransferItem>]>,
-}
-
-impl TransferSnapshot {
-    pub(super) fn items(&self) -> &[Arc<TransferItem>] {
-        &self.items
-    }
-}
-
-impl Default for TransferSnapshot {
-    fn default() -> Self {
-        Self {
-            items: Arc::from([]),
-        }
-    }
-}
-
-impl PartialEq for TransferSnapshot {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.items, &other.items)
-    }
-}
-
-impl Eq for TransferSnapshot {}
-
-pub(super) struct TransferState {
+#[derive(Clone, Debug, Default)]
+pub struct TransferFeed {
     items: VecDeque<Arc<TransferItem>>,
 }
 
-impl TransferState {
-    pub(super) fn new() -> Self {
+impl TransferFeed {
+    pub fn new() -> Self {
         Self {
             items: VecDeque::with_capacity(MAX_TRANSFERS),
         }
     }
 
-    pub(super) fn push(&mut self, transfer: EthereumWalletTransfer) -> bool {
+    pub fn from_items(items: Vec<Arc<TransferItem>>) -> Self {
+        let mut feed = Self::new();
+        for item in items.into_iter().take(MAX_TRANSFERS) {
+            feed.push_item(item);
+        }
+        feed
+    }
+
+    pub fn push(&mut self, transfer: EthereumWalletTransfer) -> Option<usize> {
+        self.push_item(Arc::new(TransferItem::from_transfer(transfer)))
+    }
+
+    pub fn push_item(&mut self, item: Arc<TransferItem>) -> Option<usize> {
         if self
             .items
             .iter()
-            .any(|current| current.event_id == transfer.event_id)
+            .any(|current| current.event_id == item.event_id)
         {
-            return false;
+            return None;
         }
         let insertion = self.items.iter().position(|current| {
-            current.timestamp < transfer.timestamp
-                || (current.timestamp == transfer.timestamp
-                    && current.event_id.as_str() < transfer.event_id.as_str())
+            current.timestamp < item.timestamp
+                || (current.timestamp == item.timestamp
+                    && current.event_id.as_str() < item.event_id.as_str())
         });
         if self.items.len() == MAX_TRANSFERS && insertion.is_none() {
-            return false;
+            return None;
         }
-
-        let item = Arc::new(TransferItem::new(transfer));
         if self.items.len() == MAX_TRANSFERS {
             self.items.pop_back();
         }
-        match insertion {
-            Some(index) => self.items.insert(index, item),
-            None => self.items.push_back(item),
-        }
-        true
+        let index = match insertion {
+            Some(index) => {
+                self.items.insert(index, item);
+                index
+            }
+            None => {
+                let index = self.items.len();
+                self.items.push_back(item);
+                index
+            }
+        };
+        Some(index)
     }
 
-    pub(super) fn snapshot(&self) -> TransferSnapshot {
-        let mut items = Vec::with_capacity(self.items.len());
-        items.extend(self.items.iter().cloned());
-        TransferSnapshot {
-            items: items.into(),
-        }
-    }
-}
-
-pub(super) fn unshown(held: &[Arc<TransferItem>], next: &[Arc<TransferItem>]) -> Option<usize> {
-    if held.is_empty() {
-        return Some(next.len());
+    pub fn len(&self) -> usize {
+        self.items.len()
     }
 
-    let unshown = next
-        .iter()
-        .position(|row| held.iter().any(|held| Arc::ptr_eq(held, row)))?;
-    let shared = next.len() - unshown;
-    if shared > held.len() {
-        return None;
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
-    next[unshown..]
-        .iter()
-        .zip(held)
-        .all(|(next, held)| Arc::ptr_eq(next, held))
-        .then_some(unshown)
+
+    pub fn get(&self, index: usize) -> Option<&Arc<TransferItem>> {
+        self.items.get(index)
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub fn to_vec(&self) -> Vec<Arc<TransferItem>> {
+        self.items.iter().cloned().collect()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct SelectionData {
+pub struct SelectionData {
     selections: Arc<[EthereumWalletSelection]>,
     limit: usize,
 }
 
 impl SelectionData {
-    pub(super) fn new(response: EthereumWalletSelectionsResponse) -> Self {
+    pub fn from_response(response: EthereumWalletSelectionsResponse) -> Self {
         Self {
             selections: response.selections.into(),
             limit: response.ethereum_wallet_monitor_address_limit,
         }
     }
 
-    pub(super) fn selections(&self) -> &[EthereumWalletSelection] {
+    pub fn selections(&self) -> &[EthereumWalletSelection] {
         &self.selections
     }
 
-    pub(super) fn shared_selections(&self) -> Arc<[EthereumWalletSelection]> {
-        self.selections.clone()
+    pub fn len(&self) -> usize {
+        self.selections.len()
     }
 
-    pub(super) const fn limit(&self) -> usize {
+    pub fn is_empty(&self) -> bool {
+        self.selections.is_empty()
+    }
+
+    pub const fn limit(&self) -> usize {
         self.limit
     }
 
-    pub(super) fn quota_full(&self) -> bool {
-        self.selections.len() >= self.limit
+    pub fn contains(&self, address: &str) -> bool {
+        self.selections
+            .iter()
+            .any(|selection| selection.address == address)
     }
 
-    pub(super) fn with_added(
+    pub fn address_set(&self) -> AHashSet<SmolStr> {
+        let mut set = AHashSet::with_capacity(self.selections.len());
+        for selection in self.selections.iter() {
+            set.insert(selection.address.clone());
+        }
+        set
+    }
+
+    pub fn with_added(
         &self,
         requested: &str,
         selection: EthereumWalletSelection,
-    ) -> Result<Self, EthereumWalletDataError> {
+        effective_limit: usize,
+    ) -> Result<Self, SelectionDataError> {
         if selection.address != requested
-            || self.quota_full()
-            || self
-                .selections
-                .iter()
-                .any(|current| current.address == selection.address)
+            || self.selections.len() >= effective_limit
+            || self.contains(&selection.address)
         {
-            return Err(EthereumWalletDataError::InconsistentSelections);
+            return Err(SelectionDataError::InconsistentSelections);
         }
-
-        let mut selections = Vec::with_capacity(self.selections.len() + 1);
-        selections.extend(self.selections.iter().cloned());
-        selections.push(selection);
-        selections.sort_by(compare_ethereum_wallet_selections);
+        let mut next = Vec::with_capacity(self.selections.len() + 1);
+        next.extend(self.selections.iter().cloned());
+        next.push(selection);
+        next.sort_by(compare_ethereum_wallet_selections);
         Ok(Self {
-            selections: selections.into(),
+            selections: next.into(),
             limit: self.limit,
         })
     }
 
-    pub(super) fn with_deleted(&self, address: &str) -> Self {
-        let selections = self
+    pub fn with_deleted(&self, address: &str) -> Self {
+        let next: Vec<EthereumWalletSelection> = self
             .selections
             .iter()
             .filter(|current| current.address != address)
             .cloned()
-            .collect::<Vec<_>>();
-        if selections.len() == self.selections.len() {
+            .collect();
+        if next.len() == self.selections.len() {
             return self.clone();
         }
         Self {
-            selections: selections.into(),
+            selections: next.into(),
             limit: self.limit,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub(super) enum EthereumWalletDataError {
-    #[error("the confirmed ethereum_wallet address does not fit the list it was added to")]
+pub enum SelectionDataError {
+    #[error("the confirmed Ethereum wallet address does not fit the list it was added to")]
     InconsistentSelections,
 }
 
-impl TranslatedError for EthereumWalletDataError {
-    fn translated_message(&self, translate: &Translate) -> SmolStr {
+#[derive(Clone, Debug)]
+pub struct EthereumWalletWarm {
+    pub account_id: SmolStr,
+    pub selections: Option<SelectionData>,
+    pub session_limit: Option<u32>,
+    pub session_limit_override: Option<u32>,
+    pub transfers: Vec<Arc<TransferItem>>,
+    pub scroll_y: f32,
+}
+
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum EthereumWalletError {
+    #[error("the current account is not entitled to Ethereum wallet monitoring")]
+    EntitlementRequired,
+    #[error("the Ethereum wallet stream is unavailable")]
+    Unavailable,
+    #[error("the Ethereum wallet service failed: {0}")]
+    Service(KytrixServiceError),
+    #[error("the Ethereum wallet transport failed: {0}")]
+    Transport(TransportError),
+    #[error("the Ethereum wallet API failed: {0}")]
+    Api(EthereumWalletApiError),
+}
+
+impl EthereumWalletError {
+    pub fn from_service(error: KytrixServiceError) -> Self {
+        match error {
+            KytrixServiceError::Server(ErrorCode::EntitlementRequired) => Self::EntitlementRequired,
+            other => Self::Service(other),
+        }
+    }
+
+    pub fn from_api(error: EthereumWalletApiError) -> Self {
+        match error {
+            EthereumWalletApiError::Service(KytrixServiceError::Server(
+                ErrorCode::EntitlementRequired,
+            )) => Self::EntitlementRequired,
+            other => Self::Api(other),
+        }
+    }
+
+    pub const fn is_entitlement_required(&self) -> bool {
+        matches!(self, Self::EntitlementRequired)
+    }
+
+    pub const fn code(&self) -> &'static str {
         match self {
-            Self::InconsistentSelections => {
-                t_smol!(translate, "widget.ethereum_wallet.inconsistent_selections")
+            Self::EntitlementRequired => "entitlement_required",
+            Self::Unavailable => "unavailable",
+            Self::Service(service) => service_error_code(service),
+            Self::Transport(_) => "transport",
+            Self::Api(api) => api_error_code(api),
+        }
+    }
+
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::EntitlementRequired => lang.text("error.kytrix.server_entitlement_required"),
+            Self::Unavailable => lang.text("widget.ethereum_wallet.stream_unavailable"),
+            Self::Service(service) => localize_kytrix_service_error(service, lang),
+            Self::Transport(transport) => localize_transport_error(transport, lang),
+            Self::Api(api) => localize_api_error(api, lang),
+        }
+    }
+
+    pub fn to_failure_spec(&self, lang: &LanguageState) -> FailureSpec {
+        FailureSpec::new(
+            SmolStr::new_static(self.code()),
+            LocalizedText::literal(self.localized_message(lang)),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DialogError {
+    InvalidAddress,
+    Duplicate,
+    QuotaFull { current: usize, limit: usize },
+    InconsistentSelections,
+    Api(EthereumWalletApiError),
+    Unknown(EthereumWalletMutationUnknown),
+    StreamUnavailable,
+}
+
+impl DialogError {
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        match self {
+            Self::InvalidAddress => lang.text("widget.ethereum_wallet.invalid_address"),
+            Self::Duplicate | Self::QuotaFull { .. } => {
+                lang.text("widget.ethereum_wallet.conflict")
             }
+            Self::InconsistentSelections => {
+                lang.text("widget.ethereum_wallet.inconsistent_selections")
+            }
+            Self::Api(error) => localize_api_error(error, lang),
+            Self::Unknown(error) => localize_mutation_unknown(error, lang),
+            Self::StreamUnavailable => lang.text("widget.ethereum_wallet.stream_unavailable"),
+        }
+    }
+
+    pub fn detail(&self) -> Option<SmolStr> {
+        match self {
+            Self::QuotaFull { current, limit } => Some(format_smolstr!("{current}/{limit}")),
+            _ => None,
         }
     }
 }
 
-fn format_time(timestamp: i64, zone: UtcOffset) -> SmolStr {
-    OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp) * 1_000_000)
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DialogNotice {
+    Added,
+    Error(DialogError),
+}
+
+const fn service_error_code(error: &KytrixServiceError) -> &'static str {
+    match error {
+        KytrixServiceError::InvalidUrl(_) => "invalid_url",
+        KytrixServiceError::Connect(_) => "connect",
+        KytrixServiceError::Authentication(_) => "authentication",
+        KytrixServiceError::Read(_) => "read",
+        KytrixServiceError::Write(_) => "write",
+        KytrixServiceError::Timeout => "timeout",
+        KytrixServiceError::Closed => "closed",
+        KytrixServiceError::Protocol(_) => "protocol",
+        KytrixServiceError::Disconnected => "disconnected",
+        KytrixServiceError::SlowSubscriber => "slow_subscriber",
+        KytrixServiceError::AccountChanged => "account_changed",
+        KytrixServiceError::RouteChanged => "route_changed",
+        KytrixServiceError::Server(code) => match code {
+            ErrorCode::Unspecified => "server_unspecified",
+            ErrorCode::RateLimit => "server_rate_limit",
+            ErrorCode::EntitlementRequired => "entitlement_required",
+            ErrorCode::FinancialIndexTopicLimitExceeded => "server_index_limit",
+            ErrorCode::InvalidTopic => "server_invalid_topic",
+            ErrorCode::AuthenticationUnavailable => "server_authentication_unavailable",
+            ErrorCode::InvalidRequest => "server_invalid_request",
+            ErrorCode::NotReady => "server_not_ready",
+            ErrorCode::InvalidArgument => "server_invalid_argument",
+            ErrorCode::NotFound => "server_not_found",
+            ErrorCode::QuotaExceeded => "server_quota_exceeded",
+            ErrorCode::ProtectedAccount => "server_protected_account",
+            ErrorCode::UpstreamUnavailable => "server_upstream_unavailable",
+            ErrorCode::Timeout => "server_timeout",
+            ErrorCode::MutationUnknown => "server_mutation_unknown",
+            ErrorCode::Protocol => "server_protocol",
+        },
+    }
+}
+
+const fn api_error_code(error: &EthereumWalletApiError) -> &'static str {
+    match error {
+        EthereumWalletApiError::InvalidAddress => "invalid_address",
+        EthereumWalletApiError::Conflict => "conflict",
+        EthereumWalletApiError::NotFound => "not_found",
+        EthereumWalletApiError::Unavailable => "unavailable",
+        EthereumWalletApiError::Authentication => "authentication",
+        EthereumWalletApiError::Network(_) => "network",
+        EthereumWalletApiError::Service(service) => service_error_code(service),
+        EthereumWalletApiError::Transport(_) => "transport",
+        EthereumWalletApiError::Protocol(_) => "protocol",
+        EthereumWalletApiError::ResponseTooLarge => "response_too_large",
+        EthereumWalletApiError::InvalidResponse => "invalid_response",
+        EthereumWalletApiError::Server(_) => "server",
+        EthereumWalletApiError::Timeout => "timeout",
+        EthereumWalletApiError::Closed => "closed",
+        EthereumWalletApiError::AccountChanged => "account_changed",
+        EthereumWalletApiError::NotReady => "not_ready",
+    }
+}
+
+pub fn localize_kytrix_service_error(error: &KytrixServiceError, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        KytrixServiceError::InvalidUrl(detail) => {
+            t_smol!(translate, "error.kytrix.invalid_url", detail = detail)
+        }
+        KytrixServiceError::Connect(detail) => {
+            t_smol!(translate, "error.kytrix.connect", detail = detail)
+        }
+        KytrixServiceError::Authentication(detail) => {
+            t_smol!(translate, "error.kytrix.authentication", detail = detail)
+        }
+        KytrixServiceError::Read(detail) => {
+            t_smol!(translate, "error.kytrix.read", detail = detail)
+        }
+        KytrixServiceError::Write(detail) => {
+            t_smol!(translate, "error.kytrix.write", detail = detail)
+        }
+        KytrixServiceError::Timeout => lang.text("error.kytrix.timeout"),
+        KytrixServiceError::Closed => lang.text("error.kytrix.closed"),
+        KytrixServiceError::Protocol(detail) => {
+            t_smol!(translate, "error.kytrix.protocol", detail = detail)
+        }
+        KytrixServiceError::Disconnected => lang.text("error.kytrix.disconnected"),
+        KytrixServiceError::SlowSubscriber => lang.text("error.kytrix.slow_subscriber"),
+        KytrixServiceError::AccountChanged => lang.text("error.kytrix.account_changed"),
+        KytrixServiceError::RouteChanged => lang.text("error.kytrix.route_changed"),
+        KytrixServiceError::Server(code) => lang.text(match code {
+            ErrorCode::Unspecified => "error.kytrix.server_unspecified",
+            ErrorCode::RateLimit => "error.kytrix.server_rate_limit",
+            ErrorCode::EntitlementRequired => "error.kytrix.server_entitlement_required",
+            ErrorCode::FinancialIndexTopicLimitExceeded => "error.kytrix.server_index_limit",
+            ErrorCode::InvalidTopic => "error.kytrix.server_invalid_topic",
+            ErrorCode::AuthenticationUnavailable => {
+                "error.kytrix.server_authentication_unavailable"
+            }
+            ErrorCode::InvalidRequest => "error.kytrix.server_invalid_request",
+            ErrorCode::NotReady => "error.kytrix.server_not_ready",
+            ErrorCode::InvalidArgument => "error.kytrix.server_invalid_argument",
+            ErrorCode::NotFound => "error.kytrix.server_not_found",
+            ErrorCode::QuotaExceeded => "error.kytrix.server_quota_exceeded",
+            ErrorCode::ProtectedAccount => "error.kytrix.server_protected_account",
+            ErrorCode::UpstreamUnavailable => "error.kytrix.server_upstream_unavailable",
+            ErrorCode::Timeout => "error.kytrix.server_timeout",
+            ErrorCode::MutationUnknown => "error.kytrix.server_mutation_unknown",
+            ErrorCode::Protocol => "error.kytrix.server_protocol",
+        }),
+    }
+}
+
+pub fn localize_transport_error(error: &TransportError, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        TransportError::ProxyConfiguration => lang.text("error.transport.proxy"),
+        TransportError::HttpClientConfiguration => lang.text("error.transport.http_client"),
+        TransportError::ClientPoolUnavailable => lang.text("error.transport.client_pool"),
+        TransportError::RequestTimedOut => lang.text("error.transport.timeout"),
+        TransportError::ResponseReadFailed => lang.text("error.transport.response_read"),
+        TransportError::ResponseBodyTooLarge { limit } => {
+            t_smol!(
+                translate,
+                "error.transport.response_too_large",
+                limit = limit
+            )
+        }
+        TransportError::Cancelled => lang.text("error.transport.cancelled"),
+        TransportError::Disconnected => lang.text("error.transport.disconnected"),
+        TransportError::SlowSubscriber => lang.text("error.transport.slow_subscriber"),
+        TransportError::RouteChanged => lang.text("error.transport.route_changed"),
+        TransportError::CredentialChanged => lang.text("error.transport.credential_changed"),
+        TransportError::ResyncFailed => lang.text("error.transport.resync_failed"),
+        TransportError::Protocol { operation } => {
+            t_smol!(translate, "error.transport.protocol", operation = operation)
+        }
+        TransportError::SubscriptionRejected { code, message } => t_smol!(
+            translate,
+            "error.transport.rejected",
+            code = code,
+            message = message
+        ),
+        TransportError::Closed => lang.text("error.transport.closed"),
+        TransportError::InvalidSubscriptionCapacity => {
+            lang.text("error.transport.invalid_capacity")
+        }
+        TransportError::InvalidWebSocketEndpoint => {
+            lang.text("error.transport.invalid_websocket_endpoint")
+        }
+        TransportError::WebSocketConnect { failure } => {
+            let cause = format_smolstr!("{failure}");
+            t_smol!(
+                translate,
+                "error.transport.websocket_connect",
+                cause = cause
+            )
+        }
+        TransportError::WebSocketIo => lang.text("error.transport.websocket_io"),
+    }
+}
+
+pub fn localize_api_error(error: &EthereumWalletApiError, lang: &LanguageState) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        EthereumWalletApiError::InvalidAddress => {
+            lang.text("widget.ethereum_wallet.invalid_address")
+        }
+        EthereumWalletApiError::Conflict => lang.text("widget.ethereum_wallet.conflict"),
+        EthereumWalletApiError::NotFound => lang.text("widget.ethereum_wallet.not_found"),
+        EthereumWalletApiError::Unavailable => lang.text("widget.ethereum_wallet.unavailable"),
+        EthereumWalletApiError::Authentication => {
+            lang.text("widget.ethereum_wallet.authentication_failed")
+        }
+        EthereumWalletApiError::Network(detail) => {
+            t_smol!(translate, "error.ethereum_wallet.network", detail = detail)
+        }
+        EthereumWalletApiError::Service(service) => localize_kytrix_service_error(service, lang),
+        EthereumWalletApiError::Transport(transport) => localize_transport_error(transport, lang),
+        EthereumWalletApiError::Protocol(detail) => {
+            t_smol!(translate, "error.ethereum_wallet.protocol", detail = detail)
+        }
+        EthereumWalletApiError::ResponseTooLarge => {
+            lang.text("error.ethereum_wallet.response_too_large")
+        }
+        EthereumWalletApiError::InvalidResponse => {
+            lang.text("error.ethereum_wallet.invalid_response")
+        }
+        EthereumWalletApiError::Server(status) => t_smol!(
+            translate,
+            "error.ethereum_wallet.server",
+            status = status.as_u16()
+        ),
+        EthereumWalletApiError::Timeout => lang.text("error.ethereum_wallet.timeout"),
+        EthereumWalletApiError::Closed => lang.text("error.ethereum_wallet.closed"),
+        EthereumWalletApiError::AccountChanged => {
+            lang.text("error.ethereum_wallet.account_changed")
+        }
+        EthereumWalletApiError::NotReady => lang.text("error.ethereum_wallet.not_ready"),
+    }
+}
+
+pub fn localize_mutation_unknown(
+    error: &EthereumWalletMutationUnknown,
+    lang: &LanguageState,
+) -> SmolStr {
+    let translate = lang.translate();
+    match error {
+        EthereumWalletMutationUnknown::Timeout => lang.text("error.mutation.timeout"),
+        EthereumWalletMutationUnknown::Transport => lang.text("error.mutation.transport"),
+        EthereumWalletMutationUnknown::ResponseLost => lang.text("error.mutation.response_lost"),
+        EthereumWalletMutationUnknown::InvalidResponse => {
+            lang.text("error.mutation.invalid_response")
+        }
+        EthereumWalletMutationUnknown::Server(status) => {
+            t_smol!(translate, "error.mutation.server", status = status.as_u16())
+        }
+        EthereumWalletMutationUnknown::AccountChanged => {
+            lang.text("error.mutation.account_changed")
+        }
+        EthereumWalletMutationUnknown::ServiceClosed => lang.text("error.mutation.service_closed"),
+    }
+}
+
+pub fn format_time(timestamp_ms: i64, zone: UtcOffset) -> SmolStr {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp_ms) * 1_000_000)
         .ok()
-        .and_then(|time| time.checked_to_offset(zone))
+        .and_then(|dt| dt.checked_to_offset(zone))
         .map_or_else(
             || SmolStr::new_static("--"),
-            |time| {
+            |dt| {
                 format_smolstr!(
                     "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                    time.year(),
-                    u8::from(time.month()),
-                    time.day(),
-                    time.hour(),
-                    time.minute(),
-                    time.second()
+                    dt.year(),
+                    u8::from(dt.month()),
+                    dt.day(),
+                    dt.hour(),
+                    dt.minute(),
+                    dt.second()
                 )
             },
         )
 }
 
-#[cfg(test)]
-mod tests {
-    use kytrix_service_provider::service::ethereum_wallet::compare_ethereum_wallet_selections;
-    use smol_str::SmolStr;
-
-    use super::*;
-
-    const FROM: &str = "0x0123456789abcdef0123456789abcdef01234567";
-    const TO: &str = "0x89abcdef0123456789abcdef0123456789abcdef";
-    const FIRST: &str = "0x1111111111111111111111111111111111111111";
-    const SECOND: &str = "0x2222222222222222222222222222222222222222";
-    const THIRD: &str = "0x3333333333333333333333333333333333333333";
-    const FOURTH: &str = "0x4444444444444444444444444444444444444444";
-
-    fn transfer(event_id: &str, timestamp: i64) -> EthereumWalletTransfer {
-        EthereumWalletTransfer {
-            event_id: SmolStr::new(event_id),
-            from_address: SmolStr::new_static(FROM),
-            to_address: SmolStr::new_static(TO),
-            amount: SmolStr::new_static("1.25"),
-            token_symbol: SmolStr::new_static("ETH"),
-            timestamp,
-        }
-    }
-
-    fn selection(address: &str, created_at: i64) -> EthereumWalletSelection {
-        EthereumWalletSelection {
-            address: SmolStr::new(address),
-            created_at,
-        }
-    }
-
-    fn response(
-        selections: Vec<EthereumWalletSelection>,
-        limit: usize,
-    ) -> EthereumWalletSelectionsResponse {
-        EthereumWalletSelectionsResponse {
-            selections,
-            ethereum_wallet_monitor_address_limit: limit,
-        }
-    }
-
-    fn identifiers(snapshot: &TransferSnapshot) -> Vec<&str> {
-        snapshot
-            .items()
-            .iter()
-            .map(|item| item.event_id())
-            .collect()
-    }
-
-    fn addresses(data: &SelectionData) -> Vec<&str> {
-        data.selections()
-            .iter()
-            .map(|selection| selection.address.as_str())
-            .collect()
-    }
-
-    #[test]
-    fn the_feed_should_keep_only_the_newest_transfers() {
-        let mut state = TransferState::new();
-        for timestamp in 0..55 {
-            assert!(state.push(transfer(&timestamp.to_string(), timestamp)));
-        }
-        assert!(
-            !state.push(transfer("54", 999)),
-            "a transfer the feed already holds is the same event reported twice"
-        );
-
-        let snapshot = state.snapshot();
-        assert_eq!(snapshot.items().len(), MAX_TRANSFERS);
-        assert_eq!(identifiers(&snapshot)[0], "54");
-        assert_eq!(
-            identifiers(&snapshot)[MAX_TRANSFERS - 1],
-            "5",
-            "the feed keeps the newest transfers and drops the oldest"
-        );
-    }
-
-    #[test]
-    fn a_transfer_older_than_a_full_feed_should_be_refused() {
-        let mut state = TransferState::new();
-        for timestamp in 0..(MAX_TRANSFERS as i64) {
-            assert!(state.push(transfer(&timestamp.to_string(), timestamp)));
-        }
-
-        assert!(
-            !state.push(transfer("older", -1)),
-            "a transfer older than everything the feed holds displaces nothing"
-        );
-        assert_eq!(state.snapshot().items().len(), MAX_TRANSFERS);
-    }
-
-    #[test]
-    fn a_transfer_that_arrived_late_should_be_placed_by_its_time() {
-        let mut state = TransferState::new();
-        state.push(transfer("third", 3));
-        state.push(transfer("first", 1));
-        state.push(transfer("second", 2));
-
-        assert_eq!(identifiers(&state.snapshot()), ["third", "second", "first"]);
-    }
-
-    #[test]
-    fn two_transfers_of_one_instant_should_read_the_same_however_they_arrived() {
-        let mut first_then_second = TransferState::new();
-        first_then_second.push(transfer("a", 7));
-        first_then_second.push(transfer("b", 7));
-
-        let mut second_then_first = TransferState::new();
-        second_then_first.push(transfer("b", 7));
-        second_then_first.push(transfer("a", 7));
-
-        let first = first_then_second.snapshot();
-        let second = second_then_first.snapshot();
-        let reading = identifiers(&first);
-        assert_eq!(
-            reading,
-            identifiers(&second),
-            "one instant is one moment of the feed, not two orderings of it"
-        );
-        assert_eq!(reading.len(), 2);
-    }
-
-    #[test]
-    fn a_zero_amount_should_still_be_displayed() {
-        let mut state = TransferState::new();
-        let mut zero = transfer("zero", 1);
-        zero.amount = SmolStr::new_static("0");
-        state.push(zero);
-
-        assert_eq!(
-            state.snapshot().items()[0].display(UtcOffset::UTC).amount,
-            "0 ETH"
-        );
-    }
-
-    #[test]
-    fn the_time_of_a_transfer_should_be_read_in_the_display_zone() {
-        let mut state = TransferState::new();
-        state.push(transfer("instant", 1_700_000_000_000));
-        let snapshot = state.snapshot();
-        let item = &snapshot.items()[0];
-
-        assert_eq!(
-            item.display(UtcOffset::UTC).time,
-            "2023-11-14 22:13:20",
-            "the instant is the service's rather than the reader's clock"
-        );
-        assert_eq!(
-            item.display(UtcOffset::from_hms(8, 0, 0).expect("UTC+8 is a valid offset"))
-                .time,
-            "2023-11-15 06:13:20",
-            "and it is drawn in the zone the settings display data in"
-        );
-    }
-
-    #[test]
-    fn a_transfer_the_service_stamped_out_of_range_should_read_without_a_time() {
-        let mut state = TransferState::new();
-        state.push(transfer("beyond", i64::MAX));
-        let snapshot = state.snapshot();
-        let item = &snapshot.items()[0];
-
-        assert_eq!(item.display(UtcOffset::UTC).time, "--");
-    }
-
-    #[test]
-    fn a_transfer_the_display_zone_cannot_hold_should_read_without_a_time() {
-        let boundary = time::Date::MAX
-            .with_hms(23, 0, 0)
-            .expect("the last day has an evening")
-            .assume_utc();
-        let timestamp = i64::try_from(boundary.unix_timestamp_nanos() / 1_000_000)
-            .expect("the last day is a millisecond timestamp");
-
-        assert_eq!(
-            format_time(
-                timestamp,
-                UtcOffset::from_hms(14, 0, 0).expect("UTC+14 is a valid offset")
-            ),
-            "--"
-        );
-
-        let boundary = time::Date::MIN
-            .with_hms(0, 0, 0)
-            .expect("the first day has a midnight")
-            .assume_utc();
-        let timestamp = i64::try_from(boundary.unix_timestamp_nanos() / 1_000_000)
-            .expect("the first day is a millisecond timestamp");
-
-        assert_eq!(
-            format_time(
-                timestamp,
-                UtcOffset::from_hms(-12, 0, 0).expect("UTC-12 is a valid offset")
-            ),
-            "--",
-            "a western offset runs off the other end of the calendar"
-        );
-    }
-
-    #[test]
-    fn the_addresses_should_be_kept_as_the_answer_listed_them() {
-        let data = SelectionData::new(response(
-            vec![
-                selection(THIRD, 3),
-                selection(FIRST, 1),
-                selection(SECOND, 2),
-            ],
-            5,
-        ));
-
-        assert_eq!(
-            addresses(&data),
-            [THIRD, FIRST, SECOND],
-            "an answer arrives ordered by the service client and is not reordered here"
-        );
-    }
-
-    #[test]
-    fn a_zero_quota_should_be_full() {
-        let data = SelectionData::new(response(Vec::new(), 0));
-
-        assert!(data.quota_full());
-        assert_eq!(data.limit(), 0);
-    }
-
-    #[test]
-    fn an_add_should_be_refused_when_the_quota_is_full() {
-        let data = SelectionData::new(response(vec![selection(FIRST, 1)], 1));
-
-        assert_eq!(
-            data.with_added(SECOND, selection(SECOND, 2)),
-            Err(EthereumWalletDataError::InconsistentSelections),
-            "an address still counts against the quota"
-        );
-    }
-
-    #[test]
-    fn an_add_the_list_already_holds_should_be_refused() {
-        let data = SelectionData::new(response(vec![selection(FIRST, 1)], 2));
-
-        assert_eq!(
-            data.with_added(FIRST, selection(FIRST, 2)),
-            Err(EthereumWalletDataError::InconsistentSelections)
-        );
-    }
-
-    #[test]
-    fn an_add_of_another_address_should_be_refused() {
-        let data = SelectionData::new(response(vec![selection(FIRST, 1)], 2));
-
-        assert_eq!(
-            data.with_added(SECOND, selection(THIRD, 2)),
-            Err(EthereumWalletDataError::InconsistentSelections),
-            "a confirmation about a different address is not the one that was asked for"
-        );
-    }
-
-    #[test]
-    fn an_add_should_be_placed_by_recency() {
-        let data = SelectionData::new(response(vec![selection(SECOND, 2), selection(FIRST, 1)], 3));
-
-        let grown = data
-            .with_added(THIRD, selection(THIRD, 3))
-            .expect("an address within the quota should be accepted");
-
-        assert_eq!(addresses(&grown), [THIRD, SECOND, FIRST]);
-        assert_eq!(grown.limit(), 3, "adding does not change the quota");
-    }
-
-    #[test]
-    fn a_delete_should_remove_the_address_and_keep_the_order() {
-        let data = SelectionData::new(response(
-            vec![
-                selection(THIRD, 3),
-                selection(SECOND, 2),
-                selection(FIRST, 1),
-            ],
-            3,
-        ));
-
-        let shrunk = data.with_deleted(SECOND);
-
-        assert_eq!(addresses(&shrunk), [THIRD, FIRST]);
-    }
-
-    #[test]
-    fn a_delete_of_an_address_the_list_does_not_hold_should_change_nothing() {
-        let data = SelectionData::new(response(vec![selection(FIRST, 1)], 2));
-
-        assert_eq!(data.with_deleted(SECOND), data);
-    }
-
-    #[test]
-    fn a_delete_should_bring_a_full_list_back_under_its_quota() {
-        let data = SelectionData::new(response(vec![selection(FIRST, 1), selection(SECOND, 2)], 2));
-        assert!(data.quota_full());
-
-        let shrunk = data.with_deleted(FIRST);
-
-        assert!(!shrunk.quota_full());
-        assert!(
-            shrunk.with_added(THIRD, selection(THIRD, 3)).is_ok(),
-            "removing an address is what makes room for a new one"
-        );
-    }
-
-    #[test]
-    fn a_projected_list_should_read_like_a_fetched_one() {
-        let data = SelectionData::new(response(vec![selection(FIRST, 1)], 4));
-        let projected = data
-            .with_added(FOURTH, selection(FOURTH, 9))
-            .expect("an address within the quota should be accepted");
-        let fetched =
-            SelectionData::new(response(vec![selection(FOURTH, 9), selection(FIRST, 1)], 4));
-
-        assert_eq!(addresses(&projected), addresses(&fetched));
-    }
-
-    #[test]
-    fn a_projection_should_order_ties_the_way_the_service_does() {
-        let mut expected = [selection(SECOND, 5), selection(FIRST, 5)];
-        expected.sort_by(compare_ethereum_wallet_selections);
-        let data = SelectionData::new(response(vec![selection(SECOND, 5)], 3));
-
-        let projected = data
-            .with_added(FIRST, selection(FIRST, 5))
-            .expect("an address within the quota should be accepted");
-
-        assert_eq!(
-            addresses(&projected),
-            expected
-                .iter()
-                .map(|selection| selection.address.as_str())
-                .collect::<Vec<_>>()
-        );
-    }
-
-    fn feed(ids: &[&str]) -> TransferState {
-        let mut state = TransferState::new();
-        for (offset, id) in ids.iter().enumerate() {
-            state.push(transfer(id, 1_000 - offset as i64 * 10));
-        }
-        state
-    }
-
-    #[test]
-    fn unshown_should_count_the_transfers_at_the_head_of_a_feed() {
-        let mut full = TransferState::new();
-        for timestamp in 0..MAX_TRANSFERS {
-            full.push(transfer(&timestamp.to_string(), timestamp as i64));
-        }
-        let current = full.snapshot();
-        full.push(transfer("new", MAX_TRANSFERS as i64));
-        let next = full.snapshot();
-
-        assert_eq!(unshown(current.items(), next.items()), Some(1));
-
-        let mut grown = feed(&["a", "b"]);
-        let current = grown.snapshot();
-        grown.push(transfer("newer", 2_000));
-        grown.push(transfer("newest", 3_000));
-        let next = grown.snapshot();
-
-        assert_eq!(
-            unshown(current.items(), next.items()),
-            Some(2),
-            "every transfer the list has not been shown is one of them"
-        );
-    }
-
-    #[test]
-    fn unshown_should_report_nothing_for_a_feed_that_did_not_move() {
-        let snapshot = feed(&["a", "b"]).snapshot();
-
-        assert_eq!(unshown(snapshot.items(), snapshot.items()), Some(0));
-    }
-
-    #[test]
-    fn unshown_should_ask_for_every_transfer_of_a_feed_a_list_holds_nothing_of() {
-        let next = feed(&["a", "b"]).snapshot();
-
-        assert_eq!(unshown(&[], next.items()), Some(2));
-    }
-
-    #[test]
-    fn unshown_should_ask_for_a_replacement_when_nothing_survives() {
-        let current = feed(&["a"]).snapshot();
-        let next = feed(&["b"]).snapshot();
-
-        assert_eq!(unshown(current.items(), next.items()), None);
-    }
-
-    #[test]
-    fn unshown_should_ask_for_a_replacement_when_a_feed_lost_every_transfer() {
-        let held = feed(&["a"]).snapshot();
-        let next = TransferState::new().snapshot();
-
-        assert_eq!(unshown(held.items(), next.items()), None);
-    }
-
-    #[test]
-    fn unshown_should_ask_for_a_replacement_when_a_transfer_belongs_in_the_middle() {
-        let mut state = feed(&["a", "c"]);
-        let current = state.snapshot();
-        state.push(transfer("b", 995));
-        let next = state.snapshot();
-
-        assert_eq!(
-            identifiers(&next),
-            ["a", "b", "c"],
-            "the late transfer belongs between the two the feed already holds"
-        );
-        assert_eq!(unshown(current.items(), next.items()), None);
-    }
-
-    #[test]
-    fn unshown_should_ask_for_a_replacement_when_a_feed_lost_its_head() {
-        let current = feed(&["a", "b"]).snapshot();
-        let next = &current.items()[1..];
-
-        assert_eq!(unshown(current.items(), next), None);
-    }
+pub fn strip_paragraph_markup(raw: &str) -> SmolStr {
+    let trimmed = raw.trim();
+    let without_open = trimmed
+        .strip_prefix("<p align=\"center\">")
+        .or_else(|| trimmed.strip_prefix("<p>"))
+        .unwrap_or(trimmed);
+    let without_close = without_open.strip_suffix("</p>").unwrap_or(without_open);
+    SmolStr::new(without_close.trim())
+}
+
+pub fn logged_out_notice(lang: &LanguageState) -> NoticeSpec {
+    let raw = lang.text("widget.ethereum_wallet.logged_out");
+    let clean = strip_paragraph_markup(raw.as_str());
+    NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(IconName::Lock))
+}
+
+pub fn empty_addresses_notice(lang: &LanguageState) -> NoticeSpec {
+    let raw = lang.text("widget.ethereum_wallet.empty_addresses");
+    let clean = strip_paragraph_markup(raw.as_str());
+    NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(IconName::Wallet))
 }

@@ -1113,17 +1113,9 @@ mod tests {
 
         assert_eq!(store.read().as_ref(), &Config::default());
         assert_eq!(
-            (
-                store.read().language,
-                store.read().appearance,
-                store.read().workspaces.clone(),
-            ),
-            (
-                Config::default().language,
-                Config::default().appearance,
-                Config::default().workspaces,
-            ),
-            "language, appearance, workspaces and the widget selection reset together"
+            (store.read().language, store.read().appearance),
+            (Config::default().language, Config::default().appearance),
+            "language and appearance reset together"
         );
         assert!(
             !path

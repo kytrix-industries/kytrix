@@ -1,5 +1,14 @@
-mod columns;
-mod directory;
+mod config;
+mod format;
 mod model;
-mod service;
-pub mod view;
+mod stream;
+mod widget;
+
+pub use crate::{
+    config::MarketTradeTabConfig,
+    widget::{MarketTradeWarm, MarketTradeWidget},
+};
+
+pub mod view {
+    pub use crate::{MarketTradeTabConfig as MarketTradeConfig, MarketTradeWidget};
+}

@@ -1,0 +1,76 @@
+use app_config::widget::{WidgetConfig, WidgetConfigSchemaVersion};
+use serde::{Deserialize, Serialize};
+
+pub const PRICE_MULTIPLIERS: [u32; 5] = [1, 10, 100, 1_000, 10_000];
+pub const STANDARD_WINDOW_SIZES: [usize; 3] = [25, 50, 100];
+pub const SHALLOW_WINDOW_SIZES: [usize; 3] = [5, 10, 20];
+pub const DEFAULT_PRICE_MULTIPLIER: u32 = 1;
+pub const DEFAULT_WINDOW_SIZE: usize = 25;
+pub const SHALLOW_DEPTH_THRESHOLD: u16 = 25;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderBookTabConfig {
+    #[serde(rename = "price_multiplier", default = "default_price_multiplier")]
+    pub price_multiplier: u32,
+    #[serde(rename = "window_size", default = "default_window_size")]
+    pub window_size: usize,
+}
+
+const fn default_price_multiplier() -> u32 {
+    DEFAULT_PRICE_MULTIPLIER
+}
+
+const fn default_window_size() -> usize {
+    DEFAULT_WINDOW_SIZE
+}
+
+impl Default for OrderBookTabConfig {
+    fn default() -> Self {
+        Self {
+            price_multiplier: DEFAULT_PRICE_MULTIPLIER,
+            window_size: DEFAULT_WINDOW_SIZE,
+        }
+    }
+}
+
+impl WidgetConfig for OrderBookTabConfig {
+    const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::V1;
+}
+
+impl OrderBookTabConfig {
+    pub const fn allowed_window_sizes(route_depth: Option<u16>) -> &'static [usize] {
+        match route_depth {
+            Some(depth) if depth < SHALLOW_DEPTH_THRESHOLD => &SHALLOW_WINDOW_SIZES,
+            _ => &STANDARD_WINDOW_SIZES,
+        }
+    }
+
+    pub fn default_window_for_depth(route_depth: Option<u16>) -> usize {
+        match route_depth {
+            Some(depth) if depth < SHALLOW_DEPTH_THRESHOLD => {
+                let limit = usize::from(depth);
+                SHALLOW_WINDOW_SIZES
+                    .iter()
+                    .copied()
+                    .rev()
+                    .find(|&size| size <= limit)
+                    .unwrap_or(SHALLOW_WINDOW_SIZES[0])
+            }
+            _ => DEFAULT_WINDOW_SIZE,
+        }
+    }
+
+    pub fn normalize(&mut self, route_depth: Option<u16>) -> bool {
+        let mut changed = false;
+        if !PRICE_MULTIPLIERS.contains(&self.price_multiplier) {
+            self.price_multiplier = DEFAULT_PRICE_MULTIPLIER;
+            changed = true;
+        }
+        let allowed = Self::allowed_window_sizes(route_depth);
+        if !allowed.contains(&self.window_size) {
+            self.window_size = Self::default_window_for_depth(route_depth);
+            changed = true;
+        }
+        changed
+    }
+}

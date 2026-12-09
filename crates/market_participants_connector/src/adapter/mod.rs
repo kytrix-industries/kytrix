@@ -7,8 +7,17 @@ pub(crate) mod longbridge;
 pub(crate) mod okx;
 pub(crate) mod polymarket;
 pub(crate) mod prediction;
+#[cfg(feature = "test-support")]
+pub mod request;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod request;
+#[cfg(feature = "test-support")]
+pub mod response;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod response;
+#[cfg(feature = "test-support")]
+pub mod r#trait;
+#[cfg(not(feature = "test-support"))]
 pub(crate) mod r#trait;
 
 pub(crate) use context::{Authentication, ExecutionContext, VenueExecutionContext};

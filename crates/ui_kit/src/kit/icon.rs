@@ -46,6 +46,24 @@ pub enum IconName {
     Terminal,
     Sun,
     Moon,
+    VolumeOn,
+    VolumeOff,
+    Trash,
+    Repeat,
+    Play,
+    Globe,
+    Grid,
+    Table,
+    Layers,
+    Wallet,
+    Calendar,
+    Activity,
+    Flame,
+    Compass,
+    Clock,
+    FilterOff,
+    ArrowLeft,
+    Link,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -421,6 +439,238 @@ impl Icon {
                         (0.56, 0.28),
                     ],
                     true,
+                );
+            }
+            IconName::VolumeOn => {
+                stroke(
+                    &mut content,
+                    &[
+                        (0.16, 0.40),
+                        (0.32, 0.40),
+                        (0.52, 0.22),
+                        (0.52, 0.78),
+                        (0.32, 0.60),
+                        (0.16, 0.60),
+                    ],
+                    true,
+                );
+                stroke(
+                    &mut content,
+                    &[(0.66, 0.36), (0.72, 0.50), (0.66, 0.64)],
+                    false,
+                );
+                stroke(
+                    &mut content,
+                    &[(0.78, 0.26), (0.86, 0.50), (0.78, 0.74)],
+                    false,
+                );
+            }
+            IconName::VolumeOff => {
+                stroke(
+                    &mut content,
+                    &[
+                        (0.16, 0.40),
+                        (0.32, 0.40),
+                        (0.52, 0.22),
+                        (0.52, 0.78),
+                        (0.32, 0.60),
+                        (0.16, 0.60),
+                    ],
+                    true,
+                );
+                stroke(&mut content, &[(0.66, 0.36), (0.86, 0.64)], false);
+                stroke(&mut content, &[(0.86, 0.36), (0.66, 0.64)], false);
+            }
+            IconName::Trash => {
+                stroke(&mut content, &[(0.20, 0.28), (0.80, 0.28)], false);
+                stroke(
+                    &mut content,
+                    &[(0.38, 0.28), (0.42, 0.16), (0.58, 0.16), (0.62, 0.28)],
+                    false,
+                );
+                stroke(
+                    &mut content,
+                    &[(0.28, 0.28), (0.32, 0.84), (0.68, 0.84), (0.72, 0.28)],
+                    false,
+                );
+                stroke(&mut content, &[(0.43, 0.42), (0.43, 0.72)], false);
+                stroke(&mut content, &[(0.57, 0.42), (0.57, 0.72)], false);
+            }
+            IconName::Repeat => {
+                stroke(
+                    &mut content,
+                    &[(0.22, 0.34), (0.76, 0.34), (0.64, 0.20)],
+                    false,
+                );
+                stroke(
+                    &mut content,
+                    &[(0.78, 0.66), (0.24, 0.66), (0.36, 0.80)],
+                    false,
+                );
+            }
+            IconName::Play => {
+                stroke(
+                    &mut content,
+                    &[(0.30, 0.20), (0.80, 0.50), (0.30, 0.80)],
+                    true,
+                );
+            }
+            IconName::Globe => {
+                circle(&mut content, 0.50, 0.50, 0.34, 16);
+                stroke(&mut content, &[(0.16, 0.50), (0.84, 0.50)], false);
+                stroke(&mut content, &[(0.50, 0.16), (0.50, 0.84)], false);
+            }
+            IconName::Grid => {
+                stroke(
+                    &mut content,
+                    &[(0.18, 0.18), (0.44, 0.18), (0.44, 0.44), (0.18, 0.44)],
+                    true,
+                );
+                stroke(
+                    &mut content,
+                    &[(0.56, 0.18), (0.82, 0.18), (0.82, 0.44), (0.56, 0.44)],
+                    true,
+                );
+                stroke(
+                    &mut content,
+                    &[(0.18, 0.56), (0.44, 0.56), (0.44, 0.82), (0.18, 0.82)],
+                    true,
+                );
+                stroke(
+                    &mut content,
+                    &[(0.56, 0.56), (0.82, 0.56), (0.82, 0.82), (0.56, 0.82)],
+                    true,
+                );
+            }
+            IconName::Table => {
+                stroke(
+                    &mut content,
+                    &[(0.16, 0.22), (0.84, 0.22), (0.84, 0.78), (0.16, 0.78)],
+                    true,
+                );
+                stroke(&mut content, &[(0.16, 0.40), (0.84, 0.40)], false);
+                stroke(&mut content, &[(0.16, 0.59), (0.84, 0.59)], false);
+                stroke(&mut content, &[(0.44, 0.40), (0.44, 0.78)], false);
+            }
+            IconName::Layers => {
+                stroke(
+                    &mut content,
+                    &[(0.50, 0.18), (0.84, 0.36), (0.50, 0.54), (0.16, 0.36)],
+                    true,
+                );
+                stroke(
+                    &mut content,
+                    &[(0.16, 0.56), (0.50, 0.74), (0.84, 0.56)],
+                    false,
+                );
+                stroke(
+                    &mut content,
+                    &[(0.16, 0.70), (0.50, 0.88), (0.84, 0.70)],
+                    false,
+                );
+            }
+            IconName::Wallet => {
+                stroke(
+                    &mut content,
+                    &[(0.16, 0.28), (0.84, 0.28), (0.84, 0.76), (0.16, 0.76)],
+                    true,
+                );
+                stroke(
+                    &mut content,
+                    &[(0.22, 0.28), (0.70, 0.18), (0.76, 0.28)],
+                    false,
+                );
+                dot(&mut content, 0.68, 0.52, 0.06);
+            }
+            IconName::Calendar => {
+                stroke(
+                    &mut content,
+                    &[(0.18, 0.26), (0.82, 0.26), (0.82, 0.82), (0.18, 0.82)],
+                    true,
+                );
+                stroke(&mut content, &[(0.18, 0.44), (0.82, 0.44)], false);
+                stroke(&mut content, &[(0.34, 0.16), (0.34, 0.32)], false);
+                stroke(&mut content, &[(0.66, 0.16), (0.66, 0.32)], false);
+            }
+            IconName::Activity => {
+                stroke(
+                    &mut content,
+                    &[
+                        (0.12, 0.52),
+                        (0.30, 0.52),
+                        (0.42, 0.22),
+                        (0.58, 0.78),
+                        (0.70, 0.52),
+                        (0.88, 0.52),
+                    ],
+                    false,
+                );
+            }
+            IconName::Flame => {
+                stroke(
+                    &mut content,
+                    &[
+                        (0.50, 0.14),
+                        (0.72, 0.44),
+                        (0.76, 0.66),
+                        (0.62, 0.84),
+                        (0.38, 0.84),
+                        (0.24, 0.66),
+                        (0.30, 0.44),
+                    ],
+                    true,
+                );
+            }
+            IconName::Compass => {
+                circle(&mut content, 0.50, 0.50, 0.34, 16);
+                stroke(
+                    &mut content,
+                    &[(0.64, 0.36), (0.54, 0.54), (0.36, 0.64), (0.46, 0.46)],
+                    true,
+                );
+            }
+            IconName::Clock => {
+                circle(&mut content, 0.50, 0.50, 0.34, 16);
+                stroke(
+                    &mut content,
+                    &[(0.50, 0.28), (0.50, 0.50), (0.68, 0.58)],
+                    false,
+                );
+            }
+            IconName::FilterOff => {
+                stroke(
+                    &mut content,
+                    &[
+                        (0.16, 0.22),
+                        (0.84, 0.22),
+                        (0.58, 0.52),
+                        (0.58, 0.78),
+                        (0.42, 0.70),
+                        (0.42, 0.52),
+                    ],
+                    true,
+                );
+                stroke(&mut content, &[(0.20, 0.80), (0.80, 0.20)], false);
+            }
+            IconName::ArrowLeft => {
+                stroke(&mut content, &[(0.78, 0.50), (0.22, 0.50)], false);
+                stroke(
+                    &mut content,
+                    &[(0.44, 0.28), (0.22, 0.50), (0.44, 0.72)],
+                    false,
+                );
+            }
+            IconName::Link => {
+                stroke(&mut content, &[(0.42, 0.58), (0.58, 0.42)], false);
+                stroke(
+                    &mut content,
+                    &[(0.52, 0.32), (0.66, 0.18), (0.82, 0.34), (0.68, 0.48)],
+                    false,
+                );
+                stroke(
+                    &mut content,
+                    &[(0.48, 0.68), (0.34, 0.82), (0.18, 0.66), (0.32, 0.52)],
+                    false,
                 );
             }
         }

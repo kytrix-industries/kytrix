@@ -1,6 +1,13 @@
+use std::sync::Arc;
+
 use bytemuck::{Pod, Zeroable};
 
-use crate::{chart::GpuChartVertex, color::Color, math::DeviceRect, resources::ResourceId};
+use crate::{
+    chart::GpuChartVertex,
+    color::Color,
+    math::DeviceRect,
+    resources::{DecodedImage, ResourceId},
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
@@ -155,9 +162,11 @@ pub struct ChartDrawItem {
 #[derive(Clone, Debug)]
 pub struct ImageDrawItem {
     pub rect: [f32; 4],
+    pub radii: [f32; 4],
     pub uv: [f32; 4],
     pub tint: [f32; 4],
     pub resource_id: ResourceId,
+    pub image: Arc<DecodedImage>,
     pub clip_id: u32,
     pub motion_id: u32,
 }

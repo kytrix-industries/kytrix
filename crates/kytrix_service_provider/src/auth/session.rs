@@ -16,10 +16,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-#[cfg(test)]
-use super::test_support::credential_payload;
 #[cfg(any(test, feature = "test-support"))]
-use super::test_support::{InMemoryCredentialStore, ServiceTestAuthority};
+use super::test_support::{
+    InMemoryCredentialStore, ServiceTestAuthority, TEST_USER_ID, credential_payload,
+};
 use super::{
     ACCOUNT_ORIGIN, AUTH_COMMAND_CAPACITY, AccountIdentity, AuthAuthority, AuthCommand, AuthError,
     AuthorizationProofContext, CREDENTIAL_SERVICE, CREDENTIAL_USER, CredentialStore, DpopKey,
@@ -459,7 +459,7 @@ impl AuthSession {
             .await
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn spawn_with_control(
         store: Arc<dyn CredentialStore>,
         control: Arc<SessionControl>,
@@ -468,12 +468,12 @@ impl AuthSession {
         Self::spawn_with_control_and_startup(store, control, authority, false, test_handle())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn for_test(transport: Arc<TransportHub>) -> Self {
         Self::for_test_with_revision(transport, 0, 0)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn for_test_with_revision(
         transport: Arc<TransportHub>,
         revision: u64,
@@ -485,11 +485,8 @@ impl AuthSession {
         *store
             .payload
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(credential_payload(
-            "11111111-1111-4111-8111-111111111111",
-            "test-refresh-token",
-            &key,
-        ));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(credential_payload(TEST_USER_ID, "test-refresh-token", &key));
         let authority = Arc::new(ServiceTestAuthority);
         let (changes, _) = watch::channel(SessionChange::default());
         Self::spawn_with_control(

@@ -1,9 +1,11 @@
+use ahash::AHashMap;
 use bytemuck::{Pod, Zeroable};
 
 use crate::{
     animation::{GpuMotionSlot, MotionTable},
     chart::GpuChartVertex,
     render::wgpu_backend::atlas_gpu::GpuAtlasPool,
+    resources::ResourceId,
     scene::{
         BatchPlan, DisplayList, EffectQuad, GlyphQuad, GlyphRunMeta, GpuClipEntry, RenderBatch,
         SolidQuad,
@@ -35,6 +37,26 @@ struct LayerCompositeUniform {
     pad0: f32,
     pad1: f32,
     pad2: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ImageUniform {
+    rect: [f32; 4],
+    radii: [f32; 4],
+    uv: [f32; 4],
+    tint: [f32; 4],
+    clip_id: u32,
+    motion_id: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+struct CachedGpuImage {
+    width: u32,
+    height: u32,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
 }
 
 #[repr(C)]
@@ -162,6 +184,7 @@ pub struct RenderPipelines {
     glyph_color_pipeline: wgpu::RenderPipeline,
     chart_pipeline: wgpu::RenderPipeline,
     layer_pipeline: wgpu::RenderPipeline,
+    image_pipeline: wgpu::RenderPipeline,
     kawase_down_pipeline: wgpu::RenderPipeline,
     kawase_up_pipeline: wgpu::RenderPipeline,
     backdrop_comp_pipeline: wgpu::RenderPipeline,
@@ -174,6 +197,7 @@ pub struct RenderPipelines {
     glyphs_buf: DynamicStorageBuffer,
     runs_buf: DynamicStorageBuffer,
     backdrop_textures: Option<BackdropTextures>,
+    image_cache: AHashMap<ResourceId, CachedGpuImage>,
 }
 
 impl RenderPipelines {
@@ -335,6 +359,10 @@ impl RenderPipelines {
         let backdrop_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ui_core_backdrop_wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/backdrop.wgsl").into()),
+        });
+        let image_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ui_core_image_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/image.wgsl").into()),
         });
 
         let blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
@@ -519,6 +547,27 @@ impl RenderPipelines {
             multiview_mask: None,
             cache: None,
         });
+        let image_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui_core_image_pipeline"),
+            layout: Some(&layer_pl),
+            vertex: wgpu::VertexState {
+                module: &image_shader,
+                entry_point: Some("vs_image"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &image_shader,
+                entry_point: Some("fs_image"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
 
         let replace_target = [Some(wgpu::ColorTargetState {
             format,
@@ -618,6 +667,7 @@ impl RenderPipelines {
             glyph_color_pipeline,
             chart_pipeline,
             layer_pipeline,
+            image_pipeline,
             kawase_down_pipeline,
             kawase_up_pipeline,
             backdrop_comp_pipeline,
@@ -660,6 +710,7 @@ impl RenderPipelines {
                 s_usage,
             ),
             backdrop_textures: None,
+            image_cache: AHashMap::new(),
         }
     }
 
@@ -870,6 +921,104 @@ impl RenderPipelines {
             chart_resources.push((vbuf, ibuf, bg, ch.indices.len() as u32));
         }
 
+        if self.image_cache.len() > 512 {
+            self.image_cache.clear();
+        }
+        let mut image_resources: Vec<Option<wgpu::BindGroup>> = Vec::with_capacity(dl.images.len());
+        for img in &dl.images {
+            if img.image.width == 0 || img.image.height == 0 {
+                image_resources.push(None);
+                continue;
+            }
+            let needs_upload = self
+                .image_cache
+                .get(&img.resource_id)
+                .is_none_or(|c| c.width != img.image.width || c.height != img.image.height);
+            if needs_upload {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("ui_core_img_tex"),
+                    size: wgpu::Extent3d {
+                        width: img.image.width,
+                        height: img.image.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    texture_binding_view_dimension: None,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    img.image.pixels.as_ref(),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(img.image.width * 4),
+                        rows_per_image: Some(img.image.height),
+                    },
+                    wgpu::Extent3d {
+                        width: img.image.width,
+                        height: img.image.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                self.image_cache.insert(
+                    img.resource_id,
+                    CachedGpuImage {
+                        width: img.image.width,
+                        height: img.image.height,
+                        _texture: tex,
+                        view,
+                    },
+                );
+            }
+            let cached = &self.image_cache[&img.resource_id];
+            let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ui_core_img_ub"),
+                size: std::mem::size_of::<ImageUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let iu = ImageUniform {
+                rect: img.rect,
+                radii: img.radii,
+                uv: img.uv,
+                tint: img.tint,
+                clip_id: img.clip_id,
+                motion_id: img.motion_id,
+                pad0: 0,
+                pad1: 0,
+            };
+            queue.write_buffer(&ubuf, 0, bytemuck::bytes_of(&iu));
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ui_core_img_bg"),
+                layout: &self.layer_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: ubuf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&cached.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.layer_sampler),
+                    },
+                ],
+            });
+            image_resources.push(Some(bg));
+        }
+
         let clear_premul = dl.clear_color.to_premul_linear().0;
         let has_layers = plan
             .batches
@@ -908,6 +1057,7 @@ impl RenderPipelines {
                     &glyph_bg,
                     atlas_pool,
                     &chart_resources,
+                    &image_resources,
                 );
             }
             return chart_tris;
@@ -1297,6 +1447,7 @@ impl RenderPipelines {
                             &glyph_bg,
                             atlas_pool,
                             &chart_resources,
+                            &image_resources,
                         );
                     }
                 }
@@ -1315,6 +1466,7 @@ impl RenderPipelines {
         glyph_bg: &'a wgpu::BindGroup,
         atlas_pool: &'a GpuAtlasPool,
         charts: &'a [(wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup, u32)],
+        images: &'a [Option<wgpu::BindGroup>],
     ) {
         match batch {
             RenderBatch::SolidQuads { start, count } => {
@@ -1367,8 +1519,15 @@ impl RenderPipelines {
                     pass.draw_indexed(0..*index_count, 0, 0..1);
                 }
             }
-            RenderBatch::Image(_)
-            | RenderBatch::BackdropBlur(_)
+            RenderBatch::Image(idx) => {
+                if let Some(Some(bg)) = images.get(idx as usize) {
+                    pass.set_pipeline(&self.image_pipeline);
+                    pass.set_bind_group(0, frame_bg, &[]);
+                    pass.set_bind_group(1, bg, &[]);
+                    pass.draw(0..6, 0..1);
+                }
+            }
+            RenderBatch::BackdropBlur(_)
             | RenderBatch::PushLayer { .. }
             | RenderBatch::PopLayer => {}
         }

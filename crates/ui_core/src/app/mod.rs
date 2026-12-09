@@ -98,6 +98,17 @@ impl App {
             .flatten()
     }
 
+    pub fn window_and_reactive_mut(
+        &mut self,
+        id: WindowId,
+    ) -> Option<(&mut Window, &mut ReactiveRuntime)> {
+        let slot = self.windows.get_mut(id.index() as usize)?;
+        let window = (slot.generation == id.generation())
+            .then_some(slot.window.as_mut())
+            .flatten()?;
+        Some((window, &mut self.reactive))
+    }
+
     pub fn window_ids(&self) -> Vec<WindowId> {
         self.windows
             .iter()

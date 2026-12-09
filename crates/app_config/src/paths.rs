@@ -4,12 +4,18 @@ const SETTINGS_DIRECTORY_NAME: &str = "kytrix";
 
 const MODELS_DIRECTORY_NAME: &str = "models";
 
+const WORKSPACES_FILE_NAME: &str = "workspaces.json";
+
 pub fn settings_directory() -> Option<PathBuf> {
     dirs::config_dir().map(|directory| directory.join(SETTINGS_DIRECTORY_NAME))
 }
 
 pub fn default_model_directory() -> Option<PathBuf> {
     settings_directory().map(|directory| directory.join(MODELS_DIRECTORY_NAME))
+}
+
+pub fn workspaces_file_path() -> Option<PathBuf> {
+    settings_directory().map(|directory| directory.join(WORKSPACES_FILE_NAME))
 }
 
 #[cfg(test)]

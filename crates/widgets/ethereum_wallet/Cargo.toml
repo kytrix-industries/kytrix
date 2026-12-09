@@ -5,23 +5,24 @@ publish.workspace = true
 edition.workspace = true
 
 [dependencies]
-app_config = { workspace = true }
-ui_kit = { workspace = true }
-i18n = { workspace = true }
-kytrix_service_provider = { workspace = true }
-log = { workspace = true }
-network = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
-smol_str = { workspace = true }
-thiserror = { workspace = true }
-time = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-ui_core = { workspace = true }
-widget = { workspace = true }
+accesskit.workspace = true
+ahash.workspace = true
+app_config.workspace = true
+i18n.workspace = true
+kytrix_proto.workspace = true
+kytrix_service_provider.workspace = true
+network.workspace = true
+serde.workspace = true
+smol_str = { workspace = true, features = ["serde"] }
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+ui_core.workspace = true
+ui_kit.workspace = true
+widget.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+kytrix_service_provider = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
 widget = { workspace = true, features = ["test-support"] }
-
-[lints]
-workspace = true

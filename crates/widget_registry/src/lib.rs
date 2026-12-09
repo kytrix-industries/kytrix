@@ -1,2 +1,4 @@
 pub mod catalogue;
-pub mod registry;
+
+pub use catalogue::{build_registry, registry};
+pub use widget::registry::{WidgetRegistration, WidgetRegistry, WidgetRegistryError};

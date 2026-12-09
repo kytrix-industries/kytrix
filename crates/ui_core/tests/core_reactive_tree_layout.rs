@@ -246,3 +246,147 @@ fn fenwick_virtual_list_and_scroll_inertia() {
     assert!(store.offset(root).x.value() > 0.0);
     assert_eq!(store.offset(root).y.value(), 0.0);
 }
+
+#[test]
+fn dynamic_display_none_and_child_replacement_invalidates_layout_caches() {
+    let mut app = ui_core::app::App::new();
+    let wid = app.create_window(
+        "dynamic_layout",
+        LogicalSize::new(px(640.0), px(400.0)),
+        ScaleFactor::ONE,
+    );
+    let win = app.window_mut(wid).unwrap();
+    let root = win.tree.root();
+    let _ = win
+        .tree
+        .set_layout_style(root, Arc::new(LayoutStyle::default().column().fill()));
+
+    let wrapper = win
+        .tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            Arc::new(LayoutStyle::default().column().flex_grow(1.0).fill()),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let mut hidden_style = LayoutStyle::default().column().flex_grow(1.0);
+    hidden_style.taffy.display = taffy::Display::None;
+    let hidden = win
+        .tree
+        .create_node(
+            wrapper,
+            NodeKind::Box,
+            Arc::new(hidden_style),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let inner_row = win
+        .tree
+        .create_node(
+            hidden,
+            NodeKind::Box,
+            Arc::new(LayoutStyle::default().row().height(px(28.0))),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let inner_cell = win
+        .tree
+        .create_node(
+            inner_row,
+            NodeKind::Box,
+            Arc::new(LayoutStyle::default().flex_grow(1.0).height(px(24.0))),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+
+    let mut measurer = NoopMeasurer;
+    let viewport = LogicalSize::new(px(640.0), px(400.0));
+    let _ = win.layout.compute(
+        &mut win.tree,
+        &mut win.scroll,
+        viewport,
+        ScaleFactor::ONE,
+        &mut measurer,
+    );
+    assert_eq!(
+        win.tree.geometry(hidden).unwrap().local_rect.size.width,
+        px(0.0)
+    );
+    assert_eq!(
+        win.tree.geometry(inner_cell).unwrap().local_rect.size.width,
+        px(0.0)
+    );
+
+    let _ = win.tree.set_layout_style(
+        hidden,
+        Arc::new(LayoutStyle::default().column().flex_grow(1.0)),
+    );
+    let _ = win.layout.compute(
+        &mut win.tree,
+        &mut win.scroll,
+        viewport,
+        ScaleFactor::ONE,
+        &mut measurer,
+    );
+    assert!(
+        win.tree
+            .geometry(hidden)
+            .unwrap()
+            .local_rect
+            .size
+            .width
+            .value()
+            >= 600.0
+    );
+    assert!(
+        win.tree
+            .geometry(inner_row)
+            .unwrap()
+            .local_rect
+            .size
+            .height
+            .value()
+            >= 27.0
+    );
+    assert!(
+        win.tree
+            .geometry(inner_cell)
+            .unwrap()
+            .local_rect
+            .size
+            .width
+            .value()
+            >= 600.0
+    );
+
+    win.remove_node(inner_row);
+    let replacement = win
+        .tree
+        .create_node(
+            hidden,
+            NodeKind::Box,
+            Arc::new(LayoutStyle::default().row().height(px(36.0))),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let replacement_cell = win
+        .tree
+        .create_node(
+            replacement,
+            NodeKind::Box,
+            Arc::new(LayoutStyle::default().flex_grow(1.0).height(px(36.0))),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let _ = win.layout.compute(
+        &mut win.tree,
+        &mut win.scroll,
+        viewport,
+        ScaleFactor::ONE,
+        &mut measurer,
+    );
+    let rect = win.tree.geometry(replacement_cell).unwrap().local_rect;
+    assert!(rect.size.width.value() >= 600.0);
+    assert!((rect.size.height.value() - 36.0).abs() < 1.0);
+}

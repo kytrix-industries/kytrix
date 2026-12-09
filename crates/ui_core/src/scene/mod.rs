@@ -13,6 +13,7 @@ use crate::{
     chart::{ChartStore, TessellatedChart},
     color::Color,
     math::{Affine2D, CornerRadii, DeviceRect, LogicalRect, ScaleFactor, Vec2, dp, px},
+    resources::{ImageFit, ImageStore},
     style::{Clip, Cursor, GradientKind},
     text::{GlyphAtlas, GlyphKey, RasterMode, TextShaper, TextStore, TextStyle},
     tree::{
@@ -27,6 +28,7 @@ pub struct PaintContext<'a> {
     pub scroll: &'a ScrollStore,
     pub texts: &'a TextStore,
     pub charts: &'a ChartStore,
+    pub images: &'a ImageStore,
     pub shaper: &'a mut TextShaper,
     pub atlas: &'a mut GlyphAtlas,
     pub timeline: &'a AnimationTimeline,
@@ -165,7 +167,8 @@ fn paint_node(
     };
 
     let inherited_style = ctx.tree.inherited_style(node);
-    let pointer_events = inherited_style.is_none_or(|s| s.pointer_events);
+    let pointer_transparent = ctx.tree.rare(node).is_some_and(|r| r.pointer_transparent);
+    let pointer_events = !pointer_transparent && inherited_style.is_none_or(|s| s.pointer_events);
     let enabled = inherited_style.is_none_or(|s| s.enabled);
     let cursor = inherited_style.map_or(Cursor::Default, |s| s.cursor);
     if pointer_events {
@@ -428,6 +431,55 @@ fn paint_node(
                 }
             }
         }
+    }
+
+    if matches!(kind, NodeKind::Image(_))
+        && let Some(img) = ctx.images.get(node)
+        && img.image.width > 0
+        && img.image.height > 0
+        && dev_rect[2] > 0.5
+        && dev_rect[3] > 0.5
+    {
+        let iw = img.image.width as f32;
+        let ih = img.image.height as f32;
+        let bw = dev_rect[2];
+        let bh = dev_rect[3];
+        let (draw_rect, uv) = match img.fit {
+            ImageFit::Fill => (dev_rect, [0.0, 0.0, 1.0, 1.0]),
+            ImageFit::Contain => {
+                let s = (bw / iw).min(bh / ih);
+                let rw = iw * s;
+                let rh = ih * s;
+                let rx = dev_rect[0] + (bw - rw) * 0.5;
+                let ry = dev_rect[1] + (bh - rh) * 0.5;
+                ([rx, ry, rw, rh], [0.0, 0.0, 1.0, 1.0])
+            }
+            ImageFit::Cover => {
+                let s = (bw / iw).max(bh / ih);
+                let rw = iw * s;
+                let rh = ih * s;
+                let u_span = (bw / rw).clamp(0.0, 1.0);
+                let v_span = (bh / rh).clamp(0.0, 1.0);
+                let u0 = (1.0 - u_span) * 0.5;
+                let v0 = (1.0 - v_span) * 0.5;
+                (dev_rect, [u0, v0, u0 + u_span, v0 + v_span])
+            }
+        };
+        let tint_lin = img
+            .tint
+            .with_opacity(effective_opacity)
+            .to_premul_linear()
+            .0;
+        dl.emit_image(ImageDrawItem {
+            rect: draw_rect,
+            radii: dev_radii,
+            uv,
+            tint: tint_lin,
+            resource_id: img.resource_id,
+            image: std::sync::Arc::clone(&img.image),
+            clip_id: dl.current_clip(),
+            motion_id,
+        });
     }
 
     if matches!(kind, NodeKind::Chart(_))

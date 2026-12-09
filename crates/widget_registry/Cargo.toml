@@ -5,23 +5,15 @@ publish.workspace = true
 edition.workspace = true
 
 [features]
-# The notification sound backend the news widget plays through. The application decides
-# whether its build has audio; the default keeps the full build full.
 default = ["audio"]
 audio = ["news/audio"]
 
 [dependencies]
-app_config = { workspace = true }
-smol_str = { workspace = true }
-thiserror = { workspace = true }
-ui_core = { workspace = true }
 widget = { workspace = true }
 
-# Workspace members
 candlestick = { workspace = true }
 coin_market_cap_fear_and_greed_index = { workspace = true }
 cryptocurrency_etf = { workspace = true }
-empty = { workspace = true }
 ethereum_wallet = { workspace = true }
 financial_calendar = { workspace = true }
 financial_index = { workspace = true }
@@ -40,14 +32,20 @@ watch_list = { workspace = true }
 x = { workspace = true }
 
 [dev-dependencies]
-# The product catalogue: the guard over every notice a registered widget hands over
-# asserts the copy the reader gets, not a fixture string.
+accesskit = { workspace = true }
+app_config = { workspace = true }
+app_config_provider = { workspace = true }
 i18n = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
+image = { workspace = true }
+kytrix_proto = { workspace = true }
+kytrix_service_provider = { workspace = true, features = ["test-support"] }
+market_participants_connector = { workspace = true, features = ["test-support"] }
+market_participants_model = { workspace = true }
+network = { workspace = true }
 serde_json = { workspace = true }
-# The framework's test host (`WidgetTestApp`): the registry is tested by mounting
-# through it, which is what a pane does.
+smol_str = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+ui_core = { workspace = true }
+ui_kit = { workspace = true }
 widget = { workspace = true, features = ["test-support"] }
-
-[lints]
-workspace = true

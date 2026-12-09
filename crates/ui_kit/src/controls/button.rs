@@ -404,4 +404,43 @@ impl SegmentedControl {
         }
         (track, nodes)
     }
+
+    pub fn mount_with(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_select: impl FnMut(usize) + 'static,
+    ) -> (NodeId, Vec<NodeId>) {
+        let track = SunkenBox::new()
+            .layout(
+                LayoutStyle::default()
+                    .row()
+                    .padding(LogicalEdges::all(px(2.0)))
+                    .gap(px(2.0), px(0.0))
+                    .align_center(),
+            )
+            .mount(ctx, parent);
+        ctx.set_a11y(
+            track,
+            accesskit::Role::RadioGroup,
+            SmolStr::new_static("segmented control"),
+            None,
+        );
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(on_select));
+        let mut nodes = Vec::with_capacity(self.options.len());
+        for (idx, opt) in self.options.iter().enumerate() {
+            let is_sel = idx == self.selected;
+            let cb = std::rc::Rc::clone(&shared);
+            let btn = Button::new(opt.label.clone())
+                .tone(ButtonTone::Ghost)
+                .size(self.size)
+                .active(is_sel)
+                .tabular(true)
+                .mount_with(ctx, track, move || {
+                    (cb.borrow_mut())(idx);
+                });
+            nodes.push(btn);
+        }
+        (track, nodes)
+    }
 }

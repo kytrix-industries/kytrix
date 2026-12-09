@@ -369,6 +369,26 @@ impl LayoutStyle {
         self
     }
 
+    pub fn min_width(mut self, width: LogicalPx) -> Self {
+        self.taffy.min_size.width = LengthPercentageAuto::length(width.value());
+        self
+    }
+
+    pub fn min_height(mut self, height: LogicalPx) -> Self {
+        self.taffy.min_size.height = LengthPercentageAuto::length(height.value());
+        self
+    }
+
+    pub fn flex_basis(mut self, basis: LogicalPx) -> Self {
+        self.taffy.flex_basis = Dimension::length(basis.value());
+        self
+    }
+
+    pub fn display_flex(mut self) -> Self {
+        self.taffy.display = Display::Flex;
+        self
+    }
+
     pub fn max_size(mut self, width: LogicalPx, height: LogicalPx) -> Self {
         self.taffy.max_size = Size {
             width: LengthPercentageAuto::length(width.value()),

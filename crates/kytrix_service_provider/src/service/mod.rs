@@ -3,6 +3,8 @@ pub mod connector;
 pub mod engine;
 pub mod entitlements;
 pub mod ethereum_wallet;
+#[cfg(feature = "test-support")]
+pub mod fake_server;
 pub mod global_shipping_chokepoint;
 mod handoff;
 pub mod protocol;

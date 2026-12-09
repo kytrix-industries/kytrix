@@ -1,1138 +1,358 @@
-use std::{collections::VecDeque, convert::Infallible, future::Future, sync::Arc};
+use std::{collections::VecDeque, sync::Arc};
 
 use ahash::AHashMap;
-use futures::{
-    StreamExt,
-    future::{select_all, try_join_all},
-};
+use futures::{StreamExt, future::select_all};
 use market_participants_connector::{
-    catalog::store::Catalog,
-    market::{
-        domain::DisconnectReason, error::MarketError, provider::MarketCapability,
-        streams::ForceOrderStream,
-    },
+    connector::MarketParticipantsConnector,
+    market::{domain::DisconnectReason, error::MarketError},
 };
 use market_participants_model::{
-    instrument::InstrumentKind,
+    error::ModelError,
     listing::route::{VenueListingKey, VenueRoute},
-    market::book::ListingForceOrder,
 };
-use smol_str::SmolStr;
-use tokio::time::Instant;
-use widget::{
-    protocol::WidgetProtocol,
-    runtime::{ServiceContext, WidgetService},
-    stream::{StreamPublishError, StreamPublisher},
-};
+use smol_str::format_smolstr;
+use tokio::{runtime::Handle, sync::mpsc, task::JoinSet};
+use tokio_util::sync::CancellationToken;
+use ui_core::platform::Dispatcher;
+use widget::async_bridge::{ChannelSender, WidgetChannel};
 
-use super::model::{
-    ForceOrderEntry, ForceOrderListing, ForceOrderSnapshot, ForceOrderState, MAX_FORCE_ORDERS,
-};
+use crate::model::{ForceOrderEntry, ForceOrderError, ForceOrderListingMeta};
 
-#[derive(Debug)]
-pub(super) enum ForceOrderRequest {
-    Load { routes: Arc<[VenueRoute]> },
-    Retry { routes: Arc<[VenueRoute]> },
-}
-
-#[derive(Debug)]
-pub(super) enum ForceOrderResponse {
-    StreamStarted,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum ForceOrderStreamKey {
-    AllMarkets,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ForceOrderStatus {
-    Connecting,
-    Ready,
-    Error(MarketError),
-}
+const CHANNEL_CAPACITY: usize = 512;
+const PER_ROUTE_QUEUE_CAPACITY: usize = 64;
 
 #[derive(Clone, Debug)]
-pub(super) enum ForceOrderStreamMessage {
-    Status(ForceOrderStatus),
-    Snapshot(ForceOrderSnapshot),
-}
-
-pub(super) struct ForceOrderProtocol;
-
-impl WidgetProtocol for ForceOrderProtocol {
-    type Request = ForceOrderRequest;
-    type Response = ForceOrderResponse;
-    type StreamKey = ForceOrderStreamKey;
-    type StreamMessage = ForceOrderStreamMessage;
-    type Error = Infallible;
-}
-
-pub(super) trait ForceOrderSource: Clone + Send + Sync + 'static {
-    type Subscription: ForceOrderEventSubscription;
-
-    fn perpetual_listings(
-        &self,
-        route: &VenueRoute,
-    ) -> impl Future<Output = Result<Vec<VenueListingKey>, MarketError>> + Send;
-
-    fn subscribe_force_order(
-        &self,
+pub enum ForceOrderStreamEvent {
+    RouteConnected {
         route: VenueRoute,
-    ) -> impl Future<Output = Result<Self::Subscription, MarketError>> + Send;
-}
-
-pub(super) trait ForceOrderEventSubscription: Send + 'static {
-    fn recv(
-        &mut self,
-    ) -> impl Future<Output = Option<Result<Arc<Vec<ListingForceOrder>>, MarketError>>> + Send;
-}
-
-impl ForceOrderSource for MarketCapability {
-    type Subscription = ClientForceOrderSubscription;
-
-    async fn perpetual_listings(
-        &self,
-        route: &VenueRoute,
-    ) -> Result<Vec<VenueListingKey>, MarketError> {
-        let ensured = self.ensure(route)?;
-        let entries = ensured.listings();
-        let mut listings = Vec::with_capacity(entries.len());
-        for entry in entries.iter() {
-            if entry.instrument.kind() != InstrumentKind::Perpetual {
-                continue;
-            }
-            listings.push(entry.listing.key.clone());
-        }
-        Ok(listings)
-    }
-
-    fn subscribe_force_order(
-        &self,
+        generation: u64,
+    },
+    Order {
         route: VenueRoute,
-    ) -> impl Future<Output = Result<Self::Subscription, MarketError>> + Send {
-        let market = self.clone();
-        async move {
-            let inner = market.subscribe_force_order_on(route).await?;
-            Ok(ClientForceOrderSubscription { inner })
-        }
-    }
+        generation: u64,
+        entry: Box<ForceOrderEntry>,
+    },
+    RouteFailed {
+        route: VenueRoute,
+        generation: u64,
+        error: ForceOrderError,
+    },
 }
 
-pub(super) struct ClientForceOrderSubscription {
-    inner: ForceOrderStream,
+enum RouteWorkerMessage {
+    Connected,
+    Order(Box<ForceOrderEntry>),
+    Failed(ForceOrderError),
 }
 
-impl ForceOrderEventSubscription for ClientForceOrderSubscription {
-    async fn recv(&mut self) -> Option<Result<Arc<Vec<ListingForceOrder>>, MarketError>> {
-        self.inner
-            .next()
-            .await
-            .map(|event| event.map(|order| Arc::new(vec![order])))
-    }
+enum StreamCommand {
+    StartRoute {
+        route: VenueRoute,
+        generation: u64,
+        listings: Arc<AHashMap<VenueListingKey, ForceOrderListingMeta>>,
+    },
+    StopRoute {
+        route: VenueRoute,
+    },
 }
 
-pub(super) struct ForceOrderService<S = MarketCapability> {
-    source: S,
-    display: Arc<Catalog>,
-    maximum_orders: usize,
+struct RouteReceiver {
+    route: VenueRoute,
+    generation: u64,
+    rx: mpsc::Receiver<RouteWorkerMessage>,
 }
 
-impl<S> ForceOrderService<S> {
-    pub(super) fn new(source: S, display: Arc<Catalog>, maximum_orders: usize) -> Self {
+pub struct ForceOrderStreamService {
+    channel: WidgetChannel<ForceOrderStreamEvent>,
+    commands: mpsc::UnboundedSender<StreamCommand>,
+    root_token: CancellationToken,
+}
+
+impl ForceOrderStreamService {
+    pub fn new(
+        connector: Arc<MarketParticipantsConnector>,
+        runtime: Handle,
+        dispatcher: Dispatcher,
+    ) -> Self {
+        let channel = WidgetChannel::new(CHANNEL_CAPACITY, dispatcher);
+        let sender = channel.sender();
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let root_token = CancellationToken::new();
+        let supervisor_token = root_token.clone();
+
+        runtime.spawn(run_supervisor(
+            connector,
+            command_rx,
+            sender,
+            supervisor_token,
+        ));
+
         Self {
-            source,
-            display,
-            maximum_orders: maximum_orders.clamp(1, MAX_FORCE_ORDERS),
+            channel,
+            commands,
+            root_token,
+        }
+    }
+
+    pub fn start_route(
+        &self,
+        route: VenueRoute,
+        generation: u64,
+        listings: Arc<AHashMap<VenueListingKey, ForceOrderListingMeta>>,
+    ) {
+        let _ = self.commands.send(StreamCommand::StartRoute {
+            route,
+            generation,
+            listings,
+        });
+    }
+
+    pub fn stop_route(&self, route: &VenueRoute) {
+        let _ = self.commands.send(StreamCommand::StopRoute {
+            route: route.clone(),
+        });
+    }
+
+    pub fn drain_events(&mut self) -> Vec<ForceOrderStreamEvent> {
+        self.channel.drain_events()
+    }
+
+    pub fn shutdown(&mut self) {
+        self.root_token.cancel();
+        let _ = self.channel.advance_epoch();
+    }
+}
+
+impl Drop for ForceOrderStreamService {
+    fn drop(&mut self) {
+        self.root_token.cancel();
+    }
+}
+
+async fn run_supervisor(
+    connector: Arc<MarketParticipantsConnector>,
+    mut command_rx: mpsc::UnboundedReceiver<StreamCommand>,
+    sender: ChannelSender<ForceOrderStreamEvent>,
+    root_token: CancellationToken,
+) {
+    let mut workers: AHashMap<VenueRoute, CancellationToken> = AHashMap::with_capacity(4);
+    let mut queues: VecDeque<RouteReceiver> = VecDeque::with_capacity(4);
+    let mut join_set: JoinSet<()> = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            biased;
+            () = root_token.cancelled() => {
+                cancel_all_workers(&mut workers, &mut queues, &mut join_set).await;
+                break;
+            }
+            command = command_rx.recv() => {
+                match command {
+                    Some(StreamCommand::StartRoute {
+                        route,
+                        generation,
+                        listings,
+                    }) => {
+                        stop_worker(&mut workers, &mut queues, &route);
+                        let token = root_token.child_token();
+                        let (tx, rx) = mpsc::channel(PER_ROUTE_QUEUE_CAPACITY);
+                        workers.insert(route.clone(), token.clone());
+                        queues.push_back(RouteReceiver {
+                            route: route.clone(),
+                            generation,
+                            rx,
+                        });
+                        let worker_connector = Arc::clone(&connector);
+                        join_set.spawn(async move {
+                            run_route_worker(worker_connector, route, listings, tx, token).await;
+                        });
+                    }
+                    Some(StreamCommand::StopRoute { route }) => {
+                        stop_worker(&mut workers, &mut queues, &route);
+                    }
+                    None => {
+                        cancel_all_workers(&mut workers, &mut queues, &mut join_set).await;
+                        break;
+                    }
+                }
+            }
+            Some(_) = join_set.join_next(), if !join_set.is_empty() => {}
+            (route, generation, maybe_msg) = recv_fair(&mut queues), if !queues.is_empty() => {
+                let Some(msg) = maybe_msg else {
+                    continue;
+                };
+                let event = match msg {
+                    RouteWorkerMessage::Connected => {
+                        ForceOrderStreamEvent::RouteConnected { route, generation }
+                    }
+                    RouteWorkerMessage::Order(entry) => ForceOrderStreamEvent::Order {
+                        route,
+                        generation,
+                        entry,
+                    },
+                    RouteWorkerMessage::Failed(error) => {
+                        workers.remove(&route);
+                        ForceOrderStreamEvent::RouteFailed {
+                            route,
+                            generation,
+                            error,
+                        }
+                    }
+                };
+                if sender.send_event(event).await.is_err() {
+                    cancel_all_workers(&mut workers, &mut queues, &mut join_set).await;
+                    break;
+                }
+            }
         }
     }
 }
 
-impl<S> WidgetService<ForceOrderProtocol> for ForceOrderService<S>
-where
-    S: ForceOrderSource,
-{
-    async fn run(self, mut context: ServiceContext<ForceOrderProtocol>) {
-        while let Some(request) = context.next_rpc().await {
-            let (reply, request) = request.into_parts();
-            let (routes, retry) = match request {
-                ForceOrderRequest::Load { routes } => (routes, false),
-                ForceOrderRequest::Retry { routes } => (routes, true),
-            };
-            let key = ForceOrderStreamKey::AllMarkets;
-            if !retry && context.stream_generation(&key).is_some() {
-                let _ = reply.respond(Ok(ForceOrderResponse::StreamStarted));
-                continue;
-            }
-            if reply.deadline() <= Instant::now() || reply.is_cancelled() {
-                continue;
-            }
-            let source = self.source.clone();
-            let display = self.display.clone();
-            let maximum_orders = self.maximum_orders;
-            let streamed = routes.clone();
-            if retry {
-                context.replace_stream(key, move |publisher| async move {
-                    run_stream(source, streamed, display, maximum_orders, publisher).await;
-                });
-            } else {
-                context.start_stream(key, move |publisher| async move {
-                    run_stream(source, streamed, display, maximum_orders, publisher).await;
-                });
-            }
-            if reply.deadline() <= Instant::now()
-                || reply.is_cancelled()
-                || reply
-                    .respond(Ok(ForceOrderResponse::StreamStarted))
-                    .is_err()
-            {
-                context.cancel_stream(&key);
-            }
-        }
+fn stop_worker(
+    workers: &mut AHashMap<VenueRoute, CancellationToken>,
+    queues: &mut VecDeque<RouteReceiver>,
+    route: &VenueRoute,
+) {
+    if let Some(prev) = workers.remove(route) {
+        prev.cancel();
     }
+    queues.retain(|entry| &entry.route != route);
 }
 
-async fn run_stream<S>(
-    source: S,
-    routes: Arc<[VenueRoute]>,
-    display: Arc<Catalog>,
-    maximum_orders: usize,
-    publisher: StreamPublisher<ForceOrderProtocol>,
-) where
-    S: ForceOrderSource,
-{
-    if publish_status(&publisher, ForceOrderStatus::Connecting)
-        .await
-        .is_err()
-    {
+async fn cancel_all_workers(
+    workers: &mut AHashMap<VenueRoute, CancellationToken>,
+    queues: &mut VecDeque<RouteReceiver>,
+    join_set: &mut JoinSet<()>,
+) {
+    for (_, token) in workers.drain() {
+        token.cancel();
+    }
+    queues.clear();
+    join_set.abort_all();
+    while join_set.join_next().await.is_some() {}
+}
+
+async fn recv_fair(
+    queues: &mut VecDeque<RouteReceiver>,
+) -> (VenueRoute, u64, Option<RouteWorkerMessage>) {
+    let len = queues.len();
+    for offset in 0..len {
+        match queues[offset].rx.try_recv() {
+            Ok(msg) => {
+                let entry = queues.remove(offset).expect("queue offset is valid");
+                let route = entry.route.clone();
+                let generation = entry.generation;
+                queues.push_back(entry);
+                return (route, generation, Some(msg));
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                let entry = queues.remove(offset).expect("queue offset is valid");
+                return (entry.route, entry.generation, None);
+            }
+            Err(mpsc::error::TryRecvError::Empty) => {}
+        }
+    }
+
+    let (result, idx) = {
+        let mut futs = Vec::with_capacity(queues.len());
+        for entry in queues.iter_mut() {
+            futs.push(Box::pin(entry.rx.recv()));
+        }
+        let (res, idx, _) = select_all(futs).await;
+        (res, idx)
+    };
+
+    let entry = queues.remove(idx).expect("select index is valid");
+    let route = entry.route.clone();
+    let generation = entry.generation;
+    if result.is_some() {
+        queues.push_back(entry);
+    }
+    (route, generation, result)
+}
+
+async fn run_route_worker(
+    connector: Arc<MarketParticipantsConnector>,
+    route: VenueRoute,
+    listings: Arc<AHashMap<VenueListingKey, ForceOrderListingMeta>>,
+    tx: mpsc::Sender<RouteWorkerMessage>,
+    cancel: CancellationToken,
+) {
+    let market = connector.market();
+    let subscribed = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return,
+        res = market.subscribe_force_order_on(route) => res,
+    };
+
+    let mut stream = match subscribed {
+        Ok(stream) => stream,
+        Err(error) => {
+            if !cancel.is_cancelled() {
+                let _ = tx
+                    .send(RouteWorkerMessage::Failed(
+                        ForceOrderError::from_market_error(&error),
+                    ))
+                    .await;
+            }
+            return;
+        }
+    };
+
+    if tx.send(RouteWorkerMessage::Connected).await.is_err() {
         return;
-    }
-    if let Err(error) =
-        run_stream_once(&source, &routes, &display, maximum_orders, &publisher).await
-    {
-        publish_error(&publisher, error).await;
-        publisher.cancelled().await;
-    }
-}
-
-async fn run_stream_once<S>(
-    source: &S,
-    routes: &[VenueRoute],
-    display: &Catalog,
-    maximum_orders: usize,
-    publisher: &StreamPublisher<ForceOrderProtocol>,
-) -> Result<(), MarketError>
-where
-    S: ForceOrderSource,
-{
-    let discovered = tokio::select! {
-        biased;
-        () = publisher.cancelled() => return Ok(()),
-        result = try_join_all(routes.iter().cloned().map(|route| async move {
-            let listings = source.perpetual_listings(&route).await?;
-            Ok::<_, MarketError>((route, listings))
-        })) => result?,
-    };
-    let display = display.cached_display();
-    let mut listings: AHashMap<VenueListingKey, ForceOrderListing> =
-        AHashMap::with_capacity(discovered.iter().map(|(_, listings)| listings.len()).sum());
-    let mut subscribed = Vec::with_capacity(discovered.len());
-    for (route, route_listings) in discovered {
-        if route_listings.is_empty() {
-            continue;
-        }
-        for listing in route_listings {
-            let named = ForceOrderListing {
-                label: display
-                    .listing_instrument(&listing)
-                    .ok()
-                    .map(|name| SmolStr::new(name.as_str())),
-                precision: display.listing_precision(&listing),
-            };
-            listings.insert(listing, named);
-        }
-        subscribed.push(route);
-    }
-    if subscribed.is_empty() {
-        return Err(MarketError::Configuration(SmolStr::new_static(
-            "no market-participant route publishes a perpetual listing",
-        )));
-    }
-
-    let subscriptions = tokio::select! {
-        biased;
-        () = publisher.cancelled() => return Ok(()),
-        result = try_join_all(
-            subscribed
-                .into_iter()
-                .map(|route| source.subscribe_force_order(route)),
-        ) => result?,
-    };
-    let mut subscription_queue = VecDeque::with_capacity(subscriptions.len());
-    subscription_queue.extend(subscriptions);
-
-    let mut orders = ForceOrderState::new(maximum_orders);
-    if publisher
-        .publish_latest(ForceOrderStreamMessage::Snapshot(orders.snapshot()))
-        .is_err()
-    {
-        return Ok(());
-    }
-    if publish_status(publisher, ForceOrderStatus::Ready)
-        .await
-        .is_err()
-    {
-        return Ok(());
     }
 
     loop {
         tokio::select! {
             biased;
-            () = publisher.cancelled() => return Ok(()),
-            event = async {
-                let mut pending = Vec::with_capacity(subscription_queue.len());
-                for subscription in &mut subscription_queue {
-                    pending.push(Box::pin(subscription.recv()));
+            () = cancel.cancelled() => return,
+            next = stream.next() => {
+                match next {
+                    Some(Ok(order)) => {
+                        let Some(meta) = listings.get(&order.listing).cloned() else {
+                            continue;
+                        };
+                        if tx
+                            .send(RouteWorkerMessage::Order(Box::new(ForceOrderEntry {
+                                order,
+                                meta,
+                            })))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Some(Err(MarketError::Model(model_error)))
+                        if matches!(
+                            model_error.as_ref(),
+                            ModelError::UnsupportedInstrumentKind { .. }
+                        ) => {}
+                    Some(Err(error)) => {
+                        if !cancel.is_cancelled() {
+                            let _ = tx
+                                .send(RouteWorkerMessage::Failed(
+                                    ForceOrderError::from_market_error(&error),
+                                ))
+                                .await;
+                        }
+                        return;
+                    }
+                    None => {
+                        if !cancel.is_cancelled() {
+                            let _ = tx
+                                .send(RouteWorkerMessage::Failed(
+                                    ForceOrderError::Disconnected {
+                                        cause: format_smolstr!("{}", DisconnectReason::Normal),
+                                    },
+                                ))
+                                .await;
+                        }
+                        return;
+                    }
                 }
-                let (event, _, _) = select_all(pending).await;
-                if let Some(subscription) = subscription_queue.pop_front() {
-                    subscription_queue.push_back(subscription);
-                }
-                event
-            } => {
-                if !merge_event(event, &listings, &mut orders)? {
-                    continue;
-                }
-                if publisher
-                    .publish_latest(ForceOrderStreamMessage::Snapshot(orders.snapshot()))
-                    .is_err()
-                {
-                    return Ok(());
-                }
             }
         }
-    }
-}
-
-fn merge_event(
-    event: Option<Result<Arc<Vec<ListingForceOrder>>, MarketError>>,
-    listings: &AHashMap<VenueListingKey, ForceOrderListing>,
-    orders: &mut ForceOrderState,
-) -> Result<bool, MarketError> {
-    match event {
-        Some(Ok(batch)) => {
-            let entries = batch
-                .iter()
-                .filter_map(|order| {
-                    listings.get(&order.listing).map(|listing| ForceOrderEntry {
-                        order: order.clone(),
-                        listing: listing.clone(),
-                    })
-                })
-                .collect::<Vec<_>>();
-            Ok(orders.merge(&entries) > 0)
-        }
-        Some(Err(error)) => Err(error),
-        None => Err(MarketError::Disconnected(DisconnectReason::Normal)),
-    }
-}
-
-async fn publish_status(
-    publisher: &StreamPublisher<ForceOrderProtocol>,
-    status: ForceOrderStatus,
-) -> Result<(), StreamPublishError> {
-    publisher
-        .publish_reliable(ForceOrderStreamMessage::Status(status))
-        .await
-}
-
-async fn publish_error(publisher: &StreamPublisher<ForceOrderProtocol>, error: MarketError) {
-    let _ = publish_status(publisher, ForceOrderStatus::Error(error)).await;
-}
-
-#[cfg(test)]
-mod tests {
-
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "a test drives its subject on its own runtime so the paused clock it advances is the one the subject reads"
-    )]
-    fn current_test_handle() -> &'static tokio::runtime::Handle {
-        Box::leak(Box::new(tokio::runtime::Handle::current()))
-    }
-    use std::{
-        collections::VecDeque,
-        num::NonZeroUsize,
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicUsize, Ordering},
-        },
-        time::Duration,
-    };
-
-    use market_participants_connector::catalog::test_support;
-    use market_participants_model::{
-        decimal::{Price, Quantity},
-        listing::route::VenueRoute,
-        market::{
-            price::MarketPrice,
-            units::{MarketQuantity, PositionSide, QuantityUnit},
-        },
-    };
-    use tokio::sync::{mpsc, oneshot};
-    use widget::runtime::{WidgetRuntime, WidgetRuntimeConfig};
-
-    use super::*;
-
-    type FakeEvent = Result<Arc<Vec<ListingForceOrder>>, MarketError>;
-    type SetupReceiver = oneshot::Receiver<Result<FakeSubscription, MarketError>>;
-    type SubscriptionFixture = (
-        FakeSubscription,
-        mpsc::Sender<FakeEvent>,
-        oneshot::Receiver<()>,
-    );
-
-    fn binance_route() -> VenueRoute {
-        test_support::perp_route()
-    }
-
-    fn okx_route() -> VenueRoute {
-        test_support::route("okx", "swap")
-    }
-
-    fn routes() -> Arc<[VenueRoute]> {
-        Arc::from([binance_route(), okx_route()])
-    }
-
-    fn listing(route: &VenueRoute, symbol: &str) -> VenueListingKey {
-        test_support::listing_key(route, symbol)
-    }
-
-    fn unnamed_display() -> Arc<Catalog> {
-        Arc::new(Catalog::new())
-    }
-
-    fn force_order(route: &VenueRoute, symbol: &str, timestamp: i64) -> ListingForceOrder {
-        ListingForceOrder {
-            listing: test_support::listing_key(route, symbol),
-            price: MarketPrice {
-                value: Price::from(100_u64),
-                quote_asset: test_support::token("fixture", "USDT"),
-                basis: market_participants_model::listing::venue::PriceBasis::PerAssetUnit,
-            },
-            quantity: MarketQuantity::traded(Quantity::from(1_u64), QuantityUnit::Contracts)
-                .expect("a contract count is a traded quantity"),
-            position_side: PositionSide::Long,
-            timestamp: (timestamp),
-        }
-    }
-
-    #[derive(Clone)]
-    struct FakeSource {
-        binance: Arc<Mutex<VecDeque<SetupReceiver>>>,
-        okx: Arc<Mutex<VecDeque<SetupReceiver>>>,
-        listings: Arc<Vec<(VenueRoute, Vec<VenueListingKey>)>>,
-        attempts: Arc<AtomicUsize>,
-    }
-
-    #[derive(Debug)]
-    struct FakeSubscription {
-        events: mpsc::Receiver<FakeEvent>,
-        dropped: Option<oneshot::Sender<()>>,
-    }
-
-    impl Drop for FakeSubscription {
-        fn drop(&mut self) {
-            if let Some(dropped) = self.dropped.take() {
-                let _ = dropped.send(());
-            }
-        }
-    }
-
-    impl ForceOrderSource for FakeSource {
-        type Subscription = FakeSubscription;
-
-        async fn perpetual_listings(
-            &self,
-            route: &VenueRoute,
-        ) -> Result<Vec<VenueListingKey>, MarketError> {
-            Ok(self
-                .listings
-                .iter()
-                .find(|(candidate, _)| candidate == route)
-                .map(|(_, listings)| listings.clone())
-                .unwrap_or_default())
-        }
-
-        async fn subscribe_force_order(
-            &self,
-            route: VenueRoute,
-        ) -> Result<Self::Subscription, MarketError> {
-            self.attempts.fetch_add(1, Ordering::AcqRel);
-            let setups = if route == binance_route() {
-                &self.binance
-            } else if route == okx_route() {
-                &self.okx
-            } else {
-                return Err(MarketError::UnsupportedCapability {
-                    route,
-                    capability: market_participants_model::routing::CapabilityId::ForceOrder,
-                });
-            };
-            let setup = setups
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop_front()
-                .ok_or(MarketError::ServiceClosed)?;
-            setup.await.map_err(|_| MarketError::ServiceClosed)?
-        }
-    }
-
-    impl ForceOrderEventSubscription for FakeSubscription {
-        async fn recv(&mut self) -> Option<FakeEvent> {
-            self.events.recv().await
-        }
-    }
-
-    fn source(
-        binance: impl IntoIterator<Item = SetupReceiver>,
-        okx: impl IntoIterator<Item = SetupReceiver>,
-    ) -> FakeSource {
-        FakeSource {
-            binance: Arc::new(Mutex::new(binance.into_iter().collect())),
-            okx: Arc::new(Mutex::new(okx.into_iter().collect())),
-            listings: Arc::new(vec![
-                (binance_route(), vec![listing(&binance_route(), "BTCUSDT")]),
-                (okx_route(), vec![listing(&okx_route(), "BTCUSDT")]),
-            ]),
-            attempts: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    fn setup() -> (
-        oneshot::Sender<Result<FakeSubscription, MarketError>>,
-        SetupReceiver,
-    ) {
-        oneshot::channel()
-    }
-
-    fn subscription() -> SubscriptionFixture {
-        let (events, receiver) = mpsc::channel(8);
-        let (dropped, drop_receiver) = oneshot::channel();
-        (
-            FakeSubscription {
-                events: receiver,
-                dropped: Some(dropped),
-            },
-            events,
-            drop_receiver,
-        )
-    }
-
-    async fn wait_for_attempts(source: &FakeSource, expected: usize) {
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while source.attempts.load(Ordering::Acquire) < expected {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("subscription attempts should start");
-    }
-
-    async fn receive_status(
-        reliable: &mut widget::stream::ReliableStream<ForceOrderProtocol>,
-        expected: ForceOrderStatus,
-    ) {
-        loop {
-            let envelope = tokio::time::timeout(Duration::from_secs(1), reliable.recv())
-                .await
-                .expect("status should arrive")
-                .expect("reliable stream should remain open");
-            if let ForceOrderStreamMessage::Status(status) = envelope.message().as_ref()
-                && status == &expected
-            {
-                return;
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn retry_should_cancel_a_pending_setup_before_starting_the_replacement() {
-        let (mut first_binance, first_binance_setup) = setup();
-        let (first_okx, first_okx_setup) = setup();
-        let (second_binance, second_binance_setup) = setup();
-        let (second_okx, second_okx_setup) = setup();
-        let (first_okx_subscription, _first_okx_events, _first_okx_dropped) = subscription();
-        first_okx
-            .send(Ok(first_okx_subscription))
-            .expect("first OKX setup should be waiting");
-        let (second_binance_subscription, _second_binance_events, _second_binance_dropped) =
-            subscription();
-        let (second_okx_subscription, _second_okx_events, _second_okx_dropped) = subscription();
-        second_binance
-            .send(Ok(second_binance_subscription))
-            .expect("replacement Binance setup should be waiting");
-        second_okx
-            .send(Ok(second_okx_subscription))
-            .expect("replacement OKX setup should be waiting");
-        let source = source(
-            [first_binance_setup, second_binance_setup],
-            [first_okx_setup, second_okx_setup],
-        );
-        let mut runtime = WidgetRuntime::spawn(
-            current_test_handle(),
-            ForceOrderService::new(source.clone(), unnamed_display(), 10),
-        );
-        let mut reliable = runtime
-            .take_reliable_stream()
-            .expect("reliable stream should be available");
-
-        runtime
-            .client()
-            .call(ForceOrderRequest::Load { routes: routes() })
-            .await
-            .expect("initial stream should start");
-        wait_for_attempts(&source, 2).await;
-        runtime
-            .client()
-            .call(ForceOrderRequest::Retry { routes: routes() })
-            .await
-            .expect("replacement stream should start");
-
-        tokio::time::timeout(Duration::from_secs(1), first_binance.closed())
-            .await
-            .expect("pending setup should be cancelled promptly");
-        wait_for_attempts(&source, 4).await;
-        receive_status(&mut reliable, ForceOrderStatus::Ready).await;
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn retry_should_drop_old_subscriptions_and_suppress_late_events() {
-        let (first_binance_setup_sender, first_binance_setup) = setup();
-        let (first_okx_setup_sender, first_okx_setup) = setup();
-        let (second_binance_setup_sender, second_binance_setup) = setup();
-        let (second_okx_setup_sender, second_okx_setup) = setup();
-        let (first_binance, first_binance_events, first_binance_dropped) = subscription();
-        let (first_okx, _first_okx_events, first_okx_dropped) = subscription();
-        let (second_binance, second_binance_events, _second_binance_dropped) = subscription();
-        let (second_okx, _second_okx_events, _second_okx_dropped) = subscription();
-        first_binance_setup_sender.send(Ok(first_binance)).unwrap();
-        first_okx_setup_sender.send(Ok(first_okx)).unwrap();
-        second_binance_setup_sender
-            .send(Ok(second_binance))
-            .unwrap();
-        second_okx_setup_sender.send(Ok(second_okx)).unwrap();
-        let source = source(
-            [first_binance_setup, second_binance_setup],
-            [first_okx_setup, second_okx_setup],
-        );
-        let mut runtime = WidgetRuntime::spawn(
-            current_test_handle(),
-            ForceOrderService::new(source, unnamed_display(), 10),
-        );
-        let mut reliable = runtime.take_reliable_stream().unwrap();
-        let mut latest = runtime.latest_stream();
-
-        runtime
-            .client()
-            .call(ForceOrderRequest::Load { routes: routes() })
-            .await
-            .unwrap();
-        receive_status(&mut reliable, ForceOrderStatus::Ready).await;
-        latest.changed().await.unwrap();
-        let _ = latest.next_unseen();
-        runtime
-            .client()
-            .call(ForceOrderRequest::Retry { routes: routes() })
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), first_binance_dropped)
-            .await
-            .expect("old Binance subscription should be dropped")
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), first_okx_dropped)
-            .await
-            .expect("old OKX subscription should be dropped")
-            .unwrap();
-        assert!(
-            first_binance_events
-                .send(Ok(Arc::new(vec![force_order(
-                    &binance_route(),
-                    "BTCUSDT",
-                    1
-                )])))
-                .await
-                .is_err()
-        );
-        receive_status(&mut reliable, ForceOrderStatus::Ready).await;
-        latest.changed().await.unwrap();
-        let _ = latest.next_unseen();
-
-        second_binance_events
-            .send(Ok(Arc::new(vec![force_order(
-                &binance_route(),
-                "BTCUSDT",
-                2,
-            )])))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), latest.changed())
-            .await
-            .expect("replacement event should publish")
-            .unwrap();
-        let envelope = latest.next_unseen().expect("snapshot should be unseen");
-        let ForceOrderStreamMessage::Snapshot(snapshot) = envelope.message().as_ref() else {
-            panic!("latest value should be a force-order snapshot");
-        };
-        assert_eq!(snapshot.orders()[0].order().timestamp, 2);
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn stream_should_enforce_the_configured_order_capacity() {
-        let (binance_setup_sender, binance_setup) = setup();
-        let (okx_setup_sender, okx_setup) = setup();
-        let (binance, binance_events, _binance_dropped) = subscription();
-        let (okx, _okx_events, _okx_dropped) = subscription();
-        binance_setup_sender.send(Ok(binance)).unwrap();
-        okx_setup_sender.send(Ok(okx)).unwrap();
-        let mut runtime = WidgetRuntime::spawn(
-            current_test_handle(),
-            ForceOrderService::new(source([binance_setup], [okx_setup]), unnamed_display(), 2),
-        );
-        let mut reliable = runtime.take_reliable_stream().unwrap();
-        let mut latest = runtime.latest_stream();
-        runtime
-            .client()
-            .call(ForceOrderRequest::Load { routes: routes() })
-            .await
-            .unwrap();
-        receive_status(&mut reliable, ForceOrderStatus::Ready).await;
-        latest.changed().await.unwrap();
-        let _ = latest.next_unseen();
-
-        binance_events
-            .send(Ok(Arc::new(vec![
-                force_order(&binance_route(), "BTCUSDT", 1),
-                force_order(&binance_route(), "BTCUSDT", 3),
-                force_order(&binance_route(), "BTCUSDT", 2),
-            ])))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), latest.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        let envelope = latest.next_unseen().unwrap();
-        let ForceOrderStreamMessage::Snapshot(snapshot) = envelope.message().as_ref() else {
-            panic!("latest value should be a force-order snapshot");
-        };
-        assert_eq!(
-            snapshot
-                .orders()
-                .iter()
-                .map(|row| row.order().timestamp)
-                .collect::<Vec<_>>(),
-            [2, 3]
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_batch_that_changes_nothing_should_not_publish_a_snapshot() {
-        let (binance_setup_sender, binance_setup) = setup();
-        let (okx_setup_sender, okx_setup) = setup();
-        let (binance, binance_events, _binance_dropped) = subscription();
-        let (okx, _okx_events, _okx_dropped) = subscription();
-        binance_setup_sender.send(Ok(binance)).unwrap();
-        okx_setup_sender.send(Ok(okx)).unwrap();
-        let mut runtime = WidgetRuntime::spawn(
-            current_test_handle(),
-            ForceOrderService::new(source([binance_setup], [okx_setup]), unnamed_display(), 2),
-        );
-        let mut reliable = runtime.take_reliable_stream().unwrap();
-        let mut latest = runtime.latest_stream();
-        runtime
-            .client()
-            .call(ForceOrderRequest::Load { routes: routes() })
-            .await
-            .unwrap();
-        receive_status(&mut reliable, ForceOrderStatus::Ready).await;
-        while latest.next_unseen().is_some() {}
-
-        binance_events
-            .send(Ok(Arc::new(vec![
-                force_order(&binance_route(), "BTCUSDT", 2),
-                force_order(&binance_route(), "BTCUSDT", 3),
-            ])))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), latest.changed())
-            .await
-            .expect("a batch that changes the retained orders should publish")
-            .unwrap();
-        while latest.next_unseen().is_some() {}
-
-        binance_events
-            .send(Ok(Arc::new(vec![force_order(
-                &binance_route(),
-                "BTCUSDT",
-                1,
-            )])))
-            .await
-            .unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), latest.changed())
-                .await
-                .is_err(),
-            "a batch that changed nothing should not publish a snapshot"
-        );
-
-        binance_events
-            .send(Ok(Arc::new(vec![force_order(
-                &binance_route(),
-                "BTCUSDT",
-                4,
-            )])))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), latest.changed())
-            .await
-            .expect("the stream should still publish what does change")
-            .unwrap();
-        let envelope = latest.next_unseen().expect("snapshot should be unseen");
-        let ForceOrderStreamMessage::Snapshot(snapshot) = envelope.message().as_ref() else {
-            panic!("latest value should be a force-order snapshot");
-        };
-        assert_eq!(
-            snapshot
-                .orders()
-                .iter()
-                .map(|row| row.order().timestamp)
-                .collect::<Vec<_>>(),
-            [3, 4]
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn an_event_of_an_unpublished_listing_should_not_be_retained() {
-        let (binance_setup_sender, binance_setup) = setup();
-        let (okx_setup_sender, okx_setup) = setup();
-        let (binance, binance_events, _binance_dropped) = subscription();
-        let (okx, _okx_events, _okx_dropped) = subscription();
-        binance_setup_sender.send(Ok(binance)).unwrap();
-        okx_setup_sender.send(Ok(okx)).unwrap();
-        let mut runtime = WidgetRuntime::spawn(
-            current_test_handle(),
-            ForceOrderService::new(source([binance_setup], [okx_setup]), unnamed_display(), 10),
-        );
-        let mut reliable = runtime.take_reliable_stream().unwrap();
-        let mut latest = runtime.latest_stream();
-        runtime
-            .client()
-            .call(ForceOrderRequest::Load { routes: routes() })
-            .await
-            .unwrap();
-        receive_status(&mut reliable, ForceOrderStatus::Ready).await;
-        while latest.next_unseen().is_some() {}
-
-        binance_events
-            .send(Ok(Arc::new(vec![
-                force_order(&binance_route(), "BTCUSDT", 1),
-                force_order(&binance_route(), "DOGEUSDT", 2),
-            ])))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), latest.changed())
-            .await
-            .expect("the published listing's event should publish")
-            .unwrap();
-        let envelope = latest.next_unseen().expect("snapshot should be unseen");
-        let ForceOrderStreamMessage::Snapshot(snapshot) = envelope.message().as_ref() else {
-            panic!("latest value should be a force-order snapshot");
-        };
-        assert_eq!(snapshot.len(), 1);
-        assert_eq!(
-            snapshot.orders()[0].order().listing,
-            test_support::listing_key(&binance_route(), "BTCUSDT")
-        );
-        runtime.shutdown().await;
-    }
-
-    #[derive(Clone)]
-    struct NamingSource {
-        listings: Arc<Vec<VenueListingKey>>,
-        batch: Arc<Vec<ListingForceOrder>>,
-    }
-
-    struct NamingSubscription {
-        batch: Option<Arc<Vec<ListingForceOrder>>>,
-    }
-
-    impl ForceOrderSource for NamingSource {
-        type Subscription = NamingSubscription;
-
-        async fn perpetual_listings(
-            &self,
-            _route: &VenueRoute,
-        ) -> Result<Vec<VenueListingKey>, MarketError> {
-            Ok(self.listings.as_ref().clone())
-        }
-
-        async fn subscribe_force_order(
-            &self,
-            _route: VenueRoute,
-        ) -> Result<Self::Subscription, MarketError> {
-            Ok(NamingSubscription {
-                batch: Some(Arc::clone(&self.batch)),
-            })
-        }
-    }
-
-    impl ForceOrderEventSubscription for NamingSubscription {
-        async fn recv(&mut self) -> Option<FakeEvent> {
-            match self.batch.take() {
-                Some(batch) => Some(Ok(batch)),
-                None => std::future::pending().await,
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn a_row_should_be_named_by_the_generation_the_service_was_given() {
-        let route = test_support::spot_route();
-        let key = test_support::listing_key(&route, "BTCUSDT");
-        let fixture = test_support::Fixture::new(vec![test_support::entry(
-            &route,
-            test_support::spot_token(test_support::VENUE, "BTC", "USDT"),
-            "BTCUSDT",
-        )]);
-        fixture
-            .ensure()
-            .await
-            .expect("the fixture spot route publishes its catalog");
-        let published = fixture
-            .catalog()
-            .cached_listing_instrument(&key)
-            .expect("the published generation names the listing");
-        let display = Arc::clone(fixture.catalog_arc());
-
-        let mut runtime = WidgetRuntime::spawn(
-            current_test_handle(),
-            ForceOrderService::new(
-                NamingSource {
-                    listings: Arc::new(vec![key.clone()]),
-                    batch: Arc::new(vec![force_order(&route, "BTCUSDT", 1)]),
-                },
-                display,
-                10,
-            ),
-        );
-        let mut reliable = runtime.take_reliable_stream().unwrap();
-        let mut latest = runtime.latest_stream();
-
-        runtime
-            .client()
-            .call(ForceOrderRequest::Load { routes: routes() })
-            .await
-            .unwrap();
-        receive_status(&mut reliable, ForceOrderStatus::Ready).await;
-        latest.changed().await.unwrap();
-        let envelope = latest.next_unseen().expect("snapshot should be unseen");
-        let ForceOrderStreamMessage::Snapshot(snapshot) = envelope.message().as_ref() else {
-            panic!("latest value should be a force-order snapshot");
-        };
-        let label = snapshot.orders()[0]
-            .listing_label()
-            .clone()
-            .expect("the injected generation names the row");
-
-        assert_eq!(label.as_str(), published.as_str());
-        assert_ne!(
-            label.as_str(),
-            "BTCUSDT",
-            "the venue's own symbol is not the name of the listing"
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_row_should_be_written_at_the_precision_of_its_published_listing() {
-        let route = test_support::spot_route();
-        let key = test_support::listing_key(&route, "BTCUSDT");
-        let mut published = test_support::entry(
-            &route,
-            test_support::spot_token(test_support::VENUE, "BTC", "USDT"),
-            "BTCUSDT",
-        );
-        published.snapshot.rules.common.price.tick = "0.01"
-            .parse()
-            .expect("the published price tick should parse");
-        published.snapshot.rules.common.quantity.step = "0.001"
-            .parse()
-            .expect("the published quantity step should parse");
-        let fixture = test_support::Fixture::new(vec![published]);
-        fixture
-            .ensure()
-            .await
-            .expect("the fixture spot route publishes its catalog");
-        let display = Arc::clone(fixture.catalog_arc());
-
-        let mut runtime = WidgetRuntime::spawn(
-            current_test_handle(),
-            ForceOrderService::new(
-                NamingSource {
-                    listings: Arc::new(vec![key]),
-                    batch: Arc::new(vec![force_order(&route, "BTCUSDT", 1)]),
-                },
-                display,
-                10,
-            ),
-        );
-        let mut reliable = runtime.take_reliable_stream().unwrap();
-        let mut latest = runtime.latest_stream();
-
-        runtime
-            .client()
-            .call(ForceOrderRequest::Load { routes: routes() })
-            .await
-            .unwrap();
-        receive_status(&mut reliable, ForceOrderStatus::Ready).await;
-        latest.changed().await.unwrap();
-        let envelope = latest.next_unseen().expect("snapshot should be unseen");
-        let ForceOrderStreamMessage::Snapshot(snapshot) = envelope.message().as_ref() else {
-            panic!("latest value should be a force-order snapshot");
-        };
-        let display = snapshot.orders()[0].display(time::UtcOffset::UTC);
-
-        assert_eq!(
-            [display.price.as_str(), display.quantity.as_str()],
-            ["100.00", "1.000"]
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn a_row_the_generation_does_not_name_should_carry_no_label() {
-        let route = test_support::spot_route();
-        let key = test_support::listing_key(&route, "BTCUSDT");
-        let unnamed = test_support::listing_key(&route, "ETHUSDT");
-        let fixture = test_support::Fixture::new(vec![test_support::entry(
-            &route,
-            test_support::spot_token(test_support::VENUE, "BTC", "USDT"),
-            "BTCUSDT",
-        )]);
-        fixture
-            .ensure()
-            .await
-            .expect("the fixture spot route publishes its catalog");
-        let display = Arc::clone(fixture.catalog_arc());
-
-        let mut runtime = WidgetRuntime::spawn(
-            current_test_handle(),
-            ForceOrderService::new(
-                NamingSource {
-                    listings: Arc::new(vec![key.clone(), unnamed.clone()]),
-                    batch: Arc::new(vec![force_order(&route, "ETHUSDT", 1)]),
-                },
-                display,
-                10,
-            ),
-        );
-        let mut reliable = runtime.take_reliable_stream().unwrap();
-        let mut latest = runtime.latest_stream();
-
-        runtime
-            .client()
-            .call(ForceOrderRequest::Load { routes: routes() })
-            .await
-            .unwrap();
-        receive_status(&mut reliable, ForceOrderStatus::Ready).await;
-        latest.changed().await.unwrap();
-        let envelope = latest.next_unseen().expect("snapshot should be unseen");
-        let ForceOrderStreamMessage::Snapshot(snapshot) = envelope.message().as_ref() else {
-            panic!("latest value should be a force-order snapshot");
-        };
-
-        assert!(
-            fixture
-                .catalog()
-                .cached_listing_instrument(&unnamed)
-                .is_err(),
-            "the fixture really published no name for the listing"
-        );
-        assert!(
-            snapshot.orders()[0].listing_label().is_none(),
-            "a listing the generation does not name keeps no label"
-        );
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn subscription_error_should_be_terminal_without_retrying() {
-        let (binance_setup_sender, binance_setup) = setup();
-        let (okx_setup_sender, okx_setup) = setup();
-        let (binance, binance_events, _binance_dropped) = subscription();
-        let (okx, _okx_events, _okx_dropped) = subscription();
-        binance_setup_sender.send(Ok(binance)).unwrap();
-        okx_setup_sender.send(Ok(okx)).unwrap();
-        let source = source([binance_setup], [okx_setup]);
-        let mut runtime = WidgetRuntime::spawn(
-            current_test_handle(),
-            ForceOrderService::new(source.clone(), unnamed_display(), 10),
-        );
-        let mut reliable = runtime.take_reliable_stream().unwrap();
-        runtime
-            .client()
-            .call(ForceOrderRequest::Load { routes: routes() })
-            .await
-            .unwrap();
-        receive_status(&mut reliable, ForceOrderStatus::Ready).await;
-
-        binance_events
-            .send(Err(MarketError::Disconnected(DisconnectReason::Normal)))
-            .await
-            .unwrap();
-        receive_status(
-            &mut reliable,
-            ForceOrderStatus::Error(MarketError::Disconnected(DisconnectReason::Normal)),
-        )
-        .await;
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        assert_eq!(source.attempts.load(Ordering::Acquire), 2);
-        runtime.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn shutdown_should_cancel_a_stream_blocked_by_reliable_backpressure() {
-        let (binance_setup_sender, binance_setup) = setup();
-        let (okx_setup_sender, okx_setup) = setup();
-        let (binance, _binance_events, _binance_dropped) = subscription();
-        let (okx, _okx_events, _okx_dropped) = subscription();
-        binance_setup_sender.send(Ok(binance)).unwrap();
-        okx_setup_sender.send(Ok(okx)).unwrap();
-        let source = source([binance_setup], [okx_setup]);
-        let config = WidgetRuntimeConfig::new(
-            NonZeroUsize::new(1).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-            Duration::from_secs(1),
-        );
-        let runtime = WidgetRuntime::spawn_with_config(
-            current_test_handle(),
-            ForceOrderService::new(source.clone(), unnamed_display(), 10),
-            config,
-        );
-        runtime
-            .client()
-            .call(ForceOrderRequest::Load { routes: routes() })
-            .await
-            .unwrap();
-        wait_for_attempts(&source, 2).await;
-
-        tokio::time::timeout(Duration::from_secs(1), runtime.shutdown())
-            .await
-            .expect("shutdown should cancel the blocked reliable publish");
     }
 }

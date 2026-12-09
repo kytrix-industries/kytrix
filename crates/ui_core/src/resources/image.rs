@@ -1,10 +1,77 @@
-use std::io::Cursor;
+use std::{io::Cursor, sync::Arc};
 
+use ahash::AHashMap;
 use bytes::Bytes;
 use image::{ImageDecoder, ImageReader};
 use moxcms::{ColorProfile, Layout as CmsLayout, TransformOptions};
 
-use crate::error::ResourceError;
+use crate::{color::Color, error::ResourceError, resources::ResourceId, tree::NodeId};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageFit {
+    #[default]
+    Contain,
+    Cover,
+    Fill,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageContent {
+    pub resource_id: ResourceId,
+    pub image: Arc<DecodedImage>,
+    pub fit: ImageFit,
+    pub tint: Color,
+}
+
+impl ImageContent {
+    pub fn new(resource_id: ResourceId, image: Arc<DecodedImage>) -> Self {
+        Self {
+            resource_id,
+            image,
+            fit: ImageFit::Contain,
+            tint: Color::WHITE,
+        }
+    }
+
+    pub const fn with_fit(mut self, fit: ImageFit) -> Self {
+        self.fit = fit;
+        self
+    }
+
+    pub const fn with_tint(mut self, tint: Color) -> Self {
+        self.tint = tint;
+        self
+    }
+}
+
+#[derive(Default)]
+pub struct ImageStore {
+    entries: AHashMap<NodeId, ImageContent>,
+}
+
+impl ImageStore {
+    pub fn new() -> Self {
+        Self {
+            entries: AHashMap::with_capacity(16),
+        }
+    }
+
+    pub fn set(&mut self, node: NodeId, content: ImageContent) {
+        self.entries.insert(node, content);
+    }
+
+    pub fn get(&self, node: NodeId) -> Option<&ImageContent> {
+        self.entries.get(&node)
+    }
+
+    pub fn remove(&mut self, node: NodeId) {
+        self.entries.remove(&node);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedImage {

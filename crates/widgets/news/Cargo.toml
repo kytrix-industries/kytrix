@@ -5,30 +5,29 @@ publish.workspace = true
 edition.workspace = true
 
 [features]
-# The notification sound backend (`rodio` -> `cpal` -> ALSA on Linux). Off for the
-# acceptance build, whose Linux host has no `libasound2-dev`; everything above the
-# device (the seam, the throttle, the silent host) stays compiled either way.
 audio = ["dep:rodio"]
 
 [dependencies]
-app_config = { workspace = true }
-ui_kit = { workspace = true }
-bytes = { workspace = true }
-i18n = { workspace = true }
-kytrix_service_provider = { workspace = true }
-log = { workspace = true }
-network = { workspace = true }
+accesskit.workspace = true
+app_config.workspace = true
+bytes.workspace = true
+i18n.workspace = true
+kytrix_service_provider.workspace = true
+log.workspace = true
+network.workspace = true
 rodio = { workspace = true, features = ["playback", "hound"], optional = true }
-serde = { workspace = true, features = ["derive"] }
-smol_str = { workspace = true }
-time = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-ui_core = { workspace = true }
-widget = { workspace = true }
+serde.workspace = true
+smol_str = { workspace = true, features = ["serde"] }
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+ui_core.workspace = true
+ui_kit.workspace = true
+widget.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+kytrix_proto.workspace = true
+kytrix_service_provider = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
 widget = { workspace = true, features = ["test-support"] }
-
-[lints]
-workspace = true

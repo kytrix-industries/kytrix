@@ -1,422 +1,367 @@
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::collections::BTreeMap;
 
+use ahash::AHashMap;
+use i18n::t_smol;
+use market_participants_connector::{
+    catalog::{display::catalog::DisplaySnapshot, error::CatalogError},
+    connector::MarketParticipantsConnector,
+    market::error::MarketError,
+};
 use market_participants_model::{
-    listing::rules::ListingPrecision, market::book::ListingForceOrder,
+    decimal::{UnixMillis, validate_timestamp},
+    instrument::InstrumentKind,
+    listing::{
+        route::{VenueListingKey, VenueRoute},
+        rules::ListingPrecision,
+    },
+    market::{book::ListingForceOrder, units::PositionSide},
+    routing::CapabilityId,
 };
-use smol_str::{SmolStr, ToSmolStr, format_smolstr};
-use time::{OffsetDateTime, UtcOffset};
+use smol_str::{SmolStr, format_smolstr};
+use thiserror::Error;
+use widget::prelude::{FailureSpec, LanguageState, LocalizedText};
 
-pub(super) const MAX_FORCE_ORDERS: usize = 200;
+pub const MAX_FORCE_ORDERS: usize = 200;
 
-pub(super) type ForceOrderListingLabel = Option<SmolStr>;
-
-#[derive(Clone, Debug)]
-pub(super) struct ForceOrderListing {
-    pub label: ForceOrderListingLabel,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForceOrderListingMeta {
+    pub label: Option<SmolStr>,
     pub precision: Option<ListingPrecision>,
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct ForceOrderEntry {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForceOrderEntry {
     pub order: ListingForceOrder,
-    pub listing: ForceOrderListing,
+    pub meta: ForceOrderListingMeta,
 }
 
-#[derive(Clone, Debug, Default)]
-pub(super) struct ForceOrderSnapshot {
-    orders: Arc<[Arc<ForceOrderRow>]>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForceOrderRow {
+    pub id: u64,
+    pub order: ListingForceOrder,
+    pub meta: ForceOrderListingMeta,
 }
 
-impl ForceOrderSnapshot {
-    pub(super) fn orders(&self) -> &[Arc<ForceOrderRow>] {
-        &self.orders
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.orders.len()
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForceOrderInsertOutcome {
+    InsertedTop(PositionSide),
+    Inserted,
+    DroppedOlder,
 }
 
-impl PartialEq for ForceOrderSnapshot {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.orders, &other.orders)
-    }
-}
-
-impl Eq for ForceOrderSnapshot {}
-
-#[derive(Debug)]
-pub(super) struct ForceOrderRow {
-    order: ListingForceOrder,
-    listing: ForceOrderListing,
-    display: Mutex<Option<(UtcOffset, Arc<ForceOrderDisplay>)>>,
-}
-
-impl ForceOrderRow {
-    pub(super) const fn order(&self) -> &ListingForceOrder {
-        &self.order
-    }
-
-    pub(super) fn listing_label(&self) -> &ForceOrderListingLabel {
-        &self.listing.label
-    }
-
-    pub(super) fn display(&self, zone: UtcOffset) -> Arc<ForceOrderDisplay> {
-        let mut cached = self.display.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((cached_zone, display)) = cached.as_ref()
-            && *cached_zone == zone
-        {
-            return Arc::clone(display);
-        }
-
-        let display = Arc::new(ForceOrderDisplay::new(&self.order, &self.listing, zone));
-        *cached = Some((zone, Arc::clone(&display)));
-        display
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct ForceOrderDisplay {
-    pub price: SmolStr,
-    pub quantity: SmolStr,
-    pub time: SmolStr,
-}
-
-impl ForceOrderDisplay {
-    fn new(order: &ListingForceOrder, listing: &ForceOrderListing, zone: UtcOffset) -> Self {
-        let (price, quantity) = match listing.precision {
-            Some(precision) => (
-                order
-                    .price
-                    .value
-                    .format_and_round_tick(precision.price_tick),
-                order
-                    .quantity
-                    .value
-                    .format_and_round_tick(precision.quantity_tick),
-            ),
-            None => (
-                order.price.value.to_smolstr(),
-                order.quantity.value.to_smolstr(),
-            ),
-        };
-        Self {
-            price,
-            quantity,
-            time: format_time(order.timestamp, zone),
-        }
-    }
-}
-
-pub(super) struct ForceOrderState {
-    orders: BTreeMap<(i64, u64), Arc<ForceOrderRow>>,
-    snapshot_orders: Arc<[Arc<ForceOrderRow>]>,
-    snapshot_dirty: bool,
+#[derive(Clone, Debug)]
+pub struct ForceOrderStore {
+    entries: BTreeMap<(UnixMillis, u64), ForceOrderRow>,
+    newest_first_keys: Vec<(UnixMillis, u64)>,
     next_id: u64,
-    maximum_orders: usize,
+    max_orders: usize,
 }
 
-impl ForceOrderState {
-    pub(super) fn new(maximum_orders: usize) -> Self {
+impl Default for ForceOrderStore {
+    fn default() -> Self {
+        Self::new(MAX_FORCE_ORDERS)
+    }
+}
+
+impl ForceOrderStore {
+    pub fn new(max_orders: usize) -> Self {
+        let clamped = max_orders.clamp(1, MAX_FORCE_ORDERS);
         Self {
-            orders: BTreeMap::new(),
-            snapshot_orders: Arc::from([]),
-            snapshot_dirty: false,
+            entries: BTreeMap::new(),
+            newest_first_keys: Vec::with_capacity(clamped),
             next_id: 1,
-            maximum_orders: maximum_orders.clamp(1, MAX_FORCE_ORDERS),
+            max_orders: clamped,
         }
     }
 
-    pub(super) fn merge(&mut self, orders: &[ForceOrderEntry]) -> usize {
-        let mut retained = 0;
-        for entry in orders {
-            let id = self.next_id;
-            self.next_id = self.next_id.wrapping_add(1).max(1);
-            let key = (entry.order.timestamp, id);
-            if self.orders.len() == self.maximum_orders {
-                if self
-                    .orders
-                    .first_key_value()
-                    .is_some_and(|(oldest, _)| key < *oldest)
-                {
-                    continue;
-                }
-                self.orders.pop_first();
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.newest_first_keys.clear();
+    }
+
+    pub fn insert(&mut self, entry: ForceOrderEntry) -> ForceOrderInsertOutcome {
+        if validate_timestamp(entry.order.timestamp, "force_order.timestamp").is_err() {
+            return ForceOrderInsertOutcome::DroppedOlder;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let key = (entry.order.timestamp, id);
+
+        if self.entries.len() == self.max_orders {
+            if self
+                .entries
+                .first_key_value()
+                .is_some_and(|(oldest, _)| key < *oldest)
+            {
+                return ForceOrderInsertOutcome::DroppedOlder;
             }
-
-            self.orders.insert(
-                key,
-                Arc::new(ForceOrderRow {
-                    order: entry.order.clone(),
-                    listing: entry.listing.clone(),
-                    display: Mutex::new(None),
-                }),
-            );
-            retained += 1;
+            self.entries.pop_first();
         }
 
-        if retained > 0 {
-            self.snapshot_dirty = true;
+        let side = entry.order.position_side;
+        self.entries.insert(
+            key,
+            ForceOrderRow {
+                id,
+                order: entry.order,
+                meta: entry.meta,
+            },
+        );
+        self.rebuild_index();
+
+        if self.newest_first_keys.first() == Some(&key) {
+            ForceOrderInsertOutcome::InsertedTop(side)
+        } else {
+            ForceOrderInsertOutcome::Inserted
         }
-        retained
     }
 
-    pub(super) fn snapshot(&mut self) -> ForceOrderSnapshot {
-        if self.snapshot_dirty {
-            let mut orders = Vec::with_capacity(self.orders.len());
-            orders.extend(self.orders.values().cloned());
-            self.snapshot_orders = orders.into();
-            self.snapshot_dirty = false;
+    pub fn get_newest_first(&self, index: usize) -> Option<&ForceOrderRow> {
+        let key = self.newest_first_keys.get(index)?;
+        self.entries.get(key)
+    }
+
+    pub fn position_by_id(&self, id: u64) -> Option<usize> {
+        self.newest_first_keys
+            .iter()
+            .position(|key| self.entries.get(key).is_some_and(|row| row.id == id))
+    }
+
+    pub fn refresh_metadata(&mut self, connector: &MarketParticipantsConnector) {
+        let display = connector.catalog().cached_display();
+        for row in self.entries.values_mut() {
+            let listing = &row.order.listing;
+            if let Some(meta) = resolve_listing_meta(&display, connector, listing) {
+                row.meta = meta;
+            }
         }
-        ForceOrderSnapshot {
-            orders: self.snapshot_orders.clone(),
-        }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.newest_first_keys.clear();
+        self.newest_first_keys
+            .extend(self.entries.keys().rev().copied());
     }
 }
 
-fn format_time(timestamp: i64, zone: UtcOffset) -> SmolStr {
-    OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp) * 1_000_000)
-        .ok()
-        .and_then(|datetime| datetime.checked_to_offset(zone))
-        .map_or_else(
-            || SmolStr::new_static("--:--:--.---"),
-            |datetime| {
-                format_smolstr!(
-                    "{:02}:{:02}:{:02}.{:03}",
-                    datetime.hour(),
-                    datetime.minute(),
-                    datetime.second(),
-                    datetime.millisecond()
-                )
+#[derive(Clone, Debug)]
+pub struct ForceOrderWarm {
+    pub store: ForceOrderStore,
+    pub scroll_y: f32,
+    pub selected_row_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum ForceOrderError {
+    #[error("market is not loaded")]
+    MarketNotLoaded,
+    #[error("capability {capability} is not supported for route {route}")]
+    UnsupportedCapability { route: SmolStr, capability: SmolStr },
+    #[error("force order stream disconnected: {cause}")]
+    Disconnected { cause: SmolStr },
+    #[error("{operation} timed out after {timeout_ms}ms")]
+    Timeout { operation: SmolStr, timeout_ms: u64 },
+    #[error("market participant service is closed")]
+    ServiceClosed,
+    #[error("network error: {cause}")]
+    Network { cause: SmolStr },
+    #[error("protocol error while performing {operation}")]
+    Protocol { operation: SmolStr },
+    #[error("configuration error: {detail}")]
+    Configuration { detail: SmolStr },
+    #[error("catalog error: {detail}")]
+    Catalog { detail: SmolStr },
+}
+
+impl ForceOrderError {
+    pub fn from_market_error(error: &MarketError) -> Self {
+        if error.is_venue_not_loaded() {
+            return Self::MarketNotLoaded;
+        }
+        match error {
+            MarketError::Catalog(catalog_error)
+                if matches!(
+                    catalog_error.as_ref(),
+                    CatalogError::RouteNotRegistered { .. } | CatalogError::CatalogNotLoaded { .. }
+                ) =>
+            {
+                Self::MarketNotLoaded
+            }
+            MarketError::UnsupportedCapability { route, capability } => {
+                Self::UnsupportedCapability {
+                    route: format_smolstr!("{route}"),
+                    capability: format_smolstr!("{capability}"),
+                }
+            }
+            MarketError::Disconnected(reason) => Self::Disconnected {
+                cause: format_smolstr!("{reason}"),
             },
+            MarketError::Timeout {
+                operation,
+                timeout_ms,
+            } => Self::Timeout {
+                operation: operation.clone(),
+                timeout_ms: *timeout_ms,
+            },
+            MarketError::ServiceClosed => Self::ServiceClosed,
+            MarketError::Network(network) => Self::Network {
+                cause: format_smolstr!("{network}"),
+            },
+            MarketError::Protocol { operation } => Self::Protocol {
+                operation: operation.clone(),
+            },
+            MarketError::Configuration(detail) => Self::Configuration {
+                detail: detail.clone(),
+            },
+            MarketError::Catalog(catalog_error) => Self::Catalog {
+                detail: format_smolstr!("{catalog_error}"),
+            },
+            MarketError::CatalogSource(source_error) => Self::Catalog {
+                detail: format_smolstr!("{source_error}"),
+            },
+            MarketError::ListingRouteMismatch { .. }
+            | MarketError::Model(_)
+            | MarketError::InvalidRequest { .. } => Self::Configuration {
+                detail: format_smolstr!("{error}"),
+            },
+        }
+    }
+
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::MarketNotLoaded => "market_not_loaded",
+            Self::UnsupportedCapability { .. } => "unsupported_capability",
+            Self::Disconnected { .. } => "disconnected",
+            Self::Timeout { .. } => "timeout",
+            Self::ServiceClosed => "service_closed",
+            Self::Network { .. } => "network",
+            Self::Protocol { .. } => "protocol",
+            Self::Configuration { .. } => "configuration",
+            Self::Catalog { .. } => "catalog",
+        }
+    }
+
+    pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
+        let tr = lang.translate();
+        match self {
+            Self::MarketNotLoaded => lang.text("instrument_selector.market_not_loaded"),
+            Self::UnsupportedCapability { route, capability } => t_smol!(
+                tr,
+                "error.market.unsupported_capability",
+                capability = capability,
+                route = route,
+            ),
+            Self::Disconnected { cause } => {
+                t_smol!(tr, "error.market.disconnected", cause = cause)
+            }
+            Self::Timeout {
+                operation,
+                timeout_ms,
+            } => t_smol!(
+                tr,
+                "error.market.timeout",
+                operation = operation,
+                timeout_ms = timeout_ms,
+            ),
+            Self::ServiceClosed => lang.text("error.market.service_closed"),
+            Self::Network { cause } => t_smol!(tr, "error.disconnect.network", cause = cause),
+            Self::Protocol { operation } => t_smol!(
+                tr,
+                "error.market.protocol",
+                operation = operation,
+                reason = operation,
+            ),
+            Self::Configuration { detail } => {
+                t_smol!(tr, "error.market.configuration", detail = detail)
+            }
+            Self::Catalog { detail } => detail.clone(),
+        }
+    }
+
+    pub fn to_failure_spec(&self, lang: &LanguageState) -> FailureSpec {
+        FailureSpec::new(
+            SmolStr::new_static(self.code()),
+            LocalizedText::literal(self.localized_message(lang)),
         )
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use market_participants_connector::catalog::test_support;
-    use market_participants_model::{
-        decimal::{Price, Quantity},
-        listing::route::VenueListingKey,
-        market::{
-            price::MarketPrice,
-            units::{MarketQuantity, PositionSide, QuantityUnit},
-        },
-    };
-
-    use super::*;
-
-    fn listing(scope: &str, symbol: &str) -> VenueListingKey {
-        test_support::listing_key(&test_support::route("binance", scope), symbol)
-    }
-
-    fn order(scope: &str, symbol: &str, timestamp: i64) -> ListingForceOrder {
-        ListingForceOrder {
-            listing: listing(scope, symbol),
-            price: MarketPrice {
-                value: Price::from(100_u64),
-                quote_asset: test_support::token("fixture", "USDT"),
-                basis: market_participants_model::listing::venue::PriceBasis::PerAssetUnit,
-            },
-            quantity: MarketQuantity::traded(Quantity::from(2_u64), QuantityUnit::Contracts)
-                .expect("a contract count is a traded quantity"),
-            position_side: PositionSide::Long,
-            timestamp: (timestamp),
-        }
-    }
-
-    fn entry(scope: &str, symbol: &str, timestamp: i64) -> ForceOrderEntry {
-        ForceOrderEntry {
-            order: order(scope, symbol, timestamp),
-            listing: ForceOrderListing {
-                label: Some(SmolStr::new(symbol)),
-                precision: Some(precision()),
-            },
-        }
-    }
-
-    fn precision() -> ListingPrecision {
-        ListingPrecision {
-            price_tick: "0.01".parse().expect("a price tick should parse"),
-            quantity_tick: "0.001".parse().expect("a quantity step should parse"),
-        }
-    }
-
-    #[test]
-    fn merge_should_keep_only_the_newest_orders_in_chronological_order() {
-        let mut state = ForceOrderState::new(2);
-
-        state.merge(&[
-            entry("perpetual", "BTCUSDT", 3),
-            entry("perpetual", "BTCUSDT", 1),
-            entry("perpetual", "BTCUSDT", 2),
-        ]);
-        let snapshot = state.snapshot();
-
-        assert_eq!(
-            snapshot
-                .orders()
+pub fn discover_force_order_routes(connector: &MarketParticipantsConnector) -> Vec<VenueRoute> {
+    let mut routes: Vec<VenueRoute> = connector
+        .venues()
+        .entries()
+        .iter()
+        .filter(|(route, entry)| {
+            entry
+                .capabilities
                 .iter()
-                .map(|row| row.order().timestamp)
-                .collect::<Vec<_>>(),
-            vec![2, 3]
-        );
+                .any(|support| support.capability == CapabilityId::ForceOrder)
+                && connector.catalog().cached_listings(route).is_some()
+        })
+        .map(|(route, _)| route.clone())
+        .collect();
+    routes.sort();
+    routes
+}
+
+pub fn collect_perpetual_listings(
+    connector: &MarketParticipantsConnector,
+    route: &VenueRoute,
+) -> AHashMap<VenueListingKey, ForceOrderListingMeta> {
+    let Some(entries) = connector.catalog().cached_listings(route) else {
+        return AHashMap::new();
+    };
+    let display = connector.catalog().cached_display();
+    let mut listings = AHashMap::with_capacity(entries.len());
+    for entry in entries.iter() {
+        if entry.instrument.kind() != InstrumentKind::Perpetual {
+            continue;
+        }
+        let key = entry.listing.key.clone();
+        let label = display
+            .listing_instrument(&key)
+            .ok()
+            .map(|name| SmolStr::new(name.as_str()))
+            .or_else(|| {
+                connector
+                    .catalog()
+                    .native_symbol(&key)
+                    .map(|symbol| SmolStr::new(symbol.as_str()))
+            });
+        let precision = display
+            .listing_precision(&key)
+            .or_else(|| Some(ListingPrecision::of(&entry.snapshot.rules)));
+        listings.insert(key, ForceOrderListingMeta { label, precision });
     }
+    listings
+}
 
-    #[test]
-    fn stale_batch_should_not_invalidate_a_full_snapshot() {
-        let mut state = ForceOrderState::new(2);
-        state.merge(&[
-            entry("perpetual", "BTCUSDT", 2),
-            entry("perpetual", "BTCUSDT", 3),
-        ]);
-        let before = state.snapshot();
-
-        let retained = state.merge(&[entry("perpetual", "BTCUSDT", 1)]);
-        let after = state.snapshot();
-
-        assert!(retained == 0 && Arc::ptr_eq(&before.orders, &after.orders));
+fn resolve_listing_meta(
+    display: &DisplaySnapshot,
+    connector: &MarketParticipantsConnector,
+    key: &VenueListingKey,
+) -> Option<ForceOrderListingMeta> {
+    let label = display
+        .listing_instrument(key)
+        .ok()
+        .map(|name| SmolStr::new(name.as_str()))
+        .or_else(|| {
+            connector
+                .catalog()
+                .native_symbol(key)
+                .map(|symbol| SmolStr::new(symbol.as_str()))
+        });
+    let precision = display.listing_precision(key);
+    if label.is_none() && precision.is_none() {
+        return None;
     }
-
-    #[test]
-    fn identical_orders_should_remain_distinct_without_a_source_identity() {
-        let mut state = ForceOrderState::new(2);
-        let order = entry("perpetual", "BTCUSDT", 1);
-
-        let retained = state.merge(&[order.clone(), order]);
-        let snapshot = state.snapshot();
-
-        assert_eq!((retained, snapshot.len()), (2, 2));
-    }
-
-    #[test]
-    fn two_listings_of_one_instrument_should_stay_distinct_rows() {
-        let mut state = ForceOrderState::new(2);
-        state.merge(&[
-            entry("perpetual", "BTCUSDT", 1),
-            entry("core-perp", "BTCUSDT", 1),
-        ]);
-        let snapshot = state.snapshot();
-
-        assert_eq!(snapshot.len(), 2);
-        assert_ne!(
-            snapshot.orders()[0].order().listing,
-            snapshot.orders()[1].order().listing
-        );
-    }
-
-    #[test]
-    fn row_display_should_be_built_once_per_zone() {
-        let mut state = ForceOrderState::new(1);
-        state.merge(&[entry("perpetual", "BTCUSDT", 1)]);
-        let snapshot = state.snapshot();
-        let row = &snapshot.orders()[0];
-        assert!(
-            row.display
-                .lock()
-                .expect("the cache is not poisoned")
-                .is_none()
-        );
-
-        let first = row.display(UtcOffset::UTC);
-        let second = row.display(UtcOffset::UTC);
-        let other = row.display(UtcOffset::from_hms(8, 0, 0).expect("UTC+8 is a valid offset"));
-
-        assert!(Arc::ptr_eq(&first, &second), "the same zone reuses the row");
-        assert_ne!(
-            first.time, other.time,
-            "another zone is another reading of the same instant"
-        );
-    }
-
-    #[test]
-    fn a_time_the_display_zone_cannot_hold_should_read_as_a_placeholder() {
-        let boundary = time::Date::MAX
-            .with_hms(23, 0, 0)
-            .expect("the last day has an evening")
-            .assume_utc();
-        let timestamp = i64::try_from(boundary.unix_timestamp_nanos() / 1_000_000)
-            .expect("the last day is a millisecond timestamp");
-
-        assert_eq!(
-            format_time(
-                timestamp,
-                UtcOffset::from_hms(14, 0, 0).expect("UTC+14 is a valid offset")
-            ),
-            "--:--:--.---"
-        );
-
-        let boundary = time::Date::MIN
-            .with_hms(0, 0, 0)
-            .expect("the first day has a midnight")
-            .assume_utc();
-        let timestamp = i64::try_from(boundary.unix_timestamp_nanos() / 1_000_000)
-            .expect("the first day is a millisecond timestamp");
-
-        assert_eq!(
-            format_time(
-                timestamp,
-                UtcOffset::from_hms(-12, 0, 0).expect("UTC-12 is a valid offset")
-            ),
-            "--:--:--.---",
-            "a western offset runs off the other end of the calendar"
-        );
-    }
-
-    #[test]
-    fn row_display_should_write_the_numbers_at_the_listings_precision() {
-        let mut state = ForceOrderState::new(1);
-        let mut order = entry("perpetual", "BTCUSDT", 1);
-        order.order.price.value = Price::from(90_000_u64);
-        state.merge(&[order]);
-        let snapshot = state.snapshot();
-        let display = snapshot.orders()[0].display(UtcOffset::UTC);
-
-        assert_eq!(
-            [display.price.as_str(), display.quantity.as_str()],
-            ["90000.00", "2.000"]
-        );
-    }
-
-    #[test]
-    fn row_display_should_state_the_number_without_a_published_precision() {
-        let mut state = ForceOrderState::new(1);
-        let mut order = entry("perpetual", "BTCUSDT", 1);
-        order.listing.precision = None;
-        state.merge(&[order]);
-        let snapshot = state.snapshot();
-        let display = snapshot.orders()[0].display(UtcOffset::UTC);
-
-        assert_eq!(
-            [display.price.as_str(), display.quantity.as_str()],
-            ["100", "2"]
-        );
-    }
-
-    #[test]
-    fn empty_snapshot_should_be_ready_for_use_before_the_first_batch() {
-        let mut state = ForceOrderState::new(1);
-        let snapshot = state.snapshot();
-
-        assert_eq!(snapshot.len(), 0);
-        assert!(snapshot.orders().is_empty());
-    }
-
-    #[test]
-    fn a_snapshot_should_be_the_same_read_only_for_the_same_retained_set() {
-        let mut state = ForceOrderState::new(2);
-        state.merge(&[entry("perpetual", "BTCUSDT", 1)]);
-        let first = state.snapshot();
-        let again = state.snapshot();
-
-        assert_eq!(first, again, "an unchanged retained set is the same read");
-
-        state.merge(&[entry("perpetual", "BTCUSDT", 2)]);
-        let changed = state.snapshot();
-
-        assert_ne!(first, changed, "a changed retained set is another read");
-    }
+    Some(ForceOrderListingMeta { label, precision })
 }
