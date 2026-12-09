@@ -1,0 +1,479 @@
+use crate::{
+    animation::MotionTable,
+    render::cpu_ref::sdf::{
+        apply_motion, eval_clip, over_premul, sd_rounded_rect, shadow_coverage, smoothstep,
+        srgb_u8_to_linear,
+    },
+    scene::{ChartDrawItem, EffectQuad, GlyphQuad, GlyphRunMeta, GpuClipEntry, SolidQuad},
+    text::GlyphAtlas,
+};
+
+pub struct LinearSurface {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<[f32; 4]>,
+}
+
+impl LinearSurface {
+    pub fn new(width: u32, height: u32) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        Self {
+            width: w,
+            height: h,
+            pixels: vec![[0.0; 4]; (w as usize) * (h as usize)],
+        }
+    }
+
+    pub fn resize_and_clear(&mut self, width: u32, height: u32, clear: [f32; 4]) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let len = (w as usize) * (h as usize);
+        self.width = w;
+        self.height = h;
+        if self.pixels.len() != len {
+            self.pixels.resize(len, clear);
+        }
+        self.pixels.fill(clear);
+    }
+
+    #[inline]
+    pub fn blend_pixel(&mut self, x: u32, y: u32, src: [f32; 4]) {
+        if src[3] <= 0.0001 || x >= self.width || y >= self.height {
+            return;
+        }
+        let idx = (y as usize) * (self.width as usize) + (x as usize);
+        self.pixels[idx] = over_premul(src, self.pixels[idx]);
+    }
+}
+
+pub fn raster_solid_quad(
+    dst: &mut LinearSurface,
+    q: &SolidQuad,
+    clips: &[GpuClipEntry],
+    motion: &MotionTable,
+) {
+    let m = motion.get(q.motion_id);
+    let mut color = if m.params[1] > 0.5 {
+        m.color_override
+    } else {
+        q.color
+    };
+    let op = m.params[0];
+    color = [color[0] * op, color[1] * op, color[2] * op, color[3] * op];
+    if color[3] <= 0.0001 {
+        return;
+    }
+
+    let half_w = q.rect[2] * 0.5;
+    let half_h = q.rect[3] * 0.5;
+    let cx = q.rect[0] + half_w;
+    let cy = q.rect[1] + half_h;
+
+    let corners = [
+        apply_motion(q.rect[0] - 1.0, q.rect[1] - 1.0, m),
+        apply_motion(q.rect[0] + q.rect[2] + 1.0, q.rect[1] - 1.0, m),
+        apply_motion(q.rect[0] + q.rect[2] + 1.0, q.rect[1] + q.rect[3] + 1.0, m),
+        apply_motion(q.rect[0] - 1.0, q.rect[1] + q.rect[3] + 1.0, m),
+    ];
+    let min_x = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::INFINITY, f32::min)
+        .floor()
+        .max(0.0) as u32;
+    let min_y = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::INFINITY, f32::min)
+        .floor()
+        .max(0.0) as u32;
+    let max_x = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil()
+        .min(dst.width as f32) as u32;
+    let max_y = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil()
+        .min(dst.height as f32) as u32;
+
+    let inv_aff = m
+        .affine()
+        .inverse()
+        .unwrap_or(crate::math::Affine2D::IDENTITY);
+    for py in min_y..max_y {
+        let wy = py as f32 + 0.5;
+        for px in min_x..max_x {
+            let wx = px as f32 + 0.5;
+            let local_pt = inv_aff.transform_point(crate::math::LogicalPoint::new(
+                crate::math::px(wx),
+                crate::math::px(wy),
+            ));
+            let d = sd_rounded_rect(
+                local_pt.x.value() - cx,
+                local_pt.y.value() - cy,
+                half_w,
+                half_h,
+                q.radii,
+            );
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov <= 0.0001 {
+                continue;
+            }
+            let clip_cov = eval_clip(wx, wy, q.clip_id, clips);
+            let total = cov * clip_cov;
+            if total <= 0.0001 {
+                continue;
+            }
+            dst.blend_pixel(
+                px,
+                py,
+                [
+                    color[0] * total,
+                    color[1] * total,
+                    color[2] * total,
+                    color[3] * total,
+                ],
+            );
+        }
+    }
+}
+
+pub fn raster_effect_quad(
+    dst: &mut LinearSurface,
+    q: &EffectQuad,
+    clips: &[GpuClipEntry],
+    motion: &MotionTable,
+) {
+    let m = motion.get(q.motion_id);
+    let half_w = q.rect[2] * 0.5;
+    let half_h = q.rect[3] * 0.5;
+    let cx = q.rect[0] + half_w;
+    let cy = q.rect[1] + half_h;
+    let shadow_ext = q.shadow_blur * 2.5
+        + q.shadow_spread.abs()
+        + q.shadow_offset[0].abs().max(q.shadow_offset[1].abs());
+    let pad = (shadow_ext + 2.0).max(2.0);
+
+    let corners = [
+        apply_motion(q.rect[0] - pad, q.rect[1] - pad, m),
+        apply_motion(q.rect[0] + q.rect[2] + pad, q.rect[1] - pad, m),
+        apply_motion(q.rect[0] + q.rect[2] + pad, q.rect[1] + q.rect[3] + pad, m),
+        apply_motion(q.rect[0] - pad, q.rect[1] + q.rect[3] + pad, m),
+    ];
+    let min_x = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::INFINITY, f32::min)
+        .floor()
+        .max(0.0) as u32;
+    let min_y = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::INFINITY, f32::min)
+        .floor()
+        .max(0.0) as u32;
+    let max_x = corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil()
+        .min(dst.width as f32) as u32;
+    let max_y = corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil()
+        .min(dst.height as f32) as u32;
+
+    let inv_aff = m
+        .affine()
+        .inverse()
+        .unwrap_or(crate::math::Affine2D::IDENTITY);
+    for py in min_y..max_y {
+        let wy = py as f32 + 0.5;
+        for px in min_x..max_x {
+            let wx = px as f32 + 0.5;
+            let clip_cov = eval_clip(wx, wy, q.clip_id, clips);
+            if clip_cov <= 0.0001 {
+                continue;
+            }
+            let local_pt = inv_aff.transform_point(crate::math::LogicalPoint::new(
+                crate::math::px(wx),
+                crate::math::px(wy),
+            ));
+            let lx = local_pt.x.value() - cx;
+            let ly = local_pt.y.value() - cy;
+
+            let mut accum = [0.0f32; 4];
+            if q.shadow_color[3] > 0.0001 {
+                let sc = shadow_coverage(
+                    lx - q.shadow_offset[0],
+                    ly - q.shadow_offset[1],
+                    half_w,
+                    half_h,
+                    q.radii,
+                    q.shadow_blur,
+                    q.shadow_spread,
+                );
+                if sc > 0.0001 {
+                    accum = [
+                        q.shadow_color[0] * sc,
+                        q.shadow_color[1] * sc,
+                        q.shadow_color[2] * sc,
+                        q.shadow_color[3] * sc,
+                    ];
+                }
+            }
+
+            let outer_d = sd_rounded_rect(lx, ly, half_w, half_h, q.radii);
+            let outer_cov = (0.5 - outer_d).clamp(0.0, 1.0);
+            if outer_cov > 0.0001 {
+                let fill_col = if m.params[1] > 0.5 {
+                    m.color_override
+                } else if q.gradient_kind == 1 {
+                    let t = ((lx + half_w) / q.rect[2].max(1.0)).clamp(0.0, 1.0);
+                    lerp4(q.fill_a, q.fill_b, t)
+                } else if q.gradient_kind == 2 {
+                    let t = ((ly + half_h) / q.rect[3].max(1.0)).clamp(0.0, 1.0);
+                    lerp4(q.fill_a, q.fill_b, t)
+                } else if q.gradient_kind == 3 {
+                    let dx = q.gradient_angle.cos();
+                    let dy = q.gradient_angle.sin();
+                    let extent = dx.abs() * half_w + dy.abs() * half_h;
+                    let t = ((lx * dx + ly * dy) / (extent * 2.0).max(1.0) + 0.5).clamp(0.0, 1.0);
+                    lerp4(q.fill_a, q.fill_b, t)
+                } else {
+                    q.fill_a
+                };
+
+                if q.border_width > 0.0 && q.border_color[3] > 0.0001 {
+                    let ihw = (half_w - q.border_width).max(0.0);
+                    let ihh = (half_h - q.border_width).max(0.0);
+                    let ir = [
+                        (q.radii[0] - q.border_width).max(0.0),
+                        (q.radii[1] - q.border_width).max(0.0),
+                        (q.radii[2] - q.border_width).max(0.0),
+                        (q.radii[3] - q.border_width).max(0.0),
+                    ];
+                    let inner_d = sd_rounded_rect(lx, ly, ihw, ihh, ir);
+                    let inner_cov = (0.5 - inner_d).clamp(0.0, 1.0);
+                    let border_cov = (outer_cov - inner_cov).max(0.0);
+                    let bcol = if m.params[2] > 0.5 {
+                        m.border_override
+                    } else {
+                        q.border_color
+                    };
+                    if inner_cov > 0.0001 && fill_col[3] > 0.0001 {
+                        accum = over_premul(scale4(fill_col, inner_cov), accum);
+                    }
+                    if border_cov > 0.0001 {
+                        accum = over_premul(scale4(bcol, border_cov), accum);
+                    }
+                } else if fill_col[3] > 0.0001 {
+                    accum = over_premul(scale4(fill_col, outer_cov), accum);
+                }
+            }
+
+            let final_col = scale4(accum, clip_cov * m.params[0]);
+            dst.blend_pixel(px, py, final_col);
+        }
+    }
+}
+
+pub fn raster_glyph_quad(
+    dst: &mut LinearSurface,
+    g: &GlyphQuad,
+    runs: &[GlyphRunMeta],
+    clips: &[GpuClipEntry],
+    motion: &MotionTable,
+    atlas: &GlyphAtlas,
+) {
+    let Some(run) = runs.get(g.run_id as usize) else {
+        return;
+    };
+    let Some((page_size, page_pixels)) = atlas.page_pixels(g.page()) else {
+        return;
+    };
+    let m = motion.get(run.motion_id);
+    let color = scale4(run.color, m.params[0]);
+    let aw = g.atlas_w() as u32;
+    let ah = g.atlas_h() as u32;
+    if aw == 0 || ah == 0 {
+        return;
+    }
+    let ax0 = g.atlas_x() as u32;
+    let ay0 = g.atlas_y() as u32;
+    let is_color = g.is_color();
+    let is_subpixel = g.is_subpixel();
+
+    for gy in 0..ah {
+        let src_y = ay0 + gy;
+        if src_y >= page_size as u32 {
+            continue;
+        }
+        let local_y = g.y + gy as f32 + 0.5;
+        for gx in 0..aw {
+            let src_x = ax0 + gx;
+            if src_x >= page_size as u32 {
+                continue;
+            }
+            let local_x = g.x + gx as f32 + 0.5;
+            let (wx, wy) = apply_motion(local_x, local_y, m);
+            if wx < 0.0 || wy < 0.0 || wx >= dst.width as f32 || wy >= dst.height as f32 {
+                continue;
+            }
+            let px = wx as u32;
+            let py = wy as u32;
+            let off = ((src_y as usize) * (page_size as usize) + (src_x as usize)) * 4;
+            let r_u8 = page_pixels[off];
+            let g_u8 = page_pixels[off + 1];
+            let b_u8 = page_pixels[off + 2];
+            let a_u8 = page_pixels[off + 3];
+            if a_u8 == 0 && r_u8 == 0 && g_u8 == 0 && b_u8 == 0 {
+                continue;
+            }
+            let clip_cov = eval_clip(wx, wy, run.clip_id, clips);
+            if clip_cov <= 0.0001 {
+                continue;
+            }
+            if is_color {
+                let a = a_u8 as f32 / 255.0;
+                let (lr, lg, lb) = if a > 0.0 {
+                    let sr = (r_u8 as f32 / 255.0 / a).clamp(0.0, 1.0);
+                    let sg = (g_u8 as f32 / 255.0 / a).clamp(0.0, 1.0);
+                    let sb = (b_u8 as f32 / 255.0 / a).clamp(0.0, 1.0);
+                    let lin = |c: f32| {
+                        if c <= 0.04045 {
+                            c / 12.92
+                        } else {
+                            ((c + 0.055) / 1.055).powf(2.4)
+                        }
+                    };
+                    (lin(sr) * a, lin(sg) * a, lin(sb) * a)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                let scale = color[3] * clip_cov;
+                dst.blend_pixel(px, py, [lr * scale, lg * scale, lb * scale, a * scale]);
+            } else if is_subpixel {
+                let cr = (r_u8 as f32 / 255.0) * clip_cov;
+                let cg = (g_u8 as f32 / 255.0) * clip_cov;
+                let cb = (b_u8 as f32 / 255.0) * clip_cov;
+                let ca = (a_u8 as f32 / 255.0) * clip_cov;
+                let idx = (py as usize) * (dst.width as usize) + (px as usize);
+                let prev = dst.pixels[idx];
+                let a = color[3];
+                dst.pixels[idx] = [
+                    color[0] * cr + prev[0] * (1.0 - a * cr),
+                    color[1] * cg + prev[1] * (1.0 - a * cg),
+                    color[2] * cb + prev[2] * (1.0 - a * cb),
+                    (a * ca + prev[3] * (1.0 - a * ca)).clamp(0.0, 1.0),
+                ];
+            } else {
+                let mask = (a_u8 as f32 / 255.0) * clip_cov;
+                dst.blend_pixel(px, py, scale4(color, mask));
+            }
+        }
+    }
+    let _ = srgb_u8_to_linear;
+}
+
+pub fn raster_chart(
+    dst: &mut LinearSurface,
+    chart: &ChartDrawItem,
+    clips: &[GpuClipEntry],
+    motion: &MotionTable,
+) {
+    let m = motion.get(chart.motion_id);
+    for tri in chart.indices.as_chunks::<3>().0 {
+        let v0 = chart.vertices[tri[0] as usize];
+        let v1 = chart.vertices[tri[1] as usize];
+        let v2 = chart.vertices[tri[2] as usize];
+        let (x0, y0) = apply_motion(v0.pos[0], v0.pos[1], m);
+        let (x1, y1) = apply_motion(v1.pos[0], v1.pos[1], m);
+        let (x2, y2) = apply_motion(v2.pos[0], v2.pos[1], m);
+
+        let area = edge_fn(x0, y0, x1, y1, x2, y2);
+        if area.abs() <= 1e-6 {
+            continue;
+        }
+        let inv_area = 1.0 / area;
+
+        let min_x = x0.min(x1).min(x2).floor().max(0.0) as u32;
+        let min_y = y0.min(y1).min(y2).floor().max(0.0) as u32;
+        let max_x = x0.max(x1).max(x2).ceil().min(dst.width as f32) as u32;
+        let max_y = y0.max(y1).max(y2).ceil().min(dst.height as f32) as u32;
+
+        for py in min_y..max_y {
+            let wy = py as f32 + 0.5;
+            for px in min_x..max_x {
+                let wx = px as f32 + 0.5;
+                let w0 = edge_fn(x1, y1, x2, y2, wx, wy) * inv_area;
+                let w1 = edge_fn(x2, y2, x0, y0, wx, wy) * inv_area;
+                let w2 = edge_fn(x0, y0, x1, y1, wx, wy) * inv_area;
+                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                    continue;
+                }
+                let aa_coord = w0 * v0.aa_coord + w1 * v1.aa_coord + w2 * v2.aa_coord;
+                let aa_feather = w0 * v0.aa_feather + w1 * v1.aa_feather + w2 * v2.aa_feather;
+                let edge = 1.0 - smoothstep((1.0 - aa_feather).max(0.0), 1.0, aa_coord.abs());
+                if edge <= 0.0001 {
+                    continue;
+                }
+                let clip_cov = eval_clip(wx, wy, chart.clip_id, clips);
+                let cov = edge * clip_cov * m.params[0];
+                if cov <= 0.0001 {
+                    continue;
+                }
+                let c = [
+                    (w0 * v0.color[0] + w1 * v1.color[0] + w2 * v2.color[0]) * cov,
+                    (w0 * v0.color[1] + w1 * v1.color[1] + w2 * v2.color[1]) * cov,
+                    (w0 * v0.color[2] + w1 * v1.color[2] + w2 * v2.color[2]) * cov,
+                    (w0 * v0.color[3] + w1 * v1.color[3] + w2 * v2.color[3]) * cov,
+                ];
+                dst.blend_pixel(px, py, c);
+            }
+        }
+    }
+}
+
+pub fn composite_layer(dst: &mut LinearSurface, layer: &LinearSurface, opacity: f32) {
+    let op = opacity.clamp(0.0, 1.0);
+    if op <= 0.0001 {
+        return;
+    }
+    let w = dst.width.min(layer.width);
+    let h = dst.height.min(layer.height);
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y as usize) * (layer.width as usize) + (x as usize);
+            let src = scale4(layer.pixels[idx], op);
+            dst.blend_pixel(x, y, src);
+        }
+    }
+}
+
+#[inline]
+fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
+    (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
+}
+
+#[inline]
+fn scale4(c: [f32; 4], s: f32) -> [f32; 4] {
+    [c[0] * s, c[1] * s, c[2] * s, c[3] * s]
+}
+
+#[inline]
+fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}

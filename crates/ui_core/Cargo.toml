@@ -3,28 +3,27 @@ name = "ui_core"
 version.workspace = true
 publish.workspace = true
 edition.workspace = true
-build = "build.rs"
 
 [lib]
 bench = false
 
 [features]
-test-support = []
-automation = []
+default = []
 hud = []
-perf-probe = ["dep:serde"]
+automation = []
+perf-probe = []
+test-support = []
 
 [[example]]
 name = "demo"
-path = "examples/demo/main.rs"
-test = true
+path = "examples/demo.rs"
 
 [dev-dependencies]
 accesskit_consumer = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 
 [dependencies]
-serde = { workspace = true, optional = true }
 smol_str = { workspace = true }
 thiserror = { workspace = true }
 bitflags = { workspace = true }
@@ -32,54 +31,53 @@ bytes = { workspace = true }
 bytemuck = { workspace = true }
 color = { workspace = true }
 unicode-segmentation = { workspace = true }
-unicode-linebreak = { workspace = true }
 ahash = { workspace = true }
 smallvec = { workspace = true }
+parking_lot = { workspace = true }
 tokio = { workspace = true }
 fontique = { workspace = true }
 parley = { workspace = true }
 swash = { workspace = true }
+skrifa = { workspace = true }
 taffy = { workspace = true }
 etagere = { workspace = true }
 image = { workspace = true }
 moxcms = { workspace = true }
 resvg = { workspace = true }
 usvg = { workspace = true }
+sha2 = { workspace = true }
+log = { workspace = true }
+wgpu = { workspace = true }
+raw-window-handle = { workspace = true }
+pollster = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Performance",
-    "Win32_System_ProcessStatus",
-    "Win32_Security",
-    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Variant",
-    "Win32_System_WindowsProgramming",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_TextServices",
     "Win32_UI_WindowsAndMessaging",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D12",
-    "Win32_Graphics_Direct3D_Fxc",
-    "Win32_Graphics_DirectComposition",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Devices_Display",
 ] }
 accesskit = { workspace = true }
 accesskit_windows = { workspace = true }
@@ -100,7 +98,6 @@ dispatch2 = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 accesskit = { workspace = true }
 accesskit_unix = { workspace = true }
-ash = { workspace = true }
 calloop = { workspace = true }
 calloop-wayland-source = { workspace = true }
 libc = { workspace = true }
@@ -109,5 +106,5 @@ wayland-cursor = { workspace = true }
 wayland-protocols = { workspace = true }
 xkbcommon = { workspace = true }
 
-[lints]
-workspace = true
+[lints.clippy]
+redundant_clone = "deny"

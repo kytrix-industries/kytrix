@@ -1,0 +1,413 @@
+pub mod cascade;
+pub mod computed;
+
+use std::sync::{Arc, OnceLock};
+
+pub use computed::{FontSlant, InheritValue, InheritedPatch, InheritedStyle};
+use smol_str::SmolStr;
+use taffy::{
+    Rect as TaffyRect, Size,
+    style::{
+        AlignItems, AlignSelf, Dimension, Display, FlexDirection, FlexWrap, JustifyContent,
+        LengthPercentage, LengthPercentageAuto, Overflow, Position,
+    },
+};
+
+use crate::{
+    color::Color,
+    math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalPx, Vec2, px},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Cursor {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    Move,
+    Grab,
+    Grabbing,
+    NotAllowed,
+    ResizeEw,
+    ResizeNs,
+    ResizeNwse,
+    ResizeNesw,
+    Crosshair,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Clip {
+    #[default]
+    None,
+    Bounds,
+    Rounded(CornerRadii),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BorderStyle {
+    pub width: LogicalPx,
+    pub color: Color,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShadowStyle {
+    pub offset: LogicalPoint,
+    pub blur: LogicalPx,
+    pub spread: LogicalPx,
+    pub color: Color,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GradientKind {
+    Horizontal,
+    Vertical,
+    Radial,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradientStyle {
+    pub kind: GradientKind,
+    pub start: Color,
+    pub end: Color,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FocusRingStyle {
+    pub width: LogicalPx,
+    pub offset: LogicalPx,
+    pub color: Color,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransformStyle {
+    pub translate: LogicalPoint,
+    pub scale: Vec2,
+    pub rotate_rad: f32,
+    pub pivot_norm: Vec2,
+}
+
+impl Default for TransformStyle {
+    fn default() -> Self {
+        Self {
+            translate: LogicalPoint::ZERO,
+            scale: Vec2::ONE,
+            rotate_rad: 0.0,
+            pivot_norm: Vec2::new(0.5, 0.5),
+        }
+    }
+}
+
+impl TransformStyle {
+    pub fn is_identity(self) -> bool {
+        self.translate == LogicalPoint::ZERO && self.scale == Vec2::ONE && self.rotate_rad == 0.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisualStyle {
+    pub background: Color,
+    pub gradient: Option<GradientStyle>,
+    pub border: BorderStyle,
+    pub corner_radius: CornerRadii,
+    pub shadow: Option<ShadowStyle>,
+    pub opacity: f32,
+    pub transform: TransformStyle,
+    pub focus_ring: Option<FocusRingStyle>,
+}
+
+impl Default for VisualStyle {
+    fn default() -> Self {
+        Self {
+            background: Color::TRANSPARENT,
+            gradient: None,
+            border: BorderStyle::default(),
+            corner_radius: CornerRadii::ZERO,
+            shadow: None,
+            opacity: 1.0,
+            transform: TransformStyle::default(),
+            focus_ring: None,
+        }
+    }
+}
+
+impl VisualStyle {
+    pub fn default_arc() -> Arc<Self> {
+        static DEFAULT: OnceLock<Arc<VisualStyle>> = OnceLock::new();
+        Arc::clone(DEFAULT.get_or_init(|| Arc::new(Self::default())))
+    }
+
+    pub fn with_background(mut self, color: Color) -> Self {
+        self.background = color;
+        self
+    }
+
+    pub fn with_border(mut self, width: LogicalPx, color: Color) -> Self {
+        self.border = BorderStyle { width, color };
+        self
+    }
+
+    pub fn with_radius(mut self, radius: LogicalPx) -> Self {
+        self.corner_radius = CornerRadii::all(radius);
+        self
+    }
+
+    pub fn with_radii(mut self, radii: CornerRadii) -> Self {
+        self.corner_radius = radii;
+        self
+    }
+
+    pub fn with_shadow(mut self, shadow: ShadowStyle) -> Self {
+        self.shadow = Some(shadow);
+        self
+    }
+
+    pub fn with_gradient(mut self, gradient: GradientStyle) -> Self {
+        self.gradient = Some(gradient);
+        self
+    }
+
+    pub fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    pub fn with_transform(mut self, transform: TransformStyle) -> Self {
+        self.transform = transform;
+        self
+    }
+
+    pub fn with_focus_ring(mut self, ring: FocusRingStyle) -> Self {
+        self.focus_ring = Some(ring);
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutStyle {
+    pub taffy: taffy::Style<SmolStr>,
+    pub clip: Clip,
+}
+
+unsafe impl Send for LayoutStyle {}
+unsafe impl Sync for LayoutStyle {}
+
+impl Default for LayoutStyle {
+    fn default() -> Self {
+        Self {
+            taffy: taffy::Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                ..Default::default()
+            },
+            clip: Clip::None,
+        }
+    }
+}
+
+impl LayoutStyle {
+    pub fn default_arc() -> Arc<Self> {
+        static DEFAULT: OnceLock<Arc<LayoutStyle>> = OnceLock::new();
+        Arc::clone(DEFAULT.get_or_init(|| Arc::new(Self::default())))
+    }
+
+    pub fn row(mut self) -> Self {
+        self.taffy.flex_direction = FlexDirection::Row;
+        self
+    }
+
+    pub fn column(mut self) -> Self {
+        self.taffy.flex_direction = FlexDirection::Column;
+        self
+    }
+
+    pub fn wrap(mut self) -> Self {
+        self.taffy.flex_wrap = FlexWrap::Wrap;
+        self
+    }
+
+    pub fn display(mut self, display: Display) -> Self {
+        self.taffy.display = display;
+        self
+    }
+
+    pub fn display_none(mut self) -> Self {
+        self.taffy.display = Display::None;
+        self
+    }
+
+    pub fn absolute(mut self) -> Self {
+        self.taffy.position = Position::Absolute;
+        self
+    }
+
+    pub fn inset_xy(mut self, x: LogicalPx, y: LogicalPx) -> Self {
+        self.taffy.inset.left = LengthPercentageAuto::length(x.value());
+        self.taffy.inset.top = LengthPercentageAuto::length(y.value());
+        self
+    }
+
+    pub fn width(mut self, width: LogicalPx) -> Self {
+        self.taffy.size.width = Dimension::length(width.value());
+        self
+    }
+
+    pub fn height(mut self, height: LogicalPx) -> Self {
+        self.taffy.size.height = Dimension::length(height.value());
+        self
+    }
+
+    pub fn size(mut self, width: LogicalPx, height: LogicalPx) -> Self {
+        self.taffy.size = Size {
+            width: Dimension::length(width.value()),
+            height: Dimension::length(height.value()),
+        };
+        self
+    }
+
+    pub fn width_percent(mut self, pct: f32) -> Self {
+        self.taffy.size.width = Dimension::percent(pct);
+        self
+    }
+
+    pub fn height_percent(mut self, pct: f32) -> Self {
+        self.taffy.size.height = Dimension::percent(pct);
+        self
+    }
+
+    pub fn fill(mut self) -> Self {
+        self.taffy.size = Size {
+            width: Dimension::percent(1.0),
+            height: Dimension::percent(1.0),
+        };
+        self
+    }
+
+    pub fn min_size(mut self, width: LogicalPx, height: LogicalPx) -> Self {
+        self.taffy.min_size = Size {
+            width: LengthPercentageAuto::length(width.value()),
+            height: LengthPercentageAuto::length(height.value()),
+        };
+        self
+    }
+
+    pub fn max_size(mut self, width: LogicalPx, height: LogicalPx) -> Self {
+        self.taffy.max_size = Size {
+            width: LengthPercentageAuto::length(width.value()),
+            height: LengthPercentageAuto::length(height.value()),
+        };
+        self
+    }
+
+    pub fn flex_grow(mut self, value: f32) -> Self {
+        self.taffy.flex_grow = value;
+        self
+    }
+
+    pub fn flex_shrink(mut self, value: f32) -> Self {
+        self.taffy.flex_shrink = value;
+        self
+    }
+
+    pub fn gap(mut self, horizontal: LogicalPx, vertical: LogicalPx) -> Self {
+        self.taffy.gap = Size {
+            width: LengthPercentage::length(horizontal.value()),
+            height: LengthPercentage::length(vertical.value()),
+        };
+        self
+    }
+
+    pub fn padding(mut self, edges: LogicalEdges) -> Self {
+        self.taffy.padding = TaffyRect {
+            left: LengthPercentage::length(edges.left.value()),
+            right: LengthPercentage::length(edges.right.value()),
+            top: LengthPercentage::length(edges.top.value()),
+            bottom: LengthPercentage::length(edges.bottom.value()),
+        };
+        self
+    }
+
+    pub fn margin(mut self, edges: LogicalEdges) -> Self {
+        self.taffy.margin = TaffyRect {
+            left: LengthPercentageAuto::length(edges.left.value()),
+            right: LengthPercentageAuto::length(edges.right.value()),
+            top: LengthPercentageAuto::length(edges.top.value()),
+            bottom: LengthPercentageAuto::length(edges.bottom.value()),
+        };
+        self
+    }
+
+    pub fn border_width(mut self, width: LogicalPx) -> Self {
+        let v = LengthPercentage::length(width.value().max(0.0));
+        self.taffy.border = TaffyRect {
+            left: v,
+            right: v,
+            top: v,
+            bottom: v,
+        };
+        self
+    }
+
+    pub fn justify_content(mut self, value: JustifyContent) -> Self {
+        self.taffy.justify_content = value;
+        self
+    }
+
+    pub fn align_items(mut self, value: AlignItems) -> Self {
+        self.taffy.align_items = value;
+        self
+    }
+
+    pub fn align_self(mut self, value: AlignSelf) -> Self {
+        self.taffy.align_self = Some(value);
+        self
+    }
+
+    pub fn overflow_hidden(mut self) -> Self {
+        self.taffy.overflow.x = Overflow::Hidden;
+        self.taffy.overflow.y = Overflow::Hidden;
+        if matches!(self.clip, Clip::None) {
+            self.clip = Clip::Bounds;
+        }
+        self
+    }
+
+    pub fn overflow_scroll(mut self) -> Self {
+        self.taffy.overflow.x = Overflow::Scroll;
+        self.taffy.overflow.y = Overflow::Scroll;
+        if matches!(self.clip, Clip::None) {
+            self.clip = Clip::Bounds;
+        }
+        self
+    }
+
+    pub fn clip(mut self, clip: Clip) -> Self {
+        self.clip = clip;
+        self
+    }
+
+    pub fn is_relayout_boundary(&self) -> bool {
+        if self.taffy.display == Display::None {
+            return false;
+        }
+        let fixed_w = self.taffy.size.width.into_option().is_some();
+        let fixed_h = self.taffy.size.height.into_option().is_some();
+        let constrained = matches!(
+            self.taffy.overflow.x,
+            Overflow::Hidden | Overflow::Scroll | Overflow::Clip
+        ) && matches!(
+            self.taffy.overflow.y,
+            Overflow::Hidden | Overflow::Scroll | Overflow::Clip
+        );
+        fixed_w && fixed_h && (constrained || self.taffy.position == Position::Absolute)
+    }
+
+    pub fn fixed_px_size(&self) -> Option<(LogicalPx, LogicalPx)> {
+        let w = self.taffy.size.width.into_option()?;
+        let h = self.taffy.size.height.into_option()?;
+        Some((px(w), px(h)))
+    }
+}

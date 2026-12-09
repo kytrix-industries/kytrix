@@ -1,0 +1,334 @@
+use ahash::AHashMap;
+
+use crate::{
+    chart::primitives::{
+        BarInstance, ChartContent, ChartLayer, ColoredMesh, LineJoin, PolylineLayer,
+    },
+    math::{LogicalPoint, ScaleFactor, Vec2},
+    tree::NodeId,
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuChartVertex {
+    pub pos: [f32; 2],
+    pub color: [f32; 4],
+    pub aa_coord: f32,
+    pub aa_feather: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TessellatedChart {
+    pub vertices: Vec<GpuChartVertex>,
+    pub indices: Vec<u32>,
+}
+
+impl TessellatedChart {
+    pub fn clear(&mut self) {
+        self.vertices.clear();
+        self.indices.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    pub fn build_from_content(
+        &mut self,
+        content: &ChartContent,
+        origin: LogicalPoint,
+        scale: ScaleFactor,
+    ) {
+        self.clear();
+        let ox = origin.x.value();
+        let oy = origin.y.value();
+        let dpr = scale.value().max(1.0);
+        for layer in &content.layers {
+            match layer {
+                ChartLayer::Bars(bars) => {
+                    for bar in bars {
+                        self.push_bar(bar, ox, oy, dpr);
+                    }
+                }
+                ChartLayer::Polyline(line) => {
+                    self.push_polyline(line, ox, oy, dpr);
+                }
+                ChartLayer::Heatmap(grid) => {
+                    if grid.cols == 0 || grid.rows == 0 {
+                        continue;
+                    }
+                    let cw = grid.bounds.size.width.value() / grid.cols as f32;
+                    let ch = grid.bounds.size.height.value() / grid.rows as f32;
+                    let gx = ox + grid.bounds.origin.x.value();
+                    let gy = oy + grid.bounds.origin.y.value();
+                    for r in 0..grid.rows {
+                        for c in 0..grid.cols {
+                            let idx = (r * grid.cols + c) as usize;
+                            let Some(color) = grid.cells.get(idx).copied() else {
+                                break;
+                            };
+                            if color.alpha() <= 0.0 {
+                                continue;
+                            }
+                            let x0 = (gx + c as f32 * cw) * dpr;
+                            let y0 = (gy + r as f32 * ch) * dpr;
+                            let x1 = (gx + (c + 1) as f32 * cw) * dpr;
+                            let y1 = (gy + (r + 1) as f32 * ch) * dpr;
+                            self.push_solid_rect(x0, y0, x1, y1, color.to_premul_linear().0);
+                        }
+                    }
+                }
+                ChartLayer::Mesh(mesh) => {
+                    self.push_mesh(mesh, ox, oy, dpr);
+                }
+            }
+        }
+    }
+
+    fn push_bar(&mut self, bar: &BarInstance, ox: f32, oy: f32, dpr: f32) {
+        let cx = (ox + bar.x_center) * dpr;
+        if bar.wick_width > 0.0 && bar.wick_color.alpha() > 0.0 && bar.wick_bottom > bar.wick_top {
+            let hw = (bar.wick_width * dpr * 0.5).max(0.5);
+            let x0 = (cx - hw).round();
+            let x1 = (cx + hw).round().max(x0 + 1.0);
+            let y0 = ((oy + bar.wick_top) * dpr).round();
+            let y1 = ((oy + bar.wick_bottom) * dpr).round().max(y0 + 1.0);
+            self.push_solid_rect(x0, y0, x1, y1, bar.wick_color.to_premul_linear().0);
+        }
+        if bar.body_width > 0.0 && bar.body_color.alpha() > 0.0 {
+            let hw = (bar.body_width * dpr * 0.5).max(0.5);
+            let x0 = (cx - hw).round();
+            let x1 = (cx + hw).round().max(x0 + 1.0);
+            let y0 = ((oy + bar.body_top) * dpr).round();
+            let y1 = ((oy + bar.body_bottom) * dpr).round().max(y0 + 1.0);
+            self.push_solid_rect(x0, y0, x1, y1, bar.body_color.to_premul_linear().0);
+        }
+    }
+
+    fn push_solid_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, color: [f32; 4]) {
+        let base = self.vertices.len() as u32;
+        self.vertices.extend_from_slice(&[
+            GpuChartVertex {
+                pos: [x0, y0],
+                color,
+                aa_coord: 0.0,
+                aa_feather: 1.0,
+            },
+            GpuChartVertex {
+                pos: [x1, y0],
+                color,
+                aa_coord: 0.0,
+                aa_feather: 1.0,
+            },
+            GpuChartVertex {
+                pos: [x1, y1],
+                color,
+                aa_coord: 0.0,
+                aa_feather: 1.0,
+            },
+            GpuChartVertex {
+                pos: [x0, y1],
+                color,
+                aa_coord: 0.0,
+                aa_feather: 1.0,
+            },
+        ]);
+        self.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    fn push_polyline(&mut self, line: &PolylineLayer, ox: f32, oy: f32, dpr: f32) {
+        if line.points.len() < 2 || line.stroke_width.value() <= 0.0 || line.color.alpha() <= 0.0 {
+            return;
+        }
+        let color = line.color.to_premul_linear().0;
+        let half_w = (line.stroke_width.value() * dpr * 0.5).max(0.5);
+        let aa_pad = 0.75;
+        let outer_hw = half_w + aa_pad;
+        let feather = aa_pad / outer_hw;
+        let pts: Vec<Vec2> = line
+            .points
+            .iter()
+            .map(|p| Vec2::new((ox + p.x.value()) * dpr, (oy + p.y.value()) * dpr))
+            .collect();
+        let count = pts.len();
+        let seg_count = if line.closed { count } else { count - 1 };
+
+        let mut prev_right_a = Vec2::ZERO;
+        let mut prev_right_b = Vec2::ZERO;
+        let mut has_prev = false;
+
+        for i in 0..seg_count {
+            let a = pts[i];
+            let b = pts[(i + 1) % count];
+            let d = b - a;
+            let len = d.length();
+            if len <= 1e-4 {
+                continue;
+            }
+            let dir = Vec2::new(d.x / len, d.y / len);
+            let normal = Vec2::new(-dir.y, dir.x);
+            let off = Vec2::new(normal.x * outer_hw, normal.y * outer_hw);
+
+            let p0 = a + off;
+            let p1 = a - off;
+            let p2 = b + off;
+            let p3 = b - off;
+
+            let base = self.vertices.len() as u32;
+            self.vertices.extend_from_slice(&[
+                GpuChartVertex {
+                    pos: [p0.x, p0.y],
+                    color,
+                    aa_coord: 1.0,
+                    aa_feather: feather,
+                },
+                GpuChartVertex {
+                    pos: [p1.x, p1.y],
+                    color,
+                    aa_coord: -1.0,
+                    aa_feather: feather,
+                },
+                GpuChartVertex {
+                    pos: [p2.x, p2.y],
+                    color,
+                    aa_coord: 1.0,
+                    aa_feather: feather,
+                },
+                GpuChartVertex {
+                    pos: [p3.x, p3.y],
+                    color,
+                    aa_coord: -1.0,
+                    aa_feather: feather,
+                },
+            ]);
+            self.indices.extend_from_slice(&[
+                base,
+                base + 1,
+                base + 2,
+                base + 2,
+                base + 1,
+                base + 3,
+            ]);
+
+            if has_prev {
+                self.push_join(
+                    a,
+                    prev_right_a,
+                    prev_right_b,
+                    p0,
+                    p1,
+                    line.join,
+                    color,
+                    feather,
+                );
+            }
+            prev_right_a = p2;
+            prev_right_b = p3;
+            has_prev = true;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_join(
+        &mut self,
+        center: Vec2,
+        prev_top: Vec2,
+        prev_bot: Vec2,
+        next_top: Vec2,
+        next_bot: Vec2,
+        join: LineJoin,
+        color: [f32; 4],
+        feather: f32,
+    ) {
+        let _ = join;
+        let base = self.vertices.len() as u32;
+        self.vertices.extend_from_slice(&[
+            GpuChartVertex {
+                pos: [center.x, center.y],
+                color,
+                aa_coord: 0.0,
+                aa_feather: feather,
+            },
+            GpuChartVertex {
+                pos: [prev_top.x, prev_top.y],
+                color,
+                aa_coord: 1.0,
+                aa_feather: feather,
+            },
+            GpuChartVertex {
+                pos: [next_top.x, next_top.y],
+                color,
+                aa_coord: 1.0,
+                aa_feather: feather,
+            },
+            GpuChartVertex {
+                pos: [prev_bot.x, prev_bot.y],
+                color,
+                aa_coord: -1.0,
+                aa_feather: feather,
+            },
+            GpuChartVertex {
+                pos: [next_bot.x, next_bot.y],
+                color,
+                aa_coord: -1.0,
+                aa_feather: feather,
+            },
+        ]);
+        self.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 3, base + 4]);
+    }
+
+    fn push_mesh(&mut self, mesh: &ColoredMesh, ox: f32, oy: f32, dpr: f32) {
+        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+            return;
+        }
+        let base = self.vertices.len() as u32;
+        for v in &mesh.vertices {
+            self.vertices.push(GpuChartVertex {
+                pos: [(ox + v.position.x) * dpr, (oy + v.position.y) * dpr],
+                color: v.color.to_premul_linear().0,
+                aa_coord: 0.0,
+                aa_feather: 1.0,
+            });
+        }
+        for &idx in &mesh.indices {
+            if (idx as usize) < mesh.vertices.len() {
+                self.indices.push(base + idx);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ChartStore {
+    entries: AHashMap<NodeId, ChartContent>,
+}
+
+impl ChartStore {
+    pub fn new() -> Self {
+        Self {
+            entries: AHashMap::with_capacity(16),
+        }
+    }
+
+    pub fn set(&mut self, node: NodeId, content: ChartContent) {
+        self.entries.insert(node, content);
+    }
+
+    pub fn get(&self, node: NodeId) -> Option<&ChartContent> {
+        self.entries.get(&node)
+    }
+
+    pub fn get_mut(&mut self, node: NodeId) -> Option<&mut ChartContent> {
+        self.entries.get_mut(&node)
+    }
+
+    pub fn remove(&mut self, node: NodeId) {
+        self.entries.remove(&node);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}

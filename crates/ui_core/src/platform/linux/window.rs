@@ -1,16 +1,92 @@
-use crate::math::{LogicalSize, px};
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
-pub(crate) const MIN_SIZE_LOGICAL: LogicalSize = LogicalSize::new(px(320.0), px(200.0));
+use crate::{
+    error::PlatformError,
+    math::{LogicalRect, LogicalSize, ScaleFactor, px},
+    platform::{
+        PlatformWindow, WindowConfig,
+        linux::{
+            cursor::WaylandCursorState, ime::WaylandTextInputV3, surface::WaylandSurfaceState,
+        },
+    },
+    style::Cursor,
+};
 
-pub(crate) const SHADOW_MARGIN: f32 = 0.0;
+pub struct WaylandWindow {
+    title: String,
+    surface: WaylandSurfaceState,
+    cursor: WaylandCursorState,
+    ime: WaylandTextInputV3,
+    closed: bool,
+}
 
-const _: () = assert!(
-    SHADOW_MARGIN.to_bits() == 0,
-    "SHADOW_MARGIN 改成非 0 时必须同时实现 wl_surface.set_input_region（见本模块文档「wl_region 的已知取舍」）"
-);
+impl WaylandWindow {
+    pub fn new(config: &WindowConfig) -> Self {
+        Self {
+            title: config.title.clone(),
+            surface: WaylandSurfaceState {
+                logical_width: config.size.width.value().round().max(1.0) as u32,
+                logical_height: config.size.height.value().round().max(1.0) as u32,
+                ..Default::default()
+            },
+            cursor: WaylandCursorState::default(),
+            ime: WaylandTextInputV3::default(),
+            closed: false,
+        }
+    }
 
-pub(crate) const fn unsupported_window_control(
-    _control: crate::window::WindowControl,
-) -> Option<&'static str> {
-    None
+    pub fn surface_state_mut(&mut self) -> &mut WaylandSurfaceState {
+        &mut self.surface
+    }
+
+    pub fn ime_mut(&mut self) -> &mut WaylandTextInputV3 {
+        &mut self.ime
+    }
+}
+
+impl PlatformWindow for WaylandWindow {
+    fn raw_window_handle(&self) -> Result<RawWindowHandle, PlatformError> {
+        Err(PlatformError::WindowCreate(
+            "Wayland wl_surface handle requires active Wayland connection".into(),
+        ))
+    }
+
+    fn raw_display_handle(&self) -> Result<RawDisplayHandle, PlatformError> {
+        Err(PlatformError::WindowCreate(
+            "Wayland wl_display handle requires active Wayland connection".into(),
+        ))
+    }
+
+    fn size(&self) -> LogicalSize {
+        LogicalSize::new(
+            px(self.surface.logical_width as f32),
+            px(self.surface.logical_height as f32),
+        )
+    }
+
+    fn scale_factor(&self) -> ScaleFactor {
+        ScaleFactor::new(self.surface.scale_factor())
+    }
+
+    fn refresh_rate_hz(&self) -> f64 {
+        self.surface.refresh_hz()
+    }
+
+    fn set_title(&mut self, title: &str) {
+        self.title = title.to_owned();
+    }
+
+    fn set_cursor(&mut self, cursor: Cursor) {
+        self.cursor.cursor = cursor;
+    }
+
+    fn set_ime_spot(&mut self, rect: LogicalRect) {
+        self.ime.set_cursor_rect(rect);
+    }
+
+    fn request_redraw(&self) {}
+
+    fn close(&mut self) {
+        self.closed = true;
+    }
 }

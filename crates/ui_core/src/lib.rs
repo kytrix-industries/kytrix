@@ -1,30 +1,23 @@
-#[macro_use]
-mod perf_macros;
-
 pub mod a11y;
+pub mod animation;
 pub mod app;
+pub mod chart;
+pub mod color;
 pub mod error;
 pub mod event;
-pub mod focus;
+pub mod headless;
 pub mod interaction;
 pub mod layout;
 pub mod math;
-pub mod node;
-pub mod paint;
-pub mod popup;
+pub mod platform;
+pub mod reactive;
+pub mod render;
 pub mod resources;
+pub mod scene;
 pub mod style;
 pub mod text;
-pub mod text_edit;
-pub mod window;
+pub mod tree;
 
-#[cfg(feature = "perf-probe")]
-pub mod perf;
-
-#[cfg(feature = "test-support")]
-pub mod test_support;
-
-#[cfg(feature = "hud")]
-mod debug_hud;
-mod platform;
-mod render;
+pub fn engine_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}

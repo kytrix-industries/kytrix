@@ -1,0 +1,1000 @@
+use bytemuck::{Pod, Zeroable};
+
+use crate::{
+    animation::{GpuMotionSlot, MotionTable},
+    chart::GpuChartVertex,
+    render::wgpu_backend::atlas_gpu::GpuAtlasPool,
+    scene::{
+        BatchPlan, DisplayList, EffectQuad, GlyphQuad, GlyphRunMeta, GpuClipEntry, RenderBatch,
+        SolidQuad,
+    },
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct FrameUniforms {
+    pub viewport: [f32; 2],
+    pub inv_viewport: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct ChartDrawUniform {
+    clip_id: u32,
+    motion_id: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct LayerCompositeUniform {
+    rect: [f32; 4],
+    uv: [f32; 4],
+    opacity: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+}
+
+struct DynamicStorageBuffer {
+    buffer: wgpu::Buffer,
+    capacity_bytes: u64,
+}
+
+impl DynamicStorageBuffer {
+    fn new(device: &wgpu::Device, label: &str, min_bytes: u64, usage: wgpu::BufferUsages) -> Self {
+        let cap = min_bytes.max(64).next_power_of_two();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: cap,
+            usage: usage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            buffer,
+            capacity_bytes: cap,
+        }
+    }
+
+    fn write(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        usage: wgpu::BufferUsages,
+        bytes: &[u8],
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        let needed = bytes.len() as u64;
+        if needed > self.capacity_bytes {
+            let cap = needed.next_power_of_two();
+            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: cap,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.capacity_bytes = cap;
+        }
+        queue.write_buffer(&self.buffer, 0, bytes);
+    }
+}
+
+pub struct RenderPipelines {
+    pub format: wgpu::TextureFormat,
+    frame_bgl: wgpu::BindGroupLayout,
+    quad_bgl: wgpu::BindGroupLayout,
+    glyph_bgl: wgpu::BindGroupLayout,
+    chart_bgl: wgpu::BindGroupLayout,
+    layer_bgl: wgpu::BindGroupLayout,
+    solid_pipeline: wgpu::RenderPipeline,
+    effect_pipeline: wgpu::RenderPipeline,
+    glyph_mask_pipeline: wgpu::RenderPipeline,
+    glyph_color_pipeline: wgpu::RenderPipeline,
+    chart_pipeline: wgpu::RenderPipeline,
+    layer_pipeline: wgpu::RenderPipeline,
+    layer_sampler: wgpu::Sampler,
+    frame_uniform: wgpu::Buffer,
+    clips_buf: DynamicStorageBuffer,
+    motions_buf: DynamicStorageBuffer,
+    solids_buf: DynamicStorageBuffer,
+    effects_buf: DynamicStorageBuffer,
+    glyphs_buf: DynamicStorageBuffer,
+    runs_buf: DynamicStorageBuffer,
+}
+
+impl RenderPipelines {
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        atlas_bgl: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui_core_frame_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let quad_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui_core_quad_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let glyph_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui_core_glyph_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let chart_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui_core_chart_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let layer_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui_core_layer_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ui_core_quad_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/quad.wgsl").into()),
+        });
+        let glyph_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ui_core_glyph_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/glyph.wgsl").into()),
+        });
+        let chart_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ui_core_chart_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/chart.wgsl").into()),
+        });
+        let layer_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ui_core_layer_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/layer.wgsl").into()),
+        });
+
+        let blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let color_target = [Some(wgpu::ColorTargetState {
+            format,
+            blend,
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+
+        let quad_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ui_core_quad_pl"),
+            bind_group_layouts: &[Some(&frame_bgl), Some(&quad_bgl)],
+            immediate_size: 0,
+        });
+        let solid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui_core_solid_pipeline"),
+            layout: Some(&quad_pl),
+            vertex: wgpu::VertexState {
+                module: &quad_shader,
+                entry_point: Some("vs_solid"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &quad_shader,
+                entry_point: Some("fs_solid"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let effect_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui_core_effect_pipeline"),
+            layout: Some(&quad_pl),
+            vertex: wgpu::VertexState {
+                module: &quad_shader,
+                entry_point: Some("vs_effect"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &quad_shader,
+                entry_point: Some("fs_effect"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let glyph_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ui_core_glyph_pl"),
+            bind_group_layouts: &[Some(&frame_bgl), Some(&glyph_bgl), Some(atlas_bgl)],
+            immediate_size: 0,
+        });
+        let glyph_mask_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui_core_glyph_mask_pipeline"),
+            layout: Some(&glyph_pl),
+            vertex: wgpu::VertexState {
+                module: &glyph_shader,
+                entry_point: Some("vs_glyph"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &glyph_shader,
+                entry_point: Some("fs_glyph_mask"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let glyph_color_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui_core_glyph_color_pipeline"),
+            layout: Some(&glyph_pl),
+            vertex: wgpu::VertexState {
+                module: &glyph_shader,
+                entry_point: Some("vs_glyph"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &glyph_shader,
+                entry_point: Some("fs_glyph_color"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let chart_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ui_core_chart_pl"),
+            bind_group_layouts: &[Some(&frame_bgl), Some(&chart_bgl)],
+            immediate_size: 0,
+        });
+        let chart_vbl = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<GpuChartVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 8,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 24,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32,
+                },
+                wgpu::VertexAttribute {
+                    offset: 28,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32,
+                },
+            ],
+        };
+        let chart_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui_core_chart_pipeline"),
+            layout: Some(&chart_pl),
+            vertex: wgpu::VertexState {
+                module: &chart_shader,
+                entry_point: Some("vs_chart"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(chart_vbl)],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &chart_shader,
+                entry_point: Some("fs_chart"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let layer_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ui_core_layer_pl"),
+            bind_group_layouts: &[Some(&frame_bgl), Some(&layer_bgl)],
+            immediate_size: 0,
+        });
+        let layer_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui_core_layer_pipeline"),
+            layout: Some(&layer_pl),
+            vertex: wgpu::VertexState {
+                module: &layer_shader,
+                entry_point: Some("vs_layer"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &layer_shader,
+                entry_point: Some("fs_layer"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let layer_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ui_core_layer_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let frame_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui_core_frame_uniform"),
+            size: std::mem::size_of::<FrameUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let s_usage = wgpu::BufferUsages::STORAGE;
+        Self {
+            format,
+            frame_bgl,
+            quad_bgl,
+            glyph_bgl,
+            chart_bgl,
+            layer_bgl,
+            solid_pipeline,
+            effect_pipeline,
+            glyph_mask_pipeline,
+            glyph_color_pipeline,
+            chart_pipeline,
+            layer_pipeline,
+            layer_sampler,
+            frame_uniform,
+            clips_buf: DynamicStorageBuffer::new(
+                device,
+                "ui_core_clips",
+                std::mem::size_of::<GpuClipEntry>() as u64 * 64,
+                s_usage,
+            ),
+            motions_buf: DynamicStorageBuffer::new(
+                device,
+                "ui_core_motions",
+                std::mem::size_of::<GpuMotionSlot>() as u64 * 32,
+                s_usage,
+            ),
+            solids_buf: DynamicStorageBuffer::new(
+                device,
+                "ui_core_solids",
+                std::mem::size_of::<SolidQuad>() as u64 * 256,
+                s_usage,
+            ),
+            effects_buf: DynamicStorageBuffer::new(
+                device,
+                "ui_core_effects",
+                std::mem::size_of::<EffectQuad>() as u64 * 64,
+                s_usage,
+            ),
+            glyphs_buf: DynamicStorageBuffer::new(
+                device,
+                "ui_core_glyphs",
+                std::mem::size_of::<GlyphQuad>() as u64 * 1024,
+                s_usage,
+            ),
+            runs_buf: DynamicStorageBuffer::new(
+                device,
+                "ui_core_runs",
+                std::mem::size_of::<GlyphRunMeta>() as u64 * 128,
+                s_usage,
+            ),
+        }
+    }
+
+    pub fn update_motions_only(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        motion: &MotionTable,
+    ) {
+        let slots = motion.slots();
+        let bytes = unsafe {
+            std::slice::from_raw_parts(slots.as_ptr() as *const u8, std::mem::size_of_val(slots))
+        };
+        self.motions_buf.write(
+            device,
+            queue,
+            "ui_core_motions",
+            wgpu::BufferUsages::STORAGE,
+            bytes,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        dl: &DisplayList,
+        plan: &BatchPlan,
+        motion: &MotionTable,
+        atlas_pool: &GpuAtlasPool,
+    ) -> usize {
+        let vp_w = dl.viewport_px[0].max(1) as f32;
+        let vp_h = dl.viewport_px[1].max(1) as f32;
+        let frame_u = FrameUniforms {
+            viewport: [vp_w, vp_h],
+            inv_viewport: [1.0 / vp_w, 1.0 / vp_h],
+        };
+        queue.write_buffer(&self.frame_uniform, 0, bytemuck::bytes_of(&frame_u));
+
+        let fallback_clip = [GpuClipEntry::default()];
+        let clips = if dl.clips.is_empty() {
+            &fallback_clip[..]
+        } else {
+            &dl.clips
+        };
+        self.clips_buf.write(
+            device,
+            queue,
+            "ui_core_clips",
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(clips),
+        );
+        self.update_motions_only(device, queue, motion);
+
+        let fallback_solid = [SolidQuad::default()];
+        let solids = if plan.solid_quads.is_empty() {
+            &fallback_solid[..]
+        } else {
+            &plan.solid_quads
+        };
+        self.solids_buf.write(
+            device,
+            queue,
+            "ui_core_solids",
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(solids),
+        );
+
+        let fallback_effect = [EffectQuad::default()];
+        let effects = if plan.effect_quads.is_empty() {
+            &fallback_effect[..]
+        } else {
+            &plan.effect_quads
+        };
+        self.effects_buf.write(
+            device,
+            queue,
+            "ui_core_effects",
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(effects),
+        );
+
+        let fallback_glyph = [GlyphQuad::default()];
+        let glyphs = if plan.glyph_quads.is_empty() {
+            &fallback_glyph[..]
+        } else {
+            &plan.glyph_quads
+        };
+        self.glyphs_buf.write(
+            device,
+            queue,
+            "ui_core_glyphs",
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(glyphs),
+        );
+
+        let fallback_run = [GlyphRunMeta::default()];
+        let runs = if dl.glyph_runs.is_empty() {
+            &fallback_run[..]
+        } else {
+            &dl.glyph_runs
+        };
+        self.runs_buf.write(
+            device,
+            queue,
+            "ui_core_runs",
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::cast_slice(runs),
+        );
+
+        let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui_core_frame_bg"),
+            layout: &self.frame_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.frame_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.clips_buf.buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.motions_buf.buffer.as_entire_binding(),
+                },
+            ],
+        });
+        let quad_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui_core_quad_bg"),
+            layout: &self.quad_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.solids_buf.buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.effects_buf.buffer.as_entire_binding(),
+                },
+            ],
+        });
+        let glyph_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui_core_glyph_bg"),
+            layout: &self.glyph_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.glyphs_buf.buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.runs_buf.buffer.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut chart_resources = Vec::with_capacity(dl.charts.len());
+        let mut chart_tris = 0usize;
+        for ch in &dl.charts {
+            chart_tris += ch.indices.len() / 3;
+            let vbytes = unsafe {
+                std::slice::from_raw_parts(
+                    ch.vertices.as_ptr() as *const u8,
+                    std::mem::size_of_val(ch.vertices.as_slice()),
+                )
+            };
+            let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ui_core_chart_vb"),
+                size: (vbytes.len() as u64).max(32),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&vbuf, 0, vbytes);
+            let ibytes = bytemuck::cast_slice(&ch.indices);
+            let ibuf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ui_core_chart_ib"),
+                size: (ibytes.len() as u64).max(4),
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&ibuf, 0, ibytes);
+            let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ui_core_chart_ub"),
+                size: std::mem::size_of::<ChartDrawUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let cu = ChartDrawUniform {
+                clip_id: ch.clip_id,
+                motion_id: ch.motion_id,
+                pad0: 0,
+                pad1: 0,
+            };
+            queue.write_buffer(&ubuf, 0, bytemuck::bytes_of(&cu));
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ui_core_chart_bg"),
+                layout: &self.chart_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                }],
+            });
+            chart_resources.push((vbuf, ibuf, bg, ch.indices.len() as u32));
+        }
+
+        let clear_premul = dl.clear_color.to_premul_linear().0;
+        let has_layers = plan
+            .batches
+            .iter()
+            .any(|b| matches!(b, RenderBatch::PushLayer { .. }));
+
+        if !has_layers {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ui_core_main_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: clear_premul[0] as f64,
+                            g: clear_premul[1] as f64,
+                            b: clear_premul[2] as f64,
+                            a: clear_premul[3] as f64,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            for batch in &plan.batches {
+                self.record_batch(
+                    &mut pass,
+                    *batch,
+                    &frame_bg,
+                    &quad_bg,
+                    &glyph_bg,
+                    atlas_pool,
+                    &chart_resources,
+                );
+            }
+            return chart_tris;
+        }
+
+        let mut layer_stack: Vec<(wgpu::Texture, wgpu::TextureView, f32)> = Vec::new();
+        let mut root_cleared = false;
+        let mut cursor = 0usize;
+        while cursor < plan.batches.len() {
+            match plan.batches[cursor] {
+                RenderBatch::PushLayer { opacity, .. } => {
+                    let tex = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("ui_core_offscreen_layer"),
+                        size: wgpu::Extent3d {
+                            width: dl.viewport_px[0].max(1),
+                            height: dl.viewport_px[1].max(1),
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: self.format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        texture_binding_view_dimension: None,
+                        view_formats: &[],
+                    });
+                    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    {
+                        let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("ui_core_layer_clear"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                    }
+                    layer_stack.push((tex, view, opacity));
+                    cursor += 1;
+                }
+                RenderBatch::PopLayer => {
+                    if let Some((_tex, view, opacity)) = layer_stack.pop() {
+                        let parent_view = layer_stack.last().map_or(target_view, |(_, v, _)| v);
+                        let load = if layer_stack.is_empty() && !root_cleared {
+                            root_cleared = true;
+                            wgpu::LoadOp::Clear(wgpu::Color {
+                                r: clear_premul[0] as f64,
+                                g: clear_premul[1] as f64,
+                                b: clear_premul[2] as f64,
+                                a: clear_premul[3] as f64,
+                            })
+                        } else {
+                            wgpu::LoadOp::Load
+                        };
+                        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("ui_core_layer_u"),
+                            size: std::mem::size_of::<LayerCompositeUniform>() as u64,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        let lu = LayerCompositeUniform {
+                            rect: [0.0, 0.0, vp_w, vp_h],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            opacity,
+                            pad0: 0.0,
+                            pad1: 0.0,
+                            pad2: 0.0,
+                        };
+                        queue.write_buffer(&ubuf, 0, bytemuck::bytes_of(&lu));
+                        let lbg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("ui_core_layer_bg"),
+                            layout: &self.layer_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: ubuf.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(&view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Sampler(&self.layer_sampler),
+                                },
+                            ],
+                        });
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("ui_core_layer_composite"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: parent_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(&self.layer_pipeline);
+                        pass.set_bind_group(0, &frame_bg, &[]);
+                        pass.set_bind_group(1, &lbg, &[]);
+                        pass.draw(0..6, 0..1);
+                    }
+                    cursor += 1;
+                }
+                _ => {
+                    let start = cursor;
+                    while cursor < plan.batches.len()
+                        && !matches!(
+                            plan.batches[cursor],
+                            RenderBatch::PushLayer { .. } | RenderBatch::PopLayer
+                        )
+                    {
+                        cursor += 1;
+                    }
+                    let active_view = layer_stack.last().map_or(target_view, |(_, v, _)| v);
+                    let load = if layer_stack.is_empty() && !root_cleared {
+                        root_cleared = true;
+                        wgpu::LoadOp::Clear(wgpu::Color {
+                            r: clear_premul[0] as f64,
+                            g: clear_premul[1] as f64,
+                            b: clear_premul[2] as f64,
+                            a: clear_premul[3] as f64,
+                        })
+                    } else {
+                        wgpu::LoadOp::Load
+                    };
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("ui_core_segment_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: active_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    for batch in &plan.batches[start..cursor] {
+                        self.record_batch(
+                            &mut pass,
+                            *batch,
+                            &frame_bg,
+                            &quad_bg,
+                            &glyph_bg,
+                            atlas_pool,
+                            &chart_resources,
+                        );
+                    }
+                }
+            }
+        }
+        chart_tris
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_batch<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        batch: RenderBatch,
+        frame_bg: &'a wgpu::BindGroup,
+        quad_bg: &'a wgpu::BindGroup,
+        glyph_bg: &'a wgpu::BindGroup,
+        atlas_pool: &'a GpuAtlasPool,
+        charts: &'a [(wgpu::Buffer, wgpu::Buffer, wgpu::BindGroup, u32)],
+    ) {
+        match batch {
+            RenderBatch::SolidQuads { start, count } => {
+                if count == 0 {
+                    return;
+                }
+                pass.set_pipeline(&self.solid_pipeline);
+                pass.set_bind_group(0, frame_bg, &[]);
+                pass.set_bind_group(1, quad_bg, &[]);
+                pass.draw(0..6, start..(start + count));
+            }
+            RenderBatch::EffectQuads { start, count } => {
+                if count == 0 {
+                    return;
+                }
+                pass.set_pipeline(&self.effect_pipeline);
+                pass.set_bind_group(0, frame_bg, &[]);
+                pass.set_bind_group(1, quad_bg, &[]);
+                pass.draw(0..6, start..(start + count));
+            }
+            RenderBatch::GlyphQuads {
+                start,
+                count,
+                page,
+                is_color,
+                ..
+            } => {
+                if count == 0 {
+                    return;
+                }
+                if is_color {
+                    pass.set_pipeline(&self.glyph_color_pipeline);
+                } else {
+                    pass.set_pipeline(&self.glyph_mask_pipeline);
+                }
+                pass.set_bind_group(0, frame_bg, &[]);
+                pass.set_bind_group(1, glyph_bg, &[]);
+                pass.set_bind_group(2, atlas_pool.bind_group_for(page), &[]);
+                pass.draw(0..6, start..(start + count));
+            }
+            RenderBatch::Chart(idx) => {
+                if let Some((vb, ib, bg, index_count)) = charts.get(idx as usize)
+                    && *index_count > 0
+                {
+                    pass.set_pipeline(&self.chart_pipeline);
+                    pass.set_bind_group(0, frame_bg, &[]);
+                    pass.set_bind_group(1, bg, &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..*index_count, 0, 0..1);
+                }
+            }
+            RenderBatch::Image(_) | RenderBatch::PushLayer { .. } | RenderBatch::PopLayer => {}
+        }
+    }
+}
