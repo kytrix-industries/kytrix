@@ -298,7 +298,7 @@ impl Widget for NewsWidget {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.news"),
         "widget.names.news",
-        WidgetCategory::Monitoring,
+        WidgetCategory::Intelligence,
         IconName::Bell,
         NewsConfig::SCHEMA_VERSION,
     )

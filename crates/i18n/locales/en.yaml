@@ -517,6 +517,18 @@ instrument_selector:
   no_matches: No matching instruments
   spot: Spot
 widget:
+  category:
+    derivatives: Perpetual & Derivatives Analytics
+    intelligence: Intelligence & Live Feeds
+    macro_flows: Macro, Sentiment & Flows
+    market: Market & Execution
+    wallets: On-Chain Wallets
+  category_desc:
+    derivatives: Open interest, top-trader positioning, and taker flow metrics tailored for perpetual contracts.
+    intelligence: Low-latency news wire, X account streams, AIS shipping chokepoints, and alternative geo signals.
+    macro_flows: Global market indices, spot ETF net flows, crypto sentiment gauge, prediction markets, and calendar.
+    market: Live multi-asset charts, order books, trade tapes, and liquidation streams with tabbed instrument follow.
+    wallets: Track balances, perp positions, and real-time transfers across Ethereum, Solana, and Hyperliquid.
   candlestick:
     adjust_forward: Forward adjusted
     adjust_none: No adjustment
@@ -612,7 +624,9 @@ widget:
     total_net_assets: Total net assets
     value: '%{label}: %{value}'
   empty:
-    hint: 'Click the <kbd>![](file://icons/phosphoricons/puzzle-piece.svg)</kbd> button in the upper-right corner to select a widget.'
+    choose: Choose from Gallery
+    hint: Select a widget from the gallery to populate this pane.
+    title: Empty Pane
   financial_calendar:
     all: ALL
     country: Country
@@ -1123,9 +1137,19 @@ widget:
     protected_account: Protected X accounts cannot be added
     quota_exceeded: Your current tier's X account quota is full
 widget_gallery:
-  search_placeholder: Search widgets
-  subtitle: Choose the widget you need
-  title: Widgets
+  all_sections: All
+  clear_filters: Clear filters
+  current_prefix: 'Current: '
+  in_use: Active
+  no_matches: No matching widgets
+  no_matches_hint: Try another keyword or clear the section filter.
+  return_to_pane: Return
+  role_perp: Perp · Tabs
+  role_publish: Broadcast
+  role_tabbed: Tabs · Follow
+  search_placeholder: Search widgets by name or capability...
+  subtitle: Selecting widget for active pane
+  title: Widget Gallery
 window:
   account:
     authorization_complete: Authorization complete

@@ -203,7 +203,7 @@ fn descriptor_config_canonicalization_feed_and_formatting_invariants() {
     );
     assert_eq!(
         EthereumWalletWidget::DESCRIPTOR.category,
-        WidgetCategory::Monitoring
+        WidgetCategory::Wallets
     );
     assert_eq!(EthereumWalletWidget::DESCRIPTOR.icon, IconName::Wallet);
     assert_eq!(

@@ -142,7 +142,7 @@ impl InstrumentTabWidget for MockPerpOnly {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("test.perp_only"),
         "widget.mock.perp",
-        WidgetCategory::Statistics,
+        WidgetCategory::Derivatives,
         IconName::Sliders,
         WidgetConfigSchemaVersion::V1,
     )
@@ -252,7 +252,7 @@ impl Widget for MockNews {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("test.news"),
         "widget.mock.news",
-        WidgetCategory::Monitoring,
+        WidgetCategory::Intelligence,
         IconName::Bell,
         WidgetConfigSchemaVersion::V1,
     );

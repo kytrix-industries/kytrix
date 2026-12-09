@@ -565,7 +565,7 @@ impl Widget for GlobalShippingChokepointWidget {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.global_shipping_chokepoint"),
         "widget.names.global_shipping_chokepoint",
-        WidgetCategory::Monitoring,
+        WidgetCategory::Intelligence,
         IconName::Globe,
         GlobalShippingChokepointConfig::SCHEMA_VERSION,
     )

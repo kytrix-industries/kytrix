@@ -125,6 +125,65 @@ impl BackdropTextures {
     }
 }
 
+struct OffscreenLayerSlot {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+struct OffscreenLayerPool {
+    width: u32,
+    height: u32,
+    slots: Vec<OffscreenLayerSlot>,
+}
+
+impl OffscreenLayerPool {
+    fn new() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            slots: Vec::new(),
+        }
+    }
+
+    fn ensure(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        depth: usize,
+    ) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.width != w || self.height != h {
+            self.slots.clear();
+            self.width = w;
+            self.height = h;
+        }
+        while self.slots.len() < depth {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ui_core_offscreen_layer"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                texture_binding_view_dimension: None,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.slots.push(OffscreenLayerSlot { texture, view });
+        }
+    }
+}
+
 struct DynamicStorageBuffer {
     buffer: wgpu::Buffer,
     capacity_bytes: u64,
@@ -197,6 +256,7 @@ pub struct RenderPipelines {
     glyphs_buf: DynamicStorageBuffer,
     runs_buf: DynamicStorageBuffer,
     backdrop_textures: Option<BackdropTextures>,
+    layer_pool: OffscreenLayerPool,
     image_cache: AHashMap<ResourceId, CachedGpuImage>,
 }
 
@@ -710,6 +770,7 @@ impl RenderPipelines {
                 s_usage,
             ),
             backdrop_textures: None,
+            layer_pool: OffscreenLayerPool::new(),
             image_cache: AHashMap::new(),
         }
     }
@@ -1077,35 +1138,43 @@ impl RenderPipelines {
             }
         }
 
-        let mut layer_stack: Vec<(wgpu::Texture, wgpu::TextureView, f32)> = Vec::new();
+        if has_layers {
+            let mut depth = 0usize;
+            let mut max_depth = 0usize;
+            for batch in &plan.batches {
+                match batch {
+                    RenderBatch::PushLayer { .. } => {
+                        depth += 1;
+                        max_depth = max_depth.max(depth);
+                    }
+                    RenderBatch::PopLayer => {
+                        depth = depth.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+            }
+            self.layer_pool.ensure(
+                device,
+                dl.viewport_px[0].max(1),
+                dl.viewport_px[1].max(1),
+                self.format,
+                max_depth,
+            );
+        }
+
+        let mut layer_stack: Vec<(usize, f32)> = Vec::new();
         let mut root_cleared = false;
         let mut cursor = 0usize;
         while cursor < plan.batches.len() {
             match plan.batches[cursor] {
                 RenderBatch::PushLayer { opacity, .. } => {
-                    let tex = device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("ui_core_offscreen_layer"),
-                        size: wgpu::Extent3d {
-                            width: dl.viewport_px[0].max(1),
-                            height: dl.viewport_px[1].max(1),
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: self.format,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                            | wgpu::TextureUsages::TEXTURE_BINDING
-                            | wgpu::TextureUsages::COPY_SRC,
-                        texture_binding_view_dimension: None,
-                        view_formats: &[],
-                    });
-                    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    let slot_idx = layer_stack.len();
+                    let view = &self.layer_pool.slots[slot_idx].view;
                     {
                         let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("ui_core_layer_clear"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &view,
+                                view,
                                 depth_slice: None,
                                 resolve_target: None,
                                 ops: wgpu::Operations {
@@ -1119,12 +1188,15 @@ impl RenderPipelines {
                             multiview_mask: None,
                         });
                     }
-                    layer_stack.push((tex, view, opacity));
+                    layer_stack.push((slot_idx, opacity));
                     cursor += 1;
                 }
                 RenderBatch::PopLayer => {
-                    if let Some((_tex, view, opacity)) = layer_stack.pop() {
-                        let parent_view = layer_stack.last().map_or(target_view, |(_, v, _)| v);
+                    if let Some((slot_idx, opacity)) = layer_stack.pop() {
+                        let view = &self.layer_pool.slots[slot_idx].view;
+                        let parent_view = layer_stack
+                            .last()
+                            .map_or(target_view, |&(idx, _)| &self.layer_pool.slots[idx].view);
                         let load = if layer_stack.is_empty() && !root_cleared {
                             root_cleared = true;
                             wgpu::LoadOp::Clear(wgpu::Color {
@@ -1161,7 +1233,7 @@ impl RenderPipelines {
                                 },
                                 wgpu::BindGroupEntry {
                                     binding: 1,
-                                    resource: wgpu::BindingResource::TextureView(&view),
+                                    resource: wgpu::BindingResource::TextureView(view),
                                 },
                                 wgpu::BindGroupEntry {
                                     binding: 2,
@@ -1221,8 +1293,12 @@ impl RenderPipelines {
                         dl.backdrop_blurs.get(idx as usize),
                         self.backdrop_textures.as_ref(),
                     ) {
-                        let active_tex = layer_stack.last().map_or(target_texture, |(t, _, _)| t);
-                        let active_view = layer_stack.last().map_or(target_view, |(_, v, _)| v);
+                        let active_tex = layer_stack.last().map_or(target_texture, |&(idx, _)| {
+                            &self.layer_pool.slots[idx].texture
+                        });
+                        let active_view = layer_stack
+                            .last()
+                            .map_or(target_view, |&(idx, _)| &self.layer_pool.slots[idx].view);
                         let copy_w = bd_tex.width;
                         let copy_h = bd_tex.height;
                         encoder.copy_texture_to_texture(
@@ -1410,7 +1486,9 @@ impl RenderPipelines {
                     {
                         cursor += 1;
                     }
-                    let active_view = layer_stack.last().map_or(target_view, |(_, v, _)| v);
+                    let active_view = layer_stack
+                        .last()
+                        .map_or(target_view, |&(idx, _)| &self.layer_pool.slots[idx].view);
                     let load = if layer_stack.is_empty() && !root_cleared {
                         root_cleared = true;
                         wgpu::LoadOp::Clear(wgpu::Color {

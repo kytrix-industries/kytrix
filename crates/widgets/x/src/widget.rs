@@ -940,7 +940,7 @@ impl Widget for XWidget {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.x"),
         "widget.names.x",
-        WidgetCategory::Monitoring,
+        WidgetCategory::Intelligence,
         IconName::Globe,
         XConfig::SCHEMA_VERSION,
     )

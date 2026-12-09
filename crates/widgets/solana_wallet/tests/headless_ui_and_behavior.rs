@@ -235,7 +235,7 @@ fn descriptor_config_base58_validation_feed_ordering_and_formatting() {
     );
     assert_eq!(
         SolanaWalletWidget::DESCRIPTOR.category,
-        WidgetCategory::Monitoring
+        WidgetCategory::Wallets
     );
     assert_eq!(SolanaWalletWidget::DESCRIPTOR.icon, IconName::Wallet);
     assert_eq!(

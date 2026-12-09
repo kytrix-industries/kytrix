@@ -561,7 +561,7 @@ impl Widget for FinancialIndexWidget {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.financial_index"),
         "widget.names.financial_index",
-        WidgetCategory::Market,
+        WidgetCategory::Macro,
         IconName::Activity,
         FinancialIndexConfig::SCHEMA_VERSION,
     )

@@ -726,7 +726,7 @@ impl Widget for EthereumWalletWidget {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.ethereum_wallet"),
         "widget.names.ethereum_wallet",
-        WidgetCategory::Monitoring,
+        WidgetCategory::Wallets,
         IconName::Wallet,
         EthereumWalletConfig::SCHEMA_VERSION,
     )

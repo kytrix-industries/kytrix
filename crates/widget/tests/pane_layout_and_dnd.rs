@@ -84,7 +84,7 @@ impl Widget for NoteWidget {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("test.note"),
         "widget.mock.note",
-        WidgetCategory::Monitoring,
+        WidgetCategory::Intelligence,
         IconName::Info,
         WidgetConfigSchemaVersion::V1,
     )

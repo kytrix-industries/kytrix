@@ -302,7 +302,7 @@ impl Widget for PentagonPizzaIndexWidget {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.pentagon_pizza_index"),
         "widget.names.pentagon_pizza_index",
-        WidgetCategory::Monitoring,
+        WidgetCategory::Intelligence,
         IconName::Flame,
         PentagonPizzaIndexConfig::SCHEMA_VERSION,
     )

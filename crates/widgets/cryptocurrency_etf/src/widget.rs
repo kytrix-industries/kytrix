@@ -607,7 +607,7 @@ impl Widget for CryptocurrencyEtfWidget {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.cryptocurrency_etf"),
         "widget.names.cryptocurrency_etf",
-        WidgetCategory::Statistics,
+        WidgetCategory::Macro,
         IconName::Activity,
         CryptocurrencyEtfConfig::SCHEMA_VERSION,
     )

@@ -224,7 +224,6 @@ pub struct InstrumentPickerRequest {
 pub type InstrumentPickedCallback = Box<dyn FnOnce(InstrumentSelection) + 'static>;
 pub type InstrumentPickerOpener =
     Rc<dyn Fn(InstrumentPickerRequest, InstrumentPickedCallback) -> PickerHandle>;
-pub type WidgetGalleryOpener = Rc<dyn Fn(PaneId) -> PickerHandle>;
 pub type InstrumentLabelFormatter = Arc<dyn Fn(&InstrumentSelection) -> SmolStr + Send + Sync>;
 pub type OpenUrlFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub type SetClipboardFn = Arc<dyn Fn(&str) + Send + Sync>;
@@ -234,7 +233,6 @@ pub struct HostActions {
     pub set_clipboard: SetClipboardFn,
     pub format_instrument: InstrumentLabelFormatter,
     pub open_instrument_picker: RefCell<Option<InstrumentPickerOpener>>,
-    pub open_widget_gallery: RefCell<Option<WidgetGalleryOpener>>,
 }
 
 impl Default for HostActions {
@@ -244,7 +242,6 @@ impl Default for HostActions {
             set_clipboard: Arc::new(|_| {}),
             format_instrument: Arc::new(default_format_instrument),
             open_instrument_picker: RefCell::new(None),
-            open_widget_gallery: RefCell::new(None),
         }
     }
 }
@@ -354,10 +351,6 @@ impl WidgetHost {
         *self.actions.open_instrument_picker.borrow_mut() = Some(Rc::new(opener));
     }
 
-    pub fn set_widget_gallery(&self, opener: impl Fn(PaneId) -> PickerHandle + 'static) {
-        *self.actions.open_widget_gallery.borrow_mut() = Some(Rc::new(opener));
-    }
-
     pub fn open_instrument_picker(
         &self,
         request: InstrumentPickerRequest,
@@ -366,14 +359,6 @@ impl WidgetHost {
         let opener = self.actions.open_instrument_picker.borrow().clone();
         match opener {
             Some(f) => f(request, on_picked),
-            None => PickerHandle::noop(),
-        }
-    }
-
-    pub fn open_widget_gallery(&self, pane_id: PaneId) -> PickerHandle {
-        let opener = self.actions.open_widget_gallery.borrow().clone();
-        match opener {
-            Some(f) => f(pane_id),
             None => PickerHandle::noop(),
         }
     }

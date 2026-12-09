@@ -422,7 +422,7 @@ impl Widget for ShowcaseNews {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.news"),
         "widget.showcase.news",
-        WidgetCategory::Monitoring,
+        WidgetCategory::Intelligence,
         IconName::Bell,
         WidgetConfigSchemaVersion::V1,
     );

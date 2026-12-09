@@ -49,7 +49,6 @@ settings_ui = { workspace = true }
 ui_core = { workspace = true }
 updater_ui = { workspace = true }
 widget = { workspace = true }
-widget_gallery_ui = { workspace = true }
 # The workspace declares the registry without its default features; this crate's `audio`
 # feature is what turns the notification sound backend back on.
 widget_registry = { workspace = true }

@@ -265,7 +265,7 @@ fn binary_map_model_ships_mid_flags_config_and_geometry_invariants() {
     );
     assert_eq!(
         GlobalShippingChokepointWidget::DESCRIPTOR.category,
-        WidgetCategory::Monitoring
+        WidgetCategory::Intelligence
     );
     assert_eq!(
         GlobalShippingChokepointWidget::DESCRIPTOR.instrument_role,

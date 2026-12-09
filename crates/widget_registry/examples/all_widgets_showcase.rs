@@ -14,6 +14,7 @@ use app_config::{
 };
 use app_config_provider::notification::ConfigNotification;
 use candlestick::{CandlestickIndicatorConfig, CandlestickTabConfig};
+use i18n::language::codes::LanguageCode;
 use kytrix_proto::{
     event as proto_event,
     types::v1::{self as proto_types, cryptocurrency_etf as proto_etf},
@@ -462,6 +463,7 @@ fn render_market_page(out_dir: &Path) {
         follow_group: fg1,
     };
 
+    let watch_pane_id = watch_pane.id.clone();
     let layout = WorkspaceLayout::Split {
         orientation: SplitOrientation::Horizontal,
         ratio: SplitRatio::new(0.60).expect("ratio"),
@@ -615,6 +617,51 @@ fn render_market_page(out_dir: &Path) {
     harness.set_appearance(Appearance::Light);
     harness.pump_frames(6, 16.6);
     harness.save_png(out_dir.join("widgets_market_light.png"));
+
+    harness.set_appearance(Appearance::Dark);
+    harness.set_language(LanguageCode::ZhCn);
+    harness.pump_frames(4, 16.6);
+    {
+        let (window, reactive) = harness
+            .headless
+            .app
+            .window_and_reactive_mut(harness.win)
+            .expect("win");
+        assert!(harness.manager.open_gallery(
+            &watch_pane_id,
+            window,
+            reactive,
+            &harness.registry,
+            &harness.host,
+        ));
+    }
+    harness.pump_frames(6, 24.0);
+    harness.save_png(out_dir.join("gallery_morph_mid_dark.png"));
+
+    harness.pump_frames(14, 24.0);
+    harness.save_png(out_dir.join("gallery_open_dark.png"));
+
+    harness.set_appearance(Appearance::Light);
+    harness.set_language(LanguageCode::En);
+    harness.pump_frames(4, 16.6);
+    harness.save_png(out_dir.join("gallery_open_light.png"));
+
+    {
+        let (window, reactive) = harness
+            .headless
+            .app
+            .window_and_reactive_mut(harness.win)
+            .expect("win");
+        assert!(harness.manager.close_gallery(
+            None,
+            window,
+            reactive,
+            &harness.registry,
+            &harness.host,
+        ));
+    }
+    harness.pump_frames(5, 24.0);
+    harness.save_png(out_dir.join("gallery_morph_mid_light.png"));
 }
 
 fn build_intel_state() -> FakeServiceState {
@@ -1075,5 +1122,8 @@ fn main() {
     std::fs::create_dir_all(&out_dir).expect("create output dir");
     render_market_page(&out_dir);
     render_intel_page(&out_dir);
-    println!("Rendered 4 Vulkan showcase PNGs into {}", out_dir.display());
+    println!(
+        "Rendered 8 Vulkan showcase PNGs (incl. Gallery & Container Transform) into {}",
+        out_dir.display()
+    );
 }

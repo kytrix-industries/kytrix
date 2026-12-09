@@ -272,7 +272,7 @@ impl Widget for CoinMarketCapFearAndGreedIndexWidget {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.coin_market_cap_fear_and_greed_index"),
         "widget.names.coin_market_cap_fear_and_greed_index",
-        WidgetCategory::Market,
+        WidgetCategory::Macro,
         IconName::Compass,
         CoinMarketCapFearAndGreedIndexConfig::SCHEMA_VERSION,
     )

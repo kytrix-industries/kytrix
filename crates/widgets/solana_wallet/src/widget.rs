@@ -623,7 +623,7 @@ impl Widget for SolanaWalletWidget {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.solana_wallet"),
         "widget.names.solana_wallet",
-        WidgetCategory::Monitoring,
+        WidgetCategory::Wallets,
         IconName::Wallet,
         SolanaWalletConfig::SCHEMA_VERSION,
     )

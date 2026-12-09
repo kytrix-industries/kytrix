@@ -13,18 +13,38 @@ pub const DEFAULT_PANE_MIN_HEIGHT: f32 = 120.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WidgetCategory {
     Market,
-    Statistics,
-    Monitoring,
+    Derivatives,
+    Macro,
+    Wallets,
+    Intelligence,
 }
 
 impl WidgetCategory {
-    pub const ALL: [Self; 3] = [Self::Market, Self::Statistics, Self::Monitoring];
+    pub const ALL: [Self; 5] = [
+        Self::Market,
+        Self::Derivatives,
+        Self::Macro,
+        Self::Wallets,
+        Self::Intelligence,
+    ];
 
     pub const fn label_key(self) -> &'static str {
         match self {
             Self::Market => "widget.category.market",
-            Self::Statistics => "widget.category.statistics",
-            Self::Monitoring => "widget.category.monitoring",
+            Self::Derivatives => "widget.category.derivatives",
+            Self::Macro => "widget.category.macro_flows",
+            Self::Wallets => "widget.category.wallets",
+            Self::Intelligence => "widget.category.intelligence",
+        }
+    }
+
+    pub const fn description_key(self) -> &'static str {
+        match self {
+            Self::Market => "widget.category_desc.market",
+            Self::Derivatives => "widget.category_desc.derivatives",
+            Self::Macro => "widget.category_desc.macro_flows",
+            Self::Wallets => "widget.category_desc.wallets",
+            Self::Intelligence => "widget.category_desc.intelligence",
         }
     }
 }

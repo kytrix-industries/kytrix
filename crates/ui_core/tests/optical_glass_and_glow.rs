@@ -529,3 +529,89 @@ fn dashed_polyline_keyboard_editor_double_click_and_pointer_transparent() {
         .text();
     assert_eq!(text, "BT");
 }
+
+fn render_layered_opacity_sequence(backend: HeadlessBackend) -> (RgbaImage, RgbaImage) {
+    let mut app = HeadlessApp::new(backend);
+    let win = app
+        .create_window(
+            "layer_pool",
+            LogicalSize::new(px(160.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let layer_node = {
+        let w = app.window_mut(win).expect("w");
+        w.clear_color = Color::hex(0x0B0E14);
+        let root = w.tree.root();
+        let layer = w
+            .tree
+            .create_node(
+                root,
+                NodeKind::Box,
+                Arc::new(
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(20.0), px(20.0))
+                        .size(px(120.0), px(80.0)),
+                ),
+                Arc::new(VisualStyle::default().with_opacity(0.45)),
+            )
+            .expect("layer");
+        let _child = w
+            .tree
+            .create_node(
+                layer,
+                NodeKind::Box,
+                Arc::new(LayoutStyle::default().fill()),
+                Arc::new(
+                    VisualStyle::default()
+                        .with_background(Color::hex(0x34E0A1))
+                        .with_radius(px(6.0)),
+                ),
+            )
+            .expect("child");
+        layer
+    };
+    app.step_window(win, 16.0).expect("step1");
+    let img1 = app.readback(win).expect("readback1");
+    {
+        let w = app.window_mut(win).expect("w");
+        w.resize(LogicalSize::new(px(200.0), px(140.0)), ScaleFactor::ONE);
+        w.tree
+            .set_visual_style(
+                layer_node,
+                Arc::new(VisualStyle::default().with_opacity(0.75)),
+            )
+            .expect("set visual style");
+        w.mark_scene_dirty();
+    }
+    app.step_window(win, 16.0).expect("step2");
+    let img2 = app.readback(win).expect("readback2");
+    (img1, img2)
+}
+
+#[test]
+fn offscreen_layer_pool_opacity_and_resize_parity() {
+    let (cpu1, cpu2) = render_layered_opacity_sequence(HeadlessBackend::CpuReference);
+    let (gpu1, gpu2) = render_layered_opacity_sequence(HeadlessBackend::WgpuAuto);
+    let diff1 = cpu1.diff(&gpu1, 6).expect("diff1");
+    let diff2 = cpu2.diff(&gpu2, 6).expect("diff2");
+    assert!(
+        diff1.differing_ratio() < 0.02,
+        "frame 1 CPU vs WGPU layer parity failed: {:?}",
+        diff1
+    );
+    assert!(
+        diff2.differing_ratio() < 0.02,
+        "frame 2 (resized) CPU vs WGPU layer parity failed: {:?}",
+        diff2
+    );
+    let p1 = gpu1.pixel_at(80, 60);
+    let p2 = gpu2.pixel_at(80, 60);
+    assert!(
+        p2[1] > p1[1],
+        "higher layer opacity should produce brighter green channel: {:?} vs {:?}",
+        p1,
+        p2
+    );
+}

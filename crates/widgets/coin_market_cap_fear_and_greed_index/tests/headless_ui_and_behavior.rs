@@ -147,7 +147,7 @@ fn model_validation_config_roundtrip_bands_and_formatting() {
     );
     assert_eq!(
         CoinMarketCapFearAndGreedIndexWidget::DESCRIPTOR.category,
-        WidgetCategory::Market
+        WidgetCategory::Macro
     );
     assert_eq!(
         CoinMarketCapFearAndGreedIndexWidget::DESCRIPTOR.instrument_role,

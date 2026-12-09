@@ -517,6 +517,18 @@ instrument_selector:
   no_matches: 没有匹配的交易品种
   spot: 现货
 widget:
+  category:
+    derivatives: 永续合约与衍生品统计
+    intelligence: 情报与资讯动态
+    macro_flows: 宏观指标与情绪流向
+    market: 行情与盘口
+    wallets: 链上钱包监控
+  category_desc:
+    derivatives: 聚焦永续合约持仓量、大户账户/持仓多空倾向与主动买卖力量，洞察杠杆资金结构。
+    intelligence: 低延迟财经快讯、X 社交账号实时流，以及战略航道 AIS 船舶与地缘另类情报指标。
+    macro_flows: 覆盖全球主要股债指数、现货 ETF 资金净流向、市场情绪温度计、预测市场与重要经济日程。
+    market: 实时多资产 K 线、深度盘口、逐笔成交与强平动态，核心交易面板支持多标的标签页与分组跟随。
+    wallets: 追踪 Ethereum、Solana 与 Hyperliquid 重点地址的资产组合、合约持仓与实时链上异动。
   candlestick:
     adjust_forward: 前复权
     adjust_none: 不复权
@@ -612,7 +624,9 @@ widget:
     total_net_assets: 总净资产
     value: '%{label}：%{value}'
   empty:
-    hint: '请点击右上角的 <kbd>![](file://icons/phosphoricons/puzzle-piece.svg)</kbd> 按钮选择一个部件'
+    choose: 从部件库中选择
+    hint: 从部件库中选择一个部件以填充当前面板。
+    title: 空白面板
   financial_calendar:
     all: 全部
     country: 国家
@@ -1123,9 +1137,19 @@ widget:
     protected_account: 无法添加受保护的 X 账号
     quota_exceeded: 当前订阅等级的 X 账号额度已满
 widget_gallery:
-  search_placeholder: 搜索部件
-  subtitle: 选择你需要的部件
-  title: 部件
+  all_sections: 全部
+  clear_filters: 清空筛选
+  current_prefix: 当前：
+  in_use: 当前使用
+  no_matches: 未找到匹配的部件
+  no_matches_hint: 尝试清空关键词或切换其他分区。
+  return_to_pane: 返回面板
+  role_perp: 永续 · 多标签
+  role_publish: 广播 · 跟随
+  role_tabbed: 多标签 · 跟随
+  search_placeholder: 搜索部件名称、说明或功能…
+  subtitle: 正在为当前面板选择部件
+  title: 部件库
 window:
   account:
     authorization_complete: 授权完成

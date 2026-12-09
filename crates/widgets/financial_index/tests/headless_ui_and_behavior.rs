@@ -254,7 +254,7 @@ fn config_validation_descriptor_catalog_and_formatting() {
     );
     assert_eq!(
         FinancialIndexWidget::DESCRIPTOR.category,
-        WidgetCategory::Market
+        WidgetCategory::Macro
     );
     assert_eq!(
         FinancialIndexWidget::DESCRIPTOR.instrument_role,

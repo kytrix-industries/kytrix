@@ -520,7 +520,7 @@ impl Widget for FinancialCalendarWidget {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.financial_calendar"),
         "widget.names.financial_calendar",
-        WidgetCategory::Monitoring,
+        WidgetCategory::Macro,
         IconName::Calendar,
         FinancialCalendarConfig::SCHEMA_VERSION,
     )

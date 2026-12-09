@@ -183,7 +183,7 @@ impl PaneChrome {
 
         let q_gal = Rc::clone(&actions);
         let pid_gal = pane_id.clone();
-        IconButton::new(IconName::Sliders, "Select widget")
+        IconButton::new(IconName::Grid, "Select widget")
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(ctx, chrome_slot, move || {
@@ -278,6 +278,18 @@ impl PaneChrome {
         chrome
     }
 
+    pub fn set_morph_surface(&self, ctx: &mut UiContext<'_>, stripped: bool) {
+        let visual = if stripped {
+            VisualStyle::default()
+        } else {
+            ctx.theme.surface_visual(SurfaceRole::GlassPanel)
+        };
+        let _ = ctx
+            .window
+            .tree
+            .set_visual_style(self.container, Arc::new(visual));
+    }
+
     pub fn refresh_theme(&mut self, ctx: &mut UiContext<'_>) {
         let _ = ctx.window.tree.set_visual_style(
             self.container,
@@ -297,7 +309,7 @@ impl PaneChrome {
 
         let q_gal = Rc::clone(&self.actions);
         let pid_gal = self.pane_id.clone();
-        IconButton::new(IconName::Sliders, "Select widget")
+        IconButton::new(IconName::Grid, "Select widget")
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .mount_with(ctx, self.chrome_slot, move || {
@@ -707,27 +719,17 @@ impl PaneChrome {
 
     pub fn render_empty_body(&self, ctx: &mut UiContext<'_>, lang: &LanguageState) {
         clear_children(ctx, self.body_slot);
-        let host = ctx.mount_box(
-            self.body_slot,
-            LayoutStyle::default()
-                .column()
-                .fill()
-                .align_center()
-                .justify_center()
-                .gap(px(10.0), px(10.0)),
-            VisualStyle::default(),
-        );
-        EmptyState::new(lang.text("widget.empty.title"))
+        let empty_box = EmptyState::new(lang.text("widget.empty.title"))
             .description(lang.text("widget.empty.hint"))
-            .icon(Some(IconName::Terminal))
-            .mount(ctx, host);
+            .icon(Some(IconName::Grid))
+            .mount(ctx, self.body_slot);
         let q = Rc::clone(&self.actions);
         let pid = self.pane_id.clone();
-        Button::new(lang.text("window.pane.select_widget"))
+        Button::new(lang.text("widget.empty.choose"))
             .tone(ButtonTone::Glass)
             .size(ControlSize::Sm)
-            .leading_icon(IconName::Plus)
-            .mount_with(ctx, host, move || {
+            .leading_icon(IconName::Grid)
+            .mount_with(ctx, empty_box, move || {
                 q.borrow_mut().push(ChromeAction::OpenGallery {
                     pane_id: pid.clone(),
                 });

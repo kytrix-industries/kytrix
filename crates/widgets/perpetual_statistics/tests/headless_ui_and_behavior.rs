@@ -427,7 +427,7 @@ fn descriptors_config_serialization_and_perpetual_only_filters() {
 
     for (desc, id, cap) in expected {
         assert_eq!(desc.id.as_str(), id);
-        assert_eq!(desc.category, WidgetCategory::Statistics);
+        assert_eq!(desc.category, WidgetCategory::Derivatives);
         assert_eq!(desc.config_schema_version, WidgetConfigSchemaVersion::V1);
         assert_eq!(
             desc.instrument_role,

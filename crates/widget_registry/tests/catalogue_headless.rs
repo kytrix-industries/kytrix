@@ -14,7 +14,7 @@ use ui_core::{
 };
 use ui_kit::theme::Appearance;
 use widget::{
-    descriptor::{InstrumentKindFilter, InstrumentRole},
+    descriptor::{InstrumentKindFilter, InstrumentRole, WidgetCategory},
     identity::{PaneId, WidgetId, WorkspaceId},
     test_support::{
         WidgetTestHarness, assert_has_a11y_role, assert_no_visible_text_overlap,
@@ -86,6 +86,12 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
     assert_eq!(none_count, 14);
     assert_eq!(registered_crates.len(), 19);
 
+    assert_eq!(registry.by_category(WidgetCategory::Market).len(), 6);
+    assert_eq!(registry.by_category(WidgetCategory::Derivatives).len(), 5);
+    assert_eq!(registry.by_category(WidgetCategory::Macro).len(), 5);
+    assert_eq!(registry.by_category(WidgetCategory::Wallets).len(), 3);
+    assert_eq!(registry.by_category(WidgetCategory::Intelligence).len(), 4);
+
     let widgets_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("crates dir")
@@ -113,6 +119,17 @@ fn every_registered_widget_translates_in_all_embedded_languages() {
     assert!(languages.contains(&LanguageCode::ZhCn));
 
     let registry = build_registry().expect("catalogue");
+    for cat in WidgetCategory::ALL {
+        for key in [cat.label_key(), cat.description_key()] {
+            for &lang in &languages {
+                let translated = i18n.try_translate(lang, key);
+                assert!(
+                    translated.is_some_and(|s| !s.trim().is_empty()),
+                    "{cat:?} missing translation for key `{key}` in {lang:?}"
+                );
+            }
+        }
+    }
     for reg in registry.iter() {
         let desc = reg.descriptor();
         for key in std::iter::once(desc.display_name_key).chain(desc.description_key) {

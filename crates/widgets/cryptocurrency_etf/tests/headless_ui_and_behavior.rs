@@ -237,7 +237,7 @@ fn model_accounting_parsing_validation_and_config_roundtrip() {
     );
     assert_eq!(
         CryptocurrencyEtfWidget::DESCRIPTOR.category,
-        WidgetCategory::Statistics
+        WidgetCategory::Macro
     );
     assert_eq!(
         CryptocurrencyEtfWidget::DESCRIPTOR.instrument_role,

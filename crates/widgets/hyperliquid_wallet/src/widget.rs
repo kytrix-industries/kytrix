@@ -812,7 +812,7 @@ impl Widget for HyperliquidWalletWidget {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.hyperliquid_wallet"),
         "widget.names.hyperliquid_wallet",
-        WidgetCategory::Monitoring,
+        WidgetCategory::Wallets,
         IconName::Wallet,
         HyperliquidWalletConfig::SCHEMA_VERSION,
     )

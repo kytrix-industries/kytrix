@@ -182,7 +182,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         M::ID,
         M::DISPLAY_NAME_KEY,
-        WidgetCategory::Statistics,
+        WidgetCategory::Derivatives,
         M::ICON,
         WidgetConfigSchemaVersion::V1,
     )

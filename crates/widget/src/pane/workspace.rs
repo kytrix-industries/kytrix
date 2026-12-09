@@ -29,6 +29,10 @@ use crate::{
     pane::{
         chrome::{ChromeAction, ChromeActionQueue, PaneChrome, mount_follow_picker_popover},
         drag::{DragOrigin, DropPreviewOverlay, PaneDragController, SashDragSession},
+        gallery::{
+            GalleryAction, GalleryOverlay, GalleryPhase, GalleryStateSnapshot,
+            transform::{GalleryOpenParams, GalleryTickOutcome},
+        },
         tree::{DockZone, SplitNode, SplitPlacement, SplitTree},
     },
     registry::{MountPayload, WidgetRegistry},
@@ -137,6 +141,8 @@ pub struct WorkspaceStage {
     pointer_events: PointerEventQueue,
     drag: PaneDragController,
     drop_overlay: DropPreviewOverlay,
+    gallery: GalleryOverlay,
+    gallery_needs_refresh: bool,
     follow_popover: Option<(PaneId, NodeId)>,
     document_dirty: bool,
 }
@@ -176,6 +182,7 @@ impl WorkspaceStage {
             VisualStyle::default(),
         );
         let drop_overlay = DropPreviewOverlay::mount(&mut ui, stage_root);
+        let gallery = GalleryOverlay::mount(&mut ui, stage_root);
 
         let pointer_events: PointerEventQueue = Rc::new(RefCell::new(Vec::new()));
         wire_stage_pointer_events(ui.window, stage_root, Rc::clone(&pointer_events));
@@ -197,6 +204,8 @@ impl WorkspaceStage {
             pointer_events,
             drag: PaneDragController::default(),
             drop_overlay,
+            gallery,
+            gallery_needs_refresh: false,
             follow_popover: None,
             document_dirty: false,
         };
@@ -236,6 +245,174 @@ impl WorkspaceStage {
 
     pub const fn follow_hub(&self) -> &InstrumentFollowHub {
         &self.follow_hub
+    }
+
+    pub const fn gallery_phase(&self) -> GalleryPhase {
+        self.gallery.phase()
+    }
+
+    pub fn gallery_state(&self, registry: &WidgetRegistry) -> GalleryStateSnapshot {
+        self.gallery.snapshot(registry)
+    }
+
+    pub fn open_gallery(&mut self, pane_id: &PaneId, env: &mut StageEnv<'_>) -> bool {
+        if self.gallery.phase().is_active() || !self.panes.contains_key(pane_id) {
+            return false;
+        }
+        self.close_follow_popover(env.window);
+        let stage_origin = env
+            .window
+            .tree
+            .geometry(self.stage_root)
+            .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
+        let layout_size = env
+            .window
+            .tree
+            .geometry(self.layout_root)
+            .map(|g| g.world_rect.size)
+            .filter(|s| s.width.value() > 1.0 && s.height.value() > 1.0)
+            .unwrap_or(env.window.viewport);
+        let (pane_container, current_widget, start_rect) = {
+            let Some(pane) = self.panes.get(pane_id) else {
+                return false;
+            };
+            let container = pane.chrome.container;
+            let current = pane.widget.as_ref().map(|w| w.descriptor().id.clone());
+            let rect = env
+                .window
+                .tree
+                .geometry(container)
+                .map(|g| {
+                    LogicalRect::new(
+                        px(g.world_rect.origin.x.value() - stage_origin.x.value()),
+                        px(g.world_rect.origin.y.value() - stage_origin.y.value()),
+                        g.world_rect.size.width,
+                        g.world_rect.size.height,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    LogicalRect::new(px(0.0), px(0.0), layout_size.width, layout_size.height)
+                });
+            (container, current, rect)
+        };
+
+        let theme = env.host.current_theme(env.reactive);
+        {
+            let mut ui = UiContext::new(env.window, Arc::clone(&theme));
+            if let Some(pane) = self.panes.get(pane_id) {
+                pane.chrome.set_morph_surface(&mut ui, true);
+            }
+            self.gallery.begin_open(
+                &mut ui,
+                GalleryOpenParams {
+                    pane_id: pane_id.clone(),
+                    current_widget,
+                    start_rect,
+                    layout_size,
+                    registry: env.registry,
+                    lang: &env.host.language,
+                },
+            );
+        }
+        self.rebuild_split_dom(env.window, env.reactive, env.host);
+        let _ = env
+            .window
+            .tree
+            .reparent(pane_container, self.gallery.morph_pane_layer());
+
+        if env.window.timeline.reduce_motion() {
+            let mut ui = UiContext::new(env.window, theme);
+            let _ = self
+                .gallery
+                .tick_animation(&mut ui, self.hidden_park, Some(pane_container));
+        }
+        true
+    }
+
+    pub fn close_gallery(
+        &mut self,
+        selected_widget: Option<WidgetId>,
+        env: &mut StageEnv<'_>,
+        warm_cache: &mut WorkspaceWarmCache,
+    ) -> bool {
+        if !matches!(
+            self.gallery.phase(),
+            GalleryPhase::Open | GalleryPhase::Opening
+        ) {
+            return false;
+        }
+        let Some(pane_id) = self.gallery.active_pane().cloned() else {
+            return false;
+        };
+        if let Some(widget_id) = selected_widget {
+            self.set_pane_widget(&pane_id, &widget_id, env, warm_cache);
+        }
+        let pane_container = self.panes.get(&pane_id).map(|p| p.chrome.container);
+        let theme = env.host.current_theme(env.reactive);
+        let finished_now = {
+            let mut ui = UiContext::new(env.window, Arc::clone(&theme));
+            if let Some(pane) = self.panes.get(&pane_id) {
+                pane.chrome.set_morph_surface(&mut ui, true);
+            }
+            let started = self.gallery.begin_close(
+                &mut ui,
+                self.stage_root,
+                self.layout_root,
+                pane_container,
+            );
+            if !started {
+                return false;
+            }
+            if ui.window.timeline.reduce_motion() {
+                matches!(
+                    self.gallery
+                        .tick_animation(&mut ui, self.hidden_park, pane_container),
+                    GalleryTickOutcome::Closed(_)
+                )
+            } else {
+                false
+            }
+        };
+        if finished_now {
+            self.restore_pane_after_gallery(&pane_id, env.window, env.reactive, env.host);
+        }
+        true
+    }
+
+    fn restore_pane_after_gallery(
+        &mut self,
+        pane_id: &PaneId,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        let theme = host.current_theme(reactive);
+        {
+            let mut ui = UiContext::new(window, theme);
+            if let Some(pane) = self.panes.get(pane_id) {
+                pane.chrome.set_morph_surface(&mut ui, false);
+            }
+        }
+        self.rebuild_split_dom(window, reactive, host);
+    }
+
+    fn cancel_gallery_immediate(
+        &mut self,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        if !self.gallery.phase().is_active() {
+            return;
+        }
+        let theme = host.current_theme(reactive);
+        let closed_pane = {
+            let mut ui = UiContext::new(window, theme);
+            self.gallery.force_close(&mut ui)
+        };
+        if let Some(pid) = closed_pane {
+            self.restore_pane_after_gallery(&pid, window, reactive, host);
+        }
     }
 
     pub fn take_document_dirty(&mut self) -> bool {
@@ -338,6 +515,7 @@ impl WorkspaceStage {
         env: &mut StageEnv<'_>,
         warm_cache: &mut WorkspaceWarmCache,
     ) -> Option<PaneId> {
+        self.cancel_gallery_immediate(env.window, env.reactive, env.host);
         self.close_follow_popover(env.window);
         if self.maximized.is_some() {
             self.maximized = None;
@@ -361,6 +539,7 @@ impl WorkspaceStage {
         host: &WidgetHost,
         warm_cache: &mut WorkspaceWarmCache,
     ) -> bool {
+        self.cancel_gallery_immediate(window, reactive, host);
         self.close_follow_popover(window);
         if !self.tree.remove_pane(pane_id) {
             return false;
@@ -1042,6 +1221,17 @@ impl WorkspaceStage {
         host: &WidgetHost,
         warm_cache: &mut WorkspaceWarmCache,
     ) {
+        if std::mem::take(&mut self.gallery_needs_refresh) {
+            let theme = host.current_theme(reactive);
+            let mut ui = UiContext::new(window, theme);
+            self.gallery.refresh_theme_or_locale(
+                &mut ui,
+                self.layout_root,
+                registry,
+                &host.language,
+            );
+        }
+
         let pointer_events: Vec<StagePointerEvent> =
             std::mem::take(&mut *self.pointer_events.borrow_mut());
         for ev in pointer_events {
@@ -1072,6 +1262,12 @@ impl WorkspaceStage {
                         self.cancel_pane_drag(window, reactive, host);
                     } else if self.follow_popover.is_some() {
                         self.close_follow_popover(window);
+                    } else if matches!(
+                        self.gallery.phase(),
+                        GalleryPhase::Open | GalleryPhase::Opening
+                    ) {
+                        let mut env = StageEnv::new(window, reactive, registry, host);
+                        self.close_gallery(None, &mut env, warm_cache);
                     }
                 }
             }
@@ -1133,10 +1329,8 @@ impl WorkspaceStage {
                     self.set_pane_follow_group(&pane_id, group, window, reactive, host);
                 }
                 ChromeAction::OpenGallery { pane_id } => {
-                    let handle = host.open_widget_gallery(pane_id.clone());
-                    if let Some(pane) = self.panes.get_mut(&pane_id) {
-                        pane.active_picker = Some(handle);
-                    }
+                    let mut env = StageEnv::new(window, reactive, registry, host);
+                    self.open_gallery(&pane_id, &mut env);
                 }
                 ChromeAction::SplitPane {
                     pane_id,
@@ -1199,6 +1393,58 @@ impl WorkspaceStage {
             self.handle_pane_outbox(&pid, outbox, window, reactive, host);
         }
 
+        let gallery_actions = self.gallery.drain_actions();
+        for action in gallery_actions {
+            let remaining = {
+                let theme = host.current_theme(reactive);
+                let mut ui = UiContext::new(window, theme);
+                self.gallery.handle_filter_action(
+                    action,
+                    &mut ui,
+                    self.layout_root,
+                    registry,
+                    &host.language,
+                )
+            };
+            if let Some(terminal_action) = remaining {
+                match terminal_action {
+                    GalleryAction::PickWidget(widget_id) => {
+                        let mut env = StageEnv::new(window, reactive, registry, host);
+                        self.close_gallery(Some(widget_id), &mut env, warm_cache);
+                    }
+                    GalleryAction::Cancel => {
+                        let mut env = StageEnv::new(window, reactive, registry, host);
+                        self.close_gallery(None, &mut env, warm_cache);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        {
+            let theme = host.current_theme(reactive);
+            let mut ui = UiContext::new(window, theme);
+            self.gallery
+                .sync_open_view(&mut ui, self.layout_root, registry, &host.language);
+        }
+
+        if self.gallery.phase().is_animating() {
+            let pane_container = self
+                .gallery
+                .active_pane()
+                .and_then(|pid| self.panes.get(pid))
+                .map(|p| p.chrome.container);
+            let outcome = {
+                let theme = host.current_theme(reactive);
+                let mut ui = UiContext::new(window, theme);
+                self.gallery
+                    .tick_animation(&mut ui, self.hidden_park, pane_container)
+            };
+            if let GalleryTickOutcome::Closed(Some(pid)) = outcome {
+                self.restore_pane_after_gallery(&pid, window, reactive, host);
+            }
+        }
+
         self.flush_follow_hub(window, reactive, host);
     }
 
@@ -1219,6 +1465,8 @@ impl WorkspaceStage {
                 Arc::new(stage_theme.surface_visual(SurfaceRole::Canvas)),
             );
         }
+        let active_gallery_pane = self.gallery.active_pane().cloned();
+        let gallery_animating = self.gallery.phase().is_animating();
         let pane_ids: Vec<PaneId> = self.panes.keys().cloned().collect();
         for pid in pane_ids {
             let mut outbox = WidgetOutbox::default();
@@ -1226,6 +1474,9 @@ impl WorkspaceStage {
                 let theme = host.current_theme(reactive);
                 let mut ui = UiContext::new(window, Arc::clone(&theme));
                 pane.chrome.refresh_theme(&mut ui);
+                if gallery_animating && active_gallery_pane.as_ref() == Some(&pid) {
+                    pane.chrome.set_morph_surface(&mut ui, true);
+                }
                 pane.chrome.render_follow_badge(&mut ui);
                 pane.surface.refresh_presentation(&mut ui, &host.language);
                 if let Some(widget) = pane.widget.as_mut() {
@@ -1261,6 +1512,9 @@ impl WorkspaceStage {
             }
             self.handle_pane_outbox(&pid, outbox, window, reactive, host);
         }
+        if self.gallery.phase().is_active() {
+            self.gallery_needs_refresh = true;
+        }
         self.rebuild_split_dom(window, reactive, host);
     }
 
@@ -1271,6 +1525,7 @@ impl WorkspaceStage {
         host: &WidgetHost,
         warm_cache: &mut WorkspaceWarmCache,
     ) -> WorkspaceLayout {
+        self.cancel_gallery_immediate(window, reactive, host);
         let snapshot = self.snapshot_layout();
         self.close_follow_popover(window);
         let ws_id = self.workspace_id.clone();
@@ -1614,10 +1869,16 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) {
-        for pane in self.panes.values() {
-            let _ = window
-                .tree
-                .reparent(pane.chrome.container, self.hidden_park);
+        let active_gallery_pane = self.gallery.active_pane().cloned();
+        let morph_pane_layer = self.gallery.morph_pane_layer();
+        for (pid, pane) in &self.panes {
+            let hoisted_in_morph = active_gallery_pane.as_ref() == Some(pid)
+                && window.tree.parent(pane.chrome.container) == Some(morph_pane_layer);
+            if !hoisted_in_morph {
+                let _ = window
+                    .tree
+                    .reparent(pane.chrome.container, self.hidden_park);
+            }
         }
         let theme = host.current_theme(reactive);
         {
@@ -1629,9 +1890,15 @@ impl WorkspaceStage {
         if let Some(max_id) = &self.maximized
             && let Some(pane) = self.panes.get(max_id)
         {
-            let _ = window
-                .tree
-                .reparent(pane.chrome.container, self.layout_root);
+            if active_gallery_pane.as_ref() == Some(max_id) {
+                let mut ui = UiContext::new(window, theme);
+                self.gallery
+                    .mount_placeholder_well(&mut ui, self.layout_root);
+            } else {
+                let _ = window
+                    .tree
+                    .reparent(pane.chrome.container, self.layout_root);
+            }
             window.mark_scene_dirty();
             return;
         }
@@ -1656,7 +1923,9 @@ impl WorkspaceStage {
     ) {
         match node {
             SplitNode::Leaf { pane_id } => {
-                if let Some(pane) = self.panes.get(pane_id) {
+                if self.gallery.active_pane() == Some(pane_id) {
+                    self.gallery.mount_placeholder_well(ctx, parent);
+                } else if let Some(pane) = self.panes.get(pane_id) {
                     let _ = ctx.window.tree.reparent(pane.chrome.container, parent);
                 }
             }
@@ -2131,6 +2400,44 @@ impl WorkspaceManager {
             self.emit_save();
         }
         Some(id)
+    }
+
+    pub fn gallery_phase(&self) -> GalleryPhase {
+        self.active_stage.gallery_phase()
+    }
+
+    pub fn gallery_state(&self, registry: &WidgetRegistry) -> GalleryStateSnapshot {
+        self.active_stage.gallery_state(registry)
+    }
+
+    pub fn open_gallery(
+        &mut self,
+        pane_id: &PaneId,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        registry: &WidgetRegistry,
+        host: &WidgetHost,
+    ) -> bool {
+        let mut env = StageEnv::new(window, reactive, registry, host);
+        self.active_stage.open_gallery(pane_id, &mut env)
+    }
+
+    pub fn close_gallery(
+        &mut self,
+        selected_widget: Option<WidgetId>,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        registry: &WidgetRegistry,
+        host: &WidgetHost,
+    ) -> bool {
+        let mut env = StageEnv::new(window, reactive, registry, host);
+        let ok = self
+            .active_stage
+            .close_gallery(selected_widget, &mut env, &mut self.warm_cache);
+        if ok && self.active_stage.take_document_dirty() {
+            self.emit_save();
+        }
+        ok
     }
 
     pub fn set_pane_widget(

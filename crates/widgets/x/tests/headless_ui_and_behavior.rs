@@ -411,7 +411,7 @@ fn descriptor_config_allowlist_size_cap_and_sha256_disk_cache_eviction() {
         XWidget::DESCRIPTOR.description_key,
         Some("widget.descriptions.x")
     );
-    assert_eq!(XWidget::DESCRIPTOR.category, WidgetCategory::Monitoring);
+    assert_eq!(XWidget::DESCRIPTOR.category, WidgetCategory::Intelligence);
     assert_eq!(XWidget::DESCRIPTOR.icon, IconName::Globe);
     assert_eq!(XWidget::DESCRIPTOR.instrument_role, InstrumentRole::None);
     assert_eq!(XConfig::SCHEMA_VERSION, WidgetConfigSchemaVersion::V1);

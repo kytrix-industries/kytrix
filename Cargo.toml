@@ -21,7 +21,6 @@ members = [
     "crates/settings_ui",
     "crates/updater_ui",
     "crates/widget",
-    "crates/widget_gallery_ui",
     "crates/widget_registry",
     "crates/widgets/candlestick",
     "crates/widgets/coin_market_cap_fear_and_greed_index",
@@ -336,7 +335,6 @@ volume_heatmap = { path = "crates/widgets/volume_heatmap" }
 watch_list = { path = "crates/widgets/watch_list" }
 x = { path = "crates/widgets/x" }
 widget = { path = "crates/widget" }
-widget_gallery_ui = { path = "crates/widget_gallery_ui" }
 # The registry's default enables the notification audio backend; the application's `audio`
 # feature decides whether its build has one (the acceptance build may run without ALSA).
 widget_registry = { path = "crates/widget_registry", default-features = false }

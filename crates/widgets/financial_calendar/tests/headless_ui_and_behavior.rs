@@ -239,7 +239,7 @@ fn model_metadata_config_validation_grouping_and_cascading_filters() {
     );
     assert_eq!(
         FinancialCalendarWidget::DESCRIPTOR.category,
-        WidgetCategory::Monitoring
+        WidgetCategory::Macro
     );
     assert_eq!(FinancialCalendarWidget::DESCRIPTOR.icon, IconName::Calendar);
     assert_eq!(

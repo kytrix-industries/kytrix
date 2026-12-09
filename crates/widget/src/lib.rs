@@ -34,7 +34,8 @@ pub mod prelude {
             WorkspaceId,
         },
         pane::{
-            ChromeAction, DockZone, DragOrigin, DropPreviewOverlay, DropTarget, PaneChrome,
+            CLOSE_DURATION_S, ChromeAction, DockZone, DragOrigin, DropPreviewOverlay, DropTarget,
+            GalleryOverlay, GalleryPhase, GalleryStateSnapshot, OPEN_DURATION_S, PaneChrome,
             PaneDragController, SplitNode, SplitPlacement, SplitTree, StageEnv, WorkspaceManager,
             WorkspaceStage,
         },

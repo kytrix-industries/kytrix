@@ -177,7 +177,7 @@ impl Widget for PredictionMarketWidget {
     const DESCRIPTOR: WidgetDescriptor = WidgetDescriptor::new(
         WidgetId::new_static("kytrix.prediction_market"),
         "widget.names.prediction_market",
-        WidgetCategory::Market,
+        WidgetCategory::Macro,
         IconName::Activity,
         WidgetConfigSchemaVersion::V1,
     )

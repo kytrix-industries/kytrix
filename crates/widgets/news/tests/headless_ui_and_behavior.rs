@@ -163,7 +163,10 @@ fn descriptor_config_model_throttle_timestamp_and_audio_invariants() {
         NewsWidget::DESCRIPTOR.description_key,
         Some("widget.descriptions.news")
     );
-    assert_eq!(NewsWidget::DESCRIPTOR.category, WidgetCategory::Monitoring);
+    assert_eq!(
+        NewsWidget::DESCRIPTOR.category,
+        WidgetCategory::Intelligence
+    );
     assert_eq!(NewsWidget::DESCRIPTOR.icon, IconName::Bell);
     assert_eq!(NewsWidget::DESCRIPTOR.instrument_role, InstrumentRole::None);
 

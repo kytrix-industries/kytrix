@@ -31,3 +31,4 @@ uuid.workspace = true
 app_config_provider.workspace = true
 image.workspace = true
 tempfile.workspace = true
+widget = { path = ".", features = ["test-support"] }

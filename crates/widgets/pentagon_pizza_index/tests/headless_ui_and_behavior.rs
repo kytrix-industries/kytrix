@@ -118,7 +118,7 @@ fn model_validation_config_roundtrip_and_formatting() {
     );
     assert_eq!(
         PentagonPizzaIndexWidget::DESCRIPTOR.category,
-        WidgetCategory::Monitoring
+        WidgetCategory::Intelligence
     );
     assert_eq!(
         PentagonPizzaIndexWidget::DESCRIPTOR.instrument_role,
