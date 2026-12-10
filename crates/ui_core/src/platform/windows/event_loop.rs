@@ -10,10 +10,13 @@ use windows::{
                 TIMER_ALL_ACCESS,
             },
         },
-        UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG,
-            MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
-            RegisterClassW, TranslateMessage, WM_USER, WNDCLASSW,
+        UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+            WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_MESSAGE,
+                MSG, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
+                QS_ALLINPUT, RegisterClassW, TranslateMessage, WM_USER, WNDCLASSW,
+            },
         },
     },
     core::PCWSTR,
@@ -31,6 +34,9 @@ pub struct Win32EventLoop {
 
 impl Win32EventLoop {
     pub fn new(dispatcher: Dispatcher) -> Result<Self, PlatformError> {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
         let hinstance = unsafe { GetModuleHandleW(None) }
             .map_err(|e| PlatformError::Init(e.to_string().into()))?;
         let class_name: Vec<u16> = "KytrixWakeWindow\0".encode_utf16().collect();

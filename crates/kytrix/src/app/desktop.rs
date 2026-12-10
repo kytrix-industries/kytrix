@@ -68,9 +68,22 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
     let mut pacer = FramePacer::new(os_window.refresh_rate_hz());
     let start_instant = Instant::now();
     let mut last_tick = start_instant;
+    let mut last_dark_frame = system_dark;
 
     loop {
-        if !event_loop.pump_messages() || os_window.close_requested() {
+        let alive = os_window.pump_with_live_resize(&event_loop, |size, scale| {
+            let phys_w = (size.width.value() * scale.value()).round().max(1.0) as u32;
+            let phys_h = (size.height.value() * scale.value()).round().max(1.0) as u32;
+            surface.resize(renderer.device(), phys_w, phys_h);
+            if let Some((window, reactive)) = app.window_and_reactive_mut(win_id) {
+                window.resize(size, scale);
+                let _ = shell.tick_frame(window, reactive, 0.0);
+            }
+            let now_s = start_instant.elapsed().as_secs_f64();
+            let mut backend = WgpuSurfaceBackend::new(&mut renderer, &mut surface);
+            let _ = app.step_window_with(win_id, now_s, 0.0, &mut backend);
+        });
+        if !alive || os_window.close_requested() {
             break;
         }
 
@@ -101,6 +114,13 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
             false
         };
 
+        let effective_dark = shell.host().current_theme(&app.reactive).config.appearance
+            == ui_kit::theme::Appearance::Dark;
+        if effective_dark != last_dark_frame {
+            last_dark_frame = effective_dark;
+            os_window.set_dark_mode(effective_dark);
+        }
+
         let mut close_now = false;
         for cmd in shell.drain_host_commands() {
             match cmd {
@@ -116,6 +136,15 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
         if close_now {
             os_window.close();
             break;
+        }
+
+        let now_s = start_instant.elapsed().as_secs_f64();
+        let mut backend = WgpuSurfaceBackend::new(&mut renderer, &mut surface);
+        let outcome = app.step_window_with(win_id, now_s, dt_s, &mut backend)?;
+        if outcome.idle {
+            pacer.record_idle();
+        } else {
+            pacer.record_rendered(now_s, dt_s * 1000.0);
         }
 
         if let Some(window) = app.window(win_id) {
@@ -136,20 +165,11 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
             let drag_rects = shell.titlebar().compute_drag_rects(window);
             os_window.set_chrome_layout(ChromeLayout {
                 titlebar_height: (TITLEBAR_HEIGHT * dpr).round() as i32,
-                resize_border: (6.0 * dpr).round() as i32,
+                resize_border: (8.0 * dpr).round() as i32,
                 maximize_button_rect: max_rect,
                 drag_rects,
             });
             os_window.set_cursor(shell.current_cursor());
-        }
-
-        let now_s = start_instant.elapsed().as_secs_f64();
-        let mut backend = WgpuSurfaceBackend::new(&mut renderer, &mut surface);
-        let outcome = app.step_window_with(win_id, now_s, dt_s, &mut backend)?;
-        if outcome.idle {
-            pacer.record_idle();
-        } else {
-            pacer.record_rendered(now_s, dt_s * 1000.0);
         }
 
         let now_after = start_instant.elapsed().as_secs_f64();

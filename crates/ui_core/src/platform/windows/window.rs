@@ -17,7 +17,10 @@ use windows::{
         },
         UI::{
             Controls::WM_MOUSELEAVE,
-            HiDpi::GetDpiForWindow,
+            HiDpi::{
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+                SetProcessDpiAwarenessContext,
+            },
             Input::{
                 Ime::{
                     CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR,
@@ -36,19 +39,22 @@ use windows::{
                 },
             },
             WindowsAndMessaging::{
-                CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-                DestroyWindow, GWLP_USERDATA, GetClientRect, HTCLIENT, IDC_ARROW, IDC_CROSS,
-                IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-                IDC_SIZEWE, IsZoomed, LoadCursorW, MINMAXINFO, RegisterClassW, SW_MAXIMIZE,
-                SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
-                SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WHEEL_DELTA, WM_CHAR,
-                WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_IME_COMPOSITION,
-                WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-                WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
-                WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
-                WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
-                WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+                CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
+                DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, HTCLIENT, HTMAXBUTTON,
+                IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
+                IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsZoomed, LoadCursorW, MINMAXINFO,
+                RegisterClassW, SIZE_MINIMIZED, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor,
+                SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WHEEL_DELTA,
+                WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+                WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+                WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+                WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+                WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
+                WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_RBUTTONDOWN,
+                WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN,
+                WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_MAXIMIZEBOX,
+                WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
             },
         },
     },
@@ -65,7 +71,11 @@ use crate::{
     platform::{
         PlatformWindow, WindowConfig,
         windows::{
-            chrome::{ChromeLayout, extend_frame_into_client, handle_nccalcsize, handle_nchittest},
+            chrome::{
+                ChromeLayout, apply_immersive_dark_mode, extend_frame_into_client,
+                handle_nccalcsize, handle_nchittest,
+            },
+            event_loop::Win32EventLoop,
             tsf::TsfBridge,
         },
     },
@@ -81,10 +91,14 @@ struct Win32WindowState {
     size: LogicalSize,
     scale: ScaleFactor,
     cursor: Cursor,
+    last_hittest: u32,
+    nc_max_pressed: bool,
     mouse_inside: bool,
     high_surrogate: Option<u16>,
     last_dark_mode: bool,
     close_requested: bool,
+    live_resize_cb: Option<*mut dyn FnMut(LogicalSize, ScaleFactor)>,
+    in_live_resize: bool,
 }
 
 pub struct Win32Window {
@@ -96,6 +110,13 @@ pub struct Win32Window {
 
 impl Win32Window {
     pub fn create(config: &WindowConfig) -> Result<Self, PlatformError> {
+        Self::create_inner(config, true)
+    }
+
+    fn create_inner(config: &WindowConfig, show: bool) -> Result<Self, PlatformError> {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
         let hinstance = unsafe { GetModuleHandleW(None) }
             .map_err(|e| PlatformError::Init(e.to_string().into()))?;
         let class_name: Vec<u16> = "KytrixWindowClass\0".encode_utf16().collect();
@@ -115,11 +136,12 @@ impl Win32Window {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
+        let system_dark = Self::is_system_dark_mode();
         let state = Box::new(Win32WindowState {
             borderless_chrome: config.borderless_chrome,
             chrome: ChromeLayout {
                 titlebar_height: if config.borderless_chrome { 34 } else { 0 },
-                resize_border: if config.resizable { 6 } else { 0 },
+                resize_border: if config.resizable { 8 } else { 0 },
                 maximize_button_rect: None,
                 drag_rects: Vec::new(),
             },
@@ -129,19 +151,28 @@ impl Win32Window {
             size: config.size,
             scale: ScaleFactor::ONE,
             cursor: Cursor::Default,
+            last_hittest: HTCLIENT,
+            nc_max_pressed: false,
             mouse_inside: false,
             high_surrogate: None,
-            last_dark_mode: Self::is_system_dark_mode(),
+            last_dark_mode: system_dark,
             close_requested: false,
+            live_resize_cb: None,
+            in_live_resize: false,
         });
         let state_ptr = Box::into_raw(state);
+
+        let mut style = WS_OVERLAPPEDWINDOW;
+        if !config.resizable {
+            style &= !(WS_THICKFRAME | WS_MAXIMIZEBOX);
+        }
 
         let hwnd = unsafe {
             CreateWindowExW(
                 Default::default(),
                 PCWSTR(class_name.as_ptr()),
                 PCWSTR(title_w.as_ptr()),
-                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                style,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 config.size.width.value().round().max(1.0) as i32,
@@ -149,7 +180,7 @@ impl Win32Window {
                 None,
                 None,
                 Some(hinstance.into()),
-                None,
+                Some(state_ptr.cast()),
             )
         }
         .map_err(|e| {
@@ -162,29 +193,38 @@ impl Win32Window {
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
             let dpi = GetDpiForWindow(hwnd);
-            if dpi > 0 {
-                let scale = ScaleFactor::new(dpi as f32 / 96.0);
-                (*state_ptr).scale = scale;
-                let phys_w = (config.size.width.value() * scale.value()).round().max(1.0) as i32;
-                let phys_h = (config.size.height.value() * scale.value())
-                    .round()
-                    .max(1.0) as i32;
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    phys_w,
-                    phys_h,
-                    windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                        | SWP_NOZORDER
-                        | SWP_NOACTIVATE,
-                );
-            }
+            let scale = if dpi > 0 {
+                ScaleFactor::new(dpi as f32 / 96.0)
+            } else {
+                ScaleFactor::ONE
+            };
+            (*state_ptr).scale = scale;
             if config.borderless_chrome {
-                extend_frame_into_client(hwnd);
+                (*state_ptr).chrome.titlebar_height = (34.0 * scale.value()).round() as i32;
+                (*state_ptr).chrome.resize_border = if config.resizable {
+                    (8.0 * scale.value()).round() as i32
+                } else {
+                    0
+                };
+                extend_frame_into_client(hwnd, system_dark);
             }
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            let phys_w = (config.size.width.value() * scale.value()).round().max(1.0) as i32;
+            let phys_h = (config.size.height.value() * scale.value())
+                .round()
+                .max(1.0) as i32;
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                phys_w,
+                phys_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            (*state_ptr).pending_inputs.clear();
+            if show {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
         }
 
         Ok(Self {
@@ -193,6 +233,44 @@ impl Win32Window {
             state_ptr,
             tsf: TsfBridge::new(),
         })
+    }
+
+    pub fn set_dark_mode(&self, dark: bool) {
+        apply_immersive_dark_mode(self.hwnd, dark);
+    }
+
+    pub fn pump_with_live_resize<F>(
+        &mut self,
+        event_loop: &Win32EventLoop,
+        mut on_resize: F,
+    ) -> bool
+    where
+        F: FnMut(LogicalSize, ScaleFactor),
+    {
+        struct LiveResizeGuard(*mut Win32WindowState);
+        impl Drop for LiveResizeGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.0.is_null() {
+                        (*self.0).live_resize_cb = None;
+                    }
+                }
+            }
+        }
+        let cb_ref: &mut dyn FnMut(LogicalSize, ScaleFactor) = &mut on_resize;
+        let cb_ptr: *mut dyn FnMut(LogicalSize, ScaleFactor) = unsafe {
+            std::mem::transmute::<
+                *mut (dyn FnMut(LogicalSize, ScaleFactor) + '_),
+                *mut (dyn FnMut(LogicalSize, ScaleFactor) + 'static),
+            >(cb_ref as *mut _)
+        };
+        unsafe {
+            if !self.state_ptr.is_null() {
+                (*self.state_ptr).live_resize_cb = Some(cb_ptr);
+            }
+        }
+        let _guard = LiveResizeGuard(self.state_ptr);
+        event_loop.pump_messages()
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -345,12 +423,18 @@ impl PlatformWindow for Win32Window {
     }
 
     fn set_cursor(&mut self, cursor: Cursor) {
-        unsafe {
-            if !self.state_ptr.is_null() {
+        let should_apply = unsafe {
+            if self.state_ptr.is_null() {
+                false
+            } else {
+                let prev = (*self.state_ptr).cursor;
                 (*self.state_ptr).cursor = cursor;
+                prev != cursor && (*self.state_ptr).last_hittest == HTCLIENT
             }
+        };
+        if should_apply {
+            apply_win32_cursor(cursor);
         }
-        apply_win32_cursor(cursor);
     }
 
     fn set_ime_spot(&mut self, rect: LogicalRect) {
@@ -553,6 +637,15 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+        if !cs.lpCreateParams.is_null() {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            }
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
     let ptr = unsafe {
         windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
             as *mut Win32WindowState
@@ -568,17 +661,42 @@ unsafe extern "system" fn window_proc(
     }
     let state = unsafe { &mut *ptr };
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
         WM_NCCALCSIZE if state.borderless_chrome => {
             handle_nccalcsize(hwnd, wparam.0 != 0, lparam.0)
         }
+        WM_NCACTIVATE if state.borderless_chrome => unsafe {
+            DefWindowProcW(hwnd, msg, wparam, LPARAM(-1))
+        },
         WM_NCHITTEST if state.borderless_chrome => {
             let pt = POINT {
                 x: (lparam.0 & 0xFFFF) as i16 as i32,
                 y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
             };
             if let Some(hit) = handle_nchittest(hwnd, pt, &state.chrome) {
+                state.last_hittest = hit.0 as u32;
                 return hit;
             }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_NCLBUTTONDOWN if state.borderless_chrome && wparam.0 as u32 == HTMAXBUTTON => {
+            state.nc_max_pressed = true;
+            LRESULT(0)
+        }
+        WM_NCLBUTTONUP if state.borderless_chrome && wparam.0 as u32 == HTMAXBUTTON => {
+            if std::mem::take(&mut state.nc_max_pressed) {
+                unsafe {
+                    if IsZoomed(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    } else {
+                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_NCMOUSELEAVE | WM_CAPTURECHANGED => {
+            state.nc_max_pressed = false;
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_GETMINMAXINFO => {
@@ -595,7 +713,9 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+            let ht = (lparam.0 & 0xFFFF) as u32;
+            state.last_hittest = ht;
+            if ht == HTCLIENT {
                 apply_win32_cursor(state.cursor);
                 return LRESULT(1);
             }
@@ -626,13 +746,26 @@ unsafe extern "system" fn window_proc(
         WM_SIZE => {
             let w_px = (lparam.0 & 0xFFFF) as u32;
             let h_px = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if wparam.0 as u32 == SIZE_MINIMIZED || w_px == 0 || h_px == 0 {
+                return LRESULT(0);
+            }
             let dpr = state.scale.value().max(1.0);
-            state.size =
-                LogicalSize::new(px(w_px.max(1) as f32 / dpr), px(h_px.max(1) as f32 / dpr));
+            state.size = LogicalSize::new(px(w_px as f32 / dpr), px(h_px as f32 / dpr));
             state.pending_inputs.push(InputKind::WindowResized {
                 size: state.size,
                 scale: state.scale,
             });
+            if !state.in_live_resize
+                && let Some(cb) = state.live_resize_cb
+            {
+                let size = state.size;
+                let scale = state.scale;
+                state.in_live_resize = true;
+                unsafe {
+                    (*cb)(size, scale);
+                }
+                state.in_live_resize = false;
+            }
             LRESULT(0)
         }
         WM_SETFOCUS => {
@@ -870,5 +1003,92 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::{
+        Foundation::{LPARAM, RECT, WPARAM},
+        UI::WindowsAndMessaging::{
+            GetClientRect, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+            HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SendMessageW,
+            WM_NCHITTEST,
+        },
+    };
+
+    use super::*;
+
+    fn pack_pt(x: i32, y: i32) -> LPARAM {
+        LPARAM(((x as u16) as isize) | (((y as u16) as isize) << 16))
+    }
+
+    #[test]
+    fn borderless_window_has_zero_nc_frame_and_four_edge_resize_hittest() {
+        let mut win = Win32Window::create_inner(
+            &WindowConfig {
+                title: String::from("Kytrix Borderless Test"),
+                size: LogicalSize::new(px(900.0), px(640.0)),
+                min_size: Some(LogicalSize::new(px(400.0), px(300.0))),
+                max_size: None,
+                resizable: true,
+                decorated: false,
+                borderless_chrome: true,
+            },
+            false,
+        )
+        .expect("create hidden win32 window");
+
+        let mut wr = RECT::default();
+        let mut cr = RECT::default();
+        unsafe {
+            GetWindowRect(win.hwnd(), &mut wr).expect("GetWindowRect");
+            GetClientRect(win.hwnd(), &mut cr).expect("GetClientRect");
+        }
+        let win_w = wr.right - wr.left;
+        let win_h = wr.bottom - wr.top;
+        let cli_w = cr.right - cr.left;
+        let cli_h = cr.bottom - cr.top;
+        assert_eq!(
+            win_w, cli_w,
+            "borderless window must have zero horizontal NC frame"
+        );
+        assert_eq!(
+            win_h, cli_h,
+            "borderless window must have zero vertical NC frame"
+        );
+
+        let dpr = win.scale_factor().value().max(1.0);
+        let border = (8.0 * dpr).round() as i32;
+        win.set_chrome_layout(ChromeLayout {
+            titlebar_height: (34.0 * dpr).round() as i32,
+            resize_border: border,
+            maximize_button_rect: Some([cli_w - 80, 0, 38, 34]),
+            drag_rects: vec![[160, 0, 200, 34]],
+        });
+
+        let hit = |dx: i32, dy: i32| -> u32 {
+            unsafe {
+                SendMessageW(
+                    win.hwnd(),
+                    WM_NCHITTEST,
+                    Some(WPARAM(0)),
+                    Some(pack_pt(wr.left + dx, wr.top + dy)),
+                )
+                .0 as u32
+            }
+        };
+
+        assert_eq!(hit(2, 2), HTTOPLEFT);
+        assert_eq!(hit(win_w - 2, 2), HTTOPRIGHT);
+        assert_eq!(hit(2, win_h - 2), HTBOTTOMLEFT);
+        assert_eq!(hit(win_w - 2, win_h - 2), HTBOTTOMRIGHT);
+        assert_eq!(hit(2, win_h / 2), HTLEFT);
+        assert_eq!(hit(win_w - 2, win_h / 2), HTRIGHT);
+        assert_eq!(hit(win_w / 2, 2), HTTOP);
+        assert_eq!(hit(win_w / 2, win_h - 2), HTBOTTOM);
+        assert_eq!(hit(200, 18), HTCAPTION);
+        assert_eq!(hit(cli_w - 60, 18), HTMAXBUTTON);
+        assert_eq!(hit(win_w / 2, win_h / 2), HTCLIENT);
     }
 }
