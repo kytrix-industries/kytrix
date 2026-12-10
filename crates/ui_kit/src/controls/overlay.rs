@@ -63,9 +63,11 @@ impl Tooltip {
             )
             .z_index(200)
             .mount(ctx, parent);
-        if let Ok(rare) = ctx.window.tree.rare_mut(tip) {
-            rare.pointer_transparent = true;
-        }
+        ctx.window
+            .tree
+            .rare_mut(tip)
+            .expect("live tooltip node")
+            .pointer_transparent = true;
         if self.animate_enter {
             OverlayTransition::animate_enter(ctx, tip, direction_for_side(self.side));
         }
@@ -149,9 +151,11 @@ impl Popover {
         if self.animate_enter {
             OverlayTransition::animate_enter(ctx, node, direction_for_side(self.side));
         }
-        if let Ok(rare) = ctx.window.tree.rare_mut(node) {
-            rare.is_popup_root = true;
-        }
+        ctx.window
+            .tree
+            .rare_mut(node)
+            .expect("live popover node")
+            .is_popup_root = true;
         let pid = ctx.window.interaction.popups.open(
             node,
             PopupKind::Popover,
@@ -247,7 +251,7 @@ impl Dialog {
         parent: NodeId,
         on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
     ) -> (NodeId, NodeId, PopupId) {
-        let (_, modal, body_slot, pid) = self.mount_full(ctx, parent, || {}, || {}, on_dismiss);
+        let (_, modal, body_slot, pid) = self.mount_full_boxed(ctx, parent, None, None, on_dismiss);
         (modal, body_slot, pid)
     }
 
@@ -259,8 +263,13 @@ impl Dialog {
         on_cancel: impl FnMut() + 'static,
         on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
     ) -> (NodeId, NodeId, PopupId) {
-        let (scrim, _, body_slot, pid) =
-            self.mount_full(ctx, parent, on_confirm, on_cancel, on_dismiss);
+        let (scrim, _, body_slot, pid) = self.mount_full_boxed(
+            ctx,
+            parent,
+            Some(Box::new(on_confirm)),
+            Some(Box::new(on_cancel)),
+            on_dismiss,
+        );
         (scrim, body_slot, pid)
     }
 
@@ -270,6 +279,23 @@ impl Dialog {
         parent: NodeId,
         on_confirm: impl FnMut() + 'static,
         on_cancel: impl FnMut() + 'static,
+        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+    ) -> (NodeId, NodeId, NodeId, PopupId) {
+        self.mount_full_boxed(
+            ctx,
+            parent,
+            Some(Box::new(on_confirm)),
+            Some(Box::new(on_cancel)),
+            on_dismiss,
+        )
+    }
+
+    fn mount_full_boxed(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_confirm: Option<Box<dyn FnMut()>>,
+        on_cancel: Option<Box<dyn FnMut()>>,
         on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
     ) -> (NodeId, NodeId, NodeId, PopupId) {
         let scrim = ctx.mount_box(
@@ -298,15 +324,16 @@ impl Dialog {
             OverlayTransition::animate_enter(ctx, modal, OverlayDirection::Center);
         }
         ctx.set_a11y(modal, accesskit::Role::Dialog, self.title.clone(), None);
-        if let Ok(rare) = ctx.window.tree.rare_mut(modal) {
-            rare.is_popup_root = true;
-            rare.is_focus_scope = true;
-            rare.is_focus_trap = true;
-        }
+        let rare = ctx.window.tree.rare_mut(modal).expect("live modal node");
+        rare.is_popup_root = true;
+        rare.is_focus_scope = true;
+        rare.is_focus_trap = true;
 
-        let cancel_shared = Rc::new(RefCell::new(on_cancel));
-        if self.dismissible {
-            let cb_scrim = Rc::clone(&cancel_shared);
+        let cancel_shared = on_cancel.map(|cb| Rc::new(RefCell::new(cb)));
+        if self.dismissible
+            && let Some(shared) = &cancel_shared
+        {
+            let cb_scrim = Rc::clone(shared);
             ctx.window
                 .interaction
                 .on_event(scrim, EventPhase::Target, move |ev| {
@@ -338,8 +365,10 @@ impl Dialog {
             ctx.theme.palette.text_primary,
             LayoutStyle::default(),
         );
-        if self.dismissible {
-            let cb = Rc::clone(&cancel_shared);
+        if self.dismissible
+            && let Some(shared) = &cancel_shared
+        {
+            let cb = Rc::clone(shared);
             IconButton::new(IconName::Close, "Close dialog").mount_with(ctx, hdr, move || {
                 (cb.borrow_mut())();
             });
@@ -372,16 +401,22 @@ impl Dialog {
                 .gap(ctx.theme.spacing.md, px(0.0)),
             VisualStyle::default(),
         );
-        let cb_cancel = Rc::clone(&cancel_shared);
-        Button::new(self.cancel_label.clone())
-            .tone(ButtonTone::Glass)
-            .mount_with(ctx, footer, move || {
+        let cancel_btn = Button::new(self.cancel_label.clone()).tone(ButtonTone::Default);
+        if let Some(shared) = &cancel_shared {
+            let cb_cancel = Rc::clone(shared);
+            cancel_btn.mount_with(ctx, footer, move || {
                 (cb_cancel.borrow_mut())();
             });
+        } else {
+            cancel_btn.mount(ctx, footer);
+        }
         if self.show_confirm {
-            Button::new(self.confirm_label.clone())
-                .tone(self.confirm_tone)
-                .mount_with(ctx, footer, on_confirm);
+            let confirm_btn = Button::new(self.confirm_label.clone()).tone(self.confirm_tone);
+            if let Some(cb_confirm) = on_confirm {
+                confirm_btn.mount_with(ctx, footer, cb_confirm);
+            } else {
+                confirm_btn.mount(ctx, footer);
+            }
         }
 
         let pid = ctx.window.interaction.popups.open(

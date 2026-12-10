@@ -55,23 +55,13 @@ struct SectionHeaderArgs<'a> {
 }
 
 pub fn band_colors(theme: &Theme) -> [Color; 5] {
-    if matches!(theme.config.appearance, Appearance::Dark) {
-        [
-            theme.palette.danger,
-            Color::hex(0xF97316),
-            theme.palette.warning,
-            Color::hex(0x84CC16),
-            Color::hex(0x34E0A1),
-        ]
-    } else {
-        [
-            theme.palette.danger,
-            Color::hex(0xC2410C),
-            theme.palette.warning,
-            Color::hex(0x4D7C0F),
-            Color::hex(0x067A54),
-        ]
-    }
+    [
+        theme.palette.danger,
+        Color::hex(0xF97316),
+        theme.palette.warning,
+        Color::hex(0x84CC16),
+        Color::hex(0x46C98E),
+    ]
 }
 
 pub fn sentiment_color(level: SentimentLevel, theme: &Theme) -> Color {
@@ -196,10 +186,7 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, args: BodyRenderA
     let level = snapshot.current_level();
     let accent = colors[level.index()];
     let level_label = level.localized_label(args.lang);
-    let dark = matches!(ctx.theme.config.appearance, Appearance::Dark);
-    let tint_alpha = if dark { 0.012 } else { 0.025 };
-    let border_alpha = if dark { 0.28 } else { 0.34 };
-    let card_bg = blend_over(accent.with_opacity(tint_alpha), palette.sunken);
+    let card_bg = blend_over(accent.with_opacity(0.014), palette.content);
 
     let card = ctx.mount_box(
         wrap,
@@ -212,7 +199,7 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, args: BodyRenderA
         VisualStyle::default()
             .with_background(card_bg)
             .with_radius(ctx.theme.radius.panel)
-            .with_border(px(1.0), accent.with_opacity(border_alpha)),
+            .with_border(px(1.0), accent.with_opacity(0.28)),
     );
     let summary_value = format_smolstr!("{}/100 {}", snapshot.current, level_label);
     ctx.set_a11y(
@@ -396,7 +383,7 @@ fn mount_section_header(ctx: &mut UiContext<'_>, parent: NodeId, args: SectionHe
         });
 
     if args.expanded {
-        let note = SunkenBox::new()
+        let note = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .column()

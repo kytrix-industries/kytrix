@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use config::{AppConfig, Appearance, ConfigHub, InMemorySecretStore, SecretStore};
+use config::{ConfigHub, InMemorySecretStore, SecretStore};
 use data_core::{
     BoxFuture, Decimal, DownloadFailure, DownloadId, DownloadManager, DownloadRequest,
     DownloadTask, ReleaseFetchError, ReleaseFetcher, ReleaseFormat, ReleaseManifest,
@@ -705,7 +705,6 @@ fn main() {
             reactive,
             services,
             dispatcher,
-            true,
             false,
             Arc::new(move || fixed_clock),
         )
@@ -767,39 +766,6 @@ fn main() {
         .render_and_save_png(win_id, out_dir.join("kytrix_main_dark.png"))
         .expect("save kytrix_main_dark.png");
 
-    let _ = shell.services().config.update(|cfg: &mut AppConfig| {
-        cfg.appearance = Appearance::Light;
-        Ok(())
-    });
-    {
-        let (win, reactive) = headless
-            .app
-            .window_and_reactive_mut(win_id)
-            .expect("window");
-        shell.sync_theme_and_locale(win, reactive);
-    }
-    for _ in 0..6 {
-        step_and_render(&mut shell, &mut headless, win_id, 16.6);
-    }
-    headless
-        .render_and_save_png(win_id, out_dir.join("kytrix_main_light.png"))
-        .expect("save kytrix_main_light.png");
-
-    let _ = shell.services().config.update(|cfg: &mut AppConfig| {
-        cfg.appearance = Appearance::Dark;
-        Ok(())
-    });
-    {
-        let (win, reactive) = headless
-            .app
-            .window_and_reactive_mut(win_id)
-            .expect("window");
-        shell.sync_theme_and_locale(win, reactive);
-    }
-    for _ in 0..4 {
-        step_and_render(&mut shell, &mut headless, win_id, 16.6);
-    }
-
     shell.peek_overlay_mut().open_immediate();
     for _ in 0..2 {
         step_and_render(&mut shell, &mut headless, win_id, 16.6);
@@ -828,37 +794,7 @@ fn main() {
         .render_and_save_png(win_id, out_dir.join("kytrix_settings_dark.png"))
         .expect("save kytrix_settings_dark.png");
 
-    let _ = shell.services().config.update(|cfg: &mut AppConfig| {
-        cfg.appearance = Appearance::Light;
-        Ok(())
-    });
-    {
-        let (win, reactive) = headless
-            .app
-            .window_and_reactive_mut(win_id)
-            .expect("window");
-        shell.sync_theme_and_locale(win, reactive);
-    }
-    shell.settings_modal_mut().open(SettingsPageId::Account);
-    for _ in 0..6 {
-        step_and_render(&mut shell, &mut headless, win_id, 16.6);
-    }
-    headless
-        .render_and_save_png(win_id, out_dir.join("kytrix_settings_light.png"))
-        .expect("save kytrix_settings_light.png");
-
     shell.settings_modal_mut().close();
-    let _ = shell.services().config.update(|cfg: &mut AppConfig| {
-        cfg.appearance = Appearance::Dark;
-        Ok(())
-    });
-    {
-        let (win, reactive) = headless
-            .app
-            .window_and_reactive_mut(win_id)
-            .expect("window");
-        shell.sync_theme_and_locale(win, reactive);
-    }
     for _ in 0..4 {
         step_and_render(&mut shell, &mut headless, win_id, 16.6);
     }
@@ -913,7 +849,7 @@ fn main() {
 
     shell.shutdown();
     println!(
-        "Rendered 8 Vulkan kytrix shell showcase PNGs into {}",
+        "Rendered 6 Vulkan kytrix shell showcase PNGs into {}",
         out_dir.display()
     );
 }

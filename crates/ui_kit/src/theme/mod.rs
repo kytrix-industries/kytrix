@@ -5,11 +5,12 @@ pub mod tokens;
 use std::sync::Arc;
 
 pub use contrast::{apca_lc, blend_over, relative_luminance, wcag_contrast_ratio};
-pub use palette::{ChartGlowTokens, OPTICAL_LIGHT_ANGLE_DEG, ObsidianPalette};
+pub use palette::{
+    ChartGlowTokens, OVERLAY_BACKDROP_BLUR_PX, PANEL_BACKDROP_BLUR_PX, TerminalPalette,
+};
 pub use tokens::{
-    Appearance, ControlSize, Density, DensityMetrics, GlassParams, GlassRestraint,
-    MarketColorScheme, MotionTokens, RadiusTokens, SpacingTokens, SurfaceRole, TextRole, TypeSpec,
-    TypographyTokens,
+    ControlSize, Density, DensityMetrics, MarketColorScheme, MotionTokens, RadiusTokens,
+    SpacingTokens, SurfaceRole, TextRole, TypeSpec, TypographyTokens,
 };
 use ui_core::{
     color::Color,
@@ -19,32 +20,17 @@ use ui_core::{
     text::TextStyle,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ThemeConfig {
-    pub appearance: Appearance,
     pub market_scheme: MarketColorScheme,
     pub density: Density,
-    pub restraint: GlassRestraint,
     pub reduce_motion: bool,
-}
-
-impl Default for ThemeConfig {
-    fn default() -> Self {
-        Self {
-            appearance: Appearance::Dark,
-            market_scheme: MarketColorScheme::International,
-            density: Density::Balanced,
-            restraint: GlassRestraint::Standard,
-            reduce_motion: false,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
     pub config: ThemeConfig,
-    pub palette: ObsidianPalette,
-    pub glass: GlassParams,
+    pub palette: TerminalPalette,
     pub density: DensityMetrics,
     pub radius: RadiusTokens,
     pub spacing: SpacingTokens,
@@ -54,14 +40,12 @@ pub struct Theme {
 
 impl Theme {
     pub fn from_config(config: ThemeConfig) -> Arc<Self> {
-        let glass = GlassParams::for_restraint(config.restraint);
         let density = DensityMetrics::for_density(config.density);
-        let palette = ObsidianPalette::resolve(config.appearance, config.market_scheme, glass);
+        let palette = TerminalPalette::resolve(config.market_scheme);
         let typography = TypographyTokens::for_density(density);
         Arc::new(Self {
             config,
             palette,
-            glass,
             density,
             radius: RadiusTokens::default(),
             spacing: SpacingTokens::default(),
@@ -72,13 +56,6 @@ impl Theme {
 
     pub fn dark() -> Arc<Self> {
         Self::from_config(ThemeConfig::default())
-    }
-
-    pub fn light() -> Arc<Self> {
-        Self::from_config(ThemeConfig {
-            appearance: Appearance::Light,
-            ..Default::default()
-        })
     }
 
     pub fn focus_ring(&self) -> FocusRingStyle {
@@ -95,33 +72,50 @@ impl Theme {
                 .with_background(self.palette.canvas)
                 .with_gradient(GradientStyle {
                     kind: GradientKind::Radial,
-                    start: blend_over(self.palette.ambient_primary, self.palette.canvas),
+                    start: self.palette.canvas_ambient,
                     end: self.palette.canvas,
                 }),
             SurfaceRole::GlassPanel => VisualStyle::default()
-                .with_backdrop_blur(self.glass.panel_blur)
+                .with_backdrop_blur(px(PANEL_BACKDROP_BLUR_PX))
                 .with_background(self.palette.glass_panel)
+                .with_gradient(GradientStyle {
+                    kind: GradientKind::Vertical,
+                    start: self.palette.glass_panel_top,
+                    end: self.palette.glass_panel_bottom,
+                })
                 .with_radius(self.radius.panel)
-                .with_border(px(1.0), self.palette.panel_rim.base_hairline)
+                .with_border(px(1.0), self.palette.panel_rim.bottom_hairline)
                 .with_rim(self.palette.panel_rim)
-                .with_shadow(self.palette.panel_shadow),
+                .with_shadow(self.palette.panel_shadow)
+                .with_inner_shadow(self.palette.panel_inner_shadow),
             SurfaceRole::GlassOverlay => VisualStyle::default()
-                .with_backdrop_blur(self.glass.overlay_blur)
+                .with_backdrop_blur(px(OVERLAY_BACKDROP_BLUR_PX))
                 .with_background(self.palette.glass_overlay)
+                .with_gradient(GradientStyle {
+                    kind: GradientKind::Vertical,
+                    start: self.palette.glass_overlay_top,
+                    end: self.palette.glass_overlay_bottom,
+                })
                 .with_radius(self.radius.overlay)
-                .with_border(px(1.0), self.palette.overlay_rim.base_hairline)
+                .with_border(px(1.0), self.palette.overlay_rim.bottom_hairline)
                 .with_rim(self.palette.overlay_rim)
-                .with_shadow(self.palette.overlay_shadow),
-            SurfaceRole::ElevatedControl => VisualStyle::default()
-                .with_backdrop_blur(self.glass.control_blur)
-                .with_background(self.palette.glass_raised)
+                .with_shadow(self.palette.overlay_shadow)
+                .with_inner_shadow(self.palette.overlay_inner_shadow),
+            SurfaceRole::Content => VisualStyle::default()
+                .with_background(self.palette.content)
                 .with_radius(self.radius.control)
-                .with_border(px(1.0), self.palette.control_rim.base_hairline)
-                .with_rim(self.palette.control_rim),
-            SurfaceRole::Sunken => VisualStyle::default()
-                .with_background(self.palette.sunken)
+                .with_border(px(1.0), self.palette.content_border),
+            SurfaceRole::Control => VisualStyle::default()
+                .with_background(self.palette.control)
+                .with_gradient(GradientStyle {
+                    kind: GradientKind::Vertical,
+                    start: self.palette.control_top,
+                    end: self.palette.control_bottom,
+                })
                 .with_radius(self.radius.control)
-                .with_border(px(1.0), self.palette.divider),
+                .with_border(px(1.0), self.palette.control_rim.bottom_hairline)
+                .with_rim(self.palette.control_rim)
+                .with_shadow(self.palette.control_shadow),
             SurfaceRole::FlatRow => VisualStyle::default(),
         }
     }
@@ -142,10 +136,12 @@ impl Theme {
 
     pub fn backdrop_blur_for(&self, role: SurfaceRole) -> LogicalPx {
         match role {
-            SurfaceRole::GlassPanel => self.glass.panel_blur,
-            SurfaceRole::GlassOverlay => self.glass.overlay_blur,
-            SurfaceRole::ElevatedControl => self.glass.control_blur,
-            SurfaceRole::Canvas | SurfaceRole::Sunken | SurfaceRole::FlatRow => LogicalPx::ZERO,
+            SurfaceRole::GlassPanel => px(PANEL_BACKDROP_BLUR_PX),
+            SurfaceRole::GlassOverlay => px(OVERLAY_BACKDROP_BLUR_PX),
+            SurfaceRole::Canvas
+            | SurfaceRole::Content
+            | SurfaceRole::Control
+            | SurfaceRole::FlatRow => LogicalPx::ZERO,
         }
     }
 
@@ -201,15 +197,6 @@ impl ThemeSignal {
 
     pub fn set_config(self, rt: &mut ReactiveRuntime, config: ThemeConfig) {
         rt.write(self.signal, Theme::from_config(config));
-    }
-
-    pub fn toggle_appearance(self, rt: &mut ReactiveRuntime) {
-        let mut cfg = self.get_untracked(rt).config;
-        cfg.appearance = match cfg.appearance {
-            Appearance::Dark => Appearance::Light,
-            Appearance::Light => Appearance::Dark,
-        };
-        self.set_config(rt, cfg);
     }
 
     pub fn toggle_market_scheme(self, rt: &mut ReactiveRuntime) {

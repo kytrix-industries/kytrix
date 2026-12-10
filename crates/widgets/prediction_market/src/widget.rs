@@ -333,7 +333,7 @@ impl Widget for PredictionMarketWidget {
                 .justify_between()
                 .gap(px(6.0), px(0.0))
                 .overflow_hidden(),
-            VisualStyle::default().with_background(palette.sunken),
+            VisualStyle::default().with_background(palette.content),
         );
 
         let book_content = ctx.ui.mount_box(
@@ -1226,7 +1226,7 @@ impl PredictionMarketWidget {
         );
         let _ = ui.window.tree.set_visual_style(
             self.book_header_bar,
-            Arc::new(VisualStyle::default().with_background(palette.sunken)),
+            Arc::new(VisualStyle::default().with_background(palette.content)),
         );
     }
 
@@ -1353,7 +1353,7 @@ impl PredictionMarketWidget {
         let event_tone = if self.config.event.is_none() {
             ButtonTone::Primary
         } else {
-            ButtonTone::Glass
+            ButtonTone::Default
         };
         let event_btn = Button::new(event_btn_label)
             .tone(event_tone)
@@ -2028,7 +2028,7 @@ impl PredictionMarketWidget {
             let q = Rc::clone(&self.actions);
             let wake = ctx.host.dispatcher.clone();
             Button::new(ctx.text("common.retry"))
-                .tone(ButtonTone::Glass)
+                .tone(ButtonTone::Default)
                 .size(ControlSize::Xs)
                 .mount_with(&mut ctx.ui, err_box, move || {
                     q.borrow_mut().push(WidgetAction::RetryBook);
@@ -2198,7 +2198,7 @@ impl PredictionMarketWidget {
                 .gap(px(8.0), px(0.0))
                 .overflow_hidden(),
             VisualStyle::default()
-                .with_background(palette.sunken)
+                .with_background(palette.content)
                 .with_border(px(1.0), palette.divider),
         );
         ctx.ui.set_a11y(

@@ -55,9 +55,6 @@ impl ArcGauge {
         for (i, &col) in self.band_colors.iter().enumerate() {
             let a0 = PI + i as f32 * band_span + gap_rad * 0.5;
             let a1 = PI + (i + 1) as f32 * band_span - gap_rad * 0.5;
-            if a1 <= a0 {
-                continue;
-            }
             let steps = 16usize;
             let mut vertices = Vec::with_capacity((steps + 1) * 2);
             let mut indices = Vec::with_capacity(steps * 6);
@@ -116,7 +113,7 @@ impl ArcGauge {
             DiscInstance::new(
                 LogicalPoint::new(px(dot_x), px(dot_y)),
                 halo_r,
-                ctx.theme.palette.sunken,
+                ctx.theme.palette.content,
             ),
             DiscInstance::new(
                 LogicalPoint::new(px(dot_x), px(dot_y)),

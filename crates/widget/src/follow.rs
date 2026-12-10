@@ -3,7 +3,6 @@ use std::collections::VecDeque;
 use market_model::InstrumentSelection;
 use smol_str::SmolStr;
 use ui_core::color::Color;
-use ui_kit::theme::Appearance;
 
 use crate::identity::{FollowGroup, PaneId};
 
@@ -15,46 +14,23 @@ pub struct FollowGroupBadgeColors {
     pub dot: Color,
 }
 
-pub fn follow_group_colors(group: FollowGroup, appearance: Appearance) -> FollowGroupBadgeColors {
-    match appearance {
-        Appearance::Dark => {
-            let accent = match group.number() {
-                1 => Color::hex(0x38BDF8),
-                2 => Color::hex(0x34D399),
-                3 => Color::hex(0xFBBF24),
-                4 => Color::hex(0xFB7185),
-                5 => Color::hex(0xA78BFA),
-                6 => Color::hex(0xFB923C),
-                7 => Color::hex(0x2DD4BF),
-                8 => Color::hex(0xE879F9),
-                _ => Color::hex(0xCBD5E1),
-            };
-            FollowGroupBadgeColors {
-                foreground: accent,
-                background: accent.with_opacity(0.055),
-                border: accent.with_opacity(0.32),
-                dot: accent,
-            }
-        }
-        Appearance::Light => {
-            let accent = match group.number() {
-                1 => Color::hex(0x0369A1),
-                2 => Color::hex(0x047857),
-                3 => Color::hex(0x92400E),
-                4 => Color::hex(0xBE123C),
-                5 => Color::hex(0x6D28D9),
-                6 => Color::hex(0x9A3412),
-                7 => Color::hex(0x115E59),
-                8 => Color::hex(0x86198F),
-                _ => Color::hex(0x334155),
-            };
-            FollowGroupBadgeColors {
-                foreground: accent,
-                background: accent.with_opacity(0.11),
-                border: accent.with_opacity(0.36),
-                dot: accent,
-            }
-        }
+pub fn follow_group_colors(group: FollowGroup) -> FollowGroupBadgeColors {
+    let accent = match group.number() {
+        1 => Color::hex(0x66D2FF),
+        2 => Color::hex(0x56E0AA),
+        3 => Color::hex(0xFCD052),
+        4 => Color::hex(0xFF9FB0),
+        5 => Color::hex(0xCAB6FF),
+        6 => Color::hex(0xFFAC66),
+        7 => Color::hex(0x4EE2CF),
+        8 => Color::hex(0xF5A3FF),
+        _ => Color::hex(0xDDD6C7),
+    };
+    FollowGroupBadgeColors {
+        foreground: accent,
+        background: accent.with_opacity(0.06),
+        border: accent.with_opacity(0.34),
+        dot: accent,
     }
 }
 

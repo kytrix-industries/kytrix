@@ -4,6 +4,7 @@ use crate::{
     chart::primitives::{
         BarInstance, ChartContent, ChartLayer, ColoredMesh, DiscInstance, LineJoin, PolylineLayer,
     },
+    layout::snap_hairline_px,
     math::{LogicalPoint, ScaleFactor, Vec2},
     tree::NodeId,
 };
@@ -70,11 +71,13 @@ impl TessellatedChart {
                             if color.alpha() <= 0.0 {
                                 continue;
                             }
-                            let x0 = (gx + c as f32 * cw) * dpr;
-                            let y0 = (gy + r as f32 * ch) * dpr;
-                            let x1 = (gx + (c + 1) as f32 * cw) * dpr;
-                            let y1 = (gy + (r + 1) as f32 * ch) * dpr;
-                            self.push_solid_rect(x0, y0, x1, y1, color.to_premul_linear().0);
+                            let x0 = ((gx + c as f32 * cw) * dpr).round();
+                            let y0 = ((gy + r as f32 * ch) * dpr).round();
+                            let x1 = ((gx + (c + 1) as f32 * cw) * dpr).round().max(x0);
+                            let y1 = ((gy + (r + 1) as f32 * ch) * dpr).round().max(y0);
+                            if x1 > x0 && y1 > y0 {
+                                self.push_solid_rect(x0, y0, x1, y1, color.to_premul_linear().0);
+                            }
                         }
                     }
                 }
@@ -92,15 +95,15 @@ impl TessellatedChart {
 
     fn push_bar(&mut self, bar: &BarInstance, ox: f32, oy: f32, dpr: f32) {
         let cx = (ox + bar.x_center) * dpr;
+        let body_w_px = (bar.body_width * dpr).round().max(1.0);
         if let Some(glow) = bar.glow
             && glow.width > 0.0
             && glow.alpha > 0.0
             && bar.body_width > 0.0
             && bar.body_color.alpha() > 0.0
         {
-            let hw = (bar.body_width * dpr * 0.5).max(0.5);
-            let x0 = (cx - hw).round();
-            let x1 = (cx + hw).round().max(x0 + 1.0);
+            let x0 = (cx - body_w_px * 0.5).round();
+            let x1 = x0 + body_w_px;
             let y0 = ((oy + bar.body_top) * dpr).round();
             let y1 = ((oy + bar.body_bottom) * dpr).round().max(y0 + 1.0);
             let gcol = bar
@@ -111,17 +114,16 @@ impl TessellatedChart {
             self.push_rect_glow(x0, y0, x1, y1, glow.width * dpr, gcol);
         }
         if bar.wick_width > 0.0 && bar.wick_color.alpha() > 0.0 && bar.wick_bottom > bar.wick_top {
-            let hw = (bar.wick_width * dpr * 0.5).max(0.5);
-            let x0 = (cx - hw).round();
-            let x1 = (cx + hw).round().max(x0 + 1.0);
+            let wick_w_px = snap_hairline_px(bar.wick_width, dpr).max(1.0);
+            let x0 = (cx - wick_w_px * 0.5).round();
+            let x1 = x0 + wick_w_px;
             let y0 = ((oy + bar.wick_top) * dpr).round();
             let y1 = ((oy + bar.wick_bottom) * dpr).round().max(y0 + 1.0);
             self.push_solid_rect(x0, y0, x1, y1, bar.wick_color.to_premul_linear().0);
         }
         if bar.body_width > 0.0 && bar.body_color.alpha() > 0.0 {
-            let hw = (bar.body_width * dpr * 0.5).max(0.5);
-            let x0 = (cx - hw).round();
-            let x1 = (cx + hw).round().max(x0 + 1.0);
+            let x0 = (cx - body_w_px * 0.5).round();
+            let x1 = x0 + body_w_px;
             let y0 = ((oy + bar.body_top) * dpr).round();
             let y1 = ((oy + bar.body_bottom) * dpr).round().max(y0 + 1.0);
             self.push_solid_rect(x0, y0, x1, y1, bar.body_color.to_premul_linear().0);
@@ -323,6 +325,60 @@ impl TessellatedChart {
             .iter()
             .map(|p| Vec2::new((ox + p.x.value()) * dpr, (oy + p.y.value()) * dpr))
             .collect();
+        if line.points.len() == 2 && line.glow.is_none() {
+            let a = pts[0];
+            let b = pts[1];
+            let w_px = snap_hairline_px(line.stroke_width.value(), dpr);
+            let color = line.color.to_premul_linear().0;
+            if (a.y - b.y).abs() <= 0.01 && w_px > 0.0 {
+                let y0 = (a.y - w_px * 0.5).round();
+                let y1 = y0 + w_px;
+                let x_min = a.x.min(b.x).round();
+                let x_max = a.x.max(b.x).round();
+                if let Some((dash_px, gap_px)) = line.dash
+                    && dash_px > 0.0
+                    && gap_px > 0.0
+                {
+                    let dash = (dash_px * dpr).round().max(1.0);
+                    let gap = (gap_px * dpr).round().max(1.0);
+                    let mut x = x_min;
+                    while x < x_max {
+                        let x_end = (x + dash).min(x_max);
+                        if x_end > x {
+                            self.push_solid_rect(x, y0, x_end, y1, color);
+                        }
+                        x += dash + gap;
+                    }
+                } else if x_max > x_min {
+                    self.push_solid_rect(x_min, y0, x_max, y1, color);
+                }
+                return;
+            }
+            if (a.x - b.x).abs() <= 0.01 && w_px > 0.0 {
+                let x0 = (a.x - w_px * 0.5).round();
+                let x1 = x0 + w_px;
+                let y_min = a.y.min(b.y).round();
+                let y_max = a.y.max(b.y).round();
+                if let Some((dash_px, gap_px)) = line.dash
+                    && dash_px > 0.0
+                    && gap_px > 0.0
+                {
+                    let dash = (dash_px * dpr).round().max(1.0);
+                    let gap = (gap_px * dpr).round().max(1.0);
+                    let mut y = y_min;
+                    while y < y_max {
+                        let y_end = (y + dash).min(y_max);
+                        if y_end > y {
+                            self.push_solid_rect(x0, y, x1, y_end, color);
+                        }
+                        y += dash + gap;
+                    }
+                } else if y_max > y_min {
+                    self.push_solid_rect(x0, y_min, x1, y_max, color);
+                }
+                return;
+            }
+        }
         let half_w = (line.stroke_width.value() * dpr * 0.5).max(0.5);
         if let Some((dash_px, gap_px)) = line.dash
             && dash_px > 0.0

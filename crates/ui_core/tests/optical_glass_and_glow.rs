@@ -4,9 +4,9 @@ use ui_core::{
     chart::{BarInstance, ChartContent, ChartLayer, DiscInstance, PolylineLayer},
     color::Color,
     headless::{HeadlessApp, HeadlessBackend},
-    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
+    math::{CornerRadii, LogicalPoint, LogicalSize, ScaleFactor, px},
     render::RgbaImage,
-    style::{LayoutStyle, RimLightStyle, VisualStyle},
+    style::{Clip, LayoutStyle, RimLightStyle, ShadowStyle, VisualStyle},
     tree::{ChartNodeId, NodeKind},
 };
 
@@ -36,12 +36,11 @@ fn render_rim_scene(backend: HeadlessBackend) -> RgbaImage {
             .tree
             .set_layout_style(root, Arc::new(LayoutStyle::default().fill()));
         let rim = RimLightStyle::new(
-            120.0,
-            Color::srgb(1.0, 1.0, 1.0, 0.80),
-            Color::srgb(1.0, 1.0, 1.0, 0.52),
-            Color::srgb(0.90, 0.93, 0.96, 0.08),
-            Color::srgb(1.0, 1.0, 1.0, 0.04),
-            64.0,
+            Color::srgb(1.0, 0.99, 0.96, 0.55),
+            Color::srgb(1.0, 0.99, 0.96, 0.30),
+            Color::srgb(1.0, 1.0, 1.0, 0.05),
+            Color::srgb(1.0, 0.99, 0.96, 0.06),
+            18.0,
         );
         w.tree
             .create_node(
@@ -55,9 +54,9 @@ fn render_rim_scene(backend: HeadlessBackend) -> RgbaImage {
                 ),
                 Arc::new(
                     VisualStyle::default()
-                        .with_background(Color::srgb(0.075, 0.078, 0.090, 0.82))
+                        .with_background(Color::hex(0x2B2A30))
                         .with_radius(px(4.0))
-                        .with_border(px(1.5), Color::srgb(0.90, 0.93, 0.96, 0.08))
+                        .with_border(px(1.5), rim.bottom_hairline)
                         .with_rim(rim),
                 ),
             )
@@ -69,14 +68,14 @@ fn render_rim_scene(backend: HeadlessBackend) -> RgbaImage {
 }
 
 #[test]
-fn rim_light_120_deg_corner_arc_peak_and_parity() {
+fn rim_light_top_weighted_continuous_and_parity() {
     let cpu = render_rim_scene(HeadlessBackend::CpuReference);
     let gpu = render_rim_scene(HeadlessBackend::WgpuAuto);
 
     let max_patch_luma = |img: &RgbaImage, cx: u32, cy: u32| -> f32 {
         let mut best = 0.0f32;
-        for dy in 0..=3 {
-            for dx in 0..=3 {
+        for dy in 0..=2 {
+            for dx in 0..=2 {
                 best = best.max(luma_at(img, cx + dx, cy + dy));
             }
         }
@@ -84,18 +83,112 @@ fn rim_light_120_deg_corner_arc_peak_and_parity() {
     };
 
     for img in [&cpu, &gpu] {
-        let tl = max_patch_luma(img, 20, 20);
-        let br = max_patch_luma(img, 216, 136);
-        let tr = max_patch_luma(img, 216, 20);
-        let bl = max_patch_luma(img, 20, 136);
-        assert!(tl > br + 15.0, "expected TL ({tl}) brighter than BR ({br})");
-        assert!(br > tr + 20.0, "expected BR ({br}) brighter than TR ({tr})");
-        assert!(br > bl + 20.0, "expected BR ({br}) brighter than BL ({bl})");
+        let top_mid = max_patch_luma(img, 118, 20);
+        let top_left = max_patch_luma(img, 26, 20);
+        let side_upper = max_patch_luma(img, 20, 40);
+        let side_lower = max_patch_luma(img, 20, 120);
+        let bottom_mid = max_patch_luma(img, 118, 138);
+        assert!(
+            (top_mid - top_left).abs() < 8.0,
+            "expected continuous top edge: mid={top_mid} left={top_left}"
+        );
+        assert!(
+            top_mid > side_upper + 8.0,
+            "expected top edge ({top_mid}) brighter than upper side ({side_upper})"
+        );
+        assert!(
+            side_upper > side_lower + 6.0,
+            "expected upper side ({side_upper}) brighter than lower side ({side_lower})"
+        );
+        assert!(
+            side_upper > bottom_mid + 8.0,
+            "expected upper side ({side_upper}) brighter than bottom edge ({bottom_mid})"
+        );
     }
 
     let diff = cpu.diff(&gpu, 4).expect("diff");
     let ratio = diff.differing_pixels as f32 / diff.total_pixels.max(1) as f32;
     assert!(ratio < 0.03, "cpu vs gpu rim parity mismatch: {diff:?}");
+}
+
+fn render_shadows_with_rounded_clip(backend: HeadlessBackend) -> RgbaImage {
+    let mut app = HeadlessApp::new(backend);
+    let win = app
+        .create_window(
+            "shadow-clip-test",
+            LogicalSize::new(px(240.0), px(180.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("create window");
+
+    {
+        let w = app.window_mut(win).expect("window");
+        w.clear_color = Color::hex(0x46464C);
+        let root = w.tree.root();
+        let _ = w
+            .tree
+            .set_layout_style(root, Arc::new(LayoutStyle::default().fill()));
+        w.tree
+            .create_node(
+                root,
+                NodeKind::Box,
+                Arc::new(
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(40.0), px(35.0))
+                        .size(px(160.0), px(100.0))
+                        .clip(Clip::Rounded(CornerRadii::all(px(4.0)))),
+                ),
+                Arc::new(
+                    VisualStyle::default()
+                        .with_background(Color::hex(0x64636B))
+                        .with_radius(px(4.0))
+                        .with_shadow(ShadowStyle {
+                            offset: LogicalPoint::new(px(0.0), px(8.0)),
+                            blur: px(16.0),
+                            spread: px(0.0),
+                            color: Color::srgb(0.0, 0.0, 0.0, 0.72),
+                        })
+                        .with_inner_shadow(ShadowStyle {
+                            offset: LogicalPoint::new(px(0.0), px(-4.0)),
+                            blur: px(12.0),
+                            spread: px(0.0),
+                            color: Color::srgb(0.0, 0.0, 0.0, 0.55),
+                        }),
+                ),
+            )
+            .expect("create panel");
+    }
+
+    app.step_window(win, 16.0).expect("step");
+    app.readback(win).expect("readback")
+}
+
+#[test]
+fn rounded_clip_preserves_outer_shadow_and_renders_inner_shadow_with_parity() {
+    let cpu = render_shadows_with_rounded_clip(HeadlessBackend::CpuReference);
+    let gpu = render_shadows_with_rounded_clip(HeadlessBackend::WgpuAuto);
+
+    for (name, img) in [("cpu", &cpu), ("gpu", &gpu)] {
+        let far_bg = luma_at(img, 10, 10);
+        let below_panel_shadow = luma_at(img, 120, 141);
+        assert!(
+            below_panel_shadow + 15.0 < far_bg,
+            "{name}: expected visible outer drop shadow below rounded-clipped panel: shadow={below_panel_shadow} bg={far_bg}"
+        );
+        let inner_center = luma_at(img, 120, 75);
+        let inner_bottom = luma_at(img, 120, 132);
+        assert!(
+            inner_bottom + 10.0 < inner_center,
+            "{name}: expected inner shadow darkening bottom interior: bottom={inner_bottom} center={inner_center}"
+        );
+    }
+
+    let diff = cpu.diff(&gpu, 4).expect("diff");
+    assert!(
+        diff.differing_ratio() < 0.02,
+        "cpu vs gpu outer+inner shadow parity failed: {diff:?}"
+    );
 }
 
 fn render_glow_chart(backend: HeadlessBackend) -> RgbaImage {
@@ -614,4 +707,220 @@ fn offscreen_layer_pool_opacity_and_resize_parity() {
         p1,
         p2
     );
+}
+
+#[test]
+fn physical_pixel_layout_hairline_sharpness_and_chart_wicks_across_dprs() {
+    for dpr in [1.0f32, 1.25, 1.5, 2.0] {
+        let expected_hairline = (1.0 * dpr).floor().max(1.0) as i32;
+        let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let win = app
+            .create_window(
+                "multi-dpi",
+                LogicalSize::new(px(260.0), px(180.0)),
+                ScaleFactor::new(dpr),
+            )
+            .expect("window");
+
+        let (box_node, left_node, div_node, right_node, pill_node, dot_node, chart_node) = {
+            let w = app.window_mut(win).expect("window");
+            w.clear_color = Color::hex(0x101014);
+            let root = w.tree.root();
+            let _ = w.tree.set_layout_style(
+                root,
+                Arc::new(
+                    LayoutStyle::default()
+                        .column()
+                        .fill()
+                        .padding(ui_core::math::LogicalEdges::all(px(11.0)))
+                        .gap(px(0.0), px(7.0)),
+                ),
+            );
+            let box_node = w
+                .tree
+                .create_node(
+                    root,
+                    NodeKind::Box,
+                    Arc::new(
+                        LayoutStyle::default()
+                            .row()
+                            .width_percent(1.0)
+                            .height(px(40.0)),
+                    ),
+                    Arc::new(
+                        VisualStyle::default()
+                            .with_background(Color::hex(0x202026))
+                            .with_border(px(1.0), Color::rgb8(255, 255, 255)),
+                    ),
+                )
+                .expect("box");
+            let left_node = w
+                .tree
+                .create_node(
+                    box_node,
+                    NodeKind::Box,
+                    Arc::new(LayoutStyle::default().flex_grow(1.0).height_percent(1.0)),
+                    VisualStyle::default_arc(),
+                )
+                .expect("left");
+            let div_node = w
+                .tree
+                .create_node(
+                    box_node,
+                    NodeKind::Box,
+                    Arc::new(LayoutStyle::default().width(px(1.0)).height_percent(1.0)),
+                    Arc::new(VisualStyle::default().with_background(Color::rgb8(255, 255, 255))),
+                )
+                .expect("div");
+            let right_node = w
+                .tree
+                .create_node(
+                    box_node,
+                    NodeKind::Box,
+                    Arc::new(LayoutStyle::default().flex_grow(1.0).height_percent(1.0)),
+                    VisualStyle::default_arc(),
+                )
+                .expect("right");
+
+            let pill_node = w
+                .tree
+                .create_node(
+                    root,
+                    NodeKind::Box,
+                    Arc::new(
+                        LayoutStyle::default()
+                            .row()
+                            .size(px(30.0), px(16.0))
+                            .align_center()
+                            .justify_center(),
+                    ),
+                    Arc::new(
+                        VisualStyle::default()
+                            .with_background(Color::hex(0x282830))
+                            .with_radius(px(999.0)),
+                    ),
+                )
+                .expect("pill");
+            let dot_node = w
+                .tree
+                .create_node(
+                    pill_node,
+                    NodeKind::Box,
+                    Arc::new(LayoutStyle::default().size(px(12.0), px(12.0))),
+                    Arc::new(
+                        VisualStyle::default()
+                            .with_background(Color::rgb8(240, 240, 240))
+                            .with_radius(px(999.0)),
+                    ),
+                )
+                .expect("dot");
+
+            let chart_node = w
+                .tree
+                .create_node(
+                    root,
+                    NodeKind::Chart(ChartNodeId(7)),
+                    Arc::new(LayoutStyle::default().width_percent(1.0).height(px(80.0))),
+                    VisualStyle::default_arc(),
+                )
+                .expect("chart");
+            let mut content = ChartContent::default();
+            content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
+                vec![
+                    LogicalPoint::new(px(10.0), px(40.0)),
+                    LogicalPoint::new(px(210.0), px(40.0)),
+                ],
+                px(1.0),
+                Color::rgb8(255, 255, 255),
+            )));
+            let mut bars = Vec::with_capacity(5);
+            for i in 0..5 {
+                let x = 25.0 + i as f32 * 37.3;
+                bars.push(BarInstance::candle(
+                    x,
+                    7.0,
+                    22.0,
+                    56.0,
+                    8.0,
+                    72.0,
+                    Color::rgb8(60, 220, 140),
+                ));
+            }
+            content.layers.push(ChartLayer::Bars(bars));
+            w.charts.set(chart_node, content);
+            (
+                box_node, left_node, div_node, right_node, pill_node, dot_node, chart_node,
+            )
+        };
+
+        app.step_window(win, 16.0).expect("step");
+        let img = app.readback(win).expect("readback");
+        let w = app.window(win).expect("window");
+
+        let g_box = w.tree.geometry(box_node).expect("g_box");
+        let g_left = w.tree.geometry(left_node).expect("g_left");
+        let g_div = w.tree.geometry(div_node).expect("g_div");
+        let g_right = w.tree.geometry(right_node).expect("g_right");
+        assert_eq!(
+            g_div.device_rect.width().0,
+            expected_hairline,
+            "dpr={dpr}: divider width mismatch"
+        );
+        assert_eq!(g_left.device_rect.x1.0, g_div.device_rect.x0.0);
+        assert_eq!(g_div.device_rect.x1.0, g_right.device_rect.x0.0);
+
+        let sample_x = ((g_left.device_rect.x0.0 + g_left.device_rect.x1.0) / 2) as u32;
+        let top_y = g_box.device_rect.y0.0 as u32;
+        let mut lit_border_rows = 0i32;
+        for y in top_y.saturating_sub(2)..=(top_y + 3) {
+            if img.pixel_at(sample_x, y)[0] > 200 {
+                lit_border_rows += 1;
+            }
+        }
+        assert_eq!(
+            lit_border_rows, expected_hairline,
+            "dpr={dpr}: 1px top border must span exact {expected_hairline} physical rows, got {lit_border_rows}"
+        );
+
+        let g_pill = w.tree.geometry(pill_node).expect("g_pill");
+        let g_dot = w.tree.geometry(dot_node).expect("g_dot");
+        let pill_cy =
+            g_pill.physical_rect.origin.y.value() + g_pill.physical_rect.size.height.value() * 0.5;
+        let dot_cy =
+            g_dot.physical_rect.origin.y.value() + g_dot.physical_rect.size.height.value() * 0.5;
+        assert!(
+            (pill_cy - dot_cy).abs() < 0.01,
+            "dpr={dpr}: centered circle center {dot_cy} must match pill center {pill_cy}"
+        );
+
+        let g_chart = w.tree.geometry(chart_node).expect("g_chart");
+        let grid_x = (g_chart.device_rect.x0.0 + (15.0 * dpr) as i32) as u32;
+        let grid_y_approx = (g_chart.device_rect.y0.0 + (40.0 * dpr).round() as i32) as u32;
+        let mut lit_grid_rows = 0i32;
+        for y in grid_y_approx.saturating_sub(3)..=(grid_y_approx + 3) {
+            if img.pixel_at(grid_x, y)[0] > 200 {
+                lit_grid_rows += 1;
+            }
+        }
+        assert_eq!(
+            lit_grid_rows, expected_hairline,
+            "dpr={dpr}: chart horizontal 1px gridline must span exact {expected_hairline} rows, got {lit_grid_rows}"
+        );
+
+        let wick_y = (g_chart.device_rect.y0.0 + (14.0 * dpr).round() as i32) as u32;
+        for i in 0..5 {
+            let cx =
+                (g_chart.device_rect.x0.0 as f32 + (25.0 + i as f32 * 37.3) * dpr).round() as u32;
+            let mut lit_wick_cols = 0i32;
+            for x in cx.saturating_sub(3)..=(cx + 3) {
+                if img.pixel_at(x, wick_y)[1] > 180 {
+                    lit_wick_cols += 1;
+                }
+            }
+            assert_eq!(
+                lit_wick_cols, expected_hairline,
+                "dpr={dpr} bar={i}: 1px candle wick must span exact {expected_hairline} cols, got {lit_wick_cols}"
+            );
+        }
+    }
 }

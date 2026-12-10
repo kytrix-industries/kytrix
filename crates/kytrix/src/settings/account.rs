@@ -487,7 +487,7 @@ fn mount_signed_out_panel(
             .align_center()
             .justify_center(),
         VisualStyle::default()
-            .with_background(ui.theme.palette.sunken)
+            .with_background(ui.theme.palette.content)
             .with_radius(px(24.0))
             .with_border(px(1.0), ui.theme.palette.divider),
     );
@@ -603,7 +603,7 @@ fn mount_signed_in_panel(
     let copy_addr = identity.wallet_address.clone();
     let copy_actions = actions.clone();
     Button::new(copy_label)
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Sm)
         .leading_icon(if state.copied_address {
             IconName::Check
@@ -631,7 +631,7 @@ fn mount_signed_in_panel(
     );
     let dash_actions = actions.clone();
     Button::new(tr.text("shell.settings.open_dashboard"))
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Sm)
         .leading_icon(IconName::ExternalLink)
         .disabled(state.dashboard_loading)
@@ -820,7 +820,7 @@ pub(super) fn mount_sign_in_waiting_dialog(
 
     let cancel_actions = actions.clone();
     Button::new(tr.text("shell.settings.cancel_sign_in"))
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Sm)
         .mount_with(ui, footer, move || {
             push_action(
@@ -857,7 +857,7 @@ pub(super) fn mount_sign_out_confirm_dialog(
 
     let cancel_actions = actions.clone();
     Button::new(tr.text("common.cancel"))
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Sm)
         .mount_with(ui, footer, move || {
             push_action(&cancel_actions, SettingsAction::DismissSubModal);

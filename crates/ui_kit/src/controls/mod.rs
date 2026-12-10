@@ -15,7 +15,7 @@ pub use feedback::{
     AlertBanner, AlertTone, Badge, BadgeTone, ColorPicker, ColorSwatch, ProgressBar, RatioBar,
     Spinner,
 };
-pub use input::{NumericInput, TextInput};
+pub use input::{NumericInput, TextArea, TextInput};
 pub use markdown::MarkdownView;
 pub use menu::{ContextMenu, MenuItem, MenuTone};
 pub use navigation::{

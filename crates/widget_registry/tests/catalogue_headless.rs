@@ -6,7 +6,7 @@ use ui_core::{
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, px},
 };
-use ui_kit::theme::Appearance;
+use ui_kit::theme::{Density, MarketColorScheme};
 use widget::{
     descriptor::{InstrumentKindFilter, InstrumentRole, WidgetCategory},
     identity::{PaneId, WidgetId, WorkspaceId},
@@ -193,26 +193,26 @@ fn all_23_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
         assert_no_visible_text_overlap(harness.window());
         assert_has_a11y_role(harness.window(), accesskit::Role::Group, "panel");
 
-        let dark_frame = harness.readback();
-        assert_not_blank(&dark_frame);
+        let en_frame = harness.readback();
+        assert_not_blank(&en_frame);
 
-        harness.set_appearance(Appearance::Light);
+        harness.set_market_scheme(MarketColorScheme::Asia);
+        harness.set_density(Density::Compact);
+        harness.set_language(Locale::ZhCn);
         harness.pump_frames(2, 16.6);
-        let light_frame = harness.readback();
-        assert_not_blank(&light_frame);
+        let zh_frame = harness.readback();
+        assert_not_blank(&zh_frame);
         let full = LogicalRect::new(
             px(0.0),
             px(0.0),
-            px(dark_frame.width as f32),
-            px(dark_frame.height as f32),
+            px(en_frame.width as f32),
+            px(en_frame.height as f32),
         );
-        assert_region_changed(&dark_frame, &light_frame, full, 0.25);
-
-        harness.set_language(Locale::ZhCn);
-        harness.pump_frames(2, 16.6);
+        assert_region_changed(&en_frame, &zh_frame, full, 0.001);
         assert_no_visible_text_overlap(harness.window());
 
-        harness.set_appearance(Appearance::Dark);
+        harness.set_market_scheme(MarketColorScheme::International);
+        harness.set_density(Density::Balanced);
         harness.set_language(Locale::En);
         harness.pump_until_idle(60);
     }

@@ -65,8 +65,8 @@ fn button_hover_press_focus_visible_and_reduce_motion_gates() {
                 .align_center()
                 .gap(px(16.0), px(0.0)),
         );
-        let glass_btn = Button::new("Execute Order")
-            .tone(ButtonTone::Glass)
+        let default_btn = Button::new("Execute Order")
+            .tone(ButtonTone::Default)
             .size(ControlSize::Md)
             .mount_with(&mut ctx, root, move || {
                 clicks_cb.set(clicks_cb.get() + 1);
@@ -78,7 +78,7 @@ fn button_hover_press_focus_visible_and_reduce_motion_gates() {
             .mount_with(&mut ctx, root, move || {
                 c_load.set(c_load.get() + 100);
             });
-        (glass_btn, loading_btn)
+        (default_btn, loading_btn)
     };
 
     app.step_window(win, 16.0).expect("rest");
@@ -95,7 +95,7 @@ fn button_hover_press_focus_visible_and_reduce_motion_gates() {
     let mid = app.step_window(win, 55.0).expect("hover mid");
     assert!(
         mid.motion_only_update,
-        "Glass Button hover must use zero-layout motion_only_update fast path"
+        "Default Button hover must use zero-layout motion_only_update fast path"
     );
     let slot_mid = {
         let w = app.window(win).expect("win");
@@ -103,7 +103,7 @@ fn button_hover_press_focus_visible_and_reduce_motion_gates() {
     };
     assert!(
         slot_mid.rim_boost() > 1.05,
-        "Glass Button hover must boost 120-deg optical rim"
+        "Default Button hover must boost top-weighted control rim"
     );
 
     app.step_window(win, 80.0).expect("hover settle");

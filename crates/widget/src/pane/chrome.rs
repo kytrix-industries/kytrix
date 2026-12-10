@@ -440,7 +440,7 @@ impl PaneChrome {
         let h = ctx.theme.density.control_xs;
         let (visual, label, fg, dot_color) = match self.follow_group {
             Some(group) => {
-                let colors = follow_group_colors(group, ctx.theme.config.appearance);
+                let colors = follow_group_colors(group);
                 (
                     VisualStyle::default()
                         .with_background(colors.background)
@@ -550,8 +550,8 @@ impl PaneChrome {
             let (vis, fg) = if tab.active {
                 (
                     VisualStyle::default()
-                        .with_background(ctx.theme.palette.hover_veil)
-                        .with_border(px(1.0), ctx.theme.palette.divider)
+                        .with_background(ctx.theme.palette.control)
+                        .with_border(px(1.0), ctx.theme.palette.control_rim.bottom_hairline)
                         .with_radius(ctx.theme.radius.control),
                     if tab.pinned {
                         ctx.theme.palette.text_primary
@@ -726,7 +726,7 @@ impl PaneChrome {
         let q = Rc::clone(&self.actions);
         let pid = self.pane_id.clone();
         Button::new(lang.text("widget.empty.choose"))
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Sm)
             .leading_icon(IconName::Grid)
             .mount_with(ctx, empty_box, move || {
@@ -832,7 +832,7 @@ pub fn mount_follow_picker_popover(
             VisualStyle::default(),
         );
         for &group in chunk {
-            let colors = follow_group_colors(group, ctx.theme.config.appearance);
+            let colors = follow_group_colors(group);
             let active = current == Some(group);
             let vis = VisualStyle::default()
                 .with_background(if active {

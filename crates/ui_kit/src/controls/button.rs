@@ -6,14 +6,14 @@ use ui_core::{
     event::KeyCode,
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{Cursor, GradientKind, GradientStyle, LayoutStyle, VisualStyle},
     text::TextStyle,
     tree::{FocusPolicy, NodeId},
 };
 
 use crate::{
     controls::Spinner,
-    kit::{Icon, IconName, SunkenBox, UiContext, attach_button_motion, wire_click_handler},
+    kit::{ContentBox, Icon, IconName, UiContext, attach_button_motion, wire_click_handler},
     theme::{ControlSize, SurfaceRole},
 };
 
@@ -21,7 +21,7 @@ use crate::{
 pub enum ButtonTone {
     Primary,
     #[default]
-    Glass,
+    Default,
     Secondary,
     Ghost,
     Buy,
@@ -47,7 +47,7 @@ impl Button {
     pub fn new(label: impl Into<SmolStr>) -> Self {
         Self {
             label: label.into(),
-            tone: ButtonTone::Glass,
+            tone: ButtonTone::Default,
             size: ControlSize::Sm,
             leading_icon: None,
             trailing_icon: None,
@@ -111,7 +111,7 @@ impl Button {
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
-        self.mount_with(ctx, parent, || {})
+        self.mount_boxed(ctx, parent, None)
     }
 
     pub fn mount_with(
@@ -119,6 +119,15 @@ impl Button {
         ctx: &mut UiContext<'_>,
         parent: NodeId,
         on_click: impl FnMut() + 'static,
+    ) -> NodeId {
+        self.mount_boxed(ctx, parent, Some(Box::new(on_click)))
+    }
+
+    fn mount_boxed(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_click: Option<Box<dyn FnMut()>>,
     ) -> NodeId {
         let h = ctx.theme.density.control_height(self.size);
         let pad_x = ctx.theme.density.control_pad_x(self.size);
@@ -128,14 +137,15 @@ impl Button {
         let rest_bg = visual.background;
         let has_rim = visual.rim.is_some();
         let rest_border = if let Some(rim) = visual.rim {
-            Some(rim.base_hairline)
+            Some(rim.bottom_hairline)
         } else if visual.border.width.value() > 0.0 && !visual.border.color.is_transparent() {
             Some(visual.border.color)
         } else {
             None
         };
         if self.disabled {
-            visual = visual.with_opacity(0.42);
+            visual.shadow = None;
+            visual = visual.with_opacity(0.50);
         } else if self.loading {
             visual = visual.with_opacity(0.78);
         }
@@ -176,7 +186,9 @@ impl Button {
         );
         ctx.set_enabled(node, !effective_disabled);
         attach_button_motion(ctx, node, rest_bg, rest_border, has_rim, effective_disabled);
-        wire_click_handler(ctx, node, effective_disabled, on_click);
+        if let Some(cb) = on_click {
+            wire_click_handler(ctx, node, effective_disabled, cb);
+        }
 
         let icon_sz = px((font_sz.value() + 1.0).clamp(11.0, 15.0));
         if self.loading {
@@ -217,19 +229,25 @@ impl Button {
             ButtonTone::Primary => (
                 VisualStyle::default()
                     .with_background(p.accent)
+                    .with_gradient(GradientStyle {
+                        kind: GradientKind::Vertical,
+                        start: p.accent_top,
+                        end: p.accent_bottom,
+                    })
                     .with_radius(r)
-                    .with_border(px(1.0), p.accent_border),
+                    .with_border(px(1.0), p.accent_cta_border)
+                    .with_shadow(p.control_shadow),
                 p.on_accent,
             ),
-            ButtonTone::Glass => {
-                let vis = ctx.theme.surface_visual(SurfaceRole::ElevatedControl);
+            ButtonTone::Default => {
+                let vis = ctx.theme.surface_visual(SurfaceRole::Control);
                 (vis, p.text_primary)
             }
             ButtonTone::Secondary => (
                 VisualStyle::default()
-                    .with_background(p.sunken)
+                    .with_background(p.control_subtle)
                     .with_radius(r)
-                    .with_border(px(1.0), p.divider),
+                    .with_border(px(1.0), p.content_border),
                 p.text_primary,
             ),
             ButtonTone::Ghost => {
@@ -317,6 +335,15 @@ impl IconButton {
         parent: NodeId,
         on_click: impl FnMut() + 'static,
     ) -> NodeId {
+        self.mount_with_boxed(ctx, parent, Box::new(on_click))
+    }
+
+    fn mount_with_boxed(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_click: Box<dyn FnMut()>,
+    ) -> NodeId {
         let dim = ctx.theme.density.control_height(self.size);
         let dummy = Button {
             label: self.label.clone(),
@@ -335,14 +362,15 @@ impl IconButton {
         let rest_bg = visual.background;
         let has_rim = visual.rim.is_some();
         let rest_border = if let Some(rim) = visual.rim {
-            Some(rim.base_hairline)
+            Some(rim.bottom_hairline)
         } else if visual.border.width.value() > 0.0 && !visual.border.color.is_transparent() {
             Some(visual.border.color)
         } else {
             None
         };
         if self.disabled {
-            visual = visual.with_opacity(0.42);
+            visual.shadow = None;
+            visual = visual.with_opacity(0.50);
         }
         let node = ctx.mount_box(
             parent,
@@ -418,7 +446,7 @@ impl SegmentedControl {
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, Vec<NodeId>) {
-        self.mount_with(ctx, parent, |_| {})
+        self.mount_boxed(ctx, parent, None)
     }
 
     pub fn mount_with(
@@ -427,7 +455,16 @@ impl SegmentedControl {
         parent: NodeId,
         on_select: impl FnMut(usize) + 'static,
     ) -> (NodeId, Vec<NodeId>) {
-        let track = SunkenBox::new()
+        self.mount_boxed(ctx, parent, Some(Box::new(on_select)))
+    }
+
+    fn mount_boxed(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_select: Option<Box<dyn FnMut(usize)>>,
+    ) -> (NodeId, Vec<NodeId>) {
+        let track = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .row()
@@ -444,23 +481,33 @@ impl SegmentedControl {
         );
         let count = self.options.len();
         let current = self.selected;
-        let shared = Rc::new(RefCell::new(on_select));
+        let shared = on_select.map(|cb| Rc::new(RefCell::new(cb)));
         let mut nodes = Vec::with_capacity(count);
         for (idx, opt) in self.options.iter().enumerate() {
             let is_sel = idx == self.selected;
-            let cb = Rc::clone(&shared);
-            let btn = Button::new(opt.label.clone())
-                .tone(ButtonTone::Ghost)
+            let btn_builder = Button::new(opt.label.clone())
+                .tone(if is_sel {
+                    ButtonTone::Default
+                } else {
+                    ButtonTone::Ghost
+                })
                 .size(self.size)
                 .active(is_sel)
-                .tabular(true)
-                .mount_with(ctx, track, move || {
+                .tabular(true);
+            let btn = if let Some(shared_cb) = &shared {
+                let cb = Rc::clone(shared_cb);
+                btn_builder.mount_with(ctx, track, move || {
                     (cb.borrow_mut())(idx);
-                });
+                })
+            } else {
+                btn_builder.mount(ctx, track)
+            };
             nodes.push(btn);
         }
-        if count > 1 {
-            let cb = Rc::clone(&shared);
+        if count > 1
+            && let Some(shared_cb) = shared
+        {
+            let cb = Rc::clone(&shared_cb);
             ctx.window
                 .interaction
                 .on_event(track, EventPhase::Bubble, move |ev| {

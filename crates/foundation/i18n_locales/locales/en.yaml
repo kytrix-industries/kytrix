@@ -1275,15 +1275,10 @@ settings_ui:
     translation:
       title: Translation
   appearance:
-    dark: Dark
     language: Language
     language_description: Choose the display language
     language_en: English
     language_zh_cn: 简体中文
-    light: Light
-    mode: Mode
-    mode_description: Choose the appearance mode
-    system: System
     title: Appearance
   data_format:
     description: Choose the time zone widgets display data timestamps in; every data timestamp is converted to it
@@ -1482,10 +1477,6 @@ shell:
     density_compact: Compact
     density_balanced: Balanced
     density_comfortable: Comfortable
-    glass_restraint: Glass frost intensity
-    glass_subtle: Subtle
-    glass_standard: Standard
-    glass_crisp: Crisp
     reduce_motion: Reduce motion
     protocol: Protocol
     protocol_http: HTTP

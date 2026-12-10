@@ -16,7 +16,7 @@ use ui_core::{
 };
 use ui_kit::{
     kit::{CanvasRoot, IconName, UiContext},
-    theme::{Appearance, ThemeConfig, ThemeSignal},
+    theme::{ThemeConfig, ThemeSignal},
 };
 use widget::prelude::*;
 
@@ -172,13 +172,7 @@ fn split_dock_swap_maximize_preserve_live_widgets_without_remount() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let theme = ThemeSignal::new(
-        &mut headless.app.reactive,
-        ThemeConfig {
-            appearance: Appearance::Dark,
-            ..Default::default()
-        },
-    );
+    let theme = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
     let host = WidgetHost::new(
         &mut headless.app.reactive,
         rt.handle().clone(),
@@ -305,13 +299,7 @@ fn ratio_is_immutable_under_shrink_and_sash_drag_cancel_restores_exact_ratio() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let theme = ThemeSignal::new(
-        &mut headless.app.reactive,
-        ThemeConfig {
-            appearance: Appearance::Dark,
-            ..Default::default()
-        },
-    );
+    let theme = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
     let host = WidgetHost::new(
         &mut headless.app.reactive,
         rt.handle().clone(),
@@ -445,13 +433,7 @@ fn tab_drag_out_to_split_moves_tab_config_and_warm_snapshot() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let theme = ThemeSignal::new(
-        &mut headless.app.reactive,
-        ThemeConfig {
-            appearance: Appearance::Dark,
-            ..Default::default()
-        },
-    );
+    let theme = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
     let host = WidgetHost::new(
         &mut headless.app.reactive,
         rt.handle().clone(),

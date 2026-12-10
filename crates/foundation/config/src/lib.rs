@@ -12,10 +12,10 @@ pub use error::{ConfigError, SecretError};
 pub use hub::{ConfigHub, NetworkSnapshot, VenuesSnapshot};
 pub use paths::{cache_dir, config_dir, config_file, default_models_dir, workspaces_file};
 pub use schema::{
-    AccountMeta, AccountWalletKind, AppConfig, Appearance, BinanceSpotHttpOrigin,
-    BinanceSpotWsOrigin, DataTimeZone, DownloadSite, GlassRestraint, LongbridgeRegion,
-    MarketColorScheme, NamedProxyConfig, NetworkSettings, OkxRegion, ProxyProtocol, ProxyRoute,
-    TranslationSettings, UiDensity, VenueSettings,
+    AccountMeta, AccountWalletKind, AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin,
+    DataTimeZone, DownloadSite, LongbridgeRegion, MarketColorScheme, NamedProxyConfig,
+    NetworkSettings, OkxRegion, ProxyProtocol, ProxyRoute, TranslationSettings, UiDensity,
+    VenueSettings,
 };
 pub use secret::{
     DEFAULT_KEYRING_SERVICE, InMemorySecretStore, KeyringBackend, KeyringSecretStore,

@@ -18,7 +18,7 @@ use ui_core::{
 };
 use ui_kit::{
     kit::{CanvasRoot, UiContext},
-    theme::{Appearance, ThemeConfig, ThemeSignal},
+    theme::{Density, MarketColorScheme, ThemeConfig, ThemeSignal},
 };
 
 use crate::{
@@ -432,7 +432,7 @@ impl WidgetTestHarness {
         self.pump_frame(16.6);
     }
 
-    pub fn set_appearance(&mut self, appearance: Appearance) {
+    pub fn set_market_scheme(&mut self, scheme: MarketColorScheme) {
         {
             let (window, reactive) = self
                 .headless
@@ -440,7 +440,23 @@ impl WidgetTestHarness {
                 .window_and_reactive_mut(self.win)
                 .expect("window");
             let mut cfg = self.host.theme.get_untracked(reactive).config;
-            cfg.appearance = appearance;
+            cfg.market_scheme = scheme;
+            self.host.theme.set_config(reactive, cfg);
+            self.manager
+                .refresh_theme_or_locale(window, reactive, &self.host);
+        }
+        self.pump_frame(16.6);
+    }
+
+    pub fn set_density(&mut self, density: Density) {
+        {
+            let (window, reactive) = self
+                .headless
+                .app
+                .window_and_reactive_mut(self.win)
+                .expect("window");
+            let mut cfg = self.host.theme.get_untracked(reactive).config;
+            cfg.density = density;
             self.host.theme.set_config(reactive, cfg);
             self.manager
                 .refresh_theme_or_locale(window, reactive, &self.host);
@@ -529,18 +545,16 @@ impl WidgetTestHarness {
             assertions::assert_non_zero_area(self.window(), container);
         }
 
-        self.set_appearance(Appearance::Light);
-        let light_img = self.readback();
-        assertions::assert_not_blank(&light_img);
-        let full = LogicalRect::new(
-            px(0.0),
-            px(0.0),
-            px(dark_img.width as f32),
-            px(dark_img.height as f32),
-        );
-        assertions::assert_region_changed(&dark_img, &light_img, full, 0.25);
+        self.set_market_scheme(MarketColorScheme::Asia);
+        let asia_img = self.readback();
+        assertions::assert_not_blank(&asia_img);
+        self.set_market_scheme(MarketColorScheme::International);
 
-        self.set_appearance(Appearance::Dark);
+        self.set_density(Density::Compact);
+        let compact_img = self.readback();
+        assertions::assert_not_blank(&compact_img);
+        self.set_density(Density::Balanced);
+
         self.set_language(Locale::ZhCn);
         self.set_language(Locale::En);
 

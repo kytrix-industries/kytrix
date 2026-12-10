@@ -219,7 +219,7 @@ pub fn render_detail_page(
             let retry_actions = Rc::clone(state.actions);
             let retry_wake = state.dispatcher.clone();
             Button::new(state.lang.text("common.retry"))
-                .tone(ButtonTone::Glass)
+                .tone(ButtonTone::Default)
                 .size(ControlSize::Sm)
                 .mount_with(ctx, err_wrap, move || {
                     retry_actions.borrow_mut().push(DetailUiAction::Retry);
@@ -298,13 +298,11 @@ pub fn render_detail_page(
     let tab = state.tab;
     let time_zone = state.time_zone;
     let lang = state.lang;
-    let grid = DataGrid::new(columns);
+    let grid = DataGrid::new(columns).on_scroll(scroll_cb);
     let _ = grid.mount_virtual_with(
         ctx,
         content,
         &model,
-        None,
-        scroll_cb,
         |_row_idx| {
             if is_empty {
                 DataGridRowKind::SpanNotice(empty_notice.clone())

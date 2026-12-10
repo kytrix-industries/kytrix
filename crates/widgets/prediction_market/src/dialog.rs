@@ -409,7 +409,7 @@ impl PredictionEventDialog {
             }
         }
 
-        let list_panel = SunkenBox::new()
+        let list_panel = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .column()
@@ -467,7 +467,7 @@ impl PredictionEventDialog {
                 let retry_q = Rc::clone(actions);
                 let retry_wake = dispatcher.clone();
                 Button::new(lang.text("common.retry"))
-                    .tone(ButtonTone::Glass)
+                    .tone(ButtonTone::Default)
                     .size(ControlSize::Sm)
                     .mount_with(ui, failed, move || {
                         retry_q.borrow_mut().push(DialogAction::Retry);

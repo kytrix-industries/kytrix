@@ -504,7 +504,7 @@ impl ColorPicker {
     ) -> (NodeId, Vec<NodeId>) {
         let host = ctx.mount_surface(
             parent,
-            SurfaceRole::Sunken,
+            SurfaceRole::Content,
             LayoutStyle::default()
                 .row()
                 .wrap()

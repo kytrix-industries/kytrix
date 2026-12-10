@@ -15,8 +15,8 @@ use ui_kit::{
         ColorPicker, Combobox, ContextMenu, Dialog, IconButton, MarkdownView, MenuItem, MenuTone,
         NumericInput, Popover, ProgressBar, RadioGroup, RadioOption, RatioBar, ScrollArea,
         ScrollAreaHandle, SegmentedControl, SegmentedOption, Select, SelectOption, Slider, Spinner,
-        SplitPane, Switch, TabBar, TabItem, TabStyle, TextInput, ToastItem, ToastStack, Tooltip,
-        TreeItem, TreeView, VirtualList, VirtualListModel,
+        SplitPane, Switch, TabBar, TabItem, TabStyle, TextArea, TextInput, ToastItem, ToastStack,
+        Tooltip, TreeItem, TreeView, VirtualList, VirtualListModel,
     },
     finance::{
         ArcGauge, CandlestickChartView, DataGrid, DataGridModel, DepthChartView, DepthPoint,
@@ -25,14 +25,11 @@ use ui_kit::{
         TreemapView,
     },
     kit::{
-        CanvasRoot, EmptyState, GlassPanel, Icon, IconName, OverlayDirection, OverlayTransition,
-        PanelHeader, Separator, Skeleton, SunkenBox, UiContext, attach_row_motion,
+        CanvasRoot, ContentBox, EmptyState, GlassPanel, Icon, IconName, OverlayDirection,
+        OverlayTransition, PanelHeader, Separator, Skeleton, UiContext, attach_row_motion,
         wire_click_handler,
     },
-    theme::{
-        Appearance, ControlSize, Density, GlassRestraint, MarketColorScheme, SurfaceRole, TextRole,
-        Theme, ThemeConfig,
-    },
+    theme::{ControlSize, Density, MarketColorScheme, SurfaceRole, TextRole, Theme, ThemeConfig},
 };
 
 const TITLEBAR_HEIGHT: f32 = 38.0;
@@ -89,7 +86,7 @@ impl GallerySection {
         match self {
             Self::Overview => "Lab",
             Self::ButtonsToggles => "6",
-            Self::InputsForms => "4",
+            Self::InputsForms => "5",
             Self::SelectMenus => "3",
             Self::NavigationLayout => "5",
             Self::OverlaysFeedback => "10",
@@ -101,10 +98,8 @@ impl GallerySection {
 #[derive(Clone, Debug)]
 enum GalleryAction {
     SelectSection(GallerySection),
-    ToggleAppearance,
     ToggleMarketScheme,
     SetDensity(Density),
-    SetRestraint(GlassRestraint),
     ToggleReduceMotion,
     WindowMinimize,
     WindowToggleMaximize,
@@ -117,7 +112,9 @@ enum GalleryAction {
     SetRadio(usize),
     SetTextQuery(SmolStr),
     SetPassword(SmolStr),
+    SetCapped(SmolStr),
     SetNumeric(SmolStr),
+    SetNote(SmolStr),
     SetSlider(f32),
     SetColorIdx(usize),
     ToggleSelect,
@@ -190,7 +187,9 @@ struct GalleryApp {
     radio_idx: usize,
     text_query: SmolStr,
     password_val: SmolStr,
+    capped_val: SmolStr,
     numeric_val: SmolStr,
+    note_val: SmolStr,
     slider_val: f32,
     color_idx: usize,
     select_open: bool,
@@ -199,6 +198,8 @@ struct GalleryApp {
     select_popup: Option<ActivePopupNode>,
     combo_query: SmolStr,
     combo_picked: SmolStr,
+    combo_input_node: Option<NodeId>,
+    refocus_combo_input: bool,
     context_menu_open: bool,
     context_menu_popup: Option<ActivePopupNode>,
     tab_idx: usize,
@@ -246,21 +247,14 @@ enum GalleryWindowCmd {
 }
 
 impl GalleryApp {
-    fn new(system_dark: bool) -> Self {
-        let config = ThemeConfig {
-            appearance: if system_dark {
-                Appearance::Dark
-            } else {
-                Appearance::Light
-            },
-            ..Default::default()
-        };
+    fn new() -> Self {
+        let config = ThemeConfig::default();
         Self {
             config,
             section: GallerySection::Overview,
             actions: Rc::new(RefCell::new(Vec::with_capacity(16))),
             last_event: SmolStr::new_static(
-                "Ready · Hover, click, drag, type or press Tab to inspect live 120° Obsidian Quartz motion",
+                "Ready · Hover, click, drag, type or press Tab to inspect Graphite & Warm Titanium motion",
             ),
             click_count: 0,
             button_loading: false,
@@ -276,7 +270,11 @@ impl GalleryApp {
             radio_idx: 0,
             text_query: SmolStr::new_static("BTC-PERP"),
             password_val: SmolStr::new_static("kytrix-pro-key"),
+            capped_val: SmolStr::new_static("BTCUSDT"),
             numeric_val: SmolStr::new_static("94284.50"),
+            note_val: SmolStr::new_static(
+                "Scale in 0.25 BTC near 94,000 support.\nStop below 92,800.",
+            ),
             slider_val: 0.68,
             color_idx: 0,
             select_open: false,
@@ -285,6 +283,8 @@ impl GalleryApp {
             select_popup: None,
             combo_query: SmolStr::new_static(""),
             combo_picked: SmolStr::new_static("BTC-PERP"),
+            combo_input_node: None,
+            refocus_combo_input: false,
             context_menu_open: false,
             context_menu_popup: None,
             tab_idx: 0,
@@ -414,14 +414,6 @@ impl GalleryApp {
                         rebuild = true;
                     }
                 }
-                GalleryAction::ToggleAppearance => {
-                    self.config.appearance = match self.config.appearance {
-                        Appearance::Dark => Appearance::Light,
-                        Appearance::Light => Appearance::Dark,
-                    };
-                    self.last_event = format_smolstr!("Theme -> {:?}", self.config.appearance);
-                    rebuild = true;
-                }
                 GalleryAction::ToggleMarketScheme => {
                     self.config.market_scheme = match self.config.market_scheme {
                         MarketColorScheme::International => MarketColorScheme::Asia,
@@ -434,11 +426,6 @@ impl GalleryApp {
                 GalleryAction::SetDensity(d) => {
                     self.config.density = d;
                     self.last_event = format_smolstr!("Density -> {:?}", d);
-                    rebuild = true;
-                }
-                GalleryAction::SetRestraint(r) => {
-                    self.config.restraint = r;
-                    self.last_event = format_smolstr!("Glass Restraint -> {:?}", r);
                     rebuild = true;
                 }
                 GalleryAction::ToggleReduceMotion => {
@@ -527,10 +514,24 @@ impl GalleryApp {
                     );
                     self.update_telemetry_text(window);
                 }
+                GalleryAction::SetCapped(val) => {
+                    self.capped_val = val.clone();
+                    self.last_event = format_smolstr!("CappedInput -> \"{val}\"");
+                    self.update_telemetry_text(window);
+                }
                 GalleryAction::SetNumeric(val) => {
                     self.numeric_val = val.clone();
                     self.last_event = format_smolstr!("NumericInput -> {val}");
-                    rebuild = true;
+                    self.update_telemetry_text(window);
+                }
+                GalleryAction::SetNote(val) => {
+                    self.note_val = val;
+                    self.last_event = format_smolstr!(
+                        "TextArea -> {} lines, {} bytes",
+                        self.note_val.lines().count().max(1),
+                        self.note_val.len()
+                    );
+                    self.update_telemetry_text(window);
                 }
                 GalleryAction::SetSlider(v) => {
                     self.slider_val = v;
@@ -563,6 +564,7 @@ impl GalleryApp {
                 }
                 GalleryAction::SetComboQuery(q) => {
                     self.combo_query = q.clone();
+                    self.refocus_combo_input = true;
                     self.last_event = format_smolstr!("Combobox filter -> \"{q}\"");
                     rebuild = true;
                 }
@@ -672,7 +674,7 @@ impl GalleryApp {
                     };
                     self.toasts.push(
                         ToastItem::new(title, tone)
-                            .detail("120° frosted overlay with right-edge slide motion"),
+                            .detail("Frosted overlay with top-weighted rim and slide motion"),
                     );
                     if self.toasts.len() > 3 {
                         self.toasts.remove(0);
@@ -877,14 +879,14 @@ impl GalleryApp {
         );
         ctx.mount_text(
             node,
-            "20px Dual-Kawase blur with 120° optical rim, scale 0.97→1.0 + 4px directional slide.",
+            "20px Dual-Kawase blur with continuous top rim, scale 0.97→1.0 + 4px directional slide.",
             TextRole::Meta,
             ctx.theme.palette.text_secondary,
             LayoutStyle::default(),
         );
         let q_close = Rc::clone(&self.actions);
         Button::new("Dismiss Popover")
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .mount_with(&mut ctx, node, move || {
                 q_close.borrow_mut().push(GalleryAction::ClosePopover);
@@ -900,7 +902,7 @@ impl GalleryApp {
             .unwrap_or_else(|| LogicalRect::new(px(520.0), px(220.0), px(120.0), px(28.0)));
         let root = window.tree.root();
         let mut ctx = UiContext::new(window, Arc::clone(theme));
-        let (node, pid) = Tooltip::new("Obsidian Quartz · 120° Optical Bevel Tooltip", anchor)
+        let (node, pid) = Tooltip::new("Graphite & Warm Titanium · Top-Rim Tooltip", anchor)
             .side(PopupSide::Top)
             .mount(&mut ctx, root);
         self.tooltip_nodes = Some(ActivePopupNode { node, pid });
@@ -976,40 +978,13 @@ impl GalleryApp {
         self.select_trigger_node = None;
         self.popover_trigger_node = None;
         self.tooltip_trigger_node = None;
+        self.combo_input_node = None;
 
         let theme = self.theme();
         let mut ctx = UiContext::new(window, Arc::clone(&theme));
-        let p = ctx.theme.palette;
 
         let canvas = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column().fill());
         self.root_canvas = Some(canvas);
-
-        ctx.mount_box(
-            canvas,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(80.0), px(40.0))
-                .size(px(360.0), px(220.0)),
-            VisualStyle::default().with_shadow(ui_core::style::ShadowStyle {
-                offset: LogicalPoint::ZERO,
-                blur: px(180.0),
-                spread: px(40.0),
-                color: p.ambient_primary,
-            }),
-        );
-        ctx.mount_box(
-            canvas,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(760.0), px(440.0))
-                .size(px(360.0), px(220.0)),
-            VisualStyle::default().with_shadow(ui_core::style::ShadowStyle {
-                offset: LogicalPoint::ZERO,
-                blur: px(180.0),
-                spread: px(40.0),
-                color: p.ambient_secondary,
-            }),
-        );
 
         self.mount_titlebar(&mut ctx, canvas);
         Separator::horizontal().mount(&mut ctx, canvas);
@@ -1096,6 +1071,18 @@ impl GalleryApp {
         self.checkbox_bounced = None;
         self.switch_prev = [None, None];
         self.dirty = false;
+        if self.refocus_combo_input {
+            self.refocus_combo_input = false;
+            if let Some(combo_node) = self.combo_input_node {
+                window
+                    .interaction
+                    .focus
+                    .focus(&window.tree, combo_node, false);
+                if let Some(ed) = window.editors.get_mut(&combo_node) {
+                    ed.move_end(false);
+                }
+            }
+        }
     }
 
     fn mount_titlebar(&mut self, ctx: &mut UiContext<'_>, parent: NodeId) {
@@ -1110,7 +1097,7 @@ impl GalleryApp {
                 .padding(LogicalEdges::xy(px(10.0), px(0.0)))
                 .align_center()
                 .gap(px(8.0), px(0.0)),
-            VisualStyle::default().with_background(p.canvas),
+            VisualStyle::default().with_background(p.titlebar),
         );
 
         ctx.mount_text(
@@ -1120,7 +1107,7 @@ impl GalleryApp {
             p.text_primary,
             LayoutStyle::default().flex_shrink(0.0),
         );
-        Badge::new("120° QUARTZ")
+        Badge::new("WARM TITANIUM")
             .tone(BadgeTone::Accent)
             .live_dot(true)
             .mount(ctx, bar);
@@ -1135,27 +1122,12 @@ impl GalleryApp {
         );
         self.drag_spacer = Some(spacer);
 
-        let q_app = Rc::clone(&self.actions);
-        Button::new(match self.config.appearance {
-            Appearance::Dark => "Dark",
-            Appearance::Light => "Light",
-        })
-        .tone(ButtonTone::Glass)
-        .size(ControlSize::Xs)
-        .leading_icon(match self.config.appearance {
-            Appearance::Dark => IconName::Moon,
-            Appearance::Light => IconName::Sun,
-        })
-        .mount_with(ctx, bar, move || {
-            q_app.borrow_mut().push(GalleryAction::ToggleAppearance);
-        });
-
         let q_mkt = Rc::clone(&self.actions);
         Button::new(match self.config.market_scheme {
             MarketColorScheme::International => "Intl",
             MarketColorScheme::Asia => "Asia",
         })
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .mount_with(ctx, bar, move || {
             q_mkt.borrow_mut().push(GalleryAction::ToggleMarketScheme);
@@ -1183,30 +1155,6 @@ impl GalleryApp {
                 _ => Density::Balanced,
             };
             q_den.borrow_mut().push(GalleryAction::SetDensity(d));
-        });
-
-        let rest_idx = match self.config.restraint {
-            GlassRestraint::Subtle => 0,
-            GlassRestraint::Standard => 1,
-            GlassRestraint::Crisp => 2,
-        };
-        let q_res = Rc::clone(&self.actions);
-        SegmentedControl::new(
-            vec![
-                SegmentedOption::new("s", "Sub"),
-                SegmentedOption::new("m", "Std"),
-                SegmentedOption::new("k", "Crisp"),
-            ],
-            rest_idx,
-        )
-        .size(ControlSize::Xs)
-        .mount_with(ctx, bar, move |i| {
-            let r = match i {
-                0 => GlassRestraint::Subtle,
-                2 => GlassRestraint::Crisp,
-                _ => GlassRestraint::Standard,
-            };
-            q_res.borrow_mut().push(GalleryAction::SetRestraint(r));
         });
 
         let q_rm = Rc::clone(&self.actions);
@@ -1368,14 +1316,14 @@ impl GalleryApp {
             .mount(ctx, parent);
         ctx.mount_text(
             hero,
-            "Obsidian Quartz · Interactive Motion & Material Lab",
+            "Graphite & Warm Titanium · Material & Motion Lab",
             TextRole::Heading,
             p.text_primary,
             LayoutStyle::default(),
         );
         ctx.mount_text(
             hero,
-            "Every interactive surface runs on ui_core's 144Hz zero-layout MotionTable fast-path: 110ms EaseOut Oklab fill + 120° optical rim brightening (1.35×), 70ms tactile press depression (scale 0.98), keyboard-only 2px focus rings, and 150ms/110ms enter/exit glass transitions.",
+            "Five-tier L0-L4 dark graphite hierarchy: frosted L1/L4 panels with continuous top-weighted perimeter rim + outer/inner shadows, flat matte L2 content fields, zero-blur L3 controls, and brushed Warm Titanium (#DDD6C7) primary actions running on ui_core's 144Hz MotionTable.",
             TextRole::Body,
             p.text_secondary,
             LayoutStyle::default(),
@@ -1392,28 +1340,28 @@ impl GalleryApp {
 
         for (title, sub, blur, role) in [
             (
-                "GlassPanel (12px Blur)",
-                "Primary card · 120° Rim",
+                "GlassPanel (14px Blur)",
+                "L1 Frosted · Top Rim + Shadow",
                 "r = 4px",
                 SurfaceRole::GlassPanel,
             ),
             (
-                "ElevatedControl (8px Blur)",
-                "Interactive glass control",
+                "Content (0px Flat)",
+                "L2 Opaque Matte · Flat Border",
                 "r = 3px",
-                SurfaceRole::ElevatedControl,
+                SurfaceRole::Content,
+            ),
+            (
+                "Control (0px Matte)",
+                "L3 Elevated Matte · Crisp Rim",
+                "r = 3px",
+                SurfaceRole::Control,
             ),
             (
                 "GlassOverlay (20px Blur)",
-                "Floating modal & popover",
+                "L4 Floating Modal & Popover",
                 "r = 5px",
                 SurfaceRole::GlassOverlay,
-            ),
-            (
-                "Sunken Field (0px Blur)",
-                "Inputs & recessed tracks",
-                "r = 3px",
-                SurfaceRole::Sunken,
             ),
         ] {
             let card = ctx.mount_surface(
@@ -1459,7 +1407,7 @@ impl GalleryApp {
             VisualStyle::default(),
         );
         for (lbl, tone) in [
-            ("Glass Optical Rim", ButtonTone::Glass),
+            ("Default Matte", ButtonTone::Default),
             ("Primary Action", ButtonTone::Primary),
             ("Buy Market", ButtonTone::Buy),
             ("Sell Market", ButtonTone::Sell),
@@ -1513,7 +1461,7 @@ impl GalleryApp {
         );
         for (lbl, tone) in [
             ("Primary", ButtonTone::Primary),
-            ("Glass", ButtonTone::Glass),
+            ("Default", ButtonTone::Default),
             ("Secondary", ButtonTone::Secondary),
             ("Ghost", ButtonTone::Ghost),
             ("Buy", ButtonTone::Buy),
@@ -1530,7 +1478,7 @@ impl GalleryApp {
                 });
         }
         Button::new("Disabled")
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .disabled(true)
             .mount(ctx, row_tones);
         let q_load = Rc::clone(&self.actions);
@@ -1571,7 +1519,7 @@ impl GalleryApp {
             let q = Rc::clone(&self.actions);
             let tag = SmolStr::new_static(lbl);
             Button::new(lbl)
-                .tone(ButtonTone::Glass)
+                .tone(ButtonTone::Default)
                 .size(sz)
                 .leading_icon(IconName::Sliders)
                 .mount_with(ctx, row_sizes, move || {
@@ -1580,7 +1528,7 @@ impl GalleryApp {
                 });
         }
         for (ic, tone, lbl) in [
-            (IconName::Settings, ButtonTone::Glass, "Settings"),
+            (IconName::Settings, ButtonTone::Default, "Settings"),
             (IconName::Refresh, ButtonTone::Secondary, "Refresh"),
             (IconName::Bell, ButtonTone::Ghost, "Alerts"),
             (IconName::Pin, ButtonTone::Primary, "Pin"),
@@ -1691,8 +1639,8 @@ impl GalleryApp {
         let panel = GlassPanel::new()
             .layout(LayoutStyle::default().column().width_percent(1.0))
             .mount(ctx, parent);
-        PanelHeader::new("TextInput & NumericInput")
-            .subtitle("Real TextEditor Caret · Selection · Undo · IME · Mask")
+        PanelHeader::new("TextInput, NumericInput & TextArea")
+            .subtitle("TSF IME · Grapheme Caret/Selection · Clipboard · Max Length & Lines")
             .mount(ctx, panel);
         let body = ctx.mount_box(
             panel,
@@ -1743,6 +1691,20 @@ impl GalleryApp {
                 |_| {},
             );
 
+        let q_cap = Rc::clone(&self.actions);
+        TextInput::new(self.capped_val.clone())
+            .placeholder("Max 16 graphemes...")
+            .max_length(16)
+            .show_count(true)
+            .clearable(true)
+            .width(px(220.0))
+            .mount_with(
+                ctx,
+                row1,
+                move |v| q_cap.borrow_mut().push(GalleryAction::SetCapped(v)),
+                |_| {},
+            );
+
         TextInput::new("invalid-addr")
             .invalid(true)
             .suffix("ERR")
@@ -1751,13 +1713,28 @@ impl GalleryApp {
 
         let q_num = Rc::clone(&self.actions);
         NumericInput::new(self.numeric_val.clone())
-            .label("Limit Price (Use ↑/↓ Arrows to Step ±0.5)")
+            .label("Limit Price (Type digits or ↑/↓ to Step ±0.5)")
+            .placeholder("0.00")
             .unit("USDT")
             .step(0.5)
             .range(0.0, 500_000.0)
-            .width(px(260.0))
+            .clearable(true)
+            .width(px(280.0))
             .mount_with(ctx, body, move |v| {
                 q_num.borrow_mut().push(GalleryAction::SetNumeric(v));
+            });
+
+        let q_note = Rc::clone(&self.actions);
+        TextArea::new(self.note_val.clone())
+            .placeholder("Execution notes (max 5 lines, 160 chars)...")
+            .rows(4)
+            .max_lines(5)
+            .max_length(160)
+            .show_count(true)
+            .clearable(true)
+            .width(px(480.0))
+            .mount_with(ctx, body, move |v| {
+                q_note.borrow_mut().push(GalleryAction::SetNote(v));
             });
 
         let panel2 = GlassPanel::new()
@@ -1799,7 +1776,7 @@ impl GalleryApp {
         let swatch_name = picker
             .swatches
             .get(self.color_idx)
-            .map_or("Ice Blue", |s| s.name);
+            .map_or("Warm Titanium", |s| s.name);
         let col_row = ctx.mount_box(
             body2,
             LayoutStyle::default()
@@ -1880,7 +1857,7 @@ impl GalleryApp {
 
         let q_menu = Rc::clone(&self.actions);
         Button::new("Open ContextMenu")
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .leading_icon(IconName::Sliders)
             .mount_with(ctx, top_row, move || {
                 q_menu.borrow_mut().push(GalleryAction::OpenContextMenu);
@@ -1936,7 +1913,7 @@ impl GalleryApp {
         );
         let q_cq = Rc::clone(&self.actions);
         let q_cs = Rc::clone(&self.actions);
-        Combobox::new(
+        let (_, combo_input, _) = Combobox::new(
             self.combo_query.clone(),
             vec![
                 SelectOption::new("BTC-PERP", "BTC-PERP").meta("Binance"),
@@ -1953,6 +1930,7 @@ impl GalleryApp {
             move |q| q_cq.borrow_mut().push(GalleryAction::SetComboQuery(q)),
             move |id| q_cs.borrow_mut().push(GalleryAction::PickCombo(id)),
         );
+        self.combo_input_node = Some(combo_input);
     }
 
     fn mount_navigation_layout_section(&self, ctx: &mut UiContext<'_>, parent: NodeId) {
@@ -2013,7 +1991,7 @@ impl GalleryApp {
             SplitPane::horizontal(self.split_ratio).mount_with(ctx, sp_host, move |r| {
                 q_sp.borrow_mut().push(GalleryAction::SetSplitRatio(r));
             });
-        let l_box = SunkenBox::new()
+        let l_box = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .column()
@@ -2028,7 +2006,7 @@ impl GalleryApp {
             p.text_primary,
             LayoutStyle::default(),
         );
-        let r_box = SunkenBox::new()
+        let r_box = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .column()
@@ -2185,7 +2163,7 @@ impl GalleryApp {
         } else {
             "Toggle Popover"
         })
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .mount_with(ctx, ov_body, move || {
             q_p.borrow_mut().push(GalleryAction::TogglePopover);
         });
@@ -2196,7 +2174,7 @@ impl GalleryApp {
         } else {
             "Toggle Tooltip"
         })
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .mount_with(ctx, ov_body, move || {
             q_t.borrow_mut().push(GalleryAction::ToggleTooltip);
         });
@@ -2289,7 +2267,7 @@ impl GalleryApp {
         );
         let q_sp = Rc::clone(&self.actions);
         Button::new("Step Progress")
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .mount_with(ctx, prog_ctrl, move || {
                 q_sp.borrow_mut().push(GalleryAction::StepProgress);
@@ -2329,7 +2307,7 @@ impl GalleryApp {
         );
         Skeleton::new(px(180.0), px(12.0)).mount(ctx, sk_col);
         Skeleton::new(px(120.0), px(10.0)).mount(ctx, sk_col);
-        let empty_wrap = SunkenBox::new()
+        let empty_wrap = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .column()
@@ -2343,7 +2321,7 @@ impl GalleryApp {
 
         let q_md = Rc::clone(&self.actions);
         MarkdownView::new(
-            "### Release Notes (`ui_kit` 1.0)\n- **Optical Glass**: 120° directional refraction with zero-blur high-density rows.\n- **Interactive Links**: [Inspect Obsidian Spec](https://kytrix.local/spec)\n\n| Layer | Blur | Radius |\n|---|---|---|\n| GlassPanel | 12px | 4px |\n| GlassOverlay | 20px | 5px |",
+            "### Release Notes (`ui_kit` 2.0)\n- **Graphite & Warm Titanium**: Top-weighted perimeter rim lighting with flat matte L2 content wells and zero-blur L3 controls.\n- **Interactive Links**: [Inspect Titanium Spec](https://kytrix.local/spec)\n\n| Layer | Blur | Radius |\n|---|---|---|\n| GlassPanel | 14px | 4px |\n| Content / Control | 0px | 3px |\n| GlassOverlay | 20px | 5px |",
         )
         .mount_with_links(ctx, fb_body, move |url| {
             q_md.borrow_mut().push(GalleryAction::ClickMarkdownLink(url));
@@ -2453,16 +2431,16 @@ impl GalleryApp {
         let rows_ref = &self.grid_rows;
         DataGrid::new(cols)
             .on_sort(move |col| q_sort.borrow_mut().push(GalleryAction::SortGrid(col)))
+            .on_row_click(Some(Rc::new(RefCell::new(move |r| {
+                q_row.borrow_mut().push(GalleryAction::SelectGridRow(r));
+            }))))
+            .on_scroll(Some(Rc::new(RefCell::new(move |dy| {
+                q_gscr.borrow_mut().push(GalleryAction::ScrollGrid(dy));
+            }))))
             .mount_virtual_with(
                 ctx,
                 grid_host,
                 &self.grid_model,
-                Some(Rc::new(RefCell::new(move |r| {
-                    q_row.borrow_mut().push(GalleryAction::SelectGridRow(r));
-                }))),
-                Some(Rc::new(RefCell::new(move |dy| {
-                    q_gscr.borrow_mut().push(GalleryAction::ScrollGrid(dy));
-                }))),
                 |_| ui_kit::finance::DataGridRowKind::Cells,
                 |c, cell, row_idx, col_idx, _col| {
                     let Some(r) = rows_ref.get(row_idx) else {
@@ -2521,7 +2499,7 @@ impl GalleryApp {
             .mount(ctx, ob_panel);
         let q_fl = Rc::clone(&self.actions);
         Button::new("Flash")
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .mount_with(ctx, ob_actions, move || {
                 q_fl.borrow_mut().push(GalleryAction::TriggerDepthFlash);
@@ -2690,7 +2668,7 @@ impl GalleryApp {
                 .padding(LogicalEdges::xy(px(12.0), px(0.0)))
                 .align_center()
                 .justify_between(),
-            VisualStyle::default().with_background(p.canvas),
+            VisualStyle::default().with_background(p.titlebar),
         );
         let mode = if self.last_motion_only {
             "GPU Motion-Only"
@@ -2728,7 +2706,7 @@ fn run_native_gallery() -> Result<(), ui_core::error::EngineError> {
         math::LogicalSize,
         platform::{
             Dispatcher, PlatformWindow, WindowConfig,
-            windows::{ChromeLayout, Win32EventLoop, Win32Window},
+            windows::{ChromeLayout, Win32Clipboard, Win32EventLoop, Win32Window},
         },
         render::{WgpuBackendMode, WgpuRenderer, WgpuSurfaceBackend},
     };
@@ -2754,17 +2732,17 @@ fn run_native_gallery() -> Result<(), ui_core::error::EngineError> {
         os_window.size(),
         os_window.scale_factor(),
     );
-    let system_dark = Win32Window::is_system_dark_mode();
-    let mut gallery = GalleryApp::new(system_dark);
+    os_window.set_dark_mode(true);
+    let mut gallery = GalleryApp::new();
 
     if let Some(window) = app.window_mut(win_id) {
+        window.set_clipboard(Box::new(Win32Clipboard::new(os_window.hwnd())));
         gallery.rebuild(window);
     }
 
     let mut pacer = FramePacer::new(os_window.refresh_rate_hz());
     let start_instant = Instant::now();
     let mut last_tick = start_instant;
-    let mut last_dark = system_dark;
     let mut last_cursor = Cursor::Default;
 
     loop {
@@ -2822,12 +2800,6 @@ fn run_native_gallery() -> Result<(), ui_core::error::EngineError> {
             break;
         }
 
-        let is_dark = gallery.config.appearance == Appearance::Dark;
-        if is_dark != last_dark {
-            last_dark = is_dark;
-            os_window.set_dark_mode(is_dark);
-        }
-
         let now = Instant::now();
         let dt_s = now.saturating_duration_since(last_tick).as_secs_f64();
         last_tick = now;
@@ -2876,6 +2848,7 @@ fn run_native_gallery() -> Result<(), ui_core::error::EngineError> {
                 maximize_button_rect: max_rect,
                 drag_rects,
             });
+            os_window.sync_ime_state(window.focused_editor_ime_snapshot().as_ref());
         }
 
         let needs_work = app
@@ -2895,7 +2868,7 @@ fn run_native_gallery() -> Result<(), ui_core::error::EngineError> {
 
 #[cfg(not(windows))]
 fn run_native_gallery() -> Result<(), ui_core::error::EngineError> {
-    let mut gallery = GalleryApp::new(true);
+    let mut gallery = GalleryApp::new();
     let mut headless =
         ui_core::headless::HeadlessApp::new(ui_core::headless::HeadlessBackend::WgpuAuto);
     let win = headless.create_window(

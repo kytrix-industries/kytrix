@@ -105,36 +105,28 @@ impl TransformStyle {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RimLightStyle {
-    pub light_angle_deg: f32,
-    pub peak_primary: Color,
-    pub peak_secondary: Color,
-    pub base_hairline: Color,
-    pub interior_sheen: Color,
-    pub falloff_px: f32,
+    pub top_highlight: Color,
+    pub side_highlight: Color,
+    pub bottom_hairline: Color,
+    pub inner_top_sheen: Color,
+    pub sheen_depth_px: f32,
 }
 
 impl RimLightStyle {
     pub const fn new(
-        light_angle_deg: f32,
-        peak_primary: Color,
-        peak_secondary: Color,
-        base_hairline: Color,
-        interior_sheen: Color,
-        falloff_px: f32,
+        top_highlight: Color,
+        side_highlight: Color,
+        bottom_hairline: Color,
+        inner_top_sheen: Color,
+        sheen_depth_px: f32,
     ) -> Self {
         Self {
-            light_angle_deg,
-            peak_primary,
-            peak_secondary,
-            base_hairline,
-            interior_sheen,
-            falloff_px,
+            top_highlight,
+            side_highlight,
+            bottom_hairline,
+            inner_top_sheen,
+            sheen_depth_px,
         }
-    }
-
-    pub fn light_dir(self) -> Vec2 {
-        let rad = self.light_angle_deg.to_radians();
-        Vec2::new(rad.cos(), -rad.sin())
     }
 }
 
@@ -146,6 +138,7 @@ pub struct VisualStyle {
     pub rim: Option<RimLightStyle>,
     pub corner_radius: CornerRadii,
     pub shadow: Option<ShadowStyle>,
+    pub inner_shadow: Option<ShadowStyle>,
     pub backdrop_blur: LogicalPx,
     pub opacity: f32,
     pub transform: TransformStyle,
@@ -161,6 +154,7 @@ impl Default for VisualStyle {
             rim: None,
             corner_radius: CornerRadii::ZERO,
             shadow: None,
+            inner_shadow: None,
             backdrop_blur: LogicalPx::ZERO,
             opacity: 1.0,
             transform: TransformStyle::default(),
@@ -190,7 +184,7 @@ impl VisualStyle {
         if self.border.width.value() <= 0.0 {
             self.border.width = px(1.0);
         }
-        self.border.color = rim.base_hairline;
+        self.border.color = rim.bottom_hairline;
         self
     }
 
@@ -211,6 +205,11 @@ impl VisualStyle {
 
     pub fn with_shadow(mut self, shadow: ShadowStyle) -> Self {
         self.shadow = Some(shadow);
+        self
+    }
+
+    pub fn with_inner_shadow(mut self, shadow: ShadowStyle) -> Self {
+        self.inner_shadow = Some(shadow);
         self
     }
 
@@ -394,6 +393,11 @@ impl LayoutStyle {
             width: LengthPercentageAuto::length(width.value()),
             height: LengthPercentageAuto::length(height.value()),
         };
+        self
+    }
+
+    pub fn aspect_ratio(mut self, ratio: f32) -> Self {
+        self.taffy.aspect_ratio = (ratio.is_finite() && ratio > 0.0).then_some(ratio);
         self
     }
 
@@ -601,6 +605,7 @@ pub struct NodeStateStyle {
     pub hover_duration_s: f64,
     pub press_duration_s: f64,
     pub match_focus_within: bool,
+    pub state_source: Option<crate::tree::NodeId>,
 }
 
 impl Default for NodeStateStyle {
@@ -614,6 +619,7 @@ impl Default for NodeStateStyle {
             hover_duration_s: 0.110,
             press_duration_s: 0.070,
             match_focus_within: false,
+            state_source: None,
         }
     }
 }
@@ -621,6 +627,11 @@ impl Default for NodeStateStyle {
 impl NodeStateStyle {
     pub fn with_focus_within(mut self, enabled: bool) -> Self {
         self.match_focus_within = enabled;
+        self
+    }
+
+    pub fn with_state_source(mut self, source: crate::tree::NodeId) -> Self {
+        self.state_source = Some(source);
         self
     }
     pub fn with_rest(mut self, target: StateStyleTarget) -> Self {

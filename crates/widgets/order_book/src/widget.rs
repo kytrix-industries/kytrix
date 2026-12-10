@@ -127,7 +127,7 @@ impl InstrumentTabWidget for OrderBookWidget {
 
     fn mount_view(body_slot: NodeId, toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
         let divider_color = ctx.ui.theme.palette.divider;
-        let sunken_bg = ctx.ui.theme.palette.sunken;
+        let sunken_bg = ctx.ui.theme.palette.content;
         let body_bg = ctx.ui.theme.palette.glass_panel;
 
         let body_root = ctx.ui.mount_box(
@@ -1086,7 +1086,7 @@ impl OrderBookWidget {
         mid_tick: Option<TickDirection>,
     ) {
         let divider_color = ctx.ui.theme.palette.divider;
-        let sunken_bg = ctx.ui.theme.palette.sunken;
+        let sunken_bg = ctx.ui.theme.palette.content;
         let body_bg = ctx.ui.theme.palette.glass_panel;
 
         let _ = ctx.ui.window.tree.set_visual_style(

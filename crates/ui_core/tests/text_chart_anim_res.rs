@@ -7,8 +7,8 @@ use ui_core::{
     math::{LogicalPoint, LogicalRect, ScaleFactor, px},
     resources::{DecodedImage, ResourceManager, ResourceState},
     text::{
-        GlyphAtlas, GlyphKey, RasterMode, TextBuffer, TextEditor, TextOverflow, TextShaper,
-        TextStyle,
+        CaretAffinity, GlyphAtlas, GlyphKey, RasterMode, TextBuffer, TextEditor, TextInputFilter,
+        TextOverflow, TextShaper, TextStyle, TextWrap,
     },
 };
 
@@ -203,4 +203,129 @@ fn resource_dedupe_downsample_svg_and_chart_tessellation() {
     tess.build_from_content(&chart, LogicalPoint::ZERO, ScaleFactor::new(2.0));
     assert!(!tess.is_empty());
     assert_eq!(tess.indices.len() % 3, 0);
+}
+
+#[test]
+fn parley_cluster_mapping_cjk_emoji_zwj_and_selection_rects() {
+    let mut shaper = TextShaper::new();
+    let style = TextStyle::default()
+        .with_size(px(14.0))
+        .with_wrap(TextWrap::NoWrap);
+    let sample = "Hi三沙😀end";
+    let shaped = shaper.shape(sample, &[], &style, None);
+    assert_eq!(shaped.lines.len(), 1);
+    assert!(!shaped.lines[0].clusters.is_empty());
+
+    let boundaries: Vec<usize> = vec![
+        0,
+        1,
+        2,
+        2 + "三".len(),
+        2 + "三沙".len(),
+        2 + "三沙😀".len(),
+        sample.len(),
+    ];
+    let mut prev_x = -1.0f32;
+    for &b in &boundaries {
+        let caret = shaped.caret_rect(b, CaretAffinity::Downstream);
+        assert!(caret.origin.x.value() >= prev_x);
+        prev_x = caret.origin.x.value();
+    }
+
+    let cjk_mid_caret = shaped.caret_rect(2 + "三".len(), CaretAffinity::Downstream);
+    let hit = shaped.hit_test(LogicalPoint::new(
+        px(cjk_mid_caret.origin.x.value() + 0.5),
+        px(cjk_mid_caret.origin.y.value() + cjk_mid_caret.size.height.value() * 0.5),
+    ));
+    assert_eq!(hit.byte_index, 2 + "三".len());
+
+    let sel_start = 2;
+    let sel_end = 2 + "三沙😀".len();
+    let rects = shaped.selection_rects(sel_start, sel_end);
+    assert_eq!(rects.len(), 1);
+    let expected_w = shaped
+        .caret_rect(sel_end, CaretAffinity::Downstream)
+        .origin
+        .x
+        .value()
+        - shaped
+            .caret_rect(sel_start, CaretAffinity::Downstream)
+            .origin
+            .x
+            .value();
+    assert!((rects[0].size.width.value() - expected_w).abs() < 1.5);
+
+    let multi_style = TextStyle::default()
+        .with_size(px(14.0))
+        .with_wrap(TextWrap::Word);
+    let multi = shaper.shape("line1\nline2\n", &[], &multi_style, Some(200.0));
+    assert_eq!(multi.lines.len(), 3);
+    let end_caret = multi.caret_rect("line1\nline2\n".len(), CaretAffinity::Downstream);
+    let first_caret = multi.caret_rect(0, CaretAffinity::Downstream);
+    assert!(end_caret.origin.y.value() > first_caret.origin.y.value());
+    let multi_rects = multi.selection_rects(2, "line1\nli".len());
+    assert_eq!(multi_rects.len(), 2);
+}
+
+#[test]
+fn text_buffer_grapheme_navigation_and_reversed_replace_range() {
+    let mut buf = TextBuffer::from_text("a三沙b");
+    buf.replace_range(7, 1, "X");
+    assert_eq!(buf.to_string_lossless(), "aXb");
+
+    let zwj = TextBuffer::from_text("A👨‍👩‍👧‍👦e\u{0301}Z");
+    assert_eq!(zwj.grapheme_count(), 4);
+    let end = zwj.len();
+    let p1 = zwj.prev_grapheme_boundary(end);
+    let p2 = zwj.prev_grapheme_boundary(p1);
+    let p3 = zwj.prev_grapheme_boundary(p2);
+    let p4 = zwj.prev_grapheme_boundary(p3);
+    assert_eq!(p4, 0);
+    assert_eq!(zwj.next_grapheme_boundary(1), p2);
+    assert_eq!(zwj.next_grapheme_boundary(p2), p1);
+
+    let lines = TextBuffer::from_text("one\ntwo\nthree");
+    assert_eq!(lines.line_count(), 3);
+    assert_eq!(lines.line_start_byte(5), 4);
+    assert_eq!(lines.line_end_byte(5), 7);
+}
+
+#[test]
+fn text_editor_filters_max_chars_max_lines_and_scroll() {
+    let mut num = TextEditor::new(false);
+    num.set_input_filter(Some(TextInputFilter::Numeric {
+        allow_decimal: true,
+        allow_negative: true,
+    }));
+    assert!(num.insert_text("-12a.34.5-6", 10));
+    assert_eq!(num.text(), "-12.3456");
+
+    let mut capped = TextEditor::new(false);
+    capped.set_max_chars(Some(4));
+    capped.set_placeholder("type...", Color::hex(0x888888));
+    assert!(capped.should_show_placeholder());
+    assert!(capped.insert_text("a😀三👨‍👩‍👧‍👦extra", 20));
+    assert_eq!(capped.text(), "a😀三👨‍👩‍👧‍👦");
+    assert_eq!(capped.char_count(), 4);
+    assert!(!capped.should_show_placeholder());
+    assert!(capped.backspace(false, 30));
+    assert_eq!(capped.text(), "a😀三");
+    assert_eq!(capped.char_count(), 3);
+    assert!(capped.clear(40));
+    assert!(capped.should_show_placeholder());
+
+    let mut multi = TextEditor::new(true);
+    multi.set_max_lines(Some(2));
+    assert!(multi.insert_text("row1\nrow2\nrow3", 50));
+    assert_eq!(multi.text(), "row1\nrow2");
+    assert_eq!(multi.buffer().line_count(), 2);
+
+    multi.select_all();
+    let cut = multi.cut_selection(60);
+    assert_eq!(cut.as_deref(), Some("row1\nrow2"));
+    assert_eq!(multi.text(), "");
+    assert!(multi.set_text_undoable("restored", 70));
+    assert_eq!(multi.text(), "restored");
+    assert!(multi.undo());
+    assert_eq!(multi.text(), "");
 }

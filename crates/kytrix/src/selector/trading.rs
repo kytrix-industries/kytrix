@@ -589,7 +589,7 @@ impl TradingSelector {
         let palette = ctx.theme.palette;
         let left_pane = ctx.mount_surface(
             parent,
-            SurfaceRole::Sunken,
+            SurfaceRole::Content,
             LayoutStyle::default()
                 .column()
                 .width(px(LEFT_PANE_WIDTH))
@@ -978,7 +978,7 @@ impl TradingSelector {
 
         let cancel_q = Rc::clone(&self.actions);
         Button::new(tr.text("common.cancel"))
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Sm)
             .mount_with(ctx, buttons, move || {
                 cancel_q.borrow_mut().push(TradingAction::Cancel);

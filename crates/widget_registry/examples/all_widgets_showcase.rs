@@ -28,7 +28,6 @@ use ui_core::{
     headless::HeadlessBackend,
     math::{LogicalSize, px},
 };
-use ui_kit::theme::Appearance;
 use watch_list::WatchListConfig;
 use widget::{
     identity::{FollowGroup, PaneId, TabId, WorkspaceId},
@@ -472,11 +471,6 @@ fn render_market_page(out_dir: &Path) {
     harness.pump_frames(6, 16.6);
     harness.save_png(out_dir.join("widgets_market_dark.png"));
 
-    harness.set_appearance(Appearance::Light);
-    harness.pump_frames(6, 16.6);
-    harness.save_png(out_dir.join("widgets_market_light.png"));
-
-    harness.set_appearance(Appearance::Dark);
     harness.set_language(Locale::ZhCn);
     harness.pump_frames(4, 16.6);
     {
@@ -499,10 +493,8 @@ fn render_market_page(out_dir: &Path) {
     harness.pump_frames(14, 24.0);
     harness.save_png(out_dir.join("gallery_open_dark.png"));
 
-    harness.set_appearance(Appearance::Light);
     harness.set_language(Locale::En);
     harness.pump_frames(4, 16.6);
-    harness.save_png(out_dir.join("gallery_open_light.png"));
 
     {
         let (window, reactive) = harness
@@ -929,10 +921,6 @@ fn render_intel_page(out_dir: &Path) {
     });
     harness.pump_frames(6, 16.6);
     harness.save_png(out_dir.join("widgets_intel_dark.png"));
-
-    harness.set_appearance(Appearance::Light);
-    harness.pump_frames(6, 16.6);
-    harness.save_png(out_dir.join("widgets_intel_light.png"));
 }
 
 fn main() {
@@ -944,7 +932,7 @@ fn main() {
     render_market_page(&out_dir);
     render_intel_page(&out_dir);
     println!(
-        "Rendered 8 Vulkan showcase PNGs (incl. Gallery & Container Transform) into {}",
+        "Rendered 4 Vulkan showcase PNGs (incl. Gallery & Container Transform) into {}",
         out_dir.display()
     );
 }

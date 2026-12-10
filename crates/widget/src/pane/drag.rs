@@ -246,13 +246,9 @@ impl DropPreviewOverlay {
                 px((rect.size.width.value() - 8.0).max(0.0)),
                 px((rect.size.height.value() - 8.0).max(0.0)),
             );
-        let fill_alpha = match ctx.theme.config.appearance {
-            ui_kit::theme::Appearance::Dark => 0.08,
-            ui_kit::theme::Appearance::Light => 0.14,
-        };
         let visual = VisualStyle::default()
-            .with_background(ctx.theme.palette.info.with_opacity(fill_alpha))
-            .with_border(px(1.5), ctx.theme.palette.info.with_opacity(0.78))
+            .with_background(ctx.theme.palette.accent.with_opacity(0.08))
+            .with_border(px(1.5), ctx.theme.palette.accent.with_opacity(0.76))
             .with_radius(ctx.theme.radius.panel);
         let _ = ctx
             .window

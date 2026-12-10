@@ -54,21 +54,21 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
 
     let mut app = App::new();
     let win_id = app.create_window("Kytrix", os_window.size(), os_window.scale_factor());
-    let system_dark = Win32Window::is_system_dark_mode();
+    os_window.set_dark_mode(true);
 
     services.updater.start_background_schedule();
     let mut shell = {
         let (window, reactive) = app
             .window_and_reactive_mut(win_id)
             .expect("main desktop window");
-        ShellApp::mount(window, reactive, services, dispatcher, system_dark, false)
+        window.set_clipboard(Box::new(Win32Clipboard::new(os_window.hwnd())));
+        ShellApp::mount(window, reactive, services, dispatcher, false)
     };
 
     let mut clipboard = Win32Clipboard::new(os_window.hwnd());
     let mut pacer = FramePacer::new(os_window.refresh_rate_hz());
     let start_instant = Instant::now();
     let mut last_tick = start_instant;
-    let mut last_dark_frame = system_dark;
 
     loop {
         let alive = os_window.pump_with_live_resize(&event_loop, |size, scale| {
@@ -113,13 +113,6 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
         } else {
             false
         };
-
-        let effective_dark = shell.host().current_theme(&app.reactive).config.appearance
-            == ui_kit::theme::Appearance::Dark;
-        if effective_dark != last_dark_frame {
-            last_dark_frame = effective_dark;
-            os_window.set_dark_mode(effective_dark);
-        }
 
         let mut close_now = false;
         for cmd in shell.drain_host_commands() {
@@ -170,6 +163,7 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
                 drag_rects,
             });
             os_window.set_cursor(shell.current_cursor());
+            os_window.sync_ime_state(window.focused_editor_ime_snapshot().as_ref());
         }
 
         let window_needs_work = app

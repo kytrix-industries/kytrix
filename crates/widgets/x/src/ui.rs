@@ -176,7 +176,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
 
     if signed_in && let (Some(count), Some(limit)) = (monitored_count, effective_limit) {
         let label = format_smolstr!("{count}/{limit}");
-        let pill = SunkenBox::new()
+        let pill = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .row()
@@ -217,7 +217,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
     let manage_queue = Rc::clone(actions);
     let manage_wake = dispatcher.clone();
     IconButton::new(IconName::Sliders, lang.text("widget.x.manage"))
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Xs)
         .disabled(!signed_in)
         .mount_with(ctx, toolbar_slot, move || {
@@ -821,7 +821,7 @@ fn render_media_tile(
             .flex_shrink(0.0)
             .overflow_hidden(),
         VisualStyle::default()
-            .with_background(ctx.theme.palette.sunken)
+            .with_background(ctx.theme.palette.content)
             .with_border(px(1.0), ctx.theme.palette.divider)
             .with_radius(radius),
     );
@@ -882,7 +882,7 @@ fn render_media_tile(
             let queue = Rc::clone(env.actions);
             let wake = env.dispatcher.clone();
             Button::new(env.lang.text("common.retry"))
-                .tone(ButtonTone::Glass)
+                .tone(ButtonTone::Default)
                 .size(ControlSize::Xs)
                 .mount_with(ctx, col, move || {
                     queue
@@ -975,7 +975,7 @@ fn render_quote_card(
             .min_width(px(0.0))
             .overflow_hidden(),
         VisualStyle::default()
-            .with_background(ctx.theme.palette.sunken)
+            .with_background(ctx.theme.palette.content)
             .with_border(px(1.0), ctx.theme.palette.divider)
             .with_radius(ctx.theme.radius.panel),
     );

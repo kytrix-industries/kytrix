@@ -1,7 +1,6 @@
 use std::sync::OnceLock;
 
 use ui_core::color::Color;
-use ui_kit::theme::Appearance;
 
 pub const SHIP_TYPES: [ShipType; 20] = [
     ShipType::Tanker,
@@ -230,29 +229,6 @@ fn build_palette(hsl: &[(f32, f32, f32); SHIP_TYPE_COUNT]) -> [Color; SHIP_TYPE_
     hsl.map(|(hue, saturation, lightness)| hsl_to_color(hue, saturation, lightness))
 }
 
-const LIGHT_HSL: [(f32, f32, f32); SHIP_TYPE_COUNT] = [
-    (30.0, 0.84, 0.40),
-    (215.0, 0.72, 0.40),
-    (275.0, 0.64, 0.42),
-    (140.0, 0.70, 0.35),
-    (0.0, 0.74, 0.40),
-    (50.0, 0.80, 0.32),
-    (350.0, 0.58, 0.32),
-    (190.0, 0.70, 0.38),
-    (320.0, 0.72, 0.40),
-    (85.0, 0.78, 0.34),
-    (240.0, 0.65, 0.42),
-    (15.0, 0.80, 0.40),
-    (170.0, 0.56, 0.36),
-    (100.0, 0.60, 0.38),
-    (225.0, 0.62, 0.32),
-    (335.0, 0.56, 0.44),
-    (260.0, 0.36, 0.40),
-    (120.0, 0.50, 0.42),
-    (30.0, 0.20, 0.36),
-    (0.0, 0.00, 0.44),
-];
-
 const DARK_HSL: [(f32, f32, f32); SHIP_TYPE_COUNT] = [
     (30.0, 0.82, 0.74),
     (215.0, 0.70, 0.70),
@@ -276,12 +252,8 @@ const DARK_HSL: [(f32, f32, f32); SHIP_TYPE_COUNT] = [
     (0.0, 0.00, 0.82),
 ];
 
-static LIGHT_PALETTE: OnceLock<[Color; SHIP_TYPE_COUNT]> = OnceLock::new();
 static DARK_PALETTE: OnceLock<[Color; SHIP_TYPE_COUNT]> = OnceLock::new();
 
-pub fn ship_colors(appearance: Appearance) -> &'static [Color; SHIP_TYPE_COUNT] {
-    match appearance {
-        Appearance::Light => LIGHT_PALETTE.get_or_init(|| build_palette(&LIGHT_HSL)),
-        Appearance::Dark => DARK_PALETTE.get_or_init(|| build_palette(&DARK_HSL)),
-    }
+pub fn ship_colors() -> &'static [Color; SHIP_TYPE_COUNT] {
+    DARK_PALETTE.get_or_init(|| build_palette(&DARK_HSL))
 }

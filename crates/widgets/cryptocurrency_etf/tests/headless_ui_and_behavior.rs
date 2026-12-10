@@ -26,7 +26,7 @@ use ui_core::{
     headless::HeadlessBackend,
     math::{LogicalSize, px},
 };
-use ui_kit::theme::{Appearance, MarketColorScheme};
+use ui_kit::theme::{Density, MarketColorScheme};
 use widget::{
     prelude::*,
     test_support::{
@@ -690,12 +690,9 @@ fn theme_market_scheme_locale_warm_cache_resize_and_standard_ui_gates() {
     assert_region_changed(&img_intl, &img_asia, chart_rect, 0.004);
     set_market_scheme(&mut harness, MarketColorScheme::International);
 
-    let img_dark = harness.readback();
-    harness.set_appearance(Appearance::Light);
-    let img_light = harness.readback();
-    assert_region_changed(&img_dark, &img_light, chart_rect, 0.25);
+    harness.set_density(Density::Compact);
     assert_no_visible_text_overlap(harness.window());
-    harness.set_appearance(Appearance::Dark);
+    harness.set_density(Density::Balanced);
 
     harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "加密货币 ETF");

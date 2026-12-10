@@ -2,8 +2,8 @@ use std::{path::PathBuf, sync::Arc};
 
 use ahash::AHashMap;
 use config::{
-    AppConfig, Appearance, ConfigHub, GlassRestraint, KeyringSecretStore, MarketColorScheme,
-    NetworkSettings, ProxyProtocol, ProxyRoute, RecoveryInfo, SecretKey, SecretStore, UiDensity,
+    AppConfig, ConfigHub, KeyringSecretStore, MarketColorScheme, NetworkSettings, ProxyProtocol,
+    ProxyRoute, RecoveryInfo, SecretKey, SecretStore, UiDensity,
 };
 use data_core::{DownloadManager, ReleaseFetcher, WsConnectionMetrics};
 use download::{DownloadProvider, HttpReleaseFetcher};
@@ -24,8 +24,7 @@ use transport::{
     TransportPolicy,
 };
 use ui_kit::theme::{
-    Appearance as KitAppearance, Density as KitDensity, GlassRestraint as KitGlassRestraint,
-    MarketColorScheme as KitMarketColorScheme, ThemeConfig,
+    Density as KitDensity, MarketColorScheme as KitMarketColorScheme, ThemeConfig,
 };
 use venue_binance::BinanceAdapter;
 use venue_hyperliquid::HyperliquidAdapter;
@@ -241,18 +240,7 @@ fn resolve_rule(
     }
 }
 
-pub fn theme_config_from_app_config(cfg: &AppConfig, system_dark: bool) -> ThemeConfig {
-    let appearance = match cfg.appearance {
-        Appearance::Light => KitAppearance::Light,
-        Appearance::Dark => KitAppearance::Dark,
-        Appearance::System => {
-            if system_dark {
-                KitAppearance::Dark
-            } else {
-                KitAppearance::Light
-            }
-        }
-    };
+pub fn theme_config_from_app_config(cfg: &AppConfig) -> ThemeConfig {
     let market_scheme = match cfg.market_color_scheme {
         MarketColorScheme::International => KitMarketColorScheme::International,
         MarketColorScheme::Asia => KitMarketColorScheme::Asia,
@@ -262,16 +250,9 @@ pub fn theme_config_from_app_config(cfg: &AppConfig, system_dark: bool) -> Theme
         UiDensity::Balanced => KitDensity::Balanced,
         UiDensity::Comfortable => KitDensity::Comfortable,
     };
-    let restraint = match cfg.glass_restraint {
-        GlassRestraint::Subtle => KitGlassRestraint::Subtle,
-        GlassRestraint::Standard => KitGlassRestraint::Standard,
-        GlassRestraint::Crisp => KitGlassRestraint::Crisp,
-    };
     ThemeConfig {
-        appearance,
         market_scheme,
         density,
-        restraint,
         reduce_motion: cfg.reduce_motion,
     }
 }

@@ -1966,8 +1966,7 @@ impl WorkspaceStage {
                                 .height_percent(1.0)
                                 .flex_grow(r)
                                 .flex_basis(px(0.0))
-                                .min_size(head_min.width, head_min.height)
-                                .overflow_hidden(),
+                                .min_size(head_min.width, head_min.height),
                             LayoutStyle::default()
                                 .width(px(SASH_THICKNESS_PX))
                                 .height_percent(1.0)
@@ -1979,8 +1978,7 @@ impl WorkspaceStage {
                                 .height_percent(1.0)
                                 .flex_grow(1.0 - r)
                                 .flex_basis(px(0.0))
-                                .min_size(tail_min.width, tail_min.height)
-                                .overflow_hidden(),
+                                .min_size(tail_min.width, tail_min.height),
                             LayoutStyle::default().width(px(1.0)).height_percent(1.0),
                             Cursor::ResizeEw,
                         ),
@@ -1990,8 +1988,7 @@ impl WorkspaceStage {
                                 .width_percent(1.0)
                                 .flex_grow(r)
                                 .flex_basis(px(0.0))
-                                .min_size(head_min.width, head_min.height)
-                                .overflow_hidden(),
+                                .min_size(head_min.width, head_min.height),
                             LayoutStyle::default()
                                 .width_percent(1.0)
                                 .height(px(SASH_THICKNESS_PX))
@@ -2003,8 +2000,7 @@ impl WorkspaceStage {
                                 .width_percent(1.0)
                                 .flex_grow(1.0 - r)
                                 .flex_basis(px(0.0))
-                                .min_size(tail_min.width, tail_min.height)
-                                .overflow_hidden(),
+                                .min_size(tail_min.width, tail_min.height),
                             LayoutStyle::default().width_percent(1.0).height(px(1.0)),
                             Cursor::ResizeNs,
                         ),

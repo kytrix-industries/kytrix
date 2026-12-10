@@ -64,10 +64,19 @@ pub fn wire_click_handler(
     disabled: bool,
     on_activate: impl FnMut() + 'static,
 ) {
+    wire_click_handler_boxed(ctx, node, disabled, Box::new(on_activate));
+}
+
+fn wire_click_handler_boxed(
+    ctx: &mut UiContext<'_>,
+    node: NodeId,
+    disabled: bool,
+    on_activate: Box<dyn FnMut()>,
+) {
     if disabled {
         return;
     }
-    let cb: Rc<RefCell<dyn FnMut()>> = Rc::new(RefCell::new(on_activate));
+    let cb: Rc<RefCell<Box<dyn FnMut()>>> = Rc::new(RefCell::new(on_activate));
     for phase in [EventPhase::Target, EventPhase::Bubble] {
         let cb_clone = Rc::clone(&cb);
         ctx.window
@@ -103,12 +112,22 @@ pub fn attach_button_motion(
     }
     let p = ctx.theme.palette;
     let m = ctx.theme.motion;
-    let hover_bg = if rest_bg.is_transparent() {
+    let is_primary = rest_bg == p.accent;
+    let is_control = rest_bg == p.control;
+    let hover_bg = if is_primary {
+        p.accent_hover
+    } else if is_control {
+        Color::hex(0x4B4A57)
+    } else if rest_bg.is_transparent() {
         p.hover_veil
     } else {
         blend_over(p.hover_veil, rest_bg)
     };
-    let press_bg = if rest_bg.is_transparent() {
+    let press_bg = if is_primary {
+        p.accent_press
+    } else if is_control {
+        Color::hex(0x34333D)
+    } else if rest_bg.is_transparent() {
         p.active_veil
     } else {
         blend_over(p.active_veil, rest_bg)
@@ -125,8 +144,8 @@ pub fn attach_button_motion(
         .with_scale(m.press_scale);
 
     if let Some(rb) = rest_border {
-        let hover_b = blend_over(p.hover_veil.with_opacity(0.65), rb);
-        let press_b = blend_over(p.active_veil.with_opacity(0.45), rb);
+        let hover_b = blend_over(Color::srgb(1.0, 1.0, 1.0, 0.03), rb);
+        let press_b = blend_over(Color::srgb(0.0, 0.0, 0.0, 0.12), rb);
         rest = rest.with_border_color(rb);
         hover = hover.with_border_color(hover_b);
         pressed = pressed.with_border_color(press_b);
@@ -195,7 +214,7 @@ pub fn attach_input_motion(
         p.text_muted.with_opacity(0.48)
     };
     let focus_border = if invalid { p.danger } else { p.accent };
-    let hover_bg = blend_over(p.hover_veil.with_opacity(0.45), rest_bg);
+    let hover_bg = blend_over(Color::srgb(1.0, 1.0, 1.0, 0.012), rest_bg);
     ctx.window.set_state_style(
         node,
         NodeStateStyle::default()

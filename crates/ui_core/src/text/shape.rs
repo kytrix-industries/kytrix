@@ -16,8 +16,8 @@ use crate::{
     style::FontSlant,
     text::{
         cache::{
-            FontKey, LayoutCacheKey, LineLayoutCache, ShapedGlyph, ShapedLine, ShapedParagraph,
-            ShapedRun,
+            FontKey, LayoutCacheKey, LineLayoutCache, ShapedCluster, ShapedGlyph, ShapedLine,
+            ShapedParagraph, ShapedRun,
         },
         fast_digits::{FastAsciiCache, FastAsciiTable, FastFontTableKey},
         style::{TextAlign, TextOverflow, TextSpan, TextStyle, TextWrap},
@@ -96,9 +96,11 @@ impl TextShaper {
         max_width: Option<f32>,
     ) -> Option<ShapedParagraph> {
         let size_q = (style.font_size.value().max(1.0) * 4.0).round() as u16;
+        let line_height_q = (style.line_height.max(0.5) * 100.0).round() as u16;
         let table_key = FastFontTableKey {
             font_family: style.font_family.clone(),
             size_q,
+            line_height_q,
             weight: style.font_weight,
             slant: style.font_slant,
             tabular_nums: style.tabular_nums,
@@ -108,12 +110,8 @@ impl TextShaper {
             self.fast_cache.insert(table_key.clone(), built);
         }
         let table = self.fast_cache.get(&table_key)?.as_ref()?;
-        let align_factor = match style.align {
-            TextAlign::Start | TextAlign::Justify => 0.0,
-            TextAlign::Center => 0.5,
-            TextAlign::End => 1.0,
-        };
-        let width_limit = if style.wrap == TextWrap::NoWrap {
+        let align_factor = align_factor(style.align);
+        let wrap_limit = if style.wrap == TextWrap::NoWrap {
             None
         } else {
             max_width
@@ -122,7 +120,8 @@ impl TextShaper {
             text,
             style.color,
             style.letter_spacing.value(),
-            width_limit,
+            wrap_limit,
+            max_width,
             align_factor,
         )
     }
@@ -155,6 +154,14 @@ impl TextShaper {
         style: &TextStyle,
         max_width: Option<f32>,
     ) -> ShapedParagraph {
+        if text.is_empty() {
+            return ShapedParagraph {
+                width: 0.0,
+                height: style.font_size.value().max(1.0) * style.line_height.max(0.8),
+                lines: Vec::new(),
+                used_fast_path: false,
+            };
+        }
         let effective_max_width = if style.wrap == TextWrap::NoWrap {
             None
         } else {
@@ -174,6 +181,24 @@ impl TextShaper {
             }
             let metrics = line.metrics();
             let text_range = line.text_range();
+            let mut clusters = Vec::new();
+            let mut cluster_x = metrics.offset + metrics.inline_min_coord;
+            for run in line.runs() {
+                for cluster in run.visual_clusters() {
+                    let range = cluster.text_range();
+                    let adv = cluster.advance();
+                    clusters.push(ShapedCluster {
+                        x: cluster_x,
+                        advance: adv,
+                        byte_start: range.start as u32,
+                        byte_end: range.end as u32,
+                        is_rtl: cluster.is_rtl(),
+                        is_newline: cluster.is_hard_line_break(),
+                    });
+                    cluster_x += adv;
+                }
+            }
+
             let mut runs = Vec::new();
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
@@ -186,29 +211,47 @@ impl TextShaper {
                     let run_style = glyph_run.style();
                     let run_metrics = run.font_metrics();
                     let skew_deg = run.synthesis().skew().unwrap_or(0.0);
+                    let run_range = run.text_range();
                     let mut glyphs = Vec::new();
                     let mut x_cursor = glyph_run.offset();
                     let run_start_x = x_cursor;
-                    let mut byte_cursor = text_range.start as u32;
                     for g in glyph_run.glyphs() {
                         let gx = x_cursor + g.x;
                         let gy = g.y;
-                        let next_byte = (byte_cursor + 1).min(text_range.end as u32);
+                        let (bs, be) = match clusters.iter().find(|c| {
+                            !c.is_newline && gx >= c.x - 0.01 && gx < c.x + c.advance + 0.01
+                        }) {
+                            Some(c) => (c.byte_start, c.byte_end),
+                            None => (run_range.start as u32, run_range.end as u32),
+                        };
                         glyphs.push(ShapedGlyph {
                             glyph_id: g.id as u16,
                             x: gx,
                             y: gy,
                             advance: g.advance,
-                            byte_start: byte_cursor,
-                            byte_end: next_byte,
+                            byte_start: bs,
+                            byte_end: be,
                         });
                         x_cursor += g.advance;
-                        byte_cursor = next_byte;
                     }
+                    let run_font_size = run.font_size();
+                    let cap_height = swash::FontRef::from_index(
+                        font_data.data.as_ref(),
+                        font_data.index as usize,
+                    )
+                    .map(|f| {
+                        let m = f.metrics(&[]);
+                        if m.cap_height > 0.0 {
+                            m.cap_height * (run_font_size / m.units_per_em.max(1) as f32)
+                        } else {
+                            run_font_size * 0.7
+                        }
+                    })
+                    .unwrap_or(run_font_size * 0.7);
                     runs.push(ShapedRun {
                         font_data,
                         font_key,
-                        font_size: run.font_size(),
+                        font_size: run_font_size,
                         color: run_style.brush,
                         skew_deg,
                         underline: run_style.underline.is_some(),
@@ -216,12 +259,16 @@ impl TextShaper {
                         baseline: glyph_run.baseline(),
                         ascent: run_metrics.ascent,
                         descent: run_metrics.descent,
+                        cap_height,
                         x_start: run_start_x,
                         advance: glyph_run.advance(),
                         glyphs,
                     });
                 }
             }
+            let ends_with_newline = text
+                .get(text_range.start..text_range.end)
+                .is_some_and(|s| s.ends_with('\n') || s.ends_with('\r'));
             lines.push(ShapedLine {
                 byte_start: text_range.start,
                 byte_end: text_range.end,
@@ -230,7 +277,61 @@ impl TextShaper {
                 baseline: metrics.baseline,
                 width: metrics.advance,
                 x_offset: metrics.offset,
+                ends_with_newline,
                 runs,
+                clusters,
+            });
+        }
+
+        if style.wrap == TextWrap::NoWrap
+            && let Some(avail_w) = max_width
+        {
+            let af = align_factor(style.align);
+            if af > 0.0 {
+                for line in &mut lines {
+                    let shift = ((avail_w - line.width) * af).max(0.0);
+                    if shift > 0.0 {
+                        line.x_offset += shift;
+                        for run in &mut line.runs {
+                            run.x_start += shift;
+                            for g in &mut run.glyphs {
+                                g.x += shift;
+                            }
+                        }
+                        for c in &mut line.clusters {
+                            c.x += shift;
+                        }
+                    }
+                }
+            }
+        }
+
+        if text.ends_with('\n')
+            && !truncated
+            && max_lines.is_none_or(|limit| lines.len() < limit)
+            && lines.last().is_none_or(|l| l.ends_with_newline)
+        {
+            let default_h = style.font_size.value() * style.line_height;
+            let (top, line_h, baseline_off) = match lines.last() {
+                Some(prev) => (
+                    prev.bottom,
+                    (prev.bottom - prev.top).max(default_h),
+                    prev.baseline - prev.top,
+                ),
+                None => (0.0, default_h, style.font_size.value() * 0.8),
+            };
+            let x_off = max_width.map_or(0.0, |w| w * align_factor(style.align));
+            lines.push(ShapedLine {
+                byte_start: text.len(),
+                byte_end: text.len(),
+                top,
+                bottom: top + line_h,
+                baseline: top + baseline_off,
+                width: 0.0,
+                x_offset: x_off,
+                ends_with_newline: false,
+                runs: Vec::new(),
+                clusters: Vec::new(),
             });
         }
 
@@ -257,6 +358,9 @@ impl TextShaper {
                         keep
                     });
                 }
+                last_line
+                    .clusters
+                    .retain(|c| (c.x - last_line.x_offset) + c.advance <= budget);
                 last_line.runs.retain(|r| !r.glyphs.is_empty());
                 let mut shifted_ell = ell_run;
                 let dx = kept_x - shifted_ell.x_start;
@@ -379,6 +483,14 @@ impl TextShaper {
         };
         layout.align(align, AlignmentOptions::default());
         layout
+    }
+}
+
+fn align_factor(align: TextAlign) -> f32 {
+    match align {
+        TextAlign::Start | TextAlign::Justify => 0.0,
+        TextAlign::Center => 0.5,
+        TextAlign::End => 1.0,
     }
 }
 

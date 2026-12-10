@@ -200,12 +200,11 @@ fn model_validation_config_roundtrip_bands_and_formatting() {
         Err(FearAndGreedDataError::ScoreOutOfRange { value: 150 })
     );
 
-    for theme in [Theme::dark(), Theme::light()] {
-        let colors = band_colors(&theme);
-        for i in 0..colors.len() {
-            for j in (i + 1)..colors.len() {
-                assert_ne!(colors[i], colors[j]);
-            }
+    let theme = Theme::dark();
+    let colors = band_colors(&theme);
+    for i in 0..colors.len() {
+        for j in (i + 1)..colors.len() {
+            assert_ne!(colors[i], colors[j]);
         }
     }
 

@@ -331,7 +331,7 @@ impl WidgetSurface {
                     if let Some(label) = &failure.retry_label {
                         let retry = self.retry_handler.clone();
                         Button::new(label.resolve(lang))
-                            .tone(ButtonTone::Glass)
+                            .tone(ButtonTone::Default)
                             .size(ControlSize::Sm)
                             .disabled(!failure.retry_enabled)
                             .mount_with(ctx, empty_box, move || {

@@ -280,7 +280,7 @@ fn mount_section_label(ctx: &mut UiContext<'_>, parent: NodeId, text: SmolStr) {
 fn mount_card(ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
     ctx.mount_surface(
         parent,
-        SurfaceRole::Sunken,
+        SurfaceRole::Content,
         LayoutStyle::default()
             .column()
             .width_percent(1.0)

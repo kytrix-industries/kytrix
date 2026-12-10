@@ -33,7 +33,7 @@ use ui_core::{
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, px},
 };
-use ui_kit::theme::Appearance;
+use ui_kit::theme::MarketColorScheme;
 use widget::{
     prelude::*,
     test_support::{
@@ -1345,17 +1345,17 @@ fn error_retry_empty_waiting_and_unloaded_market_recovery() {
             && !h.visible_texts().iter().any(|t| t.contains("Retry"))
     });
 
-    let dark = harness.readback();
-    harness.set_appearance(Appearance::Light);
-    let light = harness.readback();
+    let intl = harness.readback();
+    harness.set_market_scheme(MarketColorScheme::Asia);
+    let asia = harness.readback();
     let full = LogicalRect::new(
         px(0.0),
         px(0.0),
-        px(dark.width as f32),
-        px(dark.height as f32),
+        px(intl.width as f32),
+        px(intl.height as f32),
     );
-    assert_region_changed(&dark, &light, full, 0.25);
-    harness.set_appearance(Appearance::Dark);
+    assert_region_changed(&intl, &asia, full, 0.01);
+    harness.set_market_scheme(MarketColorScheme::International);
     assert_no_visible_text_overlap(harness.window());
     harness.pump_until_idle(60);
 }

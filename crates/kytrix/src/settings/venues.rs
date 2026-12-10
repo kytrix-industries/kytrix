@@ -520,7 +520,7 @@ pub(super) fn mount_venues(
 
     let edit_actions = actions.clone();
     Button::new(tr.text("settings_ui.market_participants.edit_credentials"))
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Sm)
         .leading_icon(IconName::Lock)
         .mount_with(ui, cred_slot, move || {
@@ -666,7 +666,7 @@ pub(super) fn mount_longbridge_editor_dialog(
 
     let cancel_actions = actions.clone();
     Button::new(tr.text("common.cancel"))
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Sm)
         .disabled(draft.saving)
         .mount_with(ui, footer, move || {
@@ -717,7 +717,7 @@ pub(super) fn mount_clear_longbridge_dialog(
 
     let cancel_actions = actions.clone();
     Button::new(tr.text("common.cancel"))
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Sm)
         .mount_with(ui, footer, move || {
             push_action(&cancel_actions, SettingsAction::DismissSubModal);

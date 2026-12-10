@@ -82,17 +82,10 @@ pub struct BodySlots {
 }
 
 pub fn importance_color(importance: Importance, theme: &Theme) -> Color {
-    let dark = matches!(theme.config.appearance, Appearance::Dark);
     match importance {
         Importance::High => theme.palette.danger,
         Importance::Medium => theme.palette.warning,
-        Importance::Low => {
-            if dark {
-                Color::hex(0x34E0A1)
-            } else {
-                Color::hex(0x067A54)
-            }
-        }
+        Importance::Low => Color::hex(0x46C98E),
         Importance::Unspecified => theme.palette.text_dim,
     }
 }
@@ -217,7 +210,7 @@ pub fn render_toolbar(
 
     if let Some(secs) = countdown_secs {
         let label = format_countdown(secs);
-        let pill = SunkenBox::new()
+        let pill = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .row()
@@ -682,13 +675,11 @@ pub fn render_grid(ctx: &mut UiContext<'_>, state: GridRender<'_>) {
 
     let translate = lang.translate();
     let empty_notice = lang.text(table.empty_message_key());
-    let grid = DataGrid::new(columns);
+    let grid = DataGrid::new(columns).on_scroll(on_scroll);
     let (grid_root, _, _) = grid.mount_virtual_with(
         ctx,
         grid_slot,
         &model,
-        None,
-        on_scroll,
         |row_idx| {
             if empty {
                 return DataGridRowKind::SpanNotice(empty_notice.clone());

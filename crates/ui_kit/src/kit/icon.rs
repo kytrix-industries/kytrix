@@ -1,69 +1,294 @@
+use std::sync::{Arc, OnceLock, RwLock};
+
+use ahash::AHashMap;
 use ui_core::{
-    chart::{ChartContent, ChartLayer, DiscInstance, PolylineLayer},
     color::Color,
-    math::{LogicalPoint, LogicalPx, px},
+    math::{LogicalPx, ScaleFactor, px},
+    resources::{DecodedImage, ImageContent, ImageFit, ParsedSvg, ResourceId},
     style::LayoutStyle,
     tree::NodeId,
 };
 
 use crate::kit::UiContext;
 
+const ICON_RESOURCE_ID_BASE: u32 = 0xFF00_0000;
+const RASTER_CACHE_LIMIT: usize = 1024;
+
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IconName {
-    ChevronDown,
-    ChevronUp,
-    ChevronLeft,
-    ChevronRight,
-    Check,
-    Minus,
-    Plus,
-    Close,
-    Search,
-    Filter,
-    Sliders,
-    SortAsc,
-    SortDesc,
-    ArrowUp,
-    ArrowDown,
-    Refresh,
-    Copy,
-    Pin,
-    Lock,
-    Unlock,
-    Eye,
-    EyeOff,
-    AlertTriangle,
-    Info,
-    CheckCircle,
-    XCircle,
-    Settings,
-    Bell,
-    Maximize,
-    Minimize,
-    ExternalLink,
-    MoreHorizontal,
-    MoreVertical,
-    Terminal,
-    Sun,
-    Moon,
-    VolumeOn,
-    VolumeOff,
-    Trash,
-    Repeat,
-    Play,
-    Globe,
-    Grid,
-    Table,
-    Layers,
-    Wallet,
-    Calendar,
-    Activity,
-    Flame,
-    Compass,
-    Clock,
-    FilterOff,
-    ArrowLeft,
-    Link,
+    ChevronDown = 0,
+    ChevronUp = 1,
+    ChevronLeft = 2,
+    ChevronRight = 3,
+    Check = 4,
+    Minus = 5,
+    Plus = 6,
+    Close = 7,
+    Search = 8,
+    Filter = 9,
+    Sliders = 10,
+    SortAsc = 11,
+    SortDesc = 12,
+    ArrowUp = 13,
+    ArrowDown = 14,
+    Refresh = 15,
+    Copy = 16,
+    Pin = 17,
+    Lock = 18,
+    Unlock = 19,
+    Eye = 20,
+    EyeOff = 21,
+    AlertTriangle = 22,
+    Info = 23,
+    CheckCircle = 24,
+    XCircle = 25,
+    Settings = 26,
+    Bell = 27,
+    Maximize = 28,
+    Minimize = 29,
+    ExternalLink = 30,
+    MoreHorizontal = 31,
+    MoreVertical = 32,
+    Terminal = 33,
+    Sun = 34,
+    Moon = 35,
+    VolumeOn = 36,
+    VolumeOff = 37,
+    Trash = 38,
+    Repeat = 39,
+    Play = 40,
+    Globe = 41,
+    Grid = 42,
+    Table = 43,
+    Layers = 44,
+    Wallet = 45,
+    Calendar = 46,
+    Activity = 47,
+    Flame = 48,
+    Compass = 49,
+    Clock = 50,
+    FilterOff = 51,
+    ArrowLeft = 52,
+    Link = 53,
+}
+
+impl IconName {
+    pub const ALL: [Self; 54] = [
+        Self::ChevronDown,
+        Self::ChevronUp,
+        Self::ChevronLeft,
+        Self::ChevronRight,
+        Self::Check,
+        Self::Minus,
+        Self::Plus,
+        Self::Close,
+        Self::Search,
+        Self::Filter,
+        Self::Sliders,
+        Self::SortAsc,
+        Self::SortDesc,
+        Self::ArrowUp,
+        Self::ArrowDown,
+        Self::Refresh,
+        Self::Copy,
+        Self::Pin,
+        Self::Lock,
+        Self::Unlock,
+        Self::Eye,
+        Self::EyeOff,
+        Self::AlertTriangle,
+        Self::Info,
+        Self::CheckCircle,
+        Self::XCircle,
+        Self::Settings,
+        Self::Bell,
+        Self::Maximize,
+        Self::Minimize,
+        Self::ExternalLink,
+        Self::MoreHorizontal,
+        Self::MoreVertical,
+        Self::Terminal,
+        Self::Sun,
+        Self::Moon,
+        Self::VolumeOn,
+        Self::VolumeOff,
+        Self::Trash,
+        Self::Repeat,
+        Self::Play,
+        Self::Globe,
+        Self::Grid,
+        Self::Table,
+        Self::Layers,
+        Self::Wallet,
+        Self::Calendar,
+        Self::Activity,
+        Self::Flame,
+        Self::Compass,
+        Self::Clock,
+        Self::FilterOff,
+        Self::ArrowLeft,
+        Self::Link,
+    ];
+
+    pub const fn resource_id(self) -> ResourceId {
+        ResourceId(ICON_RESOURCE_ID_BASE | (self as u32))
+    }
+
+    pub const fn svg_source(self) -> &'static str {
+        match self {
+            Self::ChevronDown => {
+                include_str!("../../assets/phosphor-icons/assets/regular/caret-down.svg")
+            }
+            Self::ChevronUp => {
+                include_str!("../../assets/phosphor-icons/assets/regular/caret-up.svg")
+            }
+            Self::ChevronLeft => {
+                include_str!("../../assets/phosphor-icons/assets/regular/caret-left.svg")
+            }
+            Self::ChevronRight => {
+                include_str!("../../assets/phosphor-icons/assets/regular/caret-right.svg")
+            }
+            Self::Check => include_str!("../../assets/phosphor-icons/assets/regular/check.svg"),
+            Self::Minus => include_str!("../../assets/phosphor-icons/assets/regular/minus.svg"),
+            Self::Plus => include_str!("../../assets/phosphor-icons/assets/regular/plus.svg"),
+            Self::Close => include_str!("../../assets/phosphor-icons/assets/regular/x.svg"),
+            Self::Search => {
+                include_str!("../../assets/phosphor-icons/assets/regular/magnifying-glass.svg")
+            }
+            Self::Filter => include_str!("../../assets/phosphor-icons/assets/regular/funnel.svg"),
+            Self::Sliders => {
+                include_str!("../../assets/phosphor-icons/assets/regular/sliders-horizontal.svg")
+            }
+            Self::SortAsc => {
+                include_str!("../../assets/phosphor-icons/assets/regular/sort-ascending.svg")
+            }
+            Self::SortDesc => {
+                include_str!("../../assets/phosphor-icons/assets/regular/sort-descending.svg")
+            }
+            Self::ArrowUp => {
+                include_str!("../../assets/phosphor-icons/assets/regular/arrow-up.svg")
+            }
+            Self::ArrowDown => {
+                include_str!("../../assets/phosphor-icons/assets/regular/arrow-down.svg")
+            }
+            Self::Refresh => {
+                include_str!("../../assets/phosphor-icons/assets/regular/arrows-clockwise.svg")
+            }
+            Self::Copy => include_str!("../../assets/phosphor-icons/assets/regular/copy.svg"),
+            Self::Pin => include_str!("../../assets/phosphor-icons/assets/regular/push-pin.svg"),
+            Self::Lock => include_str!("../../assets/phosphor-icons/assets/regular/lock.svg"),
+            Self::Unlock => {
+                include_str!("../../assets/phosphor-icons/assets/regular/lock-open.svg")
+            }
+            Self::Eye => include_str!("../../assets/phosphor-icons/assets/regular/eye.svg"),
+            Self::EyeOff => {
+                include_str!("../../assets/phosphor-icons/assets/regular/eye-slash.svg")
+            }
+            Self::AlertTriangle => {
+                include_str!("../../assets/phosphor-icons/assets/regular/warning.svg")
+            }
+            Self::Info => include_str!("../../assets/phosphor-icons/assets/regular/info.svg"),
+            Self::CheckCircle => {
+                include_str!("../../assets/phosphor-icons/assets/regular/check-circle.svg")
+            }
+            Self::XCircle => {
+                include_str!("../../assets/phosphor-icons/assets/regular/x-circle.svg")
+            }
+            Self::Settings => {
+                include_str!("../../assets/phosphor-icons/assets/regular/gear-six.svg")
+            }
+            Self::Bell => include_str!("../../assets/phosphor-icons/assets/regular/bell.svg"),
+            Self::Maximize => include_str!("../../assets/phosphor-icons/assets/regular/square.svg"),
+            Self::Minimize => include_str!("../../assets/phosphor-icons/assets/regular/minus.svg"),
+            Self::ExternalLink => {
+                include_str!("../../assets/phosphor-icons/assets/regular/arrow-square-out.svg")
+            }
+            Self::MoreHorizontal => {
+                include_str!("../../assets/phosphor-icons/assets/regular/dots-three.svg")
+            }
+            Self::MoreVertical => {
+                include_str!("../../assets/phosphor-icons/assets/regular/dots-three-vertical.svg")
+            }
+            Self::Terminal => {
+                include_str!("../../assets/phosphor-icons/assets/regular/terminal.svg")
+            }
+            Self::Sun => include_str!("../../assets/phosphor-icons/assets/regular/sun.svg"),
+            Self::Moon => include_str!("../../assets/phosphor-icons/assets/regular/moon.svg"),
+            Self::VolumeOn => {
+                include_str!("../../assets/phosphor-icons/assets/regular/speaker-high.svg")
+            }
+            Self::VolumeOff => {
+                include_str!("../../assets/phosphor-icons/assets/regular/speaker-slash.svg")
+            }
+            Self::Trash => include_str!("../../assets/phosphor-icons/assets/regular/trash.svg"),
+            Self::Repeat => include_str!("../../assets/phosphor-icons/assets/regular/repeat.svg"),
+            Self::Play => include_str!("../../assets/phosphor-icons/assets/regular/play.svg"),
+            Self::Globe => include_str!("../../assets/phosphor-icons/assets/regular/globe.svg"),
+            Self::Grid => {
+                include_str!("../../assets/phosphor-icons/assets/regular/squares-four.svg")
+            }
+            Self::Table => include_str!("../../assets/phosphor-icons/assets/regular/table.svg"),
+            Self::Layers => include_str!("../../assets/phosphor-icons/assets/regular/stack.svg"),
+            Self::Wallet => include_str!("../../assets/phosphor-icons/assets/regular/wallet.svg"),
+            Self::Calendar => {
+                include_str!("../../assets/phosphor-icons/assets/regular/calendar-dots.svg")
+            }
+            Self::Activity => include_str!("../../assets/phosphor-icons/assets/regular/pulse.svg"),
+            Self::Flame => include_str!("../../assets/phosphor-icons/assets/regular/flame.svg"),
+            Self::Compass => include_str!("../../assets/phosphor-icons/assets/regular/compass.svg"),
+            Self::Clock => include_str!("../../assets/phosphor-icons/assets/regular/clock.svg"),
+            Self::FilterOff => {
+                include_str!("../../assets/phosphor-icons/assets/regular/funnel-x.svg")
+            }
+            Self::ArrowLeft => {
+                include_str!("../../assets/phosphor-icons/assets/regular/arrow-left.svg")
+            }
+            Self::Link => include_str!("../../assets/phosphor-icons/assets/regular/link.svg"),
+        }
+    }
+}
+
+static PARSED_SVGS: [OnceLock<ParsedSvg>; IconName::ALL.len()] =
+    [const { OnceLock::new() }; IconName::ALL.len()];
+
+type IconRasterCache = AHashMap<(IconName, u32), Arc<DecodedImage>>;
+
+static RASTER_CACHE: OnceLock<RwLock<IconRasterCache>> = OnceLock::new();
+
+fn parsed_icon_svg(name: IconName) -> &'static ParsedSvg {
+    PARSED_SVGS[name as usize].get_or_init(|| {
+        let mut white_template = name
+            .svg_source()
+            .replace("fill=\"currentColor\"", "fill=\"#ffffff\"");
+        if name == IconName::Check {
+            white_template =
+                white_template.replace("viewBox=\"0 0 256 256\"", "viewBox=\"24 28 216 216\"");
+        }
+        ParsedSvg::parse(white_template.as_bytes()).expect("embedded phosphor svg must parse")
+    })
+}
+
+fn rasterize_icon(name: IconName, physical_px: u32) -> Arc<DecodedImage> {
+    let size = physical_px.clamp(1, 1024);
+    let cache = RASTER_CACHE.get_or_init(|| RwLock::new(AHashMap::with_capacity(64)));
+    if let Some(hit) = cache
+        .read()
+        .expect("icon raster cache read lock")
+        .get(&(name, size))
+    {
+        return Arc::clone(hit);
+    }
+    let decoded = Arc::new(
+        parsed_icon_svg(name)
+            .rasterize(size, size)
+            .expect("embedded phosphor svg must rasterize"),
+    );
+    let mut guard = cache.write().expect("icon raster cache write lock");
+    if guard.len() >= RASTER_CACHE_LIMIT {
+        guard.clear();
+    }
+    Arc::clone(guard.entry((name, size)).or_insert(decoded))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -71,7 +296,6 @@ pub struct Icon {
     pub name: IconName,
     pub size: LogicalPx,
     pub color: Option<Color>,
-    pub stroke_width: f32,
 }
 
 impl Icon {
@@ -80,7 +304,6 @@ impl Icon {
             name,
             size: px(14.0),
             color: None,
-            stroke_width: 1.45,
         }
     }
 
@@ -94,598 +317,41 @@ impl Icon {
         self
     }
 
-    pub const fn stroke_width(mut self, width: f32) -> Self {
-        self.stroke_width = width;
-        self
-    }
-
-    pub fn build_chart(&self, color: Color) -> ChartContent {
-        let s = self.size.value().max(6.0);
-        let sw = px((self.stroke_width * (s / 14.0)).clamp(1.0, 2.5));
-        let mut content = ChartContent::default();
-
-        let stroke = |content: &mut ChartContent, coords: &[(f32, f32)], closed: bool| {
-            let pts: Vec<LogicalPoint> = coords
-                .iter()
-                .map(|&(u, v)| LogicalPoint::new(px(u * s), px(v * s)))
-                .collect();
-            content.layers.push(ChartLayer::Polyline(
-                PolylineLayer::new(pts, sw, color).closed(closed),
-            ));
-        };
-        let circle = |content: &mut ChartContent, cx: f32, cy: f32, r: f32, segs: usize| {
-            let mut pts = Vec::with_capacity(segs);
-            for i in 0..segs {
-                let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
-                pts.push(LogicalPoint::new(
-                    px((cx + r * a.cos()) * s),
-                    px((cy + r * a.sin()) * s),
-                ));
-            }
-            content.layers.push(ChartLayer::Polyline(
-                PolylineLayer::new(pts, sw, color).closed(true),
-            ));
-        };
-        let dot = |content: &mut ChartContent, cx: f32, cy: f32, r: f32| {
-            content
-                .layers
-                .push(ChartLayer::Discs(vec![DiscInstance::new(
-                    LogicalPoint::new(px(cx * s), px(cy * s)),
-                    (r * s).max(0.9),
-                    color,
-                )]));
-        };
-
-        match self.name {
-            IconName::ChevronDown => stroke(
-                &mut content,
-                &[(0.22, 0.36), (0.50, 0.66), (0.78, 0.36)],
-                false,
-            ),
-            IconName::ChevronUp => stroke(
-                &mut content,
-                &[(0.22, 0.64), (0.50, 0.34), (0.78, 0.64)],
-                false,
-            ),
-            IconName::ChevronLeft => stroke(
-                &mut content,
-                &[(0.64, 0.22), (0.34, 0.50), (0.64, 0.78)],
-                false,
-            ),
-            IconName::ChevronRight => stroke(
-                &mut content,
-                &[(0.36, 0.22), (0.66, 0.50), (0.36, 0.78)],
-                false,
-            ),
-            IconName::Check => stroke(
-                &mut content,
-                &[(0.18, 0.54), (0.42, 0.76), (0.82, 0.26)],
-                false,
-            ),
-            IconName::Minus => stroke(&mut content, &[(0.20, 0.50), (0.80, 0.50)], false),
-            IconName::Plus => {
-                stroke(&mut content, &[(0.20, 0.50), (0.80, 0.50)], false);
-                stroke(&mut content, &[(0.50, 0.20), (0.50, 0.80)], false);
-            }
-            IconName::Close => {
-                stroke(&mut content, &[(0.24, 0.24), (0.76, 0.76)], false);
-                stroke(&mut content, &[(0.76, 0.24), (0.24, 0.76)], false);
-            }
-            IconName::Search => {
-                circle(&mut content, 0.44, 0.44, 0.26, 16);
-                stroke(&mut content, &[(0.63, 0.63), (0.84, 0.84)], false);
-            }
-            IconName::Filter => {
-                stroke(
-                    &mut content,
-                    &[
-                        (0.16, 0.22),
-                        (0.84, 0.22),
-                        (0.58, 0.54),
-                        (0.58, 0.82),
-                        (0.42, 0.74),
-                        (0.42, 0.54),
-                    ],
-                    true,
-                );
-            }
-            IconName::Sliders => {
-                stroke(&mut content, &[(0.16, 0.30), (0.84, 0.30)], false);
-                stroke(&mut content, &[(0.16, 0.70), (0.84, 0.70)], false);
-                dot(&mut content, 0.36, 0.30, 0.09);
-                dot(&mut content, 0.66, 0.70, 0.09);
-            }
-            IconName::SortAsc => stroke(
-                &mut content,
-                &[(0.28, 0.62), (0.50, 0.34), (0.72, 0.62)],
-                true,
-            ),
-            IconName::SortDesc => stroke(
-                &mut content,
-                &[(0.28, 0.38), (0.50, 0.66), (0.72, 0.38)],
-                true,
-            ),
-            IconName::ArrowUp => {
-                stroke(&mut content, &[(0.50, 0.82), (0.50, 0.20)], false);
-                stroke(
-                    &mut content,
-                    &[(0.24, 0.44), (0.50, 0.18), (0.76, 0.44)],
-                    false,
-                );
-            }
-            IconName::ArrowDown => {
-                stroke(&mut content, &[(0.50, 0.18), (0.50, 0.80)], false);
-                stroke(
-                    &mut content,
-                    &[(0.24, 0.56), (0.50, 0.82), (0.76, 0.56)],
-                    false,
-                );
-            }
-            IconName::Refresh => {
-                let mut arc = Vec::with_capacity(14);
-                for i in 0..14 {
-                    let a = -0.3 + (i as f32 / 13.0) * 5.1;
-                    arc.push((0.50 + 0.30 * a.cos(), 0.50 + 0.30 * a.sin()));
-                }
-                stroke(&mut content, &arc, false);
-                stroke(
-                    &mut content,
-                    &[(0.66, 0.18), (0.82, 0.22), (0.76, 0.38)],
-                    false,
-                );
-            }
-            IconName::Copy => {
-                stroke(
-                    &mut content,
-                    &[(0.34, 0.34), (0.82, 0.34), (0.82, 0.82), (0.34, 0.82)],
-                    true,
-                );
-                stroke(
-                    &mut content,
-                    &[
-                        (0.66, 0.34),
-                        (0.66, 0.18),
-                        (0.18, 0.18),
-                        (0.18, 0.66),
-                        (0.34, 0.66),
-                    ],
-                    false,
-                );
-            }
-            IconName::Pin => {
-                stroke(
-                    &mut content,
-                    &[
-                        (0.34, 0.20),
-                        (0.66, 0.20),
-                        (0.58, 0.52),
-                        (0.72, 0.62),
-                        (0.28, 0.62),
-                        (0.42, 0.52),
-                    ],
-                    true,
-                );
-                stroke(&mut content, &[(0.50, 0.62), (0.50, 0.86)], false);
-            }
-            IconName::Lock => {
-                stroke(
-                    &mut content,
-                    &[(0.22, 0.46), (0.78, 0.46), (0.78, 0.84), (0.22, 0.84)],
-                    true,
-                );
-                stroke(
-                    &mut content,
-                    &[
-                        (0.34, 0.46),
-                        (0.34, 0.30),
-                        (0.50, 0.20),
-                        (0.66, 0.30),
-                        (0.66, 0.46),
-                    ],
-                    false,
-                );
-            }
-            IconName::Unlock => {
-                stroke(
-                    &mut content,
-                    &[(0.22, 0.46), (0.78, 0.46), (0.78, 0.84), (0.22, 0.84)],
-                    true,
-                );
-                stroke(
-                    &mut content,
-                    &[(0.34, 0.46), (0.34, 0.28), (0.50, 0.18), (0.66, 0.26)],
-                    false,
-                );
-            }
-            IconName::Eye => {
-                stroke(
-                    &mut content,
-                    &[
-                        (0.14, 0.50),
-                        (0.32, 0.28),
-                        (0.68, 0.28),
-                        (0.86, 0.50),
-                        (0.68, 0.72),
-                        (0.32, 0.72),
-                    ],
-                    true,
-                );
-                dot(&mut content, 0.50, 0.50, 0.11);
-            }
-            IconName::EyeOff => {
-                stroke(&mut content, &[(0.18, 0.18), (0.82, 0.82)], false);
-                stroke(
-                    &mut content,
-                    &[(0.14, 0.50), (0.34, 0.30), (0.66, 0.30), (0.86, 0.50)],
-                    false,
-                );
-                stroke(
-                    &mut content,
-                    &[(0.14, 0.50), (0.34, 0.70), (0.66, 0.70), (0.86, 0.50)],
-                    false,
-                );
-            }
-            IconName::AlertTriangle => {
-                stroke(
-                    &mut content,
-                    &[(0.50, 0.16), (0.86, 0.82), (0.14, 0.82)],
-                    true,
-                );
-                stroke(&mut content, &[(0.50, 0.40), (0.50, 0.60)], false);
-                dot(&mut content, 0.50, 0.71, 0.05);
-            }
-            IconName::Info => {
-                circle(&mut content, 0.50, 0.50, 0.34, 18);
-                stroke(&mut content, &[(0.50, 0.46), (0.50, 0.68)], false);
-                dot(&mut content, 0.50, 0.33, 0.05);
-            }
-            IconName::CheckCircle => {
-                circle(&mut content, 0.50, 0.50, 0.34, 18);
-                stroke(
-                    &mut content,
-                    &[(0.34, 0.52), (0.46, 0.64), (0.68, 0.38)],
-                    false,
-                );
-            }
-            IconName::XCircle => {
-                circle(&mut content, 0.50, 0.50, 0.34, 18);
-                stroke(&mut content, &[(0.36, 0.36), (0.64, 0.64)], false);
-                stroke(&mut content, &[(0.64, 0.36), (0.36, 0.64)], false);
-            }
-            IconName::Settings => {
-                circle(&mut content, 0.50, 0.50, 0.16, 12);
-                circle(&mut content, 0.50, 0.50, 0.32, 8);
-            }
-            IconName::Bell => {
-                stroke(
-                    &mut content,
-                    &[
-                        (0.24, 0.70),
-                        (0.32, 0.34),
-                        (0.50, 0.20),
-                        (0.68, 0.34),
-                        (0.76, 0.70),
-                    ],
-                    true,
-                );
-                dot(&mut content, 0.50, 0.82, 0.06);
-            }
-            IconName::Maximize => {
-                stroke(
-                    &mut content,
-                    &[(0.20, 0.20), (0.80, 0.20), (0.80, 0.80), (0.20, 0.80)],
-                    true,
-                );
-            }
-            IconName::Minimize => {
-                stroke(&mut content, &[(0.20, 0.74), (0.80, 0.74)], false);
-            }
-            IconName::ExternalLink => {
-                stroke(
-                    &mut content,
-                    &[(0.54, 0.20), (0.82, 0.20), (0.82, 0.48)],
-                    false,
-                );
-                stroke(&mut content, &[(0.46, 0.54), (0.82, 0.20)], false);
-                stroke(
-                    &mut content,
-                    &[
-                        (0.72, 0.58),
-                        (0.72, 0.80),
-                        (0.20, 0.80),
-                        (0.20, 0.28),
-                        (0.42, 0.28),
-                    ],
-                    false,
-                );
-            }
-            IconName::MoreHorizontal => {
-                dot(&mut content, 0.24, 0.50, 0.07);
-                dot(&mut content, 0.50, 0.50, 0.07);
-                dot(&mut content, 0.76, 0.50, 0.07);
-            }
-            IconName::MoreVertical => {
-                dot(&mut content, 0.50, 0.24, 0.07);
-                dot(&mut content, 0.50, 0.50, 0.07);
-                dot(&mut content, 0.50, 0.76, 0.07);
-            }
-            IconName::Terminal => {
-                stroke(
-                    &mut content,
-                    &[(0.18, 0.28), (0.44, 0.50), (0.18, 0.72)],
-                    false,
-                );
-                stroke(&mut content, &[(0.48, 0.72), (0.82, 0.72)], false);
-            }
-            IconName::Sun => {
-                circle(&mut content, 0.50, 0.50, 0.18, 12);
-                stroke(&mut content, &[(0.50, 0.12), (0.50, 0.22)], false);
-                stroke(&mut content, &[(0.50, 0.78), (0.50, 0.88)], false);
-                stroke(&mut content, &[(0.12, 0.50), (0.22, 0.50)], false);
-                stroke(&mut content, &[(0.78, 0.50), (0.88, 0.50)], false);
-            }
-            IconName::Moon => {
-                stroke(
-                    &mut content,
-                    &[
-                        (0.62, 0.18),
-                        (0.42, 0.26),
-                        (0.32, 0.46),
-                        (0.38, 0.68),
-                        (0.56, 0.80),
-                        (0.78, 0.74),
-                        (0.60, 0.64),
-                        (0.52, 0.46),
-                        (0.56, 0.28),
-                    ],
-                    true,
-                );
-            }
-            IconName::VolumeOn => {
-                stroke(
-                    &mut content,
-                    &[
-                        (0.16, 0.40),
-                        (0.32, 0.40),
-                        (0.52, 0.22),
-                        (0.52, 0.78),
-                        (0.32, 0.60),
-                        (0.16, 0.60),
-                    ],
-                    true,
-                );
-                stroke(
-                    &mut content,
-                    &[(0.66, 0.36), (0.72, 0.50), (0.66, 0.64)],
-                    false,
-                );
-                stroke(
-                    &mut content,
-                    &[(0.78, 0.26), (0.86, 0.50), (0.78, 0.74)],
-                    false,
-                );
-            }
-            IconName::VolumeOff => {
-                stroke(
-                    &mut content,
-                    &[
-                        (0.16, 0.40),
-                        (0.32, 0.40),
-                        (0.52, 0.22),
-                        (0.52, 0.78),
-                        (0.32, 0.60),
-                        (0.16, 0.60),
-                    ],
-                    true,
-                );
-                stroke(&mut content, &[(0.66, 0.36), (0.86, 0.64)], false);
-                stroke(&mut content, &[(0.86, 0.36), (0.66, 0.64)], false);
-            }
-            IconName::Trash => {
-                stroke(&mut content, &[(0.20, 0.28), (0.80, 0.28)], false);
-                stroke(
-                    &mut content,
-                    &[(0.38, 0.28), (0.42, 0.16), (0.58, 0.16), (0.62, 0.28)],
-                    false,
-                );
-                stroke(
-                    &mut content,
-                    &[(0.28, 0.28), (0.32, 0.84), (0.68, 0.84), (0.72, 0.28)],
-                    false,
-                );
-                stroke(&mut content, &[(0.43, 0.42), (0.43, 0.72)], false);
-                stroke(&mut content, &[(0.57, 0.42), (0.57, 0.72)], false);
-            }
-            IconName::Repeat => {
-                stroke(
-                    &mut content,
-                    &[(0.22, 0.34), (0.76, 0.34), (0.64, 0.20)],
-                    false,
-                );
-                stroke(
-                    &mut content,
-                    &[(0.78, 0.66), (0.24, 0.66), (0.36, 0.80)],
-                    false,
-                );
-            }
-            IconName::Play => {
-                stroke(
-                    &mut content,
-                    &[(0.30, 0.20), (0.80, 0.50), (0.30, 0.80)],
-                    true,
-                );
-            }
-            IconName::Globe => {
-                circle(&mut content, 0.50, 0.50, 0.34, 16);
-                stroke(&mut content, &[(0.16, 0.50), (0.84, 0.50)], false);
-                stroke(&mut content, &[(0.50, 0.16), (0.50, 0.84)], false);
-            }
-            IconName::Grid => {
-                stroke(
-                    &mut content,
-                    &[(0.18, 0.18), (0.44, 0.18), (0.44, 0.44), (0.18, 0.44)],
-                    true,
-                );
-                stroke(
-                    &mut content,
-                    &[(0.56, 0.18), (0.82, 0.18), (0.82, 0.44), (0.56, 0.44)],
-                    true,
-                );
-                stroke(
-                    &mut content,
-                    &[(0.18, 0.56), (0.44, 0.56), (0.44, 0.82), (0.18, 0.82)],
-                    true,
-                );
-                stroke(
-                    &mut content,
-                    &[(0.56, 0.56), (0.82, 0.56), (0.82, 0.82), (0.56, 0.82)],
-                    true,
-                );
-            }
-            IconName::Table => {
-                stroke(
-                    &mut content,
-                    &[(0.16, 0.22), (0.84, 0.22), (0.84, 0.78), (0.16, 0.78)],
-                    true,
-                );
-                stroke(&mut content, &[(0.16, 0.40), (0.84, 0.40)], false);
-                stroke(&mut content, &[(0.16, 0.59), (0.84, 0.59)], false);
-                stroke(&mut content, &[(0.44, 0.40), (0.44, 0.78)], false);
-            }
-            IconName::Layers => {
-                stroke(
-                    &mut content,
-                    &[(0.50, 0.18), (0.84, 0.36), (0.50, 0.54), (0.16, 0.36)],
-                    true,
-                );
-                stroke(
-                    &mut content,
-                    &[(0.16, 0.56), (0.50, 0.74), (0.84, 0.56)],
-                    false,
-                );
-                stroke(
-                    &mut content,
-                    &[(0.16, 0.70), (0.50, 0.88), (0.84, 0.70)],
-                    false,
-                );
-            }
-            IconName::Wallet => {
-                stroke(
-                    &mut content,
-                    &[(0.16, 0.28), (0.84, 0.28), (0.84, 0.76), (0.16, 0.76)],
-                    true,
-                );
-                stroke(
-                    &mut content,
-                    &[(0.22, 0.28), (0.70, 0.18), (0.76, 0.28)],
-                    false,
-                );
-                dot(&mut content, 0.68, 0.52, 0.06);
-            }
-            IconName::Calendar => {
-                stroke(
-                    &mut content,
-                    &[(0.18, 0.26), (0.82, 0.26), (0.82, 0.82), (0.18, 0.82)],
-                    true,
-                );
-                stroke(&mut content, &[(0.18, 0.44), (0.82, 0.44)], false);
-                stroke(&mut content, &[(0.34, 0.16), (0.34, 0.32)], false);
-                stroke(&mut content, &[(0.66, 0.16), (0.66, 0.32)], false);
-            }
-            IconName::Activity => {
-                stroke(
-                    &mut content,
-                    &[
-                        (0.12, 0.52),
-                        (0.30, 0.52),
-                        (0.42, 0.22),
-                        (0.58, 0.78),
-                        (0.70, 0.52),
-                        (0.88, 0.52),
-                    ],
-                    false,
-                );
-            }
-            IconName::Flame => {
-                stroke(
-                    &mut content,
-                    &[
-                        (0.50, 0.14),
-                        (0.72, 0.44),
-                        (0.76, 0.66),
-                        (0.62, 0.84),
-                        (0.38, 0.84),
-                        (0.24, 0.66),
-                        (0.30, 0.44),
-                    ],
-                    true,
-                );
-            }
-            IconName::Compass => {
-                circle(&mut content, 0.50, 0.50, 0.34, 16);
-                stroke(
-                    &mut content,
-                    &[(0.64, 0.36), (0.54, 0.54), (0.36, 0.64), (0.46, 0.46)],
-                    true,
-                );
-            }
-            IconName::Clock => {
-                circle(&mut content, 0.50, 0.50, 0.34, 16);
-                stroke(
-                    &mut content,
-                    &[(0.50, 0.28), (0.50, 0.50), (0.68, 0.58)],
-                    false,
-                );
-            }
-            IconName::FilterOff => {
-                stroke(
-                    &mut content,
-                    &[
-                        (0.16, 0.22),
-                        (0.84, 0.22),
-                        (0.58, 0.52),
-                        (0.58, 0.78),
-                        (0.42, 0.70),
-                        (0.42, 0.52),
-                    ],
-                    true,
-                );
-                stroke(&mut content, &[(0.20, 0.80), (0.80, 0.20)], false);
-            }
-            IconName::ArrowLeft => {
-                stroke(&mut content, &[(0.78, 0.50), (0.22, 0.50)], false);
-                stroke(
-                    &mut content,
-                    &[(0.44, 0.28), (0.22, 0.50), (0.44, 0.72)],
-                    false,
-                );
-            }
-            IconName::Link => {
-                stroke(&mut content, &[(0.42, 0.58), (0.58, 0.42)], false);
-                stroke(
-                    &mut content,
-                    &[(0.52, 0.32), (0.66, 0.18), (0.82, 0.34), (0.68, 0.48)],
-                    false,
-                );
-                stroke(
-                    &mut content,
-                    &[(0.48, 0.68), (0.34, 0.82), (0.18, 0.66), (0.32, 0.52)],
-                    false,
-                );
-            }
-        }
-        content
+    pub fn rasterize(&self, scale: ScaleFactor) -> Arc<DecodedImage> {
+        let dpr = scale.value().max(1.0);
+        let px_size = (self.size.value().max(1.0) * dpr)
+            .round()
+            .clamp(1.0, 1024.0) as u32;
+        rasterize_icon(self.name, px_size)
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
         let col = self.color.unwrap_or(ctx.theme.palette.text_secondary);
-        let chart = self.build_chart(col);
-        ctx.mount_chart(
+        let image = self.rasterize(ctx.window.scale);
+        let content = ImageContent::new(self.name.resource_id(), image)
+            .with_fit(ImageFit::Contain)
+            .with_tint(col);
+        ctx.mount_image(
             parent,
-            chart,
+            content,
             LayoutStyle::default()
                 .size(self.size, self.size)
                 .flex_shrink(0.0),
+            px(0.0),
         )
+    }
+
+    pub fn mount_physical_fill(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        physical_px: u32,
+    ) -> NodeId {
+        let col = self.color.unwrap_or(ctx.theme.palette.text_secondary);
+        let image = rasterize_icon(self.name, physical_px.max(1));
+        let content = ImageContent::new(self.name.resource_id(), image)
+            .with_fit(ImageFit::Contain)
+            .with_tint(col);
+        ctx.mount_image(parent, content, LayoutStyle::default().fill(), px(0.0))
     }
 }

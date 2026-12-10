@@ -236,48 +236,70 @@ pub fn raster_effect_quad(
             let outer_d = sd_rounded_rect(lx, ly, half_w, half_h, q.radii);
             let outer_cov = (0.5 - outer_d).clamp(0.0, 1.0);
             if outer_cov > 0.0001 {
-                let mut fill_col = if m.params[1] > 0.5 {
+                let mut fill_col = if q.gradient_kind == 1 || q.gradient_kind == 2 {
+                    let t = if q.gradient_kind == 1 {
+                        ((lx + half_w) / q.rect[2].max(1.0)).clamp(0.0, 1.0)
+                    } else {
+                        ((ly + half_h) / q.rect[3].max(1.0)).clamp(0.0, 1.0)
+                    };
+                    let base_grad = lerp4(q.fill_a, q.fill_b, t);
+                    if m.params[1] > 0.5 {
+                        let a = m.color_override[3];
+                        [
+                            (m.color_override[0] + base_grad[0]
+                                - (q.fill_a[0] + q.fill_b[0]) * 0.5)
+                                .clamp(0.0, a),
+                            (m.color_override[1] + base_grad[1]
+                                - (q.fill_a[1] + q.fill_b[1]) * 0.5)
+                                .clamp(0.0, a),
+                            (m.color_override[2] + base_grad[2]
+                                - (q.fill_a[2] + q.fill_b[2]) * 0.5)
+                                .clamp(0.0, a),
+                            a,
+                        ]
+                    } else {
+                        base_grad
+                    }
+                } else if m.params[1] > 0.5 {
                     m.color_override
-                } else if q.gradient_kind == 1 {
-                    let t = ((lx + half_w) / q.rect[2].max(1.0)).clamp(0.0, 1.0);
-                    lerp4(q.fill_a, q.fill_b, t)
-                } else if q.gradient_kind == 2 {
-                    let t = ((ly + half_h) / q.rect[3].max(1.0)).clamp(0.0, 1.0);
-                    lerp4(q.fill_a, q.fill_b, t)
                 } else if q.gradient_kind == 3 {
-                    let dx = q.gradient_angle.cos();
-                    let dy = q.gradient_angle.sin();
-                    let extent = dx.abs() * half_w + dy.abs() * half_h;
-                    let t = ((lx * dx + ly * dy) / (extent * 2.0).max(1.0) + 0.5).clamp(0.0, 1.0);
+                    let ux = lx / half_w.max(1.0);
+                    let uy = (ly + half_h * 0.35) / half_h.max(1.0);
+                    let raw_t = (ux.hypot(uy) * 0.85).clamp(0.0, 1.0);
+                    let t = raw_t * raw_t * (3.0 - 2.0 * raw_t);
                     lerp4(q.fill_a, q.fill_b, t)
                 } else {
                     q.fill_a
                 };
 
+                if q.inner_shadow_color[3] > 0.0001 {
+                    let inner_sh = shadow_coverage(
+                        lx - q.inner_shadow_params[0],
+                        ly - q.inner_shadow_params[1],
+                        half_w,
+                        half_h,
+                        q.radii,
+                        q.inner_shadow_params[2],
+                        -q.inner_shadow_params[3],
+                    );
+                    let inset_mask = (1.0 - inner_sh).clamp(0.0, 1.0);
+                    if inset_mask > 0.0001 {
+                        fill_col = over_premul(scale4(q.inner_shadow_color, inset_mask), fill_col);
+                    }
+                }
+
                 let has_rim = q.rim_params[3] > 0.5;
                 let rim_boost = m.params[3].max(0.0);
-                let mut tl_spec = 0.0f32;
-                let mut br_spec = 0.0f32;
+                let mut top_w = 0.0f32;
+                let mut side_w = 0.0f32;
                 if has_rim {
-                    let ldx = q.rim_params[0];
-                    let ldy = q.rim_params[1];
-                    let max_r = half_w.min(half_h).max(0.0);
-                    let r_tl = q.radii[0].clamp(0.0, max_r);
-                    let r_br = q.radii[2].clamp(0.0, max_r);
-                    let tl_ax = -half_w + r_tl + ldx * r_tl;
-                    let tl_ay = -half_h + r_tl + ldy * r_tl;
-                    let br_ax = half_w - r_br - ldx * r_br;
-                    let br_ay = half_h - r_br - ldy * r_br;
-                    let box_scale = q.rect[2].max(q.rect[3]) * 0.42;
-                    let decay = q.rim_params[2].min(box_scale).max(8.0);
-                    let fall_tl = (-(lx - tl_ax).hypot(ly - tl_ay) / decay).exp();
-                    let fall_br = (-(lx - br_ax).hypot(ly - br_ay) / decay).exp();
+                    let v = ((ly + half_h) / q.rect[3].max(1.0)).clamp(0.0, 1.0);
                     let (nx, ny) = sd_rounded_rect_normal(lx, ly, half_w, half_h, q.radii);
-                    let ndotl = nx * ldx + ny * ldy;
-                    tl_spec = ndotl.max(0.0).powf(1.7) * (0.14 + 0.86 * fall_tl);
-                    br_spec = (-ndotl).max(0.0).powf(1.9) * (0.12 + 0.88 * fall_br);
+                    top_w = (-ny).clamp(0.0, 1.0).powf(1.15);
+                    side_w = nx.abs() * (1.0 - v).powf(2.4);
+                    let top_dist = (ly + half_h).max(0.0);
                     if q.rim_sheen[3] > 0.0001 {
-                        let sheen_k = ((fall_tl * 0.78 + fall_br * 0.36)
+                        let sheen_k = ((-top_dist / q.rim_params[2].max(2.0)).exp()
                             * rim_boost.clamp(0.5, 1.5))
                         .clamp(0.0, 1.0);
                         fill_col =
@@ -306,19 +328,23 @@ pub fn raster_effect_quad(
                     };
                     if has_rim {
                         bcol = over_premul(
-                            scale_premul_clamped(q.rim_secondary, br_spec * rim_boost),
+                            scale_premul_clamped(q.rim_secondary, side_w * rim_boost),
                             bcol,
                         );
                         bcol = over_premul(
-                            scale_premul_clamped(q.rim_primary, tl_spec * rim_boost),
+                            scale_premul_clamped(q.rim_primary, top_w * rim_boost),
                             bcol,
                         );
                     }
-                    if inner_cov > 0.0001 && fill_col[3] > 0.0001 {
-                        accum = over_premul(scale4(fill_col, inner_cov), accum);
-                    }
-                    if border_cov > 0.0001 && bcol[3] > 0.0001 {
-                        accum = over_premul(scale4(bcol, border_cov), accum);
+                    let border_comp = over_premul(bcol, fill_col);
+                    let surface = [
+                        fill_col[0] * inner_cov + border_comp[0] * border_cov,
+                        fill_col[1] * inner_cov + border_comp[1] * border_cov,
+                        fill_col[2] * inner_cov + border_comp[2] * border_cov,
+                        fill_col[3] * inner_cov + border_comp[3] * border_cov,
+                    ];
+                    if surface[3] > 0.0001 {
+                        accum = over_premul(surface, accum);
                     }
                 } else if fill_col[3] > 0.0001 {
                     accum = over_premul(scale4(fill_col, outer_cov), accum);

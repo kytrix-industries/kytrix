@@ -27,7 +27,7 @@ use ui_core::{
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, px},
 };
-use ui_kit::{kit::IconName, theme::Appearance};
+use ui_kit::{kit::IconName, theme::Density};
 use volume_heatmap::{
     DEFAULT_ATTEMPT_TIMEOUT, DEFAULT_REFRESH_INTERVAL, HeatmapTiming, MAX_TICKERS_PER_ROUTE,
     TILE_LIMIT, VolumeHeatmapConfig, VolumeHeatmapWidget,
@@ -994,10 +994,10 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
     assert_no_visible_text_overlap(harness.window());
     harness.set_language(Locale::En);
 
-    harness.set_appearance(Appearance::Light);
+    harness.set_density(Density::Compact);
     harness.pump_frames(2, 16.6);
     assert_no_visible_text_overlap(harness.window());
-    harness.set_appearance(Appearance::Dark);
+    harness.set_density(Density::Balanced);
 
     harness.set_time_zone(time::UtcOffset::from_hms(8, 0, 0).expect("utc+8"));
     harness.pump_frames(2, 16.6);

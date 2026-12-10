@@ -16,7 +16,7 @@ use ui_core::{
 };
 use ui_kit::{
     kit::{CanvasRoot, IconName, UiContext},
-    theme::{Appearance, Theme, ThemeConfig, ThemeSignal, blend_over, wcag_contrast_ratio},
+    theme::{Theme, ThemeConfig, ThemeSignal, blend_over, wcag_contrast_ratio},
 };
 use widget::prelude::*;
 
@@ -242,24 +242,18 @@ impl Widget for MockNews {
 }
 
 #[test]
-fn follow_group_contrast_gate_dark_and_light_all_nine_groups() {
-    for appearance in [Appearance::Dark, Appearance::Light] {
-        let theme = Theme::from_config(ThemeConfig {
-            appearance,
-            ..Default::default()
-        });
-        let panel_bg = blend_over(theme.palette.glass_panel, theme.palette.canvas);
-        for group in FollowGroup::ALL {
-            let colors = follow_group_colors(group, appearance);
-            let pill_bg = blend_over(colors.background, panel_bg);
-            let ratio = wcag_contrast_ratio(colors.foreground, pill_bg);
-            assert!(
-                ratio >= 4.5,
-                "follow group {} in {:?} failed contrast: {ratio:.2}",
-                group.number(),
-                appearance
-            );
-        }
+fn follow_group_contrast_gate_all_nine_groups() {
+    let theme = Theme::from_config(ThemeConfig::default());
+    let panel_bg = blend_over(theme.palette.glass_panel, theme.palette.canvas);
+    for group in FollowGroup::ALL {
+        let colors = follow_group_colors(group);
+        let pill_bg = blend_over(colors.background, panel_bg);
+        let ratio = wcag_contrast_ratio(colors.foreground, pill_bg);
+        assert!(
+            ratio >= 4.5,
+            "follow group {} failed contrast: {ratio:.2}",
+            group.number(),
+        );
     }
 }
 
@@ -277,13 +271,7 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let theme = ThemeSignal::new(
-        &mut headless.app.reactive,
-        ThemeConfig {
-            appearance: Appearance::Dark,
-            ..Default::default()
-        },
-    );
+    let theme = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
     let host = WidgetHost::new(
         &mut headless.app.reactive,
         rt.handle().clone(),
@@ -589,13 +577,7 @@ fn follow_groups_are_strictly_scoped_to_their_own_workspace() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let theme = ThemeSignal::new(
-        &mut headless.app.reactive,
-        ThemeConfig {
-            appearance: Appearance::Dark,
-            ..Default::default()
-        },
-    );
+    let theme = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
     let host = WidgetHost::new(
         &mut headless.app.reactive,
         rt.handle().clone(),

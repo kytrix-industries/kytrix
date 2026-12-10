@@ -6371,6 +6371,7 @@ dependencies = [
  "wayland-protocols",
  "wgpu",
  "windows",
+ "windows-core",
  "xkbcommon",
 ]
 

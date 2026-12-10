@@ -313,13 +313,13 @@ fn mount_market_table(
     let pending_flashes = state.pending_flashes;
     let empty_notice = lang.text("common.no_data");
 
-    let grid = DataGrid::new(columns);
+    let grid = DataGrid::new(columns)
+        .on_row_click(on_row_click)
+        .on_scroll(on_scroll);
     let _ = grid.mount_virtual_with(
         ctx,
         parent,
         &model,
-        on_row_click,
-        on_scroll,
         |row_idx| {
             if empty_placeholder {
                 return DataGridRowKind::SpanNotice(empty_notice.clone());
@@ -511,7 +511,7 @@ fn render_cell(
 fn direction_color(
     direction: PriceDirection,
     flat_color: Color,
-    palette: ObsidianPalette,
+    palette: TerminalPalette,
 ) -> Color {
     match direction {
         PriceDirection::Up => palette.market_up,

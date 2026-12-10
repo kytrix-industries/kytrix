@@ -129,6 +129,8 @@ pub struct DataGrid {
     pub columns: Vec<GridColumn>,
     pub sticky_header: bool,
     pub on_sort: Option<SortClickCallback>,
+    pub on_row_click: Option<RowClickCallback>,
+    pub on_scroll: Option<GridScrollCallback>,
 }
 
 impl DataGrid {
@@ -137,11 +139,23 @@ impl DataGrid {
             columns,
             sticky_header: true,
             on_sort: None,
+            on_row_click: None,
+            on_scroll: None,
         }
     }
 
     pub fn on_sort(mut self, cb: impl FnMut(usize) + 'static) -> Self {
         self.on_sort = Some(Rc::new(RefCell::new(cb)));
+        self
+    }
+
+    pub fn on_row_click(mut self, cb: Option<RowClickCallback>) -> Self {
+        self.on_row_click = cb;
+        self
+    }
+
+    pub fn on_scroll(mut self, cb: Option<GridScrollCallback>) -> Self {
+        self.on_scroll = cb;
         self
     }
 
@@ -201,13 +215,13 @@ impl DataGrid {
             match col.sort {
                 SortDirection::Ascending => {
                     Icon::new(IconName::SortAsc)
-                        .size(px(9.0))
+                        .size(px(12.0))
                         .color(ctx.theme.palette.accent)
                         .mount(ctx, cell);
                 }
                 SortDirection::Descending => {
                     Icon::new(IconName::SortDesc)
-                        .size(px(9.0))
+                        .size(px(12.0))
                         .color(ctx.theme.palette.accent)
                         .mount(ctx, cell);
                 }
@@ -227,6 +241,16 @@ impl DataGrid {
     where
         F: FnMut(&mut UiContext<'_>, NodeId, usize, usize, &GridColumn),
     {
+        self.mount_virtual_dyn(ctx, parent, model, &mut render_cell)
+    }
+
+    fn mount_virtual_dyn(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        model: &DataGridModel,
+        render_cell: &mut dyn FnMut(&mut UiContext<'_>, NodeId, usize, usize, &GridColumn),
+    ) -> (NodeId, Range<usize>, Vec<NodeId>) {
         let root = ctx.mount_box(
             parent,
             LayoutStyle::default()
@@ -306,14 +330,11 @@ impl DataGrid {
         (root, range, mounted_rows)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn mount_virtual_with<K, F>(
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
         model: &DataGridModel,
-        on_row_click: Option<RowClickCallback>,
-        on_scroll: Option<GridScrollCallback>,
         mut row_kind: K,
         mut render_cell: F,
     ) -> (NodeId, Range<usize>, Vec<NodeId>)
@@ -321,6 +342,17 @@ impl DataGrid {
         K: FnMut(usize) -> DataGridRowKind,
         F: FnMut(&mut UiContext<'_>, NodeId, usize, usize, &GridColumn),
     {
+        self.mount_virtual_with_dyn(ctx, parent, model, &mut row_kind, &mut render_cell)
+    }
+
+    fn mount_virtual_with_dyn(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        model: &DataGridModel,
+        row_kind: &mut dyn FnMut(usize) -> DataGridRowKind,
+        render_cell: &mut dyn FnMut(&mut UiContext<'_>, NodeId, usize, usize, &GridColumn),
+    ) -> (NodeId, Range<usize>, Vec<NodeId>) {
         let root = ctx.mount_box(
             parent,
             LayoutStyle::default()
@@ -337,7 +369,7 @@ impl DataGrid {
             None,
         );
 
-        if let Some(scroll_cb) = on_scroll {
+        if let Some(scroll_cb) = self.on_scroll.as_ref().map(Rc::clone) {
             ctx.window
                 .interaction
                 .on_event(root, EventPhase::Bubble, move |ev| {
@@ -378,7 +410,7 @@ impl DataGrid {
                             .flex_shrink(0.0)
                             .padding(LogicalEdges::xy(px(8.0), px(0.0)))
                             .align_center(),
-                        VisualStyle::default().with_background(ctx.theme.palette.sunken),
+                        VisualStyle::default().with_background(ctx.theme.palette.content),
                     );
                     ctx.set_a11y(row, accesskit::Role::RowHeader, title.clone(), None);
                     ctx.mount_text(
@@ -446,7 +478,7 @@ impl DataGrid {
                         None,
                     );
                     attach_row_motion(ctx, row, rest_bg, false);
-                    if let Some(click_cb) = &on_row_click {
+                    if let Some(click_cb) = &self.on_row_click {
                         ctx.set_cursor(row, Cursor::Pointer);
                         ctx.set_focusable(row, FocusPolicy::TabStop);
                         let cb = Rc::clone(click_cb);

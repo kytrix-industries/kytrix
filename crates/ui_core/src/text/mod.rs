@@ -8,10 +8,10 @@ pub mod style;
 
 pub use atlas::{AtlasDirtyRect, AtlasEntry, AtlasKind, GlyphAtlas};
 pub use cache::{
-    CaretAffinity, FontKey, LayoutCacheKey, LineLayoutCache, ShapedGlyph, ShapedLine,
-    ShapedParagraph, ShapedRun, TextHitResult,
+    CaretAffinity, FontKey, LayoutCacheKey, LineLayoutCache, ShapedCluster, ShapedGlyph,
+    ShapedLine, ShapedParagraph, ShapedRun, TextHitResult,
 };
-pub use edit::{Selection, TextBuffer, TextEditor};
+pub use edit::{Selection, TextBuffer, TextEditor, TextInputFilter};
 pub use raster::{GlyphKey, GlyphPixelFormat, GlyphRasterizer, RasterMode, RasterizedGlyph};
 pub use shape::TextShaper;
 pub use style::{

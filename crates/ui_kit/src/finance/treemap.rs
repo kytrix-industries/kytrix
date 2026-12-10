@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     color::Color,
     interaction::{EventPhase, Propagation, RoutedEvent},
@@ -59,9 +59,6 @@ fn split_recursive(
     gutter: f32,
     out: &mut Vec<TreemapLayoutRect>,
 ) {
-    if items.is_empty() {
-        return;
-    }
     if items.len() == 1 {
         let inset = gutter * 0.5;
         let x = bounds.origin.x.value() + inset;
@@ -76,14 +73,11 @@ fn split_recursive(
     }
     let total: f64 = items.iter().map(|(_, w)| *w).sum();
     let half = total * 0.5;
-    let mut acc = 0.0;
+    let mut acc = items[0].1;
     let mut split_idx = 1usize;
-    for (i, &(_, w)) in items.iter().enumerate() {
-        acc += w;
-        if acc >= half {
-            split_idx = (i + 1).min(items.len() - 1);
-            break;
-        }
+    while split_idx + 1 < items.len() && acc < half {
+        acc += items[split_idx].1;
+        split_idx += 1;
     }
     let left_weight: f64 = items[..split_idx].iter().map(|(_, w)| *w).sum();
     let frac = (left_weight / total.max(1e-9)).clamp(0.05, 0.95) as f32;
@@ -178,9 +172,9 @@ impl<'a> TreemapView<'a> {
                 ),
                 TreemapTone::Flat => (
                     if is_hovered {
-                        ctx.theme.palette.glass_raised
+                        ctx.theme.palette.control
                     } else {
-                        ctx.theme.palette.sunken
+                        ctx.theme.palette.content
                     },
                     ctx.theme.palette.text_primary,
                 ),
@@ -213,7 +207,7 @@ impl<'a> TreemapView<'a> {
             ctx.set_a11y(
                 tile,
                 accesskit::Role::Button,
-                SmolStr::new(format!("{} {}", item.title, item.subtitle)),
+                format_smolstr!("{} {}", item.title, item.subtitle),
                 None,
             );
 

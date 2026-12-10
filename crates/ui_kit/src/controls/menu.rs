@@ -128,7 +128,7 @@ impl ContextMenu {
         parent: NodeId,
         on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
     ) -> (NodeId, PopupId, Vec<NodeId>) {
-        self.mount_with(ctx, parent, |_| {}, on_dismiss)
+        self.mount_boxed(ctx, parent, None, on_dismiss)
     }
 
     pub fn mount_with(
@@ -136,6 +136,16 @@ impl ContextMenu {
         ctx: &mut UiContext<'_>,
         parent: NodeId,
         on_action: impl FnMut(SmolStr) + 'static,
+        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+    ) -> (NodeId, PopupId, Vec<NodeId>) {
+        self.mount_boxed(ctx, parent, Some(Box::new(on_action)), on_dismiss)
+    }
+
+    fn mount_boxed(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_action: Option<Box<dyn FnMut(SmolStr)>>,
         on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
     ) -> (NodeId, PopupId, Vec<NodeId>) {
         let menu = GlassOverlay::new()
@@ -163,12 +173,11 @@ impl ContextMenu {
             SmolStr::new_static("menu"),
             None,
         );
-        if let Ok(rare) = ctx.window.tree.rare_mut(menu) {
-            rare.is_popup_root = true;
-            rare.is_roving_scope = true;
-        }
+        let rare = ctx.window.tree.rare_mut(menu).expect("live menu node");
+        rare.is_popup_root = true;
+        rare.is_roving_scope = true;
 
-        let shared_action = Rc::new(RefCell::new(on_action));
+        let shared_action = on_action.map(|cb| Rc::new(RefCell::new(cb)));
         let mut action_nodes = Vec::new();
         for (idx, item) in self.items.iter().enumerate() {
             match item {
@@ -248,8 +257,8 @@ impl ContextMenu {
                     );
                     ctx.set_enabled(row, !disabled);
                     attach_row_motion(ctx, row, row_bg, *disabled);
-                    if !*disabled {
-                        let cb = Rc::clone(&shared_action);
+                    if !*disabled && let Some(shared) = &shared_action {
+                        let cb = Rc::clone(shared);
                         let action_id = id.clone();
                         wire_click_handler(ctx, row, false, move || {
                             (cb.borrow_mut())(action_id.clone());

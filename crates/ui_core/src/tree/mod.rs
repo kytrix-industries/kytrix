@@ -654,11 +654,17 @@ impl DomTree {
             let new_pos = style.taffy.position;
             let old_size = core.layout_style.taffy.size;
             let new_size = style.taffy.size;
+            let old_inset = core.layout_style.taffy.inset;
+            let new_inset = style.taffy.inset;
+            let old_margin = core.layout_style.taffy.margin;
+            let new_margin = style.taffy.margin;
             let parent_affected = !old_boundary
                 || !new_boundary
                 || old_display != new_display
                 || old_pos != new_pos
-                || old_size != new_size;
+                || old_size != new_size
+                || old_inset != new_inset
+                || old_margin != new_margin;
             (true, parent_affected)
         };
         if changed {

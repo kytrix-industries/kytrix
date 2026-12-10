@@ -5,7 +5,7 @@ use ui_core::{
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, px},
 };
-use ui_kit::theme::Appearance;
+use ui_kit::theme::Density;
 use widget::{
     descriptor::WidgetCategory,
     identity::{PaneId, WorkspaceId as WidgetWorkspaceId},
@@ -184,22 +184,22 @@ fn all_23_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
         23
     );
 
-    let dark_open = h.readback();
-    assert_not_blank(&dark_open);
-    h.set_appearance(Appearance::Light);
+    let en_open = h.readback();
+    assert_not_blank(&en_open);
+    h.set_density(Density::Compact);
     h.set_language(Locale::ZhCn);
     h.pump_frames(3, 16.0);
-    let light_open = h.readback();
-    assert_not_blank(&light_open);
+    let zh_open = h.readback();
+    assert_not_blank(&zh_open);
     assert_region_changed(
-        &dark_open,
-        &light_open,
+        &en_open,
+        &zh_open,
         LogicalRect::new(px(0.0), px(0.0), px(1360.0), px(860.0)),
-        0.25,
+        0.01,
     );
     assert_no_visible_text_overlap(h.window());
 
-    h.set_appearance(Appearance::Dark);
+    h.set_density(Density::Balanced);
     h.set_language(Locale::En);
     h.pump_frames(2, 16.0);
 

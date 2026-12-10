@@ -192,17 +192,17 @@ impl GlassOverlay {
     }
 }
 
-pub struct SunkenBox {
+pub struct ContentBox {
     pub layout: LayoutStyle,
 }
 
-impl Default for SunkenBox {
+impl Default for ContentBox {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl SunkenBox {
+impl ContentBox {
     pub fn new() -> Self {
         Self {
             layout: LayoutStyle::default().row(),
@@ -215,7 +215,7 @@ impl SunkenBox {
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
-        ctx.mount_surface(parent, SurfaceRole::Sunken, self.layout.clone())
+        ctx.mount_surface(parent, SurfaceRole::Content, self.layout.clone())
     }
 }
 

@@ -429,7 +429,7 @@ impl ManageAddressesDialog {
             }
         }
 
-        let list_panel = SunkenBox::new()
+        let list_panel = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .column()
@@ -485,7 +485,7 @@ impl ManageAddressesDialog {
             let retry_queue = Rc::clone(state.actions);
             let retry_wake = state.dispatcher.clone();
             Button::new(state.lang.text("common.retry"))
-                .tone(ButtonTone::Glass)
+                .tone(ButtonTone::Default)
                 .size(ControlSize::Sm)
                 .mount_with(ctx, failed_box, move || {
                     retry_queue.borrow_mut().push(UiAction::RefreshSelections);

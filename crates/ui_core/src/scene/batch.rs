@@ -116,7 +116,7 @@ impl BatchPlan {
                 }
                 DrawItem::EffectQuad(idx) => {
                     let q = dl.effect_quads[idx as usize];
-                    let pad = q.shadow_blur
+                    let pad = q.shadow_blur * 2.5
                         + q.shadow_spread.abs()
                         + q.shadow_offset[0].abs().max(q.shadow_offset[1].abs());
                     let bounds = [

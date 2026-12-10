@@ -193,9 +193,11 @@ impl ScrollArea {
                     .height_percent(top_pct),
                 VisualStyle::default(),
             );
-            if let Ok(rare) = ctx.window.tree.rare_mut(spacer) {
-                rare.pointer_transparent = true;
-            }
+            ctx.window
+                .tree
+                .rare_mut(spacer)
+                .expect("live spacer node")
+                .pointer_transparent = true;
             let rest_col = ctx.theme.palette.text_muted.with_opacity(0.34);
             let hover_col = ctx.theme.palette.text_secondary.with_opacity(0.62);
             let press_col = ctx.theme.palette.accent.with_opacity(0.82);
@@ -299,7 +301,7 @@ impl SplitPane {
         ctx: &mut UiContext<'_>,
         parent: NodeId,
     ) -> (NodeId, NodeId, NodeId, NodeId) {
-        self.mount_with(ctx, parent, |_| {})
+        self.mount_boxed(ctx, parent, None)
     }
 
     pub fn mount_with(
@@ -307,6 +309,15 @@ impl SplitPane {
         ctx: &mut UiContext<'_>,
         parent: NodeId,
         on_ratio_change: impl FnMut(f32) + 'static,
+    ) -> (NodeId, NodeId, NodeId, NodeId) {
+        self.mount_boxed(ctx, parent, Some(Box::new(on_ratio_change)))
+    }
+
+    fn mount_boxed(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_ratio_change: Option<Box<dyn FnMut(f32)>>,
     ) -> (NodeId, NodeId, NodeId, NodeId) {
         let r = self.ratio.clamp(0.15, 0.85);
         let root_layout = match self.orientation {
@@ -392,82 +403,84 @@ impl SplitPane {
         );
 
         ctx.window.interaction.enable_pointer_capture_on_down(sash);
-        let container_origin = Rc::new(Cell::new(0.0f32));
-        let container_extent = Rc::new(Cell::new(1.0f32));
-        let dragging = Rc::new(Cell::new(false));
-        let ratio_cell = Rc::new(Cell::new(r));
-        let orientation = self.orientation;
-        let cb = Rc::new(RefCell::new(on_ratio_change));
+        if let Some(on_ratio_change) = on_ratio_change {
+            let container_origin = Rc::new(Cell::new(0.0f32));
+            let container_extent = Rc::new(Cell::new(1.0f32));
+            let dragging = Rc::new(Cell::new(false));
+            let ratio_cell = Rc::new(Cell::new(r));
+            let orientation = self.orientation;
+            let cb = Rc::new(RefCell::new(on_ratio_change));
 
-        let orig_cap = Rc::clone(&container_origin);
-        let ext_cap = Rc::clone(&container_extent);
-        ctx.window
-            .interaction
-            .on_event(container, EventPhase::Capture, move |ev| {
-                if matches!(
-                    ev.event,
-                    RoutedEvent::PointerDown { .. } | RoutedEvent::PointerMove { .. }
-                ) {
-                    match orientation {
-                        SplitOrientation::Horizontal => {
-                            orig_cap.set(ev.current_rect.origin.x.value());
-                            ext_cap.set(ev.current_rect.size.width.value().max(1.0));
+            let orig_cap = Rc::clone(&container_origin);
+            let ext_cap = Rc::clone(&container_extent);
+            ctx.window
+                .interaction
+                .on_event(container, EventPhase::Capture, move |ev| {
+                    if matches!(
+                        ev.event,
+                        RoutedEvent::PointerDown { .. } | RoutedEvent::PointerMove { .. }
+                    ) {
+                        match orientation {
+                            SplitOrientation::Horizontal => {
+                                orig_cap.set(ev.current_rect.origin.x.value());
+                                ext_cap.set(ev.current_rect.size.width.value().max(1.0));
+                            }
+                            SplitOrientation::Vertical => {
+                                orig_cap.set(ev.current_rect.origin.y.value());
+                                ext_cap.set(ev.current_rect.size.height.value().max(1.0));
+                            }
                         }
-                        SplitOrientation::Vertical => {
-                            orig_cap.set(ev.current_rect.origin.y.value());
-                            ext_cap.set(ev.current_rect.size.height.value().max(1.0));
-                        }
-                    }
-                }
-                Propagation::Continue
-            });
-
-        let orig_sash = Rc::clone(&container_origin);
-        let ext_sash = Rc::clone(&container_extent);
-        ctx.window
-            .interaction
-            .on_event(sash, EventPhase::Target, move |ev| match ev.event {
-                RoutedEvent::PointerDown {
-                    button: PointerButton::Primary,
-                    ..
-                } => {
-                    dragging.set(true);
-                    Propagation::Stop
-                }
-                RoutedEvent::PointerMove { position, .. } if dragging.get() => {
-                    let coord = match orientation {
-                        SplitOrientation::Horizontal => position.x.value(),
-                        SplitOrientation::Vertical => position.y.value(),
-                    };
-                    let next = ((coord - orig_sash.get()) / ext_sash.get()).clamp(0.15, 0.85);
-                    if (next - ratio_cell.get()).abs() > 1e-3 {
-                        ratio_cell.set(next);
-                        (cb.borrow_mut())(next);
-                    }
-                    Propagation::Stop
-                }
-                RoutedEvent::PointerUp { .. } | RoutedEvent::PointerCancel => {
-                    dragging.set(false);
-                    Propagation::Continue
-                }
-                RoutedEvent::KeyDown { key, .. } => {
-                    let delta = match (orientation, key) {
-                        (SplitOrientation::Horizontal, KeyCode::ArrowRight)
-                        | (SplitOrientation::Vertical, KeyCode::ArrowDown) => Some(0.05),
-                        (SplitOrientation::Horizontal, KeyCode::ArrowLeft)
-                        | (SplitOrientation::Vertical, KeyCode::ArrowUp) => Some(-0.05),
-                        _ => None,
-                    };
-                    if let Some(d) = delta {
-                        let next = (ratio_cell.get() + d).clamp(0.15, 0.85);
-                        ratio_cell.set(next);
-                        (cb.borrow_mut())(next);
-                        return Propagation::Stop;
                     }
                     Propagation::Continue
-                }
-                _ => Propagation::Continue,
-            });
+                });
+
+            let orig_sash = Rc::clone(&container_origin);
+            let ext_sash = Rc::clone(&container_extent);
+            ctx.window
+                .interaction
+                .on_event(sash, EventPhase::Target, move |ev| match ev.event {
+                    RoutedEvent::PointerDown {
+                        button: PointerButton::Primary,
+                        ..
+                    } => {
+                        dragging.set(true);
+                        Propagation::Stop
+                    }
+                    RoutedEvent::PointerMove { position, .. } if dragging.get() => {
+                        let coord = match orientation {
+                            SplitOrientation::Horizontal => position.x.value(),
+                            SplitOrientation::Vertical => position.y.value(),
+                        };
+                        let next = ((coord - orig_sash.get()) / ext_sash.get()).clamp(0.15, 0.85);
+                        if (next - ratio_cell.get()).abs() > 1e-3 {
+                            ratio_cell.set(next);
+                            (cb.borrow_mut())(next);
+                        }
+                        Propagation::Stop
+                    }
+                    RoutedEvent::PointerUp { .. } | RoutedEvent::PointerCancel => {
+                        dragging.set(false);
+                        Propagation::Continue
+                    }
+                    RoutedEvent::KeyDown { key, .. } => {
+                        let delta = match (orientation, key) {
+                            (SplitOrientation::Horizontal, KeyCode::ArrowRight)
+                            | (SplitOrientation::Vertical, KeyCode::ArrowDown) => Some(0.05),
+                            (SplitOrientation::Horizontal, KeyCode::ArrowLeft)
+                            | (SplitOrientation::Vertical, KeyCode::ArrowUp) => Some(-0.05),
+                            _ => None,
+                        };
+                        if let Some(d) = delta {
+                            let next = (ratio_cell.get() + d).clamp(0.15, 0.85);
+                            ratio_cell.set(next);
+                            (cb.borrow_mut())(next);
+                            return Propagation::Stop;
+                        }
+                        Propagation::Continue
+                    }
+                    _ => Propagation::Continue,
+                });
+        }
 
         let second = ctx.mount_box(container, b_layout, VisualStyle::default());
         (container, first, sash, second)
@@ -533,7 +546,7 @@ impl TreeView {
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, Vec<NodeId>) {
-        self.mount_with(ctx, parent, |_| {}, |_| {})
+        self.mount_boxed(ctx, parent, None)
     }
 
     pub fn mount_with(
@@ -542,6 +555,22 @@ impl TreeView {
         parent: NodeId,
         on_toggle: impl FnMut(SmolStr) + 'static,
         on_select: impl FnMut(SmolStr) + 'static,
+    ) -> (NodeId, Vec<NodeId>) {
+        self.mount_boxed(
+            ctx,
+            parent,
+            Some(TreeCallbacks {
+                on_toggle: Rc::new(RefCell::new(on_toggle)),
+                on_select: Rc::new(RefCell::new(on_select)),
+            }),
+        )
+    }
+
+    fn mount_boxed(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        cbs: Option<TreeCallbacks>,
     ) -> (NodeId, Vec<NodeId>) {
         let root = ctx.mount_box(
             parent,
@@ -557,13 +586,9 @@ impl TreeView {
             SmolStr::new_static("tree"),
             None,
         );
-        let cbs = TreeCallbacks {
-            on_toggle: Rc::new(RefCell::new(on_toggle)),
-            on_select: Rc::new(RefCell::new(on_select)),
-        };
         let mut nodes = Vec::new();
         for item in &self.items {
-            self.mount_item(ctx, root, item, 0, &cbs, &mut nodes);
+            self.mount_item(ctx, root, item, 0, cbs.as_ref(), &mut nodes);
         }
         (root, nodes)
     }
@@ -574,7 +599,7 @@ impl TreeView {
         parent: NodeId,
         item: &TreeItem,
         depth: usize,
-        cbs: &TreeCallbacks,
+        cbs: Option<&TreeCallbacks>,
         out: &mut Vec<NodeId>,
     ) {
         let indent = px(8.0 + depth as f32 * 14.0);
@@ -604,15 +629,17 @@ impl TreeView {
         attach_row_motion(ctx, row, rest_bg, false);
 
         let is_branch = !item.children.is_empty();
-        let item_id = item.id.clone();
-        let tog = Rc::clone(&cbs.on_toggle);
-        let sel = Rc::clone(&cbs.on_select);
-        wire_click_handler(ctx, row, false, move || {
-            if is_branch {
-                (tog.borrow_mut())(item_id.clone());
-            }
-            (sel.borrow_mut())(item_id.clone());
-        });
+        if let Some(cbs) = cbs {
+            let item_id = item.id.clone();
+            let tog = Rc::clone(&cbs.on_toggle);
+            let sel = Rc::clone(&cbs.on_select);
+            wire_click_handler(ctx, row, false, move || {
+                if is_branch {
+                    (tog.borrow_mut())(item_id.clone());
+                }
+                (sel.borrow_mut())(item_id.clone());
+            });
+        }
 
         let left = ctx.mount_box(
             row,

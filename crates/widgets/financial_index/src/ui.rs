@@ -287,19 +287,19 @@ fn mount_grid_card(
     let (accent, card_bg, border_color, pill_bg) = match direction {
         FinancialIndexDirection::Up => (
             palette.market_up,
-            blend_over(palette.market_up_soft, palette.sunken),
+            blend_over(palette.market_up_soft, palette.content),
             palette.market_up_border,
             palette.market_up_soft,
         ),
         FinancialIndexDirection::Down => (
             palette.market_down,
-            blend_over(palette.market_down_soft, palette.sunken),
+            blend_over(palette.market_down_soft, palette.content),
             palette.market_down_border,
             palette.market_down_soft,
         ),
         FinancialIndexDirection::Flat => (
             palette.divider,
-            palette.sunken,
+            palette.content,
             palette.divider,
             palette.hover_veil,
         ),
@@ -524,13 +524,11 @@ fn render_table(
     let pending_flashes = state.pending_flashes;
     let lang = state.lang;
 
-    let grid = DataGrid::new(columns);
+    let grid = DataGrid::new(columns).on_scroll(on_scroll);
     let _ = grid.mount_virtual_with(
         ctx,
         parent,
         &model,
-        None,
-        on_scroll,
         |_| DataGridRowKind::Cells,
         |ctx, cell, row_idx, col_idx, _col| {
             let Some(selected) = selection.get(row_idx) else {
@@ -657,7 +655,7 @@ fn render_table_cell(
 fn direction_color(
     direction: FinancialIndexDirection,
     flat_color: Color,
-    palette: ObsidianPalette,
+    palette: TerminalPalette,
 ) -> Color {
     match direction {
         FinancialIndexDirection::Up => palette.market_up,

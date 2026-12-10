@@ -262,23 +262,22 @@ impl<'a> CandlestickChartView<'a> {
             ));
         }
 
-        if let Some(last) = self.bars.last() {
-            let ly = price_to_y(last.close);
-            let lx = pad_l + (n as f32 - 0.5) * step;
-            let lcol = ctx.theme.market_color(last.close >= last.open);
-            content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-                vec![
-                    LogicalPoint::new(px(pad_l), px(ly)),
-                    LogicalPoint::new(px(w - pad_r), px(ly)),
-                ],
-                px(1.0),
-                lcol.with_opacity(0.45),
-            )));
-            content.layers.push(ChartLayer::Discs(vec![
-                DiscInstance::new(LogicalPoint::new(px(lx), px(ly)), 2.8, lcol)
-                    .with_glow(glow.beacon_width, glow.beacon_alpha),
-            ]));
-        }
+        let last = self.bars.last().expect("non-empty bars");
+        let ly = price_to_y(last.close);
+        let lx = pad_l + (n as f32 - 0.5) * step;
+        let lcol = ctx.theme.market_color(last.close >= last.open);
+        content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
+            vec![
+                LogicalPoint::new(px(pad_l), px(ly)),
+                LogicalPoint::new(px(w - pad_r), px(ly)),
+            ],
+            px(1.0),
+            lcol.with_opacity(0.45),
+        )));
+        content.layers.push(ChartLayer::Discs(vec![
+            DiscInstance::new(LogicalPoint::new(px(lx), px(ly)), 2.8, lcol)
+                .with_glow(glow.beacon_width, glow.beacon_alpha),
+        ]));
 
         content
     }

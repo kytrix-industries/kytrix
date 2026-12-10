@@ -10,7 +10,7 @@ use ui_core::{
 use crate::{
     controls::{Badge, BadgeTone, Button, ButtonTone, RatioBar},
     finance::{NumericText, PriceDelta},
-    kit::{GlassPanel, IconName, SunkenBox, UiContext},
+    kit::{ContentBox, GlassPanel, IconName, UiContext},
     theme::{ControlSize, TextRole},
 };
 
@@ -104,7 +104,7 @@ impl MetricTile {
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
-        let tile = SunkenBox::new()
+        let tile = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .column()
@@ -251,7 +251,7 @@ impl TickerStrip {
             VisualStyle::default(),
         );
         Button::new(self.symbol.clone())
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Sm)
             .trailing_icon(IconName::ChevronDown)
             .tabular(true)
@@ -308,7 +308,7 @@ impl TickerStrip {
         );
         FeedStatusPill::new(self.feed).mount(ctx, right);
         Button::new("⌘K")
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .leading_icon(IconName::Terminal)
             .mount(ctx, right);

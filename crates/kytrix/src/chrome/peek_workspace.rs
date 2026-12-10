@@ -593,7 +593,7 @@ impl PeekWorkspaceOverlay {
         self.pending_focus_input = false;
     }
 
-    fn sync_form_editor(&mut self, window: &mut Window, theme: &Theme, tr: &Translate) {
+    fn sync_form_editor(&mut self, window: &mut Window, _theme: &Theme, _tr: &Translate) {
         let Some(text_node) = self.form_text_node else {
             return;
         };
@@ -601,27 +601,7 @@ impl PeekWorkspaceOverlay {
             return;
         };
         let live = SmolStr::new(editor.text());
-        if live.is_empty() && !self.form_placeholder_active {
-            let ph = tr.text("shell.workspace.name_placeholder");
-            let mut content = window.texts.get(text_node).cloned().unwrap_or_default();
-            content.text = ph;
-            content.spans.clear();
-            content.style_override =
-                Some(theme.text_style(TextRole::Body, theme.palette.text_muted));
-            content.version = content.version.wrapping_add(1);
-            window.texts.set(text_node, content);
-            window.mark_scene_dirty();
-            self.form_placeholder_active = true;
-        } else if !live.is_empty() && self.form_placeholder_active {
-            let mut content = window.texts.get(text_node).cloned().unwrap_or_default();
-            content.text = live.clone();
-            content.style_override =
-                Some(theme.text_style(TextRole::Body, theme.palette.text_primary));
-            content.version = content.version.wrapping_add(1);
-            window.texts.set(text_node, content);
-            window.mark_scene_dirty();
-            self.form_placeholder_active = false;
-        }
+        self.form_placeholder_active = live.is_empty();
         self.form_draft = live;
     }
 
@@ -1060,7 +1040,7 @@ impl PeekWorkspaceOverlay {
                 .padding(LogicalEdges::all(px(8.0)))
                 .gap(px(0.0), px(6.0))
                 .flex_shrink(0.0),
-            theme.surface_visual(SurfaceRole::Sunken),
+            theme.surface_visual(SurfaceRole::Content),
         );
         let title_key = match self.form_mode {
             InlineForm::Add => "shell.workspace.add",
@@ -1284,7 +1264,7 @@ fn mount_workspace_row(
     let (badge_bg, badge_fg) = if is_active {
         (p.accent, p.on_accent)
     } else {
-        (p.sunken, p.text_muted)
+        (p.content, p.text_muted)
     };
     let idx_badge = ctx.mount_box(
         select_area,
@@ -1378,7 +1358,7 @@ fn mount_account_row(
             .justify_between()
             .gap(px(8.0), px(0.0)),
         VisualStyle::default()
-            .with_background(p.sunken)
+            .with_background(p.content)
             .with_border(px(1.0), p.divider)
             .with_radius(theme.radius.control),
     );

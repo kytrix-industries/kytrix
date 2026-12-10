@@ -3,13 +3,13 @@ use std::num::NonZeroIsize;
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
 };
-use smallvec::SmallVec;
 use smol_str::SmolStr;
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, InvalidateRect, ScreenToClient,
+            ClientToScreen, DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, InvalidateRect,
+            ScreenToClient,
         },
         System::{
             LibraryLoader::GetModuleHandleW,
@@ -21,22 +21,15 @@ use windows::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
                 SetProcessDpiAwarenessContext,
             },
-            Input::{
-                Ime::{
-                    CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR,
-                    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
-                    ImmSetCompositionWindow,
-                },
-                KeyboardAndMouse::{
-                    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
-                    TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
-                    VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11,
-                    VK_F12, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN,
-                    VK_MENU, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6,
-                    VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR,
-                    VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
-                    VK_SPACE, VK_TAB, VK_UP,
-                },
+            Input::KeyboardAndMouse::{
+                GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+                TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
+                VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12,
+                VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+                VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
+                VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PACKET, VK_PRIOR,
+                VK_PROCESSKEY, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
+                VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
             },
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
@@ -47,14 +40,13 @@ use windows::{
                 SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor,
                 SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WHEEL_DELTA,
                 WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
-                WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-                WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
-                WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-                WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
-                WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_RBUTTONDOWN,
-                WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN,
-                WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_MAXIMIZEBOX,
-                WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+                WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+                WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
+                WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+                WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+                WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
+                WS_THICKFRAME,
             },
         },
     },
@@ -64,19 +56,19 @@ use windows::{
 use crate::{
     error::PlatformError,
     event::{
-        Appearance, ImeEvent, ImePreedit, InputKind, KeyCode, KeyState, Modifiers, PointerButton,
-        ScrollDelta, ScrollPhase,
+        Appearance, InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta,
+        ScrollPhase,
     },
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     platform::{
-        PlatformWindow, WindowConfig,
+        EditorImeSnapshot, PlatformWindow, WindowConfig,
         windows::{
             chrome::{
                 ChromeLayout, apply_immersive_dark_mode, extend_frame_into_client,
                 handle_nccalcsize, handle_nchittest,
             },
             event_loop::Win32EventLoop,
-            tsf::TsfBridge,
+            tsf::{TsfBridge, TsfRuntime},
         },
     },
     style::Cursor,
@@ -94,6 +86,7 @@ struct Win32WindowState {
     last_hittest: u32,
     nc_max_pressed: bool,
     mouse_inside: bool,
+    window_focused: bool,
     high_surrogate: Option<u16>,
     last_dark_mode: bool,
     close_requested: bool,
@@ -106,6 +99,7 @@ pub struct Win32Window {
     hinstance: isize,
     state_ptr: *mut Win32WindowState,
     tsf: TsfBridge,
+    tsf_runtime: Option<TsfRuntime>,
 }
 
 impl Win32Window {
@@ -154,6 +148,7 @@ impl Win32Window {
             last_hittest: HTCLIENT,
             nc_max_pressed: false,
             mouse_inside: false,
+            window_focused: false,
             high_surrogate: None,
             last_dark_mode: system_dark,
             close_requested: false,
@@ -189,6 +184,8 @@ impl Win32Window {
             }
             PlatformError::WindowCreate(e.to_string().into())
         })?;
+
+        let tsf_runtime = TsfRuntime::attach(hwnd);
 
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -232,6 +229,7 @@ impl Win32Window {
             hinstance: hinstance.0 as isize,
             state_ptr,
             tsf: TsfBridge::new(),
+            tsf_runtime,
         })
     }
 
@@ -279,6 +277,14 @@ impl Win32Window {
 
     pub fn tsf_mut(&mut self) -> &mut TsfBridge {
         &mut self.tsf
+    }
+
+    pub fn sync_ime_state(&mut self, snapshot: Option<&EditorImeSnapshot>) {
+        let dpr = self.scale_factor().value().max(1.0);
+        let focused = unsafe { !self.state_ptr.is_null() && (*self.state_ptr).window_focused };
+        if let Some(rt) = self.tsf_runtime.as_mut() {
+            rt.sync_editor_state(snapshot, dpr, focused);
+        }
     }
 
     pub fn set_chrome_layout(&mut self, chrome: ChromeLayout) {
@@ -339,6 +345,18 @@ impl Win32Window {
                 std::mem::take(&mut (*self.state_ptr).pending_inputs)
             }
         };
+        for ev in &out {
+            if let InputKind::WindowFocusChanged { focused } = ev
+                && let Some(rt) = self.tsf_runtime.as_mut()
+            {
+                rt.on_window_focus(*focused);
+            }
+        }
+        if let Some(rt) = self.tsf_runtime.as_mut() {
+            for ime in rt.drain_events() {
+                out.push(InputKind::Ime(ime));
+            }
+        }
         for ime in self.tsf.drain_events() {
             out.push(InputKind::Ime(ime));
         }
@@ -352,6 +370,7 @@ impl Win32Window {
 
 impl Drop for Win32Window {
     fn drop(&mut self) {
+        self.tsf_runtime = None;
         unsafe {
             if !self.hwnd.0.is_null() {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -440,19 +459,28 @@ impl PlatformWindow for Win32Window {
     fn set_ime_spot(&mut self, rect: LogicalRect) {
         self.tsf.set_caret_rect(rect);
         let dpr = self.scale_factor().value().max(1.0);
-        let x = (rect.origin.x.value() * dpr).round() as i32;
-        let y = ((rect.origin.y.value() + rect.size.height.value()) * dpr).round() as i32;
-        unsafe {
-            let himc = ImmGetContext(self.hwnd);
-            if !himc.0.is_null() {
-                let comp = COMPOSITIONFORM {
-                    dwStyle: CFS_POINT,
-                    ptCurrentPos: POINT { x, y },
-                    rcArea: RECT::default(),
-                };
-                let _ = ImmSetCompositionWindow(himc, &comp);
-                let _ = ImmReleaseContext(self.hwnd, himc);
+        let hwnd = self.hwnd;
+        if let Some(rt) = self.tsf_runtime.as_mut() {
+            let mut tl = POINT {
+                x: (rect.origin.x.value() * dpr).round() as i32,
+                y: (rect.origin.y.value() * dpr).round() as i32,
+            };
+            let mut br = POINT {
+                x: ((rect.origin.x.value() + rect.size.width.value().max(1.0)) * dpr).round()
+                    as i32,
+                y: ((rect.origin.y.value() + rect.size.height.value().max(1.0)) * dpr).round()
+                    as i32,
+            };
+            unsafe {
+                let _ = ClientToScreen(hwnd, &mut tl);
+                let _ = ClientToScreen(hwnd, &mut br);
             }
+            rt.set_caret_screen_rect(RECT {
+                left: tl.x,
+                top: tl.y,
+                right: br.x,
+                bottom: br.y,
+            });
         }
     }
 
@@ -605,32 +633,6 @@ fn map_vk_to_keycode(vk: u16) -> KeyCode {
     }
 }
 
-fn read_ime_string(
-    hwnd: HWND,
-    flag: windows::Win32::UI::Input::Ime::IME_COMPOSITION_STRING,
-) -> Option<SmolStr> {
-    unsafe {
-        let himc = ImmGetContext(hwnd);
-        if himc.0.is_null() {
-            return None;
-        }
-        let byte_len = ImmGetCompositionStringW(himc, flag, None, 0);
-        if byte_len <= 0 {
-            let _ = ImmReleaseContext(hwnd, himc);
-            return None;
-        }
-        let mut buf = vec![0u16; (byte_len as usize) / 2];
-        let written =
-            ImmGetCompositionStringW(himc, flag, Some(buf.as_mut_ptr().cast()), byte_len as u32);
-        let _ = ImmReleaseContext(hwnd, himc);
-        if written <= 0 {
-            return None;
-        }
-        buf.truncate((written as usize) / 2);
-        Some(SmolStr::from(String::from_utf16_lossy(&buf)))
-    }
-}
-
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -769,12 +771,14 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_SETFOCUS => {
+            state.window_focused = true;
             state
                 .pending_inputs
                 .push(InputKind::WindowFocusChanged { focused: true });
             LRESULT(0)
         }
         WM_KILLFOCUS => {
+            state.window_focused = false;
             state
                 .pending_inputs
                 .push(InputKind::WindowFocusChanged { focused: false });
@@ -908,6 +912,9 @@ unsafe extern "system" fn window_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = (wparam.0 & 0xFFFF) as u16;
+            if vk == VK_PROCESSKEY.0 || vk == VK_PACKET.0 {
+                return LRESULT(0);
+            }
             let repeat = ((lparam.0 >> 30) & 1) != 0;
             state.pending_inputs.push(InputKind::Key {
                 code: map_vk_to_keycode(vk),
@@ -920,6 +927,9 @@ unsafe extern "system" fn window_proc(
         }
         WM_KEYUP | WM_SYSKEYUP => {
             let vk = (wparam.0 & 0xFFFF) as u16;
+            if vk == VK_PROCESSKEY.0 || vk == VK_PACKET.0 {
+                return LRESULT(0);
+            }
             state.pending_inputs.push(InputKind::Key {
                 code: map_vk_to_keycode(vk),
                 state: KeyState::Up,
@@ -960,42 +970,6 @@ unsafe extern "system" fn window_proc(
                 }
             }
             LRESULT(0)
-        }
-        WM_IME_STARTCOMPOSITION => {
-            state.pending_inputs.push(InputKind::Ime(ImeEvent::Enabled));
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_IME_COMPOSITION => {
-            let flags = lparam.0 as u32;
-            if (flags & GCS_RESULTSTR.0) != 0
-                && let Some(text) = read_ime_string(hwnd, GCS_RESULTSTR)
-                && !text.is_empty()
-            {
-                state.pending_inputs.push(InputKind::Ime(ImeEvent::Commit {
-                    text,
-                    replace_range: None,
-                }));
-            }
-            if (flags & GCS_COMPSTR.0) != 0
-                && let Some(text) = read_ime_string(hwnd, GCS_COMPSTR)
-            {
-                let len = text.len();
-                state
-                    .pending_inputs
-                    .push(InputKind::Ime(ImeEvent::Preedit(Box::new(ImePreedit {
-                        text,
-                        cursor: Some(len..len),
-                        clauses: SmallVec::new(),
-                        replace_range: None,
-                    }))));
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_IME_ENDCOMPOSITION => {
-            state
-                .pending_inputs
-                .push(InputKind::Ime(ImeEvent::Disabled));
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE => {
             state.close_requested = true;

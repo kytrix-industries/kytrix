@@ -9,7 +9,7 @@ use ui_core::{
 };
 use ui_kit::{
     kit::{IconName, UiContext},
-    theme::{Appearance, MarketColorScheme},
+    theme::MarketColorScheme,
 };
 use widget::prelude::*;
 
@@ -40,7 +40,6 @@ pub struct CryptocurrencyEtfWidget {
     account_id: Option<SmolStr>,
     last_account_gen: u64,
     last_language: Locale,
-    last_appearance: Appearance,
     last_market_scheme: MarketColorScheme,
     last_viewport: LogicalSize,
     last_plot_size: LogicalSize,
@@ -617,7 +616,6 @@ impl Widget for CryptocurrencyEtfWidget {
         let account_id = ctx.host.account.current();
         let last_account_gen = ctx.host.account.generation();
         let last_language = ctx.host.language.current();
-        let last_appearance = ctx.ui.theme.config.appearance;
         let last_market_scheme = ctx.ui.theme.config.market_scheme;
         let last_viewport = ctx.ui.window.viewport;
 
@@ -662,7 +660,6 @@ impl Widget for CryptocurrencyEtfWidget {
             account_id,
             last_account_gen,
             last_language,
-            last_appearance,
             last_market_scheme,
             last_viewport,
             last_plot_size: initial_plot_size,
@@ -709,14 +706,9 @@ impl Widget for CryptocurrencyEtfWidget {
         }
 
         let current_lang = ctx.host.language.current();
-        let current_appearance = ctx.ui.theme.config.appearance;
         let current_scheme = ctx.ui.theme.config.market_scheme;
-        if current_lang != self.last_language
-            || current_appearance != self.last_appearance
-            || current_scheme != self.last_market_scheme
-        {
+        if current_lang != self.last_language || current_scheme != self.last_market_scheme {
             self.last_language = current_lang;
-            self.last_appearance = current_appearance;
             self.last_market_scheme = current_scheme;
             apply_shell_theme(&mut ctx.ui, &self.shell, &ctx.host.language);
             self.mark_all_dirty();
@@ -761,7 +753,6 @@ impl Widget for CryptocurrencyEtfWidget {
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
         self.last_language = ctx.host.language.current();
-        self.last_appearance = ctx.ui.theme.config.appearance;
         self.last_market_scheme = ctx.ui.theme.config.market_scheme;
         apply_shell_theme(&mut ctx.ui, &self.shell, &ctx.host.language);
         self.mark_all_dirty();

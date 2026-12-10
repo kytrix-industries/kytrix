@@ -91,7 +91,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
 
     if signed_in && let (Some(count), Some(limit)) = (monitored_count, effective_limit) {
         let label = format_smolstr!("{count}/{limit}");
-        let pill = SunkenBox::new()
+        let pill = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .row()
@@ -135,7 +135,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
         IconName::Sliders,
         lang.text("widget.ethereum_wallet.manage"),
     )
-    .tone(ButtonTone::Glass)
+    .tone(ButtonTone::Default)
     .size(ControlSize::Xs)
     .disabled(!signed_in)
     .mount_with(ctx, toolbar_slot, move || {

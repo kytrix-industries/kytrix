@@ -9,17 +9,6 @@ use url::Url;
 use crate::error::ConfigError;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum Appearance {
-    #[serde(rename = "light")]
-    Light,
-    #[default]
-    #[serde(rename = "dark")]
-    Dark,
-    #[serde(rename = "system")]
-    System,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum MarketColorScheme {
     #[default]
     #[serde(rename = "international")]
@@ -37,17 +26,6 @@ pub enum UiDensity {
     Balanced,
     #[serde(rename = "comfortable")]
     Comfortable,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum GlassRestraint {
-    #[serde(rename = "subtle")]
-    Subtle,
-    #[default]
-    #[serde(rename = "standard")]
-    Standard,
-    #[serde(rename = "crisp")]
-    Crisp,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -331,10 +309,8 @@ pub struct TranslationSettings {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    pub appearance: Appearance,
     pub market_color_scheme: MarketColorScheme,
     pub density: UiDensity,
-    pub glass_restraint: GlassRestraint,
     pub reduce_motion: bool,
     pub locale: Locale,
     pub data_time_zone: DataTimeZone,

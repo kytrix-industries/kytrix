@@ -188,8 +188,8 @@ impl GalleryOverlay {
                 .fill()
                 .min_size(px(0.0), px(0.0)),
             VisualStyle::default()
-                .with_background(p.sunken)
-                .with_border(px(1.0), p.divider)
+                .with_background(p.content)
+                .with_border(px(1.0), p.content_border)
                 .with_radius(ctx.theme.radius.panel),
         );
         self.placeholder_well = Some(well);

@@ -2,15 +2,17 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ui_core::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
+    app::EditorOp,
     color::Color,
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
     headless::{HeadlessApp, HeadlessBackend},
     math::{CornerRadii, LogicalPoint, LogicalSize, ScaleFactor, px},
+    platform::ImeInputPurpose,
     style::{
         Clip, FocusRingStyle, LayoutStyle, NodeStateStyle, RimLightStyle, StateStyleTarget,
         VisualStyle,
     },
-    text::{TextContent, TextEditor, TextStyle},
+    text::{TextContent, TextEditor, TextStyle, TextWrap},
     tree::{FocusPolicy, NodeKind, TextNodeId},
 };
 
@@ -46,12 +48,11 @@ fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
             .set_layout_style(root, Arc::new(LayoutStyle::default().fill()));
 
         let rim = RimLightStyle::new(
-            120.0,
             Color::srgb(1.0, 1.0, 1.0, 0.45),
             Color::srgb(0.85, 0.90, 1.0, 0.28),
             Color::srgb(1.0, 1.0, 1.0, 0.14),
             Color::srgb(1.0, 1.0, 1.0, 0.05),
-            44.0,
+            18.0,
         );
         let btn = win
             .tree
@@ -71,7 +72,7 @@ fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
                     VisualStyle::default()
                         .with_background(Color::hex(0x181B22))
                         .with_radius(px(4.0))
-                        .with_border(px(1.0), rim.base_hairline)
+                        .with_border(px(1.0), rim.bottom_hairline)
                         .with_rim(rim),
                 ),
             )
@@ -83,7 +84,7 @@ fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
                 .with_rest(
                     StateStyleTarget::default()
                         .with_fill(Color::hex(0x181B22))
-                        .with_border_color(rim.base_hairline)
+                        .with_border_color(rim.bottom_hairline)
                         .with_rim_boost(1.0)
                         .with_scale(1.0),
                 )
@@ -472,4 +473,341 @@ fn gpu_motion_slot_pivot_rotation_scale_and_composition_math() {
     let (cx, cy) = apply(composed, 10.0, 0.0);
     assert!((cx - 105.0).abs() < 1e-3);
     assert!(cy.abs() < 1e-3);
+}
+
+#[test]
+fn state_style_focused_beats_hovered_when_cursor_is_over_input() {
+    let mut app = HeadlessApp::new(HeadlessBackend::CpuReference);
+    let win_id = app
+        .create_window(
+            "focus-over-hover",
+            LogicalSize::new(px(300.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+
+    let rest_border = Color::hex(0x2A2D36);
+    let hover_border = Color::hex(0x64748B);
+    let focus_border = Color::hex(0xDDD6C7);
+
+    let (container, text_node) = {
+        let win = app.window_mut(win_id).expect("win");
+        let root = win.tree.root();
+        let _ = win
+            .tree
+            .set_layout_style(root, Arc::new(LayoutStyle::default().fill()));
+        let container = win
+            .tree
+            .create_node(
+                root,
+                NodeKind::Box,
+                Arc::new(
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(20.0), px(20.0))
+                        .size(px(220.0), px(30.0)),
+                ),
+                Arc::new(
+                    VisualStyle::default()
+                        .with_background(Color::hex(0x14171E))
+                        .with_border(px(1.0), rest_border),
+                ),
+            )
+            .expect("container");
+        win.set_state_style(
+            container,
+            NodeStateStyle::default()
+                .with_rest(
+                    StateStyleTarget::default()
+                        .with_fill(Color::hex(0x14171E))
+                        .with_border_color(rest_border),
+                )
+                .with_hover(
+                    StateStyleTarget::default()
+                        .with_fill(Color::hex(0x191D26))
+                        .with_border_color(hover_border),
+                )
+                .with_focused(
+                    StateStyleTarget::default()
+                        .with_fill(Color::hex(0x14171E))
+                        .with_border_color(focus_border),
+                )
+                .with_focus_within(true)
+                .with_durations(0.01, 0.01),
+        );
+        let text_node = win
+            .tree
+            .create_node(
+                container,
+                NodeKind::Text(TextNodeId(11)),
+                Arc::new(LayoutStyle::default().fill()),
+                VisualStyle::default_arc(),
+            )
+            .expect("text");
+        win.tree.rare_mut(text_node).expect("rare").focus_policy = FocusPolicy::TabStop;
+        win.texts.set(
+            text_node,
+            TextContent::styled("", TextStyle::default().with_color(Color::WHITE)),
+        );
+        win.editors.insert(text_node, TextEditor::new(false));
+        (container, text_node)
+    };
+
+    app.step_window(win_id, 16.0).expect("rest");
+
+    app.inject_input(
+        win_id,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(60.0), px(35.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(win_id, 30.0).expect("hovered");
+    let hover_cur = app
+        .window(win_id)
+        .expect("win")
+        .timeline
+        .node_motion(container)
+        .border_color
+        .expect("hover border")
+        .to_srgb_u8();
+    let hb = hover_border.to_srgb_u8();
+    assert!(hover_cur[0].abs_diff(hb[0]) <= 8);
+
+    app.click(win_id, 60.0, 35.0);
+    app.step_window(win_id, 30.0)
+        .expect("focused while still hovered");
+    assert_eq!(
+        app.window(win_id).expect("win").interaction.focus.focused(),
+        Some(text_node)
+    );
+    let focused_while_hovered = app
+        .window(win_id)
+        .expect("win")
+        .timeline
+        .node_motion(container)
+        .border_color
+        .expect("focused border")
+        .to_srgb_u8();
+    let fb = focus_border.to_srgb_u8();
+    assert!(
+        focused_while_hovered[0].abs_diff(fb[0]) <= 8
+            && focused_while_hovered[1].abs_diff(fb[1]) <= 8,
+        "focused border must override hovered border while cursor stays over input"
+    );
+
+    app.inject_input(
+        win_id,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(4.0), px(4.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(win_id, 30.0)
+        .expect("pointer left while focused");
+    let focused_unhovered = app
+        .window(win_id)
+        .expect("win")
+        .timeline
+        .node_motion(container)
+        .border_color
+        .expect("unhovered focused border")
+        .to_srgb_u8();
+    assert!(focused_unhovered[0].abs_diff(fb[0]) <= 8);
+}
+
+#[test]
+fn editor_ops_clear_counter_clipboard_first_click_and_ime_snapshot() {
+    let mut app = HeadlessApp::new(HeadlessBackend::CpuReference);
+    let win_id = app
+        .create_window(
+            "editor-ops",
+            LogicalSize::new(px(360.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+
+    let (text_node, clear_btn, counter_node) = {
+        let win = app.window_mut(win_id).expect("win");
+        let root = win.tree.root();
+        let _ = win
+            .tree
+            .set_layout_style(root, Arc::new(LayoutStyle::default().fill()));
+        let text_node = win
+            .tree
+            .create_node(
+                root,
+                NodeKind::Text(TextNodeId(21)),
+                Arc::new(
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(20.0), px(20.0))
+                        .size(px(220.0), px(28.0)),
+                ),
+                VisualStyle::default_arc(),
+            )
+            .expect("text");
+        win.tree.rare_mut(text_node).expect("rare").focus_policy = FocusPolicy::TabStop;
+        win.texts.set(
+            text_node,
+            TextContent::styled(
+                "abcdef",
+                TextStyle::default()
+                    .with_size(px(14.0))
+                    .with_wrap(TextWrap::NoWrap)
+                    .with_color(Color::WHITE),
+            ),
+        );
+        let clear_btn = win
+            .tree
+            .create_node(
+                root,
+                NodeKind::Box,
+                Arc::new(
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(244.0), px(26.0))
+                        .size(px(16.0), px(16.0)),
+                ),
+                VisualStyle::default_arc(),
+            )
+            .expect("clear");
+        let counter_node = win
+            .tree
+            .create_node(
+                root,
+                NodeKind::Text(TextNodeId(22)),
+                Arc::new(
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(270.0), px(26.0)),
+                ),
+                VisualStyle::default_arc(),
+            )
+            .expect("counter");
+        win.texts.set(
+            counter_node,
+            TextContent::styled("6/10", TextStyle::default().with_color(Color::WHITE)),
+        );
+        let mut editor = TextEditor::with_text("abcdef", false);
+        editor.set_max_chars(Some(10));
+        editor.set_clear_button_node(Some(clear_btn));
+        editor.set_counter_text_node(Some(counter_node));
+        editor.set_placeholder("empty", Color::hex(0x888888));
+        win.editors.insert(text_node, editor);
+        (text_node, clear_btn, counter_node)
+    };
+
+    app.step_window(win_id, 16.0)
+        .expect("initial unfocused frame");
+
+    app.click(win_id, 38.0, 34.0);
+    app.step_window(win_id, 16.0)
+        .expect("first click hits middle");
+    let first_caret = app.window(win_id).expect("win").editors[&text_node]
+        .selection()
+        .focus;
+    assert!(
+        first_caret > 0 && first_caret < 6,
+        "first click while unfocused must place caret inside text, got {first_caret}"
+    );
+
+    let snap = app
+        .window(win_id)
+        .expect("win")
+        .focused_editor_ime_snapshot()
+        .expect("ime snapshot");
+    assert_eq!(snap.text, "abcdef");
+    assert_eq!(snap.purpose, ImeInputPurpose::Text);
+    assert!(snap.caret_rect.size.height.value() > 0.0);
+
+    app.inject_input(
+        win_id,
+        InputKind::Key {
+            code: KeyCode::KeyA,
+            state: KeyState::Down,
+            modifiers: Modifiers::CTRL,
+            repeat: false,
+            text: None,
+        },
+    );
+    app.inject_input(
+        win_id,
+        InputKind::Key {
+            code: KeyCode::KeyC,
+            state: KeyState::Down,
+            modifiers: Modifiers::CTRL,
+            repeat: false,
+            text: None,
+        },
+    );
+    app.step_window(win_id, 16.0).expect("copy");
+
+    app.window_mut(win_id)
+        .expect("win")
+        .editor_ops()
+        .borrow_mut()
+        .push(EditorOp::Clear {
+            node: text_node,
+            refocus: true,
+        });
+    app.step_window(win_id, 16.0).expect("clear op");
+    {
+        let w = app.window(win_id).expect("win");
+        assert_eq!(w.editors[&text_node].text(), "");
+        assert_eq!(w.interaction.focus.focused(), Some(text_node));
+        assert_eq!(
+            w.tree
+                .geometry(clear_btn)
+                .unwrap()
+                .local_rect
+                .size
+                .width
+                .value(),
+            0.0
+        );
+        assert_eq!(w.texts.get(counter_node).unwrap().text.as_str(), "0/10");
+    }
+
+    app.inject_input(
+        win_id,
+        InputKind::Key {
+            code: KeyCode::KeyV,
+            state: KeyState::Down,
+            modifiers: Modifiers::CTRL,
+            repeat: false,
+            text: None,
+        },
+    );
+    app.step_window(win_id, 16.0).expect("paste");
+    {
+        let w = app.window(win_id).expect("win");
+        assert_eq!(w.editors[&text_node].text(), "abcdef");
+        assert!(
+            w.tree
+                .geometry(clear_btn)
+                .unwrap()
+                .local_rect
+                .size
+                .width
+                .value()
+                > 0.0
+        );
+        assert_eq!(w.texts.get(counter_node).unwrap().text.as_str(), "6/10");
+    }
+
+    app.window_mut(win_id)
+        .expect("win")
+        .editor_ops()
+        .borrow_mut()
+        .push(EditorOp::SetText {
+            node: text_node,
+            text: "1234".into(),
+            emit_change: true,
+        });
+    app.step_window(win_id, 16.0).expect("set text op");
+    assert_eq!(
+        app.window(win_id).expect("win").editors[&text_node].text(),
+        "1234"
+    );
 }

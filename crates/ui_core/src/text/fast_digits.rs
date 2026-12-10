@@ -5,13 +5,14 @@ use smol_str::SmolStr;
 use crate::{
     color::Color,
     style::FontSlant,
-    text::cache::{FontKey, ShapedGlyph, ShapedLine, ShapedParagraph, ShapedRun},
+    text::cache::{FontKey, ShapedCluster, ShapedGlyph, ShapedLine, ShapedParagraph, ShapedRun},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FastFontTableKey {
     pub font_family: SmolStr,
     pub size_q: u16,
+    pub line_height_q: u16,
     pub weight: u16,
     pub slant: FontSlant,
     pub tabular_nums: bool,
@@ -30,6 +31,7 @@ pub struct FastAsciiTable {
     pub font_size: f32,
     pub ascent: f32,
     pub descent: f32,
+    pub cap_height: f32,
     pub line_height: f32,
     pub skew_deg: f32,
     pub tabular_digit_advance: f32,
@@ -70,6 +72,11 @@ impl FastAsciiTable {
         }
         let ascent = (metrics.ascent * scale).max(font_size * 0.75);
         let descent = (metrics.descent * scale).abs().max(font_size * 0.2);
+        let cap_height = if metrics.cap_height > 0.0 {
+            metrics.cap_height * scale
+        } else {
+            font_size * 0.7
+        };
         let leading = (metrics.leading * scale).max(0.0);
         let natural = ascent + descent + leading;
         let line_height = (font_size * line_height_mult).max(natural);
@@ -83,6 +90,7 @@ impl FastAsciiTable {
             font_size,
             ascent,
             descent,
+            cap_height,
             line_height,
             skew_deg,
             tabular_digit_advance: if tabular_nums { max_digit_adv } else { 0.0 },
@@ -110,13 +118,15 @@ impl FastAsciiTable {
         text: &str,
         color: Color,
         letter_spacing: f32,
-        max_width: Option<f32>,
+        wrap_limit: Option<f32>,
+        align_width: Option<f32>,
         align_factor: f32,
     ) -> Option<ShapedParagraph> {
         if !self.can_shape(text) {
             return None;
         }
         let mut glyphs = Vec::with_capacity(text.len());
+        let mut clusters = Vec::with_capacity(text.len());
         let mut pen_x = 0.0f32;
         for (byte_idx, b) in text.bytes().enumerate() {
             let entry = self.entries[(b - 0x20) as usize]?;
@@ -130,27 +140,39 @@ impl FastAsciiTable {
             } else {
                 0.0
             };
+            let step = advance + letter_spacing;
             glyphs.push(ShapedGlyph {
                 glyph_id: entry.glyph_id,
                 x: pen_x + x_offset,
                 y: 0.0,
-                advance: advance + letter_spacing,
+                advance: step,
                 byte_start: byte_idx as u32,
                 byte_end: (byte_idx + 1) as u32,
             });
-            pen_x += advance + letter_spacing;
+            clusters.push(ShapedCluster {
+                x: pen_x,
+                advance: step,
+                byte_start: byte_idx as u32,
+                byte_end: (byte_idx + 1) as u32,
+                is_rtl: false,
+                is_newline: false,
+            });
+            pen_x += step;
         }
-        if let Some(limit) = max_width
+        if let Some(limit) = wrap_limit
             && pen_x > limit + 0.01
         {
             return None;
         }
         let line_width = pen_x;
-        let container_w = max_width.unwrap_or(line_width).max(line_width);
+        let container_w = align_width.unwrap_or(line_width).max(line_width);
         let align_offset = ((container_w - line_width) * align_factor).max(0.0);
         if align_offset > 0.0 {
             for g in &mut glyphs {
                 g.x += align_offset;
+            }
+            for c in &mut clusters {
+                c.x += align_offset;
             }
         }
         let baseline =
@@ -166,6 +188,7 @@ impl FastAsciiTable {
             baseline,
             ascent: self.ascent,
             descent: self.descent,
+            cap_height: self.cap_height,
             x_start: align_offset,
             advance: line_width,
             glyphs,
@@ -178,7 +201,9 @@ impl FastAsciiTable {
             baseline,
             width: line_width,
             x_offset: align_offset,
+            ends_with_newline: false,
             runs: vec![run],
+            clusters,
         };
         Some(ShapedParagraph {
             width: line_width,

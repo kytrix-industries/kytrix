@@ -1275,15 +1275,10 @@ settings_ui:
     translation:
       title: 翻译
   appearance:
-    dark: 深色
     language: 语言
     language_description: 选择显示的语言
     language_en: English
     language_zh_cn: 简体中文
-    light: 浅色
-    mode: 模式
-    mode_description: 选择外观模式
-    system: 跟随系统
     title: 外观
   data_format:
     description: 选择各个部件显示数据时间时使用的时区，所有数据时间都会按该时区换算
@@ -1480,10 +1475,6 @@ shell:
     density_compact: 紧凑
     density_balanced: 平衡
     density_comfortable: 舒适
-    glass_restraint: 磨砂强度
-    glass_subtle: 柔和
-    glass_standard: 标准
-    glass_crisp: 清透
     reduce_motion: 减少动效
     protocol: 协议类型
     protocol_http: HTTP

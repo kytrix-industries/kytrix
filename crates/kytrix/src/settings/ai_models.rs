@@ -607,7 +607,7 @@ pub(super) fn mount_ai_models(
     );
     let commit_actions = actions.clone();
     Button::new(tr.text("common.confirm"))
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Sm)
         .disabled(state.dir_draft.is_none())
         .mount_with(ui, dir_row, move || {
@@ -958,7 +958,7 @@ fn mount_model_row(
                 let task_id = t.id;
                 let pause_actions = actions.clone();
                 Button::new(tr.text("settings_ui.ai.pause"))
-                    .tone(ButtonTone::Glass)
+                    .tone(ButtonTone::Default)
                     .size(ControlSize::Xs)
                     .mount_with(ui, btn_col, move || {
                         push_action(
@@ -1105,7 +1105,7 @@ fn mount_model_row(
             let use_id = SmolStr::new_static(entry.id);
             let use_actions = actions.clone();
             Button::new(use_label)
-                .tone(ButtonTone::Glass)
+                .tone(ButtonTone::Default)
                 .size(ControlSize::Xs)
                 .mount_with(ui, btn_col, move || {
                     push_action(
@@ -1150,7 +1150,7 @@ fn mount_model_row(
         let dl_id = SmolStr::new_static(entry.id);
         let dl_actions = actions.clone();
         Button::new(tr.text("settings_ui.ai.download"))
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .disabled(!supported)
             .mount_with(ui, btn_col, move || {

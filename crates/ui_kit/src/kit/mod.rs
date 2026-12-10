@@ -15,5 +15,5 @@ pub use interactive::{
     attach_input_motion, attach_row_motion, attach_swatch_motion, wire_click_handler,
 };
 pub use surface::{
-    CanvasRoot, EmptyState, GlassOverlay, GlassPanel, PanelHeader, Separator, Skeleton, SunkenBox,
+    CanvasRoot, ContentBox, EmptyState, GlassOverlay, GlassPanel, PanelHeader, Separator, Skeleton,
 };

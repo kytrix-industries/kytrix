@@ -21,7 +21,7 @@ use ui_core::{
 };
 use ui_kit::{
     kit::{CanvasRoot, IconName, UiContext},
-    theme::{Appearance, ThemeConfig, ThemeSignal},
+    theme::{ThemeConfig, ThemeSignal},
 };
 use widget::prelude::*;
 
@@ -132,13 +132,7 @@ fn background_workspace_warm_cache_stops_streams_and_restores_on_frame_one() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let theme = ThemeSignal::new(
-        &mut headless.app.reactive,
-        ThemeConfig {
-            appearance: Appearance::Dark,
-            ..Default::default()
-        },
-    );
+    let theme = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
     let host = WidgetHost::new(
         &mut headless.app.reactive,
         rt.handle().clone(),
@@ -340,13 +334,7 @@ fn workspace_manager_round_trips_through_debounced_workspace_store() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let theme = ThemeSignal::new(
-        &mut headless.app.reactive,
-        ThemeConfig {
-            appearance: Appearance::Dark,
-            ..Default::default()
-        },
-    );
+    let theme = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
     let host = WidgetHost::new(
         &mut headless.app.reactive,
         rt.handle().clone(),

@@ -171,13 +171,13 @@ pub fn render_body(
     let time_zone = state.time_zone;
     let empty_notice = lang.text("common.no_data");
 
-    let grid = DataGrid::new(columns);
+    let grid = DataGrid::new(columns)
+        .on_row_click(on_row_click)
+        .on_scroll(on_scroll);
     let (grid_root, mounted_range, mounted_rows) = grid.mount_virtual_with(
         ctx,
         container,
         &model,
-        on_row_click,
-        on_scroll,
         |_| {
             if empty_placeholder {
                 DataGridRowKind::SpanNotice(empty_notice.clone())

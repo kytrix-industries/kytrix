@@ -209,9 +209,11 @@ pub fn mount_clamped_tooltip(
         )
         .z_index(110)
         .mount(ctx, parent);
-    if let Ok(rare) = ctx.window.tree.rare_mut(card) {
-        rare.pointer_transparent = true;
-    }
+    ctx.window
+        .tree
+        .rare_mut(card)
+        .expect("live tooltip card")
+        .pointer_transparent = true;
     ctx.mount_text(
         card,
         title,

@@ -33,7 +33,7 @@ fn sample_candles() -> Vec<OhlcBar> {
     bars
 }
 
-fn render_terminal(appearance: Appearance, out_path: &str) {
+fn render_terminal(out_path: &str) {
     let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
     let win = headless
         .create_window(
@@ -43,10 +43,7 @@ fn render_terminal(appearance: Appearance, out_path: &str) {
         )
         .expect("create window");
 
-    let theme = Theme::from_config(ThemeConfig {
-        appearance,
-        ..Default::default()
-    });
+    let theme = Theme::dark();
 
     {
         let window = headless.window_mut(win).expect("window");
@@ -58,35 +55,6 @@ fn render_terminal(appearance: Appearance, out_path: &str) {
                 .column()
                 .padding(LogicalEdges::all(px(10.0)))
                 .gap(px(0.0), px(8.0)),
-        );
-
-        let amb_a = ctx.theme.palette.ambient_primary;
-        let amb_b = ctx.theme.palette.ambient_secondary;
-        ctx.mount_box(
-            canvas,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(60.0), px(30.0))
-                .size(px(340.0), px(180.0)),
-            VisualStyle::default().with_shadow(ui_core::style::ShadowStyle {
-                offset: LogicalPoint::ZERO,
-                blur: px(160.0),
-                spread: px(40.0),
-                color: amb_a,
-            }),
-        );
-        ctx.mount_box(
-            canvas,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(820.0), px(480.0))
-                .size(px(360.0), px(200.0)),
-            VisualStyle::default().with_shadow(ui_core::style::ShadowStyle {
-                offset: LogicalPoint::ZERO,
-                blur: px(170.0),
-                spread: px(40.0),
-                color: amb_b,
-            }),
         );
 
         let up_col = ctx.theme.palette.market_up;
@@ -434,7 +402,7 @@ fn render_terminal(appearance: Appearance, out_path: &str) {
 
         let mid_bar = ctx.mount_surface(
             ob_card,
-            SurfaceRole::Sunken,
+            SurfaceRole::Content,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
@@ -517,7 +485,7 @@ fn render_terminal(appearance: Appearance, out_path: &str) {
                 VisualStyle::default(),
             );
             Button::new(pct)
-                .tone(ButtonTone::Glass)
+                .tone(ButtonTone::Default)
                 .size(ControlSize::Xs)
                 .full_width(true)
                 .tabular(true)
@@ -596,12 +564,5 @@ fn main() {
         .map(String::as_str)
         .unwrap_or("target/ui_kit_snapshots");
     std::fs::create_dir_all(out_dir).expect("mkdir");
-    render_terminal(
-        Appearance::Dark,
-        &format!("{out_dir}/terminal_obsidian_dark.png"),
-    );
-    render_terminal(
-        Appearance::Light,
-        &format!("{out_dir}/terminal_obsidian_light.png"),
-    );
+    render_terminal(&format!("{out_dir}/terminal_graphite_titanium.png"));
 }

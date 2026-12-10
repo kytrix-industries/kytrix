@@ -14,15 +14,22 @@ use windows::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_MESSAGE,
-                MSG, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
-                QS_ALLINPUT, RegisterClassW, TranslateMessage, WM_USER, WNDCLASSW,
+                MSG, MsgWaitForMultipleObjectsEx, PostMessageW, QS_ALLINPUT, RegisterClassW,
+                TranslateMessage, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+                WM_USER, WNDCLASSW,
             },
         },
     },
     core::PCWSTR,
 };
 
-use crate::{error::PlatformError, platform::Dispatcher};
+use crate::{
+    error::PlatformError,
+    platform::{
+        Dispatcher,
+        windows::tsf::{filter_key_message_tsf, peek_message_tsf},
+    },
+};
 
 pub const WM_UI_WAKE: u32 = WM_USER + 0x41;
 
@@ -130,9 +137,19 @@ impl Win32EventLoop {
 
     pub fn pump_messages(&self) -> bool {
         let mut msg = MSG::default();
-        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-            if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+        while peek_message_tsf(&mut msg) {
+            if msg.message == WM_QUIT {
                 return false;
+            }
+            if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                && filter_key_message_tsf(true, msg.wParam, msg.lParam)
+            {
+                continue;
+            }
+            if matches!(msg.message, WM_KEYUP | WM_SYSKEYUP)
+                && filter_key_message_tsf(false, msg.wParam, msg.lParam)
+            {
+                continue;
             }
             unsafe {
                 let _ = TranslateMessage(&msg);

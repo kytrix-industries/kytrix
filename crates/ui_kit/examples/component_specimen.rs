@@ -6,7 +6,7 @@ use ui_core::{
 };
 use ui_kit::prelude::*;
 
-fn render_specimen(appearance: Appearance, out_path: &str) {
+fn render_specimen(out_path: &str) {
     let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
     let win = headless
         .create_window(
@@ -16,10 +16,7 @@ fn render_specimen(appearance: Appearance, out_path: &str) {
         )
         .expect("create window");
 
-    let theme = Theme::from_config(ThemeConfig {
-        appearance,
-        ..Default::default()
-    });
+    let theme = Theme::dark();
 
     {
         let window = headless.window_mut(win).expect("window");
@@ -31,35 +28,6 @@ fn render_specimen(appearance: Appearance, out_path: &str) {
                 .column()
                 .padding(LogicalEdges::all(px(12.0)))
                 .gap(px(0.0), px(10.0)),
-        );
-
-        let amb_a = ctx.theme.palette.ambient_primary;
-        let amb_b = ctx.theme.palette.ambient_secondary;
-        ctx.mount_box(
-            canvas,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(50.0), px(30.0))
-                .size(px(320.0), px(180.0)),
-            VisualStyle::default().with_shadow(ui_core::style::ShadowStyle {
-                offset: LogicalPoint::ZERO,
-                blur: px(160.0),
-                spread: px(36.0),
-                color: amb_a,
-            }),
-        );
-        ctx.mount_box(
-            canvas,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(760.0), px(460.0))
-                .size(px(320.0), px(180.0)),
-            VisualStyle::default().with_shadow(ui_core::style::ShadowStyle {
-                offset: LogicalPoint::ZERO,
-                blur: px(160.0),
-                spread: px(36.0),
-                color: amb_b,
-            }),
         );
 
         let title_bar = GlassPanel::new()
@@ -75,17 +43,14 @@ fn render_specimen(appearance: Appearance, out_path: &str) {
             .mount(&mut ctx, canvas);
         ctx.mount_text(
             title_bar,
-            "Kytrix UI Kit · Obsidian Quartz Component Specimen (120° Optical Rim · r=4px/3px)",
+            "Kytrix UI Kit · Graphite & Warm Titanium Component Specimen (r=4px/3px/5px)",
             TextRole::Heading,
             ctx.theme.palette.text_primary,
             LayoutStyle::default(),
         );
-        Badge::new(match appearance {
-            Appearance::Dark => "DARK · STANDARD",
-            Appearance::Light => "LIGHT · CERAMIC",
-        })
-        .tone(BadgeTone::Accent)
-        .mount(&mut ctx, title_bar);
+        Badge::new("GRAPHITE · TITANIUM")
+            .tone(BadgeTone::Accent)
+            .mount(&mut ctx, title_bar);
 
         let row1 = ctx.mount_box(
             canvas,
@@ -122,8 +87,8 @@ fn render_specimen(appearance: Appearance, out_path: &str) {
         Button::new("Primary")
             .tone(ButtonTone::Primary)
             .mount(&mut ctx, r_tones);
-        Button::new("Glass")
-            .tone(ButtonTone::Glass)
+        Button::new("Default")
+            .tone(ButtonTone::Default)
             .leading_icon(IconName::Sliders)
             .mount(&mut ctx, r_tones);
         Button::new("Secondary")
@@ -142,11 +107,11 @@ fn render_specimen(appearance: Appearance, out_path: &str) {
             .tone(ButtonTone::Danger)
             .mount(&mut ctx, r_tones);
         Button::new("Focused")
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .focused_ring(true)
             .mount(&mut ctx, r_tones);
         Button::new("Disabled")
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .disabled(true)
             .mount(&mut ctx, r_tones);
 
@@ -168,7 +133,7 @@ fn render_specimen(appearance: Appearance, out_path: &str) {
             .size(ControlSize::Md)
             .mount(&mut ctx, r_sizes);
         IconButton::new(IconName::Settings, "Settings")
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .mount_with(&mut ctx, r_sizes, || {});
         IconButton::new(IconName::Refresh, "Refresh")
             .tone(ButtonTone::Ghost)
@@ -373,7 +338,7 @@ fn render_specimen(appearance: Appearance, out_path: &str) {
 
         let num_row = ctx.mount_surface(
             fin_body,
-            SurfaceRole::Sunken,
+            SurfaceRole::Content,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
@@ -401,7 +366,7 @@ fn render_specimen(appearance: Appearance, out_path: &str) {
 
         let icon_strip = ctx.mount_surface(
             fin_body,
-            SurfaceRole::Sunken,
+            SurfaceRole::Content,
             LayoutStyle::default()
                 .row()
                 .wrap()
@@ -470,7 +435,7 @@ fn render_specimen(appearance: Appearance, out_path: &str) {
     );
 }
 
-fn render_interactive_states(appearance: Appearance, out_path: &str) {
+fn render_interactive_states(out_path: &str) {
     let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
     let win = headless
         .create_window(
@@ -480,10 +445,7 @@ fn render_interactive_states(appearance: Appearance, out_path: &str) {
         )
         .expect("create window");
 
-    let theme = Theme::from_config(ThemeConfig {
-        appearance,
-        ..Default::default()
-    });
+    let theme = Theme::dark();
 
     let (hover_btn, text_node) = {
         let window = headless.window_mut(win).expect("window");
@@ -497,14 +459,7 @@ fn render_interactive_states(appearance: Appearance, out_path: &str) {
         );
         ctx.mount_text(
             canvas,
-            match appearance {
-                Appearance::Dark => {
-                    "Interactive Motion & Focus States · Dark Obsidian Quartz (Live Hover / Press / Focus Ring / Caret & Selection / Glass Dialog Enter)"
-                }
-                Appearance::Light => {
-                    "Interactive Motion & Focus States · Light Mineral Ceramic (Live Hover / Press / Focus Ring / Caret & Selection / Glass Dialog Enter)"
-                }
-            },
+            "Interactive Motion & Focus States · Graphite & Warm Titanium (Live Hover / Press / Focus Ring / Caret & Selection / Frosted Overlay Enter)",
             TextRole::Heading,
             ctx.theme.palette.text_primary,
             LayoutStyle::default(),
@@ -528,12 +483,12 @@ fn render_interactive_states(appearance: Appearance, out_path: &str) {
                 .gap(px(14.0), px(0.0)),
             VisualStyle::default(),
         );
-        Button::new("Rest Glass")
-            .tone(ButtonTone::Glass)
+        Button::new("Rest Default")
+            .tone(ButtonTone::Default)
             .size(ControlSize::Md)
             .mount(&mut ctx, row);
-        let hover_btn = Button::new("Live Hovered (1.35x Rim)")
-            .tone(ButtonTone::Glass)
+        let hover_btn = Button::new("Live Hovered (1.30x Rim)")
+            .tone(ButtonTone::Default)
             .size(ControlSize::Md)
             .mount(&mut ctx, row);
         Button::new("Primary Action")
@@ -541,7 +496,7 @@ fn render_interactive_states(appearance: Appearance, out_path: &str) {
             .size(ControlSize::Md)
             .mount(&mut ctx, row);
         Button::new("Keyboard Focus Ring")
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Md)
             .focused_ring(true)
             .mount(&mut ctx, row);
@@ -622,7 +577,7 @@ fn render_interactive_states(appearance: Appearance, out_path: &str) {
         let root = ctx.root();
         let _ = Dialog::new("Frosted Overlay Enter (t = 75ms)")
             .description(
-                "Synchronized Dual-Kawase backdrop blur fade + 120-deg rim + scale 0.97 -> 1.0.",
+                "Synchronized Dual-Kawase backdrop blur fade + top-weighted rim + scale 0.97 -> 1.0.",
             )
             .width(px(420.0))
             .mount_full(&mut ctx, root, || {}, || {}, None);
@@ -646,20 +601,6 @@ fn main() {
         .map(String::as_str)
         .unwrap_or("target/ui_kit_snapshots");
     std::fs::create_dir_all(out_dir).expect("mkdir");
-    render_specimen(
-        Appearance::Dark,
-        &format!("{out_dir}/specimen_obsidian_dark.png"),
-    );
-    render_specimen(
-        Appearance::Light,
-        &format!("{out_dir}/specimen_obsidian_light.png"),
-    );
-    render_interactive_states(
-        Appearance::Dark,
-        &format!("{out_dir}/specimen_interactive_states_dark.png"),
-    );
-    render_interactive_states(
-        Appearance::Light,
-        &format!("{out_dir}/specimen_interactive_states_light.png"),
-    );
+    render_specimen(&format!("{out_dir}/specimen_graphite_titanium.png"));
+    render_interactive_states(&format!("{out_dir}/specimen_interactive_states.png"));
 }

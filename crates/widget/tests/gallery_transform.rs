@@ -9,7 +9,7 @@ use ui_core::{
 };
 use ui_kit::{
     kit::IconName,
-    theme::{Appearance, TextRole},
+    theme::{Density, TextRole},
 };
 use widget::{
     prelude::*,
@@ -424,18 +424,14 @@ fn search_filter_pills_narrow_layout_and_theme_locale_live_switch() {
     h.pump_frames(2, 16.0);
     assert_eq!(h.manager.gallery_state(&h.registry).visible_widget_count, 6);
 
-    let dark_img = h.readback();
-    h.set_appearance(Appearance::Light);
+    let en_img = h.readback();
+    h.set_density(Density::Compact);
     h.set_language(Locale::ZhCn);
     h.pump_frames(3, 16.0);
-    let light_img = h.readback();
+    let zh_img = h.readback();
     assert!(
-        dark_img
-            .diff(&light_img, 10)
-            .expect("diff")
-            .differing_ratio()
-            > 0.20,
-        "Dark vs Light gallery must visibly update theme"
+        en_img.diff(&zh_img, 10).expect("diff").differing_ratio() > 0.01,
+        "Gallery must visibly update when language and density change"
     );
     let zh_texts = h.visible_texts();
     assert!(texts_contain(&zh_texts, "部件库"));

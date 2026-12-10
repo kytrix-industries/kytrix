@@ -31,7 +31,7 @@ use ui_core::{
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, px},
 };
-use ui_kit::theme::{Appearance, MarketColorScheme};
+use ui_kit::theme::{Density, MarketColorScheme};
 use widget::{
     prelude::*,
     test_support::{
@@ -635,18 +635,9 @@ fn buy_sell_coloring_market_scheme_timezone_and_locale_switching() {
     );
     assert_region_changed(&before_scheme, &after_scheme, buy_rect, 0.05);
 
-    harness.set_appearance(Appearance::Light);
-    let light_theme = harness.host.current_theme(&harness.headless.app.reactive);
-    let buy_light_node = find_node_by_text(harness.window(), "100.10").expect("buy light node");
-    let buy_light_color = harness
-        .window()
-        .texts
-        .get(buy_light_node.id)
-        .and_then(|c| c.style_override.as_ref())
-        .expect("buy light style")
-        .color;
-    assert_eq!(buy_light_color, light_theme.palette.market_up);
-    harness.set_appearance(Appearance::Dark);
+    harness.set_density(Density::Compact);
+    assert_no_visible_text_overlap(harness.window());
+    harness.set_density(Density::Balanced);
 
     let utc_plus_8 = UtcOffset::from_hms(8, 0, 0).expect("valid utc+8");
     harness.set_time_zone(utc_plus_8);

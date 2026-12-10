@@ -3,7 +3,6 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use market_model::VenueId;
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
-    color::Color,
     interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     platform::Dispatcher,
@@ -367,7 +366,6 @@ pub fn render_body(
         .mount(ctx, container, Some(on_hover));
 
     let tile_nodes: Vec<NodeId> = ctx.window.tree.children(treemap_root).collect();
-    let is_light = ctx.theme.config.appearance == Appearance::Light;
     for (&tile_node, layout_rect) in tile_nodes.iter().zip(&rects) {
         let tile = &state.tiles[layout_rect.index];
         ctx.set_a11y(
@@ -381,7 +379,7 @@ pub fn render_body(
             ),
             None,
         );
-        refine_tile_texts(ctx, tile_node, layout_rect.rect, tile.direction, is_light);
+        refine_tile_texts(ctx, tile_node, layout_rect.rect);
     }
 
     let q_move_t = Rc::clone(state.actions);
@@ -511,9 +509,9 @@ fn apply_tile_hover_style(
         }
         PriceDirection::Flat => {
             if is_hovered {
-                palette.glass_raised
+                palette.control
             } else {
-                palette.sunken
+                palette.content
             }
         }
     };
@@ -626,13 +624,7 @@ fn mount_tooltip_for_tile(
     );
 }
 
-fn refine_tile_texts(
-    ctx: &mut UiContext<'_>,
-    tile_node: NodeId,
-    rect: LogicalRect,
-    direction: PriceDirection,
-    is_light: bool,
-) {
+fn refine_tile_texts(ctx: &mut UiContext<'_>, tile_node: NodeId, rect: LogicalRect) {
     let text_nodes: Vec<NodeId> = ctx.window.tree.children(tile_node).collect();
     if text_nodes.is_empty() {
         return;
@@ -668,14 +660,6 @@ fn refine_tile_texts(
             style.overflow = TextOverflow::Ellipsis;
             style.max_lines = Some(1);
             style.align = TextAlign::Center;
-            if is_light && !matches!(direction, PriceDirection::Flat) {
-                let base_fg = Color::hex(0xF7F9FC);
-                style.color = if idx == 0 {
-                    base_fg
-                } else {
-                    base_fg.with_opacity(0.88)
-                };
-            }
         }
     }
 }

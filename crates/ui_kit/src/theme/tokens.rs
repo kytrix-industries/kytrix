@@ -4,13 +4,6 @@ use ui_core::{
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Appearance {
-    #[default]
-    Dark,
-    Light,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MarketColorScheme {
     #[default]
     International,
@@ -26,14 +19,6 @@ pub enum Density {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum GlassRestraint {
-    Subtle,
-    #[default]
-    Standard,
-    Crisp,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ControlSize {
     Xs,
     #[default]
@@ -46,17 +31,14 @@ pub enum SurfaceRole {
     Canvas,
     GlassPanel,
     GlassOverlay,
-    ElevatedControl,
-    Sunken,
+    Content,
+    Control,
     FlatRow,
 }
 
 impl SurfaceRole {
     pub const fn allows_backdrop_blur(self) -> bool {
-        matches!(
-            self,
-            Self::GlassPanel | Self::GlassOverlay | Self::ElevatedControl
-        )
+        matches!(self, Self::GlassPanel | Self::GlassOverlay)
     }
 }
 
@@ -315,47 +297,6 @@ impl TypographyTokens {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GlassParams {
-    pub panel_blur: LogicalPx,
-    pub overlay_blur: LogicalPx,
-    pub control_blur: LogicalPx,
-    pub rim_scale: f32,
-    pub glow_scale: f32,
-    pub alpha_shift: f32,
-}
-
-impl GlassParams {
-    pub const fn for_restraint(restraint: GlassRestraint) -> Self {
-        match restraint {
-            GlassRestraint::Subtle => Self {
-                panel_blur: px(7.0),
-                overlay_blur: px(14.0),
-                control_blur: px(5.0),
-                rim_scale: 0.72,
-                glow_scale: 0.60,
-                alpha_shift: 0.08,
-            },
-            GlassRestraint::Standard => Self {
-                panel_blur: px(12.0),
-                overlay_blur: px(20.0),
-                control_blur: px(8.0),
-                rim_scale: 1.0,
-                glow_scale: 1.0,
-                alpha_shift: 0.0,
-            },
-            GlassRestraint::Crisp => Self {
-                panel_blur: px(16.0),
-                overlay_blur: px(26.0),
-                control_blur: px(10.0),
-                rim_scale: 1.28,
-                glow_scale: 1.32,
-                alpha_shift: -0.08,
-            },
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionTokens {
     pub hover_curve: TransitionCurve,
     pub press_curve: TransitionCurve,
@@ -416,8 +357,8 @@ impl Default for MotionTokens {
             overlay_scale_from: 0.97,
             overlay_enter_offset_px: 4.0,
             overlay_exit_offset_px: 3.0,
-            rim_boost_hover: 1.35,
-            rim_boost_press: 0.80,
+            rim_boost_hover: 1.30,
+            rim_boost_press: 0.82,
         }
     }
 }

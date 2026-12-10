@@ -12,8 +12,8 @@ use ui_core::{
 
 use crate::{
     controls::{Badge, BadgeTone},
-    kit::{SunkenBox, UiContext, attach_button_motion, wire_click_handler},
-    theme::TextRole,
+    kit::{ContentBox, UiContext, attach_button_motion, wire_click_handler},
+    theme::{SurfaceRole, TextRole},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,7 +68,7 @@ impl TabBar {
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, Vec<NodeId>) {
         let bar = match self.style {
-            TabStyle::Segmented => SunkenBox::new()
+            TabStyle::Segmented => ContentBox::new()
                 .layout(
                     LayoutStyle::default()
                         .row()
@@ -104,11 +104,8 @@ impl TabBar {
             let is_active = idx == self.active;
             let (vis, fg) = match (self.style, is_active) {
                 (TabStyle::Segmented, true) => (
-                    VisualStyle::default()
-                        .with_background(ctx.theme.palette.accent_soft)
-                        .with_radius(ctx.theme.radius.control)
-                        .with_border(px(1.0), ctx.theme.palette.accent_border),
-                    ctx.theme.palette.accent,
+                    ctx.theme.surface_visual(SurfaceRole::Control),
+                    ctx.theme.palette.text_primary,
                 ),
                 (TabStyle::Segmented, false) => (
                     VisualStyle::default().with_radius(ctx.theme.radius.control),
@@ -116,7 +113,7 @@ impl TabBar {
                 ),
                 (TabStyle::Underline | TabStyle::CompactPanel, true) => (
                     VisualStyle::default()
-                        .with_background(ctx.theme.palette.hover_veil)
+                        .with_background(ctx.theme.palette.control_subtle)
                         .with_radius(ctx.theme.radius.control),
                     ctx.theme.palette.text_primary,
                 ),
@@ -126,7 +123,8 @@ impl TabBar {
                 ),
             };
             let rest_bg = vis.background;
-            let rest_border = (vis.border.width.value() > 0.0).then_some(vis.border.color);
+            let has_rim = vis.rim.is_some();
+            let rest_border = vis.rim.map(|rim| rim.bottom_hairline);
 
             let tab = ctx.mount_box(
                 bar,
@@ -141,7 +139,7 @@ impl TabBar {
             ctx.set_a11y(tab, accesskit::Role::Tab, item.label.clone(), None);
             ctx.set_focusable(tab, FocusPolicy::TabStop);
             ctx.set_cursor(tab, Cursor::Pointer);
-            attach_button_motion(ctx, tab, rest_bg, rest_border, false, false);
+            attach_button_motion(ctx, tab, rest_bg, rest_border, has_rim, false);
 
             let content_row = ctx.mount_box(
                 tab,
@@ -199,6 +197,15 @@ impl TabBar {
         ctx: &mut UiContext<'_>,
         parent: NodeId,
         on_select: impl FnMut(usize) + 'static,
+    ) -> (NodeId, Vec<NodeId>) {
+        self.mount_with_boxed(ctx, parent, Box::new(on_select))
+    }
+
+    fn mount_with_boxed(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_select: Box<dyn FnMut(usize)>,
     ) -> (NodeId, Vec<NodeId>) {
         let (bar, tab_nodes) = self.mount(ctx, parent);
         let shared = Rc::new(RefCell::new(on_select));

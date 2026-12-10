@@ -1,4 +1,4 @@
-use config::{AppConfig, Appearance, DataTimeZone, GlassRestraint, MarketColorScheme, UiDensity};
+use config::{AppConfig, DataTimeZone, MarketColorScheme, UiDensity};
 use i18n::Locale;
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
@@ -19,10 +19,8 @@ use super::{
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AppearanceAction {
-    SetAppearance(Appearance),
     SetMarketColorScheme(MarketColorScheme),
     SetDensity(UiDensity),
-    SetGlassRestraint(GlassRestraint),
     ToggleReduceMotion,
     SetLocale(Locale),
     SetTimeZone(i8),
@@ -76,20 +74,12 @@ pub(super) fn apply_action(
     events: &mut Vec<SettingsEvent>,
 ) -> Result<(), SmolStr> {
     let result = match action {
-        AppearanceAction::SetAppearance(mode) => ctx.services.config.update(|cfg| {
-            cfg.appearance = mode;
-            Ok(())
-        }),
         AppearanceAction::SetMarketColorScheme(scheme) => ctx.services.config.update(|cfg| {
             cfg.market_color_scheme = scheme;
             Ok(())
         }),
         AppearanceAction::SetDensity(density) => ctx.services.config.update(|cfg| {
             cfg.density = density;
-            Ok(())
-        }),
-        AppearanceAction::SetGlassRestraint(restraint) => ctx.services.config.update(|cfg| {
-            cfg.glass_restraint = restraint;
             Ok(())
         }),
         AppearanceAction::ToggleReduceMotion => ctx.services.config.update(|cfg| {
@@ -135,41 +125,6 @@ pub(super) fn mount_appearance(
         Some(tr.text("settings_ui.appearance.title")),
         None,
     );
-
-    let mode_slot = mount_setting_row(
-        ui,
-        theme_card,
-        tr.text("settings_ui.appearance.mode"),
-        Some(tr.text("settings_ui.appearance.mode_description")),
-    );
-    let mode_selected = match cfg.appearance {
-        Appearance::Light => 0,
-        Appearance::Dark => 1,
-        Appearance::System => 2,
-    };
-    let mode_actions = actions.clone();
-    SegmentedControl::new(
-        vec![
-            SegmentedOption::new("light", tr.text("settings_ui.appearance.light")),
-            SegmentedOption::new("dark", tr.text("settings_ui.appearance.dark")),
-            SegmentedOption::new("system", tr.text("settings_ui.appearance.system")),
-        ],
-        mode_selected,
-    )
-    .size(ControlSize::Sm)
-    .mount_with(ui, mode_slot, move |idx| {
-        let next = match idx {
-            0 => Appearance::Light,
-            1 => Appearance::Dark,
-            _ => Appearance::System,
-        };
-        push_action(
-            &mode_actions,
-            SettingsAction::Appearance(AppearanceAction::SetAppearance(next)),
-        );
-    });
-
-    Separator::horizontal().mount(ui, theme_card);
 
     let scheme_slot = mount_setting_row(
         ui,
@@ -232,41 +187,6 @@ pub(super) fn mount_appearance(
         push_action(
             &density_actions,
             SettingsAction::Appearance(AppearanceAction::SetDensity(next)),
-        );
-    });
-
-    Separator::horizontal().mount(ui, theme_card);
-
-    let glass_slot = mount_setting_row(
-        ui,
-        theme_card,
-        tr.text("shell.settings.glass_restraint"),
-        None,
-    );
-    let glass_selected = match cfg.glass_restraint {
-        GlassRestraint::Subtle => 0,
-        GlassRestraint::Standard => 1,
-        GlassRestraint::Crisp => 2,
-    };
-    let glass_actions = actions.clone();
-    SegmentedControl::new(
-        vec![
-            SegmentedOption::new("subtle", tr.text("shell.settings.glass_subtle")),
-            SegmentedOption::new("standard", tr.text("shell.settings.glass_standard")),
-            SegmentedOption::new("crisp", tr.text("shell.settings.glass_crisp")),
-        ],
-        glass_selected,
-    )
-    .size(ControlSize::Sm)
-    .mount_with(ui, glass_slot, move |idx| {
-        let next = match idx {
-            0 => GlassRestraint::Subtle,
-            1 => GlassRestraint::Standard,
-            _ => GlassRestraint::Crisp,
-        };
-        push_action(
-            &glass_actions,
-            SettingsAction::Appearance(AppearanceAction::SetGlassRestraint(next)),
         );
     });
 
@@ -381,7 +301,7 @@ pub(super) fn mount_time_zone(
     );
     let dec_actions = actions.clone();
     Button::new("-1h")
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Sm)
         .tabular(true)
         .disabled(current_hours <= DataTimeZone::MIN_HOURS)
@@ -394,7 +314,7 @@ pub(super) fn mount_time_zone(
         });
     let inc_actions = actions.clone();
     Button::new("+1h")
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Sm)
         .tabular(true)
         .disabled(current_hours >= DataTimeZone::MAX_HOURS)
@@ -429,7 +349,7 @@ pub(super) fn mount_time_zone(
             .tone(if is_active {
                 ButtonTone::Primary
             } else {
-                ButtonTone::Glass
+                ButtonTone::Default
             })
             .size(ControlSize::Sm)
             .active(is_active)

@@ -202,7 +202,7 @@ pub(super) fn mount_about(
     );
     let check_actions = actions.clone();
     Button::new(tr.text("shell.settings.check_updates"))
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Sm)
         .leading_icon(IconName::Refresh)
         .disabled(check_busy)

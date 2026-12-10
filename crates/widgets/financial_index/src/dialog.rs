@@ -413,7 +413,7 @@ impl IndexSelector {
             VisualStyle::default(),
         );
 
-        let left_pane = SunkenBox::new()
+        let left_pane = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .column()
@@ -487,7 +487,7 @@ impl IndexSelector {
                 let retry_actions = Rc::clone(actions);
                 let retry_wake = dispatcher.clone();
                 Button::new(lang.text("common.retry"))
-                    .tone(ButtonTone::Glass)
+                    .tone(ButtonTone::Default)
                     .size(ControlSize::Sm)
                     .mount_with(ctx, failed_box, move || {
                         retry_actions
@@ -723,7 +723,7 @@ impl IndexSelector {
             );
         }
 
-        let list_panel = SunkenBox::new()
+        let list_panel = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .column()
@@ -848,7 +848,7 @@ impl IndexSelector {
                         .with_border(px(1.0), palette.accent_border)
                 } else {
                     VisualStyle::default()
-                        .with_background(palette.sunken)
+                        .with_background(palette.content)
                         .with_radius(ctx.theme.radius.control)
                         .with_border(px(1.0), palette.divider)
                 };

@@ -18,6 +18,7 @@ pub enum CoverageScope {
 pub enum CoverageGroup {
     Foundation,
     Data,
+    UiKit,
 }
 
 impl CoverageGroup {
@@ -25,6 +26,7 @@ impl CoverageGroup {
         match value {
             "foundation" => Some(Self::Foundation),
             "data" => Some(Self::Data),
+            "ui_kit" => Some(Self::UiKit),
             _ => None,
         }
     }
@@ -33,6 +35,7 @@ impl CoverageGroup {
         match self {
             Self::Foundation => "foundation",
             Self::Data => "data",
+            Self::UiKit => "ui_kit",
         }
     }
 }
@@ -86,7 +89,7 @@ pub enum CoverageError {
     MissingLlvmTool { tool: String, sysroot: PathBuf },
     #[error("no coverage target crates found for the requested scope")]
     NoTargets,
-    #[error("crate `{0}` not found under crates/foundation or crates/data")]
+    #[error("crate `{0}` not found under crates/foundation, crates/data, or crates/ui_kit")]
     CrateNotFound(String),
     #[error("io error on {path:?}: {source}")]
     Io {
@@ -140,7 +143,11 @@ pub fn run(root: &Path, scope: CoverageScope) -> Result<Vec<CrateCoverageReport>
 
 fn discover_targets(root: &Path, scope: &CoverageScope) -> Result<Vec<CrateTarget>, CoverageError> {
     let mut all = Vec::new();
-    for group in [CoverageGroup::Foundation, CoverageGroup::Data] {
+    for group in [
+        CoverageGroup::Foundation,
+        CoverageGroup::Data,
+        CoverageGroup::UiKit,
+    ] {
         let group_dir = root.join("crates").join(group.dir_name());
         if group_dir.is_dir() {
             collect_crates(&group_dir, &mut all)?;
@@ -308,7 +315,7 @@ fn measure_crate(
 
     let run_out = Command::new("cargo")
         .current_dir(root)
-        .args(["test", "-p", &target.package, "--all-targets"])
+        .args(["test", "-p", &target.package, "--lib", "--tests"])
         .env("CARGO_TARGET_DIR", target_dir)
         .env("RUSTFLAGS", "-C instrument-coverage")
         .env("LLVM_PROFILE_FILE", &prof_pattern)
@@ -322,7 +329,7 @@ fn measure_crate(
         let mut combined = String::from_utf8_lossy(&run_out.stdout).into_owned();
         combined.push_str(&String::from_utf8_lossy(&run_out.stderr));
         return Err(CoverageError::CommandFailed {
-            command: format!("cargo test -p {} --all-targets", target.package),
+            command: format!("cargo test -p {} --lib --tests", target.package),
             status: run_out.status.to_string(),
             stderr: combined,
         });
@@ -465,7 +472,8 @@ fn compile_test_binaries(
             "--message-format=json",
             "-p",
             package,
-            "--all-targets",
+            "--lib",
+            "--tests",
         ])
         .env("CARGO_TARGET_DIR", target_dir)
         .env("RUSTFLAGS", "-C instrument-coverage")
@@ -541,6 +549,7 @@ fn show_uncovered_file(
     cmd.arg("show");
     append_objects(&mut cmd, executables);
     cmd.arg(format!("--instr-profile={}", profdata.display()))
+        .arg("--show-instantiations=false")
         .arg("--show-line-counts-or-regions")
         .arg("--use-color=false")
         .arg(file);

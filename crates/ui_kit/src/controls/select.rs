@@ -105,7 +105,7 @@ impl Select {
         ctx: &mut UiContext<'_>,
         parent: NodeId,
     ) -> (NodeId, Option<(NodeId, PopupId)>) {
-        self.mount_interactive(ctx, parent, || {}, |_| {}, None)
+        self.mount_boxed(ctx, parent, None, None, None)
     }
 
     pub fn mount_with(
@@ -115,7 +115,13 @@ impl Select {
         on_toggle: impl FnMut() + 'static,
         on_select: impl FnMut(usize) + 'static,
     ) -> (NodeId, Option<(NodeId, PopupId)>) {
-        self.mount_interactive(ctx, parent, on_toggle, on_select, None)
+        self.mount_boxed(
+            ctx,
+            parent,
+            Some(Box::new(on_toggle)),
+            Some(Box::new(on_select)),
+            None,
+        )
     }
 
     pub fn mount_interactive(
@@ -126,12 +132,29 @@ impl Select {
         on_select: impl FnMut(usize) + 'static,
         on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
     ) -> (NodeId, Option<(NodeId, PopupId)>) {
+        self.mount_boxed(
+            ctx,
+            parent,
+            Some(Box::new(on_toggle)),
+            Some(Box::new(on_select)),
+            on_dismiss,
+        )
+    }
+
+    fn mount_boxed(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_toggle: Option<Box<dyn FnMut()>>,
+        on_select: Option<Box<dyn FnMut(usize)>>,
+        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+    ) -> (NodeId, Option<(NodeId, PopupId)>) {
         let h = ctx.theme.density.control_height(self.size);
-        let mut vis = ctx.theme.surface_visual(SurfaceRole::Sunken);
+        let mut vis = ctx.theme.surface_visual(SurfaceRole::Content);
         let rest_border = if self.open {
             ctx.theme.palette.accent_border
         } else {
-            ctx.theme.palette.divider
+            ctx.theme.palette.content_border
         };
         vis = vis.with_border(px(1.0), rest_border);
         let rest_bg = vis.background;
@@ -190,7 +213,9 @@ impl Select {
             false,
             self.disabled,
         );
-        wire_click_handler(ctx, trigger, self.disabled, on_toggle);
+        if let Some(cb) = on_toggle {
+            wire_click_handler(ctx, trigger, self.disabled, cb);
+        }
 
         ctx.mount_text(
             trigger,
@@ -229,7 +254,7 @@ impl Select {
                 SmolStr::new_static("options"),
                 None,
             );
-            let shared_select = Rc::new(RefCell::new(on_select));
+            let shared_select = on_select.map(|cb| Rc::new(RefCell::new(cb)));
             let count = self.options.len();
             let selected_idx = self.selected.unwrap_or(0);
             for (idx, opt) in self.options.iter().enumerate() {
@@ -256,10 +281,12 @@ impl Select {
                 ctx.set_focusable(row, FocusPolicy::TabStop);
                 ctx.set_cursor(row, Cursor::Pointer);
                 attach_row_motion(ctx, row, row_bg, false);
-                let cb = Rc::clone(&shared_select);
-                wire_click_handler(ctx, row, false, move || {
-                    (cb.borrow_mut())(idx);
-                });
+                if let Some(shared) = &shared_select {
+                    let cb = Rc::clone(shared);
+                    wire_click_handler(ctx, row, false, move || {
+                        (cb.borrow_mut())(idx);
+                    });
+                }
                 ctx.mount_text(
                     row,
                     opt.label.clone(),
@@ -281,8 +308,10 @@ impl Select {
                     );
                 }
             }
-            if count > 0 {
-                let cb_key = Rc::clone(&shared_select);
+            if count > 0
+                && let Some(shared) = shared_select
+            {
+                let cb_key = Rc::clone(&shared);
                 ctx.window
                     .interaction
                     .on_event(list, EventPhase::Bubble, move |ev| {
@@ -383,7 +412,7 @@ impl Combobox {
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, NodeId, Vec<NodeId>) {
-        self.mount_with(ctx, parent, |_| {}, |_| {})
+        self.mount_boxed(ctx, parent, None, None)
     }
 
     pub fn mount_with(
@@ -392,6 +421,21 @@ impl Combobox {
         parent: NodeId,
         on_query: impl FnMut(SmolStr) + 'static,
         on_select: impl FnMut(SmolStr) + 'static,
+    ) -> (NodeId, NodeId, Vec<NodeId>) {
+        self.mount_boxed(
+            ctx,
+            parent,
+            Some(Box::new(on_query)),
+            Some(Box::new(on_select)),
+        )
+    }
+
+    fn mount_boxed(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_query: Option<Box<dyn FnMut(SmolStr)>>,
+        on_select: Option<Box<dyn FnMut(SmolStr)>>,
     ) -> (NodeId, NodeId, Vec<NodeId>) {
         let panel = GlassOverlay::new()
             .layout(
@@ -408,21 +452,25 @@ impl Combobox {
         }
 
         let matches: Vec<SelectOption> = self.filtered().into_iter().cloned().collect();
-        let shared_select = Rc::new(RefCell::new(on_select));
+        let shared_select = on_select.map(|cb| Rc::new(RefCell::new(cb)));
         let highlighted = self.highlighted.min(matches.len().saturating_sub(1));
         let submit_id = matches.get(highlighted).map(|o| o.id.clone());
-        let submit_sel = Rc::clone(&shared_select);
 
-        let (_, input_node) = TextInput::new(self.query.clone())
+        let input_builder = TextInput::new(self.query.clone())
             .placeholder(self.placeholder.clone())
             .leading_icon(IconName::Search)
             .clearable(true)
-            .focused(true)
-            .mount_with(ctx, panel, on_query, move |_| {
+            .focused(true);
+        let (_, input_node) = if let (Some(on_query), Some(shared)) = (on_query, &shared_select) {
+            let submit_sel = Rc::clone(shared);
+            input_builder.mount_with(ctx, panel, on_query, move |_| {
                 if let Some(id) = &submit_id {
                     (submit_sel.borrow_mut())(id.clone());
                 }
-            });
+            })
+        } else {
+            input_builder.mount(ctx, panel)
+        };
 
         let mut item_nodes = Vec::with_capacity(matches.len());
         for (idx, opt) in matches.into_iter().enumerate() {
@@ -449,11 +497,13 @@ impl Combobox {
             ctx.set_focusable(row, FocusPolicy::TabStop);
             ctx.set_cursor(row, Cursor::Pointer);
             attach_row_motion(ctx, row, row_bg, false);
-            let cb = Rc::clone(&shared_select);
-            let opt_id = opt.id.clone();
-            wire_click_handler(ctx, row, false, move || {
-                (cb.borrow_mut())(opt_id.clone());
-            });
+            if let Some(shared) = &shared_select {
+                let cb = Rc::clone(shared);
+                let opt_id = opt.id.clone();
+                wire_click_handler(ctx, row, false, move || {
+                    (cb.borrow_mut())(opt_id.clone());
+                });
+            }
             ctx.mount_text(
                 row,
                 opt.label.clone(),

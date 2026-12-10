@@ -1,19 +1,23 @@
+use std::sync::Arc;
+
 use smol_str::SmolStr;
 use taffy::{
     AvailableSpace, Cache, CacheTree, Layout, LayoutBlockContainer, LayoutContainingBlock,
     LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
     NodeId as TaffyNodeId, RequestedAxis, RunMode, Size, SizingMode, TraversePartialTree,
     TraverseTree, compute_block_layout, compute_cached_layout, compute_flexbox_layout,
-    compute_grid_layout, compute_hidden_layout, compute_leaf_layout, compute_root_layout,
-    prelude::TaffyMaxContent, style::Display,
+    compute_grid_layout, compute_hidden_layout, compute_leaf_layout, compute_oof_layout,
+    compute_root_layout,
+    prelude::TaffyMaxContent,
+    style::{Display, Position},
 };
 
 use crate::{
     layout::{
         measure::{LeafMeasurer, dispatch_leaf_measure},
-        snap::snap_subtree_edges,
+        snap::{is_pure_circle_node, scale_taffy_style, snap_physical_box},
     },
-    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
+    math::{LogicalEdges, LogicalRect, LogicalSize, PhysicalPoint, ScaleFactor, phys, px},
     style::LayoutStyle,
     tree::{DomTree, NodeId, dirty::DirtyFlags, scroll::ScrollStore},
 };
@@ -35,6 +39,9 @@ struct LayoutSlot {
     has_constraints: bool,
     taffy_layout: Layout,
     hoisted: Vec<TaffyNodeId>,
+    scaled_style: taffy::Style<SmolStr>,
+    scaled_style_ptr: usize,
+    scaled_dpr: f32,
 }
 
 impl Default for LayoutSlot {
@@ -46,6 +53,9 @@ impl Default for LayoutSlot {
             has_constraints: false,
             taffy_layout: Layout::new(),
             hoisted: Vec::new(),
+            scaled_style: taffy::Style::default(),
+            scaled_style_ptr: 0,
+            scaled_dpr: 0.0,
         }
     }
 }
@@ -74,6 +84,9 @@ impl LayoutStore {
 
     pub fn invalidate_up_to_boundary(&mut self, tree: &DomTree, start: NodeId) -> NodeId {
         self.ensure_capacity(tree.slots_len());
+        let start_pos = tree
+            .layout_style(start)
+            .map_or(Position::Static, |s| s.taffy.position);
         let mut cursor = start;
         loop {
             let idx = cursor.index() as usize;
@@ -83,11 +96,19 @@ impl LayoutStore {
             if cursor == tree.root() {
                 return cursor;
             }
-            if let Some(style) = tree.layout_style(cursor)
+            if (!start_pos.is_out_of_flow() || cursor != start)
+                && let Some(style) = tree.layout_style(cursor)
                 && style.is_relayout_boundary()
                 && self.slots[idx].has_constraints
             {
-                return cursor;
+                let claims_start = match start_pos {
+                    Position::Fixed => false,
+                    Position::Absolute => style.taffy.position.is_positioned(),
+                    _ => true,
+                };
+                if claims_start {
+                    return cursor;
+                }
             }
             match tree.parent(cursor) {
                 Some(parent) => cursor = parent,
@@ -123,6 +144,31 @@ impl LayoutStore {
         }
     }
 
+    fn sync_scaled_styles(&mut self, tree: &DomTree, root: NodeId, dpr: f32) {
+        if (dpr - 1.0).abs() <= 1e-4 {
+            return;
+        }
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            let idx = node.index() as usize;
+            if let Some(style_arc) = tree.layout_style(node)
+                && let Some(slot) = self.slots.get_mut(idx)
+            {
+                let ptr = Arc::as_ptr(style_arc) as usize;
+                if slot.scaled_style_ptr != ptr || (slot.scaled_dpr - dpr).abs() > 1e-4 {
+                    slot.scaled_style = scale_taffy_style(&style_arc.taffy, dpr);
+                    slot.scaled_style_ptr = ptr;
+                    slot.scaled_dpr = dpr;
+                }
+            }
+            let mut c = tree.first_child(node);
+            while let Some(child) = c {
+                stack.push(child);
+                c = tree.next_sibling(child);
+            }
+        }
+    }
+
     pub fn compute<M: LeafMeasurer>(
         &mut self,
         tree: &mut DomTree,
@@ -132,6 +178,7 @@ impl LayoutStore {
         measurer: &mut M,
     ) -> LayoutReport {
         self.ensure_capacity(tree.slots_len());
+        let dpr = scale.value().max(1.0);
         let viewport_changed = self.last_viewport != viewport || self.last_scale != scale;
         if viewport_changed {
             self.last_viewport = viewport;
@@ -189,19 +236,23 @@ impl LayoutStore {
 
         let default_style = LayoutStyle::default_arc();
         if run_full_root {
+            self.sync_scaled_styles(tree, root_id, dpr);
+            let phys_vp_w = (viewport.width.value() * dpr).round().max(0.0);
+            let phys_vp_h = (viewport.height.value() * dpr).round().max(0.0);
             let root_avail = Size {
-                width: AvailableSpace::Definite(viewport.width.value().max(0.0)),
-                height: AvailableSpace::Definite(viewport.height.value().max(0.0)),
+                width: AvailableSpace::Definite(phys_vp_w),
+                height: AvailableSpace::Definite(phys_vp_h),
             };
             let root_known = Size {
-                width: Some(viewport.width.value().max(0.0)),
-                height: Some(viewport.height.value().max(0.0)),
+                width: Some(phys_vp_w),
+                height: Some(phys_vp_h),
             };
             let mut adapter = TaffyAdapter {
                 tree,
                 slots: &mut self.slots,
                 measurer,
                 default_style: &default_style,
+                dpr,
                 cache_hits: 0,
                 cache_misses: 0,
             };
@@ -213,11 +264,19 @@ impl LayoutStore {
             report.cache_hits += adapter.cache_hits;
             report.cache_misses += adapter.cache_misses;
             report.roots_computed = 1;
-            self.write_back_subtree(tree, scroll, root_id);
-            report.nodes_snapped += snap_subtree_edges(tree, root_id, LogicalPoint::ZERO, scale);
+            report.nodes_snapped += self.write_back_and_snap_subtree(
+                tree,
+                scroll,
+                root_id,
+                PhysicalPoint::ZERO,
+                PhysicalPoint::ZERO,
+                dpr,
+            );
         } else {
             let pruned = prune_nested_boundaries(tree, boundaries);
+            let mut needs_full_fallback = false;
             for boundary in pruned {
+                self.sync_scaled_styles(tree, boundary, dpr);
                 let idx = boundary.index() as usize;
                 let known = self.slots[idx].last_known;
                 let avail = self.slots[idx].last_available;
@@ -230,6 +289,7 @@ impl LayoutStore {
                     slots: &mut self.slots,
                     measurer,
                     default_style: &default_style,
+                    dpr,
                     cache_hits: 0,
                     cache_misses: 0,
                 };
@@ -247,6 +307,10 @@ impl LayoutStore {
                     vertical_margins_are_collapsible: taffy::Line::FALSE,
                 };
                 let output = adapter.compute_child_layout(boundary.to_taffy(), inputs);
+                if !output.oof_candidates.is_empty() {
+                    needs_full_fallback = true;
+                    break;
+                }
                 adapter.slots[idx].taffy_layout = Layout {
                     order: 0,
                     location: prev_location,
@@ -261,47 +325,139 @@ impl LayoutStore {
                 report.cache_misses += adapter.cache_misses;
                 report.roots_computed += 1;
                 report.local_boundary_runs += 1;
-                let parent_origin = tree
-                    .parent(boundary)
+                let parent_phys = layout_origin_anchor(tree, boundary)
                     .and_then(|p| tree.geometry(p))
-                    .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
-                self.write_back_subtree(tree, scroll, boundary);
-                report.nodes_snapped += snap_subtree_edges(tree, boundary, parent_origin, scale);
+                    .map_or(PhysicalPoint::ZERO, |g| g.physical_rect.origin);
+                report.nodes_snapped += self.write_back_and_snap_subtree(
+                    tree,
+                    scroll,
+                    boundary,
+                    parent_phys,
+                    parent_phys,
+                    dpr,
+                );
+            }
+            if needs_full_fallback {
+                self.clear_subtree_caches(tree, root_id);
+                self.sync_scaled_styles(tree, root_id, dpr);
+                let phys_vp_w = (viewport.width.value() * dpr).round().max(0.0);
+                let phys_vp_h = (viewport.height.value() * dpr).round().max(0.0);
+                let root_avail = Size {
+                    width: AvailableSpace::Definite(phys_vp_w),
+                    height: AvailableSpace::Definite(phys_vp_h),
+                };
+                let root_known = Size {
+                    width: Some(phys_vp_w),
+                    height: Some(phys_vp_h),
+                };
+                let mut adapter = TaffyAdapter {
+                    tree,
+                    slots: &mut self.slots,
+                    measurer,
+                    default_style: &default_style,
+                    dpr,
+                    cache_hits: 0,
+                    cache_misses: 0,
+                };
+                compute_root_layout(&mut adapter, root_id.to_taffy(), root_avail);
+                let root_idx = root_id.index() as usize;
+                adapter.slots[root_idx].last_known = root_known;
+                adapter.slots[root_idx].last_available = root_avail;
+                adapter.slots[root_idx].has_constraints = true;
+                report.cache_hits += adapter.cache_hits;
+                report.cache_misses += adapter.cache_misses;
+                report.roots_computed = 1;
+                report.local_boundary_runs = 0;
+                report.nodes_snapped += self.write_back_and_snap_subtree(
+                    tree,
+                    scroll,
+                    root_id,
+                    PhysicalPoint::ZERO,
+                    PhysicalPoint::ZERO,
+                    dpr,
+                );
             }
         }
         report
     }
 
-    fn write_back_subtree(&self, tree: &mut DomTree, scroll: &mut ScrollStore, root: NodeId) {
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
+    fn write_back_and_snap_subtree(
+        &self,
+        tree: &mut DomTree,
+        scroll: &mut ScrollStore,
+        root: NodeId,
+        parent_unrounded_origin: PhysicalPoint,
+        parent_snapped_origin: PhysicalPoint,
+        dpr: f32,
+    ) -> usize {
+        let mut updated = 0usize;
+        let mut stack = vec![(root, parent_unrounded_origin, parent_snapped_origin, false)];
+        while let Some((node, parent_unrounded, parent_snapped, ancestor_hidden)) = stack.pop() {
             let idx = node.index() as usize;
             let layout = self.slots[idx].taffy_layout;
-            let mut geom = tree.geometry(node).unwrap_or_default();
-            geom.local_rect = LogicalRect::new(
-                px(layout.location.x),
-                px(layout.location.y),
-                px(layout.size.width),
-                px(layout.size.height),
+            let node_hidden = ancestor_hidden
+                || tree
+                    .layout_style(node)
+                    .is_some_and(|s| s.taffy.display == Display::None);
+            let ux = parent_unrounded.x.value() + layout.location.x;
+            let uy = parent_unrounded.y.value() + layout.location.y;
+            let unrounded = PhysicalPoint::new(phys(ux), phys(uy));
+            let origin_for_snap =
+                if is_pure_circle_node(tree, node, layout.size.width, layout.size.height, dpr) {
+                    PhysicalPoint::new(
+                        phys(parent_snapped.x.value() + layout.location.x),
+                        phys(parent_snapped.y.value() + layout.location.y),
+                    )
+                } else {
+                    unrounded
+                };
+            let (phys_rect, dev_rect) = snap_physical_box(
+                tree,
+                node,
+                origin_for_snap,
+                layout.size.width,
+                layout.size.height,
+                dpr,
             );
+            let prev_geom = tree.geometry(node).unwrap_or_default();
+            let mut geom = prev_geom;
+            geom.local_rect = LogicalRect::new(
+                px(layout.location.x / dpr),
+                px(layout.location.y / dpr),
+                px(layout.size.width / dpr),
+                px(layout.size.height / dpr),
+            );
+            geom.world_rect = LogicalRect::new(
+                px(phys_rect.origin.x.value() / dpr),
+                px(phys_rect.origin.y.value() / dpr),
+                px(phys_rect.size.width.value() / dpr),
+                px(phys_rect.size.height.value() / dpr),
+            );
+            geom.physical_rect = phys_rect;
+            geom.device_rect = dev_rect;
             geom.content_size = LogicalSize::new(
                 px(layout
                     .scrollable_overflow_rect
                     .right()
                     .max(layout.size.width)
-                    .max(0.0)),
+                    .max(0.0)
+                    / dpr),
                 px(layout
                     .scrollable_overflow_rect
                     .bottom()
                     .max(layout.size.height)
-                    .max(0.0)),
+                    .max(0.0)
+                    / dpr),
             );
             geom.border = LogicalEdges::new(
-                px(layout.border.left),
-                px(layout.border.top),
-                px(layout.border.right),
-                px(layout.border.bottom),
+                px(layout.border.left / dpr),
+                px(layout.border.top / dpr),
+                px(layout.border.right / dpr),
+                px(layout.border.bottom / dpr),
             );
+            if geom != prev_geom {
+                updated += 1;
+            }
             tree.set_geometry(node, geom);
             tree.clear_dirty_flag(node, DirtyFlags::LAYOUT);
             if let Some(scroll_state) = scroll.get_mut(node) {
@@ -311,12 +467,57 @@ impl LayoutStore {
                     geom.content_size.height.max(geom.local_rect.size.height),
                 );
             }
-            let mut child = tree.last_child(node);
-            while let Some(c) = child {
-                stack.push(c);
-                child = tree.prev_sibling(c);
+            if node_hidden {
+                let mut child = tree.last_child(node);
+                while let Some(c) = child {
+                    stack.push((c, unrounded, phys_rect.origin, true));
+                    child = tree.prev_sibling(c);
+                }
+            } else {
+                for &hoisted_id in self.slots[idx].hoisted.iter().rev() {
+                    if let Some(c) = tree.node_id_from_index(u64::from(hoisted_id) as u32)
+                        && tree.is_alive(c)
+                    {
+                        stack.push((c, unrounded, phys_rect.origin, false));
+                    }
+                }
+                let mut child = tree.last_child(node);
+                while let Some(c) = child {
+                    let is_oof = tree.layout_style(c).is_some_and(|s| {
+                        s.taffy.position.is_out_of_flow() && s.taffy.display != Display::None
+                    });
+                    if !is_oof {
+                        stack.push((c, unrounded, phys_rect.origin, false));
+                    }
+                    child = tree.prev_sibling(c);
+                }
             }
         }
+        updated
+    }
+}
+
+fn layout_origin_anchor(tree: &DomTree, node: NodeId) -> Option<NodeId> {
+    let pos = tree
+        .layout_style(node)
+        .map_or(Position::Static, |s| s.taffy.position);
+    match pos {
+        Position::Fixed => Some(tree.root()),
+        Position::Absolute => {
+            let mut cur = tree.parent(node);
+            while let Some(p) = cur {
+                if p == tree.root()
+                    || tree
+                        .layout_style(p)
+                        .is_some_and(|s| s.taffy.position.is_positioned())
+                {
+                    return Some(p);
+                }
+                cur = tree.parent(p);
+            }
+            Some(tree.root())
+        }
+        _ => tree.parent(node),
     }
 }
 
@@ -340,6 +541,7 @@ struct TaffyAdapter<'a, M: LeafMeasurer> {
     slots: &'a mut [LayoutSlot],
     measurer: &'a mut M,
     default_style: &'a std::sync::Arc<LayoutStyle>,
+    dpr: f32,
     cache_hits: usize,
     cache_misses: usize,
 }
@@ -350,9 +552,17 @@ impl<'a, M: LeafMeasurer> TaffyAdapter<'a, M> {
     }
 
     fn style_of(&self, id: TaffyNodeId) -> &taffy::Style<SmolStr> {
-        self.node_id(id)
-            .and_then(|n| self.tree.layout_style(n))
-            .map_or(&self.default_style.taffy, |s| &s.taffy)
+        if (self.dpr - 1.0).abs() <= 1e-4 {
+            return self
+                .node_id(id)
+                .and_then(|n| self.tree.layout_style(n))
+                .map_or(&self.default_style.taffy, |s| &s.taffy);
+        }
+        let idx = u64::from(id) as usize;
+        self.slots
+            .get(idx)
+            .filter(|s| s.scaled_style_ptr != 0)
+            .map_or(&self.default_style.taffy, |s| &s.scaled_style)
     }
 }
 
@@ -467,31 +677,93 @@ impl<M: LeafMeasurer> LayoutPartialTree for TaffyAdapter<'_, M> {
         self.cache_misses += 1;
         compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
             if inputs.run_mode == RunMode::PerformHiddenLayout {
+                tree.clear_hoisted_children(node_id);
                 return compute_hidden_layout(tree, node_id);
             }
             let Some(dom_id) = tree.node_id(node_id) else {
+                tree.clear_hoisted_children(node_id);
                 return compute_hidden_layout(tree, node_id);
             };
             let display = tree.style_of(node_id).display;
             let has_children = tree.tree.child_count(dom_id) > 0;
             let kind = tree.tree.kind(dom_id).unwrap_or(crate::tree::NodeKind::Box);
-            match display {
-                Display::None => compute_hidden_layout(tree, node_id),
-                Display::Block if has_children => compute_block_layout(tree, node_id, inputs, None),
+            let mut output = match display {
+                Display::None => {
+                    tree.clear_hoisted_children(node_id);
+                    compute_hidden_layout(tree, node_id)
+                }
+                Display::Block | Display::FlowRoot if has_children => {
+                    compute_block_layout(tree, node_id, inputs, None)
+                }
                 Display::Flex if has_children => compute_flexbox_layout(tree, node_id, inputs),
                 Display::Grid if has_children => compute_grid_layout(tree, node_id, inputs),
                 _ => {
+                    tree.clear_hoisted_children(node_id);
                     let style = tree.style_of(node_id).clone();
+                    let dpr = tree.dpr;
                     compute_leaf_layout(
                         inputs,
                         &style,
                         |_, _| 0.0,
                         |known, avail| {
-                            dispatch_leaf_measure(tree.measurer, dom_id, kind, known, avail)
+                            let is_text = matches!(kind, crate::tree::NodeKind::Text(_));
+                            if (dpr - 1.0).abs() <= 1e-4 {
+                                let measured = dispatch_leaf_measure(
+                                    tree.measurer,
+                                    dom_id,
+                                    kind,
+                                    known,
+                                    avail,
+                                );
+                                if is_text {
+                                    return Size {
+                                        width: known.width.unwrap_or_else(|| measured.width.ceil()),
+                                        height: known
+                                            .height
+                                            .unwrap_or_else(|| measured.height.ceil()),
+                                    };
+                                }
+                                return measured;
+                            }
+                            let logical_known = Size {
+                                width: known.width.map(|w| w / dpr),
+                                height: known.height.map(|h| h / dpr),
+                            };
+                            let logical_avail = Size {
+                                width: match avail.width {
+                                    AvailableSpace::Definite(w) => {
+                                        AvailableSpace::Definite(w / dpr)
+                                    }
+                                    other => other,
+                                },
+                                height: match avail.height {
+                                    AvailableSpace::Definite(h) => {
+                                        AvailableSpace::Definite(h / dpr)
+                                    }
+                                    other => other,
+                                },
+                            };
+                            let measured = dispatch_leaf_measure(
+                                tree.measurer,
+                                dom_id,
+                                kind,
+                                logical_known,
+                                logical_avail,
+                            );
+                            Size {
+                                width: known.width.unwrap_or_else(|| (measured.width * dpr).ceil()),
+                                height: known
+                                    .height
+                                    .unwrap_or_else(|| (measured.height * dpr).ceil()),
+                            }
                         },
                     )
                 }
+            };
+            if inputs.run_mode == RunMode::PerformLayout {
+                compute_oof_layout(tree, node_id, &mut output);
             }
+            output
         })
     }
 }

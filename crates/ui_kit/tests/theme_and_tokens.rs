@@ -2,77 +2,72 @@ use ui_core::{math::px, reactive::ReactiveRuntime};
 use ui_kit::prelude::*;
 
 #[test]
-fn obsidian_quartz_contrast_gate_across_all_configurations() {
-    let appearances = [Appearance::Dark, Appearance::Light];
+fn graphite_titanium_contrast_gate_across_all_configurations() {
     let schemes = [MarketColorScheme::International, MarketColorScheme::Asia];
-    let restraints = [
-        GlassRestraint::Subtle,
-        GlassRestraint::Standard,
-        GlassRestraint::Crisp,
-    ];
+    let densities = [Density::Compact, Density::Balanced, Density::Comfortable];
 
-    for appearance in appearances {
-        for market_scheme in schemes {
-            for restraint in restraints {
-                let theme = Theme::from_config(ThemeConfig {
-                    appearance,
-                    market_scheme,
-                    density: Density::Balanced,
-                    restraint,
-                    reduce_motion: false,
-                });
-                let p = &theme.palette;
-                let eff_panel = blend_over(p.glass_panel, p.canvas);
-                let eff_overlay = blend_over(p.glass_overlay, p.canvas);
+    for market_scheme in schemes {
+        for density in densities {
+            let theme = Theme::from_config(ThemeConfig {
+                market_scheme,
+                density,
+                reduce_motion: false,
+            });
+            let p = &theme.palette;
+            let eff_panel = blend_over(p.glass_panel, p.canvas);
+            let eff_overlay = blend_over(p.glass_overlay, p.canvas);
+            let eff_content = p.content;
 
-                let primary_cr = wcag_contrast_ratio(p.text_primary, eff_panel);
-                let secondary_cr = wcag_contrast_ratio(p.text_secondary, eff_panel);
-                let up_cr = wcag_contrast_ratio(p.market_up, eff_panel);
-                let down_cr = wcag_contrast_ratio(p.market_down, eff_panel);
-                let accent_cr = wcag_contrast_ratio(p.on_accent, p.accent);
-                let overlay_cr = wcag_contrast_ratio(p.text_primary, eff_overlay);
-                let lc = apca_lc(p.text_primary, eff_panel).abs();
+            let primary_panel_cr = wcag_contrast_ratio(p.text_primary, eff_panel);
+            let primary_content_cr = wcag_contrast_ratio(p.text_primary, eff_content);
+            let secondary_cr = wcag_contrast_ratio(p.text_secondary, eff_panel);
+            let up_cr = wcag_contrast_ratio(p.market_up, eff_panel);
+            let down_cr = wcag_contrast_ratio(p.market_down, eff_panel);
+            let accent_btn_cr = wcag_contrast_ratio(p.on_accent, p.accent);
+            let accent_text_cr = wcag_contrast_ratio(p.accent, eff_panel);
+            let overlay_cr = wcag_contrast_ratio(p.text_primary, eff_overlay);
+            let lc = apca_lc(p.text_primary, eff_panel).abs();
 
-                assert!(
-                    primary_cr >= 10.0,
-                    "{appearance:?}/{restraint:?}: text_primary contrast {primary_cr:.2} < 10.0"
-                );
-                assert!(
-                    overlay_cr >= 10.0,
-                    "{appearance:?}/{restraint:?}: overlay text_primary contrast {overlay_cr:.2} < 10.0"
-                );
-                assert!(
-                    secondary_cr >= 4.5,
-                    "{appearance:?}/{restraint:?}: text_secondary contrast {secondary_cr:.2} < 4.5"
-                );
-                assert!(
-                    up_cr >= 4.5,
-                    "{appearance:?}/{market_scheme:?}/{restraint:?}: market_up contrast {up_cr:.2} < 4.5"
-                );
-                assert!(
-                    down_cr >= 4.5,
-                    "{appearance:?}/{market_scheme:?}/{restraint:?}: market_down contrast {down_cr:.2} < 4.5"
-                );
-                assert!(
-                    accent_cr >= 7.0,
-                    "{appearance:?}/{restraint:?}: on_accent contrast {accent_cr:.2} < 7.0"
-                );
-                assert!(
-                    lc >= 75.0,
-                    "{appearance:?}/{restraint:?}: APCA Lc {lc:.1} < 75.0"
-                );
-            }
+            assert!(
+                primary_panel_cr >= 10.0,
+                "panel text_primary contrast {primary_panel_cr:.2} < 10.0"
+            );
+            assert!(
+                primary_content_cr >= 10.0,
+                "content text_primary contrast {primary_content_cr:.2} < 10.0"
+            );
+            assert!(
+                overlay_cr >= 10.0,
+                "overlay text_primary contrast {overlay_cr:.2} < 10.0"
+            );
+            assert!(
+                secondary_cr >= 4.5,
+                "text_secondary contrast {secondary_cr:.2} < 4.5"
+            );
+            assert!(
+                up_cr >= 4.5,
+                "{market_scheme:?}: market_up contrast {up_cr:.2} < 4.5"
+            );
+            assert!(
+                down_cr >= 4.5,
+                "{market_scheme:?}: market_down contrast {down_cr:.2} < 4.5"
+            );
+            assert!(
+                accent_btn_cr >= 7.0,
+                "on_accent contrast {accent_btn_cr:.2} < 7.0"
+            );
+            assert!(
+                accent_text_cr >= 4.5,
+                "accent text contrast {accent_text_cr:.2} < 4.5"
+            );
+            assert!(lc >= 75.0, "APCA Lc {lc:.1} < 75.0");
         }
     }
 }
 
 #[test]
-fn optical_angle_radii_density_and_surface_blur_discipline() {
+fn radii_density_flat_content_and_surface_blur_discipline() {
     let theme = Theme::dark();
-    assert_eq!(OPTICAL_LIGHT_ANGLE_DEG, 120.0);
-    assert_eq!(theme.palette.panel_rim.light_angle_deg, 120.0);
-    assert_eq!(theme.palette.overlay_rim.light_angle_deg, 120.0);
-    assert_eq!(theme.palette.control_rim.light_angle_deg, 120.0);
 
     assert_eq!(theme.radius.panel, px(4.0));
     assert_eq!(theme.radius.overlay, px(5.0));
@@ -94,36 +89,39 @@ fn optical_angle_radii_density_and_surface_blur_discipline() {
 
     assert!(SurfaceRole::GlassPanel.allows_backdrop_blur());
     assert!(SurfaceRole::GlassOverlay.allows_backdrop_blur());
-    assert!(SurfaceRole::ElevatedControl.allows_backdrop_blur());
+    assert!(!SurfaceRole::Control.allows_backdrop_blur());
+    assert!(!SurfaceRole::Content.allows_backdrop_blur());
     assert!(!SurfaceRole::FlatRow.allows_backdrop_blur());
-    assert!(!SurfaceRole::Sunken.allows_backdrop_blur());
     assert!(!SurfaceRole::Canvas.allows_backdrop_blur());
 
     assert_eq!(
         theme.surface_visual(SurfaceRole::FlatRow).backdrop_blur,
         px(0.0)
     );
+    let content_vis = theme.surface_visual(SurfaceRole::Content);
+    assert_eq!(content_vis.backdrop_blur, px(0.0));
+    assert!(
+        content_vis.inner_shadow.is_none(),
+        "L2 content area must be flat with zero inner shadow"
+    );
+    let control_vis = theme.surface_visual(SurfaceRole::Control);
     assert_eq!(
-        theme.surface_visual(SurfaceRole::Sunken).backdrop_blur,
-        px(0.0)
+        control_vis.backdrop_blur,
+        px(0.0),
+        "L3 interior controls must not use backdrop blur"
     );
-    assert!(
-        theme
-            .surface_visual(SurfaceRole::GlassPanel)
-            .backdrop_blur
-            .value()
-            > 0.0
-    );
-    assert!(
-        theme
-            .surface_visual(SurfaceRole::GlassOverlay)
-            .backdrop_blur
-            .value()
-            > theme
-                .surface_visual(SurfaceRole::GlassPanel)
-                .backdrop_blur
-                .value()
-    );
+
+    let panel_vis = theme.surface_visual(SurfaceRole::GlassPanel);
+    assert!(panel_vis.backdrop_blur.value() > 0.0);
+    assert!(panel_vis.shadow.is_some());
+    assert!(panel_vis.inner_shadow.is_some());
+    assert!(panel_vis.rim.is_some());
+
+    let overlay_vis = theme.surface_visual(SurfaceRole::GlassOverlay);
+    assert!(overlay_vis.backdrop_blur.value() > panel_vis.backdrop_blur.value());
+    assert!(overlay_vis.shadow.is_some());
+    assert!(overlay_vis.inner_shadow.is_some());
+    assert!(overlay_vis.rim.is_some());
 }
 
 #[test]
@@ -135,10 +133,6 @@ fn market_color_scheme_swap_and_reactive_theme_signal() {
     let asia = sig.get(&mut rt);
     assert_eq!(intl.palette.market_up, asia.palette.market_down);
     assert_eq!(intl.palette.market_down, asia.palette.market_up);
-
-    sig.toggle_appearance(&mut rt);
-    let light = sig.get(&mut rt);
-    assert_eq!(light.config.appearance, Appearance::Light);
 }
 
 #[test]

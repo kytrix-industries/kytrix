@@ -238,7 +238,7 @@ fn mount_venue_row(
             .justify_between()
             .gap(px(8.0), px(0.0)),
         VisualStyle::default()
-            .with_background(p.sunken)
+            .with_background(p.content)
             .with_border(px(1.0), p.divider)
             .with_radius(radius),
     );
@@ -331,7 +331,7 @@ fn mount_venue_row(
     match state {
         VenueLoadState::Unloaded => {
             Button::new(tr.text("shell.venues.load"))
-                .tone(ButtonTone::Glass)
+                .tone(ButtonTone::Default)
                 .size(ControlSize::Xs)
                 .mount_with(ctx, right, move || {
                     q_act

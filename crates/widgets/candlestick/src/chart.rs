@@ -11,7 +11,7 @@ use ui_core::{
 use ui_kit::{
     finance::{PlotRect, compute_nice_scale, push_horizontal_grid, push_vertical_crosshair},
     kit::{format_compact_volume, format_price},
-    theme::{Appearance, Theme},
+    theme::Theme,
 };
 
 use crate::{
@@ -243,10 +243,7 @@ pub fn build_chart_scene(input: &ChartRenderInput<'_>) -> ChartRenderOutput {
 
     let palette = &input.theme.palette;
     let glow = palette.glow;
-    let grid_color = match input.theme.config.appearance {
-        Appearance::Dark => palette.divider.with_opacity(0.10),
-        Appearance::Light => palette.divider.with_opacity(0.18),
-    };
+    let grid_color = palette.divider.with_opacity(0.10);
     let divider_color = palette.divider.with_opacity(0.42);
     let mut placed_y: Vec<f32> = Vec::with_capacity(16);
 

@@ -445,7 +445,7 @@ impl ManageAccountsDialog {
                 |_| {},
             );
 
-        let list_panel = SunkenBox::new()
+        let list_panel = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .column()
@@ -764,7 +764,7 @@ impl ManageAccountsDialog {
                 search_wake.wake();
             });
 
-        let results_panel = SunkenBox::new()
+        let results_panel = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .column()
@@ -1034,7 +1034,7 @@ fn render_retry_empty_state(
     let queue = Rc::clone(state.actions);
     let wake = state.dispatcher.clone();
     Button::new(state.lang.text("common.retry"))
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Sm)
         .mount_with(ctx, failed_box, move || {
             queue.borrow_mut().push(action.clone());

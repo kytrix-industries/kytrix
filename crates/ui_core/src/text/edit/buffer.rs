@@ -1,3 +1,5 @@
+use unicode_segmentation::UnicodeSegmentation;
+
 #[derive(Clone, Debug)]
 pub struct TextBuffer {
     buf: Vec<u8>,
@@ -116,6 +118,94 @@ impl TextBuffer {
         i
     }
 
+    pub fn grapheme_count(&self) -> usize {
+        self.to_string_lossless().graphemes(true).count()
+    }
+
+    pub fn clamp_grapheme_boundary(&self, index: usize) -> usize {
+        let target = self.clamp_char_boundary(index);
+        if target == 0 || target == self.len() {
+            return target;
+        }
+        let text = self.to_string_lossless();
+        let mut last = 0usize;
+        for (idx, _) in text.grapheme_indices(true) {
+            if idx == target {
+                return idx;
+            }
+            if idx > target {
+                return last;
+            }
+            last = idx;
+        }
+        last
+    }
+
+    pub fn prev_grapheme_boundary(&self, index: usize) -> usize {
+        let target = self.clamp_char_boundary(index);
+        if target == 0 {
+            return 0;
+        }
+        let text = self.to_string_lossless();
+        let mut prev = 0usize;
+        for (idx, _) in text.grapheme_indices(true) {
+            if idx >= target {
+                return prev;
+            }
+            prev = idx;
+        }
+        prev
+    }
+
+    pub fn next_grapheme_boundary(&self, index: usize) -> usize {
+        let len = self.len();
+        let target = self.clamp_char_boundary(index);
+        if target >= len {
+            return len;
+        }
+        let text = self.to_string_lossless();
+        for (idx, g) in text.grapheme_indices(true) {
+            let end = idx + g.len();
+            if end > target {
+                return end;
+            }
+        }
+        len
+    }
+
+    pub fn line_count(&self) -> usize {
+        let mut count = 1usize;
+        for i in 0..self.len() {
+            if self.byte_at(i) == b'\n' {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn line_start_byte(&self, index: usize) -> usize {
+        let mut i = self.clamp_char_boundary(index);
+        while i > 0 {
+            if self.byte_at(i - 1) == b'\n' {
+                break;
+            }
+            i -= 1;
+        }
+        i
+    }
+
+    pub fn line_end_byte(&self, index: usize) -> usize {
+        let len = self.len();
+        let mut i = self.clamp_char_boundary(index);
+        while i < len {
+            if self.byte_at(i) == b'\n' {
+                break;
+            }
+            i += 1;
+        }
+        i
+    }
+
     pub fn prev_word_boundary(&self, index: usize) -> usize {
         let text = self.to_string_lossless();
         let mut pos = self.clamp_char_boundary(index);
@@ -138,7 +228,7 @@ impl TextBuffer {
             }
         }
         if pos == self.clamp_char_boundary(index) {
-            self.prev_char_boundary(pos)
+            self.prev_grapheme_boundary(pos)
         } else {
             pos
         }
@@ -167,7 +257,7 @@ impl TextBuffer {
             }
         }
         if offset == 0 {
-            self.next_char_boundary(start)
+            self.next_grapheme_boundary(start)
         } else {
             start + offset
         }
@@ -200,7 +290,8 @@ impl TextBuffer {
 
     pub fn replace_range(&mut self, start: usize, end: usize, text: &str) -> (String, usize) {
         let lo = self.clamp_char_boundary(start.min(end));
-        let removed = self.delete_range(lo, end);
+        let hi = self.clamp_char_boundary(start.max(end));
+        let removed = self.delete_range(lo, hi);
         let new_end = self.insert(lo, text);
         (removed, new_end)
     }

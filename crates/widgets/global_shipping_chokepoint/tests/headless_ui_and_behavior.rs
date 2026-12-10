@@ -34,7 +34,7 @@ use ui_core::{
     headless::HeadlessBackend,
     math::{LogicalSize, px},
 };
-use ui_kit::theme::{Appearance, Theme};
+use ui_kit::theme::Theme;
 use widget::{
     prelude::*,
     test_support::{
@@ -507,13 +507,10 @@ fn binary_map_model_ships_mid_flags_config_and_geometry_invariants() {
     assert_eq!(ShipType::from_code(0), ShipType::Unknown);
     assert_eq!(ShipType::from_code(99), ShipType::Other);
 
-    let dark_colors = ship_colors(Appearance::Dark);
-    let light_colors = ship_colors(Appearance::Light);
+    let colors = ship_colors();
     for i in 0..SHIP_TYPE_COUNT {
-        assert_ne!(dark_colors[i], light_colors[i]);
         for j in (i + 1)..SHIP_TYPE_COUNT {
-            assert_ne!(dark_colors[i], dark_colors[j]);
-            assert_ne!(light_colors[i], light_colors[j]);
+            assert_ne!(colors[i], colors[j]);
         }
     }
 

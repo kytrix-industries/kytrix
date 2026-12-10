@@ -53,8 +53,6 @@ struct ImageUniform {
 }
 
 struct CachedGpuImage {
-    width: u32,
-    height: u32,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
@@ -257,7 +255,7 @@ pub struct RenderPipelines {
     runs_buf: DynamicStorageBuffer,
     backdrop_textures: Option<BackdropTextures>,
     layer_pool: OffscreenLayerPool,
-    image_cache: AHashMap<ResourceId, CachedGpuImage>,
+    image_cache: AHashMap<(ResourceId, u32, u32), CachedGpuImage>,
 }
 
 impl RenderPipelines {
@@ -991,11 +989,8 @@ impl RenderPipelines {
                 image_resources.push(None);
                 continue;
             }
-            let needs_upload = self
-                .image_cache
-                .get(&img.resource_id)
-                .is_none_or(|c| c.width != img.image.width || c.height != img.image.height);
-            if needs_upload {
+            let cache_key = (img.resource_id, img.image.width, img.image.height);
+            if !self.image_cache.contains_key(&cache_key) {
                 let tex = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("ui_core_img_tex"),
                     size: wgpu::Extent3d {
@@ -1032,16 +1027,14 @@ impl RenderPipelines {
                 );
                 let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
                 self.image_cache.insert(
-                    img.resource_id,
+                    cache_key,
                     CachedGpuImage {
-                        width: img.image.width,
-                        height: img.image.height,
                         _texture: tex,
                         view,
                     },
                 );
             }
-            let cached = &self.image_cache[&img.resource_id];
+            let cached = &self.image_cache[&cache_key];
             let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ui_core_img_ub"),
                 size: std::mem::size_of::<ImageUniform>() as u64,

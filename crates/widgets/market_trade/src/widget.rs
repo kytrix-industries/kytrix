@@ -265,12 +265,10 @@ impl MarketTradeWidget {
         self.last_time_zone = offset;
         let store = &self.store;
 
-        let (grid_root, range, mounted_rows) = grid.mount_virtual_with(
+        let (grid_root, range, mounted_rows) = grid.on_scroll(Some(on_scroll)).mount_virtual_with(
             &mut ctx.ui,
             self.body_slot,
             &model,
-            None,
-            Some(on_scroll),
             |_| DataGridRowKind::Cells,
             |ui, cell, row_idx, col_idx, _| {
                 let Some(trade) = store.get_newest_first(row_idx) else {

@@ -22,7 +22,6 @@ use kytrix_model::{AccountIdentity, AuthSessionState, SessionEntitlements};
 use smol_str::SmolStr;
 use ui_core::{
     app::Window,
-    color::Color,
     event::{KeyCode, Modifiers},
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalSize, px},
@@ -34,10 +33,10 @@ use ui_kit::{
         AlertBanner, AlertTone, Badge, Button, ButtonTone, IconButton, ScrollArea, TextInput,
     },
     kit::{
-        GlassOverlay, GlassPanel, Icon, IconName, OverlayDirection, OverlayTransition, Separator,
+        ContentBox, GlassOverlay, Icon, IconName, OverlayDirection, OverlayTransition, Separator,
         UiContext, wire_click_handler,
     },
-    theme::{Appearance as KitAppearance, ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
+    theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
 };
 use zeroize::Zeroizing;
 
@@ -542,7 +541,7 @@ impl SettingsModal {
         let mut focus = FocusRegistry::new(self.focused_field);
         let mut ui = UiContext::new(window, Arc::clone(theme));
 
-        let scrim_color = modal_scrim_color(theme.config.appearance);
+        let scrim_color = theme.palette.scrim;
         let scrim = ui.mount_box(
             self.root,
             LayoutStyle::default()
@@ -777,7 +776,7 @@ impl SettingsModal {
                 .height_percent(1.0)
                 .flex_shrink(0.0)
                 .overflow_hidden(),
-            VisualStyle::default().with_background(ui.theme.palette.sunken),
+            VisualStyle::default().with_background(ui.theme.palette.content),
         );
 
         let top = ui.mount_box(
@@ -1050,7 +1049,7 @@ impl SettingsModal {
                         .justify_center()
                         .flex_shrink(0.0),
                     VisualStyle::default()
-                        .with_background(ui.theme.palette.sunken)
+                        .with_background(ui.theme.palette.content)
                         .with_radius(px(14.0))
                         .with_border(px(1.0), ui.theme.palette.divider),
                 );
@@ -1238,13 +1237,6 @@ impl SettingsModal {
     }
 }
 
-fn modal_scrim_color(appearance: KitAppearance) -> Color {
-    match appearance {
-        KitAppearance::Dark => Color::srgb(4.0 / 255.0, 5.0 / 255.0, 8.0 / 255.0, 0.52),
-        KitAppearance::Light => Color::srgb(14.0 / 255.0, 18.0 / 255.0, 28.0 / 255.0, 0.28),
-    }
-}
-
 fn sidebar_section_label(section: SettingsSection, tr: &Translate) -> SmolStr {
     let key = match section {
         SettingsSection::General => "settings_ui.general.title",
@@ -1333,14 +1325,14 @@ pub(super) fn mount_section_card(
     title: Option<SmolStr>,
     subtitle: Option<SmolStr>,
 ) -> NodeId {
-    let card = GlassPanel::new()
+    let card = ContentBox::new()
         .layout(
             LayoutStyle::default()
                 .column()
                 .width_percent(1.0)
+                .padding(LogicalEdges::all(px(14.0)))
                 .gap(px(0.0), px(10.0)),
         )
-        .padded(LogicalEdges::all(px(14.0)))
         .mount(ui, parent);
 
     if title.is_some() || subtitle.is_some() {
@@ -1532,7 +1524,7 @@ pub(super) fn mount_secret_field(
     } = spec;
     let h = ui.theme.density.control_height(ControlSize::Sm);
     let is_focused = focus.is_focused(field);
-    let mut visual = ui.theme.surface_visual(SurfaceRole::Sunken);
+    let mut visual = ui.theme.surface_visual(SurfaceRole::Content);
     if invalid {
         visual = visual.with_border(px(1.0), ui.theme.palette.danger);
     } else if is_focused {
@@ -1685,7 +1677,7 @@ pub(super) fn mount_dropdown_trigger(
         on_toggle,
     } = spec;
     let h = ui.theme.density.control_height(ControlSize::Sm);
-    let mut visual = ui.theme.surface_visual(SurfaceRole::Sunken);
+    let mut visual = ui.theme.surface_visual(SurfaceRole::Content);
     if open {
         visual = visual.with_border(px(1.0), ui.theme.palette.accent_border);
     }
@@ -1752,7 +1744,7 @@ pub(super) fn mount_dropdown_list(
 ) -> NodeId {
     let list = ui.mount_surface(
         parent,
-        SurfaceRole::Sunken,
+        SurfaceRole::Content,
         LayoutStyle::default()
             .column()
             .width_percent(1.0)
@@ -1847,7 +1839,7 @@ pub(super) fn mount_submodal_frame(
             .inset_all(px(0.0))
             .align_center()
             .justify_center(),
-        VisualStyle::default().with_background(modal_scrim_color(ui.theme.config.appearance)),
+        VisualStyle::default().with_background(ui.theme.palette.scrim),
     );
     ui.set_z_index(scrim, SUBMODAL_Z_INDEX);
     if dismissible {

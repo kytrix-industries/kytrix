@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ui_core::{
     headless::{HeadlessApp, HeadlessBackend},
-    math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
+    math::{LogicalEdges, LogicalSize, ScaleFactor, px},
     platform::Dispatcher,
-    style::{LayoutStyle, ShadowStyle, VisualStyle},
+    style::{LayoutStyle, VisualStyle},
     tree::NodeId,
 };
 use ui_kit::prelude::*;
@@ -241,7 +241,7 @@ impl InstrumentTabWidget for ShowcaseOrderBook {
                 .justify_between()
                 .align_center(),
             VisualStyle::default()
-                .with_background(ctx.ui.theme.palette.sunken)
+                .with_background(ctx.ui.theme.palette.content)
                 .with_radius(ctx.ui.theme.radius.control),
         );
         NumericText::raw("214.86")
@@ -476,7 +476,7 @@ impl Widget for ShowcaseNews {
     }
 }
 
-fn render_workspace(appearance: Appearance, out_path: &str) {
+fn render_workspace(out_path: &str) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -490,13 +490,7 @@ fn render_workspace(appearance: Appearance, out_path: &str) {
         )
         .expect("win");
 
-    let theme_sig = ThemeSignal::new(
-        &mut headless.app.reactive,
-        ThemeConfig {
-            appearance,
-            ..Default::default()
-        },
-    );
+    let theme_sig = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
     let mut host = WidgetHost::new(
         &mut headless.app.reactive,
         rt.handle().clone(),
@@ -527,34 +521,6 @@ fn render_workspace(appearance: Appearance, out_path: &str) {
                 .column()
                 .padding(LogicalEdges::all(px(10.0)))
                 .gap(px(0.0), px(8.0)),
-        );
-        let amb_a = ui.theme.palette.ambient_primary;
-        let amb_b = ui.theme.palette.ambient_secondary;
-        ui.mount_box(
-            canvas,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(80.0), px(40.0))
-                .size(px(380.0), px(200.0)),
-            VisualStyle::default().with_shadow(ShadowStyle {
-                offset: LogicalPoint::ZERO,
-                blur: px(170.0),
-                spread: px(40.0),
-                color: amb_a,
-            }),
-        );
-        ui.mount_box(
-            canvas,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(920.0), px(520.0))
-                .size(px(380.0), px(220.0)),
-            VisualStyle::default().with_shadow(ShadowStyle {
-                offset: LogicalPoint::ZERO,
-                blur: px(180.0),
-                spread: px(40.0),
-                color: amb_b,
-            }),
         );
         ui.mount_box(
             canvas,
@@ -656,12 +622,5 @@ fn render_workspace(appearance: Appearance, out_path: &str) {
 
 fn main() {
     let out_dir = std::env::args().nth(1).unwrap_or_else(|| String::from("."));
-    render_workspace(
-        Appearance::Dark,
-        &format!("{out_dir}/workspace_obsidian_dark.png"),
-    );
-    render_workspace(
-        Appearance::Light,
-        &format!("{out_dir}/workspace_obsidian_light.png"),
-    );
+    render_workspace(&format!("{out_dir}/workspace_graphite_titanium.png"));
 }

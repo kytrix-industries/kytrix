@@ -378,9 +378,8 @@ impl InteractionEngine {
                 let pressed = self.pressed_node.take();
                 let mut handled_click = false;
                 if let (Some(p), Some(t)) = (pressed, target)
-                    && (p == t || tree.is_ancestor(p, t) || tree.is_ancestor(t, p))
+                    && let Some(click_target) = lowest_common_ancestor(tree, p, t)
                 {
-                    let click_target = if tree.is_ancestor(t, p) { t } else { p };
                     handled_click = self.dispatch_path(
                         tree,
                         scroll,
@@ -756,4 +755,29 @@ impl InteractionEngine {
         }
         result
     }
+}
+
+fn lowest_common_ancestor(tree: &DomTree, a: NodeId, b: NodeId) -> Option<NodeId> {
+    if a == b {
+        return tree.is_alive(a).then_some(a);
+    }
+    if tree.is_ancestor(a, b) {
+        return Some(a);
+    }
+    if tree.is_ancestor(b, a) {
+        return Some(b);
+    }
+    let mut cur = tree.parent(a);
+    let mut guard = 0usize;
+    while let Some(cand) = cur {
+        guard += 1;
+        if guard > 4096 {
+            break;
+        }
+        if tree.is_ancestor(cand, b) {
+            return Some(cand);
+        }
+        cur = tree.parent(cand);
+    }
+    None
 }

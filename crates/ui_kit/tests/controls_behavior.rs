@@ -45,7 +45,7 @@ fn buttons_checkbox_switch_and_gpu_spring_settle() {
                 });
         let c2 = Arc::clone(&disabled_clicks);
         let b2 = Button::new("Locked")
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .disabled(true)
             .mount_with(&mut ctx, root, move || {
                 c2.fetch_add(1, Ordering::SeqCst);

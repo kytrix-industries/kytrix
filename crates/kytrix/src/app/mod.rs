@@ -19,7 +19,7 @@ use smol_str::{SmolStr, format_smolstr};
 use tokio::sync::watch;
 use ui_core::{
     app::Window,
-    event::{Appearance as SystemAppearance, InputKind, KeyCode, KeyState, Modifiers},
+    event::{InputKind, KeyCode, KeyState, Modifiers},
     math::{LogicalEdges, LogicalSize, px},
     platform::Dispatcher,
     reactive::ReactiveRuntime,
@@ -104,7 +104,6 @@ pub struct ShellApp {
     ai_state_rx: watch::Receiver<AiModelRuntimeState>,
     market_ws_rx: watch::Receiver<Arc<[WsConnectionMetrics]>>,
     kytrix_ws_rx: watch::Receiver<Option<WsConnectionMetrics>>,
-    system_dark: bool,
     is_maximized: bool,
     macos_insets: bool,
     last_cursor: ui_core::style::Cursor,
@@ -121,7 +120,6 @@ impl ShellApp {
         reactive: &mut ReactiveRuntime,
         services: ShellServices,
         dispatcher: Dispatcher,
-        system_dark: bool,
         macos_insets: bool,
     ) -> Self {
         Self::mount_with_clock(
@@ -129,7 +127,6 @@ impl ShellApp {
             reactive,
             services,
             dispatcher,
-            system_dark,
             macos_insets,
             Arc::new(Timestamp::now),
         )
@@ -140,14 +137,13 @@ impl ShellApp {
         reactive: &mut ReactiveRuntime,
         services: ShellServices,
         dispatcher: Dispatcher,
-        system_dark: bool,
         macos_insets: bool,
         now_fn: Arc<dyn Fn() -> Timestamp + Send + Sync>,
     ) -> Self {
         let i18n_store = Arc::new(i18n_locales::load_embedded().expect("embedded i18n locales"));
         let initial_cfg = services.config.current();
         let translate = Translate::new(i18n_store, initial_cfg.locale);
-        let theme_cfg = theme_config_from_app_config(&initial_cfg, system_dark);
+        let theme_cfg = theme_config_from_app_config(&initial_cfg);
         let theme_signal = ThemeSignal::new(reactive, theme_cfg);
 
         let mut host = WidgetHost::new(
@@ -333,7 +329,6 @@ impl ShellApp {
             ai_state_rx,
             market_ws_rx,
             kytrix_ws_rx,
-            system_dark,
             is_maximized: false,
             macos_insets,
             last_cursor: ui_core::style::Cursor::Default,
@@ -462,24 +457,15 @@ impl ShellApp {
         reactive: &mut ReactiveRuntime,
         input: &InputKind,
     ) -> bool {
-        match input {
-            InputKind::AppearanceChanged(sys_app) => {
-                let dark = *sys_app == SystemAppearance::Dark;
-                if self.system_dark != dark {
-                    self.system_dark = dark;
-                    self.sync_theme_and_locale(window, reactive);
-                }
-                return true;
-            }
-            InputKind::Key {
-                code,
-                state: KeyState::Down,
-                modifiers,
-                ..
-            } if self.handle_global_shortcut(window, reactive, *code, *modifiers) => {
-                return true;
-            }
-            _ => {}
+        if let InputKind::Key {
+            code,
+            state: KeyState::Down,
+            modifiers,
+            ..
+        } = input
+            && self.handle_global_shortcut(window, reactive, *code, *modifiers)
+        {
+            return true;
         }
         let outcome = window.handle_input(input);
         self.last_cursor = outcome.cursor;
@@ -914,7 +900,7 @@ impl ShellApp {
 
     pub fn sync_theme_and_locale(&mut self, window: &mut Window, reactive: &mut ReactiveRuntime) {
         let cfg = self.services.config.current();
-        let next_theme_cfg = theme_config_from_app_config(&cfg, self.system_dark);
+        let next_theme_cfg = theme_config_from_app_config(&cfg);
         self.host.theme.set_config(reactive, next_theme_cfg);
         self.host.language.set_language(reactive, cfg.locale);
         self.host

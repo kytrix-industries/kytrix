@@ -428,7 +428,7 @@ pub fn render_toolbar(
     let mut countdown_text = None;
 
     if let Some(label) = countdown_label {
-        let pill = SunkenBox::new()
+        let pill = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .row()
@@ -765,7 +765,7 @@ fn mount_kpi_tile(
     is_narrow: bool,
 ) {
     let tile_pad_x = if is_narrow { px(7.0) } else { px(10.0) };
-    let tile = SunkenBox::new()
+    let tile = ContentBox::new()
         .layout(
             LayoutStyle::default()
                 .column()

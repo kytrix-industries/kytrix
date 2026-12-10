@@ -2,3 +2,7 @@
 	path = crates/ai/llama_sys/llama.cpp
 	url = https://github.com/ggml-org/llama.cpp.git
 	shallow = true
+[submodule "crates/ui_kit/assets/phosphor-icons"]
+	path = crates/ui_kit/assets/phosphor-icons
+	url = https://github.com/phosphor-icons/core.git
+	branch = main

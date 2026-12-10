@@ -9,5 +9,5 @@ pub use a11y::Win32A11yBridge;
 pub use chrome::ChromeLayout;
 pub use clipboard::Win32Clipboard;
 pub use event_loop::Win32EventLoop;
-pub use tsf::TsfBridge;
+pub use tsf::{TsfBridge, TsfRuntime};
 pub use window::Win32Window;

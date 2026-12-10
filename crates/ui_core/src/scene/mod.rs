@@ -15,12 +15,13 @@ use crate::{
     animation::{AnimationTimeline, MotionTable},
     chart::{ChartStore, TessellatedChart},
     color::Color,
+    layout::snap_hairline_px,
     math::{Affine2D, CornerRadii, DeviceRect, LogicalRect, ScaleFactor, Vec2, dp, px},
     resources::{ImageFit, ImageStore},
     style::{Clip, Cursor, GradientKind, NodeStateStyle},
     text::{
-        GlyphAtlas, GlyphKey, RasterMode, ShapedParagraph, TextEditor, TextShaper, TextStore,
-        TextStyle,
+        GlyphAtlas, GlyphKey, RasterMode, ShapedParagraph, TextAlign, TextEditor, TextShaper,
+        TextStore, TextStyle,
     },
     tree::{
         DomTree, NodeId, NodeKind,
@@ -35,7 +36,7 @@ pub struct PaintContext<'a> {
     pub texts: &'a TextStore,
     pub charts: &'a ChartStore,
     pub images: &'a ImageStore,
-    pub editors: &'a AHashMap<NodeId, TextEditor>,
+    pub editors: &'a mut AHashMap<NodeId, TextEditor>,
     pub editor_layouts: &'a mut AHashMap<NodeId, Arc<ShapedParagraph>>,
     pub state_styles: &'a AHashMap<NodeId, NodeStateStyle>,
     pub focused_node: Option<NodeId>,
@@ -75,14 +76,18 @@ pub fn paint_scene(ctx: &mut PaintContext<'_>, dl: &mut DisplayList, hitboxes: &
     paint_node(ctx, dl, hitboxes, &mut hit_clips, root, walk);
 }
 
-fn focused_editor_for_text_node<'a>(
-    ctx: &'a PaintContext<'a>,
+fn editor_node_for_text_node(
+    editors: &AHashMap<NodeId, TextEditor>,
     text_node: NodeId,
-) -> Option<(NodeId, &'a TextEditor)> {
-    let focused = ctx.focused_node?;
-    let editor = ctx.editors.get(&focused)?;
-    let target = editor.target_text_node().unwrap_or(focused);
-    (target == text_node).then_some((focused, editor))
+) -> Option<NodeId> {
+    if let Some(ed) = editors.get(&text_node)
+        && ed.target_text_node().unwrap_or(text_node) == text_node
+    {
+        return Some(text_node);
+    }
+    editors
+        .iter()
+        .find_map(|(&id, ed)| (ed.target_text_node() == Some(text_node)).then_some(id))
 }
 
 fn paint_node(
@@ -109,18 +114,20 @@ fn paint_node(
     }
 
     let dpr = ctx.scale.value().max(1.0);
-    let logical_rect = LogicalRect::new(
-        px(geom.world_rect.origin.x.value() - walk.scroll_offset.x),
-        px(geom.world_rect.origin.y.value() - walk.scroll_offset.y),
-        geom.world_rect.size.width,
-        geom.world_rect.size.height,
-    );
+    let scroll_x_px = (walk.scroll_offset.x * dpr).round();
+    let scroll_y_px = (walk.scroll_offset.y * dpr).round();
     let dev_rect = [
-        logical_rect.origin.x.value() * dpr,
-        logical_rect.origin.y.value() * dpr,
-        logical_rect.size.width.value() * dpr,
-        logical_rect.size.height.value() * dpr,
+        geom.physical_rect.origin.x.value() - scroll_x_px,
+        geom.physical_rect.origin.y.value() - scroll_y_px,
+        geom.physical_rect.size.width.value(),
+        geom.physical_rect.size.height.value(),
     ];
+    let logical_rect = LogicalRect::new(
+        px(dev_rect[0] / dpr),
+        px(dev_rect[1] / dpr),
+        px(dev_rect[2] / dpr),
+        px(dev_rect[3] / dpr),
+    );
 
     let snap = ctx.timeline.node_motion(node);
     let state_style = ctx.state_styles.get(&node);
@@ -179,34 +186,6 @@ fn paint_node(
     ];
 
     let clip_id_before = dl.current_clip();
-    let clip_pushed = match layout_style.clip {
-        Clip::None => false,
-        Clip::Bounds => {
-            dl.push_clip_with_motion(dev_rect, [0.0; 4], inherit_slot);
-            hit_clips.push(HitClip {
-                rect: logical_rect,
-                radii: CornerRadii::ZERO,
-            });
-            true
-        }
-        Clip::Rounded(r) => {
-            dl.push_clip_with_motion(
-                dev_rect,
-                [
-                    r.top_left.value() * dpr,
-                    r.top_right.value() * dpr,
-                    r.bottom_right.value() * dpr,
-                    r.bottom_left.value() * dpr,
-                ],
-                inherit_slot,
-            );
-            hit_clips.push(HitClip {
-                rect: logical_rect,
-                radii: r,
-            });
-            true
-        }
-    };
 
     let inherited_style = ctx.tree.inherited_style(node);
     let pointer_transparent = ctx.tree.rare(node).is_some_and(|r| r.pointer_transparent);
@@ -247,6 +226,13 @@ fn paint_node(
         let has_shadow = vis.shadow.is_some_and(|s| {
             !s.color.is_transparent() && (s.blur.value() > 0.0 || s.spread.value() != 0.0)
         });
+        let has_inner_shadow = vis.inner_shadow.is_some_and(|s| {
+            !s.color.is_transparent()
+                && (s.blur.value() > 0.0
+                    || s.spread.value() != 0.0
+                    || s.offset.x.value().abs() > 0.0
+                    || s.offset.y.value().abs() > 0.0)
+        });
         let has_border = vis.border.width.value() > 0.0 && !vis.border.color.is_transparent();
         let has_rim = vis.rim.is_some();
         let is_gradient = vis.gradient.is_some();
@@ -265,12 +251,13 @@ fn paint_node(
                     || s.focused.is_some_and(|t| t.fill.is_some())
             });
 
-        if has_shadow || has_border || has_rim || is_gradient || animates_border {
+        if has_shadow || has_inner_shadow || has_border || has_rim || is_gradient || animates_border
+        {
             let (fill_a, fill_b, grad_kind, grad_angle) = if let Some(g) = vis.gradient {
                 let (k, angle) = match g.kind {
                     GradientKind::Horizontal => (1, 0.0),
                     GradientKind::Vertical => (2, std::f32::consts::FRAC_PI_2),
-                    GradientKind::Radial => (3, std::f32::consts::FRAC_PI_4),
+                    GradientKind::Radial => (3, 0.0),
                 };
                 (
                     g.start.with_opacity(effective_opacity).to_premul_linear().0,
@@ -295,27 +282,26 @@ fn paint_node(
             let border = vis.border;
             let (rim_primary, rim_secondary, rim_sheen, rim_params, base_border_color, bw_px) =
                 if let Some(rim) = vis.rim {
-                    let dir = rim.light_dir();
                     let bw = if border.width.value() > 0.0 {
-                        border.width.value() * dpr
+                        snap_hairline_px(border.width.value(), dpr)
                     } else {
-                        1.0 * dpr
+                        snap_hairline_px(1.0, dpr)
                     };
                     (
-                        rim.peak_primary
+                        rim.top_highlight
                             .with_opacity(effective_opacity)
                             .to_premul_linear()
                             .0,
-                        rim.peak_secondary
+                        rim.side_highlight
                             .with_opacity(effective_opacity)
                             .to_premul_linear()
                             .0,
-                        rim.interior_sheen
+                        rim.inner_top_sheen
                             .with_opacity(effective_opacity)
                             .to_premul_linear()
                             .0,
-                        [dir.x, dir.y, (rim.falloff_px * dpr).max(4.0), 1.0],
-                        rim.base_hairline
+                        [0.0, 0.0, (rim.sheen_depth_px * dpr).max(2.0), 1.0],
+                        rim.bottom_hairline
                             .with_opacity(effective_opacity)
                             .to_premul_linear()
                             .0,
@@ -323,9 +309,9 @@ fn paint_node(
                     )
                 } else {
                     let bw = if border.width.value() > 0.0 {
-                        border.width.value() * dpr
+                        snap_hairline_px(border.width.value(), dpr)
                     } else if animates_border {
-                        1.0 * dpr
+                        snap_hairline_px(1.0, dpr)
                     } else {
                         0.0
                     };
@@ -348,6 +334,18 @@ fn paint_node(
                 .with_opacity(effective_opacity)
                 .to_premul_linear()
                 .0;
+            let inner_shadow = vis.inner_shadow.unwrap_or_default();
+            let inner_shadow_color = inner_shadow
+                .color
+                .with_opacity(effective_opacity)
+                .to_premul_linear()
+                .0;
+            let inner_shadow_params = [
+                inner_shadow.offset.x.value() * dpr,
+                inner_shadow.offset.y.value() * dpr,
+                inner_shadow.blur.value() * dpr,
+                inner_shadow.spread.value() * dpr,
+            ];
             dl.emit_effect_quad(EffectQuad {
                 rect: dev_rect,
                 radii: dev_radii,
@@ -355,6 +353,8 @@ fn paint_node(
                 fill_b,
                 border_color: base_border_color,
                 shadow_color,
+                inner_shadow_color,
+                inner_shadow_params,
                 rim_primary,
                 rim_secondary,
                 rim_sheen,
@@ -387,22 +387,41 @@ fn paint_node(
         }
     }
 
+    let clip_pushed = match layout_style.clip {
+        Clip::None => false,
+        Clip::Bounds => {
+            dl.push_clip_with_motion(dev_rect, [0.0; 4], inherit_slot);
+            hit_clips.push(HitClip {
+                rect: logical_rect,
+                radii: CornerRadii::ZERO,
+            });
+            true
+        }
+        Clip::Rounded(r) => {
+            dl.push_clip_with_motion(
+                dev_rect,
+                [
+                    r.top_left.value() * dpr,
+                    r.top_right.value() * dpr,
+                    r.bottom_right.value() * dpr,
+                    r.bottom_left.value() * dpr,
+                ],
+                inherit_slot,
+            );
+            hit_clips.push(HitClip {
+                rect: logical_rect,
+                radii: r,
+            });
+            true
+        }
+    };
+
     let kind = ctx.tree.kind(node).unwrap_or(NodeKind::Box);
     if matches!(kind, NodeKind::Text(_)) {
-        let active_editor = focused_editor_for_text_node(ctx, node).map(|(ed_node, ed)| {
-            (
-                ed_node,
-                ed.caret_color(),
-                ed.selection_color(),
-                ed.selection(),
-                ed.effective_caret_byte(),
-                ed.buffer_byte_to_display_byte(ed.selection().range().0),
-                ed.buffer_byte_to_display_byte(ed.selection().range().1),
-            )
-        });
+        let ed_node_opt = editor_node_for_text_node(ctx.editors, node);
         let content_opt = ctx.texts.get(node);
         let should_paint_text =
-            content_opt.is_some_and(|c| !c.text.is_empty()) || active_editor.is_some();
+            content_opt.is_some_and(|c| !c.text.is_empty()) || ed_node_opt.is_some();
         if should_paint_text {
             let empty_text = smol_str::SmolStr::new_static("");
             let (text_str, spans, style_override) = match content_opt {
@@ -419,22 +438,117 @@ fn paint_node(
                 style.color = fg;
             }
             style.color = style.color.with_opacity(effective_opacity);
-            let max_w =
-                (logical_rect.size.width.value() > 0.0).then_some(logical_rect.size.width.value());
+            let layout_w = geom
+                .local_rect
+                .size
+                .width
+                .value()
+                .max(logical_rect.size.width.value());
+            let end_caret_reserve = if ed_node_opt.is_some() && style.align == TextAlign::End {
+                3.0
+            } else {
+                0.0
+            };
+            let max_w = (layout_w > 0.0).then_some((layout_w - end_caret_reserve).max(1.0) + 0.01);
             let shaped = ctx.shaper.shape(text_str, spans, &style, max_w);
-            if let Some((ed_node, caret_col, sel_col, sel, caret_byte, d_lo, d_hi)) = active_editor
-            {
+
+            if let Some(ed_node) = ed_node_opt {
                 ctx.editor_layouts.insert(ed_node, Arc::clone(&shaped));
-                if d_lo < d_hi {
+                let is_focused = ctx.focused_node == Some(ed_node);
+                let (
+                    is_multiline,
+                    scroll_offset,
+                    show_ph,
+                    ph_text,
+                    ph_color,
+                    caret_col,
+                    sel_col,
+                    sel,
+                    caret_byte,
+                    d_lo,
+                    d_hi,
+                ) = {
+                    let ed = ctx.editors.get_mut(&ed_node).expect("editor exists");
+                    if is_focused {
+                        ed.ensure_caret_visible(logical_rect.size, &shaped);
+                    }
+                    let (lo, hi) = ed.selection().range();
+                    (
+                        ed.is_multiline(),
+                        ed.scroll_offset(),
+                        ed.should_show_placeholder(),
+                        if ed.should_show_placeholder() {
+                            smol_str::SmolStr::from(ed.placeholder())
+                        } else {
+                            smol_str::SmolStr::new_static("")
+                        },
+                        ed.placeholder_color(),
+                        ed.caret_color(),
+                        ed.selection_color(),
+                        ed.selection(),
+                        ed.effective_caret_byte(),
+                        ed.buffer_byte_to_display_byte(lo),
+                        ed.buffer_byte_to_display_byte(hi),
+                    )
+                };
+
+                let font_size = style.font_size;
+                let text_align = style.align;
+                let default_line_h =
+                    (font_size.value() * style.line_height).max(font_size.value() + 2.0);
+                let ph_shaped = if show_ph {
+                    let mut ph_style = style;
+                    ph_style.color = ph_color.with_opacity(effective_opacity);
+                    Some(ctx.shaper.shape(ph_text.as_str(), &[], &ph_style, max_w))
+                } else {
+                    None
+                };
+                let ref_line = ph_shaped
+                    .as_deref()
+                    .and_then(|ps| ps.lines.first())
+                    .or_else(|| shaped.lines.first());
+                let content_h = ref_line.map_or(default_line_h, |l| (l.bottom - l.top).max(1.0));
+                let (x_off_px, y_off_px) = if !is_multiline {
+                    let optical_mid_y = ref_line.map_or(default_line_h * 0.5, |l| {
+                        optical_line_center_y(l, font_size.value())
+                    });
+                    (
+                        -(scroll_offset.x.value() * dpr).round(),
+                        (dev_rect[3] * 0.5 - optical_mid_y * dpr).round(),
+                    )
+                } else {
+                    (0.0, -(scroll_offset.y.value() * dpr).round())
+                };
+                let text_dev_rect = [
+                    dev_rect[0] + x_off_px,
+                    dev_rect[1] + y_off_px,
+                    dev_rect[2],
+                    dev_rect[3],
+                ];
+
+                if is_focused && d_lo < d_hi {
                     let sel_premul = sel_col.with_opacity(effective_opacity).to_premul_linear().0;
                     for srect in shaped.selection_rects(d_lo, d_hi) {
+                        let (sel_y, sel_h) = if !is_multiline {
+                            let h = (font_size.value() * 1.3 * dpr).round().clamp(
+                                (font_size.value() * dpr).round(),
+                                (dev_rect[3] - 4.0).max(1.0),
+                            );
+                            (dev_rect[1] + ((dev_rect[3] - h) * 0.5).round(), h)
+                        } else {
+                            (
+                                (text_dev_rect[1] + srect.origin.y.value() * dpr).round(),
+                                (srect.size.height.value() * dpr)
+                                    .round()
+                                    .max((font_size.value() * dpr).round()),
+                            )
+                        };
                         dl.emit_solid_quad(SolidQuad {
                             rect: [
-                                dev_rect[0] + srect.origin.x.value() * dpr,
-                                dev_rect[1] + srect.origin.y.value() * dpr,
-                                (srect.size.width.value() * dpr).max(2.0 * dpr),
-                                (srect.size.height.value() * dpr)
-                                    .max(style.font_size.value() * dpr),
+                                (text_dev_rect[0] + srect.origin.x.value() * dpr).round(),
+                                sel_y,
+                                (srect.size.width.value() * dpr).round().max(2.0 * dpr),
+                                sel_h,
                             ],
                             radii: [2.0 * dpr; 4],
                             color: sel_premul,
@@ -445,40 +559,63 @@ fn paint_node(
                         });
                     }
                 }
-                if !text_str.is_empty() {
+                if let Some(ref ps) = ph_shaped {
+                    emit_shaped_glyphs(
+                        ctx,
+                        dl,
+                        ps,
+                        text_dev_rect,
+                        dpr,
+                        effective_opacity,
+                        inherit_slot,
+                    );
+                } else if !text_str.is_empty() {
                     emit_shaped_glyphs(
                         ctx,
                         dl,
                         &shaped,
-                        dev_rect,
+                        text_dev_rect,
                         dpr,
                         effective_opacity,
                         inherit_slot,
                     );
                 }
-                if ctx.caret_visible {
-                    let mut crect = shaped.caret_rect(caret_byte, sel.affinity);
-                    if shaped.lines.is_empty() {
-                        let fs = style.font_size.value();
-                        let line_h = (fs * style.line_height).max(fs + 2.0);
-                        let box_h = logical_rect.size.height.value();
-                        let top = if box_h > line_h {
-                            (box_h - line_h) * 0.5
-                        } else {
-                            0.0
+                if is_focused && ctx.caret_visible {
+                    let crect = if shaped.lines.is_empty() {
+                        let cx = match text_align {
+                            TextAlign::End => (logical_rect.size.width.value() - 1.5).max(0.0),
+                            TextAlign::Center => (logical_rect.size.width.value() * 0.5).max(0.0),
+                            _ => 0.0,
                         };
-                        crect = LogicalRect::new(px(0.0), px(top), px(1.5), px(line_h));
-                    }
-                    let caret_w = (crect.size.width.value() * dpr).max(1.5 * dpr).max(1.0);
-                    let caret_h =
-                        (crect.size.height.value() * dpr).max(style.font_size.value() * dpr);
+                        LogicalRect::new(px(cx), px(0.0), px(1.5), px(content_h))
+                    } else {
+                        let mut cr = shaped.caret_rect(caret_byte, sel.affinity);
+                        if text_align == TextAlign::End && caret_byte == text_str.len() {
+                            cr.origin.x = px(cr.origin.x.value() + 1.5);
+                        }
+                        cr
+                    };
+                    let caret_w = snap_hairline_px(1.5, dpr);
+                    let (caret_y, caret_h) = if !is_multiline {
+                        let h = (font_size.value() * 1.3 * dpr).round().clamp(
+                            (font_size.value() * dpr).round(),
+                            (dev_rect[3] - 4.0).max(1.0),
+                        );
+                        (dev_rect[1] + ((dev_rect[3] - h) * 0.5).round(), h)
+                    } else {
+                        (
+                            (text_dev_rect[1] + crect.origin.y.value() * dpr).round(),
+                            (crect.size.height.value() * dpr)
+                                .round()
+                                .max((font_size.value() * dpr).round()),
+                        )
+                    };
+                    let max_cx = (dev_rect[0] + dev_rect[2] - caret_w).max(dev_rect[0]);
+                    let caret_x = (text_dev_rect[0] + crect.origin.x.value() * dpr)
+                        .round()
+                        .clamp(dev_rect[0], max_cx);
                     dl.emit_solid_quad(SolidQuad {
-                        rect: [
-                            dev_rect[0] + crect.origin.x.value() * dpr,
-                            dev_rect[1] + crect.origin.y.value() * dpr,
-                            caret_w,
-                            caret_h,
-                        ],
+                        rect: [caret_x, caret_y, caret_w, caret_h],
                         radii: [0.5 * dpr; 4],
                         color: caret_col
                             .with_opacity(effective_opacity)
@@ -491,11 +628,20 @@ fn paint_node(
                     });
                 }
             } else if !text_str.is_empty() {
+                let mut text_rect = dev_rect;
+                if shaped.lines.len() == 1 {
+                    let line = &shaped.lines[0];
+                    let line_h_px = (line.bottom - line.top).max(1.0) * dpr;
+                    if (dev_rect[3] - line_h_px).abs() <= 2.0 * dpr {
+                        let optical_mid_y = optical_line_center_y(line, style.font_size.value());
+                        text_rect[1] += (dev_rect[3] * 0.5 - optical_mid_y * dpr).round();
+                    }
+                }
                 emit_shaped_glyphs(
                     ctx,
                     dl,
                     &shaped,
-                    dev_rect,
+                    text_rect,
                     dpr,
                     effective_opacity,
                     inherit_slot,
@@ -655,6 +801,8 @@ fn paint_node(
                 .to_premul_linear()
                 .0,
             shadow_color: [0.0; 4],
+            inner_shadow_color: [0.0; 4],
+            inner_shadow_params: [0.0; 4],
             rim_primary: [0.0; 4],
             rim_secondary: [0.0; 4],
             rim_sheen: [0.0; 4],
@@ -674,6 +822,14 @@ fn paint_node(
 
     if needs_layer {
         dl.pop_layer();
+    }
+}
+
+fn optical_line_center_y(line: &crate::text::ShapedLine, fallback_font_size: f32) -> f32 {
+    if let Some(run) = line.runs.first() {
+        run.baseline - run.cap_height * 0.5
+    } else {
+        line.baseline - fallback_font_size * 0.35
     }
 }
 
@@ -735,10 +891,11 @@ fn emit_shaped_glyphs(
                 }
             }
             if run.underline && run.advance > 0.0 {
-                let ux = dev_rect[0] + run.x_start * dpr;
-                let uy = dev_rect[1] + (run.baseline + run.descent * 0.35) * dpr;
+                let ux = (dev_rect[0] + run.x_start * dpr).round();
+                let uy = (dev_rect[1] + (run.baseline + run.descent * 0.35) * dpr).round();
+                let uh = snap_hairline_px(1.0, dpr);
                 dl.emit_solid_quad(SolidQuad {
-                    rect: [ux, uy, run.advance * dpr, (1.0 * dpr).max(1.0)],
+                    rect: [ux, uy, (run.advance * dpr).round().max(1.0), uh],
                     radii: [0.0; 4],
                     color: run_color,
                     clip_id: dl.current_clip(),
@@ -748,10 +905,11 @@ fn emit_shaped_glyphs(
                 });
             }
             if run.strikethrough && run.advance > 0.0 {
-                let sx = dev_rect[0] + run.x_start * dpr;
-                let sy = dev_rect[1] + (run.baseline - run.ascent * 0.35) * dpr;
+                let sx = (dev_rect[0] + run.x_start * dpr).round();
+                let sy = (dev_rect[1] + (run.baseline - run.ascent * 0.35) * dpr).round();
+                let sh = snap_hairline_px(1.0, dpr);
                 dl.emit_solid_quad(SolidQuad {
-                    rect: [sx, sy, run.advance * dpr, (1.0 * dpr).max(1.0)],
+                    rect: [sx, sy, (run.advance * dpr).round().max(1.0), sh],
                     radii: [0.0; 4],
                     color: run_color,
                     clip_id: dl.current_clip(),

@@ -343,7 +343,7 @@ impl ManageWalletsDialog {
             AlertBanner::new(error.localize(lang), AlertTone::Danger).mount(ui, container);
         }
 
-        let list_panel = SunkenBox::new()
+        let list_panel = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .column()

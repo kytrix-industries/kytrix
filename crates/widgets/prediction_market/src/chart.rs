@@ -9,7 +9,7 @@ use ui_core::{
 };
 use ui_kit::{
     finance::{PlotRect, PlotTooltipLine, push_horizontal_grid, push_vertical_crosshair},
-    theme::{Appearance, Theme},
+    theme::Theme,
 };
 use widget::services::LanguageState;
 
@@ -112,7 +112,7 @@ pub fn series_color(theme: &Theme, index: usize) -> Color {
     if index < base.len() {
         return base[index];
     }
-    let extra_dark = [
+    let extra = [
         theme.palette.market_up,
         theme.palette.market_down,
         Color::hex(0xFB923C),
@@ -120,18 +120,6 @@ pub fn series_color(theme: &Theme, index: usize) -> Color {
         Color::hex(0xC084FC),
         Color::hex(0xA3E635),
     ];
-    let extra_light = [
-        theme.palette.market_up,
-        theme.palette.market_down,
-        Color::hex(0xC2410C),
-        Color::hex(0x0369A1),
-        Color::hex(0x7E22CE),
-        Color::hex(0x4D7C0F),
-    ];
-    let extra = match theme.config.appearance {
-        Appearance::Dark => &extra_dark,
-        Appearance::Light => &extra_light,
-    };
     extra[(index - base.len()) % extra.len()]
 }
 

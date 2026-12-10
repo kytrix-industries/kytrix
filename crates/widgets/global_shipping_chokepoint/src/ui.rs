@@ -527,7 +527,7 @@ pub fn render_hud(ctx: &mut UiContext<'_>, stage: MapStageHandles, input: &HudRe
         VisualStyle::default()
             .with_background(credit_bg)
             .with_radius(ctx.theme.radius.control)
-            .with_border(px(1.0), ctx.theme.palette.panel_rim.base_hairline),
+            .with_border(px(1.0), ctx.theme.palette.panel_rim.bottom_hairline),
     );
     let _ = ctx.window.tree.set_inherited_patch(
         credit_btn,
@@ -597,7 +597,7 @@ pub fn render_hud(ctx: &mut UiContext<'_>, stage: MapStageHandles, input: &HudRe
     let hud_visual = VisualStyle::default()
         .with_background(hud_bg)
         .with_radius(ctx.theme.radius.panel)
-        .with_border(px(1.0), ctx.theme.palette.panel_rim.base_hairline)
+        .with_border(px(1.0), ctx.theme.palette.panel_rim.bottom_hairline)
         .with_shadow(ctx.theme.palette.panel_shadow);
 
     let count_label = input
@@ -799,7 +799,7 @@ pub fn render_hover_card(
         VisualStyle::default()
             .with_background(card_bg)
             .with_radius(ctx.theme.radius.overlay)
-            .with_border(px(1.0), ctx.theme.palette.overlay_rim.base_hairline)
+            .with_border(px(1.0), ctx.theme.palette.overlay_rim.bottom_hairline)
             .with_rim(ctx.theme.palette.overlay_rim)
             .with_shadow(ctx.theme.palette.overlay_shadow),
     );

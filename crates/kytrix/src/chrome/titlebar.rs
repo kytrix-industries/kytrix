@@ -322,9 +322,7 @@ impl TitleBar {
 }
 
 fn titlebar_surface_visual(theme: &Theme) -> VisualStyle {
-    VisualStyle::default()
-        .with_backdrop_blur(theme.glass.panel_blur)
-        .with_background(theme.palette.glass_panel)
+    VisualStyle::default().with_background(theme.palette.titlebar)
 }
 
 fn mount_brand_monogram(ctx: &mut UiContext<'_>, parent: NodeId, theme: &Theme) {
@@ -337,19 +335,19 @@ fn mount_brand_monogram(ctx: &mut UiContext<'_>, parent: NodeId, theme: &Theme) 
             .justify_center()
             .flex_shrink(0.0),
         VisualStyle::default()
-            .with_background(p.accent_soft)
-            .with_border(px(1.0), p.accent_border)
+            .with_background(p.accent)
+            .with_border(px(1.0), p.accent_cta_border)
             .with_radius(theme.radius.control),
     );
     let mut chart = ChartContent::default();
-    let sw = px(1.5);
+    let sw = px(1.6);
     chart.layers.push(ChartLayer::Polyline(PolylineLayer::new(
         vec![
             LogicalPoint::new(px(3.2), px(2.0)),
             LogicalPoint::new(px(3.2), px(10.0)),
         ],
         sw,
-        p.accent,
+        p.on_accent,
     )));
     chart.layers.push(ChartLayer::Polyline(PolylineLayer::new(
         vec![
@@ -358,7 +356,7 @@ fn mount_brand_monogram(ctx: &mut UiContext<'_>, parent: NodeId, theme: &Theme) 
             LogicalPoint::new(px(9.0), px(9.8)),
         ],
         sw,
-        p.accent,
+        p.on_accent,
     )));
     ctx.mount_chart(
         badge,
@@ -388,8 +386,8 @@ fn mount_workspace_pill(
             .gap(px(5.0), px(0.0))
             .overflow_hidden(),
         VisualStyle::default()
-            .with_background(p.sunken)
-            .with_border(px(1.0), p.divider)
+            .with_background(p.content)
+            .with_border(px(1.0), p.content_border)
             .with_radius(theme.radius.control),
     );
     ctx.set_cursor(pill, Cursor::Pointer);
@@ -436,8 +434,8 @@ fn mount_venues_trigger(
             .with_radius(theme.radius.control)
     } else {
         VisualStyle::default()
-            .with_background(p.sunken)
-            .with_border(px(1.0), p.divider)
+            .with_background(p.content)
+            .with_border(px(1.0), p.content_border)
             .with_radius(theme.radius.control)
     };
     let pill = ctx.mount_box(

@@ -31,24 +31,11 @@ pub struct ToolbarHandles {
 }
 
 pub fn severity_color(level: DefconLevel, theme: &Theme) -> Color {
-    let dark = matches!(theme.config.appearance, Appearance::Dark);
     match level {
-        DefconLevel::FadeOut => {
-            if dark {
-                Color::hex(0x34E0A1)
-            } else {
-                Color::hex(0x067A54)
-            }
-        }
+        DefconLevel::FadeOut => Color::hex(0x46C98E),
         DefconLevel::DoubleTake => theme.palette.info,
         DefconLevel::RoundHouse => theme.palette.warning,
-        DefconLevel::FastPace => {
-            if dark {
-                Color::hex(0xF97316)
-            } else {
-                Color::hex(0xC2410C)
-            }
-        }
+        DefconLevel::FastPace => Color::hex(0xF97316),
         DefconLevel::ExerciseTerm => theme.palette.danger,
     }
 }
@@ -100,7 +87,7 @@ pub fn render_toolbar(
     let mut countdown_text = None;
 
     if let Some(label) = countdown_label {
-        let pill = SunkenBox::new()
+        let pill = ContentBox::new()
             .layout(
                 LayoutStyle::default()
                     .row()
@@ -215,10 +202,7 @@ pub fn render_body(
     };
 
     let accent = severity_color(reading.level, &ctx.theme);
-    let dark = matches!(ctx.theme.config.appearance, Appearance::Dark);
-    let tint_alpha = if dark { 0.055 } else { 0.065 };
-    let border_alpha = if dark { 0.34 } else { 0.38 };
-    let card_bg = blend_over(accent.with_opacity(tint_alpha), palette.sunken);
+    let card_bg = blend_over(accent.with_opacity(0.055), palette.content);
 
     let card = ctx.mount_box(
         root,
@@ -230,7 +214,7 @@ pub fn render_body(
         VisualStyle::default()
             .with_background(card_bg)
             .with_radius(ctx.theme.radius.panel)
-            .with_border(px(1.0), accent.with_opacity(border_alpha)),
+            .with_border(px(1.0), accent.with_opacity(0.34)),
     );
     let defcon_code = format_smolstr!("DEFCON {}", reading.level.number());
     ctx.set_a11y(

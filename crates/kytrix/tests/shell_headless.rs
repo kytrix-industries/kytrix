@@ -9,9 +9,8 @@ use std::{
 };
 
 use config::{
-    AppConfig, Appearance, ConfigHub, DataTimeZone, GlassRestraint, InMemorySecretStore,
-    MarketColorScheme, NamedProxyConfig, ProxyProtocol, ProxyRoute, SecretKey, SecretStore,
-    UiDensity,
+    AppConfig, ConfigHub, DataTimeZone, InMemorySecretStore, MarketColorScheme, NamedProxyConfig,
+    ProxyProtocol, ProxyRoute, SecretKey, SecretStore, UiDensity,
 };
 use data_core::{
     BoxFuture, DownloadFailure, DownloadId, DownloadManager, DownloadRequest, DownloadStatus,
@@ -66,10 +65,7 @@ use ui_core::{
     platform::Dispatcher,
     tree::WindowId,
 };
-use ui_kit::theme::{
-    Appearance as KitAppearance, Density as KitDensity, GlassRestraint as KitGlassRestraint,
-    MarketColorScheme as KitMarketColorScheme,
-};
+use ui_kit::theme::{Density as KitDensity, MarketColorScheme as KitMarketColorScheme};
 use url::Url;
 use widget::{
     descriptor::{InstrumentCapabilitySpec, InstrumentKindFilter},
@@ -366,7 +362,6 @@ impl TestHarness {
                 reactive,
                 services,
                 dispatcher,
-                true,
                 false,
                 Arc::new(move || clock_ts),
             )
@@ -648,7 +643,7 @@ fn settings_antigravity_search_live_theme_proxy_venues_and_account() {
     assert!(proxy_hits.contains(&SettingsPageId::ProxyServers));
     assert!(proxy_hits.contains(&SettingsPageId::ProxyRoutes));
 
-    assert!(filter_nav_items("磨砂", &tr_zh).contains(&SettingsPageId::Appearance));
+    assert!(filter_nav_items("密度", &tr_zh).contains(&SettingsPageId::Appearance));
     assert!(filter_nav_items("时区", &tr_zh).contains(&SettingsPageId::TimeZone));
     assert!(filter_nav_items("长桥", &tr_zh).contains(&SettingsPageId::MarketSources));
     assert!(filter_nav_items("xyz_no_match", &tr_en).is_empty());
@@ -663,10 +658,8 @@ fn settings_antigravity_search_live_theme_proxy_venues_and_account() {
         .services()
         .config
         .update(|cfg: &mut AppConfig| {
-            cfg.appearance = Appearance::Light;
             cfg.market_color_scheme = MarketColorScheme::Asia;
             cfg.density = UiDensity::Compact;
-            cfg.glass_restraint = GlassRestraint::Crisp;
             cfg.reduce_motion = true;
             cfg.locale = Locale::ZhCn;
             cfg.data_time_zone = DataTimeZone::new(8).expect("utc+8");
@@ -677,10 +670,8 @@ fn settings_antigravity_search_live_theme_proxy_venues_and_account() {
     h.step_ms(16.0);
 
     let theme = h.shell.host().current_theme(&h.headless.app.reactive);
-    assert_eq!(theme.config.appearance, KitAppearance::Light);
     assert_eq!(theme.config.market_scheme, KitMarketColorScheme::Asia);
     assert_eq!(theme.config.density, KitDensity::Compact);
-    assert_eq!(theme.config.restraint, KitGlassRestraint::Crisp);
     assert!(theme.config.reduce_motion);
     assert_eq!(h.shell.host().language.translate().locale(), Locale::ZhCn);
     assert_eq!(

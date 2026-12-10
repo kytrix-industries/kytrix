@@ -349,7 +349,7 @@ impl UpdaterDialog {
                 .padding(LogicalEdges::all(px(12.0)))
                 .overflow_hidden(),
             VisualStyle::default()
-                .with_background(palette.sunken)
+                .with_background(palette.content)
                 .with_radius(ctx.theme.radius.panel)
                 .with_border(px(1.0), palette.divider),
         );
@@ -390,7 +390,7 @@ impl UpdaterDialog {
         let cancel_open = Rc::clone(&self.open);
         let cancel_events = Rc::clone(&self.events);
         Button::new(tr.text("common.cancel"))
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Sm)
             .mount_with(ctx, footer, move || {
                 if cancel_open.replace(false) {
@@ -526,7 +526,7 @@ impl UpdaterDialog {
         let cancel_open = Rc::clone(&self.open);
         let cancel_events = Rc::clone(&self.events);
         Button::new(tr.text("common.cancel"))
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Sm)
             .mount_with(ctx, footer, move || {
                 cancel_updater.cancel_download_or_ready();
@@ -537,7 +537,7 @@ impl UpdaterDialog {
 
         if pausing {
             Button::new(tr.text("window.updater.pausing"))
-                .tone(ButtonTone::Glass)
+                .tone(ButtonTone::Default)
                 .size(ControlSize::Sm)
                 .disabled(true)
                 .mount(ctx, footer);
@@ -552,7 +552,7 @@ impl UpdaterDialog {
         } else {
             let toggle_updater = Arc::clone(updater);
             Button::new(tr.text("shell.updater.pause"))
-                .tone(ButtonTone::Glass)
+                .tone(ButtonTone::Default)
                 .size(ControlSize::Sm)
                 .mount_with(ctx, footer, move || {
                     toggle_updater.pause_download();
@@ -611,7 +611,7 @@ impl UpdaterDialog {
         let cancel_open = Rc::clone(&self.open);
         let cancel_events = Rc::clone(&self.events);
         Button::new(tr.text("common.cancel"))
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Sm)
             .mount_with(ctx, footer, move || {
                 cancel_updater.cancel_download_or_ready();
@@ -718,7 +718,7 @@ impl UpdaterDialog {
         let close_open = Rc::clone(&self.open);
         let close_events = Rc::clone(&self.events);
         Button::new(tr.text("common.close"))
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Sm)
             .mount_with(ctx, footer, move || {
                 reset_updater.cancel_download_or_ready();
@@ -775,7 +775,7 @@ impl UpdaterDialog {
         let close_open = Rc::clone(&self.open);
         let close_events = Rc::clone(&self.events);
         Button::new(tr.text("common.close"))
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Sm)
             .mount_with(ctx, footer, move || {
                 if close_open.replace(false) {

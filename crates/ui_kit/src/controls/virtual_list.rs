@@ -102,6 +102,17 @@ impl VirtualList {
     where
         F: FnMut(&mut UiContext<'_>, NodeId, usize),
     {
+        self.mount_dyn(ctx, parent, model, on_scroll, &mut render_row)
+    }
+
+    fn mount_dyn(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        model: &VirtualListModel,
+        on_scroll: Option<ScrollCallback>,
+        render_row: &mut dyn FnMut(&mut UiContext<'_>, NodeId, usize),
+    ) -> (NodeId, Range<usize>, Vec<NodeId>) {
         let root = ctx.mount_box(
             parent,
             LayoutStyle::default()

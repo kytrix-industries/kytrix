@@ -32,7 +32,7 @@ use ui_core::{
     headless::HeadlessBackend,
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
 };
-use ui_kit::theme::Appearance;
+use ui_kit::theme::Density;
 use widget::{
     identity::{PaneId, WorkspaceId},
     prelude::*,
@@ -1268,22 +1268,12 @@ fn standard_ui_gates_warm_cache_restore_and_idle() {
     assert_no_visible_text_overlap(harness.window());
     harness.set_language(Locale::En);
 
-    harness.set_appearance(Appearance::Light);
-    let light_img = harness.readback();
-    assert_not_blank(&light_img);
-    harness.set_appearance(Appearance::Dark);
-    let dark_img = harness.readback();
-    assert_region_changed(
-        &dark_img,
-        &light_img,
-        LogicalRect::new(
-            px(0.0),
-            px(0.0),
-            px(dark_img.width as f32),
-            px(dark_img.height as f32),
-        ),
-        0.2,
-    );
+    let balanced_img = harness.readback();
+    assert_not_blank(&balanced_img);
+    harness.set_density(Density::Compact);
+    let compact_img = harness.readback();
+    assert_not_blank(&compact_img);
+    harness.set_density(Density::Balanced);
 
     {
         let (window, reactive) = harness

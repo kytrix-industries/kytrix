@@ -152,7 +152,7 @@ fn print_usage() {
         "Usage:\n",
         "  cargo xtask bump-version <major|minor|patch>\n",
         "  cargo xtask test-inventory [--check]\n",
-        "  cargo xtask coverage [--group foundation|data | --crate <name>]\n",
+        "  cargo xtask coverage [--group foundation|data|ui_kit | --crate <name>]\n",
         "\n",
         "bump-version bumps [workspace.package] version in Cargo.toml and the top-level\n",
         "version in Packager.toml, and creates release_notes/vX.Y.Z/en.md and zh-CN.md\n",

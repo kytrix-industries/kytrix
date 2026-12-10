@@ -7,13 +7,12 @@ use ui_core::{
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::{TextContent, TextEditor},
     tree::{FocusPolicy, NodeId, ScrollAxes},
 };
 use ui_kit::{
     controls::{Button, ButtonTone, IconButton, TextInput},
     kit::{EmptyState, Icon, IconName, UiContext, wire_click_handler},
-    theme::{Appearance, ControlSize, TextRole, Theme},
+    theme::{ControlSize, TextRole, Theme},
 };
 
 use crate::{
@@ -38,10 +37,7 @@ pub(crate) struct GalleryRenderInput<'a> {
 
 pub(crate) fn category_accent(theme: &Theme, category: WidgetCategory) -> (Color, Color) {
     let p = &theme.palette;
-    let soft_alpha = match theme.config.appearance {
-        Appearance::Dark => 0.075,
-        Appearance::Light => 0.11,
-    };
+    let soft_alpha = 0.08;
     match category {
         WidgetCategory::Market => (p.market_up, p.market_up_soft),
         WidgetCategory::Derivatives => (p.info, p.info_soft),
@@ -191,37 +187,13 @@ impl GalleryView {
     pub fn sync_search_editor(
         &mut self,
         ctx: &mut UiContext<'_>,
-        lang: &LanguageState,
+        _lang: &LanguageState,
         query: &str,
     ) -> Option<SmolStr> {
         let text_node = self.search_text_node?;
         let live = ctx.window.editors.get(&text_node)?.text();
         let live_smol = SmolStr::new(&live);
-        if live_smol.is_empty() && !self.search_placeholder_active {
-            let ph = lang.text("widget_gallery.search_placeholder");
-            let mut content = ctx.window.texts.get(text_node).cloned().unwrap_or_default();
-            content.text = ph;
-            content.spans.clear();
-            content.style_override = Some(
-                ctx.theme
-                    .text_style(TextRole::Body, ctx.theme.palette.text_muted),
-            );
-            content.version = content.version.wrapping_add(1);
-            ctx.window.texts.set(text_node, content);
-            ctx.window.mark_scene_dirty();
-            self.search_placeholder_active = true;
-        } else if !live_smol.is_empty() && self.search_placeholder_active {
-            let mut content = ctx.window.texts.get(text_node).cloned().unwrap_or_default();
-            content.text = live_smol.clone();
-            content.style_override = Some(
-                ctx.theme
-                    .text_style(TextRole::Body, ctx.theme.palette.text_primary),
-            );
-            content.version = content.version.wrapping_add(1);
-            ctx.window.texts.set(text_node, content);
-            ctx.window.mark_scene_dirty();
-            self.search_placeholder_active = false;
-        }
+        self.search_placeholder_active = live_smol.is_empty();
         (live_smol.as_str() != query).then_some(live_smol)
     }
 
@@ -350,7 +322,7 @@ impl GalleryView {
                 .justify_center()
                 .flex_shrink(0.0),
             VisualStyle::default()
-                .with_background(p.sunken)
+                .with_background(p.content)
                 .with_radius(ctx.theme.radius.micro),
         );
         let count_text = ctx.mount_text(
@@ -438,7 +410,7 @@ impl GalleryView {
 
         let q_cancel = Rc::clone(&actions);
         Button::new(lang.text("widget_gallery.return_to_pane"))
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Sm)
             .leading_icon(IconName::Close)
             .mount_with(ctx, right, move || {
@@ -473,7 +445,7 @@ impl GalleryView {
                 .gap(px(6.0), px(0.0))
                 .align_center()
                 .overflow_hidden(),
-            VisualStyle::default().with_background(p.sunken),
+            VisualStyle::default().with_background(p.content),
         );
         ctx.window.scroll.set_scroll(bar, ScrollAxes::Horizontal);
 
@@ -597,7 +569,7 @@ impl GalleryView {
                 .mount(ctx, empty_host);
             let q_reset = Rc::clone(&actions);
             Button::new(input.lang.text("widget_gallery.clear_filters"))
-                .tone(ButtonTone::Glass)
+                .tone(ButtonTone::Default)
                 .size(ControlSize::Sm)
                 .mount_with(ctx, empty_box, move || {
                     q_reset.borrow_mut().push(GalleryAction::ClearSearch);
@@ -726,28 +698,10 @@ impl GalleryView {
         }
     }
 
-    pub fn clear_search_in_place(&mut self, ctx: &mut UiContext<'_>, lang: &LanguageState) {
+    pub fn clear_search_in_place(&mut self, ctx: &mut UiContext<'_>, _lang: &LanguageState) {
         if let Some(text_node) = self.search_text_node {
-            ctx.window
-                .editors
-                .insert(text_node, TextEditor::with_text("", false));
-            let ph = lang.text("widget_gallery.search_placeholder");
-            let mut content = ctx
-                .window
-                .texts
-                .get(text_node)
-                .cloned()
-                .unwrap_or_else(|| TextContent::plain(ph.clone()));
-            content.text = ph;
-            content.spans.clear();
-            content.style_override = Some(
-                ctx.theme
-                    .text_style(TextRole::Body, ctx.theme.palette.text_muted),
-            );
-            content.version = content.version.wrapping_add(1);
-            ctx.window.texts.set(text_node, content);
+            ctx.window.set_editor_text(text_node, "");
             self.search_placeholder_active = true;
-            ctx.window.mark_scene_dirty();
         }
     }
 
@@ -851,19 +805,17 @@ impl GalleryView {
                 .with_radius(ctx.theme.radius.panel)
         } else {
             VisualStyle::default()
-                .with_background(p.glass_raised)
-                .with_border(px(1.0), p.control_rim.base_hairline)
-                .with_rim(p.control_rim)
+                .with_background(p.content)
+                .with_border(px(1.0), p.content_border)
                 .with_radius(ctx.theme.radius.panel)
         };
         let hover_visual = VisualStyle::default()
             .with_background(if is_current {
                 p.accent_soft
             } else {
-                p.glass_overlay
+                p.control_subtle
             })
             .with_border(px(1.0), p.accent_border)
-            .with_rim(p.control_rim)
             .with_radius(ctx.theme.radius.panel);
 
         let card = ctx.mount_box(
@@ -977,7 +929,7 @@ impl GalleryView {
                     } else {
                         (
                             lang.text("widget_gallery.role_tabbed"),
-                            p.sunken,
+                            p.control_subtle,
                             p.text_muted,
                         )
                     };

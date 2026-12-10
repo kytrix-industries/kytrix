@@ -87,7 +87,6 @@ impl<'a> MarkdownView<'a> {
         let mut italic_depth = 0usize;
         let mut strike_depth = 0usize;
         let mut link_depth = 0usize;
-        let mut active_link_url: Option<SmolStr> = None;
         let mut paragraph_link_url: Option<SmolStr> = None;
 
         let flush_paragraph = |ctx: &mut UiContext<'_>,
@@ -225,7 +224,7 @@ impl<'a> MarkdownView<'a> {
                     Tag::Table(_) => {
                         let tbl = ctx.mount_surface(
                             cur_parent,
-                            SurfaceRole::Sunken,
+                            SurfaceRole::Content,
                             LayoutStyle::default()
                                 .column()
                                 .width_percent(1.0)
@@ -271,7 +270,6 @@ impl<'a> MarkdownView<'a> {
                     Tag::Link { dest_url, .. } => {
                         link_depth += 1;
                         let url = SmolStr::from(dest_url.as_ref());
-                        active_link_url = Some(url.clone());
                         if paragraph_link_url.is_none() {
                             paragraph_link_url = Some(url);
                         }
@@ -305,15 +303,13 @@ impl<'a> MarkdownView<'a> {
                         );
                     }
                     TagEnd::BlockQuote(_) => {
-                        if container_stack.len() > 1 {
-                            container_stack.pop();
-                        }
+                        container_stack.pop();
                     }
                     TagEnd::CodeBlock => {
                         in_code_block = false;
                         let code_box = ctx.mount_surface(
                             cur_parent,
-                            SurfaceRole::Sunken,
+                            SurfaceRole::Content,
                             LayoutStyle::default()
                                 .column()
                                 .width_percent(1.0)
@@ -331,14 +327,10 @@ impl<'a> MarkdownView<'a> {
                     }
                     TagEnd::List(_) => {
                         list_ordered_next.pop();
-                        if container_stack.len() > 1 {
-                            container_stack.pop();
-                        }
+                        container_stack.pop();
                     }
                     TagEnd::Table => {
-                        if container_stack.len() > 1 {
-                            container_stack.pop();
-                        }
+                        container_stack.pop();
                     }
                     TagEnd::TableHead => {
                         table_row_node = None;
@@ -349,32 +341,28 @@ impl<'a> MarkdownView<'a> {
                         table_row_node = None;
                     }
                     TagEnd::TableCell => {
-                        if let Some(row) = table_row_node {
-                            let cell = ctx.mount_box(
-                                row,
-                                LayoutStyle::default().row().flex_grow(1.0),
-                                VisualStyle::default(),
-                            );
-                            flush_paragraph(
-                                ctx,
-                                cell,
-                                &mut text_buf,
-                                &mut spans,
-                                None,
-                                table_is_head,
-                                &mut paragraph_link_url,
-                                &on_link_click,
-                            );
-                        }
+                        let row = table_row_node.expect("table cell inside table row");
+                        let cell = ctx.mount_box(
+                            row,
+                            LayoutStyle::default().row().flex_grow(1.0),
+                            VisualStyle::default(),
+                        );
+                        flush_paragraph(
+                            ctx,
+                            cell,
+                            &mut text_buf,
+                            &mut spans,
+                            None,
+                            table_is_head,
+                            &mut paragraph_link_url,
+                            &on_link_click,
+                        );
                     }
                     TagEnd::Strong => bold_depth = bold_depth.saturating_sub(1),
                     TagEnd::Emphasis => italic_depth = italic_depth.saturating_sub(1),
                     TagEnd::Strikethrough => strike_depth = strike_depth.saturating_sub(1),
                     TagEnd::Link => {
                         link_depth = link_depth.saturating_sub(1);
-                        if link_depth == 0 {
-                            active_link_url = None;
-                        }
                     }
                     _ => {}
                 },
@@ -432,21 +420,6 @@ impl<'a> MarkdownView<'a> {
                 }
                 _ => {}
             }
-        }
-
-        let _ = active_link_url;
-        if !text_buf.is_empty() {
-            let cur_parent = *container_stack.last().unwrap_or(&root);
-            flush_paragraph(
-                ctx,
-                cur_parent,
-                &mut text_buf,
-                &mut spans,
-                heading_level,
-                false,
-                &mut paragraph_link_url,
-                &on_link_click,
-            );
         }
 
         root

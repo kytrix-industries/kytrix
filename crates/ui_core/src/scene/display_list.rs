@@ -40,6 +40,8 @@ pub struct EffectQuad {
     pub fill_b: [f32; 4],
     pub border_color: [f32; 4],
     pub shadow_color: [f32; 4],
+    pub inner_shadow_color: [f32; 4],
+    pub inner_shadow_params: [f32; 4],
     pub rim_primary: [f32; 4],
     pub rim_secondary: [f32; 4],
     pub rim_sheen: [f32; 4],

@@ -47,6 +47,26 @@ impl Default for WindowConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImeInputPurpose {
+    #[default]
+    Disabled,
+    Text,
+    Numeric,
+    Password,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditorImeSnapshot {
+    pub editor_id: u64,
+    pub purpose: ImeInputPurpose,
+    pub text: String,
+    pub selection_start_byte: usize,
+    pub selection_end_byte: usize,
+    pub caret_rect: LogicalRect,
+    pub field_rect: LogicalRect,
+}
+
 #[derive(Clone, Default)]
 pub struct Dispatcher {
     inner: Arc<DispatcherInner>,
@@ -132,4 +152,27 @@ pub trait PlatformWindow {
 pub trait Clipboard {
     fn get_text(&mut self) -> Result<String, PlatformError>;
     fn set_text(&mut self, text: &str) -> Result<(), PlatformError>;
+}
+
+#[derive(Default)]
+pub struct MemoryClipboard {
+    text: String,
+}
+
+impl MemoryClipboard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Clipboard for MemoryClipboard {
+    fn get_text(&mut self) -> Result<String, PlatformError> {
+        Ok(self.text.clone())
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<(), PlatformError> {
+        self.text.clear();
+        self.text.push_str(text);
+        Ok(())
+    }
 }

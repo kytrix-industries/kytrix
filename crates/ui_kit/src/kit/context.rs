@@ -169,9 +169,19 @@ impl<'a> UiContext<'a> {
         label: impl Into<SmolStr>,
         value: Option<SmolStr>,
     ) {
+        self.set_a11y_smol(node, role, label.into(), value);
+    }
+
+    fn set_a11y_smol(
+        &mut self,
+        node: NodeId,
+        role: accesskit::Role,
+        label: SmolStr,
+        value: Option<SmolStr>,
+    ) {
         if let Ok(rare) = self.window.tree.rare_mut(node) {
             rare.a11y_role = Some(role);
-            rare.a11y_label = Some(label.into());
+            rare.a11y_label = Some(label);
             rare.a11y_value = value;
         }
     }

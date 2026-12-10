@@ -762,7 +762,7 @@ pub(super) fn mount_proxy_servers(
         let edit_name = name.clone();
         let edit_actions = actions.clone();
         Button::new(tr.text("settings_ui.market_participants.edit_credentials"))
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .mount_with(ui, row_actions, move || {
                 push_action(
@@ -1222,7 +1222,7 @@ pub(super) fn mount_proxy_editor_dialog(
 
     let cancel_actions = actions.clone();
     Button::new(tr.text("common.cancel"))
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Sm)
         .disabled(draft.saving)
         .mount_with(ui, footer, move || {
@@ -1271,7 +1271,7 @@ pub(super) fn mount_delete_proxy_dialog(
 
     let cancel_actions = actions.clone();
     Button::new(tr.text("common.cancel"))
-        .tone(ButtonTone::Glass)
+        .tone(ButtonTone::Default)
         .size(ControlSize::Sm)
         .mount_with(ui, footer, move || {
             push_action(&cancel_actions, SettingsAction::DismissSubModal);

@@ -938,7 +938,7 @@ impl PredictionSelector {
         if !self.venues.is_empty() {
             let venue_bar = ctx.mount_surface(
                 top_row,
-                SurfaceRole::Sunken,
+                SurfaceRole::Content,
                 LayoutStyle::default()
                     .row()
                     .flex_shrink(0.0)
@@ -1114,7 +1114,7 @@ impl PredictionSelector {
             };
             let btn_q = Rc::clone(&self.actions);
             Button::new(btn_label)
-                .tone(ButtonTone::Glass)
+                .tone(ButtonTone::Default)
                 .size(ControlSize::Xs)
                 .leading_icon(IconName::Globe)
                 .active(translate_state == TranslateButtonState::Translating)
@@ -1192,7 +1192,7 @@ impl PredictionSelector {
                 AlertBanner::new(err.localized(tr), AlertTone::Danger).mount(ctx, banner_wrap);
                 let retry_q = Rc::clone(&self.actions);
                 Button::new(tr.text("common.retry"))
-                    .tone(ButtonTone::Glass)
+                    .tone(ButtonTone::Default)
                     .size(ControlSize::Sm)
                     .leading_icon(IconName::Refresh)
                     .mount_with(ctx, err_box, move || {
@@ -1272,7 +1272,7 @@ impl PredictionSelector {
                 .with_border(px(1.0), palette.accent_border)
         } else {
             VisualStyle::default()
-                .with_background(palette.sunken)
+                .with_background(palette.content)
                 .with_radius(ctx.theme.radius.panel)
                 .with_border(px(1.0), palette.divider)
         };
@@ -1505,7 +1505,7 @@ impl PredictionSelector {
 
         let prev_q = Rc::clone(&self.actions);
         Button::new(tr.text("prediction_selector.previous"))
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .leading_icon(IconName::ChevronLeft)
             .disabled(!has_prev || is_loading)
@@ -1524,7 +1524,7 @@ impl PredictionSelector {
 
         let next_q = Rc::clone(&self.actions);
         Button::new(tr.text("prediction_selector.next"))
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Xs)
             .trailing_icon(IconName::ChevronRight)
             .disabled(!has_next || is_loading)
@@ -1543,7 +1543,7 @@ impl PredictionSelector {
 
         let cancel_q = Rc::clone(&self.actions);
         Button::new(tr.text("common.cancel"))
-            .tone(ButtonTone::Glass)
+            .tone(ButtonTone::Default)
             .size(ControlSize::Sm)
             .mount_with(ctx, right, move || {
                 cancel_q.borrow_mut().push(PredictionAction::Cancel);

@@ -1,7 +1,8 @@
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
-use taffy::AvailableSpace;
+use smol_str::{SmolStr, format_smolstr};
+use taffy::{AvailableSpace, style::Display};
 
 use crate::{
     a11y::A11yProjector,
@@ -12,20 +13,42 @@ use crate::{
     app::{hud::DebugHud, pacer::FramePacer},
     chart::ChartStore,
     color::{Color, ColorSpace},
-    event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
+    event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta},
     interaction::{DispatchOutcome, InteractionEngine},
     layout::{LayoutReport, LayoutStore, LeafMeasurer},
-    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
+    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
+    platform::{Clipboard, EditorImeSnapshot, ImeInputPurpose, MemoryClipboard},
     render::{RenderStats, RendererBackend},
     resources::ImageStore,
     scene::{DisplayList, PaintContext, paint_scene},
     style::{NodeStateStyle, StateStyleTarget, cascade::resolve_dirty_subtrees},
-    text::{GlyphAtlas, RasterMode, ShapedParagraph, TextEditor, TextShaper, TextStore, TextStyle},
+    text::{
+        GlyphAtlas, RasterMode, ShapedParagraph, TextEditor, TextInputFilter, TextShaper,
+        TextStore, TextStyle,
+    },
     tree::{
         DomTree, NodeId, NodeKind, WindowId, dirty::DirtyFlags, hitbox::HitboxList,
         scroll::ScrollStore,
     },
 };
+
+#[derive(Clone, Debug)]
+pub enum EditorOp {
+    Focus {
+        node: NodeId,
+    },
+    Clear {
+        node: NodeId,
+        refocus: bool,
+    },
+    SetText {
+        node: NodeId,
+        text: SmolStr,
+        emit_change: bool,
+    },
+}
+
+pub type EditorOpQueue = Rc<RefCell<Vec<EditorOp>>>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct NodeInteractiveKey {
@@ -73,6 +96,8 @@ pub struct Window {
     pub raster_mode: RasterMode,
     pub last_render_stats: RenderStats,
     pub frame_index: u64,
+    clipboard: Box<dyn Clipboard>,
+    editor_ops: EditorOpQueue,
     applied_states: AHashMap<NodeId, NodeInteractiveKey>,
     editor_layouts: AHashMap<NodeId, Arc<ShapedParagraph>>,
     deferred_removals: Vec<(NodeId, AnimationHandle)>,
@@ -117,6 +142,8 @@ impl Window {
             raster_mode: RasterMode::Grayscale,
             last_render_stats: RenderStats::default(),
             frame_index: 0,
+            clipboard: Box::new(MemoryClipboard::new()),
+            editor_ops: Rc::new(RefCell::new(Vec::new())),
             applied_states: AHashMap::new(),
             editor_layouts: AHashMap::new(),
             deferred_removals: Vec::new(),
@@ -125,6 +152,18 @@ impl Window {
             scene_dirty: true,
             has_ever_painted: false,
         }
+    }
+
+    pub fn set_clipboard(&mut self, clipboard: Box<dyn Clipboard>) {
+        self.clipboard = clipboard;
+    }
+
+    pub fn clipboard_mut(&mut self) -> &mut dyn Clipboard {
+        self.clipboard.as_mut()
+    }
+
+    pub fn editor_ops(&self) -> EditorOpQueue {
+        Rc::clone(&self.editor_ops)
     }
 
     pub fn viewport_px(&self) -> [u32; 2] {
@@ -189,8 +228,23 @@ impl Window {
             return;
         };
         editor.set_text(text);
+        self.sync_editor_visuals(editor_node);
+        self.caret_reset_s = self.timeline.now_s();
+        self.mark_scene_dirty();
+    }
+
+    pub fn sync_editor_visuals(&mut self, editor_node: NodeId) {
+        let Some(editor) = self.editors.get(&editor_node) else {
+            return;
+        };
         let target = editor.target_text_node().unwrap_or(editor_node);
         let (display, spans) = editor.display_text_and_spans();
+        let raw_text = SmolStr::from(editor.text());
+        let has_content = !editor.buffer().is_empty() || editor.ime().is_composing();
+        let clear_btn = editor.clear_button_node();
+        let counter_node = editor.counter_text_node();
+        let count_info = editor.max_chars().map(|max| (editor.char_count(), max));
+
         let mut content = self.texts.get(target).cloned().unwrap_or_default();
         content.text = display.into();
         content.spans = spans;
@@ -198,8 +252,86 @@ impl Window {
         self.texts.set(target, content);
         self.tree
             .mark_dirty(target, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
-        self.caret_reset_s = self.timeline.now_s();
-        self.mark_scene_dirty();
+        if let Ok(rare) = self.tree.rare_mut(target) {
+            rare.a11y_value = Some(raw_text);
+        }
+
+        if let Some(btn) = clear_btn
+            && self.tree.is_alive(btn)
+            && let Some(ls) = self.tree.layout_style(btn)
+        {
+            let desired = if has_content {
+                Display::Flex
+            } else {
+                Display::None
+            };
+            if ls.taffy.display != desired {
+                let mut next = (**ls).clone();
+                next.taffy.display = desired;
+                let _ = self.tree.set_layout_style(btn, Arc::new(next));
+            }
+        }
+
+        if let Some(cnode) = counter_node
+            && let Some((cur, max)) = count_info
+            && self.tree.is_alive(cnode)
+        {
+            let label = format_smolstr!("{cur}/{max}");
+            if self.texts.set_plain(cnode, label) {
+                self.tree
+                    .mark_dirty(cnode, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+            }
+        }
+    }
+
+    pub fn focused_editor_ime_snapshot(&self) -> Option<EditorImeSnapshot> {
+        let focused = self.interaction.focus.focused()?;
+        let editor = self.editors.get(&focused)?;
+        let purpose = if editor.is_read_only() {
+            ImeInputPurpose::Disabled
+        } else if editor.is_masked() {
+            ImeInputPurpose::Password
+        } else if matches!(editor.input_filter(), Some(TextInputFilter::Numeric { .. })) {
+            ImeInputPurpose::Numeric
+        } else {
+            ImeInputPurpose::Text
+        };
+        let target = editor.target_text_node().unwrap_or(focused);
+        let geom = self.tree.geometry(target)?;
+        let (sx, sy) = self.ancestor_scroll_offset(target);
+        let field_rect = LogicalRect::new(
+            px(geom.world_rect.origin.x.value() - sx),
+            px(geom.world_rect.origin.y.value() - sy),
+            geom.world_rect.size.width,
+            geom.world_rect.size.height,
+        );
+        let caret_local = self
+            .editor_layouts
+            .get(&focused)
+            .map(|l| editor.caret_rect(l))
+            .unwrap_or_else(|| LogicalRect::new(px(0.0), px(0.0), px(1.5), px(16.0)));
+        let (ex, ey) = self.editor_content_origin_offset(focused, target);
+        let caret_rect = LogicalRect::new(
+            px(
+                (field_rect.origin.x.value() + ex + caret_local.origin.x.value()).clamp(
+                    field_rect.origin.x.value(),
+                    field_rect.origin.x.value() + field_rect.size.width.value(),
+                ),
+            ),
+            px(field_rect.origin.y.value() + ey + caret_local.origin.y.value()),
+            caret_local.size.width,
+            caret_local.size.height,
+        );
+        let (sel_start, sel_end) = editor.selection().range();
+        Some(EditorImeSnapshot {
+            editor_id: focused.to_bits(),
+            purpose,
+            text: editor.text(),
+            selection_start_byte: sel_start,
+            selection_end_byte: sel_end,
+            caret_rect,
+            field_rect,
+        })
     }
 
     pub fn resize(&mut self, viewport: LogicalSize, scale: ScaleFactor) {
@@ -237,6 +369,42 @@ impl Window {
     pub fn handle_input(&mut self, input: &InputKind) -> DispatchOutcome {
         let mut editor_handled = false;
         let mut editor_emit: Option<(NodeId, String)> = None;
+        let ts_ms = (self.timeline.now_s() * 1000.0) as u64;
+
+        if let InputKind::Scroll {
+            position, delta, ..
+        } = input
+            && let Some(hit) = self.hitboxes.hit_test(*position)
+            && let Some(ed_node) = self.find_multiline_editor_ancestor(hit.node)
+            && let Some(layout) = self.editor_layouts.get(&ed_node).cloned()
+        {
+            let dy = match *delta {
+                ScrollDelta::Pixels(p) => p.y.value(),
+                ScrollDelta::Lines { y, .. } => y * 40.0,
+            };
+            let target_text = self
+                .editors
+                .get(&ed_node)
+                .and_then(TextEditor::target_text_node)
+                .unwrap_or(ed_node);
+            let view_h = self
+                .tree
+                .geometry(target_text)
+                .map_or(0.0, |g| g.local_rect.size.height.value());
+            if let Some(editor) = self.editors.get_mut(&ed_node)
+                && editor.scroll_vertical_by(dy, view_h, layout.height)
+            {
+                self.mark_scene_dirty();
+                return DispatchOutcome {
+                    target: Some(ed_node),
+                    cursor: hit.cursor,
+                    handled: true,
+                    focus_changed: false,
+                    scroll_changed: true,
+                    hovered_changed: false,
+                };
+            }
+        }
 
         if let InputKind::Key {
             code,
@@ -246,79 +414,131 @@ impl Window {
             ..
         } = input
             && let Some(focused) = self.interaction.focus.focused()
-            && let Some(editor) = self.editors.get_mut(&focused)
+            && self.editors.contains_key(&focused)
         {
-            let ts_ms = (self.timeline.now_s() * 1000.0) as u64;
             let shift = modifiers.contains(Modifiers::SHIFT);
             let word = modifiers.contains(Modifiers::CTRL);
             let cmd = modifiers.primary_command();
+            let layout_opt = self.editor_layouts.get(&focused).cloned();
             let mut text_mutated = false;
             let mut caret_or_sel_moved = false;
-            match code {
-                KeyCode::Backspace => {
-                    text_mutated = editor.backspace(word, ts_ms);
-                    caret_or_sel_moved = true;
-                }
-                KeyCode::Delete => {
-                    text_mutated = editor.delete_forward(word, ts_ms);
-                    caret_or_sel_moved = true;
-                }
-                KeyCode::ArrowLeft => {
-                    editor.move_left(word, shift);
-                    caret_or_sel_moved = true;
-                }
-                KeyCode::ArrowRight => {
-                    editor.move_right(word, shift);
-                    caret_or_sel_moved = true;
-                }
-                KeyCode::Home => {
-                    editor.move_home(shift);
-                    caret_or_sel_moved = true;
-                }
-                KeyCode::End => {
-                    editor.move_end(shift);
-                    caret_or_sel_moved = true;
-                }
-                KeyCode::KeyA if cmd => {
-                    editor.select_all();
-                    caret_or_sel_moved = true;
-                }
-                KeyCode::KeyZ if cmd && shift => {
-                    text_mutated = editor.redo();
-                    caret_or_sel_moved = text_mutated;
-                }
-                KeyCode::KeyZ if cmd => {
-                    text_mutated = editor.undo();
-                    caret_or_sel_moved = text_mutated;
-                }
-                KeyCode::KeyY if cmd => {
-                    text_mutated = editor.redo();
-                    caret_or_sel_moved = text_mutated;
-                }
-                _ => {
-                    if !cmd
-                        && !modifiers.contains(Modifiers::ALT)
-                        && let Some(t) = text.as_ref()
-                        && !t.is_empty()
-                        && !t.chars().all(|c| c.is_control())
-                    {
-                        text_mutated = editor.insert_text(t.as_str(), ts_ms);
+            let mut copied_text: Option<String> = None;
+            let pasted_text = if *code == KeyCode::KeyV && cmd {
+                self.clipboard.get_text().ok()
+            } else {
+                None
+            };
+
+            if let Some(editor) = self.editors.get_mut(&focused) {
+                match code {
+                    KeyCode::Backspace => {
+                        text_mutated = editor.backspace(word, ts_ms);
+                        caret_or_sel_moved = true;
+                    }
+                    KeyCode::Delete => {
+                        text_mutated = editor.delete_forward(word, ts_ms);
+                        caret_or_sel_moved = true;
+                    }
+                    KeyCode::Enter if editor.is_multiline() => {
+                        text_mutated = editor.insert_text("\n", ts_ms);
+                        caret_or_sel_moved = true;
+                    }
+                    KeyCode::ArrowLeft => {
+                        editor.move_left(word, shift);
+                        caret_or_sel_moved = true;
+                    }
+                    KeyCode::ArrowRight => {
+                        editor.move_right(word, shift);
+                        caret_or_sel_moved = true;
+                    }
+                    KeyCode::ArrowUp if editor.is_multiline() => {
+                        if let Some(layout) = layout_opt.as_ref() {
+                            editor.move_vertical(-1, shift, layout);
+                            caret_or_sel_moved = true;
+                        }
+                    }
+                    KeyCode::ArrowDown if editor.is_multiline() => {
+                        if let Some(layout) = layout_opt.as_ref() {
+                            editor.move_vertical(1, shift, layout);
+                            caret_or_sel_moved = true;
+                        }
+                    }
+                    KeyCode::Home => {
+                        if cmd {
+                            editor.move_home(shift);
+                        } else {
+                            editor.move_line_home(shift);
+                        }
+                        caret_or_sel_moved = true;
+                    }
+                    KeyCode::End => {
+                        if cmd {
+                            editor.move_end(shift);
+                        } else {
+                            editor.move_line_end(shift);
+                        }
+                        caret_or_sel_moved = true;
+                    }
+                    KeyCode::KeyA if cmd => {
+                        editor.select_all();
+                        caret_or_sel_moved = true;
+                    }
+                    KeyCode::KeyC if cmd => {
+                        if !editor.is_masked() && !editor.selection().is_collapsed() {
+                            copied_text = Some(editor.selected_text());
+                        }
+                        caret_or_sel_moved = true;
+                    }
+                    KeyCode::KeyX if cmd => {
+                        if let Some(cut) = editor.cut_selection(ts_ms) {
+                            copied_text = Some(cut);
+                            text_mutated = true;
+                        }
+                        caret_or_sel_moved = true;
+                    }
+                    KeyCode::KeyV if cmd => {
+                        if let Some(clip) = pasted_text.as_deref()
+                            && !clip.is_empty()
+                        {
+                            text_mutated = editor.insert_text(clip, ts_ms);
+                        }
+                        caret_or_sel_moved = true;
+                    }
+                    KeyCode::KeyZ if cmd && shift => {
+                        text_mutated = editor.redo();
                         caret_or_sel_moved = text_mutated;
+                    }
+                    KeyCode::KeyZ if cmd => {
+                        text_mutated = editor.undo();
+                        caret_or_sel_moved = text_mutated;
+                    }
+                    KeyCode::KeyY if cmd => {
+                        text_mutated = editor.redo();
+                        caret_or_sel_moved = text_mutated;
+                    }
+                    _ => {
+                        if !cmd
+                            && !modifiers.contains(Modifiers::ALT)
+                            && let Some(t) = text.as_ref()
+                            && !t.is_empty()
+                            && !t.chars().all(|c| c.is_control())
+                        {
+                            text_mutated = editor.insert_text(t.as_str(), ts_ms);
+                            caret_or_sel_moved = true;
+                        }
                     }
                 }
             }
+
+            if let Some(copy) = copied_text {
+                let _ = self.clipboard.set_text(&copy);
+            }
             if text_mutated || caret_or_sel_moved {
-                let target_text = editor.target_text_node().unwrap_or(focused);
                 if text_mutated {
-                    let (display, spans) = editor.display_text_and_spans();
-                    let mut content = self.texts.get(target_text).cloned().unwrap_or_default();
-                    content.text = display.into();
-                    content.spans = spans;
-                    content.version = content.version.wrapping_add(1);
-                    self.texts.set(target_text, content);
-                    self.tree
-                        .mark_dirty(target_text, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
-                    editor_emit = Some((focused, editor.text()));
+                    self.sync_editor_visuals(focused);
+                    if let Some(ed) = self.editors.get(&focused) {
+                        editor_emit = Some((focused, ed.text()));
+                    }
                 }
                 self.caret_reset_s = self.timeline.now_s();
                 self.mark_scene_dirty();
@@ -344,28 +564,14 @@ impl Window {
                     && self.editors.contains_key(&focused)
                     && let Some(target) = outcome.target
                     && (target == focused || self.tree.is_ancestor(focused, target))
-                    && let Some(layout) = self.editor_layouts.get(&focused).cloned()
                 {
-                    let text_node = self
-                        .editors
-                        .get(&focused)
-                        .and_then(|e| e.target_text_node())
-                        .unwrap_or(focused);
-                    if let Some(local) = self.world_to_node_local(text_node, *position)
-                        && let Some(editor) = self.editors.get_mut(&focused)
-                    {
-                        match self.interaction.last_click_count() {
-                            2 => editor.select_word_at(local, &layout),
-                            c if c >= 3 => editor.select_all(),
-                            _ => editor.pointer_hit(
-                                local,
-                                modifiers.contains(Modifiers::SHIFT),
-                                &layout,
-                            ),
-                        }
-                        self.caret_reset_s = self.timeline.now_s();
-                        self.mark_scene_dirty();
-                    }
+                    self.interaction.capture_pointer(focused);
+                    self.apply_editor_pointer_hit(
+                        focused,
+                        *position,
+                        modifiers.contains(Modifiers::SHIFT),
+                        self.interaction.last_click_count(),
+                    );
                 }
             }
             InputKind::PointerMove { position, .. } => {
@@ -374,29 +580,29 @@ impl Window {
                     && let Some(pressed) = self.interaction.pressed_node()
                     && (pressed == focused || self.tree.is_ancestor(focused, pressed))
                     && let Some(layout) = self.editor_layouts.get(&focused).cloned()
+                    && let Some(local) = self.world_to_editor_local(focused, *position)
+                    && let Some(editor) = self.editors.get_mut(&focused)
                 {
-                    let text_node = self
-                        .editors
-                        .get(&focused)
-                        .and_then(|e| e.target_text_node())
-                        .unwrap_or(focused);
-                    if let Some(local) = self.world_to_node_local(text_node, *position)
-                        && let Some(editor) = self.editors.get_mut(&focused)
-                    {
-                        editor.pointer_hit(local, true, &layout);
-                        self.caret_reset_s = self.timeline.now_s();
-                        self.mark_scene_dirty();
-                    }
+                    editor.pointer_hit(local, true, &layout);
+                    self.caret_reset_s = self.timeline.now_s();
+                    self.mark_scene_dirty();
                 }
             }
             _ => {}
         }
+
+        self.flush_editor_ops(Some(input), ts_ms, Some(&mut outcome));
 
         if editor_handled {
             outcome.handled = true;
         }
         if outcome.focus_changed {
             self.caret_reset_s = self.timeline.now_s();
+            if let Some(f) = self.interaction.focus.focused()
+                && let Some(ed) = self.editors.get_mut(&f)
+            {
+                ed.request_scroll_to_caret();
+            }
         }
         if outcome.scroll_changed || outcome.focus_changed {
             self.mark_scene_dirty();
@@ -406,23 +612,23 @@ impl Window {
 
         if let InputKind::Ime(ime) = input
             && let Some(focused) = self.interaction.focus.focused()
-            && let Some(editor) = self.editors.get_mut(&focused)
+            && self.editors.contains_key(&focused)
         {
-            let ts_ms = (self.timeline.now_s() * 1000.0) as u64;
-            if editor.handle_ime(ime.clone(), ts_ms) {
-                let target_text = editor.target_text_node().unwrap_or(focused);
-                let (display, spans) = editor.display_text_and_spans();
-                let mut content = self.texts.get(target_text).cloned().unwrap_or_default();
-                content.text = display.into();
-                content.spans = spans;
-                content.version = content.version.wrapping_add(1);
-                self.texts.set(target_text, content);
-                self.tree
-                    .mark_dirty(target_text, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
-                let next_text = editor.text();
+            let prev_text = self.editors.get(&focused).map(TextEditor::text);
+            let handled = self
+                .editors
+                .get_mut(&focused)
+                .is_some_and(|ed| ed.handle_ime(ime.clone(), ts_ms));
+            if handled {
+                self.sync_editor_visuals(focused);
+                let next_text = self.editors.get(&focused).map(TextEditor::text);
                 self.caret_reset_s = self.timeline.now_s();
                 self.mark_scene_dirty();
-                self.interaction.emit_editor_change(focused, &next_text);
+                if let Some(next) = next_text
+                    && prev_text.as_deref() != Some(next.as_str())
+                {
+                    self.interaction.emit_editor_change(focused, &next);
+                }
             }
         }
 
@@ -430,8 +636,131 @@ impl Window {
         outcome
     }
 
-    fn world_to_node_local(&self, node: NodeId, world_point: LogicalPoint) -> Option<LogicalPoint> {
-        let geom = self.tree.geometry(node)?;
+    fn flush_editor_ops(
+        &mut self,
+        input: Option<&InputKind>,
+        ts_ms: u64,
+        mut outcome: Option<&mut DispatchOutcome>,
+    ) {
+        let ops: Vec<EditorOp> = self.editor_ops.borrow_mut().drain(..).collect();
+        if ops.is_empty() {
+            return;
+        }
+        for op in ops {
+            match op {
+                EditorOp::Focus { node } => {
+                    if self.tree.is_alive(node) {
+                        let changed = self.interaction.focus.focus(&self.tree, node, false);
+                        if changed && let Some(out) = outcome.as_deref_mut() {
+                            out.focus_changed = true;
+                        }
+                        if let Some(InputKind::PointerDown {
+                            position,
+                            button: PointerButton::Primary,
+                            modifiers,
+                        }) = input
+                            && self.editors.contains_key(&node)
+                        {
+                            self.interaction.capture_pointer(node);
+                            self.apply_editor_pointer_hit(
+                                node,
+                                *position,
+                                modifiers.contains(Modifiers::SHIFT),
+                                self.interaction.last_click_count(),
+                            );
+                        }
+                        self.caret_reset_s = self.timeline.now_s();
+                        self.mark_scene_dirty();
+                    }
+                }
+                EditorOp::Clear { node, refocus } => {
+                    if self.tree.is_alive(node) {
+                        let cleared = self
+                            .editors
+                            .get_mut(&node)
+                            .is_some_and(|ed| ed.clear(ts_ms));
+                        if cleared {
+                            self.sync_editor_visuals(node);
+                            self.interaction.emit_editor_change(node, "");
+                        }
+                        if refocus
+                            && self.interaction.focus.focus(&self.tree, node, false)
+                            && let Some(out) = outcome.as_deref_mut()
+                        {
+                            out.focus_changed = true;
+                        }
+                        self.caret_reset_s = self.timeline.now_s();
+                        self.mark_scene_dirty();
+                    }
+                }
+                EditorOp::SetText {
+                    node,
+                    text,
+                    emit_change,
+                } => {
+                    if self.tree.is_alive(node) {
+                        let changed = self
+                            .editors
+                            .get_mut(&node)
+                            .is_some_and(|ed| ed.set_text_undoable(text.as_str(), ts_ms));
+                        if changed {
+                            self.sync_editor_visuals(node);
+                            let next_text = self.editors.get(&node).map(TextEditor::text);
+                            if emit_change && let Some(next) = next_text {
+                                self.interaction.emit_editor_change(node, &next);
+                            }
+                            self.caret_reset_s = self.timeline.now_s();
+                            self.mark_scene_dirty();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_editor_pointer_hit(
+        &mut self,
+        editor_node: NodeId,
+        world_point: LogicalPoint,
+        extend: bool,
+        click_count: u8,
+    ) {
+        let Some(layout) = self.editor_layouts.get(&editor_node).cloned() else {
+            return;
+        };
+        let Some(local) = self.world_to_editor_local(editor_node, world_point) else {
+            return;
+        };
+        if let Some(editor) = self.editors.get_mut(&editor_node) {
+            match click_count {
+                2 => editor.select_word_at(local, &layout),
+                c if c >= 3 => editor.select_line_at(local, &layout),
+                _ => editor.pointer_hit(local, extend, &layout),
+            }
+            self.caret_reset_s = self.timeline.now_s();
+            self.mark_scene_dirty();
+        }
+    }
+
+    fn find_multiline_editor_ancestor(&self, start: NodeId) -> Option<NodeId> {
+        let mut cur = Some(start);
+        let mut guard = 0usize;
+        while let Some(node) = cur {
+            guard += 1;
+            if guard > 4096 {
+                break;
+            }
+            if let Some(ed) = self.editors.get(&node)
+                && ed.is_multiline()
+            {
+                return Some(node);
+            }
+            cur = self.tree.parent(node);
+        }
+        None
+    }
+
+    fn ancestor_scroll_offset(&self, node: NodeId) -> (f32, f32) {
         let mut sx = 0.0f32;
         let mut sy = 0.0f32;
         let mut cur = self.tree.parent(node);
@@ -447,9 +776,52 @@ impl Window {
             }
             cur = self.tree.parent(anc);
         }
+        (sx, sy)
+    }
+
+    fn editor_content_origin_offset(&self, editor_node: NodeId, text_node: NodeId) -> (f32, f32) {
+        let Some(editor) = self.editors.get(&editor_node) else {
+            return (0.0, 0.0);
+        };
+        if editor.is_multiline() {
+            return (0.0, -editor.scroll_offset().y.value());
+        }
+        let box_h = self
+            .tree
+            .geometry(text_node)
+            .map_or(0.0, |g| g.local_rect.size.height.value());
+        let default_line_h = self
+            .texts
+            .get(text_node)
+            .and_then(|c| c.style_override.as_ref())
+            .map_or(16.8, |s| {
+                (s.font_size.value() * s.line_height).max(s.font_size.value() + 2.0)
+            });
+        let content_h = self
+            .editor_layouts
+            .get(&editor_node)
+            .and_then(|l| l.lines.first())
+            .map_or(default_line_h, |l| (l.bottom - l.top).max(1.0));
+        let y_off = ((box_h - content_h) * 0.5).max(0.0);
+        (-editor.scroll_offset().x.value(), y_off)
+    }
+
+    fn world_to_editor_local(
+        &self,
+        editor_node: NodeId,
+        world_point: LogicalPoint,
+    ) -> Option<LogicalPoint> {
+        let text_node = self
+            .editors
+            .get(&editor_node)
+            .and_then(TextEditor::target_text_node)
+            .unwrap_or(editor_node);
+        let geom = self.tree.geometry(text_node)?;
+        let (sx, sy) = self.ancestor_scroll_offset(text_node);
+        let (ex, ey) = self.editor_content_origin_offset(editor_node, text_node);
         Some(LogicalPoint::new(
-            px(world_point.x.value() - (geom.world_rect.origin.x.value() - sx)),
-            px(world_point.y.value() - (geom.world_rect.origin.y.value() - sy)),
+            px(world_point.x.value() - (geom.world_rect.origin.x.value() - sx) - ex),
+            px(world_point.y.value() - (geom.world_rect.origin.y.value() - sy) - ey),
         ))
     }
 
@@ -468,19 +840,26 @@ impl Window {
                 self.applied_states.remove(&node);
                 continue;
             }
-            let match_within = self
+            let (match_within, state_source) = self
                 .state_styles
                 .get(&node)
-                .is_some_and(|s| s.match_focus_within);
-            let disabled = self.tree.inherited_style(node).is_some_and(|s| !s.enabled);
+                .map_or((false, None), |s| (s.match_focus_within, s.state_source));
+            let source = state_source
+                .filter(|&s| self.tree.is_alive(s))
+                .unwrap_or(node);
+            let disabled = self
+                .tree
+                .inherited_style(source)
+                .is_some_and(|s| !s.enabled);
             let focused = !disabled
-                && focused_node
-                    .is_some_and(|f| f == node || (match_within && self.tree.is_ancestor(node, f)));
+                && focused_node.is_some_and(|f| {
+                    f == source || (match_within && self.tree.is_ancestor(source, f))
+                });
             let focus_visible = focused && focus_visible_global;
-            let hovered = !disabled && self.interaction.is_hovered(node);
+            let hovered = !disabled && self.interaction.is_hovered(source);
             let pressed = !disabled
                 && hovered
-                && pressed_node.is_some_and(|p| p == node || self.tree.is_ancestor(node, p));
+                && pressed_node.is_some_and(|p| p == source || self.tree.is_ancestor(source, p));
 
             let next_key = NodeInteractiveKey {
                 pressed,
@@ -497,6 +876,7 @@ impl Window {
             let Some(style) = self.state_styles.get(&node).cloned() else {
                 continue;
             };
+            let prev_target = resolve_state_target(&style, prev_key);
             let target = resolve_state_target(&style, next_key);
             let dur = if prev_key.pressed != next_key.pressed {
                 style.press_duration_s
@@ -512,7 +892,7 @@ impl Window {
             let rest_border = style
                 .rest
                 .border_color
-                .or_else(|| vis.map(|v| v.rim.map_or(v.border.color, |r| r.base_hairline)))
+                .or_else(|| vis.map(|v| v.rim.map_or(v.border.color, |r| r.bottom_hairline)))
                 .unwrap_or(Color::TRANSPARENT);
 
             let cur = self.timeline.node_motion(node);
@@ -583,7 +963,7 @@ impl Window {
                 || style.hover.is_some_and(|t| t.scale.is_some())
                 || style.pressed.is_some_and(|t| t.scale.is_some())
                 || style.focused.is_some_and(|t| t.scale.is_some());
-            if any_scale {
+            if any_scale && target.scale.unwrap_or(1.0) != prev_target.scale.unwrap_or(1.0) {
                 let to_scale = target.scale.unwrap_or(1.0);
                 self.timeline.start_scalar(
                     Some(node),
@@ -678,7 +1058,7 @@ impl Window {
             if self
                 .tree
                 .layout_style(id)
-                .is_none_or(|ls| ls.taffy.display == taffy::style::Display::None)
+                .is_none_or(|ls| ls.taffy.display == Display::None)
             {
                 return false;
             }
@@ -699,6 +1079,7 @@ impl Window {
             || tree_dirty
             || self.timeline.has_active()
             || !self.deferred_removals.is_empty()
+            || !self.editor_ops.borrow().is_empty()
             || self.scroll.has_active_inertia()
             || self.pacer.needs_redraw(self.timeline.has_active())
     }
@@ -712,6 +1093,7 @@ impl Window {
         renderer: &mut dyn RendererBackend,
     ) -> Result<FrameOutcome, crate::error::RenderError> {
         self.interaction.set_clock(now_s);
+        self.flush_editor_ops(None, (now_s * 1000.0) as u64, None);
         self.reconcile_interactive_states();
         let anim_updated = self.timeline.advance(now_s);
         let inertia_moved = self.scroll.step_inertia(dt_s as f32);
@@ -834,7 +1216,7 @@ impl Window {
                 texts: &self.texts,
                 charts: &self.charts,
                 images: &self.images,
-                editors: &self.editors,
+                editors: &mut self.editors,
                 editor_layouts: &mut self.editor_layouts,
                 state_styles: &self.state_styles,
                 focused_node,
@@ -885,7 +1267,8 @@ impl Window {
     }
 
     fn apply_popup_placements(&mut self) {
-        let updates: Vec<(NodeId, crate::math::LogicalPoint)> = self
+        let dpr = self.scale.value().max(1.0);
+        let updates: Vec<(NodeId, LogicalPoint)> = self
             .interaction
             .popups
             .entries()
@@ -899,29 +1282,44 @@ impl Window {
             .collect();
         for (node, origin) in updates {
             if let Some(mut geom) = self.tree.geometry(node) {
-                let dx = origin.x.value() - geom.world_rect.origin.x.value();
-                let dy = origin.y.value() - geom.world_rect.origin.y.value();
-                if dx.abs() > 0.5 || dy.abs() > 0.5 {
-                    geom.world_rect.origin = origin;
+                let dx_px = (origin.x.value() * dpr).round() - geom.physical_rect.origin.x.value();
+                let dy_px = (origin.y.value() * dpr).round() - geom.physical_rect.origin.y.value();
+                if dx_px.abs() > 0.5 || dy_px.abs() > 0.5 {
+                    shift_node_geometry(&mut geom, dx_px, dy_px, dpr);
                     self.tree.set_geometry(node, geom);
-                    offset_descendants(&mut self.tree, node, dx, dy);
+                    offset_descendants(&mut self.tree, node, dx_px, dy_px, dpr);
                 }
             }
         }
     }
 }
 
+fn shift_node_geometry(geom: &mut crate::tree::LayoutGeometry, dx_px: f32, dy_px: f32, dpr: f32) {
+    let nx = geom.physical_rect.origin.x.value() + dx_px;
+    let ny = geom.physical_rect.origin.y.value() + dy_px;
+    geom.physical_rect.origin.x = crate::math::phys(nx);
+    geom.physical_rect.origin.y = crate::math::phys(ny);
+    let idx = dx_px.round() as i32;
+    let idy = dy_px.round() as i32;
+    geom.device_rect.x0 = crate::math::dp(geom.device_rect.x0.0 + idx);
+    geom.device_rect.y0 = crate::math::dp(geom.device_rect.y0.0 + idy);
+    geom.device_rect.x1 = crate::math::dp(geom.device_rect.x1.0 + idx);
+    geom.device_rect.y1 = crate::math::dp(geom.device_rect.y1.0 + idy);
+    geom.world_rect.origin.x = px(nx / dpr);
+    geom.world_rect.origin.y = px(ny / dpr);
+}
+
 fn resolve_state_target(style: &NodeStateStyle, key: NodeInteractiveKey) -> StateStyleTarget {
     let mut target = style.rest;
-    if key.focused
-        && let Some(f) = style.focused
-    {
-        target = target.overlay(f);
-    }
     if key.hovered
         && let Some(h) = style.hover
     {
         target = target.overlay(h);
+    }
+    if key.focused
+        && let Some(f) = style.focused
+    {
+        target = target.overlay(f);
     }
     if key.pressed
         && let Some(p) = style.pressed
@@ -931,7 +1329,7 @@ fn resolve_state_target(style: &NodeStateStyle, key: NodeInteractiveKey) -> Stat
     target
 }
 
-fn offset_descendants(tree: &mut DomTree, root: NodeId, dx: f32, dy: f32) {
+fn offset_descendants(tree: &mut DomTree, root: NodeId, dx_px: f32, dy_px: f32, dpr: f32) {
     let mut stack = Vec::new();
     let mut c = tree.first_child(root);
     while let Some(child) = c {
@@ -940,8 +1338,7 @@ fn offset_descendants(tree: &mut DomTree, root: NodeId, dx: f32, dy: f32) {
     }
     while let Some(node) = stack.pop() {
         if let Some(mut g) = tree.geometry(node) {
-            g.world_rect.origin.x = px(g.world_rect.origin.x.value() + dx);
-            g.world_rect.origin.y = px(g.world_rect.origin.y.value() + dy);
+            shift_node_geometry(&mut g, dx_px, dy_px, dpr);
             tree.set_geometry(node, g);
         }
         let mut ch = tree.first_child(node);
@@ -953,7 +1350,7 @@ fn offset_descendants(tree: &mut DomTree, root: NodeId, dx: f32, dy: f32) {
 }
 
 struct TextMeasureRecord {
-    text: smol_str::SmolStr,
+    text: SmolStr,
     spans: Vec<crate::text::TextSpan>,
     style: TextStyle,
     unwrapped_size: LogicalSize,

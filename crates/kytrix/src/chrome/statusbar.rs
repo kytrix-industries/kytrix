@@ -84,7 +84,7 @@ impl StatusBar {
                 .flex_shrink(0.0),
             theme
                 .surface_visual(SurfaceRole::FlatRow)
-                .with_background(p.canvas),
+                .with_background(p.titlebar),
         );
         let divider = ctx.mount_box(
             root,
@@ -168,7 +168,7 @@ impl StatusBar {
             Arc::new(
                 theme
                     .surface_visual(SurfaceRole::FlatRow)
-                    .with_background(p.canvas),
+                    .with_background(p.titlebar),
             ),
         );
         let _ = ctx.window.tree.set_visual_style(
@@ -604,8 +604,8 @@ fn mount_sessions_popover_body(
                 .padding(LogicalEdges::xy(px(8.0), px(6.0)))
                 .gap(px(0.0), px(4.0)),
             VisualStyle::default()
-                .with_background(p.sunken)
-                .with_border(px(1.0), p.divider)
+                .with_background(p.content)
+                .with_border(px(1.0), p.content_border)
                 .with_radius(theme.radius.control),
         );
 
@@ -744,8 +744,8 @@ fn mount_ws_popover_body(
                 .justify_between()
                 .gap(px(8.0), px(0.0)),
             VisualStyle::default()
-                .with_background(p.sunken)
-                .with_border(px(1.0), p.divider)
+                .with_background(p.content)
+                .with_border(px(1.0), p.content_border)
                 .with_radius(theme.radius.control),
         );
         let left = ctx.mount_box(

@@ -1325,7 +1325,7 @@ fn mount_overview_card(
             .flex_shrink(0.0)
             .relative()
             .overflow_hidden(),
-        VisualStyle::default().with_background(palette.sunken.with_opacity(0.45)),
+        VisualStyle::default().with_background(palette.content.with_opacity(0.65)),
     );
     ui.set_a11y(
         timeline_box,
