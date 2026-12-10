@@ -984,7 +984,7 @@ impl GalleryView {
             .insert(node, (Arc::new(base), Arc::new(hover)));
         ctx.window
             .interaction
-            .on_event(node, EventPhase::Target, move |ev| match ev.event {
+            .on_event(node, EventPhase::Target, move |ev, _| match ev.event {
                 RoutedEvent::PointerEnter { .. } => {
                     actions.borrow_mut().push(GalleryAction::HoverNode {
                         node,

@@ -86,6 +86,7 @@ struct Win32WindowState {
     last_hittest: u32,
     nc_max_pressed: bool,
     mouse_inside: bool,
+    mouse_captured: bool,
     window_focused: bool,
     high_surrogate: Option<u16>,
     last_dark_mode: bool,
@@ -148,6 +149,7 @@ impl Win32Window {
             last_hittest: HTCLIENT,
             nc_max_pressed: false,
             mouse_inside: false,
+            mouse_captured: false,
             window_focused: false,
             high_surrogate: None,
             last_dark_mode: system_dark,
@@ -697,8 +699,15 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
-        WM_NCMOUSELEAVE | WM_CAPTURECHANGED => {
+        WM_NCMOUSELEAVE => {
             state.nc_max_pressed = false;
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CAPTURECHANGED => {
+            state.nc_max_pressed = false;
+            if std::mem::take(&mut state.mouse_captured) {
+                state.pending_inputs.push(InputKind::PointerCancel);
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_GETMINMAXINFO => {
@@ -844,6 +853,7 @@ unsafe extern "system" fn window_proc(
                     }
                 }
             };
+            state.mouse_captured = true;
             unsafe {
                 SetCapture(hwnd);
             }
@@ -870,6 +880,7 @@ unsafe extern "system" fn window_proc(
                     }
                 }
             };
+            state.mouse_captured = false;
             unsafe {
                 let _ = ReleaseCapture();
             }

@@ -1,14 +1,12 @@
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
+    app::Window,
     color::{Color, ColorSpace},
     event::{KeyCode, PointerButton},
-    interaction::{EventPhase, Propagation, RoutedEvent},
+    interaction::{DispatchedEvent, EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPx, px},
     style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     tree::{FocusPolicy, NodeId},
@@ -683,7 +681,7 @@ impl RadioGroup {
             let cb = Rc::clone(&shared_cb);
             ctx.window
                 .interaction
-                .on_event(group, EventPhase::Bubble, move |ev| {
+                .on_event(group, EventPhase::Bubble, move |ev, _| {
                     if let RoutedEvent::KeyDown {
                         key, repeat: false, ..
                     } = ev.event
@@ -768,8 +766,7 @@ impl Slider {
         let ratio = self.value.clamp(0.0, 1.0);
         let track_w = self.width.value().max(24.0);
         let thumb_d = 12.0;
-        let fill_w = (track_w * ratio).clamp(0.0, track_w);
-        let thumb_x = (fill_w - thumb_d * 0.5).clamp(0.0, (track_w - thumb_d).max(0.0));
+        let (fill_w, thumb_x) = slider_metrics(track_w, thumb_d, ratio);
 
         let host = ctx.mount_box(
             parent,
@@ -817,10 +814,9 @@ impl Slider {
                     .with_focus_ring(ctx.theme.focus_ring())
                     .with_durations(m.hover_duration_s, m.press_duration_s),
             );
-            ctx.window.interaction.enable_pointer_capture_on_down(host);
         }
 
-        ctx.mount_box(
+        let track = ctx.mount_box(
             host,
             LayoutStyle::default()
                 .absolute()
@@ -830,18 +826,25 @@ impl Slider {
                 .with_background(ctx.theme.palette.divider)
                 .with_radius(px(2.0)),
         );
-        if fill_w > 0.5 {
-            ctx.mount_box(
-                host,
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(px(0.0), px(7.0))
-                    .size(px(fill_w), px(4.0)),
-                VisualStyle::default()
-                    .with_background(ctx.theme.palette.accent)
-                    .with_radius(px(2.0)),
-            );
-        }
+        ctx.window
+            .tree
+            .rare_mut(track)
+            .expect("live slider track")
+            .pointer_transparent = true;
+
+        let fill = ctx.mount_box(
+            host,
+            slider_fill_layout(fill_w),
+            VisualStyle::default()
+                .with_background(ctx.theme.palette.accent)
+                .with_radius(px(2.0)),
+        );
+        ctx.window
+            .tree
+            .rare_mut(fill)
+            .expect("live slider fill")
+            .pointer_transparent = true;
+
         let thumb = ctx.mount_box(
             host,
             LayoutStyle::default()
@@ -853,78 +856,144 @@ impl Slider {
                 .with_radius(px(6.0))
                 .with_border(px(1.0), ctx.theme.palette.accent_border),
         );
+        ctx.window
+            .tree
+            .rare_mut(thumb)
+            .expect("live slider thumb")
+            .pointer_transparent = true;
+
         if !self.disabled {
             let m = ctx.theme.motion;
             ctx.window.set_state_style(
                 thumb,
                 NodeStateStyle::default()
+                    .with_state_source(host)
                     .with_rest(StateStyleTarget::default().with_scale(1.0))
                     .with_hover(StateStyleTarget::default().with_scale(1.18))
                     .with_pressed(StateStyleTarget::default().with_scale(1.22))
                     .with_durations(m.hover_duration_s, m.press_duration_s),
             );
-        }
 
-        if !self.disabled
-            && let Some(on_change) = on_change
-        {
-            let dragging = Rc::new(Cell::new(false));
-            let val_cell = Rc::new(Cell::new(ratio));
-            let cb = Rc::new(RefCell::new(on_change));
+            let mut dragging = false;
+            let mut val = ratio;
+            let mut on_change = on_change;
             let step = self.step.clamp(0.001, 1.0);
             ctx.window
                 .interaction
-                .on_event(host, EventPhase::Target, move |ev| match ev.event {
-                    RoutedEvent::PointerDown {
-                        position,
-                        button: PointerButton::Primary,
-                        ..
-                    } => {
-                        dragging.set(true);
+                .on_event(host, EventPhase::Target, move |ev, window| {
+                    let pos_to_ratio = |ev: &DispatchedEvent, x: f32| -> f32 {
                         let w = ev.current_rect.size.width.value().max(track_w);
-                        let next = ((position.x.value() - ev.current_rect.origin.x.value()) / w)
-                            .clamp(0.0, 1.0);
-                        val_cell.set(next);
-                        (cb.borrow_mut())(next);
-                        Propagation::Stop
-                    }
-                    RoutedEvent::PointerMove { position, .. } if dragging.get() => {
-                        let w = ev.current_rect.size.width.value().max(track_w);
-                        let next = ((position.x.value() - ev.current_rect.origin.x.value()) / w)
-                            .clamp(0.0, 1.0);
-                        if (next - val_cell.get()).abs() > 1e-4 {
-                            val_cell.set(next);
-                            (cb.borrow_mut())(next);
+                        let usable = (w - thumb_d).max(1.0);
+                        ((x - ev.current_rect.origin.x.value() - thumb_d * 0.5) / usable)
+                            .clamp(0.0, 1.0)
+                    };
+                    let mut next_val: Option<f32> = None;
+                    let prop = match ev.event {
+                        RoutedEvent::PointerDown {
+                            position,
+                            button: PointerButton::Primary,
+                            ..
+                        } => {
+                            window.capture_pointer(host);
+                            dragging = true;
+                            next_val = Some(pos_to_ratio(ev, position.x.value()));
+                            Propagation::Stop
                         }
-                        Propagation::Stop
-                    }
-                    RoutedEvent::PointerUp { .. } | RoutedEvent::PointerCancel => {
-                        dragging.set(false);
-                        Propagation::Continue
-                    }
-                    RoutedEvent::KeyDown { key, .. } => {
-                        let cur = val_cell.get();
-                        let next = match key {
-                            KeyCode::ArrowRight | KeyCode::ArrowUp => {
-                                Some((cur + step).clamp(0.0, 1.0))
+                        RoutedEvent::PointerMove { position, .. } if dragging => {
+                            let next = pos_to_ratio(ev, position.x.value());
+                            if (next - val).abs() > 1e-4 {
+                                next_val = Some(next);
                             }
-                            KeyCode::ArrowLeft | KeyCode::ArrowDown => {
-                                Some((cur - step).clamp(0.0, 1.0))
-                            }
-                            KeyCode::Home => Some(0.0),
-                            KeyCode::End => Some(1.0),
-                            _ => None,
-                        };
-                        if let Some(v) = next {
-                            val_cell.set(v);
-                            (cb.borrow_mut())(v);
-                            return Propagation::Stop;
+                            Propagation::Stop
                         }
-                        Propagation::Continue
+                        RoutedEvent::PointerUp { .. } | RoutedEvent::PointerCancel => {
+                            dragging = false;
+                            Propagation::Continue
+                        }
+                        RoutedEvent::KeyDown { key, .. } => {
+                            let next = match key {
+                                KeyCode::ArrowRight | KeyCode::ArrowUp => {
+                                    Some((val + step).clamp(0.0, 1.0))
+                                }
+                                KeyCode::ArrowLeft | KeyCode::ArrowDown => {
+                                    Some((val - step).clamp(0.0, 1.0))
+                                }
+                                KeyCode::Home => Some(0.0),
+                                KeyCode::End => Some(1.0),
+                                _ => None,
+                            };
+                            if let Some(v) = next {
+                                next_val = Some(v);
+                                Propagation::Stop
+                            } else {
+                                Propagation::Continue
+                            }
+                        }
+                        _ => Propagation::Continue,
+                    };
+                    if let Some(next) = next_val {
+                        val = next;
+                        apply_slider_value(window, host, fill, thumb, track_w, thumb_d, next);
+                        if let Some(cb) = &mut on_change {
+                            cb(next);
+                        }
                     }
-                    _ => Propagation::Continue,
+                    prop
                 });
         }
         host
     }
+}
+
+fn slider_metrics(track_w: f32, thumb_d: f32, ratio: f32) -> (f32, f32) {
+    let usable = (track_w - thumb_d).max(1.0);
+    let thumb_x = ratio * usable;
+    let fill_w = if ratio <= 1e-4 {
+        0.0
+    } else {
+        thumb_x + thumb_d * 0.5
+    };
+    (fill_w, thumb_x)
+}
+
+fn slider_fill_layout(fill_w: f32) -> LayoutStyle {
+    let base = LayoutStyle::default()
+        .absolute()
+        .inset_xy(px(0.0), px(7.0))
+        .size(px(fill_w), px(4.0));
+    if fill_w <= 0.5 {
+        base.display_none()
+    } else {
+        base
+    }
+}
+
+fn apply_slider_value(
+    window: &mut Window,
+    host: NodeId,
+    fill: NodeId,
+    thumb: NodeId,
+    track_w: f32,
+    thumb_d: f32,
+    ratio: f32,
+) {
+    let (fill_w, thumb_x) = slider_metrics(track_w, thumb_d, ratio);
+    let _ = window
+        .tree
+        .set_layout_style(fill, Arc::new(slider_fill_layout(fill_w)));
+    let _ = window.tree.set_layout_style(
+        thumb,
+        Arc::new(
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(thumb_x), px(3.0))
+                .size(px(thumb_d), px(thumb_d)),
+        ),
+    );
+    window
+        .tree
+        .rare_mut(host)
+        .expect("live slider host")
+        .a11y_value = Some(format_smolstr!("{:.0}%", ratio * 100.0));
+    window.mark_scene_dirty();
 }

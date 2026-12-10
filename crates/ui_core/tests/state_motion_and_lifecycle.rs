@@ -2,7 +2,6 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ui_core::{
     animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
-    app::EditorOp,
     color::Color,
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
     headless::{HeadlessApp, HeadlessBackend},
@@ -745,12 +744,7 @@ fn editor_ops_clear_counter_clipboard_first_click_and_ime_snapshot() {
 
     app.window_mut(win_id)
         .expect("win")
-        .editor_ops()
-        .borrow_mut()
-        .push(EditorOp::Clear {
-            node: text_node,
-            refocus: true,
-        });
+        .clear_editor(text_node, true);
     app.step_window(win_id, 16.0).expect("clear op");
     {
         let w = app.window(win_id).expect("win");
@@ -798,13 +792,7 @@ fn editor_ops_clear_counter_clipboard_first_click_and_ime_snapshot() {
 
     app.window_mut(win_id)
         .expect("win")
-        .editor_ops()
-        .borrow_mut()
-        .push(EditorOp::SetText {
-            node: text_node,
-            text: "1234".into(),
-            emit_change: true,
-        });
+        .set_editor_text_undoable(text_node, "1234", true);
     app.step_window(win_id, 16.0).expect("set text op");
     assert_eq!(
         app.window(win_id).expect("win").editors[&text_node].text(),

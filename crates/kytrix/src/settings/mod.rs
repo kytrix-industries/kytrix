@@ -555,7 +555,7 @@ impl SettingsModal {
         let scrim_actions = Rc::clone(&self.actions);
         ui.window
             .interaction
-            .on_event(scrim, EventPhase::Target, move |ev| {
+            .on_event(scrim, EventPhase::Target, move |ev, _| {
                 if matches!(ev.event, RoutedEvent::Click { .. }) && ev.target == scrim {
                     push_action(&scrim_actions, SettingsAction::CloseModal);
                     return Propagation::Stop;
@@ -1476,7 +1476,7 @@ pub(super) fn mount_text_field(
     let focus_actions = Rc::clone(actions);
     ui.window
         .interaction
-        .on_event(text_node, EventPhase::Target, move |ev| {
+        .on_event(text_node, EventPhase::Target, move |ev, _| {
             if matches!(ev.event, RoutedEvent::FocusIn) {
                 push_action(&focus_actions, SettingsAction::FocusField(field));
             }
@@ -1486,7 +1486,7 @@ pub(super) fn mount_text_field(
     let click_actions = Rc::clone(actions);
     ui.window
         .interaction
-        .on_event(container, EventPhase::Target, move |ev| {
+        .on_event(container, EventPhase::Target, move |ev, _| {
             if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
                 push_action(&click_actions, SettingsAction::FocusField(field));
             }
@@ -1578,53 +1578,55 @@ pub(super) fn mount_secret_field(
     let key_actions = Rc::clone(actions);
     ui.window
         .interaction
-        .on_event(text_node, EventPhase::Target, move |ev| match &ev.event {
-            RoutedEvent::FocusIn => {
-                push_action(&key_actions, SettingsAction::FocusField(field));
-                Propagation::Continue
-            }
-            RoutedEvent::KeyDown {
-                key,
-                modifiers,
-                text,
-                ..
-            } => {
-                let mut buf = buffer.borrow_mut();
-                let mut changed = false;
-                match key {
-                    KeyCode::Backspace => {
-                        if buf.pop().is_some() {
-                            changed = true;
-                        }
-                    }
-                    _ => {
-                        if !modifiers.primary_command()
-                            && !modifiers.contains(Modifiers::ALT)
-                            && let Some(t) = text.as_ref()
-                            && !t.is_empty()
-                            && !t.chars().all(char::is_control)
-                        {
-                            buf.push_str(t.as_str());
-                            changed = true;
-                        }
-                    }
-                }
-                if changed {
-                    let next = SmolStr::new(buf.as_str());
-                    drop(buf);
+        .on_event(text_node, EventPhase::Target, move |ev, _| {
+            match &ev.event {
+                RoutedEvent::FocusIn => {
                     push_action(&key_actions, SettingsAction::FocusField(field));
-                    push_action(&key_actions, make_change(next));
-                    return Propagation::Stop;
+                    Propagation::Continue
                 }
-                Propagation::Continue
+                RoutedEvent::KeyDown {
+                    key,
+                    modifiers,
+                    text,
+                    ..
+                } => {
+                    let mut buf = buffer.borrow_mut();
+                    let mut changed = false;
+                    match key {
+                        KeyCode::Backspace => {
+                            if buf.pop().is_some() {
+                                changed = true;
+                            }
+                        }
+                        _ => {
+                            if !modifiers.primary_command()
+                                && !modifiers.contains(Modifiers::ALT)
+                                && let Some(t) = text.as_ref()
+                                && !t.is_empty()
+                                && !t.chars().all(char::is_control)
+                            {
+                                buf.push_str(t.as_str());
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        let next = SmolStr::new(buf.as_str());
+                        drop(buf);
+                        push_action(&key_actions, SettingsAction::FocusField(field));
+                        push_action(&key_actions, make_change(next));
+                        return Propagation::Stop;
+                    }
+                    Propagation::Continue
+                }
+                _ => Propagation::Continue,
             }
-            _ => Propagation::Continue,
         });
 
     let click_actions = Rc::clone(actions);
     ui.window
         .interaction
-        .on_event(container, EventPhase::Target, move |ev| {
+        .on_event(container, EventPhase::Target, move |ev, _| {
             if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
                 push_action(&click_actions, SettingsAction::FocusField(field));
             }
@@ -1846,7 +1848,7 @@ pub(super) fn mount_submodal_frame(
         let dismiss_actions = Rc::clone(actions);
         ui.window
             .interaction
-            .on_event(scrim, EventPhase::Target, move |ev| {
+            .on_event(scrim, EventPhase::Target, move |ev, _| {
                 if matches!(ev.event, RoutedEvent::Click { .. }) && ev.target == scrim {
                     push_action(&dismiss_actions, SettingsAction::DismissSubModal);
                     return Propagation::Stop;

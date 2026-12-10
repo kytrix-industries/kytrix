@@ -7,12 +7,14 @@ use ui_core::{
     animation::{PropertyKind, SpringConfig, TransitionCurve},
     chart::{BarInstance, ChartContent, PolylineLayer},
     color::Color,
-    event::{KeyCode, Modifiers},
+    event::{InputKind, KeyCode, Modifiers, PointerButton},
     headless::{HeadlessApp, HeadlessBackend, compare_snapshots, save_snapshot_png},
-    interaction::{EventPhase, PopupKind, Propagation},
+    interaction::{EventPhase, PopupKind, Propagation, RoutedEvent},
     math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
     platform::Dispatcher,
-    style::{BorderStyle, GradientKind, GradientStyle, LayoutStyle, ShadowStyle, VisualStyle},
+    style::{
+        BorderStyle, Cursor, GradientKind, GradientStyle, LayoutStyle, ShadowStyle, VisualStyle,
+    },
     text::{TextAlign, TextContent, TextStyle},
     tree::{ChartNodeId, FocusPolicy, NodeKind, TextNodeId},
 };
@@ -94,7 +96,7 @@ fn popup_modal_dismissible_and_submenu_cascade_and_pointer_capture_cleanup() {
         let w = headless.window_mut(win).unwrap();
         let c = Arc::clone(&bg_clicks);
         w.interaction
-            .on_event(bg_btn, EventPhase::Target, move |ev| {
+            .on_event(bg_btn, EventPhase::Target, move |ev, _| {
                 if matches!(ev.event, ui_core::interaction::RoutedEvent::Click { .. }) {
                     c.fetch_add(1, Ordering::SeqCst);
                 }
@@ -538,4 +540,197 @@ fn build_showcase_scene(
     }
 
     header
+}
+
+#[test]
+fn direct_window_event_mutation_capture_release_hover_and_self_removal() {
+    let mut app = HeadlessApp::new(HeadlessBackend::CpuReference);
+    let win = app
+        .create_window(
+            "direct-window-dispatch",
+            LogicalSize::new(px(400.0), px(200.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+
+    let (row, first, sash, second, removable) = {
+        let w = app.window_mut(win).unwrap();
+        let root = w.tree.root();
+        let _ = w
+            .tree
+            .set_layout_style(root, Arc::new(LayoutStyle::default().column().fill()));
+        let row = w
+            .tree
+            .create_node(
+                root,
+                NodeKind::Box,
+                Arc::new(LayoutStyle::default().row().size(px(300.0), px(60.0))),
+                VisualStyle::default_arc(),
+            )
+            .unwrap();
+        let first = w
+            .tree
+            .create_node(
+                row,
+                NodeKind::Box,
+                Arc::new(
+                    LayoutStyle::default()
+                        .height_percent(1.0)
+                        .flex_grow(0.4)
+                        .flex_basis(px(0.0))
+                        .min_size(px(0.0), px(0.0))
+                        .overflow_hidden(),
+                ),
+                VisualStyle::default_arc(),
+            )
+            .unwrap();
+        let sash = w
+            .tree
+            .create_node(
+                row,
+                NodeKind::Box,
+                Arc::new(
+                    LayoutStyle::default()
+                        .size(px(10.0), px(60.0))
+                        .flex_shrink(0.0),
+                ),
+                VisualStyle::default_arc(),
+            )
+            .unwrap();
+        w.tree
+            .set_inherited_patch(
+                sash,
+                ui_core::style::InheritedPatch {
+                    cursor: ui_core::style::InheritValue::Value(Cursor::ResizeEw),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let second = w
+            .tree
+            .create_node(
+                row,
+                NodeKind::Box,
+                Arc::new(
+                    LayoutStyle::default()
+                        .height_percent(1.0)
+                        .flex_grow(0.6)
+                        .flex_basis(px(0.0))
+                        .min_size(px(0.0), px(0.0))
+                        .overflow_hidden(),
+                ),
+                VisualStyle::default_arc(),
+            )
+            .unwrap();
+        let removable = w
+            .tree
+            .create_node(
+                root,
+                NodeKind::Box,
+                Arc::new(LayoutStyle::default().size(px(80.0), px(30.0))),
+                VisualStyle::default_arc(),
+            )
+            .unwrap();
+        (row, first, sash, second, removable)
+    };
+
+    {
+        let w = app.window_mut(win).unwrap();
+        w.interaction
+            .on_event(sash, EventPhase::Target, move |ev, window| match ev.event {
+                RoutedEvent::PointerDown {
+                    button: PointerButton::Primary,
+                    ..
+                } => {
+                    window.capture_pointer(sash);
+                    let mut f_ls = (**window.tree.layout_style(first).unwrap()).clone();
+                    f_ls.taffy.flex_grow = 0.7;
+                    let _ = window.tree.set_layout_style(first, Arc::new(f_ls));
+                    let mut s_ls = (**window.tree.layout_style(second).unwrap()).clone();
+                    s_ls.taffy.flex_grow = 0.3;
+                    let _ = window.tree.set_layout_style(second, Arc::new(s_ls));
+                    window.mark_scene_dirty();
+                    Propagation::Stop
+                }
+                _ => Propagation::Continue,
+            });
+        w.interaction
+            .on_event(removable, EventPhase::Target, move |ev, window| {
+                if matches!(ev.event, RoutedEvent::Click { .. }) {
+                    window.remove_node(removable);
+                    return Propagation::Stop;
+                }
+                Propagation::Continue
+            });
+    }
+
+    app.step_window(win, 16.0).unwrap();
+    let _ = row;
+    let sash_rect = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(sash)
+        .unwrap()
+        .world_rect;
+    let down_pt = LogicalPoint::new(
+        px(sash_rect.origin.x.value() + 5.0),
+        px(sash_rect.origin.y.value() + 30.0),
+    );
+    let down_out = app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: down_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(down_out.cursor, Cursor::ResizeEw);
+    assert_eq!(
+        app.window(win).unwrap().interaction.pointer_capture(),
+        Some(sash)
+    );
+
+    app.step_window(win, 16.0).unwrap();
+    let new_first_w = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(first)
+        .unwrap()
+        .world_rect
+        .size
+        .width
+        .value();
+    assert!(
+        (new_first_w - 203.0).abs() < 2.0,
+        "flex_grow update inside on_event must relayout parent, got {new_first_w}"
+    );
+
+    let outside_pt = LogicalPoint::new(px(380.0), px(180.0));
+    let up_out = app.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: outside_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(up_out.cursor, Cursor::Default);
+    assert_eq!(app.window(win).unwrap().interaction.pointer_capture(), None);
+    assert!(!app.window(win).unwrap().interaction.is_hovered(sash));
+
+    let rem_rect = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(removable)
+        .unwrap()
+        .world_rect;
+    app.click(
+        win,
+        rem_rect.origin.x.value() + 20.0,
+        rem_rect.origin.y.value() + 10.0,
+    );
+    assert!(!app.window(win).unwrap().tree.is_alive(removable));
 }

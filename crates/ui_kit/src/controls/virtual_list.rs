@@ -127,7 +127,7 @@ impl VirtualList {
         if let Some(scroll_cb) = on_scroll {
             ctx.window
                 .interaction
-                .on_event(root, EventPhase::Bubble, move |ev| {
+                .on_event(root, EventPhase::Bubble, move |ev, _| {
                     if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
                         (scroll_cb.borrow_mut())(delta_y);
                         return Propagation::Stop;

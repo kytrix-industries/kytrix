@@ -450,7 +450,7 @@ impl TradingSelector {
         let scrim_actions = Rc::clone(&self.actions);
         ctx.window
             .interaction
-            .on_event(scrim, EventPhase::Target, move |ev| {
+            .on_event(scrim, EventPhase::Target, move |ev, _| {
                 if let RoutedEvent::Click {
                     button: PointerButton::Primary,
                     ..
@@ -481,7 +481,7 @@ impl TradingSelector {
         let key_actions = Rc::clone(&self.actions);
         ctx.window
             .interaction
-            .on_event(modal, EventPhase::Bubble, move |ev| {
+            .on_event(modal, EventPhase::Bubble, move |ev, _| {
                 if let RoutedEvent::KeyDown { key, .. } = ev.event {
                     match key {
                         KeyCode::ArrowDown => {
@@ -604,7 +604,7 @@ impl TradingSelector {
             let q = Rc::clone(&scope_scroll_actions);
             ctx.window
                 .interaction
-                .on_event(left_pane, phase, move |ev| {
+                .on_event(left_pane, phase, move |ev, _| {
                     if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
                         q.borrow_mut().push(TradingAction::ScrollScopes(delta_y));
                         return Propagation::Stop;
@@ -772,7 +772,7 @@ impl TradingSelector {
             let q = Rc::clone(&scroll_q);
             ctx.window
                 .interaction
-                .on_event(list_host, phase, move |ev| {
+                .on_event(list_host, phase, move |ev, _| {
                     if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
                         q.borrow_mut().push(TradingAction::ScrollRows(delta_y));
                         return Propagation::Stop;
@@ -842,7 +842,7 @@ impl TradingSelector {
         let click_q = Rc::clone(&self.actions);
         for phase in [EventPhase::Target, EventPhase::Bubble] {
             let q = Rc::clone(&click_q);
-            ctx.window.interaction.on_event(row, phase, move |ev| {
+            ctx.window.interaction.on_event(row, phase, move |ev, _| {
                 if let RoutedEvent::Click {
                     button: PointerButton::Primary,
                     click_count,

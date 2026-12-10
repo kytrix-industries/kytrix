@@ -985,7 +985,7 @@ fn wire_attribution_click(
     for phase in [EventPhase::Target, EventPhase::Bubble] {
         ctx.window
             .interaction
-            .on_event(node, phase, move |ev| match ev.event {
+            .on_event(node, phase, move |ev, _| match ev.event {
                 RoutedEvent::PointerDown { .. } | RoutedEvent::PointerUp { .. } => {
                     Propagation::Stop
                 }
@@ -1052,12 +1052,12 @@ fn wire_map_pointer_events(
     let h_target = Rc::clone(&handler);
     ctx.window
         .interaction
-        .on_event(map_root, EventPhase::Target, move |ev| {
+        .on_event(map_root, EventPhase::Target, move |ev, _| {
             (h_target.borrow_mut())(ev)
         });
     ctx.window
         .interaction
-        .on_event(map_root, EventPhase::Bubble, move |ev| {
+        .on_event(map_root, EventPhase::Bubble, move |ev, _| {
             (handler.borrow_mut())(ev)
         });
 }

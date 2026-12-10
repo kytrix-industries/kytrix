@@ -182,7 +182,7 @@ impl PeekWorkspaceOverlay {
         let ev_hz = Rc::clone(&internal_events);
         ctx.window
             .interaction
-            .on_event(hotzone, EventPhase::Target, move |ev| match ev.event {
+            .on_event(hotzone, EventPhase::Target, move |ev, _| match ev.event {
                 RoutedEvent::PointerEnter { .. } => {
                     ev_hz.borrow_mut().push(InternalEvent::HotzoneEnter);
                     Propagation::Continue
@@ -216,7 +216,7 @@ impl PeekWorkspaceOverlay {
         let ev_morph = Rc::clone(&internal_events);
         ctx.window
             .interaction
-            .on_event(morph_container, EventPhase::Target, move |ev| {
+            .on_event(morph_container, EventPhase::Target, move |ev, _| {
                 match ev.event {
                     RoutedEvent::PointerEnter { .. } => {
                         ev_morph.borrow_mut().push(InternalEvent::PanelEnter);
@@ -1068,7 +1068,7 @@ impl PeekWorkspaceOverlay {
         let ev_key = Rc::clone(&self.internal_events);
         ctx.window
             .interaction
-            .on_event(text_node, EventPhase::Target, move |ev| {
+            .on_event(text_node, EventPhase::Target, move |ev, _| {
                 if let RoutedEvent::KeyDown { key, .. } = ev.event {
                     match key {
                         KeyCode::Enter => {

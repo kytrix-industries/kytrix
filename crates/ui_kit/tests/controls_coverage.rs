@@ -695,6 +695,7 @@ fn navigation_overlays_toggles_and_markdown_full_coverage() {
         let mut fake = scroll_h_short;
         w.scroll.remove_node(fake.viewport);
         assert!(!fake.sync_scrollbar(w));
+        assert!(!fake.set_scroll_fraction(w, 0.5));
         w.remove_node(fake.viewport);
         assert!(!fake.sync_scrollbar(w));
         fake.thumb = Some(fake.viewport);
@@ -761,6 +762,30 @@ fn navigation_overlays_toggles_and_markdown_full_coverage() {
     app.key_tap(win, KeyCode::KeyA, Modifiers::empty());
     assert!(!split_v_ratios.borrow().is_empty());
 
+    let sh_p = center_of(&app, win, sash_h_mount);
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: sh_p,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(sh_p.x.value() + 14.0), sh_p.y),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(sh_p.x.value() + 14.0), sh_p.y),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
     {
         let w = app.window_mut(win).unwrap();
         w.interaction.focus.focus(&w.tree, sash_h_mount, true);
@@ -786,6 +811,30 @@ fn navigation_overlays_toggles_and_markdown_full_coverage() {
     app.key_tap(win, KeyCode::KeyQ, Modifiers::empty());
     assert!(!radio_vals.borrow().is_empty());
 
+    let sm_p = center_of(&app, win, slider_mount_node);
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: sm_p,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(sm_p.x.value() + 20.0), sm_p.y),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(sm_p.x.value() + 20.0), sm_p.y),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
     {
         let w = app.window_mut(win).unwrap();
         w.interaction.focus.focus(&w.tree, slider_mount_node, true);

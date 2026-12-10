@@ -2021,7 +2021,13 @@ impl WorkspaceStage {
                     hairline_layout,
                     VisualStyle::default().with_background(divider),
                 );
-                wire_sash_pointer_down(ctx.window, sash, *id, Rc::clone(&self.pointer_events));
+                wire_sash_pointer_down(
+                    ctx.window,
+                    sash,
+                    self.stage_root,
+                    *id,
+                    Rc::clone(&self.pointer_events),
+                );
                 let tail_slot = ctx.mount_box(container, tail_layout, VisualStyle::default());
 
                 self.split_containers.insert(
@@ -2070,17 +2076,19 @@ fn unmount_pane_runtime(
 fn wire_sash_pointer_down(
     window: &mut Window,
     sash: NodeId,
+    stage_root: NodeId,
     split_id: SplitId,
     queue: PointerEventQueue,
 ) {
     let handler = Rc::new(RefCell::new(
-        move |ev: &ui_core::interaction::DispatchedEvent| {
+        move |ev: &ui_core::interaction::DispatchedEvent, win: &mut Window| {
             if let RoutedEvent::PointerDown {
                 position,
                 button: PointerButton::Primary,
                 ..
             } = ev.event
             {
+                win.capture_pointer(stage_root);
                 queue
                     .borrow_mut()
                     .push(StagePointerEvent::SashDown { split_id, position });
@@ -2092,11 +2100,13 @@ fn wire_sash_pointer_down(
     let h1 = Rc::clone(&handler);
     window
         .interaction
-        .on_event(sash, EventPhase::Target, move |ev| (h1.borrow_mut())(ev));
+        .on_event(sash, EventPhase::Target, move |ev, win| {
+            (h1.borrow_mut())(ev, win)
+        });
     window
         .interaction
-        .on_event(sash, EventPhase::Bubble, move |ev| {
-            (handler.borrow_mut())(ev)
+        .on_event(sash, EventPhase::Bubble, move |ev, win| {
+            (handler.borrow_mut())(ev, win)
         });
 }
 
@@ -2132,18 +2142,18 @@ fn wire_stage_pointer_events(window: &mut Window, stage_root: NodeId, queue: Poi
     let h1 = Rc::clone(&handler);
     window
         .interaction
-        .on_event(stage_root, EventPhase::Target, move |ev| {
+        .on_event(stage_root, EventPhase::Target, move |ev, _| {
             (h1.borrow_mut())(ev)
         });
     let h2 = Rc::clone(&handler);
     window
         .interaction
-        .on_event(stage_root, EventPhase::Capture, move |ev| {
+        .on_event(stage_root, EventPhase::Capture, move |ev, _| {
             (h2.borrow_mut())(ev)
         });
     window
         .interaction
-        .on_event(stage_root, EventPhase::Bubble, move |ev| {
+        .on_event(stage_root, EventPhase::Bubble, move |ev, _| {
             (handler.borrow_mut())(ev)
         });
 }

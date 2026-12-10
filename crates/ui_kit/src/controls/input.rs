@@ -1,10 +1,7 @@
-use std::{cell::RefCell, rc::Rc};
-
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
-    app::EditorOp,
     color::Color,
-    event::{KeyCode, PointerButton},
+    event::{KeyCode, Modifiers, PointerButton},
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPx, px},
     style::{Cursor, LayoutStyle, VisualStyle},
@@ -46,24 +43,24 @@ fn build_input_box_visual(
 }
 
 fn wire_container_focus_delegate(ctx: &mut UiContext<'_>, container: NodeId, text_node: NodeId) {
-    let ops = ctx.window.editor_ops();
     for phase in [EventPhase::Target, EventPhase::Bubble] {
-        let ops_clone = Rc::clone(&ops);
         ctx.window
             .interaction
-            .on_event(container, phase, move |ev| {
+            .on_event(container, phase, move |ev, window| {
                 if ev.target != text_node
-                    && matches!(
-                        ev.event,
-                        RoutedEvent::PointerDown {
-                            button: PointerButton::Primary,
-                            ..
-                        }
-                    )
+                    && let RoutedEvent::PointerDown {
+                        position,
+                        button: PointerButton::Primary,
+                        modifiers,
+                        click_count,
+                    } = ev.event
                 {
-                    ops_clone
-                        .borrow_mut()
-                        .push(EditorOp::Focus { node: text_node });
+                    window.focus_editor_at(
+                        text_node,
+                        position,
+                        modifiers.contains(Modifiers::SHIFT),
+                        click_count,
+                    );
                     return Propagation::Stop;
                 }
                 Propagation::Continue
@@ -113,19 +110,15 @@ fn mount_clear_button(
         .expect("live clear icon")
         .pointer_transparent = true;
 
-    let ops = ctx.window.editor_ops();
     ctx.window
         .interaction
-        .on_event(btn, EventPhase::Target, move |ev| match ev.event {
+        .on_event(btn, EventPhase::Target, move |ev, window| match ev.event {
             RoutedEvent::PointerDown {
                 button: PointerButton::Primary,
                 ..
             } => Propagation::Stop,
             RoutedEvent::Click { .. } => {
-                ops.borrow_mut().push(EditorOp::Clear {
-                    node: text_node,
-                    refocus: true,
-                });
+                window.clear_editor(text_node, true);
                 Propagation::Stop
             }
             _ => Propagation::Continue,
@@ -402,26 +395,26 @@ impl TextInput {
         if self.disabled {
             return (container, text_node);
         }
-        let current = Rc::new(RefCell::new(self.value.clone()));
-        let cur_for_ed = Rc::clone(&current);
         ctx.window
             .interaction
             .on_editor_change(text_node, move |next| {
-                let val = SmolStr::from(next);
-                *cur_for_ed.borrow_mut() = val.clone();
-                on_change(val);
+                on_change(SmolStr::from(next));
             });
 
-        let cur_for_submit = Rc::clone(&current);
         ctx.window
             .interaction
-            .on_event(text_node, EventPhase::Target, move |ev| {
+            .on_event(text_node, EventPhase::Target, move |ev, window| {
                 if let RoutedEvent::KeyDown {
                     key: KeyCode::Enter,
                     ..
                 } = &ev.event
                 {
-                    on_submit(cur_for_submit.borrow().clone());
+                    let val = window
+                        .editors
+                        .get(&text_node)
+                        .map(|ed| SmolStr::from(ed.text()))
+                        .unwrap_or_default();
+                    on_submit(val);
                     return Propagation::Stop;
                 }
                 Propagation::Continue
@@ -933,21 +926,13 @@ impl NumericInput {
         if !self.disabled {
             wire_container_focus_delegate(ctx, field, text_node);
             if !self.read_only {
-                let current = Rc::new(RefCell::new(self.value.clone()));
-                let cur_ed = Rc::clone(&current);
-                ctx.window
-                    .interaction
-                    .on_editor_change(text_node, move |next| {
-                        *cur_ed.borrow_mut() = SmolStr::from(next);
-                    });
-
                 let step = self.step;
                 let min = self.min;
                 let max = self.max;
-                let ops = ctx.window.editor_ops();
-                ctx.window
-                    .interaction
-                    .on_event(text_node, EventPhase::Target, move |ev| {
+                ctx.window.interaction.on_event(
+                    text_node,
+                    EventPhase::Target,
+                    move |ev, window| {
                         if let RoutedEvent::KeyDown { key, .. } = ev.event {
                             let delta = match key {
                                 KeyCode::ArrowUp => Some(step),
@@ -955,10 +940,12 @@ impl NumericInput {
                                 _ => None,
                             };
                             if let Some(d) = delta {
-                                let base = current
-                                    .borrow()
-                                    .replace(',', "")
-                                    .parse::<f64>()
+                                let base = window
+                                    .editors
+                                    .get(&text_node)
+                                    .map(|ed| {
+                                        ed.text().replace(',', "").parse::<f64>().unwrap_or(0.0)
+                                    })
                                     .unwrap_or(0.0);
                                 let mut next = base + d;
                                 if let Some(lo) = min {
@@ -973,16 +960,17 @@ impl NumericInput {
                                 } else {
                                     format_smolstr!("{:.*}", decimals, next)
                                 };
-                                ops.borrow_mut().push(EditorOp::SetText {
-                                    node: text_node,
-                                    text: formatted,
-                                    emit_change: true,
-                                });
+                                window.set_editor_text_undoable(
+                                    text_node,
+                                    formatted.as_str(),
+                                    true,
+                                );
                                 return Propagation::Stop;
                             }
                         }
                         Propagation::Continue
-                    });
+                    },
+                );
             }
         }
 

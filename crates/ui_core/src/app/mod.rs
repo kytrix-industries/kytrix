@@ -2,7 +2,7 @@ pub mod frame;
 pub mod hud;
 pub mod pacer;
 
-pub use frame::{EditorOp, EditorOpQueue, FrameOutcome, Window};
+pub use frame::{FrameOutcome, Window};
 pub use hud::DebugHud;
 pub use pacer::{FramePacer, PacerStats};
 

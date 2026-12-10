@@ -1869,12 +1869,12 @@ fn wire_chart_events(
     let h_target = Rc::clone(&handler);
     ctx.window
         .interaction
-        .on_event(plot_node, EventPhase::Target, move |ev| {
+        .on_event(plot_node, EventPhase::Target, move |ev, _| {
             (h_target.borrow_mut())(ev)
         });
     ctx.window
         .interaction
-        .on_event(plot_node, EventPhase::Bubble, move |ev| {
+        .on_event(plot_node, EventPhase::Bubble, move |ev, _| {
             (handler.borrow_mut())(ev)
         });
 }

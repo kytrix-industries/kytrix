@@ -804,7 +804,7 @@ impl PredictionSelector {
         let scrim_q = Rc::clone(&self.actions);
         ctx.window
             .interaction
-            .on_event(scrim, EventPhase::Target, move |ev| {
+            .on_event(scrim, EventPhase::Target, move |ev, _| {
                 if let RoutedEvent::Click {
                     button: PointerButton::Primary,
                     ..
@@ -835,7 +835,7 @@ impl PredictionSelector {
         let key_q = Rc::clone(&self.actions);
         ctx.window
             .interaction
-            .on_event(modal, EventPhase::Bubble, move |ev| {
+            .on_event(modal, EventPhase::Bubble, move |ev, _| {
                 if let RoutedEvent::KeyDown { key, .. } = ev.event {
                     match key {
                         KeyCode::Escape => {
@@ -1301,7 +1301,7 @@ impl PredictionSelector {
             let q = Rc::clone(&click_q);
             ctx.window
                 .interaction
-                .on_event(box_node, phase, move |dispatched| {
+                .on_event(box_node, phase, move |dispatched, _| {
                     if let RoutedEvent::Click {
                         button: PointerButton::Primary,
                         click_count,

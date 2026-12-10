@@ -494,7 +494,7 @@ fn dashed_polyline_keyboard_editor_double_click_and_pointer_transparent() {
         let cc = Rc::clone(&clicked_counts);
         let ss = Rc::clone(&scroll_seen);
         w.interaction
-            .on_event(btn, EventPhase::Target, move |ev| match &ev.event {
+            .on_event(btn, EventPhase::Target, move |ev, _| match &ev.event {
                 RoutedEvent::Click { click_count, .. } => {
                     cc.set(*click_count);
                     Propagation::Stop

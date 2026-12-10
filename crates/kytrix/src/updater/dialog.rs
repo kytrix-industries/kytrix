@@ -204,7 +204,7 @@ impl UpdaterDialog {
             let updater_ref = Arc::clone(updater);
             ctx.window
                 .interaction
-                .on_event(scrim, EventPhase::Target, move |ev| {
+                .on_event(scrim, EventPhase::Target, move |ev, _| {
                     if let RoutedEvent::Click {
                         button: PointerButton::Primary,
                         ..

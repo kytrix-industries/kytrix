@@ -594,3 +594,641 @@ fn text_input_numeric_slider_scroll_split_tree_and_grid_interactions() {
         "Clicking DataGrid column header must trigger on_sort"
     );
 }
+
+#[test]
+fn slider_split_pane_and_scroll_area_live_drag_geometry_and_125_dpi_accuracy() {
+    let mut app = HeadlessApp::new(HeadlessBackend::CpuReference);
+    let win = app
+        .create_window(
+            "live-drag-125dpi",
+            LogicalSize::new(px(760.0), px(520.0)),
+            ScaleFactor::new(1.25),
+        )
+        .expect("window");
+
+    let slider_events = Rc::new(RefCell::new(Vec::<f32>::new()));
+    let split_h_events = Rc::new(RefCell::new(Vec::<f32>::new()));
+    let split_v_events = Rc::new(RefCell::new(Vec::<f32>::new()));
+    let sl_ev = Rc::clone(&slider_events);
+    let sph_ev = Rc::clone(&split_h_events);
+    let spv_ev = Rc::clone(&split_v_events);
+
+    let (
+        slider_host,
+        slider_fill,
+        slider_thumb,
+        sh_container,
+        sh_first,
+        sh_sash,
+        sh_second,
+        sv_container,
+        sv_first,
+        sv_sash,
+        sv_second,
+        scroll_handle,
+    ) = {
+        let w = app.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .padding(LogicalEdges::all(px(16.0)))
+                .gap(px(0.0), px(14.0)),
+        );
+
+        let sl_host = Slider::new(0.0)
+            .width(px(240.0))
+            .label("Leverage")
+            .mount_with(&mut ctx, root, move |v| sl_ev.borrow_mut().push(v));
+        let sl_track = ctx.window.tree.first_child(sl_host).expect("track");
+        let sl_fill = ctx.window.tree.next_sibling(sl_track).expect("fill");
+        let sl_thumb = ctx.window.tree.next_sibling(sl_fill).expect("thumb");
+
+        let sp_h_wrap = ctx.mount_box(
+            root,
+            LayoutStyle::default().size(px(406.0), px(100.0)),
+            VisualStyle::default(),
+        );
+        let (sh_c, sh_a, sh_s, sh_b) =
+            SplitPane::horizontal(0.42).mount_with(&mut ctx, sp_h_wrap, move |r| {
+                sph_ev.borrow_mut().push(r);
+            });
+        ctx.mount_text(
+            sh_a,
+            "Short",
+            TextRole::Label,
+            ctx.theme.palette.text_primary,
+            LayoutStyle::default(),
+        );
+        ctx.mount_text(
+            sh_b,
+            "A much longer right-hand pane label that must not bias initial ratio or prevent shrinking",
+            TextRole::Label,
+            ctx.theme.palette.text_secondary,
+            LayoutStyle::default(),
+        );
+
+        let sp_v_wrap = ctx.mount_box(
+            root,
+            LayoutStyle::default().size(px(300.0), px(146.0)),
+            VisualStyle::default(),
+        );
+        let (sv_c, sv_a, sv_s, sv_b) =
+            SplitPane::vertical(0.40).mount_with(&mut ctx, sp_v_wrap, move |r| {
+                spv_ev.borrow_mut().push(r);
+            });
+
+        let scr_wrap = ctx.mount_box(
+            root,
+            LayoutStyle::default().size(px(220.0), px(100.0)),
+            VisualStyle::default(),
+        );
+        let scr_h = ScrollArea::new()
+            .axes(ScrollAxes::Vertical)
+            .mount_with_handle(&mut ctx, scr_wrap, None);
+        for _ in 0..16 {
+            ctx.mount_box(
+                scr_h.viewport,
+                LayoutStyle::default()
+                    .width_percent(1.0)
+                    .height(px(24.0))
+                    .flex_shrink(0.0),
+                VisualStyle::default(),
+            );
+        }
+
+        (
+            sl_host, sl_fill, sl_thumb, sh_c, sh_a, sh_s, sh_b, sv_c, sv_a, sv_s, sv_b, scr_h,
+        )
+    };
+
+    app.step_window(win, 16.0).expect("initial 125% layout");
+
+    let initial_fill_w = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(slider_fill)
+        .unwrap()
+        .world_rect
+        .size
+        .width
+        .value();
+    assert_eq!(initial_fill_w, 0.0, "0% slider must start with hidden fill");
+
+    let sl_rect = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(slider_host)
+        .unwrap()
+        .world_rect;
+    let sl_y = sl_rect.origin.y.value() + sl_rect.size.height.value() * 0.5;
+    let down_x = sl_rect.origin.x.value() + 6.0 + 228.0 * 0.25;
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(down_x), px(sl_y)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(win, 16.0).expect("after slider down");
+    assert_eq!(
+        app.window(win).unwrap().interaction.pointer_capture(),
+        Some(slider_host)
+    );
+    let thumb_x_25 = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(slider_thumb)
+        .unwrap()
+        .world_rect
+        .origin
+        .x
+        .value();
+    assert!(
+        ((thumb_x_25 + 6.0) - down_x).abs() < 1.5,
+        "thumb center must align with pointer at 25%: thumb_cx={} down_x={}",
+        thumb_x_25 + 6.0,
+        down_x
+    );
+
+    let mut prev_thumb_x = thumb_x_25;
+    for target_r in [0.50f32, 0.80, 1.0] {
+        let mx = sl_rect.origin.x.value() + 6.0 + 228.0 * target_r;
+        app.inject_input(
+            win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(mx), px(sl_y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        app.step_window(win, 16.0).expect("slider drag step");
+        let cur_tx = app
+            .window(win)
+            .unwrap()
+            .tree
+            .geometry(slider_thumb)
+            .unwrap()
+            .world_rect
+            .origin
+            .x
+            .value();
+        let cur_fw = app
+            .window(win)
+            .unwrap()
+            .tree
+            .geometry(slider_fill)
+            .unwrap()
+            .world_rect
+            .size
+            .width
+            .value();
+        assert!(
+            cur_tx > prev_thumb_x + 15.0,
+            "thumb must keep moving across frames: prev={prev_thumb_x} cur={cur_tx}"
+        );
+        assert!(
+            ((cur_tx + 6.0) - mx).abs() < 1.5,
+            "thumb center must track pointer 1:1 at {target_r}: cx={} mx={mx}",
+            cur_tx + 6.0
+        );
+        assert!(
+            cur_fw > 20.0,
+            "fill bar must expand live during drag: cur_fw={cur_fw}"
+        );
+        prev_thumb_x = cur_tx;
+    }
+
+    let up_out = app.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(700.0), px(490.0)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(up_out.cursor, ui_core::style::Cursor::Default);
+    assert_eq!(app.window(win).unwrap().interaction.pointer_capture(), None);
+    assert!(!app.window(win).unwrap().interaction.is_hovered(slider_host));
+    assert!(
+        slider_events.borrow().len() >= 4,
+        "slider must emit continuous events across drag frames"
+    );
+
+    let sh_c_rect = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(sh_container)
+        .unwrap()
+        .world_rect;
+    let init_a_w = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(sh_first)
+        .unwrap()
+        .world_rect
+        .size
+        .width
+        .value();
+    let expected_init_a = (sh_c_rect.size.width.value() - 6.0) * 0.42;
+    assert!(
+        (init_a_w - expected_init_a).abs() < 1.5,
+        "SplitPane initial left pane width must match ratio despite uneven text: got={init_a_w} expected={expected_init_a}"
+    );
+
+    let sash_rect = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(sh_sash)
+        .unwrap()
+        .world_rect;
+    let grab_x = sash_rect.origin.x.value() + sash_rect.size.width.value() * 0.5 + 2.0;
+    let sash_y = sash_rect.origin.y.value() + sash_rect.size.height.value() * 0.5;
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(grab_x), px(sash_y)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(win, 16.0).expect("after split down");
+    assert_eq!(
+        app.window(win).unwrap().interaction.pointer_capture(),
+        Some(sh_sash)
+    );
+
+    let mut prev_sash_x = sash_rect.origin.x.value();
+    for dx in [30.0f32, 70.0, 120.0] {
+        app.inject_input(
+            win,
+            InputKind::PointerMove {
+                position: LogicalPoint::new(px(grab_x + dx), px(sash_y)),
+                modifiers: Modifiers::empty(),
+            },
+        );
+        app.step_window(win, 16.0).expect("split drag step");
+        let cur_sash = app
+            .window(win)
+            .unwrap()
+            .tree
+            .geometry(sh_sash)
+            .unwrap()
+            .world_rect;
+        let cur_a = app
+            .window(win)
+            .unwrap()
+            .tree
+            .geometry(sh_first)
+            .unwrap()
+            .world_rect;
+        let cur_b = app
+            .window(win)
+            .unwrap()
+            .tree
+            .geometry(sh_second)
+            .unwrap()
+            .world_rect;
+        assert!(
+            cur_sash.origin.x.value() > prev_sash_x + 20.0,
+            "sash must continuously follow drag: prev={prev_sash_x} cur={}",
+            cur_sash.origin.x.value()
+        );
+        let expected_sash_x = sash_rect.origin.x.value() + dx;
+        assert!(
+            (cur_sash.origin.x.value() - expected_sash_x).abs() < 2.0,
+            "sash must track grab offset 1:1 without initial jump: got={} expected={expected_sash_x}",
+            cur_sash.origin.x.value()
+        );
+        assert!(
+            cur_a.size.width.value() > cur_b.size.width.value() || dx < 40.0,
+            "left pane must grow as sash drags right"
+        );
+        prev_sash_x = cur_sash.origin.x.value();
+    }
+    let split_up = app.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(720.0), px(500.0)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(split_up.cursor, ui_core::style::Cursor::Default);
+    assert_eq!(app.window(win).unwrap().interaction.pointer_capture(), None);
+    assert!(!app.window(win).unwrap().interaction.is_hovered(sh_sash));
+    assert_eq!(split_h_events.borrow().len(), 3);
+
+    let sv_sash_rect = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(sv_sash)
+        .unwrap()
+        .world_rect;
+    let sv_c_rect = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(sv_container)
+        .unwrap()
+        .world_rect;
+    let sv_x = sv_sash_rect.origin.x.value() + sv_sash_rect.size.width.value() * 0.5;
+    let sv_y = sv_sash_rect.origin.y.value() + sv_sash_rect.size.height.value() * 0.5;
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(sv_x), px(sv_y)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(sv_x), px(sv_y + 35.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(win, 16.0).expect("vertical split drag");
+    let sv_a_h = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(sv_first)
+        .unwrap()
+        .world_rect
+        .size
+        .height
+        .value();
+    let sv_b_h = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(sv_second)
+        .unwrap()
+        .world_rect
+        .size
+        .height
+        .value();
+    assert!(
+        sv_a_h > sv_b_h && sv_c_rect.size.height.value() > 140.0,
+        "vertical SplitPane drag must grow top pane: a_h={sv_a_h} b_h={sv_b_h}"
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(sv_x), px(sv_y + 35.0)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(!split_v_events.borrow().is_empty());
+
+    let trk = scroll_handle.track.expect("scroll track");
+    let trk_rect = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(trk)
+        .unwrap()
+        .world_rect;
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(
+                px(trk_rect.origin.x.value() + 3.0),
+                px(trk_rect.origin.y.value() + trk_rect.size.height.value() * 0.6),
+            ),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(win, 16.0).expect("scroll track drag");
+    let scr_off_y = app
+        .window(win)
+        .unwrap()
+        .scroll
+        .offset(scroll_handle.viewport)
+        .y
+        .value();
+    assert!(
+        scr_off_y > 100.0,
+        "ScrollArea without external callback must scroll natively when dragging track, got {scr_off_y}"
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(
+                px(trk_rect.origin.x.value() + 3.0),
+                px(trk_rect.origin.y.value()),
+            ),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+}
+
+#[test]
+fn slider_and_split_pane_drag_wgpu_125_dpi_visual_snapshots() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "drag-visual-125dpi",
+            LogicalSize::new(px(520.0), px(280.0)),
+            ScaleFactor::new(1.25),
+        )
+        .expect("wgpu window");
+
+    let (slider_host, sash_node, badge_text, sub_text) = {
+        let w = app.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .padding(LogicalEdges::all(px(14.0)))
+                .gap(px(0.0), px(12.0)),
+        );
+
+        let sl_panel = GlassPanel::new()
+            .layout(LayoutStyle::default().column().width_percent(1.0))
+            .mount(&mut ctx, root);
+        PanelHeader::new("Slider Live Drag (125% DPI)")
+            .subtitle("Direct &mut Window Mutation")
+            .mount(&mut ctx, sl_panel);
+        let sl_row = ctx.mount_box(
+            sl_panel,
+            LayoutStyle::default()
+                .row()
+                .padding(LogicalEdges::all(px(12.0)))
+                .align_center()
+                .gap(px(12.0), px(0.0)),
+            VisualStyle::default(),
+        );
+        let sl_host = Slider::new(0.25).width(px(260.0)).mount(&mut ctx, sl_row);
+        let badge = Badge::new("25%")
+            .tone(BadgeTone::Accent)
+            .mount(&mut ctx, sl_row);
+        let badge_txt = ctx.window.tree.last_child(badge).expect("badge text");
+
+        let sp_panel = GlassPanel::new()
+            .layout(LayoutStyle::default().column().width_percent(1.0))
+            .mount(&mut ctx, root);
+        let (sp_hdr, _) = PanelHeader::new("SplitPane Live Drag (125% DPI)")
+            .subtitle("Ratio 42% / 58%")
+            .mount(&mut ctx, sp_panel);
+        let sub_txt = ctx
+            .window
+            .tree
+            .first_child(sp_hdr)
+            .and_then(|l| ctx.window.tree.last_child(l))
+            .expect("subtitle text");
+        let sp_host = ctx.mount_box(
+            sp_panel,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(96.0))
+                .padding(LogicalEdges::all(px(8.0))),
+            VisualStyle::default(),
+        );
+        let (_, left, sash, right) = SplitPane::horizontal(0.42).mount(&mut ctx, sp_host);
+        let l_box = ContentBox::new()
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .fill()
+                    .padding(LogicalEdges::all(px(8.0))),
+            )
+            .mount(&mut ctx, left);
+        ctx.mount_text(
+            l_box,
+            "Left Pane (Drag Sash ->)",
+            TextRole::Label,
+            ctx.theme.palette.text_primary,
+            LayoutStyle::default(),
+        );
+        let r_box = ContentBox::new()
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .fill()
+                    .padding(LogicalEdges::all(px(8.0))),
+            )
+            .mount(&mut ctx, right);
+        ctx.mount_text(
+            r_box,
+            "Right Pane (Exact flex_basis 0)",
+            TextRole::Label,
+            ctx.theme.palette.text_secondary,
+            LayoutStyle::default(),
+        );
+        (sl_host, sash, badge_txt, sub_txt)
+    };
+
+    app.step_window(win, 16.0).expect("before frame");
+    let before = app.readback(win).expect("readback before");
+    ui_core::headless::save_snapshot_png(
+        &before,
+        "../../target/ui_kit_snapshots/drag_before_125dpi.png",
+    )
+    .expect("save before png");
+
+    let sl_rect = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(slider_host)
+        .unwrap()
+        .world_rect;
+    let sl_y = sl_rect.origin.y.value() + sl_rect.size.height.value() * 0.5;
+    let sl_start = sl_rect.origin.x.value() + 6.0 + 248.0 * 0.25;
+    let sl_end = sl_rect.origin.x.value() + 6.0 + 248.0 * 0.78;
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(sl_start), px(sl_y)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(sl_end), px(sl_y)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: LogicalPoint::new(px(sl_end), px(sl_y)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    {
+        let w = app.window_mut(win).unwrap();
+        w.texts.set_plain(badge_text, "78%");
+        w.tree.mark_dirty(
+            badge_text,
+            ui_core::tree::dirty::DirtyFlags::LAYOUT | ui_core::tree::dirty::DirtyFlags::PAINT,
+        );
+        w.mark_scene_dirty();
+    }
+
+    let sash_rect = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(sash_node)
+        .unwrap()
+        .world_rect;
+    let sash_cx = sash_rect.origin.x.value() + sash_rect.size.width.value() * 0.5;
+    let sash_cy = sash_rect.origin.y.value() + sash_rect.size.height.value() * 0.5;
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(sash_cx), px(sash_cy)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(sash_cx + 130.0), px(sash_cy)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    {
+        let w = app.window_mut(win).unwrap();
+        w.texts.set_plain(sub_text, "Ratio 70% / 30%");
+        w.tree.mark_dirty(
+            sub_text,
+            ui_core::tree::dirty::DirtyFlags::LAYOUT | ui_core::tree::dirty::DirtyFlags::PAINT,
+        );
+        w.mark_scene_dirty();
+    }
+    app.step_window(win, 120.0)
+        .expect("during split drag frame");
+    let after = app.readback(win).expect("readback after");
+    ui_core::headless::save_snapshot_png(
+        &after,
+        "../../target/ui_kit_snapshots/drag_after_125dpi.png",
+    )
+    .expect("save after png");
+
+    let diff = before.diff(&after, 6).expect("diff");
+    assert!(
+        diff.differing_pixels > 400,
+        "dragging slider and split pane must visibly transform GPU frame, diff={diff:?}"
+    );
+}

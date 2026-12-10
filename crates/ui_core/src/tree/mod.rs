@@ -648,23 +648,21 @@ impl DomTree {
             }
             let old_boundary = core.layout_style.is_relayout_boundary();
             let new_boundary = style.is_relayout_boundary();
-            let old_display = core.layout_style.taffy.display;
-            let new_display = style.taffy.display;
-            let old_pos = core.layout_style.taffy.position;
-            let new_pos = style.taffy.position;
-            let old_size = core.layout_style.taffy.size;
-            let new_size = style.taffy.size;
-            let old_inset = core.layout_style.taffy.inset;
-            let new_inset = style.taffy.inset;
-            let old_margin = core.layout_style.taffy.margin;
-            let new_margin = style.taffy.margin;
+            let old_t = &core.layout_style.taffy;
+            let new_t = &style.taffy;
             let parent_affected = !old_boundary
                 || !new_boundary
-                || old_display != new_display
-                || old_pos != new_pos
-                || old_size != new_size
-                || old_inset != new_inset
-                || old_margin != new_margin;
+                || old_t.display != new_t.display
+                || old_t.position != new_t.position
+                || old_t.size != new_t.size
+                || old_t.min_size != new_t.min_size
+                || old_t.max_size != new_t.max_size
+                || old_t.inset != new_t.inset
+                || old_t.margin != new_t.margin
+                || old_t.flex_grow != new_t.flex_grow
+                || old_t.flex_shrink != new_t.flex_shrink
+                || old_t.flex_basis != new_t.flex_basis
+                || old_t.align_self != new_t.align_self;
             (true, parent_affected)
         };
         if changed {

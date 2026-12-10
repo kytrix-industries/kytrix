@@ -216,7 +216,7 @@ impl<'a> TreemapView<'a> {
                 let cb_enter = Rc::clone(cb);
                 ctx.window
                     .interaction
-                    .on_event(tile, EventPhase::Target, move |ev| match ev.event {
+                    .on_event(tile, EventPhase::Target, move |ev, _| match ev.event {
                         RoutedEvent::PointerEnter { .. } => {
                             (cb_enter.borrow_mut())(Some(idx));
                             Propagation::Continue

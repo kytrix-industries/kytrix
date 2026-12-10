@@ -386,31 +386,35 @@ pub fn render_body(
     let d_move_t = state.dispatcher.clone();
     ctx.window
         .interaction
-        .on_event(treemap_root, EventPhase::Target, move |ev| match ev.event {
-            RoutedEvent::PointerMove { position, .. } => {
-                q_move_t.borrow_mut().push(UiAction::PointerMove(position));
-                d_move_t.wake();
-                Propagation::Continue
+        .on_event(treemap_root, EventPhase::Target, move |ev, _| {
+            match ev.event {
+                RoutedEvent::PointerMove { position, .. } => {
+                    q_move_t.borrow_mut().push(UiAction::PointerMove(position));
+                    d_move_t.wake();
+                    Propagation::Continue
+                }
+                RoutedEvent::PointerLeave => {
+                    q_move_t.borrow_mut().push(UiAction::PointerLeave);
+                    d_move_t.wake();
+                    Propagation::Continue
+                }
+                _ => Propagation::Continue,
             }
-            RoutedEvent::PointerLeave => {
-                q_move_t.borrow_mut().push(UiAction::PointerLeave);
-                d_move_t.wake();
-                Propagation::Continue
-            }
-            _ => Propagation::Continue,
         });
 
     let q_move_b = Rc::clone(state.actions);
     let d_move_b = state.dispatcher.clone();
     ctx.window
         .interaction
-        .on_event(treemap_root, EventPhase::Bubble, move |ev| match ev.event {
-            RoutedEvent::PointerMove { position, .. } => {
-                q_move_b.borrow_mut().push(UiAction::PointerMove(position));
-                d_move_b.wake();
-                Propagation::Continue
+        .on_event(treemap_root, EventPhase::Bubble, move |ev, _| {
+            match ev.event {
+                RoutedEvent::PointerMove { position, .. } => {
+                    q_move_b.borrow_mut().push(UiAction::PointerMove(position));
+                    d_move_b.wake();
+                    Propagation::Continue
+                }
+                _ => Propagation::Continue,
             }
-            _ => Propagation::Continue,
         });
 
     let tooltip_layer = ctx.mount_box(

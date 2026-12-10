@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::sync::Arc;
 
 use ahash::AHashMap;
 use smol_str::{SmolStr, format_smolstr};
@@ -14,7 +14,10 @@ use crate::{
     chart::ChartStore,
     color::{Color, ColorSpace},
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta},
-    interaction::{DispatchOutcome, InteractionEngine},
+    interaction::{
+        DispatchOutcome, InteractionEngine,
+        router::{dispatch_window_input, emit_focus_diff},
+    },
     layout::{LayoutReport, LayoutStore, LeafMeasurer},
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     platform::{Clipboard, EditorImeSnapshot, ImeInputPurpose, MemoryClipboard},
@@ -31,24 +34,6 @@ use crate::{
         scroll::ScrollStore,
     },
 };
-
-#[derive(Clone, Debug)]
-pub enum EditorOp {
-    Focus {
-        node: NodeId,
-    },
-    Clear {
-        node: NodeId,
-        refocus: bool,
-    },
-    SetText {
-        node: NodeId,
-        text: SmolStr,
-        emit_change: bool,
-    },
-}
-
-pub type EditorOpQueue = Rc<RefCell<Vec<EditorOp>>>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct NodeInteractiveKey {
@@ -97,7 +82,6 @@ pub struct Window {
     pub last_render_stats: RenderStats,
     pub frame_index: u64,
     clipboard: Box<dyn Clipboard>,
-    editor_ops: EditorOpQueue,
     applied_states: AHashMap<NodeId, NodeInteractiveKey>,
     editor_layouts: AHashMap<NodeId, Arc<ShapedParagraph>>,
     deferred_removals: Vec<(NodeId, AnimationHandle)>,
@@ -143,7 +127,6 @@ impl Window {
             last_render_stats: RenderStats::default(),
             frame_index: 0,
             clipboard: Box::new(MemoryClipboard::new()),
-            editor_ops: Rc::new(RefCell::new(Vec::new())),
             applied_states: AHashMap::new(),
             editor_layouts: AHashMap::new(),
             deferred_removals: Vec::new(),
@@ -162,8 +145,118 @@ impl Window {
         self.clipboard.as_mut()
     }
 
-    pub fn editor_ops(&self) -> EditorOpQueue {
-        Rc::clone(&self.editor_ops)
+    pub fn node_screen_rect(&self, node: NodeId) -> LogicalRect {
+        let mut rect = self
+            .tree
+            .geometry(node)
+            .map_or(LogicalRect::ZERO, |g| g.world_rect);
+        let (sx, sy) = self.ancestor_scroll_offset(node);
+        rect.origin.x = px(rect.origin.x.value() - sx);
+        rect.origin.y = px(rect.origin.y.value() - sy);
+        rect
+    }
+
+    pub fn capture_pointer(&mut self, node: NodeId) {
+        if self.tree.is_alive(node) {
+            self.interaction.capture_pointer(node);
+            if self.interaction.pressed_node().is_some() {
+                self.interaction.set_pressed_node(Some(node));
+            }
+        }
+    }
+
+    pub fn release_pointer(&mut self, node: NodeId) {
+        self.interaction.release_pointer(node);
+    }
+
+    pub fn focus_node(&mut self, node: NodeId, focus_visible: bool) -> bool {
+        if !self.tree.is_alive(node) {
+            return false;
+        }
+        let prev = self.interaction.focus.focused();
+        if !self
+            .interaction
+            .focus
+            .focus(&self.tree, node, focus_visible)
+        {
+            return false;
+        }
+        let next = self.interaction.focus.focused();
+        if prev != next {
+            emit_focus_diff(self, prev, next);
+            self.caret_reset_s = self.timeline.now_s();
+            if let Some(f) = next
+                && let Some(ed) = self.editors.get_mut(&f)
+            {
+                ed.request_scroll_to_caret();
+            }
+            self.mark_scene_dirty();
+        }
+        true
+    }
+
+    pub fn focus_editor_at(
+        &mut self,
+        node: NodeId,
+        world_point: LogicalPoint,
+        extend: bool,
+        click_count: u8,
+    ) {
+        if !self.tree.is_alive(node) {
+            return;
+        }
+        self.focus_node(node, false);
+        if self.editors.contains_key(&node) {
+            self.capture_pointer(node);
+            self.apply_editor_pointer_hit(node, world_point, extend, click_count);
+        }
+        self.caret_reset_s = self.timeline.now_s();
+        self.mark_scene_dirty();
+    }
+
+    pub fn clear_editor(&mut self, node: NodeId, refocus: bool) {
+        if !self.tree.is_alive(node) {
+            return;
+        }
+        let ts_ms = (self.timeline.now_s() * 1000.0) as u64;
+        let cleared = self
+            .editors
+            .get_mut(&node)
+            .is_some_and(|ed| ed.clear(ts_ms));
+        if cleared {
+            self.sync_editor_visuals(node);
+            self.interaction.emit_editor_change(node, "");
+        }
+        if refocus {
+            self.focus_node(node, false);
+        }
+        self.caret_reset_s = self.timeline.now_s();
+        self.mark_scene_dirty();
+    }
+
+    pub fn set_editor_text_undoable(
+        &mut self,
+        node: NodeId,
+        text: &str,
+        emit_change: bool,
+    ) -> bool {
+        if !self.tree.is_alive(node) {
+            return false;
+        }
+        let ts_ms = (self.timeline.now_s() * 1000.0) as u64;
+        let changed = self
+            .editors
+            .get_mut(&node)
+            .is_some_and(|ed| ed.set_text_undoable(text, ts_ms));
+        if changed {
+            self.sync_editor_visuals(node);
+            if emit_change && let Some(next) = self.editors.get(&node).map(TextEditor::text) {
+                self.interaction.emit_editor_change(node, &next);
+            }
+            self.caret_reset_s = self.timeline.now_s();
+            self.mark_scene_dirty();
+        }
+        changed
     }
 
     pub fn viewport_px(&self) -> [u32; 2] {
@@ -546,9 +639,7 @@ impl Window {
             }
         }
 
-        let mut outcome =
-            self.interaction
-                .dispatch_input(&self.tree, &self.hitboxes, &mut self.scroll, input);
+        let mut outcome = dispatch_window_input(self, input);
 
         if let Some((ed_node, next_text)) = editor_emit {
             self.interaction.emit_editor_change(ed_node, &next_text);
@@ -565,7 +656,7 @@ impl Window {
                     && let Some(target) = outcome.target
                     && (target == focused || self.tree.is_ancestor(focused, target))
                 {
-                    self.interaction.capture_pointer(focused);
+                    self.capture_pointer(focused);
                     self.apply_editor_pointer_hit(
                         focused,
                         *position,
@@ -590,8 +681,6 @@ impl Window {
             }
             _ => {}
         }
-
-        self.flush_editor_ops(Some(input), ts_ms, Some(&mut outcome));
 
         if editor_handled {
             outcome.handled = true;
@@ -634,88 +723,6 @@ impl Window {
 
         self.reconcile_interactive_states();
         outcome
-    }
-
-    fn flush_editor_ops(
-        &mut self,
-        input: Option<&InputKind>,
-        ts_ms: u64,
-        mut outcome: Option<&mut DispatchOutcome>,
-    ) {
-        let ops: Vec<EditorOp> = self.editor_ops.borrow_mut().drain(..).collect();
-        if ops.is_empty() {
-            return;
-        }
-        for op in ops {
-            match op {
-                EditorOp::Focus { node } => {
-                    if self.tree.is_alive(node) {
-                        let changed = self.interaction.focus.focus(&self.tree, node, false);
-                        if changed && let Some(out) = outcome.as_deref_mut() {
-                            out.focus_changed = true;
-                        }
-                        if let Some(InputKind::PointerDown {
-                            position,
-                            button: PointerButton::Primary,
-                            modifiers,
-                        }) = input
-                            && self.editors.contains_key(&node)
-                        {
-                            self.interaction.capture_pointer(node);
-                            self.apply_editor_pointer_hit(
-                                node,
-                                *position,
-                                modifiers.contains(Modifiers::SHIFT),
-                                self.interaction.last_click_count(),
-                            );
-                        }
-                        self.caret_reset_s = self.timeline.now_s();
-                        self.mark_scene_dirty();
-                    }
-                }
-                EditorOp::Clear { node, refocus } => {
-                    if self.tree.is_alive(node) {
-                        let cleared = self
-                            .editors
-                            .get_mut(&node)
-                            .is_some_and(|ed| ed.clear(ts_ms));
-                        if cleared {
-                            self.sync_editor_visuals(node);
-                            self.interaction.emit_editor_change(node, "");
-                        }
-                        if refocus
-                            && self.interaction.focus.focus(&self.tree, node, false)
-                            && let Some(out) = outcome.as_deref_mut()
-                        {
-                            out.focus_changed = true;
-                        }
-                        self.caret_reset_s = self.timeline.now_s();
-                        self.mark_scene_dirty();
-                    }
-                }
-                EditorOp::SetText {
-                    node,
-                    text,
-                    emit_change,
-                } => {
-                    if self.tree.is_alive(node) {
-                        let changed = self
-                            .editors
-                            .get_mut(&node)
-                            .is_some_and(|ed| ed.set_text_undoable(text.as_str(), ts_ms));
-                        if changed {
-                            self.sync_editor_visuals(node);
-                            let next_text = self.editors.get(&node).map(TextEditor::text);
-                            if emit_change && let Some(next) = next_text {
-                                self.interaction.emit_editor_change(node, &next);
-                            }
-                            self.caret_reset_s = self.timeline.now_s();
-                            self.mark_scene_dirty();
-                        }
-                    }
-                }
-            }
-        }
     }
 
     fn apply_editor_pointer_hit(
@@ -833,6 +840,7 @@ impl Window {
         let focused_node = self.interaction.focus.focused();
         let focus_visible_global = self.interaction.focus.focus_visible();
         let pressed_node = self.interaction.pressed_node();
+        let captured_node = self.interaction.pointer_capture();
 
         for node in nodes {
             if !self.tree.is_alive(node) {
@@ -858,8 +866,8 @@ impl Window {
             let focus_visible = focused && focus_visible_global;
             let hovered = !disabled && self.interaction.is_hovered(source);
             let pressed = !disabled
-                && hovered
-                && pressed_node.is_some_and(|p| p == source || self.tree.is_ancestor(source, p));
+                && pressed_node.is_some_and(|p| p == source || self.tree.is_ancestor(source, p))
+                && (hovered || captured_node == Some(source));
 
             let next_key = NodeInteractiveKey {
                 pressed,
@@ -1079,7 +1087,6 @@ impl Window {
             || tree_dirty
             || self.timeline.has_active()
             || !self.deferred_removals.is_empty()
-            || !self.editor_ops.borrow().is_empty()
             || self.scroll.has_active_inertia()
             || self.pacer.needs_redraw(self.timeline.has_active())
     }
@@ -1093,7 +1100,6 @@ impl Window {
         renderer: &mut dyn RendererBackend,
     ) -> Result<FrameOutcome, crate::error::RenderError> {
         self.interaction.set_clock(now_s);
-        self.flush_editor_ops(None, (now_s * 1000.0) as u64, None);
         self.reconcile_interactive_states();
         let anim_updated = self.timeline.advance(now_s);
         let inertia_moved = self.scroll.step_inertia(dt_s as f32);

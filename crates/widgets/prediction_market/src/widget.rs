@@ -2332,7 +2332,7 @@ fn wire_chart_events(
     let wake = dispatcher.clone();
     ui.window
         .interaction
-        .on_event(node, EventPhase::Target, move |ev| match ev.event {
+        .on_event(node, EventPhase::Target, move |ev, _| match ev.event {
             RoutedEvent::PointerMove { position, .. } | RoutedEvent::PointerEnter { position } => {
                 q.borrow_mut()
                     .push(WidgetAction::ChartPointerMove(position));
@@ -2359,54 +2359,59 @@ fn wire_splitter_events(
     let wake_t = dispatcher.clone();
     ui.window
         .interaction
-        .on_event(splitter, EventPhase::Target, move |ev| match ev.event {
-            RoutedEvent::PointerDown {
-                position,
-                button: PointerButton::Primary,
-                ..
-            } => {
-                q_t.borrow_mut()
-                    .push(WidgetAction::SplitDragStart(position));
-                wake_t.wake();
-                Propagation::Stop
+        .on_event(splitter, EventPhase::Target, move |ev, win| {
+            match ev.event {
+                RoutedEvent::PointerDown {
+                    position,
+                    button: PointerButton::Primary,
+                    ..
+                } => {
+                    win.capture_pointer(splitter);
+                    q_t.borrow_mut()
+                        .push(WidgetAction::SplitDragStart(position));
+                    wake_t.wake();
+                    Propagation::Stop
+                }
+                RoutedEvent::PointerMove { position, .. } => {
+                    q_t.borrow_mut().push(WidgetAction::SplitDragMove(position));
+                    wake_t.wake();
+                    Propagation::Continue
+                }
+                RoutedEvent::PointerUp {
+                    button: PointerButton::Primary,
+                    ..
+                }
+                | RoutedEvent::PointerCancel => {
+                    q_t.borrow_mut().push(WidgetAction::SplitDragEnd);
+                    wake_t.wake();
+                    Propagation::Continue
+                }
+                _ => Propagation::Continue,
             }
-            RoutedEvent::PointerMove { position, .. } => {
-                q_t.borrow_mut().push(WidgetAction::SplitDragMove(position));
-                wake_t.wake();
-                Propagation::Continue
-            }
-            RoutedEvent::PointerUp {
-                button: PointerButton::Primary,
-                ..
-            }
-            | RoutedEvent::PointerCancel => {
-                q_t.borrow_mut().push(WidgetAction::SplitDragEnd);
-                wake_t.wake();
-                Propagation::Continue
-            }
-            _ => Propagation::Continue,
         });
 
     let q_b = Rc::clone(actions);
     let wake_b = dispatcher.clone();
     ui.window
         .interaction
-        .on_event(split_area, EventPhase::Bubble, move |ev| match ev.event {
-            RoutedEvent::PointerMove { position, .. } => {
-                q_b.borrow_mut().push(WidgetAction::SplitDragMove(position));
-                wake_b.wake();
-                Propagation::Continue
+        .on_event(split_area, EventPhase::Bubble, move |ev, _| {
+            match ev.event {
+                RoutedEvent::PointerMove { position, .. } => {
+                    q_b.borrow_mut().push(WidgetAction::SplitDragMove(position));
+                    wake_b.wake();
+                    Propagation::Continue
+                }
+                RoutedEvent::PointerUp {
+                    button: PointerButton::Primary,
+                    ..
+                }
+                | RoutedEvent::PointerCancel => {
+                    q_b.borrow_mut().push(WidgetAction::SplitDragEnd);
+                    wake_b.wake();
+                    Propagation::Continue
+                }
+                _ => Propagation::Continue,
             }
-            RoutedEvent::PointerUp {
-                button: PointerButton::Primary,
-                ..
-            }
-            | RoutedEvent::PointerCancel => {
-                q_b.borrow_mut().push(WidgetAction::SplitDragEnd);
-                wake_b.wake();
-                Propagation::Continue
-            }
-            _ => Propagation::Continue,
         });
 }
 
@@ -2420,7 +2425,7 @@ fn wire_book_scroll(
     let wake = dispatcher.clone();
     ui.window
         .interaction
-        .on_event(book_content, EventPhase::Bubble, move |ev| {
+        .on_event(book_content, EventPhase::Bubble, move |ev, _| {
             if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
                 q.borrow_mut().push(WidgetAction::ScrollBook(delta_y));
                 wake.wake();

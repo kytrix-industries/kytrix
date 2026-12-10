@@ -215,7 +215,7 @@ pub fn render_body(
             let dispatcher = state.dispatcher.clone();
             ctx.window
                 .interaction
-                .on_event(row_node, EventPhase::Target, move |ev| match ev.event {
+                .on_event(row_node, EventPhase::Target, move |ev, _| match ev.event {
                     RoutedEvent::PointerEnter { .. } => {
                         actions.borrow_mut().push(UiAction::HoverRow(row_id));
                         dispatcher.wake();

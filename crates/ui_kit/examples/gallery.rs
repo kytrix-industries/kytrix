@@ -7,7 +7,7 @@ use ui_core::{
     interaction::{PopupId, PopupSide},
     math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, px},
     style::{Cursor, LayoutStyle, VisualStyle},
-    tree::{FocusPolicy, NodeId, ScrollAxes},
+    tree::{FocusPolicy, NodeId, ScrollAxes, dirty::DirtyFlags},
 };
 use ui_kit::{
     controls::{
@@ -148,7 +148,6 @@ enum GalleryAction {
     ScrollGrid(f32),
     ClickDepthRow(SmolStr),
     TriggerDepthFlash,
-    SetScrollFraction(f32),
 }
 
 type ActionQueue = Rc<RefCell<Vec<GalleryAction>>>;
@@ -230,6 +229,8 @@ struct GalleryApp {
     drag_spacer: Option<NodeId>,
     maximize_btn: Option<NodeId>,
     content_scroll: Option<ScrollAreaHandle>,
+    slider_badge_text: Option<NodeId>,
+    split_subtitle_text: Option<NodeId>,
     telemetry_text: Option<NodeId>,
     pending_window_cmds: Vec<GalleryWindowCmd>,
     dirty: bool,
@@ -361,6 +362,8 @@ impl GalleryApp {
             drag_spacer: None,
             maximize_btn: None,
             content_scroll: None,
+            slider_badge_text: None,
+            split_subtitle_text: None,
             telemetry_text: None,
             pending_window_cmds: Vec::new(),
             dirty: true,
@@ -535,8 +538,18 @@ impl GalleryApp {
                 }
                 GalleryAction::SetSlider(v) => {
                     self.slider_val = v;
-                    self.last_event = format_smolstr!("Slider -> {:.0}%", v * 100.0);
-                    rebuild = true;
+                    let pct = format_smolstr!("{:.0}%", v * 100.0);
+                    if let Some(txt) = self.slider_badge_text
+                        && window.tree.is_alive(txt)
+                        && window.texts.set_plain(txt, pct.clone())
+                    {
+                        window
+                            .tree
+                            .mark_dirty(txt, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+                        window.mark_scene_dirty();
+                    }
+                    self.last_event = format_smolstr!("Slider -> {pct}");
+                    self.update_telemetry_text(window);
                 }
                 GalleryAction::SetColorIdx(idx) => {
                     self.color_idx = idx;
@@ -597,8 +610,19 @@ impl GalleryApp {
                 }
                 GalleryAction::SetSplitRatio(r) => {
                     self.split_ratio = r;
+                    let sub =
+                        format_smolstr!("Ratio {:.0}% / {:.0}%", r * 100.0, (1.0 - r) * 100.0);
+                    if let Some(txt) = self.split_subtitle_text
+                        && window.tree.is_alive(txt)
+                        && window.texts.set_plain(txt, sub)
+                    {
+                        window
+                            .tree
+                            .mark_dirty(txt, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+                        window.mark_scene_dirty();
+                    }
                     self.last_event = format_smolstr!("SplitPane ratio -> {:.0}%", r * 100.0);
-                    rebuild = true;
+                    self.update_telemetry_text(window);
                 }
                 GalleryAction::ToggleTreeBranch(id) => {
                     if id == "perp" {
@@ -754,17 +778,6 @@ impl GalleryApp {
                     self.depth_flash_positive = !self.depth_flash_positive;
                     self.last_event = SmolStr::new_static("DepthRow GPU tick flash triggered");
                     rebuild = true;
-                }
-                GalleryAction::SetScrollFraction(frac) => {
-                    if let Some(handle) = self.content_scroll
-                        && let Some(state) = window.scroll.get_mut(handle.viewport)
-                    {
-                        let max_y =
-                            (state.content.height.value() - state.viewport.height.value()).max(0.0);
-                        state.offset.y = px((frac * max_y).clamp(0.0, max_y));
-                        handle.sync_scrollbar(window);
-                        window.mark_scene_dirty();
-                    }
                 }
             }
         }
@@ -979,6 +992,8 @@ impl GalleryApp {
         self.popover_trigger_node = None;
         self.tooltip_trigger_node = None;
         self.combo_input_node = None;
+        self.slider_badge_text = None;
+        self.split_subtitle_text = None;
 
         let theme = self.theme();
         let mut ctx = UiContext::new(window, Arc::clone(&theme));
@@ -1012,18 +1027,9 @@ impl GalleryApp {
                 .min_size(px(0.0), px(0.0)),
             VisualStyle::default(),
         );
-        let q_scroll = Rc::clone(&self.actions);
         let scroll_handle = ScrollArea::new()
             .axes(ScrollAxes::Vertical)
-            .mount_with_handle(
-                &mut ctx,
-                stage_host,
-                Some(Rc::new(RefCell::new(move |frac| {
-                    q_scroll
-                        .borrow_mut()
-                        .push(GalleryAction::SetScrollFraction(frac));
-                }))),
-            );
+            .mount_with_handle(&mut ctx, stage_host, None);
         self.content_scroll = Some(scroll_handle);
         let content = ctx.mount_box(
             scroll_handle.viewport,
@@ -1634,7 +1640,7 @@ impl GalleryApp {
         });
     }
 
-    fn mount_inputs_forms_section(&self, ctx: &mut UiContext<'_>, parent: NodeId) {
+    fn mount_inputs_forms_section(&mut self, ctx: &mut UiContext<'_>, parent: NodeId) {
         let p = ctx.theme.palette;
         let panel = GlassPanel::new()
             .layout(LayoutStyle::default().column().width_percent(1.0))
@@ -1767,9 +1773,10 @@ impl GalleryApp {
             .mount_with(ctx, sl_row, move |v| {
                 q_sl.borrow_mut().push(GalleryAction::SetSlider(v));
             });
-        Badge::new(format_smolstr!("{:.0}%", self.slider_val * 100.0))
+        let slider_badge = Badge::new(format_smolstr!("{:.0}%", self.slider_val * 100.0))
             .tone(BadgeTone::Accent)
             .mount(ctx, sl_row);
+        self.slider_badge_text = ctx.window.tree.last_child(slider_badge);
 
         let q_col = Rc::clone(&self.actions);
         let picker = ColorPicker::from_series(ctx, self.color_idx);
@@ -1933,7 +1940,7 @@ impl GalleryApp {
         self.combo_input_node = Some(combo_input);
     }
 
-    fn mount_navigation_layout_section(&self, ctx: &mut UiContext<'_>, parent: NodeId) {
+    fn mount_navigation_layout_section(&mut self, ctx: &mut UiContext<'_>, parent: NodeId) {
         let p = ctx.theme.palette;
         let tabs_panel = GlassPanel::new()
             .layout(LayoutStyle::default().column().width_percent(1.0))
@@ -1971,13 +1978,18 @@ impl GalleryApp {
         let split_panel = GlassPanel::new()
             .layout(LayoutStyle::default().column().width_percent(1.0))
             .mount(ctx, parent);
-        PanelHeader::new("SplitPane (Drag Center Divider)")
+        let (split_hdr, _) = PanelHeader::new("SplitPane (Drag Center Divider)")
             .subtitle(format_smolstr!(
                 "Ratio {:.0}% / {:.0}%",
                 self.split_ratio * 100.0,
                 (1.0 - self.split_ratio) * 100.0
             ))
             .mount(ctx, split_panel);
+        self.split_subtitle_text = ctx
+            .window
+            .tree
+            .first_child(split_hdr)
+            .and_then(|left| ctx.window.tree.last_child(left));
         let sp_host = ctx.mount_box(
             split_panel,
             LayoutStyle::default()
@@ -2811,6 +2823,11 @@ fn run_native_gallery() -> Result<(), ui_core::error::EngineError> {
             gallery.last_frame_us = outcome.render_stats.frame_time_us;
             gallery.last_motion_only = outcome.motion_only_update;
             pacer.record_rendered(now_s, dt_s * 1000.0);
+            if outcome.did_layout
+                && let Some(window) = app.window_mut(win_id)
+            {
+                gallery.sync_scrollbar_if_needed(window);
+            }
         } else {
             pacer.record_idle();
         }

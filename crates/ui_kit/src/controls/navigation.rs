@@ -1,10 +1,6 @@
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     app::Window,
     color::Color,
@@ -92,6 +88,17 @@ impl ScrollAreaHandle {
                     .height_percent(ratio),
             ),
         );
+        true
+    }
+
+    pub fn set_scroll_fraction(&self, window: &mut Window, fraction: f32) -> bool {
+        let Some(state) = window.scroll.get_mut(self.viewport) else {
+            return false;
+        };
+        let max_y = (state.content.height.value() - state.viewport.height.value()).max(0.0);
+        state.offset.y = px((fraction.clamp(0.0, 1.0) * max_y).clamp(0.0, max_y));
+        self.sync_scrollbar(window);
+        window.mark_scene_dirty();
         true
     }
 }
@@ -214,48 +221,62 @@ impl ScrollArea {
             ctx.window.set_state_style(
                 thumb,
                 NodeStateStyle::default()
+                    .with_state_source(track)
                     .with_rest(StateStyleTarget::default().with_fill(rest_col))
                     .with_hover(StateStyleTarget::default().with_fill(hover_col))
                     .with_pressed(StateStyleTarget::default().with_fill(press_col))
                     .with_durations(m.hover_duration_s, m.press_duration_s),
             );
-            if let Some(cb) = on_scroll_fraction {
-                ctx.window.interaction.enable_pointer_capture_on_down(track);
-                let dragging = Rc::new(Cell::new(false));
-                ctx.window
-                    .interaction
-                    .on_event(track, EventPhase::Target, move |ev| match ev.event {
+            ctx.window
+                .tree
+                .rare_mut(thumb)
+                .expect("live thumb node")
+                .pointer_transparent = true;
+            track_id = Some(track);
+            spacer_id = Some(spacer);
+            thumb_id = Some(thumb);
+            let handle = ScrollAreaHandle {
+                outer,
+                viewport,
+                track: track_id,
+                spacer: spacer_id,
+                thumb: thumb_id,
+            };
+            let mut dragging = false;
+            let mut on_scroll_fraction = on_scroll_fraction;
+            ctx.window
+                .interaction
+                .on_event(track, EventPhase::Target, move |ev, window| {
+                    let mut apply_frac = |win: &mut Window, y: f32| {
+                        let h = ev.current_rect.size.height.value().max(1.0);
+                        let next = ((y - ev.current_rect.origin.y.value()) / h).clamp(0.0, 1.0);
+                        handle.set_scroll_fraction(win, next);
+                        if let Some(cb) = &mut on_scroll_fraction {
+                            (cb.borrow_mut())(next);
+                        }
+                    };
+                    match ev.event {
                         RoutedEvent::PointerDown {
                             position,
                             button: PointerButton::Primary,
                             ..
                         } => {
-                            dragging.set(true);
-                            let h = ev.current_rect.size.height.value().max(1.0);
-                            let next = ((position.y.value() - ev.current_rect.origin.y.value())
-                                / h)
-                                .clamp(0.0, 1.0);
-                            (cb.borrow_mut())(next);
+                            window.capture_pointer(track);
+                            dragging = true;
+                            apply_frac(window, position.y.value());
                             Propagation::Stop
                         }
-                        RoutedEvent::PointerMove { position, .. } if dragging.get() => {
-                            let h = ev.current_rect.size.height.value().max(1.0);
-                            let next = ((position.y.value() - ev.current_rect.origin.y.value())
-                                / h)
-                                .clamp(0.0, 1.0);
-                            (cb.borrow_mut())(next);
+                        RoutedEvent::PointerMove { position, .. } if dragging => {
+                            apply_frac(window, position.y.value());
                             Propagation::Stop
                         }
                         RoutedEvent::PointerUp { .. } | RoutedEvent::PointerCancel => {
-                            dragging.set(false);
+                            dragging = false;
                             Propagation::Continue
                         }
                         _ => Propagation::Continue,
-                    });
-            }
-            track_id = Some(track);
-            spacer_id = Some(spacer);
-            thumb_id = Some(thumb);
+                    }
+                });
         }
         ScrollAreaHandle {
             outer,
@@ -320,48 +341,20 @@ impl SplitPane {
         on_ratio_change: Option<Box<dyn FnMut(f32)>>,
     ) -> (NodeId, NodeId, NodeId, NodeId) {
         let r = self.ratio.clamp(0.15, 0.85);
+        let sash_thickness = self.gap.value().max(6.0);
         let root_layout = match self.orientation {
-            SplitOrientation::Horizontal => LayoutStyle::default().row().fill(),
-            SplitOrientation::Vertical => LayoutStyle::default().column().fill(),
+            SplitOrientation::Horizontal => LayoutStyle::default()
+                .row()
+                .fill()
+                .min_size(px(0.0), px(0.0)),
+            SplitOrientation::Vertical => LayoutStyle::default()
+                .column()
+                .fill()
+                .min_size(px(0.0), px(0.0)),
         };
         let container = ctx.mount_box(parent, root_layout, VisualStyle::default());
-
-        let (a_layout, sash_layout, b_layout, cursor) = match self.orientation {
-            SplitOrientation::Horizontal => (
-                LayoutStyle::default()
-                    .column()
-                    .height_percent(1.0)
-                    .flex_grow(r),
-                LayoutStyle::default()
-                    .width(px(self.gap.value().max(6.0)))
-                    .height_percent(1.0)
-                    .align_center()
-                    .justify_center()
-                    .flex_shrink(0.0),
-                LayoutStyle::default()
-                    .column()
-                    .height_percent(1.0)
-                    .flex_grow(1.0 - r),
-                Cursor::ResizeEw,
-            ),
-            SplitOrientation::Vertical => (
-                LayoutStyle::default()
-                    .column()
-                    .width_percent(1.0)
-                    .flex_grow(r),
-                LayoutStyle::default()
-                    .width_percent(1.0)
-                    .height(px(self.gap.value().max(6.0)))
-                    .align_center()
-                    .justify_center()
-                    .flex_shrink(0.0),
-                LayoutStyle::default()
-                    .column()
-                    .width_percent(1.0)
-                    .flex_grow(1.0 - r),
-                Cursor::ResizeNs,
-            ),
-        };
+        let (a_layout, sash_layout, b_layout, cursor) =
+            split_pane_layouts(self.orientation, r, sash_thickness);
 
         let first = ctx.mount_box(container, a_layout, VisualStyle::default());
         let sash = ctx.mount_box(container, sash_layout, VisualStyle::default());
@@ -371,7 +364,7 @@ impl SplitPane {
             sash,
             accesskit::Role::Splitter,
             SmolStr::new_static("splitter"),
-            None,
+            Some(format_smolstr!("{:.0}%", r * 100.0)),
         );
         let m = ctx.theme.motion;
         ctx.window.set_state_style(
@@ -396,70 +389,75 @@ impl SplitPane {
             }
             SplitOrientation::Vertical => LayoutStyle::default().width_percent(1.0).height(px(1.0)),
         };
-        ctx.mount_box(
+        let hairline = ctx.mount_box(
             sash,
             hairline_layout,
             VisualStyle::default().with_background(ctx.theme.palette.divider),
         );
+        ctx.window
+            .tree
+            .rare_mut(hairline)
+            .expect("live splitter hairline")
+            .pointer_transparent = true;
 
-        ctx.window.interaction.enable_pointer_capture_on_down(sash);
-        if let Some(on_ratio_change) = on_ratio_change {
-            let container_origin = Rc::new(Cell::new(0.0f32));
-            let container_extent = Rc::new(Cell::new(1.0f32));
-            let dragging = Rc::new(Cell::new(false));
-            let ratio_cell = Rc::new(Cell::new(r));
-            let orientation = self.orientation;
-            let cb = Rc::new(RefCell::new(on_ratio_change));
+        let second = ctx.mount_box(container, b_layout, VisualStyle::default());
 
-            let orig_cap = Rc::clone(&container_origin);
-            let ext_cap = Rc::clone(&container_extent);
-            ctx.window
-                .interaction
-                .on_event(container, EventPhase::Capture, move |ev| {
-                    if matches!(
-                        ev.event,
-                        RoutedEvent::PointerDown { .. } | RoutedEvent::PointerMove { .. }
-                    ) {
-                        match orientation {
-                            SplitOrientation::Horizontal => {
-                                orig_cap.set(ev.current_rect.origin.x.value());
-                                ext_cap.set(ev.current_rect.size.width.value().max(1.0));
-                            }
-                            SplitOrientation::Vertical => {
-                                orig_cap.set(ev.current_rect.origin.y.value());
-                                ext_cap.set(ev.current_rect.size.height.value().max(1.0));
-                            }
-                        }
-                    }
-                    Propagation::Continue
-                });
-
-            let orig_sash = Rc::clone(&container_origin);
-            let ext_sash = Rc::clone(&container_extent);
-            ctx.window
-                .interaction
-                .on_event(sash, EventPhase::Target, move |ev| match ev.event {
+        let mut dragging = false;
+        let mut grab_offset = 0.0f32;
+        let mut cur_ratio = r;
+        let mut on_ratio_change = on_ratio_change;
+        let orientation = self.orientation;
+        ctx.window
+            .interaction
+            .on_event(sash, EventPhase::Target, move |ev, window| {
+                let mut next_ratio: Option<f32> = None;
+                let prop = match ev.event {
                     RoutedEvent::PointerDown {
+                        position,
                         button: PointerButton::Primary,
                         ..
                     } => {
-                        dragging.set(true);
+                        window.capture_pointer(sash);
+                        dragging = true;
+                        let (coord, sash_center) = match orientation {
+                            SplitOrientation::Horizontal => (
+                                position.x.value(),
+                                ev.current_rect.origin.x.value()
+                                    + ev.current_rect.size.width.value() * 0.5,
+                            ),
+                            SplitOrientation::Vertical => (
+                                position.y.value(),
+                                ev.current_rect.origin.y.value()
+                                    + ev.current_rect.size.height.value() * 0.5,
+                            ),
+                        };
+                        grab_offset = coord - sash_center;
                         Propagation::Stop
                     }
-                    RoutedEvent::PointerMove { position, .. } if dragging.get() => {
-                        let coord = match orientation {
-                            SplitOrientation::Horizontal => position.x.value(),
-                            SplitOrientation::Vertical => position.y.value(),
+                    RoutedEvent::PointerMove { position, .. } if dragging => {
+                        let rect = window.node_screen_rect(container);
+                        let (coord, orig, ext) = match orientation {
+                            SplitOrientation::Horizontal => (
+                                position.x.value(),
+                                rect.origin.x.value(),
+                                rect.size.width.value(),
+                            ),
+                            SplitOrientation::Vertical => (
+                                position.y.value(),
+                                rect.origin.y.value(),
+                                rect.size.height.value(),
+                            ),
                         };
-                        let next = ((coord - orig_sash.get()) / ext_sash.get()).clamp(0.15, 0.85);
-                        if (next - ratio_cell.get()).abs() > 1e-3 {
-                            ratio_cell.set(next);
-                            (cb.borrow_mut())(next);
+                        let usable = (ext - sash_thickness).max(1.0);
+                        let next = ((coord - grab_offset - orig - sash_thickness * 0.5) / usable)
+                            .clamp(0.15, 0.85);
+                        if (next - cur_ratio).abs() > 1e-3 {
+                            next_ratio = Some(next);
                         }
                         Propagation::Stop
                     }
                     RoutedEvent::PointerUp { .. } | RoutedEvent::PointerCancel => {
-                        dragging.set(false);
+                        dragging = false;
                         Propagation::Continue
                     }
                     RoutedEvent::KeyDown { key, .. } => {
@@ -471,20 +469,113 @@ impl SplitPane {
                             _ => None,
                         };
                         if let Some(d) = delta {
-                            let next = (ratio_cell.get() + d).clamp(0.15, 0.85);
-                            ratio_cell.set(next);
-                            (cb.borrow_mut())(next);
-                            return Propagation::Stop;
+                            next_ratio = Some((cur_ratio + d).clamp(0.15, 0.85));
+                            Propagation::Stop
+                        } else {
+                            Propagation::Continue
                         }
-                        Propagation::Continue
                     }
                     _ => Propagation::Continue,
-                });
-        }
+                };
+                if let Some(next) = next_ratio {
+                    cur_ratio = next;
+                    apply_split_ratio(
+                        window,
+                        orientation,
+                        first,
+                        second,
+                        sash,
+                        sash_thickness,
+                        next,
+                    );
+                    if let Some(cb) = &mut on_ratio_change {
+                        cb(next);
+                    }
+                }
+                prop
+            });
 
-        let second = ctx.mount_box(container, b_layout, VisualStyle::default());
         (container, first, sash, second)
     }
+}
+
+fn split_pane_layouts(
+    orientation: SplitOrientation,
+    ratio: f32,
+    sash_thickness: f32,
+) -> (LayoutStyle, LayoutStyle, LayoutStyle, Cursor) {
+    match orientation {
+        SplitOrientation::Horizontal => (
+            LayoutStyle::default()
+                .column()
+                .height_percent(1.0)
+                .flex_grow(ratio)
+                .flex_shrink(1.0)
+                .flex_basis(px(0.0))
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            LayoutStyle::default()
+                .width(px(sash_thickness))
+                .height_percent(1.0)
+                .align_center()
+                .justify_center()
+                .flex_shrink(0.0),
+            LayoutStyle::default()
+                .column()
+                .height_percent(1.0)
+                .flex_grow(1.0 - ratio)
+                .flex_shrink(1.0)
+                .flex_basis(px(0.0))
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            Cursor::ResizeEw,
+        ),
+        SplitOrientation::Vertical => (
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_grow(ratio)
+                .flex_shrink(1.0)
+                .flex_basis(px(0.0))
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(sash_thickness))
+                .align_center()
+                .justify_center()
+                .flex_shrink(0.0),
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_grow(1.0 - ratio)
+                .flex_shrink(1.0)
+                .flex_basis(px(0.0))
+                .min_size(px(0.0), px(0.0))
+                .overflow_hidden(),
+            Cursor::ResizeNs,
+        ),
+    }
+}
+
+fn apply_split_ratio(
+    window: &mut Window,
+    orientation: SplitOrientation,
+    first: NodeId,
+    second: NodeId,
+    sash: NodeId,
+    sash_thickness: f32,
+    ratio: f32,
+) {
+    let (a_layout, _, b_layout, _) = split_pane_layouts(orientation, ratio, sash_thickness);
+    let _ = window.tree.set_layout_style(first, Arc::new(a_layout));
+    let _ = window.tree.set_layout_style(second, Arc::new(b_layout));
+    window
+        .tree
+        .rare_mut(sash)
+        .expect("live splitter sash")
+        .a11y_value = Some(format_smolstr!("{:.0}%", ratio * 100.0));
+    window.mark_scene_dirty();
 }
 
 #[derive(Clone, Debug)]

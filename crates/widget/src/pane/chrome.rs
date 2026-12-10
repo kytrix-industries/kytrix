@@ -676,7 +676,7 @@ impl PaneChrome {
                 let tid_drag = tab.id.clone();
                 ctx.window
                     .interaction
-                    .on_event(pill, EventPhase::Target, move |ev| {
+                    .on_event(pill, EventPhase::Target, move |ev, _| {
                         if let RoutedEvent::PointerDown {
                             position,
                             button: PointerButton::Primary,
@@ -758,11 +758,11 @@ impl PaneChrome {
         let h1 = Rc::clone(&handler);
         ctx.window
             .interaction
-            .on_event(node, EventPhase::Target, move |ev| (h1.borrow_mut())(ev));
+            .on_event(node, EventPhase::Target, move |ev, _| (h1.borrow_mut())(ev));
         let h2 = handler;
         ctx.window
             .interaction
-            .on_event(node, EventPhase::Bubble, move |ev| (h2.borrow_mut())(ev));
+            .on_event(node, EventPhase::Bubble, move |ev, _| (h2.borrow_mut())(ev));
     }
 }
 

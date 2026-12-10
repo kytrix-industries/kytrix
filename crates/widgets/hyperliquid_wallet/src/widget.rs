@@ -1428,7 +1428,7 @@ fn mount_overview_card(
         let hover_wake = dispatcher.clone();
         ui.window
             .interaction
-            .on_event(timeline_box, phase, move |ev| match ev.event {
+            .on_event(timeline_box, phase, move |ev, _| match ev.event {
                 RoutedEvent::PointerMove { position, .. }
                 | RoutedEvent::PointerEnter { position } => {
                     hover_q.borrow_mut().push(OverviewUiAction::TimelineHover {
@@ -1446,7 +1446,7 @@ fn mount_overview_card(
         let leave_wake = dispatcher.clone();
         ui.window
             .interaction
-            .on_event(timeline_box, EventPhase::Target, move |ev| {
+            .on_event(timeline_box, EventPhase::Target, move |ev, _| {
                 if matches!(ev.event, RoutedEvent::PointerLeave) {
                     leave_q
                         .borrow_mut()

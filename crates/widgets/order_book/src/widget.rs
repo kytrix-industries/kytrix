@@ -261,7 +261,7 @@ impl InstrumentTabWidget for OrderBookWidget {
         ctx.ui
             .window
             .interaction
-            .on_event(asks_slot, EventPhase::Bubble, move |ev| {
+            .on_event(asks_slot, EventPhase::Bubble, move |ev, _| {
                 if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
                     asks_q.borrow_mut().push(ScrollAction::Asks(delta_y));
                     return Propagation::Stop;
@@ -272,7 +272,7 @@ impl InstrumentTabWidget for OrderBookWidget {
         ctx.ui
             .window
             .interaction
-            .on_event(bids_slot, EventPhase::Bubble, move |ev| {
+            .on_event(bids_slot, EventPhase::Bubble, move |ev, _| {
                 if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
                     bids_q.borrow_mut().push(ScrollAction::Bids(delta_y));
                     return Propagation::Stop;

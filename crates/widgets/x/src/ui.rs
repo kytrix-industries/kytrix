@@ -721,7 +721,7 @@ fn render_tweet_text(
         let wake = dispatcher.clone();
         ctx.window
             .interaction
-            .on_event(node, EventPhase::Target, move |ev| {
+            .on_event(node, EventPhase::Target, move |ev, _| {
                 if let RoutedEvent::Click {
                     position,
                     button: PointerButton::Primary,

@@ -111,7 +111,7 @@ impl VenuesPopover {
         let q_dismiss = Rc::clone(&self.actions);
         ctx.window
             .interaction
-            .on_event(scrim, EventPhase::Target, move |ev| {
+            .on_event(scrim, EventPhase::Target, move |ev, _| {
                 if let RoutedEvent::PointerDown {
                     button: PointerButton::Primary,
                     ..

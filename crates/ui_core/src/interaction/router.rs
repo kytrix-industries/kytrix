@@ -1,7 +1,8 @@
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use smol_str::SmolStr;
 
 use crate::{
+    app::Window,
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta},
     interaction::{
         focus::{FocusManager, is_same_or_ancestor},
@@ -9,7 +10,7 @@ use crate::{
     },
     math::{LogicalPoint, LogicalRect, px},
     style::Cursor,
-    tree::{DomTree, NodeId, hitbox::HitboxList, scroll::ScrollStore},
+    tree::{DomTree, NodeId, scroll::ScrollStore},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +85,7 @@ pub struct DispatchedEvent {
     pub current_rect: LogicalRect,
 }
 
-pub type EventHandler = Box<dyn FnMut(&DispatchedEvent) -> Propagation>;
+pub type EventHandler = Box<dyn FnMut(&DispatchedEvent, &mut Window) -> Propagation>;
 pub type EditorChangeHandler = Box<dyn FnMut(&str)>;
 
 #[derive(Clone, Debug, Default)]
@@ -112,7 +113,6 @@ pub struct InteractionEngine {
     click_count: u8,
     handlers: AHashMap<NodeId, Vec<(EventPhase, EventHandler)>>,
     editor_change_handlers: AHashMap<NodeId, Vec<EditorChangeHandler>>,
-    auto_capture_nodes: AHashSet<NodeId>,
 }
 
 impl InteractionEngine {
@@ -128,7 +128,7 @@ impl InteractionEngine {
         &mut self,
         node: NodeId,
         phase: EventPhase,
-        handler: impl FnMut(&DispatchedEvent) -> Propagation + 'static,
+        handler: impl FnMut(&DispatchedEvent, &mut Window) -> Propagation + 'static,
     ) {
         self.handlers
             .entry(node)
@@ -168,16 +168,16 @@ impl InteractionEngine {
         self.pressed_node
     }
 
+    pub(crate) fn set_pressed_node(&mut self, node: Option<NodeId>) {
+        self.pressed_node = node;
+    }
+
     pub fn last_click_count(&self) -> u8 {
         self.click_count
     }
 
     pub fn capture_pointer(&mut self, node: NodeId) {
         self.pointer_capture = Some(node);
-    }
-
-    pub fn enable_pointer_capture_on_down(&mut self, node: NodeId) {
-        self.auto_capture_nodes.insert(node);
     }
 
     pub fn release_pointer(&mut self, node: NodeId) {
@@ -216,550 +216,553 @@ impl InteractionEngine {
             .retain(|&n, _| !is_same_or_ancestor(tree, removed, n));
         self.editor_change_handlers
             .retain(|&n, _| !is_same_or_ancestor(tree, removed, n));
-        self.auto_capture_nodes
-            .retain(|&n| !is_same_or_ancestor(tree, removed, n));
     }
 
-    pub fn dispatch_input(
+    fn take_handlers(&mut self, node: NodeId) -> Option<Vec<(EventPhase, EventHandler)>> {
+        self.handlers.remove(&node)
+    }
+
+    fn restore_handlers(
         &mut self,
         tree: &DomTree,
-        hitboxes: &HitboxList,
-        scroll: &mut ScrollStore,
-        input: &InputKind,
-    ) -> DispatchOutcome {
-        match input {
-            InputKind::PointerMove {
-                position,
-                modifiers,
-            }
-            | InputKind::PointerEnter {
-                position,
-                modifiers,
-            } => {
-                self.last_pointer_pos = *position;
-                let (target, cursor) = self.resolve_pointer_target(tree, hitboxes, *position);
-                let hovered_changed = self.update_hover_chain(tree, scroll, target, *position);
-                let handled = target.is_some_and(|t| {
-                    self.dispatch_path(
-                        tree,
-                        scroll,
-                        t,
-                        RoutedEvent::PointerMove {
-                            position: *position,
-                            modifiers: *modifiers,
-                        },
-                    )
-                });
-                DispatchOutcome {
-                    target,
-                    cursor,
-                    handled,
-                    focus_changed: false,
-                    scroll_changed: false,
-                    hovered_changed,
-                }
-            }
-            InputKind::PointerLeave => {
-                let hovered_changed =
-                    self.update_hover_chain(tree, scroll, None, self.last_pointer_pos);
-                DispatchOutcome {
-                    hovered_changed,
-                    ..Default::default()
-                }
-            }
-            InputKind::PointerDown {
-                position,
-                button,
-                modifiers,
-            } => {
-                self.last_pointer_pos = *position;
-                let hit = hitboxes.hit_test(*position);
-                let hit_node = hit.map(|h| h.node);
-                let cursor = hit.map_or(Cursor::Default, |h| h.cursor);
-                let (blocked_by_modal, _) = self.popups.handle_outside_click(tree, hit_node);
-                if blocked_by_modal {
-                    return DispatchOutcome {
-                        target: None,
-                        cursor,
-                        handled: true,
-                        ..Default::default()
-                    };
-                }
-                let mut target = self
-                    .pointer_capture
-                    .filter(|&n| tree.is_alive(n))
-                    .or(hit_node);
-                if self.pointer_capture.is_none()
-                    && let Some(t) = target
-                {
-                    let mut cur = Some(t);
-                    while let Some(n) = cur {
-                        if self.auto_capture_nodes.contains(&n) {
-                            self.pointer_capture = Some(n);
-                            target = Some(n);
-                            break;
-                        }
-                        cur = tree.parent(n);
-                    }
-                }
-                self.pressed_node = target;
-                let mut focus_changed = false;
-                if let Some(t) = target {
-                    let prev_focus = self.focus.focused();
-                    let mut focus_candidate = Some(t);
-                    while let Some(cand) = focus_candidate {
-                        if self.focus.focus(tree, cand, false) {
-                            focus_changed = true;
-                            break;
-                        }
-                        focus_candidate = tree.parent(cand);
-                    }
-                    if focus_changed {
-                        self.emit_focus_diff(tree, scroll, prev_focus, self.focus.focused());
-                    }
-                }
-                let dt = (self.clock_s - self.last_down_time_s).max(0.0);
-                let dx = position.x.value() - self.last_down_pos.x.value();
-                let dy = position.y.value() - self.last_down_pos.y.value();
-                if self.last_down_button == Some(*button)
-                    && dt <= 0.45
-                    && (dx * dx + dy * dy) <= 25.0
-                {
-                    self.click_count = self.click_count.saturating_add(1).min(3);
-                } else {
-                    self.click_count = 1;
-                }
-                self.last_down_time_s = self.clock_s;
-                self.last_down_pos = *position;
-                self.last_down_button = Some(*button);
-                let click_count = self.click_count;
-
-                let handled = target.is_some_and(|t| {
-                    self.dispatch_path(
-                        tree,
-                        scroll,
-                        t,
-                        RoutedEvent::PointerDown {
-                            position: *position,
-                            button: *button,
-                            modifiers: *modifiers,
-                            click_count,
-                        },
-                    )
-                });
-                DispatchOutcome {
-                    target,
-                    cursor,
-                    handled,
-                    focus_changed,
-                    scroll_changed: false,
-                    hovered_changed: false,
-                }
-            }
-            InputKind::PointerUp {
-                position,
-                button,
-                modifiers,
-            } => {
-                self.last_pointer_pos = *position;
-                let (target, cursor) = self.resolve_pointer_target(tree, hitboxes, *position);
-                let handled_up = target.is_some_and(|t| {
-                    self.dispatch_path(
-                        tree,
-                        scroll,
-                        t,
-                        RoutedEvent::PointerUp {
-                            position: *position,
-                            button: *button,
-                            modifiers: *modifiers,
-                        },
-                    )
-                });
-                let pressed = self.pressed_node.take();
-                let mut handled_click = false;
-                if let (Some(p), Some(t)) = (pressed, target)
-                    && let Some(click_target) = lowest_common_ancestor(tree, p, t)
-                {
-                    handled_click = self.dispatch_path(
-                        tree,
-                        scroll,
-                        click_target,
-                        RoutedEvent::Click {
-                            position: *position,
-                            button: *button,
-                            modifiers: *modifiers,
-                            click_count: self.click_count.max(1),
-                        },
-                    );
-                }
-                self.pointer_capture = None;
-                DispatchOutcome {
-                    target,
-                    cursor,
-                    handled: handled_up || handled_click,
-                    ..Default::default()
-                }
-            }
-            InputKind::PointerCancel => {
-                let target = self.pointer_capture.take().or(self.pressed_node.take());
-                let handled = target.is_some_and(|t| {
-                    self.dispatch_path(tree, scroll, t, RoutedEvent::PointerCancel)
-                });
-                DispatchOutcome {
-                    target,
-                    handled,
-                    ..Default::default()
-                }
-            }
-            InputKind::Scroll {
-                position,
-                delta,
-                modifiers,
-                ..
-            } => {
-                let (dx, dy) = match *delta {
-                    ScrollDelta::Pixels(p) => (p.x.value(), p.y.value()),
-                    ScrollDelta::Lines { x, y } => (x * 40.0, y * 40.0),
-                };
-                let target = hitboxes.hit_test(*position).map(|h| h.node);
-                let handled_event = target.is_some_and(|t| {
-                    self.dispatch_path(
-                        tree,
-                        scroll,
-                        t,
-                        RoutedEvent::Scroll {
-                            position: *position,
-                            delta_x: dx,
-                            delta_y: dy,
-                            modifiers: *modifiers,
-                        },
-                    )
-                });
-                let scroll_changed = if handled_event {
-                    false
-                } else {
-                    self.route_scroll(tree, scroll, target, dx, dy)
-                };
-                DispatchOutcome {
-                    target,
-                    handled: handled_event || scroll_changed,
-                    scroll_changed,
-                    ..Default::default()
-                }
-            }
-            InputKind::Key {
-                code,
-                state: KeyState::Down,
-                modifiers,
-                repeat,
-                text,
-            } => {
-                if *code == KeyCode::Escape && !self.popups.is_empty() {
-                    let dismissed = self.popups.dismiss_top();
-                    if !dismissed.is_empty() {
-                        return DispatchOutcome {
-                            handled: true,
-                            ..Default::default()
-                        };
-                    }
-                }
-                if *code == KeyCode::Tab {
-                    let prev = self.focus.focused();
-                    let next = if modifiers.contains(Modifiers::SHIFT) {
-                        self.focus.tab_prev(tree)
-                    } else {
-                        self.focus.tab_next(tree)
-                    };
-                    if next != prev {
-                        self.emit_focus_diff(tree, scroll, prev, next);
-                        let scroll_changed = self.focus.reveal_focused(tree, scroll);
-                        return DispatchOutcome {
-                            target: next,
-                            handled: true,
-                            focus_changed: true,
-                            scroll_changed,
-                            ..Default::default()
-                        };
-                    }
-                }
-                let target = self.focus.focused().or_else(|| Some(tree.root()));
-                let handled = target.is_some_and(|t| {
-                    self.dispatch_path(
-                        tree,
-                        scroll,
-                        t,
-                        RoutedEvent::KeyDown {
-                            key: *code,
-                            modifiers: *modifiers,
-                            repeat: *repeat,
-                            text: text.clone(),
-                        },
-                    )
-                });
-                DispatchOutcome {
-                    target,
-                    handled,
-                    ..Default::default()
-                }
-            }
-            InputKind::Key {
-                code,
-                state: KeyState::Up,
-                modifiers,
-                ..
-            } => {
-                let target = self.focus.focused().or_else(|| Some(tree.root()));
-                let handled = target.is_some_and(|t| {
-                    self.dispatch_path(
-                        tree,
-                        scroll,
-                        t,
-                        RoutedEvent::KeyUp {
-                            key: *code,
-                            modifiers: *modifiers,
-                        },
-                    )
-                });
-                DispatchOutcome {
-                    target,
-                    handled,
-                    ..Default::default()
-                }
-            }
-            _ => DispatchOutcome::default(),
-        }
-    }
-
-    fn resolve_pointer_target(
-        &self,
-        tree: &DomTree,
-        hitboxes: &HitboxList,
-        pos: LogicalPoint,
-    ) -> (Option<NodeId>, Cursor) {
-        if let Some(cap) = self.pointer_capture
-            && tree.is_alive(cap)
-        {
-            let cursor = tree
-                .inherited_style(cap)
-                .map_or(Cursor::Default, |s| s.cursor);
-            return (Some(cap), cursor);
-        }
-        let hit = hitboxes.hit_test(pos);
-        if let Some(modal) = self.popups.top_modal()
-            && let Some(h) = hit
-            && !is_same_or_ancestor(tree, modal.root, h.node)
-        {
-            return (None, Cursor::Default);
-        }
-        (
-            hit.map(|h| h.node),
-            hit.map_or(Cursor::Default, |h| h.cursor),
-        )
-    }
-
-    fn update_hover_chain(
-        &mut self,
-        tree: &DomTree,
-        scroll: &ScrollStore,
-        target: Option<NodeId>,
-        pos: LogicalPoint,
-    ) -> bool {
-        let mut next_chain = Vec::new();
-        let mut cursor = target;
-        while let Some(node) = cursor {
-            next_chain.push(node);
-            cursor = tree.parent(node);
-        }
-        next_chain.reverse();
-        if next_chain == self.hovered_chain {
-            return false;
-        }
-        let mut common = 0usize;
-        while common < self.hovered_chain.len()
-            && common < next_chain.len()
-            && self.hovered_chain[common] == next_chain[common]
-        {
-            common += 1;
-        }
-        let leaving: Vec<NodeId> = self.hovered_chain[common..].iter().copied().rev().collect();
-        let entering: Vec<NodeId> = next_chain[common..].to_vec();
-        self.hovered_chain = next_chain;
-
-        for node in leaving {
-            self.invoke_node_handlers(
-                tree,
-                scroll,
-                node,
-                node,
-                EventPhase::Target,
-                &RoutedEvent::PointerLeave,
-            );
-        }
-        for node in entering {
-            self.invoke_node_handlers(
-                tree,
-                scroll,
-                node,
-                node,
-                EventPhase::Target,
-                &RoutedEvent::PointerEnter { position: pos },
-            );
-        }
-        true
-    }
-
-    fn emit_focus_diff(
-        &mut self,
-        tree: &DomTree,
-        scroll: &ScrollStore,
-        prev: Option<NodeId>,
-        next: Option<NodeId>,
+        node: NodeId,
+        list: Vec<(EventPhase, EventHandler)>,
     ) {
-        if let Some(old) = prev
-            && tree.is_alive(old)
-        {
-            self.dispatch_path(tree, scroll, old, RoutedEvent::FocusOut);
+        if !tree.is_alive(node) {
+            return;
         }
-        if let Some(new_node) = next
-            && tree.is_alive(new_node)
-        {
-            self.dispatch_path(tree, scroll, new_node, RoutedEvent::FocusIn);
+        if let Some(existing) = self.handlers.get_mut(&node) {
+            let mut merged = list;
+            merged.append(existing);
+            *existing = merged;
+        } else {
+            self.handlers.insert(node, list);
         }
-    }
-
-    fn route_scroll(
-        &self,
-        tree: &DomTree,
-        scroll: &mut ScrollStore,
-        target: Option<NodeId>,
-        dx: f32,
-        dy: f32,
-    ) -> bool {
-        let mut cursor = target;
-        let mut remaining_x = dx;
-        let mut remaining_y = dy;
-        let mut any_scrolled = false;
-        while let Some(node) = cursor {
-            if let Some(state) = scroll.get_mut(node) {
-                let consumed =
-                    state.apply_delta(LogicalPoint::new(px(remaining_x), px(remaining_y)));
-                let consumed_x = consumed.x.value();
-                let consumed_y = consumed.y.value();
-                if consumed_x.abs() > 1e-4 || consumed_y.abs() > 1e-4 {
-                    any_scrolled = true;
-                    remaining_x -= consumed_x;
-                    remaining_y -= consumed_y;
-                    if remaining_x.abs() <= 1e-3 && remaining_y.abs() <= 1e-3 {
-                        break;
-                    }
-                }
-            }
-            cursor = tree.parent(node);
-        }
-        any_scrolled
-    }
-
-    fn dispatch_path(
-        &mut self,
-        tree: &DomTree,
-        scroll: &ScrollStore,
-        target: NodeId,
-        event: RoutedEvent,
-    ) -> bool {
-        let mut path = Vec::new();
-        let mut cursor = Some(target);
-        while let Some(node) = cursor {
-            path.push(node);
-            cursor = tree.parent(node);
-        }
-        path.reverse();
-
-        let mut handled = false;
-        for &node in &path[..path.len().saturating_sub(1)] {
-            let prop =
-                self.invoke_node_handlers(tree, scroll, target, node, EventPhase::Capture, &event);
-            if prop != Propagation::Continue {
-                return true;
-            }
-        }
-        let target_prop =
-            self.invoke_node_handlers(tree, scroll, target, target, EventPhase::Target, &event);
-        if target_prop != Propagation::Continue {
-            return true;
-        }
-        for &node in path[..path.len().saturating_sub(1)].iter().rev() {
-            let prop =
-                self.invoke_node_handlers(tree, scroll, target, node, EventPhase::Bubble, &event);
-            if prop != Propagation::Continue {
-                handled = true;
-                break;
-            }
-        }
-        handled
-    }
-
-    fn invoke_node_handlers(
-        &mut self,
-        tree: &DomTree,
-        scroll: &ScrollStore,
-        target: NodeId,
-        current: NodeId,
-        phase: EventPhase,
-        event: &RoutedEvent,
-    ) -> Propagation {
-        let Some(list) = self.handlers.get_mut(&current) else {
-            return Propagation::Continue;
-        };
-        let mut current_rect = tree
-            .geometry(current)
-            .map_or(LogicalRect::ZERO, |g| g.world_rect);
-        let mut sx = 0.0f32;
-        let mut sy = 0.0f32;
-        let mut anc = tree.parent(current);
-        let mut guard = 0usize;
-        while let Some(a) = anc {
-            guard += 1;
-            if guard > 4096 {
-                break;
-            }
-            if let Some(s) = scroll.get(a) {
-                sx += s.offset.x.value();
-                sy += s.offset.y.value();
-            }
-            anc = tree.parent(a);
-        }
-        current_rect.origin.x = px(current_rect.origin.x.value() - sx);
-        current_rect.origin.y = px(current_rect.origin.y.value() - sy);
-        let dispatched = DispatchedEvent {
-            target,
-            current,
-            phase,
-            event: event.clone(),
-            current_rect,
-        };
-        let mut result = Propagation::Continue;
-        for (h_phase, handler) in list.iter_mut() {
-            if *h_phase != phase {
-                continue;
-            }
-            let p = handler(&dispatched);
-            match p {
-                Propagation::Continue => {}
-                Propagation::Stop => {
-                    result = Propagation::Stop;
-                }
-                Propagation::StopImmediate => {
-                    return Propagation::StopImmediate;
-                }
-            }
-        }
-        result
     }
 }
 
+pub(crate) fn dispatch_window_input(window: &mut Window, input: &InputKind) -> DispatchOutcome {
+    let focus_before = window.interaction.focus.focused();
+    match input {
+        InputKind::PointerMove {
+            position,
+            modifiers,
+        }
+        | InputKind::PointerEnter {
+            position,
+            modifiers,
+        } => {
+            window.interaction.last_pointer_pos = *position;
+            let (target, _) = resolve_pointer_target(window, *position);
+            let hovered_changed = update_hover_chain(window, target, *position);
+            let handled = target.is_some_and(|t| {
+                dispatch_path(
+                    window,
+                    t,
+                    RoutedEvent::PointerMove {
+                        position: *position,
+                        modifiers: *modifiers,
+                    },
+                )
+            });
+            let (_, cursor) = resolve_pointer_target(window, *position);
+            DispatchOutcome {
+                target,
+                cursor,
+                handled,
+                focus_changed: window.interaction.focus.focused() != focus_before,
+                scroll_changed: false,
+                hovered_changed,
+            }
+        }
+        InputKind::PointerLeave => {
+            let pos = window.interaction.last_pointer_pos;
+            let hovered_changed = update_hover_chain(window, None, pos);
+            DispatchOutcome {
+                hovered_changed,
+                focus_changed: window.interaction.focus.focused() != focus_before,
+                ..Default::default()
+            }
+        }
+        InputKind::PointerDown {
+            position,
+            button,
+            modifiers,
+        } => {
+            window.interaction.last_pointer_pos = *position;
+            let hit = window.hitboxes.hit_test(*position);
+            let hit_node = hit.map(|h| h.node);
+            let initial_cursor = hit.map_or(Cursor::Default, |h| h.cursor);
+            let (blocked_by_modal, _) = window
+                .interaction
+                .popups
+                .handle_outside_click(&window.tree, hit_node);
+            if blocked_by_modal {
+                return DispatchOutcome {
+                    target: None,
+                    cursor: initial_cursor,
+                    handled: true,
+                    ..Default::default()
+                };
+            }
+            let target = window
+                .interaction
+                .pointer_capture
+                .filter(|&n| window.tree.is_alive(n))
+                .or(hit_node);
+            window.interaction.pressed_node = target;
+            if let Some(t) = target {
+                let prev_focus = window.interaction.focus.focused();
+                let mut focus_candidate = Some(t);
+                let mut focused_now = false;
+                while let Some(cand) = focus_candidate {
+                    if window.interaction.focus.focus(&window.tree, cand, false) {
+                        focused_now = true;
+                        break;
+                    }
+                    focus_candidate = window.tree.parent(cand);
+                }
+                if focused_now {
+                    let next_focus = window.interaction.focus.focused();
+                    emit_focus_diff(window, prev_focus, next_focus);
+                }
+            }
+            let dt = (window.interaction.clock_s - window.interaction.last_down_time_s).max(0.0);
+            let dx = position.x.value() - window.interaction.last_down_pos.x.value();
+            let dy = position.y.value() - window.interaction.last_down_pos.y.value();
+            if window.interaction.last_down_button == Some(*button)
+                && dt <= 0.45
+                && (dx * dx + dy * dy) <= 25.0
+            {
+                window.interaction.click_count =
+                    window.interaction.click_count.saturating_add(1).min(3);
+            } else {
+                window.interaction.click_count = 1;
+            }
+            window.interaction.last_down_time_s = window.interaction.clock_s;
+            window.interaction.last_down_pos = *position;
+            window.interaction.last_down_button = Some(*button);
+            let click_count = window.interaction.click_count;
+
+            let handled = target.is_some_and(|t| {
+                dispatch_path(
+                    window,
+                    t,
+                    RoutedEvent::PointerDown {
+                        position: *position,
+                        button: *button,
+                        modifiers: *modifiers,
+                        click_count,
+                    },
+                )
+            });
+            let cursor = window
+                .interaction
+                .pointer_capture
+                .filter(|&n| window.tree.is_alive(n))
+                .and_then(|cap| window.tree.inherited_style(cap).map(|s| s.cursor))
+                .unwrap_or(initial_cursor);
+            DispatchOutcome {
+                target,
+                cursor,
+                handled,
+                focus_changed: window.interaction.focus.focused() != focus_before,
+                scroll_changed: false,
+                hovered_changed: false,
+            }
+        }
+        InputKind::PointerUp {
+            position,
+            button,
+            modifiers,
+        } => {
+            window.interaction.last_pointer_pos = *position;
+            let (target, _) = resolve_pointer_target(window, *position);
+            let handled_up = target.is_some_and(|t| {
+                dispatch_path(
+                    window,
+                    t,
+                    RoutedEvent::PointerUp {
+                        position: *position,
+                        button: *button,
+                        modifiers: *modifiers,
+                    },
+                )
+            });
+            let pressed = window.interaction.pressed_node.take();
+            let mut handled_click = false;
+            if let (Some(p), Some(t)) = (pressed, target)
+                && let Some(click_target) = lowest_common_ancestor(&window.tree, p, t)
+            {
+                let click_count = window.interaction.click_count.max(1);
+                handled_click = dispatch_path(
+                    window,
+                    click_target,
+                    RoutedEvent::Click {
+                        position: *position,
+                        button: *button,
+                        modifiers: *modifiers,
+                        click_count,
+                    },
+                );
+            }
+            window.interaction.pointer_capture = None;
+            let (post_target, post_cursor) = resolve_pointer_target(window, *position);
+            let hovered_changed = update_hover_chain(window, post_target, *position);
+            DispatchOutcome {
+                target,
+                cursor: post_cursor,
+                handled: handled_up || handled_click,
+                focus_changed: window.interaction.focus.focused() != focus_before,
+                scroll_changed: false,
+                hovered_changed,
+            }
+        }
+        InputKind::PointerCancel => {
+            let cap = window.interaction.pointer_capture.take();
+            let pressed = window.interaction.pressed_node.take();
+            let target = cap.or(pressed);
+            let handled =
+                target.is_some_and(|t| dispatch_path(window, t, RoutedEvent::PointerCancel));
+            let pos = window.interaction.last_pointer_pos;
+            let (post_target, post_cursor) = resolve_pointer_target(window, pos);
+            let hovered_changed = update_hover_chain(window, post_target, pos);
+            DispatchOutcome {
+                target,
+                cursor: post_cursor,
+                handled,
+                focus_changed: window.interaction.focus.focused() != focus_before,
+                scroll_changed: false,
+                hovered_changed,
+            }
+        }
+        InputKind::Scroll {
+            position,
+            delta,
+            modifiers,
+            ..
+        } => {
+            let (dx, dy) = match *delta {
+                ScrollDelta::Pixels(p) => (p.x.value(), p.y.value()),
+                ScrollDelta::Lines { x, y } => (x * 40.0, y * 40.0),
+            };
+            let target = window.hitboxes.hit_test(*position).map(|h| h.node);
+            let handled_event = target.is_some_and(|t| {
+                dispatch_path(
+                    window,
+                    t,
+                    RoutedEvent::Scroll {
+                        position: *position,
+                        delta_x: dx,
+                        delta_y: dy,
+                        modifiers: *modifiers,
+                    },
+                )
+            });
+            let scroll_changed = if handled_event {
+                false
+            } else {
+                route_scroll(&window.tree, &mut window.scroll, target, dx, dy)
+            };
+            DispatchOutcome {
+                target,
+                handled: handled_event || scroll_changed,
+                focus_changed: window.interaction.focus.focused() != focus_before,
+                scroll_changed,
+                ..Default::default()
+            }
+        }
+        InputKind::Key {
+            code,
+            state: KeyState::Down,
+            modifiers,
+            repeat,
+            text,
+        } => {
+            if *code == KeyCode::Escape && !window.interaction.popups.is_empty() {
+                let dismissed = window.interaction.popups.dismiss_top();
+                if !dismissed.is_empty() {
+                    return DispatchOutcome {
+                        handled: true,
+                        focus_changed: window.interaction.focus.focused() != focus_before,
+                        ..Default::default()
+                    };
+                }
+            }
+            if *code == KeyCode::Tab {
+                let prev = window.interaction.focus.focused();
+                let next = if modifiers.contains(Modifiers::SHIFT) {
+                    window.interaction.focus.tab_prev(&window.tree)
+                } else {
+                    window.interaction.focus.tab_next(&window.tree)
+                };
+                if next != prev {
+                    emit_focus_diff(window, prev, next);
+                    let scroll_changed = window
+                        .interaction
+                        .focus
+                        .reveal_focused(&window.tree, &mut window.scroll);
+                    return DispatchOutcome {
+                        target: next,
+                        handled: true,
+                        focus_changed: true,
+                        scroll_changed,
+                        ..Default::default()
+                    };
+                }
+            }
+            let target = window
+                .interaction
+                .focus
+                .focused()
+                .or_else(|| Some(window.tree.root()));
+            let handled = target.is_some_and(|t| {
+                dispatch_path(
+                    window,
+                    t,
+                    RoutedEvent::KeyDown {
+                        key: *code,
+                        modifiers: *modifiers,
+                        repeat: *repeat,
+                        text: text.clone(),
+                    },
+                )
+            });
+            DispatchOutcome {
+                target,
+                handled,
+                focus_changed: window.interaction.focus.focused() != focus_before,
+                ..Default::default()
+            }
+        }
+        InputKind::Key {
+            code,
+            state: KeyState::Up,
+            modifiers,
+            ..
+        } => {
+            let target = window
+                .interaction
+                .focus
+                .focused()
+                .or_else(|| Some(window.tree.root()));
+            let handled = target.is_some_and(|t| {
+                dispatch_path(
+                    window,
+                    t,
+                    RoutedEvent::KeyUp {
+                        key: *code,
+                        modifiers: *modifiers,
+                    },
+                )
+            });
+            DispatchOutcome {
+                target,
+                handled,
+                focus_changed: window.interaction.focus.focused() != focus_before,
+                ..Default::default()
+            }
+        }
+        _ => DispatchOutcome::default(),
+    }
+}
+
+pub(crate) fn emit_focus_diff(window: &mut Window, prev: Option<NodeId>, next: Option<NodeId>) {
+    if let Some(old) = prev
+        && window.tree.is_alive(old)
+    {
+        dispatch_path(window, old, RoutedEvent::FocusOut);
+    }
+    if let Some(new_node) = next
+        && window.tree.is_alive(new_node)
+    {
+        dispatch_path(window, new_node, RoutedEvent::FocusIn);
+    }
+}
+
+fn resolve_pointer_target(window: &Window, pos: LogicalPoint) -> (Option<NodeId>, Cursor) {
+    if let Some(cap) = window.interaction.pointer_capture
+        && window.tree.is_alive(cap)
+    {
+        let cursor = window
+            .tree
+            .inherited_style(cap)
+            .map_or(Cursor::Default, |s| s.cursor);
+        return (Some(cap), cursor);
+    }
+    let hit = window.hitboxes.hit_test(pos);
+    if let Some(modal) = window.interaction.popups.top_modal()
+        && let Some(h) = hit
+        && !is_same_or_ancestor(&window.tree, modal.root, h.node)
+    {
+        return (None, Cursor::Default);
+    }
+    (
+        hit.map(|h| h.node),
+        hit.map_or(Cursor::Default, |h| h.cursor),
+    )
+}
+
+fn update_hover_chain(window: &mut Window, target: Option<NodeId>, pos: LogicalPoint) -> bool {
+    let mut next_chain = Vec::new();
+    let mut cursor = target;
+    while let Some(node) = cursor {
+        next_chain.push(node);
+        cursor = window.tree.parent(node);
+    }
+    next_chain.reverse();
+    if next_chain == window.interaction.hovered_chain {
+        return false;
+    }
+    let mut common = 0usize;
+    while common < window.interaction.hovered_chain.len()
+        && common < next_chain.len()
+        && window.interaction.hovered_chain[common] == next_chain[common]
+    {
+        common += 1;
+    }
+    let leaving: Vec<NodeId> = window.interaction.hovered_chain[common..]
+        .iter()
+        .copied()
+        .rev()
+        .collect();
+    let entering: Vec<NodeId> = next_chain[common..].to_vec();
+    window.interaction.hovered_chain = next_chain;
+
+    for node in leaving {
+        invoke_node_handlers(
+            window,
+            node,
+            node,
+            EventPhase::Target,
+            &RoutedEvent::PointerLeave,
+        );
+    }
+    for node in entering {
+        invoke_node_handlers(
+            window,
+            node,
+            node,
+            EventPhase::Target,
+            &RoutedEvent::PointerEnter { position: pos },
+        );
+    }
+    true
+}
+
+fn route_scroll(
+    tree: &DomTree,
+    scroll: &mut ScrollStore,
+    target: Option<NodeId>,
+    dx: f32,
+    dy: f32,
+) -> bool {
+    let mut cursor = target;
+    let mut remaining_x = dx;
+    let mut remaining_y = dy;
+    let mut any_scrolled = false;
+    while let Some(node) = cursor {
+        if let Some(state) = scroll.get_mut(node) {
+            let consumed = state.apply_delta(LogicalPoint::new(px(remaining_x), px(remaining_y)));
+            let consumed_x = consumed.x.value();
+            let consumed_y = consumed.y.value();
+            if consumed_x.abs() > 1e-4 || consumed_y.abs() > 1e-4 {
+                any_scrolled = true;
+                remaining_x -= consumed_x;
+                remaining_y -= consumed_y;
+                if remaining_x.abs() <= 1e-3 && remaining_y.abs() <= 1e-3 {
+                    break;
+                }
+            }
+        }
+        cursor = tree.parent(node);
+    }
+    any_scrolled
+}
+
+fn dispatch_path(window: &mut Window, target: NodeId, event: RoutedEvent) -> bool {
+    if !window.tree.is_alive(target) {
+        return false;
+    }
+    let mut path = Vec::new();
+    let mut cursor = Some(target);
+    while let Some(node) = cursor {
+        path.push(node);
+        cursor = window.tree.parent(node);
+    }
+    path.reverse();
+
+    let mut handled = false;
+    for &node in &path[..path.len().saturating_sub(1)] {
+        let prop = invoke_node_handlers(window, target, node, EventPhase::Capture, &event);
+        if prop != Propagation::Continue {
+            return true;
+        }
+    }
+    let target_prop = invoke_node_handlers(window, target, target, EventPhase::Target, &event);
+    if target_prop != Propagation::Continue {
+        return true;
+    }
+    for &node in path[..path.len().saturating_sub(1)].iter().rev() {
+        let prop = invoke_node_handlers(window, target, node, EventPhase::Bubble, &event);
+        if prop != Propagation::Continue {
+            handled = true;
+            break;
+        }
+    }
+    handled
+}
+
+fn invoke_node_handlers(
+    window: &mut Window,
+    target: NodeId,
+    current: NodeId,
+    phase: EventPhase,
+    event: &RoutedEvent,
+) -> Propagation {
+    if !window.tree.is_alive(current) {
+        return Propagation::Continue;
+    }
+    let Some(mut list) = window.interaction.take_handlers(current) else {
+        return Propagation::Continue;
+    };
+    let current_rect = window.node_screen_rect(current);
+    let dispatched = DispatchedEvent {
+        target,
+        current,
+        phase,
+        event: event.clone(),
+        current_rect,
+    };
+    let mut result = Propagation::Continue;
+    for (h_phase, handler) in &mut list {
+        if *h_phase != phase {
+            continue;
+        }
+        let p = handler(&dispatched, window);
+        match p {
+            Propagation::Continue => {}
+            Propagation::Stop => {
+                result = Propagation::Stop;
+            }
+            Propagation::StopImmediate => {
+                result = Propagation::StopImmediate;
+                break;
+            }
+        }
+    }
+    window
+        .interaction
+        .restore_handlers(&window.tree, current, list);
+    result
+}
+
 fn lowest_common_ancestor(tree: &DomTree, a: NodeId, b: NodeId) -> Option<NodeId> {
+    if !tree.is_alive(a) || !tree.is_alive(b) {
+        return None;
+    }
     if a == b {
-        return tree.is_alive(a).then_some(a);
+        return Some(a);
     }
     if tree.is_ancestor(a, b) {
         return Some(a);

@@ -200,7 +200,7 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, input: &mut BodyR
     let wake_target = input.dispatcher.clone();
     ctx.window
         .interaction
-        .on_event(list_root, EventPhase::Target, move |ev| {
+        .on_event(list_root, EventPhase::Target, move |ev, _| {
             if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
                 q_target.borrow_mut().push(UiAction::ScrollFeed(delta_y));
                 wake_target.wake();

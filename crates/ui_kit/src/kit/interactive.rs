@@ -81,7 +81,7 @@ fn wire_click_handler_boxed(
         let cb_clone = Rc::clone(&cb);
         ctx.window
             .interaction
-            .on_event(node, phase, move |ev| match ev.event {
+            .on_event(node, phase, move |ev, _| match ev.event {
                 RoutedEvent::Click { .. } => {
                     (cb_clone.borrow_mut())();
                     Propagation::Stop

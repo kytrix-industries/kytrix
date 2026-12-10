@@ -510,7 +510,7 @@ impl SegmentedControl {
             let cb = Rc::clone(&shared_cb);
             ctx.window
                 .interaction
-                .on_event(track, EventPhase::Bubble, move |ev| {
+                .on_event(track, EventPhase::Bubble, move |ev, _| {
                     if let RoutedEvent::KeyDown {
                         key, repeat: false, ..
                     } = ev.event

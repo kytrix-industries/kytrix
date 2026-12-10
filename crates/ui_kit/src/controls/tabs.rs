@@ -221,7 +221,7 @@ impl TabBar {
             let cb = Rc::clone(&shared);
             ctx.window
                 .interaction
-                .on_event(bar, EventPhase::Bubble, move |ev| {
+                .on_event(bar, EventPhase::Bubble, move |ev, _| {
                     if let RoutedEvent::KeyDown {
                         key, repeat: false, ..
                     } = ev.event
