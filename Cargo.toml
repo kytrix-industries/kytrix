@@ -325,7 +325,7 @@ widget = { path = "crates/widget" }
 widget_registry = { path = "crates/widget_registry", default-features = false }
 
 [workspace.lints.clippy]
-self_named_module_files = "allow"
+self_named_module_files = "forbid"
 pub_use = "forbid"
 field_scoped_visibility_modifiers = "forbid"
 pub_without_shorthand = "forbid"
