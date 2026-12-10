@@ -21,7 +21,7 @@ use ui_kit::{
         AlertBanner, AlertTone, Badge, BadgeTone, Button, ButtonTone, IconButton, MarkdownView,
         ProgressBar, ScrollArea, Spinner,
     },
-    kit::{GlassOverlay, IconName, Separator, UiContext},
+    kit::{GlassOverlay, IconName, OverlayDirection, OverlayTransition, Separator, UiContext},
     theme::{ControlSize, TextRole, Theme},
 };
 
@@ -59,6 +59,8 @@ type EventQueue = Rc<RefCell<Vec<UpdaterDialogEvent>>>;
 pub struct UpdaterDialog {
     parent_node: Option<NodeId>,
     host_node: Option<NodeId>,
+    active_scrim: Option<NodeId>,
+    active_modal: Option<NodeId>,
     open: Rc<Cell<bool>>,
     non_cancellable: bool,
     events: EventQueue,
@@ -75,6 +77,8 @@ impl UpdaterDialog {
         Self {
             parent_node: None,
             host_node: None,
+            active_scrim: None,
+            active_modal: None,
             open: Rc::new(Cell::new(false)),
             non_cancellable: false,
             events: Rc::new(RefCell::new(Vec::with_capacity(4))),
@@ -93,19 +97,17 @@ impl UpdaterDialog {
             .create_node(
                 parent,
                 ui_core::tree::NodeKind::Box,
-                Arc::new(
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_all(px(0.0))
-                        .display_none(),
-                ),
+                Arc::new(LayoutStyle::default().absolute().inset_all(px(0.0))),
                 VisualStyle::default_arc(),
             )
             .expect("updater dialog mount requires live parent");
         if let Ok(rare) = window.tree.rare_mut(host) {
             rare.z_index = SCRIM_Z_INDEX;
+            rare.pointer_transparent = true;
         }
         self.host_node = Some(host);
+        self.active_scrim = None;
+        self.active_modal = None;
         window.mark_scene_dirty();
     }
 
@@ -149,33 +151,31 @@ impl UpdaterDialog {
     ) {
         self.non_cancellable = matches!(phase, UpdaterPhase::Installing(_));
         let host = self.ensure_host(window);
-        clear_children(window, host);
 
         if !self.open.get() {
-            let _ = window.tree.set_layout_style(
-                host,
-                Arc::new(
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_all(px(0.0))
-                        .display_none(),
-                ),
-            );
-            window.mark_scene_dirty();
+            if let Some(scrim) = self.active_scrim.take() {
+                OverlayTransition::animate_scrim_exit_and_remove(
+                    window,
+                    scrim,
+                    self.active_modal.take(),
+                    theme,
+                    OverlayDirection::Center,
+                );
+            }
             return;
         }
 
-        let _ = window.tree.set_layout_style(
-            host,
-            Arc::new(
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_all(px(0.0))
-                    .display_flex()
-                    .align_center()
-                    .justify_center(),
-            ),
-        );
+        let is_entering = self.active_scrim.is_none();
+        if let Some(prev) = self.active_scrim.take()
+            && window.tree.is_alive(prev)
+        {
+            window.remove_node(prev);
+        }
+        self.active_modal = None;
+        if let Ok(rare) = window.tree.rare_mut(host) {
+            rare.z_index = SCRIM_Z_INDEX;
+            rare.pointer_transparent = true;
+        }
 
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let palette = ctx.theme.palette;
@@ -234,6 +234,12 @@ impl UpdaterDialog {
             )
             .z_index(MODAL_Z_INDEX)
             .mount(&mut ctx, scrim);
+        if is_entering {
+            OverlayTransition::animate_scrim_enter(&mut ctx, scrim);
+            OverlayTransition::animate_enter(&mut ctx, modal, OverlayDirection::Center);
+        }
+        self.active_scrim = Some(scrim);
+        self.active_modal = Some(modal);
         if let Ok(rare) = ctx.window.tree.rare_mut(modal) {
             rare.is_popup_root = true;
             rare.is_focus_scope = true;
@@ -851,17 +857,13 @@ impl UpdaterDialog {
             .create_node(
                 parent,
                 ui_core::tree::NodeKind::Box,
-                Arc::new(
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_all(px(0.0))
-                        .display_none(),
-                ),
+                Arc::new(LayoutStyle::default().absolute().inset_all(px(0.0))),
                 VisualStyle::default_arc(),
             )
             .expect("updater dialog host node requires live parent");
         if let Ok(rare) = window.tree.rare_mut(host) {
             rare.z_index = SCRIM_Z_INDEX;
+            rare.pointer_transparent = true;
         }
         self.host_node = Some(host);
         host
@@ -899,11 +901,4 @@ fn mount_footer_row(ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
             .gap(px(8.0), px(0.0)),
         VisualStyle::default(),
     )
-}
-
-fn clear_children(window: &mut Window, parent: NodeId) {
-    let children: Vec<NodeId> = window.tree.children(parent).collect();
-    for child in children {
-        window.remove_node(child);
-    }
 }

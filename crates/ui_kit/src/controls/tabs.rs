@@ -2,6 +2,9 @@ use std::{cell::RefCell, rc::Rc};
 
 use smol_str::SmolStr;
 use ui_core::{
+    animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
+    event::KeyCode,
+    interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     tree::{FocusPolicy, NodeId},
@@ -9,7 +12,7 @@ use ui_core::{
 
 use crate::{
     controls::{Badge, BadgeTone},
-    kit::{SunkenBox, UiContext, wire_click_handler},
+    kit::{SunkenBox, UiContext, attach_button_motion, wire_click_handler},
     theme::TextRole,
 };
 
@@ -117,10 +120,13 @@ impl TabBar {
                         .with_radius(ctx.theme.radius.control),
                     ctx.theme.palette.text_primary,
                 ),
-                (TabStyle::Underline | TabStyle::CompactPanel, false) => {
-                    (VisualStyle::default(), ctx.theme.palette.text_muted)
-                }
+                (TabStyle::Underline | TabStyle::CompactPanel, false) => (
+                    VisualStyle::default().with_radius(ctx.theme.radius.control),
+                    ctx.theme.palette.text_muted,
+                ),
             };
+            let rest_bg = vis.background;
+            let rest_border = (vis.border.width.value() > 0.0).then_some(vis.border.color);
 
             let tab = ctx.mount_box(
                 bar,
@@ -135,6 +141,7 @@ impl TabBar {
             ctx.set_a11y(tab, accesskit::Role::Tab, item.label.clone(), None);
             ctx.set_focusable(tab, FocusPolicy::TabStop);
             ctx.set_cursor(tab, Cursor::Pointer);
+            attach_button_motion(ctx, tab, rest_bg, rest_border, false, false);
 
             let content_row = ctx.mount_box(
                 tab,
@@ -162,12 +169,24 @@ impl TabBar {
                     .mount(ctx, content_row);
             }
             if matches!(self.style, TabStyle::Underline) && is_active {
-                ctx.mount_box(
+                let indicator = ctx.mount_box(
                     tab,
                     LayoutStyle::default().width_percent(1.0).height(px(2.0)),
                     VisualStyle::default()
                         .with_background(ctx.theme.palette.accent)
                         .with_radius(px(1.0)),
+                );
+                ctx.window.timeline.start_scalar(
+                    Some(indicator),
+                    PropertyKind::ScaleX,
+                    0.4,
+                    1.0,
+                    TransitionCurve::Timed {
+                        duration_s: ctx.theme.motion.hover_duration_s,
+                        easing: Easing::EaseOut,
+                        repeat: RepeatMode::Once,
+                    },
+                    0.0,
                 );
             }
             tab_nodes.push(tab);
@@ -183,11 +202,37 @@ impl TabBar {
     ) -> (NodeId, Vec<NodeId>) {
         let (bar, tab_nodes) = self.mount(ctx, parent);
         let shared = Rc::new(RefCell::new(on_select));
+        let count = tab_nodes.len();
+        let current = self.active;
         for (idx, &node) in tab_nodes.iter().enumerate() {
             let cb = Rc::clone(&shared);
             wire_click_handler(ctx, node, false, move || {
                 (cb.borrow_mut())(idx);
             });
+        }
+        if count > 1 {
+            let cb = Rc::clone(&shared);
+            ctx.window
+                .interaction
+                .on_event(bar, EventPhase::Bubble, move |ev| {
+                    if let RoutedEvent::KeyDown {
+                        key, repeat: false, ..
+                    } = ev.event
+                    {
+                        let next = match key {
+                            KeyCode::ArrowRight => Some((current + 1) % count),
+                            KeyCode::ArrowLeft => Some((current + count - 1) % count),
+                            KeyCode::Home => Some(0),
+                            KeyCode::End => Some(count - 1),
+                            _ => None,
+                        };
+                        if let Some(n) = next {
+                            (cb.borrow_mut())(n);
+                            return Propagation::Stop;
+                        }
+                    }
+                    Propagation::Continue
+                });
         }
         (bar, tab_nodes)
     }

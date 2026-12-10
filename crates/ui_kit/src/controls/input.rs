@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     event::KeyCode,
     interaction::{EventPhase, Propagation, RoutedEvent},
@@ -11,9 +11,12 @@ use ui_core::{
 };
 
 use crate::{
-    kit::{Icon, IconName, UiContext},
+    controls::{ButtonTone, IconButton},
+    kit::{Icon, IconName, UiContext, attach_input_motion},
     theme::{ControlSize, SurfaceRole, TextRole},
 };
+
+type TextCallback = Rc<RefCell<dyn FnMut(SmolStr)>>;
 
 pub struct TextInput {
     pub value: SmolStr,
@@ -25,6 +28,8 @@ pub struct TextInput {
     pub disabled: bool,
     pub invalid: bool,
     pub focused: bool,
+    pub password: bool,
+    pub clearable: bool,
     pub a11y_label: SmolStr,
 }
 
@@ -40,6 +45,8 @@ impl TextInput {
             disabled: false,
             invalid: false,
             focused: false,
+            password: false,
+            clearable: false,
             a11y_label: SmolStr::new_static("text input"),
         }
     }
@@ -84,23 +91,44 @@ impl TextInput {
         self
     }
 
+    pub const fn password(mut self, password: bool) -> Self {
+        self.password = password;
+        self
+    }
+
+    pub const fn clearable(mut self, clearable: bool) -> Self {
+        self.clearable = clearable;
+        self
+    }
+
     pub fn a11y_label(mut self, label: impl Into<SmolStr>) -> Self {
         self.a11y_label = label.into();
         self
     }
 
-    pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, NodeId) {
+    fn mount_inner(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        clear_cb: Option<TextCallback>,
+    ) -> (NodeId, NodeId) {
         let h = ctx.theme.density.control_height(self.size);
         let mut visual = ctx.theme.surface_visual(SurfaceRole::Sunken);
-        if self.invalid {
-            visual = visual.with_border(px(1.0), ctx.theme.palette.danger);
+        let rest_border = if self.invalid {
+            ctx.theme.palette.danger
         } else if self.focused {
-            visual = visual.with_border(px(1.0), ctx.theme.palette.accent_border);
+            ctx.theme.palette.accent_border
+        } else {
+            ctx.theme.palette.divider
+        };
+        visual = visual.with_border(px(1.0), rest_border);
+        if self.focused {
             visual.focus_ring = Some(ctx.theme.focus_ring());
         }
         if self.disabled {
             visual = visual.with_opacity(0.45);
         }
+        let rest_bg = visual.background;
 
         let mut layout = LayoutStyle::default()
             .row()
@@ -124,6 +152,14 @@ impl TextInput {
             },
         );
         ctx.set_enabled(container, !self.disabled);
+        attach_input_motion(
+            ctx,
+            container,
+            rest_bg,
+            rest_border,
+            self.invalid,
+            self.disabled,
+        );
 
         if let Some(icon) = self.leading_icon {
             Icon::new(icon)
@@ -132,23 +168,32 @@ impl TextInput {
                 .mount(ctx, container);
         }
 
-        let is_empty = self.value.is_empty();
-        let shown = if is_empty {
-            self.placeholder.clone()
-        } else {
-            self.value.clone()
-        };
-        let fg = if is_empty {
-            ctx.theme.palette.text_muted
-        } else {
-            ctx.theme.palette.text_primary
-        };
-        let text_node = ctx.mount_text(
+        let slot = ctx.mount_box(
             container,
-            shown,
+            LayoutStyle::default()
+                .relative()
+                .row()
+                .flex_grow(1.0)
+                .height_percent(1.0)
+                .align_center()
+                .overflow_hidden(),
+            VisualStyle::default(),
+        );
+
+        let mut editor = TextEditor::with_text(self.value.as_str(), false);
+        editor.set_caret_color(ctx.theme.palette.accent);
+        editor.set_selection_color(ctx.theme.palette.accent.with_opacity(0.28));
+        if self.password {
+            editor.set_mask_char(Some('•'));
+        }
+        let (display, _) = editor.display_text_and_spans();
+
+        let text_node = ctx.mount_text(
+            slot,
+            SmolStr::from(display),
             TextRole::Body,
-            fg,
-            LayoutStyle::default().flex_grow(1.0),
+            ctx.theme.palette.text_primary,
+            LayoutStyle::default().width_percent(1.0),
         );
         ctx.set_a11y(
             text_node,
@@ -164,8 +209,33 @@ impl TextInput {
                 FocusPolicy::TabStop
             },
         );
-        let editor = TextEditor::with_text(self.value.as_str(), false);
         ctx.window.editors.insert(text_node, editor);
+
+        if self.value.is_empty() && !self.placeholder.is_empty() {
+            let ph = ctx.mount_text(
+                slot,
+                self.placeholder.clone(),
+                TextRole::Body,
+                ctx.theme.palette.text_muted,
+                LayoutStyle::default().absolute().inset_xy(px(0.0), px(0.0)),
+            );
+            if let Ok(rare) = ctx.window.tree.rare_mut(ph) {
+                rare.pointer_transparent = true;
+            }
+        }
+
+        if self.clearable
+            && !self.disabled
+            && !self.value.is_empty()
+            && let Some(cb) = clear_cb
+        {
+            IconButton::new(IconName::Close, "Clear")
+                .tone(ButtonTone::Ghost)
+                .size(ControlSize::Xs)
+                .mount_with(ctx, container, move || {
+                    (cb.borrow_mut())(SmolStr::new_static(""));
+                });
+        }
 
         if let Some(suf) = &self.suffix {
             ctx.mount_text(
@@ -180,65 +250,57 @@ impl TextInput {
         (container, text_node)
     }
 
+    pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, NodeId) {
+        self.mount_inner(ctx, parent, None)
+    }
+
     pub fn mount_with(
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
-        mut on_change: impl FnMut(SmolStr) + 'static,
+        on_change: impl FnMut(SmolStr) + 'static,
         mut on_submit: impl FnMut(SmolStr) + 'static,
     ) -> (NodeId, NodeId) {
-        let (container, text_node) = self.mount(ctx, parent);
+        let shared_change: Rc<RefCell<dyn FnMut(SmolStr)>> = Rc::new(RefCell::new(on_change));
+        let current = Rc::new(RefCell::new(self.value.clone()));
+        let clear_cb = if self.clearable {
+            let ch = Rc::clone(&shared_change);
+            let cur = Rc::clone(&current);
+            let wrapped: Rc<RefCell<dyn FnMut(SmolStr)>> =
+                Rc::new(RefCell::new(move |val: SmolStr| {
+                    *cur.borrow_mut() = val.clone();
+                    (ch.borrow_mut())(val);
+                }));
+            Some(wrapped)
+        } else {
+            None
+        };
+        let (container, text_node) = self.mount_inner(ctx, parent, clear_cb);
         if self.disabled {
             return (container, text_node);
         }
-        let current = Rc::new(RefCell::new(self.value.clone()));
-        let cur_for_key = Rc::clone(&current);
+
+        let cur_for_ed = Rc::clone(&current);
+        let ch_for_ed = Rc::clone(&shared_change);
+        ctx.window
+            .interaction
+            .on_editor_change(text_node, move |next| {
+                let val = SmolStr::from(next);
+                *cur_for_ed.borrow_mut() = val.clone();
+                (ch_for_ed.borrow_mut())(val);
+            });
+
+        let cur_for_submit = Rc::clone(&current);
         ctx.window
             .interaction
             .on_event(text_node, EventPhase::Target, move |ev| {
                 if let RoutedEvent::KeyDown {
-                    key,
-                    modifiers,
-                    text,
+                    key: KeyCode::Enter,
                     ..
                 } = &ev.event
                 {
-                    if *key == KeyCode::Enter {
-                        on_submit(cur_for_key.borrow().clone());
-                        return Propagation::Stop;
-                    }
-                    let mut buf = cur_for_key.borrow_mut();
-                    let mut changed = false;
-                    match key {
-                        KeyCode::Backspace => {
-                            if !buf.is_empty() {
-                                let mut s = buf.to_string();
-                                s.pop();
-                                *buf = SmolStr::from(s);
-                                changed = true;
-                            }
-                        }
-                        KeyCode::Delete => {}
-                        _ => {
-                            if !modifiers.primary_command()
-                                && !modifiers.contains(ui_core::event::Modifiers::ALT)
-                                && let Some(t) = text.as_ref()
-                                && !t.is_empty()
-                                && !t.chars().all(|c| c.is_control())
-                            {
-                                let mut s = buf.to_string();
-                                s.push_str(t.as_str());
-                                *buf = SmolStr::from(s);
-                                changed = true;
-                            }
-                        }
-                    }
-                    if changed {
-                        let next = buf.clone();
-                        drop(buf);
-                        on_change(next);
-                        return Propagation::Stop;
-                    }
+                    on_submit(cur_for_submit.borrow().clone());
+                    return Propagation::Stop;
                 }
                 Propagation::Continue
             });
@@ -252,6 +314,9 @@ pub struct NumericInput {
     pub unit: Option<SmolStr>,
     pub size: ControlSize,
     pub width: Option<LogicalPx>,
+    pub step: f64,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
     pub disabled: bool,
     pub invalid: bool,
     pub focused: bool,
@@ -265,6 +330,9 @@ impl NumericInput {
             unit: None,
             size: ControlSize::Sm,
             width: None,
+            step: 1.0,
+            min: None,
+            max: None,
             disabled: false,
             invalid: false,
             focused: false,
@@ -288,6 +356,17 @@ impl NumericInput {
 
     pub const fn width(mut self, width: LogicalPx) -> Self {
         self.width = Some(width);
+        self
+    }
+
+    pub const fn step(mut self, step: f64) -> Self {
+        self.step = step;
+        self
+    }
+
+    pub const fn range(mut self, min: f64, max: f64) -> Self {
+        self.min = Some(min);
+        self.max = Some(max);
         self
     }
 
@@ -325,15 +404,21 @@ impl NumericInput {
 
         let h = ctx.theme.density.control_height(self.size);
         let mut visual = ctx.theme.surface_visual(SurfaceRole::Sunken);
-        if self.invalid {
-            visual = visual.with_border(px(1.0), ctx.theme.palette.danger);
+        let rest_border = if self.invalid {
+            ctx.theme.palette.danger
         } else if self.focused {
-            visual = visual.with_border(px(1.0), ctx.theme.palette.accent_border);
+            ctx.theme.palette.accent_border
+        } else {
+            ctx.theme.palette.divider
+        };
+        visual = visual.with_border(px(1.0), rest_border);
+        if self.focused {
             visual.focus_ring = Some(ctx.theme.focus_ring());
         }
         if self.disabled {
             visual = visual.with_opacity(0.45);
         }
+        let rest_bg = visual.background;
 
         let field = ctx.mount_box(
             wrap,
@@ -353,6 +438,15 @@ impl NumericInput {
             } else {
                 Cursor::Text
             },
+        );
+        ctx.set_enabled(field, !self.disabled);
+        attach_input_motion(
+            ctx,
+            field,
+            rest_bg,
+            rest_border,
+            self.invalid,
+            self.disabled,
         );
 
         let mut ts = ctx
@@ -381,9 +475,10 @@ impl NumericInput {
                 FocusPolicy::TabStop
             },
         );
-        ctx.window
-            .editors
-            .insert(text_node, TextEditor::with_text(self.value.as_str(), false));
+        let mut editor = TextEditor::with_text(self.value.as_str(), false);
+        editor.set_caret_color(ctx.theme.palette.accent);
+        editor.set_selection_color(ctx.theme.palette.accent.with_opacity(0.28));
+        ctx.window.editors.insert(text_node, editor);
 
         if let Some(u) = &self.unit {
             ctx.mount_text(
@@ -397,4 +492,100 @@ impl NumericInput {
 
         (wrap, text_node)
     }
+
+    pub fn mount_with(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_change: impl FnMut(SmolStr) + 'static,
+    ) -> (NodeId, NodeId) {
+        let (wrap, text_node) = self.mount(ctx, parent);
+        if self.disabled {
+            return (wrap, text_node);
+        }
+        let shared = Rc::new(RefCell::new(on_change));
+        let current = Rc::new(RefCell::new(self.value.clone()));
+        let step = self.step;
+        let min = self.min;
+        let max = self.max;
+
+        let ch_ed = Rc::clone(&shared);
+        let cur_ed = Rc::clone(&current);
+        ctx.window
+            .interaction
+            .on_editor_change(text_node, move |raw| {
+                let filtered = filter_numeric_text(raw);
+                *cur_ed.borrow_mut() = filtered.clone();
+                (ch_ed.borrow_mut())(filtered);
+            });
+
+        let ch_key = Rc::clone(&shared);
+        let cur_key = Rc::clone(&current);
+        ctx.window
+            .interaction
+            .on_event(text_node, EventPhase::Target, move |ev| {
+                if let RoutedEvent::KeyDown { key, .. } = ev.event {
+                    let delta = match key {
+                        KeyCode::ArrowUp => Some(step),
+                        KeyCode::ArrowDown => Some(-step),
+                        _ => None,
+                    };
+                    if let Some(d) = delta {
+                        let base = cur_key
+                            .borrow()
+                            .replace(',', "")
+                            .parse::<f64>()
+                            .unwrap_or(0.0);
+                        let mut next = base + d;
+                        if let Some(lo) = min {
+                            next = next.max(lo);
+                        }
+                        if let Some(hi) = max {
+                            next = next.min(hi);
+                        }
+                        let decimals = step_decimals(step);
+                        let formatted = if decimals == 0 {
+                            format_smolstr!("{:.0}", next)
+                        } else {
+                            format_smolstr!("{:.*}", decimals, next)
+                        };
+                        *cur_key.borrow_mut() = formatted.clone();
+                        (ch_key.borrow_mut())(formatted);
+                        return Propagation::Stop;
+                    }
+                }
+                Propagation::Continue
+            });
+        (wrap, text_node)
+    }
+}
+
+fn filter_numeric_text(raw: &str) -> SmolStr {
+    let mut out = String::with_capacity(raw.len());
+    let mut seen_dot = false;
+    for (idx, ch) in raw.chars().enumerate() {
+        if ch.is_ascii_digit() {
+            out.push(ch);
+        } else if ch == '.' && !seen_dot {
+            seen_dot = true;
+            out.push(ch);
+        } else if ch == '-' && idx == 0 {
+            out.push(ch);
+        }
+    }
+    SmolStr::from(out)
+}
+
+fn step_decimals(step: f64) -> usize {
+    let s = step.abs();
+    if !s.is_finite() || s <= 0.0 {
+        return 0;
+    }
+    let mut scaled = s;
+    let mut d = 0usize;
+    while d < 6 && (scaled - scaled.round()).abs() > 1e-6 {
+        scaled *= 10.0;
+        d += 1;
+    }
+    d
 }

@@ -172,8 +172,13 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
             os_window.set_cursor(shell.current_cursor());
         }
 
+        let window_needs_work = app
+            .window(win_id)
+            .is_some_and(ui_core::app::Window::needs_work);
         let now_after = start_instant.elapsed().as_secs_f64();
-        if let Some(deadline) = pacer.next_deadline_s(now_after, animating || !outcome.idle) {
+        if let Some(deadline) =
+            pacer.next_deadline_s(now_after, animating || !outcome.idle || window_needs_work)
+        {
             let sleep_ms = ((deadline - now_after) * 1000.0).clamp(1.0, 16.0);
             event_loop.wait_for_events(Some(sleep_ms));
         } else {

@@ -27,7 +27,10 @@ use ui_kit::{
         AlertBanner, AlertTone, Badge, BadgeTone, Button, ButtonTone, IconButton, RatioBar,
         ScrollArea, Spinner, TextInput,
     },
-    kit::{EmptyState, GlassOverlay, IconName, Separator, UiContext},
+    kit::{
+        EmptyState, GlassOverlay, IconName, OverlayDirection, OverlayTransition, Separator,
+        UiContext,
+    },
     theme::{ControlSize, SurfaceRole, TextRole, Theme},
 };
 use widget::{
@@ -168,6 +171,7 @@ pub struct PredictionSelector {
     closed: bool,
     dirty: bool,
     mounted_scrim: Option<NodeId>,
+    mounted_modal: Option<NodeId>,
     search_text_node: Option<NodeId>,
     has_mounted_once: bool,
     actions: PredictionActionQueue,
@@ -229,6 +233,7 @@ impl PredictionSelector {
             closed: false,
             dirty: true,
             mounted_scrim: None,
+            mounted_modal: None,
             search_text_node: None,
             has_mounted_once: false,
             actions: Rc::new(RefCell::new(Vec::with_capacity(8))),
@@ -299,6 +304,10 @@ impl PredictionSelector {
 
     pub fn mounted_node(&self) -> Option<NodeId> {
         self.mounted_scrim
+    }
+
+    pub fn mounted_modal(&self) -> Option<NodeId> {
+        self.mounted_modal
     }
 
     pub fn translate_button_state(&self, services: &ShellServices) -> TranslateButtonState {
@@ -721,6 +730,24 @@ impl PredictionSelector {
         {
             window.remove_node(scrim);
         }
+        self.mounted_modal = None;
+        self.search_text_node = None;
+    }
+
+    pub fn unmount_animated(&mut self, window: &mut Window, theme: &Theme) {
+        if let Some(scrim) = self.mounted_scrim.take()
+            && window.tree.is_alive(scrim)
+        {
+            OverlayTransition::animate_scrim_exit_and_remove(
+                window,
+                scrim,
+                self.mounted_modal.take(),
+                theme,
+                OverlayDirection::Center,
+            );
+        } else {
+            self.mounted_modal = None;
+        }
         self.search_text_node = None;
     }
 
@@ -873,7 +900,12 @@ impl PredictionSelector {
         self.mount_footer(&mut ctx, modal, tr);
 
         self.mounted_scrim = Some(scrim);
+        self.mounted_modal = Some(modal);
         self.search_text_node = Some(search_node);
+        if !self.has_mounted_once {
+            OverlayTransition::animate_scrim_enter(&mut ctx, scrim);
+            OverlayTransition::animate_enter(&mut ctx, modal, OverlayDirection::Center);
+        }
         self.has_mounted_once = true;
         self.dirty = false;
 

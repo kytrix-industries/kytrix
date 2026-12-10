@@ -526,3 +526,131 @@ impl LayoutStyle {
         Some((px(w), px(h)))
     }
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StateStyleTarget {
+    pub fill: Option<Color>,
+    pub border_color: Option<Color>,
+    pub rim_boost: Option<f32>,
+    pub scale: Option<f32>,
+    pub translate_y: Option<f32>,
+    pub opacity: Option<f32>,
+}
+
+impl StateStyleTarget {
+    pub fn with_fill(mut self, color: Color) -> Self {
+        self.fill = Some(color);
+        self
+    }
+
+    pub fn with_border_color(mut self, color: Color) -> Self {
+        self.border_color = Some(color);
+        self
+    }
+
+    pub fn with_rim_boost(mut self, boost: f32) -> Self {
+        self.rim_boost = Some(boost);
+        self
+    }
+
+    pub fn with_scale(mut self, scale: f32) -> Self {
+        self.scale = Some(scale);
+        self
+    }
+
+    pub fn with_translate_y(mut self, dy: f32) -> Self {
+        self.translate_y = Some(dy);
+        self
+    }
+
+    pub fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = Some(opacity);
+        self
+    }
+
+    pub fn overlay(mut self, other: Self) -> Self {
+        if other.fill.is_some() {
+            self.fill = other.fill;
+        }
+        if other.border_color.is_some() {
+            self.border_color = other.border_color;
+        }
+        if other.rim_boost.is_some() {
+            self.rim_boost = other.rim_boost;
+        }
+        if other.scale.is_some() {
+            self.scale = other.scale;
+        }
+        if other.translate_y.is_some() {
+            self.translate_y = other.translate_y;
+        }
+        if other.opacity.is_some() {
+            self.opacity = other.opacity;
+        }
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeStateStyle {
+    pub rest: StateStyleTarget,
+    pub hover: Option<StateStyleTarget>,
+    pub pressed: Option<StateStyleTarget>,
+    pub focused: Option<StateStyleTarget>,
+    pub focus_ring: Option<FocusRingStyle>,
+    pub hover_duration_s: f64,
+    pub press_duration_s: f64,
+    pub match_focus_within: bool,
+}
+
+impl Default for NodeStateStyle {
+    fn default() -> Self {
+        Self {
+            rest: StateStyleTarget::default(),
+            hover: None,
+            pressed: None,
+            focused: None,
+            focus_ring: None,
+            hover_duration_s: 0.110,
+            press_duration_s: 0.070,
+            match_focus_within: false,
+        }
+    }
+}
+
+impl NodeStateStyle {
+    pub fn with_focus_within(mut self, enabled: bool) -> Self {
+        self.match_focus_within = enabled;
+        self
+    }
+    pub fn with_rest(mut self, target: StateStyleTarget) -> Self {
+        self.rest = target;
+        self
+    }
+
+    pub fn with_hover(mut self, target: StateStyleTarget) -> Self {
+        self.hover = Some(target);
+        self
+    }
+
+    pub fn with_pressed(mut self, target: StateStyleTarget) -> Self {
+        self.pressed = Some(target);
+        self
+    }
+
+    pub fn with_focused(mut self, target: StateStyleTarget) -> Self {
+        self.focused = Some(target);
+        self
+    }
+
+    pub fn with_focus_ring(mut self, ring: FocusRingStyle) -> Self {
+        self.focus_ring = Some(ring);
+        self
+    }
+
+    pub fn with_durations(mut self, hover_s: f64, press_s: f64) -> Self {
+        self.hover_duration_s = hover_s.max(0.0);
+        self.press_duration_s = press_s.max(0.0);
+        self
+    }
+}

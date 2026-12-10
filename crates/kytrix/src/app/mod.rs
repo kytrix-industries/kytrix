@@ -832,7 +832,9 @@ impl ShellApp {
             settings_open: self.settings_modal.is_open(),
         };
 
-        if self.chrome_dirty || self.last_titlebar_state.as_ref() != Some(&titlebar_state) {
+        let chrome_rebuilt =
+            self.chrome_dirty || self.last_titlebar_state.as_ref() != Some(&titlebar_state);
+        if chrome_rebuilt {
             self.titlebar
                 .rebuild(window, &theme, &titlebar_state, tr_now);
             self.last_titlebar_state = Some(titlebar_state);
@@ -844,10 +846,12 @@ impl ShellApp {
                 &|v| dir.needs_credentials(v),
                 tr_now,
             );
+            self.chrome_dirty = false;
+        }
+        if chrome_rebuilt || self.statusbar.popover_dirty() {
             let combined_ws = self.combined_ws_metrics();
             self.statusbar
                 .update(window, &theme, &self.cached_sessions, &combined_ws, tr_now);
-            self.chrome_dirty = false;
         }
 
         let stage_size = window

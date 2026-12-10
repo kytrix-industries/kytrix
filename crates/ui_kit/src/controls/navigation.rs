@@ -1,14 +1,100 @@
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
+
 use smol_str::SmolStr;
 use ui_core::{
+    app::Window,
+    color::Color,
+    event::{KeyCode, PointerButton},
+    interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPx, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     tree::{FocusPolicy, NodeId, ScrollAxes},
 };
 
 use crate::{
-    kit::{Icon, IconName, UiContext},
+    kit::{Icon, IconName, UiContext, attach_row_motion, wire_click_handler},
     theme::TextRole,
 };
+
+pub type ScrollFractionCallback = Rc<RefCell<dyn FnMut(f32)>>;
+type TreeIdCallback = Rc<RefCell<dyn FnMut(SmolStr)>>;
+
+struct TreeCallbacks {
+    on_toggle: TreeIdCallback,
+    on_select: TreeIdCallback,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollAreaHandle {
+    pub outer: NodeId,
+    pub viewport: NodeId,
+    pub track: Option<NodeId>,
+    pub spacer: Option<NodeId>,
+    pub thumb: Option<NodeId>,
+}
+
+impl ScrollAreaHandle {
+    pub fn sync_scrollbar(&self, window: &mut Window) -> bool {
+        let (Some(spacer), Some(thumb)) = (self.spacer, self.thumb) else {
+            return false;
+        };
+        if !window.tree.is_alive(self.viewport)
+            || !window.tree.is_alive(spacer)
+            || !window.tree.is_alive(thumb)
+        {
+            return false;
+        }
+        let Some(state) = window.scroll.get(self.viewport) else {
+            return false;
+        };
+        let vh = state.viewport.height.value();
+        let ch = state.content.height.value();
+        let max_y = (ch - vh).max(0.0);
+        if max_y <= 0.5 || ch <= 0.5 {
+            let _ = window.tree.set_layout_style(
+                spacer,
+                Arc::new(
+                    LayoutStyle::default()
+                        .width_percent(1.0)
+                        .height_percent(0.0),
+                ),
+            );
+            let _ = window.tree.set_layout_style(
+                thumb,
+                Arc::new(
+                    LayoutStyle::default()
+                        .width_percent(1.0)
+                        .height_percent(0.0),
+                ),
+            );
+            return false;
+        }
+        let ratio = (vh / ch).clamp(0.10, 1.0);
+        let frac = (state.offset.y.value() / max_y).clamp(0.0, 1.0);
+        let top_pct = frac * (1.0 - ratio);
+        let _ = window.tree.set_layout_style(
+            spacer,
+            Arc::new(
+                LayoutStyle::default()
+                    .width_percent(1.0)
+                    .height_percent(top_pct),
+            ),
+        );
+        let _ = window.tree.set_layout_style(
+            thumb,
+            Arc::new(
+                LayoutStyle::default()
+                    .width_percent(1.0)
+                    .height_percent(ratio),
+            ),
+        );
+        true
+    }
+}
 
 pub struct ScrollArea {
     pub layout: LayoutStyle,
@@ -53,6 +139,16 @@ impl ScrollArea {
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, NodeId) {
+        let handle = self.mount_with_handle(ctx, parent, None);
+        (handle.outer, handle.viewport)
+    }
+
+    pub fn mount_with_handle(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_scroll_fraction: Option<ScrollFractionCallback>,
+    ) -> ScrollAreaHandle {
         let outer = ctx.mount_box(
             parent,
             self.layout.clone().relative().overflow_hidden(),
@@ -71,31 +167,101 @@ impl ScrollArea {
             None,
         );
 
+        let mut track_id = None;
+        let mut spacer_id = None;
+        let mut thumb_id = None;
         if self.show_scrollbar && self.axes.allows_y() {
             let track = ctx.mount_box(
                 outer,
                 LayoutStyle::default()
                     .absolute()
+                    .column()
                     .inset_right_top(px(2.0), px(4.0))
-                    .width(px(4.0))
-                    .height_percent(0.92),
-                VisualStyle::default().with_radius(px(2.0)),
+                    .width(px(6.0))
+                    .height_percent(0.94),
+                VisualStyle::default().with_radius(px(3.0)),
             );
+            ctx.set_cursor(track, Cursor::Pointer);
             let frac = self.scroll_fraction.clamp(0.0, 1.0);
-            let ratio = self.thumb_ratio.clamp(0.12, 1.0);
+            let ratio = self.thumb_ratio.clamp(0.10, 1.0);
             let top_pct = frac * (1.0 - ratio);
-            let _ = top_pct;
-            ctx.mount_box(
+
+            let spacer = ctx.mount_box(
+                track,
+                LayoutStyle::default()
+                    .width_percent(1.0)
+                    .height_percent(top_pct),
+                VisualStyle::default(),
+            );
+            if let Ok(rare) = ctx.window.tree.rare_mut(spacer) {
+                rare.pointer_transparent = true;
+            }
+            let rest_col = ctx.theme.palette.text_muted.with_opacity(0.34);
+            let hover_col = ctx.theme.palette.text_secondary.with_opacity(0.62);
+            let press_col = ctx.theme.palette.accent.with_opacity(0.82);
+            let thumb = ctx.mount_box(
                 track,
                 LayoutStyle::default()
                     .width_percent(1.0)
                     .height_percent(ratio),
                 VisualStyle::default()
-                    .with_background(ctx.theme.palette.text_muted.with_opacity(0.38))
-                    .with_radius(px(2.0)),
+                    .with_background(rest_col)
+                    .with_radius(px(3.0)),
             );
+            let m = ctx.theme.motion;
+            ctx.window.set_state_style(
+                thumb,
+                NodeStateStyle::default()
+                    .with_rest(StateStyleTarget::default().with_fill(rest_col))
+                    .with_hover(StateStyleTarget::default().with_fill(hover_col))
+                    .with_pressed(StateStyleTarget::default().with_fill(press_col))
+                    .with_durations(m.hover_duration_s, m.press_duration_s),
+            );
+            if let Some(cb) = on_scroll_fraction {
+                ctx.window.interaction.enable_pointer_capture_on_down(track);
+                let dragging = Rc::new(Cell::new(false));
+                ctx.window
+                    .interaction
+                    .on_event(track, EventPhase::Target, move |ev| match ev.event {
+                        RoutedEvent::PointerDown {
+                            position,
+                            button: PointerButton::Primary,
+                            ..
+                        } => {
+                            dragging.set(true);
+                            let h = ev.current_rect.size.height.value().max(1.0);
+                            let next = ((position.y.value() - ev.current_rect.origin.y.value())
+                                / h)
+                                .clamp(0.0, 1.0);
+                            (cb.borrow_mut())(next);
+                            Propagation::Stop
+                        }
+                        RoutedEvent::PointerMove { position, .. } if dragging.get() => {
+                            let h = ev.current_rect.size.height.value().max(1.0);
+                            let next = ((position.y.value() - ev.current_rect.origin.y.value())
+                                / h)
+                                .clamp(0.0, 1.0);
+                            (cb.borrow_mut())(next);
+                            Propagation::Stop
+                        }
+                        RoutedEvent::PointerUp { .. } | RoutedEvent::PointerCancel => {
+                            dragging.set(false);
+                            Propagation::Continue
+                        }
+                        _ => Propagation::Continue,
+                    });
+            }
+            track_id = Some(track);
+            spacer_id = Some(spacer);
+            thumb_id = Some(thumb);
         }
-        (outer, viewport)
+        ScrollAreaHandle {
+            outer,
+            viewport,
+            track: track_id,
+            spacer: spacer_id,
+            thumb: thumb_id,
+        }
     }
 }
 
@@ -133,7 +299,16 @@ impl SplitPane {
         ctx: &mut UiContext<'_>,
         parent: NodeId,
     ) -> (NodeId, NodeId, NodeId, NodeId) {
-        let r = self.ratio.clamp(0.1, 0.9);
+        self.mount_with(ctx, parent, |_| {})
+    }
+
+    pub fn mount_with(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_ratio_change: impl FnMut(f32) + 'static,
+    ) -> (NodeId, NodeId, NodeId, NodeId) {
+        let r = self.ratio.clamp(0.15, 0.85);
         let root_layout = match self.orientation {
             SplitOrientation::Horizontal => LayoutStyle::default().row().fill(),
             SplitOrientation::Vertical => LayoutStyle::default().column().fill(),
@@ -147,7 +322,7 @@ impl SplitPane {
                     .height_percent(1.0)
                     .flex_grow(r),
                 LayoutStyle::default()
-                    .width(px(self.gap.value().max(4.0)))
+                    .width(px(self.gap.value().max(6.0)))
                     .height_percent(1.0)
                     .align_center()
                     .justify_center()
@@ -165,7 +340,7 @@ impl SplitPane {
                     .flex_grow(r),
                 LayoutStyle::default()
                     .width_percent(1.0)
-                    .height(px(self.gap.value().max(4.0)))
+                    .height(px(self.gap.value().max(6.0)))
                     .align_center()
                     .justify_center()
                     .flex_shrink(0.0),
@@ -180,12 +355,30 @@ impl SplitPane {
         let first = ctx.mount_box(container, a_layout, VisualStyle::default());
         let sash = ctx.mount_box(container, sash_layout, VisualStyle::default());
         ctx.set_cursor(sash, cursor);
+        ctx.set_focusable(sash, FocusPolicy::TabStop);
         ctx.set_a11y(
             sash,
             accesskit::Role::Splitter,
             SmolStr::new_static("splitter"),
             None,
         );
+        let m = ctx.theme.motion;
+        ctx.window.set_state_style(
+            sash,
+            NodeStateStyle::default()
+                .with_rest(StateStyleTarget::default().with_fill(Color::TRANSPARENT))
+                .with_hover(
+                    StateStyleTarget::default()
+                        .with_fill(ctx.theme.palette.accent.with_opacity(0.22)),
+                )
+                .with_pressed(
+                    StateStyleTarget::default()
+                        .with_fill(ctx.theme.palette.accent.with_opacity(0.42)),
+                )
+                .with_focus_ring(ctx.theme.focus_ring())
+                .with_durations(m.hover_duration_s, m.press_duration_s),
+        );
+
         let hairline_layout = match self.orientation {
             SplitOrientation::Horizontal => {
                 LayoutStyle::default().width(px(1.0)).height_percent(1.0)
@@ -197,6 +390,85 @@ impl SplitPane {
             hairline_layout,
             VisualStyle::default().with_background(ctx.theme.palette.divider),
         );
+
+        ctx.window.interaction.enable_pointer_capture_on_down(sash);
+        let container_origin = Rc::new(Cell::new(0.0f32));
+        let container_extent = Rc::new(Cell::new(1.0f32));
+        let dragging = Rc::new(Cell::new(false));
+        let ratio_cell = Rc::new(Cell::new(r));
+        let orientation = self.orientation;
+        let cb = Rc::new(RefCell::new(on_ratio_change));
+
+        let orig_cap = Rc::clone(&container_origin);
+        let ext_cap = Rc::clone(&container_extent);
+        ctx.window
+            .interaction
+            .on_event(container, EventPhase::Capture, move |ev| {
+                if matches!(
+                    ev.event,
+                    RoutedEvent::PointerDown { .. } | RoutedEvent::PointerMove { .. }
+                ) {
+                    match orientation {
+                        SplitOrientation::Horizontal => {
+                            orig_cap.set(ev.current_rect.origin.x.value());
+                            ext_cap.set(ev.current_rect.size.width.value().max(1.0));
+                        }
+                        SplitOrientation::Vertical => {
+                            orig_cap.set(ev.current_rect.origin.y.value());
+                            ext_cap.set(ev.current_rect.size.height.value().max(1.0));
+                        }
+                    }
+                }
+                Propagation::Continue
+            });
+
+        let orig_sash = Rc::clone(&container_origin);
+        let ext_sash = Rc::clone(&container_extent);
+        ctx.window
+            .interaction
+            .on_event(sash, EventPhase::Target, move |ev| match ev.event {
+                RoutedEvent::PointerDown {
+                    button: PointerButton::Primary,
+                    ..
+                } => {
+                    dragging.set(true);
+                    Propagation::Stop
+                }
+                RoutedEvent::PointerMove { position, .. } if dragging.get() => {
+                    let coord = match orientation {
+                        SplitOrientation::Horizontal => position.x.value(),
+                        SplitOrientation::Vertical => position.y.value(),
+                    };
+                    let next = ((coord - orig_sash.get()) / ext_sash.get()).clamp(0.15, 0.85);
+                    if (next - ratio_cell.get()).abs() > 1e-3 {
+                        ratio_cell.set(next);
+                        (cb.borrow_mut())(next);
+                    }
+                    Propagation::Stop
+                }
+                RoutedEvent::PointerUp { .. } | RoutedEvent::PointerCancel => {
+                    dragging.set(false);
+                    Propagation::Continue
+                }
+                RoutedEvent::KeyDown { key, .. } => {
+                    let delta = match (orientation, key) {
+                        (SplitOrientation::Horizontal, KeyCode::ArrowRight)
+                        | (SplitOrientation::Vertical, KeyCode::ArrowDown) => Some(0.05),
+                        (SplitOrientation::Horizontal, KeyCode::ArrowLeft)
+                        | (SplitOrientation::Vertical, KeyCode::ArrowUp) => Some(-0.05),
+                        _ => None,
+                    };
+                    if let Some(d) = delta {
+                        let next = (ratio_cell.get() + d).clamp(0.15, 0.85);
+                        ratio_cell.set(next);
+                        (cb.borrow_mut())(next);
+                        return Propagation::Stop;
+                    }
+                    Propagation::Continue
+                }
+                _ => Propagation::Continue,
+            });
+
         let second = ctx.mount_box(container, b_layout, VisualStyle::default());
         (container, first, sash, second)
     }
@@ -261,6 +533,16 @@ impl TreeView {
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, Vec<NodeId>) {
+        self.mount_with(ctx, parent, |_| {}, |_| {})
+    }
+
+    pub fn mount_with(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_toggle: impl FnMut(SmolStr) + 'static,
+        on_select: impl FnMut(SmolStr) + 'static,
+    ) -> (NodeId, Vec<NodeId>) {
         let root = ctx.mount_box(
             parent,
             LayoutStyle::default()
@@ -275,9 +557,13 @@ impl TreeView {
             SmolStr::new_static("tree"),
             None,
         );
+        let cbs = TreeCallbacks {
+            on_toggle: Rc::new(RefCell::new(on_toggle)),
+            on_select: Rc::new(RefCell::new(on_select)),
+        };
         let mut nodes = Vec::new();
         for item in &self.items {
-            self.mount_item(ctx, root, item, 0, &mut nodes);
+            self.mount_item(ctx, root, item, 0, &cbs, &mut nodes);
         }
         (root, nodes)
     }
@@ -288,16 +574,18 @@ impl TreeView {
         parent: NodeId,
         item: &TreeItem,
         depth: usize,
+        cbs: &TreeCallbacks,
         out: &mut Vec<NodeId>,
     ) {
         let indent = px(8.0 + depth as f32 * 14.0);
-        let vis = if item.selected {
-            VisualStyle::default()
-                .with_background(ctx.theme.palette.accent_soft)
-                .with_radius(ctx.theme.radius.control)
+        let rest_bg = if item.selected {
+            ctx.theme.palette.accent_soft
         } else {
-            VisualStyle::default().with_radius(ctx.theme.radius.control)
+            Color::TRANSPARENT
         };
+        let vis = VisualStyle::default()
+            .with_background(rest_bg)
+            .with_radius(ctx.theme.radius.control);
         let row = ctx.mount_box(
             parent,
             LayoutStyle::default()
@@ -313,6 +601,18 @@ impl TreeView {
         ctx.set_a11y(row, accesskit::Role::TreeItem, item.label.clone(), None);
         ctx.set_focusable(row, FocusPolicy::TabStop);
         ctx.set_cursor(row, Cursor::Pointer);
+        attach_row_motion(ctx, row, rest_bg, false);
+
+        let is_branch = !item.children.is_empty();
+        let item_id = item.id.clone();
+        let tog = Rc::clone(&cbs.on_toggle);
+        let sel = Rc::clone(&cbs.on_select);
+        wire_click_handler(ctx, row, false, move || {
+            if is_branch {
+                (tog.borrow_mut())(item_id.clone());
+            }
+            (sel.borrow_mut())(item_id.clone());
+        });
 
         let left = ctx.mount_box(
             row,
@@ -322,7 +622,7 @@ impl TreeView {
                 .gap(px(5.0), px(0.0)),
             VisualStyle::default(),
         );
-        if !item.children.is_empty() {
+        if is_branch {
             Icon::new(if item.expanded {
                 IconName::ChevronDown
             } else {
@@ -362,7 +662,7 @@ impl TreeView {
 
         if item.expanded {
             for child in &item.children {
-                self.mount_item(ctx, parent, child, depth + 1, out);
+                self.mount_item(ctx, parent, child, depth + 1, cbs, out);
             }
         }
     }

@@ -16,7 +16,9 @@ use ui_core::{
 };
 use ui_kit::{
     controls::{Badge, BadgeTone},
-    kit::{GlassOverlay, Separator, UiContext, wire_click_handler},
+    kit::{
+        GlassOverlay, OverlayDirection, OverlayTransition, Separator, UiContext, wire_click_handler,
+    },
     theme::{SurfaceRole, TextRole, Theme, ThemeConfig},
 };
 use widget::status::clear_children;
@@ -54,7 +56,10 @@ pub struct StatusBar {
     divider: NodeId,
     left_slot: NodeId,
     right_slot: NodeId,
-    popover_scrim: NodeId,
+    overlay_root: NodeId,
+    active_scrim: Option<NodeId>,
+    active_card: Option<NodeId>,
+    last_popover: ActivePopover,
     active_popover: Rc<Cell<ActivePopover>>,
     last_sig: Option<RenderSignature>,
 }
@@ -120,37 +125,15 @@ impl StatusBar {
             VisualStyle::default(),
         );
 
-        let popover_scrim = ctx.mount_box(
-            overlay_root,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .display_none(),
-            VisualStyle::default().with_background(Color::TRANSPARENT),
-        );
-        ctx.set_z_index(popover_scrim, POPOVER_Z_INDEX);
-
-        let pop_dismiss = Rc::clone(&active_popover);
-        ctx.window
-            .interaction
-            .on_event(popover_scrim, EventPhase::Target, move |ev| {
-                if let RoutedEvent::PointerDown {
-                    button: PointerButton::Primary,
-                    ..
-                } = ev.event
-                {
-                    pop_dismiss.set(ActivePopover::None);
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
-
         Self {
             root,
             divider,
             left_slot,
             right_slot,
-            popover_scrim,
+            overlay_root,
+            active_scrim: None,
+            active_card: None,
+            last_popover: ActivePopover::None,
             active_popover,
             last_sig: None,
         }
@@ -263,8 +246,12 @@ impl StatusBar {
         self.active_popover.get() == ActivePopover::Ws
     }
 
+    pub fn popover_dirty(&self) -> bool {
+        self.active_popover.get() != self.last_popover
+    }
+
     fn rebuild_popover(
-        &self,
+        &mut self,
         ctx: &mut UiContext<'_>,
         theme: &Theme,
         popover: ActivePopover,
@@ -272,37 +259,69 @@ impl StatusBar {
         ws_metrics: &[WsConnectionMetrics],
         tr: &Translate,
     ) {
-        clear_children(ctx, self.popover_scrim);
+        let changed_kind = popover != self.last_popover;
+        self.last_popover = popover;
 
         if popover == ActivePopover::None {
-            let _ = ctx.window.tree.set_layout_style(
-                self.popover_scrim,
-                Arc::new(
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_all(px(0.0))
-                        .display_none(),
-                ),
-            );
+            if let Some(scrim) = self.active_scrim.take() {
+                OverlayTransition::animate_scrim_exit_and_remove(
+                    ctx.window,
+                    scrim,
+                    self.active_card.take(),
+                    theme,
+                    OverlayDirection::FromBottom,
+                );
+            }
             return;
         }
 
-        let _ = ctx.window.tree.set_layout_style(
-            self.popover_scrim,
-            Arc::new(
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_all(px(0.0))
-                    .column()
-                    .justify_end()
-                    .padding(LogicalEdges::new(
-                        px(POPOVER_EDGE_MARGIN),
-                        px(0.0),
-                        px(POPOVER_EDGE_MARGIN),
-                        px(POPOVER_BOTTOM_OFFSET),
-                    )),
-            ),
+        if changed_kind {
+            if let Some(old_scrim) = self.active_scrim.take() {
+                OverlayTransition::animate_scrim_exit_and_remove(
+                    ctx.window,
+                    old_scrim,
+                    self.active_card.take(),
+                    theme,
+                    OverlayDirection::FromBottom,
+                );
+            }
+        } else if let Some(prev) = self.active_scrim.take()
+            && ctx.window.tree.is_alive(prev)
+        {
+            ctx.window.remove_node(prev);
+        }
+        self.active_card = None;
+
+        let scrim = ctx.mount_box(
+            self.overlay_root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_all(px(0.0))
+                .column()
+                .justify_end()
+                .padding(LogicalEdges::new(
+                    px(POPOVER_EDGE_MARGIN),
+                    px(0.0),
+                    px(POPOVER_EDGE_MARGIN),
+                    px(POPOVER_BOTTOM_OFFSET),
+                )),
+            VisualStyle::default().with_background(Color::TRANSPARENT),
         );
+        ctx.set_z_index(scrim, POPOVER_Z_INDEX);
+        let pop_dismiss = Rc::clone(&self.active_popover);
+        ctx.window
+            .interaction
+            .on_event(scrim, EventPhase::Target, move |ev| {
+                if let RoutedEvent::PointerDown {
+                    button: PointerButton::Primary,
+                    ..
+                } = ev.event
+                {
+                    pop_dismiss.set(ActivePopover::None);
+                    return Propagation::Stop;
+                }
+                Propagation::Continue
+            });
 
         let anchor_layout = match popover {
             ActivePopover::Sessions => LayoutStyle::default().row().width_percent(1.0),
@@ -312,7 +331,7 @@ impl StatusBar {
                 .justify_end(),
             ActivePopover::None => return,
         };
-        let anchor_row = ctx.mount_box(self.popover_scrim, anchor_layout, VisualStyle::default());
+        let anchor_row = ctx.mount_box(scrim, anchor_layout, VisualStyle::default());
         if let Ok(rare) = ctx.window.tree.rare_mut(anchor_row) {
             rare.pointer_transparent = true;
         }
@@ -327,6 +346,11 @@ impl StatusBar {
             )
             .z_index(POPOVER_Z_INDEX + 1)
             .mount(ctx, anchor_row);
+        if changed_kind {
+            OverlayTransition::animate_enter(ctx, card, OverlayDirection::FromBottom);
+        }
+        self.active_scrim = Some(scrim);
+        self.active_card = Some(card);
 
         match popover {
             ActivePopover::Sessions => {

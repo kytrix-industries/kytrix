@@ -10,7 +10,10 @@ pub use format::{
     format_quantity_split, format_signed_delta, split_trailing_zeros,
 };
 pub use icon::{Icon, IconName};
-pub use interactive::{InteractiveState, wire_click_handler};
+pub use interactive::{
+    InteractiveState, OverlayDirection, OverlayTransition, attach_button_motion,
+    attach_input_motion, attach_row_motion, attach_swatch_motion, wire_click_handler,
+};
 pub use surface::{
     CanvasRoot, EmptyState, GlassOverlay, GlassPanel, PanelHeader, Separator, Skeleton, SunkenBox,
 };

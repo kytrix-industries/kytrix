@@ -1,21 +1,23 @@
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
+    color::Color,
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPx, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::TextAlign,
-    tree::{NodeId, VirtualListState},
+    tree::{FocusPolicy, NodeId, VirtualListState},
 };
 
 use crate::{
-    kit::{Icon, IconName, Separator, UiContext, wire_click_handler},
+    kit::{Icon, IconName, Separator, UiContext, attach_row_motion, wire_click_handler},
     theme::{SurfaceRole, TextRole},
 };
 
 pub type RowClickCallback = Rc<RefCell<dyn FnMut(usize)>>;
 pub type GridScrollCallback = Rc<RefCell<dyn FnMut(f32)>>;
+pub type SortClickCallback = Rc<RefCell<dyn FnMut(usize)>>;
 
 #[derive(Clone, Debug)]
 pub enum DataGridRowKind {
@@ -126,6 +128,7 @@ impl DataGridModel {
 pub struct DataGrid {
     pub columns: Vec<GridColumn>,
     pub sticky_header: bool,
+    pub on_sort: Option<SortClickCallback>,
 }
 
 impl DataGrid {
@@ -133,7 +136,85 @@ impl DataGrid {
         Self {
             columns,
             sticky_header: true,
+            on_sort: None,
         }
+    }
+
+    pub fn on_sort(mut self, cb: impl FnMut(usize) + 'static) -> Self {
+        self.on_sort = Some(Rc::new(RefCell::new(cb)));
+        self
+    }
+
+    fn mount_header(&self, ctx: &mut UiContext<'_>, root: NodeId) {
+        let hdr = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(24.0))
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                .align_center()
+                .gap(px(6.0), px(0.0)),
+            VisualStyle::default(),
+        );
+        for (col_idx, col) in self.columns.iter().enumerate() {
+            let mut cell_layout = LayoutStyle::default()
+                .row()
+                .height(px(20.0))
+                .padding(LogicalEdges::xy(px(3.0), px(0.0)))
+                .align_center()
+                .min_width(px(0.0))
+                .gap(px(3.0), px(0.0));
+            cell_layout = match col.fixed_width {
+                Some(w) => cell_layout.width(w).flex_shrink(0.0),
+                None => cell_layout.flex_grow(col.width_flex),
+            };
+            cell_layout = match col.align {
+                ColumnAlign::Left => cell_layout,
+                ColumnAlign::Center => cell_layout.justify_center(),
+                ColumnAlign::Right => cell_layout.justify_end(),
+            };
+            let cell = ctx.mount_box(
+                hdr,
+                cell_layout,
+                VisualStyle::default().with_radius(ctx.theme.radius.micro),
+            );
+            if let Some(sort_cb) = &self.on_sort {
+                ctx.set_cursor(cell, Cursor::Pointer);
+                ctx.set_focusable(cell, FocusPolicy::TabStop);
+                attach_row_motion(ctx, cell, Color::TRANSPARENT, false);
+                let cb = Rc::clone(sort_cb);
+                wire_click_handler(ctx, cell, false, move || {
+                    (cb.borrow_mut())(col_idx);
+                });
+            }
+            let mut ts = ctx
+                .theme
+                .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
+            ts.align = match col.align {
+                ColumnAlign::Left => TextAlign::Start,
+                ColumnAlign::Center => TextAlign::Center,
+                ColumnAlign::Right => TextAlign::End,
+            };
+            ctx.mount_text_styled(cell, col.label.clone(), ts, LayoutStyle::default());
+            match col.sort {
+                SortDirection::Ascending => {
+                    Icon::new(IconName::SortAsc)
+                        .size(px(9.0))
+                        .color(ctx.theme.palette.accent)
+                        .mount(ctx, cell);
+                }
+                SortDirection::Descending => {
+                    Icon::new(IconName::SortDesc)
+                        .size(px(9.0))
+                        .color(ctx.theme.palette.accent)
+                        .mount(ctx, cell);
+                }
+                SortDirection::None => {}
+            }
+        }
+        Separator::horizontal().mount(ctx, root);
     }
 
     pub fn mount_virtual<F>(
@@ -162,59 +243,7 @@ impl DataGrid {
         );
 
         if self.sticky_header {
-            let hdr = ctx.mount_box(
-                root,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .height(px(24.0))
-                    .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                    .align_center()
-                    .gap(px(6.0), px(0.0)),
-                VisualStyle::default(),
-            );
-            for col in &self.columns {
-                let mut cell_layout = LayoutStyle::default()
-                    .row()
-                    .align_center()
-                    .gap(px(3.0), px(0.0));
-                cell_layout = match col.fixed_width {
-                    Some(w) => cell_layout.width(w).flex_shrink(0.0),
-                    None => cell_layout.flex_grow(col.width_flex),
-                };
-                cell_layout = match col.align {
-                    ColumnAlign::Left => cell_layout,
-                    ColumnAlign::Center => cell_layout.justify_center(),
-                    ColumnAlign::Right => cell_layout.justify_end(),
-                };
-                let cell = ctx.mount_box(hdr, cell_layout, VisualStyle::default());
-                ctx.set_cursor(cell, Cursor::Pointer);
-                let mut ts = ctx
-                    .theme
-                    .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
-                ts.align = match col.align {
-                    ColumnAlign::Left => TextAlign::Start,
-                    ColumnAlign::Center => TextAlign::Center,
-                    ColumnAlign::Right => TextAlign::End,
-                };
-                ctx.mount_text_styled(cell, col.label.clone(), ts, LayoutStyle::default());
-                match col.sort {
-                    SortDirection::Ascending => {
-                        Icon::new(IconName::SortAsc)
-                            .size(px(9.0))
-                            .color(ctx.theme.palette.accent)
-                            .mount(ctx, cell);
-                    }
-                    SortDirection::Descending => {
-                        Icon::new(IconName::SortDesc)
-                            .size(px(9.0))
-                            .color(ctx.theme.palette.accent)
-                            .mount(ctx, cell);
-                    }
-                    SortDirection::None => {}
-                }
-            }
-            Separator::horizontal().mount(ctx, root);
+            self.mount_header(ctx, root);
         }
 
         let range = model.visible_range();
@@ -231,8 +260,13 @@ impl DataGrid {
         for row_idx in range.clone() {
             let is_selected = model.selected_row == Some(row_idx);
             let mut row_vis = ctx.theme.surface_visual(SurfaceRole::FlatRow);
+            let rest_bg = if is_selected {
+                ctx.theme.palette.accent_soft
+            } else {
+                Color::TRANSPARENT
+            };
             if is_selected {
-                row_vis = row_vis.with_background(ctx.theme.palette.accent_soft);
+                row_vis = row_vis.with_background(rest_bg);
             }
             let row = ctx.mount_box(
                 body,
@@ -248,9 +282,10 @@ impl DataGrid {
             ctx.set_a11y(
                 row,
                 accesskit::Role::Row,
-                SmolStr::new(format!("row {row_idx}")),
+                format_smolstr!("row {row_idx}"),
                 None,
             );
+            attach_row_motion(ctx, row, rest_bg, false);
             for (col_idx, col) in self.columns.iter().enumerate() {
                 let mut cell_layout = LayoutStyle::default().row().align_center();
                 cell_layout = match col.fixed_width {
@@ -315,45 +350,7 @@ impl DataGrid {
         }
 
         if self.sticky_header {
-            let hdr = ctx.mount_box(
-                root,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .height(px(24.0))
-                    .flex_shrink(0.0)
-                    .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                    .align_center()
-                    .gap(px(6.0), px(0.0)),
-                VisualStyle::default(),
-            );
-            for col in &self.columns {
-                let mut cell_layout = LayoutStyle::default()
-                    .row()
-                    .align_center()
-                    .min_width(px(0.0))
-                    .gap(px(3.0), px(0.0));
-                cell_layout = match col.fixed_width {
-                    Some(w) => cell_layout.width(w).flex_shrink(0.0),
-                    None => cell_layout.flex_grow(col.width_flex),
-                };
-                cell_layout = match col.align {
-                    ColumnAlign::Left => cell_layout,
-                    ColumnAlign::Center => cell_layout.justify_center(),
-                    ColumnAlign::Right => cell_layout.justify_end(),
-                };
-                let cell = ctx.mount_box(hdr, cell_layout, VisualStyle::default());
-                let mut ts = ctx
-                    .theme
-                    .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
-                ts.align = match col.align {
-                    ColumnAlign::Left => TextAlign::Start,
-                    ColumnAlign::Center => TextAlign::Center,
-                    ColumnAlign::Right => TextAlign::End,
-                };
-                ctx.mount_text_styled(cell, col.label.clone(), ts, LayoutStyle::default());
-            }
-            Separator::horizontal().mount(ctx, root);
+            self.mount_header(ctx, root);
         }
 
         let range = model.visible_range();
@@ -419,9 +416,14 @@ impl DataGrid {
                 DataGridRowKind::Cells => {
                     let is_selected = model.selected_row == Some(row_idx);
                     let mut row_vis = ctx.theme.surface_visual(SurfaceRole::FlatRow);
+                    let rest_bg = if is_selected {
+                        ctx.theme.palette.accent_soft
+                    } else {
+                        Color::TRANSPARENT
+                    };
                     if is_selected {
                         row_vis = row_vis
-                            .with_background(ctx.theme.palette.accent_soft)
+                            .with_background(rest_bg)
                             .with_border(px(1.0), ctx.theme.palette.accent_border)
                             .with_radius(ctx.theme.radius.control);
                     }
@@ -440,11 +442,13 @@ impl DataGrid {
                     ctx.set_a11y(
                         row,
                         accesskit::Role::Row,
-                        SmolStr::new(format!("row {row_idx}")),
+                        format_smolstr!("row {row_idx}"),
                         None,
                     );
+                    attach_row_motion(ctx, row, rest_bg, false);
                     if let Some(click_cb) = &on_row_click {
                         ctx.set_cursor(row, Cursor::Pointer);
+                        ctx.set_focusable(row, FocusPolicy::TabStop);
                         let cb = Rc::clone(click_cb);
                         wire_click_handler(ctx, row, false, move || {
                             (cb.borrow_mut())(row_idx);

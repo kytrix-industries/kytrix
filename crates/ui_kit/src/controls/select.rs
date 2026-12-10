@@ -2,7 +2,10 @@ use std::{cell::RefCell, rc::Rc};
 
 use smol_str::SmolStr;
 use ui_core::{
-    interaction::{PopupId, PopupKind, PopupPlacement, PopupSide},
+    event::KeyCode,
+    interaction::{
+        EventPhase, PopupId, PopupKind, PopupPlacement, PopupSide, Propagation, RoutedEvent,
+    },
     math::{LogicalEdges, LogicalPx, LogicalRect, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     tree::{FocusPolicy, NodeId},
@@ -10,7 +13,10 @@ use ui_core::{
 
 use crate::{
     controls::TextInput,
-    kit::{GlassOverlay, Icon, IconName, UiContext, wire_click_handler},
+    kit::{
+        GlassOverlay, Icon, IconName, OverlayDirection, OverlayTransition, UiContext,
+        attach_button_motion, attach_row_motion, wire_click_handler,
+    },
     theme::{ControlSize, SurfaceRole, TextRole},
 };
 
@@ -44,6 +50,7 @@ pub struct Select {
     pub width: LogicalPx,
     pub open: bool,
     pub disabled: bool,
+    pub animate_enter: bool,
     pub anchor: LogicalRect,
 }
 
@@ -57,6 +64,7 @@ impl Select {
             width: px(140.0),
             open: false,
             disabled: false,
+            animate_enter: true,
             anchor: LogicalRect::ZERO,
         }
     }
@@ -87,135 +95,17 @@ impl Select {
         self
     }
 
+    pub const fn animate_enter(mut self, animate: bool) -> Self {
+        self.animate_enter = animate;
+        self
+    }
+
     pub fn mount(
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
     ) -> (NodeId, Option<(NodeId, PopupId)>) {
-        let h = ctx.theme.density.control_height(self.size);
-        let trigger = ctx.mount_surface(
-            parent,
-            SurfaceRole::Sunken,
-            LayoutStyle::default()
-                .row()
-                .size(self.width, h)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(px(6.0), px(0.0)),
-        );
-        let current_label = self
-            .selected
-            .and_then(|i| self.options.get(i))
-            .map(|o| o.label.clone())
-            .unwrap_or_else(|| self.placeholder.clone());
-        let fg = if self.selected.is_some() {
-            ctx.theme.palette.text_primary
-        } else {
-            ctx.theme.palette.text_muted
-        };
-        ctx.set_a11y(
-            trigger,
-            accesskit::Role::ComboBox,
-            current_label.clone(),
-            None,
-        );
-        ctx.set_focusable(trigger, FocusPolicy::TabStop);
-        ctx.set_cursor(trigger, Cursor::Pointer);
-
-        ctx.mount_text(
-            trigger,
-            current_label,
-            TextRole::Body,
-            fg,
-            LayoutStyle::default().flex_grow(1.0),
-        );
-        Icon::new(if self.open {
-            IconName::ChevronUp
-        } else {
-            IconName::ChevronDown
-        })
-        .size(px(11.0))
-        .color(ctx.theme.palette.text_muted)
-        .mount(ctx, trigger);
-
-        let popup = if self.open {
-            let root = ctx.root();
-            let list = GlassOverlay::new()
-                .layout(
-                    LayoutStyle::default()
-                        .absolute()
-                        .width(self.width)
-                        .padding(LogicalEdges::all(px(4.0)))
-                        .gap(px(0.0), px(2.0)),
-                )
-                .z_index(120)
-                .mount(ctx, root);
-            ctx.set_a11y(
-                list,
-                accesskit::Role::ListBox,
-                SmolStr::new_static("options"),
-                None,
-            );
-            for (idx, opt) in self.options.iter().enumerate() {
-                let is_sel = self.selected == Some(idx);
-                let row = ctx.mount_box(
-                    list,
-                    LayoutStyle::default()
-                        .row()
-                        .width_percent(1.0)
-                        .height(ctx.theme.density.row_height)
-                        .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                        .align_center()
-                        .justify_between(),
-                    if is_sel {
-                        VisualStyle::default()
-                            .with_background(ctx.theme.palette.accent_soft)
-                            .with_radius(ctx.theme.radius.control)
-                    } else {
-                        VisualStyle::default().with_radius(ctx.theme.radius.control)
-                    },
-                );
-                ctx.set_a11y(row, accesskit::Role::ListBoxOption, opt.label.clone(), None);
-                ctx.set_cursor(row, Cursor::Pointer);
-                ctx.mount_text(
-                    row,
-                    opt.label.clone(),
-                    TextRole::Body,
-                    if is_sel {
-                        ctx.theme.palette.accent
-                    } else {
-                        ctx.theme.palette.text_primary
-                    },
-                    LayoutStyle::default(),
-                );
-                if let Some(meta) = &opt.meta {
-                    ctx.mount_text(
-                        row,
-                        meta.clone(),
-                        TextRole::Micro,
-                        ctx.theme.palette.text_muted,
-                        LayoutStyle::default(),
-                    );
-                }
-            }
-            let pid = ctx.window.interaction.popups.open(
-                list,
-                PopupKind::Popover,
-                Some(PopupPlacement {
-                    anchor: self.anchor,
-                    side: PopupSide::Bottom,
-                    offset: 4.0,
-                    margin: 6.0,
-                }),
-                None,
-            );
-            Some((list, pid))
-        } else {
-            None
-        };
-
-        (trigger, popup)
+        self.mount_interactive(ctx, parent, || {}, |_| {}, None)
     }
 
     pub fn mount_with(
@@ -225,8 +115,26 @@ impl Select {
         on_toggle: impl FnMut() + 'static,
         on_select: impl FnMut(usize) + 'static,
     ) -> (NodeId, Option<(NodeId, PopupId)>) {
+        self.mount_interactive(ctx, parent, on_toggle, on_select, None)
+    }
+
+    pub fn mount_interactive(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_toggle: impl FnMut() + 'static,
+        on_select: impl FnMut(usize) + 'static,
+        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+    ) -> (NodeId, Option<(NodeId, PopupId)>) {
         let h = ctx.theme.density.control_height(self.size);
         let mut vis = ctx.theme.surface_visual(SurfaceRole::Sunken);
+        let rest_border = if self.open {
+            ctx.theme.palette.accent_border
+        } else {
+            ctx.theme.palette.divider
+        };
+        vis = vis.with_border(px(1.0), rest_border);
+        let rest_bg = vis.background;
         if self.disabled {
             vis = vis.with_opacity(0.45);
         }
@@ -274,6 +182,14 @@ impl Select {
             },
         );
         ctx.set_enabled(trigger, !self.disabled);
+        attach_button_motion(
+            ctx,
+            trigger,
+            rest_bg,
+            Some(rest_border),
+            false,
+            self.disabled,
+        );
         wire_click_handler(ctx, trigger, self.disabled, on_toggle);
 
         ctx.mount_text(
@@ -304,6 +220,9 @@ impl Select {
                 )
                 .z_index(160)
                 .mount(ctx, root);
+            if self.animate_enter {
+                OverlayTransition::animate_enter(ctx, list, OverlayDirection::FromTop);
+            }
             ctx.set_a11y(
                 list,
                 accesskit::Role::ListBox,
@@ -311,8 +230,15 @@ impl Select {
                 None,
             );
             let shared_select = Rc::new(RefCell::new(on_select));
+            let count = self.options.len();
+            let selected_idx = self.selected.unwrap_or(0);
             for (idx, opt) in self.options.iter().enumerate() {
                 let is_sel = self.selected == Some(idx);
+                let row_bg = if is_sel {
+                    ctx.theme.palette.accent_soft
+                } else {
+                    ui_core::color::Color::TRANSPARENT
+                };
                 let row = ctx.mount_box(
                     list,
                     LayoutStyle::default()
@@ -322,16 +248,14 @@ impl Select {
                         .padding(LogicalEdges::xy(px(8.0), px(0.0)))
                         .align_center()
                         .justify_between(),
-                    if is_sel {
-                        VisualStyle::default()
-                            .with_background(ctx.theme.palette.accent_soft)
-                            .with_radius(ctx.theme.radius.control)
-                    } else {
-                        VisualStyle::default().with_radius(ctx.theme.radius.control)
-                    },
+                    VisualStyle::default()
+                        .with_background(row_bg)
+                        .with_radius(ctx.theme.radius.control),
                 );
                 ctx.set_a11y(row, accesskit::Role::ListBoxOption, opt.label.clone(), None);
+                ctx.set_focusable(row, FocusPolicy::TabStop);
                 ctx.set_cursor(row, Cursor::Pointer);
+                attach_row_motion(ctx, row, row_bg, false);
                 let cb = Rc::clone(&shared_select);
                 wire_click_handler(ctx, row, false, move || {
                     (cb.borrow_mut())(idx);
@@ -357,6 +281,30 @@ impl Select {
                     );
                 }
             }
+            if count > 0 {
+                let cb_key = Rc::clone(&shared_select);
+                ctx.window
+                    .interaction
+                    .on_event(list, EventPhase::Bubble, move |ev| {
+                        if let RoutedEvent::KeyDown {
+                            key, repeat: false, ..
+                        } = ev.event
+                        {
+                            match key {
+                                KeyCode::ArrowDown => {
+                                    (cb_key.borrow_mut())((selected_idx + 1) % count);
+                                    return Propagation::Stop;
+                                }
+                                KeyCode::ArrowUp => {
+                                    (cb_key.borrow_mut())((selected_idx + count - 1) % count);
+                                    return Propagation::Stop;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Propagation::Continue
+                    });
+            }
             let pid = ctx.window.interaction.popups.open(
                 list,
                 PopupKind::Popover,
@@ -366,7 +314,7 @@ impl Select {
                     offset: 4.0,
                     margin: 6.0,
                 }),
-                None,
+                on_dismiss,
             );
             Some((list, pid))
         } else {
@@ -382,6 +330,7 @@ pub struct Combobox {
     pub options: Vec<SelectOption>,
     pub highlighted: usize,
     pub width: LogicalPx,
+    pub animate_enter: bool,
 }
 
 impl Combobox {
@@ -392,7 +341,28 @@ impl Combobox {
             options,
             highlighted: 0,
             width: px(240.0),
+            animate_enter: false,
         }
+    }
+
+    pub fn placeholder(mut self, text: impl Into<SmolStr>) -> Self {
+        self.placeholder = text.into();
+        self
+    }
+
+    pub const fn width(mut self, width: LogicalPx) -> Self {
+        self.width = width;
+        self
+    }
+
+    pub const fn highlighted(mut self, idx: usize) -> Self {
+        self.highlighted = idx;
+        self
+    }
+
+    pub const fn animate_enter(mut self, animate: bool) -> Self {
+        self.animate_enter = animate;
+        self
     }
 
     pub fn filtered(&self) -> Vec<&SelectOption> {
@@ -413,6 +383,16 @@ impl Combobox {
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, NodeId, Vec<NodeId>) {
+        self.mount_with(ctx, parent, |_| {}, |_| {})
+    }
+
+    pub fn mount_with(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_query: impl FnMut(SmolStr) + 'static,
+        on_select: impl FnMut(SmolStr) + 'static,
+    ) -> (NodeId, NodeId, Vec<NodeId>) {
         let panel = GlassOverlay::new()
             .layout(
                 LayoutStyle::default()
@@ -423,16 +403,35 @@ impl Combobox {
             )
             .z_index(130)
             .mount(ctx, parent);
+        if self.animate_enter {
+            OverlayTransition::animate_enter(ctx, panel, OverlayDirection::FromTop);
+        }
+
+        let matches: Vec<SelectOption> = self.filtered().into_iter().cloned().collect();
+        let shared_select = Rc::new(RefCell::new(on_select));
+        let highlighted = self.highlighted.min(matches.len().saturating_sub(1));
+        let submit_id = matches.get(highlighted).map(|o| o.id.clone());
+        let submit_sel = Rc::clone(&shared_select);
+
         let (_, input_node) = TextInput::new(self.query.clone())
             .placeholder(self.placeholder.clone())
             .leading_icon(IconName::Search)
+            .clearable(true)
             .focused(true)
-            .mount(ctx, panel);
+            .mount_with(ctx, panel, on_query, move |_| {
+                if let Some(id) = &submit_id {
+                    (submit_sel.borrow_mut())(id.clone());
+                }
+            });
 
-        let matches = self.filtered();
         let mut item_nodes = Vec::with_capacity(matches.len());
         for (idx, opt) in matches.into_iter().enumerate() {
-            let active = idx == self.highlighted;
+            let active = idx == highlighted;
+            let row_bg = if active {
+                ctx.theme.palette.accent_soft
+            } else {
+                ui_core::color::Color::TRANSPARENT
+            };
             let row = ctx.mount_box(
                 panel,
                 LayoutStyle::default()
@@ -442,21 +441,28 @@ impl Combobox {
                     .padding(LogicalEdges::xy(px(8.0), px(0.0)))
                     .align_center()
                     .justify_between(),
-                if active {
-                    VisualStyle::default()
-                        .with_background(ctx.theme.palette.accent_soft)
-                        .with_radius(ctx.theme.radius.control)
-                } else {
-                    VisualStyle::default().with_radius(ctx.theme.radius.control)
-                },
+                VisualStyle::default()
+                    .with_background(row_bg)
+                    .with_radius(ctx.theme.radius.control),
             );
             ctx.set_a11y(row, accesskit::Role::ListBoxOption, opt.label.clone(), None);
+            ctx.set_focusable(row, FocusPolicy::TabStop);
             ctx.set_cursor(row, Cursor::Pointer);
+            attach_row_motion(ctx, row, row_bg, false);
+            let cb = Rc::clone(&shared_select);
+            let opt_id = opt.id.clone();
+            wire_click_handler(ctx, row, false, move || {
+                (cb.borrow_mut())(opt_id.clone());
+            });
             ctx.mount_text(
                 row,
                 opt.label.clone(),
                 TextRole::Body,
-                ctx.theme.palette.text_primary,
+                if active {
+                    ctx.theme.palette.accent
+                } else {
+                    ctx.theme.palette.text_primary
+                },
                 LayoutStyle::default(),
             );
             if let Some(meta) = &opt.meta {

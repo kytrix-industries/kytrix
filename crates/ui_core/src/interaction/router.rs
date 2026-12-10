@@ -1,4 +1,4 @@
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use smol_str::SmolStr;
 
 use crate::{
@@ -7,7 +7,7 @@ use crate::{
         focus::{FocusManager, is_same_or_ancestor},
         popup::PopupStack,
     },
-    math::{LogicalPoint, px},
+    math::{LogicalPoint, LogicalRect, px},
     style::Cursor,
     tree::{DomTree, NodeId, hitbox::HitboxList, scroll::ScrollStore},
 };
@@ -81,9 +81,11 @@ pub struct DispatchedEvent {
     pub current: NodeId,
     pub phase: EventPhase,
     pub event: RoutedEvent,
+    pub current_rect: LogicalRect,
 }
 
 pub type EventHandler = Box<dyn FnMut(&DispatchedEvent) -> Propagation>;
+pub type EditorChangeHandler = Box<dyn FnMut(&str)>;
 
 #[derive(Clone, Debug, Default)]
 pub struct DispatchOutcome {
@@ -109,6 +111,8 @@ pub struct InteractionEngine {
     last_down_button: Option<PointerButton>,
     click_count: u8,
     handlers: AHashMap<NodeId, Vec<(EventPhase, EventHandler)>>,
+    editor_change_handlers: AHashMap<NodeId, Vec<EditorChangeHandler>>,
+    auto_capture_nodes: AHashSet<NodeId>,
 }
 
 impl InteractionEngine {
@@ -134,10 +138,46 @@ impl InteractionEngine {
 
     pub fn remove_handlers(&mut self, node: NodeId) {
         self.handlers.remove(&node);
+        self.editor_change_handlers.remove(&node);
+    }
+
+    pub fn on_editor_change(&mut self, node: NodeId, handler: impl FnMut(&str) + 'static) {
+        self.editor_change_handlers
+            .entry(node)
+            .or_default()
+            .push(Box::new(handler));
+    }
+
+    pub fn emit_editor_change(&mut self, node: NodeId, text: &str) {
+        let Some(mut list) = self.editor_change_handlers.remove(&node) else {
+            return;
+        };
+        for cb in &mut list {
+            cb(text);
+        }
+        if let Some(existing) = self.editor_change_handlers.get_mut(&node) {
+            let mut merged = list;
+            merged.append(existing);
+            *existing = merged;
+        } else {
+            self.editor_change_handlers.insert(node, list);
+        }
+    }
+
+    pub fn pressed_node(&self) -> Option<NodeId> {
+        self.pressed_node
+    }
+
+    pub fn last_click_count(&self) -> u8 {
+        self.click_count
     }
 
     pub fn capture_pointer(&mut self, node: NodeId) {
         self.pointer_capture = Some(node);
+    }
+
+    pub fn enable_pointer_capture_on_down(&mut self, node: NodeId) {
+        self.auto_capture_nodes.insert(node);
     }
 
     pub fn release_pointer(&mut self, node: NodeId) {
@@ -174,6 +214,10 @@ impl InteractionEngine {
             .retain(|&n| !is_same_or_ancestor(tree, removed, n));
         self.handlers
             .retain(|&n, _| !is_same_or_ancestor(tree, removed, n));
+        self.editor_change_handlers
+            .retain(|&n, _| !is_same_or_ancestor(tree, removed, n));
+        self.auto_capture_nodes
+            .retain(|&n| !is_same_or_ancestor(tree, removed, n));
     }
 
     pub fn dispatch_input(
@@ -194,10 +238,11 @@ impl InteractionEngine {
             } => {
                 self.last_pointer_pos = *position;
                 let (target, cursor) = self.resolve_pointer_target(tree, hitboxes, *position);
-                let hovered_changed = self.update_hover_chain(tree, target, *position);
+                let hovered_changed = self.update_hover_chain(tree, scroll, target, *position);
                 let handled = target.is_some_and(|t| {
                     self.dispatch_path(
                         tree,
+                        scroll,
                         t,
                         RoutedEvent::PointerMove {
                             position: *position,
@@ -215,7 +260,8 @@ impl InteractionEngine {
                 }
             }
             InputKind::PointerLeave => {
-                let hovered_changed = self.update_hover_chain(tree, None, self.last_pointer_pos);
+                let hovered_changed =
+                    self.update_hover_chain(tree, scroll, None, self.last_pointer_pos);
                 DispatchOutcome {
                     hovered_changed,
                     ..Default::default()
@@ -239,10 +285,23 @@ impl InteractionEngine {
                         ..Default::default()
                     };
                 }
-                let target = self
+                let mut target = self
                     .pointer_capture
                     .filter(|&n| tree.is_alive(n))
                     .or(hit_node);
+                if self.pointer_capture.is_none()
+                    && let Some(t) = target
+                {
+                    let mut cur = Some(t);
+                    while let Some(n) = cur {
+                        if self.auto_capture_nodes.contains(&n) {
+                            self.pointer_capture = Some(n);
+                            target = Some(n);
+                            break;
+                        }
+                        cur = tree.parent(n);
+                    }
+                }
                 self.pressed_node = target;
                 let mut focus_changed = false;
                 if let Some(t) = target {
@@ -256,7 +315,7 @@ impl InteractionEngine {
                         focus_candidate = tree.parent(cand);
                     }
                     if focus_changed {
-                        self.emit_focus_diff(tree, prev_focus, self.focus.focused());
+                        self.emit_focus_diff(tree, scroll, prev_focus, self.focus.focused());
                     }
                 }
                 let dt = (self.clock_s - self.last_down_time_s).max(0.0);
@@ -278,6 +337,7 @@ impl InteractionEngine {
                 let handled = target.is_some_and(|t| {
                     self.dispatch_path(
                         tree,
+                        scroll,
                         t,
                         RoutedEvent::PointerDown {
                             position: *position,
@@ -306,6 +366,7 @@ impl InteractionEngine {
                 let handled_up = target.is_some_and(|t| {
                     self.dispatch_path(
                         tree,
+                        scroll,
                         t,
                         RoutedEvent::PointerUp {
                             position: *position,
@@ -322,6 +383,7 @@ impl InteractionEngine {
                     let click_target = if tree.is_ancestor(t, p) { t } else { p };
                     handled_click = self.dispatch_path(
                         tree,
+                        scroll,
                         click_target,
                         RoutedEvent::Click {
                             position: *position,
@@ -341,8 +403,9 @@ impl InteractionEngine {
             }
             InputKind::PointerCancel => {
                 let target = self.pointer_capture.take().or(self.pressed_node.take());
-                let handled =
-                    target.is_some_and(|t| self.dispatch_path(tree, t, RoutedEvent::PointerCancel));
+                let handled = target.is_some_and(|t| {
+                    self.dispatch_path(tree, scroll, t, RoutedEvent::PointerCancel)
+                });
                 DispatchOutcome {
                     target,
                     handled,
@@ -363,6 +426,7 @@ impl InteractionEngine {
                 let handled_event = target.is_some_and(|t| {
                     self.dispatch_path(
                         tree,
+                        scroll,
                         t,
                         RoutedEvent::Scroll {
                             position: *position,
@@ -408,7 +472,7 @@ impl InteractionEngine {
                         self.focus.tab_next(tree)
                     };
                     if next != prev {
-                        self.emit_focus_diff(tree, prev, next);
+                        self.emit_focus_diff(tree, scroll, prev, next);
                         let scroll_changed = self.focus.reveal_focused(tree, scroll);
                         return DispatchOutcome {
                             target: next,
@@ -423,6 +487,7 @@ impl InteractionEngine {
                 let handled = target.is_some_and(|t| {
                     self.dispatch_path(
                         tree,
+                        scroll,
                         t,
                         RoutedEvent::KeyDown {
                             key: *code,
@@ -448,6 +513,7 @@ impl InteractionEngine {
                 let handled = target.is_some_and(|t| {
                     self.dispatch_path(
                         tree,
+                        scroll,
                         t,
                         RoutedEvent::KeyUp {
                             key: *code,
@@ -495,6 +561,7 @@ impl InteractionEngine {
     fn update_hover_chain(
         &mut self,
         tree: &DomTree,
+        scroll: &ScrollStore,
         target: Option<NodeId>,
         pos: LogicalPoint,
     ) -> bool {
@@ -520,10 +587,19 @@ impl InteractionEngine {
         self.hovered_chain = next_chain;
 
         for node in leaving {
-            self.invoke_node_handlers(node, node, EventPhase::Target, &RoutedEvent::PointerLeave);
+            self.invoke_node_handlers(
+                tree,
+                scroll,
+                node,
+                node,
+                EventPhase::Target,
+                &RoutedEvent::PointerLeave,
+            );
         }
         for node in entering {
             self.invoke_node_handlers(
+                tree,
+                scroll,
                 node,
                 node,
                 EventPhase::Target,
@@ -533,16 +609,22 @@ impl InteractionEngine {
         true
     }
 
-    fn emit_focus_diff(&mut self, tree: &DomTree, prev: Option<NodeId>, next: Option<NodeId>) {
+    fn emit_focus_diff(
+        &mut self,
+        tree: &DomTree,
+        scroll: &ScrollStore,
+        prev: Option<NodeId>,
+        next: Option<NodeId>,
+    ) {
         if let Some(old) = prev
             && tree.is_alive(old)
         {
-            self.dispatch_path(tree, old, RoutedEvent::FocusOut);
+            self.dispatch_path(tree, scroll, old, RoutedEvent::FocusOut);
         }
         if let Some(new_node) = next
             && tree.is_alive(new_node)
         {
-            self.dispatch_path(tree, new_node, RoutedEvent::FocusIn);
+            self.dispatch_path(tree, scroll, new_node, RoutedEvent::FocusIn);
         }
     }
 
@@ -578,7 +660,13 @@ impl InteractionEngine {
         any_scrolled
     }
 
-    fn dispatch_path(&mut self, tree: &DomTree, target: NodeId, event: RoutedEvent) -> bool {
+    fn dispatch_path(
+        &mut self,
+        tree: &DomTree,
+        scroll: &ScrollStore,
+        target: NodeId,
+        event: RoutedEvent,
+    ) -> bool {
         let mut path = Vec::new();
         let mut cursor = Some(target);
         while let Some(node) = cursor {
@@ -589,17 +677,20 @@ impl InteractionEngine {
 
         let mut handled = false;
         for &node in &path[..path.len().saturating_sub(1)] {
-            let prop = self.invoke_node_handlers(target, node, EventPhase::Capture, &event);
+            let prop =
+                self.invoke_node_handlers(tree, scroll, target, node, EventPhase::Capture, &event);
             if prop != Propagation::Continue {
                 return true;
             }
         }
-        let target_prop = self.invoke_node_handlers(target, target, EventPhase::Target, &event);
+        let target_prop =
+            self.invoke_node_handlers(tree, scroll, target, target, EventPhase::Target, &event);
         if target_prop != Propagation::Continue {
             return true;
         }
         for &node in path[..path.len().saturating_sub(1)].iter().rev() {
-            let prop = self.invoke_node_handlers(target, node, EventPhase::Bubble, &event);
+            let prop =
+                self.invoke_node_handlers(tree, scroll, target, node, EventPhase::Bubble, &event);
             if prop != Propagation::Continue {
                 handled = true;
                 break;
@@ -610,6 +701,8 @@ impl InteractionEngine {
 
     fn invoke_node_handlers(
         &mut self,
+        tree: &DomTree,
+        scroll: &ScrollStore,
         target: NodeId,
         current: NodeId,
         phase: EventPhase,
@@ -618,11 +711,32 @@ impl InteractionEngine {
         let Some(list) = self.handlers.get_mut(&current) else {
             return Propagation::Continue;
         };
+        let mut current_rect = tree
+            .geometry(current)
+            .map_or(LogicalRect::ZERO, |g| g.world_rect);
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        let mut anc = tree.parent(current);
+        let mut guard = 0usize;
+        while let Some(a) = anc {
+            guard += 1;
+            if guard > 4096 {
+                break;
+            }
+            if let Some(s) = scroll.get(a) {
+                sx += s.offset.x.value();
+                sy += s.offset.y.value();
+            }
+            anc = tree.parent(a);
+        }
+        current_rect.origin.x = px(current_rect.origin.x.value() - sx);
+        current_rect.origin.y = px(current_rect.origin.y.value() - sy);
         let dispatched = DispatchedEvent {
             target,
             current,
             phase,
             event: event.clone(),
+            current_rect,
         };
         let mut result = Propagation::Continue;
         for (h_phase, handler) in list.iter_mut() {

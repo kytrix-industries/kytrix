@@ -1,26 +1,39 @@
+use std::sync::Arc;
+
 use ahash::AHashMap;
 use taffy::AvailableSpace;
 
 use crate::{
     a11y::A11yProjector,
-    animation::{AnimationTimeline, MotionTable},
+    animation::{
+        AnimationHandle, AnimationTimeline, Easing, MotionTable, PropertyKind, RepeatMode,
+        TransitionCurve,
+    },
     app::{hud::DebugHud, pacer::FramePacer},
     chart::ChartStore,
-    color::Color,
-    event::{InputKind, KeyCode, KeyState, Modifiers},
+    color::{Color, ColorSpace},
+    event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
     interaction::{DispatchOutcome, InteractionEngine},
     layout::{LayoutReport, LayoutStore, LeafMeasurer},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     render::{RenderStats, RendererBackend},
     resources::ImageStore,
     scene::{DisplayList, PaintContext, paint_scene},
-    style::cascade::resolve_dirty_subtrees,
-    text::{GlyphAtlas, RasterMode, TextEditor, TextShaper, TextStore, TextStyle},
+    style::{NodeStateStyle, StateStyleTarget, cascade::resolve_dirty_subtrees},
+    text::{GlyphAtlas, RasterMode, ShapedParagraph, TextEditor, TextShaper, TextStore, TextStyle},
     tree::{
         DomTree, NodeId, NodeKind, WindowId, dirty::DirtyFlags, hitbox::HitboxList,
         scroll::ScrollStore,
     },
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NodeInteractiveKey {
+    pressed: bool,
+    hovered: bool,
+    focused: bool,
+    focus_visible: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameOutcome {
@@ -45,6 +58,7 @@ pub struct Window {
     pub charts: ChartStore,
     pub images: ImageStore,
     pub editors: AHashMap<NodeId, TextEditor>,
+    pub state_styles: AHashMap<NodeId, NodeStateStyle>,
     pub timeline: AnimationTimeline,
     pub motion: MotionTable,
     pub interaction: InteractionEngine,
@@ -59,6 +73,11 @@ pub struct Window {
     pub raster_mode: RasterMode,
     pub last_render_stats: RenderStats,
     pub frame_index: u64,
+    applied_states: AHashMap<NodeId, NodeInteractiveKey>,
+    editor_layouts: AHashMap<NodeId, Arc<ShapedParagraph>>,
+    deferred_removals: Vec<(NodeId, AnimationHandle)>,
+    caret_reset_s: f64,
+    last_caret_visible: bool,
     scene_dirty: bool,
     has_ever_painted: bool,
 }
@@ -83,6 +102,7 @@ impl Window {
             charts: ChartStore::new(),
             images: ImageStore::new(),
             editors: AHashMap::new(),
+            state_styles: AHashMap::new(),
             timeline: AnimationTimeline::new(),
             motion: MotionTable::new(),
             interaction: InteractionEngine::new(),
@@ -97,6 +117,11 @@ impl Window {
             raster_mode: RasterMode::Grayscale,
             last_render_stats: RenderStats::default(),
             frame_index: 0,
+            applied_states: AHashMap::new(),
+            editor_layouts: AHashMap::new(),
+            deferred_removals: Vec::new(),
+            caret_reset_s: 0.0,
+            last_caret_visible: true,
             scene_dirty: true,
             has_ever_painted: false,
         }
@@ -113,6 +138,68 @@ impl Window {
     pub fn mark_scene_dirty(&mut self) {
         self.scene_dirty = true;
         self.pacer.request_redraw();
+    }
+
+    pub fn set_state_style(&mut self, node: NodeId, style: NodeStateStyle) {
+        self.state_styles.insert(node, style);
+        self.applied_states.entry(node).or_default();
+        self.mark_scene_dirty();
+    }
+
+    pub fn remove_state_style(&mut self, node: NodeId) {
+        self.state_styles.remove(&node);
+        self.applied_states.remove(&node);
+    }
+
+    pub fn set_pointer_transparent_subtree(&mut self, root: NodeId, transparent: bool) {
+        if !self.tree.is_alive(root) {
+            return;
+        }
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if let Ok(rare) = self.tree.rare_mut(node) {
+                rare.pointer_transparent = transparent;
+            }
+            let mut c = self.tree.first_child(node);
+            while let Some(child) = c {
+                stack.push(child);
+                c = self.tree.next_sibling(child);
+            }
+        }
+        self.mark_scene_dirty();
+    }
+
+    pub fn schedule_exit_removal(&mut self, node: NodeId, handle: AnimationHandle) {
+        if !self.tree.is_alive(node) {
+            return;
+        }
+        self.interaction.on_node_removed(&self.tree, node);
+        self.set_pointer_transparent_subtree(node, true);
+        if self.timeline.reduce_motion() || self.timeline.is_finished(handle) {
+            self.remove_node(node);
+            return;
+        }
+        self.deferred_removals.retain(|&(n, _)| n != node);
+        self.deferred_removals.push((node, handle));
+        self.pacer.request_redraw();
+    }
+
+    pub fn set_editor_text(&mut self, editor_node: NodeId, text: &str) {
+        let Some(editor) = self.editors.get_mut(&editor_node) else {
+            return;
+        };
+        editor.set_text(text);
+        let target = editor.target_text_node().unwrap_or(editor_node);
+        let (display, spans) = editor.display_text_and_spans();
+        let mut content = self.texts.get(target).cloned().unwrap_or_default();
+        content.text = display.into();
+        content.spans = spans;
+        content.version = content.version.wrapping_add(1);
+        self.texts.set(target, content);
+        self.tree
+            .mark_dirty(target, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+        self.caret_reset_s = self.timeline.now_s();
+        self.mark_scene_dirty();
     }
 
     pub fn resize(&mut self, viewport: LogicalSize, scale: ScaleFactor) {
@@ -137,14 +224,20 @@ impl Window {
                 self.charts.remove(n);
                 self.images.remove(n);
                 self.editors.remove(&n);
+                self.editor_layouts.remove(&n);
+                self.state_styles.remove(&n);
+                self.applied_states.remove(&n);
                 self.scroll.remove_node(n);
+                self.deferred_removals.retain(|&(dn, _)| dn != n);
             }
         }
         self.mark_scene_dirty();
     }
 
     pub fn handle_input(&mut self, input: &InputKind) -> DispatchOutcome {
-        let mut editor_changed = false;
+        let mut editor_handled = false;
+        let mut editor_emit: Option<(NodeId, String)> = None;
+
         if let InputKind::Key {
             code,
             state: KeyState::Down,
@@ -159,32 +252,49 @@ impl Window {
             let shift = modifiers.contains(Modifiers::SHIFT);
             let word = modifiers.contains(Modifiers::CTRL);
             let cmd = modifiers.primary_command();
-            let mutated = match code {
-                KeyCode::Backspace => editor.backspace(word, ts_ms),
-                KeyCode::Delete => editor.delete_forward(word, ts_ms),
+            let mut text_mutated = false;
+            let mut caret_or_sel_moved = false;
+            match code {
+                KeyCode::Backspace => {
+                    text_mutated = editor.backspace(word, ts_ms);
+                    caret_or_sel_moved = true;
+                }
+                KeyCode::Delete => {
+                    text_mutated = editor.delete_forward(word, ts_ms);
+                    caret_or_sel_moved = true;
+                }
                 KeyCode::ArrowLeft => {
                     editor.move_left(word, shift);
-                    true
+                    caret_or_sel_moved = true;
                 }
                 KeyCode::ArrowRight => {
                     editor.move_right(word, shift);
-                    true
+                    caret_or_sel_moved = true;
                 }
                 KeyCode::Home => {
                     editor.move_home(shift);
-                    true
+                    caret_or_sel_moved = true;
                 }
                 KeyCode::End => {
                     editor.move_end(shift);
-                    true
+                    caret_or_sel_moved = true;
                 }
                 KeyCode::KeyA if cmd => {
                     editor.select_all();
-                    true
+                    caret_or_sel_moved = true;
                 }
-                KeyCode::KeyZ if cmd && shift => editor.redo(),
-                KeyCode::KeyZ if cmd => editor.undo(),
-                KeyCode::KeyY if cmd => editor.redo(),
+                KeyCode::KeyZ if cmd && shift => {
+                    text_mutated = editor.redo();
+                    caret_or_sel_moved = text_mutated;
+                }
+                KeyCode::KeyZ if cmd => {
+                    text_mutated = editor.undo();
+                    caret_or_sel_moved = text_mutated;
+                }
+                KeyCode::KeyY if cmd => {
+                    text_mutated = editor.redo();
+                    caret_or_sel_moved = text_mutated;
+                }
                 _ => {
                     if !cmd
                         && !modifiers.contains(Modifiers::ALT)
@@ -192,56 +302,347 @@ impl Window {
                         && !t.is_empty()
                         && !t.chars().all(|c| c.is_control())
                     {
-                        editor.insert_text(t.as_str(), ts_ms)
-                    } else {
-                        false
+                        text_mutated = editor.insert_text(t.as_str(), ts_ms);
+                        caret_or_sel_moved = text_mutated;
                     }
                 }
-            };
-            if mutated {
-                let (display, spans) = editor.display_text_and_spans();
-                let mut content = self.texts.get(focused).cloned().unwrap_or_default();
-                content.text = display.into();
-                content.spans = spans;
-                content.version = content.version.wrapping_add(1);
-                self.texts.set(focused, content);
-                self.tree
-                    .mark_dirty(focused, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+            }
+            if text_mutated || caret_or_sel_moved {
+                let target_text = editor.target_text_node().unwrap_or(focused);
+                if text_mutated {
+                    let (display, spans) = editor.display_text_and_spans();
+                    let mut content = self.texts.get(target_text).cloned().unwrap_or_default();
+                    content.text = display.into();
+                    content.spans = spans;
+                    content.version = content.version.wrapping_add(1);
+                    self.texts.set(target_text, content);
+                    self.tree
+                        .mark_dirty(target_text, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+                    editor_emit = Some((focused, editor.text()));
+                }
+                self.caret_reset_s = self.timeline.now_s();
                 self.mark_scene_dirty();
-                editor_changed = true;
+                editor_handled = true;
             }
         }
+
         let mut outcome =
             self.interaction
                 .dispatch_input(&self.tree, &self.hitboxes, &mut self.scroll, input);
-        if editor_changed {
+
+        if let Some((ed_node, next_text)) = editor_emit {
+            self.interaction.emit_editor_change(ed_node, &next_text);
+        }
+
+        match input {
+            InputKind::PointerDown {
+                position,
+                button: PointerButton::Primary,
+                modifiers,
+            } => {
+                if let Some(focused) = self.interaction.focus.focused()
+                    && self.editors.contains_key(&focused)
+                    && let Some(target) = outcome.target
+                    && (target == focused || self.tree.is_ancestor(focused, target))
+                    && let Some(layout) = self.editor_layouts.get(&focused).cloned()
+                {
+                    let text_node = self
+                        .editors
+                        .get(&focused)
+                        .and_then(|e| e.target_text_node())
+                        .unwrap_or(focused);
+                    if let Some(local) = self.world_to_node_local(text_node, *position)
+                        && let Some(editor) = self.editors.get_mut(&focused)
+                    {
+                        match self.interaction.last_click_count() {
+                            2 => editor.select_word_at(local, &layout),
+                            c if c >= 3 => editor.select_all(),
+                            _ => editor.pointer_hit(
+                                local,
+                                modifiers.contains(Modifiers::SHIFT),
+                                &layout,
+                            ),
+                        }
+                        self.caret_reset_s = self.timeline.now_s();
+                        self.mark_scene_dirty();
+                    }
+                }
+            }
+            InputKind::PointerMove { position, .. } => {
+                if let Some(focused) = self.interaction.focus.focused()
+                    && self.editors.contains_key(&focused)
+                    && let Some(pressed) = self.interaction.pressed_node()
+                    && (pressed == focused || self.tree.is_ancestor(focused, pressed))
+                    && let Some(layout) = self.editor_layouts.get(&focused).cloned()
+                {
+                    let text_node = self
+                        .editors
+                        .get(&focused)
+                        .and_then(|e| e.target_text_node())
+                        .unwrap_or(focused);
+                    if let Some(local) = self.world_to_node_local(text_node, *position)
+                        && let Some(editor) = self.editors.get_mut(&focused)
+                    {
+                        editor.pointer_hit(local, true, &layout);
+                        self.caret_reset_s = self.timeline.now_s();
+                        self.mark_scene_dirty();
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if editor_handled {
             outcome.handled = true;
         }
-        if outcome.scroll_changed
-            || outcome.focus_changed
-            || outcome.hovered_changed
-            || outcome.handled
-        {
-            self.mark_scene_dirty();
+        if outcome.focus_changed {
+            self.caret_reset_s = self.timeline.now_s();
         }
+        if outcome.scroll_changed || outcome.focus_changed {
+            self.mark_scene_dirty();
+        } else if outcome.hovered_changed || outcome.handled {
+            self.pacer.request_redraw();
+        }
+
         if let InputKind::Ime(ime) = input
             && let Some(focused) = self.interaction.focus.focused()
             && let Some(editor) = self.editors.get_mut(&focused)
         {
             let ts_ms = (self.timeline.now_s() * 1000.0) as u64;
             if editor.handle_ime(ime.clone(), ts_ms) {
+                let target_text = editor.target_text_node().unwrap_or(focused);
                 let (display, spans) = editor.display_text_and_spans();
-                let mut content = self.texts.get(focused).cloned().unwrap_or_default();
+                let mut content = self.texts.get(target_text).cloned().unwrap_or_default();
                 content.text = display.into();
                 content.spans = spans;
                 content.version = content.version.wrapping_add(1);
-                self.texts.set(focused, content);
+                self.texts.set(target_text, content);
                 self.tree
-                    .mark_dirty(focused, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+                    .mark_dirty(target_text, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+                let next_text = editor.text();
+                self.caret_reset_s = self.timeline.now_s();
                 self.mark_scene_dirty();
+                self.interaction.emit_editor_change(focused, &next_text);
             }
         }
+
+        self.reconcile_interactive_states();
         outcome
+    }
+
+    fn world_to_node_local(&self, node: NodeId, world_point: LogicalPoint) -> Option<LogicalPoint> {
+        let geom = self.tree.geometry(node)?;
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        let mut cur = self.tree.parent(node);
+        let mut guard = 0usize;
+        while let Some(anc) = cur {
+            guard += 1;
+            if guard > 4096 {
+                break;
+            }
+            if let Some(s) = self.scroll.get(anc) {
+                sx += s.offset.x.value();
+                sy += s.offset.y.value();
+            }
+            cur = self.tree.parent(anc);
+        }
+        Some(LogicalPoint::new(
+            px(world_point.x.value() - (geom.world_rect.origin.x.value() - sx)),
+            px(world_point.y.value() - (geom.world_rect.origin.y.value() - sy)),
+        ))
+    }
+
+    pub fn reconcile_interactive_states(&mut self) {
+        if self.state_styles.is_empty() {
+            return;
+        }
+        let nodes: Vec<NodeId> = self.state_styles.keys().copied().collect();
+        let focused_node = self.interaction.focus.focused();
+        let focus_visible_global = self.interaction.focus.focus_visible();
+        let pressed_node = self.interaction.pressed_node();
+
+        for node in nodes {
+            if !self.tree.is_alive(node) {
+                self.state_styles.remove(&node);
+                self.applied_states.remove(&node);
+                continue;
+            }
+            let match_within = self
+                .state_styles
+                .get(&node)
+                .is_some_and(|s| s.match_focus_within);
+            let disabled = self.tree.inherited_style(node).is_some_and(|s| !s.enabled);
+            let focused = !disabled
+                && focused_node
+                    .is_some_and(|f| f == node || (match_within && self.tree.is_ancestor(node, f)));
+            let focus_visible = focused && focus_visible_global;
+            let hovered = !disabled && self.interaction.is_hovered(node);
+            let pressed = !disabled
+                && hovered
+                && pressed_node.is_some_and(|p| p == node || self.tree.is_ancestor(node, p));
+
+            let next_key = NodeInteractiveKey {
+                pressed,
+                hovered,
+                focused,
+                focus_visible,
+            };
+            let prev_key = self.applied_states.get(&node).copied().unwrap_or_default();
+            if prev_key == next_key {
+                continue;
+            }
+            self.applied_states.insert(node, next_key);
+
+            let Some(style) = self.state_styles.get(&node).cloned() else {
+                continue;
+            };
+            let target = resolve_state_target(&style, next_key);
+            let dur = if prev_key.pressed != next_key.pressed {
+                style.press_duration_s
+            } else {
+                style.hover_duration_s
+            };
+            let vis = self.tree.visual_style(node);
+            let rest_bg = style
+                .rest
+                .fill
+                .or_else(|| vis.map(|v| v.background))
+                .unwrap_or(Color::TRANSPARENT);
+            let rest_border = style
+                .rest
+                .border_color
+                .or_else(|| vis.map(|v| v.rim.map_or(v.border.color, |r| r.base_hairline)))
+                .unwrap_or(Color::TRANSPARENT);
+
+            let cur = self.timeline.node_motion(node);
+            let curve = TransitionCurve::Timed {
+                duration_s: dur,
+                easing: Easing::EaseOut,
+                repeat: RepeatMode::Once,
+            };
+
+            let any_fill = style.rest.fill.is_some()
+                || style.hover.is_some_and(|t| t.fill.is_some())
+                || style.pressed.is_some_and(|t| t.fill.is_some())
+                || style.focused.is_some_and(|t| t.fill.is_some());
+            if any_fill {
+                let to_fill = target.fill.unwrap_or(rest_bg);
+                let from_fill = cur.fill.unwrap_or(rest_bg);
+                self.timeline.start_color(
+                    Some(node),
+                    PropertyKind::Fill,
+                    from_fill,
+                    to_fill,
+                    ColorSpace::Oklab,
+                    dur,
+                    Easing::EaseOut,
+                    RepeatMode::Once,
+                    0.0,
+                );
+            }
+
+            let any_border = style.rest.border_color.is_some()
+                || style.hover.is_some_and(|t| t.border_color.is_some())
+                || style.pressed.is_some_and(|t| t.border_color.is_some())
+                || style.focused.is_some_and(|t| t.border_color.is_some());
+            if any_border {
+                let to_border = target.border_color.unwrap_or(rest_border);
+                let from_border = cur.border_color.unwrap_or(rest_border);
+                self.timeline.start_color(
+                    Some(node),
+                    PropertyKind::BorderColor,
+                    from_border,
+                    to_border,
+                    ColorSpace::Oklab,
+                    dur,
+                    Easing::EaseOut,
+                    RepeatMode::Once,
+                    0.0,
+                );
+            }
+
+            let any_rim = style.rest.rim_boost.is_some()
+                || style.hover.is_some_and(|t| t.rim_boost.is_some())
+                || style.pressed.is_some_and(|t| t.rim_boost.is_some())
+                || style.focused.is_some_and(|t| t.rim_boost.is_some());
+            if any_rim {
+                let to_rim = target.rim_boost.unwrap_or(1.0);
+                let from_rim = cur.rim_boost.unwrap_or(1.0);
+                self.timeline.start_scalar(
+                    Some(node),
+                    PropertyKind::RimBoost,
+                    from_rim,
+                    to_rim,
+                    curve,
+                    0.0,
+                );
+            }
+
+            let any_scale = style.rest.scale.is_some()
+                || style.hover.is_some_and(|t| t.scale.is_some())
+                || style.pressed.is_some_and(|t| t.scale.is_some())
+                || style.focused.is_some_and(|t| t.scale.is_some());
+            if any_scale {
+                let to_scale = target.scale.unwrap_or(1.0);
+                self.timeline.start_scalar(
+                    Some(node),
+                    PropertyKind::ScaleX,
+                    cur.scale.x,
+                    to_scale,
+                    curve,
+                    0.0,
+                );
+                self.timeline.start_scalar(
+                    Some(node),
+                    PropertyKind::ScaleY,
+                    cur.scale.y,
+                    to_scale,
+                    curve,
+                    0.0,
+                );
+            }
+
+            let any_ty = style.rest.translate_y.is_some()
+                || style.hover.is_some_and(|t| t.translate_y.is_some())
+                || style.pressed.is_some_and(|t| t.translate_y.is_some())
+                || style.focused.is_some_and(|t| t.translate_y.is_some());
+            if any_ty {
+                let to_ty = target.translate_y.unwrap_or(0.0);
+                self.timeline.start_scalar(
+                    Some(node),
+                    PropertyKind::TranslateY,
+                    cur.translate.y,
+                    to_ty,
+                    curve,
+                    0.0,
+                );
+            }
+
+            let any_opacity = style.rest.opacity.is_some()
+                || style.hover.is_some_and(|t| t.opacity.is_some())
+                || style.pressed.is_some_and(|t| t.opacity.is_some())
+                || style.focused.is_some_and(|t| t.opacity.is_some());
+            if any_opacity {
+                let to_op = target.opacity.unwrap_or(1.0);
+                let from_op = cur.opacity.unwrap_or(1.0);
+                self.timeline.start_scalar(
+                    Some(node),
+                    PropertyKind::Opacity,
+                    from_op,
+                    to_op,
+                    curve,
+                    0.0,
+                );
+            }
+
+            if (prev_key.focus_visible != next_key.focus_visible && style.focus_ring.is_some())
+                || !self.motion.has_slot(node)
+            {
+                self.scene_dirty = true;
+            }
+            self.pacer.request_redraw();
+        }
     }
 
     pub fn text_byte_index_at(
@@ -268,6 +669,27 @@ impl Window {
         Some(shaped.hit_test(local).byte_index)
     }
 
+    fn is_node_paintable(&self, node: NodeId) -> bool {
+        let mut cur = Some(node);
+        while let Some(id) = cur {
+            if !self.tree.is_alive(id) {
+                return false;
+            }
+            if self
+                .tree
+                .layout_style(id)
+                .is_none_or(|ls| ls.taffy.display == taffy::style::Display::None)
+            {
+                return false;
+            }
+            if self.tree.visual_style(id).is_some_and(|v| v.opacity <= 0.0) {
+                return false;
+            }
+            cur = self.tree.parent(id);
+        }
+        true
+    }
+
     pub fn needs_work(&self) -> bool {
         let tree_dirty = self.tree.dirty.paint_dirty
             || self.tree.dirty.layout_dirty
@@ -276,6 +698,7 @@ impl Window {
             || !self.has_ever_painted
             || tree_dirty
             || self.timeline.has_active()
+            || !self.deferred_removals.is_empty()
             || self.scroll.has_active_inertia()
             || self.pacer.needs_redraw(self.timeline.has_active())
     }
@@ -289,11 +712,57 @@ impl Window {
         renderer: &mut dyn RendererBackend,
     ) -> Result<FrameOutcome, crate::error::RenderError> {
         self.interaction.set_clock(now_s);
+        self.reconcile_interactive_states();
         let anim_updated = self.timeline.advance(now_s);
         let inertia_moved = self.scroll.step_inertia(dt_s as f32);
         if !inertia_moved.is_empty() {
             self.scene_dirty = true;
         }
+
+        if !self.deferred_removals.is_empty() {
+            let mut to_remove = Vec::new();
+            self.deferred_removals.retain(|&(node, handle)| {
+                if !self.tree.is_alive(node) {
+                    return false;
+                }
+                if self.timeline.reduce_motion() || self.timeline.is_finished(handle) {
+                    to_remove.push(node);
+                    false
+                } else {
+                    true
+                }
+            });
+            for node in to_remove {
+                self.remove_node(node);
+            }
+        }
+
+        let focused_has_editor = self
+            .interaction
+            .focus
+            .focused()
+            .is_some_and(|f| self.editors.contains_key(&f));
+        let caret_visible = if !focused_has_editor || self.timeline.reduce_motion() {
+            true
+        } else {
+            (((now_s - self.caret_reset_s).max(0.0) / 0.53) as u64).is_multiple_of(2)
+        };
+        if focused_has_editor && caret_visible != self.last_caret_visible {
+            self.last_caret_visible = caret_visible;
+            self.scene_dirty = true;
+        }
+
+        if anim_updated > 0 {
+            let unbound_animated = self.timeline.animated_nodes().into_iter().any(|n| {
+                self.timeline.has_active_for(n)
+                    && !self.motion.has_slot(n)
+                    && self.is_node_paintable(n)
+            });
+            if unbound_animated {
+                self.scene_dirty = true;
+            }
+        }
+
         let tree_dirty = self.tree.dirty.paint_dirty
             || self.tree.dirty.layout_dirty
             || !self.tree.dirty.style_cascade.is_empty();
@@ -356,6 +825,8 @@ impl Window {
 
         let vp_px = self.viewport_px();
         let fence = renderer.completed_fence();
+        let focused_node = self.interaction.focus.focused();
+        let focus_visible = self.interaction.focus.focus_visible();
         {
             let mut paint_ctx = PaintContext {
                 tree: &self.tree,
@@ -363,6 +834,12 @@ impl Window {
                 texts: &self.texts,
                 charts: &self.charts,
                 images: &self.images,
+                editors: &self.editors,
+                editor_layouts: &mut self.editor_layouts,
+                state_styles: &self.state_styles,
+                focused_node,
+                focus_visible,
+                caret_visible,
                 shaper,
                 atlas,
                 timeline: &self.timeline,
@@ -432,6 +909,26 @@ impl Window {
             }
         }
     }
+}
+
+fn resolve_state_target(style: &NodeStateStyle, key: NodeInteractiveKey) -> StateStyleTarget {
+    let mut target = style.rest;
+    if key.focused
+        && let Some(f) = style.focused
+    {
+        target = target.overlay(f);
+    }
+    if key.hovered
+        && let Some(h) = style.hover
+    {
+        target = target.overlay(h);
+    }
+    if key.pressed
+        && let Some(p) = style.pressed
+    {
+        target = target.overlay(p);
+    }
+    target
 }
 
 fn offset_descendants(tree: &mut DomTree, root: NodeId, dx: f32, dy: f32) {

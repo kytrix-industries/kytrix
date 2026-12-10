@@ -1167,8 +1167,15 @@ impl RenderPipelines {
         let mut cursor = 0usize;
         while cursor < plan.batches.len() {
             match plan.batches[cursor] {
-                RenderBatch::PushLayer { opacity, .. } => {
+                RenderBatch::PushLayer {
+                    opacity, motion_id, ..
+                } => {
                     let slot_idx = layer_stack.len();
+                    let live_opacity = if motion_id != 0 {
+                        (opacity * motion.get(motion_id).opacity()).clamp(0.0, 1.0)
+                    } else {
+                        opacity
+                    };
                     let view = &self.layer_pool.slots[slot_idx].view;
                     {
                         let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1188,7 +1195,7 @@ impl RenderPipelines {
                             multiview_mask: None,
                         });
                     }
-                    layer_stack.push((slot_idx, opacity));
+                    layer_stack.push((slot_idx, live_opacity));
                     cursor += 1;
                 }
                 RenderBatch::PopLayer => {

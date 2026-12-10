@@ -1,5 +1,8 @@
-use smol_str::SmolStr;
+use std::{cell::RefCell, rc::Rc};
+
+use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
+    animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
     chart::{ChartContent, ChartLayer, DiscInstance, PolylineLayer},
     color::Color,
     math::{LogicalEdges, LogicalPoint, LogicalPx, px},
@@ -9,8 +12,9 @@ use ui_core::{
 };
 
 use crate::{
-    kit::{Icon, IconName, UiContext},
-    theme::{SurfaceRole, TextRole},
+    controls::{ButtonTone, IconButton},
+    kit::{Icon, IconName, UiContext, attach_swatch_motion, wire_click_handler},
+    theme::{ControlSize, SurfaceRole, TextRole},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,6 +33,7 @@ pub struct Badge {
     pub label: SmolStr,
     pub tone: BadgeTone,
     pub live_dot: bool,
+    pub pulse: bool,
     pub tabular: bool,
 }
 
@@ -38,6 +43,7 @@ impl Badge {
             label: label.into(),
             tone: BadgeTone::Neutral,
             live_dot: false,
+            pulse: false,
             tabular: true,
         }
     }
@@ -49,6 +55,11 @@ impl Badge {
 
     pub const fn live_dot(mut self, enabled: bool) -> Self {
         self.live_dot = enabled;
+        self
+    }
+
+    pub const fn pulse(mut self, enabled: bool) -> Self {
+        self.pulse = enabled;
         self
     }
 
@@ -87,13 +98,16 @@ impl Badge {
                     ctx.theme.palette.glow.beacon_alpha,
                 ),
             ]));
-            ctx.mount_chart(
+            let dot = ctx.mount_chart(
                 node,
                 chart,
                 LayoutStyle::default()
                     .size(px(8.0), px(8.0))
                     .flex_shrink(0.0),
             );
+            if self.pulse {
+                ctx.animate_pulse_opacity(dot, 0.45, 1.0, 1.6);
+            }
         }
 
         let mut ts = TextStyle::default()
@@ -139,6 +153,24 @@ impl AlertBanner {
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
+        self.mount_inner(ctx, parent, None)
+    }
+
+    pub fn mount_with_close(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_close: impl FnMut() + 'static,
+    ) -> NodeId {
+        self.mount_inner(ctx, parent, Some(Rc::new(RefCell::new(on_close))))
+    }
+
+    fn mount_inner(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_close: Option<Rc<RefCell<dyn FnMut()>>>,
+    ) -> NodeId {
         let p = ctx.theme.palette;
         let (fg, bg, icon) = match self.tone {
             AlertTone::Info => (p.info, p.info_soft, IconName::Info),
@@ -188,6 +220,14 @@ impl AlertBanner {
                 LayoutStyle::default(),
             );
         }
+        if let Some(cb) = on_close {
+            IconButton::new(IconName::Close, "Dismiss alert")
+                .tone(ButtonTone::Ghost)
+                .size(ControlSize::Xs)
+                .mount_with(ctx, box_node, move || {
+                    (cb.borrow_mut())();
+                });
+        }
         box_node
     }
 }
@@ -196,6 +236,7 @@ pub struct ProgressBar {
     pub value: f32,
     pub height: LogicalPx,
     pub tone: BadgeTone,
+    pub indeterminate: bool,
 }
 
 impl ProgressBar {
@@ -204,6 +245,7 @@ impl ProgressBar {
             value,
             height: px(4.0),
             tone: BadgeTone::Accent,
+            indeterminate: false,
         }
     }
 
@@ -214,6 +256,11 @@ impl ProgressBar {
 
     pub const fn tone(mut self, tone: BadgeTone) -> Self {
         self.tone = tone;
+        self
+    }
+
+    pub const fn indeterminate(mut self, indeterminate: bool) -> Self {
+        self.indeterminate = indeterminate;
         self
     }
 
@@ -242,9 +289,35 @@ impl ProgressBar {
             track,
             accesskit::Role::ProgressIndicator,
             SmolStr::new_static("progress"),
-            Some(SmolStr::new(format!("{:.0}%", frac * 100.0))),
+            if self.indeterminate {
+                Some(SmolStr::new_static("loading"))
+            } else {
+                Some(format_smolstr!("{:.0}%", frac * 100.0))
+            },
         );
-        if frac > 0.001 {
+        if self.indeterminate {
+            let bar = ctx.mount_box(
+                track,
+                LayoutStyle::default()
+                    .width_percent(0.32)
+                    .height_percent(1.0),
+                VisualStyle::default()
+                    .with_background(fill)
+                    .with_radius(px(2.0)),
+            );
+            ctx.window.timeline.start_scalar(
+                Some(bar),
+                PropertyKind::TranslateX,
+                -40.0,
+                220.0,
+                TransitionCurve::Timed {
+                    duration_s: 1.2,
+                    easing: Easing::EaseInOut,
+                    repeat: RepeatMode::InfinitePingPong,
+                },
+                0.0,
+            );
+        } else if frac > 0.001 {
             ctx.mount_box(
                 track,
                 LayoutStyle::default()
@@ -420,6 +493,15 @@ impl ColorPicker {
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, Vec<NodeId>) {
+        self.mount_with(ctx, parent, |_| {})
+    }
+
+    pub fn mount_with(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_select: impl FnMut(usize) + 'static,
+    ) -> (NodeId, Vec<NodeId>) {
         let host = ctx.mount_surface(
             parent,
             SurfaceRole::Sunken,
@@ -429,6 +511,7 @@ impl ColorPicker {
                 .padding(LogicalEdges::all(px(6.0)))
                 .gap(px(6.0), px(6.0)),
         );
+        let shared = Rc::new(RefCell::new(on_select));
         let mut nodes = Vec::with_capacity(self.swatches.len());
         for (idx, sw) in self.swatches.iter().enumerate() {
             let active = idx == self.selected;
@@ -453,6 +536,11 @@ impl ColorPicker {
             );
             ctx.set_focusable(cell, FocusPolicy::TabStop);
             ctx.set_cursor(cell, Cursor::Pointer);
+            attach_swatch_motion(ctx, cell, false);
+            let cb = Rc::clone(&shared);
+            wire_click_handler(ctx, cell, false, move || {
+                (cb.borrow_mut())(idx);
+            });
             nodes.push(cell);
         }
         (host, nodes)

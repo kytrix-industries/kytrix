@@ -1,6 +1,12 @@
+use std::{cell::RefCell, rc::Rc};
+
 use smol_str::SmolStr;
 use ui_core::{
-    interaction::{PopupId, PopupKind, PopupPlacement, PopupSide},
+    app::Window,
+    event::PointerButton,
+    interaction::{
+        EventPhase, PopupId, PopupKind, PopupPlacement, PopupSide, Propagation, RoutedEvent,
+    },
     math::{LogicalEdges, LogicalPx, LogicalRect, px},
     style::{LayoutStyle, VisualStyle},
     tree::NodeId,
@@ -8,14 +14,24 @@ use ui_core::{
 
 use crate::{
     controls::{AlertTone, Button, ButtonTone, IconButton},
-    kit::{GlassOverlay, Icon, IconName, UiContext},
-    theme::TextRole,
+    kit::{GlassOverlay, Icon, IconName, OverlayDirection, OverlayTransition, UiContext},
+    theme::{ControlSize, TextRole, Theme},
 };
+
+fn direction_for_side(side: PopupSide) -> OverlayDirection {
+    match side {
+        PopupSide::Top => OverlayDirection::FromBottom,
+        PopupSide::Bottom => OverlayDirection::FromTop,
+        PopupSide::Left => OverlayDirection::FromRight,
+        PopupSide::Right => OverlayDirection::FromLeft,
+    }
+}
 
 pub struct Tooltip {
     pub text: SmolStr,
     pub anchor: LogicalRect,
     pub side: PopupSide,
+    pub animate_enter: bool,
 }
 
 impl Tooltip {
@@ -24,11 +40,17 @@ impl Tooltip {
             text: text.into(),
             anchor,
             side: PopupSide::Top,
+            animate_enter: true,
         }
     }
 
     pub const fn side(mut self, side: PopupSide) -> Self {
         self.side = side;
+        self
+    }
+
+    pub const fn animate_enter(mut self, animate: bool) -> Self {
+        self.animate_enter = animate;
         self
     }
 
@@ -41,6 +63,12 @@ impl Tooltip {
             )
             .z_index(200)
             .mount(ctx, parent);
+        if let Ok(rare) = ctx.window.tree.rare_mut(tip) {
+            rare.pointer_transparent = true;
+        }
+        if self.animate_enter {
+            OverlayTransition::animate_enter(ctx, tip, direction_for_side(self.side));
+        }
         ctx.set_a11y(tip, accesskit::Role::Tooltip, self.text.clone(), None);
         ctx.mount_text(
             tip,
@@ -62,12 +90,24 @@ impl Tooltip {
         );
         (tip, pid)
     }
+
+    pub fn dismiss(
+        window: &mut Window,
+        node: NodeId,
+        pid: PopupId,
+        side: PopupSide,
+        theme: &Theme,
+    ) {
+        window.interaction.popups.close(pid);
+        OverlayTransition::animate_exit_and_remove(window, node, theme, direction_for_side(side));
+    }
 }
 
 pub struct Popover {
     pub anchor: LogicalRect,
     pub side: PopupSide,
     pub width: LogicalPx,
+    pub animate_enter: bool,
 }
 
 impl Popover {
@@ -76,11 +116,17 @@ impl Popover {
             anchor,
             side: PopupSide::Bottom,
             width,
+            animate_enter: true,
         }
     }
 
     pub const fn side(mut self, side: PopupSide) -> Self {
         self.side = side;
+        self
+    }
+
+    pub const fn animate_enter(mut self, animate: bool) -> Self {
+        self.animate_enter = animate;
         self
     }
 
@@ -100,6 +146,9 @@ impl Popover {
             )
             .z_index(140)
             .mount(ctx, parent);
+        if self.animate_enter {
+            OverlayTransition::animate_enter(ctx, node, direction_for_side(self.side));
+        }
         if let Ok(rare) = ctx.window.tree.rare_mut(node) {
             rare.is_popup_root = true;
         }
@@ -116,6 +165,17 @@ impl Popover {
         );
         (node, pid)
     }
+
+    pub fn dismiss(
+        window: &mut Window,
+        node: NodeId,
+        pid: PopupId,
+        side: PopupSide,
+        theme: &Theme,
+    ) {
+        window.interaction.popups.close(pid);
+        OverlayTransition::animate_exit_and_remove(window, node, theme, direction_for_side(side));
+    }
 }
 
 pub struct Dialog {
@@ -127,6 +187,7 @@ pub struct Dialog {
     pub show_confirm: bool,
     pub width: LogicalPx,
     pub dismissible: bool,
+    pub animate_enter: bool,
 }
 
 impl Dialog {
@@ -140,6 +201,7 @@ impl Dialog {
             show_confirm: true,
             width: px(380.0),
             dismissible: true,
+            animate_enter: true,
         }
     }
 
@@ -174,102 +236,18 @@ impl Dialog {
         self
     }
 
+    pub const fn animate_enter(mut self, animate: bool) -> Self {
+        self.animate_enter = animate;
+        self
+    }
+
     pub fn mount(
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
         on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
     ) -> (NodeId, NodeId, PopupId) {
-        let scrim = ctx.mount_box(
-            parent,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .align_center()
-                .justify_center(),
-            VisualStyle::default().with_background(ctx.theme.palette.scrim),
-        );
-        ctx.set_z_index(scrim, 220);
-
-        let modal = GlassOverlay::new()
-            .layout(
-                LayoutStyle::default()
-                    .column()
-                    .width(self.width)
-                    .padding(LogicalEdges::all(ctx.theme.spacing.xl))
-                    .gap(px(0.0), ctx.theme.spacing.lg),
-            )
-            .z_index(221)
-            .mount(ctx, scrim);
-        ctx.set_a11y(modal, accesskit::Role::Dialog, self.title.clone(), None);
-        if let Ok(rare) = ctx.window.tree.rare_mut(modal) {
-            rare.is_popup_root = true;
-            rare.is_focus_scope = true;
-            rare.is_focus_trap = true;
-        }
-
-        let hdr = ctx.mount_box(
-            modal,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .align_center()
-                .justify_between(),
-            VisualStyle::default(),
-        );
-        ctx.mount_text(
-            hdr,
-            self.title.clone(),
-            TextRole::Heading,
-            ctx.theme.palette.text_primary,
-            LayoutStyle::default(),
-        );
-        if self.dismissible {
-            IconButton::new(IconName::Close, "Close dialog").mount_with(ctx, hdr, || {});
-        }
-
-        let body_slot = ctx.mount_box(
-            modal,
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .gap(px(0.0), ctx.theme.spacing.sm),
-            VisualStyle::default(),
-        );
-        if let Some(desc) = &self.description {
-            ctx.mount_text(
-                body_slot,
-                desc.clone(),
-                TextRole::Body,
-                ctx.theme.palette.text_secondary,
-                LayoutStyle::default(),
-            );
-        }
-
-        let footer = ctx.mount_box(
-            modal,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .justify_end()
-                .gap(ctx.theme.spacing.md, px(0.0)),
-            VisualStyle::default(),
-        );
-        Button::new(self.cancel_label.clone())
-            .tone(ButtonTone::Glass)
-            .mount(ctx, footer);
-        Button::new(self.confirm_label.clone())
-            .tone(self.confirm_tone)
-            .mount(ctx, footer);
-
-        let pid = ctx.window.interaction.popups.open(
-            modal,
-            PopupKind::Modal {
-                dismissible: self.dismissible,
-            },
-            None,
-            on_dismiss,
-        );
+        let (_, modal, body_slot, pid) = self.mount_full(ctx, parent, || {}, || {}, on_dismiss);
         (modal, body_slot, pid)
     }
 
@@ -281,6 +259,19 @@ impl Dialog {
         on_cancel: impl FnMut() + 'static,
         on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
     ) -> (NodeId, NodeId, PopupId) {
+        let (scrim, _, body_slot, pid) =
+            self.mount_full(ctx, parent, on_confirm, on_cancel, on_dismiss);
+        (scrim, body_slot, pid)
+    }
+
+    pub fn mount_full(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_confirm: impl FnMut() + 'static,
+        on_cancel: impl FnMut() + 'static,
+        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+    ) -> (NodeId, NodeId, NodeId, PopupId) {
         let scrim = ctx.mount_box(
             parent,
             LayoutStyle::default()
@@ -302,6 +293,10 @@ impl Dialog {
             )
             .z_index(221)
             .mount(ctx, scrim);
+        if self.animate_enter {
+            OverlayTransition::animate_scrim_enter(ctx, scrim);
+            OverlayTransition::animate_enter(ctx, modal, OverlayDirection::Center);
+        }
         ctx.set_a11y(modal, accesskit::Role::Dialog, self.title.clone(), None);
         if let Ok(rare) = ctx.window.tree.rare_mut(modal) {
             rare.is_popup_root = true;
@@ -309,7 +304,24 @@ impl Dialog {
             rare.is_focus_trap = true;
         }
 
-        let cancel_shared = std::rc::Rc::new(std::cell::RefCell::new(on_cancel));
+        let cancel_shared = Rc::new(RefCell::new(on_cancel));
+        if self.dismissible {
+            let cb_scrim = Rc::clone(&cancel_shared);
+            ctx.window
+                .interaction
+                .on_event(scrim, EventPhase::Target, move |ev| {
+                    if let RoutedEvent::PointerDown {
+                        button: PointerButton::Primary,
+                        ..
+                    } = ev.event
+                    {
+                        (cb_scrim.borrow_mut())();
+                        return Propagation::Stop;
+                    }
+                    Propagation::Continue
+                });
+        }
+
         let hdr = ctx.mount_box(
             modal,
             LayoutStyle::default()
@@ -327,7 +339,7 @@ impl Dialog {
             LayoutStyle::default(),
         );
         if self.dismissible {
-            let cb = std::rc::Rc::clone(&cancel_shared);
+            let cb = Rc::clone(&cancel_shared);
             IconButton::new(IconName::Close, "Close dialog").mount_with(ctx, hdr, move || {
                 (cb.borrow_mut())();
             });
@@ -360,7 +372,7 @@ impl Dialog {
                 .gap(ctx.theme.spacing.md, px(0.0)),
             VisualStyle::default(),
         );
-        let cb_cancel = std::rc::Rc::clone(&cancel_shared);
+        let cb_cancel = Rc::clone(&cancel_shared);
         Button::new(self.cancel_label.clone())
             .tone(ButtonTone::Glass)
             .mount_with(ctx, footer, move || {
@@ -380,12 +392,30 @@ impl Dialog {
             None,
             on_dismiss,
         );
-        (scrim, body_slot, pid)
+        (scrim, modal, body_slot, pid)
+    }
+
+    pub fn dismiss(
+        window: &mut Window,
+        scrim: NodeId,
+        modal: Option<NodeId>,
+        pid: PopupId,
+        theme: &Theme,
+    ) {
+        window.interaction.popups.close(pid);
+        OverlayTransition::animate_scrim_exit_and_remove(
+            window,
+            scrim,
+            modal,
+            theme,
+            OverlayDirection::Center,
+        );
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct ToastItem {
+    pub id: SmolStr,
     pub title: SmolStr,
     pub detail: Option<SmolStr>,
     pub tone: AlertTone,
@@ -393,11 +423,18 @@ pub struct ToastItem {
 
 impl ToastItem {
     pub fn new(title: impl Into<SmolStr>, tone: AlertTone) -> Self {
+        let title_str: SmolStr = title.into();
         Self {
-            title: title.into(),
+            id: title_str.clone(),
+            title: title_str,
             detail: None,
             tone,
         }
+    }
+
+    pub fn id(mut self, id: impl Into<SmolStr>) -> Self {
+        self.id = id.into();
+        self
     }
 
     pub fn detail(mut self, detail: impl Into<SmolStr>) -> Self {
@@ -406,9 +443,12 @@ impl ToastItem {
     }
 }
 
+type ToastDismissCallback = Rc<RefCell<dyn FnMut(usize)>>;
+
 pub struct ToastStack {
     pub items: Vec<ToastItem>,
     pub width: LogicalPx,
+    pub animate_enter: bool,
 }
 
 impl ToastStack {
@@ -416,10 +456,34 @@ impl ToastStack {
         Self {
             items,
             width: px(300.0),
+            animate_enter: true,
         }
     }
 
+    pub const fn animate_enter(mut self, animate: bool) -> Self {
+        self.animate_enter = animate;
+        self
+    }
+
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
+        self.mount_inner(ctx, parent, None)
+    }
+
+    pub fn mount_with(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_dismiss: impl FnMut(usize) + 'static,
+    ) -> NodeId {
+        self.mount_inner(ctx, parent, Some(Rc::new(RefCell::new(on_dismiss))))
+    }
+
+    fn mount_inner(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_dismiss: Option<ToastDismissCallback>,
+    ) -> NodeId {
         let host = ctx.mount_box(
             parent,
             LayoutStyle::default()
@@ -431,7 +495,7 @@ impl ToastStack {
             VisualStyle::default(),
         );
         ctx.set_z_index(host, 240);
-        for item in &self.items {
+        for (idx, item) in self.items.iter().enumerate() {
             let (accent, icon) = match item.tone {
                 AlertTone::Info => (ctx.theme.palette.info, IconName::Info),
                 AlertTone::Success => (ctx.theme.palette.market_up, IconName::CheckCircle),
@@ -449,6 +513,9 @@ impl ToastStack {
                 )
                 .z_index(241)
                 .mount(ctx, host);
+            if self.animate_enter {
+                OverlayTransition::animate_enter(ctx, card, OverlayDirection::FromRight);
+            }
             ctx.set_a11y(card, accesskit::Role::Alert, item.title.clone(), None);
             Icon::new(icon)
                 .size(px(14.0))
@@ -477,6 +544,15 @@ impl ToastStack {
                     ctx.theme.palette.text_secondary,
                     LayoutStyle::default(),
                 );
+            }
+            if let Some(cb) = &on_dismiss {
+                let dismiss_cb = Rc::clone(cb);
+                IconButton::new(IconName::Close, "Dismiss notification")
+                    .tone(ButtonTone::Ghost)
+                    .size(ControlSize::Xs)
+                    .mount_with(ctx, card, move || {
+                        (dismiss_cb.borrow_mut())(idx);
+                    });
             }
         }
         host

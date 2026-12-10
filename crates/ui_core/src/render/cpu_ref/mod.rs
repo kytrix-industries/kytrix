@@ -98,10 +98,17 @@ impl RendererBackend for CpuReferenceRenderer {
                     let bd = &dl.backdrop_blurs[idx as usize];
                     raster_backdrop_blur(target, bd, &dl.clips, motion);
                 }
-                RenderBatch::PushLayer { opacity, .. } => {
+                RenderBatch::PushLayer {
+                    opacity, motion_id, ..
+                } => {
+                    let live_opacity = if motion_id != 0 {
+                        (opacity * motion.get(motion_id).opacity()).clamp(0.0, 1.0)
+                    } else {
+                        opacity
+                    };
                     layer_stack.push((
                         LinearSurface::new(dl.viewport_px[0], dl.viewport_px[1]),
-                        opacity,
+                        live_opacity,
                     ));
                 }
                 RenderBatch::PopLayer => {

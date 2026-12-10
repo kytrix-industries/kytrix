@@ -14,6 +14,7 @@ use crate::{
         shape::TextShaper,
         style::{TextSpan, TextStyle},
     },
+    tree::NodeId,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,6 +56,10 @@ pub struct TextEditor {
     preferred_x: Option<f32>,
     version: u64,
     cached_layout: Option<Arc<ShapedParagraph>>,
+    target_text_node: Option<NodeId>,
+    mask_char: Option<char>,
+    caret_color: Color,
+    selection_color: Color,
 }
 
 impl Default for TextEditor {
@@ -75,6 +80,10 @@ impl TextEditor {
             preferred_x: None,
             version: 1,
             cached_layout: None,
+            target_text_node: None,
+            mask_char: None,
+            caret_color: Color::hex(0x60A5FA),
+            selection_color: Color::hex(0x60A5FA).with_opacity(0.28),
         }
     }
 
@@ -91,7 +100,55 @@ impl TextEditor {
             preferred_x: None,
             version: 1,
             cached_layout: None,
+            target_text_node: None,
+            mask_char: None,
+            caret_color: Color::hex(0x60A5FA),
+            selection_color: Color::hex(0x60A5FA).with_opacity(0.28),
         }
+    }
+
+    pub fn set_target_text_node(&mut self, node: Option<NodeId>) {
+        self.target_text_node = node;
+    }
+
+    pub fn target_text_node(&self) -> Option<NodeId> {
+        self.target_text_node
+    }
+
+    pub fn set_mask_char(&mut self, ch: Option<char>) {
+        if self.mask_char != ch {
+            self.mask_char = ch;
+            self.bump_version();
+        }
+    }
+
+    pub fn mask_char(&self) -> Option<char> {
+        self.mask_char
+    }
+
+    pub fn set_caret_color(&mut self, color: Color) {
+        self.caret_color = color;
+    }
+
+    pub fn caret_color(&self) -> Color {
+        self.caret_color
+    }
+
+    pub fn set_selection_color(&mut self, color: Color) {
+        self.selection_color = color;
+    }
+
+    pub fn selection_color(&self) -> Color {
+        self.selection_color
+    }
+
+    pub fn set_text(&mut self, text: &str) {
+        let sanitized = sanitize_input(text, self.multiline);
+        let len = sanitized.len();
+        self.buffer = TextBuffer::from_text(&sanitized);
+        self.selection = Selection::collapsed(len);
+        self.ime.clear();
+        self.bump_version();
     }
 
     pub fn set_read_only(&mut self, read_only: bool) {
@@ -107,14 +164,24 @@ impl TextEditor {
     }
 
     pub fn display_text_and_spans(&self) -> (String, Vec<TextSpan>) {
-        let base = self.buffer.to_string_lossless();
+        let raw = self.buffer.to_string_lossless();
+        let base = if let Some(ch) = self.mask_char {
+            let count = raw.chars().count();
+            let mut masked = String::with_capacity(count * ch.len_utf8());
+            for _ in 0..count {
+                masked.push(ch);
+            }
+            masked
+        } else {
+            raw
+        };
         let Some(preedit) = self.ime.preedit.as_ref() else {
             return (base, Vec::new());
         };
         if preedit.text.is_empty() {
             return (base, Vec::new());
         }
-        let anchor = self.buffer.clamp_char_boundary(self.ime.composition_anchor);
+        let anchor = self.buffer_byte_to_display_byte(self.ime.composition_anchor);
         let mut combined = String::with_capacity(base.len() + preedit.text.len());
         combined.push_str(&base[..anchor]);
         combined.push_str(preedit.text.as_str());
@@ -147,6 +214,26 @@ impl TextEditor {
             }
         }
         (combined, spans)
+    }
+
+    pub fn buffer_byte_to_display_byte(&self, byte_offset: usize) -> usize {
+        let clamped = self.buffer.clamp_char_boundary(byte_offset);
+        let Some(ch) = self.mask_char else {
+            return clamped;
+        };
+        let raw = self.buffer.to_string_lossless();
+        raw[..clamped].chars().count() * ch.len_utf8()
+    }
+
+    pub fn display_byte_to_buffer_byte(&self, display_byte: usize) -> usize {
+        let Some(ch) = self.mask_char else {
+            return self.buffer.clamp_char_boundary(display_byte);
+        };
+        let char_idx = display_byte / ch.len_utf8().max(1);
+        let raw = self.buffer.to_string_lossless();
+        raw.char_indices()
+            .nth(char_idx)
+            .map_or(raw.len(), |(idx, _)| idx)
     }
 
     pub fn buffer(&self) -> &TextBuffer {
@@ -508,8 +595,20 @@ impl TextEditor {
         layout: &ShapedParagraph,
     ) {
         let hit = layout.hit_test(local_point);
-        let next = self.buffer.clamp_char_boundary(hit.byte_index);
+        let next = self.display_byte_to_buffer_byte(hit.byte_index);
         self.update_caret(next, extend, hit.affinity);
+    }
+
+    pub fn select_word_at(&mut self, local_point: LogicalPoint, layout: &ShapedParagraph) {
+        let hit = layout.hit_test(local_point);
+        let pos = self.display_byte_to_buffer_byte(hit.byte_index);
+        let lo = self.buffer.prev_word_boundary(pos);
+        let hi = self.buffer.next_word_boundary(pos);
+        self.selection.anchor = lo;
+        self.selection.focus = hi;
+        self.selection.affinity = CaretAffinity::Upstream;
+        self.preferred_x = None;
+        self.history.break_coalescing();
     }
 
     pub fn shape_layout(
@@ -530,7 +629,9 @@ impl TextEditor {
 
     pub fn selection_rects(&self, layout: &ShapedParagraph) -> Vec<LogicalRect> {
         let (lo, hi) = self.selection.range();
-        layout.selection_rects(lo, hi)
+        let d_lo = self.buffer_byte_to_display_byte(lo);
+        let d_hi = self.buffer_byte_to_display_byte(hi);
+        layout.selection_rects(d_lo, d_hi)
     }
 
     pub fn effective_caret_byte(&self) -> usize {
@@ -541,9 +642,10 @@ impl TextEditor {
                 .cursor
                 .as_ref()
                 .map_or(preedit.text.len(), |r| r.end.min(preedit.text.len()));
-            return self.ime.composition_anchor + cursor_in_preedit;
+            return self.buffer_byte_to_display_byte(self.ime.composition_anchor)
+                + cursor_in_preedit;
         }
-        self.selection.focus
+        self.buffer_byte_to_display_byte(self.selection.focus)
     }
 
     fn update_caret(&mut self, next: usize, extend: bool, affinity: CaretAffinity) {

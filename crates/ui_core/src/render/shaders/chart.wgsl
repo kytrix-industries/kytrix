@@ -7,7 +7,7 @@ struct ClipEntry {
     rect: vec4<f32>,
     radii: vec4<f32>,
     parent: i32,
-    pad0: u32,
+    motion_id: u32,
     pad1: u32,
     pad2: u32,
 };
@@ -56,7 +56,24 @@ fn eval_clip(world_pos: vec2<f32>, start_clip: u32) -> f32 {
         let c = clips[u32(cid)];
         let half = c.rect.zw * 0.5;
         let center = c.rect.xy + half;
-        let d = sd_rounded_rect(world_pos - center, half, c.radii);
+        var p = world_pos;
+        if c.motion_id != 0u {
+            let cm = motions[c.motion_id];
+            let a = cm.affine_row0.x;
+            let b = cm.affine_row0.y;
+            let tx = cm.affine_row0.z;
+            let c1 = cm.affine_row1.x;
+            let d1 = cm.affine_row1.y;
+            let ty = cm.affine_row1.z;
+            let det = a * d1 - b * c1;
+            if abs(det) > 0.00001 {
+                let inv_det = 1.0 / det;
+                let dx = world_pos.x - tx;
+                let dy = world_pos.y - ty;
+                p = vec2<f32>((d1 * dx - b * dy) * inv_det, (-c1 * dx + a * dy) * inv_det);
+            }
+        }
+        let d = sd_rounded_rect(p - center, half, c.radii);
         cov = cov * clamp(0.5 - d, 0.0, 1.0);
         if cov <= 0.0001 {
             return 0.0;

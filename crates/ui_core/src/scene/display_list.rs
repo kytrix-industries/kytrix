@@ -15,7 +15,8 @@ pub struct GpuClipEntry {
     pub rect: [f32; 4],
     pub radii: [f32; 4],
     pub parent: i32,
-    pub _pad: [u32; 3],
+    pub motion_id: u32,
+    pub _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -252,7 +253,8 @@ impl DisplayList {
             ],
             radii: [0.0; 4],
             parent: -1,
-            _pad: [0; 3],
+            motion_id: 0,
+            _pad: [0; 2],
         });
         self.clip_stack.push(0);
     }
@@ -262,13 +264,23 @@ impl DisplayList {
     }
 
     pub fn push_clip(&mut self, rect: [f32; 4], radii: [f32; 4]) -> u32 {
+        self.push_clip_with_motion(rect, radii, 0)
+    }
+
+    pub fn push_clip_with_motion(
+        &mut self,
+        rect: [f32; 4],
+        radii: [f32; 4],
+        motion_id: u32,
+    ) -> u32 {
         let parent = self.current_clip() as i32;
         let id = self.clips.len() as u32;
         self.clips.push(GpuClipEntry {
             rect,
             radii,
             parent,
-            _pad: [0; 3],
+            motion_id,
+            _pad: [0; 2],
         });
         self.clip_stack.push(id);
         id

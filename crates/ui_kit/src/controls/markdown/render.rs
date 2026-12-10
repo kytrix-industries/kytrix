@@ -1,16 +1,20 @@
+use std::{cell::RefCell, rc::Rc};
+
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use smol_str::SmolStr;
 use ui_core::{
     math::{LogicalEdges, px},
-    style::{FontSlant, LayoutStyle, VisualStyle},
+    style::{Cursor, FontSlant, LayoutStyle, VisualStyle},
     text::{TextContent, TextSpan, TextStyle},
     tree::NodeId,
 };
 
 use crate::{
-    kit::{Separator, UiContext},
+    kit::{Separator, UiContext, wire_click_handler},
     theme::{SurfaceRole, TextRole},
 };
+
+type LinkClickCallback = Rc<RefCell<dyn FnMut(SmolStr)>>;
 
 pub struct MarkdownView<'a> {
     pub source: &'a str,
@@ -31,6 +35,24 @@ impl<'a> MarkdownView<'a> {
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
+        self.mount_inner(ctx, parent, None)
+    }
+
+    pub fn mount_with_links(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_link_click: impl FnMut(SmolStr) + 'static,
+    ) -> NodeId {
+        self.mount_inner(ctx, parent, Some(Rc::new(RefCell::new(on_link_click))))
+    }
+
+    fn mount_inner(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_link_click: Option<LinkClickCallback>,
+    ) -> NodeId {
         let gap = if self.compact { px(5.0) } else { px(8.0) };
         let root = ctx.mount_box(
             parent,
@@ -65,13 +87,18 @@ impl<'a> MarkdownView<'a> {
         let mut italic_depth = 0usize;
         let mut strike_depth = 0usize;
         let mut link_depth = 0usize;
+        let mut active_link_url: Option<SmolStr> = None;
+        let mut paragraph_link_url: Option<SmolStr> = None;
 
         let flush_paragraph = |ctx: &mut UiContext<'_>,
                                parent_node: NodeId,
                                buf: &mut String,
                                spans: &mut Vec<TextSpan>,
                                heading: Option<HeadingLevel>,
-                               is_table_head: bool| {
+                               is_table_head: bool,
+                               link_url: &mut Option<SmolStr>,
+                               link_cb: &Option<LinkClickCallback>| {
+            let captured_url = link_url.take();
             if buf.is_empty() {
                 return;
             }
@@ -114,6 +141,13 @@ impl<'a> MarkdownView<'a> {
                     version: 1,
                 },
             );
+            if let (Some(url), Some(cb)) = (captured_url, link_cb) {
+                ctx.set_cursor(node, Cursor::Pointer);
+                let cb_clone = Rc::clone(cb);
+                wire_click_handler(ctx, node, false, move || {
+                    (cb_clone.borrow_mut())(url.clone());
+                });
+            }
             ctx.window.mark_scene_dirty();
         };
 
@@ -125,10 +159,12 @@ impl<'a> MarkdownView<'a> {
                         heading_level = Some(level);
                         text_buf.clear();
                         spans.clear();
+                        paragraph_link_url = None;
                     }
                     Tag::Paragraph => {
                         text_buf.clear();
                         spans.clear();
+                        paragraph_link_url = None;
                     }
                     Tag::BlockQuote(_) => {
                         let q = ctx.mount_box(
@@ -183,6 +219,7 @@ impl<'a> MarkdownView<'a> {
                         };
                         text_buf.clear();
                         spans.clear();
+                        paragraph_link_url = None;
                         text_buf.push_str(&marker);
                     }
                     Tag::Table(_) => {
@@ -226,11 +263,19 @@ impl<'a> MarkdownView<'a> {
                     Tag::TableCell => {
                         text_buf.clear();
                         spans.clear();
+                        paragraph_link_url = None;
                     }
                     Tag::Strong => bold_depth += 1,
                     Tag::Emphasis => italic_depth += 1,
                     Tag::Strikethrough => strike_depth += 1,
-                    Tag::Link { .. } => link_depth += 1,
+                    Tag::Link { dest_url, .. } => {
+                        link_depth += 1;
+                        let url = SmolStr::from(dest_url.as_ref());
+                        active_link_url = Some(url.clone());
+                        if paragraph_link_url.is_none() {
+                            paragraph_link_url = Some(url);
+                        }
+                    }
                     _ => {}
                 },
                 Event::End(tag_end) => match tag_end {
@@ -242,11 +287,22 @@ impl<'a> MarkdownView<'a> {
                             &mut spans,
                             heading_level,
                             false,
+                            &mut paragraph_link_url,
+                            &on_link_click,
                         );
                         heading_level = None;
                     }
                     TagEnd::Paragraph | TagEnd::Item => {
-                        flush_paragraph(ctx, cur_parent, &mut text_buf, &mut spans, None, false);
+                        flush_paragraph(
+                            ctx,
+                            cur_parent,
+                            &mut text_buf,
+                            &mut spans,
+                            None,
+                            false,
+                            &mut paragraph_link_url,
+                            &on_link_click,
+                        );
                     }
                     TagEnd::BlockQuote(_) => {
                         if container_stack.len() > 1 {
@@ -306,13 +362,20 @@ impl<'a> MarkdownView<'a> {
                                 &mut spans,
                                 None,
                                 table_is_head,
+                                &mut paragraph_link_url,
+                                &on_link_click,
                             );
                         }
                     }
                     TagEnd::Strong => bold_depth = bold_depth.saturating_sub(1),
                     TagEnd::Emphasis => italic_depth = italic_depth.saturating_sub(1),
                     TagEnd::Strikethrough => strike_depth = strike_depth.saturating_sub(1),
-                    TagEnd::Link => link_depth = link_depth.saturating_sub(1),
+                    TagEnd::Link => {
+                        link_depth = link_depth.saturating_sub(1);
+                        if link_depth == 0 {
+                            active_link_url = None;
+                        }
+                    }
                     _ => {}
                 },
                 Event::Text(t) => {
@@ -353,7 +416,16 @@ impl<'a> MarkdownView<'a> {
                 Event::SoftBreak => text_buf.push(' '),
                 Event::HardBreak => text_buf.push('\n'),
                 Event::Rule => {
-                    flush_paragraph(ctx, cur_parent, &mut text_buf, &mut spans, None, false);
+                    flush_paragraph(
+                        ctx,
+                        cur_parent,
+                        &mut text_buf,
+                        &mut spans,
+                        None,
+                        false,
+                        &mut paragraph_link_url,
+                        &on_link_click,
+                    );
                     Separator::horizontal()
                         .margin(px(3.0))
                         .mount(ctx, cur_parent);
@@ -362,6 +434,7 @@ impl<'a> MarkdownView<'a> {
             }
         }
 
+        let _ = active_link_url;
         if !text_buf.is_empty() {
             let cur_parent = *container_stack.last().unwrap_or(&root);
             flush_paragraph(
@@ -371,6 +444,8 @@ impl<'a> MarkdownView<'a> {
                 &mut spans,
                 heading_level,
                 false,
+                &mut paragraph_link_url,
+                &on_link_click,
             );
         }
 

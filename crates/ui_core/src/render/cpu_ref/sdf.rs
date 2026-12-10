@@ -1,4 +1,7 @@
-use crate::{animation::GpuMotionSlot, scene::GpuClipEntry};
+use crate::{
+    animation::{GpuMotionSlot, MotionTable},
+    scene::GpuClipEntry,
+};
 
 pub fn corner_radius_for(px: f32, py: f32, radii: [f32; 4]) -> f32 {
     if px >= 0.0 {
@@ -49,7 +52,13 @@ pub fn apply_motion(x: f32, y: f32, slot: GpuMotionSlot) -> (f32, f32) {
     )
 }
 
-pub fn eval_clip(world_x: f32, world_y: f32, start_clip: u32, clips: &[GpuClipEntry]) -> f32 {
+pub fn eval_clip(
+    world_x: f32,
+    world_y: f32,
+    start_clip: u32,
+    clips: &[GpuClipEntry],
+    motion: &MotionTable,
+) -> f32 {
     let mut cov = 1.0f32;
     let mut cid = start_clip as i32;
     let mut guard = 0u32;
@@ -61,7 +70,27 @@ pub fn eval_clip(world_x: f32, world_y: f32, start_clip: u32, clips: &[GpuClipEn
         let half_h = c.rect[3] * 0.5;
         let cx = c.rect[0] + half_w;
         let cy = c.rect[1] + half_h;
-        let d = sd_rounded_rect(world_x - cx, world_y - cy, half_w, half_h, c.radii);
+        let (px, py) = if c.motion_id != 0 {
+            let cm = motion.get(c.motion_id);
+            let a = cm.affine_row0[0];
+            let b = cm.affine_row0[1];
+            let tx = cm.affine_row0[2];
+            let c1 = cm.affine_row1[0];
+            let d1 = cm.affine_row1[1];
+            let ty = cm.affine_row1[2];
+            let det = a * d1 - b * c1;
+            if det.abs() > 0.00001 {
+                let inv_det = 1.0 / det;
+                let dx = world_x - tx;
+                let dy = world_y - ty;
+                ((d1 * dx - b * dy) * inv_det, (-c1 * dx + a * dy) * inv_det)
+            } else {
+                (world_x, world_y)
+            }
+        } else {
+            (world_x, world_y)
+        };
+        let d = sd_rounded_rect(px - cx, py - cy, half_w, half_h, c.radii);
         cov *= (0.5 - d).clamp(0.0, 1.0);
         if cov <= 0.0001 {
             return 0.0;

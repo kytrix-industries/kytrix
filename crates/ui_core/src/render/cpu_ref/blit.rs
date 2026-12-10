@@ -127,7 +127,7 @@ pub fn raster_solid_quad(
             if cov <= 0.0001 {
                 continue;
             }
-            let clip_cov = eval_clip(wx, wy, q.clip_id, clips);
+            let clip_cov = eval_clip(wx, wy, q.clip_id, clips, motion);
             let total = cov * clip_cov;
             if total <= 0.0001 {
                 continue;
@@ -201,7 +201,7 @@ pub fn raster_effect_quad(
         let wy = py as f32 + 0.5;
         for px in min_x..max_x {
             let wx = px as f32 + 0.5;
-            let clip_cov = eval_clip(wx, wy, q.clip_id, clips);
+            let clip_cov = eval_clip(wx, wy, q.clip_id, clips, motion);
             if clip_cov <= 0.0001 {
                 continue;
             }
@@ -255,6 +255,7 @@ pub fn raster_effect_quad(
                 };
 
                 let has_rim = q.rim_params[3] > 0.5;
+                let rim_boost = m.params[3].max(0.0);
                 let mut tl_spec = 0.0f32;
                 let mut br_spec = 0.0f32;
                 if has_rim {
@@ -276,12 +277,17 @@ pub fn raster_effect_quad(
                     tl_spec = ndotl.max(0.0).powf(1.7) * (0.14 + 0.86 * fall_tl);
                     br_spec = (-ndotl).max(0.0).powf(1.9) * (0.12 + 0.88 * fall_br);
                     if q.rim_sheen[3] > 0.0001 {
-                        let sheen_k = (fall_tl * 0.78 + fall_br * 0.36).clamp(0.0, 1.0);
-                        fill_col = over_premul(scale4(q.rim_sheen, sheen_k), fill_col);
+                        let sheen_k = ((fall_tl * 0.78 + fall_br * 0.36)
+                            * rim_boost.clamp(0.5, 1.5))
+                        .clamp(0.0, 1.0);
+                        fill_col =
+                            over_premul(scale_premul_clamped(q.rim_sheen, sheen_k), fill_col);
                     }
                 }
 
-                if q.border_width > 0.0 && (q.border_color[3] > 0.0001 || has_rim) {
+                if q.border_width > 0.0
+                    && (q.border_color[3] > 0.0001 || m.params[2] > 0.5 || has_rim)
+                {
                     let ihw = (half_w - q.border_width).max(0.0);
                     let ihh = (half_h - q.border_width).max(0.0);
                     let ir = [
@@ -293,14 +299,21 @@ pub fn raster_effect_quad(
                     let inner_d = sd_rounded_rect(lx, ly, ihw, ihh, ir);
                     let inner_cov = (0.5 - inner_d).clamp(0.0, 1.0);
                     let border_cov = (outer_cov - inner_cov).max(0.0);
-                    let bcol = if m.params[2] > 0.5 {
+                    let mut bcol = if m.params[2] > 0.5 {
                         m.border_override
-                    } else if has_rim {
-                        let c1 = over_premul(scale4(q.rim_secondary, br_spec), q.border_color);
-                        over_premul(scale4(q.rim_primary, tl_spec), c1)
                     } else {
                         q.border_color
                     };
+                    if has_rim {
+                        bcol = over_premul(
+                            scale_premul_clamped(q.rim_secondary, br_spec * rim_boost),
+                            bcol,
+                        );
+                        bcol = over_premul(
+                            scale_premul_clamped(q.rim_primary, tl_spec * rim_boost),
+                            bcol,
+                        );
+                    }
                     if inner_cov > 0.0001 && fill_col[3] > 0.0001 {
                         accum = over_premul(scale4(fill_col, inner_cov), accum);
                     }
@@ -370,7 +383,7 @@ pub fn raster_glyph_quad(
             if a_u8 == 0 && r_u8 == 0 && g_u8 == 0 && b_u8 == 0 {
                 continue;
             }
-            let clip_cov = eval_clip(wx, wy, run.clip_id, clips);
+            let clip_cov = eval_clip(wx, wy, run.clip_id, clips, motion);
             if clip_cov <= 0.0001 {
                 continue;
             }
@@ -463,7 +476,7 @@ pub fn raster_chart(
                 if edge <= 0.0001 {
                     continue;
                 }
-                let clip_cov = eval_clip(wx, wy, chart.clip_id, clips);
+                let clip_cov = eval_clip(wx, wy, chart.clip_id, clips, motion);
                 let cov = edge * clip_cov * m.params[0];
                 if cov <= 0.0001 {
                     continue;
@@ -576,7 +589,8 @@ pub fn raster_backdrop_blur(
             if cov <= 0.0001 {
                 continue;
             }
-            let mask = cov * eval_clip(wx, wy, item.clip_id, clips);
+            let mask =
+                cov * eval_clip(wx, wy, item.clip_id, clips, motion) * m.params[0].clamp(0.0, 1.0);
             if mask <= 0.0001 {
                 continue;
             }
@@ -739,7 +753,7 @@ pub fn raster_image(
             if cov <= 0.0001 {
                 continue;
             }
-            let clip_cov = eval_clip(wx, wy, item.clip_id, clips);
+            let clip_cov = eval_clip(wx, wy, item.clip_id, clips, motion);
             let mask = cov * clip_cov * op;
             if mask <= 0.0001 {
                 continue;
@@ -821,6 +835,20 @@ fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
 #[inline]
 fn scale4(c: [f32; 4], s: f32) -> [f32; 4] {
     [c[0] * s, c[1] * s, c[2] * s, c[3] * s]
+}
+
+#[inline]
+fn scale_premul_clamped(c: [f32; 4], k: f32) -> [f32; 4] {
+    if c[3] <= 0.0001 || k <= 0.0001 {
+        return [0.0; 4];
+    }
+    let eff_k = k.min(1.0 / c[3]);
+    [
+        (c[0] * eff_k).clamp(0.0, 1.0),
+        (c[1] * eff_k).clamp(0.0, 1.0),
+        (c[2] * eff_k).clamp(0.0, 1.0),
+        (c[3] * eff_k).clamp(0.0, 1.0),
+    ]
 }
 
 #[inline]

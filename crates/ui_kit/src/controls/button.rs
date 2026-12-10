@@ -1,6 +1,10 @@
+use std::{cell::RefCell, rc::Rc};
+
 use smol_str::SmolStr;
 use ui_core::{
     color::Color,
+    event::KeyCode,
+    interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::TextStyle,
@@ -8,7 +12,8 @@ use ui_core::{
 };
 
 use crate::{
-    kit::{Icon, IconName, SunkenBox, UiContext, wire_click_handler},
+    controls::Spinner,
+    kit::{Icon, IconName, SunkenBox, UiContext, attach_button_motion, wire_click_handler},
     theme::{ControlSize, SurfaceRole},
 };
 
@@ -32,6 +37,7 @@ pub struct Button {
     pub trailing_icon: Option<IconName>,
     pub active: bool,
     pub disabled: bool,
+    pub loading: bool,
     pub full_width: bool,
     pub focused_ring: bool,
     pub tabular: bool,
@@ -47,6 +53,7 @@ impl Button {
             trailing_icon: None,
             active: false,
             disabled: false,
+            loading: false,
             full_width: false,
             focused_ring: false,
             tabular: false,
@@ -83,6 +90,11 @@ impl Button {
         self
     }
 
+    pub const fn loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
+        self
+    }
+
     pub const fn full_width(mut self, full: bool) -> Self {
         self.full_width = full;
         self
@@ -111,9 +123,21 @@ impl Button {
         let h = ctx.theme.density.control_height(self.size);
         let pad_x = ctx.theme.density.control_pad_x(self.size);
         let font_sz = ctx.theme.density.control_font_size(self.size);
+        let effective_disabled = self.disabled || self.loading;
         let (mut visual, fg) = self.resolve_visual(ctx);
+        let rest_bg = visual.background;
+        let has_rim = visual.rim.is_some();
+        let rest_border = if let Some(rim) = visual.rim {
+            Some(rim.base_hairline)
+        } else if visual.border.width.value() > 0.0 && !visual.border.color.is_transparent() {
+            Some(visual.border.color)
+        } else {
+            None
+        };
         if self.disabled {
             visual = visual.with_opacity(0.42);
+        } else if self.loading {
+            visual = visual.with_opacity(0.78);
         }
         if self.focused_ring {
             visual.focus_ring = Some(ctx.theme.focus_ring());
@@ -134,7 +158,7 @@ impl Button {
         ctx.set_a11y(node, accesskit::Role::Button, self.label.clone(), None);
         ctx.set_focusable(
             node,
-            if self.disabled {
+            if effective_disabled {
                 FocusPolicy::None
             } else {
                 FocusPolicy::TabStop
@@ -144,15 +168,20 @@ impl Button {
             node,
             if self.disabled {
                 Cursor::NotAllowed
+            } else if self.loading {
+                Cursor::Default
             } else {
                 Cursor::Pointer
             },
         );
-        ctx.set_enabled(node, !self.disabled);
-        wire_click_handler(ctx, node, self.disabled, on_click);
+        ctx.set_enabled(node, !effective_disabled);
+        attach_button_motion(ctx, node, rest_bg, rest_border, has_rim, effective_disabled);
+        wire_click_handler(ctx, node, effective_disabled, on_click);
 
         let icon_sz = px((font_sz.value() + 1.0).clamp(11.0, 15.0));
-        if let Some(icon) = self.leading_icon {
+        if self.loading {
+            Spinner::new(icon_sz).color(fg).mount(ctx, node);
+        } else if let Some(icon) = self.leading_icon {
             Icon::new(icon).size(icon_sz).color(fg).mount(ctx, node);
         }
         let mut ts = TextStyle::default()
@@ -173,7 +202,9 @@ impl Button {
             ts.font_family = SmolStr::new_static("monospace");
         }
         ctx.mount_text_styled(node, self.label.clone(), ts, LayoutStyle::default());
-        if let Some(icon) = self.trailing_icon {
+        if !self.loading
+            && let Some(icon) = self.trailing_icon
+        {
             Icon::new(icon).size(icon_sz).color(fg).mount(ctx, node);
         }
         node
@@ -295,11 +326,21 @@ impl IconButton {
             trailing_icon: None,
             active: self.active,
             disabled: self.disabled,
+            loading: false,
             full_width: false,
             focused_ring: false,
             tabular: false,
         };
         let (mut visual, fg) = dummy.resolve_visual(ctx);
+        let rest_bg = visual.background;
+        let has_rim = visual.rim.is_some();
+        let rest_border = if let Some(rim) = visual.rim {
+            Some(rim.base_hairline)
+        } else if visual.border.width.value() > 0.0 && !visual.border.color.is_transparent() {
+            Some(visual.border.color)
+        } else {
+            None
+        };
         if self.disabled {
             visual = visual.with_opacity(0.42);
         }
@@ -330,6 +371,7 @@ impl IconButton {
             },
         );
         ctx.set_enabled(node, !self.disabled);
+        attach_button_motion(ctx, node, rest_bg, rest_border, has_rim, self.disabled);
         wire_click_handler(ctx, node, self.disabled, on_click);
         let icon_sz = px((dim.value() * 0.56).clamp(11.0, 16.0));
         Icon::new(self.icon)
@@ -376,33 +418,7 @@ impl SegmentedControl {
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> (NodeId, Vec<NodeId>) {
-        let track = SunkenBox::new()
-            .layout(
-                LayoutStyle::default()
-                    .row()
-                    .padding(LogicalEdges::all(px(2.0)))
-                    .gap(px(2.0), px(0.0))
-                    .align_center(),
-            )
-            .mount(ctx, parent);
-        ctx.set_a11y(
-            track,
-            accesskit::Role::RadioGroup,
-            SmolStr::new_static("segmented control"),
-            None,
-        );
-        let mut nodes = Vec::with_capacity(self.options.len());
-        for (idx, opt) in self.options.iter().enumerate() {
-            let is_sel = idx == self.selected;
-            let btn = Button::new(opt.label.clone())
-                .tone(ButtonTone::Ghost)
-                .size(self.size)
-                .active(is_sel)
-                .tabular(true)
-                .mount(ctx, track);
-            nodes.push(btn);
-        }
-        (track, nodes)
+        self.mount_with(ctx, parent, |_| {})
     }
 
     pub fn mount_with(
@@ -426,11 +442,13 @@ impl SegmentedControl {
             SmolStr::new_static("segmented control"),
             None,
         );
-        let shared = std::rc::Rc::new(std::cell::RefCell::new(on_select));
-        let mut nodes = Vec::with_capacity(self.options.len());
+        let count = self.options.len();
+        let current = self.selected;
+        let shared = Rc::new(RefCell::new(on_select));
+        let mut nodes = Vec::with_capacity(count);
         for (idx, opt) in self.options.iter().enumerate() {
             let is_sel = idx == self.selected;
-            let cb = std::rc::Rc::clone(&shared);
+            let cb = Rc::clone(&shared);
             let btn = Button::new(opt.label.clone())
                 .tone(ButtonTone::Ghost)
                 .size(self.size)
@@ -440,6 +458,30 @@ impl SegmentedControl {
                     (cb.borrow_mut())(idx);
                 });
             nodes.push(btn);
+        }
+        if count > 1 {
+            let cb = Rc::clone(&shared);
+            ctx.window
+                .interaction
+                .on_event(track, EventPhase::Bubble, move |ev| {
+                    if let RoutedEvent::KeyDown {
+                        key, repeat: false, ..
+                    } = ev.event
+                    {
+                        let next = match key {
+                            KeyCode::ArrowRight => Some((current + 1) % count),
+                            KeyCode::ArrowLeft => Some((current + count - 1) % count),
+                            KeyCode::Home => Some(0),
+                            KeyCode::End => Some(count - 1),
+                            _ => None,
+                        };
+                        if let Some(n) = next {
+                            (cb.borrow_mut())(n);
+                            return Propagation::Stop;
+                        }
+                    }
+                    Propagation::Continue
+                });
         }
         (track, nodes)
     }

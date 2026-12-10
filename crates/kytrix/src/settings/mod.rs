@@ -33,7 +33,10 @@ use ui_kit::{
     controls::{
         AlertBanner, AlertTone, Badge, Button, ButtonTone, IconButton, ScrollArea, TextInput,
     },
-    kit::{GlassOverlay, GlassPanel, Icon, IconName, Separator, UiContext, wire_click_handler},
+    kit::{
+        GlassOverlay, GlassPanel, Icon, IconName, OverlayDirection, OverlayTransition, Separator,
+        UiContext, wire_click_handler,
+    },
     theme::{Appearance as KitAppearance, ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
 };
 use zeroize::Zeroizing;
@@ -218,6 +221,8 @@ pub struct SettingsModal {
     saved_body_scroll: LogicalPoint,
     last_page_built: Option<SettingsPageId>,
     last_snapshot: Option<RebuildSnapshot>,
+    active_scrim: Option<NodeId>,
+    active_modal: Option<NodeId>,
 }
 
 impl SettingsModal {
@@ -227,17 +232,13 @@ impl SettingsModal {
             .create_node(
                 overlay_root,
                 NodeKind::Box,
-                Arc::new(
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_all(px(0.0))
-                        .display_none(),
-                ),
+                Arc::new(LayoutStyle::default().absolute().inset_all(px(0.0))),
                 VisualStyle::default_arc(),
             )
             .expect("settings modal requires live overlay root");
         if let Ok(rare) = window.tree.rare_mut(root) {
             rare.z_index = MODAL_Z_INDEX;
+            rare.pointer_transparent = true;
         }
         let (async_tx, async_rx) = mpsc::channel();
         Self {
@@ -264,6 +265,8 @@ impl SettingsModal {
             saved_body_scroll: LogicalPoint::ZERO,
             last_page_built: None,
             last_snapshot: None,
+            active_scrim: None,
+            active_modal: None,
         }
     }
 
@@ -455,17 +458,16 @@ impl SettingsModal {
             if self.last_snapshot.as_ref().is_some_and(|snap| !snap.open) && !self.dirty {
                 return;
             }
-            clear_children(window, self.root);
-            let _ = window.tree.set_layout_style(
-                self.root,
-                Arc::new(
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_all(px(0.0))
-                        .display_none(),
-                ),
-            );
-            clear_layout_cache_to_root(window, self.root);
+            if let Some(scrim) = self.active_scrim.take() {
+                let modal = self.active_modal.take();
+                OverlayTransition::animate_scrim_exit_and_remove(
+                    window,
+                    scrim,
+                    modal,
+                    theme,
+                    OverlayDirection::Center,
+                );
+            }
             self.focus_nodes.clear();
             self.nav_scroll_node = None;
             self.body_scroll_node = None;
@@ -525,18 +527,16 @@ impl SettingsModal {
             self.saved_body_scroll = LogicalPoint::ZERO;
         }
 
-        clear_children(window, self.root);
-        let _ = window.tree.set_layout_style(
-            self.root,
-            Arc::new(
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_all(px(0.0))
-                    .display_flex(),
-            ),
-        );
+        let is_entering = self.active_scrim.is_none();
+        if let Some(prev_scrim) = self.active_scrim.take()
+            && window.tree.is_alive(prev_scrim)
+        {
+            window.remove_node(prev_scrim);
+        }
+        self.active_modal = None;
         if let Ok(rare) = window.tree.rare_mut(self.root) {
             rare.z_index = MODAL_Z_INDEX;
+            rare.pointer_transparent = true;
         }
 
         let mut focus = FocusRegistry::new(self.focused_field);
@@ -586,7 +586,13 @@ impl SettingsModal {
         Separator::vertical().mount(&mut ui, modal);
         let body_scroll = self.mount_detail_pane(&mut ui, modal, cfg.as_ref(), ctx, &mut focus);
 
-        self.mount_active_submodal(&mut ui, ctx, &mut focus);
+        self.mount_active_submodal(&mut ui, scrim, ctx, &mut focus);
+        if is_entering {
+            OverlayTransition::animate_scrim_enter(&mut ui, scrim);
+            OverlayTransition::animate_enter(&mut ui, modal, OverlayDirection::Center);
+        }
+        self.active_scrim = Some(scrim);
+        self.active_modal = Some(modal);
 
         if let Some(state) = ui.window.scroll.get_mut(nav_scroll) {
             state.offset = self.saved_nav_scroll;
@@ -1199,6 +1205,7 @@ impl SettingsModal {
     fn mount_active_submodal(
         &self,
         ui: &mut UiContext<'_>,
+        host: NodeId,
         ctx: &SettingsContext<'_>,
         focus: &mut FocusRegistry,
     ) {
@@ -1207,32 +1214,25 @@ impl SettingsModal {
         };
         match modal {
             SubModal::ProxyEditor(draft) => {
-                network::mount_proxy_editor_dialog(ui, self.root, draft, ctx, focus, &self.actions);
+                network::mount_proxy_editor_dialog(ui, host, draft, ctx, focus, &self.actions);
             }
             SubModal::DeleteProxyConfirm { name } => {
-                network::mount_delete_proxy_dialog(ui, self.root, name, ctx, &self.actions);
+                network::mount_delete_proxy_dialog(ui, host, name, ctx, &self.actions);
             }
             SubModal::LongbridgeCredentials(draft) => {
-                venues::mount_longbridge_editor_dialog(
-                    ui,
-                    self.root,
-                    draft,
-                    ctx,
-                    focus,
-                    &self.actions,
-                );
+                venues::mount_longbridge_editor_dialog(ui, host, draft, ctx, focus, &self.actions);
             }
             SubModal::ClearLongbridgeConfirm => {
-                venues::mount_clear_longbridge_dialog(ui, self.root, ctx, &self.actions);
+                venues::mount_clear_longbridge_dialog(ui, host, ctx, &self.actions);
             }
             SubModal::SignInWaiting => {
-                account::mount_sign_in_waiting_dialog(ui, self.root, ctx, &self.actions);
+                account::mount_sign_in_waiting_dialog(ui, host, ctx, &self.actions);
             }
             SubModal::SignOutConfirm => {
-                account::mount_sign_out_confirm_dialog(ui, self.root, ctx, &self.actions);
+                account::mount_sign_out_confirm_dialog(ui, host, ctx, &self.actions);
             }
             SubModal::SaveError { message } => {
-                mount_save_error_dialog(ui, self.root, message, ctx, &self.actions);
+                mount_save_error_dialog(ui, host, message, ctx, &self.actions);
             }
         }
     }
@@ -1267,18 +1267,6 @@ fn nav_icon_for(page: SettingsPageId) -> IconName {
         SettingsPageId::MarketSources => IconName::Layers,
         SettingsPageId::About => IconName::Info,
         SettingsPageId::Account => IconName::Wallet,
-    }
-}
-
-fn clear_children(window: &mut Window, parent: NodeId) {
-    let mut children = Vec::new();
-    let mut cursor = window.tree.first_child(parent);
-    while let Some(child) = cursor {
-        children.push(child);
-        cursor = window.tree.next_sibling(child);
-    }
-    for child in children {
-        window.remove_node(child);
     }
 }
 

@@ -1,14 +1,15 @@
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
+    color::Color,
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalPx, px},
     style::{LayoutStyle, VisualStyle},
     tree::{NodeId, VirtualListState},
 };
 
-use crate::kit::{EmptyState, Separator, UiContext};
+use crate::kit::{EmptyState, Separator, UiContext, attach_row_motion};
 
 pub type ScrollCallback = Rc<RefCell<dyn FnMut(f32)>>;
 
@@ -55,6 +56,7 @@ impl VirtualListModel {
 pub struct VirtualList {
     pub a11y_label: SmolStr,
     pub separators: bool,
+    pub interactive_rows: bool,
     pub empty_title: Option<SmolStr>,
 }
 
@@ -69,12 +71,18 @@ impl VirtualList {
         Self {
             a11y_label: a11y_label.into(),
             separators: true,
+            interactive_rows: false,
             empty_title: None,
         }
     }
 
     pub const fn separators(mut self, enabled: bool) -> Self {
         self.separators = enabled;
+        self
+    }
+
+    pub const fn interactive_rows(mut self, enabled: bool) -> Self {
+        self.interactive_rows = enabled;
         self
     }
 
@@ -141,9 +149,12 @@ impl VirtualList {
             ctx.set_a11y(
                 slot,
                 accesskit::Role::ListItem,
-                SmolStr::new(format!("item {row_idx}")),
+                format_smolstr!("item {row_idx}"),
                 None,
             );
+            if self.interactive_rows {
+                attach_row_motion(ctx, slot, Color::TRANSPARENT, false);
+            }
             render_row(ctx, slot, row_idx);
             mounted.push(slot);
         }

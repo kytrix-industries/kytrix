@@ -21,7 +21,10 @@ use ui_core::{
 };
 use ui_kit::{
     controls::{Badge, BadgeTone, Button, ButtonTone, IconButton, TextInput},
-    kit::{EmptyState, GlassOverlay, IconName, Separator, UiContext, wire_click_handler},
+    kit::{
+        EmptyState, GlassOverlay, IconName, OverlayDirection, OverlayTransition, Separator,
+        UiContext, wire_click_handler,
+    },
     theme::{ControlSize, SurfaceRole, TextRole, Theme},
 };
 use widget::{
@@ -71,6 +74,7 @@ pub struct TradingSelector {
     closed: bool,
     dirty: bool,
     mounted_scrim: Option<NodeId>,
+    mounted_modal: Option<NodeId>,
     search_text_node: Option<NodeId>,
     has_mounted_once: bool,
     actions: TradingActionQueue,
@@ -108,6 +112,7 @@ impl TradingSelector {
             closed: false,
             dirty: true,
             mounted_scrim: None,
+            mounted_modal: None,
             search_text_node: None,
             has_mounted_once: false,
             actions: Rc::new(RefCell::new(Vec::with_capacity(8))),
@@ -231,6 +236,10 @@ impl TradingSelector {
 
     pub fn mounted_node(&self) -> Option<NodeId> {
         self.mounted_scrim
+    }
+
+    pub fn mounted_modal(&self) -> Option<NodeId> {
+        self.mounted_modal
     }
 
     pub fn update_catalog(&mut self, catalog: Arc<CatalogSnapshot>) {
@@ -374,6 +383,24 @@ impl TradingSelector {
             && window.tree.is_alive(scrim)
         {
             window.remove_node(scrim);
+        }
+        self.mounted_modal = None;
+        self.search_text_node = None;
+    }
+
+    pub fn unmount_animated(&mut self, window: &mut Window, theme: &Theme) {
+        if let Some(scrim) = self.mounted_scrim.take()
+            && window.tree.is_alive(scrim)
+        {
+            OverlayTransition::animate_scrim_exit_and_remove(
+                window,
+                scrim,
+                self.mounted_modal.take(),
+                theme,
+                OverlayDirection::Center,
+            );
+        } else {
+            self.mounted_modal = None;
         }
         self.search_text_node = None;
     }
@@ -541,7 +568,12 @@ impl TradingSelector {
         self.mount_footer(&mut ctx, modal, tr);
 
         self.mounted_scrim = Some(scrim);
+        self.mounted_modal = Some(modal);
         self.search_text_node = Some(search_node);
+        if !self.has_mounted_once {
+            OverlayTransition::animate_scrim_enter(&mut ctx, scrim);
+            OverlayTransition::animate_enter(&mut ctx, modal, OverlayDirection::Center);
+        }
         self.has_mounted_once = true;
         self.dirty = false;
 

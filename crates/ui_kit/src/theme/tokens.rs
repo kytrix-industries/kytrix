@@ -360,9 +360,21 @@ pub struct MotionTokens {
     pub hover_curve: TransitionCurve,
     pub press_curve: TransitionCurve,
     pub overlay_curve: TransitionCurve,
+    pub overlay_exit_curve: TransitionCurve,
     pub tick_flash_curve: TransitionCurve,
     pub switch_spring: SpringConfig,
     pub spinner_period_s: f64,
+    pub hover_duration_s: f64,
+    pub press_duration_s: f64,
+    pub overlay_enter_s: f64,
+    pub overlay_exit_s: f64,
+    pub tooltip_delay_s: f64,
+    pub press_scale: f32,
+    pub overlay_scale_from: f32,
+    pub overlay_enter_offset_px: f32,
+    pub overlay_exit_offset_px: f32,
+    pub rim_boost_hover: f32,
+    pub rim_boost_press: f32,
 }
 
 impl Default for MotionTokens {
@@ -383,6 +395,11 @@ impl Default for MotionTokens {
                 easing: Easing::EaseOut,
                 repeat: RepeatMode::Once,
             },
+            overlay_exit_curve: TransitionCurve::Timed {
+                duration_s: 0.11,
+                easing: Easing::EaseIn,
+                repeat: RepeatMode::Once,
+            },
             tick_flash_curve: TransitionCurve::Timed {
                 duration_s: 0.42,
                 easing: Easing::EaseOut,
@@ -390,6 +407,17 @@ impl Default for MotionTokens {
             },
             switch_spring: SpringConfig::SNAPPY,
             spinner_period_s: 0.9,
+            hover_duration_s: 0.11,
+            press_duration_s: 0.07,
+            overlay_enter_s: 0.15,
+            overlay_exit_s: 0.11,
+            tooltip_delay_s: 0.35,
+            press_scale: 0.98,
+            overlay_scale_from: 0.97,
+            overlay_enter_offset_px: 4.0,
+            overlay_exit_offset_px: 3.0,
+            rim_boost_hover: 1.35,
+            rim_boost_press: 0.80,
         }
     }
 }

@@ -112,6 +112,7 @@ pub enum PropertyKind {
     Fill,
     BorderColor,
     Foreground,
+    RimBoost,
     CustomScalar,
 }
 
@@ -183,7 +184,7 @@ struct TrackEntry {
     state: TrackState,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NodeMotionSnapshot {
     pub opacity: Option<f32>,
     pub translate: Vec2,
@@ -192,6 +193,13 @@ pub struct NodeMotionSnapshot {
     pub fill: Option<Color>,
     pub border_color: Option<Color>,
     pub foreground: Option<Color>,
+    pub rim_boost: Option<f32>,
+}
+
+impl Default for NodeMotionSnapshot {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
 }
 
 impl NodeMotionSnapshot {
@@ -203,7 +211,19 @@ impl NodeMotionSnapshot {
         fill: None,
         border_color: None,
         foreground: None,
+        rim_boost: None,
     };
+
+    pub fn is_identity(self) -> bool {
+        self.opacity.is_none()
+            && self.translate == Vec2::ZERO
+            && self.scale == Vec2::ONE
+            && self.rotate_rad == 0.0
+            && self.fill.is_none()
+            && self.border_color.is_none()
+            && self.foreground.is_none()
+            && self.rim_boost.is_none()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,6 +304,22 @@ impl AnimationTimeline {
             .iter()
             .filter(|e| e.active && !e.finished)
             .count()
+    }
+
+    pub fn has_active_for(&self, node: NodeId) -> bool {
+        self.node_bindings
+            .iter()
+            .any(|(&(n, _), &h)| n == node && self.entry_ref(h).is_some_and(|e| !e.finished))
+    }
+
+    pub fn has_any_for(&self, node: NodeId) -> bool {
+        self.node_bindings.keys().any(|&(n, _)| n == node)
+    }
+
+    pub fn cancel_property(&mut self, node: NodeId, property: PropertyKind) {
+        if let Some(handle) = self.node_bindings.get(&(node, property)).copied() {
+            self.cancel(handle);
+        }
     }
 
     pub fn start_scalar(
@@ -571,6 +607,7 @@ impl AnimationTimeline {
                 PropertyKind::Fill => snap.fill = Some(entry.current.as_color()),
                 PropertyKind::BorderColor => snap.border_color = Some(entry.current.as_color()),
                 PropertyKind::Foreground => snap.foreground = Some(entry.current.as_color()),
+                PropertyKind::RimBoost => snap.rim_boost = Some(entry.current.as_scalar().max(0.0)),
                 PropertyKind::CustomScalar => {}
             }
         }

@@ -10,7 +10,10 @@ use i18n::{Locale, Translate};
 use market_model::{CapabilityId, InstrumentKind};
 use smol_str::SmolStr;
 use ui_core::{app::Window, event::KeyCode, math::LogicalSize, tree::NodeId};
-use ui_kit::theme::{Theme, ThemeConfig};
+use ui_kit::{
+    kit::{OverlayDirection, OverlayTransition},
+    theme::{Theme, ThemeConfig},
+};
 use widget::{
     descriptor::InstrumentKindFilter,
     services::{InstrumentPickedCallback, InstrumentPickerRequest, PickerHandle},
@@ -61,6 +64,13 @@ impl ActiveSelector {
         }
     }
 
+    fn mounted_modal(&self) -> Option<NodeId> {
+        match self {
+            Self::Trading(sel) => sel.mounted_modal(),
+            Self::Prediction(sel) => sel.mounted_modal(),
+        }
+    }
+
     fn cancel(&mut self) {
         match self {
             Self::Trading(sel) => sel.cancel(),
@@ -68,10 +78,10 @@ impl ActiveSelector {
         }
     }
 
-    fn unmount(&mut self, window: &mut Window) {
+    fn unmount_animated(&mut self, window: &mut Window, theme: &Theme) {
         match self {
-            Self::Trading(sel) => sel.unmount(window),
-            Self::Prediction(sel) => sel.unmount(window),
+            Self::Trading(sel) => sel.unmount_animated(window, theme),
+            Self::Prediction(sel) => sel.unmount_animated(window, theme),
         }
     }
 }
@@ -80,7 +90,7 @@ pub struct InstrumentSelectorModal {
     active: Option<ActiveSelector>,
     generation: u64,
     active_generation: Arc<AtomicU64>,
-    pending_unmount: Vec<NodeId>,
+    pending_unmount: Vec<(NodeId, Option<NodeId>)>,
     last_catalog_gen: u64,
     last_locale: Option<Locale>,
     last_theme_config: Option<ThemeConfig>,
@@ -163,7 +173,7 @@ impl InstrumentSelectorModal {
         if let Some(mut active) = self.active.take() {
             active.cancel();
             if let Some(node) = active.mounted_node() {
-                self.pending_unmount.push(node);
+                self.pending_unmount.push((node, active.mounted_modal()));
             }
         }
     }
@@ -189,9 +199,9 @@ impl InstrumentSelectorModal {
         tr: &Translate,
         dt_s: f64,
     ) {
-        self.flush_pending_unmounts(window);
+        self.flush_pending_unmounts(window, theme);
         self.reconcile_closed();
-        self.flush_pending_unmounts(window);
+        self.flush_pending_unmounts(window, theme);
 
         if self.active.is_none() {
             return;
@@ -235,7 +245,7 @@ impl InstrumentSelectorModal {
 
         if self.active.as_ref().is_some_and(ActiveSelector::is_closed) {
             if let Some(mut active) = self.active.take() {
-                active.unmount(window);
+                active.unmount_animated(window, theme);
             }
             self.active_generation.store(0, Ordering::Release);
             return;
@@ -253,9 +263,9 @@ impl InstrumentSelectorModal {
         services: &ShellServices,
         tr: &Translate,
     ) {
-        self.flush_pending_unmounts(window);
+        self.flush_pending_unmounts(window, theme);
         self.reconcile_closed();
-        self.flush_pending_unmounts(window);
+        self.flush_pending_unmounts(window, theme);
 
         self.last_locale = Some(tr.locale());
         self.last_theme_config = Some(theme.config);
@@ -318,10 +328,16 @@ impl InstrumentSelectorModal {
         }
     }
 
-    fn flush_pending_unmounts(&mut self, window: &mut Window) {
-        for node in self.pending_unmount.drain(..) {
-            if window.tree.is_alive(node) {
-                window.remove_node(node);
+    fn flush_pending_unmounts(&mut self, window: &mut Window, theme: &Theme) {
+        for (scrim, modal) in self.pending_unmount.drain(..) {
+            if window.tree.is_alive(scrim) {
+                OverlayTransition::animate_scrim_exit_and_remove(
+                    window,
+                    scrim,
+                    modal,
+                    theme,
+                    OverlayDirection::Center,
+                );
             }
         }
     }

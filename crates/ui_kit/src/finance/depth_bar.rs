@@ -1,14 +1,15 @@
 use smol_str::SmolStr;
 use ui_core::{
+    color::Color,
     math::{LogicalEdges, px},
-    style::{GradientKind, GradientStyle, LayoutStyle, VisualStyle},
+    style::{Cursor, GradientKind, GradientStyle, LayoutStyle, VisualStyle},
     text::TextAlign,
-    tree::NodeId,
+    tree::{FocusPolicy, NodeId},
 };
 
 use crate::{
     finance::NumericText,
-    kit::UiContext,
+    kit::{UiContext, attach_row_motion, wire_click_handler},
     theme::{SurfaceRole, TextRole},
 };
 
@@ -66,6 +67,7 @@ impl DepthRow {
                 .align_center()
                 .overflow_hidden(),
         );
+        attach_row_motion(ctx, row, Color::TRANSPARENT, false);
 
         let pct = self.depth_ratio.clamp(0.0, 1.0);
         if pct > 0.005 {
@@ -104,6 +106,19 @@ impl DepthRow {
         if let Some(pos) = self.flash {
             ctx.trigger_tick_flash(row, pos);
         }
+        row
+    }
+
+    pub fn mount_with(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_click: impl FnMut() + 'static,
+    ) -> NodeId {
+        let row = self.mount(ctx, parent);
+        ctx.set_cursor(row, Cursor::Pointer);
+        ctx.set_focusable(row, FocusPolicy::TabStop);
+        wire_click_handler(ctx, row, false, on_click);
         row
     }
 }

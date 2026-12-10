@@ -1,5 +1,8 @@
+use std::{cell::RefCell, rc::Rc};
+
 use smol_str::SmolStr;
 use ui_core::{
+    color::Color,
     interaction::{PopupId, PopupKind, PopupPlacement, PopupSide},
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, px},
     style::{Cursor, LayoutStyle, VisualStyle},
@@ -7,7 +10,10 @@ use ui_core::{
 };
 
 use crate::{
-    kit::{GlassOverlay, Icon, IconName, Separator, UiContext},
+    kit::{
+        GlassOverlay, Icon, IconName, OverlayDirection, OverlayTransition, Separator, UiContext,
+        attach_row_motion, wire_click_handler,
+    },
     theme::TextRole,
 };
 
@@ -81,6 +87,7 @@ pub struct ContextMenu {
     pub position: LogicalPoint,
     pub parent_popup: Option<PopupId>,
     pub highlighted: Option<usize>,
+    pub animate_enter: bool,
 }
 
 impl ContextMenu {
@@ -91,6 +98,7 @@ impl ContextMenu {
             position,
             parent_popup: None,
             highlighted: None,
+            animate_enter: true,
         }
     }
 
@@ -109,10 +117,25 @@ impl ContextMenu {
         self
     }
 
+    pub const fn animate_enter(mut self, animate: bool) -> Self {
+        self.animate_enter = animate;
+        self
+    }
+
     pub fn mount(
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
+        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+    ) -> (NodeId, PopupId, Vec<NodeId>) {
+        self.mount_with(ctx, parent, |_| {}, on_dismiss)
+    }
+
+    pub fn mount_with(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_action: impl FnMut(SmolStr) + 'static,
         on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
     ) -> (NodeId, PopupId, Vec<NodeId>) {
         let menu = GlassOverlay::new()
@@ -126,6 +149,14 @@ impl ContextMenu {
             )
             .z_index(160)
             .mount(ctx, parent);
+        if self.animate_enter {
+            let dir = if self.parent_popup.is_some() {
+                OverlayDirection::FromLeft
+            } else {
+                OverlayDirection::FromTop
+            };
+            OverlayTransition::animate_enter(ctx, menu, dir);
+        }
         ctx.set_a11y(
             menu,
             accesskit::Role::Menu,
@@ -137,6 +168,7 @@ impl ContextMenu {
             rare.is_roving_scope = true;
         }
 
+        let shared_action = Rc::new(RefCell::new(on_action));
         let mut action_nodes = Vec::new();
         for (idx, item) in self.items.iter().enumerate() {
             match item {
@@ -161,12 +193,12 @@ impl ContextMenu {
                     );
                 }
                 MenuItem::Action {
+                    id,
                     label,
                     shortcut,
                     icon,
                     tone,
                     disabled,
-                    ..
                 } => {
                     let fg = match tone {
                         MenuTone::Default => ctx.theme.palette.text_primary,
@@ -174,13 +206,14 @@ impl ContextMenu {
                         MenuTone::Sell => ctx.theme.palette.market_down,
                         MenuTone::Danger => ctx.theme.palette.danger,
                     };
-                    let mut vis = if self.highlighted == Some(idx) && !disabled {
-                        VisualStyle::default()
-                            .with_background(ctx.theme.palette.hover_veil)
-                            .with_radius(ctx.theme.radius.control)
+                    let row_bg = if self.highlighted == Some(idx) && !disabled {
+                        ctx.theme.palette.hover_veil
                     } else {
-                        VisualStyle::default().with_radius(ctx.theme.radius.control)
+                        Color::TRANSPARENT
                     };
+                    let mut vis = VisualStyle::default()
+                        .with_background(row_bg)
+                        .with_radius(ctx.theme.radius.control);
                     if *disabled {
                         vis = vis.with_opacity(0.4);
                     }
@@ -214,6 +247,14 @@ impl ContextMenu {
                         },
                     );
                     ctx.set_enabled(row, !disabled);
+                    attach_row_motion(ctx, row, row_bg, *disabled);
+                    if !*disabled {
+                        let cb = Rc::clone(&shared_action);
+                        let action_id = id.clone();
+                        wire_click_handler(ctx, row, false, move || {
+                            (cb.borrow_mut())(action_id.clone());
+                        });
+                    }
 
                     let left = ctx.mount_box(
                         row,

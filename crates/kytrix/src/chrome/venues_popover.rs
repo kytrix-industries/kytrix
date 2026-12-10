@@ -16,10 +16,9 @@ use ui_core::{
 };
 use ui_kit::{
     controls::{Badge, BadgeTone, Button, ButtonTone},
-    kit::{GlassOverlay, Separator, UiContext},
+    kit::{GlassOverlay, OverlayDirection, OverlayTransition, Separator, UiContext},
     theme::{ControlSize, TextRole, Theme},
 };
-use widget::status::clear_children;
 
 use crate::app::services::venue_display_name;
 
@@ -36,43 +35,20 @@ pub enum VenuesPopoverAction {
 }
 
 pub struct VenuesPopover {
-    scrim: NodeId,
+    overlay_root: NodeId,
+    active_scrim: Option<NodeId>,
+    active_card: Option<NodeId>,
     open: bool,
     actions: Rc<RefCell<Vec<VenuesPopoverAction>>>,
 }
 
 impl VenuesPopover {
-    pub fn mount(window: &mut Window, root: NodeId, theme: &Arc<Theme>) -> Self {
-        let mut ctx = UiContext::new(window, Arc::clone(theme));
+    pub fn mount(_window: &mut Window, root: NodeId, _theme: &Arc<Theme>) -> Self {
         let actions: Rc<RefCell<Vec<VenuesPopoverAction>>> = Rc::new(RefCell::new(Vec::new()));
-
-        let scrim = ctx.mount_box(
-            root,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .display_none(),
-            VisualStyle::default().with_background(Color::TRANSPARENT),
-        );
-        ctx.set_z_index(scrim, POPOVER_Z_INDEX);
-
-        let q_dismiss = Rc::clone(&actions);
-        ctx.window
-            .interaction
-            .on_event(scrim, EventPhase::Target, move |ev| {
-                if let RoutedEvent::PointerDown {
-                    button: PointerButton::Primary,
-                    ..
-                } = ev.event
-                {
-                    q_dismiss.borrow_mut().push(VenuesPopoverAction::Dismiss);
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
-
         Self {
-            scrim,
+            overlay_root: root,
+            active_scrim: None,
+            active_card: None,
             open: false,
             actions,
         }
@@ -94,39 +70,58 @@ impl VenuesPopover {
         needs_creds: &dyn Fn(VenueId) -> bool,
         tr: &Translate,
     ) {
-        let mut ctx = UiContext::new(window, Arc::clone(theme));
-        clear_children(&mut ctx, self.scrim);
-
         if !self.open {
-            let _ = ctx.window.tree.set_layout_style(
-                self.scrim,
-                Arc::new(
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_all(px(0.0))
-                        .display_none(),
-                ),
-            );
-            ctx.window.mark_scene_dirty();
+            if let Some(scrim) = self.active_scrim.take() {
+                OverlayTransition::animate_scrim_exit_and_remove(
+                    window,
+                    scrim,
+                    self.active_card.take(),
+                    theme,
+                    OverlayDirection::FromTop,
+                );
+            }
             return;
         }
 
-        let _ = ctx.window.tree.set_layout_style(
-            self.scrim,
-            Arc::new(
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_all(px(0.0))
-                    .column()
-                    .align_center()
-                    .padding(LogicalEdges::new(
-                        px(0.0),
-                        px(POPOVER_TOP_OFFSET),
-                        px(0.0),
-                        px(0.0),
-                    )),
-            ),
+        let is_entering = self.active_scrim.is_none();
+        if let Some(prev) = self.active_scrim.take()
+            && window.tree.is_alive(prev)
+        {
+            window.remove_node(prev);
+        }
+        self.active_card = None;
+
+        let mut ctx = UiContext::new(window, Arc::clone(theme));
+        let scrim = ctx.mount_box(
+            self.overlay_root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_all(px(0.0))
+                .column()
+                .align_center()
+                .padding(LogicalEdges::new(
+                    px(0.0),
+                    px(POPOVER_TOP_OFFSET),
+                    px(0.0),
+                    px(0.0),
+                )),
+            VisualStyle::default().with_background(Color::TRANSPARENT),
         );
+        ctx.set_z_index(scrim, POPOVER_Z_INDEX);
+        let q_dismiss = Rc::clone(&self.actions);
+        ctx.window
+            .interaction
+            .on_event(scrim, EventPhase::Target, move |ev| {
+                if let RoutedEvent::PointerDown {
+                    button: PointerButton::Primary,
+                    ..
+                } = ev.event
+                {
+                    q_dismiss.borrow_mut().push(VenuesPopoverAction::Dismiss);
+                    return Propagation::Stop;
+                }
+                Propagation::Continue
+            });
 
         let card = GlassOverlay::new()
             .layout(
@@ -137,7 +132,12 @@ impl VenuesPopover {
                     .gap(px(0.0), px(8.0)),
             )
             .z_index(POPOVER_Z_INDEX)
-            .mount(&mut ctx, self.scrim);
+            .mount(&mut ctx, scrim);
+        if is_entering {
+            OverlayTransition::animate_enter(&mut ctx, card, OverlayDirection::FromTop);
+        }
+        self.active_scrim = Some(scrim);
+        self.active_card = Some(card);
 
         let loaded_count = VenueId::ALL
             .iter()

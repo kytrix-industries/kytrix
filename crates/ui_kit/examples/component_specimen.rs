@@ -1,4 +1,5 @@
 use ui_core::{
+    event::{InputKind, KeyCode, KeyState, Modifiers},
     headless::{HeadlessApp, HeadlessBackend, save_snapshot_png},
     math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     style::{LayoutStyle, VisualStyle},
@@ -456,7 +457,7 @@ fn render_specimen(appearance: Appearance, out_path: &str) {
         .mount(&mut ctx, root, None);
     }
 
-    let outcome = headless.step_window(win, 16.0).expect("step");
+    let outcome = headless.step_window(win, 200.0).expect("step");
     let img = headless.readback(win).expect("readback");
     save_snapshot_png(&img, out_path).expect("save png");
     println!(
@@ -466,6 +467,175 @@ fn render_specimen(appearance: Appearance, out_path: &str) {
         outcome.render_stats.draw_calls,
         outcome.render_stats.effect_quads,
         outcome.render_stats.glyph_quads,
+    );
+}
+
+fn render_interactive_states(appearance: Appearance, out_path: &str) {
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = headless
+        .create_window(
+            "Kytrix Interactive Motion States",
+            LogicalSize::new(px(1100.0), px(540.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("create window");
+
+    let theme = Theme::from_config(ThemeConfig {
+        appearance,
+        ..Default::default()
+    });
+
+    let (hover_btn, text_node) = {
+        let window = headless.window_mut(win).expect("window");
+        let mut ctx = UiContext::new(window, theme.clone());
+        let canvas = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .padding(LogicalEdges::all(px(18.0)))
+                .gap(px(0.0), px(14.0)),
+        );
+        ctx.mount_text(
+            canvas,
+            match appearance {
+                Appearance::Dark => {
+                    "Interactive Motion & Focus States · Dark Obsidian Quartz (Live Hover / Press / Focus Ring / Caret & Selection / Glass Dialog Enter)"
+                }
+                Appearance::Light => {
+                    "Interactive Motion & Focus States · Light Mineral Ceramic (Live Hover / Press / Focus Ring / Caret & Selection / Glass Dialog Enter)"
+                }
+            },
+            TextRole::Heading,
+            ctx.theme.palette.text_primary,
+            LayoutStyle::default(),
+        );
+
+        let panel = GlassPanel::new()
+            .layout(
+                LayoutStyle::default()
+                    .column()
+                    .width_percent(1.0)
+                    .padding(LogicalEdges::all(px(14.0)))
+                    .gap(px(0.0), px(12.0)),
+            )
+            .mount(&mut ctx, canvas);
+
+        let row = ctx.mount_box(
+            panel,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(px(14.0), px(0.0)),
+            VisualStyle::default(),
+        );
+        Button::new("Rest Glass")
+            .tone(ButtonTone::Glass)
+            .size(ControlSize::Md)
+            .mount(&mut ctx, row);
+        let hover_btn = Button::new("Live Hovered (1.35x Rim)")
+            .tone(ButtonTone::Glass)
+            .size(ControlSize::Md)
+            .mount(&mut ctx, row);
+        Button::new("Primary Action")
+            .tone(ButtonTone::Primary)
+            .size(ControlSize::Md)
+            .mount(&mut ctx, row);
+        Button::new("Keyboard Focus Ring")
+            .tone(ButtonTone::Glass)
+            .size(ControlSize::Md)
+            .focused_ring(true)
+            .mount(&mut ctx, row);
+        Button::new("Submitting")
+            .tone(ButtonTone::Buy)
+            .size(ControlSize::Md)
+            .loading(true)
+            .mount(&mut ctx, row);
+
+        let form_row = ctx.mount_box(
+            panel,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(px(14.0), px(0.0)),
+            VisualStyle::default(),
+        );
+        let (_, text_node) = TextInput::new("BTC-PERP 94,284.5")
+            .leading_icon(IconName::Search)
+            .clearable(true)
+            .width(px(280.0))
+            .mount_with(&mut ctx, form_row, |_| {}, |_| {});
+        TextInput::new("secret-token")
+            .leading_icon(IconName::Lock)
+            .password(true)
+            .width(px(180.0))
+            .mount(&mut ctx, form_row);
+        Slider::new(0.72).width(px(200.0)).mount(&mut ctx, form_row);
+        Switch::new(true)
+            .label("Snappy Spring")
+            .mount_with(&mut ctx, form_row, || {});
+
+        (hover_btn, text_node)
+    };
+
+    headless.step_window(win, 0.0).expect("initial layout");
+    let center = |h: &HeadlessApp, node| {
+        let g = h
+            .window(win)
+            .unwrap()
+            .tree
+            .geometry(node)
+            .unwrap()
+            .world_rect;
+        LogicalPoint::new(
+            px(g.origin.x.value() + g.size.width.value() * 0.5),
+            px(g.origin.y.value() + g.size.height.value() * 0.5),
+        )
+    };
+    let hp = center(&headless, hover_btn);
+
+    if let Some(w) = headless.window_mut(win) {
+        w.interaction.focus.focus(&w.tree, text_node, true);
+        w.mark_scene_dirty();
+    }
+    headless.inject_input(
+        win,
+        InputKind::Key {
+            code: KeyCode::KeyA,
+            state: KeyState::Down,
+            modifiers: Modifiers::CTRL,
+            repeat: false,
+            text: None,
+        },
+    );
+    headless.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: hp,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    headless.step_window(win, 110.0).expect("settled hover");
+
+    {
+        let w = headless.window_mut(win).expect("window");
+        let mut ctx = UiContext::new(w, theme);
+        let root = ctx.root();
+        let _ = Dialog::new("Frosted Overlay Enter (t = 75ms)")
+            .description(
+                "Synchronized Dual-Kawase backdrop blur fade + 120-deg rim + scale 0.97 -> 1.0.",
+            )
+            .width(px(420.0))
+            .mount_full(&mut ctx, root, || {}, || {}, None);
+    }
+
+    let outcome = headless.step_window(win, 75.0).expect("mid enter frame");
+    let img = headless.readback(win).expect("readback");
+    save_snapshot_png(&img, out_path).expect("save png");
+    println!(
+        "Rendered {out_path} via {} in {} us | motion_only={}",
+        outcome.render_stats.backend_name,
+        outcome.render_stats.frame_time_us,
+        outcome.motion_only_update,
     );
 }
 
@@ -483,5 +653,13 @@ fn main() {
     render_specimen(
         Appearance::Light,
         &format!("{out_dir}/specimen_obsidian_light.png"),
+    );
+    render_interactive_states(
+        Appearance::Dark,
+        &format!("{out_dir}/specimen_interactive_states_dark.png"),
+    );
+    render_interactive_states(
+        Appearance::Light,
+        &format!("{out_dir}/specimen_interactive_states_light.png"),
     );
 }

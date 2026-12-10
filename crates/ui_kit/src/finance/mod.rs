@@ -9,7 +9,8 @@ pub mod treemap;
 
 pub use chart_kit::{CandlestickChartView, DepthChartView, DepthPoint, OhlcBar, Sparkline};
 pub use data_grid::{
-    ColumnAlign, DataGrid, DataGridModel, DataGridRowKind, GridColumn, SortDirection,
+    ColumnAlign, DataGrid, DataGridModel, DataGridRowKind, GridColumn, SortClickCallback,
+    SortDirection,
 };
 pub use depth_bar::{DepthRow, DepthSide};
 pub use gauge::ArcGauge;

@@ -1194,3 +1194,55 @@ fn updater_lifecycle_and_statusbar_ws_telemetry() {
     h.step_ms(16.0);
     assert!(!h.shell.statusbar().ws_popover_open());
 }
+
+#[test]
+fn shell_overlays_animate_enter_and_deferred_exit_cleanly() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+    h.step_ms(16.0);
+
+    h.shell
+        .settings_modal_mut()
+        .open(SettingsPageId::Appearance);
+    h.step_ms(16.0);
+    assert!(h.shell.settings_modal().is_open());
+    assert!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .timeline
+            .has_active(),
+        "Opening Settings modal must launch GPU enter animations"
+    );
+    h.step_ms(160.0);
+
+    h.shell.settings_modal_mut().close();
+    h.step_ms(30.0);
+    assert!(!h.shell.settings_modal().is_open());
+    assert!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .timeline
+            .has_active(),
+        "Closing Settings modal must run 110ms exit animation before removal"
+    );
+    h.step_ms(140.0);
+
+    h.shell.statusbar_mut().toggle_sessions_popover();
+    h.step_ms(16.0);
+    assert!(h.shell.statusbar().sessions_popover_open());
+    assert!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .timeline
+            .has_active()
+    );
+    h.step_ms(160.0);
+
+    h.shell.statusbar_mut().close_popovers();
+    h.step_ms(30.0);
+    assert!(!h.shell.statusbar().sessions_popover_open());
+    h.step_ms(140.0);
+}

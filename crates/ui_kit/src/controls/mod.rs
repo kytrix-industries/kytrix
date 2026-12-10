@@ -18,7 +18,9 @@ pub use feedback::{
 pub use input::{NumericInput, TextInput};
 pub use markdown::MarkdownView;
 pub use menu::{ContextMenu, MenuItem, MenuTone};
-pub use navigation::{ScrollArea, SplitOrientation, SplitPane, TreeItem, TreeView};
+pub use navigation::{
+    ScrollArea, ScrollAreaHandle, SplitOrientation, SplitPane, TreeItem, TreeView,
+};
 pub use overlay::{Dialog, Popover, ToastItem, ToastStack, Tooltip};
 pub use select::{Combobox, Select, SelectOption};
 pub use tabs::{TabBar, TabItem, TabStyle};

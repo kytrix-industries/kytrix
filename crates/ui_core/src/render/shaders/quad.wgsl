@@ -7,7 +7,7 @@ struct ClipEntry {
     rect: vec4<f32>,
     radii: vec4<f32>,
     parent: i32,
-    pad0: u32,
+    motion_id: u32,
     pad1: u32,
     pad2: u32,
 };
@@ -96,7 +96,24 @@ fn eval_clip(world_pos: vec2<f32>, start_clip: u32) -> f32 {
         let c = clips[u32(cid)];
         let half = c.rect.zw * 0.5;
         let center = c.rect.xy + half;
-        let d = sd_rounded_rect(world_pos - center, half, c.radii);
+        var p = world_pos;
+        if c.motion_id != 0u {
+            let cm = motions[c.motion_id];
+            let a = cm.affine_row0.x;
+            let b = cm.affine_row0.y;
+            let tx = cm.affine_row0.z;
+            let c1 = cm.affine_row1.x;
+            let d1 = cm.affine_row1.y;
+            let ty = cm.affine_row1.z;
+            let det = a * d1 - b * c1;
+            if abs(det) > 0.00001 {
+                let inv_det = 1.0 / det;
+                let dx = world_pos.x - tx;
+                let dy = world_pos.y - ty;
+                p = vec2<f32>((d1 * dx - b * dy) * inv_det, (-c1 * dx + a * dy) * inv_det);
+            }
+        }
+        let d = sd_rounded_rect(p - center, half, c.radii);
         let a = clamp(0.5 - d, 0.0, 1.0);
         cov = cov * a;
         if cov <= 0.0001 {
@@ -255,6 +272,14 @@ fn over_premul(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
     return src + dst * (1.0 - src.a);
 }
 
+fn scale_premul_clamped(c: vec4<f32>, k: f32) -> vec4<f32> {
+    if c.a <= 0.0001 || k <= 0.0001 {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let eff_k = min(k, 1.0 / c.a);
+    return clamp(c * eff_k, vec4<f32>(0.0), vec4<f32>(1.0));
+}
+
 @fragment
 fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
     let q = effect_quads[in.idx];
@@ -305,6 +330,7 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
         var fall_br = 0.0;
         var tl_spec = 0.0;
         var br_spec = 0.0;
+        let rim_boost = max(m.params.w, 0.0);
         if has_rim {
             let light_dir = q.rim_params.xy;
             let max_r = min(half.x, half.y);
@@ -321,12 +347,12 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
             tl_spec = pow(max(ndotl, 0.0), 1.7) * (0.14 + 0.86 * fall_tl);
             br_spec = pow(max(-ndotl, 0.0), 1.9) * (0.12 + 0.88 * fall_br);
             if q.rim_sheen.a > 0.0001 {
-                let sheen_k = clamp(fall_tl * 0.78 + fall_br * 0.36, 0.0, 1.0);
-                fill_col = over_premul(q.rim_sheen * sheen_k, fill_col);
+                let sheen_k = clamp((fall_tl * 0.78 + fall_br * 0.36) * clamp(rim_boost, 0.5, 1.5), 0.0, 1.0);
+                fill_col = over_premul(scale_premul_clamped(q.rim_sheen, sheen_k), fill_col);
             }
         }
 
-        if q.border_width > 0.0 && (q.border_color.a > 0.0001 || has_rim) {
+        if q.border_width > 0.0 && (q.border_color.a > 0.0001 || m.params.z > 0.5 || has_rim) {
             let inner_half = max(half - vec2<f32>(q.border_width, q.border_width), vec2<f32>(0.0, 0.0));
             let inner_radii = max(q.radii - vec4<f32>(q.border_width), vec4<f32>(0.0));
             let inner_d = sd_rounded_rect(in.local_pos, inner_half, inner_radii);
@@ -335,9 +361,10 @@ fn fs_effect(in: EffectVsOut) -> @location(0) vec4<f32> {
             var bcol = q.border_color;
             if m.params.z > 0.5 {
                 bcol = m.border_override;
-            } else if has_rim {
-                bcol = over_premul(q.rim_secondary * br_spec, bcol);
-                bcol = over_premul(q.rim_primary * tl_spec, bcol);
+            }
+            if has_rim {
+                bcol = over_premul(scale_premul_clamped(q.rim_secondary, br_spec * rim_boost), bcol);
+                bcol = over_premul(scale_premul_clamped(q.rim_primary, tl_spec * rim_boost), bcol);
             }
             if inner_cov > 0.0001 && fill_col.a > 0.0001 {
                 accum = over_premul(fill_col * inner_cov, accum);
