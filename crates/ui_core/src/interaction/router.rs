@@ -293,15 +293,21 @@ pub(crate) fn dispatch_window_input(window: &mut Window, input: &InputKind) -> D
             let hit = window.hitboxes.hit_test(*position);
             let hit_node = hit.map(|h| h.node);
             let initial_cursor = hit.map_or(Cursor::Default, |h| h.cursor);
-            let (blocked_by_modal, _) = window
+            let (blocked_by_modal, dismissed) = window
                 .interaction
                 .popups
-                .handle_outside_click(&window.tree, hit_node);
+                .take_outside_click(&window.tree, hit_node);
+            for (pid, _, cb) in dismissed {
+                if let Some(mut f) = cb {
+                    f(pid, window);
+                }
+            }
             if blocked_by_modal {
                 return DispatchOutcome {
                     target: None,
                     cursor: initial_cursor,
                     handled: true,
+                    focus_changed: window.interaction.focus.focused() != focus_before,
                     ..Default::default()
                 };
             }
@@ -480,8 +486,13 @@ pub(crate) fn dispatch_window_input(window: &mut Window, input: &InputKind) -> D
             text,
         } => {
             if *code == KeyCode::Escape && !window.interaction.popups.is_empty() {
-                let dismissed = window.interaction.popups.dismiss_top();
+                let dismissed = window.interaction.popups.take_dismiss_top();
                 if !dismissed.is_empty() {
+                    for (pid, _, cb) in dismissed {
+                        if let Some(mut f) = cb {
+                            f(pid, window);
+                        }
+                    }
                     return DispatchOutcome {
                         handled: true,
                         focus_changed: window.interaction.focus.focused() != focus_before,

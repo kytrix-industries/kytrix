@@ -20,10 +20,9 @@ use crate::{
     service::{ChokepointStreamEvent, ChokepointStreamService},
     ship::{SHIP_TYPE_COUNT, ShipType, ShipTypeFilter},
     ui::{
-        HudRenderInput, MapStageHandles, ToolbarHandles, ToolbarRenderInput, UiAction,
-        UiActionQueue, clear_children_and_layout_cache, close_active_popup, mount_map_stage,
-        render_hover_card, render_hud, render_map_labels, render_toolbar, update_map_chart,
-        update_map_stage_backdrop,
+        HudRenderInput, MapStageHandles, ToolbarRenderInput, UiAction, UiActionQueue,
+        clear_children_and_layout_cache, mount_map_stage, render_hover_card, render_hud,
+        render_map_labels, render_toolbar, update_map_chart, update_map_stage_backdrop,
     },
 };
 
@@ -31,7 +30,6 @@ pub struct GlobalShippingChokepointWidget {
     body_slot: NodeId,
     toolbar_slot: NodeId,
     stage: MapStageHandles,
-    toolbar_handles: ToolbarHandles,
     source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<ChokepointStreamService>,
     actions: UiActionQueue,
@@ -48,7 +46,6 @@ pub struct GlobalShippingChokepointWidget {
     present_types: Vec<ShipType>,
     counts_by_type: [usize; SHIP_TYPE_COUNT],
     filter: ShipTypeFilter,
-    dropdown_open: bool,
     camera: Camera,
     hovered_mmsi: Option<u32>,
     dragging: bool,
@@ -90,6 +87,8 @@ impl GlobalShippingChokepointWidget {
     }
 
     fn rebuild_vessel_cache(&mut self) {
+        let prev_total = self.all_vessels.len();
+        let prev_counts = self.counts_by_type;
         self.all_vessels = self.store.vessels();
         self.present_types = model::present_ship_types(&self.all_vessels);
         self.counts_by_type = model::count_by_ship_type(&self.all_vessels);
@@ -109,7 +108,9 @@ impl GlobalShippingChokepointWidget {
         }
         self.map_dirty = true;
         self.hud_dirty = true;
-        self.toolbar_dirty = true;
+        if self.all_vessels.len() != prev_total || self.counts_by_type != prev_counts {
+            self.toolbar_dirty = true;
+        }
     }
 
     fn clear_vessels(&mut self) {
@@ -154,7 +155,6 @@ impl GlobalShippingChokepointWidget {
 
         if self.account_id.is_none() {
             self.clear_vessels();
-            self.dropdown_open = false;
             self.status_dirty = true;
             self.toolbar_dirty = true;
             return;
@@ -272,25 +272,6 @@ impl GlobalShippingChokepointWidget {
         }
     }
 
-    fn sync_external_popup_dismiss(&mut self, ctx: &mut WidgetContext<'_>) {
-        if let Some((popup_node, pid)) = self.toolbar_handles.active_popup {
-            let still_open = ctx
-                .ui
-                .window
-                .interaction
-                .popups
-                .entries()
-                .iter()
-                .any(|entry| entry.id == pid);
-            if !still_open {
-                self.toolbar_handles.active_popup = None;
-                self.dropdown_open = false;
-                crate::ui::remove_node_and_clear_layout(&mut ctx.ui, popup_node);
-                self.toolbar_dirty = true;
-            }
-        }
-    }
-
     fn vessel_at_window_point(&self, pos: LogicalPoint, ctx: &WidgetContext<'_>) -> Option<u32> {
         let (origin, size) = self.map_origin_and_size(ctx);
         let local = [pos.x.value() - origin[0], pos.y.value() - origin[1]];
@@ -311,23 +292,15 @@ impl GlobalShippingChokepointWidget {
 
     fn handle_ui_action(&mut self, action: UiAction, ctx: &mut WidgetContext<'_>) {
         match action {
-            UiAction::ToggleFilterDropdown => {
-                if self.account_id.is_some() {
-                    self.dropdown_open = !self.dropdown_open;
-                    self.toolbar_dirty = true;
-                }
-            }
             UiAction::SelectFilter(idx) => {
-                self.dropdown_open = false;
                 if let Some(next_filter) = ShipTypeFilter::from_option_index(idx)
                     && next_filter != self.filter
                 {
                     self.filter = next_filter;
                     ctx.mark_config_dirty();
                     self.rebuild_vessel_cache();
-                } else {
-                    self.toolbar_dirty = true;
                 }
+                self.toolbar_dirty = true;
             }
             UiAction::ResetView => {
                 let default_cam = Camera::default().clamped(self.viewport_size);
@@ -463,12 +436,10 @@ impl GlobalShippingChokepointWidget {
             render_toolbar(
                 &mut ctx.ui,
                 self.toolbar_slot,
-                &mut self.toolbar_handles,
                 &ToolbarRenderInput {
                     filter: self.filter,
                     counts: &self.counts_by_type,
                     total_count: self.all_vessels.len(),
-                    dropdown_open: self.dropdown_open,
                     filter_disabled,
                     reset_disabled,
                     actions: &self.actions,
@@ -612,7 +583,6 @@ impl Widget for GlobalShippingChokepointWidget {
             body_slot: init.body_slot,
             toolbar_slot: init.toolbar_slot,
             stage,
-            toolbar_handles: ToolbarHandles::default(),
             source: None,
             service: None,
             actions,
@@ -629,7 +599,6 @@ impl Widget for GlobalShippingChokepointWidget {
             present_types: Vec::new(),
             counts_by_type: [0; SHIP_TYPE_COUNT],
             filter,
-            dropdown_open: false,
             camera,
             hovered_mmsi: None,
             dragging: false,
@@ -682,7 +651,6 @@ impl Widget for GlobalShippingChokepointWidget {
             }
         }
 
-        self.sync_external_popup_dismiss(ctx);
         self.sync_viewport_geometry(ctx);
         self.drain_service_events();
 
@@ -746,7 +714,6 @@ impl Widget for GlobalShippingChokepointWidget {
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }
-        close_active_popup(&mut ctx.ui, &mut self.toolbar_handles);
         clear_children_and_layout_cache(&mut ctx.ui, self.toolbar_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }

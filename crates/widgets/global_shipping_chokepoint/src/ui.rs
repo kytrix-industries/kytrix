@@ -5,12 +5,12 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     chart::ChartContent,
     event::PointerButton,
-    interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, LogicalRect, px},
+    interaction::{EventPhase, Propagation, RoutedEvent},
+    math::{LogicalEdges, LogicalPoint, px},
     platform::Dispatcher,
     style::{Cursor, FontSlant, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     text::{TextAlign, TextOverflow, TextStyle, TextWrap},
-    tree::{DirtyFlags, FocusPolicy, NodeId, NodeKind},
+    tree::{DirtyFlags, FocusPolicy, NodeId},
 };
 use ui_kit::prelude::*;
 use widget::services::LanguageState;
@@ -44,7 +44,6 @@ const WATER_LABEL_SIZE_PX: f32 = 11.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UiAction {
-    ToggleFilterDropdown,
     SelectFilter(usize),
     ResetView,
     OpenAttribution,
@@ -61,12 +60,6 @@ pub enum UiAction {
 
 pub type UiActionQueue = Rc<RefCell<Vec<UiAction>>>;
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ToolbarHandles {
-    pub filter_trigger: Option<NodeId>,
-    pub active_popup: Option<(NodeId, PopupId)>,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct MapStageHandles {
     pub map_root: NodeId,
@@ -80,7 +73,6 @@ pub struct ToolbarRenderInput<'a> {
     pub filter: ShipTypeFilter,
     pub counts: &'a [usize; SHIP_TYPE_COUNT],
     pub total_count: usize,
-    pub dropdown_open: bool,
     pub filter_disabled: bool,
     pub reset_disabled: bool,
     pub actions: &'a UiActionQueue,
@@ -149,28 +141,12 @@ fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
     ctx.window.tree.mark_dirty(root, DirtyFlags::LAYOUT);
 }
 
-pub fn close_active_popup(ctx: &mut UiContext<'_>, handles: &mut ToolbarHandles) {
-    if let Some((node, pid)) = handles.active_popup.take() {
-        ctx.window.interaction.popups.close(pid);
-        remove_node_and_clear_layout(ctx, node);
-    }
-}
-
 pub fn render_toolbar(
     ctx: &mut UiContext<'_>,
     toolbar_slot: NodeId,
-    handles: &mut ToolbarHandles,
     input: &ToolbarRenderInput<'_>,
 ) {
-    let prev_anchor = handles
-        .filter_trigger
-        .and_then(|node| ctx.window.tree.geometry(node))
-        .map(|geom| geom.world_rect)
-        .unwrap_or(LogicalRect::ZERO);
-
-    close_active_popup(ctx, handles);
     clear_children_and_layout_cache(ctx, toolbar_slot);
-    handles.filter_trigger = None;
 
     let mut options = Vec::with_capacity(SHIP_TYPE_COUNT + 1);
     let mut all_opt = SelectOption::new(
@@ -212,109 +188,23 @@ pub fn render_toolbar(
         WIDE_SELECT_WIDTH_PX
     };
 
-    let q_toggle = Rc::clone(input.actions);
-    let d_toggle = input.dispatcher.clone();
     let q_select = Rc::clone(input.actions);
     let d_select = input.dispatcher.clone();
 
-    let (trigger, popup) = Select::new(options, selected_idx)
+    let trigger = Select::new(options, selected_idx)
         .size(ControlSize::Xs)
         .width(px(select_width))
+        .popup_min_width(px(POPUP_MIN_WIDTH_PX))
         .placeholder(
             input
                 .lang
                 .text("widget.global_shipping_chokepoint.filter.title"),
         )
         .disabled(input.filter_disabled)
-        .open(input.dropdown_open && !input.filter_disabled, prev_anchor)
-        .mount_with(
-            ctx,
-            toolbar_slot,
-            move || {
-                q_toggle.borrow_mut().push(UiAction::ToggleFilterDropdown);
-                d_toggle.wake();
-            },
-            move |idx| {
-                q_select.borrow_mut().push(UiAction::SelectFilter(idx));
-                d_select.wake();
-            },
-        );
-
-    if let Some(old_layout) = ctx.window.tree.layout_style(trigger) {
-        let clipped = (**old_layout).clone().overflow_hidden();
-        let _ = ctx.window.tree.set_layout_style(trigger, Arc::new(clipped));
-    }
-    let trigger_children: Vec<NodeId> = ctx.window.tree.children(trigger).collect();
-    for child in trigger_children {
-        if matches!(ctx.window.tree.kind(child), Some(NodeKind::Text(_))) {
-            let _ = ctx.window.tree.set_layout_style(
-                child,
-                Arc::new(
-                    LayoutStyle::default()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .min_width(px(0.0)),
-                ),
-            );
-            if let Some(content) = ctx.window.texts.get_mut(child)
-                && let Some(style) = content.style_override.as_mut()
-            {
-                style.wrap = TextWrap::NoWrap;
-                style.overflow = TextOverflow::Ellipsis;
-                style.max_lines = Some(1);
-            }
-        }
-    }
-
-    if let Some((popup_node, _)) = popup {
-        let popup_width = select_width.max(POPUP_MIN_WIDTH_PX);
-        let max_popup_h = (ctx.window.viewport.height.value() - 32.0).max(160.0);
-        let _ = ctx.window.tree.set_layout_style(
-            popup_node,
-            Arc::new(
-                LayoutStyle::default()
-                    .absolute()
-                    .column()
-                    .width(px(popup_width))
-                    .max_size(px(popup_width), px(max_popup_h))
-                    .padding(LogicalEdges::all(px(4.0)))
-                    .gap(px(0.0), px(2.0))
-                    .overflow_hidden(),
-            ),
-        );
-        let rows: Vec<NodeId> = ctx.window.tree.children(popup_node).collect();
-        for row in rows {
-            if let Some(row_layout) = ctx.window.tree.layout_style(row) {
-                let updated = (**row_layout)
-                    .clone()
-                    .height(px(22.0))
-                    .gap(px(6.0), px(0.0))
-                    .overflow_hidden();
-                let _ = ctx.window.tree.set_layout_style(row, Arc::new(updated));
-            }
-            let row_children: Vec<NodeId> = ctx.window.tree.children(row).collect();
-            for (idx, child) in row_children.into_iter().enumerate() {
-                if matches!(ctx.window.tree.kind(child), Some(NodeKind::Text(_))) {
-                    let layout = if idx == 0 {
-                        LayoutStyle::default()
-                            .flex_grow(1.0)
-                            .flex_shrink(1.0)
-                            .min_width(px(0.0))
-                    } else {
-                        LayoutStyle::default().flex_shrink(0.0)
-                    };
-                    let _ = ctx.window.tree.set_layout_style(child, Arc::new(layout));
-                    if let Some(content) = ctx.window.texts.get_mut(child)
-                        && let Some(style) = content.style_override.as_mut()
-                    {
-                        style.wrap = TextWrap::NoWrap;
-                        style.overflow = TextOverflow::Ellipsis;
-                        style.max_lines = Some(1);
-                    }
-                }
-            }
-        }
-    }
+        .mount_with(ctx, toolbar_slot, move |idx| {
+            q_select.borrow_mut().push(UiAction::SelectFilter(idx));
+            d_select.wake();
+        });
 
     ctx.set_a11y(
         trigger,
@@ -327,8 +217,6 @@ pub fn render_toolbar(
         ),
         Some(current_label),
     );
-    handles.filter_trigger = Some(trigger);
-    handles.active_popup = popup;
 
     let q_reset = Rc::clone(input.actions);
     let d_reset = input.dispatcher.clone();

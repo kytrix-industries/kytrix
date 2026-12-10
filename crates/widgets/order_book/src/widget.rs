@@ -12,9 +12,9 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
-    interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
+    interaction::{EventPhase, Propagation, RoutedEvent},
     layout::LayoutStore,
-    math::{LogicalEdges, LogicalRect, LogicalSize, px},
+    math::{LogicalEdges, LogicalSize, px},
     style::{LayoutStyle, VisualStyle},
     text::TextAlign,
     tree::NodeId,
@@ -43,17 +43,9 @@ const NARROW_PRICE_SELECT_WIDTH_PX: f32 = 72.0;
 const NARROW_WINDOW_SELECT_WIDTH_PX: f32 = 78.0;
 const NARROW_VIEWPORT_BREAKPOINT_PX: f32 = 520.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpenSelect {
-    PriceGrouping,
-    WindowSize,
-}
-
 #[derive(Clone, Copy, Debug)]
 enum ToolbarAction {
-    TogglePriceGrouping,
     SelectPriceMultiplier(usize),
-    ToggleWindowSize,
     SelectWindowSize(usize),
 }
 
@@ -100,10 +92,6 @@ pub struct OrderBookWidget {
     last_error: Option<OrderBookError>,
     sanitized_dirty: Cell<bool>,
     pending_config_dirty: bool,
-    open_select: Option<OpenSelect>,
-    active_popup: Option<(NodeId, PopupId)>,
-    price_trigger: Option<NodeId>,
-    window_trigger: Option<NodeId>,
     toolbar_actions: Rc<RefCell<Vec<ToolbarAction>>>,
     scroll_actions: Rc<RefCell<Vec<ScrollAction>>>,
 }
@@ -310,10 +298,6 @@ impl InstrumentTabWidget for OrderBookWidget {
             last_error: None,
             sanitized_dirty: Cell::new(false),
             pending_config_dirty: false,
-            open_select: None,
-            active_popup: None,
-            price_trigger: None,
-            window_trigger: None,
             toolbar_actions: Rc::new(RefCell::new(Vec::with_capacity(4))),
             scroll_actions,
         }
@@ -362,8 +346,6 @@ impl InstrumentTabWidget for OrderBookWidget {
     ) {
         self.streams.stop_all();
         self.channel.advance_epoch();
-        self.close_active_popup(&mut ctx.ui);
-        self.open_select = None;
         self.toolbar_actions.borrow_mut().clear();
         self.scroll_actions.borrow_mut().clear();
         self.book.clear();
@@ -496,8 +478,7 @@ impl InstrumentTabWidget for OrderBookWidget {
     ) {
         self.streams.stop_all();
         self.channel.advance_epoch();
-        self.close_active_popup(&mut ctx.ui);
-        self.open_select = None;
+        clear_subtree(&mut ctx.ui, self.toolbar_slot);
         self.toolbar_actions.borrow_mut().clear();
         self.scroll_actions.borrow_mut().clear();
 
@@ -519,7 +500,6 @@ impl InstrumentTabWidget for OrderBookWidget {
             self.pending_config_dirty = false;
             ctx.mark_config_dirty();
         }
-        self.reconcile_external_popup_dismiss(active_tab, ctx);
 
         let host_gen = ctx.host.catalog.generation();
         let reader_gen = current_reader_generation(ctx);
@@ -539,13 +519,6 @@ impl InstrumentTabWidget for OrderBookWidget {
         let actions: Vec<ToolbarAction> = self.toolbar_actions.borrow_mut().drain(..).collect();
         for action in actions {
             match action {
-                ToolbarAction::TogglePriceGrouping => {
-                    self.open_select = match self.open_select {
-                        Some(OpenSelect::PriceGrouping) => None,
-                        _ => Some(OpenSelect::PriceGrouping),
-                    };
-                    toolbar_dirty = true;
-                }
                 ToolbarAction::SelectPriceMultiplier(idx) => {
                     if let Some(&multiplier) = PRICE_MULTIPLIERS.get(idx)
                         && active_tab.config.price_multiplier != multiplier
@@ -556,14 +529,6 @@ impl InstrumentTabWidget for OrderBookWidget {
                         self.bids_scroll_offset = 0;
                         regroup_dirty = true;
                     }
-                    self.open_select = None;
-                    toolbar_dirty = true;
-                }
-                ToolbarAction::ToggleWindowSize => {
-                    self.open_select = match self.open_select {
-                        Some(OpenSelect::WindowSize) => None,
-                        _ => Some(OpenSelect::WindowSize),
-                    };
                     toolbar_dirty = true;
                 }
                 ToolbarAction::SelectWindowSize(idx) => {
@@ -578,7 +543,6 @@ impl InstrumentTabWidget for OrderBookWidget {
                         self.bids_scroll_offset = 0;
                         regroup_dirty = true;
                     }
-                    self.open_select = None;
                     toolbar_dirty = true;
                 }
             }
@@ -756,42 +720,11 @@ impl InstrumentTabWidget for OrderBookWidget {
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
         self.streams.stop_all();
         self.channel.advance_epoch();
-        self.close_active_popup(&mut ctx.ui);
-        self.open_select = None;
+        clear_subtree(&mut ctx.ui, self.toolbar_slot);
     }
 }
 
 impl OrderBookWidget {
-    fn close_active_popup(&mut self, ui: &mut UiContext<'_>) {
-        if let Some((node, pid)) = self.active_popup.take() {
-            ui.window.interaction.popups.close(pid);
-            remove_node_and_clear_layout(ui, node);
-        }
-    }
-
-    fn reconcile_external_popup_dismiss(
-        &mut self,
-        tab: &TabSlot<OrderBookTabConfig, OrderBookWarm>,
-        ctx: &mut WidgetContext<'_>,
-    ) {
-        let Some((node, pid)) = self.active_popup else {
-            return;
-        };
-        let still_open = ctx
-            .ui
-            .window
-            .interaction
-            .popups
-            .top()
-            .is_some_and(|entry| entry.id == pid);
-        if !still_open {
-            self.active_popup = None;
-            self.open_select = None;
-            remove_node_and_clear_layout(&mut ctx.ui, node);
-            self.render_toolbar(tab, ctx);
-        }
-    }
-
     fn set_waiting(
         &mut self,
         tab: &mut TabSlot<OrderBookTabConfig, OrderBookWarm>,
@@ -889,18 +822,6 @@ impl OrderBookWidget {
         tab: &TabSlot<OrderBookTabConfig, OrderBookWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
-        let prev_price_anchor = self
-            .price_trigger
-            .and_then(|node| ctx.ui.window.tree.geometry(node))
-            .map(|geom| geom.world_rect)
-            .unwrap_or(LogicalRect::ZERO);
-        let prev_window_anchor = self
-            .window_trigger
-            .and_then(|node| ctx.ui.window.tree.geometry(node))
-            .map(|geom| geom.world_rect)
-            .unwrap_or(LogicalRect::ZERO);
-
-        self.close_active_popup(&mut ctx.ui);
         clear_subtree(&mut ctx.ui, self.toolbar_slot);
 
         let disabled = tab.selection.is_none();
@@ -928,7 +849,6 @@ impl OrderBookWidget {
             .and_then(|idx| price_options.get(idx))
             .map(|o| o.label.clone())
             .unwrap_or_else(|| SmolStr::new_static("1x"));
-        let price_open = matches!(self.open_select, Some(OpenSelect::PriceGrouping));
 
         let is_narrow = ctx.ui.window.viewport.width.value() < NARROW_VIEWPORT_BREAKPOINT_PX;
         let price_width = if is_narrow {
@@ -942,27 +862,16 @@ impl OrderBookWidget {
             WINDOW_SELECT_WIDTH_PX
         };
 
-        let q_toggle_price = Rc::clone(&self.toolbar_actions);
         let q_select_price = Rc::clone(&self.toolbar_actions);
-        let (price_trigger, price_popup) = Select::new(price_options, price_selected)
+        let price_trigger = Select::new(price_options, price_selected)
             .size(ControlSize::Xs)
             .width(px(price_width))
             .disabled(disabled)
-            .open(price_open, prev_price_anchor)
-            .mount_with(
-                &mut ctx.ui,
-                self.toolbar_slot,
-                move || {
-                    q_toggle_price
-                        .borrow_mut()
-                        .push(ToolbarAction::TogglePriceGrouping);
-                },
-                move |idx| {
-                    q_select_price
-                        .borrow_mut()
-                        .push(ToolbarAction::SelectPriceMultiplier(idx));
-                },
-            );
+            .mount_with(&mut ctx.ui, self.toolbar_slot, move |idx| {
+                q_select_price
+                    .borrow_mut()
+                    .push(ToolbarAction::SelectPriceMultiplier(idx));
+            });
         ctx.ui.set_a11y(
             price_trigger,
             accesskit::Role::ComboBox,
@@ -972,7 +881,6 @@ impl OrderBookWidget {
             ),
             Some(price_current_label),
         );
-        self.price_trigger = Some(price_trigger);
 
         let route_depth = self.active_meta.as_ref().map(|m| m.route_depth);
         let allowed_windows = OrderBookTabConfig::allowed_window_sizes(route_depth);
@@ -995,29 +903,17 @@ impl OrderBookWidget {
             .and_then(|idx| window_options.get(idx))
             .map(|o| o.label.clone())
             .unwrap_or_else(|| SmolStr::new_static("25"));
-        let window_open = matches!(self.open_select, Some(OpenSelect::WindowSize));
 
-        let q_toggle_window = Rc::clone(&self.toolbar_actions);
         let q_select_window = Rc::clone(&self.toolbar_actions);
-        let (window_trigger, window_popup) = Select::new(window_options, window_selected)
+        let window_trigger = Select::new(window_options, window_selected)
             .size(ControlSize::Xs)
             .width(px(window_width))
             .disabled(disabled)
-            .open(window_open, prev_window_anchor)
-            .mount_with(
-                &mut ctx.ui,
-                self.toolbar_slot,
-                move || {
-                    q_toggle_window
-                        .borrow_mut()
-                        .push(ToolbarAction::ToggleWindowSize);
-                },
-                move |idx| {
-                    q_select_window
-                        .borrow_mut()
-                        .push(ToolbarAction::SelectWindowSize(idx));
-                },
-            );
+            .mount_with(&mut ctx.ui, self.toolbar_slot, move |idx| {
+                q_select_window
+                    .borrow_mut()
+                    .push(ToolbarAction::SelectWindowSize(idx));
+            });
         ctx.ui.set_a11y(
             window_trigger,
             accesskit::Role::ComboBox,
@@ -1027,9 +923,7 @@ impl OrderBookWidget {
             ),
             Some(window_current_label),
         );
-        self.window_trigger = Some(window_trigger);
 
-        self.active_popup = price_popup.or(window_popup);
         invalidate_layout(&mut ctx.ui);
     }
 

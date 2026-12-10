@@ -17,8 +17,8 @@ use crate::{
     },
     render::{
         BodyHandles, BodyRenderState, ToolbarHandles, ToolbarRenderState, UiAction, UiActionQueue,
-        clear_children_and_layout_cache, close_active_popup, render_body, render_toolbar,
-        update_countdown_text, update_hover_in_place,
+        clear_children_and_layout_cache, render_body, render_toolbar, update_countdown_text,
+        update_hover_in_place,
     },
     service::{VolumeHeatmapEvent, VolumeHeatmapService},
 };
@@ -43,7 +43,6 @@ pub struct VolumeHeatmapWidget {
     last_error: Option<VolumeHeatmapError>,
     next_refresh_at_ms: Option<i64>,
     countdown_text: Option<SmolStr>,
-    venue_dropdown_open: bool,
     hovered: Option<usize>,
     pointer_world: Option<LogicalPoint>,
     toolbar_handles: ToolbarHandles,
@@ -187,7 +186,6 @@ impl VolumeHeatmapWidget {
         self.last_error = None;
         self.next_refresh_at_ms = None;
         self.countdown_text = None;
-        self.venue_dropdown_open = false;
         self.hovered = None;
         self.tiles = Arc::from([]);
         self.has_loaded_snapshot = false;
@@ -344,7 +342,6 @@ impl VolumeHeatmapWidget {
     }
 
     fn handle_select_venue(&mut self, idx: usize, ctx: &mut WidgetContext<'_>) {
-        self.venue_dropdown_open = false;
         let Some(&venue) = self.venues.get(idx) else {
             self.toolbar_dirty = true;
             return;
@@ -401,32 +398,12 @@ impl VolumeHeatmapWidget {
         }
     }
 
-    fn reconcile_external_popup_dismiss(&mut self, ctx: &mut WidgetContext<'_>) {
-        let Some((node, pid)) = self.toolbar_handles.active_popup else {
-            return;
-        };
-        let still_open = ctx
-            .ui
-            .window
-            .interaction
-            .popups
-            .top()
-            .is_some_and(|entry| entry.id == pid);
-        if !still_open {
-            self.toolbar_handles.active_popup = None;
-            self.venue_dropdown_open = false;
-            crate::render::remove_node_and_clear_layout(&mut ctx.ui, node);
-            self.toolbar_dirty = true;
-        }
-    }
-
     fn flush_toolbar(&mut self, ctx: &mut WidgetContext<'_>) {
         let refresh_disabled =
             self.awaiting_market || self.is_loading || self.active_venue.is_none();
         let state = ToolbarRenderState {
             venues: &self.venues,
             selected_venue: self.active_venue.or(self.config.venue),
-            dropdown_open: self.venue_dropdown_open,
             awaiting_market: self.awaiting_market,
             refresh_disabled,
             countdown_text: self.countdown_text.as_ref(),
@@ -528,7 +505,6 @@ impl Widget for VolumeHeatmapWidget {
             last_error: None,
             next_refresh_at_ms: warm_next_refresh_ms,
             countdown_text,
-            venue_dropdown_open: false,
             hovered: None,
             pointer_world: None,
             toolbar_handles: ToolbarHandles::default(),
@@ -569,7 +545,6 @@ impl Widget for VolumeHeatmapWidget {
             self.reconcile_catalog(ctx, true);
         }
 
-        self.reconcile_external_popup_dismiss(ctx);
         self.drain_service_events(ctx);
 
         let prev_hovered = self.hovered;
@@ -582,10 +557,6 @@ impl Widget for VolumeHeatmapWidget {
             }
             for action in pending {
                 match action {
-                    UiAction::ToggleVenueDropdown => {
-                        self.venue_dropdown_open = !self.venue_dropdown_open;
-                        self.toolbar_dirty = true;
-                    }
                     UiAction::SelectVenue(idx) => {
                         self.handle_select_venue(idx, ctx);
                     }
@@ -695,8 +666,6 @@ impl Widget for VolumeHeatmapWidget {
         if let Some(service) = self.service.as_mut() {
             service.stop();
         }
-        close_active_popup(&mut ctx.ui, &mut self.toolbar_handles);
-        self.venue_dropdown_open = false;
         clear_children_and_layout_cache(&mut ctx.ui, self.toolbar_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }

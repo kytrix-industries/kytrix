@@ -130,6 +130,13 @@ impl LayoutStore {
         }
     }
 
+    pub(crate) fn set_node_location_px(&mut self, node: NodeId, x_px: f32, y_px: f32) {
+        if let Some(slot) = self.slots.get_mut(node.index() as usize) {
+            slot.taffy_layout.location.x = x_px;
+            slot.taffy_layout.location.y = y_px;
+        }
+    }
+
     fn clear_subtree_caches(&mut self, tree: &DomTree, root: NodeId) {
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {

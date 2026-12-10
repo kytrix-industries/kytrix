@@ -1232,3 +1232,314 @@ fn slider_and_split_pane_drag_wgpu_125_dpi_visual_snapshots() {
         "dragging slider and split pane must visibly transform GPU frame, diff={diff:?}"
     );
 }
+
+#[test]
+fn select_in_place_exit_no_scale_and_125dpi_wgpu_snapshots() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "select-in-place-125dpi",
+            LogicalSize::new(px(720.0), px(420.0)),
+            ScaleFactor::new(1.25),
+        )
+        .expect("wgpu window");
+
+    let picked = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let picked_cb = Rc::clone(&picked);
+
+    let (trigger, status_text, scroll_handle, scrolled_trigger) = {
+        let w = app.window_mut(win).unwrap();
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .fill()
+                .padding(LogicalEdges::all(px(16.0)))
+                .gap(px(0.0), px(12.0)),
+        );
+        let panel = GlassPanel::new()
+            .layout(LayoutStyle::default().column().width_percent(1.0))
+            .mount(&mut ctx, root);
+        PanelHeader::new("Select Dropdown Verification")
+            .subtitle("Zero Trigger Scale · In-Place 110ms Exit · Scroll-Aware Anchor")
+            .mount(&mut ctx, panel);
+        let body = ctx.mount_box(
+            panel,
+            LayoutStyle::default()
+                .column()
+                .padding(LogicalEdges::all(px(14.0)))
+                .gap(px(0.0), px(12.0)),
+            VisualStyle::default(),
+        );
+        let row = ctx.mount_box(
+            body,
+            LayoutStyle::default()
+                .row()
+                .align_center()
+                .gap(px(12.0), px(0.0)),
+            VisualStyle::default(),
+        );
+        let trigger = Select::new(
+            vec![
+                SelectOption::new("binance", "Binance Perp").meta("0.02%"),
+                SelectOption::new("okx", "OKX Swap").meta("0.02%"),
+                SelectOption::new("hl", "Hyperliquid").meta("0.01%"),
+                SelectOption::new("lb", "Longbridge US").meta("Stock"),
+            ],
+            Some(0),
+        )
+        .width(px(210.0))
+        .mount_with(&mut ctx, row, move |idx| {
+            picked_cb.borrow_mut().push(idx);
+        });
+
+        Select::new(
+            vec![
+                SelectOption::new("limit", "Limit").meta("Maker"),
+                SelectOption::new("market", "Market").meta("Taker"),
+            ],
+            None,
+        )
+        .placeholder("Order Type...")
+        .width(px(160.0))
+        .mount(&mut ctx, row);
+
+        let status_text = ctx.mount_text(
+            body,
+            "Selected: Binance Perp",
+            TextRole::Meta,
+            ctx.theme.palette.text_secondary,
+            LayoutStyle::default(),
+        );
+
+        let scroll_host = ctx.mount_box(
+            root,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .height(px(150.0)),
+            VisualStyle::default(),
+        );
+        let scroll_handle = ScrollArea::new()
+            .axes(ui_core::tree::ScrollAxes::Vertical)
+            .mount_with_handle(&mut ctx, scroll_host, None);
+        let scroll_inner = ctx.mount_box(
+            scroll_handle.viewport,
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::all(px(8.0)))
+                .gap(px(0.0), px(10.0)),
+            VisualStyle::default(),
+        );
+        ctx.mount_box(
+            scroll_inner,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(120.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+        let scrolled_trigger = Select::new(
+            vec![
+                SelectOption::new("s1", "Scrolled A"),
+                SelectOption::new("s2", "Scrolled B"),
+            ],
+            Some(0),
+        )
+        .width(px(180.0))
+        .mount(&mut ctx, scroll_inner);
+        ctx.mount_box(
+            scroll_inner,
+            LayoutStyle::default()
+                .width_percent(1.0)
+                .height(px(140.0))
+                .flex_shrink(0.0),
+            VisualStyle::default(),
+        );
+
+        (trigger, status_text, scroll_handle, scrolled_trigger)
+    };
+
+    app.step_window(win, 16.0).expect("initial");
+    let before = app.readback(win).expect("before");
+    ui_core::headless::save_snapshot_png(
+        &before,
+        "../../target/ui_kit_snapshots/select_before_125dpi.png",
+    )
+    .expect("save select_before");
+
+    let trig_pt = center_of(&app, win, trigger);
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: trig_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(win, 40.0).expect("pressed step");
+    let pressed_motion = app.window(win).unwrap().timeline.node_motion(trigger);
+    assert!(
+        (pressed_motion.scale.x - 1.0).abs() < 1e-4 && (pressed_motion.scale.y - 1.0).abs() < 1e-4,
+        "Select trigger must not apply button press scale, got {:?}",
+        pressed_motion.scale
+    );
+
+    app.inject_input(
+        win,
+        InputKind::PointerUp {
+            position: trig_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(win, 180.0).expect("open settled");
+
+    let popup_node = app
+        .window(win)
+        .unwrap()
+        .interaction
+        .popups
+        .top()
+        .expect("select popup open")
+        .root;
+    let open_rect = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(popup_node)
+        .unwrap()
+        .world_rect;
+    let trig_rect = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(trigger)
+        .unwrap()
+        .world_rect;
+    assert!(
+        (open_rect.origin.x.value() - trig_rect.origin.x.value()).abs() < 1.0
+            && (open_rect.origin.y.value()
+                - (trig_rect.origin.y.value() + trig_rect.size.height.value() + 4.0))
+                .abs()
+                < 1.0,
+        "popup must sit flush beneath trigger: popup={open_rect:?}, trig={trig_rect:?}"
+    );
+
+    let open_img = app.readback(win).expect("open readback");
+    ui_core::headless::save_snapshot_png(
+        &open_img,
+        "../../target/ui_kit_snapshots/select_open_125dpi.png",
+    )
+    .expect("save select_open");
+
+    let third_opt = app
+        .window(win)
+        .unwrap()
+        .tree
+        .children(popup_node)
+        .nth(2)
+        .expect("Hyperliquid option");
+    let opt_pt = center_of(&app, win, third_opt);
+    app.click(win, opt_pt.x.value(), opt_pt.y.value());
+    assert_eq!(picked.borrow().as_slice(), &[2]);
+
+    {
+        let w = app.window_mut(win).unwrap();
+        w.texts.set_plain(status_text, "Selected: Hyperliquid");
+        w.tree.mark_dirty(
+            status_text,
+            ui_core::tree::dirty::DirtyFlags::LAYOUT | ui_core::tree::dirty::DirtyFlags::PAINT,
+        );
+        let root = w.tree.root();
+        w.tree
+            .mark_dirty(root, ui_core::tree::dirty::DirtyFlags::LAYOUT);
+        w.mark_scene_dirty();
+    }
+
+    app.step_window(win, 75.0).expect("mid-exit step");
+    {
+        let w = app.window(win).unwrap();
+        assert!(w.tree.is_alive(popup_node), "popup must still fade at 75ms");
+        let mid_rect = w.tree.geometry(popup_node).unwrap().world_rect;
+        assert!(
+            (mid_rect.origin.x.value() - open_rect.origin.x.value()).abs() < 0.5
+                && (mid_rect.origin.y.value() - open_rect.origin.y.value()).abs() < 0.5,
+            "mid-exit popup jumped to {:?} instead of staying at {:?}",
+            mid_rect.origin,
+            open_rect.origin
+        );
+        let opacity = w
+            .timeline
+            .node_motion(popup_node)
+            .opacity
+            .expect("mid-exit opacity");
+        assert!(
+            opacity > 0.05 && opacity < 0.95,
+            "mid-exit popup should be partially transparent, opacity={opacity}"
+        );
+        let rare = w.tree.rare(popup_node).unwrap();
+        assert!(rare.pointer_transparent);
+        assert_eq!(rare.a11y_role, None);
+    }
+
+    let mid_exit_img = app.readback(win).expect("mid-exit readback");
+    ui_core::headless::save_snapshot_png(
+        &mid_exit_img,
+        "../../target/ui_kit_snapshots/select_mid_exit_125dpi.png",
+    )
+    .expect("save select_mid_exit");
+
+    app.step_window(win, 120.0).expect("exit complete");
+    assert!(
+        !app.window(win).unwrap().tree.is_alive(popup_node),
+        "popup must be removed after exit animation finishes"
+    );
+    assert!(app.window(win).unwrap().interaction.popups.is_empty());
+
+    let vp_pt = center_of(&app, win, scroll_handle.viewport);
+    app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: vp_pt,
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(90.0))),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(win, 16.0).expect("after scroll");
+
+    let scrolled_screen = app.window(win).unwrap().node_screen_rect(scrolled_trigger);
+    app.click(
+        win,
+        scrolled_screen.origin.x.value() + scrolled_screen.size.width.value() * 0.5,
+        scrolled_screen.origin.y.value() + scrolled_screen.size.height.value() * 0.5,
+    );
+    app.step_window(win, 180.0).expect("scrolled select open");
+    let scrolled_popup = app
+        .window(win)
+        .unwrap()
+        .interaction
+        .popups
+        .top()
+        .expect("scrolled popup")
+        .root;
+    let sp_rect = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(scrolled_popup)
+        .unwrap()
+        .world_rect;
+    assert!(
+        (sp_rect.origin.x.value() - scrolled_screen.origin.x.value()).abs() < 1.0
+            && (sp_rect.origin.y.value()
+                - (scrolled_screen.origin.y.value() + scrolled_screen.size.height.value() + 4.0))
+                .abs()
+                < 1.0,
+        "scrolled Select popup must align with scrolled trigger screen rect: popup={sp_rect:?}, trig={scrolled_screen:?}"
+    );
+}

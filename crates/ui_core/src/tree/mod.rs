@@ -677,6 +677,32 @@ impl DomTree {
         Ok(changed)
     }
 
+    pub(crate) fn set_layout_inset_silent(
+        &mut self,
+        id: NodeId,
+        origin: crate::math::LogicalPoint,
+    ) {
+        if let Some(core) = self.slot_mut(id) {
+            let target_left = taffy::style::LengthPercentageAuto::length(origin.x.value());
+            let target_top = taffy::style::LengthPercentageAuto::length(origin.y.value());
+            let auto = taffy::style::LengthPercentageAuto::auto();
+            let cur = &core.layout_style.taffy.inset;
+            if cur.left == target_left
+                && cur.top == target_top
+                && cur.right == auto
+                && cur.bottom == auto
+            {
+                return;
+            }
+            let mut next = (*core.layout_style).clone();
+            next.taffy.inset.left = target_left;
+            next.taffy.inset.top = target_top;
+            next.taffy.inset.right = auto;
+            next.taffy.inset.bottom = auto;
+            core.layout_style = Arc::new(next);
+        }
+    }
+
     pub fn set_visual_style(
         &mut self,
         id: NodeId,

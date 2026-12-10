@@ -12,7 +12,7 @@ use ui_core::{
 use ui_kit::{
     controls::{
         AlertBanner, AlertTone, Badge, BadgeTone, Button, ButtonTone, CheckState, Checkbox,
-        ColorPicker, Combobox, ContextMenu, Dialog, IconButton, MarkdownView, MenuItem, MenuTone,
+        ColorPicker, ContextMenu, Dialog, IconButton, MarkdownView, MenuItem, MenuTone,
         NumericInput, Popover, ProgressBar, RadioGroup, RadioOption, RatioBar, ScrollArea,
         ScrollAreaHandle, SegmentedControl, SegmentedOption, Select, SelectOption, Slider, Spinner,
         SplitPane, Switch, TabBar, TabItem, TabStyle, TextArea, TextInput, ToastItem, ToastStack,
@@ -87,7 +87,7 @@ impl GallerySection {
             Self::Overview => "Lab",
             Self::ButtonsToggles => "6",
             Self::InputsForms => "5",
-            Self::SelectMenus => "3",
+            Self::SelectMenus => "2",
             Self::NavigationLayout => "5",
             Self::OverlaysFeedback => "10",
             Self::FinanceCharts => "10",
@@ -117,11 +117,7 @@ enum GalleryAction {
     SetNote(SmolStr),
     SetSlider(f32),
     SetColorIdx(usize),
-    ToggleSelect,
     PickSelect(usize),
-    DismissSelect,
-    SetComboQuery(SmolStr),
-    PickCombo(SmolStr),
     OpenContextMenu,
     PickContextMenu(SmolStr),
     DismissContextMenu,
@@ -191,14 +187,7 @@ struct GalleryApp {
     note_val: SmolStr,
     slider_val: f32,
     color_idx: usize,
-    select_open: bool,
     select_idx: Option<usize>,
-    select_trigger_node: Option<NodeId>,
-    select_popup: Option<ActivePopupNode>,
-    combo_query: SmolStr,
-    combo_picked: SmolStr,
-    combo_input_node: Option<NodeId>,
-    refocus_combo_input: bool,
     context_menu_open: bool,
     context_menu_popup: Option<ActivePopupNode>,
     tab_idx: usize,
@@ -278,14 +267,7 @@ impl GalleryApp {
             ),
             slider_val: 0.68,
             color_idx: 0,
-            select_open: false,
             select_idx: Some(0),
-            select_trigger_node: None,
-            select_popup: None,
-            combo_query: SmolStr::new_static(""),
-            combo_picked: SmolStr::new_static("BTC-PERP"),
-            combo_input_node: None,
-            refocus_combo_input: false,
             context_menu_open: false,
             context_menu_popup: None,
             tab_idx: 0,
@@ -556,35 +538,10 @@ impl GalleryApp {
                     self.last_event = format_smolstr!("ColorPicker -> swatch #{idx}");
                     rebuild = true;
                 }
-                GalleryAction::ToggleSelect => {
-                    if self.select_open {
-                        self.close_select_animated(window, &theme);
-                        self.last_event = SmolStr::new_static("Select closed (Exit Motion)");
-                    } else {
-                        self.select_open = true;
-                        self.last_event = SmolStr::new_static("Select opened (Enter Motion)");
-                        rebuild = true;
-                    }
-                }
                 GalleryAction::PickSelect(idx) => {
                     self.select_idx = Some(idx);
-                    self.close_select_animated(window, &theme);
                     self.last_event = format_smolstr!("Select picked -> #{idx}");
-                    rebuild = true;
-                }
-                GalleryAction::DismissSelect => {
-                    self.close_select_animated(window, &theme);
-                }
-                GalleryAction::SetComboQuery(q) => {
-                    self.combo_query = q.clone();
-                    self.refocus_combo_input = true;
-                    self.last_event = format_smolstr!("Combobox filter -> \"{q}\"");
-                    rebuild = true;
-                }
-                GalleryAction::PickCombo(id) => {
-                    self.combo_picked = id.clone();
-                    self.last_event = format_smolstr!("Combobox selected -> {id}");
-                    rebuild = true;
+                    self.update_telemetry_text(window);
                 }
                 GalleryAction::OpenContextMenu => {
                     if self.context_menu_open {
@@ -788,7 +745,6 @@ impl GalleryApp {
         self.close_dialog_animated(window, theme);
         self.close_popover_animated(window, theme);
         self.close_tooltip_animated(window, theme);
-        self.close_select_animated(window, theme);
         self.close_context_menu_animated(window, theme);
     }
 
@@ -813,23 +769,10 @@ impl GalleryApp {
         }
     }
 
-    fn close_select_animated(&mut self, window: &mut Window, theme: &Theme) {
-        self.select_open = false;
-        if let Some(p) = self.select_popup.take() {
-            window.interaction.popups.close(p.pid);
-            OverlayTransition::animate_exit_and_remove(
-                window,
-                p.node,
-                theme,
-                OverlayDirection::FromTop,
-            );
-        }
-    }
-
     fn close_context_menu_animated(&mut self, window: &mut Window, theme: &Theme) {
         self.context_menu_open = false;
         if let Some(p) = self.context_menu_popup.take() {
-            window.interaction.popups.close(p.pid);
+            window.interaction.popups.discard(p.pid);
             OverlayTransition::animate_exit_and_remove(
                 window,
                 p.node,
@@ -855,7 +798,7 @@ impl GalleryApp {
                 root,
                 move || q_ok.borrow_mut().push(GalleryAction::ConfirmDialog),
                 move || q_cancel.borrow_mut().push(GalleryAction::CloseDialog),
-                Some(Box::new(move |_| {
+                Some(Box::new(move |_, _| {
                     q_dismiss.borrow_mut().push(GalleryAction::CloseDialog);
                 })),
             );
@@ -868,8 +811,8 @@ impl GalleryApp {
     fn mount_popover_overlay(&mut self, window: &mut Window, theme: &Arc<Theme>) {
         let anchor = self
             .popover_trigger_node
-            .and_then(|n| window.tree.geometry(n))
-            .map(|g| g.world_rect)
+            .filter(|&n| window.tree.is_alive(n))
+            .map(|n| window.node_screen_rect(n))
             .unwrap_or_else(|| LogicalRect::new(px(360.0), px(220.0), px(120.0), px(28.0)));
         let root = window.tree.root();
         let mut ctx = UiContext::new(window, Arc::clone(theme));
@@ -879,7 +822,7 @@ impl GalleryApp {
             .mount(
                 &mut ctx,
                 root,
-                Some(Box::new(move |_| {
+                Some(Box::new(move |_, _| {
                     q_dismiss.borrow_mut().push(GalleryAction::ClosePopover);
                 })),
             );
@@ -910,8 +853,8 @@ impl GalleryApp {
     fn mount_tooltip_overlay(&mut self, window: &mut Window, theme: &Arc<Theme>) {
         let anchor = self
             .tooltip_trigger_node
-            .and_then(|n| window.tree.geometry(n))
-            .map(|g| g.world_rect)
+            .filter(|&n| window.tree.is_alive(n))
+            .map(|n| window.node_screen_rect(n))
             .unwrap_or_else(|| LogicalRect::new(px(520.0), px(220.0), px(120.0), px(28.0)));
         let root = window.tree.root();
         let mut ctx = UiContext::new(window, Arc::clone(theme));
@@ -963,35 +906,21 @@ impl GalleryApp {
         }
         self.last_section = self.section;
 
-        let prev_select_anchor = self
-            .select_trigger_node
-            .and_then(|n| window.tree.geometry(n))
-            .map(|g| g.world_rect)
-            .unwrap_or_else(|| LogicalRect::new(px(280.0), px(150.0), px(180.0), px(28.0)));
-
         if let Some(root) = self.root_canvas.take()
             && window.tree.is_alive(root)
         {
             window.remove_node(root);
         }
-        if let Some(p) = self.select_popup.take() {
-            window.interaction.popups.close(p.pid);
-            if window.tree.is_alive(p.node) {
-                window.remove_node(p.node);
-            }
-        }
         if let Some(p) = self.context_menu_popup.take() {
-            window.interaction.popups.close(p.pid);
+            window.interaction.popups.discard(p.pid);
             if window.tree.is_alive(p.node) {
                 window.remove_node(p.node);
             }
         }
         self.drag_spacer = None;
         self.maximize_btn = None;
-        self.select_trigger_node = None;
         self.popover_trigger_node = None;
         self.tooltip_trigger_node = None;
-        self.combo_input_node = None;
         self.slider_badge_text = None;
         self.split_subtitle_text = None;
 
@@ -1047,7 +976,7 @@ impl GalleryApp {
             GallerySection::ButtonsToggles => self.mount_buttons_toggles_section(&mut ctx, content),
             GallerySection::InputsForms => self.mount_inputs_forms_section(&mut ctx, content),
             GallerySection::SelectMenus => {
-                self.mount_select_menus_section(&mut ctx, content, prev_select_anchor);
+                self.mount_select_menus_section(&mut ctx, content);
             }
             GallerySection::NavigationLayout => {
                 self.mount_navigation_layout_section(&mut ctx, content);
@@ -1077,18 +1006,6 @@ impl GalleryApp {
         self.checkbox_bounced = None;
         self.switch_prev = [None, None];
         self.dirty = false;
-        if self.refocus_combo_input {
-            self.refocus_combo_input = false;
-            if let Some(combo_node) = self.combo_input_node {
-                window
-                    .interaction
-                    .focus
-                    .focus(&window.tree, combo_node, false);
-                if let Some(ed) = window.editors.get_mut(&combo_node) {
-                    ed.move_end(false);
-                }
-            }
-        }
     }
 
     fn mount_titlebar(&mut self, ctx: &mut UiContext<'_>, parent: NodeId) {
@@ -1804,18 +1721,12 @@ impl GalleryApp {
         );
     }
 
-    fn mount_select_menus_section(
-        &mut self,
-        ctx: &mut UiContext<'_>,
-        parent: NodeId,
-        select_anchor: LogicalRect,
-    ) {
-        let p = ctx.theme.palette;
+    fn mount_select_menus_section(&mut self, ctx: &mut UiContext<'_>, parent: NodeId) {
         let panel = GlassPanel::new()
             .layout(LayoutStyle::default().column().width_percent(1.0))
             .mount(ctx, parent);
-        PanelHeader::new("Select, Combobox & ContextMenu")
-            .subtitle("Frosted Popups · Keyboard Arrows · Live Filtering")
+        PanelHeader::new("Select & ContextMenu")
+            .subtitle("Self-Managed Frosted Dropdowns · In-Place Exit Motion · Keyboard Arrows")
             .mount(ctx, panel);
         let body = ctx.mount_box(
             panel,
@@ -1830,14 +1741,13 @@ impl GalleryApp {
             body,
             LayoutStyle::default()
                 .row()
+                .wrap()
                 .align_center()
-                .gap(px(12.0), px(0.0)),
+                .gap(px(12.0), px(8.0)),
             VisualStyle::default(),
         );
-        let q_tog = Rc::clone(&self.actions);
         let q_sel = Rc::clone(&self.actions);
-        let q_dis = Rc::clone(&self.actions);
-        let (trigger, popup) = Select::new(
+        Select::new(
             vec![
                 SelectOption::new("binance", "Binance Perp").meta("0.02%"),
                 SelectOption::new("okx", "OKX Swap").meta("0.02%"),
@@ -1847,20 +1757,29 @@ impl GalleryApp {
             self.select_idx,
         )
         .width(px(200.0))
-        .open(self.select_open, select_anchor)
-        .mount_interactive(
-            ctx,
-            top_row,
-            move || q_tog.borrow_mut().push(GalleryAction::ToggleSelect),
-            move |i| q_sel.borrow_mut().push(GalleryAction::PickSelect(i)),
-            Some(Box::new(move |_| {
-                q_dis.borrow_mut().push(GalleryAction::DismissSelect);
-            })),
-        );
-        self.select_trigger_node = Some(trigger);
-        if let Some((node, pid)) = popup {
-            self.select_popup = Some(ActivePopupNode { node, pid });
-        }
+        .mount_with(ctx, top_row, move |i| {
+            q_sel.borrow_mut().push(GalleryAction::PickSelect(i));
+        });
+
+        Select::new(
+            vec![
+                SelectOption::new("limit", "Limit").meta("Maker"),
+                SelectOption::new("market", "Market").meta("Taker"),
+                SelectOption::new("twap", "TWAP").meta("Algo"),
+            ],
+            None,
+        )
+        .placeholder("Order Type...")
+        .width(px(160.0))
+        .mount(ctx, top_row);
+
+        Select::new(
+            vec![SelectOption::new("locked", "Read-Only Venue")],
+            Some(0),
+        )
+        .width(px(160.0))
+        .disabled(true)
+        .mount(ctx, top_row);
 
         let q_menu = Rc::clone(&self.actions);
         Button::new("Open ContextMenu")
@@ -1901,7 +1820,7 @@ impl GalleryApp {
                 ctx,
                 root,
                 move |id| q_act.borrow_mut().push(GalleryAction::PickContextMenu(id)),
-                Some(Box::new(move |_| {
+                Some(Box::new(move |_, _| {
                     q_mdis.borrow_mut().push(GalleryAction::DismissContextMenu);
                 })),
             );
@@ -1910,34 +1829,6 @@ impl GalleryApp {
                 pid: mpid,
             });
         }
-
-        ctx.mount_text(
-            body,
-            format_smolstr!("Inline Combobox (Last Picked: {})", self.combo_picked),
-            TextRole::Label,
-            p.text_secondary,
-            LayoutStyle::default(),
-        );
-        let q_cq = Rc::clone(&self.actions);
-        let q_cs = Rc::clone(&self.actions);
-        let (_, combo_input, _) = Combobox::new(
-            self.combo_query.clone(),
-            vec![
-                SelectOption::new("BTC-PERP", "BTC-PERP").meta("Binance"),
-                SelectOption::new("ETH-PERP", "ETH-PERP").meta("Binance"),
-                SelectOption::new("SOL-PERP", "SOL-PERP").meta("Hyperliquid"),
-                SelectOption::new("NVDA", "NVDA").meta("NASDAQ"),
-                SelectOption::new("AAPL", "AAPL").meta("NASDAQ"),
-            ],
-        )
-        .width(px(300.0))
-        .mount_with(
-            ctx,
-            body,
-            move |q| q_cq.borrow_mut().push(GalleryAction::SetComboQuery(q)),
-            move |id| q_cs.borrow_mut().push(GalleryAction::PickCombo(id)),
-        );
-        self.combo_input_node = Some(combo_input);
     }
 
     fn mount_navigation_layout_section(&mut self, ctx: &mut UiContext<'_>, parent: NodeId) {

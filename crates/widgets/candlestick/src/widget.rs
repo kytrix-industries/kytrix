@@ -9,8 +9,8 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     chart::ChartContent,
     event::PointerButton,
-    interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, LogicalRect, px},
+    interaction::{EventPhase, Propagation, RoutedEvent},
+    math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::TextWrap,
     tree::{NodeId, dirty::DirtyFlags},
@@ -48,12 +48,6 @@ enum RpcSlot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpenSelectKind {
-    Timeframe,
-    Adjustment,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaitingReason {
     MarketNotLoaded,
     SelectInstrument,
@@ -73,7 +67,6 @@ enum FeedEvent {
 
 #[derive(Clone, Copy, Debug)]
 enum UiAction {
-    ToggleSelect(OpenSelectKind),
     SelectTimeframe(usize),
     SelectAdjustment(usize),
     ToggleIndicatorPanel,
@@ -108,11 +101,6 @@ pub struct CandlestickWidget {
     xaxis_row: NodeId,
     panel_divider: NodeId,
     panel_slot: NodeId,
-
-    timeframe_trigger: Option<NodeId>,
-    adjustment_trigger: Option<NodeId>,
-    open_select: Option<OpenSelectKind>,
-    open_popup: Option<(NodeId, PopupId)>,
 
     actions: Rc<RefCell<Vec<UiAction>>>,
     panel_actions: Rc<RefCell<Vec<IndicatorPanelAction>>>,
@@ -362,10 +350,6 @@ impl InstrumentTabWidget for CandlestickWidget {
             xaxis_row,
             panel_divider,
             panel_slot,
-            timeframe_trigger: None,
-            adjustment_trigger: None,
-            open_select: None,
-            open_popup: None,
             actions,
             panel_actions,
             channel,
@@ -436,7 +420,6 @@ impl InstrumentTabWidget for CandlestickWidget {
         ctx: &mut WidgetContext<'_>,
     ) {
         self.stop_network();
-        self.close_open_popup(ctx);
         self.hover_local = None;
         self.drag_state = None;
         self.series.clear();
@@ -488,7 +471,7 @@ impl InstrumentTabWidget for CandlestickWidget {
         ctx: &mut WidgetContext<'_>,
     ) {
         self.stop_network();
-        self.close_open_popup(ctx);
+        clear_children_clean(&mut ctx.ui, self.toolbar_slot);
         if self.drag_state.take().is_some() {
             ctx.ui
                 .window
@@ -518,24 +501,6 @@ impl InstrumentTabWidget for CandlestickWidget {
         let mut needs_chart = false;
         let mut needs_readout = false;
         let mut tick_flash: Option<bool> = None;
-
-        let mut dismissed_select = None;
-        if let Some((popup_node, pid)) = self.open_popup {
-            let still_open = ctx
-                .ui
-                .window
-                .interaction
-                .popups
-                .entries()
-                .iter()
-                .any(|e| e.id == pid);
-            if !still_open {
-                self.open_popup = None;
-                dismissed_select = self.open_select.take();
-                remove_subtree_clean(&mut ctx.ui, popup_node);
-                needs_toolbar = true;
-            }
-        }
 
         let host_gen = ctx.host.catalog.generation();
         let reader_gen = current_reader_generation(ctx);
@@ -571,19 +536,7 @@ impl InstrumentTabWidget for CandlestickWidget {
         let ui_actions: Vec<UiAction> = std::mem::take(&mut *self.actions.borrow_mut());
         for action in ui_actions {
             match action {
-                UiAction::ToggleSelect(kind) => {
-                    if dismissed_select == Some(kind) {
-                        dismissed_select = None;
-                    } else if self.open_select == Some(kind) {
-                        self.close_open_popup(ctx);
-                    } else {
-                        self.close_open_popup(ctx);
-                        self.open_select = Some(kind);
-                    }
-                    needs_toolbar = true;
-                }
                 UiAction::SelectTimeframe(idx) => {
-                    self.close_open_popup(ctx);
                     if let Some(&tf) = self.supported_timeframes.get(idx)
                         && active_tab.config.timeframe != tf
                     {
@@ -595,7 +548,6 @@ impl InstrumentTabWidget for CandlestickWidget {
                     }
                 }
                 UiAction::SelectAdjustment(idx) => {
-                    self.close_open_popup(ctx);
                     if let Some(&adj) = self.supported_adjustments.get(idx)
                         && active_tab.config.adjustment != adj
                     {
@@ -856,7 +808,6 @@ impl InstrumentTabWidget for CandlestickWidget {
         active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
-        self.close_open_popup(ctx);
         let body_vis =
             Arc::new(VisualStyle::default().with_background(body_surface_color(&ctx.ui.theme)));
         let _ = ctx
@@ -915,7 +866,6 @@ impl InstrumentTabWidget for CandlestickWidget {
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
         self.stop_network();
-        self.close_open_popup(ctx);
         if self.drag_state.take().is_some() {
             ctx.ui
                 .window
@@ -931,14 +881,6 @@ impl CandlestickWidget {
         self.streams.stop_all();
         self.rpc.cancel_all();
         self.channel.advance_epoch();
-    }
-
-    fn close_open_popup(&mut self, ctx: &mut WidgetContext<'_>) {
-        if let Some((node, pid)) = self.open_popup.take() {
-            ctx.ui.window.interaction.popups.close(pid);
-            remove_subtree_clean(&mut ctx.ui, node);
-        }
-        self.open_select = None;
     }
 
     fn activate_or_wait(
@@ -1334,19 +1276,6 @@ impl CandlestickWidget {
         tab: &TabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
-        let tf_anchor = self
-            .timeframe_trigger
-            .and_then(|n| ctx.ui.window.tree.geometry(n))
-            .map_or(LogicalRect::ZERO, |g| g.world_rect);
-        let adj_anchor = self
-            .adjustment_trigger
-            .and_then(|n| ctx.ui.window.tree.geometry(n))
-            .map_or(LogicalRect::ZERO, |g| g.world_rect);
-
-        if let Some((node, pid)) = self.open_popup.take() {
-            ctx.ui.window.interaction.popups.close(pid);
-            remove_subtree_clean(&mut ctx.ui, node);
-        }
         clear_children_clean(&mut ctx.ui, self.toolbar_slot);
 
         let route_ready = tab.selection.is_some()
@@ -1365,34 +1294,16 @@ impl CandlestickWidget {
             .iter()
             .position(|&tf| tf == tab.config.timeframe)
             .or((!tf_options.is_empty()).then_some(0));
-        let actions_tf_toggle = Rc::clone(&self.actions);
         let actions_tf_select = Rc::clone(&self.actions);
-        let (tf_node, tf_popup) = Select::new(tf_options, tf_selected)
+        Select::new(tf_options, tf_selected)
             .size(ControlSize::Xs)
             .width(px(64.0))
             .disabled(!route_ready)
-            .open(
-                self.open_select == Some(OpenSelectKind::Timeframe),
-                tf_anchor,
-            )
-            .mount_with(
-                &mut ctx.ui,
-                self.toolbar_slot,
-                move || {
-                    actions_tf_toggle
-                        .borrow_mut()
-                        .push(UiAction::ToggleSelect(OpenSelectKind::Timeframe));
-                },
-                move |idx| {
-                    actions_tf_select
-                        .borrow_mut()
-                        .push(UiAction::SelectTimeframe(idx));
-                },
-            );
-        self.timeframe_trigger = Some(tf_node);
-        if let Some(p) = tf_popup {
-            self.open_popup = Some(p);
-        }
+            .mount_with(&mut ctx.ui, self.toolbar_slot, move |idx| {
+                actions_tf_select
+                    .borrow_mut()
+                    .push(UiAction::SelectTimeframe(idx));
+            });
 
         if self.supported_adjustments.len() > 1 {
             let adj_options: Vec<SelectOption> = self
@@ -1411,36 +1322,16 @@ impl CandlestickWidget {
                 .iter()
                 .position(|&a| a == tab.config.adjustment)
                 .or(Some(0));
-            let actions_adj_toggle = Rc::clone(&self.actions);
             let actions_adj_select = Rc::clone(&self.actions);
-            let (adj_node, adj_popup) = Select::new(adj_options, adj_selected)
+            Select::new(adj_options, adj_selected)
                 .size(ControlSize::Xs)
                 .width(px(124.0))
                 .disabled(!route_ready)
-                .open(
-                    self.open_select == Some(OpenSelectKind::Adjustment),
-                    adj_anchor,
-                )
-                .mount_with(
-                    &mut ctx.ui,
-                    self.toolbar_slot,
-                    move || {
-                        actions_adj_toggle
-                            .borrow_mut()
-                            .push(UiAction::ToggleSelect(OpenSelectKind::Adjustment));
-                    },
-                    move |idx| {
-                        actions_adj_select
-                            .borrow_mut()
-                            .push(UiAction::SelectAdjustment(idx));
-                    },
-                );
-            self.adjustment_trigger = Some(adj_node);
-            if let Some(p) = adj_popup {
-                self.open_popup = Some(p);
-            }
-        } else {
-            self.adjustment_trigger = None;
+                .mount_with(&mut ctx.ui, self.toolbar_slot, move |idx| {
+                    actions_adj_select
+                        .borrow_mut()
+                        .push(UiAction::SelectAdjustment(idx));
+                });
         }
 
         let actions_ind = Rc::clone(&self.actions);

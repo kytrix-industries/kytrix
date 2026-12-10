@@ -107,7 +107,7 @@ fn popup_modal_dismissible_and_submenu_cascade_and_pointer_capture_cleanup() {
             modal_root,
             PopupKind::Modal { dismissible: true },
             None,
-            Some(Box::new(move |_| {
+            Some(Box::new(move |_, _| {
                 dm.fetch_add(1, Ordering::SeqCst);
             })),
         );
@@ -125,7 +125,7 @@ fn popup_modal_dismissible_and_submenu_cascade_and_pointer_capture_cleanup() {
             menu_root,
             PopupKind::Menu,
             None,
-            Some(Box::new(move |_| {
+            Some(Box::new(move |_, _| {
                 c1.fetch_add(1, Ordering::SeqCst);
             })),
         );
@@ -134,11 +134,11 @@ fn popup_modal_dismissible_and_submenu_cascade_and_pointer_capture_cleanup() {
             sub_root,
             PopupKind::Submenu { parent: menu_id },
             None,
-            Some(Box::new(move |_| {
+            Some(Box::new(move |_, _| {
                 c2.fetch_add(1, Ordering::SeqCst);
             })),
         );
-        let closed = w.interaction.popups.close(menu_id);
+        let closed = w.close_popup(menu_id);
         assert_eq!(closed.len(), 2);
         assert_eq!(cascade_count.load(Ordering::SeqCst), 2);
 
@@ -733,4 +733,188 @@ fn direct_window_event_mutation_capture_release_hover_and_self_removal() {
         rem_rect.origin.y.value() + 10.0,
     );
     assert!(!app.window(win).unwrap().tree.is_alive(removable));
+}
+
+#[test]
+fn popup_exit_freezes_position_clears_a11y_and_owner_lifecycle() {
+    use ui_core::{
+        animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
+        interaction::{PopupPlacement, PopupSide},
+        tree::dirty::DirtyFlags,
+    };
+
+    let mut app = HeadlessApp::new(HeadlessBackend::CpuReference);
+    let win = app
+        .create_window(
+            "popup-freeze-test",
+            LogicalSize::new(px(640.0), px(420.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+
+    let trigger_clicks = Arc::new(AtomicUsize::new(0));
+    let dismiss_count = Arc::new(AtomicUsize::new(0));
+
+    let (root, trigger) = {
+        let w = app.window_mut(win).unwrap();
+        let root = w.tree.root();
+        let trigger = w
+            .tree
+            .create_node(
+                root,
+                NodeKind::Box,
+                Arc::new(
+                    LayoutStyle::default()
+                        .absolute()
+                        .inset_xy(px(220.0), px(140.0))
+                        .size(px(140.0), px(30.0)),
+                ),
+                VisualStyle::default_arc(),
+            )
+            .unwrap();
+        let clicks = Arc::clone(&trigger_clicks);
+        w.interaction
+            .on_event(trigger, EventPhase::Target, move |ev, _| {
+                if matches!(ev.event, ui_core::interaction::RoutedEvent::Click { .. }) {
+                    clicks.fetch_add(1, Ordering::SeqCst);
+                }
+                Propagation::Stop
+            });
+        (root, trigger)
+    };
+
+    app.step_window(win, 16.0).unwrap();
+
+    let (popup1, child1) = {
+        let w = app.window_mut(win).unwrap();
+        let anchor = w.node_screen_rect(trigger);
+        let popup = w
+            .tree
+            .create_node(
+                root,
+                NodeKind::Box,
+                Arc::new(LayoutStyle::default().absolute().size(px(180.0), px(100.0))),
+                VisualStyle::default_arc(),
+            )
+            .unwrap();
+        let child = w
+            .tree
+            .create_node(
+                popup,
+                NodeKind::Box,
+                Arc::new(LayoutStyle::default().size(px(180.0), px(28.0))),
+                VisualStyle::default_arc(),
+            )
+            .unwrap();
+        let rare = w.tree.rare_mut(child).unwrap();
+        rare.focus_policy = FocusPolicy::TabStop;
+        rare.a11y_role = Some(accesskit::Role::ListBoxOption);
+        rare.a11y_label = Some("Option A".into());
+        rare.a11y_value = Some("A".into());
+
+        let dc = Arc::clone(&dismiss_count);
+        w.interaction.popups.open_owned(
+            popup,
+            trigger,
+            PopupKind::Popover,
+            Some(PopupPlacement {
+                anchor,
+                side: PopupSide::Bottom,
+                offset: 4.0,
+                margin: 6.0,
+            }),
+            Some(Box::new(move |_, _| {
+                dc.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        (popup, child)
+    };
+
+    app.step_window(win, 16.0).unwrap();
+
+    let open_rect = app
+        .window(win)
+        .unwrap()
+        .tree
+        .geometry(popup1)
+        .unwrap()
+        .world_rect;
+    assert!((open_rect.origin.x.value() - 220.0).abs() < 0.5);
+    assert!((open_rect.origin.y.value() - 174.0).abs() < 0.5);
+
+    app.click(win, 260.0, 155.0);
+    assert_eq!(dismiss_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        trigger_clicks.load(Ordering::SeqCst),
+        0,
+        "clicking owner trigger while owned popup is open must dismiss without reopening"
+    );
+
+    {
+        let w = app.window_mut(win).unwrap();
+        let handle = w.timeline.start_scalar(
+            Some(popup1),
+            PropertyKind::Opacity,
+            1.0,
+            0.0,
+            TransitionCurve::Timed {
+                duration_s: 0.12,
+                easing: Easing::EaseIn,
+                repeat: RepeatMode::Once,
+            },
+            0.0,
+        );
+        w.schedule_exit_removal(popup1, handle);
+        let p_rare = w.tree.rare(popup1).unwrap();
+        assert!(p_rare.pointer_transparent);
+        let c_rare = w.tree.rare(child1).unwrap();
+        assert!(c_rare.pointer_transparent);
+        assert_eq!(c_rare.focus_policy, FocusPolicy::None);
+        assert_eq!(c_rare.a11y_role, None);
+        assert_eq!(c_rare.a11y_label, None);
+        assert_eq!(c_rare.a11y_value, None);
+
+        w.tree.mark_dirty(root, DirtyFlags::LAYOUT);
+        w.mark_scene_dirty();
+    }
+
+    app.step_window(win, 40.0).unwrap();
+    {
+        let w = app.window(win).unwrap();
+        assert!(w.tree.is_alive(popup1));
+        let mid_rect = w.tree.geometry(popup1).unwrap().world_rect;
+        assert!(
+            (mid_rect.origin.x.value() - open_rect.origin.x.value()).abs() < 0.5
+                && (mid_rect.origin.y.value() - open_rect.origin.y.value()).abs() < 0.5,
+            "exiting popup jumped from {:?} to {:?}",
+            open_rect.origin,
+            mid_rect.origin
+        );
+    }
+
+    app.step_window(win, 120.0).unwrap();
+    assert!(!app.window(win).unwrap().tree.is_alive(popup1));
+
+    let popup2 = {
+        let w = app.window_mut(win).unwrap();
+        let popup = w
+            .tree
+            .create_node(
+                root,
+                NodeKind::Box,
+                Arc::new(LayoutStyle::default().absolute().size(px(120.0), px(60.0))),
+                VisualStyle::default_arc(),
+            )
+            .unwrap();
+        w.interaction
+            .popups
+            .open_owned(popup, trigger, PopupKind::Popover, None, None);
+        popup
+    };
+    {
+        let w = app.window_mut(win).unwrap();
+        w.remove_node(trigger);
+        assert!(!w.tree.is_alive(popup2));
+        assert!(w.interaction.popups.is_empty());
+    }
 }

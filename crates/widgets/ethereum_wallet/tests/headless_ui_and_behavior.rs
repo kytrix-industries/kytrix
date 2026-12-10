@@ -381,6 +381,7 @@ fn spawn_widget_harness(
 }
 
 fn clear_text_input(harness: &mut WidgetTestHarness, chars: usize) {
+    harness.key_tap(KeyCode::End, Modifiers::empty());
     for _ in 0..chars {
         harness.headless.inject_input(
             harness.win,

@@ -4,8 +4,7 @@ use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui_core::{
     color::Color,
-    interaction::PopupId,
-    math::{LogicalEdges, LogicalPx, LogicalRect, px},
+    math::{LogicalEdges, LogicalPx, px},
     platform::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     text::{TextOverflow, TextWrap},
@@ -39,17 +38,9 @@ const COL_TIME: usize = 1;
 const COL_COUNTRY: usize = 2;
 const COL_NAME: usize = 3;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OpenFilter {
-    Importance,
-    Date,
-    Country,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub enum UiAction {
     Refresh,
-    ToggleFilter(OpenFilter),
     SelectImportance(usize),
     SelectDate(usize),
     SelectCountry(usize),
@@ -63,14 +54,6 @@ pub type UiActionQueue = Rc<RefCell<Vec<UiAction>>>;
 pub struct ToolbarHandles {
     pub countdown_pill: Option<NodeId>,
     pub countdown_text: Option<NodeId>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FilterBarHandles {
-    pub importance_trigger: Option<NodeId>,
-    pub date_trigger: Option<NodeId>,
-    pub country_trigger: Option<NodeId>,
-    pub active_popup: Option<(NodeId, PopupId)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,15 +93,6 @@ pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
         }
     }
     invalidate_ancestors_layout(ctx, root);
-}
-
-pub fn close_popup(ctx: &mut UiContext<'_>, active_popup: &mut Option<(NodeId, PopupId)>) {
-    if let Some((node, pid)) = active_popup.take() {
-        ctx.window.interaction.popups.close(pid);
-        clear_subtree_layout_cache(ctx, node);
-        ctx.window.remove_node(node);
-        ctx.window.mark_scene_dirty();
-    }
 }
 
 fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
@@ -297,10 +271,8 @@ pub fn is_narrow_width(width_px: f32) -> bool {
 
 pub struct FilterBarRender<'a> {
     pub filter_slot: NodeId,
-    pub prev: &'a mut FilterBarHandles,
     pub table: &'a CalendarTable,
     pub has_snapshot: bool,
-    pub open_select: Option<OpenFilter>,
     pub available_width: f32,
     pub actions: &'a UiActionQueue,
     pub dispatcher: &'a Dispatcher,
@@ -318,35 +290,16 @@ pub struct GridRender<'a> {
     pub lang: &'a LanguageState,
 }
 
-pub fn render_filter_bar(ctx: &mut UiContext<'_>, state: FilterBarRender<'_>) -> FilterBarHandles {
+pub fn render_filter_bar(ctx: &mut UiContext<'_>, state: FilterBarRender<'_>) {
     let FilterBarRender {
         filter_slot,
-        prev,
         table,
         has_snapshot,
-        open_select,
         available_width,
         actions,
         dispatcher,
         lang,
     } = state;
-    let prev_imp_anchor = prev
-        .importance_trigger
-        .and_then(|node| ctx.window.tree.geometry(node))
-        .map(|g| g.world_rect)
-        .unwrap_or(LogicalRect::ZERO);
-    let prev_date_anchor = prev
-        .date_trigger
-        .and_then(|node| ctx.window.tree.geometry(node))
-        .map(|g| g.world_rect)
-        .unwrap_or(LogicalRect::ZERO);
-    let prev_country_anchor = prev
-        .country_trigger
-        .and_then(|node| ctx.window.tree.geometry(node))
-        .map(|g| g.world_rect)
-        .unwrap_or(LogicalRect::ZERO);
-
-    close_popup(ctx, &mut prev.active_popup);
     clear_children_and_layout_cache(ctx, filter_slot);
 
     let narrow = is_narrow_width(available_width);
@@ -412,35 +365,19 @@ pub fn render_filter_bar(ctx: &mut UiContext<'_>, state: FilterBarRender<'_>) ->
         .map_or_else(|| all_label.clone(), |level| level.localized_label(lang));
     let imp_a11y = filter_choice_text(translate, &importance_name, &imp_value);
 
-    let q_toggle_imp = Rc::clone(actions);
-    let wake_toggle_imp = dispatcher.clone();
     let q_select_imp = Rc::clone(actions);
     let wake_select_imp = dispatcher.clone();
-    let (imp_trigger, imp_popup) = Select::new(importance_options, imp_selected)
+    let imp_trigger = Select::new(importance_options, imp_selected)
         .size(ControlSize::Xs)
         .width(imp_w)
         .placeholder(imp_placeholder)
         .disabled(disabled)
-        .open(
-            matches!(open_select, Some(OpenFilter::Importance)),
-            prev_imp_anchor,
-        )
-        .mount_with(
-            ctx,
-            row,
-            move || {
-                q_toggle_imp
-                    .borrow_mut()
-                    .push(UiAction::ToggleFilter(OpenFilter::Importance));
-                wake_toggle_imp.wake();
-            },
-            move |idx| {
-                q_select_imp
-                    .borrow_mut()
-                    .push(UiAction::SelectImportance(idx));
-                wake_select_imp.wake();
-            },
-        );
+        .mount_with(ctx, row, move |idx| {
+            q_select_imp
+                .borrow_mut()
+                .push(UiAction::SelectImportance(idx));
+            wake_select_imp.wake();
+        });
     ctx.set_a11y(
         imp_trigger,
         accesskit::Role::ComboBox,
@@ -479,33 +416,17 @@ pub fn render_filter_bar(ctx: &mut UiContext<'_>, state: FilterBarRender<'_>) ->
         .map_or_else(|| all_label.clone(), |date| format_smolstr!("{date}"));
     let date_a11y = filter_choice_text(translate, &date_name, &date_value);
 
-    let q_toggle_date = Rc::clone(actions);
-    let wake_toggle_date = dispatcher.clone();
     let q_select_date = Rc::clone(actions);
     let wake_select_date = dispatcher.clone();
-    let (date_trigger, date_popup) = Select::new(date_options, date_selected)
+    let date_trigger = Select::new(date_options, date_selected)
         .size(ControlSize::Xs)
         .width(date_w)
         .placeholder(date_placeholder)
         .disabled(disabled)
-        .open(
-            matches!(open_select, Some(OpenFilter::Date)),
-            prev_date_anchor,
-        )
-        .mount_with(
-            ctx,
-            row,
-            move || {
-                q_toggle_date
-                    .borrow_mut()
-                    .push(UiAction::ToggleFilter(OpenFilter::Date));
-                wake_toggle_date.wake();
-            },
-            move |idx| {
-                q_select_date.borrow_mut().push(UiAction::SelectDate(idx));
-                wake_select_date.wake();
-            },
-        );
+        .mount_with(ctx, row, move |idx| {
+            q_select_date.borrow_mut().push(UiAction::SelectDate(idx));
+            wake_select_date.wake();
+        });
     ctx.set_a11y(
         date_trigger,
         accesskit::Role::ComboBox,
@@ -537,35 +458,19 @@ pub fn render_filter_bar(ctx: &mut UiContext<'_>, state: FilterBarRender<'_>) ->
     let country_value = filter.country.clone().unwrap_or(all_label);
     let country_a11y = filter_choice_text(translate, &country_name, &country_value);
 
-    let q_toggle_country = Rc::clone(actions);
-    let wake_toggle_country = dispatcher.clone();
     let q_select_country = Rc::clone(actions);
     let wake_select_country = dispatcher.clone();
-    let (country_trigger, country_popup) = Select::new(country_options, country_selected)
+    let country_trigger = Select::new(country_options, country_selected)
         .size(ControlSize::Xs)
         .width(country_w)
         .placeholder(country_placeholder)
         .disabled(disabled)
-        .open(
-            matches!(open_select, Some(OpenFilter::Country)),
-            prev_country_anchor,
-        )
-        .mount_with(
-            ctx,
-            row,
-            move || {
-                q_toggle_country
-                    .borrow_mut()
-                    .push(UiAction::ToggleFilter(OpenFilter::Country));
-                wake_toggle_country.wake();
-            },
-            move |idx| {
-                q_select_country
-                    .borrow_mut()
-                    .push(UiAction::SelectCountry(idx));
-                wake_select_country.wake();
-            },
-        );
+        .mount_with(ctx, row, move |idx| {
+            q_select_country
+                .borrow_mut()
+                .push(UiAction::SelectCountry(idx));
+            wake_select_country.wake();
+        });
     ctx.set_a11y(
         country_trigger,
         accesskit::Role::ComboBox,
@@ -613,12 +518,6 @@ pub fn render_filter_bar(ctx: &mut UiContext<'_>, state: FilterBarRender<'_>) ->
     }
 
     clear_subtree_layout_cache(ctx, filter_slot);
-    FilterBarHandles {
-        importance_trigger: Some(imp_trigger),
-        date_trigger: Some(date_trigger),
-        country_trigger: Some(country_trigger),
-        active_popup: imp_popup.or(date_popup).or(country_popup),
-    }
 }
 
 pub fn render_grid(ctx: &mut UiContext<'_>, state: GridRender<'_>) {

@@ -15,7 +15,7 @@ use crate::{
     color::{Color, ColorSpace},
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta},
     interaction::{
-        DispatchOutcome, InteractionEngine,
+        DispatchOutcome, InteractionEngine, PopupId,
         router::{dispatch_window_input, emit_focus_diff},
     },
     layout::{LayoutReport, LayoutStore, LeafMeasurer},
@@ -283,6 +283,18 @@ impl Window {
         self.applied_states.remove(&node);
     }
 
+    pub fn close_popup(&mut self, id: PopupId) -> Vec<PopupId> {
+        let closed = self.interaction.popups.take_closed(id);
+        let mut ids = Vec::with_capacity(closed.len());
+        for (pid, _, cb) in closed {
+            if let Some(mut f) = cb {
+                f(pid, self);
+            }
+            ids.push(pid);
+        }
+        ids
+    }
+
     pub fn set_pointer_transparent_subtree(&mut self, root: NodeId, transparent: bool) {
         if !self.tree.is_alive(root) {
             return;
@@ -301,16 +313,74 @@ impl Window {
         self.mark_scene_dirty();
     }
 
+    fn mark_exiting_subtree(&mut self, root: NodeId) {
+        if !self.tree.is_alive(root) {
+            return;
+        }
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if let Ok(rare) = self.tree.rare_mut(node) {
+                rare.pointer_transparent = true;
+                rare.focus_policy = crate::tree::FocusPolicy::None;
+                rare.a11y_role = None;
+                rare.a11y_label = None;
+                rare.a11y_value = None;
+            }
+            let mut c = self.tree.first_child(node);
+            while let Some(child) = c {
+                stack.push(child);
+                c = self.tree.next_sibling(child);
+            }
+        }
+        self.mark_scene_dirty();
+    }
+
+    fn freeze_exit_node_position(&mut self, node: NodeId) {
+        let Some(ls) = self.tree.layout_style(node) else {
+            return;
+        };
+        if ls.taffy.position != taffy::style::Position::Absolute {
+            return;
+        }
+        let auto = taffy::style::LengthPercentageAuto::auto();
+        if ls.taffy.inset.right != auto || ls.taffy.inset.bottom != auto {
+            return;
+        }
+        let Some(geom) = self.tree.geometry(node) else {
+            return;
+        };
+        let parent_origin = self
+            .tree
+            .parent(node)
+            .and_then(|p| self.tree.geometry(p))
+            .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
+        let local_origin = LogicalPoint::new(
+            px(geom.world_rect.origin.x.value() - parent_origin.x.value()),
+            px(geom.world_rect.origin.y.value() - parent_origin.y.value()),
+        );
+        self.tree.set_layout_inset_silent(node, local_origin);
+        let dpr = self.scale.value().max(1.0);
+        self.layout.set_node_location_px(
+            node,
+            (local_origin.x.value() * dpr).round(),
+            (local_origin.y.value() * dpr).round(),
+        );
+    }
+
     pub fn schedule_exit_removal(&mut self, node: NodeId, handle: AnimationHandle) {
         if !self.tree.is_alive(node) {
             return;
         }
+        self.interaction
+            .popups
+            .remove_entries_in_subtree(&self.tree, node);
         self.interaction.on_node_removed(&self.tree, node);
-        self.set_pointer_transparent_subtree(node, true);
         if self.timeline.reduce_motion() || self.timeline.is_finished(handle) {
             self.remove_node(node);
             return;
         }
+        self.freeze_exit_node_position(node);
+        self.mark_exiting_subtree(node);
         self.deferred_removals.retain(|&(n, _)| n != node);
         self.deferred_removals.push((node, handle));
         self.pacer.request_redraw();
@@ -440,6 +510,16 @@ impl Window {
     }
 
     pub fn remove_node(&mut self, node: NodeId) {
+        if !self.tree.is_alive(node) {
+            return;
+        }
+        let owned_popups = self
+            .interaction
+            .popups
+            .take_owned_in_subtree(&self.tree, node);
+        self.interaction
+            .popups
+            .remove_entries_in_subtree(&self.tree, node);
         self.interaction.on_node_removed(&self.tree, node);
         if let Ok(removed) = self.tree.remove_subtree(node) {
             for n in removed.nodes {
@@ -454,6 +534,11 @@ impl Window {
                 self.applied_states.remove(&n);
                 self.scroll.remove_node(n);
                 self.deferred_removals.retain(|&(dn, _)| dn != n);
+            }
+        }
+        for (_, popup_root) in owned_popups {
+            if self.tree.is_alive(popup_root) {
+                self.remove_node(popup_root);
             }
         }
         self.mark_scene_dirty();
@@ -1287,6 +1372,21 @@ impl Window {
             })
             .collect();
         for (node, origin) in updates {
+            let parent_origin = self
+                .tree
+                .parent(node)
+                .and_then(|p| self.tree.geometry(p))
+                .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
+            let local_origin = LogicalPoint::new(
+                px(origin.x.value() - parent_origin.x.value()),
+                px(origin.y.value() - parent_origin.y.value()),
+            );
+            self.tree.set_layout_inset_silent(node, local_origin);
+            self.layout.set_node_location_px(
+                node,
+                (local_origin.x.value() * dpr).round(),
+                (local_origin.y.value() * dpr).round(),
+            );
             if let Some(mut geom) = self.tree.geometry(node) {
                 let dx_px = (origin.x.value() * dpr).round() - geom.physical_rect.origin.x.value();
                 let dy_px = (origin.y.value() * dpr).round() - geom.physical_rect.origin.y.value();

@@ -109,7 +109,7 @@ fn buttons_checkbox_switch_and_gpu_spring_settle() {
 }
 
 #[test]
-fn text_input_ime_combobox_menu_dialog_and_markdown_a11y() {
+fn text_input_ime_select_menu_dialog_and_markdown_a11y() {
     let mut headless = HeadlessApp::new(HeadlessBackend::CpuReference);
     let win = headless
         .create_window(
@@ -133,16 +133,15 @@ fn text_input_ime_combobox_menu_dialog_and_markdown_a11y() {
         let (_, input) = TextInput::new("BTC")
             .placeholder("Search")
             .mount(&mut ctx, root);
-        let cb = Combobox::new(
-            "eth",
+        Select::new(
             vec![
                 SelectOption::new("btc", "BTC-PERP"),
                 SelectOption::new("eth", "ETH-PERP").meta("Spot/Perp"),
                 SelectOption::new("sol", "SOL-PERP"),
             ],
-        );
-        assert_eq!(cb.filtered().len(), 1);
-        cb.mount(&mut ctx, root);
+            Some(1),
+        )
+        .mount(&mut ctx, root);
 
         MarkdownView::new(
             "## Brief\n- **Net Inflow** `+$642M`\n\n| Asset | Delta |\n|---|---|\n| BTC | +2.4% |",
@@ -162,7 +161,7 @@ fn text_input_ime_combobox_menu_dialog_and_markdown_a11y() {
         .mount(
             &mut ctx,
             win_root,
-            Some(Box::new(move |_| {
+            Some(Box::new(move |_, _| {
                 d.fetch_add(1, Ordering::SeqCst);
             })),
         );
@@ -176,7 +175,7 @@ fn text_input_ime_combobox_menu_dialog_and_markdown_a11y() {
         .mount(
             &mut ctx,
             win_root,
-            Some(Box::new(move |_| {
+            Some(Box::new(move |_, _| {
                 sub_d.fetch_add(1, Ordering::SeqCst);
             })),
         );
@@ -204,12 +203,7 @@ fn text_input_ime_combobox_menu_dialog_and_markdown_a11y() {
         .text();
     assert!(committed.contains("中文"), "IME commit failed: {committed}");
 
-    let closed = headless
-        .window_mut(win)
-        .unwrap()
-        .interaction
-        .popups
-        .close(menu_pid);
+    let closed = headless.window_mut(win).unwrap().close_popup(menu_pid);
     assert_eq!(
         closed.len(),
         2,
@@ -229,7 +223,7 @@ fn text_input_ime_combobox_menu_dialog_and_markdown_a11y() {
             .mount(
                 &mut ctx,
                 win_root,
-                Some(Box::new(move |_| {
+                Some(Box::new(move |_, _| {
                     md.fetch_add(1, Ordering::SeqCst);
                 })),
             );

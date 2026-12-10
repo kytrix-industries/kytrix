@@ -348,6 +348,7 @@ impl TestRig {
 }
 
 fn clear_text_input(harness: &mut WidgetTestHarness, count: usize) {
+    harness.key_tap(KeyCode::End, Modifiers::empty());
     for _ in 0..count {
         harness.headless.inject_input(
             harness.win,

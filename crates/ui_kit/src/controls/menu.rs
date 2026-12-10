@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc};
 use smol_str::SmolStr;
 use ui_core::{
     color::Color,
-    interaction::{PopupId, PopupKind, PopupPlacement, PopupSide},
+    interaction::{PopupDismissHandler, PopupId, PopupKind, PopupPlacement, PopupSide},
     math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     tree::{FocusPolicy, NodeId},
@@ -126,7 +126,7 @@ impl ContextMenu {
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
-        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+        on_dismiss: Option<PopupDismissHandler>,
     ) -> (NodeId, PopupId, Vec<NodeId>) {
         self.mount_boxed(ctx, parent, None, on_dismiss)
     }
@@ -136,7 +136,7 @@ impl ContextMenu {
         ctx: &mut UiContext<'_>,
         parent: NodeId,
         on_action: impl FnMut(SmolStr) + 'static,
-        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+        on_dismiss: Option<PopupDismissHandler>,
     ) -> (NodeId, PopupId, Vec<NodeId>) {
         self.mount_boxed(ctx, parent, Some(Box::new(on_action)), on_dismiss)
     }
@@ -146,7 +146,7 @@ impl ContextMenu {
         ctx: &mut UiContext<'_>,
         parent: NodeId,
         on_action: Option<Box<dyn FnMut(SmolStr)>>,
-        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+        on_dismiss: Option<PopupDismissHandler>,
     ) -> (NodeId, PopupId, Vec<NodeId>) {
         let menu = GlassOverlay::new()
             .layout(

@@ -4,7 +4,7 @@ use i18n::Locale;
 use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
 use ui_core::{
-    math::{LogicalPoint, LogicalRect, LogicalSize},
+    math::{LogicalPoint, LogicalSize},
     tree::NodeId,
 };
 use ui_kit::{
@@ -22,10 +22,9 @@ use crate::{
     },
     service::{EtfPollService, EtfStreamEvent},
     ui::{
-        BodyShell, ControlsHandles, ControlsRenderInput, NARROW_BREAKPOINT_PX, OpenSelect,
-        ToolbarHandles, UiAction, UiActionQueue, apply_shell_theme,
-        clear_children_and_layout_cache, estimate_plot_size, mount_body_shell,
-        remove_subtree_clean, render_chart_full, render_chart_hover_only, render_controls,
+        BodyShell, ControlsRenderInput, NARROW_BREAKPOINT_PX, ToolbarHandles, UiAction,
+        UiActionQueue, apply_shell_theme, clear_children_and_layout_cache, estimate_plot_size,
+        mount_body_shell, render_chart_full, render_chart_hover_only, render_controls,
         render_empty_asset_body, render_kpi_strip, render_toolbar, update_countdown_in_place,
     },
 };
@@ -47,13 +46,11 @@ pub struct CryptocurrencyEtfWidget {
     snapshot: Option<Arc<EtfSnapshot>>,
     hovered_index: Option<usize>,
     hover_local_y: Option<f32>,
-    open_select: Option<OpenSelect>,
     error: Option<EtfError>,
     in_flight: bool,
     next_refresh_at: Option<Instant>,
     countdown_label: Option<SmolStr>,
     toolbar_handles: ToolbarHandles,
-    controls_handles: ControlsHandles,
     toolbar_dirty: bool,
     controls_dirty: bool,
     kpi_dirty: bool,
@@ -129,38 +126,11 @@ impl CryptocurrencyEtfWidget {
         }
     }
 
-    fn close_active_popup(&mut self, ui: &mut UiContext<'_>) {
-        if let Some((node, pid)) = self.controls_handles.active_popup.take() {
-            ui.window.interaction.popups.close(pid);
-            remove_subtree_clean(ui, node);
-        }
-    }
-
-    fn reconcile_external_popup_dismiss(&mut self, ui: &mut UiContext<'_>) {
-        let Some((node, pid)) = self.controls_handles.active_popup else {
-            return;
-        };
-        let still_open = ui
-            .window
-            .interaction
-            .popups
-            .top()
-            .is_some_and(|entry| entry.id == pid);
-        if !still_open {
-            self.controls_handles.active_popup = None;
-            self.open_select = None;
-            remove_subtree_clean(ui, node);
-            self.controls_dirty = true;
-        }
-    }
-
     fn start_for_current_account(
         &mut self,
         ctx: &mut WidgetContext<'_>,
         initial_deadline: Option<Instant>,
     ) {
-        self.close_active_popup(&mut ctx.ui);
-        self.open_select = None;
         self.hovered_index = None;
         self.hover_local_y = None;
 
@@ -300,8 +270,6 @@ impl CryptocurrencyEtfWidget {
                 }
                 EtfStreamEvent::Failed { error } => {
                     if error.is_entitlement_required() && self.snapshot.take().is_some() {
-                        self.close_active_popup(&mut ctx.ui);
-                        self.open_select = None;
                         self.hovered_index = None;
                         self.hover_local_y = None;
                         self.controls_dirty = true;
@@ -376,8 +344,6 @@ impl CryptocurrencyEtfWidget {
                 UiAction::Refresh => self.trigger_manual_refresh(ctx),
                 UiAction::SelectAsset(asset) => {
                     if asset != self.config.asset {
-                        self.close_active_popup(&mut ctx.ui);
-                        self.open_select = None;
                         self.config.asset = asset;
                         self.config.fund = EtfFundSelection::All;
                         self.hovered_index = None;
@@ -388,16 +354,7 @@ impl CryptocurrencyEtfWidget {
                         self.chart_dirty = true;
                     }
                 }
-                UiAction::ToggleFundPopup => {
-                    self.open_select = if self.open_select == Some(OpenSelect::Fund) {
-                        None
-                    } else {
-                        Some(OpenSelect::Fund)
-                    };
-                    self.controls_dirty = true;
-                }
                 UiAction::SelectFund(idx) => {
-                    self.open_select = None;
                     let next_fund = if idx == 0 {
                         EtfFundSelection::All
                     } else {
@@ -415,16 +372,7 @@ impl CryptocurrencyEtfWidget {
                     }
                     self.controls_dirty = true;
                 }
-                UiAction::ToggleWindowPopup => {
-                    self.open_select = if self.open_select == Some(OpenSelect::Window) {
-                        None
-                    } else {
-                        Some(OpenSelect::Window)
-                    };
-                    self.controls_dirty = true;
-                }
                 UiAction::SelectWindow(idx) => {
-                    self.open_select = None;
                     if let Some(&window) = EtfWindow::ALL.get(idx)
                         && window != self.config.window
                     {
@@ -494,21 +442,10 @@ impl CryptocurrencyEtfWidget {
         let is_narrow = ctx.ui.window.viewport.width.value() < NARROW_BREAKPOINT_PX;
 
         if self.controls_dirty {
-            let prev_fund_anchor = self
-                .controls_handles
-                .fund_trigger
-                .and_then(|node| ctx.ui.window.tree.geometry(node))
-                .map_or(LogicalRect::ZERO, |g| g.world_rect);
-            let prev_window_anchor = self
-                .controls_handles
-                .window_trigger
-                .and_then(|node| ctx.ui.window.tree.geometry(node))
-                .map_or(LogicalRect::ZERO, |g| g.world_rect);
-            self.close_active_popup(&mut ctx.ui);
             let available_funds: Arc<[SmolStr]> = self
                 .current_dataset()
                 .map_or_else(|| Arc::from([]), |ds| Arc::clone(&ds.funds));
-            self.controls_handles = render_controls(
+            render_controls(
                 &mut ctx.ui,
                 self.shell.controls_bar,
                 ControlsRenderInput {
@@ -516,9 +453,6 @@ impl CryptocurrencyEtfWidget {
                     fund: &self.config.fund,
                     available_funds: available_funds.as_ref(),
                     window: self.config.window,
-                    open_select: self.open_select,
-                    prev_fund_anchor,
-                    prev_window_anchor,
                     is_narrow,
                     selectors_disabled: !self.has_any_data(),
                     actions: &self.actions,
@@ -667,13 +601,11 @@ impl Widget for CryptocurrencyEtfWidget {
             snapshot: warm_snapshot,
             hovered_index: None,
             hover_local_y: None,
-            open_select: None,
             error: None,
             in_flight: false,
             next_refresh_at: None,
             countdown_label: None,
             toolbar_handles: ToolbarHandles::default(),
-            controls_handles: ControlsHandles::default(),
             toolbar_dirty: true,
             controls_dirty: true,
             kpi_dirty: true,
@@ -688,8 +620,6 @@ impl Widget for CryptocurrencyEtfWidget {
     }
 
     fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.reconcile_external_popup_dismiss(&mut ctx.ui);
-
         let account_gen = ctx.host.account.generation();
         if account_gen != self.last_account_gen {
             self.last_account_gen = account_gen;
@@ -777,7 +707,6 @@ impl Widget for CryptocurrencyEtfWidget {
     }
 
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.close_active_popup(&mut ctx.ui);
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }

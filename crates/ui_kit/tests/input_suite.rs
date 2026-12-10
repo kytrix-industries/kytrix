@@ -281,6 +281,9 @@ fn numeric_input_continuous_typing_filtering_stepping_and_focus_retention() {
             .disabled(true)
             .mount_with(&mut ctx, root, |_| {});
         let (_, n5) = NumericInput::new("10").step(0.0).mount(&mut ctx, root);
+        let _ = TextInput::new("focused")
+            .focused(true)
+            .mount(&mut ctx, root);
         (n1, n2, n3, n4, n5)
     };
 

@@ -5,7 +5,8 @@ use ui_core::{
     app::Window,
     event::PointerButton,
     interaction::{
-        EventPhase, PopupId, PopupKind, PopupPlacement, PopupSide, Propagation, RoutedEvent,
+        EventPhase, PopupDismissHandler, PopupId, PopupKind, PopupPlacement, PopupSide,
+        Propagation, RoutedEvent,
     },
     math::{LogicalEdges, LogicalPx, LogicalRect, px},
     style::{LayoutStyle, VisualStyle},
@@ -59,6 +60,7 @@ impl Tooltip {
             .layout(
                 LayoutStyle::default()
                     .absolute()
+                    .inset_xy(self.anchor.origin.x, self.anchor.origin.y)
                     .padding(LogicalEdges::xy(px(8.0), px(4.0))),
             )
             .z_index(200)
@@ -100,7 +102,7 @@ impl Tooltip {
         side: PopupSide,
         theme: &Theme,
     ) {
-        window.interaction.popups.close(pid);
+        window.interaction.popups.discard(pid);
         OverlayTransition::animate_exit_and_remove(window, node, theme, direction_for_side(side));
     }
 }
@@ -136,12 +138,13 @@ impl Popover {
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
-        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+        on_dismiss: Option<PopupDismissHandler>,
     ) -> (NodeId, PopupId) {
         let node = GlassOverlay::new()
             .layout(
                 LayoutStyle::default()
                     .absolute()
+                    .inset_xy(self.anchor.origin.x, self.anchor.origin.y)
                     .width(self.width)
                     .padding(LogicalEdges::all(ctx.theme.spacing.md))
                     .gap(px(0.0), ctx.theme.spacing.sm),
@@ -177,7 +180,7 @@ impl Popover {
         side: PopupSide,
         theme: &Theme,
     ) {
-        window.interaction.popups.close(pid);
+        window.interaction.popups.discard(pid);
         OverlayTransition::animate_exit_and_remove(window, node, theme, direction_for_side(side));
     }
 }
@@ -249,7 +252,7 @@ impl Dialog {
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
-        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+        on_dismiss: Option<PopupDismissHandler>,
     ) -> (NodeId, NodeId, PopupId) {
         let (_, modal, body_slot, pid) = self.mount_full_boxed(ctx, parent, None, None, on_dismiss);
         (modal, body_slot, pid)
@@ -261,7 +264,7 @@ impl Dialog {
         parent: NodeId,
         on_confirm: impl FnMut() + 'static,
         on_cancel: impl FnMut() + 'static,
-        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+        on_dismiss: Option<PopupDismissHandler>,
     ) -> (NodeId, NodeId, PopupId) {
         let (scrim, _, body_slot, pid) = self.mount_full_boxed(
             ctx,
@@ -279,7 +282,7 @@ impl Dialog {
         parent: NodeId,
         on_confirm: impl FnMut() + 'static,
         on_cancel: impl FnMut() + 'static,
-        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+        on_dismiss: Option<PopupDismissHandler>,
     ) -> (NodeId, NodeId, NodeId, PopupId) {
         self.mount_full_boxed(
             ctx,
@@ -296,7 +299,7 @@ impl Dialog {
         parent: NodeId,
         on_confirm: Option<Box<dyn FnMut()>>,
         on_cancel: Option<Box<dyn FnMut()>>,
-        on_dismiss: Option<Box<dyn FnMut(PopupId)>>,
+        on_dismiss: Option<PopupDismissHandler>,
     ) -> (NodeId, NodeId, NodeId, PopupId) {
         let scrim = ctx.mount_box(
             parent,
@@ -437,7 +440,7 @@ impl Dialog {
         pid: PopupId,
         theme: &Theme,
     ) {
-        window.interaction.popups.close(pid);
+        window.interaction.popups.discard(pid);
         OverlayTransition::animate_scrim_exit_and_remove(
             window,
             scrim,

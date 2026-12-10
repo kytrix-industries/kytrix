@@ -1,7 +1,7 @@
 use ui_core::{
     event::{InputKind, KeyCode, KeyState, Modifiers},
     headless::{HeadlessApp, HeadlessBackend, save_snapshot_png},
-    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
+    math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
     style::{LayoutStyle, VisualStyle},
 };
 use ui_kit::prelude::*;
@@ -183,7 +183,6 @@ fn render_specimen(out_path: &str) {
             Some(0),
         )
         .width(px(90.0))
-        .open(false, LogicalRect::ZERO)
         .mount(&mut ctx, in_row);
 
         let chk_row = ctx.mount_box(

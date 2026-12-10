@@ -203,7 +203,7 @@ fn buttons_icon_buttons_segmented_and_feedback_full_coverage() {
 }
 
 #[test]
-fn menu_tabs_select_combobox_and_virtual_list_full_coverage() {
+fn menu_tabs_select_and_virtual_list_full_coverage() {
     let mut app = HeadlessApp::new(HeadlessBackend::CpuReference);
     let win = app
         .create_window(
@@ -216,13 +216,11 @@ fn menu_tabs_select_combobox_and_virtual_list_full_coverage() {
     let menu_act = Rc::new(RefCell::new(Vec::<SmolStr>::new()));
     let tab_picks = Rc::new(RefCell::new(Vec::<usize>::new()));
     let sel_picks = Rc::new(RefCell::new(Vec::<usize>::new()));
-    let combo_picks = Rc::new(RefCell::new(Vec::<SmolStr>::new()));
     let vl_scrolls = Rc::new(RefCell::new(Vec::<f32>::new()));
 
     let ma = Rc::clone(&menu_act);
     let tp = Rc::clone(&tab_picks);
     let sp = Rc::clone(&sel_picks);
-    let cp = Rc::clone(&combo_picks);
     let vs = Rc::clone(&vl_scrolls);
 
     let (
@@ -233,14 +231,10 @@ fn menu_tabs_select_combobox_and_virtual_list_full_coverage() {
         menu_pid1,
         menu_pid2,
         tab_nodes,
-        sel_trigger,
-        sel_popup_pair,
-        sel_empty_pair,
+        sel_empty_trigger,
         sel_mount_trigger,
-        combo_input,
-        combo_items,
-        combo_empty_input,
-        combo_mount_items,
+        sel_trigger,
+        sel_custom_a11y_trigger,
         vl_root,
     ) = {
         let w = app.window_mut(win).expect("win");
@@ -311,63 +305,47 @@ fn menu_tabs_select_combobox_and_virtual_list_full_coverage() {
         .style(TabStyle::Underline)
         .mount_with(&mut ctx, root, move |i| tp.borrow_mut().push(i));
 
-        let (_, s_empty_pop) = Select::new(vec![], None)
+        let s_empty_trig = Select::new(vec![], None)
             .placeholder("None")
             .size(ControlSize::Xs)
             .width(px(120.0))
-            .open(
-                true,
-                LogicalRect::new(px(10.0), px(10.0), px(120.0), px(24.0)),
-            )
+            .popup_min_width(px(160.0))
             .animate_enter(false)
             .mount(&mut ctx, root);
-        let (_, s_open_mount_pop) = Select::new(vec![SelectOption::new("m", "MountOpen")], None)
-            .open(
-                true,
-                LogicalRect::new(px(10.0), px(40.0), px(120.0), px(24.0)),
-            )
-            .animate_enter(false)
-            .mount(&mut ctx, root);
-        if let Some((_, pid)) = s_open_mount_pop {
-            ctx.window.interaction.popups.close(pid);
-        }
-        let _ = Select::new(vec![SelectOption::new("i", "Interactive")], Some(0))
-            .mount_interactive(&mut ctx, root, || {}, |_| {}, None);
         Select::new(vec![SelectOption::new("x", "X")], None)
             .disabled(true)
             .mount(&mut ctx, root);
-        let (sm_trig, _) =
-            Select::new(vec![SelectOption::new("x", "X")], Some(0)).mount(&mut ctx, root);
-        let (s_trig, s_pop) = Select::new(
+        let sm_trig = Select::new(
+            vec![
+                SelectOption::new("m1", "MountOne"),
+                SelectOption::new("m2", "MountTwo"),
+            ],
+            Some(0),
+        )
+        .animate_enter(false)
+        .mount(&mut ctx, root);
+        let s_trig = Select::new(
             vec![
                 SelectOption::new("a", "Alpha").meta("m1"),
                 SelectOption::new("b", "Beta"),
             ],
+            None,
+        )
+        .mount_with(&mut ctx, root, move |i| sp.borrow_mut().push(i));
+        let s_custom_trig = Select::new(
+            vec![
+                SelectOption::new("c1", "One"),
+                SelectOption::new("c2", "Two"),
+            ],
             Some(0),
         )
-        .open(
-            true,
-            LogicalRect::new(px(420.0), px(160.0), px(140.0), px(26.0)),
-        )
-        .mount_with(&mut ctx, root, || {}, move |i| sp.borrow_mut().push(i));
-
-        let cb_opts = vec![
-            SelectOption::new("btc", "BTC-PERP").meta("Binance"),
-            SelectOption::new("eth", "ETH-PERP").meta("OKX"),
-            SelectOption::new("sol", "SOL-PERP"),
-        ];
-        assert_eq!(Combobox::new("", cb_opts.clone()).filtered().len(), 3);
-        assert_eq!(Combobox::new("okx", cb_opts.clone()).filtered().len(), 1);
-        assert_eq!(Combobox::new("btc", cb_opts.clone()).filtered().len(), 1);
-        let (_, c_in, c_items) = Combobox::new("perp", cb_opts.clone())
-            .placeholder("Filter...")
-            .width(px(220.0))
-            .highlighted(0)
-            .animate_enter(true)
-            .mount_with(&mut ctx, root, |_| {}, move |id| cp.borrow_mut().push(id));
-        let (_, c_empty_in, _) =
-            Combobox::new("zzz", cb_opts.clone()).mount_with(&mut ctx, root, |_| {}, |_| {});
-        let (_, _, cm_items) = Combobox::new("", cb_opts).mount(&mut ctx, root);
+        .mount(&mut ctx, root);
+        ctx.set_a11y(
+            s_custom_trig,
+            accesskit::Role::ComboBox,
+            SmolStr::new_static("Custom Label"),
+            Some(SmolStr::new_static("One")),
+        );
 
         let mut vl_empty = VirtualListModel::uniform(0, px(24.0), px(100.0));
         vl_empty.keep_on_newest = true;
@@ -403,8 +381,6 @@ fn menu_tabs_select_combobox_and_virtual_list_full_coverage() {
             .interactive_rows(false)
             .mount(&mut ctx, root, &vl_model, None, |_, _, _| {});
 
-        let s_pop_pair = s_pop.unwrap();
-        let s_empty_pair = s_empty_pop.unwrap();
         (
             m_root1,
             m_root2,
@@ -413,14 +389,10 @@ fn menu_tabs_select_combobox_and_virtual_list_full_coverage() {
             m_pid1,
             m_pid2,
             t_nodes,
-            s_trig,
-            s_pop_pair,
-            s_empty_pair,
+            s_empty_trig,
             sm_trig,
-            c_in,
-            c_items,
-            c_empty_in,
-            cm_items,
+            s_trig,
+            s_custom_trig,
             vl_r,
         )
     };
@@ -433,31 +405,18 @@ fn menu_tabs_select_combobox_and_virtual_list_full_coverage() {
     let mm0 = center_of(&app, win, menu_mount_nodes[0]);
     app.click(win, mm0.x.value(), mm0.y.value());
 
-    let first_opt = app
-        .window(win)
-        .unwrap()
-        .tree
-        .first_child(sel_popup_pair.0)
-        .unwrap();
-    let fop = center_of(&app, win, first_opt);
-    app.click(win, fop.x.value(), fop.y.value());
-    app.key_tap(win, KeyCode::ArrowDown, Modifiers::empty());
-    app.key_tap(win, KeyCode::ArrowUp, Modifiers::empty());
-    app.key_tap(win, KeyCode::KeyQ, Modifiers::empty());
-    assert_eq!(sel_picks.borrow().as_slice(), &[0, 1, 1]);
-
     {
         let w = app.window_mut(win).unwrap();
-        for pid in [menu_pid1, menu_pid2, sel_popup_pair.1, sel_empty_pair.1] {
-            w.interaction.popups.close(pid);
+        for pid in [menu_pid1, menu_pid2] {
+            w.interaction.popups.discard(pid);
         }
-        for n in [menu_node1, menu_node2, sel_popup_pair.0, sel_empty_pair.0] {
+        for n in [menu_node1, menu_node2] {
             if w.tree.is_alive(n) {
                 w.remove_node(n);
             }
         }
     }
-    app.step_window(win, 16.0).expect("popups closed");
+    app.step_window(win, 16.0).expect("menus closed");
 
     let t0 = center_of(&app, win, tab_nodes[0]);
     app.click(win, t0.x.value(), t0.y.value());
@@ -468,26 +427,96 @@ fn menu_tabs_select_combobox_and_virtual_list_full_coverage() {
     app.key_tap(win, KeyCode::KeyA, Modifiers::empty());
     assert_eq!(tab_picks.borrow().as_slice(), &[0, 2, 0, 0, 2]);
 
-    let stp = center_of(&app, win, sel_trigger);
-    app.click(win, stp.x.value(), stp.y.value());
-    let smtp = center_of(&app, win, sel_mount_trigger);
-    app.click(win, smtp.x.value(), smtp.y.value());
+    let sep = center_of(&app, win, sel_empty_trigger);
+    app.click(win, sep.x.value(), sep.y.value());
+    assert!(app.window(win).unwrap().interaction.popups.is_empty());
 
     {
         let w = app.window_mut(win).unwrap();
-        w.interaction.focus.focus(&w.tree, combo_input, true);
+        w.interaction.focus.focus(&w.tree, sel_mount_trigger, true);
     }
+    app.key_tap(win, KeyCode::Space, Modifiers::empty());
+    app.step_window(win, 16.0).expect("mount select open");
+    assert!(!app.window(win).unwrap().interaction.popups.is_empty());
     app.key_tap(win, KeyCode::Enter, Modifiers::empty());
+    app.step_window(win, 160.0).expect("mount select exit");
+    assert!(app.window(win).unwrap().interaction.popups.is_empty());
+
+    let stp = center_of(&app, win, sel_trigger);
+    app.click(win, stp.x.value(), stp.y.value());
+    app.step_window(win, 16.0).expect("sel open");
+    assert!(!app.window(win).unwrap().interaction.popups.is_empty());
+    app.key_tap(win, KeyCode::ArrowDown, Modifiers::empty());
+    app.key_tap(win, KeyCode::ArrowUp, Modifiers::empty());
+    app.key_tap(win, KeyCode::KeyQ, Modifiers::empty());
     {
         let w = app.window_mut(win).unwrap();
-        w.interaction.focus.focus(&w.tree, combo_empty_input, true);
+        w.interaction.focus.focus(&w.tree, sel_trigger, true);
     }
-    app.key_tap(win, KeyCode::Enter, Modifiers::empty());
-    let ci = center_of(&app, win, combo_items[1]);
-    app.click(win, ci.x.value(), ci.y.value());
-    let cmi = center_of(&app, win, combo_mount_items[0]);
-    app.click(win, cmi.x.value(), cmi.y.value());
-    assert_eq!(combo_picks.borrow().len(), 2);
+    app.key_tap(win, KeyCode::Space, Modifiers::empty());
+    app.step_window(win, 160.0)
+        .expect("sel keyboard toggle close");
+    assert!(app.window(win).unwrap().interaction.popups.is_empty());
+
+    app.click(win, stp.x.value(), stp.y.value());
+    app.step_window(win, 16.0).expect("sel reopen");
+    assert!(!app.window(win).unwrap().interaction.popups.is_empty());
+    app.click(win, stp.x.value(), stp.y.value());
+    app.step_window(win, 160.0)
+        .expect("sel owner click dismiss");
+    assert!(app.window(win).unwrap().interaction.popups.is_empty());
+
+    app.click(win, stp.x.value(), stp.y.value());
+    app.step_window(win, 16.0).expect("sel reopen pick");
+    let open_list = app
+        .window(win)
+        .unwrap()
+        .interaction
+        .popups
+        .top()
+        .unwrap()
+        .root;
+    let first_opt = app
+        .window(win)
+        .unwrap()
+        .tree
+        .first_child(open_list)
+        .unwrap();
+    let fop = center_of(&app, win, first_opt);
+    app.click(win, fop.x.value(), fop.y.value());
+    app.step_window(win, 160.0).expect("sel pick exit");
+    assert_eq!(sel_picks.borrow().as_slice(), &[1, 0, 0]);
+
+    let sc_pt = center_of(&app, win, sel_custom_a11y_trigger);
+    app.click(win, sc_pt.x.value(), sc_pt.y.value());
+    app.step_window(win, 16.0).expect("custom select open");
+    let custom_list = app
+        .window(win)
+        .unwrap()
+        .interaction
+        .popups
+        .top()
+        .unwrap()
+        .root;
+    let second_opt = app
+        .window(win)
+        .unwrap()
+        .tree
+        .last_child(custom_list)
+        .unwrap();
+    let sop = center_of(&app, win, second_opt);
+    app.click(win, sop.x.value(), sop.y.value());
+    app.step_window(win, 160.0).expect("custom select exit");
+    {
+        let rare = app
+            .window(win)
+            .unwrap()
+            .tree
+            .rare(sel_custom_a11y_trigger)
+            .unwrap();
+        assert_eq!(rare.a11y_label.as_deref(), Some("Custom Label"));
+        assert_eq!(rare.a11y_value.as_deref(), Some("Two"));
+    }
 
     let vlp = center_of(&app, win, vl_root);
     app.inject_input(
@@ -922,7 +951,7 @@ fn navigation_overlays_toggles_and_markdown_full_coverage() {
             .animate_enter(false)
             .cancel_label("Close")
             .mount_with(&mut ctx, win_root, || {}, || {}, None);
-        ctx.window.interaction.popups.close(nd_pid);
+        ctx.window.interaction.popups.discard(nd_pid);
         let (scrim, modal, _, pid) = Dialog::new("FullDlg")
             .description("Desc")
             .confirm_label("Yes", ButtonTone::Primary)

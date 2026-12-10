@@ -22,7 +22,7 @@ pub use navigation::{
     ScrollArea, ScrollAreaHandle, SplitOrientation, SplitPane, TreeItem, TreeView,
 };
 pub use overlay::{Dialog, Popover, ToastItem, ToastStack, Tooltip};
-pub use select::{Combobox, Select, SelectOption};
+pub use select::{Select, SelectOption};
 pub use tabs::{TabBar, TabItem, TabStyle};
 pub use toggle::{CheckState, Checkbox, RadioGroup, RadioOption, Slider, Switch};
 pub use virtual_list::{VirtualList, VirtualListModel};

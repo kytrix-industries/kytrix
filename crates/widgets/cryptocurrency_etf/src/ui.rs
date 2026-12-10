@@ -3,8 +3,8 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     chart::ChartContent,
-    interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, px},
+    interaction::{EventPhase, Propagation, RoutedEvent},
+    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
     platform::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     text::{TextAlign, TextOverflow, TextStyle, TextWrap},
@@ -34,9 +34,7 @@ const X_TICK_LABEL_WIDTH_PX: f32 = 46.0;
 pub enum UiAction {
     Refresh,
     SelectAsset(EtfAsset),
-    ToggleFundPopup,
     SelectFund(usize),
-    ToggleWindowPopup,
     SelectWindow(usize),
     PointerMove(LogicalPoint),
     PointerLeave,
@@ -44,23 +42,10 @@ pub enum UiAction {
 
 pub type UiActionQueue = Rc<RefCell<Vec<UiAction>>>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpenSelect {
-    Fund,
-    Window,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ToolbarHandles {
     pub countdown_pill: Option<NodeId>,
     pub countdown_text: Option<NodeId>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ControlsHandles {
-    pub fund_trigger: Option<NodeId>,
-    pub window_trigger: Option<NodeId>,
-    pub active_popup: Option<(NodeId, PopupId)>,
 }
 
 pub struct BodyShell {
@@ -517,9 +502,6 @@ pub struct ControlsRenderInput<'a> {
     pub fund: &'a EtfFundSelection,
     pub available_funds: &'a [SmolStr],
     pub window: EtfWindow,
-    pub open_select: Option<OpenSelect>,
-    pub prev_fund_anchor: LogicalRect,
-    pub prev_window_anchor: LogicalRect,
     pub is_narrow: bool,
     pub selectors_disabled: bool,
     pub actions: &'a UiActionQueue,
@@ -531,7 +513,7 @@ pub fn render_controls(
     ctx: &mut UiContext<'_>,
     controls_bar: NodeId,
     input: ControlsRenderInput<'_>,
-) -> ControlsHandles {
+) {
     clear_children_and_layout_cache(ctx, controls_bar);
 
     let pad_x = if input.is_narrow { px(6.0) } else { px(8.0) };
@@ -601,30 +583,16 @@ pub fn render_controls(
     let fund_current_label = input.fund.localized_label(input.lang);
     let fund_w = if input.is_narrow { px(78.0) } else { px(88.0) };
     let fund_disabled = input.selectors_disabled || input.available_funds.is_empty();
-    let q_toggle_fund = Rc::clone(input.actions);
-    let wake_tf = input.dispatcher.clone();
     let q_select_fund = Rc::clone(input.actions);
     let wake_sf = input.dispatcher.clone();
-    let (fund_trigger, fund_popup) = Select::new(fund_options, fund_selected)
+    let fund_trigger = Select::new(fund_options, fund_selected)
         .size(ControlSize::Xs)
         .width(fund_w)
         .disabled(fund_disabled)
-        .open(
-            input.open_select == Some(OpenSelect::Fund) && !fund_disabled,
-            input.prev_fund_anchor,
-        )
-        .mount_with(
-            ctx,
-            right_group,
-            move || {
-                q_toggle_fund.borrow_mut().push(UiAction::ToggleFundPopup);
-                wake_tf.wake();
-            },
-            move |idx| {
-                q_select_fund.borrow_mut().push(UiAction::SelectFund(idx));
-                wake_sf.wake();
-            },
-        );
+        .mount_with(ctx, right_group, move |idx| {
+            q_select_fund.borrow_mut().push(UiAction::SelectFund(idx));
+            wake_sf.wake();
+        });
     ctx.set_a11y(
         fund_trigger,
         accesskit::Role::ComboBox,
@@ -645,30 +613,16 @@ pub fn render_controls(
         .or(Some(0));
     let window_current_label = input.window.localized_label(input.lang);
     let window_w = if input.is_narrow { px(98.0) } else { px(108.0) };
-    let q_toggle_win = Rc::clone(input.actions);
-    let wake_tw = input.dispatcher.clone();
     let q_select_win = Rc::clone(input.actions);
     let wake_sw = input.dispatcher.clone();
-    let (window_trigger, window_popup) = Select::new(window_options, window_selected)
+    let window_trigger = Select::new(window_options, window_selected)
         .size(ControlSize::Xs)
         .width(window_w)
         .disabled(input.selectors_disabled)
-        .open(
-            input.open_select == Some(OpenSelect::Window) && !input.selectors_disabled,
-            input.prev_window_anchor,
-        )
-        .mount_with(
-            ctx,
-            right_group,
-            move || {
-                q_toggle_win.borrow_mut().push(UiAction::ToggleWindowPopup);
-                wake_tw.wake();
-            },
-            move |idx| {
-                q_select_win.borrow_mut().push(UiAction::SelectWindow(idx));
-                wake_sw.wake();
-            },
-        );
+        .mount_with(ctx, right_group, move |idx| {
+            q_select_win.borrow_mut().push(UiAction::SelectWindow(idx));
+            wake_sw.wake();
+        });
     ctx.set_a11y(
         window_trigger,
         accesskit::Role::ComboBox,
@@ -680,11 +634,6 @@ pub fn render_controls(
     );
 
     clear_subtree_layout_cache(ctx, controls_bar);
-    ControlsHandles {
-        fund_trigger: Some(fund_trigger),
-        window_trigger: Some(window_trigger),
-        active_popup: fund_popup.or(window_popup),
-    }
 }
 
 pub fn render_kpi_strip(

@@ -13,8 +13,8 @@ use time::UtcOffset;
 use tokio::sync::mpsc;
 use ui_core::{
     chart::ChartContent,
-    interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, px},
+    interaction::{EventPhase, Propagation, RoutedEvent},
+    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     text::{TextAlign, TextContent},
     tree::{DirtyFlags, NodeId},
@@ -111,7 +111,6 @@ pub type TakerVolumeWidget = PerpetualStatisticsWidget<TakerVolumeMetric>;
 #[derive(Clone, Copy, Debug)]
 enum ToolbarAction {
     RefreshNow,
-    ToggleTimeframe,
     SelectTimeframe(usize),
 }
 
@@ -155,9 +154,6 @@ pub struct PerpetualStatisticsWidget<M: PerpetualStatisticsMetric> {
     countdown_box: Option<NodeId>,
     countdown_text_node: Option<NodeId>,
     last_countdown_text: SmolStr,
-    timeframe_open: bool,
-    active_popup: Option<(NodeId, PopupId)>,
-    timeframe_trigger: Option<NodeId>,
     waiting_kind: Option<WaitingKind>,
     last_error: Option<StatisticsError>,
     seen_catalog_gen: u64,
@@ -398,9 +394,6 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
             countdown_box: None,
             countdown_text_node: None,
             last_countdown_text: SmolStr::new_static(""),
-            timeframe_open: false,
-            active_popup: None,
-            timeframe_trigger: None,
             waiting_kind: None,
             last_error: None,
             seen_catalog_gen: combined_catalog_gen(ctx),
@@ -462,8 +455,6 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
         self.streams.stop_all();
         self.channel.advance_epoch();
         self.poll_commands = None;
-        self.close_active_popup(&mut ctx.ui);
-        self.timeframe_open = false;
         self.toolbar_actions.borrow_mut().clear();
         self.chart_actions.borrow_mut().clear();
         self.active_meta = None;
@@ -555,8 +546,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
         self.streams.stop_all();
         self.channel.advance_epoch();
         self.poll_commands = None;
-        self.close_active_popup(&mut ctx.ui);
-        self.timeframe_open = false;
+        clear_subtree(&mut ctx.ui, self.toolbar_slot);
         self.toolbar_actions.borrow_mut().clear();
         self.chart_actions.borrow_mut().clear();
         self.hovered_index = None;
@@ -583,7 +573,6 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
             self.pending_config_dirty = false;
             ctx.mark_config_dirty();
         }
-        self.reconcile_external_popup_dismiss(active_tab, ctx);
 
         let catalog_gen = combined_catalog_gen(ctx);
         if catalog_gen != self.seen_catalog_gen {
@@ -612,12 +601,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
             self.toolbar_actions.borrow_mut().drain(..).collect();
         for action in toolbar_actions {
             match action {
-                ToolbarAction::ToggleTimeframe => {
-                    self.timeframe_open = !self.timeframe_open;
-                    toolbar_dirty = true;
-                }
                 ToolbarAction::SelectTimeframe(idx) => {
-                    self.timeframe_open = false;
                     toolbar_dirty = true;
                     if let Some(&timeframe) = TIMEFRAMES.get(idx)
                         && active_tab.config.timeframe != timeframe
@@ -803,8 +787,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
         self.streams.stop_all();
         self.channel.advance_epoch();
         self.poll_commands = None;
-        self.close_active_popup(&mut ctx.ui);
-        self.timeframe_open = false;
+        clear_subtree(&mut ctx.ui, self.toolbar_slot);
     }
 }
 
@@ -888,36 +871,6 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
         self.activate_tab(tab, ctx);
     }
 
-    fn close_active_popup(&mut self, ui: &mut UiContext<'_>) {
-        if let Some((node, pid)) = self.active_popup.take() {
-            ui.window.interaction.popups.close(pid);
-            remove_subtree_clean(ui, node);
-        }
-    }
-
-    fn reconcile_external_popup_dismiss(
-        &mut self,
-        tab: &TabSlot<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm>,
-        ctx: &mut WidgetContext<'_>,
-    ) {
-        let Some((node, pid)) = self.active_popup else {
-            return;
-        };
-        let still_open = ctx
-            .ui
-            .window
-            .interaction
-            .popups
-            .top()
-            .is_some_and(|entry| entry.id == pid);
-        if !still_open {
-            self.active_popup = None;
-            self.timeframe_open = false;
-            remove_subtree_clean(&mut ctx.ui, node);
-            self.render_toolbar(tab, ctx);
-        }
-    }
-
     fn set_waiting(
         &mut self,
         tab: &mut TabSlot<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm>,
@@ -980,13 +933,6 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
         tab: &TabSlot<PerpetualStatisticsTabConfig, PerpetualStatisticsWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
-        let prev_anchor = self
-            .timeframe_trigger
-            .and_then(|node| ctx.ui.window.tree.geometry(node))
-            .map(|geom| geom.world_rect)
-            .unwrap_or(LogicalRect::ZERO);
-
-        self.close_active_popup(&mut ctx.ui);
         clear_subtree(&mut ctx.ui, self.toolbar_slot);
         self.countdown_box = None;
         self.countdown_text_node = None;
@@ -1058,25 +1004,16 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
             TIMEFRAME_SELECT_WIDTH_PX
         };
 
-        let q_toggle = Rc::clone(&self.toolbar_actions);
         let q_select = Rc::clone(&self.toolbar_actions);
-        let (trigger, popup) = Select::new(options, selected_idx)
+        let trigger = Select::new(options, selected_idx)
             .size(ControlSize::Xs)
             .width(px(select_w))
             .disabled(!has_selection)
-            .open(self.timeframe_open, prev_anchor)
-            .mount_with(
-                &mut ctx.ui,
-                self.toolbar_slot,
-                move || {
-                    q_toggle.borrow_mut().push(ToolbarAction::ToggleTimeframe);
-                },
-                move |idx| {
-                    q_select
-                        .borrow_mut()
-                        .push(ToolbarAction::SelectTimeframe(idx));
-                },
-            );
+            .mount_with(&mut ctx.ui, self.toolbar_slot, move |idx| {
+                q_select
+                    .borrow_mut()
+                    .push(ToolbarAction::SelectTimeframe(idx));
+            });
         ctx.ui.set_a11y(
             trigger,
             accesskit::Role::ComboBox,
@@ -1086,8 +1023,6 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
             ),
             Some(current_label),
         );
-        self.timeframe_trigger = Some(trigger);
-        self.active_popup = popup;
         mark_root_layout_dirty(&mut ctx.ui);
     }
 

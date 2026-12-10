@@ -18,9 +18,9 @@ use crate::{
     },
     service::{CalendarPollService, CalendarStreamEvent},
     ui::{
-        BodySlots, FilterBarHandles, FilterBarRender, GridRender, OpenFilter, ToolbarHandles,
-        UiAction, UiActionQueue, clear_children_and_layout_cache, close_popup, is_narrow_width,
-        mount_body_slots, refresh_body_slot_theme, render_filter_bar, render_grid, render_toolbar,
+        BodySlots, FilterBarRender, GridRender, ToolbarHandles, UiAction, UiActionQueue,
+        clear_children_and_layout_cache, is_narrow_width, mount_body_slots,
+        refresh_body_slot_theme, render_filter_bar, render_grid, render_toolbar,
         update_countdown_in_place,
     },
 };
@@ -45,13 +45,11 @@ pub struct FinancialCalendarWidget {
     table: CalendarTable,
     scroll_y: f32,
     viewport_height: f32,
-    open_select: Option<OpenFilter>,
     error: Option<FinancialCalendarError>,
     in_flight: bool,
     next_refresh_at: Option<Instant>,
     countdown_secs: Option<u64>,
     toolbar_handles: ToolbarHandles,
-    filter_handles: FilterBarHandles,
     toolbar_dirty: bool,
     filter_dirty: bool,
     grid_dirty: bool,
@@ -139,9 +137,7 @@ impl FinancialCalendarWidget {
             })
     }
 
-    fn clear_data(&mut self, ctx: &mut WidgetContext<'_>) {
-        close_popup(&mut ctx.ui, &mut self.filter_handles.active_popup);
-        self.open_select = None;
+    fn clear_data(&mut self) {
         self.snapshot = None;
         self.table.clear();
         self.scroll_y = 0.0;
@@ -160,7 +156,7 @@ impl FinancialCalendarWidget {
         self.error = None;
 
         if self.account_id.is_none() {
-            self.clear_data(ctx);
+            self.clear_data();
             self.in_flight = false;
             self.next_refresh_at = None;
             self.countdown_secs = None;
@@ -225,8 +221,6 @@ impl FinancialCalendarWidget {
             self.status_dirty = true;
             return;
         }
-        close_popup(&mut ctx.ui, &mut self.filter_handles.active_popup);
-        self.open_select = None;
         self.error = None;
         self.in_flight = true;
         self.next_refresh_at = None;
@@ -280,7 +274,7 @@ impl FinancialCalendarWidget {
                 }
                 CalendarStreamEvent::Failed { error } => {
                     if error.is_entitlement_required() {
-                        self.clear_data(ctx);
+                        self.clear_data();
                     }
                     self.error = Some(error);
                     self.in_flight = false;
@@ -313,26 +307,6 @@ impl FinancialCalendarWidget {
         }
     }
 
-    fn reconcile_external_popup_dismiss(&mut self, ctx: &mut WidgetContext<'_>) {
-        let Some((node, pid)) = self.filter_handles.active_popup else {
-            return;
-        };
-        let still_open = ctx
-            .ui
-            .window
-            .interaction
-            .popups
-            .top()
-            .is_some_and(|entry| entry.id == pid);
-        if !still_open {
-            self.filter_handles.active_popup = None;
-            self.open_select = None;
-            crate::ui::clear_subtree_layout_cache(&mut ctx.ui, node);
-            ctx.ui.window.remove_node(node);
-            self.filter_dirty = true;
-        }
-    }
-
     fn apply_ui_actions(&mut self, ctx: &mut WidgetContext<'_>) {
         let actions: Vec<UiAction> = std::mem::take(&mut *self.actions.borrow_mut());
         if actions.is_empty() {
@@ -343,21 +317,12 @@ impl FinancialCalendarWidget {
         for action in actions {
             match action {
                 UiAction::Refresh => self.trigger_manual_refresh(ctx),
-                UiAction::ToggleFilter(target) => {
-                    self.open_select = if self.open_select == Some(target) {
-                        None
-                    } else {
-                        Some(target)
-                    };
-                    self.filter_dirty = true;
-                }
                 UiAction::SelectImportance(idx) => {
                     let chosen = if idx == 0 {
                         None
                     } else {
                         self.table.available_importances().get(idx - 1).copied()
                     };
-                    self.open_select = None;
                     self.table.select_importance(chosen, zone);
                     self.scroll_y = 0.0;
                     self.filter_dirty = true;
@@ -369,7 +334,6 @@ impl FinancialCalendarWidget {
                     } else {
                         self.table.available_dates().get(idx - 1).copied()
                     };
-                    self.open_select = None;
                     self.table.select_date(chosen, zone);
                     self.scroll_y = 0.0;
                     self.filter_dirty = true;
@@ -381,14 +345,12 @@ impl FinancialCalendarWidget {
                     } else {
                         self.table.available_countries().get(idx - 1).cloned()
                     };
-                    self.open_select = None;
                     self.table.select_country(chosen, zone);
                     self.scroll_y = 0.0;
                     self.filter_dirty = true;
                     self.grid_dirty = true;
                 }
                 UiAction::ResetFilters => {
-                    self.open_select = None;
                     self.table.reset_filter(zone);
                     self.scroll_y = 0.0;
                     self.filter_dirty = true;
@@ -420,11 +382,6 @@ impl FinancialCalendarWidget {
         let narrow = is_narrow_width(width);
         if viewport != self.last_viewport {
             self.last_viewport = viewport;
-            if self.open_select.is_some() {
-                close_popup(&mut ctx.ui, &mut self.filter_handles.active_popup);
-                self.open_select = None;
-                self.filter_dirty = true;
-            }
         }
         if narrow != self.last_narrow {
             self.last_narrow = narrow;
@@ -474,14 +431,12 @@ impl FinancialCalendarWidget {
         if self.filter_dirty {
             let width = self.available_filter_width(ctx);
             self.last_narrow = is_narrow_width(width);
-            self.filter_handles = render_filter_bar(
+            render_filter_bar(
                 &mut ctx.ui,
                 FilterBarRender {
                     filter_slot: self.body_slots.filter_slot,
-                    prev: &mut self.filter_handles,
                     table: &self.table,
                     has_snapshot: self.snapshot.is_some(),
-                    open_select: self.open_select,
                     available_width: width,
                     actions: &self.actions,
                     dispatcher: &ctx.host.dispatcher,
@@ -566,13 +521,11 @@ impl Widget for FinancialCalendarWidget {
             table,
             scroll_y,
             viewport_height: DEFAULT_GRID_VIEWPORT_HEIGHT_PX,
-            open_select: None,
             error: None,
             in_flight: false,
             next_refresh_at: None,
             countdown_secs: None,
             toolbar_handles: ToolbarHandles::default(),
-            filter_handles: FilterBarHandles::default(),
             toolbar_dirty: true,
             filter_dirty: true,
             grid_dirty: true,
@@ -585,15 +538,13 @@ impl Widget for FinancialCalendarWidget {
     }
 
     fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
-        self.reconcile_external_popup_dismiss(ctx);
-
         let account_gen = ctx.host.account.generation();
         if account_gen != self.last_account_gen {
             self.last_account_gen = account_gen;
             let next_account = ctx.host.account.current();
             if next_account != self.account_id {
                 self.account_id = next_account;
-                self.clear_data(ctx);
+                self.clear_data();
                 self.start_for_current_account(ctx, None);
             }
         }
@@ -636,8 +587,6 @@ impl Widget for FinancialCalendarWidget {
             self.table.regroup(current_tz);
         }
         self.last_language = ctx.host.language.current();
-        close_popup(&mut ctx.ui, &mut self.filter_handles.active_popup);
-        self.open_select = None;
         refresh_body_slot_theme(&mut ctx.ui, self.body_slots);
         ctx.surface
             .refresh_presentation(&mut ctx.ui, &ctx.host.language);
@@ -668,8 +617,6 @@ impl Widget for FinancialCalendarWidget {
         if let Some(service) = self.service.as_mut() {
             service.shutdown();
         }
-        close_popup(&mut ctx.ui, &mut self.filter_handles.active_popup);
-        self.open_select = None;
         clear_children_and_layout_cache(&mut ctx.ui, self.toolbar_slot);
         clear_children_and_layout_cache(&mut ctx.ui, self.body_slot);
     }

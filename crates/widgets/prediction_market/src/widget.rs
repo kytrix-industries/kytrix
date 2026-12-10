@@ -15,9 +15,9 @@ use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui_core::{
     event::PointerButton,
-    interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
+    interaction::{EventPhase, Propagation, RoutedEvent},
     layout::LayoutStore,
-    math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, px},
+    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::{TextAlign, TextOverflow, TextWrap},
     tree::NodeId,
@@ -33,7 +33,7 @@ use crate::{
     },
     dialog::{
         DialogAction, DialogActionQueue, PredictionEventDialog, clear_children_and_cache,
-        clear_layout_cache_recursive, remove_subtree_and_cache,
+        clear_layout_cache_recursive,
     },
     model::{
         PredictionBookError, PredictionMarketError, PredictionMarketSnapshot, PredictionMarketWarm,
@@ -57,18 +57,9 @@ const MIN_CHART_HEIGHT: f32 = 64.0;
 const MIN_BOOK_HEIGHT: f32 = 76.0;
 const NARROW_BREAKPOINT: f32 = 540.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpenSelect {
-    Range,
-    MarketGroup,
-    Market,
-    BookGrouping,
-}
-
 #[derive(Clone, Debug)]
 enum WidgetAction {
     OpenEventDialog,
-    ToggleSelect(OpenSelect),
     SelectRange(usize),
     SelectMarketGroup(usize),
     SelectMarket(usize),
@@ -145,12 +136,6 @@ pub struct PredictionMarketWidget {
     book_scroll_offset: usize,
     pointer_local_x: Option<f32>,
     split_drag: Option<SplitDragState>,
-    open_select: Option<OpenSelect>,
-    active_popup: Option<(NodeId, PopupId)>,
-    range_trigger: Option<NodeId>,
-    group_trigger: Option<NodeId>,
-    market_trigger: Option<NodeId>,
-    grouping_trigger: Option<NodeId>,
     dialog: Option<PredictionEventDialog>,
     actions: WidgetActionQueue,
     dialog_actions: DialogActionQueue,
@@ -396,12 +381,6 @@ impl Widget for PredictionMarketWidget {
             book_scroll_offset: 0,
             pointer_local_x: None,
             split_drag: None,
-            open_select: None,
-            active_popup: None,
-            range_trigger: None,
-            group_trigger: None,
-            market_trigger: None,
-            grouping_trigger: None,
             dialog: None,
             actions,
             dialog_actions,
@@ -446,8 +425,6 @@ impl Widget for PredictionMarketWidget {
             ctx.mark_config_dirty();
         }
 
-        self.reconcile_external_popup_dismiss(ctx);
-
         let catalog_gen = combined_catalog_gen(ctx);
         if catalog_gen != self.seen_catalog_gen {
             self.seen_catalog_gen = catalog_gen;
@@ -480,18 +457,7 @@ impl Widget for PredictionMarketWidget {
                 WidgetAction::OpenEventDialog => {
                     self.open_event_dialog(ctx);
                 }
-                WidgetAction::ToggleSelect(which) => {
-                    self.open_select = if self.open_select == Some(which) {
-                        None
-                    } else {
-                        Some(which)
-                    };
-                    dirty.toolbar = true;
-                    dirty.market_bar = true;
-                    dirty.book_header = true;
-                }
                 WidgetAction::SelectRange(idx) => {
-                    self.open_select = None;
                     if let Some(&range) = PredictionRange::ALL.get(idx)
                         && self.config.range != range
                     {
@@ -503,7 +469,6 @@ impl Widget for PredictionMarketWidget {
                     dirty.toolbar = true;
                 }
                 WidgetAction::SelectMarketGroup(idx) => {
-                    self.open_select = None;
                     let picked = self.snapshot.as_ref().and_then(|snap| {
                         let groups = snap.market_groups();
                         let group = groups.get(idx)?;
@@ -522,7 +487,6 @@ impl Widget for PredictionMarketWidget {
                     dirty.market_bar = true;
                 }
                 WidgetAction::SelectMarket(idx) => {
-                    self.open_select = None;
                     let picked = self.snapshot.as_ref().and_then(|snap| {
                         let selected = snap.selected_choice(self.config.market.as_ref())?;
                         snap.markets_in_group(selected.group.key.as_str())
@@ -540,7 +504,6 @@ impl Widget for PredictionMarketWidget {
                     dirty.market_bar = true;
                 }
                 WidgetAction::ToggleOrderBook => {
-                    self.open_select = None;
                     self.config.order_book_visible = !self.config.order_book_visible;
                     ctx.mark_config_dirty();
                     if self.config.order_book_visible {
@@ -555,7 +518,6 @@ impl Widget for PredictionMarketWidget {
                     dirty.book_body = true;
                 }
                 WidgetAction::SelectBookGrouping(idx) => {
-                    self.open_select = None;
                     if let Some(book) = &self.book_snapshot {
                         let steps = grouping_steps(book.tick_size);
                         if let Some(&(mult, _)) = steps.get(idx)
@@ -872,7 +834,9 @@ impl Widget for PredictionMarketWidget {
         self.dialog_rpc.cancel_all();
         self.series_channel.advance_epoch();
         self.book_channel.advance_epoch();
-        self.close_active_popup(&mut ctx.ui);
+        clear_children_and_cache(&mut ctx.ui, self.toolbar_slot);
+        clear_children_and_cache(&mut ctx.ui, self.market_bar);
+        clear_children_and_cache(&mut ctx.ui, self.book_header_bar);
         if let Some(mut dialog) = self.dialog.take() {
             dialog.close(&mut ctx.ui);
         }
@@ -907,8 +871,6 @@ impl PredictionMarketWidget {
         self.streams.stop_all();
         self.series_channel.advance_epoch();
         self.book_channel.advance_epoch();
-        self.close_active_popup(&mut ctx.ui);
-        self.open_select = None;
         self.pointer_local_x = None;
         self.series_error = None;
         self.waiting = None;
@@ -1067,8 +1029,6 @@ impl PredictionMarketWidget {
             .filter(|v| venues.contains(v))
             .unwrap_or(venues[0]);
 
-        self.close_active_popup(&mut ctx.ui);
-        self.open_select = None;
         if let Some(mut old) = self.dialog.take() {
             old.close(&mut ctx.ui);
         }
@@ -1266,32 +1226,6 @@ impl PredictionMarketWidget {
         invalidate_layout(ui);
     }
 
-    fn close_active_popup(&mut self, ui: &mut UiContext<'_>) {
-        if let Some((node, pid)) = self.active_popup.take() {
-            ui.window.interaction.popups.close(pid);
-            remove_subtree_and_cache(ui, node);
-        }
-    }
-
-    fn reconcile_external_popup_dismiss(&mut self, ctx: &mut WidgetContext<'_>) {
-        let Some((node, pid)) = self.active_popup else {
-            return;
-        };
-        let still_open = ctx
-            .ui
-            .window
-            .interaction
-            .popups
-            .top()
-            .is_some_and(|entry| entry.id == pid);
-        if !still_open {
-            self.active_popup = None;
-            self.open_select = None;
-            remove_subtree_and_cache(&mut ctx.ui, node);
-            self.render_interactive_bars(ctx, true, true, true);
-        }
-    }
-
     fn render_interactive_bars(
         &mut self,
         ctx: &mut WidgetContext<'_>,
@@ -1299,42 +1233,19 @@ impl PredictionMarketWidget {
         render_market_bar: bool,
         render_book_header: bool,
     ) {
-        let range_anchor = trigger_rect(&ctx.ui, self.range_trigger);
-        let group_anchor = trigger_rect(&ctx.ui, self.group_trigger);
-        let market_anchor = trigger_rect(&ctx.ui, self.market_trigger);
-        let grouping_anchor = trigger_rect(&ctx.ui, self.grouping_trigger);
-
-        let need_toolbar = render_toolbar || self.open_select == Some(OpenSelect::Range);
-        let need_market = render_market_bar
-            || matches!(
-                self.open_select,
-                Some(OpenSelect::MarketGroup | OpenSelect::Market)
-            );
-        let need_book = render_book_header || self.open_select == Some(OpenSelect::BookGrouping);
-
-        self.close_active_popup(&mut ctx.ui);
-        let mut mounted_popup: Option<(NodeId, PopupId)> = None;
-
-        if need_toolbar {
-            mounted_popup = mounted_popup.or(self.render_toolbar_bar(ctx, range_anchor));
+        if render_toolbar {
+            self.render_toolbar_bar(ctx);
         }
-        if need_market {
-            mounted_popup =
-                mounted_popup.or(self.render_market_selector_bar(ctx, group_anchor, market_anchor));
+        if render_market_bar {
+            self.render_market_selector_bar(ctx);
         }
-        if need_book {
-            mounted_popup = mounted_popup.or(self.render_book_header_bar(ctx, grouping_anchor));
+        if render_book_header {
+            self.render_book_header_bar(ctx);
         }
-
-        self.active_popup = mounted_popup;
         invalidate_layout(&mut ctx.ui);
     }
 
-    fn render_toolbar_bar(
-        &mut self,
-        ctx: &mut WidgetContext<'_>,
-        range_anchor: LogicalRect,
-    ) -> Option<(NodeId, PopupId)> {
+    fn render_toolbar_bar(&mut self, ctx: &mut WidgetContext<'_>) {
         clear_children_and_cache(&mut ctx.ui, self.toolbar_slot);
         let is_narrow = ctx.ui.window.viewport.width.value() < NARROW_BREAKPOINT;
         let market_ready = self.has_loaded_prediction_route(ctx);
@@ -1383,34 +1294,20 @@ impl PredictionMarketWidget {
             .position(|&r| r == self.config.range)
             .or(Some(PredictionRange::ALL.len() - 1));
         let range_current = range_label(self.config.range, &ctx.host.language);
-        let range_open = self.open_select == Some(OpenSelect::Range);
         let range_w = if is_narrow { 56.0 } else { 68.0 };
 
-        let q_toggle_range = Rc::clone(&self.actions);
-        let wake_toggle_range = ctx.host.dispatcher.clone();
         let q_select_range = Rc::clone(&self.actions);
         let wake_select_range = ctx.host.dispatcher.clone();
-        let (range_trigger, range_popup) = Select::new(range_options, range_selected)
+        let range_trigger = Select::new(range_options, range_selected)
             .size(ControlSize::Xs)
             .width(px(range_w))
             .disabled(!market_ready)
-            .open(range_open, range_anchor)
-            .mount_with(
-                &mut ctx.ui,
-                self.toolbar_slot,
-                move || {
-                    q_toggle_range
-                        .borrow_mut()
-                        .push(WidgetAction::ToggleSelect(OpenSelect::Range));
-                    wake_toggle_range.wake();
-                },
-                move |idx| {
-                    q_select_range
-                        .borrow_mut()
-                        .push(WidgetAction::SelectRange(idx));
-                    wake_select_range.wake();
-                },
-            );
+            .mount_with(&mut ctx.ui, self.toolbar_slot, move |idx| {
+                q_select_range
+                    .borrow_mut()
+                    .push(WidgetAction::SelectRange(idx));
+                wake_select_range.wake();
+            });
         ctx.ui.set_a11y(
             range_trigger,
             accesskit::Role::ComboBox,
@@ -1420,7 +1317,6 @@ impl PredictionMarketWidget {
             ),
             Some(range_current),
         );
-        self.range_trigger = Some(range_trigger);
 
         if self.supported_book_target().is_some() {
             let book_label = ctx.text("widget.prediction_market.book.title");
@@ -1453,33 +1349,24 @@ impl PredictionMarketWidget {
                     .set_a11y(btn, accesskit::Role::Button, book_label, None);
             }
         }
-
-        range_popup
     }
 
-    fn render_market_selector_bar(
-        &mut self,
-        ctx: &mut WidgetContext<'_>,
-        group_anchor: LogicalRect,
-        market_anchor: LogicalRect,
-    ) -> Option<(NodeId, PopupId)> {
+    fn render_market_selector_bar(&mut self, ctx: &mut WidgetContext<'_>) {
         clear_children_and_cache(&mut ctx.ui, self.market_bar);
-        self.group_trigger = None;
-        self.market_trigger = None;
 
         let Some(snapshot) = self.snapshot.as_ref() else {
             let _ = ctx.ui.window.tree.set_layout_style(
                 self.market_bar,
                 Arc::new(LayoutStyle::default().display_none()),
             );
-            return None;
+            return;
         };
         let Some(selected) = snapshot.selected_choice(self.config.market.as_ref()) else {
             let _ = ctx.ui.window.tree.set_layout_style(
                 self.market_bar,
                 Arc::new(LayoutStyle::default().display_none()),
             );
-            return None;
+            return;
         };
 
         let groups = snapshot.market_groups();
@@ -1491,7 +1378,7 @@ impl PredictionMarketWidget {
                 self.market_bar,
                 Arc::new(LayoutStyle::default().display_none()),
             );
-            return None;
+            return;
         }
 
         let _ = ctx.ui.window.tree.set_layout_style(
@@ -1510,7 +1397,6 @@ impl PredictionMarketWidget {
         );
 
         let is_narrow = ctx.ui.window.viewport.width.value() < NARROW_BREAKPOINT;
-        let mut popup: Option<(NodeId, PopupId)> = None;
 
         if groups.len() > 1 {
             let group_w = if is_narrow { 112.0 } else { 156.0 };
@@ -1523,33 +1409,17 @@ impl PredictionMarketWidget {
                 .iter()
                 .position(|g| g.key == selected.group.key)
                 .or(Some(0));
-            let q_toggle = Rc::clone(&self.actions);
-            let wake_toggle = ctx.host.dispatcher.clone();
             let q_select = Rc::clone(&self.actions);
             let wake_select = ctx.host.dispatcher.clone();
-            let (trigger, p) = Select::new(options, chosen_idx)
+            let trigger = Select::new(options, chosen_idx)
                 .size(ControlSize::Xs)
                 .width(px(group_w))
-                .open(
-                    self.open_select == Some(OpenSelect::MarketGroup),
-                    group_anchor,
-                )
-                .mount_with(
-                    &mut ctx.ui,
-                    self.market_bar,
-                    move || {
-                        q_toggle
-                            .borrow_mut()
-                            .push(WidgetAction::ToggleSelect(OpenSelect::MarketGroup));
-                        wake_toggle.wake();
-                    },
-                    move |idx| {
-                        q_select
-                            .borrow_mut()
-                            .push(WidgetAction::SelectMarketGroup(idx));
-                        wake_select.wake();
-                    },
-                );
+                .mount_with(&mut ctx.ui, self.market_bar, move |idx| {
+                    q_select
+                        .borrow_mut()
+                        .push(WidgetAction::SelectMarketGroup(idx));
+                    wake_select.wake();
+                });
             ctx.ui.set_a11y(
                 trigger,
                 accesskit::Role::ComboBox,
@@ -1560,8 +1430,6 @@ impl PredictionMarketWidget {
                 ),
                 Some(selected.group.label.clone()),
             );
-            self.group_trigger = Some(trigger);
-            popup = popup.or(p);
         }
 
         let market_w = if is_narrow { 132.0 } else { 196.0 };
@@ -1579,28 +1447,15 @@ impl PredictionMarketWidget {
             .iter()
             .position(|c| c.market == selected.market)
             .or(Some(0));
-        let q_toggle = Rc::clone(&self.actions);
-        let wake_toggle = ctx.host.dispatcher.clone();
         let q_select = Rc::clone(&self.actions);
         let wake_select = ctx.host.dispatcher.clone();
-        let (trigger, p) = Select::new(market_options, chosen_market)
+        let trigger = Select::new(market_options, chosen_market)
             .size(ControlSize::Xs)
             .width(px(market_w))
-            .open(self.open_select == Some(OpenSelect::Market), market_anchor)
-            .mount_with(
-                &mut ctx.ui,
-                self.market_bar,
-                move || {
-                    q_toggle
-                        .borrow_mut()
-                        .push(WidgetAction::ToggleSelect(OpenSelect::Market));
-                    wake_toggle.wake();
-                },
-                move |idx| {
-                    q_select.borrow_mut().push(WidgetAction::SelectMarket(idx));
-                    wake_select.wake();
-                },
-            );
+            .mount_with(&mut ctx.ui, self.market_bar, move |idx| {
+                q_select.borrow_mut().push(WidgetAction::SelectMarket(idx));
+                wake_select.wake();
+            });
         ctx.ui.set_a11y(
             trigger,
             accesskit::Role::ComboBox,
@@ -1611,20 +1466,13 @@ impl PredictionMarketWidget {
             ),
             Some(selected.label.clone()),
         );
-        self.market_trigger = Some(trigger);
-        popup.or(p)
     }
 
-    fn render_book_header_bar(
-        &mut self,
-        ctx: &mut WidgetContext<'_>,
-        grouping_anchor: LogicalRect,
-    ) -> Option<(NodeId, PopupId)> {
+    fn render_book_header_bar(&mut self, ctx: &mut WidgetContext<'_>) {
         clear_children_and_cache(&mut ctx.ui, self.book_header_bar);
-        self.grouping_trigger = None;
 
         if !self.shows_book() {
-            return None;
+            return;
         }
 
         let left = ctx.ui.mount_box(
@@ -1651,14 +1499,16 @@ impl PredictionMarketWidget {
                 .mount(&mut ctx.ui, left);
         }
 
-        let book = self.book_snapshot.as_ref()?;
+        let Some(book) = self.book_snapshot.as_ref() else {
+            return;
+        };
         let has_levels = !book.bids.is_empty() || !book.asks.is_empty();
         if !has_levels {
-            return None;
+            return;
         }
         let steps = grouping_steps(book.tick_size);
         if steps.len() <= 1 {
-            return None;
+            return;
         }
 
         let settled = settle_grouping(book.tick_size, self.config.order_book_grouping);
@@ -1677,33 +1527,17 @@ impl PredictionMarketWidget {
 
         let is_narrow = ctx.ui.window.viewport.width.value() < NARROW_BREAKPOINT;
         let width = if is_narrow { 72.0 } else { 88.0 };
-        let q_toggle = Rc::clone(&self.actions);
-        let wake_toggle = ctx.host.dispatcher.clone();
         let q_select = Rc::clone(&self.actions);
         let wake_select = ctx.host.dispatcher.clone();
-        let (trigger, popup) = Select::new(options, selected_idx)
+        let trigger = Select::new(options, selected_idx)
             .size(ControlSize::Xs)
             .width(px(width))
-            .open(
-                self.open_select == Some(OpenSelect::BookGrouping),
-                grouping_anchor,
-            )
-            .mount_with(
-                &mut ctx.ui,
-                self.book_header_bar,
-                move || {
-                    q_toggle
-                        .borrow_mut()
-                        .push(WidgetAction::ToggleSelect(OpenSelect::BookGrouping));
-                    wake_toggle.wake();
-                },
-                move |idx| {
-                    q_select
-                        .borrow_mut()
-                        .push(WidgetAction::SelectBookGrouping(idx));
-                    wake_select.wake();
-                },
-            );
+            .mount_with(&mut ctx.ui, self.book_header_bar, move |idx| {
+                q_select
+                    .borrow_mut()
+                    .push(WidgetAction::SelectBookGrouping(idx));
+                wake_select.wake();
+            });
         ctx.ui.set_a11y(
             trigger,
             accesskit::Role::ComboBox,
@@ -1713,8 +1547,6 @@ impl PredictionMarketWidget {
             ),
             Some(current_label),
         );
-        self.grouping_trigger = Some(trigger);
-        popup
     }
 
     fn render_legend(&mut self, ctx: &mut WidgetContext<'_>) {
@@ -2442,12 +2274,6 @@ fn combined_catalog_gen(ctx: &WidgetContext<'_>) -> u64 {
         .service::<dyn CatalogReader>()
         .map_or(0, |catalog| catalog.snapshot().generation());
     host_gen ^ reader_gen.rotate_left(17)
-}
-
-fn trigger_rect(ui: &UiContext<'_>, node: Option<NodeId>) -> LogicalRect {
-    node.and_then(|id| ui.window.tree.geometry(id))
-        .map(|g| g.world_rect)
-        .unwrap_or(LogicalRect::ZERO)
 }
 
 fn invalidate_layout(ui: &mut UiContext<'_>) {

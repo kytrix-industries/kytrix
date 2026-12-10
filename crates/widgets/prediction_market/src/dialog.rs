@@ -202,7 +202,7 @@ impl PredictionEventDialog {
             return;
         };
         mounted.ignore_dismiss.set(true);
-        ui.window.interaction.popups.close(mounted.popup_id);
+        ui.window.interaction.popups.discard(mounted.popup_id);
         if ui.window.tree.is_alive(mounted.scrim_node) {
             remove_subtree_and_cache(ui, mounted.scrim_node);
         }
@@ -250,7 +250,7 @@ impl PredictionEventDialog {
                             cancel_q.borrow_mut().push(DialogAction::Close);
                             cancel_wake.wake();
                         },
-                        Some(Box::new(move |_| {
+                        Some(Box::new(move |_, _| {
                             if !dismiss_flag.get() {
                                 dismiss_q.borrow_mut().push(DialogAction::Close);
                                 dismiss_wake.wake();

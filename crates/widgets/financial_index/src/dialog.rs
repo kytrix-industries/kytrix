@@ -261,7 +261,7 @@ impl IndexSelector {
             return;
         };
         mounted.ignore_dismiss.set(true);
-        ctx.window.interaction.popups.close(mounted.popup_id);
+        ctx.window.interaction.popups.discard(mounted.popup_id);
         if ctx.window.tree.is_alive(mounted.scrim_node) {
             clear_subtree_layout_cache(ctx, mounted.scrim_node);
             ctx.window.remove_node(mounted.scrim_node);
@@ -323,7 +323,7 @@ impl IndexSelector {
                             cancel_actions.borrow_mut().push(UiAction::CloseSelector);
                             cancel_wake.wake();
                         },
-                        Some(Box::new(move |_| {
+                        Some(Box::new(move |_, _| {
                             if !dismiss_flag.get() {
                                 dismiss_actions.borrow_mut().push(UiAction::CloseSelector);
                                 dismiss_wake.wake();

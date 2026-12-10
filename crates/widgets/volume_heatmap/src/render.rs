@@ -3,12 +3,12 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use market_model::VenueId;
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
-    interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
+    interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     platform::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     text::{TextAlign, TextOverflow, TextWrap},
-    tree::{DirtyFlags, NodeId, NodeKind},
+    tree::{DirtyFlags, NodeId},
 };
 use ui_kit::prelude::*;
 use widget::services::LanguageState;
@@ -22,7 +22,6 @@ const MIN_TREEMAP_SIDE_PX: f32 = 16.0;
 
 #[derive(Clone, Debug)]
 pub enum UiAction {
-    ToggleVenueDropdown,
     SelectVenue(usize),
     ManualRefresh,
     HoverTile(Option<usize>),
@@ -34,8 +33,6 @@ pub type UiActionQueue = Rc<RefCell<Vec<UiAction>>>;
 
 #[derive(Default)]
 pub struct ToolbarHandles {
-    pub venue_trigger: Option<NodeId>,
-    pub active_popup: Option<(NodeId, PopupId)>,
     pub countdown_node: Option<NodeId>,
 }
 
@@ -51,7 +48,6 @@ pub struct BodyHandles {
 pub struct ToolbarRenderState<'a> {
     pub venues: &'a [VenueId],
     pub selected_venue: Option<VenueId>,
-    pub dropdown_open: bool,
     pub awaiting_market: bool,
     pub refresh_disabled: bool,
     pub countdown_text: Option<&'a SmolStr>,
@@ -114,28 +110,13 @@ fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
     ctx.window.tree.mark_dirty(root, DirtyFlags::LAYOUT);
 }
 
-pub fn close_active_popup(ctx: &mut UiContext<'_>, handles: &mut ToolbarHandles) {
-    if let Some((node, pid)) = handles.active_popup.take() {
-        ctx.window.interaction.popups.close(pid);
-        remove_node_and_clear_layout(ctx, node);
-    }
-}
-
 pub fn render_toolbar(
     ctx: &mut UiContext<'_>,
     toolbar_slot: NodeId,
     handles: &mut ToolbarHandles,
     state: &ToolbarRenderState<'_>,
 ) {
-    let prev_anchor = handles
-        .venue_trigger
-        .and_then(|node| ctx.window.tree.geometry(node))
-        .map(|geom| geom.world_rect)
-        .unwrap_or(LogicalRect::ZERO);
-
-    close_active_popup(ctx, handles);
     clear_children_and_layout_cache(ctx, toolbar_slot);
-    handles.venue_trigger = None;
     handles.countdown_node = None;
 
     let options: Vec<SelectOption> = state
@@ -164,55 +145,18 @@ pub fn render_toolbar(
     };
     let select_disabled = state.awaiting_market || state.venues.len() < 2;
 
-    let q_toggle = Rc::clone(state.actions);
-    let d_toggle = state.dispatcher.clone();
     let q_select = Rc::clone(state.actions);
     let d_select = state.dispatcher.clone();
 
-    let (trigger, popup) = Select::new(options, selected_idx)
+    let trigger = Select::new(options, selected_idx)
         .size(ControlSize::Xs)
         .width(px(select_width))
         .placeholder(placeholder)
         .disabled(select_disabled)
-        .open(state.dropdown_open && !select_disabled, prev_anchor)
-        .mount_with(
-            ctx,
-            toolbar_slot,
-            move || {
-                q_toggle.borrow_mut().push(UiAction::ToggleVenueDropdown);
-                d_toggle.wake();
-            },
-            move |idx| {
-                q_select.borrow_mut().push(UiAction::SelectVenue(idx));
-                d_select.wake();
-            },
-        );
-
-    if let Some(old_layout) = ctx.window.tree.layout_style(trigger) {
-        let clipped = (**old_layout).clone().overflow_hidden();
-        let _ = ctx.window.tree.set_layout_style(trigger, Arc::new(clipped));
-    }
-    let trigger_children: Vec<NodeId> = ctx.window.tree.children(trigger).collect();
-    for child in trigger_children {
-        if matches!(ctx.window.tree.kind(child), Some(NodeKind::Text(_))) {
-            let _ = ctx.window.tree.set_layout_style(
-                child,
-                Arc::new(
-                    LayoutStyle::default()
-                        .flex_grow(1.0)
-                        .flex_shrink(1.0)
-                        .min_width(px(0.0)),
-                ),
-            );
-            if let Some(content) = ctx.window.texts.get_mut(child)
-                && let Some(style) = content.style_override.as_mut()
-            {
-                style.wrap = TextWrap::NoWrap;
-                style.overflow = TextOverflow::Ellipsis;
-                style.max_lines = Some(1);
-            }
-        }
-    }
+        .mount_with(ctx, toolbar_slot, move |idx| {
+            q_select.borrow_mut().push(UiAction::SelectVenue(idx));
+            d_select.wake();
+        });
 
     ctx.set_a11y(
         trigger,
@@ -223,8 +167,6 @@ pub fn render_toolbar(
         ),
         Some(current_label),
     );
-    handles.venue_trigger = Some(trigger);
-    handles.active_popup = popup;
 
     if let Some(countdown) = state.countdown_text
         && !countdown.is_empty()
