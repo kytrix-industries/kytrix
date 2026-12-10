@@ -1,0 +1,8 @@
+[package]
+name = "i18n_locales"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+
+[dependencies]
+i18n.workspace = true

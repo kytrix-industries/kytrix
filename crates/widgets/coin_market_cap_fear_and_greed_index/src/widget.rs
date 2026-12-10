@@ -1,8 +1,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
-use app_config::widget::WidgetConfig;
-use i18n::language::codes::LanguageCode;
-use kytrix_service_provider::service::connector::KytrixServiceConnector;
+use i18n::Locale;
+use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::tree::NodeId;
@@ -25,12 +24,12 @@ use crate::{
 pub struct CoinMarketCapFearAndGreedIndexWidget {
     body_slot: NodeId,
     toolbar_slot: NodeId,
-    connector: Option<Arc<KytrixServiceConnector>>,
+    data_source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<FearAndGreedPollService>,
     actions: UiActionQueue,
     account_id: Option<SmolStr>,
     last_account_gen: u64,
-    last_language: LanguageCode,
+    last_language: Locale,
     last_time_zone: UtcOffset,
     snapshot: Option<Arc<FearAndGreedSnapshot>>,
     pending_animate_from: Option<SentimentLevel>,
@@ -45,14 +44,14 @@ pub struct CoinMarketCapFearAndGreedIndexWidget {
 
 impl CoinMarketCapFearAndGreedIndexWidget {
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) -> bool {
-        if self.connector.is_none() {
-            self.connector = ctx.host.service::<KytrixServiceConnector>();
+        if self.data_source.is_none() {
+            self.data_source = ctx.host.service::<dyn KytrixDataSource>();
         }
         if self.service.is_none()
-            && let Some(connector) = &self.connector
+            && let Some(data_source) = &self.data_source
         {
             self.service = Some(FearAndGreedPollService::new(
-                Arc::clone(connector),
+                Arc::clone(data_source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             ));
@@ -294,7 +293,7 @@ impl Widget for CoinMarketCapFearAndGreedIndexWidget {
         let mut widget = Self {
             body_slot: init.body_slot,
             toolbar_slot: init.toolbar_slot,
-            connector: None,
+            data_source: None,
             service: None,
             actions: Rc::new(RefCell::new(Vec::new())),
             account_id,
@@ -329,7 +328,7 @@ impl Widget for CoinMarketCapFearAndGreedIndexWidget {
             }
         }
 
-        if self.connector.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
+        if self.data_source.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
             self.start_for_current_account(ctx, None);
         }
 

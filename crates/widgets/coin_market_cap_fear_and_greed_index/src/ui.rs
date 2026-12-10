@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use i18n::t_smol;
+use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui_core::{
@@ -522,7 +522,7 @@ fn mount_yearly_section(
         || SmolStr::new_static(MISSING_VALUE),
         |point| format_point_date(point.date.as_str(), args.time_zone),
     );
-    let high_label = t_smol!(
+    let high_label = t!(
         args.lang.translate(),
         "widget.coin_market_cap_fear_and_greed_index.yearly_high",
         date = high_date
@@ -541,7 +541,7 @@ fn mount_yearly_section(
         || SmolStr::new_static(MISSING_VALUE),
         |point| format_point_date(point.date.as_str(), args.time_zone),
     );
-    let low_label = t_smol!(
+    let low_label = t!(
         args.lang.translate(),
         "widget.coin_market_cap_fear_and_greed_index.yearly_low",
         date = low_date

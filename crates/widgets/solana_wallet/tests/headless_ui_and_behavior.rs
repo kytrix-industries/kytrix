@@ -1,33 +1,26 @@
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use app_config::{
-    widget::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion},
-    workspace::{
-        PaneContentSpec, PaneSpec, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId,
-        WorkspaceLayout, WorkspacesDocument,
-    },
+use data_core::{BoxFuture, DataStream, LocalizedError as _, StreamState, UnixMillis};
+use i18n::Locale;
+use kytrix_model::{
+    CryptocurrencyEtf, EntitlementValue, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
+    FinancialIndicesCatalog, KytrixDataSource, KytrixError, MutationOutcome, NewsItem,
+    PentagonPizzaIndex, PlanCode, SessionEntitlements, ShippingArea, ShippingUpdate, WalletChain,
+    WalletSelection, WalletSelectionsPage, WalletTransfer, XPostsBatch, XSelection,
+    XSelectionsPage, XStreamEvent, XUserProfile, test_support::FakeKytrixHub,
 };
-use i18n::language::codes::LanguageCode;
-use kytrix_proto::{
-    ServerMessage, SessionState as ProtoSessionState, event as proto_event, server_message,
-    types::v1 as proto_types,
-};
-use kytrix_service_provider::service::{
-    connector::KytrixServiceConnector,
-    engine::{ErrorCode, SolanaWalletTransfer},
-    fake_server::{FakeKytrixServer, FakeServiceState},
-};
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use solana_wallet::{
     MAX_TRANSFERS, SolanaAddressValidationError, SolanaWalletConfig, SolanaWalletWidget,
     TransferDirection, TransferFeed, format_transfer_time, solscan_account_url, solscan_tx_url,
     strip_paragraph_markup, validate_solana_address,
 };
 use time::UtcOffset;
+use tokio::sync::watch;
 use ui_core::{
     event::{InputKind, KeyCode, KeyState, Modifiers},
     headless::HeadlessBackend,
@@ -50,103 +43,92 @@ const ADDR_3: &str = "So11111111111111111111111111111111111111112";
 const ADDR_4: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
 const ADDR_SYSTEM: &str = "11111111111111111111111111111111";
 
-fn proto_selection(address: &str, created_at: i64) -> proto_types::SolanaWalletSelection {
-    proto_types::SolanaWalletSelection {
-        address: address.to_owned(),
-        created_at,
+fn wallet_selection(address: &str, created_at: i64) -> WalletSelection {
+    WalletSelection {
+        address: SmolStr::new(address),
+        created_at: UnixMillis::new(created_at).expect("valid created_at"),
     }
 }
 
-fn solana_transfer_event(
-    event_id: &str,
-    from: &str,
-    to: &str,
-    amount: &str,
-    token_symbol: &str,
-    timestamp_secs: i64,
-) -> proto_event::Event {
-    proto_event::Event::SolanaWalletEvent(proto_types::SolanaWalletEvent {
-        event_id: event_id.to_owned(),
-        from_address: from.to_owned(),
-        to_address: to.to_owned(),
-        amount: amount.to_owned(),
-        token_symbol: token_symbol.to_owned(),
-        timestamp: timestamp_secs,
-    })
-}
-
-fn session_state_message(revision: u64, solana_limit: u32) -> ServerMessage {
-    let limit_val = |v: u32| proto_types::EntitlementFeatureValue {
-        value: Some(proto_types::entitlement_feature_value::Value::Limit(v)),
-    };
-    ServerMessage {
-        message: Some(server_message::Message::SessionState(ProtoSessionState {
-            entitlement_revision: revision,
-            entitlement_plan_code: proto_types::EntitlementPlanCode::Pro as i32,
-            entitlement_values: HashMap::from([(
-                "solana_wallet_monitoring".to_owned(),
-                limit_val(solana_limit),
-            )]),
-            entitlement_features: vec![proto_types::EntitlementFeature {
-                key: "solana_wallet_monitoring".to_owned(),
-                display_name_zh: "solana_wallet_monitoring".to_owned(),
-                display_name_en: "solana_wallet_monitoring".to_owned(),
-                description: String::new(),
-                value_type: proto_types::EntitlementFeatureValueType::Limit as i32,
-                unit: String::new(),
-                min_value: 0,
-                max_value: 0,
-                sort_order: 0,
-            }],
-            next_change_at: None,
-        })),
+fn entitlements_with_limit(revision: u64, solana_limit: u32) -> SessionEntitlements {
+    let mut values = BTreeMap::new();
+    values.insert(
+        SmolStr::new_static("solana_wallet_monitoring"),
+        EntitlementValue::Limit(solana_limit),
+    );
+    SessionEntitlements {
+        revision,
+        plan: PlanCode::Pro,
+        values,
+        catalog: Vec::new(),
+        next_change_at: None,
     }
 }
 
-struct TestRig {
-    server: Arc<FakeKytrixServer>,
-    user_id: SmolStr,
+struct TestSource {
+    hub: FakeKytrixHub,
+    _entitlements_guard: watch::Receiver<Option<SessionEntitlements>>,
+    sol_error: Mutex<Option<KytrixError>>,
+    subscribe_error: Mutex<Option<KytrixError>>,
 }
 
-impl TestRig {
-    fn set_sol_error(&self, error: Option<ErrorCode>) {
-        self.server
-            .state
+impl TestSource {
+    fn new(
+        selections: Vec<WalletSelection>,
+        limit: usize,
+        sol_error: Option<KytrixError>,
+        subscribe_error: Option<KytrixError>,
+    ) -> Self {
+        let hub = FakeKytrixHub::new();
+        let entitlements_guard = hub.subscribe_entitlements();
+        hub.state.write().sol_selections = Ok(WalletSelectionsPage { selections, limit });
+        hub.set_entitlements(Some(entitlements_with_limit(1, limit as u32)));
+        Self {
+            hub,
+            _entitlements_guard: entitlements_guard,
+            sol_error: Mutex::new(sol_error),
+            subscribe_error: Mutex::new(subscribe_error),
+        }
+    }
+
+    fn set_sol_error(&self, error: Option<KytrixError>) {
+        *self
+            .sol_error
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sol_error = error;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
     }
 
-    fn set_subscribe_error(&self, error: Option<ErrorCode>) {
-        self.server
-            .state
+    fn set_subscribe_error(&self, error: Option<KytrixError>) {
+        *self
+            .subscribe_error
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .subscribe_error = error;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
     }
 
-    fn set_sol_selections(&self, selections: Vec<proto_types::SolanaWalletSelection>) {
-        self.server
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sol_selections = selections;
+    fn set_sol_selections(&self, selections: Vec<WalletSelection>) {
+        let mut st = self.hub.state.write();
+        let limit = st.sol_selections.as_ref().map_or(5, |page| page.limit);
+        st.sol_selections = Ok(WalletSelectionsPage { selections, limit });
     }
 
     fn current_addresses(&self) -> Vec<String> {
-        self.server
+        self.hub
             .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read()
             .sol_selections
-            .iter()
-            .map(|s| s.address.clone())
-            .collect()
+            .as_ref()
+            .map(|page| {
+                page.selections
+                    .iter()
+                    .map(|s| s.address.to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn push_session_quota(&self, revision: u64, limit: u32) {
-        self.server
-            .push_message(session_state_message(revision, limit));
+        self.hub
+            .set_entitlements(Some(entitlements_with_limit(revision, limit)));
     }
 
     fn push_transfer(
@@ -158,14 +140,210 @@ impl TestRig {
         token_symbol: &str,
         timestamp_secs: i64,
     ) {
-        self.server.push_event(solana_transfer_event(
-            event_id,
-            from,
-            to,
-            amount,
-            token_symbol,
-            timestamp_secs,
-        ));
+        let transfer = WalletTransfer {
+            chain: WalletChain::Solana,
+            event_id: SmolStr::new(event_id),
+            from_address: SmolStr::new(from),
+            to_address: SmolStr::new(to),
+            amount: SmolStr::new(amount),
+            token_symbol: SmolStr::new(token_symbol),
+            timestamp: UnixMillis::from_secs(timestamp_secs).expect("valid ts"),
+        };
+        let state = self.hub.state.read();
+        for producer in &state.sol_producers {
+            if !producer.is_closed() {
+                let _ = producer.try_push(transfer.clone());
+            }
+        }
+    }
+}
+
+impl KytrixDataSource for TestSource {
+    fn account_portal_url(&self) -> &str {
+        self.hub.account_portal_url()
+    }
+
+    fn subscribe_entitlements(&self) -> watch::Receiver<Option<SessionEntitlements>> {
+        self.hub.subscribe_entitlements()
+    }
+
+    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
+        self.hub.fetch_cryptocurrency_etf()
+    }
+
+    fn fetch_financial_indices(
+        &self,
+    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
+        self.hub.fetch_financial_indices()
+    }
+
+    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
+        self.hub.fetch_financial_calendar()
+    }
+
+    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
+        self.hub.fetch_fear_and_greed()
+    }
+
+    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
+        self.hub.fetch_pentagon_pizza()
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>> {
+        self.hub.subscribe_news()
+    }
+
+    fn subscribe_financial_indices(
+        &self,
+        codes: Vec<SmolStr>,
+    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
+        self.hub.subscribe_financial_indices(codes)
+    }
+
+    fn subscribe_shipping_chokepoint(
+        &self,
+        area: ShippingArea,
+    ) -> BoxFuture<'_, Result<DataStream<ShippingUpdate>, KytrixError>> {
+        self.hub.subscribe_shipping_chokepoint(area)
+    }
+
+    fn wallet_selections(
+        &self,
+        chain: WalletChain,
+    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+        if chain == WalletChain::Solana
+            && let Some(error) = self
+                .sol_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        {
+            return Box::pin(async move { Err(error) });
+        }
+        self.hub.wallet_selections(chain)
+    }
+
+    fn add_wallet_selection(
+        &self,
+        chain: WalletChain,
+        address: SmolStr,
+    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+        if chain == WalletChain::Solana
+            && let Some(error) = self
+                .sol_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        {
+            return Box::pin(async move { MutationOutcome::Rejected(error) });
+        }
+        self.hub.add_wallet_selection(chain, address)
+    }
+
+    fn remove_wallet_selection(
+        &self,
+        chain: WalletChain,
+        address: SmolStr,
+    ) -> BoxFuture<'_, MutationOutcome<()>> {
+        if chain == WalletChain::Solana
+            && let Some(error) = self
+                .sol_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        {
+            return Box::pin(async move { MutationOutcome::Rejected(error) });
+        }
+        self.hub.remove_wallet_selection(chain, address)
+    }
+
+    fn subscribe_wallet_transfers(
+        &self,
+        chain: WalletChain,
+    ) -> BoxFuture<'_, Result<DataStream<WalletTransfer>, KytrixError>> {
+        if chain == WalletChain::Solana
+            && let Some(error) = self
+                .subscribe_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        {
+            return Box::pin(async move { Err(error) });
+        }
+        let fut = self.hub.subscribe_wallet_transfers(chain);
+        if chain == WalletChain::Solana
+            && let Some(producer) = self.hub.state.read().sol_producers.last()
+        {
+            producer.set_state(StreamState::Live);
+        }
+        fut
+    }
+
+    fn search_x_users(
+        &self,
+        query: SmolStr,
+    ) -> BoxFuture<'_, Result<Vec<XUserProfile>, KytrixError>> {
+        self.hub.search_x_users(query)
+    }
+
+    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+        self.hub.x_selections()
+    }
+
+    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
+        self.hub.add_x_selection(username)
+    }
+
+    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+        self.hub.remove_x_selection(x_user_id)
+    }
+
+    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.hub.fetch_x_posts()
+    }
+
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+        self.hub.subscribe_x()
+    }
+}
+
+struct TestRig {
+    source: Arc<TestSource>,
+    user_id: SmolStr,
+}
+
+impl TestRig {
+    fn set_sol_error(&self, error: Option<KytrixError>) {
+        self.source.set_sol_error(error);
+    }
+
+    fn set_subscribe_error(&self, error: Option<KytrixError>) {
+        self.source.set_subscribe_error(error);
+    }
+
+    fn set_sol_selections(&self, selections: Vec<WalletSelection>) {
+        self.source.set_sol_selections(selections);
+    }
+
+    fn current_addresses(&self) -> Vec<String> {
+        self.source.current_addresses()
+    }
+
+    fn push_session_quota(&self, revision: u64, limit: u32) {
+        self.source.push_session_quota(revision, limit);
+    }
+
+    fn push_transfer(
+        &self,
+        event_id: &str,
+        from: &str,
+        to: &str,
+        amount: &str,
+        token_symbol: &str,
+        timestamp_secs: i64,
+    ) {
+        self.source
+            .push_transfer(event_id, from, to, amount, token_symbol, timestamp_secs);
     }
 }
 
@@ -195,20 +373,31 @@ fn clear_text_input(harness: &mut WidgetTestHarness, count: usize) {
     harness.pump_frame(16.6);
 }
 
-fn spawn_harness(state: FakeServiceState, signed_in: bool) -> (WidgetTestHarness, TestRig) {
+fn spawn_harness(
+    selections: Vec<WalletSelection>,
+    limit: usize,
+    sol_error: Option<KytrixError>,
+    subscribe_error: Option<KytrixError>,
+    signed_in: bool,
+) -> (WidgetTestHarness, TestRig) {
     let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));
     let rig_init = Arc::clone(&rig_slot);
     let harness = WidgetTestHarness::for_widget::<SolanaWalletWidget>(
         SolanaWalletConfig,
-        move |rt, services, host| {
-            let server = Arc::new(FakeKytrixServer::spawn_on(rt, state));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-            services.insert(Arc::new(connector));
+        move |_rt, services, host| {
+            let source = Arc::new(TestSource::new(
+                selections,
+                limit,
+                sol_error,
+                subscribe_error,
+            ));
+            let user_id = SmolStr::new_static("sol-test-user");
+            services
+                .insert::<dyn KytrixDataSource>(Arc::clone(&source) as Arc<dyn KytrixDataSource>);
             if signed_in {
                 host.account.set(Some(user_id.clone()));
             }
-            *rig_init.lock().expect("rig slot") = Some(TestRig { server, user_id });
+            *rig_init.lock().expect("rig slot") = Some(TestRig { source, user_id });
         },
     );
     let rig = rig_slot
@@ -248,8 +437,11 @@ fn descriptor_config_base58_validation_feed_ordering_and_formatting() {
     );
 
     let encoded = VersionedWidgetConfig::encode(&SolanaWalletConfig).expect("encode config");
-    assert_eq!(encoded.schema_version(), WidgetConfigSchemaVersion::V1);
-    assert_eq!(encoded.decode::<SolanaWalletConfig>(), SolanaWalletConfig);
+    assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::V1);
+    assert_eq!(
+        encoded.decode::<SolanaWalletConfig>(),
+        Some(SolanaWalletConfig)
+    );
     let json = serde_json::to_string(&SolanaWalletConfig).expect("serialize");
     let decoded: SolanaWalletConfig = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(decoded, SolanaWalletConfig);
@@ -293,33 +485,36 @@ fn descriptor_config_base58_validation_feed_ordering_and_formatting() {
 
     let mut feed = TransferFeed::with_capacity();
     for idx in 1..=55 {
-        assert!(feed.push(SolanaWalletTransfer {
-            event_id: SmolStr::new(format!("tx-{idx:02}")),
+        assert!(feed.push(WalletTransfer {
+            chain: WalletChain::Solana,
+            event_id: format_smolstr!("tx-{idx:02}"),
             from_address: SmolStr::new_static(ADDR_1),
             to_address: SmolStr::new_static(ADDR_2),
-            amount: SmolStr::new(format!("{idx}.5")),
+            amount: format_smolstr!("{idx}.5"),
             token_symbol: SmolStr::new_static("SOL"),
-            timestamp: idx * 1_000,
+            timestamp: UnixMillis::new(idx * 1_000).expect("valid ts"),
         }));
     }
     assert_eq!(feed.len(), MAX_TRANSFERS);
     assert_eq!(feed.items()[0].event_id, "tx-55");
     assert_eq!(feed.items()[MAX_TRANSFERS - 1].event_id, "tx-06");
-    assert!(!feed.push(SolanaWalletTransfer {
+    assert!(!feed.push(WalletTransfer {
+        chain: WalletChain::Solana,
         event_id: SmolStr::new_static("tx-55"),
         from_address: SmolStr::new_static(ADDR_1),
         to_address: SmolStr::new_static(ADDR_2),
         amount: SmolStr::new_static("99"),
         token_symbol: SmolStr::new_static("SOL"),
-        timestamp: 999_000,
+        timestamp: UnixMillis::new(999_000).expect("valid ts"),
     }));
-    assert!(!feed.push(SolanaWalletTransfer {
+    assert!(!feed.push(WalletTransfer {
+        chain: WalletChain::Solana,
         event_id: SmolStr::new_static("tx-old"),
         from_address: SmolStr::new_static(ADDR_1),
         to_address: SmolStr::new_static(ADDR_2),
         amount: SmolStr::new_static("1"),
         token_symbol: SmolStr::new_static("SOL"),
-        timestamp: 1,
+        timestamp: UnixMillis::new(1).expect("valid ts"),
     }));
 
     assert_eq!(
@@ -366,12 +561,7 @@ fn descriptor_config_base58_validation_feed_ordering_and_formatting() {
 
 #[test]
 fn signed_out_to_sign_in_manage_dialog_base58_quota_add_and_delete() {
-    let state = FakeServiceState {
-        sol_selections: Vec::new(),
-        sol_limit: 5,
-        ..FakeServiceState::default()
-    };
-    let (mut harness, rig) = spawn_harness(state, false);
+    let (mut harness, rig) = spawn_harness(Vec::new(), 5, None, None, false);
 
     assert_contains_text(
         harness.window(),
@@ -528,12 +718,7 @@ fn signed_out_to_sign_in_manage_dialog_base58_quota_add_and_delete() {
 
 #[test]
 fn live_transfers_cap_50_wheel_scroll_pixels_and_explorer_copy_actions() {
-    let state = FakeServiceState {
-        sol_selections: vec![proto_selection(ADDR_1, 1)],
-        sol_limit: 5,
-        ..FakeServiceState::default()
-    };
-    let (mut harness, rig) = spawn_harness(state, true);
+    let (mut harness, rig) = spawn_harness(vec![wallet_selection(ADDR_1, 1)], 5, None, None, true);
 
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t == "No data")
@@ -648,22 +833,27 @@ fn live_transfers_cap_50_wheel_scroll_pixels_and_explorer_copy_actions() {
 
 #[test]
 fn rpc_error_entitlement_required_missing_connector_and_retry_recovery() {
-    let state = FakeServiceState {
-        sol_selections: Vec::new(),
-        sol_error: Some(ErrorCode::UpstreamUnavailable),
-        ..FakeServiceState::default()
-    };
-    let (mut harness, rig) = spawn_harness(state, true);
+    let (mut harness, rig) = spawn_harness(
+        Vec::new(),
+        5,
+        Some(KytrixError::UpstreamUnavailable),
+        None,
+        true,
+    );
+    let expected_upstream = harness
+        .host
+        .language
+        .text(KytrixError::UpstreamUnavailable.i18n_key());
 
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
-            .any(|t| t.contains("Solana wallet monitoring is not configured or is unavailable"))
+            .any(|t| t.contains(expected_upstream.as_str()))
     });
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
     assert_no_visible_text_overlap(harness.window());
 
-    rig.set_subscribe_error(Some(ErrorCode::EntitlementRequired));
+    rig.set_subscribe_error(Some(KytrixError::EntitlementRequired));
     rig.set_sol_error(None);
     harness.click_a11y(accesskit::Role::Button, "Retry");
     harness.pump_until(Duration::from_secs(5), |h| {
@@ -683,7 +873,7 @@ fn rpc_error_entitlement_required_missing_connector_and_retry_recovery() {
             .any(|t| t.contains("No monitored wallet addresses"))
     });
 
-    rig.set_sol_selections(vec![proto_selection(ADDR_1, 1)]);
+    rig.set_sol_selections(vec![wallet_selection(ADDR_1, 1)]);
     harness.click_a11y(accesskit::Role::Button, "Manage monitored wallet addresses");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains(ADDR_1))
@@ -717,25 +907,21 @@ fn rpc_error_entitlement_required_missing_connector_and_retry_recovery() {
     );
     assert_has_a11y_role(offline_harness.window(), accesskit::Role::Button, "Retry");
 
-    let server = FakeKytrixServer::spawn_on(
-        offline_harness.runtime.handle(),
-        FakeServiceState {
-            sol_selections: vec![proto_selection(ADDR_1, 1)],
-            sol_limit: 5,
-            ..FakeServiceState::default()
-        },
-    );
-    let (connector, user_id) = KytrixServiceConnector::spawn_for_test_server(
-        offline_harness.runtime.handle(),
-        server.url.clone(),
-    );
-    offline_harness.host.services.insert(Arc::new(connector));
-    offline_harness.set_account(Some(user_id.as_str()));
+    let source = Arc::new(TestSource::new(
+        vec![wallet_selection(ADDR_1, 1)],
+        5,
+        None,
+        None,
+    ));
+    offline_harness
+        .host
+        .services
+        .insert::<dyn KytrixDataSource>(source as Arc<dyn KytrixDataSource>);
+    offline_harness.set_account(Some("online-user"));
     offline_harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t == "No data")
     });
     assert!(offline_harness.pump_until_idle(60).idle);
-    drop(server);
 }
 
 #[test]
@@ -783,20 +969,18 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, host| {
-            let server = Arc::new(FakeKytrixServer::spawn_on(
-                rt,
-                FakeServiceState {
-                    sol_selections: vec![proto_selection(ADDR_1, 1)],
-                    sol_limit: 5,
-                    ..FakeServiceState::default()
-                },
+        move |_rt, services, host| {
+            let source = Arc::new(TestSource::new(
+                vec![wallet_selection(ADDR_1, 1)],
+                5,
+                None,
+                None,
             ));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-            services.insert(Arc::new(connector));
+            let user_id = SmolStr::new_static("sol-test-user");
+            services
+                .insert::<dyn KytrixDataSource>(Arc::clone(&source) as Arc<dyn KytrixDataSource>);
             host.account.set(Some(user_id.clone()));
-            *rig_init.lock().expect("rig slot") = Some(TestRig { server, user_id });
+            *rig_init.lock().expect("rig slot") = Some(TestRig { source, user_id });
         },
     );
     let rig = rig_slot
@@ -826,7 +1010,7 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     harness.set_time_zone(UtcOffset::UTC);
     assert_contains_text(harness.window(), "2023-11-14 22:13:20");
 
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "Solana 钱包");
     assert_contains_text(harness.window(), "从");
     assert_contains_text(harness.window(), "至");
@@ -842,7 +1026,7 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     assert_not_blank(&harness.readback());
     harness.resize(1280.0, 800.0);
 
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
     assert_contains_text(harness.window(), "Solana Wallet");
     assert_contains_text(harness.window(), "From");
     assert_contains_text(harness.window(), "To");
@@ -864,7 +1048,7 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     harness.pump_frame(16.6);
     assert_not_contains_text(harness.window(), "42.75 SOL");
 
-    rig.set_subscribe_error(Some(ErrorCode::UpstreamUnavailable));
+    rig.set_subscribe_error(Some(KytrixError::UpstreamUnavailable));
 
     {
         let (window, reactive) = harness

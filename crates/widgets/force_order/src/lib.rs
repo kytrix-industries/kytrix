@@ -9,8 +9,8 @@ mod widget;
 pub use crate::{
     config::ForceOrderConfig,
     model::{
-        ForceOrderEntry, ForceOrderError, ForceOrderRow, ForceOrderStore, ForceOrderWarm,
-        MAX_FORCE_ORDERS,
+        ForceOrderEntry, ForceOrderError, ForceOrderPrecision, ForceOrderRow, ForceOrderStore,
+        ForceOrderWarm, MAX_FORCE_ORDERS,
     },
     widget::ForceOrderWidget,
 };

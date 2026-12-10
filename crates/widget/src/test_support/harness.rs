@@ -1,18 +1,10 @@
 use std::{
     path::Path,
-    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use app_config::{
-    widget::VersionedWidgetConfig,
-    workspace::{
-        InstrumentTabSpec, PaneContentSpec, PaneSpec, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry,
-        WorkspaceId, WorkspaceLayout, WorkspacesDocument,
-    },
-};
-use i18n::{language::codes::LanguageCode, translate::Translate};
+use i18n::{Locale, Translate};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::{
@@ -34,6 +26,11 @@ use crate::{
     follow::FollowMissingTabPolicy,
     identity::PaneId,
     pane::WorkspaceManager,
+    persistence::{
+        InstrumentTabSpec, PaneContentSpec, PaneSpec, VersionedWidgetConfig,
+        WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId, WorkspaceLayout,
+        WorkspacesDocument,
+    },
     registry::WidgetRegistry,
     services::{PickerHandle, ServiceMap, WidgetHost},
     test_support::{assertions, spy::HostSpy},
@@ -143,8 +140,8 @@ impl WidgetTestHarness {
             .create_window("widget-test", size, ScaleFactor::ONE)
             .expect("headless window");
         let dispatcher = Dispatcher::new();
-        let i18n_store = Rc::new(i18n::embedded::load().expect("embedded i18n"));
-        let translate = Translate::new(i18n_store, LanguageCode::En);
+        let i18n_store = Arc::new(i18n_locales::load_embedded().expect("embedded i18n"));
+        let translate = Translate::new(i18n_store, Locale::En);
         let spy = Arc::new(HostSpy::new());
 
         let mut host = {
@@ -467,7 +464,7 @@ impl WidgetTestHarness {
         self.pump_frame(16.6);
     }
 
-    pub fn set_language(&mut self, lang: LanguageCode) {
+    pub fn set_language(&mut self, lang: Locale) {
         {
             let (window, reactive) = self
                 .headless
@@ -544,8 +541,8 @@ impl WidgetTestHarness {
         assertions::assert_region_changed(&dark_img, &light_img, full, 0.25);
 
         self.set_appearance(Appearance::Dark);
-        self.set_language(LanguageCode::ZhCn);
-        self.set_language(LanguageCode::En);
+        self.set_language(Locale::ZhCn);
+        self.set_language(Locale::En);
 
         self.resize(420.0, 340.0);
         let narrow = self.readback();

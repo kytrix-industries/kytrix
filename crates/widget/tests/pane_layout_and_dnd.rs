@@ -1,28 +1,10 @@
-use std::{
-    rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
 };
 
-use app_config::{
-    widget::{WidgetConfig, WidgetConfigSchemaVersion},
-    workspace::{
-        PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio, WorkspaceLayout,
-        WorkspacesDocument,
-    },
-};
-use i18n::{language::codes::LanguageCode, translate::Translate, translator::types::I18n};
-use market_participants_model::{
-    identifier::{VenueId, VenueScopeId},
-    listing::{
-        route::{VenueListingKey, VenueRoute},
-        venue::VenueListingId,
-    },
-    market::selection::InstrumentSelection,
-    routing::CapabilityId,
-};
+use i18n::{I18n, Locale, Translate};
+use market_model::{CapabilityId, InstrumentSelection, ListingKey, VenueId, VenueRoute};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ui_core::{
@@ -40,26 +22,16 @@ use widget::prelude::*;
 
 fn test_translate() -> Translate {
     let yaml = "widget:\n  empty:\n    title: Empty Pane\n    hint: Choose a widget\n  tab:\n    new: New Tab\n  mock:\n    candle: Candlestick\n    note: Notes\nwindow:\n  pane:\n    select_widget: Select Widget\n";
-    let i18n = I18n::builder()
-        .locale_yaml(LanguageCode::En, yaml)
-        .expect("yaml")
-        .fallback(LanguageCode::En)
-        .build()
-        .expect("i18n");
-    Translate::new(Rc::new(i18n), LanguageCode::En)
+    let i18n = I18n::from_yaml(yaml, yaml).expect("i18n");
+    Translate::new(Arc::new(i18n), Locale::En)
 }
 
 fn sel(scope: &str, digit: char) -> InstrumentSelection {
     let raw = format!("listing-id/v1/{}", digit.to_string().repeat(64));
-    InstrumentSelection {
-        listing: VenueListingKey::new(
-            VenueRoute::new(
-                VenueId::Binance,
-                VenueScopeId::new(scope).expect("valid scope"),
-            ),
-            VenueListingId::from_identity_value(&raw).expect("valid listing"),
-        ),
-    }
+    InstrumentSelection::new(ListingKey::new(
+        VenueRoute::new(VenueId::Binance, scope),
+        raw,
+    ))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -363,7 +335,7 @@ fn ratio_is_immutable_under_shrink_and_sash_drag_cancel_restores_exact_ratio() {
     let ws_id = WorkspaceId::new_static("ws-ratio");
     let doc = WorkspacesDocument {
         schema_version: 1,
-        entries: vec![app_config::workspace::WorkspaceEntry {
+        entries: vec![WorkspaceEntry {
             id: ws_id.clone(),
             name: SmolStr::new_static("Ratio"),
             layout: WorkspaceLayout::Split {

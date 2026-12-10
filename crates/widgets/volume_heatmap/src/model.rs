@@ -5,28 +5,11 @@ use std::{
 };
 
 use ahash::AHashMap;
-use i18n::t_smol;
-use market_participants_connector::{
-    catalog::{error::CatalogError, generation::CatalogGeneration, registry::asset::AssetTerms},
-    connector::MarketParticipantsConnector,
-    market::error::MarketError,
-    venue::definition::{ScopeEntry, venues_supporting},
-};
-use market_participants_model::{
-    asset::{AssetId, TokenReference},
-    decimal::{Price, Quantity},
-    identifier::VenueId,
-    instrument::{Instrument, InstrumentKind, InstrumentTerms},
-    listing::{
-        route::{VenueListingKey, VenueRoute},
-        rules::ListingPrecision,
-    },
-    market::{
-        selection::ListingTicker,
-        units::{MarketQuantity, QuantityUnit},
-    },
-    routing::CapabilityId,
-    settlement::InstrumentId,
+use data_core::{Decimal, LocalizedError as _, format_decimal_places, parse_decimal};
+use i18n::t;
+use market_model::{
+    CapabilityId, CatalogSnapshot, InstrumentKind, ListingInfo, ListingKey, MarketError,
+    ScopeDescriptor, Ticker, VenueId, VenueRoute, supported_venues, venues_supporting,
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
@@ -44,10 +27,8 @@ pub const DEFAULT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 const USDT_CODE: &str = "USDT";
 const USDC_CODE: &str = "USDC";
 const EXCLUDED_BASE_CODES: [&str; 6] = ["U", "USDC", "USD1", "USD", "FDUSD", "USDS"];
-const FIXED_SCALE: u128 = 1_000_000_000_000_000_000;
-const DECIMAL_SCALE_F64: f64 = 1_000_000_000_000_000_000.0;
 
-const DISPLAY_UNITS: [(u128, &str); 6] = [
+const DISPLAY_UNITS: [(u64, &str); 6] = [
     (1_000_000_000_000_000, "Q"),
     (1_000_000_000_000, "T"),
     (1_000_000_000, "B"),
@@ -90,17 +71,15 @@ impl PriceDirection {
 
 #[derive(Clone, Debug)]
 pub struct HeatmapTile {
-    pub instrument_id: InstrumentId,
     pub base_label: SmolStr,
     pub quote_label: SmolStr,
     pub pair_label: SmolStr,
-    pub last_price: Price,
-    pub open_price: Price,
+    pub last_price: Decimal,
+    pub open_price: Decimal,
     pub price_label: SmolStr,
     pub change_pct: Option<f64>,
     pub change_pct_label: SmolStr,
-    pub notional_asset: AssetId,
-    pub notional: Quantity,
+    pub notional: Decimal,
     pub notional_weight: f64,
     pub notional_label: SmolStr,
     pub direction: PriceDirection,
@@ -108,12 +87,10 @@ pub struct HeatmapTile {
 
 impl PartialEq for HeatmapTile {
     fn eq(&self, other: &Self) -> bool {
-        self.instrument_id == other.instrument_id
-            && self.base_label == other.base_label
+        self.base_label == other.base_label
             && self.quote_label == other.quote_label
             && self.last_price == other.last_price
             && self.open_price == other.open_price
-            && self.notional_asset == other.notional_asset
             && self.notional == other.notional
             && self.direction == other.direction
     }
@@ -129,42 +106,20 @@ pub struct VolumeHeatmapWarm {
 }
 
 #[derive(Clone, Debug)]
-pub struct RouteListing {
-    pub listing: VenueListingKey,
-    pub instrument: Instrument,
-    pub precision: Option<ListingPrecision>,
-}
-
-#[derive(Clone, Debug)]
 pub struct RouteTickerAnswer {
-    pub listings: Vec<RouteListing>,
-    pub asset_labels: AHashMap<AssetId, SmolStr>,
-    pub asset_terms: AHashMap<AssetId, AssetTerms>,
-    pub tickers: Vec<ListingTicker>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NotionalClass {
-    AcceptedUsdt,
-    AcceptedUsdc,
-    Other,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BaseClass {
-    Excluded,
-    Included,
+    pub listings: Vec<ListingInfo>,
+    pub tickers: Vec<Ticker>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum VolumeHeatmapError {
     #[error("market request failed: {0}")]
     Market(#[source] MarketError),
-    #[error("combined notional overflow for {instrument:?}")]
-    NotionalOverflow { instrument: Box<Instrument> },
-    #[error("published display catalog gives no code for asset {asset:?}")]
-    AssetNotNamed { asset: Box<AssetId> },
-    #[error("route {route} returned {count} tickers, exceeding limit {limit}")]
+    #[error("combined notional overflow for {pair}")]
+    NotionalOverflow { pair: SmolStr },
+    #[error("listing {listing:?} has no base asset code")]
+    AssetNotNamed { listing: ListingKey },
+    #[error("route {route:?} returned {count} tickers, exceeding limit {limit}")]
     TooManyTickers {
         route: VenueRoute,
         count: usize,
@@ -187,20 +142,8 @@ impl VolumeHeatmapError {
         }
     }
 
-    pub fn is_catalog_not_loaded(&self) -> bool {
-        let Self::Market(error) = self else {
-            return false;
-        };
-        error.is_venue_not_loaded()
-            || matches!(
-                error,
-                MarketError::Catalog(catalog_err)
-                    if matches!(
-                        catalog_err.as_ref(),
-                        CatalogError::CatalogNotLoaded { .. }
-                            | CatalogError::RouteNotRegistered { .. }
-                    )
-            )
+    pub const fn is_catalog_not_loaded(&self) -> bool {
+        matches!(self, Self::Market(MarketError::VenueNotLoaded(_)))
     }
 
     pub fn localize(&self, lang: &LanguageState) -> SmolStr {
@@ -212,100 +155,70 @@ impl VolumeHeatmapError {
                 route,
                 count,
                 limit,
-            } => t_smol!(
+            } => t!(
                 lang.translate(),
                 "error.volume_heatmap.too_many_tickers",
                 route = route_display_label(route, lang),
                 count = count,
-                limit = limit
+                limit = limit,
             ),
-            Self::Timeout { seconds } => t_smol!(
+            Self::Timeout { seconds } => t!(
                 lang.translate(),
                 "error.volume_heatmap.timeout",
-                seconds = seconds
+                seconds = seconds,
             ),
         }
     }
 }
 
 fn localize_market_error(error: &MarketError, lang: &LanguageState) -> SmolStr {
+    let key = error.i18n_key();
     match error {
-        MarketError::Timeout {
-            operation,
-            timeout_ms,
-        } => t_smol!(
-            lang.translate(),
-            "error.market.timeout",
-            operation = operation,
-            timeout_ms = timeout_ms
-        ),
-        MarketError::ServiceClosed => lang.text("error.market.service_closed"),
-        MarketError::Disconnected(reason) => t_smol!(
-            lang.translate(),
-            "error.market.disconnected",
-            cause = reason
-        ),
-        MarketError::UnsupportedCapability { route, capability } => t_smol!(
-            lang.translate(),
-            "error.market.unsupported_capability",
-            capability = capability,
-            route = route_display_label(route, lang)
-        ),
-        MarketError::Network(network) => t_smol!(
-            lang.translate(),
-            "error.market_participants.internal",
-            detail = network.to_string()
-        ),
-        _ => lang.text("error.volume_heatmap.stream_unavailable"),
+        MarketError::VenueNotLoaded(_) => lang.text("instrument_selector.market_not_loaded"),
+        MarketError::CredentialsRequired(venue) => {
+            let market = venue_display_name(*venue, lang);
+            lang.translate().format(key, &[("market", &market)])
+        }
+        MarketError::UnsupportedCapability { route, capability } => {
+            let route_label = route_display_label(route, lang);
+            let cap_label = format_smolstr!("{capability:?}");
+            lang.translate()
+                .format(key, &[("capability", &cap_label), ("route", &route_label)])
+        }
+        MarketError::Network { reason, .. } => lang.translate().format(key, &[("cause", reason)]),
+        MarketError::Protocol { reason } => lang.translate().format(key, &[("operation", reason)]),
+        _ => lang.text(key),
     }
 }
 
-pub fn reads_all_tickers(entry: &ScopeEntry) -> bool {
-    entry.catalog_source.is_some()
-        && entry
-            .capabilities
-            .iter()
-            .any(|support| support.capability == CapabilityId::AllTickers)
+pub fn reads_all_tickers(scope: &ScopeDescriptor) -> bool {
+    scope.has_catalog && scope.capabilities.contains(CapabilityId::AllTickers)
 }
 
-pub fn readable_venues(connector: &MarketParticipantsConnector) -> Vec<VenueId> {
-    let entries = connector.venues().entries();
-    connector
-        .supported_venues()
-        .into_iter()
-        .filter(|venue| {
-            entries.iter().any(|(route, entry)| {
-                route.venue == *venue
-                    && reads_all_tickers(entry)
-                    && connector.catalog().cached_listings(route).is_some()
-            })
+pub fn readable_venues(snapshot: &CatalogSnapshot) -> Vec<VenueId> {
+    supported_venues()
+        .iter()
+        .copied()
+        .filter(|&venue| {
+            snapshot
+                .scopes()
+                .iter()
+                .any(|scope| scope.route.venue == venue && reads_all_tickers(scope))
         })
         .collect()
 }
 
-pub fn routes_of(connector: &MarketParticipantsConnector, venue: VenueId) -> Vec<VenueRoute> {
-    connector
-        .venues()
-        .entries()
+pub fn routes_of(snapshot: &CatalogSnapshot, venue: VenueId) -> Vec<VenueRoute> {
+    snapshot
+        .scopes()
         .iter()
-        .filter(|(route, entry)| {
-            route.venue == venue
-                && reads_all_tickers(entry)
-                && connector.catalog().cached_listings(route).is_some()
-        })
-        .map(|(route, _)| route.clone())
+        .filter(|scope| scope.route.venue == venue && reads_all_tickers(scope))
+        .map(|scope| scope.route.clone())
         .collect()
 }
 
 pub fn venue_display_name(venue: VenueId, lang: &LanguageState) -> SmolStr {
-    let key = match venue {
-        VenueId::Binance => "venue.binance",
-        VenueId::Okx => "venue.okx",
-        VenueId::Hyperliquid => "venue.hyperliquid",
-        VenueId::Longbridge => "venue.longbridge",
-        VenueId::Polymarket => "venue.polymarket",
-    };
-    lang.text(key)
+    lang.text(venue.display_name_key())
 }
 
 pub fn route_display_label(route: &VenueRoute, lang: &LanguageState) -> SmolStr {
@@ -328,195 +241,75 @@ pub fn supported_markets_description(lang: &LanguageState) -> SmolStr {
     SmolStr::new(names.join(" · "))
 }
 
-pub fn collect_route_assets(
-    generation: &CatalogGeneration,
-    listings: &[RouteListing],
-    tickers: &[ListingTicker],
-) -> (AHashMap<AssetId, SmolStr>, AHashMap<AssetId, AssetTerms>) {
-    let registry = generation.assets();
-    let display = generation.display_catalog();
-
-    let mut assets = Vec::with_capacity(listings.len() * 2 + tickers.len());
-    for listing in listings {
-        if let InstrumentTerms::Spot(spec) = listing.instrument.terms() {
-            assets.push(spec.base().clone());
-            assets.push(spec.quote().clone());
-        }
-    }
-    for ticker in tickers {
-        if let Some(quantity) = &ticker.traded_notional
-            && let Some(asset) = quantity.unit.asset()
-        {
-            assets.push(asset.clone());
-        }
-    }
-
-    let mut labels = AHashMap::with_capacity(assets.len());
-    let mut terms = AHashMap::with_capacity(assets.len());
-    for asset in assets {
-        if terms.contains_key(&asset) {
-            continue;
-        }
-        let Some(asset_terms) = registry.terms(&asset) else {
-            continue;
-        };
-        if let Some(code) = display.asset_code(&asset) {
-            labels.insert(asset.clone(), SmolStr::new(code.as_str()));
-        }
-        terms.insert(asset, asset_terms);
-    }
-    (labels, terms)
-}
-
-fn classify_notional(terms: &AssetTerms) -> NotionalClass {
-    match terms {
-        AssetTerms::CryptoToken(terms) => match terms.origin.token() {
-            TokenReference::Native { code } if code.as_str() == USDT_CODE => {
-                NotionalClass::AcceptedUsdt
-            }
-            TokenReference::Native { code } if code.as_str() == USDC_CODE => {
-                NotionalClass::AcceptedUsdc
-            }
-            _ => NotionalClass::Other,
-        },
-        AssetTerms::Currency(_) | AssetTerms::Security { .. } | AssetTerms::Commodity(_) => {
-            NotionalClass::Other
-        }
-    }
-}
-
-fn classify_base(terms: &AssetTerms) -> BaseClass {
-    let code = match terms {
-        AssetTerms::Currency(terms) => Some(terms.code.as_str()),
-        AssetTerms::CryptoToken(terms) => match terms.origin.token() {
-            TokenReference::Native { code } => Some(code.as_str()),
-            TokenReference::Contract { .. } => None,
-        },
-        AssetTerms::Security { .. } | AssetTerms::Commodity(_) => None,
-    };
-    match code {
-        Some(code) if EXCLUDED_BASE_CODES.contains(&code) => BaseClass::Excluded,
-        _ => BaseClass::Included,
-    }
-}
-
-fn quote_code_from_notional_class(class: NotionalClass) -> &'static str {
-    match class {
-        NotionalClass::AcceptedUsdt => USDT_CODE,
-        NotionalClass::AcceptedUsdc => USDC_CODE,
-        NotionalClass::Other => "",
-    }
-}
-
 struct SpotReading {
-    listing: VenueListingKey,
-    instrument: Instrument,
-    precision: Option<ListingPrecision>,
+    listing: ListingKey,
+    price_tick: Decimal,
     base_label: SmolStr,
     quote_label: SmolStr,
     monotonic_id: Option<i64>,
-    open: Price,
-    close: Price,
-    notional_asset: AssetId,
-    notional: Quantity,
+    open: Decimal,
+    last: Decimal,
+    notional: Decimal,
 }
 
 struct CombinedReading {
-    instrument: Instrument,
-    precision: Option<ListingPrecision>,
+    price_tick: Decimal,
     base_label: SmolStr,
     quote_label: SmolStr,
-    notional_asset: AssetId,
-    notional: Quantity,
-    representative_notional: Quantity,
-    open: Price,
-    close: Price,
+    notional: Decimal,
+    representative_notional: Decimal,
+    open: Decimal,
+    last: Decimal,
     direction: PriceDirection,
 }
 
 fn extract_spot_readings(
     answer: RouteTickerAnswer,
 ) -> Result<Vec<SpotReading>, VolumeHeatmapError> {
-    let RouteTickerAnswer {
-        listings,
-        asset_labels,
-        asset_terms,
-        tickers,
-    } = answer;
+    let RouteTickerAnswer { listings, tickers } = answer;
 
-    let mut spots: AHashMap<VenueListingKey, (Instrument, Option<ListingPrecision>)> =
-        AHashMap::with_capacity(listings.len());
-    for entry in listings {
-        if entry.instrument.kind() == InstrumentKind::Spot {
-            spots.insert(entry.listing, (entry.instrument, entry.precision));
+    let mut spots: AHashMap<ListingKey, ListingInfo> = AHashMap::with_capacity(listings.len());
+    for info in listings {
+        if info.kind == InstrumentKind::Spot {
+            spots.insert(info.key.clone(), info);
         }
     }
 
     let mut readings = Vec::with_capacity(tickers.len());
     for ticker in tickers {
-        let Some((instrument, precision)) = spots.get(&ticker.listing) else {
+        let Some(info) = spots.get(&ticker.listing) else {
             continue;
         };
-        let Some(notional) = ticker.traded_notional.as_ref().and_then(traded_notional) else {
+        let Some(notional) = ticker.quote_volume else {
             continue;
         };
-        let Some(notional_asset) = notional.unit.asset().cloned() else {
-            continue;
-        };
-        let Some((base_asset, quote_asset)) = spot_assets(instrument) else {
-            continue;
-        };
-        let (Some(notional_terms), Some(base_terms), Some(quote_terms)) = (
-            asset_terms.get(&notional_asset),
-            asset_terms.get(&base_asset),
-            asset_terms.get(&quote_asset),
-        ) else {
-            continue;
-        };
-        let notional_class = classify_notional(notional_terms);
-        let quote_class = classify_notional(quote_terms);
-        if notional_class == NotionalClass::Other
-            || quote_class == NotionalClass::Other
-            || classify_base(base_terms) == BaseClass::Excluded
-        {
+        if notional.is_sign_negative() {
             continue;
         }
-        let base_label =
-            asset_labels
-                .get(&base_asset)
-                .ok_or_else(|| VolumeHeatmapError::AssetNotNamed {
-                    asset: Box::new(base_asset.clone()),
-                })?;
-        let quote_label = asset_labels
-            .get(&notional_asset)
-            .cloned()
-            .unwrap_or_else(|| SmolStr::new_static(quote_code_from_notional_class(notional_class)));
+        if !matches!(info.quote.as_str(), USDT_CODE | USDC_CODE) {
+            continue;
+        }
+        if info.base.is_empty() {
+            return Err(VolumeHeatmapError::AssetNotNamed {
+                listing: ticker.listing,
+            });
+        }
+        if EXCLUDED_BASE_CODES.contains(&info.base.as_str()) {
+            continue;
+        }
 
         readings.push(SpotReading {
             listing: ticker.listing,
-            instrument: instrument.clone(),
-            precision: *precision,
-            base_label: base_label.clone(),
-            quote_label,
+            price_tick: info.price_tick,
+            base_label: info.base.clone(),
+            quote_label: info.quote.clone(),
             monotonic_id: ticker.monotonic_id,
-            open: ticker.open.value,
-            close: ticker.close.value,
-            notional_asset,
-            notional: notional.value,
+            open: ticker.open,
+            last: ticker.last,
+            notional,
         });
     }
     Ok(readings)
-}
-
-fn traded_notional(quantity: &MarketQuantity) -> Option<&MarketQuantity> {
-    matches!(quantity.unit, QuantityUnit::Notional { .. }).then_some(quantity)
-}
-
-fn spot_assets(instrument: &Instrument) -> Option<(AssetId, AssetId)> {
-    let InstrumentTerms::Spot(spec) = instrument.terms() else {
-        return None;
-    };
-    Some((spec.base().clone(), spec.quote().clone()))
 }
 
 fn compare_freshness(left: &SpotReading, right: &SpotReading) -> Ordering {
@@ -524,12 +317,12 @@ fn compare_freshness(left: &SpotReading, right: &SpotReading) -> Ordering {
         .cmp(&right.listing)
         .then_with(|| right.monotonic_id.cmp(&left.monotonic_id))
         .then_with(|| right.notional.cmp(&left.notional))
-        .then_with(|| right.close.cmp(&left.close))
+        .then_with(|| right.last.cmp(&left.last))
         .then_with(|| right.open.cmp(&left.open))
 }
 
-fn direction_of(open: Price, close: Price) -> PriceDirection {
-    match close.cmp(&open) {
+fn direction_of(open: Decimal, last: Decimal) -> PriceDirection {
+    match last.cmp(&open) {
         Ordering::Less => PriceDirection::Down,
         Ordering::Equal => PriceDirection::Flat,
         Ordering::Greater => PriceDirection::Up,
@@ -540,7 +333,7 @@ pub fn combine_market_tickers(
     groups: Vec<RouteTickerAnswer>,
 ) -> Result<Arc<[HeatmapTile]>, VolumeHeatmapError> {
     let capacity = groups.iter().map(|g| g.tickers.len()).sum();
-    let mut combined: AHashMap<(InstrumentId, AssetId), CombinedReading> =
+    let mut combined: AHashMap<(SmolStr, SmolStr), CombinedReading> =
         AHashMap::with_capacity(capacity);
 
     for group in groups {
@@ -549,18 +342,16 @@ pub fn combine_market_tickers(
         readings.dedup_by(|left, right| left.listing == right.listing);
 
         for reading in readings {
-            let key = (*reading.instrument.id(), reading.notional_asset.clone());
+            let key = (reading.base_label.clone(), reading.quote_label.clone());
             let entry = combined.entry(key).or_insert_with(|| CombinedReading {
-                instrument: reading.instrument.clone(),
-                precision: reading.precision,
+                price_tick: reading.price_tick,
                 base_label: reading.base_label.clone(),
                 quote_label: reading.quote_label.clone(),
-                notional_asset: reading.notional_asset.clone(),
-                notional: Quantity::ZERO,
-                representative_notional: Quantity::ZERO,
+                notional: Decimal::ZERO,
+                representative_notional: Decimal::ZERO,
                 open: reading.open,
-                close: reading.close,
-                direction: direction_of(reading.open, reading.close),
+                last: reading.last,
+                direction: direction_of(reading.open, reading.last),
             });
 
             let is_representative = reading.notional > entry.representative_notional;
@@ -568,15 +359,14 @@ pub fn combine_market_tickers(
                 .notional
                 .checked_add(reading.notional)
                 .ok_or_else(|| VolumeHeatmapError::NotionalOverflow {
-                    instrument: Box::new(entry.instrument.clone()),
+                    pair: format_smolstr!("{}/{}", entry.base_label, entry.quote_label),
                 })?;
             if is_representative {
                 entry.representative_notional = reading.notional;
                 entry.open = reading.open;
-                entry.close = reading.close;
-                entry.direction = direction_of(reading.open, reading.close);
-                entry.instrument = reading.instrument;
-                entry.precision = reading.precision;
+                entry.last = reading.last;
+                entry.direction = direction_of(reading.open, reading.last);
+                entry.price_tick = reading.price_tick;
             }
         }
     }
@@ -592,46 +382,53 @@ pub fn combine_market_tickers(
 
     let max_notional = tiles
         .iter()
-        .map(|tile| tile.notional.inner())
-        .max()
-        .unwrap_or(0) as f64;
+        .map(|tile| decimal_to_f64(tile.notional))
+        .fold(0.0_f64, f64::max);
     if max_notional > 0.0 {
         for tile in &mut tiles {
-            tile.notional_weight = (tile.notional.inner() as f64 / max_notional).max(1e-9);
+            tile.notional_weight = (decimal_to_f64(tile.notional) / max_notional).max(1e-9);
         }
     }
 
     Ok(tiles.into())
 }
 
+fn decimal_to_f64(value: Decimal) -> f64 {
+    f64::try_from(value).unwrap_or(0.0)
+}
+
 fn build_tile(entry: CombinedReading) -> HeatmapTile {
     let pair_label = format_smolstr!("{}/{}", entry.base_label, entry.quote_label);
-    let tick_decimals = entry.precision.map_or(2, |p| p.price_tick.decimal_places());
-    let price_decimals = tick_decimals.max(entry.close.decimal_places()).clamp(0, 8);
-    let close_f64 = entry.close.inner() as f64 / DECIMAL_SCALE_F64;
-    let price_label = format_price(close_f64, price_decimals);
+    let tick_decimals = if entry.price_tick > Decimal::ZERO {
+        entry.price_tick.normalize().scale() as usize
+    } else {
+        2
+    };
+    let price_decimals = tick_decimals
+        .max(entry.last.normalize().scale() as usize)
+        .clamp(0, 8);
+    let last_f64 = decimal_to_f64(entry.last);
+    let price_label = format_price(last_f64, price_decimals);
 
     let (change_pct, change_pct_label) = if entry.open.is_zero() {
         (None, SmolStr::new_static("--"))
     } else {
-        let open_f64 = entry.open.inner() as f64 / DECIMAL_SCALE_F64;
-        let pct = ((close_f64 - open_f64) / open_f64) * 100.0;
+        let open_f64 = decimal_to_f64(entry.open);
+        let pct = ((last_f64 - open_f64) / open_f64) * 100.0;
         (Some(pct), format_percent(pct, 2, true))
     };
 
     let notional_label = format_compact_notional(entry.notional);
 
     HeatmapTile {
-        instrument_id: *entry.instrument.id(),
         base_label: entry.base_label,
         quote_label: entry.quote_label,
         pair_label,
-        last_price: entry.close,
+        last_price: entry.last,
         open_price: entry.open,
         price_label,
         change_pct,
         change_pct_label,
-        notional_asset: entry.notional_asset,
         notional: entry.notional,
         notional_weight: 1.0,
         notional_label,
@@ -644,49 +441,51 @@ fn compare_tile_rank(left: &HeatmapTile, right: &HeatmapTile) -> Ordering {
         .notional
         .cmp(&left.notional)
         .then_with(|| left.base_label.cmp(&right.base_label))
-        .then_with(|| left.notional_asset.cmp(&right.notional_asset))
-        .then_with(|| left.instrument_id.cmp(&right.instrument_id))
+        .then_with(|| left.quote_label.cmp(&right.quote_label))
 }
 
-pub fn format_compact_notional(value: Quantity) -> SmolStr {
-    let raw = value.inner();
+pub fn format_compact_notional(value: Decimal) -> SmolStr {
+    let abs = value.abs();
     let mut unit_index = DISPLAY_UNITS
         .iter()
-        .position(|(multiplier, _)| raw >= FIXED_SCALE * multiplier)
+        .position(|&(multiplier, _)| abs >= Decimal::from(multiplier))
         .unwrap_or(DISPLAY_UNITS.len() - 1);
+
+    let thousand = Decimal::from(1_000u32);
+    let hundred = Decimal::from(100u32);
+    let ten = Decimal::from(10u32);
 
     loop {
         let (multiplier, suffix) = DISPLAY_UNITS[unit_index];
-        let denominator = FIXED_SCALE * multiplier;
-        let whole = raw / denominator;
-        let decimals = if whole >= 100 {
+        let scaled = abs / Decimal::from(multiplier);
+        let whole = scaled.trunc();
+        let decimals = if whole >= hundred {
             0
-        } else if whole >= 10 {
+        } else if whole >= ten {
             1
         } else {
             2
         };
-        let factor = 10_u128.pow(decimals);
-        let remainder = raw % denominator;
-        let mut fraction = (remainder * factor + denominator / 2) / denominator;
-        let mut rounded_whole = whole;
-        if fraction == factor {
-            rounded_whole += 1;
-            fraction = 0;
-        }
-        if rounded_whole >= 1_000 && unit_index > 0 {
+        let rounded_text = format_decimal_places(scaled, decimals);
+        if unit_index > 0
+            && parse_decimal(rounded_text.as_str()).is_some_and(|rounded| rounded >= thousand)
+        {
             unit_index -= 1;
             continue;
         }
-        if decimals == 0 || fraction == 0 {
-            return format_smolstr!("{rounded_whole}{suffix}");
-        }
-        let fraction_text = format_smolstr!("{fraction:0width$}", width = decimals as usize);
-        let trimmed = fraction_text.trim_end_matches('0');
-        if trimmed.is_empty() {
-            return format_smolstr!("{rounded_whole}{suffix}");
-        }
-        return format_smolstr!("{rounded_whole}.{trimmed}{suffix}");
+        let cleaned = match rounded_text.split_once('.') {
+            Some((int_part, frac_part)) => {
+                let trimmed = frac_part.trim_end_matches('0');
+                if trimmed.is_empty() {
+                    int_part
+                } else {
+                    let keep = int_part.len() + 1 + trimmed.len();
+                    &rounded_text[..keep]
+                }
+            }
+            None => rounded_text.as_str(),
+        };
+        return format_smolstr!("{cleaned}{suffix}");
     }
 }
 

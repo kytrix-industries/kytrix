@@ -1,11 +1,10 @@
 use std::collections::VecDeque;
 
-use app_config::workspace::WorkspacesDocument;
-use market_participants_model::market::selection::InstrumentSelection;
+use market_model::InstrumentSelection;
 use parking_lot::Mutex;
 use smol_str::SmolStr;
 
-use crate::services::InstrumentPickerRequest;
+use crate::{persistence::WorkspacesDocument, services::InstrumentPickerRequest};
 
 #[derive(Default)]
 pub struct HostSpy {

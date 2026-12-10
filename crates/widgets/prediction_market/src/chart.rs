@@ -1,4 +1,5 @@
-use market_participants_model::decimal::Fraction;
+use data_core::Decimal;
+use market_model::PredictionRange;
 use smol_str::{SmolStr, format_smolstr};
 use time::{OffsetDateTime, UtcOffset};
 use ui_core::{
@@ -14,7 +15,6 @@ use widget::services::LanguageState;
 
 use crate::model::{PredictionMarketSnapshot, truncate_chars};
 
-const PERCENT_SCALE: f64 = 1e16;
 const SINGLE_SAMPLE_PADDING_MS: i64 = 30 * 60 * 1_000;
 const DAY_MILLIS: i64 = 86_400_000;
 const MONTH_YEAR_SPAN_MS: i64 = 550 * DAY_MILLIS;
@@ -103,8 +103,8 @@ pub struct ProbabilityChartInput<'a> {
     pub lang: &'a LanguageState,
 }
 
-pub fn fraction_to_percent(probability: Fraction) -> f64 {
-    probability.ratio().inner() as f64 / PERCENT_SCALE
+pub fn fraction_to_percent(probability: Decimal) -> f64 {
+    f64::try_from(probability).unwrap_or(0.0) * 100.0
 }
 
 pub fn series_color(theme: &Theme, index: usize) -> Color {
@@ -163,7 +163,7 @@ pub fn build_probability_chart(input: ProbabilityChartInput<'_>) -> BuiltProbabi
         .map(|line| {
             line.points
                 .iter()
-                .map(|pt| (pt.timestamp, fraction_to_percent(pt.probability)))
+                .map(|pt| (pt.timestamp.as_i64(), fraction_to_percent(pt.probability)))
                 .collect()
         })
         .collect();
@@ -342,16 +342,16 @@ pub fn compute_time_domain(snapshot: &PredictionMarketSnapshot) -> Option<TimeDo
     let mut max_ts = i64::MIN;
     for series in snapshot.series.iter() {
         if let Some(first) = series.points.first() {
-            min_ts = min_ts.min(first.timestamp);
+            min_ts = min_ts.min(first.timestamp.as_i64());
         }
         if let Some(last) = series.points.last() {
-            max_ts = max_ts.max(last.timestamp);
+            max_ts = max_ts.max(last.timestamp.as_i64());
         }
     }
     if min_ts > max_ts {
         return None;
     }
-    let start = match snapshot.range.span_millis() {
+    let start = match range_span_millis(snapshot.range) {
         Some(span) => min_ts.max(max_ts.saturating_sub(span)),
         None => min_ts,
     };
@@ -369,7 +369,7 @@ pub fn format_hover_time(timestamp: i64, zone: UtcOffset, lang: &LanguageState) 
     let Some(datetime) = local_datetime(timestamp, zone) else {
         return SmolStr::new_static("");
     };
-    lang.translate().translate_with(
+    lang.translate().format(
         "widget.prediction_market.date.hover",
         &[
             ("month", &month_name(datetime, lang)),
@@ -377,6 +377,17 @@ pub fn format_hover_time(timestamp: i64, zone: UtcOffset, lang: &LanguageState) 
             ("time", &format_clock(datetime, lang)),
         ],
     )
+}
+
+const fn range_span_millis(range: PredictionRange) -> Option<i64> {
+    match range {
+        PredictionRange::Hour1 => Some(3_600_000),
+        PredictionRange::Hour6 => Some(6 * 3_600_000),
+        PredictionRange::Day1 => Some(DAY_MILLIS),
+        PredictionRange::Week1 => Some(7 * DAY_MILLIS),
+        PredictionRange::Month1 => Some(30 * DAY_MILLIS),
+        PredictionRange::All => None,
+    }
 }
 
 fn compute_y_max(max_percent: f64) -> f64 {
@@ -714,7 +725,7 @@ fn format_axis_time(
     };
     match kind {
         TimeLabelKind::Clock => format_clock(datetime, lang),
-        TimeLabelKind::Day => lang.translate().translate_with(
+        TimeLabelKind::Day => lang.translate().format(
             "widget.prediction_market.date.day",
             &[
                 ("month", &month_name(datetime, lang)),
@@ -722,7 +733,7 @@ fn format_axis_time(
             ],
         ),
         TimeLabelKind::Month => month_name(datetime, lang),
-        TimeLabelKind::MonthYear => lang.translate().translate_with(
+        TimeLabelKind::MonthYear => lang.translate().format(
             "widget.prediction_market.date.month_year",
             &[
                 ("month", &month_name(datetime, lang)),
@@ -747,7 +758,7 @@ fn format_clock(datetime: OffsetDateTime, lang: &LanguageState) -> SmolStr {
     } else {
         "widget.prediction_market.date.pm"
     });
-    lang.translate().translate_with(
+    lang.translate().format(
         "widget.prediction_market.date.clock",
         &[
             ("hour12", &hour12),

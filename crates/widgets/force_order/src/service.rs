@@ -1,16 +1,9 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use ahash::AHashMap;
-use futures::{StreamExt, future::select_all};
-use market_participants_connector::{
-    connector::MarketParticipantsConnector,
-    market::{domain::DisconnectReason, error::MarketError},
-};
-use market_participants_model::{
-    error::ModelError,
-    listing::route::{VenueListingKey, VenueRoute},
-};
-use smol_str::format_smolstr;
+use data_core::{StreamCloseReason, StreamEvent, StreamState};
+use futures::future::select_all;
+use market_model::{ListingKey, MarketDataSource, MarketError, VenueRoute};
 use tokio::{runtime::Handle, sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use ui_core::platform::Dispatcher;
@@ -49,7 +42,7 @@ enum StreamCommand {
     StartRoute {
         route: VenueRoute,
         generation: u64,
-        listings: Arc<AHashMap<VenueListingKey, ForceOrderListingMeta>>,
+        listings: Arc<AHashMap<ListingKey, ForceOrderListingMeta>>,
     },
     StopRoute {
         route: VenueRoute,
@@ -69,23 +62,14 @@ pub struct ForceOrderStreamService {
 }
 
 impl ForceOrderStreamService {
-    pub fn new(
-        connector: Arc<MarketParticipantsConnector>,
-        runtime: Handle,
-        dispatcher: Dispatcher,
-    ) -> Self {
+    pub fn new(market: Arc<dyn MarketDataSource>, runtime: Handle, dispatcher: Dispatcher) -> Self {
         let channel = WidgetChannel::new(CHANNEL_CAPACITY, dispatcher);
         let sender = channel.sender();
         let (commands, command_rx) = mpsc::unbounded_channel();
         let root_token = CancellationToken::new();
         let supervisor_token = root_token.clone();
 
-        runtime.spawn(run_supervisor(
-            connector,
-            command_rx,
-            sender,
-            supervisor_token,
-        ));
+        runtime.spawn(run_supervisor(market, command_rx, sender, supervisor_token));
 
         Self {
             channel,
@@ -98,7 +82,7 @@ impl ForceOrderStreamService {
         &self,
         route: VenueRoute,
         generation: u64,
-        listings: Arc<AHashMap<VenueListingKey, ForceOrderListingMeta>>,
+        listings: Arc<AHashMap<ListingKey, ForceOrderListingMeta>>,
     ) {
         let _ = self.commands.send(StreamCommand::StartRoute {
             route,
@@ -130,7 +114,7 @@ impl Drop for ForceOrderStreamService {
 }
 
 async fn run_supervisor(
-    connector: Arc<MarketParticipantsConnector>,
+    market: Arc<dyn MarketDataSource>,
     mut command_rx: mpsc::UnboundedReceiver<StreamCommand>,
     sender: ChannelSender<ForceOrderStreamEvent>,
     root_token: CancellationToken,
@@ -162,9 +146,9 @@ async fn run_supervisor(
                             generation,
                             rx,
                         });
-                        let worker_connector = Arc::clone(&connector);
+                        let worker_market = Arc::clone(&market);
                         join_set.spawn(async move {
-                            run_route_worker(worker_connector, route, listings, tx, token).await;
+                            run_route_worker(worker_market, route, listings, tx, token).await;
                         });
                     }
                     Some(StreamCommand::StopRoute { route }) => {
@@ -272,17 +256,16 @@ async fn recv_fair(
 }
 
 async fn run_route_worker(
-    connector: Arc<MarketParticipantsConnector>,
+    market: Arc<dyn MarketDataSource>,
     route: VenueRoute,
-    listings: Arc<AHashMap<VenueListingKey, ForceOrderListingMeta>>,
+    listings: Arc<AHashMap<ListingKey, ForceOrderListingMeta>>,
     tx: mpsc::Sender<RouteWorkerMessage>,
     cancel: CancellationToken,
 ) {
-    let market = connector.market();
     let subscribed = tokio::select! {
         biased;
         () = cancel.cancelled() => return,
-        res = market.subscribe_force_order_on(route) => res,
+        res = market.subscribe_force_orders(route) => res,
     };
 
     let mut stream = match subscribed {
@@ -290,9 +273,7 @@ async fn run_route_worker(
         Err(error) => {
             if !cancel.is_cancelled() {
                 let _ = tx
-                    .send(RouteWorkerMessage::Failed(
-                        ForceOrderError::from_market_error(&error),
-                    ))
+                    .send(RouteWorkerMessage::Failed(ForceOrderError::Market(error)))
                     .await;
             }
             return;
@@ -307,9 +288,9 @@ async fn run_route_worker(
         tokio::select! {
             biased;
             () = cancel.cancelled() => return,
-            next = stream.next() => {
+            next = stream.recv() => {
                 match next {
-                    Some(Ok(order)) => {
+                    Some(StreamEvent::Item(order)) => {
                         let Some(meta) = listings.get(&order.listing).cloned() else {
                             continue;
                         };
@@ -324,28 +305,25 @@ async fn run_route_worker(
                             return;
                         }
                     }
-                    Some(Err(MarketError::Model(model_error)))
-                        if matches!(
-                            model_error.as_ref(),
-                            ModelError::UnsupportedInstrumentKind { .. }
-                        ) => {}
-                    Some(Err(error)) => {
+                    Some(StreamEvent::GapDetected) => {}
+                    Some(StreamEvent::Status(StreamState::Closed(reason))) => {
                         if !cancel.is_cancelled() {
-                            let _ = tx
-                                .send(RouteWorkerMessage::Failed(
-                                    ForceOrderError::from_market_error(&error),
-                                ))
-                                .await;
+                            let error = match reason {
+                                StreamCloseReason::ServiceClosed => {
+                                    ForceOrderError::Market(MarketError::ServiceClosed)
+                                }
+                                other => ForceOrderError::StreamClosed(other),
+                            };
+                            let _ = tx.send(RouteWorkerMessage::Failed(error)).await;
                         }
                         return;
                     }
+                    Some(StreamEvent::Status(_)) => {}
                     None => {
                         if !cancel.is_cancelled() {
                             let _ = tx
                                 .send(RouteWorkerMessage::Failed(
-                                    ForceOrderError::Disconnected {
-                                        cause: format_smolstr!("{}", DisconnectReason::Normal),
-                                    },
+                                    ForceOrderError::StreamClosed(StreamCloseReason::Disconnected),
                                 ))
                                 .await;
                         }

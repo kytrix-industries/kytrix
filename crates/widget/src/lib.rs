@@ -4,6 +4,7 @@ pub mod descriptor;
 pub mod follow;
 pub mod identity;
 pub mod pane;
+pub mod persistence;
 pub mod registry;
 pub mod services;
 pub mod status;
@@ -39,11 +40,18 @@ pub mod prelude {
             PaneDragController, SplitNode, SplitPlacement, SplitTree, StageEnv, WorkspaceManager,
             WorkspaceStage,
         },
+        persistence::{
+            InstrumentTabSpec, PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio,
+            VersionedWidgetConfig, WORKSPACES_SCHEMA_VERSION, WidgetConfig,
+            WidgetConfigSchemaVersion, WorkspaceEntry, WorkspaceLayout, WorkspaceLoadResult,
+            WorkspaceNameError, WorkspaceRecovery, WorkspaceStore, WorkspaceStoreError,
+            WorkspacesDocument, decode_or_default, load_or_recover, save_atomic,
+            validate_workspace_name,
+        },
         registry::{WidgetRegistration, WidgetRegistry, WidgetRegistryError},
         services::{
             AccountState, CatalogState, HostActions, InstrumentPickerPurpose,
-            InstrumentPickerRequest, LanguageState, NetworkConfigState, PickerHandle, ServiceMap,
-            WidgetHost,
+            InstrumentPickerRequest, LanguageState, PickerHandle, ServiceMap, WidgetHost,
         },
         status::{FailureSpec, LocalizedText, NoticeSpec, WidgetStatusState, WidgetSurface},
         warm_cache::{WarmKey, WarmPayload, WorkspaceWarmCache},

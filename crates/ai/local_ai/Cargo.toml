@@ -1,0 +1,30 @@
+[package]
+name = "local_ai"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+
+[features]
+default = ["openmp"]
+openmp = ["llama_sys/openmp"]
+cuda = ["llama_sys/cuda"]
+vulkan = ["llama_sys/vulkan"]
+metal = ["llama_sys/metal"]
+
+[dependencies]
+ahash.workspace = true
+config.workspace = true
+data_core.workspace = true
+dirs.workspace = true
+llama_sys = { workspace = true, default-features = false }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol_str = { workspace = true, features = ["serde"] }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

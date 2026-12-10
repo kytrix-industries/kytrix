@@ -1,6 +1,6 @@
-use app_config::widget::{WidgetConfig, WidgetConfigSchemaVersion};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
+use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
 
 use crate::ship::ShipTypeFilter;
 

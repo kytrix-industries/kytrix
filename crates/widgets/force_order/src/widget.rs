@@ -1,14 +1,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
-use app_config::widget::WidgetConfig;
-use market_participants_connector::{
-    catalog::generation::CatalogGenerationId, connector::MarketParticipantsConnector,
-};
-use market_participants_model::{
-    listing::route::{VenueListingKey, VenueRoute},
-    market::units::PositionSide,
-};
+use market_model::{CatalogReader, ListingKey, MarketDataSource, PositionSide, VenueRoute};
 use time::UtcOffset;
 use ui_core::{math::px, tree::NodeId};
 use ui_kit::prelude::*;
@@ -40,12 +33,13 @@ enum RouteStatus {
 struct TrackedRoute {
     generation: u64,
     status: RouteStatus,
-    listing_keys: Vec<VenueListingKey>,
+    listing_keys: Vec<ListingKey>,
 }
 
 pub struct ForceOrderWidget {
     body_slot: NodeId,
-    connector: Option<Arc<MarketParticipantsConnector>>,
+    catalog: Option<Arc<dyn CatalogReader>>,
+    market: Option<Arc<dyn MarketDataSource>>,
     service: Option<ForceOrderStreamService>,
     routes: AHashMap<VenueRoute, TrackedRoute>,
     has_loaded_routes: bool,
@@ -59,21 +53,24 @@ pub struct ForceOrderWidget {
     mounted_rows: Vec<(u64, NodeId)>,
     actions: UiActionQueue,
     last_host_catalog_gen: u64,
-    last_connector_catalog_gen: Option<CatalogGenerationId>,
+    last_catalog_gen: Option<u64>,
     last_time_zone: UtcOffset,
     ui_dirty: bool,
 }
 
 impl ForceOrderWidget {
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) {
-        if self.connector.is_none() {
-            self.connector = ctx.host.service::<MarketParticipantsConnector>();
+        if self.catalog.is_none() {
+            self.catalog = ctx.host.service::<dyn CatalogReader>();
+        }
+        if self.market.is_none() {
+            self.market = ctx.host.service::<dyn MarketDataSource>();
         }
         if self.service.is_none()
-            && let Some(connector) = &self.connector
+            && let Some(market) = &self.market
         {
             self.service = Some(ForceOrderStreamService::new(
-                Arc::clone(connector),
+                Arc::clone(market),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             ));
@@ -82,29 +79,27 @@ impl ForceOrderWidget {
 
     fn reconcile_catalog(&mut self, ctx: &WidgetContext<'_>) {
         self.ensure_service(ctx);
-        let Some(connector) = self.connector.clone() else {
+        let (Some(catalog), Some(_market)) = (self.catalog.clone(), self.market.as_ref()) else {
             self.has_loaded_routes = false;
             self.has_catalog_entries = false;
             self.has_perpetual_listings = false;
             self.routes.clear();
             self.last_host_catalog_gen = ctx.host.catalog.generation();
-            self.last_connector_catalog_gen = None;
+            self.last_catalog_gen = None;
             self.ui_dirty = true;
             return;
         };
 
-        let discovered = discover_force_order_routes(&connector);
+        let snapshot = catalog.snapshot();
+        let discovered = discover_force_order_routes(&snapshot);
         self.has_loaded_routes = !discovered.is_empty();
-        self.has_catalog_entries = discovered.iter().any(|route| {
-            connector
-                .catalog()
-                .cached_listings(route)
-                .is_some_and(|entries| !entries.is_empty())
-        });
+        self.has_catalog_entries = discovered
+            .iter()
+            .any(|route| snapshot.listings_for_route(route).next().is_some());
 
         let mut desired: AHashMap<VenueRoute, _> = AHashMap::with_capacity(discovered.len());
         for route in discovered {
-            let listings = collect_perpetual_listings(&connector, &route);
+            let listings = collect_perpetual_listings(&snapshot, &route);
             if !listings.is_empty() {
                 desired.insert(route, listings);
             }
@@ -131,7 +126,7 @@ impl ForceOrderWidget {
             let listings = desired
                 .remove(&route)
                 .expect("route was collected from desired keys");
-            let mut keys: Vec<VenueListingKey> = listings.keys().cloned().collect();
+            let mut keys: Vec<ListingKey> = listings.keys().cloned().collect();
             keys.sort();
 
             let needs_start = match self.routes.get(&route) {
@@ -158,9 +153,9 @@ impl ForceOrderWidget {
             }
         }
 
-        self.store.refresh_metadata(&connector);
+        self.store.refresh_metadata(&snapshot);
         self.last_host_catalog_gen = ctx.host.catalog.generation();
-        self.last_connector_catalog_gen = Some(connector.catalog().generation_id());
+        self.last_catalog_gen = Some(snapshot.generation());
         self.ui_dirty = true;
     }
 
@@ -178,7 +173,7 @@ impl ForceOrderWidget {
 
     fn compute_surface_status(&self, lang: &LanguageState) -> (WidgetStatusState, bool) {
         let has_rows = !self.store.is_empty();
-        if self.connector.is_none() || !self.has_loaded_routes {
+        if self.catalog.is_none() || self.market.is_none() || !self.has_loaded_routes {
             return (
                 WidgetStatusState::Waiting(market_unloaded_notice(lang)),
                 false,
@@ -335,10 +330,11 @@ impl Widget for ForceOrderWidget {
             None => (ForceOrderStore::default(), 0.0, None),
         };
 
-        let connector = ctx.host.service::<MarketParticipantsConnector>();
-        let service = connector.as_ref().map(|conn| {
+        let catalog = ctx.host.service::<dyn CatalogReader>();
+        let market = ctx.host.service::<dyn MarketDataSource>();
+        let service = market.as_ref().map(|source| {
             ForceOrderStreamService::new(
-                Arc::clone(conn),
+                Arc::clone(source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             )
@@ -346,7 +342,8 @@ impl Widget for ForceOrderWidget {
 
         let mut widget = Self {
             body_slot: init.body_slot,
-            connector,
+            catalog,
+            market,
             service,
             routes: AHashMap::with_capacity(4),
             has_loaded_routes: false,
@@ -360,7 +357,7 @@ impl Widget for ForceOrderWidget {
             mounted_rows: Vec::new(),
             actions: Rc::new(RefCell::new(Vec::new())),
             last_host_catalog_gen: ctx.host.catalog.generation(),
-            last_connector_catalog_gen: None,
+            last_catalog_gen: None,
             last_time_zone: ctx.host.current_time_zone(ctx.reactive),
             ui_dirty: true,
         };
@@ -371,18 +368,16 @@ impl Widget for ForceOrderWidget {
     }
 
     fn poll_async(&mut self, ctx: &mut WidgetContext<'_>) {
-        if self.connector.is_none() {
+        if self.catalog.is_none() || self.market.is_none() {
             self.ensure_service(ctx);
-            if self.connector.is_some() {
+            if self.catalog.is_some() && self.market.is_some() {
                 self.reconcile_catalog(ctx);
             }
         }
 
         let host_gen = ctx.host.catalog.generation();
-        let connector_gen = self.connector.as_ref().map(|c| c.catalog().generation_id());
-        if host_gen != self.last_host_catalog_gen
-            || connector_gen != self.last_connector_catalog_gen
-        {
+        let catalog_gen = self.catalog.as_ref().map(|c| c.snapshot().generation());
+        if host_gen != self.last_host_catalog_gen || catalog_gen != self.last_catalog_gen {
             self.reconcile_catalog(ctx);
         }
 
@@ -465,10 +460,11 @@ impl Widget for ForceOrderWidget {
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
         self.reconcile_catalog(ctx);
-        let Some(connector) = self.connector.clone() else {
+        let Some(catalog) = self.catalog.clone() else {
             self.flush_render(ctx, None);
             return;
         };
+        let snapshot = catalog.snapshot();
 
         let failed_routes: Vec<VenueRoute> = self
             .routes
@@ -478,12 +474,12 @@ impl Widget for ForceOrderWidget {
             .collect();
 
         for route in failed_routes {
-            let listings = collect_perpetual_listings(&connector, &route);
+            let listings = collect_perpetual_listings(&snapshot, &route);
             if listings.is_empty() {
                 continue;
             }
             if let Some(tracked) = self.routes.get_mut(&route) {
-                let mut keys: Vec<VenueListingKey> = listings.keys().cloned().collect();
+                let mut keys: Vec<ListingKey> = listings.keys().cloned().collect();
                 keys.sort();
                 tracked.listing_keys = keys;
                 tracked.generation = tracked.generation.wrapping_add(1).max(1);

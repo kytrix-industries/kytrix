@@ -7,11 +7,9 @@ edition.workspace = true
 [dependencies]
 accesskit.workspace = true
 ahash.workspace = true
-app_config.workspace = true
-futures.workspace = true
+data_core.workspace = true
 i18n.workspace = true
-market_participants_connector.workspace = true
-market_participants_model.workspace = true
+market_model.workspace = true
 serde.workspace = true
 smol_str = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
@@ -22,9 +20,8 @@ ui_kit.workspace = true
 widget.workspace = true
 
 [dev-dependencies]
-app_config_provider.workspace = true
-market_participants_connector = { workspace = true, features = ["test-support"] }
-network.workspace = true
+i18n_locales.workspace = true
+market_model = { workspace = true, features = ["test-support"] }
 parking_lot.workspace = true
 serde_json.workspace = true
 time.workspace = true

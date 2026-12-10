@@ -1,14 +1,8 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
-use app_config::widget::WidgetConfig;
-use i18n::language::codes::LanguageCode;
-use kytrix_service_provider::service::{
-    connector::KytrixServiceConnector,
-    engine::{KytrixAccountSession, XSubscriptionEvent},
-    x::{XMutationOutcome, XProfile},
-};
-use network::transport::hub::{TransportHub, TransportPolicy};
+use i18n::Locale;
+use kytrix_model::{KytrixDataSource, MediaStore, MutationOutcome, XStreamEvent, XUserProfile};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::{
@@ -22,16 +16,12 @@ use widget::prelude::*;
 use crate::{
     config::XConfig,
     dialog::{DialogRenderContext, ManageAccountsDialog},
-    media::{
-        SharedXMediaTransport, XMediaCache, XMediaCacheConfig, XMediaDownloader,
-        XMediaTransportHandle,
-    },
     model::{
-        DialogError, DialogNotice, MediaEntry, SelectionData, TweetFeed, XWarm, XWidgetError,
-        empty_accounts_notice, logged_out_notice, push_plausible_url, retain_unnamed_hints,
-        valid_search_query,
+        DialogError, DialogNotice, EntitlementQuota, MediaEntry, SelectionData, TweetFeed, XWarm,
+        XWidgetError, empty_accounts_notice, logged_out_notice, push_plausible_url,
+        retain_unnamed_hints, valid_search_query,
     },
-    service::{MediaUpdate, SessionLimitSnapshot, XRpcOutput, XRpcSlot, XService, XStreamEvent},
+    service::{EntitlementSnapshot, MediaUpdate, TimelineEvent, XRpcOutput, XRpcSlot, XService},
     ui::{
         DEFAULT_FEED_VIEWPORT_HEIGHT_PX, DEFAULT_FEED_VIEWPORT_WIDTH_PX, FeedRenderState,
         ToolbarRenderState, UiAction, UiActionQueue, build_feed_virtual_model,
@@ -42,20 +32,20 @@ use crate::{
 pub struct XWidget {
     body_slot: NodeId,
     toolbar_slot: NodeId,
-    connector: Option<Arc<KytrixServiceConnector>>,
+    source: Option<Arc<dyn KytrixDataSource>>,
+    media_store: Option<Arc<dyn MediaStore>>,
     service: Option<XService>,
-    session: Option<KytrixAccountSession>,
     actions: UiActionQueue,
     shaper: Option<TextShaper>,
     account_id: Option<SmolStr>,
     last_account_gen: u64,
-    last_language: LanguageCode,
+    last_language: Locale,
     last_time_zone: UtcOffset,
     last_viewport: LogicalSize,
     selections: Option<SelectionData>,
     hints: AHashMap<SmolStr, SmolStr>,
-    session_limit: Option<u32>,
-    session_limit_override: Option<u32>,
+    session_quota: Option<EntitlementQuota>,
+    session_quota_override: Option<EntitlementQuota>,
     feed: TweetFeed,
     media: AHashMap<SmolStr, MediaEntry>,
     flash_tweet_id: Option<SmolStr>,
@@ -68,10 +58,10 @@ pub struct XWidget {
     fetching_selections: bool,
     searching_users: bool,
     mutating_selections: bool,
-    pending_fetch_on_session: bool,
     error: Option<XWidgetError>,
+    error_from_selections: bool,
     dialog_load_error: Option<DialogError>,
-    search_results: Option<Arc<[XProfile]>>,
+    search_results: Option<Arc<[XUserProfile]>>,
     search_error: Option<DialogError>,
     dialog: Option<ManageAccountsDialog>,
     toolbar_dirty: bool,
@@ -81,31 +71,23 @@ pub struct XWidget {
 
 impl XWidget {
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) -> bool {
-        if self.connector.is_none() {
-            self.connector = ctx.host.service::<KytrixServiceConnector>();
+        if self.source.is_none() {
+            self.source = ctx.host.service::<dyn KytrixDataSource>();
+        }
+        if self.media_store.is_none()
+            && let Some(store) = ctx.host.service::<dyn MediaStore>()
+        {
+            if let Some(service) = self.service.as_mut() {
+                service.set_media_store(Arc::clone(&store));
+            }
+            self.media_store = Some(store);
         }
         if self.service.is_none()
-            && let Some(connector) = &self.connector
+            && let Some(source) = &self.source
         {
-            let transport = ctx
-                .host
-                .service::<XMediaTransportHandle>()
-                .map(|handle| (*handle).clone())
-                .unwrap_or_else(|| {
-                    let hub = Arc::new(TransportHub::new(TransportPolicy::default()));
-                    let net_config = ctx.host.network_config.current();
-                    XMediaTransportHandle::new(SharedXMediaTransport::new(hub, net_config))
-                });
-            let cache_config = ctx
-                .host
-                .service::<XMediaCacheConfig>()
-                .map(|cfg| (*cfg).clone())
-                .unwrap_or_default();
-            let downloader =
-                XMediaDownloader::new(transport, XMediaCache::from_config(cache_config));
             self.service = Some(XService::new(
-                Arc::clone(connector),
-                downloader,
+                Arc::clone(source),
+                self.media_store.clone(),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             ));
@@ -114,36 +96,42 @@ impl XWidget {
     }
 
     fn effective_limit(&self) -> Option<usize> {
-        if let Some(override_limit) = self.session_limit_override {
-            return Some(override_limit as usize);
+        if let Some(override_quota) = self.session_quota_override {
+            return match override_quota {
+                EntitlementQuota::Limited(limit) => Some(limit as usize),
+                EntitlementQuota::Unlimited => None,
+            };
         }
         match (
-            self.session_limit,
+            self.session_quota,
             self.selections.as_ref().map(SelectionData::limit),
         ) {
-            (Some(session_lim), Some(resp_lim)) => Some((session_lim as usize).min(resp_lim)),
-            (Some(session_lim), None) => Some(session_lim as usize),
+            (Some(EntitlementQuota::Unlimited), _) => None,
+            (Some(EntitlementQuota::Limited(session_lim)), Some(resp_lim)) => {
+                Some((session_lim as usize).min(resp_lim))
+            }
+            (Some(EntitlementQuota::Limited(session_lim)), None) => Some(session_lim as usize),
             (None, Some(resp_lim)) => Some(resp_lim),
             (None, None) => None,
         }
     }
 
-    fn apply_session_limit(&mut self, snapshot: Option<SessionLimitSnapshot>) {
+    fn apply_entitlements(&mut self, snapshot: Option<EntitlementSnapshot>) {
         let Some(snapshot) = snapshot else {
             return;
         };
-        let Some(limit) = snapshot.limit else {
+        let Some(quota) = snapshot.quota else {
             return;
         };
         let changed = if snapshot.revision > 1 {
-            let prev = self.session_limit_override;
-            self.session_limit = Some(limit);
-            self.session_limit_override = Some(limit);
-            prev != self.session_limit_override
+            let prev = self.session_quota_override;
+            self.session_quota = Some(quota);
+            self.session_quota_override = Some(quota);
+            prev != self.session_quota_override
         } else {
-            let prev = self.session_limit;
-            self.session_limit = Some(limit);
-            prev != self.session_limit
+            let prev = self.session_quota;
+            self.session_quota = Some(quota);
+            prev != self.session_quota
         };
         if changed {
             self.toolbar_dirty = true;
@@ -189,8 +177,12 @@ impl XWidget {
         }
         for url in urls {
             if !self.media.contains_key(&url) {
-                self.media.insert(url.clone(), MediaEntry::Loading);
-                service.request_media(url);
+                let entry = if service.request_media(url.clone()) {
+                    MediaEntry::Loading
+                } else {
+                    MediaEntry::Failed
+                };
+                self.media.insert(url, entry);
             }
         }
     }
@@ -250,11 +242,10 @@ impl XWidget {
         if let Some(mut dialog) = self.dialog.take() {
             dialog.close(&mut ctx.ui);
         }
-        self.session = None;
         self.selections = None;
         self.hints.clear();
-        self.session_limit = None;
-        self.session_limit_override = None;
+        self.session_quota = None;
+        self.session_quota_override = None;
         self.feed.clear();
         self.media.clear();
         self.flash_tweet_id = None;
@@ -265,8 +256,8 @@ impl XWidget {
         self.fetching_selections = false;
         self.searching_users = false;
         self.mutating_selections = false;
-        self.pending_fetch_on_session = false;
         self.error = None;
+        self.error_from_selections = false;
         self.dialog_load_error = None;
         self.search_results = None;
         self.search_error = None;
@@ -279,8 +270,8 @@ impl XWidget {
         if let Some(service) = self.service.as_mut() {
             service.stop_all();
         }
-        self.session = None;
         self.error = None;
+        self.error_from_selections = false;
         self.dialog_load_error = None;
         self.search_error = None;
         self.stream_active = false;
@@ -307,10 +298,6 @@ impl XWidget {
             self.media.clear();
         }
 
-        let Some(account_id) = self.account_id.clone() else {
-            return;
-        };
-
         if !self.ensure_service(ctx) {
             self.error = Some(XWidgetError::Unavailable);
             self.toolbar_dirty = true;
@@ -319,16 +306,15 @@ impl XWidget {
             return;
         }
 
-        self.pending_fetch_on_session = true;
-        let initial_limit = if let Some(service) = self.service.as_mut() {
-            service.start_session_watch();
-            let limit = service.current_session_limit();
-            service.start_timeline(account_id);
-            limit
+        let initial_entitlements = if let Some(service) = self.service.as_mut() {
+            service.start_entitlements_watch();
+            let snapshot = service.current_entitlements();
+            service.start_timeline();
+            snapshot
         } else {
             None
         };
-        self.apply_session_limit(initial_limit);
+        self.apply_entitlements(initial_entitlements);
         if preserve_warm {
             self.ensure_media_requests();
         }
@@ -343,13 +329,9 @@ impl XWidget {
             return;
         }
         self.dialog_load_error = None;
-        if let (Some(service), Some(session)) = (self.service.as_mut(), self.session.clone()) {
+        if let Some(service) = self.service.as_mut() {
             self.fetching_selections = true;
-            self.pending_fetch_on_session = false;
-            service.fetch_selections(session);
-        } else {
-            self.pending_fetch_on_session = true;
-            self.fetching_selections = true;
+            service.fetch_selections();
         }
         if let Some(dialog) = self.dialog.as_mut() {
             dialog.mark_body_dirty();
@@ -369,7 +351,7 @@ impl XWidget {
             }
             return;
         }
-        let (Some(service), Some(session)) = (self.service.as_mut(), self.session.clone()) else {
+        let Some(service) = self.service.as_mut() else {
             if let Some(dialog) = self.dialog.as_mut() {
                 dialog.set_notice(Some(DialogNotice::Error(DialogError::StreamUnavailable)));
             }
@@ -382,7 +364,7 @@ impl XWidget {
             dialog.mark_body_dirty();
         }
         let trimmed = SmolStr::new(raw_query.trim());
-        service.search_users(session, trimmed);
+        service.search_users(trimmed);
     }
 
     fn submit_add_account(&mut self, username: SmolStr) {
@@ -401,8 +383,9 @@ impl XWidget {
             }
             return;
         }
-        let limit = self.effective_limit().unwrap_or_else(|| selections.limit());
-        if selections.len() >= limit {
+        if let Some(limit) = self.effective_limit()
+            && selections.len() >= limit
+        {
             let current = selections.len();
             if let Some(dialog) = self.dialog.as_mut() {
                 dialog.set_notice(Some(DialogNotice::Error(DialogError::QuotaFull {
@@ -412,7 +395,7 @@ impl XWidget {
             }
             return;
         }
-        let (Some(service), Some(session)) = (self.service.as_mut(), self.session.clone()) else {
+        let Some(service) = self.service.as_mut() else {
             if let Some(dialog) = self.dialog.as_mut() {
                 dialog.set_notice(Some(DialogNotice::Error(DialogError::StreamUnavailable)));
             }
@@ -423,14 +406,14 @@ impl XWidget {
             dialog.set_notice(None);
             dialog.mark_body_dirty();
         }
-        service.add_selection(session, username);
+        service.add_selection(username);
     }
 
     fn submit_delete_account(&mut self, x_user_id: SmolStr) {
         if self.account_id.is_none() || self.fetching_selections || self.mutating_selections {
             return;
         }
-        let (Some(service), Some(session)) = (self.service.as_mut(), self.session.clone()) else {
+        let Some(service) = self.service.as_mut() else {
             if let Some(dialog) = self.dialog.as_mut() {
                 dialog.set_notice(Some(DialogNotice::Error(DialogError::StreamUnavailable)));
             }
@@ -441,52 +424,50 @@ impl XWidget {
             dialog.set_notice(None);
             dialog.mark_body_dirty();
         }
-        service.delete_selection(session, x_user_id);
+        service.delete_selection(x_user_id);
     }
 
     fn drain_service_updates(&mut self) {
-        let (session_limits, stream_events, rpc_results, media_updates) = {
+        let (entitlements, stream_events, rpc_results, media_updates) = {
             let Some(service) = self.service.as_mut() else {
                 return;
             };
             (
-                service.drain_session_limits(),
+                service.drain_entitlements(),
                 service.drain_stream_events(),
                 service.drain_rpc_results(),
                 service.drain_media_updates(),
             )
         };
 
-        for limit in session_limits {
-            self.apply_session_limit(limit);
+        for snapshot in entitlements {
+            self.apply_entitlements(snapshot);
         }
 
         let mut need_media_scan = false;
 
         for event in stream_events {
             match event {
-                XStreamEvent::Connecting => {
+                TimelineEvent::Connecting => {
                     self.stream_active = false;
                     self.status_dirty = true;
                     if let Some(dialog) = self.dialog.as_mut() {
                         dialog.mark_body_dirty();
                     }
                 }
-                XStreamEvent::SessionReady(session) => {
-                    self.session = Some(session.clone());
-                    if self.pending_fetch_on_session || self.selections.is_none() {
-                        self.pending_fetch_on_session = false;
+                TimelineEvent::Subscribed => {
+                    if !self.fetching_selections {
                         self.fetching_selections = true;
                         self.dialog_load_error = None;
                         if let Some(service) = self.service.as_mut() {
-                            service.fetch_selections(session);
+                            service.fetch_selections();
                         }
                     }
                     if let Some(dialog) = self.dialog.as_mut() {
                         dialog.mark_body_dirty();
                     }
                 }
-                XStreamEvent::History(batch) => {
+                TimelineEvent::History(batch) => {
                     self.history_loaded = true;
                     let changed = self.feed.accept_batch(batch);
                     if changed {
@@ -495,9 +476,9 @@ impl XWidget {
                     }
                     self.status_dirty = true;
                 }
-                XStreamEvent::Active => {
+                TimelineEvent::Active => {
                     self.stream_active = true;
-                    if !matches!(self.error, Some(XWidgetError::Api(_))) {
+                    if !self.error_from_selections {
                         self.error = None;
                     }
                     self.status_dirty = true;
@@ -506,8 +487,8 @@ impl XWidget {
                         dialog.mark_body_dirty();
                     }
                 }
-                XStreamEvent::Event(sub_event) => match sub_event {
-                    XSubscriptionEvent::Profile(profile) => {
+                TimelineEvent::Event(sub_event) => match sub_event {
+                    XStreamEvent::Profile(profile) => {
                         let changed = self.feed.upsert_profile(profile);
                         let pruned = self.feed.prune_profiles();
                         if changed || pruned {
@@ -515,9 +496,9 @@ impl XWidget {
                             self.body_dirty = true;
                         }
                     }
-                    XSubscriptionEvent::XTweet(tweet) => {
-                        let tweet_id = tweet.tweet_id.clone();
-                        if let Some(inserted_idx) = self.feed.push(tweet) {
+                    XStreamEvent::Post(post) => {
+                        let post_id = post.post_id.clone();
+                        if let Some(inserted_idx) = self.feed.push(post) {
                             let _ = self.feed.prune_profiles();
                             if self.scroll_y > 0.5
                                 && inserted_idx == 0
@@ -526,22 +507,27 @@ impl XWidget {
                                 self.scroll_y +=
                                     estimate_tweet_row_height(item, self.viewport_width);
                             }
-                            self.flash_tweet_id = Some(tweet_id);
+                            self.flash_tweet_id = Some(post_id);
                             need_media_scan = true;
                             self.body_dirty = true;
                             self.status_dirty = true;
                         }
                     }
                 },
-                XStreamEvent::Failed(error) => {
+                TimelineEvent::Failed(error) => {
                     self.stream_active = false;
                     if error.is_entitlement_required() {
                         self.feed.clear();
                         self.selections = None;
                         self.hints.clear();
                         self.warm_restored = false;
+                        self.fetching_selections = false;
+                        if let Some(service) = self.service.as_mut() {
+                            service.cancel_selections_fetch();
+                        }
                     }
                     self.error = Some(error);
+                    self.error_from_selections = false;
                     self.toolbar_dirty = true;
                     self.body_dirty = true;
                     self.status_dirty = true;
@@ -559,13 +545,14 @@ impl XWidget {
                     match result {
                         Ok(data) => {
                             self.dialog_load_error = None;
-                            if matches!(self.error, Some(XWidgetError::Api(_))) {
+                            if self.error_from_selections {
                                 self.error = None;
+                                self.error_from_selections = false;
                             }
                             self.set_selections(Some(data));
                         }
-                        Err(api_err) => {
-                            let dialog_err = DialogError::Api(api_err.clone());
+                        Err(service_err) => {
+                            let dialog_err = DialogError::Service(service_err.clone());
                             self.dialog_load_error = Some(dialog_err.clone());
                             if let Some(dialog) = self.dialog.as_mut() {
                                 if self.selections.is_some() {
@@ -575,7 +562,8 @@ impl XWidget {
                                 }
                             }
                             if self.selections.is_none() && self.error.is_none() {
-                                self.error = Some(XWidgetError::from_api(api_err));
+                                self.error = Some(XWidgetError::Service(service_err));
+                                self.error_from_selections = true;
                                 self.status_dirty = true;
                             }
                         }
@@ -589,9 +577,9 @@ impl XWidget {
                             self.search_results = Some(profiles);
                             need_media_scan = true;
                         }
-                        Err(api_err) => {
+                        Err(service_err) => {
                             self.search_results = None;
-                            self.search_error = Some(DialogError::Api(api_err));
+                            self.search_error = Some(DialogError::Service(service_err));
                         }
                     }
                     if let Some(dialog) = self.dialog.as_mut() {
@@ -601,7 +589,7 @@ impl XWidget {
                 (XRpcSlot::MutateSelection, XRpcOutput::Added { username, outcome }) => {
                     self.mutating_selections = false;
                     match outcome {
-                        XMutationOutcome::Confirmed(selection) => {
+                        MutationOutcome::Confirmed(selection) => {
                             if selection.profile.is_none() {
                                 self.hints.insert(selection.x_user_id.clone(), username);
                             }
@@ -616,14 +604,14 @@ impl XWidget {
                                 dialog.set_notice(Some(DialogNotice::Added));
                             }
                         }
-                        XMutationOutcome::Rejected(api_err) => {
+                        MutationOutcome::Rejected(service_err) => {
                             if let Some(dialog) = self.dialog.as_mut() {
-                                dialog.set_notice(Some(DialogNotice::Error(DialogError::Api(
-                                    api_err,
+                                dialog.set_notice(Some(DialogNotice::Error(DialogError::Service(
+                                    service_err,
                                 ))));
                             }
                         }
-                        XMutationOutcome::Unknown(unknown) => {
+                        MutationOutcome::Unknown(unknown) => {
                             if let Some(dialog) = self.dialog.as_mut() {
                                 dialog.set_notice(Some(DialogNotice::Error(DialogError::Unknown(
                                     unknown,
@@ -635,7 +623,7 @@ impl XWidget {
                 (XRpcSlot::MutateSelection, XRpcOutput::Deleted { x_user_id, outcome }) => {
                     self.mutating_selections = false;
                     match outcome {
-                        XMutationOutcome::Confirmed(()) => {
+                        MutationOutcome::Confirmed(()) => {
                             self.hints.remove(&x_user_id);
                             let updated = self
                                 .selections
@@ -648,14 +636,14 @@ impl XWidget {
                                 dialog.set_notice(None);
                             }
                         }
-                        XMutationOutcome::Rejected(api_err) => {
+                        MutationOutcome::Rejected(service_err) => {
                             if let Some(dialog) = self.dialog.as_mut() {
-                                dialog.set_notice(Some(DialogNotice::Error(DialogError::Api(
-                                    api_err,
+                                dialog.set_notice(Some(DialogNotice::Error(DialogError::Service(
+                                    service_err,
                                 ))));
                             }
                         }
-                        XMutationOutcome::Unknown(unknown) => {
+                        MutationOutcome::Unknown(unknown) => {
                             if let Some(dialog) = self.dialog.as_mut() {
                                 dialog.set_notice(Some(DialogNotice::Error(DialogError::Unknown(
                                     unknown,
@@ -774,10 +762,16 @@ impl XWidget {
                     }
                 }
                 UiAction::RetryMedia(url) => {
-                    self.media.insert(url.clone(), MediaEntry::Loading);
-                    if let Some(service) = self.service.as_mut() {
-                        service.retry_media(url);
-                    }
+                    let entry = if self
+                        .service
+                        .as_mut()
+                        .is_some_and(|service| service.retry_media(url.clone()))
+                    {
+                        MediaEntry::Loading
+                    } else {
+                        MediaEntry::Failed
+                    };
+                    self.media.insert(url, entry);
                     self.body_dirty = true;
                 }
                 UiAction::OpenUrl(url) => {
@@ -958,15 +952,15 @@ impl Widget for XWidget {
             .warm
             .filter(|warm| account_id.as_ref() == Some(&warm.account_id));
         let mut selections = None;
-        let mut session_limit = None;
-        let mut session_limit_override = None;
+        let mut session_quota = None;
+        let mut session_quota_override = None;
         let mut feed = TweetFeed::new();
         let mut scroll_y = 0.0_f32;
         let mut warm_restored = false;
         if let Some(warm) = matching_warm {
             selections = warm.selections;
-            session_limit = warm.session_limit;
-            session_limit_override = warm.session_limit_override;
+            session_quota = warm.session_quota;
+            session_quota_override = warm.session_quota_override;
             feed = TweetFeed::from_warm(warm.tweets, warm.profiles);
             scroll_y = warm.scroll_y;
             warm_restored = true;
@@ -975,9 +969,9 @@ impl Widget for XWidget {
         let mut widget = Self {
             body_slot: init.body_slot,
             toolbar_slot: init.toolbar_slot,
-            connector: None,
+            source: None,
+            media_store: None,
             service: None,
-            session: None,
             actions: Rc::new(RefCell::new(Vec::new())),
             shaper: None,
             account_id,
@@ -987,8 +981,8 @@ impl Widget for XWidget {
             last_viewport,
             selections,
             hints: AHashMap::new(),
-            session_limit,
-            session_limit_override,
+            session_quota,
+            session_quota_override,
             feed,
             media: AHashMap::new(),
             flash_tweet_id: None,
@@ -1001,8 +995,8 @@ impl Widget for XWidget {
             fetching_selections: false,
             searching_users: false,
             mutating_selections: false,
-            pending_fetch_on_session: false,
             error: None,
+            error_from_selections: false,
             dialog_load_error: None,
             search_results: None,
             search_error: None,
@@ -1026,6 +1020,11 @@ impl Widget for XWidget {
                 self.account_id = next_account;
                 self.start_for_current_account(ctx, false);
             }
+        }
+
+        if self.source.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
+            let preserve_warm = self.warm_restored || !self.feed.is_empty();
+            self.start_for_current_account(ctx, preserve_warm);
         }
 
         let current_lang = ctx.host.language.current();
@@ -1083,8 +1082,8 @@ impl Widget for XWidget {
         Some(XWarm {
             account_id,
             selections: self.selections.clone(),
-            session_limit: self.session_limit,
-            session_limit_override: self.session_limit_override,
+            session_quota: self.session_quota,
+            session_quota_override: self.session_quota_override,
             tweets: self.feed.to_vec(),
             profiles: self.feed.profiles_clone(),
             scroll_y: self.scroll_y,
@@ -1096,7 +1095,6 @@ impl Widget for XWidget {
             service.shutdown();
         }
         self.service = None;
-        self.session = None;
         if let Some(mut dialog) = self.dialog.take() {
             dialog.close(&mut ctx.ui);
         }

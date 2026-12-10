@@ -6,43 +6,18 @@ use std::{
     time::Duration,
 };
 
-use app_config::{
-    widget::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion},
-    workspace::{
-        PaneContentSpec, PaneSpec, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceLayout,
-        WorkspacesDocument,
-    },
+use data_core::{BoxFuture, DataStream, Decimal, PushOutcome, UnixMillis, parse_decimal};
+use i18n::Locale;
+use market_model::{
+    Adjustment, Candle, CandleQuery, CatalogReader, ForceOrder, ListingKey, LongShortRatioPoint,
+    MarketDataSource, MarketError, MarketTrade, OpenInterestPoint, OrderBookLevel,
+    OrderBookSnapshot, OrderBookUpdate, POLYMARKET_PREDICT, PredictionCategory,
+    PredictionEventCard, PredictionEventDetail, PredictionEventRef, PredictionEventsPage,
+    PredictionEventsQuery, PredictionLeg, PredictionLegRef, PredictionMarket, PredictionMarketRef,
+    PredictionOptionSummary, PredictionOrderBook, PredictionOrderBookUpdate, PredictionPricePoint,
+    PredictionRange, PredictionSeries, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker,
+    TimeFrame, VenueId, VenueRoute, test_support::FakeMarketHub, venue_descriptor,
 };
-use app_config_provider::notification::ConfigNotification;
-use i18n::language::codes::LanguageCode;
-use market_participants_connector::{
-    adapter::{
-        request::ProtocolRequest,
-        response::{ProtocolEvent, ProtocolResponse},
-    },
-    catalog::store::Catalog,
-    connector::{MarketParticipantsConnector, MarketParticipantsConnectorInput},
-    error::MarketParticipantError,
-    runtime::MarketParticipantNetworkSnapshot,
-    test_support::{FakeMarketAdapter, definitions, subscription_channel},
-};
-use market_participants_model::{
-    decimal::{Fraction, Quantity, Tick},
-    identifier::{CtfTokenId, IdentifierValue, VenueId, VenueScopeId},
-    listing::{
-        route::{VenueListingKey, VenueRoute},
-        venue::{PolymarketProtocolVersion, VenueListingId},
-    },
-    outcome::{OutcomeGroupId, OutcomeLegRef, OutcomeMemberId, OutcomeSideId},
-    prediction::{
-        PredictionBookLevel, PredictionBookLevelChange, PredictionCategory, PredictionEventCard,
-        PredictionEventRef, PredictionEventView, PredictionEventsPage, PredictionLeg,
-        PredictionMarket, PredictionMarketGroup, PredictionMarketRef, PredictionNativeLeg,
-        PredictionOptionCard, PredictionOrderBook, PredictionOrderBookUpdate, PredictionPricePoint,
-        PredictionRange, PredictionSeries,
-    },
-};
-use network::transport::hub::{TransportHub, TransportPolicy};
 use prediction_market::{
     PredictionMarketConfig, PredictionMarketWidget,
     book::group_book,
@@ -52,7 +27,6 @@ use prediction_market::{
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
-use tokio::sync::mpsc::UnboundedSender;
 use ui_core::{
     event::InputKind,
     headless::HeadlessBackend,
@@ -61,6 +35,7 @@ use ui_core::{
 use ui_kit::theme::Appearance;
 use widget::{
     identity::{PaneId, WorkspaceId},
+    prelude::*,
     registry::WidgetRegistry,
     test_support::{
         WidgetTestHarness, assert_contained_within, assert_contains_text, assert_has_a11y_role,
@@ -70,105 +45,82 @@ use widget::{
     },
 };
 
-type EventSender = UnboundedSender<Result<ProtocolEvent, MarketParticipantError>>;
-
 fn polymarket_route() -> VenueRoute {
-    VenueRoute::new(
-        VenueId::Polymarket,
-        VenueScopeId::new("predict").expect("predict scope"),
-    )
+    VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT)
 }
 
-fn parse_fraction(s: &str) -> Fraction {
-    s.parse().expect("valid fraction")
-}
-
-fn parse_qty(s: &str) -> Quantity {
-    s.parse().expect("valid quantity")
-}
-
-fn parse_tick(s: &str) -> Tick {
-    s.parse().expect("valid tick")
-}
-
-fn make_hex_identity(seed: u8) -> String {
-    format!("v1/{:02x}{}", seed, "a".repeat(62))
-}
-
-fn make_leg_ref(seed: u8) -> OutcomeLegRef {
-    OutcomeLegRef {
-        group: OutcomeGroupId::from_identity_value(&make_hex_identity(seed)).expect("group id"),
-        member: OutcomeMemberId::from_identity_value(&make_hex_identity(seed.wrapping_add(30)))
-            .expect("member id"),
-        side: OutcomeSideId::from_identity_value(&make_hex_identity(seed.wrapping_add(60)))
-            .expect("side id"),
-    }
-}
-
-fn make_listing_key(seed: u8) -> VenueListingKey {
-    let val = format!(
-        "listing-id/v1/{:02x}{}",
-        seed.wrapping_add(90),
-        "a".repeat(62)
-    );
-    VenueListingKey {
+fn polymarket_scope() -> ScopeDescriptor {
+    let caps = venue_descriptor(VenueId::Polymarket)
+        .scopes
+        .iter()
+        .find(|s| s.scope == POLYMARKET_PREDICT)
+        .expect("polymarket scope")
+        .capabilities;
+    ScopeDescriptor {
         route: polymarket_route(),
-        listing_id: VenueListingId::from_identity_value(&val).expect("listing id"),
+        capabilities: caps,
+        has_catalog: false,
     }
 }
 
-fn make_leg(seed: u8, label: &str, prob: &str) -> PredictionLeg {
-    PredictionLeg {
-        leg: make_leg_ref(seed),
-        label: SmolStr::new(label),
-        probability: Some(parse_fraction(prob)),
-        listing: make_listing_key(seed),
-        native: PredictionNativeLeg::Polymarket {
-            protocol: PolymarketProtocolVersion::V1,
-            asset_id: CtfTokenId::new(format!("{}", 10_000 + u32::from(seed)))
-                .expect("valid token id"),
-        },
-    }
+fn parse_dec(s: &str) -> Decimal {
+    parse_decimal(s).expect("valid decimal")
+}
+
+fn ts(ms: i64) -> UnixMillis {
+    UnixMillis::new(ms).expect("valid timestamp")
 }
 
 fn make_event_ref(id: &str) -> PredictionEventRef {
     PredictionEventRef {
         route: polymarket_route(),
-        native_event: IdentifierValue::new(id).expect("event id"),
+        event_id: SmolStr::new(id),
     }
 }
 
 fn make_market_ref(event: &PredictionEventRef, id: &str) -> PredictionMarketRef {
     PredictionMarketRef {
         event: event.clone(),
-        native_market: IdentifierValue::new(id).expect("market id"),
+        market_id: SmolStr::new(id),
     }
 }
 
-fn make_fed_event_view() -> PredictionEventView {
+fn make_leg_ref(market: &PredictionMarketRef, id: &str) -> PredictionLegRef {
+    PredictionLegRef {
+        market: market.clone(),
+        leg_id: SmolStr::new(id),
+    }
+}
+
+fn make_leg(market: &PredictionMarketRef, id: &str, label: &str) -> PredictionLeg {
+    PredictionLeg {
+        leg: make_leg_ref(market, id),
+        label: SmolStr::new(label),
+    }
+}
+
+fn make_fed_event_detail() -> PredictionEventDetail {
     let event = make_event_ref("evt-fed-2026");
     let m_mar = make_market_ref(&event, "mkt-mar");
     let m_jun = make_market_ref(&event, "mkt-jun");
     let m_dec = make_market_ref(&event, "mkt-dec");
 
-    let mar_yes = make_leg(1, "Yes", "0.62");
-    let mar_no = make_leg(2, "No", "0.38");
-    let jun_yes = make_leg(3, "Cut 25bp", "0.48");
-    let jun_no = make_leg(4, "Hold", "0.52");
-    let dec_yes = make_leg(5, "Hike", "0.18");
-    let dec_no = make_leg(6, "No Hike", "0.82");
+    let mar_yes = make_leg(&m_mar, "leg-1", "Yes");
+    let mar_no = make_leg(&m_mar, "leg-2", "No");
+    let jun_yes = make_leg(&m_jun, "leg-3", "Cut 25bp");
+    let jun_no = make_leg(&m_jun, "leg-4", "Hold");
+    let dec_yes = make_leg(&m_dec, "leg-5", "Hike");
+    let dec_no = make_leg(&m_dec, "leg-6", "No Hike");
 
-    PredictionEventView {
+    PredictionEventDetail {
         event,
         title: SmolStr::new_static("Fed Rate Decision"),
-        category: PredictionCategory::new("macro", "Macro"),
-        ends_at: Some(1_790_000_000_000),
         markets: vec![
             PredictionMarket {
                 market: m_mar,
-                question: SmolStr::new_static("Fed cuts in March 2026?"),
                 label: SmolStr::new_static("Mar 2026"),
-                group: PredictionMarketGroup::new("cut", "Rate Cut"),
+                group_key: SmolStr::new_static("cut"),
+                group_label: SmolStr::new_static("Rate Cut"),
                 headline: true,
                 open: true,
                 default_leg: Some(mar_yes.leg.clone()),
@@ -176,9 +128,9 @@ fn make_fed_event_view() -> PredictionEventView {
             },
             PredictionMarket {
                 market: m_jun,
-                question: SmolStr::new_static("Fed cuts in June 2026?"),
                 label: SmolStr::new_static("Jun 2026"),
-                group: PredictionMarketGroup::new("cut", "Rate Cut"),
+                group_key: SmolStr::new_static("cut"),
+                group_label: SmolStr::new_static("Rate Cut"),
                 headline: false,
                 open: true,
                 default_leg: Some(jun_yes.leg.clone()),
@@ -186,9 +138,9 @@ fn make_fed_event_view() -> PredictionEventView {
             },
             PredictionMarket {
                 market: m_dec,
-                question: SmolStr::new_static("Fed hikes in Dec 2026?"),
                 label: SmolStr::new_static("Dec 2026"),
-                group: PredictionMarketGroup::new("hike", "Rate Hike"),
+                group_key: SmolStr::new_static("hike"),
+                group_label: SmolStr::new_static("Rate Hike"),
                 headline: false,
                 open: true,
                 default_leg: Some(dec_yes.leg.clone()),
@@ -200,56 +152,48 @@ fn make_fed_event_view() -> PredictionEventView {
 
 fn make_event_cards() -> Vec<PredictionEventCard> {
     let fed_event = make_event_ref("evt-fed-2026");
-    let fed_mkt = make_market_ref(&fed_event, "mkt-mar");
     let btc_event = make_event_ref("evt-btc-150k");
-    let btc_mkt = make_market_ref(&btc_event, "mkt-btc");
     vec![
         PredictionEventCard {
             event: fed_event,
             title: SmolStr::new_static("Fed Rate Decision"),
-            category: PredictionCategory::new("macro", "Macro"),
-            ends_at: Some(1_790_000_000_000),
-            volume: Some(parse_qty("1500000")),
-            liquidity: Some(parse_qty("420000")),
+            category: PredictionCategory {
+                key: SmolStr::new_static("macro"),
+                label: SmolStr::new_static("Macro"),
+            },
+            end_time: Some(ts(1_790_000_000_000)),
+            volume: Some(parse_dec("1500000")),
+            liquidity: Some(parse_dec("420000")),
             options: vec![
-                PredictionOptionCard {
-                    market: fed_mkt.clone(),
-                    leg: make_leg_ref(1),
+                PredictionOptionSummary {
                     label: SmolStr::new_static("Yes"),
-                    probability: Some(parse_fraction("0.62")),
+                    probability: Some(parse_dec("0.62")),
                 },
-                PredictionOptionCard {
-                    market: fed_mkt,
-                    leg: make_leg_ref(2),
+                PredictionOptionSummary {
                     label: SmolStr::new_static("No"),
-                    probability: Some(parse_fraction("0.38")),
+                    probability: Some(parse_dec("0.38")),
                 },
             ],
-            remaining_options: 0,
-            market_count: 3,
-            remaining_markets: 2,
         },
         PredictionEventCard {
             event: btc_event,
             title: SmolStr::new_static("Bitcoin above 150k"),
-            category: PredictionCategory::new("crypto", "Crypto"),
-            ends_at: Some(1_790_000_000_000),
-            volume: Some(parse_qty("980000")),
-            liquidity: Some(parse_qty("310000")),
-            options: vec![PredictionOptionCard {
-                market: btc_mkt,
-                leg: make_leg_ref(10),
+            category: PredictionCategory {
+                key: SmolStr::new_static("crypto"),
+                label: SmolStr::new_static("Crypto"),
+            },
+            end_time: Some(ts(1_790_000_000_000)),
+            volume: Some(parse_dec("980000")),
+            liquidity: Some(parse_dec("310000")),
+            options: vec![PredictionOptionSummary {
                 label: SmolStr::new_static("Yes"),
-                probability: Some(parse_fraction("0.41")),
+                probability: Some(parse_dec("0.41")),
             }],
-            remaining_options: 0,
-            market_count: 1,
-            remaining_markets: 0,
         },
     ]
 }
 
-fn make_series_for_legs(legs: &[PredictionLeg]) -> Vec<PredictionSeries> {
+fn make_series_for_legs(legs: &[PredictionLegRef]) -> Vec<PredictionSeries> {
     let base_ts: i64 = 1_770_000_000_000;
     legs.iter()
         .enumerate()
@@ -260,84 +204,261 @@ fn make_series_for_legs(legs: &[PredictionLeg]) -> Vec<PredictionSeries> {
                     let delta = (step as f64) * 0.015 * if idx % 2 == 0 { 1.0 } else { -1.0 };
                     let p = (start + delta).clamp(0.05, 0.95);
                     PredictionPricePoint {
-                        timestamp: base_ts + step * 300_000,
-                        probability: parse_fraction(&format!("{p:.2}")),
+                        timestamp: ts(base_ts + step * 300_000),
+                        probability: parse_dec(&format!("{p:.2}")),
                     }
                 })
                 .collect();
             PredictionSeries {
-                leg: leg.leg.clone(),
+                leg: leg.clone(),
                 points,
             }
         })
         .collect()
 }
 
-fn make_sample_order_book(leg: OutcomeLegRef) -> PredictionOrderBook {
+fn make_sample_order_book(leg: PredictionLegRef) -> PredictionOrderBook {
     PredictionOrderBook {
         leg,
-        tick_size: parse_tick("0.01"),
+        tick_size: parse_dec("0.01"),
         asks: vec![
-            PredictionBookLevel {
-                price: parse_fraction("0.63"),
-                size: parse_qty("120"),
+            OrderBookLevel {
+                price: parse_dec("0.63"),
+                quantity: parse_dec("120"),
             },
-            PredictionBookLevel {
-                price: parse_fraction("0.64"),
-                size: parse_qty("240"),
+            OrderBookLevel {
+                price: parse_dec("0.64"),
+                quantity: parse_dec("240"),
             },
-            PredictionBookLevel {
-                price: parse_fraction("0.68"),
-                size: parse_qty("310"),
+            OrderBookLevel {
+                price: parse_dec("0.68"),
+                quantity: parse_dec("310"),
             },
-            PredictionBookLevel {
-                price: parse_fraction("0.72"),
-                size: parse_qty("180"),
+            OrderBookLevel {
+                price: parse_dec("0.72"),
+                quantity: parse_dec("180"),
             },
         ],
         bids: vec![
-            PredictionBookLevel {
-                price: parse_fraction("0.61"),
-                size: parse_qty("150"),
+            OrderBookLevel {
+                price: parse_dec("0.61"),
+                quantity: parse_dec("150"),
             },
-            PredictionBookLevel {
-                price: parse_fraction("0.60"),
-                size: parse_qty("280"),
+            OrderBookLevel {
+                price: parse_dec("0.60"),
+                quantity: parse_dec("280"),
             },
-            PredictionBookLevel {
-                price: parse_fraction("0.55"),
-                size: parse_qty("220"),
+            OrderBookLevel {
+                price: parse_dec("0.55"),
+                quantity: parse_dec("220"),
             },
-            PredictionBookLevel {
-                price: parse_fraction("0.51"),
-                size: parse_qty("400"),
+            OrderBookLevel {
+                price: parse_dec("0.51"),
+                quantity: parse_dec("400"),
             },
         ],
-        last_trade_price: Some(parse_fraction("0.62")),
-        timestamp: 1_770_000_000_000,
+        last_trade_price: Some(parse_dec("0.62")),
+        timestamp: ts(1_770_000_000_000),
     }
 }
 
-fn build_connector(
-    runtime: &tokio::runtime::Handle,
-    adapter: Arc<FakeMarketAdapter>,
-    load_polymarket: bool,
-) -> Arc<MarketParticipantsConnector> {
-    let transport = Arc::new(TransportHub::new(TransportPolicy::default()));
-    let snapshot = ConfigNotification::new(Arc::new(MarketParticipantNetworkSnapshot::default()));
-    let catalog = Arc::new(Catalog::new());
-    let connector = MarketParticipantsConnector::new_with_fake_adapters(
-        MarketParticipantsConnectorInput::new(transport, snapshot).with_runtime(runtime.clone()),
-        catalog,
-        vec![adapter],
-    )
-    .expect("build connector");
-    if load_polymarket {
-        connector
-            .load_fixture(&definitions(&[VenueId::Polymarket]), &[], &[])
-            .expect("load polymarket fixture");
+type EventsHandler =
+    Arc<dyn Fn(&PredictionEventsQuery) -> Result<PredictionEventsPage, MarketError> + Send + Sync>;
+type EventHandler =
+    Arc<dyn Fn(&PredictionEventRef) -> Result<PredictionEventDetail, MarketError> + Send + Sync>;
+type SeriesHandler = Arc<
+    dyn Fn(
+            &PredictionEventRef,
+            &[PredictionLegRef],
+            PredictionRange,
+        ) -> Result<Vec<PredictionSeries>, MarketError>
+        + Send
+        + Sync,
+>;
+type BookHandler = Arc<
+    dyn Fn(
+            &PredictionEventRef,
+            &[PredictionLegRef],
+            &PredictionLegRef,
+        ) -> Result<PredictionOrderBook, MarketError>
+        + Send
+        + Sync,
+>;
+
+struct ScriptedPredictionSource {
+    inner: Arc<FakeMarketHub>,
+    on_events: Option<EventsHandler>,
+    on_event: Option<EventHandler>,
+    on_series: Option<SeriesHandler>,
+    on_book: Option<BookHandler>,
+}
+
+impl MarketDataSource for ScriptedPredictionSource {
+    fn candles(&self, query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+        self.inner.candles(query)
     }
-    Arc::new(connector)
+
+    fn subscribe_candles(
+        &self,
+        listing: ListingKey,
+        timeframe: TimeFrame,
+        adjustment: Adjustment,
+    ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
+        self.inner.subscribe_candles(listing, timeframe, adjustment)
+    }
+
+    fn order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
+        self.inner.order_book(listing, depth)
+    }
+
+    fn subscribe_order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        self.inner.subscribe_order_book(listing, depth)
+    }
+
+    fn trades(
+        &self,
+        listing: ListingKey,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
+        self.inner.trades(listing, limit)
+    }
+
+    fn subscribe_trades(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
+        self.inner.subscribe_trades(listing)
+    }
+
+    fn subscribe_force_orders(
+        &self,
+        route: VenueRoute,
+    ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
+        self.inner.subscribe_force_orders(route)
+    }
+
+    fn ticker(&self, listing: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        self.inner.ticker(listing)
+    }
+
+    fn all_tickers(&self, route: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+        self.inner.all_tickers(route)
+    }
+
+    fn subscribe_ticker(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
+        self.inner.subscribe_ticker(listing)
+    }
+
+    fn open_interest(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
+        self.inner.open_interest(query)
+    }
+
+    fn top_trader_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_account_ratio(query)
+    }
+
+    fn top_trader_position_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_position_ratio(query)
+    }
+
+    fn long_short_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.long_short_account_ratio(query)
+    }
+
+    fn taker_volume(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
+        self.inner.taker_volume(query)
+    }
+
+    fn prediction_events(
+        &self,
+        query: PredictionEventsQuery,
+    ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
+        if let Some(handler) = &self.on_events {
+            let res = handler(&query);
+            return Box::pin(async move { res });
+        }
+        self.inner.prediction_events(query)
+    }
+
+    fn prediction_event(
+        &self,
+        event: PredictionEventRef,
+    ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
+        if let Some(handler) = &self.on_event {
+            let res = handler(&event);
+            return Box::pin(async move { res });
+        }
+        self.inner.prediction_event(event)
+    }
+
+    fn prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        range: PredictionRange,
+    ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
+        if let Some(handler) = &self.on_series {
+            let res = handler(&event, &legs, range);
+            return Box::pin(async move { res });
+        }
+        self.inner.prediction_series(event, legs, range)
+    }
+
+    fn subscribe_prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
+        self.inner.subscribe_prediction_series(event, legs)
+    }
+
+    fn prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
+        if let Some(handler) = &self.on_book {
+            let res = handler(&event, &legs, &leg);
+            return Box::pin(async move { res });
+        }
+        self.inner.prediction_order_book(event, legs, leg)
+    }
+
+    fn subscribe_prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
+        self.inner.subscribe_prediction_order_book(event, legs, leg)
+    }
 }
 
 fn extract_saved_config(doc: &WorkspacesDocument) -> PredictionMarketConfig {
@@ -352,6 +473,7 @@ fn extract_saved_config(doc: &WorkspacesDocument) -> PredictionMarketConfig {
         .clone()
         .expect("saved config")
         .decode::<PredictionMarketConfig>()
+        .expect("decode saved config")
 }
 
 fn click_exact_option(harness: &mut WidgetTestHarness, label: &str) {
@@ -407,10 +529,13 @@ fn config_validation_clamping_book_grouping_and_step_split_pure() {
     assert!(!cfg.normalize());
 
     let encoded = VersionedWidgetConfig::encode(&cfg).expect("encode config");
-    let decoded = encoded.decode::<PredictionMarketConfig>();
+    let decoded = encoded
+        .decode::<PredictionMarketConfig>()
+        .expect("decode config");
     assert_eq!(decoded, cfg);
 
-    let book = make_sample_order_book(make_leg_ref(1));
+    let market_ref = make_market_ref(&event, "mkt-1");
+    let book = make_sample_order_book(make_leg_ref(&market_ref, "leg-1"));
     let g1 = group_book(&book, 1);
     assert!(!g1.is_empty);
     assert_eq!(g1.asks.len(), 4);
@@ -423,38 +548,42 @@ fn config_validation_clamping_book_grouping_and_step_split_pure() {
     assert_eq!(g10.asks[0].price_text.as_str(), "70¢");
     assert_eq!(g10.bids[0].price_text.as_str(), "60¢");
 
+    let mkt14 = make_market_ref(&event, "mkt-14");
     let mut legs = Vec::with_capacity(14);
     let mut series = Vec::with_capacity(14);
     for i in 0..14_u8 {
-        let leg = make_leg(i + 1, &format!("Candidate {i}"), "0.10");
+        let leg = make_leg(&mkt14, &format!("leg-{i}"), &format!("Candidate {i}"));
         series.push(PredictionSeries {
             leg: leg.leg.clone(),
             points: vec![PredictionPricePoint {
-                timestamp: 1_770_000_000_000,
-                probability: parse_fraction("0.10"),
+                timestamp: ts(1_770_000_000_000),
+                probability: parse_dec("0.10"),
             }],
         });
         legs.push(leg);
     }
     let market = PredictionMarket {
-        market: make_market_ref(&event, "mkt-14"),
-        question: SmolStr::new_static("14-way market"),
+        market: mkt14,
         label: SmolStr::new_static("Primary"),
-        group: PredictionMarketGroup::new("main", "Main"),
+        group_key: SmolStr::new_static("main"),
+        group_label: SmolStr::new_static("Main"),
         headline: true,
         open: true,
         default_leg: Some(legs[0].leg.clone()),
         legs,
     };
-    let event_view = PredictionEventView {
-        event: event.clone(),
+    let event_detail = PredictionEventDetail {
+        event,
         title: SmolStr::new_static("14-way"),
-        category: PredictionCategory::new("all", "All"),
-        ends_at: None,
         markets: vec![market.clone()],
     };
-    let snap =
-        PredictionMarketSnapshot::from_loaded(1, PredictionRange::All, event_view, market, series);
+    let snap = PredictionMarketSnapshot::from_loaded(
+        1,
+        PredictionRange::All,
+        event_detail,
+        market,
+        series,
+    );
     assert_eq!(snap.series.len(), MAX_SERIES);
     assert_eq!(snap.omitted, 2);
 
@@ -474,75 +603,53 @@ fn config_validation_clamping_book_grouping_and_step_split_pure() {
 
 #[test]
 fn waiting_to_loaded_dialog_search_select_live_updates_and_a11y() {
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Polymarket));
+    let hub = Arc::new(FakeMarketHub::new());
     let seen_searches: Arc<Mutex<Vec<Option<SmolStr>>>> = Arc::new(Mutex::new(Vec::new()));
-    let series_tx: Arc<Mutex<Option<EventSender>>> = Arc::new(Mutex::new(None));
-    let book_tx: Arc<Mutex<Option<EventSender>>> = Arc::new(Mutex::new(None));
-    let event_view = make_fed_event_view();
+    let event_detail = make_fed_event_detail();
+    let mar_yes_leg = event_detail.markets[0].legs[0].leg.clone();
 
-    {
+    let scripted = {
         let seen_searches = Arc::clone(&seen_searches);
-        let event_view = event_view.clone();
-        adapter.on_execute(move |_route, req| match req {
-            ProtocolRequest::FetchPredictionEvents(q) => {
+        let event_detail = event_detail.clone();
+        Arc::new(ScriptedPredictionSource {
+            inner: Arc::clone(&hub),
+            on_events: Some(Arc::new(move |q| {
                 seen_searches.lock().unwrap().push(q.search.clone());
                 let mut cards = make_event_cards();
                 if let Some(needle) = q.search.as_deref() {
                     let needle = needle.to_ascii_lowercase();
                     cards.retain(|c| c.title.to_ascii_lowercase().contains(&needle));
                 }
-                let total = cards.len() as u32;
-                Ok(ProtocolResponse::PredictionEvents(PredictionEventsPage {
+                Ok(PredictionEventsPage {
                     events: cards,
                     categories: vec![
-                        PredictionCategory::new("macro", "Macro"),
-                        PredictionCategory::new("crypto", "Crypto"),
+                        PredictionCategory {
+                            key: SmolStr::new_static("macro"),
+                            label: SmolStr::new_static("Macro"),
+                        },
+                        PredictionCategory {
+                            key: SmolStr::new_static("crypto"),
+                            label: SmolStr::new_static("Crypto"),
+                        },
                     ],
                     next_cursor: None,
-                    total: Some(total),
-                }))
-            }
-            ProtocolRequest::FetchPredictionEvent(_) => {
-                Ok(ProtocolResponse::PredictionEvent(event_view.clone()))
-            }
-            ProtocolRequest::FetchPredictionSeries(q) => Ok(ProtocolResponse::PredictionSeries(
-                make_series_for_legs(&q.legs),
-            )),
-            ProtocolRequest::FetchPredictionOrderBook(q) => Ok(
-                ProtocolResponse::PredictionOrderBook(make_sample_order_book(q.leg)),
-            ),
-            other => panic!("unexpected execute request: {other:?}"),
-        });
-    }
-    {
-        let series_tx = Arc::clone(&series_tx);
-        let book_tx = Arc::clone(&book_tx);
-        adapter.on_subscribe(move |_route, req| {
-            let (tx, handle) = subscription_channel();
-            match req {
-                ProtocolRequest::SubscribePredictionSeries(_) => {
-                    *series_tx.lock().unwrap() = Some(tx);
-                }
-                ProtocolRequest::SubscribePredictionOrderBook(_) => {
-                    *book_tx.lock().unwrap() = Some(tx);
-                }
-                other => panic!("unexpected subscribe request: {other:?}"),
-            }
-            Ok(handle)
-        });
-    }
+                })
+            })),
+            on_event: Some(Arc::new(move |_| Ok(event_detail.clone()))),
+            on_series: Some(Arc::new(move |_, legs, _| Ok(make_series_for_legs(legs)))),
+            on_book: Some(Arc::new(move |_, _, leg| {
+                Ok(make_sample_order_book(leg.clone()))
+            })),
+        })
+    };
 
-    let connector_slot: Arc<Mutex<Option<Arc<MarketParticipantsConnector>>>> =
-        Arc::new(Mutex::new(None));
-    let conn_capture = Arc::clone(&connector_slot);
-    let adapter_for_setup = Arc::clone(&adapter);
-
+    let hub_for_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_widget::<PredictionMarketWidget>(
         PredictionMarketConfig::default(),
-        move |rt, services, _host| {
-            let connector = build_connector(rt, adapter_for_setup, false);
-            *conn_capture.lock().unwrap() = Some(Arc::clone(&connector));
-            services.insert(connector);
+        move |_rt, services, _host| {
+            services
+                .insert::<dyn CatalogReader>(Arc::clone(&hub_for_setup) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(scripted as Arc<dyn MarketDataSource>);
         },
     );
 
@@ -550,14 +657,7 @@ fn waiting_to_loaded_dialog_search_select_live_updates_and_a11y() {
     let idle = harness.pump_until_idle(30);
     assert!(idle.idle);
 
-    let connector = connector_slot
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("connector initialized");
-    connector
-        .load_fixture(&definitions(&[VenueId::Polymarket]), &[], &[])
-        .expect("load polymarket fixture");
+    hub.set_catalog(vec![polymarket_scope()], Vec::new());
     harness.bump_catalog();
 
     assert_contains_text(harness.window(), "Select a prediction event");
@@ -655,35 +755,39 @@ fn waiting_to_loaded_dialog_search_select_live_updates_and_a11y() {
     );
 
     let live_series = vec![PredictionSeries {
-        leg: make_leg_ref(1),
+        leg: mar_yes_leg,
         points: vec![PredictionPricePoint {
-            timestamp: 1_770_005_000_000,
-            probability: parse_fraction("0.79"),
+            timestamp: ts(1_770_005_000_000),
+            probability: parse_dec("0.79"),
         }],
     }];
-    series_tx
-        .lock()
-        .unwrap()
-        .as_ref()
-        .expect("series tx")
-        .send(Ok(ProtocolEvent::PredictionSeries(live_series)))
-        .expect("send live series");
+    assert_eq!(
+        hub.state
+            .read()
+            .pred_series_producers
+            .last()
+            .expect("series producer")
+            .try_push(live_series),
+        PushOutcome::Delivered
+    );
 
     let live_book = vec![PredictionOrderBookUpdate::Levels {
-        bids: vec![PredictionBookLevelChange {
-            price: parse_fraction("0.62"),
-            size: parse_qty("999"),
+        bids: vec![OrderBookLevel {
+            price: parse_dec("0.62"),
+            quantity: parse_dec("999"),
         }],
         asks: vec![],
-        timestamp: 1_770_005_000_000,
+        timestamp: ts(1_770_005_000_000),
     }];
-    book_tx
-        .lock()
-        .unwrap()
-        .as_ref()
-        .expect("book tx")
-        .send(Ok(ProtocolEvent::PredictionOrderBookUpdate(live_book)))
-        .expect("send live book");
+    assert_eq!(
+        hub.state
+            .read()
+            .pred_book_producers
+            .last()
+            .expect("book producer")
+            .try_push(live_book),
+        PushOutcome::Delivered
+    );
 
     harness.pump_until(Duration::from_secs(3), |h| {
         let texts = h.visible_texts();
@@ -696,37 +800,31 @@ fn waiting_to_loaded_dialog_search_select_live_updates_and_a11y() {
 
 #[test]
 fn interactive_range_market_group_grouping_toggle_and_splitter_drag() {
-    let event_view = make_fed_event_view();
+    let event_detail = make_fed_event_detail();
     let seen_ranges: Arc<Mutex<Vec<PredictionRange>>> = Arc::new(Mutex::new(Vec::new()));
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Polymarket));
+    let hub = Arc::new(FakeMarketHub::new());
+    hub.set_catalog(vec![polymarket_scope()], Vec::new());
 
-    {
+    let scripted = {
         let seen_ranges = Arc::clone(&seen_ranges);
-        let event_view = event_view.clone();
-        adapter.on_execute(move |_route, req| match req {
-            ProtocolRequest::FetchPredictionEvent(_) => {
-                Ok(ProtocolResponse::PredictionEvent(event_view.clone()))
-            }
-            ProtocolRequest::FetchPredictionSeries(q) => {
-                seen_ranges.lock().unwrap().push(q.range);
-                Ok(ProtocolResponse::PredictionSeries(make_series_for_legs(
-                    &q.legs,
-                )))
-            }
-            ProtocolRequest::FetchPredictionOrderBook(q) => Ok(
-                ProtocolResponse::PredictionOrderBook(make_sample_order_book(q.leg)),
-            ),
-            other => panic!("unexpected execute: {other:?}"),
-        });
-    }
-    adapter.on_subscribe(move |_route, _req| {
-        let (_tx, handle) = subscription_channel();
-        Ok(handle)
-    });
+        let event_detail = event_detail.clone();
+        Arc::new(ScriptedPredictionSource {
+            inner: Arc::clone(&hub),
+            on_events: None,
+            on_event: Some(Arc::new(move |_| Ok(event_detail.clone()))),
+            on_series: Some(Arc::new(move |_, legs, range| {
+                seen_ranges.lock().unwrap().push(range);
+                Ok(make_series_for_legs(legs))
+            })),
+            on_book: Some(Arc::new(move |_, _, leg| {
+                Ok(make_sample_order_book(leg.clone()))
+            })),
+        })
+    };
 
     let cfg = PredictionMarketConfig {
-        event: Some(event_view.event.clone()),
-        event_title: Some(event_view.title.clone()),
+        event: Some(event_detail.event.clone()),
+        event_title: Some(event_detail.title.clone()),
         market: None,
         range: PredictionRange::All,
         order_book_visible: true,
@@ -734,10 +832,13 @@ fn interactive_range_market_group_grouping_toggle_and_splitter_drag() {
         order_book_grouping: 1,
     };
 
-    let mut harness =
-        WidgetTestHarness::for_widget::<PredictionMarketWidget>(cfg, move |rt, services, _host| {
-            services.insert(build_connector(rt, adapter, true));
-        });
+    let mut harness = WidgetTestHarness::for_widget::<PredictionMarketWidget>(
+        cfg,
+        move |_rt, services, _host| {
+            services.insert::<dyn CatalogReader>(hub as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(scripted as Arc<dyn MarketDataSource>);
+        },
+    );
 
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("63¢"))
@@ -837,32 +938,26 @@ fn interactive_range_market_group_grouping_toggle_and_splitter_drag() {
 
 #[test]
 fn chart_pointer_hover_dim_future_tooltip_leave_and_timezone() {
-    let event_view = make_fed_event_view();
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Polymarket));
+    let event_detail = make_fed_event_detail();
+    let hub = Arc::new(FakeMarketHub::new());
+    hub.set_catalog(vec![polymarket_scope()], Vec::new());
 
-    {
-        let event_view = event_view.clone();
-        adapter.on_execute(move |_route, req| match req {
-            ProtocolRequest::FetchPredictionEvent(_) => {
-                Ok(ProtocolResponse::PredictionEvent(event_view.clone()))
-            }
-            ProtocolRequest::FetchPredictionSeries(q) => Ok(ProtocolResponse::PredictionSeries(
-                make_series_for_legs(&q.legs),
-            )),
-            ProtocolRequest::FetchPredictionOrderBook(q) => Ok(
-                ProtocolResponse::PredictionOrderBook(make_sample_order_book(q.leg)),
-            ),
-            other => panic!("unexpected execute: {other:?}"),
-        });
-    }
-    adapter.on_subscribe(move |_route, _req| {
-        let (_tx, handle) = subscription_channel();
-        Ok(handle)
-    });
+    let scripted = {
+        let event_detail = event_detail.clone();
+        Arc::new(ScriptedPredictionSource {
+            inner: Arc::clone(&hub),
+            on_events: None,
+            on_event: Some(Arc::new(move |_| Ok(event_detail.clone()))),
+            on_series: Some(Arc::new(move |_, legs, _| Ok(make_series_for_legs(legs)))),
+            on_book: Some(Arc::new(move |_, _, leg| {
+                Ok(make_sample_order_book(leg.clone()))
+            })),
+        })
+    };
 
     let cfg = PredictionMarketConfig {
-        event: Some(event_view.event.clone()),
-        event_title: Some(event_view.title.clone()),
+        event: Some(event_detail.event.clone()),
+        event_title: Some(event_detail.title.clone()),
         market: None,
         range: PredictionRange::All,
         order_book_visible: false,
@@ -870,10 +965,13 @@ fn chart_pointer_hover_dim_future_tooltip_leave_and_timezone() {
         order_book_grouping: 1,
     };
 
-    let mut harness =
-        WidgetTestHarness::for_widget::<PredictionMarketWidget>(cfg, move |rt, services, _host| {
-            services.insert(build_connector(rt, adapter, true));
-        });
+    let mut harness = WidgetTestHarness::for_widget::<PredictionMarketWidget>(
+        cfg,
+        move |_rt, services, _host| {
+            services.insert::<dyn CatalogReader>(hub as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(scripted as Arc<dyn MarketDataSource>);
+        },
+    );
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("Yes"))
     });
@@ -943,60 +1041,46 @@ fn chart_pointer_hover_dim_future_tooltip_leave_and_timezone() {
 
 #[test]
 fn fault_tolerant_order_book_404_and_chart_error_retry_recovery() {
-    let event_view = make_fed_event_view();
+    let event_detail = make_fed_event_detail();
     let event_attempts = Arc::new(AtomicUsize::new(0));
     let book_mode = Arc::new(AtomicUsize::new(0));
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Polymarket));
+    let hub = Arc::new(FakeMarketHub::new());
+    hub.set_catalog(vec![polymarket_scope()], Vec::new());
 
-    {
-        let event_view = event_view.clone();
+    let scripted = {
+        let event_detail = event_detail.clone();
         let event_attempts = Arc::clone(&event_attempts);
         let book_mode = Arc::clone(&book_mode);
-        adapter.on_execute(move |_route, req| match req {
-            ProtocolRequest::FetchPredictionEvent(_) => {
+        Arc::new(ScriptedPredictionSource {
+            inner: Arc::clone(&hub),
+            on_events: None,
+            on_event: Some(Arc::new(move |_| {
                 let attempt = event_attempts.fetch_add(1, Ordering::AcqRel) + 1;
                 if attempt == 1 {
-                    return Err(MarketParticipantError::Rejected {
-                        code: SmolStr::new_static("503"),
-                        message: SmolStr::new_static("upstream unavailable"),
+                    return Err(MarketError::Network {
+                        reason: SmolStr::new_static("upstream unavailable"),
                         retryable: true,
-                        raw_response: None,
                     });
                 }
-                Ok(ProtocolResponse::PredictionEvent(event_view.clone()))
-            }
-            ProtocolRequest::FetchPredictionSeries(q) => Ok(ProtocolResponse::PredictionSeries(
-                make_series_for_legs(&q.legs),
-            )),
-            ProtocolRequest::FetchPredictionOrderBook(q) => match book_mode.load(Ordering::Acquire)
-            {
-                0 => Err(MarketParticipantError::Rejected {
-                    code: SmolStr::new_static("404"),
-                    message: SmolStr::new_static("No orderbook exists for the requested token id"),
-                    retryable: false,
-                    raw_response: None,
-                }),
-                1 => Err(MarketParticipantError::Rejected {
-                    code: SmolStr::new_static("500"),
-                    message: SmolStr::new_static("book backend down"),
-                    retryable: true,
-                    raw_response: None,
-                }),
-                _ => Ok(ProtocolResponse::PredictionOrderBook(
-                    make_sample_order_book(q.leg),
-                )),
-            },
-            other => panic!("unexpected execute: {other:?}"),
-        });
-    }
-    adapter.on_subscribe(move |_route, _req| {
-        let (_tx, handle) = subscription_channel();
-        Ok(handle)
-    });
+                Ok(event_detail.clone())
+            })),
+            on_series: Some(Arc::new(move |_, legs, _| Ok(make_series_for_legs(legs)))),
+            on_book: Some(Arc::new(move |_, _, leg| {
+                match book_mode.load(Ordering::Acquire) {
+                    0 => Err(MarketError::NoOrderBook),
+                    1 => Err(MarketError::Network {
+                        reason: SmolStr::new_static("book backend down"),
+                        retryable: true,
+                    }),
+                    _ => Ok(make_sample_order_book(leg.clone())),
+                }
+            })),
+        })
+    };
 
     let cfg = PredictionMarketConfig {
-        event: Some(event_view.event.clone()),
-        event_title: Some(event_view.title.clone()),
+        event: Some(event_detail.event.clone()),
+        event_title: Some(event_detail.title.clone()),
         market: None,
         range: PredictionRange::All,
         order_book_visible: true,
@@ -1004,10 +1088,13 @@ fn fault_tolerant_order_book_404_and_chart_error_retry_recovery() {
         order_book_grouping: 1,
     };
 
-    let mut harness =
-        WidgetTestHarness::for_widget::<PredictionMarketWidget>(cfg, move |rt, services, _host| {
-            services.insert(build_connector(rt, adapter, true));
-        });
+    let mut harness = WidgetTestHarness::for_widget::<PredictionMarketWidget>(
+        cfg,
+        move |_rt, services, _host| {
+            services.insert::<dyn CatalogReader>(hub as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(scripted as Arc<dyn MarketDataSource>);
+        },
+    );
 
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("Retry"))
@@ -1059,40 +1146,48 @@ fn fault_tolerant_order_book_404_and_chart_error_retry_recovery() {
 
 #[test]
 fn standard_ui_gates_warm_cache_restore_and_idle() {
-    let event_view = make_fed_event_view();
+    let event_detail = make_fed_event_detail();
     let fail_fetches = Arc::new(AtomicBool::new(false));
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Polymarket));
+    let hub = Arc::new(FakeMarketHub::new());
+    hub.set_catalog(vec![polymarket_scope()], Vec::new());
 
-    {
-        let event_view = event_view.clone();
-        let fail_fetches = Arc::clone(&fail_fetches);
-        adapter.on_execute(move |_route, req| {
-            if fail_fetches.load(Ordering::Acquire) {
-                return Err(MarketParticipantError::Rejected {
-                    code: SmolStr::new_static("503"),
-                    message: SmolStr::new_static("temporarily blocked"),
-                    retryable: true,
-                    raw_response: None,
-                });
-            }
-            match req {
-                ProtocolRequest::FetchPredictionEvent(_) => {
-                    Ok(ProtocolResponse::PredictionEvent(event_view.clone()))
+    let scripted = {
+        let event_detail = event_detail.clone();
+        let fail_fetches_1 = Arc::clone(&fail_fetches);
+        let fail_fetches_2 = Arc::clone(&fail_fetches);
+        let fail_fetches_3 = Arc::clone(&fail_fetches);
+        Arc::new(ScriptedPredictionSource {
+            inner: Arc::clone(&hub),
+            on_events: None,
+            on_event: Some(Arc::new(move |_| {
+                if fail_fetches_1.load(Ordering::Acquire) {
+                    return Err(MarketError::Network {
+                        reason: SmolStr::new_static("temporarily blocked"),
+                        retryable: true,
+                    });
                 }
-                ProtocolRequest::FetchPredictionSeries(q) => Ok(
-                    ProtocolResponse::PredictionSeries(make_series_for_legs(&q.legs)),
-                ),
-                ProtocolRequest::FetchPredictionOrderBook(q) => Ok(
-                    ProtocolResponse::PredictionOrderBook(make_sample_order_book(q.leg)),
-                ),
-                other => panic!("unexpected execute: {other:?}"),
-            }
-        });
-    }
-    adapter.on_subscribe(move |_route, _req| {
-        let (_tx, handle) = subscription_channel();
-        Ok(handle)
-    });
+                Ok(event_detail.clone())
+            })),
+            on_series: Some(Arc::new(move |_, legs, _| {
+                if fail_fetches_2.load(Ordering::Acquire) {
+                    return Err(MarketError::Network {
+                        reason: SmolStr::new_static("temporarily blocked"),
+                        retryable: true,
+                    });
+                }
+                Ok(make_series_for_legs(legs))
+            })),
+            on_book: Some(Arc::new(move |_, _, leg| {
+                if fail_fetches_3.load(Ordering::Acquire) {
+                    return Err(MarketError::Network {
+                        reason: SmolStr::new_static("temporarily blocked"),
+                        retryable: true,
+                    });
+                }
+                Ok(make_sample_order_book(leg.clone()))
+            })),
+        })
+    };
 
     let mut registry = WidgetRegistry::new();
     registry
@@ -1100,8 +1195,8 @@ fn standard_ui_gates_warm_cache_restore_and_idle() {
         .expect("register widget");
 
     let cfg_a = PredictionMarketConfig {
-        event: Some(event_view.event.clone()),
-        event_title: Some(event_view.title.clone()),
+        event: Some(event_detail.event.clone()),
+        event_title: Some(event_detail.title.clone()),
         market: None,
         range: PredictionRange::All,
         order_book_visible: true,
@@ -1155,8 +1250,9 @@ fn standard_ui_gates_warm_cache_restore_and_idle() {
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, _host| {
-            services.insert(build_connector(rt, adapter, true));
+        move |_rt, services, _host| {
+            services.insert::<dyn CatalogReader>(hub as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(scripted as Arc<dyn MarketDataSource>);
         },
     );
 
@@ -1166,11 +1262,11 @@ fn standard_ui_gates_warm_cache_restore_and_idle() {
     });
 
     harness.run_standard_ui_gates();
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "预测市场");
     assert_contains_text(harness.window(), "订单簿");
     assert_no_visible_text_overlap(harness.window());
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
 
     harness.set_appearance(Appearance::Light);
     let light_img = harness.readback();

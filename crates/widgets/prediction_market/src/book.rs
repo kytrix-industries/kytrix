@@ -1,27 +1,20 @@
 use std::collections::BTreeMap;
 
-use market_participants_connector::{error::MarketParticipantError, market::error::MarketError};
-use market_participants_model::{
-    decimal::{Fraction, Price, Quantity, Ratio, Tick, UnixMillis},
-    outcome::OutcomeLegRef,
-    prediction::{
-        PredictionBookLevel, PredictionBookLevelChange, PredictionOrderBook,
-        PredictionOrderBookUpdate,
-    },
+use data_core::{
+    Decimal, UnixMillis, decimal_ceil_to_tick, decimal_floor_to_tick, format_decimal_places,
+};
+use market_model::{
+    MarketError, OrderBookLevel, PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate,
 };
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::config::{DEFAULT_ORDER_BOOK_GROUPING, GROUPING_MULTIPLIERS};
 
-const FRACTION_SCALE: u128 = Fraction::ONE.ratio().inner();
-const CENT_TICK_INNER: u128 = 10_000_000_000_000_000;
-const MISSING_BOOK_FRAGMENT: &str = "No orderbook exists";
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroupedBookLevel {
-    pub price: Fraction,
-    pub size: Quantity,
-    pub total: Quantity,
+    pub price: Decimal,
+    pub size: Decimal,
+    pub total: Decimal,
     pub depth_ratio: f32,
     pub price_text: SmolStr,
     pub size_text: SmolStr,
@@ -32,13 +25,13 @@ pub struct GroupedBookLevel {
 pub struct GroupedPredictionBook {
     pub asks: Vec<GroupedBookLevel>,
     pub bids: Vec<GroupedBookLevel>,
-    pub last: Option<Fraction>,
+    pub last: Option<Decimal>,
     pub last_text: Option<SmolStr>,
-    pub spread: Option<Fraction>,
+    pub spread: Option<Decimal>,
     pub spread_text: Option<SmolStr>,
-    pub tick: Tick,
-    pub best_bid: Option<Fraction>,
-    pub best_ask: Option<Fraction>,
+    pub tick: Decimal,
+    pub best_bid: Option<Decimal>,
+    pub best_ask: Option<Decimal>,
     pub is_empty: bool,
 }
 
@@ -49,10 +42,10 @@ enum BookSide {
 }
 
 pub struct PredictionBookState {
-    tick: Tick,
-    bids: BTreeMap<Fraction, Quantity>,
-    asks: BTreeMap<Fraction, Quantity>,
-    last_trade: Option<Fraction>,
+    tick: Decimal,
+    bids: BTreeMap<Decimal, Decimal>,
+    asks: BTreeMap<Decimal, Decimal>,
+    last_trade: Option<Decimal>,
     timestamp: UnixMillis,
 }
 
@@ -71,7 +64,7 @@ impl PredictionBookState {
         let timestamp = update_timestamp(update);
         let ordered = match update {
             PredictionOrderBookUpdate::Replace { .. } => {
-                self.timestamp == 0 || timestamp > self.timestamp
+                self.timestamp == UnixMillis::ZERO || timestamp > self.timestamp
             }
             PredictionOrderBookUpdate::Levels { .. }
             | PredictionOrderBookUpdate::TickSize { .. }
@@ -100,7 +93,7 @@ impl PredictionBookState {
         true
     }
 
-    pub fn snapshot(&self, leg: &OutcomeLegRef) -> PredictionOrderBook {
+    pub fn snapshot(&self, leg: &PredictionLegRef) -> PredictionOrderBook {
         PredictionOrderBook {
             leg: leg.clone(),
             tick_size: self.tick,
@@ -108,17 +101,17 @@ impl PredictionBookState {
                 .bids
                 .iter()
                 .rev()
-                .map(|(price, size)| PredictionBookLevel {
+                .map(|(price, quantity)| OrderBookLevel {
                     price: *price,
-                    size: *size,
+                    quantity: *quantity,
                 })
                 .collect(),
             asks: self
                 .asks
                 .iter()
-                .map(|(price, size)| PredictionBookLevel {
+                .map(|(price, quantity)| OrderBookLevel {
                     price: *price,
-                    size: *size,
+                    quantity: *quantity,
                 })
                 .collect(),
             last_trade_price: self.last_trade,
@@ -136,48 +129,39 @@ pub fn update_timestamp(update: &PredictionOrderBookUpdate) -> UnixMillis {
     }
 }
 
-pub fn missing_order_book(leg: &OutcomeLegRef) -> PredictionOrderBook {
-    let tick_size = Tick::from_inner(CENT_TICK_INNER).expect("one cent is a valid tick");
+pub fn missing_order_book(leg: &PredictionLegRef) -> PredictionOrderBook {
     PredictionOrderBook {
         leg: leg.clone(),
-        tick_size,
+        tick_size: Decimal::new(1, 2),
         bids: Vec::new(),
         asks: Vec::new(),
         last_trade_price: None,
-        timestamp: 0,
+        timestamp: UnixMillis::ZERO,
     }
 }
 
 pub fn is_missing_order_book_error(error: &MarketError) -> bool {
-    matches!(
-        error,
-        MarketError::Network(network)
-            if matches!(
-                network.error(),
-                MarketParticipantError::Rejected { code, message, .. }
-                    if code == "404" && message.contains(MISSING_BOOK_FRAGMENT)
-            )
-    )
+    matches!(error, MarketError::NoOrderBook)
 }
 
-pub fn grouping_steps(tick: Tick) -> Vec<(u32, SmolStr)> {
+pub fn grouping_steps(tick: Decimal) -> Vec<(u32, SmolStr)> {
     let mut steps = Vec::with_capacity(GROUPING_MULTIPLIERS.len());
+    if tick <= Decimal::ZERO {
+        return steps;
+    }
     for multiplier in GROUPING_MULTIPLIERS {
-        let Some(inner) = tick.inner().checked_mul(u128::from(multiplier)) else {
+        let Some(step) = tick.checked_mul(Decimal::from(multiplier)) else {
             continue;
         };
-        if inner >= FRACTION_SCALE {
+        if step >= Decimal::ONE || step <= Decimal::ZERO {
             continue;
         }
-        let Ok(step) = Tick::from_inner(inner) else {
-            continue;
-        };
-        steps.push((multiplier, format_smolstr!("{step}")));
+        steps.push((multiplier, format_smolstr!("{}", step.normalize())));
     }
     steps
 }
 
-pub fn settle_grouping(tick: Tick, multiplier: u32) -> u32 {
+pub fn settle_grouping(tick: Decimal, multiplier: u32) -> u32 {
     let offered = grouping_steps(tick);
     if offered
         .iter()
@@ -190,17 +174,24 @@ pub fn settle_grouping(tick: Tick, multiplier: u32) -> u32 {
 }
 
 pub fn group_book(book: &PredictionOrderBook, multiplier: u32) -> GroupedPredictionBook {
-    let tick = book.tick_size;
+    let tick = if book.tick_size > Decimal::ZERO {
+        book.tick_size
+    } else {
+        Decimal::new(1, 2)
+    };
     let settled = settle_grouping(tick, multiplier);
-    let step = Tick::from_inner(tick.inner().saturating_mul(u128::from(settled))).unwrap_or(tick);
+    let step = tick
+        .checked_mul(Decimal::from(settled))
+        .filter(|&s| s > Decimal::ZERO)
+        .unwrap_or(tick);
     let asks = group_side(&book.asks, BookSide::Ask, step, tick);
     let bids = group_side(&book.bids, BookSide::Bid, step, tick);
     let best_ask = asks.first().map(|level| level.price);
     let best_bid = bids.first().map(|level| level.price);
-    let spread = best_ask.zip(best_bid).and_then(|(ask, bid)| {
-        let diff = ask.ratio().inner().checked_sub(bid.ratio().inner())?;
-        Fraction::new(Ratio::from_inner(diff)).ok()
-    });
+    let spread = best_ask
+        .zip(best_bid)
+        .and_then(|(ask, bid)| ask.checked_sub(bid))
+        .filter(|&diff| diff >= Decimal::ZERO && diff <= Decimal::ONE);
     let last_text = book.last_trade_price.map(|price| format_cents(price, tick));
     let spread_text = spread.map(|value| format_cents(value, tick));
     let is_empty = best_ask.is_none() && best_bid.is_none();
@@ -219,94 +210,90 @@ pub fn group_book(book: &PredictionOrderBook, multiplier: u32) -> GroupedPredict
     }
 }
 
-pub fn format_cents(value: Fraction, tick: Tick) -> SmolStr {
-    let places = tick.decimal_places().saturating_sub(2);
+pub fn format_cents(value: Decimal, tick: Decimal) -> SmolStr {
+    let places = tick.normalize().scale().saturating_sub(2);
+    let cents = value
+        .checked_mul(Decimal::from(100))
+        .unwrap_or(Decimal::ZERO);
     format_smolstr!(
         "{}¢",
-        format_scaled(value.ratio().inner().saturating_mul(100), places)
+        group_digits_str(&format_decimal_places(cents, places))
     )
 }
 
-pub fn format_shares(size: Quantity) -> SmolStr {
-    format_scaled(size.inner(), 2)
+pub fn format_shares(size: Decimal) -> SmolStr {
+    group_digits_str(&format_decimal_places(size, 2))
 }
 
-pub fn format_notional(total: Quantity) -> SmolStr {
-    format_smolstr!("${}", format_scaled(total.inner(), 2))
+pub fn format_notional(total: Decimal) -> SmolStr {
+    format_smolstr!("${}", group_digits_str(&format_decimal_places(total, 2)))
 }
 
-fn collect_levels(levels: &[PredictionBookLevel]) -> BTreeMap<Fraction, Quantity> {
+fn collect_levels(levels: &[OrderBookLevel]) -> BTreeMap<Decimal, Decimal> {
     levels
         .iter()
-        .filter(|level| !level.size.is_zero())
-        .map(|level| (level.price, level.size))
+        .filter(|level| level.quantity > Decimal::ZERO)
+        .map(|level| (level.price.normalize(), level.quantity))
         .collect()
 }
 
-fn apply_level_changes(
-    side: &mut BTreeMap<Fraction, Quantity>,
-    changes: &[PredictionBookLevelChange],
-) {
+fn apply_level_changes(side: &mut BTreeMap<Decimal, Decimal>, changes: &[OrderBookLevel]) {
     for change in changes {
-        if change.size.is_zero() {
-            side.remove(&change.price);
+        let key = change.price.normalize();
+        if change.quantity <= Decimal::ZERO {
+            side.remove(&key);
         } else {
-            side.insert(change.price, change.size);
+            side.insert(key, change.quantity);
         }
     }
 }
 
 fn group_side(
-    levels: &[PredictionBookLevel],
+    levels: &[OrderBookLevel],
     side: BookSide,
-    step: Tick,
-    display_tick: Tick,
+    step: Decimal,
+    display_tick: Decimal,
 ) -> Vec<GroupedBookLevel> {
-    let step_inner = step.inner();
-    let mut buckets: BTreeMap<Ratio, Quantity> = BTreeMap::new();
+    let mut buckets: BTreeMap<Decimal, Decimal> = BTreeMap::new();
     for level in levels {
-        if level.size.is_zero() {
+        if level.quantity <= Decimal::ZERO {
             continue;
         }
         let bucketed = match side {
-            BookSide::Bid => level.price.ratio().inner() / step_inner * step_inner,
-            BookSide::Ask => level
-                .price
-                .ratio()
-                .inner()
-                .div_ceil(step_inner)
-                .saturating_mul(step_inner),
+            BookSide::Bid => decimal_floor_to_tick(level.price, step),
+            BookSide::Ask => decimal_ceil_to_tick(level.price, step),
         };
-        let price = Ratio::from_inner(bucketed);
-        let entry = buckets.entry(price).or_insert(Quantity::ZERO);
-        *entry = Quantity::from_inner(entry.inner().saturating_add(level.size.inner()));
+        let Some(price) = bucketed.map(|d| d.normalize()) else {
+            continue;
+        };
+        if price < Decimal::ZERO || price > Decimal::ONE {
+            continue;
+        }
+        let entry = buckets.entry(price).or_insert(Decimal::ZERO);
+        *entry = entry.saturating_add(level.quantity);
     }
     let total_shares = buckets
         .values()
-        .fold(0_u128, |acc, size| acc.saturating_add(size.inner()));
+        .fold(Decimal::ZERO, |acc, &size| acc.saturating_add(size));
+    let total_shares_f64 = f64::try_from(total_shares).unwrap_or(0.0);
 
-    let mut ordered: Vec<(Ratio, Quantity)> = buckets.into_iter().collect();
+    let mut ordered: Vec<(Decimal, Decimal)> = buckets.into_iter().collect();
     if side == BookSide::Bid {
         ordered.reverse();
     }
 
     let mut grouped = Vec::with_capacity(ordered.len());
-    let mut cumulative_shares = 0_u128;
-    let mut cumulative_notional = Quantity::ZERO;
-    for (ratio, size) in ordered {
-        let Ok(price) = Fraction::new(ratio) else {
-            continue;
-        };
-        cumulative_shares = cumulative_shares.saturating_add(size.inner());
-        let notional = size
-            .checked_mul_price(Price::from_inner(price.ratio().inner()))
-            .unwrap_or(Quantity::ZERO);
-        cumulative_notional =
-            Quantity::from_inner(cumulative_notional.inner().saturating_add(notional.inner()));
-        let depth_ratio = if total_shares == 0 {
+    let mut cumulative_shares = Decimal::ZERO;
+    let mut cumulative_notional = Decimal::ZERO;
+    for (price, size) in ordered {
+        cumulative_shares = cumulative_shares.saturating_add(size);
+        let notional = size.checked_mul(price).unwrap_or(Decimal::ZERO);
+        cumulative_notional = cumulative_notional.saturating_add(notional);
+        let depth_ratio = if total_shares_f64 <= 0.0 {
             0.0
         } else {
-            (cumulative_shares as f64 / total_shares as f64).clamp(0.0, 1.0) as f32
+            let cum_f64 = f64::try_from(cumulative_shares).unwrap_or(0.0);
+            (cum_f64 / total_shares_f64).clamp(0.0, 1.0) as f32
         };
         grouped.push(GroupedBookLevel {
             price,
@@ -319,19 +306,6 @@ fn group_side(
         });
     }
     grouped
-}
-
-fn format_scaled(inner: u128, places: usize) -> SmolStr {
-    let Some(tick) = tick_with_places(places) else {
-        return SmolStr::new_static("--");
-    };
-    let raw = Price::from_inner(inner).format_and_round_tick(tick);
-    group_digits_str(&raw)
-}
-
-fn tick_with_places(places: usize) -> Option<Tick> {
-    let exponent = u32::try_from(18_usize.checked_sub(places)?).ok()?;
-    Tick::from_inner(10_u128.checked_pow(exponent)?).ok()
 }
 
 fn group_digits_str(raw: &str) -> SmolStr {

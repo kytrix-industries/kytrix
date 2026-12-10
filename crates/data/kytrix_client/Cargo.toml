@@ -1,0 +1,48 @@
+[package]
+name = "kytrix_client"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+
+[features]
+production = []
+test-support = ["dep:hyper", "dep:hyper-util"]
+
+[dependencies]
+ahash.workspace = true
+arc-swap.workspace = true
+base64.workspace = true
+bs58.workspace = true
+bytes.workspace = true
+config.workspace = true
+const-hex.workspace = true
+data_core.workspace = true
+dirs.workspace = true
+futures.workspace = true
+http.workspace = true
+hyper = { workspace = true, features = ["http1", "server"], optional = true }
+hyper-util = { workspace = true, features = ["tokio"], optional = true }
+kytrix_model.workspace = true
+kytrix_proto.workspace = true
+log.workspace = true
+p256.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smol_str = { workspace = true, features = ["serde"] }
+tokio.workspace = true
+tokio-util.workspace = true
+transport.workspace = true
+url.workspace = true
+uuid.workspace = true
+yawc = { workspace = true, features = ["reqwest"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+kytrix_client = { path = ".", features = ["test-support"] }
+tempfile.workspace = true

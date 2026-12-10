@@ -3,7 +3,7 @@ use std::{
     rc::Rc,
 };
 
-use i18n::t_smol;
+use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     interaction::PopupId,
@@ -258,7 +258,7 @@ impl ManageAddressesDialog {
 
         let count = state.selections.map_or(0, SelectionData::len);
         let heading_text = match (state.selections.is_some(), state.effective_limit) {
-            (true, Some(limit)) => t_smol!(
+            (true, Some(limit)) => t!(
                 state.lang.translate(),
                 "widget.ethereum_wallet.monitored_addresses",
                 current = count,
@@ -267,7 +267,7 @@ impl ManageAddressesDialog {
             (false, _) if state.fetching => {
                 state.lang.text("widget.ethereum_wallet.loading_addresses")
             }
-            (_, Some(limit)) => t_smol!(
+            (_, Some(limit)) => t!(
                 state.lang.translate(),
                 "widget.ethereum_wallet.monitored_addresses",
                 current = count,

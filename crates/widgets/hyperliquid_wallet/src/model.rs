@@ -4,31 +4,15 @@ use std::{
 };
 
 use ahash::{AHashMap, AHashSet};
-use i18n::t_smol;
-use market_participants_connector::{
-    account::{
-        domain::{
-            HyperliquidAssetContext, HyperliquidHistoricalOrder, HyperliquidLedgerEvent,
-            HyperliquidOpenOrder, HyperliquidPerpetualPosition, HyperliquidPerpetualState,
-            HyperliquidSpotPair, HyperliquidSpotState, HyperliquidUserFill,
-        },
-        shared::PositionDirection,
+use data_core::{Decimal, EvmAddress, LocalizedError as _, format_decimal_places};
+use market_model::{
+    CapabilityId, CatalogReader, CatalogSnapshot, InstrumentKind, ListingKey, MarketError,
+    PositionSide, QuantityKind, VenueId, VenueRoute,
+    hyperliquid::{
+        HyperliquidAssetContext, HyperliquidHistoricalOrder, HyperliquidLedgerEvent,
+        HyperliquidOpenOrder, HyperliquidPerpetualPosition, HyperliquidPerpetualState,
+        HyperliquidSpotPair, HyperliquidSpotState, HyperliquidUserFill,
     },
-    catalog::{batch::CatalogEntry, display::catalog::DisplaySnapshot},
-    connector::MarketParticipantsConnector,
-};
-use market_participants_model::{
-    asset::AssetId,
-    decimal::{Price, ProfitOrLoss, Quantity, SignedQuantity, Tick},
-    identifier::{VenueId, WalletAddress},
-    instrument::{InstrumentKind, InstrumentTerms},
-    listing::{
-        route::{VenueListingKey, VenueRoute},
-        rules::ListingPrecision,
-        venue::PriceBasis,
-    },
-    market::{account::AssetAmount, price::MarketPrice, units::QuantityUnit},
-    routing::CapabilityId,
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
@@ -41,17 +25,20 @@ pub const ACCOUNT_HEADER_HEIGHT: f32 = 88.0;
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum WalletError {
-    #[error("route catalog mismatch for {route}")]
+    #[error("route catalog mismatch for {route:?}")]
     RouteMismatch { route: VenueRoute },
-    #[error("listing missing from catalog for {route}")]
+    #[error("listing missing from catalog for {route:?}")]
     ListingMissing {
         route: VenueRoute,
-        listing: Box<VenueListingKey>,
+        listing: Box<ListingKey>,
     },
     #[error("wallet data codec error during {operation}")]
     Codec { operation: &'static str },
-    #[error("dex read failed for {route}: {detail}")]
-    DexRead { route: VenueRoute, detail: SmolStr },
+    #[error("dex read failed for {route:?}: {source}")]
+    DexRead {
+        route: VenueRoute,
+        source: MarketError,
+    },
     #[error("subscription buffer full during {operation} (capacity {capacity})")]
     SubscriptionBufferFull {
         operation: &'static str,
@@ -62,7 +49,7 @@ pub enum WalletError {
     #[error("wallet stream closed")]
     StreamClosed,
     #[error("{0}")]
-    Account(SmolStr),
+    Market(MarketError),
 }
 
 impl WalletError {
@@ -70,86 +57,92 @@ impl WalletError {
         let translate = lang.translate();
         let market = lang.text("venue.hyperliquid");
         match self {
-            Self::RouteMismatch { route } => t_smol!(
+            Self::RouteMismatch { route } => i18n::t!(
                 translate,
                 "widget.hyperliquid_wallet.error_route_mismatch",
                 market = market,
                 route = route_label(route, lang)
             ),
-            Self::ListingMissing { route, .. } => t_smol!(
+            Self::ListingMissing { route, .. } => i18n::t!(
                 translate,
                 "widget.hyperliquid_wallet.error_listing_missing",
                 market = market,
                 route = route_label(route, lang)
             ),
-            Self::Codec { operation } => t_smol!(
+            Self::Codec { operation } => i18n::t!(
                 translate,
                 "widget.hyperliquid_wallet.error_codec",
                 market = market,
                 operation = operation
             ),
-            Self::DexRead { route, detail } => t_smol!(
+            Self::DexRead { route, source } => i18n::t!(
                 translate,
                 "widget.hyperliquid_wallet.error_dex_read",
                 market = market,
                 dex = route_label(route, lang),
-                cause = detail
+                cause = localize_market_error(source, lang)
             ),
             Self::SubscriptionBufferFull {
                 operation,
                 capacity,
-            } => t_smol!(
+            } => i18n::t!(
                 translate,
                 "widget.hyperliquid_wallet.error_subscription_buffer_full",
                 market = market,
                 operation = operation,
                 capacity = capacity
             ),
-            Self::SubscriptionClosed => t_smol!(
+            Self::SubscriptionClosed => i18n::t!(
                 translate,
                 "widget.hyperliquid_wallet.error_subscription_closed",
                 market = market
             ),
-            Self::StreamClosed => t_smol!(
+            Self::StreamClosed => i18n::t!(
                 translate,
                 "widget.hyperliquid_wallet.error_stream_closed",
                 market = market
             ),
-            Self::Account(detail) => detail.clone(),
+            Self::Market(err) => localize_market_error(err, lang),
         }
     }
 }
 
+pub fn localize_market_error(error: &MarketError, lang: &LanguageState) -> SmolStr {
+    let key = error.i18n_key();
+    match error {
+        MarketError::Network { reason, .. } => lang.translate().format(key, &[("cause", reason)]),
+        MarketError::Protocol { reason } | MarketError::InvalidRequest { reason } => {
+            lang.translate().format(key, &[("operation", reason)])
+        }
+        _ => lang.text(key),
+    }
+}
+
 pub fn route_label(route: &VenueRoute, lang: &LanguageState) -> SmolStr {
-    let venue_key = format_smolstr!("venue.{}", route.venue.as_str());
-    let venue = lang.text(venue_key.as_str());
+    let venue = lang.text(route.venue.display_name_key());
     format_smolstr!("{venue} · {}", route.scope.as_str())
 }
 
 pub fn hyperliquid_unloaded_notice(lang: &LanguageState) -> SmolStr {
     let market = lang.text("venue.hyperliquid");
-    t_smol!(
+    i18n::t!(
         lang.translate(),
         "window.market_participants.unloaded",
         market = market
     )
 }
 
-pub fn hyperliquid_wallet_routes(connector: &MarketParticipantsConnector) -> Vec<VenueRoute> {
-    let mut routes: Vec<VenueRoute> = connector
-        .venues()
-        .entries()
+pub fn hyperliquid_wallet_routes(catalog: &dyn CatalogReader) -> Vec<VenueRoute> {
+    let snapshot = catalog.snapshot();
+    let mut routes: Vec<VenueRoute> = snapshot
+        .scopes()
         .iter()
-        .filter(|(route, entry)| {
-            route.venue == VenueId::Hyperliquid
-                && entry.catalog_source.is_some()
-                && entry
-                    .capabilities
-                    .iter()
-                    .any(|support| support.capability == CapabilityId::Wallet)
-                && connector.catalog().listings(route).is_ok()
+        .filter(|scope| {
+            scope.route.venue == VenueId::Hyperliquid
+                && scope.has_catalog
+                && scope.capabilities.contains(CapabilityId::Wallet)
         })
-        .map(|(route, _)| route.clone())
+        .map(|scope| scope.route.clone())
         .collect();
     routes.sort_unstable();
     routes
@@ -226,7 +219,7 @@ pub enum WalletPage {
     #[default]
     Overview,
     Detail {
-        address: WalletAddress,
+        address: EvmAddress,
         tab: DetailTab,
     },
 }
@@ -238,12 +231,12 @@ pub struct WalletRouteKinds {
 }
 
 impl WalletRouteKinds {
-    pub fn of(catalogs: &[(VenueRoute, Arc<[CatalogEntry]>)]) -> Self {
+    pub fn of(snapshot: &CatalogSnapshot, routes: &[VenueRoute]) -> Self {
         let mut kinds = Self::default();
-        for (route, catalog) in catalogs {
-            let is_spot = catalog
-                .iter()
-                .any(|entry| matches!(entry.instrument.terms(), InstrumentTerms::Spot(_)));
+        for route in routes {
+            let is_spot = snapshot
+                .listings_for_route(route)
+                .any(|listing| listing.kind == InstrumentKind::Spot);
             if is_spot {
                 kinds.spot.push(route.clone());
             } else {
@@ -264,117 +257,71 @@ impl WalletRouteKinds {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ListingTerms {
-    precision: ListingPrecision,
-    quote_asset: AssetId,
-    basis: PriceBasis,
+    price_tick: Decimal,
+    qty_step: Decimal,
+    base: SmolStr,
+    quote: SmolStr,
+    kind: InstrumentKind,
+    quantity_kind: QuantityKind,
 }
 
-#[derive(Clone, Debug)]
-pub struct AssetLabels {
-    generation: DisplaySnapshot,
-}
-
-impl AssetLabels {
-    pub fn new(generation: DisplaySnapshot) -> Self {
-        Self { generation }
-    }
-
-    pub fn label(&self, asset: &AssetId) -> Option<SmolStr> {
-        self.generation
-            .resolver()
-            .asset_code(asset)
-            .ok()
-            .map(|code| SmolStr::new(code.as_str()))
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplayPrecision {
-    listings: Arc<AHashMap<VenueListingKey, ListingTerms>>,
-    assets: Arc<AHashMap<AssetId, Tick>>,
-    listing_assets: Arc<AHashMap<VenueListingKey, AssetId>>,
-    quote_assets: Arc<[AssetId]>,
-    pairs: Arc<AHashMap<(AssetId, AssetId), VenueListingKey>>,
-    listing_kinds: Arc<AHashMap<VenueListingKey, InstrumentKind>>,
-    settlement_assets: Arc<AHashMap<VenueListingKey, AssetId>>,
-    stable_assets: Arc<AHashSet<AssetId>>,
-    labels: AssetLabels,
-    amount_tick: Tick,
+    listings: Arc<AHashMap<ListingKey, ListingTerms>>,
+    assets: Arc<AHashMap<SmolStr, Decimal>>,
+    quote_assets: Arc<[SmolStr]>,
+    pairs: Arc<AHashMap<(SmolStr, SmolStr), ListingKey>>,
+    stable_assets: Arc<AHashSet<SmolStr>>,
+    amount_tick: Decimal,
 }
-
-impl PartialEq for DisplayPrecision {
-    fn eq(&self, other: &Self) -> bool {
-        self.listings == other.listings
-            && self.assets == other.assets
-            && self.listing_assets == other.listing_assets
-            && self.quote_assets == other.quote_assets
-            && self.pairs == other.pairs
-            && self.listing_kinds == other.listing_kinds
-            && self.settlement_assets == other.settlement_assets
-            && self.stable_assets == other.stable_assets
-            && self.amount_tick == other.amount_tick
-    }
-}
-
-impl Eq for DisplayPrecision {}
 
 impl DisplayPrecision {
-    pub fn from_catalogs(
-        labels: AssetLabels,
-        catalogs: impl IntoIterator<Item = (VenueRoute, Arc<[CatalogEntry]>)>,
+    pub fn from_snapshot(
+        snapshot: &CatalogSnapshot,
+        routes: &[VenueRoute],
     ) -> Result<Self, WalletError> {
-        let catalogs: Vec<(VenueRoute, Arc<[CatalogEntry]>)> = catalogs.into_iter().collect();
-        let cap: usize = catalogs.iter().map(|(_, entries)| entries.len()).sum();
-        let mut listings: AHashMap<VenueListingKey, ListingTerms> = AHashMap::with_capacity(cap);
-        let mut assets: AHashMap<AssetId, Tick> = AHashMap::with_capacity(cap);
-        let mut listing_assets: AHashMap<VenueListingKey, AssetId> = AHashMap::with_capacity(cap);
-        let mut quote_assets: Vec<AssetId> = Vec::with_capacity(cap);
-        let mut pairs: AHashMap<(AssetId, AssetId), VenueListingKey> = AHashMap::with_capacity(cap);
-        let mut listing_kinds: AHashMap<VenueListingKey, InstrumentKind> =
-            AHashMap::with_capacity(cap);
-        let mut settlement_assets: AHashMap<VenueListingKey, AssetId> =
-            AHashMap::with_capacity(cap);
-        let mut stable_assets: AHashSet<AssetId> = AHashSet::with_capacity(cap);
+        let cap = snapshot.listings().len();
+        let mut listings: AHashMap<ListingKey, ListingTerms> = AHashMap::with_capacity(cap);
+        let mut assets: AHashMap<SmolStr, Decimal> = AHashMap::with_capacity(cap);
+        let mut quote_assets: Vec<SmolStr> = Vec::with_capacity(cap);
+        let mut pairs: AHashMap<(SmolStr, SmolStr), ListingKey> = AHashMap::with_capacity(cap);
+        let mut stable_assets: AHashSet<SmolStr> = AHashSet::with_capacity(cap);
 
-        for (route, catalog) in catalogs {
-            for entry in catalog.iter() {
-                let key = &entry.listing.key;
-                if key.route != route {
-                    return Err(WalletError::RouteMismatch { route });
+        for route in routes {
+            for info in snapshot.listings_for_route(route) {
+                if &info.key.route != route {
+                    return Err(WalletError::RouteMismatch {
+                        route: route.clone(),
+                    });
                 }
-                let rules = &entry.snapshot.rules;
-                let terms = ListingTerms {
-                    precision: ListingPrecision::of(rules),
-                    quote_asset: rules.common.price.quote_asset.clone(),
-                    basis: rules.common.price.basis.clone(),
-                };
-                let qty_tick = terms.precision.quantity_tick;
-                listings.insert(key.clone(), terms);
-                listing_kinds.insert(key.clone(), entry.instrument.kind());
-                match entry.instrument.terms() {
-                    InstrumentTerms::Spot(spot) => {
+                let qty_tick = info.qty_step;
+                listings.insert(
+                    info.key.clone(),
+                    ListingTerms {
+                        price_tick: info.price_tick,
+                        qty_step: qty_tick,
+                        base: info.base.clone(),
+                        quote: info.quote.clone(),
+                        kind: info.kind,
+                        quantity_kind: info.quantity_kind,
+                    },
+                );
+                match info.kind {
+                    InstrumentKind::Spot => {
                         assets
-                            .entry(spot.base().clone())
+                            .entry(info.base.clone())
                             .and_modify(|existing| *existing = (*existing).min(qty_tick))
                             .or_insert(qty_tick);
-                        stable_assets.insert(spot.quote().clone());
-                        listing_assets.insert(key.clone(), spot.base().clone());
-                        settlement_assets.insert(key.clone(), spot.quote().clone());
-                        pairs.insert((spot.base().clone(), spot.quote().clone()), key.clone());
-                        if !quote_assets.contains(spot.quote()) {
-                            quote_assets.push(spot.quote().clone());
+                        stable_assets.insert(info.quote.clone());
+                        pairs.insert((info.base.clone(), info.quote.clone()), info.key.clone());
+                        if !quote_assets.contains(&info.quote) {
+                            quote_assets.push(info.quote.clone());
                         }
                     }
-                    InstrumentTerms::Perpetual(perp) => {
-                        stable_assets.insert(perp.settlement_asset().clone());
-                        settlement_assets.insert(key.clone(), perp.settlement_asset().clone());
-                        if let Some(asset) = perp.underlying().reference().asset() {
-                            listing_assets.insert(key.clone(), asset.clone());
-                        }
+                    InstrumentKind::Perpetual => {
+                        stable_assets.insert(info.quote.clone());
                     }
-                    InstrumentTerms::Future(_)
-                    | InstrumentTerms::Option(_)
-                    | InstrumentTerms::Outcome(_) => {}
+                    InstrumentKind::Outcome => {}
                 }
             }
         }
@@ -382,195 +329,148 @@ impl DisplayPrecision {
         Ok(Self {
             listings: Arc::new(listings),
             assets: Arc::new(assets),
-            listing_assets: Arc::new(listing_assets),
             quote_assets: quote_assets.into(),
             pairs: Arc::new(pairs),
-            listing_kinds: Arc::new(listing_kinds),
-            settlement_assets: Arc::new(settlement_assets),
             stable_assets: Arc::new(stable_assets),
-            labels,
-            amount_tick: money_tick()?,
+            amount_tick: money_tick(),
         })
     }
 
-    pub fn money_only(labels: AssetLabels) -> Result<Self, WalletError> {
-        Ok(Self {
+    pub fn money_only() -> Self {
+        Self {
             listings: Arc::new(AHashMap::new()),
             assets: Arc::new(AHashMap::new()),
-            listing_assets: Arc::new(AHashMap::new()),
             quote_assets: Arc::from(Vec::new()),
             pairs: Arc::new(AHashMap::new()),
-            listing_kinds: Arc::new(AHashMap::new()),
-            settlement_assets: Arc::new(AHashMap::new()),
             stable_assets: Arc::new(AHashSet::new()),
-            labels,
-            amount_tick: money_tick()?,
-        })
+            amount_tick: money_tick(),
+        }
     }
 
-    pub fn asset_label(&self, asset: &AssetId, lang: &LanguageState) -> SmolStr {
-        self.labels
-            .label(asset)
-            .unwrap_or_else(|| lang.text("error.display.unknown_asset"))
+    pub fn asset_label(&self, asset: &str, lang: &LanguageState) -> SmolStr {
+        if asset.is_empty() {
+            lang.text("error.display.unknown_asset")
+        } else {
+            SmolStr::new(asset)
+        }
     }
 
-    pub fn listing_label(&self, listing: &VenueListingKey, lang: &LanguageState) -> SmolStr {
-        self.listing_assets
+    pub fn listing_label(&self, listing: &ListingKey, lang: &LanguageState) -> SmolStr {
+        self.listings
             .get(listing)
-            .and_then(|asset| self.labels.label(asset))
+            .map(|t| t.base.clone())
             .unwrap_or_else(|| lang.text("error.display.unknown_listing"))
     }
 
-    pub fn listing_collateral_label(
-        &self,
-        listing: &VenueListingKey,
-        lang: &LanguageState,
-    ) -> SmolStr {
-        match self.settlement_assets.get(listing) {
-            Some(asset) => self.asset_label(asset, lang),
+    pub fn listing_quote_label(&self, listing: &ListingKey, lang: &LanguageState) -> SmolStr {
+        self.listings
+            .get(listing)
+            .map(|t| t.quote.clone())
+            .unwrap_or_else(|| lang.text("error.display.unknown_asset"))
+    }
+
+    pub fn listing_collateral_label(&self, listing: &ListingKey) -> SmolStr {
+        match self.listings.get(listing) {
+            Some(terms) => terms.quote.clone(),
             None => SmolStr::new_static("-"),
         }
     }
 
-    pub fn listing_kind(&self, listing: &VenueListingKey) -> InstrumentKind {
-        self.listing_kinds
+    pub fn listing_kind(&self, listing: &ListingKey) -> InstrumentKind {
+        self.listings
             .get(listing)
-            .copied()
+            .map(|t| t.kind)
             .unwrap_or(InstrumentKind::Spot)
     }
 
-    pub fn quantity_unit_label(
-        &self,
-        unit: &QuantityUnit,
-        lang: &LanguageState,
-    ) -> Option<SmolStr> {
-        match unit {
-            QuantityUnit::AssetUnits { asset } | QuantityUnit::Notional { asset } => {
-                Some(self.asset_label(asset, lang))
-            }
-            QuantityUnit::Contracts => Some(SmolStr::new_static("contracts")),
-            QuantityUnit::OutcomeTokens { .. } => None,
+    pub fn listing_quantity_unit_label(&self, listing: &ListingKey) -> Option<SmolStr> {
+        let terms = self.listings.get(listing)?;
+        match terms.quantity_kind {
+            QuantityKind::BaseUnits => Some(terms.base.clone()),
+            QuantityKind::QuoteNotional | QuantityKind::OutcomeShares => None,
+            QuantityKind::Contracts => Some(SmolStr::new_static("contracts")),
         }
     }
 
     pub fn format_asset_quantity(
         &self,
-        asset: &AssetId,
-        value: SignedQuantity,
+        asset: &str,
+        value: Decimal,
     ) -> Result<SmolStr, WalletError> {
         let tick = if self.stable_assets.contains(asset) {
             self.amount_tick
         } else {
             self.asset_quantity_tick(asset)?
         };
-        Ok(format_grouped_decimal(
-            value.format_and_round_tick(tick).as_str(),
-        ))
+        Ok(format_decimal_with_tick(value, tick))
     }
 
-    pub fn format_asset_price(
-        &self,
-        asset: &AssetId,
-        value: Price,
-    ) -> Result<SmolStr, WalletError> {
+    pub fn format_asset_price(&self, asset: &str, value: Decimal) -> Result<SmolStr, WalletError> {
         let tick = if self.stable_assets.contains(asset) {
             self.amount_tick
         } else {
             self.asset_quantity_tick(asset)?
         };
-        Ok(format_grouped_decimal(
-            value.format_and_round_tick(tick).as_str(),
-        ))
+        Ok(format_decimal_with_tick(value, tick))
     }
 
-    pub fn format_money_quantity(&self, value: Quantity) -> SmolStr {
-        format_grouped_decimal(value.format_and_round_tick(self.amount_tick).as_str())
+    pub fn format_money(&self, value: Decimal) -> SmolStr {
+        format_decimal_with_tick(value, self.amount_tick)
     }
 
-    pub fn format_money_signed_quantity(&self, value: SignedQuantity) -> SmolStr {
-        format_grouped_decimal(value.format_and_round_tick(self.amount_tick).as_str())
-    }
-
-    pub fn format_money_profit(&self, value: SignedQuantity) -> SmolStr {
+    pub fn format_money_profit(&self, value: Decimal) -> SmolStr {
         if value.is_zero() {
             return SmolStr::new_static("0");
         }
-        let formatted =
-            format_grouped_decimal(value.format_and_round_tick(self.amount_tick).as_str());
-        if value.inner().is_positive() {
+        let formatted = format_decimal_with_tick(value, self.amount_tick);
+        if value > Decimal::ZERO {
             format_smolstr!("+{formatted}")
         } else {
             formatted
         }
     }
 
-    pub fn format_profit_or_loss(&self, value: ProfitOrLoss) -> SmolStr {
-        self.format_money_profit(SignedQuantity::from_inner(value.inner()))
-    }
-
     pub fn format_listing_price(
         &self,
-        listing: &VenueListingKey,
-        value: Price,
+        listing: &ListingKey,
+        value: Decimal,
     ) -> Result<SmolStr, WalletError> {
-        let tick = self.listing_terms(listing)?.precision.price_tick;
-        Ok(format_grouped_decimal(
-            value.format_and_round_tick(tick).as_str(),
-        ))
+        let tick = self.listing_terms(listing)?.price_tick;
+        Ok(format_decimal_with_tick(value, tick))
     }
 
     pub fn format_listing_quantity(
         &self,
-        listing: &VenueListingKey,
-        value: Quantity,
+        listing: &ListingKey,
+        value: Decimal,
     ) -> Result<SmolStr, WalletError> {
-        let tick = self.listing_terms(listing)?.precision.quantity_tick;
-        Ok(format_grouped_decimal(
-            value.format_and_round_tick(tick).as_str(),
-        ))
+        let tick = self.listing_terms(listing)?.qty_step;
+        Ok(format_decimal_with_tick(value, tick))
     }
 
-    pub fn format_listing_signed_quantity(
-        &self,
-        listing: &VenueListingKey,
-        value: SignedQuantity,
-    ) -> Result<SmolStr, WalletError> {
-        let tick = self.listing_terms(listing)?.precision.quantity_tick;
-        Ok(format_grouped_decimal(
-            value.format_and_round_tick(tick).as_str(),
-        ))
+    fn listing_asset(&self, listing: &ListingKey) -> Option<&str> {
+        self.listings.get(listing).map(|t| t.base.as_str())
     }
 
-    fn listing_asset(&self, listing: &VenueListingKey) -> Option<&AssetId> {
-        self.listing_assets.get(listing)
+    fn pair_listing(&self, base: &str, quote: &str) -> Option<&ListingKey> {
+        self.pairs.get(&(SmolStr::new(base), SmolStr::new(quote)))
     }
 
-    fn listing_quote_asset(&self, listing: &VenueListingKey) -> Option<&AssetId> {
-        Some(&self.listings.get(listing)?.quote_asset)
+    fn quote_priority(&self, asset: &str) -> Option<usize> {
+        self.quote_assets
+            .iter()
+            .position(|quote| quote.as_str() == asset)
     }
 
-    fn listing_price_basis(&self, listing: &VenueListingKey) -> Option<&PriceBasis> {
-        Some(&self.listings.get(listing)?.basis)
-    }
-
-    fn pair_listing(&self, base: &AssetId, quote: &AssetId) -> Option<&VenueListingKey> {
-        self.pairs.get(&(base.clone(), quote.clone()))
-    }
-
-    fn quote_priority(&self, asset: &AssetId) -> Option<usize> {
-        self.quote_assets.iter().position(|quote| quote == asset)
-    }
-
-    fn asset_quantity_tick(&self, asset: &AssetId) -> Result<Tick, WalletError> {
+    fn asset_quantity_tick(&self, asset: &str) -> Result<Decimal, WalletError> {
         self.assets.get(asset).copied().ok_or(WalletError::Codec {
             operation: "display a Hyperliquid asset not listed in catalog",
         })
     }
 
-    fn listing_terms(&self, listing: &VenueListingKey) -> Result<ListingTerms, WalletError> {
+    fn listing_terms(&self, listing: &ListingKey) -> Result<&ListingTerms, WalletError> {
         self.listings
             .get(listing)
-            .cloned()
             .ok_or_else(|| WalletError::ListingMissing {
                 route: listing.route.clone(),
                 listing: Box::new(listing.clone()),
@@ -585,7 +485,7 @@ impl DisplayPrecision {
                     .iter()
                     .filter(|row| !self.stable_assets.contains(&row.asset))
                 {
-                    self.asset_quantity_tick(&row.asset)?;
+                    self.asset_quantity_tick(row.asset.as_str())?;
                 }
             }
             DetailData::Perpetual(state) => {
@@ -614,10 +514,25 @@ impl DisplayPrecision {
     }
 }
 
-fn money_tick() -> Result<Tick, WalletError> {
-    Tick::from_inner(10_000_000_000_000_000).map_err(|_| WalletError::Codec {
-        operation: "index Hyperliquid wallet money precision",
-    })
+const fn money_tick() -> Decimal {
+    Decimal::from_parts(1, 0, 0, false, 2)
+}
+
+fn format_decimal_with_tick(value: Decimal, tick: Decimal) -> SmolStr {
+    if tick <= Decimal::ZERO {
+        return format_grouped_decimal(format_smolstr!("{}", value.normalize()).as_str());
+    }
+    let norm = tick.normalize();
+    let places = norm.scale();
+    let snapped = if norm.mantissa() == 1 {
+        value
+    } else {
+        value
+            .checked_div(tick)
+            .and_then(|q| q.round().checked_mul(tick))
+            .unwrap_or(value)
+    };
+    format_grouped_decimal(format_decimal_places(snapped, places).as_str())
 }
 
 pub fn format_grouped_decimal(value: &str) -> SmolStr {
@@ -644,9 +559,9 @@ pub fn format_grouped_decimal(value: &str) -> SmolStr {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountSummary {
-    pub spot_value: Option<Quantity>,
-    pub perpetual_value: Option<Quantity>,
-    pub unrealized_pnl: Option<ProfitOrLoss>,
+    pub spot_value: Option<Decimal>,
+    pub perpetual_value: Option<Decimal>,
+    pub unrealized_pnl: Option<Decimal>,
 }
 
 impl AccountSummary {
@@ -672,30 +587,29 @@ fn compute_spot_value(
     pairs: &[HyperliquidSpotPair],
     contexts: &[HyperliquidAssetContext],
     precision: &DisplayPrecision,
-) -> Option<Quantity> {
-    let mut total = SignedQuantity::ZERO;
+) -> Option<Decimal> {
+    let mut total = Decimal::ZERO;
     let mut saw_priced = false;
     for balance in &state.balances {
-        let Some((price, _)) = spot_asset_price(&balance.asset, pairs, contexts, precision) else {
+        let Some((price, _)) = spot_asset_price(balance.asset.as_str(), pairs, contexts, precision)
+        else {
             continue;
         };
-        let value = balance.total.checked_mul_price(price.value)?;
+        let value = balance.total.checked_mul(price)?;
         total = total.checked_add(value)?;
         saw_priced = true;
     }
     if !saw_priced && !state.balances.is_empty() {
         return None;
     }
-    (total.inner() >= 0).then(|| Quantity::from_inner(total.inner() as u128))
+    (total >= Decimal::ZERO).then_some(total)
 }
 
-fn signed_position_size(position: &HyperliquidPerpetualPosition) -> SignedQuantity {
-    let magnitude = SignedQuantity::from_inner(
-        i128::try_from(position.size.value.inner()).unwrap_or(i128::MAX),
-    );
-    match position.direction {
-        PositionDirection::Long => magnitude,
-        PositionDirection::Short => magnitude.checked_neg().unwrap_or(magnitude),
+fn signed_position_size(position: &HyperliquidPerpetualPosition) -> Decimal {
+    let magnitude = position.size.abs();
+    match position.side {
+        PositionSide::Long => magnitude,
+        PositionSide::Short => -magnitude,
     }
 }
 
@@ -703,58 +617,43 @@ fn compute_perpetual_values(
     state: &HyperliquidPerpetualState,
     contexts: &[HyperliquidAssetContext],
     precision: &DisplayPrecision,
-) -> (Option<Quantity>, Option<ProfitOrLoss>) {
+) -> (Option<Decimal>, Option<Decimal>) {
     if state.positions.is_empty() {
-        return (Some(Quantity::ZERO), Some(ProfitOrLoss::ZERO));
+        return (Some(Decimal::ZERO), Some(Decimal::ZERO));
     }
-    let mut value = Quantity::ZERO;
-    let mut pnl = ProfitOrLoss::ZERO;
+    let mut value = Decimal::ZERO;
+    let mut pnl = Decimal::ZERO;
     let mut saw_value = false;
     let mut saw_pnl = false;
     for position in &state.positions {
         let live_price = listing_context_price(contexts, precision, &position.listing)
             .map(|(price, _)| price)
-            .or_else(|| position.mark_price.clone());
+            .or(position.mark_price);
 
         if let Some(price) = live_price {
-            if let Some(notional) = position.size.value.checked_mul_price(price.value)
+            if let Some(notional) = position.size.abs().checked_mul(price)
                 && let Some(next) = value.checked_add(notional)
             {
                 value = next;
                 saw_value = true;
             }
-            if let Some(entry) = position.entry_price.as_ref() {
-                let signed_pnl = if price.value >= entry.value {
-                    price
-                        .value
-                        .checked_sub(entry.value)
-                        .and_then(|delta| signed_position_size(position).checked_mul_price(delta))
-                } else {
-                    entry
-                        .value
-                        .checked_sub(price.value)
-                        .and_then(|delta| signed_position_size(position).checked_mul_price(delta))
-                        .and_then(SignedQuantity::checked_neg)
-                };
-                if let Some(signed_pnl) = signed_pnl {
-                    let signed = ProfitOrLoss::from_inner(signed_pnl.inner());
-                    if let Some(next_pnl) = pnl.checked_add(signed) {
-                        pnl = next_pnl;
-                        saw_pnl = true;
-                    }
-                }
+            if let Some(entry) = position.entry_price
+                && let Some(delta) = price.checked_sub(entry)
+                && let Some(signed_pnl) = signed_position_size(position).checked_mul(delta)
+                && let Some(next_pnl) = pnl.checked_add(signed_pnl)
+            {
+                pnl = next_pnl;
+                saw_pnl = true;
             }
         } else {
-            if let Some(pos_val) = position.position_value.as_ref()
-                && pos_val.value.inner() >= 0
-                && let Some(next) =
-                    value.checked_add(Quantity::from_inner(pos_val.value.inner() as u128))
+            if let Some(pos_val) = position.position_value
+                && pos_val >= Decimal::ZERO
+                && let Some(next) = value.checked_add(pos_val)
             {
                 value = next;
                 saw_value = true;
             }
-            let raw_pnl = ProfitOrLoss::from_inner(position.unrealized_pnl.value.inner());
-            if let Some(next_pnl) = pnl.checked_add(raw_pnl) {
+            if let Some(next_pnl) = pnl.checked_add(position.unrealized_pnl) {
                 pnl = next_pnl;
                 saw_pnl = true;
             }
@@ -766,8 +665,8 @@ fn compute_perpetual_values(
 fn listing_context_price(
     contexts: &[HyperliquidAssetContext],
     precision: &DisplayPrecision,
-    listing: &VenueListingKey,
-) -> Option<(MarketPrice, VenueListingKey)> {
+    listing: &ListingKey,
+) -> Option<(Decimal, ListingKey)> {
     let asset = precision.listing_asset(listing)?;
     let quoted = match contexts.iter().find(|ctx| &ctx.listing == listing) {
         Some(ctx) => ctx,
@@ -784,37 +683,25 @@ fn listing_context_price(
             only
         }
     };
-    let val = quoted.mark_price.as_ref().or(quoted.mid_price.as_ref())?;
-    let price = MarketPrice {
-        value: val.value,
-        quote_asset: precision.listing_quote_asset(&quoted.listing)?.clone(),
-        basis: precision.listing_price_basis(&quoted.listing)?.clone(),
-    };
+    let price = quoted.mark_price.or(quoted.mid_price)?;
     Some((price, quoted.listing.clone()))
 }
 
 fn spot_asset_price(
-    asset: &AssetId,
+    asset: &str,
     pairs: &[HyperliquidSpotPair],
     contexts: &[HyperliquidAssetContext],
     precision: &DisplayPrecision,
-) -> Option<(MarketPrice, Option<VenueListingKey>)> {
+) -> Option<(Decimal, Option<ListingKey>)> {
     if precision.stable_assets.contains(asset) {
-        return Some((
-            MarketPrice {
-                value: Price::from(1_u8),
-                quote_asset: asset.clone(),
-                basis: PriceBasis::PerAssetUnit,
-            },
-            None,
-        ));
+        return Some((Decimal::ONE, None));
     }
-    let mut candidates: Vec<(usize, (MarketPrice, VenueListingKey))> = pairs
+    let mut candidates: Vec<(usize, (Decimal, ListingKey))> = pairs
         .iter()
-        .filter(|pair| &pair.base_token == asset)
+        .filter(|pair| pair.base.as_str() == asset)
         .filter_map(|pair| {
-            let priority = precision.quote_priority(&pair.quote_token)?;
-            let listing = precision.pair_listing(&pair.base_token, &pair.quote_token)?;
+            let priority = precision.quote_priority(pair.quote.as_str())?;
+            let listing = precision.pair_listing(pair.base.as_str(), pair.quote.as_str())?;
             let price = listing_context_price(contexts, precision, listing)?;
             Some((priority, price))
         })
@@ -830,7 +717,7 @@ fn spot_asset_price(
     {
         return None;
     }
-    Some((first.1.0.clone(), Some(first.1.1.clone())))
+    Some((first.1.0, Some(first.1.1.clone())))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -848,11 +735,11 @@ pub struct TimelineSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpotBalanceRow {
-    pub asset: AssetId,
-    pub total: SignedQuantity,
-    pub value: Option<SignedQuantity>,
-    pub price: Option<MarketPrice>,
-    pub price_listing: Option<VenueListingKey>,
+    pub asset: SmolStr,
+    pub total: Decimal,
+    pub value: Option<Decimal>,
+    pub price: Option<Decimal>,
+    pub price_listing: Option<ListingKey>,
     pub asset_share: Option<SmolStr>,
 }
 
@@ -899,17 +786,15 @@ impl SpotSnapshot {
         precision: &DisplayPrecision,
     ) -> Result<(), WalletError> {
         let mut rows = self.rows.to_vec();
-        let mut total_value = SignedQuantity::ZERO;
+        let mut total_value = Decimal::ZERO;
         for row in &mut rows {
-            let priced = spot_asset_price(&row.asset, &self.pairs, contexts, precision);
+            let priced = spot_asset_price(row.asset.as_str(), &self.pairs, contexts, precision);
             let value = priced
                 .as_ref()
                 .map(|(price, _)| {
-                    row.total
-                        .checked_mul_price(price.value)
-                        .ok_or(WalletError::Codec {
-                            operation: "calculate Hyperliquid spot balance value",
-                        })
+                    row.total.checked_mul(*price).ok_or(WalletError::Codec {
+                        operation: "calculate Hyperliquid spot balance value",
+                    })
                 })
                 .transpose()?;
             if let Some(val) = value {
@@ -935,21 +820,17 @@ impl SpotSnapshot {
     }
 }
 
-fn checked_percentage(
-    value: SignedQuantity,
-    total: SignedQuantity,
-) -> Result<SmolStr, WalletError> {
-    let hundredths = value
-        .inner()
-        .checked_mul(10_000)
-        .and_then(|v| v.checked_div(total.inner()))
+fn checked_percentage(value: Decimal, total: Decimal) -> Result<SmolStr, WalletError> {
+    let pct = value
+        .checked_mul(Decimal::from(100))
+        .and_then(|v| v.checked_div(total))
         .ok_or(WalletError::Codec {
             operation: "calculate Hyperliquid spot asset share",
         })?;
-    let sign = if hundredths.is_negative() { "-" } else { "" };
-    let magnitude = hundredths.unsigned_abs();
-    let raw = format_smolstr!("{sign}{}.{:02}", magnitude / 100, magnitude % 100);
-    Ok(format_smolstr!("{}%", format_grouped_decimal(raw.as_str())))
+    Ok(format_smolstr!(
+        "{}%",
+        format_grouped_decimal(format_decimal_places(pct, 2).as_str())
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -988,32 +869,13 @@ impl DetailSnapshot {
                     else {
                         continue;
                     };
-                    position.mark_price = Some(price.clone());
-                    let size = position.size.value;
-                    position.position_value = size.checked_mul_price(price.value).and_then(|val| {
-                        i128::try_from(val.inner()).ok().map(|signed| AssetAmount {
-                            asset: price.quote_asset.clone(),
-                            value: SignedQuantity::from_inner(signed),
-                        })
-                    });
-                    if let Some(entry) = position.entry_price.clone() {
-                        let pnl = if price.value >= entry.value {
-                            price.value.checked_sub(entry.value).and_then(|delta| {
-                                signed_position_size(position).checked_mul_price(delta)
-                            })
-                        } else {
-                            entry
-                                .value
-                                .checked_sub(price.value)
-                                .and_then(|delta| {
-                                    signed_position_size(position).checked_mul_price(delta)
-                                })
-                                .and_then(SignedQuantity::checked_neg)
-                        };
-                        position.unrealized_pnl = AssetAmount {
-                            asset: price.quote_asset,
-                            value: pnl.unwrap_or(SignedQuantity::ZERO),
-                        };
+                    position.mark_price = Some(price);
+                    position.position_value = position.size.abs().checked_mul(price);
+                    if let Some(entry) = position.entry_price {
+                        position.unrealized_pnl = price
+                            .checked_sub(entry)
+                            .and_then(|delta| signed_position_size(position).checked_mul(delta))
+                            .unwrap_or(Decimal::ZERO);
                     }
                 }
                 Ok(())
@@ -1111,9 +973,9 @@ pub fn format_clock_time(timestamp: i64, zone: UtcOffset) -> SmolStr {
 
 #[derive(Clone, Default)]
 pub struct HyperliquidWalletWarm {
-    pub overviews: AHashMap<WalletAddress, Arc<WalletOverviewSnapshot>>,
-    pub timelines: AHashMap<WalletAddress, Arc<TimelineSnapshot>>,
-    pub details: AHashMap<(WalletAddress, DetailTab), Arc<DetailSnapshot>>,
+    pub overviews: AHashMap<EvmAddress, Arc<WalletOverviewSnapshot>>,
+    pub timelines: AHashMap<EvmAddress, Arc<TimelineSnapshot>>,
+    pub details: AHashMap<(EvmAddress, DetailTab), Arc<DetailSnapshot>>,
     pub page: WalletPage,
     pub overview_scroll_y: f32,
 }

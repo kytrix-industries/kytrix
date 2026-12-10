@@ -1,10 +1,6 @@
 use std::any::Any;
 
-use app_config::{
-    widget::{VersionedWidgetConfig, WidgetConfig, decode_or_default},
-    workspace::{InstrumentTabSpec, PaneContentSpec},
-};
-use market_participants_model::market::selection::InstrumentSelection;
+use market_model::InstrumentSelection;
 use smol_str::SmolStr;
 use ui_core::{
     reactive::{ReactiveRuntime, ScopeId},
@@ -16,6 +12,9 @@ use crate::{
     descriptor::WidgetDescriptor,
     follow::{FollowMissingTabPolicy, FollowOutcome},
     identity::{PaneId, TabId, WidgetId, WidgetInstanceId},
+    persistence::{
+        InstrumentTabSpec, PaneContentSpec, VersionedWidgetConfig, WidgetConfig, decode_or_default,
+    },
     services::WidgetHost,
     status::{WidgetStatusState, WidgetSurface},
     warm_cache::WarmPayload,

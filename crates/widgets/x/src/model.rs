@@ -1,19 +1,13 @@
 use std::{collections::VecDeque, ops::Range, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
-use i18n::t_smol;
-use kytrix_proto::types::v1 as proto_types;
-use kytrix_service_provider::service::{
-    engine::{
-        ErrorCode, KytrixServiceError, KytrixSessionState, TweetReference, XProfileEvent,
-        XTweetBatch, XTweetEvent, XTweetMedia, XTweetTextSegment,
-    },
-    x::{
-        MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, XApiError, XMutationUnknown, XProfile, XSelection,
-        XSelectionStatus, XSelectionsResponse,
-    },
+use data_core::{LocalizedError as _, StreamCloseReason};
+use i18n::t;
+use kytrix_model::{
+    EntitlementValue, KytrixError, MAX_X_SEARCH_PROFILES, MAX_X_SELECTIONS, MutationUnknown,
+    SessionEntitlements, XMedia, XPost, XPostReference, XPostsBatch, XSelection, XSelectionStatus,
+    XSelectionsPage, XTextSegment, XUserProfile,
 };
-use network::transport::error::TransportError;
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
@@ -49,8 +43,8 @@ pub struct TweetAuthor {
     pub revision: u64,
 }
 
-impl From<XProfileEvent> for TweetAuthor {
-    fn from(profile: XProfileEvent) -> Self {
+impl From<XUserProfile> for TweetAuthor {
+    fn from(profile: XUserProfile) -> Self {
         Self {
             username: profile.username,
             display_name: profile.display_name,
@@ -99,10 +93,10 @@ impl TweetMediaItem {
     }
 }
 
-impl From<XTweetMedia> for TweetMediaItem {
-    fn from(media: XTweetMedia) -> Self {
+impl From<XMedia> for TweetMediaItem {
+    fn from(media: XMedia) -> Self {
         match media {
-            XTweetMedia::Image {
+            XMedia::Image {
                 image_url,
                 width,
                 height,
@@ -113,7 +107,7 @@ impl From<XTweetMedia> for TweetMediaItem {
                 height,
                 poster_only: false,
             },
-            XTweetMedia::Video {
+            XMedia::Video {
                 thumbnail_url,
                 width,
                 height,
@@ -125,7 +119,7 @@ impl From<XTweetMedia> for TweetMediaItem {
                 height,
                 poster_only: false,
             },
-            XTweetMedia::Gif {
+            XMedia::Gif {
                 animation_url,
                 image_url,
                 width,
@@ -158,7 +152,7 @@ pub struct TweetText {
 }
 
 impl TweetText {
-    pub fn from_segments(segments: Vec<XTweetTextSegment>) -> Self {
+    pub fn from_segments(segments: Vec<XTextSegment>) -> Self {
         let capacity = segments.iter().map(|segment| segment.text.len()).sum();
         let mut text = String::with_capacity(capacity);
         let mut links = Vec::with_capacity(segments.len());
@@ -215,24 +209,24 @@ impl TweetItem {
     }
 }
 
-impl From<XTweetEvent> for TweetItem {
-    fn from(tweet: XTweetEvent) -> Self {
+impl From<XPost> for TweetItem {
+    fn from(post: XPost) -> Self {
         Self {
-            tweet_id: tweet.tweet_id,
-            timestamp: tweet.timestamp,
-            x_user_id: tweet.x_user_id,
-            text: TweetText::from_segments(tweet.text_segments),
-            media: tweet
+            tweet_id: post.post_id,
+            timestamp: post.timestamp.as_i64(),
+            x_user_id: post.x_user_id,
+            text: TweetText::from_segments(post.text_segments),
+            media: post
                 .media
                 .into_iter()
                 .map(TweetMediaItem::from)
                 .collect::<Vec<_>>()
                 .into(),
-            reference: tweet.reference.map(|reference| match reference {
-                TweetReference::Repost(inner) => {
+            reference: post.reference.map(|reference| match reference {
+                XPostReference::Repost(inner) => {
                     TweetReferenceItem::Repost(Arc::new(TweetItem::from(*inner)))
                 }
-                TweetReference::Quote(inner) => {
+                XPostReference::Quote(inner) => {
                     TweetReferenceItem::Quote(Arc::new(TweetItem::from(*inner)))
                 }
             }),
@@ -269,10 +263,10 @@ impl TweetFeed {
         feed
     }
 
-    pub fn accept_batch(&mut self, batch: XTweetBatch) -> bool {
+    pub fn accept_batch(&mut self, batch: XPostsBatch) -> bool {
         let mut changed = false;
-        for tweet in batch.tweets {
-            if self.push(tweet).is_some() {
+        for post in batch.posts {
+            if self.push(post).is_some() {
                 changed = true;
             }
         }
@@ -290,8 +284,8 @@ impl TweetFeed {
         changed
     }
 
-    pub fn push(&mut self, tweet: XTweetEvent) -> Option<usize> {
-        self.push_item(Arc::new(TweetItem::from(tweet)))
+    pub fn push(&mut self, post: XPost) -> Option<usize> {
+        self.push_item(Arc::new(TweetItem::from(post)))
     }
 
     pub fn push_item(&mut self, item: Arc<TweetItem>) -> Option<usize> {
@@ -327,7 +321,7 @@ impl TweetFeed {
         Some(index)
     }
 
-    pub fn upsert_profile(&mut self, profile: XProfileEvent) -> bool {
+    pub fn upsert_profile(&mut self, profile: XUserProfile) -> bool {
         let x_user_id = profile.x_user_id.clone();
         let author = TweetAuthor::from(profile);
         let evicted = if self
@@ -553,18 +547,18 @@ pub fn format_count(value: u64) -> SmolStr {
     SmolStr::new(out)
 }
 
-pub fn format_followers_following(profile: &XProfile, lang: &LanguageState) -> SmolStr {
+pub fn format_followers_following(profile: &XUserProfile, lang: &LanguageState) -> SmolStr {
     let followers = format_count(profile.followers_count);
     let following = format_count(profile.following_count);
     if profile.followers_count == 1 {
-        t_smol!(
+        t!(
             lang.translate(),
             "widget.x.followers_following_one_follower",
             followers = followers,
             following = following
         )
     } else {
-        t_smol!(
+        t!(
             lang.translate(),
             "widget.x.followers_following",
             followers = followers,
@@ -634,12 +628,17 @@ pub fn retain_unnamed_hints(
     retained
 }
 
-pub fn extract_session_limit(state: &KytrixSessionState) -> Option<u32> {
-    let value = state.entitlements.get(X_ENTITLEMENT_KEY)?.value.as_ref()?;
-    match value {
-        proto_types::entitlement_feature_value::Value::Limit(limit) => Some(*limit),
-        proto_types::entitlement_feature_value::Value::Enabled(false) => Some(0),
-        proto_types::entitlement_feature_value::Value::Enabled(true) => None,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EntitlementQuota {
+    Limited(u32),
+    Unlimited,
+}
+
+pub fn extract_entitlement_quota(entitlements: &SessionEntitlements) -> Option<EntitlementQuota> {
+    match entitlements.values.get(X_ENTITLEMENT_KEY)? {
+        EntitlementValue::Limit(limit) => Some(EntitlementQuota::Limited(*limit)),
+        EntitlementValue::Enabled(false) => Some(EntitlementQuota::Limited(0)),
+        EntitlementValue::Enabled(true) => Some(EntitlementQuota::Unlimited),
     }
 }
 
@@ -650,10 +649,10 @@ pub struct SelectionData {
 }
 
 impl SelectionData {
-    pub fn from_response(response: XSelectionsResponse) -> Self {
+    pub fn from_page(page: XSelectionsPage) -> Self {
         Self {
-            selections: response.selections.into(),
-            limit: response.x_account_limit,
+            selections: page.selections.into(),
+            limit: page.limit,
         }
     }
 
@@ -726,8 +725,8 @@ pub enum DialogPage {
 pub struct XWarm {
     pub account_id: SmolStr,
     pub selections: Option<SelectionData>,
-    pub session_limit: Option<u32>,
-    pub session_limit_override: Option<u32>,
+    pub session_quota: Option<EntitlementQuota>,
+    pub session_quota_override: Option<EntitlementQuota>,
     pub tweets: Vec<Arc<TweetItem>>,
     pub profiles: AHashMap<SmolStr, TweetAuthor>,
     pub scroll_y: f32,
@@ -735,56 +734,36 @@ pub struct XWarm {
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum XWidgetError {
-    #[error("the current account is not entitled to X monitoring")]
-    EntitlementRequired,
     #[error("the X timeline stream is unavailable")]
     Unavailable,
     #[error("the X service failed: {0}")]
-    Service(KytrixServiceError),
-    #[error("the X transport failed: {0}")]
-    Transport(TransportError),
-    #[error("the X API failed: {0}")]
-    Api(XApiError),
+    Service(#[from] KytrixError),
+    #[error("the X stream closed: {0:?}")]
+    StreamClosed(StreamCloseReason),
 }
 
 impl XWidgetError {
-    pub fn from_service(error: KytrixServiceError) -> Self {
-        match error {
-            KytrixServiceError::Server(ErrorCode::EntitlementRequired) => Self::EntitlementRequired,
-            other => Self::Service(other),
-        }
-    }
-
-    pub fn from_api(error: XApiError) -> Self {
-        match error {
-            XApiError::Service(KytrixServiceError::Server(ErrorCode::EntitlementRequired)) => {
-                Self::EntitlementRequired
-            }
-            other => Self::Api(other),
-        }
-    }
-
     pub const fn is_entitlement_required(&self) -> bool {
-        matches!(self, Self::EntitlementRequired)
+        matches!(
+            self,
+            Self::Service(KytrixError::EntitlementRequired)
+                | Self::StreamClosed(StreamCloseReason::EntitlementRequired)
+        )
     }
 
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
-            Self::EntitlementRequired => "entitlement_required",
             Self::Unavailable => "unavailable",
-            Self::Service(service) => service_error_code(service),
-            Self::Transport(_) => "transport",
-            Self::Api(api) => api_error_code(api),
+            Self::Service(error) => error.i18n_key(),
+            Self::StreamClosed(reason) => reason.i18n_key(),
         }
     }
 
     pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
         match self {
-            Self::EntitlementRequired => lang.text("error.kytrix.server_entitlement_required"),
             Self::Unavailable => lang.text("widget.x.stream_unavailable"),
-            Self::Service(service) => localize_kytrix_service_error(service, lang),
-            Self::Transport(transport) => localize_transport_error(transport, lang),
-            Self::Api(api) => localize_x_api_error(api, lang),
+            Self::Service(error) => lang.text(error.i18n_key()),
+            Self::StreamClosed(reason) => lang.text(reason.i18n_key()),
         }
     }
 
@@ -803,8 +782,8 @@ pub enum DialogError {
     ProtectedAccount,
     QuotaFull { current: usize, limit: usize },
     StreamUnavailable,
-    Api(XApiError),
-    Unknown(XMutationUnknown),
+    Service(KytrixError),
+    Unknown(MutationUnknown),
 }
 
 impl DialogError {
@@ -815,8 +794,8 @@ impl DialogError {
             Self::ProtectedAccount => lang.text("widget.x_monitor.protected_account"),
             Self::QuotaFull { .. } => lang.text("widget.x_monitor.quota_exceeded"),
             Self::StreamUnavailable => lang.text("widget.x.stream_unavailable"),
-            Self::Api(error) => localize_x_api_error(error, lang),
-            Self::Unknown(error) => localize_mutation_unknown(error, lang),
+            Self::Service(error) => lang.text(error.i18n_key()),
+            Self::Unknown(error) => lang.text(error.i18n_key()),
         }
     }
 
@@ -832,194 +811,6 @@ impl DialogError {
 pub enum DialogNotice {
     Added,
     Error(DialogError),
-}
-
-const fn service_error_code(error: &KytrixServiceError) -> &'static str {
-    match error {
-        KytrixServiceError::InvalidUrl(_) => "invalid_url",
-        KytrixServiceError::Connect(_) => "connect",
-        KytrixServiceError::Authentication(_) => "authentication",
-        KytrixServiceError::Read(_) => "read",
-        KytrixServiceError::Write(_) => "write",
-        KytrixServiceError::Timeout => "timeout",
-        KytrixServiceError::Closed => "closed",
-        KytrixServiceError::Protocol(_) => "protocol",
-        KytrixServiceError::Disconnected => "disconnected",
-        KytrixServiceError::SlowSubscriber => "slow_subscriber",
-        KytrixServiceError::AccountChanged => "account_changed",
-        KytrixServiceError::RouteChanged => "route_changed",
-        KytrixServiceError::Server(code) => match code {
-            ErrorCode::Unspecified => "server_unspecified",
-            ErrorCode::RateLimit => "server_rate_limit",
-            ErrorCode::EntitlementRequired => "entitlement_required",
-            ErrorCode::FinancialIndexTopicLimitExceeded => "server_index_limit",
-            ErrorCode::InvalidTopic => "server_invalid_topic",
-            ErrorCode::AuthenticationUnavailable => "server_authentication_unavailable",
-            ErrorCode::InvalidRequest => "server_invalid_request",
-            ErrorCode::NotReady => "server_not_ready",
-            ErrorCode::InvalidArgument => "server_invalid_argument",
-            ErrorCode::NotFound => "server_not_found",
-            ErrorCode::QuotaExceeded => "server_quota_exceeded",
-            ErrorCode::ProtectedAccount => "server_protected_account",
-            ErrorCode::UpstreamUnavailable => "server_upstream_unavailable",
-            ErrorCode::Timeout => "server_timeout",
-            ErrorCode::MutationUnknown => "server_mutation_unknown",
-            ErrorCode::Protocol => "server_protocol",
-        },
-    }
-}
-
-const fn api_error_code(error: &XApiError) -> &'static str {
-    match error {
-        XApiError::InvalidSearchQuery => "invalid_search_query",
-        XApiError::InvalidUsername => "invalid_username",
-        XApiError::AccountNotFound => "account_not_found",
-        XApiError::QuotaExceeded => "quota_exceeded",
-        XApiError::ProtectedAccount => "protected_account",
-        XApiError::Authentication => "authentication",
-        XApiError::AccountChanged => "account_changed",
-        XApiError::NotReady => "not_ready",
-        XApiError::Service(service) => service_error_code(service),
-        XApiError::Protocol(_) => "protocol",
-        XApiError::Server(_) => "server",
-        XApiError::Timeout => "timeout",
-        XApiError::Closed => "closed",
-    }
-}
-
-pub fn localize_kytrix_service_error(error: &KytrixServiceError, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        KytrixServiceError::InvalidUrl(detail) => {
-            t_smol!(translate, "error.kytrix.invalid_url", detail = detail)
-        }
-        KytrixServiceError::Connect(detail) => {
-            t_smol!(translate, "error.kytrix.connect", detail = detail)
-        }
-        KytrixServiceError::Authentication(detail) => {
-            t_smol!(translate, "error.kytrix.authentication", detail = detail)
-        }
-        KytrixServiceError::Read(detail) => {
-            t_smol!(translate, "error.kytrix.read", detail = detail)
-        }
-        KytrixServiceError::Write(detail) => {
-            t_smol!(translate, "error.kytrix.write", detail = detail)
-        }
-        KytrixServiceError::Timeout => lang.text("error.kytrix.timeout"),
-        KytrixServiceError::Closed => lang.text("error.kytrix.closed"),
-        KytrixServiceError::Protocol(detail) => {
-            t_smol!(translate, "error.kytrix.protocol", detail = detail)
-        }
-        KytrixServiceError::Disconnected => lang.text("error.kytrix.disconnected"),
-        KytrixServiceError::SlowSubscriber => lang.text("error.kytrix.slow_subscriber"),
-        KytrixServiceError::AccountChanged => lang.text("error.kytrix.account_changed"),
-        KytrixServiceError::RouteChanged => lang.text("error.kytrix.route_changed"),
-        KytrixServiceError::Server(code) => lang.text(match code {
-            ErrorCode::Unspecified => "error.kytrix.server_unspecified",
-            ErrorCode::RateLimit => "error.kytrix.server_rate_limit",
-            ErrorCode::EntitlementRequired => "error.kytrix.server_entitlement_required",
-            ErrorCode::FinancialIndexTopicLimitExceeded => "error.kytrix.server_index_limit",
-            ErrorCode::InvalidTopic => "error.kytrix.server_invalid_topic",
-            ErrorCode::AuthenticationUnavailable => {
-                "error.kytrix.server_authentication_unavailable"
-            }
-            ErrorCode::InvalidRequest => "error.kytrix.server_invalid_request",
-            ErrorCode::NotReady => "error.kytrix.server_not_ready",
-            ErrorCode::InvalidArgument => "error.kytrix.server_invalid_argument",
-            ErrorCode::NotFound => "error.kytrix.server_not_found",
-            ErrorCode::QuotaExceeded => "error.kytrix.server_quota_exceeded",
-            ErrorCode::ProtectedAccount => "error.kytrix.server_protected_account",
-            ErrorCode::UpstreamUnavailable => "error.kytrix.server_upstream_unavailable",
-            ErrorCode::Timeout => "error.kytrix.server_timeout",
-            ErrorCode::MutationUnknown => "error.kytrix.server_mutation_unknown",
-            ErrorCode::Protocol => "error.kytrix.server_protocol",
-        }),
-    }
-}
-
-pub fn localize_transport_error(error: &TransportError, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        TransportError::ProxyConfiguration => lang.text("error.transport.proxy"),
-        TransportError::HttpClientConfiguration => lang.text("error.transport.http_client"),
-        TransportError::ClientPoolUnavailable => lang.text("error.transport.client_pool"),
-        TransportError::RequestTimedOut => lang.text("error.transport.timeout"),
-        TransportError::ResponseReadFailed => lang.text("error.transport.response_read"),
-        TransportError::ResponseBodyTooLarge { limit } => {
-            t_smol!(
-                translate,
-                "error.transport.response_too_large",
-                limit = limit
-            )
-        }
-        TransportError::Cancelled => lang.text("error.transport.cancelled"),
-        TransportError::Disconnected => lang.text("error.transport.disconnected"),
-        TransportError::SlowSubscriber => lang.text("error.transport.slow_subscriber"),
-        TransportError::RouteChanged => lang.text("error.transport.route_changed"),
-        TransportError::CredentialChanged => lang.text("error.transport.credential_changed"),
-        TransportError::ResyncFailed => lang.text("error.transport.resync_failed"),
-        TransportError::Protocol { operation } => {
-            t_smol!(translate, "error.transport.protocol", operation = operation)
-        }
-        TransportError::SubscriptionRejected { code, message } => t_smol!(
-            translate,
-            "error.transport.rejected",
-            code = code,
-            message = message
-        ),
-        TransportError::Closed => lang.text("error.transport.closed"),
-        TransportError::InvalidSubscriptionCapacity => {
-            lang.text("error.transport.invalid_capacity")
-        }
-        TransportError::InvalidWebSocketEndpoint => {
-            lang.text("error.transport.invalid_websocket_endpoint")
-        }
-        TransportError::WebSocketConnect { failure } => {
-            let cause = format_smolstr!("{failure}");
-            t_smol!(
-                translate,
-                "error.transport.websocket_connect",
-                cause = cause
-            )
-        }
-        TransportError::WebSocketIo => lang.text("error.transport.websocket_io"),
-    }
-}
-
-pub fn localize_x_api_error(error: &XApiError, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        XApiError::InvalidSearchQuery => lang.text("widget.x_monitor.invalid_search_query"),
-        XApiError::InvalidUsername => lang.text("widget.x_monitor.invalid_username"),
-        XApiError::AccountNotFound => lang.text("widget.x_monitor.account_not_found"),
-        XApiError::QuotaExceeded => lang.text("widget.x_monitor.quota_exceeded"),
-        XApiError::ProtectedAccount => lang.text("widget.x_monitor.protected_account"),
-        XApiError::Authentication => lang.text("widget.x_monitor.authentication_failed"),
-        XApiError::AccountChanged => lang.text("error.x.account_changed"),
-        XApiError::NotReady => lang.text("error.x.not_ready"),
-        XApiError::Service(service) => localize_kytrix_service_error(service, lang),
-        XApiError::Protocol(detail) => t_smol!(translate, "error.x.protocol", detail = detail),
-        XApiError::Server(status) => {
-            t_smol!(translate, "error.x.server", status = status.as_u16())
-        }
-        XApiError::Timeout => lang.text("error.x.timeout"),
-        XApiError::Closed => lang.text("error.x.closed"),
-    }
-}
-
-pub fn localize_mutation_unknown(error: &XMutationUnknown, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        XMutationUnknown::Timeout => lang.text("error.mutation.timeout"),
-        XMutationUnknown::Transport => lang.text("error.mutation.transport"),
-        XMutationUnknown::ResponseLost => lang.text("error.mutation.response_lost"),
-        XMutationUnknown::InvalidResponse => lang.text("error.mutation.invalid_response"),
-        XMutationUnknown::Server(status) => {
-            t_smol!(translate, "error.mutation.server", status = status.as_u16())
-        }
-        XMutationUnknown::AccountChanged => lang.text("error.mutation.account_changed"),
-        XMutationUnknown::ServiceClosed => lang.text("error.mutation.service_closed"),
-    }
 }
 
 pub fn strip_paragraph_markup(raw: &str) -> SmolStr {

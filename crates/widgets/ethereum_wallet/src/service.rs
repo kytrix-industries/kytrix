@@ -1,13 +1,10 @@
 use std::sync::Arc;
 
-use kytrix_service_provider::service::{
-    connector::KytrixServiceConnector,
-    engine::{EthereumWalletTransfer, KytrixAccountSession, KytrixSessionState},
-    ethereum_wallet::{
-        EthereumWalletApiError, EthereumWalletMutationOutcome, EthereumWalletSelection,
-    },
+use data_core::{StreamCloseReason, StreamEvent, StreamState};
+use kytrix_model::{
+    KytrixDataSource, KytrixError, MutationOutcome, SessionEntitlements, WalletChain,
+    WalletSelection, WalletTransfer,
 };
-use network::transport::{error::TransportError, subscription::SubscriptionStatus};
 use smol_str::SmolStr;
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
@@ -32,14 +29,14 @@ pub enum SelectionRpcSlot {
 }
 
 pub enum SelectionRpcOutput {
-    Fetched(Result<SelectionData, EthereumWalletApiError>),
+    Fetched(Result<SelectionData, KytrixError>),
     Added {
         requested: SmolStr,
-        outcome: EthereumWalletMutationOutcome<EthereumWalletSelection>,
+        outcome: MutationOutcome<WalletSelection>,
     },
     Deleted {
         requested: SmolStr,
-        outcome: EthereumWalletMutationOutcome<()>,
+        outcome: MutationOutcome<()>,
     },
 }
 
@@ -51,14 +48,14 @@ pub struct SessionLimitSnapshot {
 
 pub enum WalletStreamEvent {
     Connecting,
-    SessionReady(KytrixAccountSession),
     Active,
-    Transfer(EthereumWalletTransfer),
+    GapDetected,
+    Transfer(WalletTransfer),
     Failed(EthereumWalletError),
 }
 
 pub struct EthereumWalletService {
-    connector: Arc<KytrixServiceConnector>,
+    source: Arc<dyn KytrixDataSource>,
     streams: StreamScope<StreamSlot>,
     rpc: KeyedRpcRunner<SelectionRpcSlot, SelectionRpcOutput>,
     transfer_channel: WidgetChannel<WalletStreamEvent, (), ()>,
@@ -66,13 +63,9 @@ pub struct EthereumWalletService {
 }
 
 impl EthereumWalletService {
-    pub fn new(
-        connector: Arc<KytrixServiceConnector>,
-        runtime: Handle,
-        dispatcher: Dispatcher,
-    ) -> Self {
+    pub fn new(source: Arc<dyn KytrixDataSource>, runtime: Handle, dispatcher: Dispatcher) -> Self {
         Self {
-            connector,
+            source,
             streams: StreamScope::new(runtime.clone()),
             rpc: KeyedRpcRunner::new(runtime, dispatcher.clone()),
             transfer_channel: WidgetChannel::new(STREAM_EVENT_CAPACITY, dispatcher.clone()),
@@ -81,7 +74,7 @@ impl EthereumWalletService {
     }
 
     pub fn current_session_limit(&self) -> Option<SessionLimitSnapshot> {
-        let rx = self.connector.subscribe_session_state();
+        let rx = self.source.subscribe_entitlements();
         read_session_limit(&rx)
     }
 
@@ -91,21 +84,21 @@ impl EthereumWalletService {
         }
         let epoch = self.session_channel.advance_epoch();
         let sender = self.session_channel.sender_for_epoch(epoch);
-        let connector = Arc::clone(&self.connector);
+        let source = Arc::clone(&self.source);
         self.streams
             .start_or_replace(StreamSlot::SessionState, move |_epoch, token| async move {
-                run_session_watch(connector, sender, token).await;
+                run_session_watch(source, sender, token).await;
             });
     }
 
-    pub fn start_stream(&mut self, account_id: SmolStr) {
+    pub fn start_stream(&mut self) {
         self.stop_stream();
         let epoch = self.transfer_channel.advance_epoch();
         let sender = self.transfer_channel.sender_for_epoch(epoch);
-        let connector = Arc::clone(&self.connector);
+        let source = Arc::clone(&self.source);
         self.streams
             .start_or_replace(StreamSlot::Transfers, move |_epoch, token| async move {
-                run_wallet_stream(connector, account_id, sender, token).await;
+                run_wallet_stream(source, sender, token).await;
             });
     }
 
@@ -114,23 +107,25 @@ impl EthereumWalletService {
         let _ = self.transfer_channel.advance_epoch();
     }
 
-    pub fn fetch_selections(&mut self, session: KytrixAccountSession) {
+    pub fn fetch_selections(&mut self) {
+        let source = Arc::clone(&self.source);
         self.rpc.call(SelectionRpcSlot::Fetch, move |token| async move {
             let response = tokio::select! {
                 biased;
-                () = token.cancelled() => return SelectionRpcOutput::Fetched(Err(EthereumWalletApiError::Closed)),
-                result = session.fetch_ethereum_wallet_selections() => result,
+                () = token.cancelled() => return SelectionRpcOutput::Fetched(Err(KytrixError::Closed)),
+                result = source.wallet_selections(WalletChain::Ethereum) => result,
             };
-            SelectionRpcOutput::Fetched(response.map(SelectionData::from_response))
+            SelectionRpcOutput::Fetched(response.map(SelectionData::from_page))
         });
     }
 
-    pub fn add_selection(&mut self, session: KytrixAccountSession, address: SmolStr) {
+    pub fn add_selection(&mut self, address: SmolStr) {
+        let source = Arc::clone(&self.source);
         self.rpc.call(SelectionRpcSlot::Mutate, move |token| async move {
             let outcome = tokio::select! {
                 biased;
-                () = token.cancelled() => EthereumWalletMutationOutcome::Rejected(EthereumWalletApiError::Closed),
-                outcome = session.add_ethereum_wallet_selection(&address) => outcome,
+                () = token.cancelled() => MutationOutcome::Rejected(KytrixError::Closed),
+                outcome = source.add_wallet_selection(WalletChain::Ethereum, address.clone()) => outcome,
             };
             SelectionRpcOutput::Added {
                 requested: address,
@@ -139,12 +134,13 @@ impl EthereumWalletService {
         });
     }
 
-    pub fn delete_selection(&mut self, session: KytrixAccountSession, address: SmolStr) {
+    pub fn delete_selection(&mut self, address: SmolStr) {
+        let source = Arc::clone(&self.source);
         self.rpc.call(SelectionRpcSlot::Mutate, move |token| async move {
             let outcome = tokio::select! {
                 biased;
-                () = token.cancelled() => EthereumWalletMutationOutcome::Rejected(EthereumWalletApiError::Closed),
-                outcome = session.delete_ethereum_wallet_selection(&address) => outcome,
+                () = token.cancelled() => MutationOutcome::Rejected(KytrixError::Closed),
+                outcome = source.remove_wallet_selection(WalletChain::Ethereum, address.clone()) => outcome,
             };
             SelectionRpcOutput::Deleted {
                 requested: address,
@@ -180,25 +176,25 @@ impl EthereumWalletService {
 }
 
 fn read_session_limit(
-    rx: &watch::Receiver<Option<KytrixSessionState>>,
+    rx: &watch::Receiver<Option<SessionEntitlements>>,
 ) -> Option<SessionLimitSnapshot> {
     rx.borrow().as_ref().map(|state| SessionLimitSnapshot {
-        revision: state.entitlement_revision,
+        revision: state.revision,
         limit: extract_session_limit(state),
     })
 }
 
 async fn run_session_watch(
-    connector: Arc<KytrixServiceConnector>,
+    source: Arc<dyn KytrixDataSource>,
     sender: ChannelSender<Option<SessionLimitSnapshot>, (), ()>,
     token: CancellationToken,
 ) {
-    let mut rx = connector.subscribe_session_state();
+    let mut rx = source.subscribe_entitlements();
     let mut last = rx
         .borrow_and_update()
         .as_ref()
         .map(|state| SessionLimitSnapshot {
-            revision: state.entitlement_revision,
+            revision: state.revision,
             limit: extract_session_limit(state),
         });
     if last.is_some() && sender.send_event(last).await.is_err() {
@@ -214,7 +210,7 @@ async fn run_session_watch(
                     return;
                 }
                 let next = rx.borrow_and_update().as_ref().map(|state| SessionLimitSnapshot {
-                    revision: state.entitlement_revision,
+                    revision: state.revision,
                     limit: extract_session_limit(state),
                 });
                 if next != last {
@@ -229,8 +225,7 @@ async fn run_session_watch(
 }
 
 async fn run_wallet_stream(
-    connector: Arc<KytrixServiceConnector>,
-    account_id: SmolStr,
+    source: Arc<dyn KytrixDataSource>,
     sender: ChannelSender<WalletStreamEvent, (), ()>,
     token: CancellationToken,
 ) {
@@ -242,47 +237,13 @@ async fn run_wallet_stream(
         return;
     }
 
-    let session_result = tokio::select! {
-        biased;
-        () = token.cancelled() => return,
-        result = connector.acquire_account_session(&account_id) => result,
-    };
-    let session = match session_result {
-        Ok(session) => session,
-        Err(error) => {
-            let _ = sender
-                .send_event(WalletStreamEvent::Failed(
-                    EthereumWalletError::from_service(error),
-                ))
-                .await;
-            return;
-        }
-    };
-
-    if session.profile().account_id() != account_id.as_str() {
-        let _ = sender
-            .send_event(WalletStreamEvent::Failed(EthereumWalletError::Api(
-                EthereumWalletApiError::AccountChanged,
-            )))
-            .await;
-        return;
-    }
-
-    if sender
-        .send_event(WalletStreamEvent::SessionReady(session.clone()))
-        .await
-        .is_err()
-    {
-        return;
-    }
-
     let subscription_result = tokio::select! {
         biased;
         () = token.cancelled() => return,
-        result = session.subscribe_ethereum_wallet() => result,
+        result = source.subscribe_wallet_transfers(WalletChain::Ethereum) => result,
     };
-    let mut subscription = match subscription_result {
-        Ok(subscription) => subscription,
+    let mut stream = match subscription_result {
+        Ok(stream) => stream,
         Err(error) => {
             let _ = sender
                 .send_event(WalletStreamEvent::Failed(
@@ -293,10 +254,8 @@ async fn run_wallet_stream(
         }
     };
 
-    let mut status_rx = subscription.observe_status();
     let mut published_active = false;
-    let initial_status = status_rx.borrow_and_update().clone();
-    if !handle_subscription_status(initial_status, &sender, &mut published_active).await {
+    if !handle_stream_state(stream.state(), &sender, &mut published_active).await {
         return;
     }
 
@@ -304,45 +263,54 @@ async fn run_wallet_stream(
         tokio::select! {
             biased;
             () = token.cancelled() => return,
-            changed = status_rx.changed() => {
-                let next_status = if changed.is_err() {
-                    SubscriptionStatus::Closed
-                } else {
-                    status_rx.borrow_and_update().clone()
-                };
-                if !handle_subscription_status(next_status, &sender, &mut published_active).await {
-                    return;
-                }
-            }
-            event = subscription.recv() => {
-                let transfer = match event {
-                    Ok(transfer) => transfer,
-                    Err(error) => {
+            event = stream.recv() => {
+                match event {
+                    None => {
                         let _ = sender
-                            .send_event(WalletStreamEvent::Failed(EthereumWalletError::Transport(error)))
+                            .send_event(WalletStreamEvent::Failed(
+                                EthereumWalletError::from_stream_closed(
+                                    StreamCloseReason::Disconnected,
+                                ),
+                            ))
                             .await;
                         return;
                     }
-                };
-                if sender
-                    .send_event(WalletStreamEvent::Transfer(transfer))
-                    .await
-                    .is_err()
-                {
-                    return;
+                    Some(StreamEvent::Status(state)) => {
+                        if !handle_stream_state(state, &sender, &mut published_active).await {
+                            return;
+                        }
+                    }
+                    Some(StreamEvent::GapDetected) => {
+                        if sender
+                            .send_event(WalletStreamEvent::GapDetected)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Some(StreamEvent::Item(transfer)) => {
+                        if sender
+                            .send_event(WalletStreamEvent::Transfer(transfer))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-async fn handle_subscription_status(
-    status: SubscriptionStatus,
+async fn handle_stream_state(
+    state: StreamState,
     sender: &ChannelSender<WalletStreamEvent, (), ()>,
     published_active: &mut bool,
 ) -> bool {
-    match status {
-        SubscriptionStatus::Connecting | SubscriptionStatus::Reconnecting => {
+    match state {
+        StreamState::Connecting | StreamState::Reconnecting { .. } | StreamState::Resyncing => {
             if *published_active {
                 *published_active = false;
                 return sender
@@ -352,27 +320,18 @@ async fn handle_subscription_status(
             }
             true
         }
-        SubscriptionStatus::Active => {
+        StreamState::Live => {
             if !*published_active {
                 *published_active = true;
                 return sender.send_event(WalletStreamEvent::Active).await.is_ok();
             }
             true
         }
-        SubscriptionStatus::Closing => true,
-        SubscriptionStatus::Closed => {
+        StreamState::Closed(reason) => {
             let _ = sender
-                .send_event(WalletStreamEvent::Failed(EthereumWalletError::Transport(
-                    TransportError::Closed,
-                )))
-                .await;
-            false
-        }
-        SubscriptionStatus::Failed(error) => {
-            let _ = sender
-                .send_event(WalletStreamEvent::Failed(EthereumWalletError::Transport(
-                    error,
-                )))
+                .send_event(WalletStreamEvent::Failed(
+                    EthereumWalletError::from_stream_closed(reason),
+                ))
                 .await;
             false
         }

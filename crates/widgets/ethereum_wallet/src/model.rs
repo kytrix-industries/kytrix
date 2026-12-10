@@ -1,17 +1,11 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use ahash::AHashSet;
-use i18n::t_smol;
-use kytrix_proto::types::v1 as proto_types;
-use kytrix_service_provider::service::{
-    engine::{ErrorCode, EthereumWalletTransfer, KytrixServiceError, KytrixSessionState},
-    ethereum_wallet::{
-        EthereumWalletApiError, EthereumWalletMutationUnknown, EthereumWalletSelection,
-        EthereumWalletSelectionsResponse, compare_ethereum_wallet_selections,
-        ethereum_wallet_address,
-    },
+use data_core::{EvmAddress, LocalizedError as _, StreamCloseReason};
+use kytrix_model::{
+    KytrixError, MutationUnknown, SessionEntitlements, WalletSelection, WalletSelectionsPage,
+    WalletTransfer, compare_wallet_selections,
 };
-use network::transport::error::TransportError;
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
@@ -42,28 +36,18 @@ pub fn canonicalize_ethereum_address(input: &str) -> Result<SmolStr, AddressVali
     if trimmed.is_empty() {
         return Err(AddressValidationError::Empty);
     }
-    let Some(hex_body) = trimmed.strip_prefix("0x") else {
-        return Err(AddressValidationError::InvalidFormat);
-    };
-    if hex_body.len() != 40 || !hex_body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !trimmed.starts_with("0x") {
         return Err(AddressValidationError::InvalidFormat);
     }
-    let canonical = format_smolstr!("0x{}", hex_body.to_ascii_lowercase());
-    if ethereum_wallet_address(&canonical).is_none() {
-        return Err(AddressValidationError::InvalidFormat);
-    }
-    Ok(canonical)
+    let address = EvmAddress::parse_case_insensitive(trimmed)
+        .map_err(|_| AddressValidationError::InvalidFormat)?;
+    Ok(address.to_hex())
 }
 
-pub fn extract_session_limit(state: &KytrixSessionState) -> u32 {
+pub fn extract_session_limit(state: &SessionEntitlements) -> u32 {
     state
-        .entitlements
-        .get(ETHEREUM_WALLET_ENTITLEMENT_KEY)
-        .and_then(|entitlement| entitlement.value.as_ref())
-        .map_or(0, |value| match value {
-            proto_types::entitlement_feature_value::Value::Limit(limit) => *limit,
-            proto_types::entitlement_feature_value::Value::Enabled(_) => 0,
-        })
+        .limit_for(ETHEREUM_WALLET_ENTITLEMENT_KEY)
+        .unwrap_or(0)
 }
 
 pub fn explorer_url_for_address(address: &str) -> SmolStr {
@@ -113,10 +97,10 @@ pub struct TransferItem {
 }
 
 impl TransferItem {
-    pub fn from_transfer(transfer: EthereumWalletTransfer) -> Self {
+    pub fn from_transfer(transfer: WalletTransfer) -> Self {
         Self {
             event_id: transfer.event_id,
-            timestamp: transfer.timestamp,
+            timestamp: transfer.timestamp.as_i64(),
             from_address: transfer.from_address,
             to_address: transfer.to_address,
             amount: transfer.amount,
@@ -182,7 +166,7 @@ impl TransferFeed {
         feed
     }
 
-    pub fn push(&mut self, transfer: EthereumWalletTransfer) -> Option<usize> {
+    pub fn push(&mut self, transfer: WalletTransfer) -> Option<usize> {
         self.push_item(Arc::new(TransferItem::from_transfer(transfer)))
     }
 
@@ -242,19 +226,19 @@ impl TransferFeed {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectionData {
-    selections: Arc<[EthereumWalletSelection]>,
+    selections: Arc<[WalletSelection]>,
     limit: usize,
 }
 
 impl SelectionData {
-    pub fn from_response(response: EthereumWalletSelectionsResponse) -> Self {
+    pub fn from_page(page: WalletSelectionsPage) -> Self {
         Self {
-            selections: response.selections.into(),
-            limit: response.ethereum_wallet_monitor_address_limit,
+            selections: page.selections.into(),
+            limit: page.limit,
         }
     }
 
-    pub fn selections(&self) -> &[EthereumWalletSelection] {
+    pub fn selections(&self) -> &[WalletSelection] {
         &self.selections
     }
 
@@ -287,7 +271,7 @@ impl SelectionData {
     pub fn with_added(
         &self,
         requested: &str,
-        selection: EthereumWalletSelection,
+        selection: WalletSelection,
         effective_limit: usize,
     ) -> Result<Self, SelectionDataError> {
         if selection.address != requested
@@ -299,7 +283,7 @@ impl SelectionData {
         let mut next = Vec::with_capacity(self.selections.len() + 1);
         next.extend(self.selections.iter().cloned());
         next.push(selection);
-        next.sort_by(compare_ethereum_wallet_selections);
+        next.sort_by(compare_wallet_selections);
         Ok(Self {
             selections: next.into(),
             limit: self.limit,
@@ -307,7 +291,7 @@ impl SelectionData {
     }
 
     pub fn with_deleted(&self, address: &str) -> Self {
-        let next: Vec<EthereumWalletSelection> = self
+        let next: Vec<WalletSelection> = self
             .selections
             .iter()
             .filter(|current| current.address != address)
@@ -346,27 +330,23 @@ pub enum EthereumWalletError {
     #[error("the Ethereum wallet stream is unavailable")]
     Unavailable,
     #[error("the Ethereum wallet service failed: {0}")]
-    Service(KytrixServiceError),
-    #[error("the Ethereum wallet transport failed: {0}")]
-    Transport(TransportError),
-    #[error("the Ethereum wallet API failed: {0}")]
-    Api(EthereumWalletApiError),
+    Service(KytrixError),
+    #[error("the Ethereum wallet stream closed: {0:?}")]
+    StreamClosed(StreamCloseReason),
 }
 
 impl EthereumWalletError {
-    pub fn from_service(error: KytrixServiceError) -> Self {
+    pub fn from_service(error: KytrixError) -> Self {
         match error {
-            KytrixServiceError::Server(ErrorCode::EntitlementRequired) => Self::EntitlementRequired,
+            KytrixError::EntitlementRequired => Self::EntitlementRequired,
             other => Self::Service(other),
         }
     }
 
-    pub fn from_api(error: EthereumWalletApiError) -> Self {
-        match error {
-            EthereumWalletApiError::Service(KytrixServiceError::Server(
-                ErrorCode::EntitlementRequired,
-            )) => Self::EntitlementRequired,
-            other => Self::Api(other),
+    pub fn from_stream_closed(reason: StreamCloseReason) -> Self {
+        match reason {
+            StreamCloseReason::EntitlementRequired => Self::EntitlementRequired,
+            other => Self::StreamClosed(other),
         }
     }
 
@@ -374,13 +354,12 @@ impl EthereumWalletError {
         matches!(self, Self::EntitlementRequired)
     }
 
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::EntitlementRequired => "entitlement_required",
             Self::Unavailable => "unavailable",
-            Self::Service(service) => service_error_code(service),
-            Self::Transport(_) => "transport",
-            Self::Api(api) => api_error_code(api),
+            Self::Service(service) => service.i18n_key(),
+            Self::StreamClosed(reason) => reason.i18n_key(),
         }
     }
 
@@ -388,9 +367,8 @@ impl EthereumWalletError {
         match self {
             Self::EntitlementRequired => lang.text("error.kytrix.server_entitlement_required"),
             Self::Unavailable => lang.text("widget.ethereum_wallet.stream_unavailable"),
-            Self::Service(service) => localize_kytrix_service_error(service, lang),
-            Self::Transport(transport) => localize_transport_error(transport, lang),
-            Self::Api(api) => localize_api_error(api, lang),
+            Self::Service(service) => lang.text(service.i18n_key()),
+            Self::StreamClosed(reason) => lang.text(reason.i18n_key()),
         }
     }
 
@@ -408,8 +386,8 @@ pub enum DialogError {
     Duplicate,
     QuotaFull { current: usize, limit: usize },
     InconsistentSelections,
-    Api(EthereumWalletApiError),
-    Unknown(EthereumWalletMutationUnknown),
+    Service(KytrixError),
+    Unknown(MutationUnknown),
     StreamUnavailable,
 }
 
@@ -423,8 +401,8 @@ impl DialogError {
             Self::InconsistentSelections => {
                 lang.text("widget.ethereum_wallet.inconsistent_selections")
             }
-            Self::Api(error) => localize_api_error(error, lang),
-            Self::Unknown(error) => localize_mutation_unknown(error, lang),
+            Self::Service(error) => lang.text(error.i18n_key()),
+            Self::Unknown(error) => lang.text(error.i18n_key()),
             Self::StreamUnavailable => lang.text("widget.ethereum_wallet.stream_unavailable"),
         }
     }
@@ -441,223 +419,6 @@ impl DialogError {
 pub enum DialogNotice {
     Added,
     Error(DialogError),
-}
-
-const fn service_error_code(error: &KytrixServiceError) -> &'static str {
-    match error {
-        KytrixServiceError::InvalidUrl(_) => "invalid_url",
-        KytrixServiceError::Connect(_) => "connect",
-        KytrixServiceError::Authentication(_) => "authentication",
-        KytrixServiceError::Read(_) => "read",
-        KytrixServiceError::Write(_) => "write",
-        KytrixServiceError::Timeout => "timeout",
-        KytrixServiceError::Closed => "closed",
-        KytrixServiceError::Protocol(_) => "protocol",
-        KytrixServiceError::Disconnected => "disconnected",
-        KytrixServiceError::SlowSubscriber => "slow_subscriber",
-        KytrixServiceError::AccountChanged => "account_changed",
-        KytrixServiceError::RouteChanged => "route_changed",
-        KytrixServiceError::Server(code) => match code {
-            ErrorCode::Unspecified => "server_unspecified",
-            ErrorCode::RateLimit => "server_rate_limit",
-            ErrorCode::EntitlementRequired => "entitlement_required",
-            ErrorCode::FinancialIndexTopicLimitExceeded => "server_index_limit",
-            ErrorCode::InvalidTopic => "server_invalid_topic",
-            ErrorCode::AuthenticationUnavailable => "server_authentication_unavailable",
-            ErrorCode::InvalidRequest => "server_invalid_request",
-            ErrorCode::NotReady => "server_not_ready",
-            ErrorCode::InvalidArgument => "server_invalid_argument",
-            ErrorCode::NotFound => "server_not_found",
-            ErrorCode::QuotaExceeded => "server_quota_exceeded",
-            ErrorCode::ProtectedAccount => "server_protected_account",
-            ErrorCode::UpstreamUnavailable => "server_upstream_unavailable",
-            ErrorCode::Timeout => "server_timeout",
-            ErrorCode::MutationUnknown => "server_mutation_unknown",
-            ErrorCode::Protocol => "server_protocol",
-        },
-    }
-}
-
-const fn api_error_code(error: &EthereumWalletApiError) -> &'static str {
-    match error {
-        EthereumWalletApiError::InvalidAddress => "invalid_address",
-        EthereumWalletApiError::Conflict => "conflict",
-        EthereumWalletApiError::NotFound => "not_found",
-        EthereumWalletApiError::Unavailable => "unavailable",
-        EthereumWalletApiError::Authentication => "authentication",
-        EthereumWalletApiError::Network(_) => "network",
-        EthereumWalletApiError::Service(service) => service_error_code(service),
-        EthereumWalletApiError::Transport(_) => "transport",
-        EthereumWalletApiError::Protocol(_) => "protocol",
-        EthereumWalletApiError::ResponseTooLarge => "response_too_large",
-        EthereumWalletApiError::InvalidResponse => "invalid_response",
-        EthereumWalletApiError::Server(_) => "server",
-        EthereumWalletApiError::Timeout => "timeout",
-        EthereumWalletApiError::Closed => "closed",
-        EthereumWalletApiError::AccountChanged => "account_changed",
-        EthereumWalletApiError::NotReady => "not_ready",
-    }
-}
-
-pub fn localize_kytrix_service_error(error: &KytrixServiceError, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        KytrixServiceError::InvalidUrl(detail) => {
-            t_smol!(translate, "error.kytrix.invalid_url", detail = detail)
-        }
-        KytrixServiceError::Connect(detail) => {
-            t_smol!(translate, "error.kytrix.connect", detail = detail)
-        }
-        KytrixServiceError::Authentication(detail) => {
-            t_smol!(translate, "error.kytrix.authentication", detail = detail)
-        }
-        KytrixServiceError::Read(detail) => {
-            t_smol!(translate, "error.kytrix.read", detail = detail)
-        }
-        KytrixServiceError::Write(detail) => {
-            t_smol!(translate, "error.kytrix.write", detail = detail)
-        }
-        KytrixServiceError::Timeout => lang.text("error.kytrix.timeout"),
-        KytrixServiceError::Closed => lang.text("error.kytrix.closed"),
-        KytrixServiceError::Protocol(detail) => {
-            t_smol!(translate, "error.kytrix.protocol", detail = detail)
-        }
-        KytrixServiceError::Disconnected => lang.text("error.kytrix.disconnected"),
-        KytrixServiceError::SlowSubscriber => lang.text("error.kytrix.slow_subscriber"),
-        KytrixServiceError::AccountChanged => lang.text("error.kytrix.account_changed"),
-        KytrixServiceError::RouteChanged => lang.text("error.kytrix.route_changed"),
-        KytrixServiceError::Server(code) => lang.text(match code {
-            ErrorCode::Unspecified => "error.kytrix.server_unspecified",
-            ErrorCode::RateLimit => "error.kytrix.server_rate_limit",
-            ErrorCode::EntitlementRequired => "error.kytrix.server_entitlement_required",
-            ErrorCode::FinancialIndexTopicLimitExceeded => "error.kytrix.server_index_limit",
-            ErrorCode::InvalidTopic => "error.kytrix.server_invalid_topic",
-            ErrorCode::AuthenticationUnavailable => {
-                "error.kytrix.server_authentication_unavailable"
-            }
-            ErrorCode::InvalidRequest => "error.kytrix.server_invalid_request",
-            ErrorCode::NotReady => "error.kytrix.server_not_ready",
-            ErrorCode::InvalidArgument => "error.kytrix.server_invalid_argument",
-            ErrorCode::NotFound => "error.kytrix.server_not_found",
-            ErrorCode::QuotaExceeded => "error.kytrix.server_quota_exceeded",
-            ErrorCode::ProtectedAccount => "error.kytrix.server_protected_account",
-            ErrorCode::UpstreamUnavailable => "error.kytrix.server_upstream_unavailable",
-            ErrorCode::Timeout => "error.kytrix.server_timeout",
-            ErrorCode::MutationUnknown => "error.kytrix.server_mutation_unknown",
-            ErrorCode::Protocol => "error.kytrix.server_protocol",
-        }),
-    }
-}
-
-pub fn localize_transport_error(error: &TransportError, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        TransportError::ProxyConfiguration => lang.text("error.transport.proxy"),
-        TransportError::HttpClientConfiguration => lang.text("error.transport.http_client"),
-        TransportError::ClientPoolUnavailable => lang.text("error.transport.client_pool"),
-        TransportError::RequestTimedOut => lang.text("error.transport.timeout"),
-        TransportError::ResponseReadFailed => lang.text("error.transport.response_read"),
-        TransportError::ResponseBodyTooLarge { limit } => {
-            t_smol!(
-                translate,
-                "error.transport.response_too_large",
-                limit = limit
-            )
-        }
-        TransportError::Cancelled => lang.text("error.transport.cancelled"),
-        TransportError::Disconnected => lang.text("error.transport.disconnected"),
-        TransportError::SlowSubscriber => lang.text("error.transport.slow_subscriber"),
-        TransportError::RouteChanged => lang.text("error.transport.route_changed"),
-        TransportError::CredentialChanged => lang.text("error.transport.credential_changed"),
-        TransportError::ResyncFailed => lang.text("error.transport.resync_failed"),
-        TransportError::Protocol { operation } => {
-            t_smol!(translate, "error.transport.protocol", operation = operation)
-        }
-        TransportError::SubscriptionRejected { code, message } => t_smol!(
-            translate,
-            "error.transport.rejected",
-            code = code,
-            message = message
-        ),
-        TransportError::Closed => lang.text("error.transport.closed"),
-        TransportError::InvalidSubscriptionCapacity => {
-            lang.text("error.transport.invalid_capacity")
-        }
-        TransportError::InvalidWebSocketEndpoint => {
-            lang.text("error.transport.invalid_websocket_endpoint")
-        }
-        TransportError::WebSocketConnect { failure } => {
-            let cause = format_smolstr!("{failure}");
-            t_smol!(
-                translate,
-                "error.transport.websocket_connect",
-                cause = cause
-            )
-        }
-        TransportError::WebSocketIo => lang.text("error.transport.websocket_io"),
-    }
-}
-
-pub fn localize_api_error(error: &EthereumWalletApiError, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        EthereumWalletApiError::InvalidAddress => {
-            lang.text("widget.ethereum_wallet.invalid_address")
-        }
-        EthereumWalletApiError::Conflict => lang.text("widget.ethereum_wallet.conflict"),
-        EthereumWalletApiError::NotFound => lang.text("widget.ethereum_wallet.not_found"),
-        EthereumWalletApiError::Unavailable => lang.text("widget.ethereum_wallet.unavailable"),
-        EthereumWalletApiError::Authentication => {
-            lang.text("widget.ethereum_wallet.authentication_failed")
-        }
-        EthereumWalletApiError::Network(detail) => {
-            t_smol!(translate, "error.ethereum_wallet.network", detail = detail)
-        }
-        EthereumWalletApiError::Service(service) => localize_kytrix_service_error(service, lang),
-        EthereumWalletApiError::Transport(transport) => localize_transport_error(transport, lang),
-        EthereumWalletApiError::Protocol(detail) => {
-            t_smol!(translate, "error.ethereum_wallet.protocol", detail = detail)
-        }
-        EthereumWalletApiError::ResponseTooLarge => {
-            lang.text("error.ethereum_wallet.response_too_large")
-        }
-        EthereumWalletApiError::InvalidResponse => {
-            lang.text("error.ethereum_wallet.invalid_response")
-        }
-        EthereumWalletApiError::Server(status) => t_smol!(
-            translate,
-            "error.ethereum_wallet.server",
-            status = status.as_u16()
-        ),
-        EthereumWalletApiError::Timeout => lang.text("error.ethereum_wallet.timeout"),
-        EthereumWalletApiError::Closed => lang.text("error.ethereum_wallet.closed"),
-        EthereumWalletApiError::AccountChanged => {
-            lang.text("error.ethereum_wallet.account_changed")
-        }
-        EthereumWalletApiError::NotReady => lang.text("error.ethereum_wallet.not_ready"),
-    }
-}
-
-pub fn localize_mutation_unknown(
-    error: &EthereumWalletMutationUnknown,
-    lang: &LanguageState,
-) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        EthereumWalletMutationUnknown::Timeout => lang.text("error.mutation.timeout"),
-        EthereumWalletMutationUnknown::Transport => lang.text("error.mutation.transport"),
-        EthereumWalletMutationUnknown::ResponseLost => lang.text("error.mutation.response_lost"),
-        EthereumWalletMutationUnknown::InvalidResponse => {
-            lang.text("error.mutation.invalid_response")
-        }
-        EthereumWalletMutationUnknown::Server(status) => {
-            t_smol!(translate, "error.mutation.server", status = status.as_u16())
-        }
-        EthereumWalletMutationUnknown::AccountChanged => {
-            lang.text("error.mutation.account_changed")
-        }
-        EthereumWalletMutationUnknown::ServiceClosed => lang.text("error.mutation.service_closed"),
-    }
 }
 
 pub fn format_time(timestamp_ms: i64, zone: UtcOffset) -> SmolStr {

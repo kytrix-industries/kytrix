@@ -1,7 +1,9 @@
-use app_config::workspace::{PaneSpec, SplitOrientation, SplitRatio, WorkspaceLayout};
 use ui_core::math::{LogicalSize, px};
 
-use crate::identity::{PaneId, SplitId};
+use crate::{
+    identity::{PaneId, SplitId},
+    persistence::{PaneSpec, SplitOrientation, SplitRatio, WorkspaceLayout},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SplitPlacement {

@@ -1,6 +1,6 @@
-use app_config::widget::{WidgetConfig, WidgetConfigSchemaVersion};
-use market_participants_connector::market::timeframe::{Adjustment, TimeFrame};
+use market_model::{Adjustment, TimeFrame};
 use serde::{Deserialize, Serialize};
+use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
 
 pub const PERIOD_MIN: u16 = 1;
 pub const PERIOD_MAX: u16 = 500;

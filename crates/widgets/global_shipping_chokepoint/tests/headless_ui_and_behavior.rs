@@ -3,13 +3,7 @@ use std::{
     time::Duration,
 };
 
-use app_config::{
-    widget::{VersionedWidgetConfig, WidgetConfigSchemaVersion},
-    workspace::{
-        PaneContentSpec, PaneSpec, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId,
-        WorkspaceLayout, WorkspacesDocument,
-    },
-};
+use data_core::{BoxFuture, DataStream, LocalizedError as _, StreamState, UnixMillis};
 use global_shipping_chokepoint::{
     ATTRIBUTION_URL, Camera, ChokepointError, GlobalShippingChokepointConfig,
     GlobalShippingChokepointWidget, MapPalette, MapScene, Projection, SHIP_TYPE_COUNT, SHIP_TYPES,
@@ -23,22 +17,18 @@ use global_shipping_chokepoint::{
     },
     ship::ship_colors,
 };
-use i18n::language::codes::LanguageCode;
-use kytrix_proto::{event as proto_event, types::v1 as proto_types};
-use kytrix_service_provider::{
-    auth::constants::ACCOUNT_ORIGIN,
-    service::{
-        connector::KytrixServiceConnector,
-        engine::ErrorCode,
-        fake_server::{FakeKytrixServer, FakeServiceState},
-        global_shipping_chokepoint::{
-            GlobalShippingChokepointPosition, GlobalShippingChokepointShip,
-            GlobalShippingChokepointUpdate,
-        },
-    },
+use i18n::Locale;
+use kytrix_model::{
+    CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
+    FinancialIndicesCatalog, KytrixDataSource, KytrixError, MutationOutcome, NewsItem,
+    PentagonPizzaIndex, SessionEntitlements, ShippingArea, ShippingPosition, ShippingShip,
+    ShippingUpdate, WalletChain, WalletSelection, WalletSelectionsPage, WalletTransfer,
+    XPostsBatch, XSelection, XSelectionsPage, XStreamEvent, XUserProfile,
+    test_support::FakeKytrixHub,
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
+use tokio::sync::watch;
 use ui_core::{
     event::{InputKind, Modifiers},
     headless::HeadlessBackend,
@@ -57,40 +47,211 @@ use widget::{
 
 const UPDATED_AT_MS: i64 = 1_700_000_000_000;
 const STATIC_UPDATED_AT_MS: i64 = 1_699_996_400_000;
+const TEST_USER_ID: &str = "00000000-0000-0000-0000-000000000001";
+
+fn unix_ms(raw: i64) -> UnixMillis {
+    UnixMillis::new(raw).expect("valid unix millis")
+}
+
+struct TestDataSource {
+    hub: FakeKytrixHub,
+    subscribe_error: Mutex<Option<KytrixError>>,
+}
+
+impl TestDataSource {
+    fn new(subscribe_error: Option<KytrixError>) -> Self {
+        Self {
+            hub: FakeKytrixHub::new(),
+            subscribe_error: Mutex::new(subscribe_error),
+        }
+    }
+
+    fn set_subscribe_error(&self, error: Option<KytrixError>) {
+        *self
+            .subscribe_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
+    }
+
+    fn push_chokepoint(&self, update: ShippingUpdate) {
+        let state = self.hub.state.read();
+        for producer in &state.shipping_producers {
+            if !producer.is_closed() {
+                producer.set_state(StreamState::Live);
+                let _ = producer.try_push(update.clone());
+            }
+        }
+    }
+
+    fn mark_gap_all(&self) {
+        let state = self.hub.state.read();
+        for producer in &state.shipping_producers {
+            if !producer.is_closed() {
+                producer.mark_gap();
+            }
+        }
+    }
+
+    fn producer_count(&self) -> usize {
+        self.hub.state.read().shipping_producers.len()
+    }
+}
+
+impl KytrixDataSource for TestDataSource {
+    fn account_portal_url(&self) -> &str {
+        self.hub.account_portal_url()
+    }
+
+    fn subscribe_entitlements(&self) -> watch::Receiver<Option<SessionEntitlements>> {
+        self.hub.subscribe_entitlements()
+    }
+
+    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
+        self.hub.fetch_cryptocurrency_etf()
+    }
+
+    fn fetch_financial_indices(
+        &self,
+    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
+        self.hub.fetch_financial_indices()
+    }
+
+    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
+        self.hub.fetch_financial_calendar()
+    }
+
+    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
+        self.hub.fetch_fear_and_greed()
+    }
+
+    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
+        self.hub.fetch_pentagon_pizza()
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>> {
+        self.hub.subscribe_news()
+    }
+
+    fn subscribe_financial_indices(
+        &self,
+        codes: Vec<SmolStr>,
+    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
+        self.hub.subscribe_financial_indices(codes)
+    }
+
+    fn subscribe_shipping_chokepoint(
+        &self,
+        area: ShippingArea,
+    ) -> BoxFuture<'_, Result<DataStream<ShippingUpdate>, KytrixError>> {
+        let injected = self
+            .subscribe_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(error) = injected {
+            return Box::pin(async move { Err(error) });
+        }
+        self.hub.subscribe_shipping_chokepoint(area)
+    }
+
+    fn wallet_selections(
+        &self,
+        chain: WalletChain,
+    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+        self.hub.wallet_selections(chain)
+    }
+
+    fn add_wallet_selection(
+        &self,
+        chain: WalletChain,
+        address: SmolStr,
+    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+        self.hub.add_wallet_selection(chain, address)
+    }
+
+    fn remove_wallet_selection(
+        &self,
+        chain: WalletChain,
+        address: SmolStr,
+    ) -> BoxFuture<'_, MutationOutcome<()>> {
+        self.hub.remove_wallet_selection(chain, address)
+    }
+
+    fn subscribe_wallet_transfers(
+        &self,
+        chain: WalletChain,
+    ) -> BoxFuture<'_, Result<DataStream<WalletTransfer>, KytrixError>> {
+        self.hub.subscribe_wallet_transfers(chain)
+    }
+
+    fn search_x_users(
+        &self,
+        query: SmolStr,
+    ) -> BoxFuture<'_, Result<Vec<XUserProfile>, KytrixError>> {
+        self.hub.search_x_users(query)
+    }
+
+    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+        self.hub.x_selections()
+    }
+
+    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
+        self.hub.add_x_selection(username)
+    }
+
+    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+        self.hub.remove_x_selection(x_user_id)
+    }
+
+    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.hub.fetch_x_posts()
+    }
+
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+        self.hub.subscribe_x()
+    }
+}
 
 struct TestRig {
-    server: Arc<FakeKytrixServer>,
+    source: Arc<TestDataSource>,
     user_id: SmolStr,
 }
 
 impl TestRig {
-    fn set_subscribe_error(&self, error: Option<ErrorCode>) {
-        self.server
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .subscribe_error = error;
+    fn set_subscribe_error(&self, error: Option<KytrixError>) {
+        self.source.set_subscribe_error(error);
     }
 
-    fn push_chokepoint(&self, event: proto_types::GlobalShippingChokepointEvent) {
-        self.server
-            .push_event(proto_event::Event::GlobalShippingChokepointEvent(event));
+    fn push_chokepoint(&self, update: ShippingUpdate) {
+        self.source.push_chokepoint(update);
+    }
+
+    fn mark_gap_all(&self) {
+        self.source.mark_gap_all();
+    }
+
+    fn producer_count(&self) -> usize {
+        self.source.producer_count()
+    }
+
+    fn account_portal_url(&self) -> &str {
+        self.source.account_portal_url()
     }
 }
 
-fn proto_ship(
+fn make_ship(
     mmsi: u32,
     name: &str,
     ship_type: u32,
     flag_mid: u32,
     destination: &str,
-) -> proto_types::GlobalShippingChokepointShip {
-    proto_types::GlobalShippingChokepointShip {
+) -> ShippingShip {
+    ShippingShip {
         mmsi,
         imo: 9_074_729,
-        call_sign: "A8AB2".to_owned(),
-        name: name.to_owned(),
-        destination: destination.to_owned(),
+        call_sign: SmolStr::new_static("A8AB2"),
+        name: SmolStr::new(name),
+        destination: SmolStr::new(destination),
         ship_type,
         flag_mid,
         draught: 92,
@@ -102,11 +263,11 @@ fn proto_ship(
         eta_day: 14,
         eta_hour: 9,
         eta_minute: 5,
-        static_updated_at: STATIC_UPDATED_AT_MS,
+        static_updated_at: unix_ms(STATIC_UPDATED_AT_MS),
     }
 }
 
-fn proto_position(
+fn make_position(
     mmsi: u32,
     lat_deg: f32,
     lon_deg: f32,
@@ -114,27 +275,27 @@ fn proto_position(
     cog: u32,
     heading: u32,
     nav_status: u32,
-) -> proto_types::GlobalShippingChokepointPosition {
-    proto_types::GlobalShippingChokepointPosition {
+) -> ShippingPosition {
+    ShippingPosition {
         mmsi,
-        latitude: (lat_deg * 1_000_000.0) as i32,
-        longitude: (lon_deg * 1_000_000.0) as i32,
+        latitude_microdeg: (lat_deg * 1_000_000.0) as i32,
+        longitude_microdeg: (lon_deg * 1_000_000.0) as i32,
         sog,
         cog,
         heading,
         nav_status,
-        last_update: UPDATED_AT_MS,
+        last_update: unix_ms(UPDATED_AT_MS),
     }
 }
 
-fn proto_keyframe(
+fn make_keyframe(
     epoch: u64,
     sequence: u64,
-    ships: Vec<proto_types::GlobalShippingChokepointShip>,
-    positions: Vec<proto_types::GlobalShippingChokepointPosition>,
-) -> proto_types::GlobalShippingChokepointEvent {
-    proto_types::GlobalShippingChokepointEvent {
-        area: proto_types::GlobalShippingChokepointArea::Hormuz as i32,
+    ships: Vec<ShippingShip>,
+    positions: Vec<ShippingPosition>,
+) -> ShippingUpdate {
+    ShippingUpdate {
+        area: ShippingArea::Hormuz,
         epoch,
         keyframe: true,
         sequence,
@@ -142,20 +303,20 @@ fn proto_keyframe(
         ships,
         positions,
         removed: Vec::new(),
-        timestamp: UPDATED_AT_MS,
+        timestamp: unix_ms(UPDATED_AT_MS),
     }
 }
 
-fn proto_delta(
+fn make_delta(
     epoch: u64,
     base: u64,
     sequence: u64,
-    ships: Vec<proto_types::GlobalShippingChokepointShip>,
-    positions: Vec<proto_types::GlobalShippingChokepointPosition>,
+    ships: Vec<ShippingShip>,
+    positions: Vec<ShippingPosition>,
     removed: Vec<u32>,
-) -> proto_types::GlobalShippingChokepointEvent {
-    proto_types::GlobalShippingChokepointEvent {
-        area: proto_types::GlobalShippingChokepointArea::Hormuz as i32,
+) -> ShippingUpdate {
+    ShippingUpdate {
+        area: ShippingArea::Hormuz,
         epoch,
         keyframe: false,
         sequence,
@@ -163,23 +324,23 @@ fn proto_delta(
         ships,
         positions,
         removed,
-        timestamp: UPDATED_AT_MS + 10_000,
+        timestamp: unix_ms(UPDATED_AT_MS + 10_000),
     }
 }
 
-fn sample_keyframe(epoch: u64, sequence: u64) -> proto_types::GlobalShippingChokepointEvent {
-    proto_keyframe(
+fn sample_keyframe(epoch: u64, sequence: u64) -> ShippingUpdate {
+    make_keyframe(
         epoch,
         sequence,
         vec![
-            proto_ship(636_000_001, "SEA JEWEL", 80, 636, "FUJAIRAH"),
-            proto_ship(470_000_002, "GULF CARRIER", 70, 470, "JEBEL ALI"),
-            proto_ship(422_000_003, "HORMUZ ANCHOR", 30, 422, "BANDAR ABBAS"),
+            make_ship(636_000_001, "SEA JEWEL", 80, 636, "FUJAIRAH"),
+            make_ship(470_000_002, "GULF CARRIER", 70, 470, "JEBEL ALI"),
+            make_ship(422_000_003, "HORMUZ ANCHOR", 30, 422, "BANDAR ABBAS"),
         ],
         vec![
-            proto_position(636_000_001, 26.35, 56.25, 123, 456, 87, 1),
-            proto_position(470_000_002, 25.55, 55.10, 95, 1800, 180, 0),
-            proto_position(
+            make_position(636_000_001, 26.35, 56.25, 123, 456, 87, 1),
+            make_position(470_000_002, 25.55, 55.10, 95, 1800, 180, 0),
+            make_position(
                 422_000_003,
                 26.85,
                 54.60,
@@ -194,34 +355,24 @@ fn sample_keyframe(epoch: u64, sequence: u64) -> proto_types::GlobalShippingChok
 
 fn spawn_widget_harness(
     config: GlobalShippingChokepointConfig,
-    subscribe_error: Option<ErrorCode>,
+    subscribe_error: Option<KytrixError>,
     signed_in: bool,
 ) -> (WidgetTestHarness, TestRig) {
-    let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));
-    let rig_init = Arc::clone(&rig_slot);
+    let source = Arc::new(TestDataSource::new(subscribe_error));
+    let source_for_host: Arc<dyn KytrixDataSource> =
+        Arc::clone(&source) as Arc<dyn KytrixDataSource>;
+    let user_id = SmolStr::new_static(TEST_USER_ID);
+    let user_id_for_host = user_id.clone();
     let harness = WidgetTestHarness::for_widget::<GlobalShippingChokepointWidget>(
         config,
-        move |rt, services, host| {
-            let state = FakeServiceState {
-                subscribe_error,
-                ..FakeServiceState::default()
-            };
-            let server = Arc::new(FakeKytrixServer::spawn_on(rt, state));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-            services.insert(Arc::new(connector));
+        move |_rt, services, host| {
+            services.insert::<dyn KytrixDataSource>(source_for_host);
             if signed_in {
-                host.account.set(Some(user_id.clone()));
+                host.account.set(Some(user_id_for_host));
             }
-            *rig_init.lock().expect("rig slot") = Some(TestRig { server, user_id });
         },
     );
-    let rig = rig_slot
-        .lock()
-        .expect("rig slot")
-        .take()
-        .expect("test rig initialized");
-    (harness, rig)
+    (harness, TestRig { source, user_id })
 }
 
 fn a11y_value_of(
@@ -239,7 +390,7 @@ fn a11y_value_of(
 fn wait_for_keyframe_delivery(
     harness: &mut WidgetTestHarness,
     rig: &TestRig,
-    frame: &proto_types::GlobalShippingChokepointEvent,
+    frame: &ShippingUpdate,
     expected_count: &str,
 ) {
     harness.pump_until(Duration::from_secs(5), |h| {
@@ -275,18 +426,18 @@ fn binary_map_model_ships_mid_flags_config_and_geometry_invariants() {
     let encoded_default = VersionedWidgetConfig::encode(&GlobalShippingChokepointConfig::default())
         .expect("encode default");
     assert_eq!(
-        encoded_default.schema_version(),
+        encoded_default.schema_version,
         WidgetConfigSchemaVersion::V1
     );
     assert_eq!(
-        encoded_default.decode::<GlobalShippingChokepointConfig>(),
+        decode_or_default::<GlobalShippingChokepointConfig>(Some(encoded_default)),
         GlobalShippingChokepointConfig::default()
     );
 
     let tanker_cfg =
         GlobalShippingChokepointConfig::from_filter(ShipTypeFilter::Only(ShipType::Tanker));
     let encoded_tanker = VersionedWidgetConfig::encode(&tanker_cfg).expect("encode tanker");
-    let decoded_tanker = encoded_tanker.decode::<GlobalShippingChokepointConfig>();
+    let decoded_tanker: GlobalShippingChokepointConfig = decode_or_default(Some(encoded_tanker));
     assert_eq!(decoded_tanker, tanker_cfg);
     assert_eq!(
         decoded_tanker.validated_filter(),
@@ -303,7 +454,7 @@ fn binary_map_model_ships_mid_flags_config_and_geometry_invariants() {
     )
     .expect("envelope parse");
     assert_eq!(
-        malformed.decode::<GlobalShippingChokepointConfig>(),
+        decode_or_default::<GlobalShippingChokepointConfig>(Some(malformed)),
         GlobalShippingChokepointConfig::default()
     );
 
@@ -434,7 +585,7 @@ fn binary_map_model_ships_mid_flags_config_and_geometry_invariants() {
     assert_eq!(hex_mesh.indices.len(), 18);
 
     let mut store = VesselStore::new();
-    let ship_1 = GlobalShippingChokepointShip {
+    let ship_1 = ShippingShip {
         mmsi: 1,
         imo: 100,
         call_sign: SmolStr::new_static("CALL1"),
@@ -451,19 +602,20 @@ fn binary_map_model_ships_mid_flags_config_and_geometry_invariants() {
         eta_day: 6,
         eta_hour: 7,
         eta_minute: 8,
-        static_updated_at: STATIC_UPDATED_AT_MS,
+        static_updated_at: unix_ms(STATIC_UPDATED_AT_MS),
     };
-    let pos_1 = GlobalShippingChokepointPosition {
+    let pos_1 = ShippingPosition {
         mmsi: 1,
-        latitude: 26_350_000,
-        longitude: 56_250_000,
+        latitude_microdeg: 26_350_000,
+        longitude_microdeg: 56_250_000,
         sog: 100,
         cog: 900,
         heading: 90,
         nav_status: 0,
-        last_update: UPDATED_AT_MS,
+        last_update: unix_ms(UPDATED_AT_MS),
     };
-    store.apply(&GlobalShippingChokepointUpdate {
+    store.apply(&ShippingUpdate {
+        area: ShippingArea::Hormuz,
         epoch: 7,
         keyframe: true,
         sequence: 10,
@@ -471,13 +623,14 @@ fn binary_map_model_ships_mid_flags_config_and_geometry_invariants() {
         ships: vec![ship_1],
         positions: vec![pos_1],
         removed: Vec::new(),
-        timestamp: UPDATED_AT_MS,
+        timestamp: unix_ms(UPDATED_AT_MS),
     });
     assert!(store.has_state());
     assert!(!store.has_gap());
     assert_eq!(store.vessel_count(), 1);
 
-    store.apply(&GlobalShippingChokepointUpdate {
+    store.apply(&ShippingUpdate {
+        area: ShippingArea::Hormuz,
         epoch: 7,
         keyframe: false,
         sequence: 12,
@@ -485,7 +638,7 @@ fn binary_map_model_ships_mid_flags_config_and_geometry_invariants() {
         ships: Vec::new(),
         positions: Vec::new(),
         removed: Vec::new(),
-        timestamp: UPDATED_AT_MS + 1000,
+        timestamp: unix_ms(UPDATED_AT_MS + 1000),
     });
     assert!(store.has_gap());
     assert!(store.has_state());
@@ -554,12 +707,12 @@ fn signed_out_sign_in_keyframe_delta_filter_zoom_pan_attribution_and_hover_card(
     assert_not_blank(&img_initial);
     assert_region_non_uniform(&img_initial, map_rect);
 
-    rig.push_chokepoint(proto_delta(
+    rig.push_chokepoint(make_delta(
         1,
         10,
         11,
-        vec![proto_ship(351_000_004, "PANAMA EXPRESS", 60, 351, "MUSCAT")],
-        vec![proto_position(351_000_004, 24.40, 58.10, 150, 1200, 120, 0)],
+        vec![make_ship(351_000_004, "PANAMA EXPRESS", 60, 351, "MUSCAT")],
+        vec![make_position(351_000_004, 24.40, 58.10, 150, 1200, 120, 0)],
         vec![422_000_003],
     ));
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -675,7 +828,7 @@ fn signed_out_sign_in_keyframe_delta_filter_zoom_pan_attribution_and_hover_card(
 fn sequence_gap_entitlement_view_plans_and_rpc_error_retry_recovery() {
     let (mut harness, rig) = spawn_widget_harness(
         GlobalShippingChokepointConfig::default(),
-        Some(ErrorCode::EntitlementRequired),
+        Some(KytrixError::EntitlementRequired),
         true,
     );
 
@@ -692,18 +845,22 @@ fn sequence_gap_entitlement_view_plans_and_rpc_error_retry_recovery() {
     harness.click_a11y(accesskit::Role::Button, "View plans");
     assert_eq!(
         harness.spy.open_urls(),
-        vec![SmolStr::new_static(ACCOUNT_ORIGIN)]
+        vec![SmolStr::new(rig.account_portal_url())]
     );
 
     harness.set_account(None);
     assert_contains_text(harness.window(), "register or log in");
 
-    rig.set_subscribe_error(Some(ErrorCode::UpstreamUnavailable));
+    rig.set_subscribe_error(Some(KytrixError::UpstreamUnavailable));
     harness.set_account(Some(rig.user_id.as_str()));
+    let expected_upstream_msg = harness
+        .host
+        .language
+        .text(KytrixError::UpstreamUnavailable.i18n_key());
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
-            .any(|t| t.contains("The upstream service is unavailable"))
+            .any(|t| t.contains(expected_upstream_msg.as_str()))
     });
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
     assert_no_visible_text_overlap(harness.window());
@@ -712,9 +869,28 @@ fn sequence_gap_entitlement_view_plans_and_rpc_error_retry_recovery() {
     harness.click_a11y(accesskit::Role::Button, "Retry");
     let kf1 = sample_keyframe(2, 10);
     wait_for_keyframe_delivery(&mut harness, &rig, &kf1, "3");
-    assert_not_contains_text(harness.window(), "upstream service is unavailable");
+    assert_not_contains_text(harness.window(), expected_upstream_msg.as_str());
 
-    rig.push_chokepoint(proto_delta(2, 99, 100, Vec::new(), Vec::new(), Vec::new()));
+    let before_gap_producers = rig.producer_count();
+    rig.mark_gap_all();
+    harness.pump_until(Duration::from_secs(5), |_| {
+        rig.producer_count() > before_gap_producers
+    });
+    let resync_kf = make_keyframe(
+        2,
+        20,
+        vec![
+            make_ship(636_000_001, "SEA JEWEL", 80, 636, "FUJAIRAH"),
+            make_ship(470_000_002, "GULF CARRIER", 70, 470, "JEBEL ALI"),
+        ],
+        vec![
+            make_position(636_000_001, 26.35, 56.25, 123, 456, 87, 1),
+            make_position(470_000_002, 25.55, 55.10, 95, 1800, 180, 0),
+        ],
+    );
+    wait_for_keyframe_delivery(&mut harness, &rig, &resync_kf, "2");
+
+    rig.push_chokepoint(make_delta(2, 99, 100, Vec::new(), Vec::new(), Vec::new()));
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
@@ -781,27 +957,22 @@ fn locale_theme_warm_cache_restore_resize_and_standard_ui_gates() {
         ],
     };
 
-    let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));
-    let rig_init = Arc::clone(&rig_slot);
+    let source = Arc::new(TestDataSource::new(None));
+    let source_for_host: Arc<dyn KytrixDataSource> =
+        Arc::clone(&source) as Arc<dyn KytrixDataSource>;
+    let user_id = SmolStr::new_static(TEST_USER_ID);
+    let user_id_for_host = user_id.clone();
     let mut harness = WidgetTestHarness::for_workspace(
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, host| {
-            let server = Arc::new(FakeKytrixServer::spawn_on(rt, FakeServiceState::default()));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-            services.insert(Arc::new(connector));
-            host.account.set(Some(user_id.clone()));
-            *rig_init.lock().expect("rig slot") = Some(TestRig { server, user_id });
+        move |_rt, services, host| {
+            services.insert::<dyn KytrixDataSource>(source_for_host);
+            host.account.set(Some(user_id_for_host));
         },
     );
-    let rig = rig_slot
-        .lock()
-        .expect("rig slot")
-        .take()
-        .expect("rig initialized");
+    let rig = TestRig { source, user_id };
 
     let kf = sample_keyframe(5, 1);
     wait_for_keyframe_delivery(&mut harness, &rig, &kf, "3");
@@ -838,7 +1009,7 @@ fn locale_theme_warm_cache_restore_resize_and_standard_ui_gates() {
     .expect("region zoom value");
     assert!(!zoom_before_switch.ends_with("1.0x"));
 
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "全球关键航道");
     assert_contains_text(harness.window(), "船舶数量");
     assert_contains_text(harness.window(), "船舶类型");
@@ -847,7 +1018,7 @@ fn locale_theme_warm_cache_restore_resize_and_standard_ui_gates() {
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "重置视图");
     assert_no_visible_text_overlap(harness.window());
 
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
     assert_contains_text(harness.window(), "Vessel count");
 
     {
@@ -923,9 +1094,7 @@ fn missing_connector_reports_unavailable_and_recovers_on_retry() {
     let mut harness = WidgetTestHarness::for_widget::<GlobalShippingChokepointWidget>(
         GlobalShippingChokepointConfig::default(),
         |_rt, _services, host| {
-            host.account.set(Some(SmolStr::new_static(
-                "11111111-1111-4111-8111-111111111111",
-            )));
+            host.account.set(Some(SmolStr::new_static(TEST_USER_ID)));
         },
     );
 
@@ -933,20 +1102,20 @@ fn missing_connector_reports_unavailable_and_recovers_on_retry() {
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
     assert_no_visible_text_overlap(harness.window());
 
-    let server = FakeKytrixServer::spawn_on(harness.runtime.handle(), FakeServiceState::default());
-    let (connector, _) =
-        KytrixServiceConnector::spawn_for_test_server(harness.runtime.handle(), server.url.clone());
-    harness.host.services.insert(Arc::new(connector));
+    let source = Arc::new(TestDataSource::new(None));
+    let source_for_host: Arc<dyn KytrixDataSource> =
+        Arc::clone(&source) as Arc<dyn KytrixDataSource>;
+    harness
+        .host
+        .services
+        .insert::<dyn KytrixDataSource>(source_for_host);
     harness.click_a11y(accesskit::Role::Button, "Retry");
 
     let kf = sample_keyframe(9, 1);
     harness.pump_until(Duration::from_secs(5), |h| {
-        server.push_event(proto_event::Event::GlobalShippingChokepointEvent(
-            kf.clone(),
-        ));
+        source.push_chokepoint(kf.clone());
         h.visible_texts().iter().any(|t| t.contains("Vessel count"))
     });
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(60).idle);
-    drop(server);
 }

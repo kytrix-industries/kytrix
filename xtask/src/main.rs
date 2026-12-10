@@ -1,4 +1,5 @@
 mod bump;
+mod coverage;
 mod test_inventory;
 
 use std::{io, path::PathBuf, process::ExitCode};
@@ -30,6 +31,11 @@ fn run_cli(args: Vec<String>) -> Result<ExitCode, CliError> {
 
         "test-inventory" => {
             run_test_inventory(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        "coverage" => {
+            run_coverage(args)?;
             Ok(ExitCode::SUCCESS)
         }
 
@@ -83,6 +89,38 @@ fn run_test_inventory(args: impl Iterator<Item = String>) -> Result<(), CliError
     Ok(())
 }
 
+fn parse_coverage_scope(
+    mut args: impl Iterator<Item = String>,
+) -> Result<coverage::CoverageScope, CliError> {
+    match args.next().as_deref() {
+        None => Ok(coverage::CoverageScope::All),
+        Some("--group") => {
+            let raw = args.next().ok_or(CliError::MissingCoverageArg)?;
+            let group =
+                coverage::CoverageGroup::from_arg(&raw).ok_or(CliError::UnexpectedArgument(raw))?;
+            if let Some(extra) = args.next() {
+                return Err(CliError::UnexpectedArgument(extra));
+            }
+            Ok(coverage::CoverageScope::Group(group))
+        }
+        Some("--crate") => {
+            let name = args.next().ok_or(CliError::MissingCoverageArg)?;
+            if let Some(extra) = args.next() {
+                return Err(CliError::UnexpectedArgument(extra));
+            }
+            Ok(coverage::CoverageScope::Crate(name))
+        }
+        Some(flag) => Err(CliError::UnexpectedArgument(flag.to_owned())),
+    }
+}
+
+fn run_coverage(args: impl Iterator<Item = String>) -> Result<(), CliError> {
+    let scope = parse_coverage_scope(args)?;
+    let root = repository_root()?;
+    coverage::run(&root, scope)?;
+    Ok(())
+}
+
 fn repository_root() -> Result<PathBuf, CliError> {
     let current_dir = std::env::current_dir().map_err(CliError::CurrentDirectory)?;
     Ok(find_repository_root(&current_dir)?)
@@ -114,6 +152,7 @@ fn print_usage() {
         "Usage:\n",
         "  cargo xtask bump-version <major|minor|patch>\n",
         "  cargo xtask test-inventory [--check]\n",
+        "  cargo xtask coverage [--group foundation|data | --crate <name>]\n",
         "\n",
         "bump-version bumps [workspace.package] version in Cargo.toml and the top-level\n",
         "version in Packager.toml, and creates release_notes/vX.Y.Z/en.md and zh-CN.md\n",
@@ -143,8 +182,12 @@ enum CliError {
     CurrentDirectory(#[source] io::Error),
     #[error(transparent)]
     Bump(#[from] bump::BumpError),
+    #[error("missing value for coverage filter flag")]
+    MissingCoverageArg,
     #[error(transparent)]
     Inventory(#[from] test_inventory::InventoryError),
+    #[error(transparent)]
+    Coverage(#[from] coverage::CoverageError),
 }
 
 #[cfg(test)]

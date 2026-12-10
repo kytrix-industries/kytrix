@@ -5,8 +5,8 @@ use std::{
 };
 
 use ahash::AHashMap;
-use i18n::t_smol;
-use kytrix_service_provider::service::x::{XProfile, XSelection, XSelectionStatus};
+use i18n::t;
+use kytrix_model::{XSelection, XSelectionStatus, XUserProfile};
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     interaction::PopupId,
@@ -45,7 +45,7 @@ pub struct DialogRenderContext<'a> {
     pub searching: bool,
     pub mutating: bool,
     pub load_error: Option<&'a DialogError>,
-    pub search_results: Option<&'a Arc<[XProfile]>>,
+    pub search_results: Option<&'a Arc<[XUserProfile]>>,
     pub search_error: Option<&'a DialogError>,
     pub actions: &'a UiActionQueue,
     pub dispatcher: &'a Dispatcher,
@@ -331,7 +331,7 @@ impl ManageAccountsDialog {
 
         let count = state.selections.map_or(0, SelectionData::len);
         if let Some(limit) = state.effective_limit {
-            let quota_text = t_smol!(
+            let quota_text = t!(
                 state.lang.translate(),
                 "widget.x.monitored_accounts",
                 current = count,
@@ -367,7 +367,7 @@ impl ManageAccountsDialog {
             });
 
         if let Some(limit) = state.effective_limit {
-            let quota_line = t_smol!(
+            let quota_line = t!(
                 state.lang.translate(),
                 "widget.x.monitored_accounts",
                 current = count,
@@ -552,18 +552,18 @@ impl ManageAccountsDialog {
                         let fallback_title = selection_username(selection, state.hints)
                             .map(|name| format_smolstr!("@{name}"))
                             .unwrap_or_else(|| {
-                                t_smol!(
+                                t!(
                                     state.lang.translate(),
                                     "widget.x.account_id",
-                                    id = selection.x_user_id.clone()
+                                    id = selection.x_user_id
                                 )
                             });
                         (
                             fallback_title,
-                            t_smol!(
+                            t!(
                                 state.lang.translate(),
                                 "widget.x.account_id",
-                                id = selection.x_user_id.clone()
+                                id = selection.x_user_id
                             ),
                             SmolStr::new_static(""),
                             false,
@@ -663,7 +663,7 @@ impl ManageAccountsDialog {
                 let account_label = selection_username(selection, state.hints)
                     .map(|name| format_smolstr!("@{name}"))
                     .unwrap_or_else(|| selection.x_user_id.clone());
-                let delete_a11y = t_smol!(
+                let delete_a11y = t!(
                     state.lang.translate(),
                     "widget.x.delete_account",
                     account = account_label
@@ -818,7 +818,7 @@ impl ManageAccountsDialog {
         &mut self,
         ctx: &mut UiContext<'_>,
         results_panel: NodeId,
-        profiles: &[XProfile],
+        profiles: &[XUserProfile],
         viewport_h: f32,
         state: &DialogRenderContext<'_>,
     ) {
@@ -964,10 +964,10 @@ impl ManageAccountsDialog {
                         .tone(BadgeTone::Warning)
                         .mount(ctx, row);
                 } else {
-                    let add_a11y = t_smol!(
+                    let add_a11y = t!(
                         state.lang.translate(),
                         "widget.x.add_search_result",
-                        username = profile.username.clone()
+                        username = profile.username
                     );
                     let username = profile.username.clone();
                     let queue = Rc::clone(state.actions);

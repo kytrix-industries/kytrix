@@ -1,16 +1,8 @@
 use ahash::AHashMap;
-use i18n::t_smol;
-use market_participants_connector::account::{
-    domain::HyperliquidUserFill, shared::HyperliquidFillDirection,
-};
-use market_participants_model::{
-    decimal::SignedQuantity,
-    instrument::InstrumentKind,
-    listing::route::VenueListingKey,
-    market::{
-        price::MarketPrice,
-        units::{MarketQuantity, Side},
-    },
+use data_core::Decimal;
+use market_model::{
+    InstrumentKind, ListingKey, TradeSide,
+    hyperliquid::{HyperliquidFillDirection, HyperliquidUserFill},
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -47,7 +39,7 @@ const TOOLTIP_WIDTH: f32 = 248.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimelineBucket {
-    pub side: Side,
+    pub side: TradeSide,
     pub index: usize,
     pub fill_indices: Vec<usize>,
 }
@@ -65,7 +57,7 @@ pub enum FillDirection {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MarkerGeometry {
-    pub side: Side,
+    pub side: TradeSide,
     pub bucket_index: usize,
     pub fill_count: usize,
     pub bounds: LogicalRect,
@@ -91,7 +83,7 @@ pub struct TimelineTooltipData {
 pub struct BuiltTimelineChart {
     pub content: ChartContent,
     pub markers: Vec<MarkerGeometry>,
-    pub hovered: Option<(Side, usize)>,
+    pub hovered: Option<(TradeSide, usize)>,
     pub tooltip: Option<TimelineTooltipData>,
 }
 
@@ -128,13 +120,14 @@ pub fn build_buckets(snapshot: &TimelineSnapshot, width: f32) -> Vec<TimelineBuc
     if window <= 0 {
         return Vec::new();
     }
-    let mut map: AHashMap<(Side, usize), Vec<usize>> =
+    let mut map: AHashMap<(TradeSide, usize), Vec<usize>> =
         AHashMap::with_capacity(snapshot.fills.len().min(count.saturating_mul(2)));
     for (fill_idx, fill) in snapshot.fills.iter().enumerate() {
-        if fill.timestamp < snapshot.window_start || fill.timestamp > snapshot.window_end {
+        let ts = fill.timestamp.as_i64();
+        if ts < snapshot.window_start || ts > snapshot.window_end {
             continue;
         }
-        let offset = fill.timestamp - snapshot.window_start;
+        let offset = ts - snapshot.window_start;
         let idx = (offset / bucket_ms).min((count - 1) as i64) as usize;
         map.entry((fill.side, idx)).or_default().push(fill_idx);
     }
@@ -185,8 +178,8 @@ pub fn build_timeline_chart(input: TimelineChartInput<'_>) -> BuiltTimelineChart
         let ratio = (bucket.fill_indices.len() as f32 / max_bucket_fills as f32).clamp(0.0, 1.0);
         let bar_h = MARKER_MIN_HEIGHT + (MARKER_MAX_HEIGHT - MARKER_MIN_HEIGHT) * ratio;
         let top = match bucket.side {
-            Side::Buy => axis_y - MARKER_AXIS_GAP - bar_h,
-            Side::Sell => axis_y + MARKER_AXIS_GAP,
+            TradeSide::Buy => axis_y - MARKER_AXIS_GAP - bar_h,
+            TradeSide::Sell => axis_y + MARKER_AXIS_GAP,
         };
         markers.push(MarkerGeometry {
             side: bucket.side,
@@ -242,12 +235,12 @@ pub fn build_timeline_chart(input: TimelineChartInput<'_>) -> BuiltTimelineChart
     for marker in &markers {
         let is_hovered = hovered == Some((marker.side, marker.bucket_index));
         let base_color = match marker.side {
-            Side::Buy => palette.market_up,
-            Side::Sell => palette.market_down,
+            TradeSide::Buy => palette.market_up,
+            TradeSide::Sell => palette.market_down,
         };
         let stem_end_y = match marker.side {
-            Side::Buy => marker.bounds.origin.y.value() + marker.bounds.size.height.value(),
-            Side::Sell => marker.bounds.origin.y.value(),
+            TradeSide::Buy => marker.bounds.origin.y.value() + marker.bounds.size.height.value(),
+            TradeSide::Sell => marker.bounds.origin.y.value(),
         };
         content.push_polyline(PolylineLayer::new(
             vec![
@@ -398,10 +391,10 @@ pub fn mount_timeline_tooltip(
 #[derive(Clone, Debug)]
 struct TooltipFillEntry {
     timestamp: i64,
-    listing: VenueListingKey,
+    listing: ListingKey,
     kind: InstrumentKind,
-    quantity: MarketQuantity,
-    price: MarketPrice,
+    quantity: Decimal,
+    price: Decimal,
     direction: FillDirection,
 }
 
@@ -422,22 +415,22 @@ fn build_tooltip_data(
             .then_with(|| snapshot.fills[*right].tid.cmp(&snapshot.fills[*left].tid))
     });
 
-    let latest_ts = indices
-        .first()
-        .map_or(snapshot.window_end, |&idx| snapshot.fills[idx].timestamp);
+    let latest_ts = indices.first().map_or(snapshot.window_end, |&idx| {
+        snapshot.fills[idx].timestamp.as_i64()
+    });
     let side_text = match bucket.side {
-        Side::Buy => lang.text("widget.hyperliquid_wallet.buy"),
-        Side::Sell => lang.text("widget.hyperliquid_wallet.sell"),
+        TradeSide::Buy => lang.text("widget.hyperliquid_wallet.buy"),
+        TradeSide::Sell => lang.text("widget.hyperliquid_wallet.sell"),
     };
     let marker_summary = if indices.len() == 1 {
-        t_smol!(
+        i18n::t!(
             lang.translate(),
             "widget.hyperliquid_wallet.timeline_marker_one",
             side = side_text,
             value = 1usize
         )
     } else {
-        t_smol!(
+        i18n::t!(
             lang.translate(),
             "widget.hyperliquid_wallet.timeline_marker",
             side = side_text,
@@ -456,21 +449,21 @@ fn build_tooltip_data(
         .map(|idx| {
             let fill = &snapshot.fills[idx];
             let entry = TooltipFillEntry {
-                timestamp: fill.timestamp,
+                timestamp: fill.timestamp.as_i64(),
                 listing: fill.listing.clone(),
                 kind: precision.listing_kind(&fill.listing),
-                quantity: fill.quantity.clone(),
-                price: fill.price.clone(),
+                quantity: fill.quantity,
+                price: fill.price,
                 direction: perpetual_direction(fill),
             };
             let coin = precision.listing_label(&entry.listing, lang);
             let (dir_label, tone) = fill_direction_label(&entry, bucket.side, lang);
             let qty = precision
-                .format_listing_quantity(&entry.listing, entry.quantity.value)
-                .unwrap_or_else(|_| format_smolstr!("{}", entry.quantity.value));
+                .format_listing_quantity(&entry.listing, entry.quantity)
+                .unwrap_or_else(|_| format_smolstr!("{}", entry.quantity));
             let price = precision
-                .format_listing_price(&entry.listing, entry.price.value)
-                .unwrap_or_else(|_| format_smolstr!("{}", entry.price.value));
+                .format_listing_price(&entry.listing, entry.price)
+                .unwrap_or_else(|_| format_smolstr!("{}", entry.price));
             let clock = format_clock_time(entry.timestamp, time_zone);
             let color = match tone {
                 FillTone::Up => theme.palette.market_up,
@@ -486,8 +479,8 @@ fn build_tooltip_data(
         .collect();
 
     let anchor_y = match marker.side {
-        Side::Buy => marker.bounds.origin.y.value(),
-        Side::Sell => marker.bounds.origin.y.value() - 10.0,
+        TradeSide::Buy => marker.bounds.origin.y.value(),
+        TradeSide::Sell => marker.bounds.origin.y.value() - 10.0,
     };
 
     TimelineTooltipData {
@@ -507,7 +500,7 @@ enum FillTone {
 
 fn fill_direction_label(
     entry: &TooltipFillEntry,
-    side: Side,
+    side: TradeSide,
     lang: &LanguageState,
 ) -> (SmolStr, FillTone) {
     match entry.kind {
@@ -532,19 +525,19 @@ fn fill_direction_label(
                 lang.text("widget.hyperliquid_wallet.auto_deleveraged"),
                 FillTone::Neutral,
             ),
-            (Side::Buy, FillDirection::Long) => (
+            (TradeSide::Buy, FillDirection::Long) => (
                 lang.text("widget.hyperliquid_wallet.open_long"),
                 FillTone::Up,
             ),
-            (Side::Buy, FillDirection::Short) => (
+            (TradeSide::Buy, FillDirection::Short) => (
                 lang.text("widget.hyperliquid_wallet.close_short"),
                 FillTone::Down,
             ),
-            (Side::Sell, FillDirection::Long) => (
+            (TradeSide::Sell, FillDirection::Long) => (
                 lang.text("widget.hyperliquid_wallet.close_long"),
                 FillTone::Up,
             ),
-            (Side::Sell, FillDirection::Short) => (
+            (TradeSide::Sell, FillDirection::Short) => (
                 lang.text("widget.hyperliquid_wallet.open_short"),
                 FillTone::Down,
             ),
@@ -553,7 +546,7 @@ fn fill_direction_label(
                 FillTone::Neutral,
             ),
         },
-        InstrumentKind::Future | InstrumentKind::Option | InstrumentKind::Outcome => (
+        InstrumentKind::Outcome => (
             lang.text("widget.hyperliquid_wallet.unknown"),
             FillTone::Neutral,
         ),
@@ -587,9 +580,9 @@ fn perpetual_direction(fill: &HyperliquidUserFill) -> FillDirection {
             | HyperliquidFillDirection::SpotDustConversion,
         )
         | None => {
-            if fill.start_position > SignedQuantity::ZERO {
+            if fill.start_position > Decimal::ZERO {
                 FillDirection::Long
-            } else if fill.start_position < SignedQuantity::ZERO {
+            } else if fill.start_position < Decimal::ZERO {
                 FillDirection::Short
             } else {
                 FillDirection::Unknown
@@ -598,9 +591,9 @@ fn perpetual_direction(fill: &HyperliquidUserFill) -> FillDirection {
     }
 }
 
-const fn side_rank(side: Side) -> u8 {
+const fn side_rank(side: TradeSide) -> u8 {
     match side {
-        Side::Buy => 0,
-        Side::Sell => 1,
+        TradeSide::Buy => 0,
+        TradeSide::Sell => 1,
     }
 }

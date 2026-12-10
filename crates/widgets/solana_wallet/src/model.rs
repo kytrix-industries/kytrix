@@ -1,14 +1,9 @@
 use ahash::AHashSet;
-use i18n::t_smol;
-use kytrix_proto::types::v1 as proto_types;
-use kytrix_service_provider::service::{
-    engine::{ErrorCode, KytrixServiceError, KytrixSessionState, SolanaWalletTransfer},
-    solana_wallet::{
-        SolanaWalletApiError, SolanaWalletMutationUnknown, SolanaWalletSelection,
-        SolanaWalletSelectionsResponse, compare_solana_wallet_selections, solana_wallet_address,
-    },
+use data_core::{LocalizedError as _, SolanaAddress, StreamCloseReason};
+use kytrix_model::{
+    KytrixError, MutationUnknown, SessionEntitlements, WalletSelection, WalletSelectionsPage,
+    WalletTransfer, compare_wallet_selections,
 };
-use network::transport::error::{TransportError, UpgradeFailure};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
@@ -40,9 +35,13 @@ pub fn validate_solana_address(raw: &str) -> Result<SmolStr, SolanaAddressValida
     if trimmed.is_empty() {
         return Err(SolanaAddressValidationError::Empty);
     }
-    solana_wallet_address(trimmed)
-        .map(SmolStr::new)
-        .ok_or(SolanaAddressValidationError::InvalidBase58)
+    let parsed =
+        SolanaAddress::parse(trimmed).map_err(|_| SolanaAddressValidationError::InvalidBase58)?;
+    let canonical = parsed.to_base58();
+    if canonical.as_str() != trimmed {
+        return Err(SolanaAddressValidationError::InvalidBase58);
+    }
+    Ok(canonical)
 }
 
 pub fn solscan_tx_url(event_id: &str) -> SmolStr {
@@ -105,7 +104,7 @@ impl TransferDirection {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TransferFeed {
-    items: Vec<SolanaWalletTransfer>,
+    items: Vec<WalletTransfer>,
 }
 
 impl TransferFeed {
@@ -115,7 +114,7 @@ impl TransferFeed {
         }
     }
 
-    pub fn from_items(items: Vec<SolanaWalletTransfer>) -> Self {
+    pub fn from_items(items: Vec<WalletTransfer>) -> Self {
         let mut feed = Self::with_capacity();
         for item in items {
             let _ = feed.push(item);
@@ -123,7 +122,7 @@ impl TransferFeed {
         feed
     }
 
-    pub fn push(&mut self, transfer: SolanaWalletTransfer) -> bool {
+    pub fn push(&mut self, transfer: WalletTransfer) -> bool {
         if self
             .items
             .iter()
@@ -149,7 +148,7 @@ impl TransferFeed {
         true
     }
 
-    pub fn items(&self) -> &[SolanaWalletTransfer] {
+    pub fn items(&self) -> &[WalletTransfer] {
         &self.items
     }
 
@@ -172,15 +171,8 @@ pub struct SessionQuota {
     pub limit: usize,
 }
 
-pub fn extract_solana_wallet_limit(state: &KytrixSessionState) -> usize {
-    state
-        .entitlements
-        .get("solana_wallet_monitoring")
-        .and_then(|entitlement| entitlement.value.as_ref())
-        .map_or(0, |value| match value {
-            proto_types::entitlement_feature_value::Value::Limit(limit) => *limit as usize,
-            proto_types::entitlement_feature_value::Value::Enabled(_) => 0,
-        })
+pub fn extract_solana_wallet_limit(state: &SessionEntitlements) -> usize {
+    state.limit_for("solana_wallet_monitoring").unwrap_or(0) as usize
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -201,15 +193,15 @@ impl SolanaWalletDataError {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SelectionData {
-    pub selections: Vec<SolanaWalletSelection>,
+    pub selections: Vec<WalletSelection>,
     pub limit: usize,
 }
 
 impl SelectionData {
-    pub fn from_response(response: SolanaWalletSelectionsResponse) -> Self {
+    pub fn from_page(page: WalletSelectionsPage) -> Self {
         Self {
-            selections: response.selections,
-            limit: response.solana_wallet_monitor_address_limit,
+            selections: page.selections,
+            limit: page.limit,
         }
     }
 
@@ -230,7 +222,7 @@ impl SelectionData {
     pub fn with_added(
         &self,
         requested: &str,
-        selection: SolanaWalletSelection,
+        selection: WalletSelection,
         effective_limit: usize,
     ) -> Result<Self, SolanaWalletDataError> {
         if selection.address.as_str() != requested
@@ -242,7 +234,7 @@ impl SelectionData {
         let mut selections = Vec::with_capacity(self.selections.len() + 1);
         selections.extend(self.selections.iter().cloned());
         selections.push(selection);
-        selections.sort_by(compare_solana_wallet_selections);
+        selections.sort_by(compare_wallet_selections);
         Ok(Self {
             selections,
             limit: self.limit,
@@ -270,27 +262,23 @@ pub enum SolanaWalletError {
     #[error("the Solana wallet service is unavailable")]
     Unavailable,
     #[error("the Solana wallet service request failed: {0}")]
-    Service(KytrixServiceError),
-    #[error("the Solana wallet stream failed: {0}")]
-    Transport(#[from] TransportError),
-    #[error("the Solana wallet API request failed: {0}")]
-    Api(SolanaWalletApiError),
+    Service(KytrixError),
+    #[error("the Solana wallet stream closed: {0:?}")]
+    StreamClosed(StreamCloseReason),
 }
 
 impl SolanaWalletError {
-    pub fn from_service(error: KytrixServiceError) -> Self {
+    pub fn from_service(error: KytrixError) -> Self {
         match error {
-            KytrixServiceError::Server(ErrorCode::EntitlementRequired) => Self::EntitlementRequired,
+            KytrixError::EntitlementRequired => Self::EntitlementRequired,
             other => Self::Service(other),
         }
     }
 
-    pub fn from_api(error: SolanaWalletApiError) -> Self {
-        match error {
-            SolanaWalletApiError::Service(KytrixServiceError::Server(
-                ErrorCode::EntitlementRequired,
-            )) => Self::EntitlementRequired,
-            other => Self::Api(other),
+    pub fn from_stream_closed(reason: StreamCloseReason) -> Self {
+        match reason {
+            StreamCloseReason::EntitlementRequired => Self::EntitlementRequired,
+            other => Self::StreamClosed(other),
         }
     }
 
@@ -298,13 +286,12 @@ impl SolanaWalletError {
         matches!(self, Self::EntitlementRequired)
     }
 
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::EntitlementRequired => "entitlement_required",
             Self::Unavailable => "unavailable",
-            Self::Service(service) => kytrix_service_error_code(service),
-            Self::Transport(_) => "transport",
-            Self::Api(api) => solana_api_error_code(api),
+            Self::Service(service) => service.i18n_key(),
+            Self::StreamClosed(reason) => reason.i18n_key(),
         }
     }
 
@@ -312,9 +299,8 @@ impl SolanaWalletError {
         match self {
             Self::EntitlementRequired => lang.text("error.kytrix.server_entitlement_required"),
             Self::Unavailable => lang.text("error.kytrix.closed"),
-            Self::Service(service) => localize_kytrix_service_error(service, lang),
-            Self::Transport(transport) => localize_transport_error(transport, lang),
-            Self::Api(api) => localize_solana_api_error(api, lang),
+            Self::Service(service) => lang.text(service.i18n_key()),
+            Self::StreamClosed(reason) => lang.text(reason.i18n_key()),
         }
     }
 
@@ -332,8 +318,8 @@ pub enum SelectionFeedback {
     Validation(SolanaAddressValidationError),
     Duplicate,
     QuotaFull,
-    Rejected(SolanaWalletApiError),
-    Unknown(SolanaWalletMutationUnknown),
+    Rejected(KytrixError),
+    Unknown(MutationUnknown),
     Inconsistent(SolanaWalletDataError),
     Service(SolanaWalletError),
 }
@@ -358,8 +344,8 @@ impl SelectionFeedback {
             Self::Added => lang.text("widget.solana_wallet.add_success"),
             Self::Validation(err) => err.localized_message(lang),
             Self::Duplicate | Self::QuotaFull => lang.text("widget.solana_wallet.conflict"),
-            Self::Rejected(err) => localize_solana_api_error(err, lang),
-            Self::Unknown(unknown) => localize_mutation_unknown(unknown, lang),
+            Self::Rejected(err) => lang.text(err.i18n_key()),
+            Self::Unknown(unknown) => lang.text(unknown.i18n_key()),
             Self::Inconsistent(err) => err.localized_message(lang),
             Self::Service(err) => err.localized_message(lang),
         }
@@ -371,7 +357,7 @@ pub struct SolanaWalletWarm {
     pub account_id: SmolStr,
     pub selections: Option<SelectionData>,
     pub session_quota: Option<SessionQuota>,
-    pub transfers: Vec<SolanaWalletTransfer>,
+    pub transfers: Vec<WalletTransfer>,
 }
 
 pub fn strip_paragraph_markup(raw: &str) -> SmolStr {
@@ -392,226 +378,4 @@ pub fn logged_out_notice(lang: &LanguageState) -> NoticeSpec {
 pub fn empty_addresses_notice(lang: &LanguageState) -> NoticeSpec {
     let clean = strip_paragraph_markup(lang.text("widget.solana_wallet.empty_addresses").as_str());
     NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(IconName::Wallet))
-}
-
-const fn solana_api_error_code(error: &SolanaWalletApiError) -> &'static str {
-    match error {
-        SolanaWalletApiError::InvalidAddress => "invalid_address",
-        SolanaWalletApiError::Conflict => "conflict",
-        SolanaWalletApiError::NotFound => "not_found",
-        SolanaWalletApiError::Unavailable => "unavailable",
-        SolanaWalletApiError::Authentication => "authentication",
-        SolanaWalletApiError::Network(_) => "network",
-        SolanaWalletApiError::Service(service) => kytrix_service_error_code(service),
-        SolanaWalletApiError::Transport(_) => "transport",
-        SolanaWalletApiError::Protocol(_) => "protocol",
-        SolanaWalletApiError::ResponseTooLarge => "response_too_large",
-        SolanaWalletApiError::InvalidResponse => "invalid_response",
-        SolanaWalletApiError::Server(_) => "server",
-        SolanaWalletApiError::Timeout => "timeout",
-        SolanaWalletApiError::Closed => "closed",
-        SolanaWalletApiError::AccountChanged => "account_changed",
-        SolanaWalletApiError::NotReady => "not_ready",
-    }
-}
-
-pub fn localize_solana_api_error(error: &SolanaWalletApiError, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        SolanaWalletApiError::InvalidAddress => lang.text("widget.solana_wallet.invalid_address"),
-        SolanaWalletApiError::Conflict => lang.text("widget.solana_wallet.conflict"),
-        SolanaWalletApiError::NotFound => lang.text("widget.solana_wallet.not_found"),
-        SolanaWalletApiError::Unavailable => lang.text("widget.solana_wallet.unavailable"),
-        SolanaWalletApiError::Authentication => {
-            lang.text("widget.solana_wallet.authentication_failed")
-        }
-        SolanaWalletApiError::Network(detail) => {
-            t_smol!(translate, "error.solana_wallet.network", detail = detail)
-        }
-        SolanaWalletApiError::Service(service) => localize_kytrix_service_error(service, lang),
-        SolanaWalletApiError::Transport(transport) => localize_transport_error(transport, lang),
-        SolanaWalletApiError::Protocol(detail) => {
-            t_smol!(translate, "error.solana_wallet.protocol", detail = detail)
-        }
-        SolanaWalletApiError::ResponseTooLarge => {
-            lang.text("error.solana_wallet.response_too_large")
-        }
-        SolanaWalletApiError::InvalidResponse => lang.text("error.solana_wallet.invalid_response"),
-        SolanaWalletApiError::Server(status) => {
-            let code = status.as_u16();
-            t_smol!(translate, "error.solana_wallet.server", status = code)
-        }
-        SolanaWalletApiError::Timeout => lang.text("error.solana_wallet.timeout"),
-        SolanaWalletApiError::Closed => lang.text("error.solana_wallet.closed"),
-        SolanaWalletApiError::AccountChanged => lang.text("error.solana_wallet.account_changed"),
-        SolanaWalletApiError::NotReady => lang.text("error.solana_wallet.not_ready"),
-    }
-}
-
-fn localize_mutation_unknown(error: &SolanaWalletMutationUnknown, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        SolanaWalletMutationUnknown::Timeout => lang.text("error.mutation.timeout"),
-        SolanaWalletMutationUnknown::Transport => lang.text("error.mutation.transport"),
-        SolanaWalletMutationUnknown::ResponseLost => lang.text("error.mutation.response_lost"),
-        SolanaWalletMutationUnknown::InvalidResponse => {
-            lang.text("error.mutation.invalid_response")
-        }
-        SolanaWalletMutationUnknown::Server(status) => {
-            let code = status.as_u16();
-            t_smol!(translate, "error.mutation.server", status = code)
-        }
-        SolanaWalletMutationUnknown::AccountChanged => lang.text("error.mutation.account_changed"),
-        SolanaWalletMutationUnknown::ServiceClosed => lang.text("error.mutation.service_closed"),
-    }
-}
-
-const fn kytrix_service_error_code(service: &KytrixServiceError) -> &'static str {
-    match service {
-        KytrixServiceError::InvalidUrl(_) => "invalid_url",
-        KytrixServiceError::Connect(_) => "connect",
-        KytrixServiceError::Authentication(_) => "authentication",
-        KytrixServiceError::Read(_) => "read",
-        KytrixServiceError::Write(_) => "write",
-        KytrixServiceError::Timeout => "timeout",
-        KytrixServiceError::Closed => "closed",
-        KytrixServiceError::Protocol(_) => "protocol",
-        KytrixServiceError::Disconnected => "disconnected",
-        KytrixServiceError::SlowSubscriber => "slow_subscriber",
-        KytrixServiceError::AccountChanged => "account_changed",
-        KytrixServiceError::RouteChanged => "route_changed",
-        KytrixServiceError::Server(code) => match code {
-            ErrorCode::Unspecified => "server_unspecified",
-            ErrorCode::RateLimit => "server_rate_limit",
-            ErrorCode::EntitlementRequired => "entitlement_required",
-            ErrorCode::FinancialIndexTopicLimitExceeded => "server_index_limit",
-            ErrorCode::InvalidTopic => "server_invalid_topic",
-            ErrorCode::AuthenticationUnavailable => "server_authentication_unavailable",
-            ErrorCode::InvalidRequest => "server_invalid_request",
-            ErrorCode::NotReady => "server_not_ready",
-            ErrorCode::InvalidArgument => "server_invalid_argument",
-            ErrorCode::NotFound => "server_not_found",
-            ErrorCode::QuotaExceeded => "server_quota_exceeded",
-            ErrorCode::ProtectedAccount => "server_protected_account",
-            ErrorCode::UpstreamUnavailable => "server_upstream_unavailable",
-            ErrorCode::Timeout => "server_timeout",
-            ErrorCode::MutationUnknown => "server_mutation_unknown",
-            ErrorCode::Protocol => "server_protocol",
-        },
-    }
-}
-
-fn localize_kytrix_service_error(error: &KytrixServiceError, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        KytrixServiceError::InvalidUrl(detail) => {
-            t_smol!(translate, "error.kytrix.invalid_url", detail = detail)
-        }
-        KytrixServiceError::Connect(detail) => {
-            t_smol!(translate, "error.kytrix.connect", detail = detail)
-        }
-        KytrixServiceError::Authentication(detail) => {
-            t_smol!(translate, "error.kytrix.authentication", detail = detail)
-        }
-        KytrixServiceError::Read(detail) => {
-            t_smol!(translate, "error.kytrix.read", detail = detail)
-        }
-        KytrixServiceError::Write(detail) => {
-            t_smol!(translate, "error.kytrix.write", detail = detail)
-        }
-        KytrixServiceError::Timeout => lang.text("error.kytrix.timeout"),
-        KytrixServiceError::Closed => lang.text("error.kytrix.closed"),
-        KytrixServiceError::Protocol(detail) => {
-            t_smol!(translate, "error.kytrix.protocol", detail = detail)
-        }
-        KytrixServiceError::Disconnected => lang.text("error.kytrix.disconnected"),
-        KytrixServiceError::SlowSubscriber => lang.text("error.kytrix.slow_subscriber"),
-        KytrixServiceError::AccountChanged => lang.text("error.kytrix.account_changed"),
-        KytrixServiceError::RouteChanged => lang.text("error.kytrix.route_changed"),
-        KytrixServiceError::Server(code) => lang.text(match code {
-            ErrorCode::Unspecified => "error.kytrix.server_unspecified",
-            ErrorCode::RateLimit => "error.kytrix.server_rate_limit",
-            ErrorCode::EntitlementRequired => "error.kytrix.server_entitlement_required",
-            ErrorCode::FinancialIndexTopicLimitExceeded => "error.kytrix.server_index_limit",
-            ErrorCode::InvalidTopic => "error.kytrix.server_invalid_topic",
-            ErrorCode::AuthenticationUnavailable => {
-                "error.kytrix.server_authentication_unavailable"
-            }
-            ErrorCode::InvalidRequest => "error.kytrix.server_invalid_request",
-            ErrorCode::NotReady => "error.kytrix.server_not_ready",
-            ErrorCode::InvalidArgument => "error.kytrix.server_invalid_argument",
-            ErrorCode::NotFound => "error.kytrix.server_not_found",
-            ErrorCode::QuotaExceeded => "error.kytrix.server_quota_exceeded",
-            ErrorCode::ProtectedAccount => "error.kytrix.server_protected_account",
-            ErrorCode::UpstreamUnavailable => "error.kytrix.server_upstream_unavailable",
-            ErrorCode::Timeout => "error.kytrix.server_timeout",
-            ErrorCode::MutationUnknown => "error.kytrix.server_mutation_unknown",
-            ErrorCode::Protocol => "error.kytrix.server_protocol",
-        }),
-    }
-}
-
-fn localize_transport_error(error: &TransportError, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        TransportError::ProxyConfiguration => lang.text("error.transport.proxy"),
-        TransportError::HttpClientConfiguration => lang.text("error.transport.http_client"),
-        TransportError::ClientPoolUnavailable => lang.text("error.transport.client_pool"),
-        TransportError::RequestTimedOut => lang.text("error.transport.timeout"),
-        TransportError::ResponseReadFailed => lang.text("error.transport.response_read"),
-        TransportError::ResponseBodyTooLarge { limit } => {
-            t_smol!(
-                translate,
-                "error.transport.response_too_large",
-                limit = limit
-            )
-        }
-        TransportError::Cancelled => lang.text("error.transport.cancelled"),
-        TransportError::Disconnected => lang.text("error.transport.disconnected"),
-        TransportError::SlowSubscriber => lang.text("error.transport.slow_subscriber"),
-        TransportError::RouteChanged => lang.text("error.transport.route_changed"),
-        TransportError::CredentialChanged => lang.text("error.transport.credential_changed"),
-        TransportError::ResyncFailed => lang.text("error.transport.resync_failed"),
-        TransportError::Protocol { operation } => {
-            t_smol!(translate, "error.transport.protocol", operation = operation)
-        }
-        TransportError::SubscriptionRejected { code, message } => t_smol!(
-            translate,
-            "error.transport.rejected",
-            code = code,
-            message = message
-        ),
-        TransportError::Closed => lang.text("error.transport.closed"),
-        TransportError::InvalidSubscriptionCapacity => {
-            lang.text("error.transport.invalid_capacity")
-        }
-        TransportError::InvalidWebSocketEndpoint => {
-            lang.text("error.transport.invalid_websocket_endpoint")
-        }
-        TransportError::WebSocketConnect { failure } => {
-            let cause = localize_upgrade_failure(failure, lang);
-            t_smol!(
-                translate,
-                "error.transport.websocket_connect",
-                cause = cause
-            )
-        }
-        TransportError::WebSocketIo => lang.text("error.transport.websocket_io"),
-    }
-}
-
-fn localize_upgrade_failure(failure: &UpgradeFailure, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match failure {
-        UpgradeFailure::Timeout => lang.text("error.upgrade.timeout"),
-        UpgradeFailure::Transport { detail } => {
-            t_smol!(translate, "error.upgrade.transport", detail = detail)
-        }
-        UpgradeFailure::Rejected { status } => {
-            t_smol!(translate, "error.upgrade.rejected", status = status)
-        }
-        UpgradeFailure::Handshake { detail } => {
-            t_smol!(translate, "error.upgrade.handshake", detail = detail)
-        }
-    }
 }

@@ -3,8 +3,7 @@ use std::{
     rc::Rc,
 };
 
-use i18n::t_smol;
-use market_participants_model::identifier::WalletAddress;
+use data_core::EvmAddress;
 use smol_str::SmolStr;
 use ui_core::{
     interaction::PopupId,
@@ -26,7 +25,7 @@ pub enum DialogAction {
     Close,
     InputChanged(SmolStr),
     SubmitAddress,
-    RemoveAddress(WalletAddress),
+    RemoveAddress(EvmAddress),
     ScrollList(f32),
 }
 
@@ -42,7 +41,7 @@ struct MountedDialog {
 
 struct DialogBodyRender<'a> {
     body_slot: NodeId,
-    addresses: &'a [WalletAddress],
+    addresses: &'a [EvmAddress],
     input_focused: bool,
     actions: &'a DialogActionQueue,
     dispatcher: &'a Dispatcher,
@@ -139,7 +138,7 @@ impl ManageWalletsDialog {
     pub fn sync_ui(
         &mut self,
         ui: &mut UiContext<'_>,
-        addresses: &[WalletAddress],
+        addresses: &[EvmAddress],
         actions: &DialogActionQueue,
         dispatcher: &Dispatcher,
         lang: &LanguageState,
@@ -271,7 +270,7 @@ impl ManageWalletsDialog {
                 .justify_between(),
             VisualStyle::default(),
         );
-        let count_text = t_smol!(
+        let count_text = i18n::t!(
             lang.translate(),
             "widget.hyperliquid_wallet.monitored_count",
             current = addresses.len(),
@@ -379,7 +378,7 @@ impl ManageWalletsDialog {
             VirtualList::new(lang.text("widget.hyperliquid_wallet.scroll_addresses"))
                 .separators(true)
                 .mount(ui, list_panel, &model, scroll_cb, |ui, slot, idx| {
-                    if let Some(address) = addresses.get(idx) {
+                    if let Some(&address) = addresses.get(idx) {
                         mount_address_row(ui, slot, address, actions, dispatcher, lang);
                     }
                 });
@@ -393,11 +392,12 @@ impl ManageWalletsDialog {
 fn mount_address_row(
     ui: &mut UiContext<'_>,
     parent: NodeId,
-    address: &WalletAddress,
+    address: EvmAddress,
     actions: &DialogActionQueue,
     dispatcher: &Dispatcher,
     lang: &LanguageState,
 ) {
+    let address_text = address.to_hex();
     let row = ui.mount_box(
         parent,
         LayoutStyle::default()
@@ -420,7 +420,7 @@ fn mount_address_row(
     addr_style.max_lines = Some(1);
     ui.mount_text_styled(
         row,
-        SmolStr::new(address.as_str()),
+        address_text.clone(),
         addr_style,
         LayoutStyle::default()
             .flex_grow(1.0)
@@ -428,20 +428,18 @@ fn mount_address_row(
             .flex_shrink(1.0),
     );
 
-    let remove_label = t_smol!(
+    let remove_label = i18n::t!(
         lang.translate(),
         "widget.hyperliquid_wallet.remove_address",
-        address = address.as_str()
+        address = address_text.as_str()
     );
-    let addr_clone = address.clone();
     let q = Rc::clone(actions);
     let wake = dispatcher.clone();
     IconButton::new(IconName::Trash, remove_label)
         .tone(ButtonTone::Ghost)
         .size(ControlSize::Xs)
         .mount_with(ui, row, move || {
-            q.borrow_mut()
-                .push(DialogAction::RemoveAddress(addr_clone.clone()));
+            q.borrow_mut().push(DialogAction::RemoveAddress(address));
             wake.wake();
         });
 }

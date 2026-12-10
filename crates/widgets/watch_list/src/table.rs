@@ -1,9 +1,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use ahash::AHashMap;
-use market_participants_model::{
-    listing::route::VenueListingKey, market::selection::InstrumentSelection,
-};
+use market_model::{InstrumentSelection, ListingKey};
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     color::Color,
@@ -28,9 +26,9 @@ pub enum UiAction {
     OpenPicker,
     AddPicked(InstrumentSelection),
     DismissBanner,
-    SelectRow(VenueListingKey),
-    RetryEntry(VenueListingKey),
-    RemoveEntry(VenueListingKey),
+    SelectRow(ListingKey),
+    RetryEntry(ListingKey),
+    RemoveEntry(ListingKey),
     ScrollTable { kind: MarketTableKind, delta_y: f32 },
 }
 
@@ -89,10 +87,10 @@ pub fn build_columns(kind: MarketTableKind, lang: &LanguageState) -> Vec<GridCol
 
 pub struct BodyRenderContext<'a> {
     pub entries: &'a [EntryState],
-    pub highlighted: Option<&'a VenueListingKey>,
+    pub highlighted: Option<&'a ListingKey>,
     pub feedback_banner: Option<&'a SmolStr>,
     pub scroll: &'a mut TableScrollOffsets,
-    pub pending_flashes: &'a AHashMap<VenueListingKey, PriceDirection>,
+    pub pending_flashes: &'a AHashMap<ListingKey, PriceDirection>,
     pub actions: &'a UiActionQueue,
     pub dispatcher: &'a Dispatcher,
     pub lang: &'a LanguageState,
@@ -277,7 +275,7 @@ fn mount_market_table(
             .position(|&entry_idx| &state.entries[entry_idx].key == highlighted);
     }
 
-    let row_keys: Vec<VenueListingKey> = indices
+    let row_keys: Vec<ListingKey> = indices
         .iter()
         .map(|&entry_idx| state.entries[entry_idx].key.clone())
         .collect();
@@ -422,7 +420,7 @@ fn render_cell(
             };
             let metrics = format_ticker_metrics(
                 ticker,
-                entry.precision,
+                entry.price_tick,
                 &entry.quote_code,
                 &entry.quantity_unit_label,
             );

@@ -6,55 +6,18 @@ use std::{
     time::Duration,
 };
 
-use app_config::{
-    widget::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion, decode_or_default},
-    workspace::{
-        FollowGroup, InstrumentTabSpec, PaneContentSpec, PaneSpec, SplitOrientation,
-        WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceLayout, WorkspacesDocument,
-    },
+use data_core::{BoxFuture, DataStream, Decimal, UnixMillis, parse_decimal};
+use i18n::Locale;
+use market_model::{
+    Adjustment, BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CatalogReader,
+    ForceOrder, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey, ListingStatus,
+    LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OpenInterestPoint,
+    OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail, PredictionEventRef,
+    PredictionEventsPage, PredictionEventsQuery, PredictionLegRef, PredictionOrderBook,
+    PredictionOrderBookUpdate, PredictionRange, PredictionSeries, QuantityKind, ScopeDescriptor,
+    StatisticsTimeFrame, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId, VenueRoute,
+    test_support::FakeMarketHub, venue_descriptor,
 };
-use app_config_provider::notification::ConfigNotification;
-use i18n::language::codes::LanguageCode;
-use market_participants_connector::{
-    adapter::{
-        request::ProtocolRequest,
-        response::{
-            NativeListing, NativeLongShortRatio, NativeOpenInterest, NativeTakerVolume,
-            ProtocolResponse,
-        },
-    },
-    catalog::{batch::CatalogEntry, store::Catalog, test_support as cat},
-    connector::{MarketParticipantsConnector, MarketParticipantsConnectorInput},
-    error::MarketParticipantError,
-    market::timeframe::StatisticsTimeFrame,
-    runtime::MarketParticipantNetworkSnapshot,
-    test_support::{FakeMarketAdapter, definitions},
-};
-use market_participants_model::{
-    asset::{DerivativeUnderlying, UnderlyingRef},
-    decimal::{Fraction, Quantity, Ratio, Tick},
-    identifier::{NativeSymbol, ReferenceSourceId, ReferenceTermsVersion, VenueId},
-    instrument::{Instrument, InstrumentTerms, PerpetualTerms},
-    listing::{
-        identifiers::{BinanceListingIdentifiers, VenueListingIdentifiers},
-        listing_impl::{ListingSnapshot, ListingStatus, VenueListing},
-        route::{VenueListingKey, VenueRoute},
-        rules::{
-            CommonTradingRules, FundingInterval, FundingSchedule, LeverageTier, MarginMode,
-            MarginProfile, PerpetualMarginTerms, PerpetualRisk, PerpetualTradingRules, PriceRule,
-            ProductTradingRules, QuantityRule, TradingRules, VenueTradingPolicy,
-        },
-        venue::{BinanceProduct, PriceBasis},
-    },
-    market::{selection::InstrumentSelection, units::QuantityUnit},
-    reference::{
-        PriceReferenceTerms, ReferenceAggregation, ReferenceObservation, ReferenceObservationKind,
-        ReferenceSessionConvention, ReferenceSettlementConvention,
-    },
-    routing::CapabilityId,
-    settlement::{ContractSize, ContractUnit, DerivativePnlModel},
-};
-use network::transport::hub::{TransportHub, TransportPolicy};
 use perpetual_statistics::{
     DEFAULT_TIMEFRAME, LongShortAccountRatioWidget, OpenInterestWidget, POINT_LIMIT,
     PerpetualStatisticsTabConfig, TIMEFRAMES, TakerVolumeWidget, TopTraderAccountRatioWidget,
@@ -78,6 +41,7 @@ use widget::{
     descriptor::{InstrumentCapabilitySpec, InstrumentKindFilter, InstrumentRole, WidgetCategory},
     identity::{PaneId, TabId, WidgetId, WorkspaceId},
     pane::{SplitPlacement, StageEnv},
+    persistence::SplitOrientation,
     prelude::*,
     registry::WidgetRegistry,
     test_support::{
@@ -89,204 +53,287 @@ use widget::{
 
 const BASE_TS_MS: i64 = 1_704_067_200_000;
 
+fn parse_dec(text: &str) -> Decimal {
+    parse_decimal(text).expect("valid decimal")
+}
+
+fn ts(ms: i64) -> UnixMillis {
+    UnixMillis::new(ms).expect("valid timestamp")
+}
+
 fn binance_perp_route() -> VenueRoute {
-    cat::route("binance", "usd-m-perp")
+    VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP)
 }
 
-fn parse_qty(text: &str) -> Quantity {
-    text.parse().expect("valid quantity")
+fn binance_spot_route() -> VenueRoute {
+    VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT)
 }
 
-fn parse_ratio(text: &str) -> Ratio {
-    text.parse().expect("valid ratio")
-}
-
-fn parse_tick(text: &str) -> Tick {
-    text.parse().expect("valid tick")
-}
-
-fn perp_entry(route: &VenueRoute, base_code: &str, quote_code: &str, symbol: &str) -> CatalogEntry {
-    let base = cat::token(cat::VENUE, base_code);
-    let quote = cat::token(cat::VENUE, quote_code);
-    let contract_size = ContractSize::new(
-        ContractUnit::asset_quantity(Quantity::from(1_u8), quote.clone())
-            .expect("valid contract unit"),
-    )
-    .expect("valid contract size");
-    let reference = PriceReferenceTerms {
-        underlying: UnderlyingRef::Asset(base.clone()),
-        quote_asset: quote.clone(),
-        basis: PriceBasis::PerAssetUnit,
-        observation: ReferenceObservation {
-            source: ReferenceSourceId::new("binance").expect("valid ref source"),
-            kind: ReferenceObservationKind::Mark,
-        },
-        aggregation: ReferenceAggregation::Direct,
-        session: ReferenceSessionConvention::Continuous,
-        settlement: ReferenceSettlementConvention::Continuous,
-        schema_version: ReferenceTermsVersion::new("v1").expect("valid ref version"),
-    }
-    .reference_id()
-    .expect("valid ref id");
-    let instrument = Instrument::new(InstrumentTerms::Perpetual(
-        PerpetualTerms::new(
-            DerivativeUnderlying::new(UnderlyingRef::Asset(base.clone()), reference),
-            quote.clone(),
-            quote.clone(),
-            contract_size,
-            DerivativePnlModel::Linear,
-            None,
-        )
-        .expect("valid perp terms"),
-    ))
-    .expect("valid perp instrument");
-    let key = cat::continuity_key(route, symbol, BinanceProduct::Perpetual);
-    let listing = VenueListing::new(
-        key.clone(),
-        *instrument.id(),
-        Some(NativeSymbol::new(symbol).expect("valid symbol")),
-        Vec::new(),
-        VenueListingIdentifiers::Binance(BinanceListingIdentifiers {
-            product: BinanceProduct::Perpetual,
-            future_series: None,
-            option_series: None,
-        }),
-    )
-    .expect("valid listing");
-    let initial = Fraction::new(parse_ratio("0.1")).expect("valid initial fraction");
-    let maintenance = Fraction::new(parse_ratio("0.05")).expect("valid maintenance fraction");
-    let rules = TradingRules {
-        common: CommonTradingRules {
-            price: PriceRule {
-                quote_asset: quote.clone(),
-                basis: PriceBasis::PerAssetUnit,
-                tick: parse_tick("0.01"),
-                minimum: None,
-                maximum: None,
-            },
-            quantity: QuantityRule {
-                unit: QuantityUnit::AssetUnits { asset: base },
-                step: parse_qty("0.01"),
-                minimum: None,
-                maximum: None,
-            },
-            notional: None,
-            venue_policy: Arc::new(VenueTradingPolicy::continuous()),
-        },
-        product: Arc::new(ProductTradingRules::Perpetual(PerpetualTradingRules {
-            risk: PerpetualRisk::Published(
-                PerpetualMarginTerms::new(
-                    MarginProfile::new(MarginMode::Cross, initial, maintenance, quote.clone())
-                        .expect("valid margin profile"),
-                    vec![
-                        LeverageTier::new(Quantity::from(1_000_u64), 10, maintenance)
-                            .expect("valid tier"),
-                    ],
-                )
-                .expect("valid margin terms"),
-            ),
-            funding: FundingSchedule::new(FundingInterval::Adaptive, None, None, quote)
-                .expect("valid funding"),
-            open_interest_cap: None,
-        })),
-    };
-    let snapshot = ListingSnapshot::new(key, rules, ListingStatus::Trading, None, None, 0)
-        .expect("valid snapshot");
-    CatalogEntry {
-        instrument,
-        listing,
-        snapshot,
+fn binance_perp_scope() -> ScopeDescriptor {
+    let caps = venue_descriptor(VenueId::Binance)
+        .scopes
+        .iter()
+        .find(|s| s.scope == BINANCE_USD_M_PERP)
+        .expect("binance perp scope")
+        .capabilities;
+    ScopeDescriptor {
+        route: binance_perp_route(),
+        capabilities: caps,
+        has_catalog: true,
     }
 }
 
-fn spot_entry(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> CatalogEntry {
-    let mut entry = cat::entry(route, cat::spot_token("binance", base, quote), symbol);
-    entry.snapshot.rules.common.price.tick = parse_tick("0.01");
-    entry.snapshot.rules.common.quantity.step = parse_qty("0.001");
-    entry
-}
-
-fn build_connector(
-    runtime: &tokio::runtime::Handle,
-    adapter: Arc<FakeMarketAdapter>,
-    routes_entries: Vec<(VenueRoute, Vec<CatalogEntry>)>,
-) -> Arc<MarketParticipantsConnector> {
-    let transport = Arc::new(TransportHub::new(TransportPolicy::default()));
-    let snapshot = ConfigNotification::new(Arc::new(MarketParticipantNetworkSnapshot::default()));
-    let catalog = Arc::new(Catalog::new());
-    let connector = MarketParticipantsConnector::new_with_fake_adapters(
-        MarketParticipantsConnectorInput::new(transport, snapshot).with_runtime(runtime.clone()),
-        catalog,
-        vec![adapter],
-    )
-    .expect("build connector");
-    if !routes_entries.is_empty() {
-        connector
-            .load_fixture(&definitions(&[VenueId::Binance]), &[], &routes_entries)
-            .expect("load fixture");
+fn binance_spot_scope() -> ScopeDescriptor {
+    let caps = venue_descriptor(VenueId::Binance)
+        .scopes
+        .iter()
+        .find(|s| s.scope == BINANCE_SPOT)
+        .expect("binance spot scope")
+        .capabilities;
+    ScopeDescriptor {
+        route: binance_spot_route(),
+        capabilities: caps,
+        has_catalog: true,
     }
-    Arc::new(connector)
 }
 
-fn sample_open_interest(
-    key: &VenueListingKey,
-    base_qty: f64,
-    base_notional: f64,
-) -> Vec<NativeListing<NativeOpenInterest>> {
+fn perp_listing(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> ListingInfo {
+    ListingInfo {
+        key: ListingKey::new(route.clone(), symbol),
+        kind: InstrumentKind::Perpetual,
+        status: ListingStatus::Trading,
+        base: SmolStr::new(base),
+        quote: SmolStr::new(quote),
+        display_name: SmolStr::new(symbol),
+        native_symbol: SmolStr::new(symbol),
+        price_tick: parse_dec("0.01"),
+        qty_step: parse_dec("0.01"),
+        contract_size: Some(Decimal::ONE),
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: binance_perp_scope().capabilities,
+    }
+}
+
+fn spot_listing(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> ListingInfo {
+    ListingInfo {
+        key: ListingKey::new(route.clone(), symbol),
+        kind: InstrumentKind::Spot,
+        status: ListingStatus::Trading,
+        base: SmolStr::new(base),
+        quote: SmolStr::new(quote),
+        display_name: SmolStr::new(symbol),
+        native_symbol: SmolStr::new(symbol),
+        price_tick: parse_dec("0.01"),
+        qty_step: parse_dec("0.001"),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: binance_spot_scope().capabilities,
+    }
+}
+
+fn sample_open_interest(base_qty: f64, base_notional: f64) -> Vec<OpenInterestPoint> {
     (0..30)
         .map(|i| {
             let qty = format!("{:.2}", base_qty + (i as f64) * 12.5);
             let notional = format!("{:.2}", base_notional + (i as f64) * 550_000.0);
-            NativeListing::new(
-                key.clone(),
-                NativeOpenInterest {
-                    quantity: parse_qty(&qty),
-                    notional: Some(parse_qty(&notional)),
-                    timestamp: BASE_TS_MS + (i as i64) * 300_000,
-                },
-            )
+            OpenInterestPoint {
+                timestamp: ts(BASE_TS_MS + (i as i64) * 300_000),
+                quantity: parse_dec(&qty),
+                notional: Some(parse_dec(&notional)),
+            }
         })
         .collect()
 }
 
-fn sample_ratios(
-    key: &VenueListingKey,
-    base_ratio: f64,
-) -> Vec<NativeListing<NativeLongShortRatio>> {
+fn sample_ratios(base_ratio: f64) -> Vec<LongShortRatioPoint> {
     (0..30)
         .map(|i| {
             let ratio_val = base_ratio + ((i % 7) as f64) * 0.08;
             let text = format!("{ratio_val:.3}");
-            NativeListing::new(
-                key.clone(),
-                NativeLongShortRatio {
-                    ratio: parse_ratio(&text),
-                    timestamp: BASE_TS_MS + (i as i64) * 300_000,
-                },
-            )
+            LongShortRatioPoint {
+                timestamp: ts(BASE_TS_MS + (i as i64) * 300_000),
+                ratio: parse_dec(&text),
+            }
         })
         .collect()
 }
 
-fn sample_taker_volume(
-    key: &VenueListingKey,
-    base_buy: f64,
-    base_sell: f64,
-) -> Vec<NativeListing<NativeTakerVolume>> {
+fn sample_taker_volume(base_buy: f64, base_sell: f64) -> Vec<TakerVolumePoint> {
     (0..30)
         .map(|i| {
             let buy = format!("{:.2}", base_buy + ((i % 5) as f64) * 45.25);
             let sell = format!("{:.2}", base_sell + ((i % 4) as f64) * 38.50);
-            NativeListing::new(
-                key.clone(),
-                NativeTakerVolume {
-                    buy: parse_qty(&buy),
-                    sell: parse_qty(&sell),
-                    timestamp: BASE_TS_MS + (i as i64) * 300_000,
-                },
-            )
+            TakerVolumePoint {
+                timestamp: ts(BASE_TS_MS + (i as i64) * 300_000),
+                buy_volume: parse_dec(&buy),
+                sell_volume: parse_dec(&sell),
+            }
         })
         .collect()
+}
+
+type OpenInterestHandler =
+    Arc<dyn Fn(&StatsQuery) -> Result<Vec<OpenInterestPoint>, MarketError> + Send + Sync>;
+
+struct ScriptedMarketSource {
+    inner: Arc<FakeMarketHub>,
+    on_open_interest: Option<OpenInterestHandler>,
+}
+
+impl MarketDataSource for ScriptedMarketSource {
+    fn candles(&self, query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+        self.inner.candles(query)
+    }
+
+    fn subscribe_candles(
+        &self,
+        listing: ListingKey,
+        timeframe: TimeFrame,
+        adjustment: Adjustment,
+    ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
+        self.inner.subscribe_candles(listing, timeframe, adjustment)
+    }
+
+    fn order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
+        self.inner.order_book(listing, depth)
+    }
+
+    fn subscribe_order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        self.inner.subscribe_order_book(listing, depth)
+    }
+
+    fn trades(
+        &self,
+        listing: ListingKey,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
+        self.inner.trades(listing, limit)
+    }
+
+    fn subscribe_trades(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
+        self.inner.subscribe_trades(listing)
+    }
+
+    fn subscribe_force_orders(
+        &self,
+        route: VenueRoute,
+    ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
+        self.inner.subscribe_force_orders(route)
+    }
+
+    fn ticker(&self, listing: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        self.inner.ticker(listing)
+    }
+
+    fn all_tickers(&self, route: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+        self.inner.all_tickers(route)
+    }
+
+    fn subscribe_ticker(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
+        self.inner.subscribe_ticker(listing)
+    }
+
+    fn open_interest(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
+        if let Some(handler) = &self.on_open_interest {
+            let res = handler(&query);
+            return Box::pin(async move { res });
+        }
+        self.inner.open_interest(query)
+    }
+
+    fn top_trader_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_account_ratio(query)
+    }
+
+    fn top_trader_position_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_position_ratio(query)
+    }
+
+    fn long_short_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.long_short_account_ratio(query)
+    }
+
+    fn taker_volume(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
+        self.inner.taker_volume(query)
+    }
+
+    fn prediction_events(
+        &self,
+        query: PredictionEventsQuery,
+    ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
+        self.inner.prediction_events(query)
+    }
+
+    fn prediction_event(
+        &self,
+        event: PredictionEventRef,
+    ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
+        self.inner.prediction_event(event)
+    }
+
+    fn prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        range: PredictionRange,
+    ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
+        self.inner.prediction_series(event, legs, range)
+    }
+
+    fn subscribe_prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
+        self.inner.subscribe_prediction_series(event, legs)
+    }
+
+    fn prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
+        self.inner.prediction_order_book(event, legs, leg)
+    }
+
+    fn subscribe_prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
+        self.inner.subscribe_prediction_order_book(event, legs, leg)
+    }
 }
 
 fn tab_spec(
@@ -310,7 +357,9 @@ fn extract_first_tab_config(doc: &WorkspacesDocument) -> PerpetualStatisticsTabC
         panic!("expected tabbed widget");
     };
     let encoded = tabs[0].config.clone().expect("encoded tab config");
-    encoded.decode::<PerpetualStatisticsTabConfig>()
+    encoded
+        .decode::<PerpetualStatisticsTabConfig>()
+        .expect("decode tab config")
 }
 
 fn click_exact_option(harness: &mut WidgetTestHarness, label: &str) {
@@ -447,13 +496,13 @@ fn descriptors_config_serialization_and_perpetual_only_filters() {
         timeframe: StatisticsTimeFrame::Hour4,
     })
     .expect("encode");
-    assert_eq!(encoded.schema_version(), WidgetConfigSchemaVersion::V1);
+    assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::V1);
     let encoded_json = serde_json::to_string(&PerpetualStatisticsTabConfig {
         timeframe: StatisticsTimeFrame::Hour4,
     })
     .expect("serialize config");
     assert!(encoded_json.contains("\"timeframe\":\"4h\""));
-    let decoded: PerpetualStatisticsTabConfig = encoded.decode();
+    let decoded: PerpetualStatisticsTabConfig = encoded.decode().expect("decode config");
     assert_eq!(decoded.timeframe, StatisticsTimeFrame::Hour4);
 
     let invalid: VersionedWidgetConfig = serde_json::from_value(serde_json::json!({
@@ -467,82 +516,48 @@ fn descriptors_config_serialization_and_perpetual_only_filters() {
 
 #[test]
 fn model_normalization_and_formatting_invariants() {
-    let route = binance_perp_route();
-    let key = cat::continuity_key(&route, "BTCUSDT", BinanceProduct::Perpetual);
-    let base_asset = cat::token(cat::VENUE, "BTC");
-    let quote_asset = cat::token(cat::VENUE, "USDT");
-
     let mut raw_oi = Vec::new();
-    raw_oi.push(
-        market_participants_model::market::book::ListingOpenInterest {
-            listing: key.clone(),
-            quantity: market_participants_model::market::units::MarketQuantity {
-                value: parse_qty("99.0"),
-                unit: QuantityUnit::AssetUnits {
-                    asset: base_asset.clone(),
-                },
-            },
-            notional: None,
-            timestamp: 0,
-        },
-    );
+    raw_oi.push(OpenInterestPoint {
+        timestamp: UnixMillis::ZERO,
+        quantity: parse_dec("99.0"),
+        notional: None,
+    });
     for i in 0..35 {
-        raw_oi.push(
-            market_participants_model::market::book::ListingOpenInterest {
-                listing: key.clone(),
-                quantity: market_participants_model::market::units::MarketQuantity {
-                    value: parse_qty(&format!("{}.00", 100 + i)),
-                    unit: QuantityUnit::AssetUnits {
-                        asset: base_asset.clone(),
-                    },
-                },
-                notional: Some(market_participants_model::market::units::MarketQuantity {
-                    value: parse_qty(&format!("{}.00", 1_000 + i * 10)),
-                    unit: QuantityUnit::Notional {
-                        asset: quote_asset.clone(),
-                    },
-                }),
-                timestamp: BASE_TS_MS + (i as i64) * 300_000,
-            },
-        );
+        raw_oi.push(OpenInterestPoint {
+            timestamp: ts(BASE_TS_MS + (i as i64) * 300_000),
+            quantity: parse_dec(&format!("{}.00", 100 + i)),
+            notional: Some(parse_dec(&format!("{}.00", 1_000 + i * 10))),
+        });
     }
-    raw_oi.push(
-        market_participants_model::market::book::ListingOpenInterest {
-            listing: key.clone(),
-            quantity: market_participants_model::market::units::MarketQuantity {
-                value: parse_qty("777.00"),
-                unit: QuantityUnit::AssetUnits { asset: base_asset },
-            },
-            notional: None,
-            timestamp: BASE_TS_MS + 34 * 300_000,
-        },
-    );
+    raw_oi.push(OpenInterestPoint {
+        timestamp: ts(BASE_TS_MS + 34 * 300_000),
+        quantity: parse_dec("777.00"),
+        notional: None,
+    });
 
     let normalized_oi = normalize_open_interest(raw_oi).expect("normalize open interest");
     let StatisticsSeries::OpenInterest(points) = normalized_oi else {
         panic!("expected OpenInterest series");
     };
     assert_eq!(points.len(), usize::from(POINT_LIMIT));
-    assert_eq!(points[0].timestamp, BASE_TS_MS + 5 * 300_000);
-    assert_eq!(points[29].timestamp, BASE_TS_MS + 34 * 300_000);
-    assert_eq!(points[29].quantity, parse_qty("777.00"));
+    assert_eq!(points[0].timestamp.as_i64(), BASE_TS_MS + 5 * 300_000);
+    assert_eq!(points[29].timestamp.as_i64(), BASE_TS_MS + 34 * 300_000);
+    assert_eq!(points[29].quantity, parse_dec("777.00"));
 
     let raw_ratios = vec![
-        market_participants_model::market::book::ListingLongShortRatio {
-            listing: key.clone(),
-            ratio: parse_ratio("0"),
-            timestamp: BASE_TS_MS,
+        LongShortRatioPoint {
+            timestamp: ts(BASE_TS_MS),
+            ratio: parse_dec("0"),
         },
-        market_participants_model::market::book::ListingLongShortRatio {
-            listing: key,
-            ratio: parse_ratio("1.5"),
-            timestamp: BASE_TS_MS + 300_000,
+        LongShortRatioPoint {
+            timestamp: ts(BASE_TS_MS + 300_000),
+            ratio: parse_dec("1.5"),
         },
     ];
     let normalized_ratio = normalize_long_short_ratio(raw_ratios).expect("normalize ratios");
     assert_eq!(normalized_ratio.len(), 2);
-    assert_eq!(ratio_shares(parse_ratio("0")), None);
-    let (long_s, short_s) = ratio_shares(parse_ratio("1.5")).expect("valid ratio shares");
+    assert_eq!(ratio_shares(parse_dec("0")), None);
+    let (long_s, short_s) = ratio_shares(parse_dec("1.5")).expect("valid ratio shares");
     assert!((long_s - 0.6).abs() < 1e-6);
     assert!((short_s - 0.4).abs() < 1e-6);
     assert_eq!(format_share(long_s), "60.00%");
@@ -564,33 +579,28 @@ fn verify_widget_end_to_end<W: InstrumentTabWidget<TabConfig = PerpetualStatisti
     test_market_scheme_swap: bool,
 ) {
     let route = binance_perp_route();
-    let btc_entry = perp_entry(&route, "BTC", "USDT", "BTCUSDT");
-    let btc_key = btc_entry.listing.key.clone();
+    let btc = perp_listing(&route, "BTC", "USDT", "BTCUSDT");
+    let btc_key = btc.key.clone();
     let btc_sel = InstrumentSelection {
         listing: btc_key.clone(),
     };
 
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
+    let hub = Arc::new(FakeMarketHub::new());
+    hub.set_catalog(vec![binance_perp_scope()], vec![btc]);
     {
-        let btc_key = btc_key.clone();
-        adapter.on_execute(move |_route, req| match req {
-            ProtocolRequest::FetchOpenInterest(_) => Ok(ProtocolResponse::OpenInterest(
-                sample_open_interest(&btc_key, 1_200.0, 48_000_000.0),
-            )),
-            ProtocolRequest::FetchTopTraderAccountRatio(_) => Ok(
-                ProtocolResponse::LongShortRatios(sample_ratios(&btc_key, 1.35)),
-            ),
-            ProtocolRequest::FetchTopTraderPositionRatio(_) => Ok(
-                ProtocolResponse::LongShortRatios(sample_ratios(&btc_key, 1.50)),
-            ),
-            ProtocolRequest::FetchLongShortRatio(_) => Ok(ProtocolResponse::LongShortRatios(
-                sample_ratios(&btc_key, 1.15),
-            )),
-            ProtocolRequest::FetchTakerVolume(_) => Ok(ProtocolResponse::TakerVolumes(
-                sample_taker_volume(&btc_key, 520.0, 410.0),
-            )),
-            other => panic!("unexpected request: {other:?}"),
-        });
+        let mut st = hub.state.write();
+        st.open_interest.insert(
+            btc_key.clone(),
+            Ok(sample_open_interest(1_200.0, 48_000_000.0)),
+        );
+        st.top_trader_account_ratio
+            .insert(btc_key.clone(), Ok(sample_ratios(1.35)));
+        st.top_trader_position_ratio
+            .insert(btc_key.clone(), Ok(sample_ratios(1.50)));
+        st.long_short_account_ratio
+            .insert(btc_key.clone(), Ok(sample_ratios(1.15)));
+        st.taker_volume
+            .insert(btc_key, Ok(sample_taker_volume(520.0, 410.0)));
     }
 
     let tabs = vec![tab_spec(
@@ -598,9 +608,9 @@ fn verify_widget_end_to_end<W: InstrumentTabWidget<TabConfig = PerpetualStatisti
         &PerpetualStatisticsTabConfig::default(),
     )];
     let mut harness =
-        WidgetTestHarness::for_tabbed_widget::<W>(tabs, 0, move |runtime, services, _host| {
-            let connector = build_connector(runtime, adapter, vec![(route, vec![btc_entry])]);
-            services.insert(connector);
+        WidgetTestHarness::for_tabbed_widget::<W>(tabs, 0, move |_runtime, services, _host| {
+            services.insert::<dyn CatalogReader>(Arc::clone(&hub) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(hub as Arc<dyn MarketDataSource>);
         });
 
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -760,10 +770,9 @@ fn taker_volume_widget_ui_hover_scheme_and_gates() {
 #[test]
 fn timeframe_select_persistence_manual_refresh_and_error_retry_flows() {
     let route = binance_perp_route();
-    let btc_entry = perp_entry(&route, "BTC", "USDT", "BTCUSDT");
-    let btc_key = btc_entry.listing.key.clone();
+    let btc = perp_listing(&route, "BTC", "USDT", "BTCUSDT");
     let btc_sel = InstrumentSelection {
-        listing: btc_key.clone(),
+        listing: btc.key.clone(),
     };
 
     let seen_timeframes: Arc<Mutex<Vec<StatisticsTimeFrame>>> = Arc::new(Mutex::new(Vec::new()));
@@ -771,54 +780,44 @@ fn timeframe_select_persistence_manual_refresh_and_error_retry_flows() {
     let fail_next = Arc::new(AtomicBool::new(false));
     let return_empty = Arc::new(AtomicBool::new(false));
 
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-    {
-        let btc_key = btc_key.clone();
+    let hub = Arc::new(FakeMarketHub::new());
+    hub.set_catalog(vec![binance_perp_scope()], vec![btc]);
+
+    let scripted = {
         let seen_timeframes = Arc::clone(&seen_timeframes);
         let call_counter = Arc::clone(&call_counter);
         let fail_next = Arc::clone(&fail_next);
         let return_empty = Arc::clone(&return_empty);
-        adapter.on_execute(move |_route, req| {
-            let ProtocolRequest::FetchOpenInterest(query) = req else {
-                panic!("expected FetchOpenInterest");
-            };
-            seen_timeframes.lock().unwrap().push(query.timeframe);
-            let call = call_counter.fetch_add(1, Ordering::AcqRel) + 1;
-            if fail_next.swap(false, Ordering::AcqRel) {
-                return Err(MarketParticipantError::RateLimited {
-                    retry_after_ms: Some(1_000),
-                    remaining_quota: Some(0),
-                });
-            }
-            if return_empty.load(Ordering::Acquire) {
-                return Ok(ProtocolResponse::OpenInterest(Vec::new()));
-            }
-            let base = match (query.timeframe, call) {
-                (StatisticsTimeFrame::Hour1, _) => 4_000.0,
-                (_, n) if n >= 2 => 2_500.0,
-                _ => 1_000.0,
-            };
-            Ok(ProtocolResponse::OpenInterest(sample_open_interest(
-                &btc_key,
-                base,
-                base * 40_000.0,
-            )))
-        });
-    }
+        Arc::new(ScriptedMarketSource {
+            inner: Arc::clone(&hub),
+            on_open_interest: Some(Arc::new(move |query| {
+                seen_timeframes.lock().unwrap().push(query.timeframe);
+                let call = call_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                if fail_next.swap(false, Ordering::AcqRel) {
+                    return Err(MarketError::RateLimited);
+                }
+                if return_empty.load(Ordering::Acquire) {
+                    return Ok(Vec::new());
+                }
+                let base = match (query.timeframe, call) {
+                    (StatisticsTimeFrame::Hour1, _) => 4_000.0,
+                    (_, n) if n >= 2 => 2_500.0,
+                    _ => 1_000.0,
+                };
+                Ok(sample_open_interest(base, base * 40_000.0))
+            })),
+        })
+    };
 
     let mut harness = WidgetTestHarness::for_tabbed_widget::<OpenInterestWidget>(
         vec![tab_spec(
-            Some(btc_sel.clone()),
+            Some(btc_sel),
             &PerpetualStatisticsTabConfig::default(),
         )],
         0,
-        move |runtime, services, _host| {
-            let connector = build_connector(
-                runtime,
-                adapter,
-                vec![(route.clone(), vec![btc_entry.clone()])],
-            );
-            services.insert(connector);
+        move |_runtime, services, _host| {
+            services.insert::<dyn CatalogReader>(hub as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(scripted as Arc<dyn MarketDataSource>);
         },
     );
 
@@ -897,9 +896,9 @@ fn waiting_select_instrument_and_unloaded_market_recovery() {
     select_harness.pump_frames(2, 16.6);
     assert_contains_text(select_harness.window(), "Select instrument");
     assert_not_contains_text(select_harness.window(), "<p");
-    select_harness.set_language(LanguageCode::ZhCn);
+    select_harness.set_language(Locale::ZhCn);
     assert_contains_text(select_harness.window(), "选择标的");
-    select_harness.set_language(LanguageCode::En);
+    select_harness.set_language(Locale::En);
     assert_no_visible_text_overlap(select_harness.window());
     select_harness.click_a11y(accesskit::Role::Button, "Add instrument tab");
     select_harness.pump_frames(2, 16.6);
@@ -913,35 +912,29 @@ fn waiting_select_instrument_and_unloaded_market_recovery() {
     select_harness.pump_until_idle(30);
 
     let route = binance_perp_route();
-    let btc_entry = perp_entry(&route, "BTC", "USDT", "BTCUSDT");
-    let btc_key = btc_entry.listing.key.clone();
+    let btc = perp_listing(&route, "BTC", "USDT", "BTCUSDT");
+    let btc_key = btc.key.clone();
     let btc_sel = InstrumentSelection {
         listing: btc_key.clone(),
     };
 
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-    {
-        let btc_key = btc_key.clone();
-        adapter.on_execute(move |_route, _req| {
-            Ok(ProtocolResponse::TakerVolumes(sample_taker_volume(
-                &btc_key, 300.0, 250.0,
-            )))
-        });
-    }
+    let hub = Arc::new(FakeMarketHub::new());
+    hub.state
+        .write()
+        .taker_volume
+        .insert(btc_key, Ok(sample_taker_volume(300.0, 250.0)));
 
-    let connector_holder: Arc<Mutex<Option<Arc<MarketParticipantsConnector>>>> =
-        Arc::new(Mutex::new(None));
-    let holder_for_setup = Arc::clone(&connector_holder);
+    let hub_for_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_tabbed_widget::<TakerVolumeWidget>(
         vec![tab_spec(
             Some(btc_sel),
             &PerpetualStatisticsTabConfig::default(),
         )],
         0,
-        move |runtime, services, _host| {
-            let connector = build_connector(runtime, adapter, Vec::new());
-            *holder_for_setup.lock().unwrap() = Some(Arc::clone(&connector));
-            services.insert(connector);
+        move |_runtime, services, _host| {
+            services
+                .insert::<dyn CatalogReader>(Arc::clone(&hub_for_setup) as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(hub_for_setup as Arc<dyn MarketDataSource>);
         },
     );
 
@@ -950,14 +943,7 @@ fn waiting_select_instrument_and_unloaded_market_recovery() {
     assert_no_visible_text_overlap(harness.window());
     harness.pump_until_idle(30);
 
-    let connector = connector_holder.lock().unwrap().clone().expect("connector");
-    connector
-        .load_fixture(
-            &definitions(&[VenueId::Binance]),
-            &[],
-            &[(route, vec![btc_entry])],
-        )
-        .expect("load perpetual fixture dynamically");
+    hub.set_catalog(vec![binance_perp_scope()], vec![btc]);
     harness.bump_catalog();
 
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -970,14 +956,14 @@ fn waiting_select_instrument_and_unloaded_market_recovery() {
 #[test]
 fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
     let perp_route = binance_perp_route();
-    let spot_route = cat::spot_route();
-    let btc_perp = perp_entry(&perp_route, "BTC", "USDT", "BTCUSDT");
-    let eth_perp = perp_entry(&perp_route, "ETH", "USDT", "ETHUSDT");
-    let btc_spot = spot_entry(&spot_route, "BTC", "USDT", "BTCUSDT");
+    let spot_route = binance_spot_route();
+    let btc_perp = perp_listing(&perp_route, "BTC", "USDT", "BTCUSDT");
+    let eth_perp = perp_listing(&perp_route, "ETH", "USDT", "ETHUSDT");
+    let btc_spot = spot_listing(&spot_route, "BTC", "USDT", "BTCUSDT");
 
-    let btc_perp_key = btc_perp.listing.key.clone();
-    let eth_perp_key = eth_perp.listing.key.clone();
-    let btc_spot_key = btc_spot.listing.key.clone();
+    let btc_perp_key = btc_perp.key.clone();
+    let eth_perp_key = eth_perp.key.clone();
+    let btc_spot_key = btc_spot.key.clone();
 
     let btc_perp_sel = InstrumentSelection {
         listing: btc_perp_key.clone(),
@@ -986,63 +972,54 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
         listing: eth_perp_key.clone(),
     };
     let btc_spot_sel = InstrumentSelection {
-        listing: btc_spot_key.clone(),
+        listing: btc_spot_key,
     };
 
     let block_btc = Arc::new(AtomicBool::new(false));
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
+    let hub = Arc::new(FakeMarketHub::new());
+    hub.set_catalog(
+        vec![binance_perp_scope(), binance_spot_scope()],
+        vec![btc_perp, eth_perp, btc_spot],
+    );
     {
+        let mut st = hub.state.write();
+        st.taker_volume
+            .insert(btc_perp_key.clone(), Ok(sample_taker_volume(400.0, 320.0)));
+        st.taker_volume.insert(
+            eth_perp_key.clone(),
+            Ok(sample_taker_volume(9_100.0, 7_400.0)),
+        );
+    }
+
+    let scripted = {
         let btc_perp_key = btc_perp_key.clone();
         let eth_perp_key = eth_perp_key.clone();
         let block_btc = Arc::clone(&block_btc);
-        adapter.on_execute(move |_route, req| match req {
-            ProtocolRequest::FetchOpenInterest(query) => {
+        Arc::new(ScriptedMarketSource {
+            inner: Arc::clone(&hub),
+            on_open_interest: Some(Arc::new(move |query| {
                 if query.listing == btc_perp_key {
                     if block_btc.load(Ordering::Acquire) {
-                        return Err(MarketParticipantError::Configuration("gated".into()));
+                        return Err(MarketError::InvalidRequest {
+                            reason: SmolStr::new_static("gated"),
+                        });
                     }
-                    Ok(ProtocolResponse::OpenInterest(sample_open_interest(
-                        &btc_perp_key,
-                        1_100.0,
-                        44_000_000.0,
-                    )))
+                    Ok(sample_open_interest(1_100.0, 44_000_000.0))
                 } else if query.listing == eth_perp_key {
-                    Ok(ProtocolResponse::OpenInterest(sample_open_interest(
-                        &eth_perp_key,
-                        8_200.0,
-                        24_000_000.0,
-                    )))
+                    Ok(sample_open_interest(8_200.0, 24_000_000.0))
                 } else {
                     panic!("unexpected listing: {:?}", query.listing);
                 }
-            }
-            ProtocolRequest::FetchTakerVolume(query) => {
-                if query.listing == btc_perp_key {
-                    Ok(ProtocolResponse::TakerVolumes(sample_taker_volume(
-                        &btc_perp_key,
-                        400.0,
-                        320.0,
-                    )))
-                } else if query.listing == eth_perp_key {
-                    Ok(ProtocolResponse::TakerVolumes(sample_taker_volume(
-                        &eth_perp_key,
-                        9_100.0,
-                        7_400.0,
-                    )))
-                } else {
-                    panic!("unexpected taker volume listing: {:?}", query.listing);
-                }
-            }
-            other => panic!("unexpected request: {other:?}"),
-        });
-    }
+            })),
+        })
+    };
 
     let btc_tab_id = TabId::generate();
     let eth_tab_id = TabId::generate();
     let initial_tabs = vec![
         InstrumentTabSpec {
             id: btc_tab_id.clone(),
-            selection: Some(btc_perp_sel.clone()),
+            selection: Some(btc_perp_sel),
             pinned: true,
             config: Some(
                 VersionedWidgetConfig::encode(&PerpetualStatisticsTabConfig::default()).unwrap(),
@@ -1096,16 +1073,9 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |runtime, services, _host| {
-            let connector = build_connector(
-                runtime,
-                adapter,
-                vec![
-                    (perp_route, vec![btc_perp, eth_perp]),
-                    (spot_route, vec![btc_spot]),
-                ],
-            );
-            services.insert(connector);
+        move |_runtime, services, _host| {
+            services.insert::<dyn CatalogReader>(hub as Arc<dyn CatalogReader>);
+            services.insert::<dyn MarketDataSource>(scripted as Arc<dyn MarketDataSource>);
         },
     );
 

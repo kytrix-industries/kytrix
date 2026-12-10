@@ -4,10 +4,11 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-pub use app_config::workspace::{FollowGroup, PaneId, TabId, WorkspaceId};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use smol_str::SmolStr;
 use thiserror::Error;
+
+pub use crate::persistence::{FollowGroup, PaneId, TabId, WorkspaceId};
 
 const MAX_WIDGET_ID_LEN: usize = 128;
 

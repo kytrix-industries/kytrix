@@ -1,8 +1,4 @@
-use app_config::workspace::{
-    PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio, WORKSPACES_SCHEMA_VERSION,
-    WorkspaceEntry, WorkspaceId, WorkspaceLayout, WorkspacesDocument,
-};
-use i18n::language::codes::LanguageCode;
+use i18n::Locale;
 use smol_str::SmolStr;
 use ui_core::{
     event::{KeyCode, Modifiers},
@@ -14,6 +10,10 @@ use widget::{
     descriptor::WidgetCategory,
     identity::{PaneId, WorkspaceId as WidgetWorkspaceId},
     pane::GalleryPhase,
+    persistence::{
+        PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio, WORKSPACES_SCHEMA_VERSION,
+        WorkspaceEntry, WorkspaceId, WorkspaceLayout, WorkspacesDocument,
+    },
     test_support::{
         WidgetTestHarness, assert_has_a11y_role, assert_no_visible_text_overlap, assert_not_blank,
         assert_region_changed, find_node_by_a11y,
@@ -187,7 +187,7 @@ fn all_23_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
     let dark_open = h.readback();
     assert_not_blank(&dark_open);
     h.set_appearance(Appearance::Light);
-    h.set_language(LanguageCode::ZhCn);
+    h.set_language(Locale::ZhCn);
     h.pump_frames(3, 16.0);
     let light_open = h.readback();
     assert_not_blank(&light_open);
@@ -200,7 +200,7 @@ fn all_23_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
     assert_no_visible_text_overlap(h.window());
 
     h.set_appearance(Appearance::Dark);
-    h.set_language(LanguageCode::En);
+    h.set_language(Locale::En);
     h.pump_frames(2, 16.0);
 
     h.click_a11y(accesskit::Role::Button, "Intelligence & Live Feeds (4)");

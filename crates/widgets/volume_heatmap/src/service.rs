@@ -1,10 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
 use futures::future::join_all;
-use market_participants_connector::{
-    connector::MarketParticipantsConnector, market::provider::MarketCapability,
+use market_model::{
+    CatalogReader, ListingInfo, MarketDataSource, MarketError, VenueId, VenueRoute,
 };
-use market_participants_model::{identifier::VenueId, listing::route::VenueRoute};
 use tokio::{
     runtime::Handle,
     sync::mpsc,
@@ -15,8 +14,8 @@ use ui_core::platform::Dispatcher;
 use widget::async_bridge::{ChannelSender, StreamEpoch, StreamScope, WidgetChannel};
 
 use crate::model::{
-    HeatmapTile, HeatmapTiming, MAX_TICKERS_PER_ROUTE, RouteListing, RouteTickerAnswer,
-    VolumeHeatmapError, collect_route_assets, combine_market_tickers, unix_millis_now,
+    HeatmapTile, HeatmapTiming, MAX_TICKERS_PER_ROUTE, RouteTickerAnswer, VolumeHeatmapError,
+    combine_market_tickers, unix_millis_now,
 };
 
 #[derive(Clone, Debug)]
@@ -39,8 +38,15 @@ pub enum VolumeHeatmapEvent {
     },
 }
 
+struct PollDeps {
+    catalog: Arc<dyn CatalogReader>,
+    market: Arc<dyn MarketDataSource>,
+    timing: HeatmapTiming,
+}
+
 pub struct VolumeHeatmapService {
-    connector: Arc<MarketParticipantsConnector>,
+    catalog: Arc<dyn CatalogReader>,
+    market: Arc<dyn MarketDataSource>,
     timing: HeatmapTiming,
     channel: WidgetChannel<VolumeHeatmapEvent>,
     scope: StreamScope<()>,
@@ -49,7 +55,8 @@ pub struct VolumeHeatmapService {
 
 impl VolumeHeatmapService {
     pub fn new(
-        connector: Arc<MarketParticipantsConnector>,
+        catalog: Arc<dyn CatalogReader>,
+        market: Arc<dyn MarketDataSource>,
         timing: HeatmapTiming,
         runtime: Handle,
         dispatcher: Dispatcher,
@@ -57,7 +64,8 @@ impl VolumeHeatmapService {
         let channel = WidgetChannel::new(64, dispatcher);
         let scope = StreamScope::new(runtime);
         Self {
-            connector,
+            catalog,
+            market,
             timing,
             channel,
             scope,
@@ -71,11 +79,14 @@ impl VolumeHeatmapService {
         let (refresh_tx, refresh_rx) = mpsc::channel(1);
         self.refresh_tx = Some(refresh_tx);
 
-        let connector = Arc::clone(&self.connector);
-        let timing = self.timing;
+        let deps = PollDeps {
+            catalog: Arc::clone(&self.catalog),
+            market: Arc::clone(&self.market),
+            timing: self.timing,
+        };
         self.scope
             .start_or_replace((), move |_scope_epoch, cancel| {
-                run_venue_poll(connector, venue, routes, timing, refresh_rx, sender, cancel)
+                run_venue_poll(deps, venue, routes, refresh_rx, sender, cancel)
             });
         epoch
     }
@@ -115,15 +126,14 @@ enum RoundOutcome {
 }
 
 async fn run_venue_poll(
-    connector: Arc<MarketParticipantsConnector>,
+    deps: PollDeps,
     venue: VenueId,
     routes: Vec<VenueRoute>,
-    timing: HeatmapTiming,
     mut refresh_rx: mpsc::Receiver<()>,
     sender: ChannelSender<VolumeHeatmapEvent>,
     cancel: CancellationToken,
 ) {
-    let mut state = run_refresh_round(&connector, venue, &routes, timing, &sender, &cancel).await;
+    let mut state = run_refresh_round(&deps, venue, &routes, &sender, &cancel).await;
 
     loop {
         match state {
@@ -142,26 +152,10 @@ async fn run_venue_poll(
                         if cmd.is_none() {
                             return;
                         }
-                        state = run_refresh_round(
-                            &connector,
-                            venue,
-                            &routes,
-                            timing,
-                            &sender,
-                            &cancel,
-                        )
-                        .await;
+                        state = run_refresh_round(&deps, venue, &routes, &sender, &cancel).await;
                     }
                     () = tokio::time::sleep_until(next_refresh) => {
-                        state = run_refresh_round(
-                            &connector,
-                            venue,
-                            &routes,
-                            timing,
-                            &sender,
-                            &cancel,
-                        )
-                        .await;
+                        state = run_refresh_round(&deps, venue, &routes, &sender, &cancel).await;
                     }
                     () = tokio::time::sleep_until(next_tick), if has_tick_before_refresh => {
                         let remaining_ms = next_refresh
@@ -189,15 +183,7 @@ async fn run_venue_poll(
                         if cmd.is_none() {
                             return;
                         }
-                        state = run_refresh_round(
-                            &connector,
-                            venue,
-                            &routes,
-                            timing,
-                            &sender,
-                            &cancel,
-                        )
-                        .await;
+                        state = run_refresh_round(&deps, venue, &routes, &sender, &cancel).await;
                     }
                 }
             }
@@ -206,10 +192,9 @@ async fn run_venue_poll(
 }
 
 async fn run_refresh_round(
-    connector: &MarketParticipantsConnector,
+    deps: &PollDeps,
     venue: VenueId,
     routes: &[VenueRoute],
-    timing: HeatmapTiming,
     sender: &ChannelSender<VolumeHeatmapEvent>,
     cancel: &CancellationToken,
 ) -> RoundOutcome {
@@ -221,10 +206,10 @@ async fn run_refresh_round(
         return RoundOutcome::Stopped;
     }
 
-    let attempt_timeout = timing.attempt_timeout.max(Duration::from_millis(1));
-    let refresh_interval = timing.refresh_interval.max(Duration::from_millis(1));
+    let attempt_timeout = deps.timing.attempt_timeout.max(Duration::from_millis(1));
+    let refresh_interval = deps.timing.refresh_interval.max(Duration::from_millis(1));
     let started = Instant::now();
-    let fetch_fut = fetch_venue_snapshot(connector, routes);
+    let fetch_fut = fetch_venue_snapshot(deps.catalog.as_ref(), deps.market.as_ref(), routes);
 
     let outcome = tokio::select! {
         biased;
@@ -280,14 +265,16 @@ async fn run_refresh_round(
 }
 
 async fn fetch_venue_snapshot(
-    connector: &MarketParticipantsConnector,
+    catalog: &dyn CatalogReader,
+    market: &dyn MarketDataSource,
     routes: &[VenueRoute],
 ) -> Result<Arc<[HeatmapTile]>, VolumeHeatmapError> {
-    let capability = connector.market();
-    let answers = join_all(routes.iter().cloned().map(|route| {
-        let capability = capability.clone();
-        async move { fetch_route_tickers(&capability, route).await }
-    }))
+    let answers = join_all(
+        routes
+            .iter()
+            .cloned()
+            .map(|route| fetch_route_tickers(catalog, market, route)),
+    )
     .await
     .into_iter()
     .collect::<Result<Vec<_>, VolumeHeatmapError>>()?;
@@ -296,16 +283,19 @@ async fn fetch_venue_snapshot(
 }
 
 async fn fetch_route_tickers(
-    capability: &MarketCapability,
+    catalog: &dyn CatalogReader,
+    market: &dyn MarketDataSource,
     route: VenueRoute,
 ) -> Result<RouteTickerAnswer, VolumeHeatmapError> {
-    let raw_listings = capability
-        .listings(&route)
-        .map_err(VolumeHeatmapError::Market)?;
-    let tickers = capability
-        .market(route.clone())
-        .all_tickers()
-        .fetch()
+    let snapshot = catalog.snapshot();
+    if !snapshot.is_route_loaded(&route) {
+        return Err(VolumeHeatmapError::Market(MarketError::VenueNotLoaded(
+            route.venue,
+        )));
+    }
+
+    let tickers = market
+        .all_tickers(route.clone())
         .await
         .map_err(VolumeHeatmapError::Market)?;
 
@@ -317,25 +307,6 @@ async fn fetch_route_tickers(
         });
     }
 
-    let display = capability.catalog().cached_display();
-    let listings: Vec<RouteListing> = raw_listings
-        .into_iter()
-        .map(|entry| {
-            let precision = display.listing_precision(&entry.listing);
-            RouteListing {
-                listing: entry.listing,
-                instrument: entry.instrument,
-                precision,
-            }
-        })
-        .collect();
-    let generation = capability.catalog().generation();
-    let (asset_labels, asset_terms) = collect_route_assets(&generation, &listings, &tickers);
-
-    Ok(RouteTickerAnswer {
-        listings,
-        asset_labels,
-        asset_terms,
-        tickers,
-    })
+    let listings: Vec<ListingInfo> = snapshot.listings_for_route(&route).cloned().collect();
+    Ok(RouteTickerAnswer { listings, tickers })
 }

@@ -3,7 +3,7 @@ use std::{
     rc::Rc,
 };
 
-use i18n::t_smol;
+use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     interaction::PopupId,
@@ -271,7 +271,7 @@ impl ManageAddressesDialog {
 
         let count = snapshot.selections.map_or(0, |data| data.selections.len());
         if let Some(limit) = snapshot.effective_limit {
-            let quota_text = t_smol!(
+            let quota_text = t!(
                 lang.translate(),
                 "widget.solana_wallet.monitored_addresses",
                 current = count,

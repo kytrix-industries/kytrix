@@ -7,17 +7,11 @@ edition.workspace = true
 [dependencies]
 accesskit.workspace = true
 ahash.workspace = true
-app_config.workspace = true
 bytes.workspace = true
-const-hex.workspace = true
-dirs.workspace = true
+data_core.workspace = true
 i18n.workspace = true
-kytrix_proto.workspace = true
-kytrix_service_provider.workspace = true
-network.workspace = true
-reqwest.workspace = true
+kytrix_model.workspace = true
 serde.workspace = true
-sha2.workspace = true
 smol_str = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
 time.workspace = true
@@ -25,13 +19,11 @@ tokio.workspace = true
 tokio-util.workspace = true
 ui_core.workspace = true
 ui_kit.workspace = true
-url.workspace = true
-uuid.workspace = true
 widget.workspace = true
 
 [dev-dependencies]
+i18n_locales.workspace = true
 image.workspace = true
-kytrix_service_provider = { workspace = true, features = ["test-support"] }
+kytrix_model = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
-tempfile.workspace = true
 widget = { workspace = true, features = ["test-support"] }

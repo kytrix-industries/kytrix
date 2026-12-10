@@ -1,5 +1,5 @@
-use app_config::widget::{WidgetConfig, WidgetConfigSchemaVersion};
 use serde::{Deserialize, Serialize};
+use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForceOrderConfig;

@@ -1,8 +1,4 @@
 use ahash::AHashMap;
-use app_config::{
-    widget::decode_or_default,
-    workspace::{InstrumentTabSpec, PaneContentSpec},
-};
 use smol_str::SmolStr;
 use thiserror::Error;
 use ui_core::tree::NodeId;
@@ -15,6 +11,7 @@ use crate::{
     descriptor::{WidgetCategory, WidgetDescriptor},
     follow::FollowMissingTabPolicy,
     identity::{TabId, WidgetId},
+    persistence::{InstrumentTabSpec, PaneContentSpec, decode_or_default},
     warm_cache::WarmPayload,
 };
 

@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use ahash::AHashSet;
-use i18n::t_smol;
+use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui_core::{
@@ -102,7 +102,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
                     .flex_shrink(0.0),
             )
             .mount(ctx, toolbar_slot);
-        let quota_a11y = t_smol!(
+        let quota_a11y = t!(
             lang.translate(),
             "widget.ethereum_wallet.monitored_addresses",
             current = count,
@@ -260,7 +260,7 @@ fn render_transfer_row(
     let direction = item.direction(env.monitored);
     let formatted_time = item.formatted_time(env.time_zone);
     let formatted_amount = item.formatted_amount();
-    let row_a11y = t_smol!(
+    let row_a11y = t!(
         env.lang.translate(),
         "widget.ethereum_wallet.transfer",
         amount = formatted_amount,

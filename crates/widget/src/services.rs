@@ -9,8 +9,8 @@ use std::{
 };
 
 use ahash::AHashMap;
-use i18n::{language::codes::LanguageCode, translate::Translate};
-use market_participants_model::market::selection::InstrumentSelection;
+use i18n::{Locale, Translate};
+use market_model::InstrumentSelection;
 use parking_lot::RwLock;
 use smol_str::SmolStr;
 use time::UtcOffset;
@@ -80,35 +80,6 @@ impl CatalogState {
     }
 }
 
-pub struct NetworkConfigState {
-    config: RwLock<Arc<app_config::network::Config>>,
-    generation: AtomicU64,
-}
-
-impl Default for NetworkConfigState {
-    fn default() -> Self {
-        Self {
-            config: RwLock::new(Arc::new(app_config::network::Config::default())),
-            generation: AtomicU64::new(1),
-        }
-    }
-}
-
-impl NetworkConfigState {
-    pub fn current(&self) -> Arc<app_config::network::Config> {
-        Arc::clone(&self.config.read())
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    pub fn set(&self, config: Arc<app_config::network::Config>) {
-        *self.config.write() = config;
-        self.generation.fetch_add(1, Ordering::AcqRel);
-    }
-}
-
 #[derive(Default)]
 pub struct ServiceMap {
     entries: RwLock<AHashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
@@ -119,60 +90,63 @@ impl ServiceMap {
         Self::default()
     }
 
-    pub fn insert<T: Send + Sync + 'static>(&self, service: Arc<T>) {
-        self.entries.write().insert(TypeId::of::<T>(), service);
+    pub fn insert<T: ?Sized + Send + Sync + 'static>(&self, service: Arc<T>) {
+        self.entries
+            .write()
+            .insert(TypeId::of::<Arc<T>>(), Arc::new(service));
     }
 
-    pub fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+    pub fn get<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         let guard = self.entries.read();
-        let entry = guard.get(&TypeId::of::<T>())?;
-        Arc::clone(entry).downcast::<T>().ok()
+        let entry = guard.get(&TypeId::of::<Arc<T>>())?;
+        entry.downcast_ref::<Arc<T>>().map(Arc::clone)
     }
 
-    pub fn contains<T: Send + Sync + 'static>(&self) -> bool {
-        self.entries.read().contains_key(&TypeId::of::<T>())
+    pub fn contains<T: ?Sized + Send + Sync + 'static>(&self) -> bool {
+        self.entries.read().contains_key(&TypeId::of::<Arc<T>>())
     }
 
-    pub fn remove<T: Send + Sync + 'static>(&self) -> bool {
-        self.entries.write().remove(&TypeId::of::<T>()).is_some()
+    pub fn remove<T: ?Sized + Send + Sync + 'static>(&self) -> bool {
+        self.entries
+            .write()
+            .remove(&TypeId::of::<Arc<T>>())
+            .is_some()
     }
 }
 
 #[derive(Clone)]
 pub struct LanguageState {
     translate: Translate,
-    signal: Signal<LanguageCode>,
+    signal: Signal<Locale>,
 }
 
 impl LanguageState {
     pub fn new(reactive: &mut ReactiveRuntime, translate: Translate) -> Self {
-        let initial = translate.language();
+        let initial = translate.locale();
         let signal = reactive.create_signal(initial);
         Self { translate, signal }
     }
 
-    pub fn current(&self) -> LanguageCode {
-        self.translate.language()
+    pub fn current(&self) -> Locale {
+        self.translate.locale()
     }
 
     pub fn translate(&self) -> &Translate {
         &self.translate
     }
 
-    pub const fn signal(&self) -> Signal<LanguageCode> {
+    pub const fn signal(&self) -> Signal<Locale> {
         self.signal
     }
 
-    pub fn set_language(&self, reactive: &mut ReactiveRuntime, language: LanguageCode) -> bool {
-        let changed_t = self.translate.set_language(language);
-        let changed_s = reactive.write(self.signal, language);
+    pub fn set_language(&self, reactive: &mut ReactiveRuntime, locale: Locale) -> bool {
+        let changed_t = self.translate.set_locale(locale);
+        let changed_s = reactive.write(self.signal, locale);
         changed_t || changed_s
     }
 
     pub fn text(&self, key: &str) -> SmolStr {
-        self.translate
-            .try_translate(key)
-            .unwrap_or_else(|| SmolStr::new(key))
+        self.translate.text(key)
     }
 }
 
@@ -249,16 +223,8 @@ impl Default for HostActions {
 pub fn default_format_instrument(selection: &InstrumentSelection) -> SmolStr {
     let venue = selection.listing.route.venue.as_str();
     let scope = selection.listing.route.scope.as_str();
-    let id = selection.listing.listing_id.as_str();
-    let id_str: &str = id.as_ref();
-    let tail = id_str
-        .rsplit('/')
-        .next()
-        .unwrap_or(id_str)
-        .chars()
-        .take(6)
-        .collect::<String>();
-    smol_str::format_smolstr!("{venue}:{scope}#{tail}")
+    let symbol = selection.listing.symbol.as_str();
+    smol_str::format_smolstr!("{venue}:{scope}#{symbol}")
 }
 
 pub struct WidgetHost {
@@ -269,7 +235,6 @@ pub struct WidgetHost {
     pub time_zone: Signal<UtcOffset>,
     pub account: Arc<AccountState>,
     pub catalog: Arc<CatalogState>,
-    pub network_config: Arc<NetworkConfigState>,
     pub services: Arc<ServiceMap>,
     pub actions: HostActions,
 }
@@ -292,7 +257,6 @@ impl WidgetHost {
             time_zone,
             account: Arc::new(AccountState::default()),
             catalog: Arc::new(CatalogState::new()),
-            network_config: Arc::new(NetworkConfigState::default()),
             services: Arc::new(ServiceMap::new()),
             actions: HostActions::default(),
         }
@@ -313,7 +277,7 @@ impl WidgetHost {
         reactive.write(self.time_zone, offset)
     }
 
-    pub fn service<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+    pub fn service<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.services.get::<T>()
     }
 

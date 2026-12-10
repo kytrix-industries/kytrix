@@ -7,44 +7,25 @@ use std::{
 };
 
 use ahash::AHashMap;
-use app_config::{
-    market_participants::{credentials::LongbridgeCredentials, settings::VenueSettings},
-    settings::Config,
-    widget::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion},
-    workspace::{
-        FollowGroup, PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio,
-        WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId, WorkspaceLayout,
-        WorkspacesDocument,
-    },
+use data_core::{
+    BoxFuture, DataStream, Decimal, StreamCloseReason, StreamProducer, UnixMillis,
+    data_stream_channel, parse_decimal,
 };
-use app_config_provider::notification::ConfigNotification;
-use i18n::language::codes::LanguageCode;
-use market_participants_connector::{
-    adapter::{
-        request::ProtocolRequest,
-        response::{NativeListing, NativeTicker, ProtocolEvent, ProtocolResponse},
-    },
-    catalog::{batch::CatalogEntry, store::Catalog, test_support as cat},
-    connector::{MarketParticipantsConnector, MarketParticipantsConnectorInput},
-    error::MarketParticipantError,
-    runtime::MarketParticipantNetworkSnapshot,
-    test_support::{FakeMarketAdapter, definitions, subscription_channel},
+use i18n::Locale;
+use market_model::{
+    Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
+    CatalogSnapshot, ForceOrder, InstrumentKind, InstrumentSelection, LONGBRIDGE_US, ListingInfo,
+    ListingKey, ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade,
+    OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail,
+    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
+    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
+    QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
+    VenueRoute, test_support::FakeMarketHub,
 };
-use market_participants_model::{
-    decimal::{Price, Quantity},
-    identifier::{VenueId, VenueScopeId},
-    listing::{
-        listing_impl::ListingStatus,
-        route::{VenueListingKey, VenueRoute},
-    },
-    market::selection::InstrumentSelection,
-    routing::CapabilityId,
-};
-use network::transport::hub::{TransportHub, TransportPolicy};
 use parking_lot::Mutex;
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::watch;
 use ui_core::{
     event::Modifiers,
     headless::HeadlessBackend,
@@ -61,207 +42,349 @@ use widget::{
     },
 };
 
-type EventSender = UnboundedSender<Result<ProtocolEvent, MarketParticipantError>>;
+const TICKER_CAPS: CapabilitySet = CapabilitySet::EMPTY.with(CapabilityId::Tickers);
 
 struct FakeMarketRig {
-    connector: Arc<MarketParticipantsConnector>,
+    hub: FakeMarketHub,
     binance_route: VenueRoute,
     longbridge_route: VenueRoute,
-    fetch_answers:
-        Arc<Mutex<AHashMap<VenueListingKey, Result<NativeTicker, MarketParticipantError>>>>,
-    subscribe_errors: Arc<Mutex<AHashMap<VenueListingKey, MarketParticipantError>>>,
-    channels: Arc<Mutex<AHashMap<VenueListingKey, Vec<EventSender>>>>,
-    subscribe_counts: Arc<Mutex<AHashMap<VenueListingKey, usize>>>,
+    scopes: Mutex<Vec<ScopeDescriptor>>,
+    listings: Mutex<Vec<ListingInfo>>,
+    fetch_answers: Mutex<AHashMap<ListingKey, Result<Ticker, MarketError>>>,
+    subscribe_errors: Mutex<AHashMap<ListingKey, MarketError>>,
+    subscribe_prefill: Mutex<AHashMap<ListingKey, Ticker>>,
+    producers: Mutex<AHashMap<ListingKey, Vec<StreamProducer<Ticker>>>>,
+    subscribe_counts: Mutex<AHashMap<ListingKey, usize>>,
 }
 
 impl FakeMarketRig {
-    fn new(runtime: tokio::runtime::Handle) -> Self {
-        let mut config = Config::default();
-        if let Some(VenueSettings::Longbridge(settings)) =
-            config.venues.get_mut(&VenueId::Longbridge)
-        {
-            settings.credentials = Some(LongbridgeCredentials {
-                app_key: SmolStr::new_static("test-app-key"),
-                app_secret: SmolStr::new_static("test-app-secret"),
-                access_token: SmolStr::new_static("test-access-token"),
-            });
-        }
-        let snapshot = Arc::new(MarketParticipantNetworkSnapshot::new(config));
-        let notification = ConfigNotification::new(snapshot);
-        let catalog = Arc::new(Catalog::new());
-
-        let fetch_answers: Arc<
-            Mutex<AHashMap<VenueListingKey, Result<NativeTicker, MarketParticipantError>>>,
-        > = Arc::new(Mutex::new(AHashMap::new()));
-        let subscribe_errors: Arc<Mutex<AHashMap<VenueListingKey, MarketParticipantError>>> =
-            Arc::new(Mutex::new(AHashMap::new()));
-        let channels: Arc<Mutex<AHashMap<VenueListingKey, Vec<EventSender>>>> =
-            Arc::new(Mutex::new(AHashMap::new()));
-        let subscribe_counts: Arc<Mutex<AHashMap<VenueListingKey, usize>>> =
-            Arc::new(Mutex::new(AHashMap::new()));
-
-        let binance = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-        let longbridge = Arc::new(FakeMarketAdapter::new(VenueId::Longbridge));
-
-        for adapter in [&binance, &longbridge] {
-            let fetch_map = Arc::clone(&fetch_answers);
-            adapter.on_execute(move |_route, req| match req {
-                ProtocolRequest::FetchTicker(query) => {
-                    let answer = fetch_map
-                        .lock()
-                        .get(&query.listing)
-                        .cloned()
-                        .unwrap_or_else(|| Err(MarketParticipantError::ServiceClosed));
-                    answer.map(|ticker| {
-                        ProtocolResponse::Ticker(NativeListing::new(query.listing, ticker))
-                    })
-                }
-                _ => Err(MarketParticipantError::Configuration(SmolStr::new_static(
-                    "unexpected execute request",
-                ))),
-            });
-
-            let err_map = Arc::clone(&subscribe_errors);
-            let ch_map = Arc::clone(&channels);
-            let count_map = Arc::clone(&subscribe_counts);
-            adapter.on_subscribe(move |_route, req| match req {
-                ProtocolRequest::SubscribeTicker(query) => {
-                    *count_map.lock().entry(query.listing.clone()).or_insert(0) += 1;
-                    if let Some(err) = err_map.lock().get(&query.listing).cloned() {
-                        return Err(err);
-                    }
-                    let (tx, handle) = subscription_channel();
-                    ch_map.lock().entry(query.listing).or_default().push(tx);
-                    Ok(handle)
-                }
-                _ => Err(MarketParticipantError::Configuration(SmolStr::new_static(
-                    "unexpected subscribe request",
-                ))),
-            });
-        }
-
-        let connector = Arc::new(
-            MarketParticipantsConnector::new_with_fake_adapters(
-                MarketParticipantsConnectorInput::new(
-                    Arc::new(TransportHub::new(TransportPolicy::default())),
-                    notification,
-                )
-                .with_runtime(runtime),
-                catalog,
-                vec![binance, longbridge],
-            )
-            .expect("build fake connector"),
-        );
-
-        let binance_route = VenueRoute::new(
-            VenueId::Binance,
-            VenueScopeId::new("spot").expect("spot scope"),
-        );
-        let longbridge_route = VenueRoute::new(
-            VenueId::Longbridge,
-            VenueScopeId::new("us").expect("us scope"),
-        );
-
+    fn new() -> Self {
         Self {
-            connector,
-            binance_route,
-            longbridge_route,
-            fetch_answers,
-            subscribe_errors,
-            channels,
-            subscribe_counts,
+            hub: FakeMarketHub::new(),
+            binance_route: VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+            longbridge_route: VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US),
+            scopes: Mutex::new(Vec::new()),
+            listings: Mutex::new(Vec::new()),
+            fetch_answers: Mutex::new(AHashMap::new()),
+            subscribe_errors: Mutex::new(AHashMap::new()),
+            subscribe_prefill: Mutex::new(AHashMap::new()),
+            producers: Mutex::new(AHashMap::new()),
+            subscribe_counts: Mutex::new(AHashMap::new()),
         }
     }
 
-    fn load_binance(&self, entries: Vec<CatalogEntry>) {
-        self.connector
-            .load_fixture(
-                &definitions(&[VenueId::Binance]),
-                &[],
-                &[(self.binance_route.clone(), entries)],
-            )
-            .expect("load binance fixture");
+    fn upsert_venue(
+        &self,
+        venue: VenueId,
+        new_scopes: Vec<ScopeDescriptor>,
+        new_listings: Vec<ListingInfo>,
+    ) {
+        let mut scopes = self.scopes.lock();
+        scopes.retain(|s| s.route.venue != venue);
+        scopes.extend(new_scopes);
+        let mut listings = self.listings.lock();
+        listings.retain(|l| l.key.route.venue != venue);
+        listings.extend(new_listings);
+        self.hub.set_catalog(scopes.clone(), listings.clone());
     }
 
-    fn load_longbridge(&self, entries: Vec<CatalogEntry>) {
-        self.connector
-            .load_fixture(
-                &definitions(&[VenueId::Longbridge]),
-                &[],
-                &[(self.longbridge_route.clone(), entries)],
-            )
-            .expect("load longbridge fixture");
+    fn load_binance(&self, entries: Vec<ListingInfo>) {
+        self.upsert_venue(
+            VenueId::Binance,
+            vec![ScopeDescriptor {
+                route: self.binance_route.clone(),
+                capabilities: TICKER_CAPS,
+                has_catalog: true,
+            }],
+            entries,
+        );
     }
 
-    fn set_fetch_ok(&self, key: VenueListingKey, ticker: NativeTicker) {
+    fn load_longbridge(&self, entries: Vec<ListingInfo>) {
+        self.upsert_venue(
+            VenueId::Longbridge,
+            vec![ScopeDescriptor {
+                route: self.longbridge_route.clone(),
+                capabilities: TICKER_CAPS,
+                has_catalog: true,
+            }],
+            entries,
+        );
+    }
+
+    fn set_fetch_ok(&self, key: ListingKey, ticker: Ticker) {
         self.fetch_answers.lock().insert(key, Ok(ticker));
     }
 
-    fn set_fetch_err(&self, key: VenueListingKey, error: MarketParticipantError) {
+    fn set_fetch_err(&self, key: ListingKey, error: MarketError) {
         self.fetch_answers.lock().insert(key, Err(error));
     }
 
-    fn clear_subscribe_err(&self, key: &VenueListingKey) {
+    fn set_subscribe_prefill(&self, key: ListingKey, ticker: Ticker) {
+        self.subscribe_prefill.lock().insert(key, ticker);
+    }
+
+    fn clear_subscribe_err(&self, key: &ListingKey) {
         self.subscribe_errors.lock().remove(key);
     }
 
-    fn push_ticker(&self, key: &VenueListingKey, ticker: NativeTicker) {
-        let senders = self.channels.lock().get(key).cloned().unwrap_or_default();
-        assert!(
-            !senders.is_empty(),
-            "expected active subscription for {key:?}"
-        );
-        if let Some(last) = senders.last() {
-            let _ = last.send(Ok(ProtocolEvent::Ticker(NativeListing::new(
-                key.clone(),
-                ticker,
-            ))));
-        }
+    fn push_ticker(&self, key: &ListingKey, ticker: Ticker) {
+        let guard = self.producers.lock();
+        let senders = guard.get(key).expect("active subscription for key");
+        let last = senders.last().expect("active ticker producer");
+        let _ = last.try_push(ticker);
     }
 
-    fn push_error(&self, key: &VenueListingKey, error: MarketParticipantError) {
-        let senders = self.channels.lock().get(key).cloned().unwrap_or_default();
-        assert!(
-            !senders.is_empty(),
-            "expected active subscription for {key:?}"
-        );
-        if let Some(last) = senders.last() {
-            let _ = last.send(Err(error));
-        }
+    fn close_stream(&self, key: &ListingKey, reason: StreamCloseReason) {
+        let producer = self
+            .producers
+            .lock()
+            .get_mut(key)
+            .and_then(Vec::pop)
+            .expect("active ticker producer to close");
+        producer.close(reason);
     }
 
-    fn subscribe_count(&self, key: &VenueListingKey) -> usize {
+    fn subscribe_count(&self, key: &ListingKey) -> usize {
         self.subscribe_counts.lock().get(key).copied().unwrap_or(0)
     }
 }
 
-fn binance_entry(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> CatalogEntry {
-    cat::entry(route, cat::spot_token("binance", base, quote), symbol)
+impl CatalogReader for FakeMarketRig {
+    fn snapshot(&self) -> Arc<CatalogSnapshot> {
+        self.hub.snapshot()
+    }
+
+    fn subscribe_generation(&self) -> watch::Receiver<u64> {
+        self.hub.subscribe_generation()
+    }
+
+    fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        self.hub.supported_timeframes(route)
+    }
+
+    fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        self.hub.supported_adjustments(route)
+    }
+
+    fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
+        self.hub.order_book_depth(route)
+    }
 }
 
-fn longbridge_entry(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> CatalogEntry {
-    cat::entry(
-        route,
-        cat::spot(cat::currency(base), cat::currency(quote)),
-        symbol,
-    )
+impl MarketDataSource for FakeMarketRig {
+    fn candles(&self, query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+        self.hub.candles(query)
+    }
+
+    fn subscribe_candles(
+        &self,
+        listing: ListingKey,
+        timeframe: TimeFrame,
+        adjustment: Adjustment,
+    ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
+        self.hub.subscribe_candles(listing, timeframe, adjustment)
+    }
+
+    fn order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
+        self.hub.order_book(listing, depth)
+    }
+
+    fn subscribe_order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        self.hub.subscribe_order_book(listing, depth)
+    }
+
+    fn trades(
+        &self,
+        listing: ListingKey,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
+        self.hub.trades(listing, limit)
+    }
+
+    fn subscribe_trades(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
+        self.hub.subscribe_trades(listing)
+    }
+
+    fn subscribe_force_orders(
+        &self,
+        route: VenueRoute,
+    ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
+        self.hub.subscribe_force_orders(route)
+    }
+
+    fn ticker(&self, listing: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        let answer = self
+            .fetch_answers
+            .lock()
+            .get(&listing)
+            .cloned()
+            .unwrap_or(Err(MarketError::ServiceClosed));
+        Box::pin(async move { answer })
+    }
+
+    fn all_tickers(&self, route: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+        self.hub.all_tickers(route)
+    }
+
+    fn subscribe_ticker(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
+        *self
+            .subscribe_counts
+            .lock()
+            .entry(listing.clone())
+            .or_insert(0) += 1;
+        if let Some(err) = self.subscribe_errors.lock().get(&listing).cloned() {
+            return Box::pin(async move { Err(err) });
+        }
+        let (prod, stream) = data_stream_channel(64);
+        if let Some(prefill) = self.subscribe_prefill.lock().get(&listing).cloned() {
+            let _ = prod.try_push(prefill);
+        }
+        self.producers.lock().entry(listing).or_default().push(prod);
+        Box::pin(async move { Ok(stream) })
+    }
+
+    fn open_interest(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
+        self.hub.open_interest(query)
+    }
+
+    fn top_trader_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.hub.top_trader_account_ratio(query)
+    }
+
+    fn top_trader_position_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.hub.top_trader_position_ratio(query)
+    }
+
+    fn long_short_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.hub.long_short_account_ratio(query)
+    }
+
+    fn taker_volume(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
+        self.hub.taker_volume(query)
+    }
+
+    fn prediction_events(
+        &self,
+        query: PredictionEventsQuery,
+    ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
+        self.hub.prediction_events(query)
+    }
+
+    fn prediction_event(
+        &self,
+        event: PredictionEventRef,
+    ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
+        self.hub.prediction_event(event)
+    }
+
+    fn prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        range: PredictionRange,
+    ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
+        self.hub.prediction_series(event, legs, range)
+    }
+
+    fn subscribe_prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
+        self.hub.subscribe_prediction_series(event, legs)
+    }
+
+    fn prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
+        self.hub.prediction_order_book(event, legs, leg)
+    }
+
+    fn subscribe_prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
+        self.hub.subscribe_prediction_order_book(event, legs, leg)
+    }
 }
 
-fn native_ticker(
+fn register_rig(services: &ServiceMap, rig: &Arc<FakeMarketRig>) {
+    services.insert::<dyn CatalogReader>(Arc::clone(rig) as Arc<dyn CatalogReader>);
+    services.insert::<dyn MarketDataSource>(Arc::clone(rig) as Arc<dyn MarketDataSource>);
+}
+
+fn spot_entry(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> ListingInfo {
+    ListingInfo {
+        key: ListingKey::new(route.clone(), symbol),
+        kind: InstrumentKind::Spot,
+        status: ListingStatus::Trading,
+        base: SmolStr::new(base),
+        quote: SmolStr::new(quote),
+        display_name: format_smolstr!("{base}/{quote}"),
+        native_symbol: SmolStr::new(symbol),
+        price_tick: Decimal::ONE,
+        qty_step: Decimal::ONE,
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: TICKER_CAPS,
+    }
+}
+
+fn make_ticker(
+    listing: ListingKey,
     monotonic_id: Option<i64>,
     open: &str,
-    close: &str,
-    quantity: Option<&str>,
-    notional: Option<&str>,
-) -> NativeTicker {
-    NativeTicker {
+    last: &str,
+    volume: &str,
+    quote_volume: Option<&str>,
+) -> Ticker {
+    Ticker {
+        listing,
+        timestamp: UnixMillis::ZERO,
         monotonic_id,
-        open: open.parse::<Price>().expect("open price"),
+        open: parse_decimal(open).expect("open price"),
         high: None,
         low: None,
-        close: close.parse::<Price>().expect("close price"),
-        traded_quantity: quantity.map(|q| q.parse::<Quantity>().expect("qty")),
-        traded_notional: notional.map(|n| n.parse::<Quantity>().expect("notional")),
+        last: parse_decimal(last).expect("last price"),
+        volume: parse_decimal(volume).unwrap_or(Decimal::ZERO),
+        quote_volume: quote_volume.map(|n| parse_decimal(n).expect("quote volume")),
+        mark_price: None,
+        index_price: None,
     }
 }
 
@@ -277,9 +400,7 @@ fn decode_saved_watch_list_config(harness: &WidgetTestHarness) -> WatchListConfi
                 PaneContentSpec::Widget { widget_id, config }
                     if widget_id.as_str() == "kytrix.watch_list" =>
                 {
-                    Some(app_config::widget::decode_or_default::<WatchListConfig>(
-                        config.clone(),
-                    ))
+                    Some(decode_or_default::<WatchListConfig>(config.clone()))
                 }
                 _ => None,
             },
@@ -368,15 +489,15 @@ fn config_validation_rejects_duplicates_and_over_capacity() {
     let empty: WatchListConfig = serde_json::from_str("{}").expect("empty default config");
     assert!(empty.entries.is_empty());
 
-    let route = cat::spot_route();
-    let k1 = cat::listing_key(&route, "BTCUSDT");
-    let k2 = cat::listing_key(&route, "ETHUSDT");
+    let route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let k1 = ListingKey::new(route.clone(), "BTCUSDT");
+    let k2 = ListingKey::new(route.clone(), "ETHUSDT");
 
     let valid = WatchListConfig {
-        entries: vec![k1.clone(), k2.clone()],
+        entries: vec![k1.clone(), k2],
     };
     let encoded = VersionedWidgetConfig::encode(&valid).expect("encode config");
-    assert_eq!(encoded.decode::<WatchListConfig>(), valid);
+    assert_eq!(encoded.decode::<WatchListConfig>(), Some(valid));
 
     let duplicate_json = serde_json::json!({ "entries": [k1, k1] }).to_string();
     assert!(
@@ -384,16 +505,16 @@ fn config_validation_rejects_duplicates_and_over_capacity() {
         "duplicate entries must be rejected"
     );
 
-    let exact_100: Vec<VenueListingKey> = (0..MAX_WATCH_LIST_ENTRIES)
-        .map(|i| cat::listing_key(&route, &format!("SYM{i}USDT")))
+    let exact_100: Vec<ListingKey> = (0..MAX_WATCH_LIST_ENTRIES)
+        .map(|i| ListingKey::new(route.clone(), format!("SYM{i}USDT")))
         .collect();
     let exact_json = serde_json::json!({ "entries": exact_100 }).to_string();
     let decoded_100: WatchListConfig =
         serde_json::from_str(&exact_json).expect("100 entries must succeed");
     assert_eq!(decoded_100.entries.len(), MAX_WATCH_LIST_ENTRIES);
 
-    let over_100: Vec<VenueListingKey> = (0..=MAX_WATCH_LIST_ENTRIES)
-        .map(|i| cat::listing_key(&route, &format!("SYM{i}USDT")))
+    let over_100: Vec<ListingKey> = (0..=MAX_WATCH_LIST_ENTRIES)
+        .map(|i| ListingKey::new(route.clone(), format!("SYM{i}USDT")))
         .collect();
     let over_json = serde_json::json!({ "entries": over_100 }).to_string();
     assert!(
@@ -408,9 +529,9 @@ fn waiting_state_when_no_venue_loaded_transitions_to_ready_on_load() {
     let rig_init = Arc::clone(&rig_slot);
     let mut harness = WidgetTestHarness::for_widget::<WatchListWidget>(
         WatchListConfig::default(),
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeMarketRig::new(rt.clone()));
-            services.insert(Arc::clone(&rig.connector));
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeMarketRig::new());
+            register_rig(services, &rig);
             *rig_init.lock() = Some(rig);
         },
     );
@@ -418,7 +539,7 @@ fn waiting_state_when_no_venue_loaded_transitions_to_ready_on_load() {
     assert_contains_text(harness.window(), "This market has not been loaded yet");
 
     let rig = rig_slot.lock().clone().expect("rig");
-    let btc = binance_entry(&rig.binance_route, "BTC", "USDT", "BTCUSDT");
+    let btc = spot_entry(&rig.binance_route, "BTC", "USDT", "BTCUSDT");
     rig.load_binance(vec![btc]);
     harness.bump_catalog();
 
@@ -437,27 +558,34 @@ fn add_via_picker_live_updates_monotonic_rejection_coloring_and_duplicate_guard(
     let rig_init = Arc::clone(&rig_slot);
     let mut harness = WidgetTestHarness::for_widget::<WatchListWidget>(
         WatchListConfig::default(),
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeMarketRig::new(rt.clone()));
-            let btc = binance_entry(&rig.binance_route, "BTC", "USDT", "BTCUSDT");
-            let eth = binance_entry(&rig.binance_route, "ETH", "USDT", "ETHUSDT");
-            let btc_key = btc.listing.key.clone();
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeMarketRig::new());
+            let btc = spot_entry(&rig.binance_route, "BTC", "USDT", "BTCUSDT");
+            let eth = spot_entry(&rig.binance_route, "ETH", "USDT", "ETHUSDT");
+            let btc_key = btc.key.clone();
             rig.set_fetch_ok(
-                btc_key,
-                native_ticker(Some(10), "60000", "65000", Some("1250"), Some("81250000")),
+                btc_key.clone(),
+                make_ticker(
+                    btc_key,
+                    Some(10),
+                    "60000",
+                    "65000",
+                    "1250",
+                    Some("81250000"),
+                ),
             );
             rig.load_binance(vec![btc, eth]);
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
             *rig_init.lock() = Some(rig);
         },
     );
 
     let rig = rig_slot.lock().clone().expect("rig");
-    let btc_key = cat::listing_key(&rig.binance_route, "BTCUSDT");
+    let btc_key = ListingKey::new(rig.binance_route.clone(), "BTCUSDT");
 
-    harness.spy.queue_picker_selection(InstrumentSelection {
-        listing: btc_key.clone(),
-    });
+    harness
+        .spy
+        .queue_picker_selection(InstrumentSelection::new(btc_key.clone()));
     harness.click_a11y(accesskit::Role::Button, "Add instrument");
 
     let requests = harness.spy.picker_requests();
@@ -492,7 +620,14 @@ fn add_via_picker_live_updates_monotonic_rejection_coloring_and_duplicate_guard(
 
     rig.push_ticker(
         &btc_key,
-        native_ticker(Some(20), "60000", "66000", Some("1500"), Some("99000000")),
+        make_ticker(
+            btc_key.clone(),
+            Some(20),
+            "60000",
+            "66000",
+            "1500",
+            Some("99000000"),
+        ),
     );
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("66,000"))
@@ -500,7 +635,14 @@ fn add_via_picker_live_updates_monotonic_rejection_coloring_and_duplicate_guard(
 
     rig.push_ticker(
         &btc_key,
-        native_ticker(Some(15), "60000", "42000", Some("100"), Some("4200000")),
+        make_ticker(
+            btc_key.clone(),
+            Some(15),
+            "60000",
+            "42000",
+            "100",
+            Some("4200000"),
+        ),
     );
     harness.pump_frames(10, 16.6);
     assert_not_contains_text(harness.window(), "42,000");
@@ -508,7 +650,14 @@ fn add_via_picker_live_updates_monotonic_rejection_coloring_and_duplicate_guard(
 
     rig.push_ticker(
         &btc_key,
-        native_ticker(Some(25), "60000", "58000", Some("2000"), Some("116000000")),
+        make_ticker(
+            btc_key.clone(),
+            Some(25),
+            "60000",
+            "58000",
+            "2000",
+            Some("116000000"),
+        ),
     );
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("58,000"))
@@ -528,7 +677,14 @@ fn add_via_picker_live_updates_monotonic_rejection_coloring_and_duplicate_guard(
 
     rig.push_ticker(
         &btc_key,
-        native_ticker(Some(30), "60000", "60000", Some("2100"), Some("126000000")),
+        make_ticker(
+            btc_key.clone(),
+            Some(30),
+            "60000",
+            "60000",
+            "2100",
+            Some("126000000"),
+        ),
     );
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("60,000"))
@@ -543,9 +699,9 @@ fn add_via_picker_live_updates_monotonic_rejection_coloring_and_duplicate_guard(
         .expect("flat price style");
     assert_eq!(flat_color, theme.palette.text_primary);
 
-    harness.spy.queue_picker_selection(InstrumentSelection {
-        listing: btc_key.clone(),
-    });
+    harness
+        .spy
+        .queue_picker_selection(InstrumentSelection::new(btc_key));
     harness.click_a11y(accesskit::Role::Button, "Add instrument");
     assert_contains_text(
         harness.window(),
@@ -564,38 +720,42 @@ fn add_via_picker_live_updates_monotonic_rejection_coloring_and_duplicate_guard(
 
 #[test]
 fn capacity_limit_at_100_entries_and_virtual_scroll() {
-    let binance_route = VenueRoute::new(
-        VenueId::Binance,
-        VenueScopeId::new("spot").expect("spot scope"),
-    );
-    let all_entries: Vec<CatalogEntry> = (0..=MAX_WATCH_LIST_ENTRIES)
+    let binance_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let all_entries: Vec<ListingInfo> = (0..=MAX_WATCH_LIST_ENTRIES)
         .map(|i| {
             let sym = format!("T{i}USDT");
-            binance_entry(&binance_route, "BTC", "USDT", &sym)
+            spot_entry(&binance_route, "BTC", "USDT", &sym)
         })
         .collect();
-    let initial_keys: Vec<VenueListingKey> = all_entries[..MAX_WATCH_LIST_ENTRIES]
+    let initial_keys: Vec<ListingKey> = all_entries[..MAX_WATCH_LIST_ENTRIES]
         .iter()
-        .map(|e| e.listing.key.clone())
+        .map(|e| e.key.clone())
         .collect();
-    let extra_key = all_entries[MAX_WATCH_LIST_ENTRIES].listing.key.clone();
+    let extra_key = all_entries[MAX_WATCH_LIST_ENTRIES].key.clone();
 
     let entries_for_setup = all_entries.clone();
     let mut harness = WidgetTestHarness::for_widget::<WatchListWidget>(
         WatchListConfig {
             entries: initial_keys,
         },
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeMarketRig::new(rt.clone()));
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeMarketRig::new());
             for (idx, entry) in entries_for_setup.iter().enumerate() {
                 let price = format!("{}", 100 + idx);
                 rig.set_fetch_ok(
-                    entry.listing.key.clone(),
-                    native_ticker(Some(1), "100", &price, Some("50"), Some("5000")),
+                    entry.key.clone(),
+                    make_ticker(
+                        entry.key.clone(),
+                        Some(1),
+                        "100",
+                        &price,
+                        "50",
+                        Some("5000"),
+                    ),
                 );
             }
             rig.load_binance(entries_for_setup);
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
         },
     );
 
@@ -612,7 +772,7 @@ fn capacity_limit_at_100_entries_and_virtual_scroll() {
 
     harness
         .spy
-        .queue_picker_selection(InstrumentSelection { listing: extra_key });
+        .queue_picker_selection(InstrumentSelection::new(extra_key));
     harness.click_a11y(accesskit::Role::Button, "Add instrument");
     assert_contains_text(
         harness.window(),
@@ -642,21 +802,15 @@ fn capacity_limit_at_100_entries_and_virtual_scroll() {
 
 #[test]
 fn dual_market_table_split_unloaded_span_notice_and_catalog_pruning() {
-    let binance_route = VenueRoute::new(
-        VenueId::Binance,
-        VenueScopeId::new("spot").expect("spot scope"),
-    );
-    let longbridge_route = VenueRoute::new(
-        VenueId::Longbridge,
-        VenueScopeId::new("us").expect("us scope"),
-    );
-    let btc = binance_entry(&binance_route, "BTC", "USDT", "BTCUSDT");
-    let eth = binance_entry(&binance_route, "ETH", "USDT", "ETHUSDT");
-    let us_eur = longbridge_entry(&longbridge_route, "EUR", "USD", "EURUSD");
+    let binance_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let longbridge_route = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
+    let btc = spot_entry(&binance_route, "BTC", "USDT", "BTCUSDT");
+    let eth = spot_entry(&binance_route, "ETH", "USDT", "ETHUSDT");
+    let us_eur = spot_entry(&longbridge_route, "EUR", "USD", "EURUSD");
 
-    let btc_key = btc.listing.key.clone();
-    let eth_key = eth.listing.key.clone();
-    let us_key = us_eur.listing.key.clone();
+    let btc_key = btc.key.clone();
+    let eth_key = eth.key.clone();
+    let us_key = us_eur.key.clone();
 
     let rig_slot: Arc<Mutex<Option<Arc<FakeMarketRig>>>> = Arc::new(Mutex::new(None));
     let rig_init = Arc::clone(&rig_slot);
@@ -666,24 +820,45 @@ fn dual_market_table_split_unloaded_span_notice_and_catalog_pruning() {
 
     let mut harness = WidgetTestHarness::for_widget::<WatchListWidget>(
         WatchListConfig {
-            entries: vec![btc_key.clone(), eth_key.clone(), us_key.clone()],
+            entries: vec![btc_key.clone(), eth_key, us_key.clone()],
         },
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeMarketRig::new(rt.clone()));
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeMarketRig::new());
             rig.set_fetch_ok(
-                btc_setup.listing.key.clone(),
-                native_ticker(Some(1), "60000", "64000", Some("500"), Some("32000000")),
+                btc_setup.key.clone(),
+                make_ticker(
+                    btc_setup.key.clone(),
+                    Some(1),
+                    "60000",
+                    "64000",
+                    "500",
+                    Some("32000000"),
+                ),
             );
             rig.set_fetch_ok(
-                eth_setup.listing.key.clone(),
-                native_ticker(Some(1), "3000", "3150", Some("2000"), Some("6300000")),
+                eth_setup.key.clone(),
+                make_ticker(
+                    eth_setup.key.clone(),
+                    Some(1),
+                    "3000",
+                    "3150",
+                    "2000",
+                    Some("6300000"),
+                ),
             );
             rig.set_fetch_ok(
-                us_key_setup,
-                native_ticker(Some(1), "180.00", "185.50", Some("12000"), Some("2226000")),
+                us_key_setup.clone(),
+                make_ticker(
+                    us_key_setup,
+                    Some(1),
+                    "180.00",
+                    "185.50",
+                    "12000",
+                    Some("2226000"),
+                ),
             );
             rig.load_binance(vec![btc_setup, eth_setup]);
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
             *rig_init.lock() = Some(rig);
         },
     );
@@ -712,7 +887,8 @@ fn dual_market_table_split_unloaded_span_notice_and_catalog_pruning() {
     assert_not_contains_text(harness.window(), "Longbridge is not loaded");
     assert_no_visible_text_overlap(harness.window());
 
-    let delisted_eth = cat::with_status(eth, ListingStatus::Delisted);
+    let mut delisted_eth = eth;
+    delisted_eth.status = ListingStatus::Expired;
     rig.load_binance(vec![btc, delisted_eth]);
     harness.bump_catalog();
 
@@ -731,14 +907,11 @@ fn dual_market_table_split_unloaded_span_notice_and_catalog_pruning() {
 
 #[test]
 fn per_row_error_isolation_retry_and_remove() {
-    let binance_route = VenueRoute::new(
-        VenueId::Binance,
-        VenueScopeId::new("spot").expect("spot scope"),
-    );
-    let btc = binance_entry(&binance_route, "BTC", "USDT", "BTCUSDT");
-    let eth = binance_entry(&binance_route, "ETH", "USDT", "ETHUSDT");
-    let btc_key = btc.listing.key.clone();
-    let eth_key = eth.listing.key.clone();
+    let binance_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let btc = spot_entry(&binance_route, "BTC", "USDT", "BTCUSDT");
+    let eth = spot_entry(&binance_route, "ETH", "USDT", "ETHUSDT");
+    let btc_key = btc.key.clone();
+    let eth_key = eth.key.clone();
 
     let rig_slot: Arc<Mutex<Option<Arc<FakeMarketRig>>>> = Arc::new(Mutex::new(None));
     let rig_init = Arc::clone(&rig_slot);
@@ -749,18 +922,32 @@ fn per_row_error_isolation_retry_and_remove() {
         WatchListConfig {
             entries: vec![btc_key.clone(), eth_key.clone()],
         },
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeMarketRig::new(rt.clone()));
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeMarketRig::new());
             rig.set_fetch_ok(
-                btc_setup.listing.key.clone(),
-                native_ticker(Some(1), "60000", "65000", Some("1000"), Some("65000000")),
+                btc_setup.key.clone(),
+                make_ticker(
+                    btc_setup.key.clone(),
+                    Some(1),
+                    "60000",
+                    "65000",
+                    "1000",
+                    Some("65000000"),
+                ),
             );
             rig.set_fetch_ok(
-                eth_setup.listing.key.clone(),
-                native_ticker(Some(1), "3000", "3200", Some("5000"), Some("16000000")),
+                eth_setup.key.clone(),
+                make_ticker(
+                    eth_setup.key.clone(),
+                    Some(1),
+                    "3000",
+                    "3200",
+                    "5000",
+                    Some("16000000"),
+                ),
             );
             rig.load_binance(vec![btc_setup, eth_setup]);
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
             *rig_init.lock() = Some(rig);
         },
     );
@@ -772,7 +959,7 @@ fn per_row_error_isolation_retry_and_remove() {
 
     let rig = rig_slot.lock().clone().expect("rig");
     let sub_before = rig.subscribe_count(&eth_key);
-    rig.push_error(&eth_key, MarketParticipantError::ServiceClosed);
+    rig.close_stream(&eth_key, StreamCloseReason::ServiceClosed);
 
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts()
@@ -784,7 +971,14 @@ fn per_row_error_isolation_retry_and_remove() {
 
     rig.push_ticker(
         &btc_key,
-        native_ticker(Some(2), "60000", "67500", Some("1100"), Some("74250000")),
+        make_ticker(
+            btc_key.clone(),
+            Some(2),
+            "60000",
+            "67500",
+            "1100",
+            Some("74250000"),
+        ),
     );
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("67,500"))
@@ -793,7 +987,14 @@ fn per_row_error_isolation_retry_and_remove() {
     rig.clear_subscribe_err(&eth_key);
     rig.set_fetch_ok(
         eth_key.clone(),
-        native_ticker(Some(5), "3000", "3450", Some("5200"), Some("17940000")),
+        make_ticker(
+            eth_key.clone(),
+            Some(5),
+            "3000",
+            "3450",
+            "5200",
+            Some("17940000"),
+        ),
     );
     harness.click_a11y(accesskit::Role::Button, "Retry ETH/USDT");
 
@@ -817,16 +1018,13 @@ fn per_row_error_isolation_retry_and_remove() {
 
 #[test]
 fn follow_group_1_publish_and_highlight_end_to_end() {
-    let binance_route = VenueRoute::new(
-        VenueId::Binance,
-        VenueScopeId::new("spot").expect("spot scope"),
-    );
-    let btc = binance_entry(&binance_route, "BTC", "USDT", "BTCUSDT");
-    let eth = binance_entry(&binance_route, "ETH", "USDT", "ETHUSDT");
-    let sol = binance_entry(&binance_route, "SOL", "USDT", "SOLUSDT");
-    let btc_key = btc.listing.key.clone();
-    let eth_key = eth.listing.key.clone();
-    let sol_key = sol.listing.key.clone();
+    let binance_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let btc = spot_entry(&binance_route, "BTC", "USDT", "BTCUSDT");
+    let eth = spot_entry(&binance_route, "ETH", "USDT", "ETHUSDT");
+    let sol = spot_entry(&binance_route, "SOL", "USDT", "SOLUSDT");
+    let btc_key = btc.key.clone();
+    let eth_key = eth.key.clone();
+    let sol_key = sol.key.clone();
 
     let mut registry = WidgetRegistry::new();
     registry
@@ -889,18 +1087,32 @@ fn follow_group_1_publish_and_highlight_end_to_end() {
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeMarketRig::new(rt.clone()));
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeMarketRig::new());
             rig.set_fetch_ok(
-                btc_setup.listing.key.clone(),
-                native_ticker(Some(1), "60000", "65000", Some("1000"), Some("65000000")),
+                btc_setup.key.clone(),
+                make_ticker(
+                    btc_setup.key.clone(),
+                    Some(1),
+                    "60000",
+                    "65000",
+                    "1000",
+                    Some("65000000"),
+                ),
             );
             rig.set_fetch_ok(
-                eth_setup.listing.key.clone(),
-                native_ticker(Some(1), "3000", "3200", Some("4000"), Some("12800000")),
+                eth_setup.key.clone(),
+                make_ticker(
+                    eth_setup.key.clone(),
+                    Some(1),
+                    "3000",
+                    "3200",
+                    "4000",
+                    Some("12800000"),
+                ),
             );
             rig.load_binance(vec![btc_setup, eth_setup, sol]);
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
             services.insert(spy_for_setup);
         },
     );
@@ -928,23 +1140,17 @@ fn follow_group_1_publish_and_highlight_end_to_end() {
             .stage()
             .follow_hub()
             .current_selection(group_1),
-        Some(&InstrumentSelection {
-            listing: btc_key.clone(),
-        })
+        Some(&InstrumentSelection::new(btc_key.clone()))
     );
     assert_eq!(
         spy_shared.received.lock().as_slice(),
-        &[InstrumentSelection {
-            listing: btc_key.clone(),
-        }]
+        &[InstrumentSelection::new(btc_key)]
     );
 
     let after_btc_click = harness.readback();
     assert_region_changed(&before_click, &after_btc_click, pane_rect, 0.001);
 
-    *spy_shared.outbound.lock() = Some(InstrumentSelection {
-        listing: eth_key.clone(),
-    });
+    *spy_shared.outbound.lock() = Some(InstrumentSelection::new(eth_key.clone()));
     harness.pump_frames(3, 16.6);
     assert_eq!(
         harness
@@ -952,9 +1158,7 @@ fn follow_group_1_publish_and_highlight_end_to_end() {
             .stage()
             .follow_hub()
             .current_selection(group_1),
-        Some(&InstrumentSelection {
-            listing: eth_key.clone(),
-        })
+        Some(&InstrumentSelection::new(eth_key))
     );
     let after_eth_follow = harness.readback();
     assert_region_changed(&after_btc_click, &after_eth_follow, pane_rect, 0.001);
@@ -977,7 +1181,7 @@ fn follow_group_1_publish_and_highlight_end_to_end() {
                     let widget = any
                         .downcast_mut::<WatchListWidget>()
                         .expect("watch list widget");
-                    widget.on_follow_instrument(&InstrumentSelection { listing: sol_key }, ctx)
+                    widget.on_follow_instrument(&InstrumentSelection::new(sol_key), ctx)
                 },
             )
             .expect("with_pane_widget")
@@ -990,18 +1194,12 @@ fn follow_group_1_publish_and_highlight_end_to_end() {
 
 #[test]
 fn workspace_switch_warm_cache_and_standard_ui_a11y_gates() {
-    let binance_route = VenueRoute::new(
-        VenueId::Binance,
-        VenueScopeId::new("spot").expect("spot scope"),
-    );
-    let longbridge_route = VenueRoute::new(
-        VenueId::Longbridge,
-        VenueScopeId::new("us").expect("us scope"),
-    );
-    let btc = binance_entry(&binance_route, "BTC", "USDT", "BTCUSDT");
-    let us_eur = longbridge_entry(&longbridge_route, "EUR", "USD", "EURUSD");
-    let btc_key = btc.listing.key.clone();
-    let us_key = us_eur.listing.key.clone();
+    let binance_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let longbridge_route = VenueRoute::new_static(VenueId::Longbridge, LONGBRIDGE_US);
+    let btc = spot_entry(&binance_route, "BTC", "USDT", "BTCUSDT");
+    let us_eur = spot_entry(&longbridge_route, "EUR", "USD", "EURUSD");
+    let btc_key = btc.key.clone();
+    let us_key = us_eur.key.clone();
 
     let mut registry = WidgetRegistry::new();
     registry
@@ -1052,19 +1250,33 @@ fn workspace_switch_warm_cache_and_standard_ui_a11y_gates() {
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeMarketRig::new(rt.clone()));
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeMarketRig::new());
             rig.set_fetch_ok(
-                btc_setup.listing.key.clone(),
-                native_ticker(Some(1), "60000", "65000", Some("1200"), Some("78000000")),
+                btc_setup.key.clone(),
+                make_ticker(
+                    btc_setup.key.clone(),
+                    Some(1),
+                    "60000",
+                    "65000",
+                    "1200",
+                    Some("78000000"),
+                ),
             );
             rig.set_fetch_ok(
-                us_setup.listing.key.clone(),
-                native_ticker(Some(1), "180.00", "185.50", Some("9500"), Some("1762250")),
+                us_setup.key.clone(),
+                make_ticker(
+                    us_setup.key.clone(),
+                    Some(1),
+                    "180.00",
+                    "185.50",
+                    "9500",
+                    Some("1762250"),
+                ),
             );
             rig.load_binance(vec![btc_setup]);
             rig.load_longbridge(vec![us_setup]);
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
             *rig_init.lock() = Some(rig);
         },
     );
@@ -1092,8 +1304,8 @@ fn workspace_switch_warm_cache_and_standard_ui_a11y_gates() {
     assert_not_contains_text(harness.window(), "65,000");
 
     let rig = rig_slot.lock().clone().expect("rig");
-    rig.set_fetch_err(btc_key.clone(), MarketParticipantError::ServiceClosed);
-    rig.set_fetch_err(us_key.clone(), MarketParticipantError::ServiceClosed);
+    rig.set_fetch_err(btc_key.clone(), MarketError::ServiceClosed);
+    rig.set_fetch_err(us_key.clone(), MarketError::ServiceClosed);
 
     {
         let (window, reactive) = harness
@@ -1115,19 +1327,19 @@ fn workspace_switch_warm_cache_and_standard_ui_a11y_gates() {
     assert_contains_text(harness.window(), "185.5");
 
     rig.set_fetch_ok(
-        btc_key,
-        native_ticker(Some(2), "60000", "65000", Some("1200"), Some("78000000")),
+        btc_key.clone(),
+        make_ticker(btc_key, Some(2), "60000", "65000", "1200", Some("78000000")),
     );
     rig.set_fetch_ok(
-        us_key,
-        native_ticker(Some(2), "180.00", "185.50", Some("9500"), Some("1762250")),
+        us_key.clone(),
+        make_ticker(us_key, Some(2), "180.00", "185.50", "9500", Some("1762250")),
     );
     harness.pump_until_idle(120);
 
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "24h 涨跌额");
     assert_contains_text(harness.window(), "当日涨跌额");
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
 
     harness.set_time_zone(UtcOffset::from_hms(8, 0, 0).expect("utc+8"));
 
@@ -1153,73 +1365,36 @@ fn workspace_switch_warm_cache_and_standard_ui_a11y_gates() {
 
 #[test]
 fn first_ws_ticker_wins_race_over_failing_fetch_and_respects_reduce_motion() {
-    let binance_route = VenueRoute::new(
-        VenueId::Binance,
-        VenueScopeId::new("spot").expect("spot scope"),
-    );
-    let btc = binance_entry(&binance_route, "BTC", "USDT", "BTCUSDT");
-    let btc_key = btc.listing.key.clone();
+    let binance_route = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let btc = spot_entry(&binance_route, "BTC", "USDT", "BTCUSDT");
+    let btc_key = btc.key.clone();
     let btc_setup = btc.clone();
     let btc_key_sub = btc_key.clone();
 
-    let ws_tx_slot: Arc<Mutex<Option<EventSender>>> = Arc::new(Mutex::new(None));
-    let ws_tx_init = Arc::clone(&ws_tx_slot);
+    let rig_slot: Arc<Mutex<Option<Arc<FakeMarketRig>>>> = Arc::new(Mutex::new(None));
+    let rig_init = Arc::clone(&rig_slot);
 
     let mut harness = WidgetTestHarness::for_widget::<WatchListWidget>(
         WatchListConfig {
             entries: vec![btc_key.clone()],
         },
-        move |rt, services, _host| {
-            let snapshot = Arc::new(MarketParticipantNetworkSnapshot::default());
-            let notification = ConfigNotification::new(snapshot);
-            let catalog = Arc::new(Catalog::new());
-            let binance = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-
-            binance.on_execute(move |_route, _req| Err(MarketParticipantError::ServiceClosed));
-
-            let key_for_sub = btc_key_sub.clone();
-            let tx_store = Arc::clone(&ws_tx_init);
-            binance.on_subscribe(move |_route, req| match req {
-                ProtocolRequest::SubscribeTicker(query) => {
-                    let (tx, handle) = subscription_channel();
-                    if query.listing == key_for_sub {
-                        let _ = tx.send(Ok(ProtocolEvent::Ticker(NativeListing::new(
-                            query.listing,
-                            native_ticker(
-                                Some(50),
-                                "60000",
-                                "68000",
-                                Some("900"),
-                                Some("61200000"),
-                            ),
-                        ))));
-                        *tx_store.lock() = Some(tx);
-                    }
-                    Ok(handle)
-                }
-                _ => Err(MarketParticipantError::ServiceClosed),
-            });
-
-            let connector = Arc::new(
-                MarketParticipantsConnector::new_with_fake_adapters(
-                    MarketParticipantsConnectorInput::new(
-                        Arc::new(TransportHub::new(TransportPolicy::default())),
-                        notification,
-                    )
-                    .with_runtime(rt.clone()),
-                    catalog,
-                    vec![binance],
-                )
-                .expect("connector"),
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeMarketRig::new());
+            rig.set_fetch_err(btc_key_sub.clone(), MarketError::ServiceClosed);
+            rig.set_subscribe_prefill(
+                btc_key_sub.clone(),
+                make_ticker(
+                    btc_key_sub,
+                    Some(50),
+                    "60000",
+                    "68000",
+                    "900",
+                    Some("61200000"),
+                ),
             );
-            connector
-                .load_fixture(
-                    &definitions(&[VenueId::Binance]),
-                    &[],
-                    &[(binance_route, vec![btc_setup])],
-                )
-                .expect("load binance");
-            services.insert(connector);
+            rig.load_binance(vec![btc_setup]);
+            register_rig(services, &rig);
+            *rig_init.lock() = Some(rig);
         },
     );
 
@@ -1228,13 +1403,19 @@ fn first_ws_ticker_wins_race_over_failing_fetch_and_respects_reduce_motion() {
     });
     assert_not_contains_text(harness.window(), "Ticker unavailable");
 
+    let rig = rig_slot.lock().clone().expect("rig");
     harness.set_reduce_motion(true);
-    if let Some(tx) = ws_tx_slot.lock().as_ref() {
-        let _ = tx.send(Ok(ProtocolEvent::Ticker(NativeListing::new(
-            btc_key,
-            native_ticker(Some(51), "60000", "69000", Some("950"), Some("65550000")),
-        ))));
-    }
+    rig.push_ticker(
+        &btc_key,
+        make_ticker(
+            btc_key.clone(),
+            Some(51),
+            "60000",
+            "69000",
+            "950",
+            Some("65550000"),
+        ),
+    );
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("69,000"))
     });

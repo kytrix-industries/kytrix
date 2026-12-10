@@ -1,12 +1,8 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
-use app_config::widget::WidgetConfig;
-use i18n::t_smol;
-use market_participants_connector::{
-    catalog::generation::CatalogGenerationId, connector::MarketParticipantsConnector,
-};
-use market_participants_model::identifier::WalletAddress;
+use data_core::{Decimal, EvmAddress};
+use market_model::{CatalogReader, HyperliquidWalletSource};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui_core::{
@@ -40,16 +36,16 @@ use crate::{
 enum OverviewUiAction {
     OpenManageDialog,
     RetryAllFailed,
-    OpenDetail(WalletAddress),
-    CopyAddress(WalletAddress),
-    RetryWallet(WalletAddress),
-    DeleteWallet(WalletAddress),
+    OpenDetail(EvmAddress),
+    CopyAddress(EvmAddress),
+    RetryWallet(EvmAddress),
+    DeleteWallet(EvmAddress),
     ScrollOverview(f32),
     TimelineHover {
-        address: WalletAddress,
+        address: EvmAddress,
         world_pos: LogicalPoint,
     },
-    TimelineLeave(WalletAddress),
+    TimelineLeave(EvmAddress),
 }
 
 type OverviewActionQueue = Rc<RefCell<Vec<OverviewUiAction>>>;
@@ -82,25 +78,26 @@ struct MountedTimelineSlot {
 pub struct HyperliquidWalletWidget {
     body_slot: NodeId,
     toolbar_slot: NodeId,
-    addresses: Vec<WalletAddress>,
-    overviews: AHashMap<WalletAddress, OverviewRowState>,
-    details: AHashMap<(WalletAddress, DetailTab), DetailSlotState>,
+    addresses: Vec<EvmAddress>,
+    overviews: AHashMap<EvmAddress, OverviewRowState>,
+    details: AHashMap<(EvmAddress, DetailTab), DetailSlotState>,
     page: WalletPage,
     overview_scroll_y: f32,
     detail_scroll_y: f32,
-    connector: Option<Arc<MarketParticipantsConnector>>,
+    catalog: Option<Arc<dyn CatalogReader>>,
+    wallet_source: Option<Arc<dyn HyperliquidWalletSource>>,
     service: Option<HyperliquidWalletService>,
     routes_loaded: bool,
     last_host_catalog_gen: u64,
-    last_connector_catalog_gen: Option<CatalogGenerationId>,
+    last_catalog_gen: Option<u64>,
     last_time_zone: UtcOffset,
     last_body_size: LogicalSize,
     overview_actions: OverviewActionQueue,
     detail_actions: DetailActionQueue,
     dialog_actions: DialogActionQueue,
     dialog: Option<ManageWalletsDialog>,
-    timeline_slots: AHashMap<WalletAddress, MountedTimelineSlot>,
-    hovered_timeline: Option<(WalletAddress, LogicalPoint)>,
+    timeline_slots: AHashMap<EvmAddress, MountedTimelineSlot>,
+    hovered_timeline: Option<(EvmAddress, LogicalPoint)>,
     pending_config_dirty: bool,
     ui_dirty: bool,
     toolbar_dirty: bool,
@@ -108,14 +105,18 @@ pub struct HyperliquidWalletWidget {
 
 impl HyperliquidWalletWidget {
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) {
-        if self.connector.is_none() {
-            self.connector = ctx.host.service::<MarketParticipantsConnector>();
+        if self.catalog.is_none() {
+            self.catalog = ctx.host.service::<dyn CatalogReader>();
+        }
+        if self.wallet_source.is_none() {
+            self.wallet_source = ctx.host.service::<dyn HyperliquidWalletSource>();
         }
         if self.service.is_none()
-            && let Some(connector) = &self.connector
+            && let (Some(catalog), Some(wallet_source)) = (&self.catalog, &self.wallet_source)
         {
             self.service = Some(HyperliquidWalletService::new(
-                Arc::clone(connector),
+                Arc::clone(catalog),
+                Arc::clone(wallet_source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             ));
@@ -136,10 +137,11 @@ impl HyperliquidWalletWidget {
     fn reconcile_catalog(&mut self, ctx: &WidgetContext<'_>) {
         self.ensure_service(ctx);
         let was_loaded = self.routes_loaded;
-        let now_loaded = self
-            .connector
-            .as_deref()
-            .is_some_and(|conn| !hyperliquid_wallet_routes(conn).is_empty());
+        let now_loaded = self.wallet_source.is_some()
+            && self
+                .catalog
+                .as_deref()
+                .is_some_and(|cat| !hyperliquid_wallet_routes(cat).is_empty());
         self.routes_loaded = now_loaded;
 
         if !now_loaded {
@@ -156,7 +158,7 @@ impl HyperliquidWalletWidget {
             let restart_all = !was_loaded;
             let addresses = self.addresses.clone();
             for address in addresses {
-                let row = self.overviews.entry(address.clone()).or_default();
+                let row = self.overviews.entry(address).or_default();
                 if restart_all || (!row.stream_running && row.error.is_none()) {
                     row.generation = row.generation.wrapping_add(1).max(1);
                     row.stream_running = true;
@@ -167,8 +169,8 @@ impl HyperliquidWalletWidget {
                     }
                 }
             }
-            if let WalletPage::Detail { address, tab } = self.page.clone() {
-                let entry = self.details.entry((address.clone(), tab)).or_default();
+            if let WalletPage::Detail { address, tab } = self.page {
+                let entry = self.details.entry((address, tab)).or_default();
                 if restart_all
                     || (entry.snapshot.is_none() && !entry.loading && entry.error.is_none())
                 {
@@ -184,10 +186,7 @@ impl HyperliquidWalletWidget {
         }
 
         self.last_host_catalog_gen = ctx.host.catalog.generation();
-        self.last_connector_catalog_gen = self
-            .connector
-            .as_ref()
-            .map(|conn| conn.catalog().generation_id());
+        self.last_catalog_gen = self.catalog.as_ref().map(|cat| cat.snapshot().generation());
         self.ui_dirty = true;
         self.toolbar_dirty = true;
     }
@@ -213,13 +212,13 @@ impl HyperliquidWalletWidget {
             let failed_count = self.failed_overview_count();
             if failed_count > 0 {
                 let retry_label = if failed_count == 1 {
-                    t_smol!(
+                    i18n::t!(
                         ctx.host.language.translate(),
                         "widget.hyperliquid_wallet.retry_failed_one",
                         value = failed_count
                     )
                 } else {
-                    t_smol!(
+                    i18n::t!(
                         ctx.host.language.translate(),
                         "widget.hyperliquid_wallet.retry_failed",
                         value = failed_count
@@ -288,12 +287,12 @@ impl HyperliquidWalletWidget {
             VisualStyle::default().with_background(surface_bg),
         );
 
-        match self.page.clone() {
+        match self.page {
             WalletPage::Overview => self.render_overview(ctx, root, body_w, body_h),
             WalletPage::Detail { address, tab } => {
-                let detail_state = self.details.get(&(address.clone(), tab));
+                let detail_state = self.details.get(&(address, tab));
                 let mut render_state = DetailRenderState {
-                    address: &address,
+                    address,
                     tab,
                     snapshot: detail_state.and_then(|s| s.snapshot.as_ref()),
                     loading: detail_state.is_none_or(|s| s.loading),
@@ -374,26 +373,25 @@ impl HyperliquidWalletWidget {
         };
 
         let addresses = self.addresses.clone();
-        let hovered = self.hovered_timeline.clone();
+        let hovered = self.hovered_timeline;
         let time_zone = self.last_time_zone;
         let lang = &ctx.host.language;
         let dispatcher = &ctx.host.dispatcher;
         let actions = &self.overview_actions;
         let overviews = &self.overviews;
-        let mut mounted_slots: AHashMap<WalletAddress, MountedTimelineSlot> =
+        let mut mounted_slots: AHashMap<EvmAddress, MountedTimelineSlot> =
             AHashMap::with_capacity(addresses.len());
 
         VirtualList::new(lang.text("widget.hyperliquid_wallet.scroll_rows"))
             .separators(true)
             .mount(&mut ctx.ui, parent, &model, scroll_cb, |ui, slot, idx| {
-                let Some(address) = addresses.get(idx) else {
+                let Some(&address) = addresses.get(idx) else {
                     return;
                 };
-                let row_state = overviews.get(address);
+                let row_state = overviews.get(&address);
                 let pointer_local = hovered
-                    .as_ref()
-                    .filter(|(addr, _)| addr == address)
-                    .map(|(_, local)| *local);
+                    .filter(|(addr, _)| *addr == address)
+                    .map(|(_, local)| local);
                 if let Some(tl_slot) = mount_overview_card(
                     ui,
                     OverviewCardParams {
@@ -408,7 +406,7 @@ impl HyperliquidWalletWidget {
                         dispatcher,
                     },
                 ) {
-                    mounted_slots.insert(address.clone(), tl_slot);
+                    mounted_slots.insert(address, tl_slot);
                 }
             });
 
@@ -418,10 +416,10 @@ impl HyperliquidWalletWidget {
     fn update_timeline_hover_in_place(
         &mut self,
         ctx: &mut WidgetContext<'_>,
-        address: &WalletAddress,
+        address: EvmAddress,
         local_pos: Option<LogicalPoint>,
     ) {
-        let Some(&slot) = self.timeline_slots.get(address) else {
+        let Some(&slot) = self.timeline_slots.get(&address) else {
             return;
         };
         if !ctx.ui.window.tree.is_alive(slot.container)
@@ -430,7 +428,7 @@ impl HyperliquidWalletWidget {
         {
             return;
         }
-        let Some(row) = self.overviews.get(address) else {
+        let Some(row) = self.overviews.get(&address) else {
             return;
         };
         let (Some(overview), Some(timeline)) = (&row.overview, &row.timeline) else {
@@ -472,27 +470,24 @@ impl HyperliquidWalletWidget {
         ctx.ui.window.mark_scene_dirty();
     }
 
-    fn start_overview_for(&mut self, address: &WalletAddress) {
-        let row = self.overviews.entry(address.clone()).or_default();
+    fn start_overview_for(&mut self, address: EvmAddress) {
+        let row = self.overviews.entry(address).or_default();
         row.generation = row.generation.wrapping_add(1).max(1);
         row.error = None;
         if self.routes_loaded {
             row.stream_running = true;
             let generation = row.generation;
             if let Some(service) = self.service.as_mut() {
-                service.start_overview(address.clone(), generation);
+                service.start_overview(address, generation);
             }
         }
     }
 
-    fn open_detail(&mut self, address: WalletAddress, tab: DetailTab) {
+    fn open_detail(&mut self, address: EvmAddress, tab: DetailTab) {
         self.hovered_timeline = None;
-        self.page = WalletPage::Detail {
-            address: address.clone(),
-            tab,
-        };
+        self.page = WalletPage::Detail { address, tab };
         self.detail_scroll_y = 0.0;
-        let entry = self.details.entry((address.clone(), tab)).or_default();
+        let entry = self.details.entry((address, tab)).or_default();
         if entry.snapshot.is_none() && !entry.loading {
             entry.generation = entry.generation.wrapping_add(1).max(1);
             entry.loading = true;
@@ -509,10 +504,10 @@ impl HyperliquidWalletWidget {
     }
 
     fn refresh_active_detail(&mut self) {
-        let WalletPage::Detail { address, tab } = self.page.clone() else {
+        let WalletPage::Detail { address, tab } = self.page else {
             return;
         };
-        let entry = self.details.entry((address.clone(), tab)).or_default();
+        let entry = self.details.entry((address, tab)).or_default();
         entry.generation = entry.generation.wrapping_add(1).max(1);
         entry.loading = true;
         entry.error = None;
@@ -525,24 +520,23 @@ impl HyperliquidWalletWidget {
         self.ui_dirty = true;
     }
 
-    fn delete_address(&mut self, address: &WalletAddress, ctx: &mut WidgetContext<'_>) {
-        let Some(pos) = self.addresses.iter().position(|a| a == address) else {
+    fn delete_address(&mut self, address: EvmAddress, ctx: &mut WidgetContext<'_>) {
+        let Some(pos) = self.addresses.iter().position(|a| *a == address) else {
             return;
         };
         self.addresses.remove(pos);
         if let Some(service) = self.service.as_mut() {
             service.stop_wallet(address);
         }
-        self.overviews.remove(address);
-        self.details.retain(|(addr, _), _| addr != address);
+        self.overviews.remove(&address);
+        self.details.retain(|(addr, _), _| *addr != address);
         if self
             .hovered_timeline
-            .as_ref()
             .is_some_and(|(addr, _)| addr == address)
         {
             self.hovered_timeline = None;
         }
-        if matches!(&self.page, WalletPage::Detail { address: current, .. } if current == address) {
+        if matches!(self.page, WalletPage::Detail { address: current, .. } if current == address) {
             self.page = WalletPage::Overview;
             self.detail_scroll_y = 0.0;
         }
@@ -573,7 +567,7 @@ impl HyperliquidWalletWidget {
                             let positive = snapshot
                                 .summary
                                 .unrealized_pnl
-                                .is_none_or(|pnl| pnl.inner() >= 0);
+                                .is_none_or(|pnl| pnl >= Decimal::ZERO);
                             row.pending_flash = Some(positive);
                         }
                         row.overview = Some(snapshot);
@@ -652,7 +646,7 @@ impl HyperliquidWalletWidget {
                     }
                 }
                 OverviewUiAction::RetryAllFailed => {
-                    let failed: Vec<WalletAddress> = self
+                    let failed: Vec<EvmAddress> = self
                         .addresses
                         .iter()
                         .filter(|addr| {
@@ -660,10 +654,10 @@ impl HyperliquidWalletWidget {
                                 .get(*addr)
                                 .is_some_and(|row| row.error.is_some())
                         })
-                        .cloned()
+                        .copied()
                         .collect();
                     for addr in failed {
-                        self.start_overview_for(&addr);
+                        self.start_overview_for(addr);
                     }
                     self.toolbar_dirty = true;
                     self.ui_dirty = true;
@@ -672,15 +666,16 @@ impl HyperliquidWalletWidget {
                     self.open_detail(address, DetailTab::Spot);
                 }
                 OverviewUiAction::CopyAddress(address) => {
-                    ctx.host.set_clipboard(address.as_str());
+                    let hex = address.to_hex();
+                    ctx.host.set_clipboard(hex.as_str());
                 }
                 OverviewUiAction::RetryWallet(address) => {
-                    self.start_overview_for(&address);
+                    self.start_overview_for(address);
                     self.toolbar_dirty = true;
                     self.ui_dirty = true;
                 }
                 OverviewUiAction::DeleteWallet(address) => {
-                    self.delete_address(&address, ctx);
+                    self.delete_address(address, ctx);
                 }
                 OverviewUiAction::ScrollOverview(delta_y) => {
                     let next = (self.overview_scroll_y - delta_y).max(0.0);
@@ -698,18 +693,17 @@ impl HyperliquidWalletWidget {
                             px(world_pos.x.value() - geom.world_rect.origin.x.value()),
                             px(world_pos.y.value() - geom.world_rect.origin.y.value()),
                         );
-                        self.hovered_timeline = Some((address.clone(), local));
-                        self.update_timeline_hover_in_place(ctx, &address, Some(local));
+                        self.hovered_timeline = Some((address, local));
+                        self.update_timeline_hover_in_place(ctx, address, Some(local));
                     }
                 }
                 OverviewUiAction::TimelineLeave(address) => {
                     if self
                         .hovered_timeline
-                        .as_ref()
-                        .is_some_and(|(addr, _)| addr == &address)
+                        .is_some_and(|(addr, _)| addr == address)
                     {
                         self.hovered_timeline = None;
-                        self.update_timeline_hover_in_place(ctx, &address, None);
+                        self.update_timeline_hover_in_place(ctx, address, None);
                     }
                 }
             }
@@ -730,13 +724,14 @@ impl HyperliquidWalletWidget {
                     self.ui_dirty = true;
                 }
                 DetailUiAction::CopyAddress(address) => {
-                    ctx.host.set_clipboard(address.as_str());
+                    let hex = address.to_hex();
+                    ctx.host.set_clipboard(hex.as_str());
                 }
                 DetailUiAction::Refresh | DetailUiAction::Retry => {
                     self.refresh_active_detail();
                 }
                 DetailUiAction::SelectTab(next_tab) => {
-                    if let WalletPage::Detail { address, tab } = self.page.clone()
+                    if let WalletPage::Detail { address, tab } = self.page
                         && tab != next_tab
                     {
                         self.open_detail(address, next_tab);
@@ -775,9 +770,9 @@ impl HyperliquidWalletWidget {
                         .unwrap_or_default();
                     match validate_add_address(&self.addresses, typed.as_str()) {
                         Ok(address) => {
-                            self.addresses.push(address.clone());
+                            self.addresses.push(address);
                             self.ensure_service(ctx);
-                            self.start_overview_for(&address);
+                            self.start_overview_for(address);
                             ctx.mark_config_dirty();
                             if let Some(dialog) = self.dialog.as_mut() {
                                 dialog.clear_input();
@@ -793,7 +788,7 @@ impl HyperliquidWalletWidget {
                     }
                 }
                 DialogAction::RemoveAddress(address) => {
-                    self.delete_address(&address, ctx);
+                    self.delete_address(address, ctx);
                 }
                 DialogAction::ScrollList(delta_y) => {
                     if let Some(dialog) = self.dialog.as_mut() {
@@ -823,22 +818,22 @@ impl Widget for HyperliquidWalletWidget {
     fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
         let (addresses, config_changed) = sanitize_addresses(init.config.addresses);
         let mut warm = init.warm.unwrap_or_default();
-        let mut overviews: AHashMap<WalletAddress, OverviewRowState> =
+        let mut overviews: AHashMap<EvmAddress, OverviewRowState> =
             AHashMap::with_capacity(addresses.len());
-        for addr in &addresses {
+        for &addr in &addresses {
             overviews.insert(
-                addr.clone(),
+                addr,
                 OverviewRowState {
                     generation: 0,
                     stream_running: false,
-                    overview: warm.overviews.remove(addr),
-                    timeline: warm.timelines.remove(addr),
+                    overview: warm.overviews.remove(&addr),
+                    timeline: warm.timelines.remove(&addr),
                     error: None,
                     pending_flash: None,
                 },
             );
         }
-        let mut details: AHashMap<(WalletAddress, DetailTab), DetailSlotState> =
+        let mut details: AHashMap<(EvmAddress, DetailTab), DetailSlotState> =
             AHashMap::with_capacity(warm.details.len());
         for ((addr, tab), snap) in warm.details {
             if addresses.contains(&addr) {
@@ -860,14 +855,17 @@ impl Widget for HyperliquidWalletWidget {
             _ => WalletPage::Overview,
         };
 
-        let connector = ctx.host.service::<MarketParticipantsConnector>();
-        let service = connector.as_ref().map(|conn| {
-            HyperliquidWalletService::new(
-                Arc::clone(conn),
+        let catalog = ctx.host.service::<dyn CatalogReader>();
+        let wallet_source = ctx.host.service::<dyn HyperliquidWalletSource>();
+        let service = match (&catalog, &wallet_source) {
+            (Some(cat), Some(ws)) => Some(HyperliquidWalletService::new(
+                Arc::clone(cat),
+                Arc::clone(ws),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
-            )
-        });
+            )),
+            _ => None,
+        };
         let last_time_zone = ctx.host.current_time_zone(ctx.reactive);
 
         let mut widget = Self {
@@ -879,11 +877,12 @@ impl Widget for HyperliquidWalletWidget {
             page,
             overview_scroll_y: warm.overview_scroll_y,
             detail_scroll_y: 0.0,
-            connector,
+            catalog,
+            wallet_source,
             service,
             routes_loaded: false,
             last_host_catalog_gen: ctx.host.catalog.generation(),
-            last_connector_catalog_gen: None,
+            last_catalog_gen: None,
             last_time_zone,
             last_body_size: LogicalSize::ZERO,
             overview_actions: Rc::new(RefCell::new(Vec::new())),
@@ -916,21 +915,16 @@ impl Widget for HyperliquidWalletWidget {
             old.close(&mut ctx.ui);
         }
 
-        if self.connector.is_none() {
+        if self.catalog.is_none() || self.wallet_source.is_none() {
             self.ensure_service(ctx);
-            if self.connector.is_some() {
+            if self.service.is_some() {
                 self.reconcile_catalog(ctx);
             }
         }
 
         let host_gen = ctx.host.catalog.generation();
-        let connector_gen = self
-            .connector
-            .as_ref()
-            .map(|conn| conn.catalog().generation_id());
-        if host_gen != self.last_host_catalog_gen
-            || connector_gen != self.last_connector_catalog_gen
-        {
+        let catalog_gen = self.catalog.as_ref().map(|cat| cat.snapshot().generation());
+        if host_gen != self.last_host_catalog_gen || catalog_gen != self.last_catalog_gen {
             self.reconcile_catalog(ctx);
         }
 
@@ -974,11 +968,11 @@ impl Widget for HyperliquidWalletWidget {
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
         self.reconcile_catalog(ctx);
-        match self.page.clone() {
+        match self.page {
             WalletPage::Overview => {
                 let addresses = self.addresses.clone();
                 for addr in addresses {
-                    self.start_overview_for(&addr);
+                    self.start_overview_for(addr);
                 }
             }
             WalletPage::Detail { .. } => {
@@ -1017,18 +1011,18 @@ impl Widget for HyperliquidWalletWidget {
     fn dehydrate(&mut self) -> Option<Self::Warm> {
         let mut overviews = AHashMap::with_capacity(self.overviews.len());
         let mut timelines = AHashMap::with_capacity(self.overviews.len());
-        for (addr, row) in &self.overviews {
+        for (&addr, row) in &self.overviews {
             if let Some(snap) = &row.overview {
-                overviews.insert(addr.clone(), Arc::clone(snap));
+                overviews.insert(addr, Arc::clone(snap));
             }
             if let Some(snap) = &row.timeline {
-                timelines.insert(addr.clone(), Arc::clone(snap));
+                timelines.insert(addr, Arc::clone(snap));
             }
         }
         let mut details = AHashMap::with_capacity(self.details.len());
-        for (key, slot) in &self.details {
+        for (&key, slot) in &self.details {
             if let Some(snap) = &slot.snapshot {
-                details.insert(key.clone(), Arc::clone(snap));
+                details.insert(key, Arc::clone(snap));
             }
         }
         if overviews.is_empty() && timelines.is_empty() && details.is_empty() {
@@ -1058,7 +1052,7 @@ impl Widget for HyperliquidWalletWidget {
 
 struct OverviewCardParams<'a> {
     parent: NodeId,
-    address: &'a WalletAddress,
+    address: EvmAddress,
     row_state: Option<&'a OverviewRowState>,
     card_width: f32,
     pointer_local: Option<LogicalPoint>,
@@ -1084,6 +1078,7 @@ fn mount_overview_card(
         dispatcher,
     } = params;
 
+    let addr_text = address.to_hex();
     let palette = ui.theme.palette;
     let card = ui.mount_box(
         parent,
@@ -1095,22 +1090,16 @@ fn mount_overview_card(
             .overflow_hidden(),
         ui.theme.surface_visual(SurfaceRole::FlatRow),
     );
-    ui.set_a11y(
-        card,
-        accesskit::Role::Group,
-        SmolStr::new(address.as_str()),
-        None,
-    );
+    ui.set_a11y(card, accesskit::Role::Group, addr_text.clone(), None);
     ui.set_focusable(card, FocusPolicy::TabStop);
     ui.set_cursor(card, Cursor::Pointer);
 
-    let open_addr = address.clone();
     let open_q = Rc::clone(actions);
     let open_wake = dispatcher.clone();
     wire_click_handler(ui, card, false, move || {
         open_q
             .borrow_mut()
-            .push(OverviewUiAction::OpenDetail(open_addr.clone()));
+            .push(OverviewUiAction::OpenDetail(address));
         open_wake.wake();
     });
 
@@ -1160,7 +1149,7 @@ fn mount_overview_card(
     addr_style.max_lines = Some(1);
     ui.mount_text_styled(
         addr_group,
-        SmolStr::new(address.as_str()),
+        addr_text.clone(),
         addr_style,
         LayoutStyle::default()
             .flex_grow(1.0)
@@ -1195,9 +1184,8 @@ fn mount_overview_card(
     let copy_label = format_smolstr!(
         "{} {}",
         lang.text("window.account.copy_wallet_address"),
-        address.as_str()
+        addr_text
     );
-    let copy_addr = address.clone();
     let copy_q = Rc::clone(actions);
     let copy_wake = dispatcher.clone();
     IconButton::new(IconName::Copy, copy_label)
@@ -1206,13 +1194,12 @@ fn mount_overview_card(
         .mount_with(ui, btn_group, move || {
             copy_q
                 .borrow_mut()
-                .push(OverviewUiAction::CopyAddress(copy_addr.clone()));
+                .push(OverviewUiAction::CopyAddress(address));
             copy_wake.wake();
         });
 
     if overview_err.is_some() {
-        let retry_label = format_smolstr!("{} {}", lang.text("common.retry"), address.as_str());
-        let retry_addr = address.clone();
+        let retry_label = format_smolstr!("{} {}", lang.text("common.retry"), addr_text);
         let retry_q = Rc::clone(actions);
         let retry_wake = dispatcher.clone();
         IconButton::new(IconName::Refresh, retry_label)
@@ -1221,17 +1208,16 @@ fn mount_overview_card(
             .mount_with(ui, btn_group, move || {
                 retry_q
                     .borrow_mut()
-                    .push(OverviewUiAction::RetryWallet(retry_addr.clone()));
+                    .push(OverviewUiAction::RetryWallet(address));
                 retry_wake.wake();
             });
     }
 
-    let remove_label = t_smol!(
+    let remove_label = i18n::t!(
         lang.translate(),
         "widget.hyperliquid_wallet.remove_address",
-        address = address.as_str()
+        address = addr_text.as_str()
     );
-    let del_addr = address.clone();
     let del_q = Rc::clone(actions);
     let del_wake = dispatcher.clone();
     IconButton::new(IconName::Trash, remove_label)
@@ -1240,7 +1226,7 @@ fn mount_overview_card(
         .mount_with(ui, btn_group, move || {
             del_q
                 .borrow_mut()
-                .push(OverviewUiAction::DeleteWallet(del_addr.clone()));
+                .push(OverviewUiAction::DeleteWallet(address));
             del_wake.wake();
         });
 
@@ -1259,7 +1245,6 @@ fn mount_overview_card(
     if let (Some(err), None) = (overview_err, overview_snap) {
         let err_banner =
             AlertBanner::new(err.localize(lang), AlertTone::Danger).mount(ui, metrics_row);
-        let retry_addr = address.clone();
         let retry_q = Rc::clone(actions);
         let retry_wake = dispatcher.clone();
         Button::new(lang.text("common.retry"))
@@ -1268,7 +1253,7 @@ fn mount_overview_card(
             .mount_with(ui, err_banner, move || {
                 retry_q
                     .borrow_mut()
-                    .push(OverviewUiAction::RetryWallet(retry_addr.clone()));
+                    .push(OverviewUiAction::RetryWallet(address));
                 retry_wake.wake();
             });
     } else {
@@ -1276,20 +1261,20 @@ fn mount_overview_card(
             Some(snap) => {
                 let spot = snap.summary.spot_value.map_or_else(
                     || SmolStr::new_static("--"),
-                    |v| snap.precision.format_money_quantity(v),
+                    |v| snap.precision.format_money(v),
                 );
                 let perp = snap.summary.perpetual_value.map_or_else(
                     || SmolStr::new_static("--"),
-                    |v| snap.precision.format_money_quantity(v),
+                    |v| snap.precision.format_money(v),
                 );
                 let (upnl, col) = match snap.summary.unrealized_pnl {
                     Some(v) => {
-                        let col = match v.inner().cmp(&0) {
+                        let col = match v.cmp(&Decimal::ZERO) {
                             std::cmp::Ordering::Greater => palette.market_up,
                             std::cmp::Ordering::Less => palette.market_down,
                             std::cmp::Ordering::Equal => palette.text_muted,
                         };
-                        (snap.precision.format_profit_or_loss(v), col)
+                        (snap.precision.format_money_profit(v), col)
                     }
                     None => (SmolStr::new_static("--"), palette.text_muted),
                 };
@@ -1348,7 +1333,7 @@ fn mount_overview_card(
         format_smolstr!(
             "{} {}",
             lang.text("widget.hyperliquid_wallet.timeline_title"),
-            address.as_str()
+            addr_text
         ),
         None,
     );
@@ -1439,7 +1424,6 @@ fn mount_overview_card(
     }
 
     for phase in [EventPhase::Target, EventPhase::Bubble] {
-        let hover_addr = address.clone();
         let hover_q = Rc::clone(actions);
         let hover_wake = dispatcher.clone();
         ui.window
@@ -1448,7 +1432,7 @@ fn mount_overview_card(
                 RoutedEvent::PointerMove { position, .. }
                 | RoutedEvent::PointerEnter { position } => {
                     hover_q.borrow_mut().push(OverviewUiAction::TimelineHover {
-                        address: hover_addr.clone(),
+                        address,
                         world_pos: position,
                     });
                     hover_wake.wake();
@@ -1458,7 +1442,6 @@ fn mount_overview_card(
             });
     }
     {
-        let leave_addr = address.clone();
         let leave_q = Rc::clone(actions);
         let leave_wake = dispatcher.clone();
         ui.window
@@ -1467,7 +1450,7 @@ fn mount_overview_card(
                 if matches!(ev.event, RoutedEvent::PointerLeave) {
                     leave_q
                         .borrow_mut()
-                        .push(OverviewUiAction::TimelineLeave(leave_addr.clone()));
+                        .push(OverviewUiAction::TimelineLeave(address));
                     leave_wake.wake();
                 }
                 Propagation::Continue

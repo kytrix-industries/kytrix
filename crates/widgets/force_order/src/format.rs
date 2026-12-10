@@ -1,46 +1,46 @@
-use market_participants_connector::venue::definition::venues_supporting;
-use market_participants_model::{
-    decimal::UnixMillis,
-    identifier::VenueId,
-    listing::{route::VenueRoute, rules::ListingPrecision},
-    market::book::ListingForceOrder,
-    routing::CapabilityId,
-};
+use data_core::{Decimal, UnixMillis, format_decimal_places};
+use market_model::{CapabilityId, ForceOrder, VenueId, VenueRoute, venues_supporting};
 use smol_str::{SmolStr, format_smolstr};
 use time::{OffsetDateTime, UtcOffset};
 use ui_kit::kit::IconName;
 use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
 
-use crate::model::ForceOrderError;
+use crate::model::{ForceOrderError, ForceOrderPrecision};
+
+fn format_with_tick(value: Decimal, tick: Decimal) -> SmolStr {
+    if tick <= Decimal::ZERO {
+        return format_smolstr!("{value}");
+    }
+    let places = tick.normalize().scale();
+    let rounded = value
+        .checked_div(tick)
+        .and_then(|ratio| ratio.round().checked_mul(tick))
+        .unwrap_or(value);
+    format_decimal_places(rounded, places)
+}
 
 pub fn format_force_order_price(
-    order: &ListingForceOrder,
-    precision: Option<ListingPrecision>,
+    order: &ForceOrder,
+    precision: Option<ForceOrderPrecision>,
 ) -> SmolStr {
     match precision {
-        Some(precision) => order
-            .price
-            .value
-            .format_and_round_tick(precision.price_tick),
-        None => format_smolstr!("{}", order.price.value),
+        Some(precision) => format_with_tick(order.price, precision.price_tick),
+        None => format_smolstr!("{}", order.price),
     }
 }
 
 pub fn format_force_order_amount(
-    order: &ListingForceOrder,
-    precision: Option<ListingPrecision>,
+    order: &ForceOrder,
+    precision: Option<ForceOrderPrecision>,
 ) -> SmolStr {
     match precision {
-        Some(precision) => order
-            .quantity
-            .value
-            .format_and_round_tick(precision.quantity_tick),
-        None => format_smolstr!("{}", order.quantity.value),
+        Some(precision) => format_with_tick(order.quantity, precision.qty_step),
+        None => format_smolstr!("{}", order.quantity),
     }
 }
 
 pub fn format_force_order_time(timestamp: UnixMillis, offset: UtcOffset) -> SmolStr {
-    let nanos = i128::from(timestamp) * 1_000_000;
+    let nanos = i128::from(timestamp.as_i64()) * 1_000_000;
     let Ok(utc) = OffsetDateTime::from_unix_timestamp_nanos(nanos) else {
         return SmolStr::new_static("--:--:--.---");
     };
@@ -57,14 +57,7 @@ pub fn format_force_order_time(timestamp: UnixMillis, offset: UtcOffset) -> Smol
 }
 
 pub fn venue_display_name(venue: VenueId, lang: &LanguageState) -> SmolStr {
-    let key = match venue {
-        VenueId::Binance => "venue.binance",
-        VenueId::Okx => "venue.okx",
-        VenueId::Hyperliquid => "venue.hyperliquid",
-        VenueId::Longbridge => "venue.longbridge",
-        VenueId::Polymarket => "venue.polymarket",
-    };
-    lang.text(key)
+    lang.text(venue.display_name_key())
 }
 
 pub fn route_display_label(route: &VenueRoute, lang: &LanguageState) -> SmolStr {
@@ -94,7 +87,7 @@ pub fn joined_supported_venues(lang: &LanguageState) -> SmolStr {
 pub fn grid_a11y_label(lang: &LanguageState) -> SmolStr {
     let markets = joined_supported_venues(lang);
     lang.translate()
-        .translate_with("widget.force_order.table", &[("markets", &markets)])
+        .format("widget.force_order.table", &[("markets", &markets)])
 }
 
 pub fn market_unloaded_notice(lang: &LanguageState) -> NoticeSpec {
@@ -102,7 +95,7 @@ pub fn market_unloaded_notice(lang: &LanguageState) -> NoticeSpec {
     let markets_btn = lang.text("window.market_participants.title");
     let raw = lang
         .translate()
-        .translate_with("common.market_not_loaded", &[("markets", &markets)]);
+        .format("common.market_not_loaded", &[("markets", &markets)]);
     let unwrapped = strip_paragraph_markup(raw.as_str());
     let cleaned = replace_kbd_markup(unwrapped.as_str(), markets_btn.as_str());
     let mut lines = cleaned.lines().map(str::trim).filter(|l| !l.is_empty());

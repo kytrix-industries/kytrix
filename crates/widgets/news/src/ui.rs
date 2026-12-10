@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use i18n::t_smol;
+use i18n::t;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::{
@@ -223,7 +223,7 @@ struct RowRenderEnv<'a> {
 fn render_news_row(ctx: &mut UiContext<'_>, slot: NodeId, item: &NewsItem, env: &RowRenderEnv<'_>) {
     let time_text = format_timestamp(item.timestamp, env.time_zone);
     let category_text = env.lang.text(item.category.label_key());
-    let a11y_label = t_smol!(
+    let a11y_label = t!(
         env.lang.translate(),
         "widget.news.item",
         category = category_text,

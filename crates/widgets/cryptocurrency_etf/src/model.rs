@@ -1,12 +1,13 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
+    fmt,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use i18n::t_smol;
-use kytrix_proto::types::v1 as proto_types;
-use kytrix_service_provider::service::engine::{ErrorCode, KytrixServiceError};
+use data_core::LocalizedError as _;
+use i18n::t;
+use kytrix_model::{CryptocurrencyEtf, KytrixError};
 use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
@@ -119,7 +120,7 @@ impl EtfWindow {
 
     pub fn localized_label(self, lang: &LanguageState) -> SmolStr {
         match self.day_limit() {
-            Some(count) => t_smol!(
+            Some(count) => t!(
                 lang.translate(),
                 "widget.cryptocurrency_etf.days",
                 count = count
@@ -254,23 +255,23 @@ impl EtfParseError {
         let tr = lang.translate();
         match self {
             Self::InvalidDate { value, .. } => {
-                t_smol!(
+                t!(
                     tr,
                     "error.cryptocurrency_etf.invalid_date",
                     value = value.as_str()
                 )
             }
-            Self::DuplicateDate { date, .. } => t_smol!(
+            Self::DuplicateDate { date, .. } => t!(
                 tr,
                 "error.cryptocurrency_etf.duplicate_date",
                 value = format_header_date(*date)
             ),
-            Self::TooManyRows { maximum, .. } => t_smol!(
+            Self::TooManyRows { maximum, .. } => t!(
                 tr,
                 "error.cryptocurrency_etf.too_many_rows",
                 maximum = maximum
             ),
-            Self::InvalidNumber { value, .. } => t_smol!(
+            Self::InvalidNumber { value, .. } => t!(
                 tr,
                 "error.cryptocurrency_etf.invalid_number",
                 value = value.as_str()
@@ -291,77 +292,54 @@ pub enum EtfError {
     #[error("the cryptocurrency ETF request timed out after {0:?}")]
     Timeout(Duration),
     #[error("the cryptocurrency ETF request failed: {0}")]
-    Service(KytrixServiceError),
+    Service(KytrixError),
     #[error("the cryptocurrency ETF payload was invalid: {0}")]
     Parse(#[from] EtfParseError),
 }
 
-impl From<KytrixServiceError> for EtfError {
-    fn from(error: KytrixServiceError) -> Self {
+impl From<KytrixError> for EtfError {
+    fn from(error: KytrixError) -> Self {
         match error {
-            KytrixServiceError::Server(ErrorCode::EntitlementRequired) => Self::EntitlementRequired,
+            KytrixError::EntitlementRequired => Self::EntitlementRequired,
             other => Self::Service(other),
         }
     }
 }
 
 impl EtfError {
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::EntitlementRequired => "entitlement_required",
             Self::Unavailable => "unavailable",
             Self::Timeout(_) => "timeout",
             Self::Parse(parse) => parse.code(),
-            Self::Service(service) => match service {
-                KytrixServiceError::InvalidUrl(_) => "invalid_url",
-                KytrixServiceError::Connect(_) => "connect",
-                KytrixServiceError::Authentication(_) => "authentication",
-                KytrixServiceError::Read(_) => "read",
-                KytrixServiceError::Write(_) => "write",
-                KytrixServiceError::Timeout => "timeout",
-                KytrixServiceError::Closed => "closed",
-                KytrixServiceError::Protocol(_) => "protocol",
-                KytrixServiceError::Disconnected => "disconnected",
-                KytrixServiceError::SlowSubscriber => "slow_subscriber",
-                KytrixServiceError::AccountChanged => "account_changed",
-                KytrixServiceError::RouteChanged => "route_changed",
-                KytrixServiceError::Server(code) => match code {
-                    ErrorCode::Unspecified => "server_unspecified",
-                    ErrorCode::RateLimit => "server_rate_limit",
-                    ErrorCode::EntitlementRequired => "entitlement_required",
-                    ErrorCode::FinancialIndexTopicLimitExceeded => "server_index_limit",
-                    ErrorCode::InvalidTopic => "server_invalid_topic",
-                    ErrorCode::AuthenticationUnavailable => "server_authentication_unavailable",
-                    ErrorCode::InvalidRequest => "server_invalid_request",
-                    ErrorCode::NotReady => "server_not_ready",
-                    ErrorCode::InvalidArgument => "server_invalid_argument",
-                    ErrorCode::NotFound => "server_not_found",
-                    ErrorCode::QuotaExceeded => "server_quota_exceeded",
-                    ErrorCode::ProtectedAccount => "server_protected_account",
-                    ErrorCode::UpstreamUnavailable => "server_upstream_unavailable",
-                    ErrorCode::Timeout => "server_timeout",
-                    ErrorCode::MutationUnknown => "server_mutation_unknown",
-                    ErrorCode::Protocol => "server_protocol",
-                },
-            },
+            Self::Service(service) => {
+                let key = service.i18n_key();
+                key.strip_prefix("error.kytrix.").unwrap_or(key)
+            }
         }
     }
 
     pub const fn is_entitlement_required(&self) -> bool {
-        matches!(self, Self::EntitlementRequired)
+        matches!(
+            self,
+            Self::EntitlementRequired | Self::Service(KytrixError::EntitlementRequired)
+        )
     }
 
     pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
         match self {
-            Self::EntitlementRequired => lang.text("error.kytrix.server_entitlement_required"),
+            Self::EntitlementRequired => {
+                localize_kytrix_error(&KytrixError::EntitlementRequired, lang)
+            }
             Self::Unavailable => lang.text("error.cryptocurrency_etf.stream_unavailable"),
-            Self::Timeout(timeout) => t_smol!(
+            Self::Timeout(timeout) => t!(
                 lang.translate(),
                 "error.cryptocurrency_etf.timeout",
                 seconds = timeout.as_secs()
             ),
             Self::Parse(parse) => parse.localized_message(lang),
-            Self::Service(service) => localize_kytrix_service_error(service, lang),
+            Self::Service(service) => localize_kytrix_error(service, lang),
         }
     }
 
@@ -373,54 +351,26 @@ impl EtfError {
     }
 }
 
-fn localize_kytrix_service_error(error: &KytrixServiceError, lang: &LanguageState) -> SmolStr {
+fn localize_kytrix_error(error: &KytrixError, lang: &LanguageState) -> SmolStr {
+    let key = error.i18n_key();
+    let detail: &dyn fmt::Display = match error {
+        KytrixError::Network { reason }
+        | KytrixError::Protocol { reason }
+        | KytrixError::InvalidArgument { reason } => reason,
+        other => other,
+    };
+    let args: &[(&str, &dyn fmt::Display)] = &[("detail", detail)];
     let translate = lang.translate();
-    match error {
-        KytrixServiceError::InvalidUrl(detail) => {
-            t_smol!(translate, "error.kytrix.invalid_url", detail = detail)
-        }
-        KytrixServiceError::Connect(detail) => {
-            t_smol!(translate, "error.kytrix.connect", detail = detail)
-        }
-        KytrixServiceError::Authentication(detail) => {
-            t_smol!(translate, "error.kytrix.authentication", detail = detail)
-        }
-        KytrixServiceError::Read(detail) => {
-            t_smol!(translate, "error.kytrix.read", detail = detail)
-        }
-        KytrixServiceError::Write(detail) => {
-            t_smol!(translate, "error.kytrix.write", detail = detail)
-        }
-        KytrixServiceError::Timeout => lang.text("error.kytrix.timeout"),
-        KytrixServiceError::Closed => lang.text("error.kytrix.closed"),
-        KytrixServiceError::Protocol(detail) => {
-            t_smol!(translate, "error.kytrix.protocol", detail = detail)
-        }
-        KytrixServiceError::Disconnected => lang.text("error.kytrix.disconnected"),
-        KytrixServiceError::SlowSubscriber => lang.text("error.kytrix.slow_subscriber"),
-        KytrixServiceError::AccountChanged => lang.text("error.kytrix.account_changed"),
-        KytrixServiceError::RouteChanged => lang.text("error.kytrix.route_changed"),
-        KytrixServiceError::Server(code) => lang.text(match code {
-            ErrorCode::Unspecified => "error.kytrix.server_unspecified",
-            ErrorCode::RateLimit => "error.kytrix.server_rate_limit",
-            ErrorCode::EntitlementRequired => "error.kytrix.server_entitlement_required",
-            ErrorCode::FinancialIndexTopicLimitExceeded => "error.kytrix.server_index_limit",
-            ErrorCode::InvalidTopic => "error.kytrix.server_invalid_topic",
-            ErrorCode::AuthenticationUnavailable => {
-                "error.kytrix.server_authentication_unavailable"
-            }
-            ErrorCode::InvalidRequest => "error.kytrix.server_invalid_request",
-            ErrorCode::NotReady => "error.kytrix.server_not_ready",
-            ErrorCode::InvalidArgument => "error.kytrix.server_invalid_argument",
-            ErrorCode::NotFound => "error.kytrix.server_not_found",
-            ErrorCode::QuotaExceeded => "error.kytrix.server_quota_exceeded",
-            ErrorCode::ProtectedAccount => "error.kytrix.server_protected_account",
-            ErrorCode::UpstreamUnavailable => "error.kytrix.server_upstream_unavailable",
-            ErrorCode::Timeout => "error.kytrix.server_timeout",
-            ErrorCode::MutationUnknown => "error.kytrix.server_mutation_unknown",
-            ErrorCode::Protocol => "error.kytrix.server_protocol",
-        }),
+    if let Some(text) = translate.try_format(key, args) {
+        return text;
     }
+    if let Some(suffix) = key.strip_prefix("error.kytrix.") {
+        let server_key = format_smolstr!("error.kytrix.server_{suffix}");
+        if let Some(text) = translate.try_format(server_key.as_str(), args) {
+            return text;
+        }
+    }
+    lang.text(key)
 }
 
 pub fn logged_out_notice(lang: &LanguageState) -> NoticeSpec {
@@ -610,11 +560,11 @@ where
     })
 }
 
-pub fn parse_etf(wire: proto_types::CryptocurrencyEtf) -> Result<EtfSnapshot, EtfParseError> {
+pub fn parse_etf(data: CryptocurrencyEtf) -> Result<EtfSnapshot, EtfParseError> {
     let btc = parse_asset_rows(
         EtfAsset::Btc,
         &BTC_FUNDS,
-        wire.btc.iter().map(|(date, row)| {
+        data.btc.iter().map(|(date, row)| {
             (
                 date.as_str(),
                 [
@@ -637,7 +587,7 @@ pub fn parse_etf(wire: proto_types::CryptocurrencyEtf) -> Result<EtfSnapshot, Et
     let eth = parse_asset_rows(
         EtfAsset::Eth,
         &ETH_FUNDS,
-        wire.eth.iter().map(|(date, row)| {
+        data.eth.iter().map(|(date, row)| {
             (
                 date.as_str(),
                 [
@@ -658,7 +608,7 @@ pub fn parse_etf(wire: proto_types::CryptocurrencyEtf) -> Result<EtfSnapshot, Et
     let sol = parse_asset_rows(
         EtfAsset::Sol,
         &SOL_FUNDS,
-        wire.sol.iter().map(|(date, row)| {
+        data.sol.iter().map(|(date, row)| {
             (
                 date.as_str(),
                 [
@@ -675,7 +625,7 @@ pub fn parse_etf(wire: proto_types::CryptocurrencyEtf) -> Result<EtfSnapshot, Et
     let hype = parse_asset_rows(
         EtfAsset::Hype,
         &HYPE_FUNDS,
-        wire.hype.iter().map(|(date, row)| {
+        data.hype.iter().map(|(date, row)| {
             (
                 date.as_str(),
                 [row.bhyp.as_str(), row.thyp.as_str(), row.hypg.as_str()],
@@ -685,7 +635,7 @@ pub fn parse_etf(wire: proto_types::CryptocurrencyEtf) -> Result<EtfSnapshot, Et
 
     Ok(EtfSnapshot {
         datasets: [Arc::new(btc), Arc::new(eth), Arc::new(sol), Arc::new(hype)],
-        timestamp: wire.timestamp,
+        timestamp: data.timestamp.as_i64(),
     })
 }
 
@@ -785,10 +735,10 @@ pub fn format_countdown(remaining_secs: u64) -> SmolStr {
 pub fn flow_caption(lang: &LanguageState, value: f64, name: &str) -> SmolStr {
     let tr = lang.translate();
     if value > 0.0 {
-        t_smol!(tr, "widget.cryptocurrency_etf.net_inflow", name = name)
+        t!(tr, "widget.cryptocurrency_etf.net_inflow", name = name)
     } else if value < 0.0 {
-        t_smol!(tr, "widget.cryptocurrency_etf.net_outflow", name = name)
+        t!(tr, "widget.cryptocurrency_etf.net_outflow", name = name)
     } else {
-        t_smol!(tr, "widget.cryptocurrency_etf.net_flow", name = name)
+        t!(tr, "widget.cryptocurrency_etf.net_flow", name = name)
     }
 }

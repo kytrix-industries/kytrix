@@ -1,12 +1,6 @@
 use std::{collections::BTreeSet, fs, path::Path};
 
-use app_config::{
-    widget::WidgetConfigSchemaVersion,
-    workspace::{
-        PaneSpec, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceLayout, WorkspacesDocument,
-    },
-};
-use i18n::language::codes::LanguageCode;
+use i18n::Locale;
 use smol_str::SmolStr;
 use ui_core::{
     headless::HeadlessBackend,
@@ -16,6 +10,10 @@ use ui_kit::theme::Appearance;
 use widget::{
     descriptor::{InstrumentKindFilter, InstrumentRole, WidgetCategory},
     identity::{PaneId, WidgetId, WorkspaceId},
+    persistence::{
+        PaneSpec, WORKSPACES_SCHEMA_VERSION, WidgetConfigSchemaVersion, WorkspaceEntry,
+        WorkspaceLayout, WorkspacesDocument,
+    },
     test_support::{
         WidgetTestHarness, assert_has_a11y_role, assert_no_visible_text_overlap,
         assert_non_zero_area, assert_not_blank, assert_region_changed,
@@ -113,16 +111,14 @@ fn catalogue_registers_all_23_active_widgets_and_matches_crates_on_disk() {
 
 #[test]
 fn every_registered_widget_translates_in_all_embedded_languages() {
-    let i18n = i18n::embedded::load().expect("embedded locales");
-    let languages = i18n.languages();
-    assert!(languages.contains(&LanguageCode::En));
-    assert!(languages.contains(&LanguageCode::ZhCn));
+    let i18n = i18n_locales::load_embedded().expect("embedded locales");
+    let languages = [Locale::En, Locale::ZhCn];
 
     let registry = build_registry().expect("catalogue");
     for cat in WidgetCategory::ALL {
         for key in [cat.label_key(), cat.description_key()] {
-            for &lang in &languages {
-                let translated = i18n.try_translate(lang, key);
+            for lang in languages {
+                let translated = i18n.try_text(lang, key);
                 assert!(
                     translated.is_some_and(|s| !s.trim().is_empty()),
                     "{cat:?} missing translation for key `{key}` in {lang:?}"
@@ -133,8 +129,8 @@ fn every_registered_widget_translates_in_all_embedded_languages() {
     for reg in registry.iter() {
         let desc = reg.descriptor();
         for key in std::iter::once(desc.display_name_key).chain(desc.description_key) {
-            for &lang in &languages {
-                let translated = i18n.try_translate(lang, key);
+            for lang in languages {
+                let translated = i18n.try_text(lang, key);
                 assert!(
                     translated.is_some_and(|s| !s.trim().is_empty()),
                     "{} missing translation for key `{key}` in {lang:?}",
@@ -212,12 +208,12 @@ fn all_23_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
         );
         assert_region_changed(&dark_frame, &light_frame, full, 0.25);
 
-        harness.set_language(LanguageCode::ZhCn);
+        harness.set_language(Locale::ZhCn);
         harness.pump_frames(2, 16.6);
         assert_no_visible_text_overlap(harness.window());
 
         harness.set_appearance(Appearance::Dark);
-        harness.set_language(LanguageCode::En);
+        harness.set_language(Locale::En);
         harness.pump_until_idle(60);
     }
 }

@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use i18n::t_smol;
+use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui_core::{
@@ -496,7 +496,7 @@ fn mount_footer_metrics(
             .gap(px(8.0), px(0.0)),
         VisualStyle::default(),
     );
-    let observed_text = t_smol!(
+    let observed_text = t!(
         lang.translate(),
         "widget.pentagon_pizza_index.observed_at",
         time = format_timestamp(reading.observed_at, time_zone)

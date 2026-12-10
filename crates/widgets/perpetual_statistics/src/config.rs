@@ -1,18 +1,8 @@
-use app_config::widget::{WidgetConfig, WidgetConfigSchemaVersion};
-use market_participants_connector::market::timeframe::StatisticsTimeFrame;
+use market_model::StatisticsTimeFrame;
 use serde::{Deserialize, Serialize};
+use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
 
-pub const TIMEFRAMES: [StatisticsTimeFrame; 9] = [
-    StatisticsTimeFrame::Minute5,
-    StatisticsTimeFrame::Minute15,
-    StatisticsTimeFrame::Minute30,
-    StatisticsTimeFrame::Hour1,
-    StatisticsTimeFrame::Hour2,
-    StatisticsTimeFrame::Hour4,
-    StatisticsTimeFrame::Hour6,
-    StatisticsTimeFrame::Hour12,
-    StatisticsTimeFrame::Day1,
-];
+pub const TIMEFRAMES: [StatisticsTimeFrame; 9] = StatisticsTimeFrame::ALL;
 
 pub const DEFAULT_TIMEFRAME: StatisticsTimeFrame = StatisticsTimeFrame::Minute5;
 

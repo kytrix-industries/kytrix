@@ -7,11 +7,9 @@ edition.workspace = true
 [dependencies]
 accesskit.workspace = true
 ahash.workspace = true
-app_config.workspace = true
+data_core.workspace = true
 i18n.workspace = true
-kytrix_proto.workspace = true
-kytrix_service_provider.workspace = true
-network.workspace = true
+kytrix_model.workspace = true
 serde.workspace = true
 smol_str = { workspace = true, features = ["serde"] }
 thiserror.workspace = true
@@ -23,6 +21,7 @@ ui_kit.workspace = true
 widget.workspace = true
 
 [dev-dependencies]
-kytrix_service_provider = { workspace = true, features = ["test-support"] }
+i18n_locales.workspace = true
+kytrix_model = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 widget = { workspace = true, features = ["test-support"] }

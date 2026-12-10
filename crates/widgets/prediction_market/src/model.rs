@@ -1,17 +1,12 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use i18n::t_smol;
-use market_participants_model::{
-    decimal::{Fraction, UnixMillis},
-    identifier::VenueId,
-    outcome::OutcomeLegRef,
-    prediction::{
-        PredictionEventRef, PredictionEventView, PredictionLeg, PredictionMarket,
-        PredictionMarketGroup, PredictionMarketRef, PredictionOrderBook, PredictionPricePoint,
-        PredictionRange, PredictionSeries,
-    },
+use data_core::{Decimal, LocalizedError as _, UnixMillis};
+use market_model::{
+    MarketError, PredictionEventDetail, PredictionEventRef, PredictionLeg, PredictionLegRef,
+    PredictionMarket, PredictionMarketRef, PredictionOrderBook, PredictionPricePoint,
+    PredictionRange, PredictionSeries, VenueId,
 };
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 use thiserror::Error;
 use ui_kit::kit::IconName;
 use widget::{
@@ -22,13 +17,19 @@ use widget::{
 pub const MAX_SERIES: usize = 12;
 pub const MAX_POINTS: usize = 4_096;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PredictionMarketGroup {
+    pub key: SmolStr,
+    pub label: SmolStr,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PredictionMarketSeries {
-    pub leg: OutcomeLegRef,
+    pub leg: PredictionLegRef,
     pub label: SmolStr,
     pub color_index: usize,
     pub points: Arc<[PredictionPricePoint]>,
-    pub latest: Option<Fraction>,
+    pub latest: Option<Decimal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,8 +42,8 @@ pub struct PredictionMarketChoice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PredictionOrderBookTarget {
     pub event: PredictionEventRef,
-    pub legs: Vec<PredictionLeg>,
-    pub leg: OutcomeLegRef,
+    pub legs: Vec<PredictionLegRef>,
+    pub leg: PredictionLegRef,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,7 +54,7 @@ pub struct PredictionMarketSnapshot {
     pub title: SmolStr,
     pub market: PredictionMarketRef,
     pub legs: Arc<[PredictionLeg]>,
-    pub default_leg: Option<OutcomeLegRef>,
+    pub default_leg: Option<PredictionLegRef>,
     pub markets: Arc<[PredictionMarketChoice]>,
     pub series: Arc<[PredictionMarketSeries]>,
     pub omitted: usize,
@@ -63,14 +64,14 @@ impl PredictionMarketSnapshot {
     pub fn from_loaded(
         revision: u64,
         range: PredictionRange,
-        event: PredictionEventView,
+        event: PredictionEventDetail,
         market: PredictionMarket,
         series: Vec<PredictionSeries>,
     ) -> Self {
         let selected = market.market.clone();
         let legs: Arc<[PredictionLeg]> = market.legs.clone().into();
         let default_leg = market.default_leg.clone();
-        let labels: BTreeMap<OutcomeLegRef, SmolStr> = market
+        let labels: BTreeMap<PredictionLegRef, SmolStr> = market
             .legs
             .iter()
             .map(|leg| (leg.leg.clone(), leg.label.clone()))
@@ -83,7 +84,10 @@ impl PredictionMarketSnapshot {
             .map(|candidate| PredictionMarketChoice {
                 market: candidate.market.clone(),
                 label: candidate.label.clone(),
-                group: candidate.group.clone(),
+                group: PredictionMarketGroup {
+                    key: candidate.group_key.clone(),
+                    label: candidate.group_label.clone(),
+                },
             })
             .collect();
 
@@ -130,7 +134,7 @@ impl PredictionMarketSnapshot {
     }
 
     pub fn with_live(mut self, updates: Vec<PredictionSeries>, revision: u64) -> Self {
-        let mut by_leg: BTreeMap<OutcomeLegRef, PredictionPricePoint> = updates
+        let mut by_leg: BTreeMap<PredictionLegRef, PredictionPricePoint> = updates
             .into_iter()
             .filter_map(|item| {
                 item.points
@@ -197,7 +201,7 @@ impl PredictionMarketSnapshot {
         if self.legs.is_empty() {
             return None;
         }
-        let has_leg = |leg: &OutcomeLegRef| self.legs.iter().any(|item| &item.leg == leg);
+        let has_leg = |leg: &PredictionLegRef| self.legs.iter().any(|item| &item.leg == leg);
         let leg = self
             .default_leg
             .clone()
@@ -206,12 +210,12 @@ impl PredictionMarketSnapshot {
             .or_else(|| self.legs.first().map(|item| item.leg.clone()))?;
         Some(PredictionOrderBookTarget {
             event: self.event.clone(),
-            legs: self.legs.iter().cloned().collect(),
+            legs: self.legs.iter().map(|item| item.leg.clone()).collect(),
             leg,
         })
     }
 
-    pub fn leg_label(&self, leg: &OutcomeLegRef) -> Option<SmolStr> {
+    pub fn leg_label(&self, leg: &PredictionLegRef) -> Option<SmolStr> {
         self.legs
             .iter()
             .find(|item| &item.leg == leg)
@@ -249,7 +253,7 @@ impl PredictionMarketSnapshot {
 }
 
 pub fn select_market_from_event(
-    event: &PredictionEventView,
+    event: &PredictionEventDetail,
     requested: Option<&PredictionMarketRef>,
 ) -> Option<PredictionMarket> {
     if let Some(requested) = requested
@@ -271,6 +275,17 @@ pub fn select_market_from_event(
         .cloned()
 }
 
+pub fn localize_market_error(error: &MarketError, lang: &LanguageState) -> SmolStr {
+    let key = error.i18n_key();
+    match error {
+        MarketError::Network { reason, .. } => lang.translate().format(key, &[("cause", reason)]),
+        MarketError::Protocol { reason } | MarketError::InvalidRequest { reason } => {
+            lang.translate().format(key, &[("operation", reason)])
+        }
+        _ => lang.text(key),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum PredictionMarketError {
     #[error("prediction market venue not loaded")]
@@ -285,8 +300,8 @@ pub enum PredictionMarketError {
     UnsupportedCapability,
     #[error("market service unavailable")]
     ServiceUnavailable,
-    #[error("prediction market network error: {detail}")]
-    Network { detail: SmolStr, retryable: bool },
+    #[error("prediction market error: {0}")]
+    Market(MarketError),
 }
 
 impl PredictionMarketError {
@@ -298,7 +313,7 @@ impl PredictionMarketError {
             Self::Disconnected => "disconnected",
             Self::UnsupportedCapability => "unsupported_capability",
             Self::ServiceUnavailable => "service_unavailable",
-            Self::Network { .. } => "network",
+            Self::Market(_) => "market",
         }
     }
 
@@ -309,7 +324,7 @@ impl PredictionMarketError {
             | Self::Timeout { .. }
             | Self::Disconnected
             | Self::ServiceUnavailable => true,
-            Self::Network { retryable, .. } => *retryable,
+            Self::Market(err) => err.is_retryable(),
         }
     }
 
@@ -318,26 +333,26 @@ impl PredictionMarketError {
         match self {
             Self::MarketUnloaded { venues } => {
                 let names = format_venue_list(venues, lang);
-                strip_html_tags(&t_smol!(
+                strip_html_tags(&i18n::t!(
                     translate,
                     "common.market_not_loaded",
                     markets = names
                 ))
             }
             Self::NoMarkets => lang.text("error.prediction_market.no_markets"),
-            Self::Timeout { seconds } => t_smol!(
+            Self::Timeout { seconds } => i18n::t!(
                 translate,
                 "error.prediction_market.timeout",
                 seconds = seconds
             ),
-            Self::Disconnected => t_smol!(
+            Self::Disconnected => i18n::t!(
                 translate,
                 "error.market.disconnected",
                 cause = lang.text("error.prediction_selector.interrupted")
             ),
             Self::UnsupportedCapability => lang.text("error.market.unsupported_capability"),
             Self::ServiceUnavailable => lang.text("error.prediction_selector.interrupted"),
-            Self::Network { detail, .. } => detail.clone(),
+            Self::Market(err) => localize_market_error(err, lang),
         }
     }
 
@@ -356,8 +371,8 @@ pub enum PredictionBookError {
     Timeout,
     #[error("prediction order book stream disconnected")]
     Disconnected,
-    #[error("prediction order book network error: {detail}")]
-    Network { detail: SmolStr },
+    #[error("prediction order book error: {0}")]
+    Market(MarketError),
 }
 
 impl PredictionBookError {
@@ -365,14 +380,14 @@ impl PredictionBookError {
         match self {
             Self::Timeout => lang.text("widget.prediction_market.book.timed_out"),
             Self::Disconnected => lang.text("error.prediction_selector.interrupted"),
-            Self::Network { detail } => detail.clone(),
+            Self::Market(err) => localize_market_error(err, lang),
         }
     }
 }
 
 pub fn market_not_loaded_notice(venues: &[VenueId], lang: &LanguageState) -> NoticeSpec {
     let names = format_venue_list(venues, lang);
-    let desc = strip_html_tags(&t_smol!(
+    let desc = strip_html_tags(&i18n::t!(
         lang.translate(),
         "common.market_not_loaded",
         markets = names
@@ -390,10 +405,9 @@ pub fn select_event_notice(lang: &LanguageState) -> NoticeSpec {
 }
 
 pub fn format_venue_name(venue: VenueId, lang: &LanguageState) -> SmolStr {
-    let key = format_smolstr!("venue.{}", venue.as_str());
     lang.translate()
-        .try_translate(key.as_str())
-        .unwrap_or_else(|| SmolStr::new(venue.as_str()))
+        .try_text(venue.display_name_key())
+        .unwrap_or_else(|| SmolStr::new_static(venue.as_str()))
 }
 
 pub fn format_venue_list(venues: &[VenueId], lang: &LanguageState) -> SmolStr {

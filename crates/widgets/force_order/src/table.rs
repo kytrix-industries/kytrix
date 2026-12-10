@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use market_participants_model::market::units::PositionSide;
+use market_model::PositionSide;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::{

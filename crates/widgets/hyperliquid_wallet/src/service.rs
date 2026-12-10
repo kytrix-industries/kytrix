@@ -1,28 +1,15 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use ahash::AHashSet;
+use data_core::{DataStream, Decimal, EvmAddress, StreamEvent, StreamState, UnixMillis};
 use futures::future::try_join_all;
-use market_participants_connector::{
-    account::{
-        domain::{
-            HyperliquidAssetContext, HyperliquidLedgerEvent, HyperliquidOpenOrder,
-            HyperliquidPerpetualPosition, HyperliquidPerpetualState, HyperliquidSpotBalance,
-            HyperliquidSpotPair, HyperliquidSpotState, HyperliquidTransferDirection,
-            HyperliquidUserFill, HyperliquidWalletUpdate,
-        },
-        hyperliquid::HyperliquidSubscription,
-    },
-    catalog::batch::CatalogEntry,
-    connector::MarketParticipantsConnector,
-};
-use market_participants_model::{
-    decimal::{Quantity, SignedQuantity},
-    identifier::WalletAddress,
-    listing::route::{VenueListingKey, VenueRoute},
-    market::{
-        account::AssetAmount,
-        price::MarketPrice,
-        units::{MarketQuantity, Side},
+use market_model::{
+    CatalogReader, HyperliquidWalletSource, ListingKey, PositionSide, TradeSide, VenueRoute,
+    hyperliquid::{
+        HyperliquidAssetContext, HyperliquidLedgerEvent, HyperliquidOpenOrder,
+        HyperliquidPerpetualPosition, HyperliquidPerpetualState, HyperliquidSpotBalance,
+        HyperliquidSpotPair, HyperliquidSpotState, HyperliquidTransferDirection,
+        HyperliquidUserFill, HyperliquidWalletUpdate,
     },
 };
 use smol_str::SmolStr;
@@ -33,8 +20,8 @@ use widget::async_bridge::{ChannelSender, StreamScope, WidgetChannel};
 
 use crate::{
     model::{
-        AccountSummary, AssetLabels, DetailData, DetailSnapshot, DetailTab, DisplayPrecision,
-        SpotSnapshot, TimelineSnapshot, WalletError, WalletOverviewSnapshot, WalletRouteKinds,
+        AccountSummary, DetailData, DetailSnapshot, DetailTab, DisplayPrecision, SpotSnapshot,
+        TimelineSnapshot, WalletError, WalletOverviewSnapshot, WalletRouteKinds,
         hyperliquid_wallet_routes, now_millis, sort_and_limit_fills,
         sort_and_limit_historical_orders, sort_and_limit_ledger, sort_and_limit_open_orders,
     },
@@ -48,39 +35,36 @@ const MAX_TIMELINE_FILLS: usize = 2_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WalletStreamKey {
-    Overview(WalletAddress),
-    Detail {
-        address: WalletAddress,
-        tab: DetailTab,
-    },
+    Overview(EvmAddress),
+    Detail { address: EvmAddress, tab: DetailTab },
 }
 
 #[derive(Clone, Debug)]
 pub enum WalletServiceEvent {
     OverviewSnapshot {
-        address: WalletAddress,
+        address: EvmAddress,
         generation: u64,
         snapshot: Arc<WalletOverviewSnapshot>,
         live_update: bool,
     },
     TimelineSnapshot {
-        address: WalletAddress,
+        address: EvmAddress,
         generation: u64,
         snapshot: Arc<TimelineSnapshot>,
     },
     OverviewFailed {
-        address: WalletAddress,
+        address: EvmAddress,
         generation: u64,
         error: WalletError,
     },
     DetailSnapshot {
-        address: WalletAddress,
+        address: EvmAddress,
         tab: DetailTab,
         generation: u64,
         snapshot: Arc<DetailSnapshot>,
     },
     DetailFailed {
-        address: WalletAddress,
+        address: EvmAddress,
         tab: DetailTab,
         generation: u64,
         error: WalletError,
@@ -88,66 +72,62 @@ pub enum WalletServiceEvent {
 }
 
 pub struct HyperliquidWalletService {
-    connector: Arc<MarketParticipantsConnector>,
+    catalog: Arc<dyn CatalogReader>,
+    wallet: Arc<dyn HyperliquidWalletSource>,
     channel: WidgetChannel<WalletServiceEvent>,
     scope: StreamScope<WalletStreamKey>,
 }
 
 impl HyperliquidWalletService {
     pub fn new(
-        connector: Arc<MarketParticipantsConnector>,
+        catalog: Arc<dyn CatalogReader>,
+        wallet: Arc<dyn HyperliquidWalletSource>,
         runtime: Handle,
         dispatcher: Dispatcher,
     ) -> Self {
         let channel = WidgetChannel::new(512, dispatcher);
         let scope = StreamScope::new(runtime);
         Self {
-            connector,
+            catalog,
+            wallet,
             channel,
             scope,
         }
     }
 
-    pub fn start_overview(&mut self, address: WalletAddress, generation: u64) {
-        let connector = Arc::clone(&self.connector);
+    pub fn start_overview(&mut self, address: EvmAddress, generation: u64) {
+        let catalog = Arc::clone(&self.catalog);
+        let wallet = Arc::clone(&self.wallet);
         let sender = self.channel.sender();
-        let key = WalletStreamKey::Overview(address.clone());
+        let key = WalletStreamKey::Overview(address);
         self.scope
             .start_or_replace(key, move |_epoch, cancel| async move {
-                run_overview_stream(connector, address, generation, sender, cancel).await;
+                run_overview_stream(catalog, wallet, address, generation, sender, cancel).await;
             });
     }
 
-    pub fn stop_wallet(&mut self, address: &WalletAddress) {
-        self.scope.stop(&WalletStreamKey::Overview(address.clone()));
+    pub fn stop_wallet(&mut self, address: EvmAddress) {
+        self.scope.stop(&WalletStreamKey::Overview(address));
         for tab in DetailTab::ALL {
-            self.scope.stop(&WalletStreamKey::Detail {
-                address: address.clone(),
-                tab,
-            });
+            self.scope.stop(&WalletStreamKey::Detail { address, tab });
         }
     }
 
-    pub fn start_detail(&mut self, address: WalletAddress, tab: DetailTab, generation: u64) {
-        let connector = Arc::clone(&self.connector);
+    pub fn start_detail(&mut self, address: EvmAddress, tab: DetailTab, generation: u64) {
+        let catalog = Arc::clone(&self.catalog);
+        let wallet = Arc::clone(&self.wallet);
         let sender = self.channel.sender();
-        let key = WalletStreamKey::Detail {
-            address: address.clone(),
-            tab,
-        };
+        let key = WalletStreamKey::Detail { address, tab };
         self.scope
             .start_or_replace(key, move |_epoch, cancel| async move {
-                run_detail_stream(connector, address, tab, generation, sender, cancel).await;
+                run_detail_stream(catalog, wallet, address, tab, generation, sender, cancel).await;
             });
     }
 
-    pub fn stop_all_details(&mut self, addresses: &[WalletAddress]) {
-        for address in addresses {
+    pub fn stop_all_details(&mut self, addresses: &[EvmAddress]) {
+        for &address in addresses {
             for tab in DetailTab::ALL {
-                self.scope.stop(&WalletStreamKey::Detail {
-                    address: address.clone(),
-                    tab,
-                });
+                self.scope.stop(&WalletStreamKey::Detail { address, tab });
             }
         }
     }
@@ -163,21 +143,27 @@ impl HyperliquidWalletService {
 }
 
 struct WalletSubscriptions {
-    fills: HyperliquidSubscription,
-    ledger: HyperliquidSubscription,
-    fast_contexts: HyperliquidSubscription,
+    fills: DataStream<HyperliquidWalletUpdate>,
+    ledger: DataStream<HyperliquidWalletUpdate>,
+    fast_contexts: DataStream<HyperliquidWalletUpdate>,
 }
 
 impl WalletSubscriptions {
     async fn recv(&mut self) -> Result<HyperliquidWalletUpdate, WalletError> {
-        let update = tokio::select! {
-            item = self.fills.recv() => item,
-            item = self.ledger.recv() => item,
-            item = self.fast_contexts.recv() => item,
-        };
-        update
-            .ok_or(WalletError::SubscriptionClosed)?
-            .map_err(|err| WalletError::Account(SmolStr::new(err.to_string())))
+        loop {
+            let item = tokio::select! {
+                ev = self.fills.recv() => ev,
+                ev = self.ledger.recv() => ev,
+                ev = self.fast_contexts.recv() => ev,
+            };
+            match item {
+                Some(StreamEvent::Item(update)) => return Ok(update),
+                Some(StreamEvent::Status(StreamState::Closed(_))) | None => {
+                    return Err(WalletError::SubscriptionClosed);
+                }
+                Some(StreamEvent::GapDetected | StreamEvent::Status(_)) => {}
+            }
+        }
     }
 }
 
@@ -234,16 +220,18 @@ impl OverviewState {
         }) {
             return false;
         }
-        if fill.timestamp > self.timeline_window_end {
-            self.timeline_window_end = fill.timestamp;
+        let ts = fill.timestamp.as_i64();
+        if ts > self.timeline_window_end {
+            self.timeline_window_end = ts;
             self.timeline_window_start = self.timeline_window_end.saturating_sub(WINDOW_MILLIS);
         }
-        if fill.timestamp < self.timeline_window_start {
+        if ts < self.timeline_window_start {
             return false;
         }
         self.timeline_fills.push(fill.clone());
         self.timeline_fills.retain(|f| {
-            f.timestamp >= self.timeline_window_start && f.timestamp <= self.timeline_window_end
+            let fts = f.timestamp.as_i64();
+            fts >= self.timeline_window_start && fts <= self.timeline_window_end
         });
         if self.timeline_fills.len() > MAX_TIMELINE_FILLS {
             self.timeline_fills
@@ -257,23 +245,23 @@ impl OverviewState {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum AppliedIncrementId {
     Fill {
-        address: WalletAddress,
-        listing: VenueListingKey,
-        timestamp: i64,
+        address: EvmAddress,
+        listing: ListingKey,
+        timestamp: UnixMillis,
         trade_id: u64,
     },
     Ledger {
-        address: WalletAddress,
+        address: EvmAddress,
         hash: SmolStr,
         kind: SmolStr,
-        timestamp: i64,
+        timestamp: UnixMillis,
     },
 }
 
 impl AppliedIncrementId {
     fn from_fill(fill: &HyperliquidUserFill) -> Self {
         Self::Fill {
-            address: fill.address.clone(),
+            address: fill.address,
             listing: fill.listing.clone(),
             timestamp: fill.timestamp,
             trade_id: fill.tid,
@@ -282,7 +270,7 @@ impl AppliedIncrementId {
 
     fn from_ledger(event: &HyperliquidLedgerEvent) -> Self {
         Self::Ledger {
-            address: event.address.clone(),
+            address: event.address,
             hash: event.hash.clone(),
             kind: event.kind.clone(),
             timestamp: event.timestamp,
@@ -380,13 +368,22 @@ impl RebaseUpdateBuffer {
 }
 
 async fn run_overview_stream(
-    connector: Arc<MarketParticipantsConnector>,
-    address: WalletAddress,
+    catalog: Arc<dyn CatalogReader>,
+    wallet: Arc<dyn HyperliquidWalletSource>,
+    address: EvmAddress,
     generation: u64,
     sender: ChannelSender<WalletServiceEvent>,
     cancel: CancellationToken,
 ) {
-    if let Err(error) = run_overview_inner(&connector, &address, generation, &sender, &cancel).await
+    if let Err(error) = run_overview_inner(
+        catalog.as_ref(),
+        wallet.as_ref(),
+        address,
+        generation,
+        &sender,
+        &cancel,
+    )
+    .await
         && !cancel.is_cancelled()
     {
         let _ = sender
@@ -400,22 +397,22 @@ async fn run_overview_stream(
 }
 
 async fn run_overview_inner(
-    connector: &MarketParticipantsConnector,
-    address: &WalletAddress,
+    catalog: &dyn CatalogReader,
+    wallet: &dyn HyperliquidWalletSource,
+    address: EvmAddress,
     generation: u64,
     sender: &ChannelSender<WalletServiceEvent>,
     cancel: &CancellationToken,
 ) -> Result<(), WalletError> {
-    let routes = hyperliquid_wallet_routes(connector);
+    let routes = hyperliquid_wallet_routes(catalog);
     if routes.is_empty() {
         return Err(WalletError::Codec {
             operation: "resolve loaded Hyperliquid wallet routes",
         });
     }
-    let catalogs = read_catalogs(connector, &routes)?;
-    let kinds = WalletRouteKinds::of(&catalogs);
-    let labels = connector.catalog().cached_display();
-    let precision = DisplayPrecision::from_catalogs(AssetLabels::new(labels), catalogs)?;
+    let snapshot = catalog.snapshot();
+    let kinds = WalletRouteKinds::of(&snapshot, &routes);
+    let precision = DisplayPrecision::from_snapshot(&snapshot, &routes)?;
     let now = now_millis().ok_or(WalletError::Codec {
         operation: "read Hyperliquid wallet time",
     })?;
@@ -427,52 +424,54 @@ async fn run_overview_inner(
     let timeline_start = now.checked_sub(WINDOW_MILLIS).ok_or(WalletError::Codec {
         operation: "calculate Hyperliquid timeline window",
     })?;
+    let now_ts = UnixMillis::new(now.max(0)).unwrap_or(UnixMillis::ZERO);
+    let ledger_start_ts = UnixMillis::new(ledger_start.max(0)).unwrap_or(UnixMillis::ZERO);
+    let timeline_start_ts = UnixMillis::new(timeline_start.max(0)).unwrap_or(UnixMillis::ZERO);
 
-    let account = connector.account();
     let sub_fut = async {
         tokio::try_join!(
             async {
-                account
-                    .subscribe_hyperliquid_user_fills(&routes, address.clone())
+                wallet
+                    .subscribe_user_fills(routes.clone(), address)
                     .await
-                    .map_err(|err| WalletError::Account(SmolStr::new(err.to_string())))
+                    .map_err(WalletError::Market)
             },
             async {
-                account
-                    .subscribe_hyperliquid_user_ledger(&routes, address.clone())
+                wallet
+                    .subscribe_user_ledger(routes.clone(), address)
                     .await
-                    .map_err(|err| WalletError::Account(SmolStr::new(err.to_string())))
+                    .map_err(WalletError::Market)
             },
             async {
-                account
-                    .subscribe_hyperliquid_fast_contexts(&routes)
+                wallet
+                    .subscribe_fast_contexts(routes.clone())
                     .await
-                    .map_err(|err| WalletError::Account(SmolStr::new(err.to_string())))
+                    .map_err(WalletError::Market)
             },
         )
     };
     let baseline_fut = async {
         tokio::try_join!(
-            read_spot_state(connector, spot_route(&kinds, &routes), address),
-            read_perpetual_states(connector, kinds.perpetual(), address),
-            read_spot_pairs(connector, kinds.spot()),
+            read_spot_state(wallet, spot_route(&kinds, &routes), address),
+            read_perpetual_states(wallet, kinds.perpetual(), address),
+            read_spot_pairs(wallet, kinds.spot()),
             async {
-                account
-                    .hyperliquid_user_fills(&routes, address.clone(), false)
+                wallet
+                    .user_fills(routes.clone(), address, false)
                     .await
-                    .map_err(|err| WalletError::Account(SmolStr::new(err.to_string())))
+                    .map_err(WalletError::Market)
             },
             async {
-                account
-                    .hyperliquid_user_fills_by_time(&routes, address.clone(), timeline_start, now)
+                wallet
+                    .user_fills_by_time(routes.clone(), address, timeline_start_ts, now_ts)
                     .await
-                    .map_err(|err| WalletError::Account(SmolStr::new(err.to_string())))
+                    .map_err(WalletError::Market)
             },
             async {
-                account
-                    .hyperliquid_user_ledger(&routes, address.clone(), ledger_start)
+                wallet
+                    .user_ledger(routes.clone(), address, ledger_start_ts)
                     .await
-                    .map_err(|err| WalletError::Account(SmolStr::new(err.to_string())))
+                    .map_err(WalletError::Market)
             },
         )
     };
@@ -512,7 +511,7 @@ async fn run_overview_inner(
 
     if sender
         .send_event(WalletServiceEvent::OverviewSnapshot {
-            address: address.clone(),
+            address,
             generation,
             snapshot: overview_snap,
             live_update: false,
@@ -524,7 +523,7 @@ async fn run_overview_inner(
     }
     if sender
         .send_event(WalletServiceEvent::TimelineSnapshot {
-            address: address.clone(),
+            address,
             generation,
             snapshot: timeline_snap,
         })
@@ -557,7 +556,7 @@ async fn run_overview_inner(
                     let mut rebase_again = true;
                     while rebase_again {
                         let (again, rebased_timeline) = rebase_overview(
-                            connector,
+                            wallet,
                             address,
                             &routes,
                             &kinds,
@@ -576,7 +575,7 @@ async fn run_overview_inner(
                 });
                 if sender
                     .send_event(WalletServiceEvent::OverviewSnapshot {
-                        address: address.clone(),
+                        address,
                         generation,
                         snapshot: next_overview,
                         live_update: true,
@@ -590,7 +589,7 @@ async fn run_overview_inner(
                     let next_timeline = Arc::new(state.timeline_snapshot());
                     if sender
                         .send_event(WalletServiceEvent::TimelineSnapshot {
-                            address: address.clone(),
+                            address,
                             generation,
                             snapshot: next_timeline,
                         })
@@ -606,8 +605,8 @@ async fn run_overview_inner(
 }
 
 async fn rebase_overview(
-    connector: &MarketParticipantsConnector,
-    address: &WalletAddress,
+    wallet: &dyn HyperliquidWalletSource,
+    address: EvmAddress,
     routes: &[VenueRoute],
     kinds: &WalletRouteKinds,
     state: &mut OverviewState,
@@ -619,16 +618,17 @@ async fn rebase_overview(
         operation: "read Hyperliquid wallet time",
     })?;
     let timeline_start = now.saturating_sub(WINDOW_MILLIS);
-    let account = connector.account();
+    let now_ts = UnixMillis::new(now.max(0)).unwrap_or(UnixMillis::ZERO);
+    let timeline_start_ts = UnixMillis::new(timeline_start.max(0)).unwrap_or(UnixMillis::ZERO);
     let baseline = async {
         tokio::try_join!(
-            read_spot_state(connector, spot_route(kinds, routes), address),
-            read_perpetual_states(connector, kinds.perpetual(), address),
+            read_spot_state(wallet, spot_route(kinds, routes), address),
+            read_perpetual_states(wallet, kinds.perpetual(), address),
             async {
-                account
-                    .hyperliquid_user_fills_by_time(routes, address.clone(), timeline_start, now)
+                wallet
+                    .user_fills_by_time(routes.to_vec(), address, timeline_start_ts, now_ts)
                     .await
-                    .map_err(|err| WalletError::Account(SmolStr::new(err.to_string())))
+                    .map_err(WalletError::Market)
             },
         )
     };
@@ -705,16 +705,9 @@ pub fn apply_perpetual_fill(
     if fill.liquidation {
         return Ok(());
     }
-    let quantity = i128::try_from(fill.quantity.value.inner()).map_err(|_| WalletError::Codec {
-        operation: "apply Hyperliquid perpetual fill",
-    })?;
     let delta = match fill.side {
-        Side::Buy => SignedQuantity::from_inner(quantity),
-        Side::Sell => {
-            SignedQuantity::from_inner(quantity.checked_neg().ok_or(WalletError::Codec {
-                operation: "apply Hyperliquid perpetual fill",
-            })?)
-        }
+        TradeSide::Buy => fill.quantity.abs(),
+        TradeSide::Sell => -fill.quantity.abs(),
     };
     let start = fill.start_position;
     let end = start.checked_add(delta).ok_or(WalletError::Codec {
@@ -730,73 +723,53 @@ pub fn apply_perpetual_fill(
         }
         return Ok(());
     }
-    let direction = if end.inner().is_negative() {
-        market_participants_connector::account::shared::PositionDirection::Short
+    let side = if end.is_sign_negative() {
+        PositionSide::Short
     } else {
-        market_participants_connector::account::shared::PositionDirection::Long
+        PositionSide::Long
     };
     let mut position = index
         .and_then(|idx| state.positions.get(idx).cloned())
         .unwrap_or_else(|| HyperliquidPerpetualPosition {
             listing: fill.listing.clone(),
-            size: MarketQuantity::traded(
-                Quantity::from_inner(start.inner().unsigned_abs()),
-                fill.quantity.unit.clone(),
-            )
-            .unwrap_or_else(|_| fill.quantity.clone()),
-            direction,
+            size: start.abs(),
+            side,
             entry_price: None,
-            mark_price: Some(fill.price.clone()),
+            mark_price: Some(fill.price),
             liquidation_price: None,
             position_value: None,
-            unrealized_pnl: AssetAmount {
-                asset: fill.closed_pnl.asset.clone(),
-                value: SignedQuantity::ZERO,
-            },
+            unrealized_pnl: Decimal::ZERO,
             margin: None,
-            funding_since_open: AssetAmount {
-                asset: fill.fee.asset.clone(),
-                value: SignedQuantity::ZERO,
-            },
+            funding_since_open: Decimal::ZERO,
         });
 
-    position.size = MarketQuantity::traded(
-        Quantity::from_inner(end.inner().unsigned_abs()),
-        fill.quantity.unit.clone(),
-    )
-    .unwrap_or_else(|_| fill.quantity.clone());
-    position.direction = direction;
+    position.size = end.abs();
+    position.side = side;
     if position.mark_price.is_none() {
-        position.mark_price = Some(fill.price.clone());
+        position.mark_price = Some(fill.price);
     }
 
-    let same_direction = !start.is_zero() && start.inner().signum() == end.inner().signum();
+    let same_direction = !start.is_zero() && start.is_sign_negative() == end.is_sign_negative();
     if !same_direction {
-        position.entry_price = Some(fill.price.clone());
-    } else if start.inner().unsigned_abs() < end.inner().unsigned_abs() {
-        let added = Quantity::from_inner(fill.quantity.value.inner());
-        let existing = Quantity::from_inner(start.inner().unsigned_abs());
+        position.entry_price = Some(fill.price);
+    } else if start.abs() < end.abs() {
+        let added = fill.quantity.abs();
+        let existing = start.abs();
         if let Some(old_entry) = position.entry_price {
             let weighted = existing
-                .checked_mul_price(old_entry.value)
+                .checked_mul(old_entry)
                 .and_then(|val| {
                     added
-                        .checked_mul_price(fill.price.value)
+                        .checked_mul(fill.price)
                         .and_then(|next| val.checked_add(next))
                 })
-                .and_then(|val| {
-                    val.checked_div_quantity(Quantity::from_inner(end.inner().unsigned_abs()))
-                })
+                .and_then(|val| val.checked_div(end.abs()))
                 .ok_or(WalletError::Codec {
                     operation: "calculate Hyperliquid perpetual entry price",
                 })?;
-            position.entry_price = Some(MarketPrice {
-                value: weighted,
-                quote_asset: fill.price.quote_asset.clone(),
-                basis: fill.price.basis.clone(),
-            });
+            position.entry_price = Some(weighted);
         } else {
-            position.entry_price = Some(fill.price.clone());
+            position.entry_price = Some(fill.price);
         }
     }
 
@@ -821,25 +794,14 @@ pub fn apply_spot_ledger(
     ) {
         return Ok(());
     }
-    let (Some(asset), Some(amount), Some(direction)) = (
-        event.asset.clone(),
-        event.amount.clone(),
-        event.transfer_direction,
-    ) else {
+    let (Some(asset), Some(amount), Some(direction)) =
+        (event.asset.clone(), event.amount, event.transfer_direction)
+    else {
         return Ok(());
     };
-    if amount.asset != asset {
-        return Err(WalletError::Codec {
-            operation: "apply Hyperliquid spot ledger",
-        });
-    }
     let delta = match direction {
-        HyperliquidTransferDirection::Incoming => amount.value,
-        HyperliquidTransferDirection::Outgoing => {
-            amount.value.checked_neg().ok_or(WalletError::Codec {
-                operation: "apply Hyperliquid spot ledger",
-            })?
-        }
+        HyperliquidTransferDirection::Incoming => amount,
+        HyperliquidTransferDirection::Outgoing => -amount,
     };
     if let Some(balance) = state.balances.iter_mut().find(|b| b.asset == asset) {
         balance.total = balance.total.checked_add(delta).ok_or(WalletError::Codec {
@@ -849,7 +811,7 @@ pub fn apply_spot_ledger(
         state.balances.push(HyperliquidSpotBalance {
             asset,
             total: delta,
-            hold: SignedQuantity::ZERO,
+            hold: Decimal::ZERO,
         });
     }
     state
@@ -859,14 +821,15 @@ pub fn apply_spot_ledger(
 }
 
 async fn run_detail_stream(
-    connector: Arc<MarketParticipantsConnector>,
-    address: WalletAddress,
+    catalog: Arc<dyn CatalogReader>,
+    wallet: Arc<dyn HyperliquidWalletSource>,
+    address: EvmAddress,
     tab: DetailTab,
     generation: u64,
     sender: ChannelSender<WalletServiceEvent>,
     cancel: CancellationToken,
 ) {
-    let routes = hyperliquid_wallet_routes(&connector);
+    let routes = hyperliquid_wallet_routes(catalog.as_ref());
     if routes.is_empty() {
         if !cancel.is_cancelled() {
             let _ = sender
@@ -884,19 +847,18 @@ async fn run_detail_stream(
     }
 
     if matches!(tab, DetailTab::Spot | DetailTab::Perpetual) {
-        let account = connector.account();
         let fetched = tokio::select! {
             biased;
             () = cancel.cancelled() => return,
             result = async {
                 tokio::try_join!(
                     async {
-                        account
-                            .subscribe_hyperliquid_fast_contexts(&routes)
+                        wallet
+                            .subscribe_fast_contexts(routes.clone())
                             .await
-                            .map_err(|err| WalletError::Account(SmolStr::new(err.to_string())))
+                            .map_err(WalletError::Market)
                     },
-                    fetch_detail_snapshot(&connector, &address, &routes, tab),
+                    fetch_detail_snapshot(catalog.as_ref(), wallet.as_ref(), address, &routes, tab),
                 )
             } => result,
         };
@@ -918,7 +880,7 @@ async fn run_detail_stream(
         };
         if sender
             .send_event(WalletServiceEvent::DetailSnapshot {
-                address: address.clone(),
+                address,
                 tab,
                 generation,
                 snapshot: Arc::new(snapshot.clone()),
@@ -933,11 +895,11 @@ async fn run_detail_stream(
                 biased;
                 () = cancel.cancelled() => return,
                 update = fast_sub.recv() => match update {
-                    Some(Ok(HyperliquidWalletUpdate::FastAssetContexts { contexts })) => {
+                    Some(StreamEvent::Item(HyperliquidWalletUpdate::FastAssetContexts { contexts })) => {
                         if snapshot.apply_contexts(&contexts).is_ok()
                             && sender
                                 .send_event(WalletServiceEvent::DetailSnapshot {
-                                    address: address.clone(),
+                                    address,
                                     tab,
                                     generation,
                                     snapshot: Arc::new(snapshot.clone()),
@@ -948,21 +910,9 @@ async fn run_detail_stream(
                             return;
                         }
                     }
-                    Some(Ok(_)) => {}
-                    Some(Err(err)) => {
-                        if !cancel.is_cancelled() {
-                            let _ = sender
-                                .send_event(WalletServiceEvent::DetailFailed {
-                                    address,
-                                    tab,
-                                    generation,
-                                    error: WalletError::Account(SmolStr::new(err.to_string())),
-                                })
-                                .await;
-                        }
-                        return;
-                    }
-                    None => return,
+                    Some(StreamEvent::Item(_) | StreamEvent::GapDetected) => {}
+                    Some(StreamEvent::Status(StreamState::Closed(_))) | None => return,
+                    Some(StreamEvent::Status(_)) => {}
                 },
             }
         }
@@ -971,7 +921,7 @@ async fn run_detail_stream(
     let result = tokio::select! {
         biased;
         () = cancel.cancelled() => return,
-        res = fetch_detail_snapshot(&connector, &address, &routes, tab) => res,
+        res = fetch_detail_snapshot(catalog.as_ref(), wallet.as_ref(), address, &routes, tab) => res,
     };
     match result {
         Ok(snapshot) => {
@@ -1000,58 +950,53 @@ async fn run_detail_stream(
 }
 
 async fn fetch_detail_snapshot(
-    connector: &MarketParticipantsConnector,
-    address: &WalletAddress,
+    catalog: &dyn CatalogReader,
+    wallet: &dyn HyperliquidWalletSource,
+    address: EvmAddress,
     routes: &[VenueRoute],
     tab: DetailTab,
 ) -> Result<DetailSnapshot, WalletError> {
-    let labels = connector.catalog().cached_display();
-    let account = connector.account();
+    let snapshot = catalog.snapshot();
     match tab {
         DetailTab::Spot => {
-            let catalogs = read_catalogs(connector, routes)?;
-            let kinds = WalletRouteKinds::of(&catalogs);
+            let kinds = WalletRouteKinds::of(&snapshot, routes);
             let (state, pairs) = tokio::try_join!(
-                read_spot_state(connector, spot_route(&kinds, routes), address),
-                read_spot_pairs(connector, kinds.spot()),
+                read_spot_state(wallet, spot_route(&kinds, routes), address),
+                read_spot_pairs(wallet, kinds.spot()),
             )?;
-            let precision = DisplayPrecision::from_catalogs(AssetLabels::new(labels), catalogs)?;
+            let precision = DisplayPrecision::from_snapshot(&snapshot, routes)?;
             let spot = SpotSnapshot::new(state, pairs, Vec::new(), &precision)?;
             DetailSnapshot::new(DetailData::Spot(spot), precision)
         }
         DetailTab::Perpetual => {
-            let catalogs = read_catalogs(connector, routes)?;
-            let kinds = WalletRouteKinds::of(&catalogs);
-            let precision = DisplayPrecision::from_catalogs(AssetLabels::new(labels), catalogs)?;
-            let state = read_perpetual_states(connector, kinds.perpetual(), address).await?;
+            let kinds = WalletRouteKinds::of(&snapshot, routes);
+            let precision = DisplayPrecision::from_snapshot(&snapshot, routes)?;
+            let state = read_perpetual_states(wallet, kinds.perpetual(), address).await?;
             DetailSnapshot::new(DetailData::Perpetual(state), precision)
         }
         DetailTab::OpenOrders => {
-            let catalogs = read_catalogs(connector, routes)?;
-            let kinds = WalletRouteKinds::of(&catalogs);
-            let precision = DisplayPrecision::from_catalogs(AssetLabels::new(labels), catalogs)?;
-            let orders = read_open_orders(connector, kinds.perpetual(), address).await?;
+            let kinds = WalletRouteKinds::of(&snapshot, routes);
+            let precision = DisplayPrecision::from_snapshot(&snapshot, routes)?;
+            let orders = read_open_orders(wallet, kinds.perpetual(), address).await?;
             DetailSnapshot::new(
                 DetailData::OpenOrders(sort_and_limit_open_orders(orders)),
                 precision,
             )
         }
         DetailTab::Trades => {
-            let catalogs = read_catalogs(connector, routes)?;
-            let precision = DisplayPrecision::from_catalogs(AssetLabels::new(labels), catalogs)?;
-            let fills = account
-                .hyperliquid_user_fills(routes, address.clone(), true)
+            let precision = DisplayPrecision::from_snapshot(&snapshot, routes)?;
+            let fills = wallet
+                .user_fills(routes.to_vec(), address, true)
                 .await
-                .map_err(|err| WalletError::Account(SmolStr::new(err.to_string())))?;
+                .map_err(WalletError::Market)?;
             DetailSnapshot::new(DetailData::Trades(sort_and_limit_fills(fills)), precision)
         }
         DetailTab::HistoricalOrders => {
-            let catalogs = read_catalogs(connector, routes)?;
-            let precision = DisplayPrecision::from_catalogs(AssetLabels::new(labels), catalogs)?;
-            let orders = account
-                .hyperliquid_historical_orders(routes, address.clone())
+            let precision = DisplayPrecision::from_snapshot(&snapshot, routes)?;
+            let orders = wallet
+                .historical_orders(routes.to_vec(), address)
                 .await
-                .map_err(|err| WalletError::Account(SmolStr::new(err.to_string())))?;
+                .map_err(WalletError::Market)?;
             DetailSnapshot::new(
                 DetailData::HistoricalOrders(sort_and_limit_historical_orders(orders)),
                 precision,
@@ -1066,36 +1011,17 @@ async fn fetch_detail_snapshot(
                 .ok_or(WalletError::Codec {
                     operation: "calculate Hyperliquid ledger window",
                 })?;
-            let events = account
-                .hyperliquid_user_ledger(routes, address.clone(), start_time)
+            let start_ts = UnixMillis::new(start_time.max(0)).unwrap_or(UnixMillis::ZERO);
+            let events = wallet
+                .user_ledger(routes.to_vec(), address, start_ts)
                 .await
-                .map_err(|err| WalletError::Account(SmolStr::new(err.to_string())))?;
+                .map_err(WalletError::Market)?;
             DetailSnapshot::new(
                 DetailData::Ledger(sort_and_limit_ledger(events)),
-                DisplayPrecision::money_only(AssetLabels::new(labels))?,
+                DisplayPrecision::money_only(),
             )
         }
     }
-}
-
-type RouteCatalogs = Vec<(VenueRoute, Arc<[CatalogEntry]>)>;
-
-fn read_catalogs(
-    connector: &MarketParticipantsConnector,
-    routes: &[VenueRoute],
-) -> Result<RouteCatalogs, WalletError> {
-    let mut catalogs = Vec::with_capacity(routes.len());
-    for route in routes {
-        let entries = connector
-            .catalog()
-            .listings(route)
-            .map_err(|err| WalletError::DexRead {
-                route: route.clone(),
-                detail: SmolStr::new(err.to_string()),
-            })?;
-        catalogs.push((route.clone(), entries));
-    }
-    Ok(catalogs)
 }
 
 fn spot_route<'a>(kinds: &'a WalletRouteKinds, routes: &'a [VenueRoute]) -> Option<&'a VenueRoute> {
@@ -1103,40 +1029,31 @@ fn spot_route<'a>(kinds: &'a WalletRouteKinds, routes: &'a [VenueRoute]) -> Opti
 }
 
 async fn read_spot_state(
-    connector: &MarketParticipantsConnector,
+    wallet: &dyn HyperliquidWalletSource,
     route: Option<&VenueRoute>,
-    address: &WalletAddress,
+    address: EvmAddress,
 ) -> Result<HyperliquidSpotState, WalletError> {
     let Some(route) = route else {
         return Err(WalletError::Codec {
             operation: "resolve Hyperliquid spot wallet route",
         });
     };
-    connector
-        .account()
-        .hyperliquid_spot_state(route.clone(), address.clone())
+    wallet
+        .spot_state(route.clone(), address)
         .await
-        .map_err(|err| WalletError::Account(SmolStr::new(err.to_string())))
+        .map_err(WalletError::Market)
 }
 
 async fn read_perpetual_states(
-    connector: &MarketParticipantsConnector,
+    wallet: &dyn HyperliquidWalletSource,
     routes: &[VenueRoute],
-    address: &WalletAddress,
+    address: EvmAddress,
 ) -> Result<HyperliquidPerpetualState, WalletError> {
-    let account = connector.account();
-    let states = try_join_all(routes.iter().cloned().map(|route| {
-        let account = account.clone();
-        let address = address.clone();
-        async move {
-            account
-                .hyperliquid_perpetual_state(route.clone(), address)
-                .await
-                .map_err(|err| WalletError::DexRead {
-                    route,
-                    detail: SmolStr::new(err.to_string()),
-                })
-        }
+    let states = try_join_all(routes.iter().cloned().map(|route| async move {
+        wallet
+            .perpetual_state(route.clone(), address)
+            .await
+            .map_err(|source| WalletError::DexRead { route, source })
     }))
     .await?;
     let positions = states
@@ -1147,44 +1064,29 @@ async fn read_perpetual_states(
 }
 
 async fn read_spot_pairs(
-    connector: &MarketParticipantsConnector,
+    wallet: &dyn HyperliquidWalletSource,
     routes: &[VenueRoute],
 ) -> Result<Vec<HyperliquidSpotPair>, WalletError> {
-    let account = connector.account();
-    let pairs = try_join_all(routes.iter().cloned().map(|route| {
-        let account = account.clone();
-        async move {
-            account
-                .hyperliquid_spot_pairs(route.clone())
-                .await
-                .map_err(|err| WalletError::DexRead {
-                    route,
-                    detail: SmolStr::new(err.to_string()),
-                })
-        }
+    let pairs = try_join_all(routes.iter().cloned().map(|route| async move {
+        wallet
+            .spot_pairs(route.clone())
+            .await
+            .map_err(|source| WalletError::DexRead { route, source })
     }))
     .await?;
     Ok(pairs.into_iter().flatten().collect())
 }
 
 async fn read_open_orders(
-    connector: &MarketParticipantsConnector,
+    wallet: &dyn HyperliquidWalletSource,
     routes: &[VenueRoute],
-    address: &WalletAddress,
+    address: EvmAddress,
 ) -> Result<Vec<HyperliquidOpenOrder>, WalletError> {
-    let account = connector.account();
-    let orders = try_join_all(routes.iter().cloned().map(|route| {
-        let account = account.clone();
-        let address = address.clone();
-        async move {
-            account
-                .hyperliquid_open_orders(route.clone(), address)
-                .await
-                .map_err(|err| WalletError::DexRead {
-                    route,
-                    detail: SmolStr::new(err.to_string()),
-                })
-        }
+    let orders = try_join_all(routes.iter().cloned().map(|route| async move {
+        wallet
+            .open_orders(route.clone(), address)
+            .await
+            .map_err(|source| WalletError::DexRead { route, source })
     }))
     .await?;
     Ok(orders.into_iter().flatten().collect())

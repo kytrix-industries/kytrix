@@ -1,34 +1,33 @@
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use app_config::{
-    widget::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion},
-    workspace::{
-        PaneContentSpec, PaneSpec, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId,
-        WorkspaceLayout, WorkspacesDocument,
-    },
-};
+use data_core::{BoxFuture, DataStream, LocalizedError as _, StreamState, UnixMillis};
 use financial_index::{
     FinancialIndexConfig, FinancialIndexDataError, FinancialIndexDirection,
     FinancialIndexDisplayMode, FinancialIndexInvalidReason, FinancialIndexQuote,
-    FinancialIndexWidget, LocalizedFinancialIndexName, MAX_MANIFEST_CATEGORIES, MAX_NAME_CHARS,
-    MAX_SELECTED_INDICES, SelectedFinancialIndex,
+    FinancialIndexTopic, FinancialIndexWidget, LocalizedFinancialIndexName,
+    MAX_MANIFEST_CATEGORIES, MAX_NAME_CHARS, MAX_SELECTED_INDICES, SelectedFinancialIndex,
     model::{
         format_percent, format_price, format_signed_cents, normalize_selection, prepare_catalog,
         reconcile_selection, strip_paragraph_markup,
     },
     ui::grid_columns,
 };
-use i18n::language::codes::LanguageCode;
-use kytrix_proto::{event as proto_event, types::v1 as proto_types};
-use kytrix_service_provider::service::{
-    connector::KytrixServiceConnector,
-    engine::{ErrorCode, FinancialIndexEvent, FinancialIndexTopic},
-    fake_server::{FakeKytrixServer, FakeServiceState},
+use i18n::Locale;
+use kytrix_model::{
+    CryptocurrencyEtf, EntitlementValue, FearAndGreedIndex, FinancialCalendar,
+    FinancialIndexCategory as ModelCategory, FinancialIndexDefinition as ModelDefinition,
+    FinancialIndexTick, FinancialIndicesCatalog, KytrixDataSource, KytrixError, LocalizedLabel,
+    MutationOutcome, NewsItem, PentagonPizzaIndex, PlanCode, SessionEntitlements, ShippingArea,
+    ShippingUpdate, WalletChain, WalletSelection, WalletSelectionsPage, WalletTransfer,
+    XPostsBatch, XSelection, XSelectionsPage, XStreamEvent, XUserProfile,
+    test_support::FakeKytrixHub,
 };
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
+use tokio::sync::watch;
 use ui_core::{
     event::{KeyCode, Modifiers},
     headless::HeadlessBackend,
@@ -49,11 +48,11 @@ fn topic(code: &str) -> FinancialIndexTopic {
     FinancialIndexTopic::from_code(code).expect("valid test topic")
 }
 
-fn wire_name(en: &str, zh: &str) -> Option<proto_types::FinancialIndexLocalizedName> {
-    Some(proto_types::FinancialIndexLocalizedName {
-        en: en.to_owned(),
-        zh: zh.to_owned(),
-    })
+fn label(en: &str, zh: &str) -> LocalizedLabel {
+    LocalizedLabel {
+        en: SmolStr::new(en),
+        zh: SmolStr::new(zh),
+    }
 }
 
 fn selected(code: &str, en: &str, zh: &str) -> SelectedFinancialIndex {
@@ -64,108 +63,276 @@ fn selected(code: &str, en: &str, zh: &str) -> SelectedFinancialIndex {
     }
 }
 
-fn sample_manifest() -> proto_types::FinancialIndices {
-    proto_types::FinancialIndices {
+fn sample_manifest() -> FinancialIndicesCatalog {
+    FinancialIndicesCatalog {
         categories: vec![
-            proto_types::FinancialIndexCategory {
-                code: "asia".to_owned(),
-                name: wire_name("Asia", "亚洲"),
+            ModelCategory {
+                code: SmolStr::new_static("asia"),
+                name: label("Asia", "亚洲"),
             },
-            proto_types::FinancialIndexCategory {
-                code: "america".to_owned(),
-                name: wire_name("America", "美洲"),
+            ModelCategory {
+                code: SmolStr::new_static("america"),
+                name: label("America", "美洲"),
             },
         ],
         indices: vec![
-            proto_types::FinancialIndexDefinition {
-                code: "HSI".to_owned(),
-                category: "asia".to_owned(),
-                name: wire_name("Hang Seng Index", "恒生指数"),
-                request_code: ".HSI".to_owned(),
+            ModelDefinition {
+                code: SmolStr::new_static("HSI"),
+                category: SmolStr::new_static("asia"),
+                name: label("Hang Seng Index", "恒生指数"),
+                request_code: SmolStr::new_static(".HSI"),
             },
-            proto_types::FinancialIndexDefinition {
-                code: "N225".to_owned(),
-                category: "asia".to_owned(),
-                name: wire_name("Nikkei 225", "日经 225"),
-                request_code: ".N225".to_owned(),
+            ModelDefinition {
+                code: SmolStr::new_static("N225"),
+                category: SmolStr::new_static("asia"),
+                name: label("Nikkei 225", "日经 225"),
+                request_code: SmolStr::new_static(".N225"),
             },
-            proto_types::FinancialIndexDefinition {
-                code: "SPX".to_owned(),
-                category: "america".to_owned(),
-                name: wire_name("S&P 500", "标普 500"),
-                request_code: ".SPX".to_owned(),
+            ModelDefinition {
+                code: SmolStr::new_static("SPX"),
+                category: SmolStr::new_static("america"),
+                name: label("S&P 500", "标普 500"),
+                request_code: SmolStr::new_static(".SPX"),
             },
-            proto_types::FinancialIndexDefinition {
-                code: "NDX".to_owned(),
-                category: "america".to_owned(),
-                name: wire_name("Nasdaq 100", "纳斯达克 100"),
-                request_code: ".NDX".to_owned(),
+            ModelDefinition {
+                code: SmolStr::new_static("NDX"),
+                category: SmolStr::new_static("america"),
+                name: label("Nasdaq 100", "纳斯达克 100"),
+                request_code: SmolStr::new_static(".NDX"),
             },
         ],
     }
 }
 
-fn large_manifest(count: usize) -> proto_types::FinancialIndices {
+fn large_manifest(count: usize) -> FinancialIndicesCatalog {
     let mut indices = Vec::with_capacity(count);
     for idx in 0..count {
-        indices.push(proto_types::FinancialIndexDefinition {
-            code: format!("IDX{idx:02}"),
-            category: "global".to_owned(),
-            name: wire_name(
-                &format!("Global Index {idx:02}"),
-                &format!("全球指数 {idx:02}"),
-            ),
-            request_code: format!(".IDX{idx:02}"),
+        indices.push(ModelDefinition {
+            code: format_smolstr!("IDX{idx:02}"),
+            category: SmolStr::new_static("global"),
+            name: LocalizedLabel {
+                en: format_smolstr!("Global Index {idx:02}"),
+                zh: format_smolstr!("全球指数 {idx:02}"),
+            },
+            request_code: format_smolstr!(".IDX{idx:02}"),
         });
     }
-    proto_types::FinancialIndices {
-        categories: vec![proto_types::FinancialIndexCategory {
-            code: "global".to_owned(),
-            name: wire_name("Global", "全球"),
+    FinancialIndicesCatalog {
+        categories: vec![ModelCategory {
+            code: SmolStr::new_static("global"),
+            name: label("Global", "全球"),
         }],
         indices,
     }
 }
 
-fn quote_event(
-    code: &str,
-    last_price: u32,
-    open_price: u32,
-    is_trading: bool,
-    timestamp: i64,
-) -> proto_event::Event {
-    proto_event::Event::FinancialIndex(proto_types::FinancialIndex {
-        code: code.to_owned(),
-        last_price,
-        open_price,
-        high_price: last_price.max(open_price),
-        low_price: last_price.min(open_price),
-        close_price: open_price,
-        is_trading,
-        timestamp,
-    })
+fn entitlements_with_limit(limit: u32) -> SessionEntitlements {
+    let mut values = BTreeMap::new();
+    values.insert(
+        SmolStr::new_static("financial_indices"),
+        EntitlementValue::Limit(limit),
+    );
+    SessionEntitlements {
+        revision: 1,
+        plan: PlanCode::Pro,
+        values,
+        catalog: Vec::new(),
+        next_change_at: None,
+    }
+}
+
+struct TestSource {
+    hub: FakeKytrixHub,
+    _entitlements_guard: watch::Receiver<Option<SessionEntitlements>>,
+    subscribe_error: Mutex<Option<KytrixError>>,
+}
+
+impl TestSource {
+    fn new(
+        manifest: Result<FinancialIndicesCatalog, KytrixError>,
+        limit: u32,
+        subscribe_error: Option<KytrixError>,
+    ) -> Self {
+        let hub = FakeKytrixHub::new();
+        let entitlements_guard = hub.subscribe_entitlements();
+        hub.state.write().indices = manifest;
+        hub.set_entitlements(Some(entitlements_with_limit(limit)));
+        Self {
+            hub,
+            _entitlements_guard: entitlements_guard,
+            subscribe_error: Mutex::new(subscribe_error),
+        }
+    }
+
+    fn set_manifest(&self, result: Result<FinancialIndicesCatalog, KytrixError>) {
+        self.hub.state.write().indices = result;
+    }
+
+    fn set_subscribe_error(&self, error: Option<KytrixError>) {
+        *self
+            .subscribe_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
+    }
+
+    fn push_quote(
+        &self,
+        code: &str,
+        last_cents: u32,
+        open_cents: u32,
+        is_trading: bool,
+        timestamp: i64,
+    ) {
+        let tick = FinancialIndexTick {
+            code: SmolStr::new(code),
+            last_cents,
+            open_cents,
+            high_cents: last_cents.max(open_cents),
+            low_cents: last_cents.min(open_cents),
+            close_cents: open_cents,
+            is_trading,
+            timestamp: UnixMillis::new(timestamp).expect("non-negative timestamp"),
+        };
+        let state = self.hub.state.read();
+        for producer in &state.index_producers {
+            if !producer.is_closed() {
+                let _ = producer.try_push(tick.clone());
+            }
+        }
+    }
+}
+
+impl KytrixDataSource for TestSource {
+    fn account_portal_url(&self) -> &str {
+        self.hub.account_portal_url()
+    }
+
+    fn subscribe_entitlements(&self) -> watch::Receiver<Option<SessionEntitlements>> {
+        self.hub.subscribe_entitlements()
+    }
+
+    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
+        self.hub.fetch_cryptocurrency_etf()
+    }
+
+    fn fetch_financial_indices(
+        &self,
+    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
+        self.hub.fetch_financial_indices()
+    }
+
+    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
+        self.hub.fetch_financial_calendar()
+    }
+
+    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
+        self.hub.fetch_fear_and_greed()
+    }
+
+    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
+        self.hub.fetch_pentagon_pizza()
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>> {
+        self.hub.subscribe_news()
+    }
+
+    fn subscribe_financial_indices(
+        &self,
+        codes: Vec<SmolStr>,
+    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
+        if let Some(error) = self
+            .subscribe_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Box::pin(async move { Err(error) });
+        }
+        let fut = self.hub.subscribe_financial_indices(codes);
+        if let Some(producer) = self.hub.state.read().index_producers.last() {
+            producer.set_state(StreamState::Live);
+        }
+        fut
+    }
+
+    fn subscribe_shipping_chokepoint(
+        &self,
+        area: ShippingArea,
+    ) -> BoxFuture<'_, Result<DataStream<ShippingUpdate>, KytrixError>> {
+        self.hub.subscribe_shipping_chokepoint(area)
+    }
+
+    fn wallet_selections(
+        &self,
+        chain: WalletChain,
+    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+        self.hub.wallet_selections(chain)
+    }
+
+    fn add_wallet_selection(
+        &self,
+        chain: WalletChain,
+        address: SmolStr,
+    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+        self.hub.add_wallet_selection(chain, address)
+    }
+
+    fn remove_wallet_selection(
+        &self,
+        chain: WalletChain,
+        address: SmolStr,
+    ) -> BoxFuture<'_, MutationOutcome<()>> {
+        self.hub.remove_wallet_selection(chain, address)
+    }
+
+    fn subscribe_wallet_transfers(
+        &self,
+        chain: WalletChain,
+    ) -> BoxFuture<'_, Result<DataStream<WalletTransfer>, KytrixError>> {
+        self.hub.subscribe_wallet_transfers(chain)
+    }
+
+    fn search_x_users(
+        &self,
+        query: SmolStr,
+    ) -> BoxFuture<'_, Result<Vec<XUserProfile>, KytrixError>> {
+        self.hub.search_x_users(query)
+    }
+
+    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+        self.hub.x_selections()
+    }
+
+    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
+        self.hub.add_x_selection(username)
+    }
+
+    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+        self.hub.remove_x_selection(x_user_id)
+    }
+
+    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.hub.fetch_x_posts()
+    }
+
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+        self.hub.subscribe_x()
+    }
 }
 
 struct TestRig {
-    server: Arc<FakeKytrixServer>,
+    source: Arc<TestSource>,
     user_id: SmolStr,
 }
 
 impl TestRig {
-    fn set_manifest(&self, result: Result<proto_types::FinancialIndices, ErrorCode>) {
-        self.server
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .financial_indices = result;
+    fn set_manifest(&self, result: Result<FinancialIndicesCatalog, KytrixError>) {
+        self.source.set_manifest(result);
     }
 
-    fn set_subscribe_error(&self, error: Option<ErrorCode>) {
-        self.server
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .subscribe_error = error;
+    fn set_subscribe_error(&self, error: Option<KytrixError>) {
+        self.source.set_subscribe_error(error);
     }
 
     fn push_quote(
@@ -176,30 +343,32 @@ impl TestRig {
         is_trading: bool,
         timestamp: i64,
     ) {
-        self.server.push_event(quote_event(
-            code, last_price, open_price, is_trading, timestamp,
-        ));
+        self.source
+            .push_quote(code, last_price, open_price, is_trading, timestamp);
     }
 }
 
 fn spawn_harness(
     config: FinancialIndexConfig,
-    state: FakeServiceState,
+    manifest: Result<FinancialIndicesCatalog, KytrixError>,
+    limit: u32,
     signed_in: bool,
 ) -> (WidgetTestHarness, TestRig) {
     let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));
     let rig_init = Arc::clone(&rig_slot);
-    let harness =
-        WidgetTestHarness::for_widget::<FinancialIndexWidget>(config, move |rt, services, host| {
-            let server = Arc::new(FakeKytrixServer::spawn_on(rt, state));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-            services.insert(Arc::new(connector));
+    let harness = WidgetTestHarness::for_widget::<FinancialIndexWidget>(
+        config,
+        move |_rt, services, host| {
+            let source = Arc::new(TestSource::new(manifest, limit, None));
+            let user_id = SmolStr::new_static("test-user-01");
+            services
+                .insert::<dyn KytrixDataSource>(Arc::clone(&source) as Arc<dyn KytrixDataSource>);
             if signed_in {
                 host.account.set(Some(user_id.clone()));
             }
-            *rig_init.lock().expect("rig slot") = Some(TestRig { server, user_id });
-        });
+            *rig_init.lock().expect("rig slot") = Some(TestRig { source, user_id });
+        },
+    );
     let rig = rig_slot
         .lock()
         .expect("rig slot")
@@ -218,7 +387,7 @@ fn decode_saved_config(doc: &WorkspacesDocument) -> Option<FinancialIndexConfig>
     };
     config
         .as_ref()
-        .map(|encoded| encoded.clone().decode::<FinancialIndexConfig>())
+        .and_then(VersionedWidgetConfig::decode::<FinancialIndexConfig>)
 }
 
 fn set_market_scheme(harness: &mut WidgetTestHarness, scheme: MarketColorScheme) {
@@ -280,8 +449,11 @@ fn config_validation_descriptor_catalog_and_formatting() {
     assert_eq!(dedup_cfg.mode(), FinancialIndexDisplayMode::Table);
 
     let encoded = VersionedWidgetConfig::encode(&dedup_cfg).expect("encode config");
-    assert_eq!(encoded.schema_version(), WidgetConfigSchemaVersion::V1);
-    assert_eq!(encoded.decode::<FinancialIndexConfig>(), dedup_cfg);
+    assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::V1);
+    assert_eq!(
+        encoded.decode::<FinancialIndexConfig>(),
+        Some(dedup_cfg.clone())
+    );
 
     let json = serde_json::to_string(&dedup_cfg).expect("serialize config");
     assert!(json.contains("\"selection\""));
@@ -361,7 +533,7 @@ fn config_validation_descriptor_catalog_and_formatting() {
     ));
 
     let mut unknown_cat = sample_manifest();
-    unknown_cat.indices[0].category = "unknown".to_owned();
+    unknown_cat.indices[0].category = SmolStr::new_static("unknown");
     assert!(matches!(
         prepare_catalog(unknown_cat),
         Err(FinancialIndexDataError::Invalid(
@@ -370,7 +542,7 @@ fn config_validation_descriptor_catalog_and_formatting() {
     ));
 
     let mut overlong_name = sample_manifest();
-    overlong_name.indices[0].name = wire_name(&"x".repeat(MAX_NAME_CHARS + 1), "有效");
+    overlong_name.indices[0].name = label(&"x".repeat(MAX_NAME_CHARS + 1), "有效");
     assert!(matches!(
         prepare_catalog(overlong_name),
         Err(FinancialIndexDataError::Invalid(
@@ -378,11 +550,11 @@ fn config_validation_descriptor_catalog_and_formatting() {
         ))
     ));
 
-    let too_many_cats = proto_types::FinancialIndices {
+    let too_many_cats = FinancialIndicesCatalog {
         categories: (0..=MAX_MANIFEST_CATEGORIES)
-            .map(|i| proto_types::FinancialIndexCategory {
-                code: format!("c{i}"),
-                name: wire_name("Cat", "分类"),
+            .map(|i| ModelCategory {
+                code: format_smolstr!("c{i}"),
+                name: label("Cat", "分类"),
             })
             .collect(),
         indices: Vec::new(),
@@ -394,17 +566,17 @@ fn config_validation_descriptor_catalog_and_formatting() {
         })
     );
 
-    let event = FinancialIndexEvent {
-        topic: topic("HSI"),
-        last_price: 21_050,
-        open_price: 20_000,
-        high_price: 21_200,
-        low_price: 19_900,
-        close_price: 20_000,
+    let tick = FinancialIndexTick {
+        code: SmolStr::new_static("HSI"),
+        last_cents: 21_050,
+        open_cents: 20_000,
+        high_cents: 21_200,
+        low_cents: 19_900,
+        close_cents: 20_000,
         is_trading: true,
-        timestamp: 100,
+        timestamp: UnixMillis::new(100).expect("valid ts"),
     };
-    let quote = FinancialIndexQuote::from_event(&event);
+    let quote = FinancialIndexQuote::from_tick(&tick);
     assert_eq!(quote.change(), 1_050);
     assert_eq!(quote.direction(), FinancialIndexDirection::Up);
     assert_eq!(format_price(quote.latest), "210.50");
@@ -431,13 +603,8 @@ fn signed_out_to_sign_in_reconciles_manifest_and_prunes_delisted_indices() {
         FinancialIndexDisplayMode::Grid,
     )
     .expect("valid initial config");
-    let state = FakeServiceState {
-        financial_indices: Ok(sample_manifest()),
-        financial_index_limit: 5,
-        ..FakeServiceState::default()
-    };
 
-    let (mut harness, rig) = spawn_harness(config, state, false);
+    let (mut harness, rig) = spawn_harness(config, Ok(sample_manifest()), 5, false);
 
     assert_contains_text(
         harness.window(),
@@ -488,13 +655,12 @@ fn signed_out_to_sign_in_reconciles_manifest_and_prunes_delisted_indices() {
 
 #[test]
 fn interactive_selector_modal_category_search_quota_and_live_quote_pixels() {
-    let state = FakeServiceState {
-        financial_indices: Ok(sample_manifest()),
-        financial_index_limit: 2,
-        ..FakeServiceState::default()
-    };
-
-    let (mut harness, rig) = spawn_harness(FinancialIndexConfig::default(), state, true);
+    let (mut harness, rig) = spawn_harness(
+        FinancialIndexConfig::default(),
+        Ok(sample_manifest()),
+        2,
+        true,
+    );
 
     assert_contains_text(harness.window(), "Select at least one index");
     assert_not_contains_text(harness.window(), "<p");
@@ -670,13 +836,8 @@ fn grid_table_mode_toggle_config_dirty_and_table_virtual_wheel_scroll() {
         .collect();
     let config =
         FinancialIndexConfig::new(selection, FinancialIndexDisplayMode::Grid).expect("valid");
-    let state = FakeServiceState {
-        financial_indices: Ok(manifest),
-        financial_index_limit: 30,
-        ..FakeServiceState::default()
-    };
 
-    let (mut harness, rig) = spawn_harness(config, state, true);
+    let (mut harness, rig) = spawn_harness(config, Ok(manifest), 30, true);
 
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -761,23 +922,22 @@ fn rpc_error_stream_error_entitlement_selector_error_and_retry_recovery() {
         FinancialIndexDisplayMode::Grid,
     )
     .expect("valid");
-    let state = FakeServiceState {
-        financial_indices: Err(ErrorCode::UpstreamUnavailable),
-        financial_index_limit: 2,
-        ..FakeServiceState::default()
-    };
 
-    let (mut harness, rig) = spawn_harness(config, state, true);
+    let (mut harness, rig) = spawn_harness(config, Err(KytrixError::UpstreamUnavailable), 2, true);
+    let expected_upstream = harness
+        .host
+        .language
+        .text(KytrixError::UpstreamUnavailable.i18n_key());
 
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
-            .any(|t| t.contains("The upstream service is unavailable"))
+            .any(|t| t.contains(expected_upstream.as_str()))
     });
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
     assert_no_visible_text_overlap(harness.window());
 
-    rig.set_manifest(Err(ErrorCode::EntitlementRequired));
+    rig.set_manifest(Err(KytrixError::EntitlementRequired));
     harness.click_a11y(accesskit::Role::Button, "Retry");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -787,7 +947,7 @@ fn rpc_error_stream_error_entitlement_selector_error_and_retry_recovery() {
     assert_not_contains_text(harness.window(), "Hang Seng Index");
 
     rig.set_manifest(Ok(sample_manifest()));
-    rig.set_subscribe_error(Some(ErrorCode::FinancialIndexTopicLimitExceeded));
+    rig.set_subscribe_error(Some(KytrixError::TopicLimitExceeded));
     harness.click_a11y(accesskit::Role::Button, "Retry");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -796,7 +956,7 @@ fn rpc_error_stream_error_entitlement_selector_error_and_retry_recovery() {
     });
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
-    rig.set_subscribe_error(Some(ErrorCode::EntitlementRequired));
+    rig.set_subscribe_error(Some(KytrixError::EntitlementRequired));
     harness.click_a11y(accesskit::Role::Button, "Retry");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -818,7 +978,7 @@ fn rpc_error_stream_error_entitlement_selector_error_and_retry_recovery() {
     assert_not_contains_text(harness.window(), "not entitled");
     assert_no_visible_text_overlap(harness.window());
 
-    rig.set_manifest(Err(ErrorCode::UpstreamUnavailable));
+    rig.set_manifest(Err(KytrixError::UpstreamUnavailable));
     harness.click_a11y(accesskit::Role::Button, "Choose indices");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -893,20 +1053,13 @@ fn locale_warm_cache_resize_and_standard_ui_gates() {
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, host| {
-            let server = Arc::new(FakeKytrixServer::spawn_on(
-                rt,
-                FakeServiceState {
-                    financial_indices: Ok(sample_manifest()),
-                    financial_index_limit: 5,
-                    ..FakeServiceState::default()
-                },
-            ));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-            services.insert(Arc::new(connector));
+        move |_rt, services, host| {
+            let source = Arc::new(TestSource::new(Ok(sample_manifest()), 5, None));
+            let user_id = SmolStr::new_static("test-user-01");
+            services
+                .insert::<dyn KytrixDataSource>(Arc::clone(&source) as Arc<dyn KytrixDataSource>);
             host.account.set(Some(user_id.clone()));
-            *rig_init.lock().expect("rig slot") = Some(TestRig { server, user_id });
+            *rig_init.lock().expect("rig slot") = Some(TestRig { source, user_id });
         },
     );
     let rig = rig_slot
@@ -928,7 +1081,7 @@ fn locale_warm_cache_resize_and_standard_ui_gates() {
     });
     assert!(harness.pump_until_idle(120).idle);
 
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "金融指数");
     assert_contains_text(harness.window(), "恒生指数");
     assert_contains_text(harness.window(), "标普 500");
@@ -942,7 +1095,7 @@ fn locale_warm_cache_resize_and_standard_ui_gates() {
     assert_not_blank(&harness.readback());
     harness.resize(1280.0, 800.0);
 
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
     assert_contains_text(harness.window(), "Hang Seng Index");
     assert_contains_text(harness.window(), "S&P 500");
 
@@ -963,7 +1116,7 @@ fn locale_warm_cache_resize_and_standard_ui_gates() {
     harness.pump_frame(16.6);
     assert_not_contains_text(harness.window(), "2155.00");
 
-    rig.set_manifest(Err(ErrorCode::UpstreamUnavailable));
+    rig.set_manifest(Err(KytrixError::UpstreamUnavailable));
 
     {
         let (window, reactive) = harness
@@ -1021,17 +1174,11 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
     assert_contains_text(harness.window(), "The Kytrix service connector is closed");
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
-    let server = FakeKytrixServer::spawn_on(
-        harness.runtime.handle(),
-        FakeServiceState {
-            financial_indices: Ok(sample_manifest()),
-            financial_index_limit: 5,
-            ..FakeServiceState::default()
-        },
-    );
-    let (connector, _) =
-        KytrixServiceConnector::spawn_for_test_server(harness.runtime.handle(), server.url.clone());
-    harness.host.services.insert(Arc::new(connector));
+    let source = Arc::new(TestSource::new(Ok(sample_manifest()), 5, None));
+    harness
+        .host
+        .services
+        .insert::<dyn KytrixDataSource>(Arc::clone(&source) as Arc<dyn KytrixDataSource>);
     harness.click_a11y(accesskit::Role::Button, "Retry");
 
     harness.pump_until(Duration::from_secs(5), |h| {
@@ -1039,11 +1186,10 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
             .iter()
             .any(|t| t.contains("Hang Seng Index"))
     });
-    server.push_event(quote_event("HSI", 220_000, 218_000, true, 100));
+    source.push_quote("HSI", 220_000, 218_000, true, 100);
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("2200.00"))
     });
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(120).idle);
-    drop(server);
 }

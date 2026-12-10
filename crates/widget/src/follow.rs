@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use market_participants_model::market::selection::InstrumentSelection;
+use market_model::InstrumentSelection;
 use smol_str::SmolStr;
 use ui_core::color::Color;
 use ui_kit::theme::Appearance;

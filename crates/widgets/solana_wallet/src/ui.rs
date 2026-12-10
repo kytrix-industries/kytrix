@@ -1,8 +1,8 @@
 use std::{cell::RefCell, rc::Rc};
 
 use ahash::AHashSet;
-use i18n::t_smol;
-use kytrix_service_provider::service::engine::SolanaWalletTransfer;
+use i18n::t;
+use kytrix_model::WalletTransfer;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui_core::{
@@ -118,7 +118,7 @@ pub fn render_toolbar(
 }
 
 pub struct BodyRenderState<'a> {
-    pub transfers: &'a [SolanaWalletTransfer],
+    pub transfers: &'a [WalletTransfer],
     pub monitored: &'a AHashSet<SmolStr>,
     pub time_zone: UtcOffset,
     pub scroll_y: &'a mut f32,
@@ -216,7 +216,7 @@ struct TransferRenderEnv<'a> {
 fn mount_transfer_row(
     ctx: &mut UiContext<'_>,
     slot: NodeId,
-    transfer: &SolanaWalletTransfer,
+    transfer: &WalletTransfer,
     env: &TransferRenderEnv<'_>,
 ) {
     let palette = ctx.theme.palette;
@@ -226,7 +226,7 @@ fn mount_transfer_row(
         env.monitored,
     );
     let amount_text = format_smolstr!("{} {}", transfer.amount, transfer.token_symbol);
-    let time_text = format_transfer_time(transfer.timestamp, env.time_zone);
+    let time_text = format_transfer_time(transfer.timestamp.as_i64(), env.time_zone);
 
     let row = ctx.mount_box(
         slot,
@@ -237,7 +237,7 @@ fn mount_transfer_row(
             .overflow_hidden(),
         ctx.theme.surface_visual(SurfaceRole::FlatRow),
     );
-    let row_a11y = t_smol!(
+    let row_a11y = t!(
         env.lang.translate(),
         "widget.solana_wallet.transfer",
         amount = amount_text.clone(),

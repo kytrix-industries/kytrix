@@ -1,11 +1,8 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
-use app_config::widget::WidgetConfig;
-use i18n::language::codes::LanguageCode;
-use kytrix_service_provider::service::{
-    connector::KytrixServiceConnector, engine::FinancialIndexTopic,
-};
+use i18n::Locale;
+use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
 use ui_core::tree::NodeId;
 use ui_kit::kit::IconName;
@@ -16,8 +13,8 @@ use crate::{
     dialog::IndexSelector,
     model::{
         FinancialIndexCatalog, FinancialIndexDirection, FinancialIndexError, FinancialIndexQuote,
-        FinancialIndexWarm, SelectedFinancialIndex, empty_selection_notice, logged_out_notice,
-        normalize_selection, reconcile_selection,
+        FinancialIndexTopic, FinancialIndexWarm, SelectedFinancialIndex, empty_selection_notice,
+        logged_out_notice, normalize_selection, reconcile_selection,
     },
     service::{FinancialIndexService, ManifestSlot, QuoteStreamEvent},
     ui::{
@@ -30,12 +27,12 @@ pub struct FinancialIndexWidget {
     body_slot: NodeId,
     toolbar_slot: NodeId,
     config: FinancialIndexConfig,
-    connector: Option<Arc<KytrixServiceConnector>>,
+    source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<FinancialIndexService>,
     actions: UiActionQueue,
     account_id: Option<SmolStr>,
     last_account_gen: u64,
-    last_language: LanguageCode,
+    last_language: Locale,
     last_viewport_size: (u32, u32),
     catalog: Option<FinancialIndexCatalog>,
     session_limit: Option<u32>,
@@ -52,14 +49,14 @@ pub struct FinancialIndexWidget {
 
 impl FinancialIndexWidget {
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) -> bool {
-        if self.connector.is_none() {
-            self.connector = ctx.host.service::<KytrixServiceConnector>();
+        if self.source.is_none() {
+            self.source = ctx.host.service::<dyn KytrixDataSource>();
         }
         if self.service.is_none()
-            && let Some(connector) = &self.connector
+            && let Some(source) = &self.source
         {
             self.service = Some(FinancialIndexService::new(
-                Arc::clone(connector),
+                Arc::clone(source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             ));
@@ -595,7 +592,7 @@ impl Widget for FinancialIndexWidget {
             body_slot: init.body_slot,
             toolbar_slot: init.toolbar_slot,
             config: init.config,
-            connector: None,
+            source: None,
             service: None,
             actions: Rc::new(RefCell::new(Vec::new())),
             account_id,
@@ -631,7 +628,7 @@ impl Widget for FinancialIndexWidget {
             }
         }
 
-        if self.connector.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
+        if self.source.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
             self.start_for_current_state(ctx, false);
         }
 

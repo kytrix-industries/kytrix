@@ -1,12 +1,5 @@
-use app_config::{
-    widget::WidgetConfigSchemaVersion,
-    workspace::{
-        PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio, WORKSPACES_SCHEMA_VERSION,
-        WorkspaceEntry, WorkspaceId, WorkspaceLayout, WorkspacesDocument,
-    },
-};
-use i18n::language::codes::LanguageCode;
-use market_participants_model::routing::CapabilityId;
+use i18n::Locale;
+use market_model::CapabilityId;
 use smol_str::SmolStr;
 use ui_core::{
     event::{KeyCode, Modifiers},
@@ -433,7 +426,7 @@ fn search_filter_pills_narrow_layout_and_theme_locale_live_switch() {
 
     let dark_img = h.readback();
     h.set_appearance(Appearance::Light);
-    h.set_language(LanguageCode::ZhCn);
+    h.set_language(Locale::ZhCn);
     h.pump_frames(3, 16.0);
     let light_img = h.readback();
     assert!(

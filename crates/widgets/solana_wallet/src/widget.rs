@@ -1,12 +1,8 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashSet;
-use app_config::widget::WidgetConfig;
-use i18n::language::codes::LanguageCode;
-use kytrix_service_provider::service::{
-    connector::KytrixServiceConnector, engine::KytrixAccountSession,
-    solana_wallet::SolanaWalletMutationOutcome,
-};
+use i18n::Locale;
+use kytrix_model::{KytrixDataSource, MutationOutcome};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::tree::NodeId;
@@ -32,13 +28,12 @@ pub struct SolanaWalletWidget {
     body_slot: NodeId,
     toolbar_slot: NodeId,
     config: SolanaWalletConfig,
-    connector: Option<Arc<KytrixServiceConnector>>,
+    source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<SolanaWalletService>,
-    session: Option<KytrixAccountSession>,
     actions: UiActionQueue,
     account_id: Option<SmolStr>,
     last_account_gen: u64,
-    last_language: LanguageCode,
+    last_language: Locale,
     last_time_zone: UtcOffset,
     last_viewport_size: (u32, u32),
     selections: Option<SelectionData>,
@@ -60,14 +55,14 @@ pub struct SolanaWalletWidget {
 
 impl SolanaWalletWidget {
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) -> bool {
-        if self.connector.is_none() {
-            self.connector = ctx.host.service::<KytrixServiceConnector>();
+        if self.source.is_none() {
+            self.source = ctx.host.service::<dyn KytrixDataSource>();
         }
         if self.service.is_none()
-            && let Some(connector) = &self.connector
+            && let Some(source) = &self.source
         {
             self.service = Some(SolanaWalletService::new(
-                Arc::clone(connector),
+                Arc::clone(source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             ));
@@ -150,7 +145,6 @@ impl SolanaWalletWidget {
         if let Some(service) = self.service.as_mut() {
             service.stop_all();
         }
-        self.session = None;
         self.stream_active = false;
         self.stream_error = None;
         self.selection_error = None;
@@ -165,7 +159,7 @@ impl SolanaWalletWidget {
             self.scroll_y = 0.0;
         }
 
-        let Some(account_id) = self.account_id.clone() else {
+        if self.account_id.is_none() {
             self.session_quota = None;
             if let Some(mut dialog) = self.dialog.take() {
                 dialog.close(&mut ctx.ui);
@@ -174,7 +168,7 @@ impl SolanaWalletWidget {
             self.body_dirty = true;
             self.status_dirty = true;
             return;
-        };
+        }
 
         if !self.ensure_service(ctx) {
             self.stream_error = Some(SolanaWalletError::Unavailable);
@@ -192,7 +186,7 @@ impl SolanaWalletWidget {
             if let Some(quota) = service.current_session_quota() {
                 self.session_quota = Some(quota);
             }
-            service.start_transfers(account_id);
+            service.start_transfers();
         }
 
         self.toolbar_dirty = true;
@@ -204,10 +198,7 @@ impl SolanaWalletWidget {
     }
 
     fn request_fetch_selections(&mut self, ctx: &WidgetContext<'_>) {
-        let Some(account_id) = self.account_id.clone() else {
-            return;
-        };
-        if self.selection_loading || self.selection_mutating {
+        if self.account_id.is_none() || self.selection_loading || self.selection_mutating {
             return;
         }
         if !self.ensure_service(ctx) {
@@ -224,7 +215,7 @@ impl SolanaWalletWidget {
             dialog.set_feedback(None);
         }
         if let Some(service) = self.service.as_mut() {
-            service.fetch_selections(account_id, self.session.clone());
+            service.fetch_selections();
         }
     }
 
@@ -257,9 +248,6 @@ impl SolanaWalletWidget {
                         dialog.mark_body_dirty();
                     }
                 }
-                TransferStreamEvent::SessionReady(session) => {
-                    self.session = Some(session);
-                }
                 TransferStreamEvent::Active => {
                     self.stream_active = true;
                     self.stream_error = None;
@@ -271,6 +259,9 @@ impl SolanaWalletWidget {
                     if let Some(dialog) = self.dialog.as_mut() {
                         dialog.mark_body_dirty();
                     }
+                }
+                TransferStreamEvent::GapDetected => {
+                    should_fetch_selections = true;
                 }
                 TransferStreamEvent::Transfer(transfer) => {
                     let event_id = transfer.event_id.clone();
@@ -341,7 +332,7 @@ impl SolanaWalletWidget {
                     self.selection_mutating = false;
                     let limit = self.effective_limit().unwrap_or(0);
                     let feedback = match outcome {
-                        SolanaWalletMutationOutcome::Confirmed(selection) => {
+                        MutationOutcome::Confirmed(selection) => {
                             match self.selections.as_ref().and_then(|current| {
                                 current.with_added(&requested, selection, limit).ok()
                             }) {
@@ -362,10 +353,8 @@ impl SolanaWalletWidget {
                                 )),
                             }
                         }
-                        SolanaWalletMutationOutcome::Rejected(err) => {
-                            Some(SelectionFeedback::Rejected(err))
-                        }
-                        SolanaWalletMutationOutcome::Unknown(unknown) => {
+                        MutationOutcome::Rejected(err) => Some(SelectionFeedback::Rejected(err)),
+                        MutationOutcome::Unknown(unknown) => {
                             Some(SelectionFeedback::Unknown(unknown))
                         }
                     };
@@ -376,7 +365,7 @@ impl SolanaWalletWidget {
                 SelectionRpcResult::Deleted { requested, outcome } => {
                     self.selection_mutating = false;
                     let feedback = match outcome {
-                        SolanaWalletMutationOutcome::Confirmed(()) => {
+                        MutationOutcome::Confirmed(()) => {
                             match self
                                 .selections
                                 .as_ref()
@@ -395,10 +384,8 @@ impl SolanaWalletWidget {
                                 )),
                             }
                         }
-                        SolanaWalletMutationOutcome::Rejected(err) => {
-                            Some(SelectionFeedback::Rejected(err))
-                        }
-                        SolanaWalletMutationOutcome::Unknown(unknown) => {
+                        MutationOutcome::Rejected(err) => Some(SelectionFeedback::Rejected(err)),
+                        MutationOutcome::Unknown(unknown) => {
                             Some(SelectionFeedback::Unknown(unknown))
                         }
                     };
@@ -462,10 +449,7 @@ impl SolanaWalletWidget {
     }
 
     fn submit_add_address(&mut self, ctx: &WidgetContext<'_>) {
-        let Some(account_id) = self.account_id.clone() else {
-            return;
-        };
-        if self.selection_loading || self.selection_mutating {
+        if self.account_id.is_none() || self.selection_loading || self.selection_mutating {
             return;
         }
         let Some(raw_input) = self
@@ -513,15 +497,16 @@ impl SolanaWalletWidget {
             dialog.set_feedback(None);
         }
         if let Some(service) = self.service.as_mut() {
-            service.add_selection(account_id, self.session.clone(), validated);
+            service.add_selection(validated);
         }
     }
 
     fn submit_delete_address(&mut self, address: SmolStr, ctx: &WidgetContext<'_>) {
-        let Some(account_id) = self.account_id.clone() else {
-            return;
-        };
-        if self.selection_loading || self.selection_mutating || self.selections.is_none() {
+        if self.account_id.is_none()
+            || self.selection_loading
+            || self.selection_mutating
+            || self.selections.is_none()
+        {
             return;
         }
         if !self.ensure_service(ctx) {
@@ -537,7 +522,7 @@ impl SolanaWalletWidget {
             dialog.set_feedback(None);
         }
         if let Some(service) = self.service.as_mut() {
-            service.delete_selection(account_id, self.session.clone(), address);
+            service.delete_selection(address);
         }
     }
 
@@ -658,9 +643,8 @@ impl Widget for SolanaWalletWidget {
             body_slot: init.body_slot,
             toolbar_slot: init.toolbar_slot,
             config: init.config,
-            connector: None,
+            source: None,
             service: None,
-            session: None,
             actions: Rc::new(RefCell::new(Vec::new())),
             account_id,
             last_account_gen,
@@ -700,7 +684,7 @@ impl Widget for SolanaWalletWidget {
             }
         }
 
-        if self.connector.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
+        if self.source.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
             self.start_for_current_state(ctx, false);
         }
 

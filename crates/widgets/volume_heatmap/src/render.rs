@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use market_participants_model::identifier::VenueId;
+use market_model::VenueId;
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     color::Color,

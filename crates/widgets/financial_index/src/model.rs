@@ -1,12 +1,11 @@
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
-use i18n::{language::codes::LanguageCode, t_smol};
-use kytrix_proto::types::v1 as proto_types;
-use kytrix_service_provider::service::engine::{
-    ErrorCode, FinancialIndexEvent, FinancialIndexTopic, KytrixServiceError, KytrixSessionState,
+use data_core::{LocalizedError as _, StreamCloseReason, UnixMillis};
+use i18n::{Locale, t};
+use kytrix_model::{
+    FinancialIndexTick, FinancialIndicesCatalog, KytrixError, LocalizedLabel, SessionEntitlements,
 };
-use network::transport::error::{TransportError, UpgradeFailure};
 use serde::{Deserialize, Deserializer, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
@@ -18,6 +17,45 @@ pub const MAX_MANIFEST_CATEGORIES: usize = 256;
 pub const MAX_MANIFEST_INDICES: usize = 4_096;
 pub const MAX_CODE_CHARS: usize = 64;
 pub const MAX_NAME_CHARS: usize = 120;
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct FinancialIndexTopic(SmolStr);
+
+impl FinancialIndexTopic {
+    pub fn code(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn as_smol_str(&self) -> &SmolStr {
+        &self.0
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        (!code.is_empty() && code.trim() == code && code.chars().count() <= MAX_CODE_CHARS)
+            .then(|| Self(SmolStr::new(code)))
+    }
+}
+
+impl<'de> Deserialize<'de> for FinancialIndexTopic {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let code = SmolStr::deserialize(deserializer)?;
+        Self::from_code(code.as_str()).ok_or_else(|| {
+            serde::de::Error::custom(
+                "index code must be 1 to 64 characters without surrounding whitespace",
+            )
+        })
+    }
+}
+
+impl fmt::Display for FinancialIndexTopic {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.code())
+    }
+}
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum FinancialIndexDataError {
@@ -41,12 +79,12 @@ impl FinancialIndexDataError {
     pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
         let translate = lang.translate();
         match self {
-            Self::SelectionCapacity { limit } => t_smol!(
+            Self::SelectionCapacity { limit } => t!(
                 translate,
                 "error.financial_index.selection_capacity",
                 limit = limit
             ),
-            Self::ManifestCapacity { limit } => t_smol!(
+            Self::ManifestCapacity { limit } => t!(
                 translate,
                 "error.financial_index.manifest_too_large",
                 limit = limit
@@ -66,8 +104,6 @@ pub enum FinancialIndexInvalidReason {
     DuplicateFinancialIndex { code: SmolStr },
     #[error("index {index} references the undefined category {category}")]
     UnknownCategory { index: SmolStr, category: SmolStr },
-    #[error("a manifest entry has no name")]
-    MissingName,
     #[error("a name must be 1 to {MAX_NAME_CHARS} characters without surrounding whitespace")]
     NameFormat,
 }
@@ -79,7 +115,6 @@ impl FinancialIndexInvalidReason {
             Self::DuplicateCategory { .. } => "duplicate_category",
             Self::DuplicateFinancialIndex { .. } => "duplicate_index",
             Self::UnknownCategory { .. } => "unknown_category",
-            Self::MissingName => "missing_name",
             Self::NameFormat => "name_format",
         }
     }
@@ -88,24 +123,23 @@ impl FinancialIndexInvalidReason {
         let translate = lang.translate();
         match self {
             Self::InvalidCode => lang.text("error.financial_index.invalid_code"),
-            Self::DuplicateCategory { code } => t_smol!(
+            Self::DuplicateCategory { code } => t!(
                 translate,
                 "error.financial_index.duplicate_category",
                 code = code
             ),
-            Self::DuplicateFinancialIndex { code } => t_smol!(
+            Self::DuplicateFinancialIndex { code } => t!(
                 translate,
                 "error.financial_index.duplicate_index",
                 code = code
             ),
-            Self::UnknownCategory { index, category } => t_smol!(
+            Self::UnknownCategory { index, category } => t!(
                 translate,
                 "error.financial_index.unknown_category",
                 index = index,
                 category = category
             ),
-            Self::MissingName => lang.text("error.financial_index.missing_name"),
-            Self::NameFormat => t_smol!(
+            Self::NameFormat => t!(
                 translate,
                 "error.financial_index.name_format",
                 limit = MAX_NAME_CHARS
@@ -123,21 +157,26 @@ pub enum FinancialIndexError {
     #[error("the selection exceeds the financial index limit")]
     IndexLimit { limit: Option<u32> },
     #[error("the Financial Index service request failed: {0}")]
-    Service(KytrixServiceError),
-    #[error("the Financial Index stream failed: {0}")]
-    Transport(#[from] TransportError),
+    Service(KytrixError),
+    #[error("the Financial Index stream closed: {0:?}")]
+    StreamClosed(StreamCloseReason),
     #[error("the Financial Index data was invalid: {0}")]
     Data(#[from] FinancialIndexDataError),
 }
 
 impl FinancialIndexError {
-    pub fn from_service(error: KytrixServiceError, limit: Option<u32>) -> Self {
+    pub fn from_service(error: KytrixError, limit: Option<u32>) -> Self {
         match error {
-            KytrixServiceError::Server(ErrorCode::EntitlementRequired) => Self::EntitlementRequired,
-            KytrixServiceError::Server(ErrorCode::FinancialIndexTopicLimitExceeded) => {
-                Self::IndexLimit { limit }
-            }
+            KytrixError::EntitlementRequired => Self::EntitlementRequired,
+            KytrixError::TopicLimitExceeded => Self::IndexLimit { limit },
             other => Self::Service(other),
+        }
+    }
+
+    pub fn from_stream_closed(reason: StreamCloseReason) -> Self {
+        match reason {
+            StreamCloseReason::EntitlementRequired => Self::EntitlementRequired,
+            other => Self::StreamClosed(other),
         }
     }
 
@@ -145,14 +184,14 @@ impl FinancialIndexError {
         matches!(self, Self::EntitlementRequired)
     }
 
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::EntitlementRequired => "entitlement_required",
             Self::Unavailable => "unavailable",
             Self::IndexLimit { .. } => "index_limit",
             Self::Data(data) => data.code(),
-            Self::Transport(_) => "transport",
-            Self::Service(service) => kytrix_service_error_code(service),
+            Self::Service(service) => service.i18n_key(),
+            Self::StreamClosed(reason) => reason.i18n_key(),
         }
     }
 
@@ -163,13 +202,13 @@ impl FinancialIndexError {
             Self::Unavailable => lang.text("error.kytrix.closed"),
             Self::IndexLimit { limit: Some(limit) } => {
                 if *limit == 1 {
-                    t_smol!(
+                    t!(
                         translate,
                         "error.financial_index.index_limit_one",
                         limit = limit
                     )
                 } else {
-                    t_smol!(
+                    t!(
                         translate,
                         "error.financial_index.index_limit",
                         limit = limit
@@ -180,8 +219,8 @@ impl FinancialIndexError {
                 lang.text("error.financial_index.index_limit_unknown")
             }
             Self::Data(data) => data.localized_message(lang),
-            Self::Transport(transport) => localize_transport_error(transport, lang),
-            Self::Service(service) => localize_kytrix_service_error(service, lang),
+            Self::Service(service) => lang.text(service.i18n_key()),
+            Self::StreamClosed(reason) => lang.text(reason.i18n_key()),
         }
     }
 
@@ -208,10 +247,10 @@ impl LocalizedFinancialIndexName {
         Ok(name)
     }
 
-    pub fn get(&self, language: LanguageCode) -> &str {
+    pub fn get(&self, language: Locale) -> &str {
         match language {
-            LanguageCode::ZhCn => &self.zh,
-            _ => &self.en,
+            Locale::ZhCn => &self.zh,
+            Locale::En => &self.en,
         }
     }
 
@@ -335,7 +374,7 @@ pub struct FinancialIndexQuote {
     pub latest: u32,
     pub open: u32,
     pub is_trading: bool,
-    pub timestamp: i64,
+    pub timestamp: UnixMillis,
 }
 
 impl FinancialIndexQuote {
@@ -357,12 +396,12 @@ impl FinancialIndexQuote {
         }
     }
 
-    pub const fn from_event(event: &FinancialIndexEvent) -> Self {
+    pub const fn from_tick(tick: &FinancialIndexTick) -> Self {
         Self {
-            latest: event.last_price,
-            open: event.open_price,
-            is_trading: event.is_trading,
-            timestamp: event.timestamp,
+            latest: tick.last_cents,
+            open: tick.open_cents,
+            is_trading: tick.is_trading,
+            timestamp: tick.timestamp,
         }
     }
 }
@@ -377,7 +416,7 @@ pub struct FinancialIndexWarm {
 }
 
 pub fn prepare_catalog(
-    manifest: proto_types::FinancialIndices,
+    manifest: FinancialIndicesCatalog,
 ) -> Result<FinancialIndexCatalog, FinancialIndexDataError> {
     if manifest.categories.len() > MAX_MANIFEST_CATEGORIES {
         return Err(FinancialIndexDataError::ManifestCapacity {
@@ -393,7 +432,7 @@ pub fn prepare_catalog(
     let mut category_codes = AHashSet::with_capacity(manifest.categories.len());
     let mut categories = Vec::with_capacity(manifest.categories.len());
     for category in manifest.categories {
-        let code = validate_code(&category.code)?;
+        let code = validate_code(category.code.as_str())?;
         if !category_codes.insert(code.clone()) {
             return Err(FinancialIndexDataError::Invalid(
                 FinancialIndexInvalidReason::DuplicateCategory { code },
@@ -408,22 +447,22 @@ pub fn prepare_catalog(
     let mut index_codes = AHashSet::with_capacity(manifest.indices.len());
     let mut indices = Vec::with_capacity(manifest.indices.len());
     for index in manifest.indices {
-        validate_code(&index.request_code)?;
-        let topic = FinancialIndexTopic::from_code(&index.code).ok_or(
+        validate_code(index.request_code.as_str())?;
+        let topic = FinancialIndexTopic::from_code(index.code.as_str()).ok_or(
             FinancialIndexDataError::Invalid(FinancialIndexInvalidReason::InvalidCode),
         )?;
         if !index_codes.insert(topic.clone()) {
             return Err(FinancialIndexDataError::Invalid(
                 FinancialIndexInvalidReason::DuplicateFinancialIndex {
-                    code: SmolStr::new(topic.code()),
+                    code: topic.as_smol_str().clone(),
                 },
             ));
         }
-        let category = validate_code(&index.category)?;
+        let category = validate_code(index.category.as_str())?;
         if !category_codes.contains(&category) {
             return Err(FinancialIndexDataError::Invalid(
                 FinancialIndexInvalidReason::UnknownCategory {
-                    index: SmolStr::new(topic.code()),
+                    index: topic.as_smol_str().clone(),
                     category,
                 },
             ));
@@ -490,15 +529,8 @@ pub fn reconcile_selection(
     (reconciled, changed)
 }
 
-pub fn extract_session_limit(state: &KytrixSessionState) -> u32 {
-    state
-        .entitlements
-        .get("financial_indices")
-        .and_then(|entitlement| entitlement.value.as_ref())
-        .map_or(0, |value| match value {
-            proto_types::entitlement_feature_value::Value::Limit(limit) => *limit,
-            proto_types::entitlement_feature_value::Value::Enabled(_) => 0,
-        })
+pub fn extract_session_limit(state: &SessionEntitlements) -> u32 {
+    state.limit_for("financial_indices").unwrap_or(0)
 }
 
 pub fn format_price(cents: u32) -> SmolStr {
@@ -571,160 +603,7 @@ fn validate_name(value: &str) -> Result<(), FinancialIndexDataError> {
 }
 
 fn parse_name(
-    name: Option<proto_types::FinancialIndexLocalizedName>,
+    name: LocalizedLabel,
 ) -> Result<LocalizedFinancialIndexName, FinancialIndexDataError> {
-    let name = name.ok_or(FinancialIndexDataError::Invalid(
-        FinancialIndexInvalidReason::MissingName,
-    ))?;
-    LocalizedFinancialIndexName::new(SmolStr::new(name.en), SmolStr::new(name.zh))
-}
-
-const fn kytrix_service_error_code(service: &KytrixServiceError) -> &'static str {
-    match service {
-        KytrixServiceError::InvalidUrl(_) => "invalid_url",
-        KytrixServiceError::Connect(_) => "connect",
-        KytrixServiceError::Authentication(_) => "authentication",
-        KytrixServiceError::Read(_) => "read",
-        KytrixServiceError::Write(_) => "write",
-        KytrixServiceError::Timeout => "timeout",
-        KytrixServiceError::Closed => "closed",
-        KytrixServiceError::Protocol(_) => "protocol",
-        KytrixServiceError::Disconnected => "disconnected",
-        KytrixServiceError::SlowSubscriber => "slow_subscriber",
-        KytrixServiceError::AccountChanged => "account_changed",
-        KytrixServiceError::RouteChanged => "route_changed",
-        KytrixServiceError::Server(code) => match code {
-            ErrorCode::Unspecified => "server_unspecified",
-            ErrorCode::RateLimit => "server_rate_limit",
-            ErrorCode::EntitlementRequired => "entitlement_required",
-            ErrorCode::FinancialIndexTopicLimitExceeded => "server_index_limit",
-            ErrorCode::InvalidTopic => "server_invalid_topic",
-            ErrorCode::AuthenticationUnavailable => "server_authentication_unavailable",
-            ErrorCode::InvalidRequest => "server_invalid_request",
-            ErrorCode::NotReady => "server_not_ready",
-            ErrorCode::InvalidArgument => "server_invalid_argument",
-            ErrorCode::NotFound => "server_not_found",
-            ErrorCode::QuotaExceeded => "server_quota_exceeded",
-            ErrorCode::ProtectedAccount => "server_protected_account",
-            ErrorCode::UpstreamUnavailable => "server_upstream_unavailable",
-            ErrorCode::Timeout => "server_timeout",
-            ErrorCode::MutationUnknown => "server_mutation_unknown",
-            ErrorCode::Protocol => "server_protocol",
-        },
-    }
-}
-
-fn localize_kytrix_service_error(error: &KytrixServiceError, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        KytrixServiceError::InvalidUrl(detail) => {
-            t_smol!(translate, "error.kytrix.invalid_url", detail = detail)
-        }
-        KytrixServiceError::Connect(detail) => {
-            t_smol!(translate, "error.kytrix.connect", detail = detail)
-        }
-        KytrixServiceError::Authentication(detail) => {
-            t_smol!(translate, "error.kytrix.authentication", detail = detail)
-        }
-        KytrixServiceError::Read(detail) => {
-            t_smol!(translate, "error.kytrix.read", detail = detail)
-        }
-        KytrixServiceError::Write(detail) => {
-            t_smol!(translate, "error.kytrix.write", detail = detail)
-        }
-        KytrixServiceError::Timeout => lang.text("error.kytrix.timeout"),
-        KytrixServiceError::Closed => lang.text("error.kytrix.closed"),
-        KytrixServiceError::Protocol(detail) => {
-            t_smol!(translate, "error.kytrix.protocol", detail = detail)
-        }
-        KytrixServiceError::Disconnected => lang.text("error.kytrix.disconnected"),
-        KytrixServiceError::SlowSubscriber => lang.text("error.kytrix.slow_subscriber"),
-        KytrixServiceError::AccountChanged => lang.text("error.kytrix.account_changed"),
-        KytrixServiceError::RouteChanged => lang.text("error.kytrix.route_changed"),
-        KytrixServiceError::Server(code) => lang.text(match code {
-            ErrorCode::Unspecified => "error.kytrix.server_unspecified",
-            ErrorCode::RateLimit => "error.kytrix.server_rate_limit",
-            ErrorCode::EntitlementRequired => "error.kytrix.server_entitlement_required",
-            ErrorCode::FinancialIndexTopicLimitExceeded => "error.kytrix.server_index_limit",
-            ErrorCode::InvalidTopic => "error.kytrix.server_invalid_topic",
-            ErrorCode::AuthenticationUnavailable => {
-                "error.kytrix.server_authentication_unavailable"
-            }
-            ErrorCode::InvalidRequest => "error.kytrix.server_invalid_request",
-            ErrorCode::NotReady => "error.kytrix.server_not_ready",
-            ErrorCode::InvalidArgument => "error.kytrix.server_invalid_argument",
-            ErrorCode::NotFound => "error.kytrix.server_not_found",
-            ErrorCode::QuotaExceeded => "error.kytrix.server_quota_exceeded",
-            ErrorCode::ProtectedAccount => "error.kytrix.server_protected_account",
-            ErrorCode::UpstreamUnavailable => "error.kytrix.server_upstream_unavailable",
-            ErrorCode::Timeout => "error.kytrix.server_timeout",
-            ErrorCode::MutationUnknown => "error.kytrix.server_mutation_unknown",
-            ErrorCode::Protocol => "error.kytrix.server_protocol",
-        }),
-    }
-}
-
-fn localize_transport_error(error: &TransportError, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        TransportError::ProxyConfiguration => lang.text("error.transport.proxy"),
-        TransportError::HttpClientConfiguration => lang.text("error.transport.http_client"),
-        TransportError::ClientPoolUnavailable => lang.text("error.transport.client_pool"),
-        TransportError::RequestTimedOut => lang.text("error.transport.timeout"),
-        TransportError::ResponseReadFailed => lang.text("error.transport.response_read"),
-        TransportError::ResponseBodyTooLarge { limit } => {
-            t_smol!(
-                translate,
-                "error.transport.response_too_large",
-                limit = limit
-            )
-        }
-        TransportError::Cancelled => lang.text("error.transport.cancelled"),
-        TransportError::Disconnected => lang.text("error.transport.disconnected"),
-        TransportError::SlowSubscriber => lang.text("error.transport.slow_subscriber"),
-        TransportError::RouteChanged => lang.text("error.transport.route_changed"),
-        TransportError::CredentialChanged => lang.text("error.transport.credential_changed"),
-        TransportError::ResyncFailed => lang.text("error.transport.resync_failed"),
-        TransportError::Protocol { operation } => {
-            t_smol!(translate, "error.transport.protocol", operation = operation)
-        }
-        TransportError::SubscriptionRejected { code, message } => t_smol!(
-            translate,
-            "error.transport.rejected",
-            code = code,
-            message = message
-        ),
-        TransportError::Closed => lang.text("error.transport.closed"),
-        TransportError::InvalidSubscriptionCapacity => {
-            lang.text("error.transport.invalid_capacity")
-        }
-        TransportError::InvalidWebSocketEndpoint => {
-            lang.text("error.transport.invalid_websocket_endpoint")
-        }
-        TransportError::WebSocketConnect { failure } => {
-            let cause = localize_upgrade_failure(failure, lang);
-            t_smol!(
-                translate,
-                "error.transport.websocket_connect",
-                cause = cause
-            )
-        }
-        TransportError::WebSocketIo => lang.text("error.transport.websocket_io"),
-    }
-}
-
-fn localize_upgrade_failure(failure: &UpgradeFailure, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match failure {
-        UpgradeFailure::Timeout => lang.text("error.upgrade.timeout"),
-        UpgradeFailure::Transport { detail } => {
-            t_smol!(translate, "error.upgrade.transport", detail = detail)
-        }
-        UpgradeFailure::Rejected { status } => {
-            t_smol!(translate, "error.upgrade.rejected", status = status)
-        }
-        UpgradeFailure::Handshake { detail } => {
-            t_smol!(translate, "error.upgrade.handshake", detail = detail)
-        }
-    }
+    LocalizedFinancialIndexName::new(name.en, name.zh)
 }

@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use market_participants_connector::market::timeframe::TimeFrame;
+use market_model::TimeFrame;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui_core::{

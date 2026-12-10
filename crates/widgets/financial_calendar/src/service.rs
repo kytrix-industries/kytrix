@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kytrix_service_provider::service::connector::KytrixServiceConnector;
+use kytrix_model::KytrixDataSource;
 use tokio::{runtime::Handle, sync::mpsc, time::Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 use ui_core::platform::Dispatcher;
@@ -32,7 +32,7 @@ enum StreamCommand {
 }
 
 pub struct CalendarPollService {
-    connector: Arc<KytrixServiceConnector>,
+    data_source: Arc<dyn KytrixDataSource>,
     scope: StreamScope<()>,
     channel: WidgetChannel<CalendarStreamEvent, (), u64>,
     commands: Option<mpsc::Sender<StreamCommand>>,
@@ -40,12 +40,12 @@ pub struct CalendarPollService {
 
 impl CalendarPollService {
     pub fn new(
-        connector: Arc<KytrixServiceConnector>,
+        data_source: Arc<dyn KytrixDataSource>,
         runtime: Handle,
         dispatcher: Dispatcher,
     ) -> Self {
         Self {
-            connector,
+            data_source,
             scope: StreamScope::new(runtime),
             channel: WidgetChannel::new(STREAM_EVENT_CAPACITY, dispatcher),
             commands: None,
@@ -58,10 +58,10 @@ impl CalendarPollService {
         let sender = self.channel.sender_for_epoch(epoch);
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CAPACITY);
         self.commands = Some(cmd_tx);
-        let connector = Arc::clone(&self.connector);
+        let data_source = Arc::clone(&self.data_source);
         self.scope
             .start_or_replace((), move |_epoch, token| async move {
-                run_poll_loop(connector, cmd_rx, sender, token, initial_deadline).await;
+                run_poll_loop(data_source, cmd_rx, sender, token, initial_deadline).await;
             });
     }
 
@@ -113,7 +113,7 @@ fn next_countdown_delay(remaining: Duration) -> Duration {
 }
 
 async fn run_poll_loop(
-    connector: Arc<KytrixServiceConnector>,
+    data_source: Arc<dyn KytrixDataSource>,
     mut commands: mpsc::Receiver<StreamCommand>,
     sender: ChannelSender<CalendarStreamEvent, (), u64>,
     token: CancellationToken,
@@ -122,7 +122,7 @@ async fn run_poll_loop(
     let mut next_refresh: Option<Instant> = initial_deadline.filter(|&d| d > Instant::now());
 
     if next_refresh.is_none() {
-        match run_fetch_round(&connector, &sender, &token).await {
+        match run_fetch_round(data_source.as_ref(), &sender, &token).await {
             FetchRoundOutcome::Scheduled(deadline) => next_refresh = Some(deadline),
             FetchRoundOutcome::WaitingForRetry => next_refresh = None,
             FetchRoundOutcome::Cancelled => return,
@@ -176,7 +176,7 @@ async fn run_poll_loop(
         };
 
         if should_fetch {
-            match run_fetch_round(&connector, &sender, &token).await {
+            match run_fetch_round(data_source.as_ref(), &sender, &token).await {
                 FetchRoundOutcome::Scheduled(deadline) => next_refresh = Some(deadline),
                 FetchRoundOutcome::WaitingForRetry => next_refresh = None,
                 FetchRoundOutcome::Cancelled => return,
@@ -192,7 +192,7 @@ enum FetchRoundOutcome {
 }
 
 async fn run_fetch_round(
-    connector: &KytrixServiceConnector,
+    data_source: &dyn KytrixDataSource,
     sender: &ChannelSender<CalendarStreamEvent, (), u64>,
     token: &CancellationToken,
 ) -> FetchRoundOutcome {
@@ -207,11 +207,11 @@ async fn run_fetch_round(
     let response = tokio::select! {
         biased;
         () = token.cancelled() => return FetchRoundOutcome::Cancelled,
-        response = connector.fetch_financial_calendar() => response,
+        response = data_source.fetch_financial_calendar() => response,
     };
 
     let snapshot = match response {
-        Ok(wire) => match CalendarSnapshot::from_proto(wire) {
+        Ok(calendar) => match CalendarSnapshot::from_model(calendar) {
             Ok(snapshot) => Arc::new(snapshot),
             Err(error) => {
                 let _ = sender

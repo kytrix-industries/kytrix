@@ -1,11 +1,8 @@
-use app_config::widget::WidgetConfigSchemaVersion;
-use market_participants_model::{
-    identifier::VenueId, instrument::InstrumentKind, routing::CapabilityId,
-};
+use market_model::{CapabilityId, InstrumentKind, VenueId};
 use ui_core::math::{LogicalSize, px};
 use ui_kit::kit::IconName;
 
-use crate::identity::WidgetId;
+use crate::{identity::WidgetId, persistence::WidgetConfigSchemaVersion};
 
 pub const DEFAULT_PANE_MIN_WIDTH: f32 = 200.0;
 pub const DEFAULT_PANE_MIN_HEIGHT: f32 = 120.0;
@@ -71,8 +68,6 @@ impl InstrumentKindFilter {
                     (expected, kind),
                     (InstrumentKind::Spot, InstrumentKind::Spot)
                         | (InstrumentKind::Perpetual, InstrumentKind::Perpetual)
-                        | (InstrumentKind::Future, InstrumentKind::Future)
-                        | (InstrumentKind::Option, InstrumentKind::Option)
                         | (InstrumentKind::Outcome, InstrumentKind::Outcome)
                 )
             }

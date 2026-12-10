@@ -1,5 +1,5 @@
-use app_config::widget::{WidgetConfig, WidgetConfigSchemaVersion};
 use serde::{Deserialize, Deserializer, Serialize};
+use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
 
 use crate::model::{FinancialIndexDataError, SelectedFinancialIndex, normalize_selection};
 

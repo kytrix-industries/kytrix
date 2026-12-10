@@ -1,22 +1,16 @@
 use std::collections::BTreeMap;
 
 use ahash::AHashMap;
-use market_participants_model::{
-    decimal::{UnixMillis, validate_timestamp},
-    listing::route::VenueListingKey,
-    market::{
-        book::ListingTrade,
-        units::{MarketTradeId, Side},
-    },
-};
+use data_core::{Decimal, UnixMillis};
+use market_model::{MarketTrade, TradeSide};
 
 pub const MAX_TRADES: usize = 200;
 
-pub type TradeSortKey = (UnixMillis, MarketTradeId);
+pub type TradeSortKey = (UnixMillis, u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TradeInsertOutcome {
-    InsertedTop(Side),
+    InsertedTop(TradeSide),
     Inserted,
     Updated,
     DroppedOlder,
@@ -25,8 +19,8 @@ pub enum TradeInsertOutcome {
 
 #[derive(Clone, Debug, Default)]
 pub struct TradeStore {
-    entries: BTreeMap<TradeSortKey, ListingTrade>,
-    id_timestamps: AHashMap<MarketTradeId, UnixMillis>,
+    entries: BTreeMap<TradeSortKey, MarketTrade>,
+    id_timestamps: AHashMap<u64, UnixMillis>,
     newest_first_keys: Vec<TradeSortKey>,
 }
 
@@ -55,24 +49,19 @@ impl TradeStore {
 
     pub fn replace_with_history_and_live(
         &mut self,
-        expected_listing: &VenueListingKey,
-        history: Vec<ListingTrade>,
-        buffered: Vec<ListingTrade>,
+        history: Vec<MarketTrade>,
+        buffered: Vec<MarketTrade>,
     ) {
         self.entries.clear();
         self.id_timestamps.clear();
         for trade in history.into_iter().chain(buffered) {
-            let _ = self.insert_without_rebuilding_order(expected_listing, trade);
+            let _ = self.insert_without_rebuilding_order(trade);
         }
         self.rebuild_order();
     }
 
-    pub fn insert_live(
-        &mut self,
-        expected_listing: &VenueListingKey,
-        trade: ListingTrade,
-    ) -> TradeInsertOutcome {
-        let outcome = self.insert_without_rebuilding_order(expected_listing, trade);
+    pub fn insert_live(&mut self, trade: MarketTrade) -> TradeInsertOutcome {
+        let outcome = self.insert_without_rebuilding_order(trade);
         if !matches!(
             outcome,
             TradeInsertOutcome::DroppedOlder | TradeInsertOutcome::Ignored
@@ -82,31 +71,24 @@ impl TradeStore {
         outcome
     }
 
-    pub fn get_newest_first(&self, index: usize) -> Option<&ListingTrade> {
+    pub fn get_newest_first(&self, index: usize) -> Option<&MarketTrade> {
         let key = self.newest_first_keys.get(index)?;
         self.entries.get(key)
     }
 
-    fn insert_without_rebuilding_order(
-        &mut self,
-        expected_listing: &VenueListingKey,
-        trade: ListingTrade,
-    ) -> TradeInsertOutcome {
-        if trade.listing != *expected_listing
-            || validate_timestamp(trade.timestamp, "trade.timestamp").is_err()
-            || trade.validate().is_err()
-        {
+    fn insert_without_rebuilding_order(&mut self, trade: MarketTrade) -> TradeInsertOutcome {
+        if !is_valid_trade(&trade) {
             return TradeInsertOutcome::Ignored;
         }
 
         let side = trade.side;
-        let incoming_key = (trade.timestamp, trade.id.clone());
+        let incoming_key = (trade.timestamp, trade.id);
 
         if let Some(previous_timestamp) = self.id_timestamps.get(&trade.id).copied() {
             if previous_timestamp != trade.timestamp {
-                self.entries.remove(&(previous_timestamp, trade.id.clone()));
+                self.entries.remove(&(previous_timestamp, trade.id));
             }
-            self.id_timestamps.insert(trade.id.clone(), trade.timestamp);
+            self.id_timestamps.insert(trade.id, trade.timestamp);
             self.entries.insert(incoming_key, trade);
             return TradeInsertOutcome::Updated;
         }
@@ -118,8 +100,8 @@ impl TradeStore {
             return TradeInsertOutcome::DroppedOlder;
         }
 
-        self.id_timestamps.insert(trade.id.clone(), trade.timestamp);
-        self.entries.insert(incoming_key.clone(), trade);
+        self.id_timestamps.insert(trade.id, trade.timestamp);
+        self.entries.insert(incoming_key, trade);
 
         while self.entries.len() > MAX_TRADES {
             if let Some((evicted_key, _)) = self.entries.pop_first() {
@@ -142,6 +124,10 @@ impl TradeStore {
         self.newest_first_keys.clear();
         self.newest_first_keys.reserve(self.entries.len());
         self.newest_first_keys
-            .extend(self.entries.keys().rev().cloned());
+            .extend(self.entries.keys().rev().copied());
     }
+}
+
+pub fn is_valid_trade(trade: &MarketTrade) -> bool {
+    trade.price > Decimal::ZERO && trade.quantity > Decimal::ZERO
 }

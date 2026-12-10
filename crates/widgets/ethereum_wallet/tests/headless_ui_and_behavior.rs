@@ -1,33 +1,27 @@
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use ahash::AHashSet;
-use app_config::{
-    widget::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion, decode_or_default},
-    workspace::{
-        PaneContentSpec, PaneSpec, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId,
-        WorkspaceLayout, WorkspacesDocument,
-    },
-};
+use data_core::{BoxFuture, DataStream, LocalizedError as _, StreamState, UnixMillis};
 use ethereum_wallet::{
     AddressValidationError, ETHEREUM_WALLET_ENTITLEMENT_KEY, EthereumWalletConfig,
     EthereumWalletWidget, MAX_TRANSFERS, TransferDirection, TransferFeed, TransferItem,
     canonicalize_ethereum_address, explorer_url_for_address, extract_tx_hash, format_time,
 };
-use i18n::language::codes::LanguageCode;
-use kytrix_proto::{
-    ServerMessage, SessionState, event as proto_event, server_message, types::v1 as proto_types,
-};
-use kytrix_service_provider::service::{
-    connector::KytrixServiceConnector,
-    engine::{ErrorCode, EthereumWalletTransfer},
-    fake_server::{FakeKytrixServer, FakeServiceState},
+use i18n::Locale;
+use kytrix_model::{
+    CryptocurrencyEtf, EntitlementValue, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
+    FinancialIndicesCatalog, KytrixDataSource, KytrixError, MutationOutcome, NewsItem,
+    PentagonPizzaIndex, PlanCode, SessionEntitlements, ShippingArea, ShippingUpdate, WalletChain,
+    WalletSelection, WalletSelectionsPage, WalletTransfer, XPostsBatch, XSelection,
+    XSelectionsPage, XStreamEvent, XUserProfile, test_support::FakeKytrixHub,
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
+use tokio::sync::watch;
 use ui_core::{
     event::{InputKind, KeyCode, KeyState, Modifiers},
     headless::HeadlessBackend,
@@ -50,8 +44,267 @@ const ADDR_CANON_B: &str = "0x2222222222222222222222222222222222222222";
 const ADDR_PEER: &str = "0x9999999999999999999999999999999999999999";
 const SAMPLE_TX_HASH: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+fn wallet_selection(address: &str, created_at: i64) -> WalletSelection {
+    WalletSelection {
+        address: SmolStr::new(address),
+        created_at: UnixMillis::new(created_at).expect("valid created_at"),
+    }
+}
+
+fn entitlements_with_limit(revision: u64, limit: u32) -> SessionEntitlements {
+    let mut values = BTreeMap::new();
+    values.insert(SmolStr::new_static("news"), EntitlementValue::Enabled(true));
+    values.insert(
+        SmolStr::new_static(ETHEREUM_WALLET_ENTITLEMENT_KEY),
+        EntitlementValue::Limit(limit),
+    );
+    SessionEntitlements {
+        revision,
+        plan: PlanCode::Plus,
+        values,
+        catalog: Vec::new(),
+        next_change_at: None,
+    }
+}
+
+struct TestSource {
+    hub: FakeKytrixHub,
+    _entitlements_guard: watch::Receiver<Option<SessionEntitlements>>,
+    eth_error: Mutex<Option<KytrixError>>,
+    subscribe_error: Mutex<Option<KytrixError>>,
+}
+
+impl TestSource {
+    fn new(
+        selections: Vec<WalletSelection>,
+        limit: usize,
+        eth_error: Option<KytrixError>,
+        subscribe_error: Option<KytrixError>,
+    ) -> Self {
+        let hub = FakeKytrixHub::new();
+        let entitlements_guard = hub.subscribe_entitlements();
+        hub.state.write().eth_selections = Ok(WalletSelectionsPage { selections, limit });
+        hub.set_entitlements(Some(entitlements_with_limit(1, limit as u32)));
+        Self {
+            hub,
+            _entitlements_guard: entitlements_guard,
+            eth_error: Mutex::new(eth_error),
+            subscribe_error: Mutex::new(subscribe_error),
+        }
+    }
+
+    fn push_transfer(
+        &self,
+        event_id: &str,
+        from_address: &str,
+        to_address: &str,
+        amount: &str,
+        token_symbol: &str,
+        timestamp_secs: i64,
+    ) {
+        let transfer = WalletTransfer {
+            chain: WalletChain::Ethereum,
+            event_id: SmolStr::new(event_id),
+            from_address: SmolStr::new(from_address),
+            to_address: SmolStr::new(to_address),
+            amount: SmolStr::new(amount),
+            token_symbol: SmolStr::new(token_symbol),
+            timestamp: UnixMillis::from_secs(timestamp_secs).expect("valid ts"),
+        };
+        let state = self.hub.state.read();
+        for producer in &state.eth_producers {
+            if !producer.is_closed() {
+                let _ = producer.try_push(transfer.clone());
+            }
+        }
+    }
+
+    fn push_session_quota(&self, revision: u64, limit: u32) {
+        self.hub
+            .set_entitlements(Some(entitlements_with_limit(revision, limit)));
+    }
+
+    fn set_eth_error(&self, error: Option<KytrixError>) {
+        *self
+            .eth_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
+    }
+
+    fn set_subscribe_error(&self, error: Option<KytrixError>) {
+        *self
+            .subscribe_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
+    }
+
+    fn server_addresses(&self) -> Vec<String> {
+        self.hub
+            .state
+            .read()
+            .eth_selections
+            .as_ref()
+            .map(|page| {
+                page.selections
+                    .iter()
+                    .map(|sel| sel.address.to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl KytrixDataSource for TestSource {
+    fn account_portal_url(&self) -> &str {
+        self.hub.account_portal_url()
+    }
+
+    fn subscribe_entitlements(&self) -> watch::Receiver<Option<SessionEntitlements>> {
+        self.hub.subscribe_entitlements()
+    }
+
+    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
+        self.hub.fetch_cryptocurrency_etf()
+    }
+
+    fn fetch_financial_indices(
+        &self,
+    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
+        self.hub.fetch_financial_indices()
+    }
+
+    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
+        self.hub.fetch_financial_calendar()
+    }
+
+    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
+        self.hub.fetch_fear_and_greed()
+    }
+
+    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
+        self.hub.fetch_pentagon_pizza()
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<NewsItem>, KytrixError>> {
+        self.hub.subscribe_news()
+    }
+
+    fn subscribe_financial_indices(
+        &self,
+        codes: Vec<SmolStr>,
+    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
+        self.hub.subscribe_financial_indices(codes)
+    }
+
+    fn subscribe_shipping_chokepoint(
+        &self,
+        area: ShippingArea,
+    ) -> BoxFuture<'_, Result<DataStream<ShippingUpdate>, KytrixError>> {
+        self.hub.subscribe_shipping_chokepoint(area)
+    }
+
+    fn wallet_selections(
+        &self,
+        chain: WalletChain,
+    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+        if chain == WalletChain::Ethereum
+            && let Some(error) = self
+                .eth_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        {
+            return Box::pin(async move { Err(error) });
+        }
+        self.hub.wallet_selections(chain)
+    }
+
+    fn add_wallet_selection(
+        &self,
+        chain: WalletChain,
+        address: SmolStr,
+    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+        if chain == WalletChain::Ethereum
+            && let Some(error) = self
+                .eth_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        {
+            return Box::pin(async move { MutationOutcome::Rejected(error) });
+        }
+        self.hub.add_wallet_selection(chain, address)
+    }
+
+    fn remove_wallet_selection(
+        &self,
+        chain: WalletChain,
+        address: SmolStr,
+    ) -> BoxFuture<'_, MutationOutcome<()>> {
+        if chain == WalletChain::Ethereum
+            && let Some(error) = self
+                .eth_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        {
+            return Box::pin(async move { MutationOutcome::Rejected(error) });
+        }
+        self.hub.remove_wallet_selection(chain, address)
+    }
+
+    fn subscribe_wallet_transfers(
+        &self,
+        chain: WalletChain,
+    ) -> BoxFuture<'_, Result<DataStream<WalletTransfer>, KytrixError>> {
+        if chain == WalletChain::Ethereum
+            && let Some(error) = self
+                .subscribe_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        {
+            return Box::pin(async move { Err(error) });
+        }
+        let fut = self.hub.subscribe_wallet_transfers(chain);
+        if chain == WalletChain::Ethereum
+            && let Some(producer) = self.hub.state.read().eth_producers.last()
+        {
+            producer.set_state(StreamState::Live);
+        }
+        fut
+    }
+
+    fn search_x_users(
+        &self,
+        query: SmolStr,
+    ) -> BoxFuture<'_, Result<Vec<XUserProfile>, KytrixError>> {
+        self.hub.search_x_users(query)
+    }
+
+    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+        self.hub.x_selections()
+    }
+
+    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
+        self.hub.add_x_selection(username)
+    }
+
+    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+        self.hub.remove_x_selection(x_user_id)
+    }
+
+    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.hub.fetch_x_posts()
+    }
+
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+        self.hub.subscribe_x()
+    }
+}
+
 struct TestRig {
-    server: Arc<FakeKytrixServer>,
+    source: Arc<TestSource>,
     user_id: SmolStr,
 }
 
@@ -65,92 +318,58 @@ impl TestRig {
         token_symbol: &str,
         timestamp_secs: i64,
     ) {
-        self.server
-            .push_event(proto_event::Event::EthereumWalletEvent(
-                proto_types::EthereumWalletEvent {
-                    event_id: event_id.to_owned(),
-                    from_address: from_address.to_owned(),
-                    to_address: to_address.to_owned(),
-                    amount: amount.to_owned(),
-                    token_symbol: token_symbol.to_owned(),
-                    timestamp: timestamp_secs,
-                },
-            ));
+        self.source.push_transfer(
+            event_id,
+            from_address,
+            to_address,
+            amount,
+            token_symbol,
+            timestamp_secs,
+        );
     }
 
     fn push_session_quota(&self, revision: u64, limit: u32) {
-        let limit_val = |v: u32| proto_types::EntitlementFeatureValue {
-            value: Some(proto_types::entitlement_feature_value::Value::Limit(v)),
-        };
-        let bool_val = |v: bool| proto_types::EntitlementFeatureValue {
-            value: Some(proto_types::entitlement_feature_value::Value::Enabled(v)),
-        };
-        self.server.push_message(ServerMessage {
-            message: Some(server_message::Message::SessionState(SessionState {
-                entitlement_revision: revision,
-                entitlement_plan_code: proto_types::EntitlementPlanCode::Plus as i32,
-                entitlement_values: HashMap::from([
-                    ("news".to_owned(), bool_val(true)),
-                    (ETHEREUM_WALLET_ENTITLEMENT_KEY.to_owned(), limit_val(limit)),
-                ]),
-                entitlement_features: Vec::new(),
-                next_change_at: None,
-            })),
-        });
+        self.source.push_session_quota(revision, limit);
     }
 
-    fn set_eth_error(&self, error: Option<ErrorCode>) {
-        self.server
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .eth_error = error;
+    fn set_eth_error(&self, error: Option<KytrixError>) {
+        self.source.set_eth_error(error);
     }
 
-    fn set_subscribe_error(&self, error: Option<ErrorCode>) {
-        self.server
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .subscribe_error = error;
+    fn set_subscribe_error(&self, error: Option<KytrixError>) {
+        self.source.set_subscribe_error(error);
     }
 
     fn server_addresses(&self) -> Vec<String> {
-        self.server
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .eth_selections
-            .iter()
-            .map(|sel| sel.address.clone())
-            .collect()
-    }
-}
-
-fn proto_selection(address: &str, created_at: i64) -> proto_types::EthereumWalletSelection {
-    proto_types::EthereumWalletSelection {
-        address: address.to_owned(),
-        created_at,
+        self.source.server_addresses()
     }
 }
 
 fn spawn_widget_harness(
-    initial: FakeServiceState,
+    selections: Vec<WalletSelection>,
+    limit: usize,
+    eth_error: Option<KytrixError>,
+    subscribe_error: Option<KytrixError>,
     signed_in: bool,
 ) -> (WidgetTestHarness, TestRig) {
     let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));
     let rig_init = Arc::clone(&rig_slot);
     let harness = WidgetTestHarness::for_widget::<EthereumWalletWidget>(
         EthereumWalletConfig,
-        move |rt, services, host| {
-            let server = Arc::new(FakeKytrixServer::spawn_on(rt, initial));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-            services.insert(Arc::new(connector));
+        move |_rt, services, host| {
+            let source = Arc::new(TestSource::new(
+                selections,
+                limit,
+                eth_error,
+                subscribe_error,
+            ));
+            let user_id = SmolStr::new_static("eth-test-user");
+            services
+                .insert::<dyn KytrixDataSource>(Arc::clone(&source) as Arc<dyn KytrixDataSource>);
             if signed_in {
                 host.account.set(Some(user_id.clone()));
             }
-            *rig_init.lock().expect("rig slot") = Some(TestRig { server, user_id });
+            *rig_init.lock().expect("rig slot") = Some(TestRig { source, user_id });
         },
     );
     let rig = rig_slot
@@ -258,13 +477,14 @@ fn descriptor_config_canonicalization_feed_and_formatting_invariants() {
 
     let mut feed = TransferFeed::new();
     for i in 0..55_i64 {
-        let inserted = feed.push(EthereumWalletTransfer {
+        let inserted = feed.push(WalletTransfer {
+            chain: WalletChain::Ethereum,
             event_id: format_smolstr!("ev-{i:03}"),
             from_address: SmolStr::new_static(ADDR_PEER),
             to_address: SmolStr::new_static(ADDR_CANON_A),
             amount: format_smolstr!("{i}"),
             token_symbol: SmolStr::new_static("ETH"),
-            timestamp: 1_700_000_000_000 + i * 1_000,
+            timestamp: UnixMillis::new(1_700_000_000_000 + i * 1_000).expect("valid ts"),
         });
         assert!(inserted.is_some());
     }
@@ -278,24 +498,26 @@ fn descriptor_config_canonicalization_feed_and_formatting_invariants() {
         "ev-005"
     );
     assert!(
-        feed.push(EthereumWalletTransfer {
+        feed.push(WalletTransfer {
+            chain: WalletChain::Ethereum,
             event_id: SmolStr::new_static("ev-054"),
             from_address: SmolStr::new_static(ADDR_PEER),
             to_address: SmolStr::new_static(ADDR_CANON_A),
             amount: SmolStr::new_static("999"),
             token_symbol: SmolStr::new_static("ETH"),
-            timestamp: 1_800_000_000_000,
+            timestamp: UnixMillis::new(1_800_000_000_000).expect("valid ts"),
         })
         .is_none()
     );
     assert!(
-        feed.push(EthereumWalletTransfer {
+        feed.push(WalletTransfer {
+            chain: WalletChain::Ethereum,
             event_id: SmolStr::new_static("ev-old"),
             from_address: SmolStr::new_static(ADDR_PEER),
             to_address: SmolStr::new_static(ADDR_CANON_A),
             amount: SmolStr::new_static("1"),
             token_symbol: SmolStr::new_static("ETH"),
-            timestamp: 1_000,
+            timestamp: UnixMillis::new(1_000).expect("valid ts"),
         })
         .is_none()
     );
@@ -356,7 +578,7 @@ fn descriptor_config_canonicalization_feed_and_formatting_invariants() {
 
 #[test]
 fn signed_out_to_sign_in_and_manage_dialog_validation_canonicalization_quota_and_delete() {
-    let (mut harness, rig) = spawn_widget_harness(FakeServiceState::default(), false);
+    let (mut harness, rig) = spawn_widget_harness(Vec::new(), 5, None, None, false);
 
     assert_contains_text(
         harness.window(),
@@ -512,12 +734,13 @@ fn signed_out_to_sign_in_and_manage_dialog_validation_canonicalization_quota_and
 
 #[test]
 fn live_transfers_newest_first_cap_50_virtual_scroll_and_host_spy_actions() {
-    let initial = FakeServiceState {
-        eth_selections: vec![proto_selection(ADDR_CANON_A, 10)],
-        eth_limit: 5,
-        ..FakeServiceState::default()
-    };
-    let (mut harness, rig) = spawn_widget_harness(initial, true);
+    let (mut harness, rig) = spawn_widget_harness(
+        vec![wallet_selection(ADDR_CANON_A, 10)],
+        5,
+        None,
+        None,
+        true,
+    );
 
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("No data"))
@@ -682,40 +905,43 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
     );
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
-    let server = FakeKytrixServer::spawn_on(
-        harness.runtime.handle(),
-        FakeServiceState {
-            eth_selections: vec![proto_selection(ADDR_CANON_A, 1)],
-            eth_limit: 5,
-            ..FakeServiceState::default()
-        },
-    );
-    let (connector, user_id) =
-        KytrixServiceConnector::spawn_for_test_server(harness.runtime.handle(), server.url.clone());
-    harness.host.services.insert(Arc::new(connector));
-    harness.set_account(Some(user_id.as_str()));
+    let source = Arc::new(TestSource::new(
+        vec![wallet_selection(ADDR_CANON_A, 1)],
+        5,
+        None,
+        None,
+    ));
+    harness
+        .host
+        .services
+        .insert::<dyn KytrixDataSource>(source as Arc<dyn KytrixDataSource>);
+    harness.set_account(Some("online-user"));
 
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("No data"))
     });
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(60).idle);
-    drop(server);
 }
 
 #[test]
 fn rpc_error_and_entitlement_required_recover_on_retry() {
-    let initial = FakeServiceState {
-        eth_selections: vec![proto_selection(ADDR_CANON_A, 1)],
-        eth_error: Some(ErrorCode::UpstreamUnavailable),
-        ..FakeServiceState::default()
-    };
-    let (mut harness, rig) = spawn_widget_harness(initial, true);
+    let (mut harness, rig) = spawn_widget_harness(
+        vec![wallet_selection(ADDR_CANON_A, 1)],
+        5,
+        Some(KytrixError::UpstreamUnavailable),
+        None,
+        true,
+    );
+    let expected_upstream = harness
+        .host
+        .language
+        .text(KytrixError::UpstreamUnavailable.i18n_key());
 
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
-            .any(|t| t.contains("Ethereum wallet monitoring is not configured or is unavailable"))
+            .any(|t| t.contains(expected_upstream.as_str()))
     });
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
     assert_no_visible_text_overlap(harness.window());
@@ -727,12 +953,13 @@ fn rpc_error_and_entitlement_required_recover_on_retry() {
     });
     assert!(harness.pump_until_idle(60).idle);
 
-    let entitlement_state = FakeServiceState {
-        eth_selections: vec![proto_selection(ADDR_CANON_A, 1)],
-        subscribe_error: Some(ErrorCode::EntitlementRequired),
-        ..FakeServiceState::default()
-    };
-    let (mut ent_harness, ent_rig) = spawn_widget_harness(entitlement_state, true);
+    let (mut ent_harness, ent_rig) = spawn_widget_harness(
+        vec![wallet_selection(ADDR_CANON_A, 1)],
+        5,
+        None,
+        Some(KytrixError::EntitlementRequired),
+        true,
+    );
 
     ent_harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -809,20 +1036,18 @@ fn timezone_locale_reduce_motion_standard_gates_and_warm_cache_restore() {
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, host| {
-            let server = Arc::new(FakeKytrixServer::spawn_on(
-                rt,
-                FakeServiceState {
-                    eth_selections: vec![proto_selection(ADDR_CANON_A, 1)],
-                    eth_limit: 5,
-                    ..FakeServiceState::default()
-                },
+        move |_rt, services, host| {
+            let source = Arc::new(TestSource::new(
+                vec![wallet_selection(ADDR_CANON_A, 1)],
+                5,
+                None,
+                None,
             ));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-            services.insert(Arc::new(connector));
+            let user_id = SmolStr::new_static("eth-test-user");
+            services
+                .insert::<dyn KytrixDataSource>(Arc::clone(&source) as Arc<dyn KytrixDataSource>);
             host.account.set(Some(user_id.clone()));
-            *rig_init.lock().expect("rig slot") = Some(TestRig { server, user_id });
+            *rig_init.lock().expect("rig slot") = Some(TestRig { source, user_id });
         },
     );
     let rig = rig_slot
@@ -858,7 +1083,7 @@ fn timezone_locale_reduce_motion_standard_gates_and_warm_cache_restore() {
     assert_not_contains_text(harness.window(), "2023-11-14 22:13:20");
     assert_no_visible_text_overlap(harness.window());
 
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "Ethereum 钱包");
     assert_contains_text(harness.window(), "从");
     assert_contains_text(harness.window(), "至");
@@ -879,7 +1104,7 @@ fn timezone_locale_reduce_motion_standard_gates_and_warm_cache_restore() {
     harness.click_a11y(accesskit::Role::Button, "关闭");
     harness.pump_frames(2, 16.6);
 
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
     assert_contains_text(harness.window(), "From");
     assert_contains_text(harness.window(), "To");
 

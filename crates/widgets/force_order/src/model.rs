@@ -1,44 +1,41 @@
 use std::collections::BTreeMap;
 
 use ahash::AHashMap;
-use i18n::t_smol;
-use market_participants_connector::{
-    catalog::{display::catalog::DisplaySnapshot, error::CatalogError},
-    connector::MarketParticipantsConnector,
-    market::error::MarketError,
-};
-use market_participants_model::{
-    decimal::{UnixMillis, validate_timestamp},
-    instrument::InstrumentKind,
-    listing::{
-        route::{VenueListingKey, VenueRoute},
-        rules::ListingPrecision,
-    },
-    market::{book::ListingForceOrder, units::PositionSide},
-    routing::CapabilityId,
+use data_core::{Decimal, LocalizedError as _, StreamCloseReason, UnixMillis};
+use market_model::{
+    CapabilityId, CatalogSnapshot, ForceOrder, InstrumentKind, ListingInfo, ListingKey,
+    MarketError, PositionSide, VenueRoute,
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use widget::prelude::{FailureSpec, LanguageState, LocalizedText};
 
+use crate::format::{route_display_label, venue_display_name};
+
 pub const MAX_FORCE_ORDERS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForceOrderPrecision {
+    pub price_tick: Decimal,
+    pub qty_step: Decimal,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForceOrderListingMeta {
     pub label: Option<SmolStr>,
-    pub precision: Option<ListingPrecision>,
+    pub precision: Option<ForceOrderPrecision>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForceOrderEntry {
-    pub order: ListingForceOrder,
+    pub order: ForceOrder,
     pub meta: ForceOrderListingMeta,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForceOrderRow {
     pub id: u64,
-    pub order: ListingForceOrder,
+    pub order: ForceOrder,
     pub meta: ForceOrderListingMeta,
 }
 
@@ -88,9 +85,6 @@ impl ForceOrderStore {
     }
 
     pub fn insert(&mut self, entry: ForceOrderEntry) -> ForceOrderInsertOutcome {
-        if validate_timestamp(entry.order.timestamp, "force_order.timestamp").is_err() {
-            return ForceOrderInsertOutcome::DroppedOlder;
-        }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let key = (entry.order.timestamp, id);
@@ -135,12 +129,10 @@ impl ForceOrderStore {
             .position(|key| self.entries.get(key).is_some_and(|row| row.id == id))
     }
 
-    pub fn refresh_metadata(&mut self, connector: &MarketParticipantsConnector) {
-        let display = connector.catalog().cached_display();
+    pub fn refresh_metadata(&mut self, snapshot: &CatalogSnapshot) {
         for row in self.entries.values_mut() {
-            let listing = &row.order.listing;
-            if let Some(meta) = resolve_listing_meta(&display, connector, listing) {
-                row.meta = meta;
+            if let Some(info) = snapshot.get(&row.order.listing) {
+                row.meta = listing_meta_from_info(info);
             }
         }
     }
@@ -161,128 +153,43 @@ pub struct ForceOrderWarm {
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum ForceOrderError {
-    #[error("market is not loaded")]
-    MarketNotLoaded,
-    #[error("capability {capability} is not supported for route {route}")]
-    UnsupportedCapability { route: SmolStr, capability: SmolStr },
-    #[error("force order stream disconnected: {cause}")]
-    Disconnected { cause: SmolStr },
-    #[error("{operation} timed out after {timeout_ms}ms")]
-    Timeout { operation: SmolStr, timeout_ms: u64 },
-    #[error("market participant service is closed")]
-    ServiceClosed,
-    #[error("network error: {cause}")]
-    Network { cause: SmolStr },
-    #[error("protocol error while performing {operation}")]
-    Protocol { operation: SmolStr },
-    #[error("configuration error: {detail}")]
-    Configuration { detail: SmolStr },
-    #[error("catalog error: {detail}")]
-    Catalog { detail: SmolStr },
+    #[error(transparent)]
+    Market(#[from] MarketError),
+    #[error("force order stream closed: {0:?}")]
+    StreamClosed(StreamCloseReason),
 }
 
 impl ForceOrderError {
-    pub fn from_market_error(error: &MarketError) -> Self {
-        if error.is_venue_not_loaded() {
-            return Self::MarketNotLoaded;
-        }
-        match error {
-            MarketError::Catalog(catalog_error)
-                if matches!(
-                    catalog_error.as_ref(),
-                    CatalogError::RouteNotRegistered { .. } | CatalogError::CatalogNotLoaded { .. }
-                ) =>
-            {
-                Self::MarketNotLoaded
-            }
-            MarketError::UnsupportedCapability { route, capability } => {
-                Self::UnsupportedCapability {
-                    route: format_smolstr!("{route}"),
-                    capability: format_smolstr!("{capability}"),
-                }
-            }
-            MarketError::Disconnected(reason) => Self::Disconnected {
-                cause: format_smolstr!("{reason}"),
-            },
-            MarketError::Timeout {
-                operation,
-                timeout_ms,
-            } => Self::Timeout {
-                operation: operation.clone(),
-                timeout_ms: *timeout_ms,
-            },
-            MarketError::ServiceClosed => Self::ServiceClosed,
-            MarketError::Network(network) => Self::Network {
-                cause: format_smolstr!("{network}"),
-            },
-            MarketError::Protocol { operation } => Self::Protocol {
-                operation: operation.clone(),
-            },
-            MarketError::Configuration(detail) => Self::Configuration {
-                detail: detail.clone(),
-            },
-            MarketError::Catalog(catalog_error) => Self::Catalog {
-                detail: format_smolstr!("{catalog_error}"),
-            },
-            MarketError::CatalogSource(source_error) => Self::Catalog {
-                detail: format_smolstr!("{source_error}"),
-            },
-            MarketError::ListingRouteMismatch { .. }
-            | MarketError::Model(_)
-            | MarketError::InvalidRequest { .. } => Self::Configuration {
-                detail: format_smolstr!("{error}"),
-            },
-        }
-    }
-
     pub const fn code(&self) -> &'static str {
         match self {
-            Self::MarketNotLoaded => "market_not_loaded",
-            Self::UnsupportedCapability { .. } => "unsupported_capability",
-            Self::Disconnected { .. } => "disconnected",
-            Self::Timeout { .. } => "timeout",
-            Self::ServiceClosed => "service_closed",
-            Self::Network { .. } => "network",
-            Self::Protocol { .. } => "protocol",
-            Self::Configuration { .. } => "configuration",
-            Self::Catalog { .. } => "catalog",
+            Self::Market(MarketError::VenueNotLoaded(_)) => "market_not_loaded",
+            Self::Market(MarketError::CredentialsRequired(_)) => "credentials_required",
+            Self::Market(MarketError::UnsupportedCapability { .. }) => "unsupported_capability",
+            Self::Market(MarketError::ListingNotFound(_)) => "listing_not_found",
+            Self::Market(MarketError::NoOrderBook) => "no_order_book",
+            Self::Market(MarketError::RateLimited) => "rate_limited",
+            Self::Market(MarketError::Network { .. }) => "network",
+            Self::Market(MarketError::Timeout) => "timeout",
+            Self::Market(MarketError::Protocol { .. }) => "protocol",
+            Self::Market(MarketError::InvalidRequest { .. }) => "invalid_request",
+            Self::Market(MarketError::Cancelled) => "cancelled",
+            Self::Market(MarketError::ServiceClosed) => "service_closed",
+            Self::StreamClosed(_) => "disconnected",
         }
     }
 
     pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
-        let tr = lang.translate();
         match self {
-            Self::MarketNotLoaded => lang.text("instrument_selector.market_not_loaded"),
-            Self::UnsupportedCapability { route, capability } => t_smol!(
-                tr,
-                "error.market.unsupported_capability",
-                capability = capability,
-                route = route,
-            ),
-            Self::Disconnected { cause } => {
-                t_smol!(tr, "error.market.disconnected", cause = cause)
+            Self::Market(error) => localize_market_error(error, lang),
+            Self::StreamClosed(reason) => {
+                if let Some(text) = lang.translate().try_text(reason.i18n_key()) {
+                    text
+                } else {
+                    let cause = format_smolstr!("{reason:?}");
+                    lang.translate()
+                        .format("error.market.disconnected", &[("cause", &cause)])
+                }
             }
-            Self::Timeout {
-                operation,
-                timeout_ms,
-            } => t_smol!(
-                tr,
-                "error.market.timeout",
-                operation = operation,
-                timeout_ms = timeout_ms,
-            ),
-            Self::ServiceClosed => lang.text("error.market.service_closed"),
-            Self::Network { cause } => t_smol!(tr, "error.disconnect.network", cause = cause),
-            Self::Protocol { operation } => t_smol!(
-                tr,
-                "error.market.protocol",
-                operation = operation,
-                reason = operation,
-            ),
-            Self::Configuration { detail } => {
-                t_smol!(tr, "error.market.configuration", detail = detail)
-            }
-            Self::Catalog { detail } => detail.clone(),
         }
     }
 
@@ -294,74 +201,64 @@ impl ForceOrderError {
     }
 }
 
-pub fn discover_force_order_routes(connector: &MarketParticipantsConnector) -> Vec<VenueRoute> {
-    let mut routes: Vec<VenueRoute> = connector
-        .venues()
-        .entries()
+fn localize_market_error(error: &MarketError, lang: &LanguageState) -> SmolStr {
+    let key = error.i18n_key();
+    match error {
+        MarketError::VenueNotLoaded(_) => lang.text("instrument_selector.market_not_loaded"),
+        MarketError::CredentialsRequired(venue) => {
+            let market = venue_display_name(*venue, lang);
+            lang.translate().format(key, &[("market", &market)])
+        }
+        MarketError::UnsupportedCapability { route, capability } => {
+            let route_label = route_display_label(route, lang);
+            let cap_label = format_smolstr!("{capability:?}");
+            lang.translate()
+                .format(key, &[("capability", &cap_label), ("route", &route_label)])
+        }
+        MarketError::Network { reason, .. } => lang.translate().format(key, &[("cause", reason)]),
+        MarketError::Protocol { reason } => lang.translate().format(key, &[("operation", reason)]),
+        _ => lang.text(key),
+    }
+}
+
+pub fn discover_force_order_routes(snapshot: &CatalogSnapshot) -> Vec<VenueRoute> {
+    let mut routes: Vec<VenueRoute> = snapshot
+        .scopes()
         .iter()
-        .filter(|(route, entry)| {
-            entry
-                .capabilities
-                .iter()
-                .any(|support| support.capability == CapabilityId::ForceOrder)
-                && connector.catalog().cached_listings(route).is_some()
-        })
-        .map(|(route, _)| route.clone())
+        .filter(|scope| scope.capabilities.contains(CapabilityId::ForceOrder))
+        .map(|scope| scope.route.clone())
         .collect();
     routes.sort();
     routes
 }
 
 pub fn collect_perpetual_listings(
-    connector: &MarketParticipantsConnector,
+    snapshot: &CatalogSnapshot,
     route: &VenueRoute,
-) -> AHashMap<VenueListingKey, ForceOrderListingMeta> {
-    let Some(entries) = connector.catalog().cached_listings(route) else {
-        return AHashMap::new();
-    };
-    let display = connector.catalog().cached_display();
-    let mut listings = AHashMap::with_capacity(entries.len());
-    for entry in entries.iter() {
-        if entry.instrument.kind() != InstrumentKind::Perpetual {
+) -> AHashMap<ListingKey, ForceOrderListingMeta> {
+    let mut listings = AHashMap::new();
+    for info in snapshot.listings_for_route(route) {
+        if info.kind != InstrumentKind::Perpetual {
             continue;
         }
-        let key = entry.listing.key.clone();
-        let label = display
-            .listing_instrument(&key)
-            .ok()
-            .map(|name| SmolStr::new(name.as_str()))
-            .or_else(|| {
-                connector
-                    .catalog()
-                    .native_symbol(&key)
-                    .map(|symbol| SmolStr::new(symbol.as_str()))
-            });
-        let precision = display
-            .listing_precision(&key)
-            .or_else(|| Some(ListingPrecision::of(&entry.snapshot.rules)));
-        listings.insert(key, ForceOrderListingMeta { label, precision });
+        listings.insert(info.key.clone(), listing_meta_from_info(info));
     }
     listings
 }
 
-fn resolve_listing_meta(
-    display: &DisplaySnapshot,
-    connector: &MarketParticipantsConnector,
-    key: &VenueListingKey,
-) -> Option<ForceOrderListingMeta> {
-    let label = display
-        .listing_instrument(key)
-        .ok()
-        .map(|name| SmolStr::new(name.as_str()))
-        .or_else(|| {
-            connector
-                .catalog()
-                .native_symbol(key)
-                .map(|symbol| SmolStr::new(symbol.as_str()))
-        });
-    let precision = display.listing_precision(key);
-    if label.is_none() && precision.is_none() {
-        return None;
-    }
-    Some(ForceOrderListingMeta { label, precision })
+pub fn listing_meta_from_info(info: &ListingInfo) -> ForceOrderListingMeta {
+    let label = if !info.display_name.is_empty() {
+        Some(info.display_name.clone())
+    } else if !info.native_symbol.is_empty() {
+        Some(info.native_symbol.clone())
+    } else {
+        Some(info.key.symbol.clone())
+    };
+    let precision = (info.price_tick > Decimal::ZERO && info.qty_step > Decimal::ZERO).then_some(
+        ForceOrderPrecision {
+            price_tick: info.price_tick,
+            qty_step: info.qty_step,
+        },
+    );
+    ForceOrderListingMeta { label, precision }
 }

@@ -1,6 +1,6 @@
-use app_config::widget::{WidgetConfig, WidgetConfigSchemaVersion};
-use market_participants_model::identifier::VenueId;
+use market_model::VenueId;
 use serde::{Deserialize, Serialize};
+use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeHeatmapConfig {

@@ -4,8 +4,7 @@ use std::{
 };
 
 use ahash::AHashSet;
-use i18n::t_smol;
-use kytrix_service_provider::service::engine::FinancialIndexTopic;
+use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     interaction::PopupId,
@@ -20,8 +19,8 @@ use widget::services::LanguageState;
 
 use crate::{
     model::{
-        FinancialIndexCatalog, FinancialIndexDescriptor, FinancialIndexError, MAX_SELECTED_INDICES,
-        SelectedFinancialIndex,
+        FinancialIndexCatalog, FinancialIndexDescriptor, FinancialIndexError, FinancialIndexTopic,
+        MAX_SELECTED_INDICES, SelectedFinancialIndex,
     },
     ui::{UiAction, UiActionQueue, clear_children_and_layout_cache, clear_subtree_layout_cache},
 };
@@ -39,20 +38,20 @@ impl SelectorLimitError {
     pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
         let translate = lang.translate();
         match self {
-            Self::Capacity { limit } => t_smol!(
+            Self::Capacity { limit } => t!(
                 translate,
                 "error.financial_index.selection_capacity",
                 limit = limit
             ),
             Self::Quota { limit: 1 } => {
-                t_smol!(
+                t!(
                     translate,
                     "error.financial_index.index_limit_one",
                     limit = 1
                 )
             }
             Self::Quota { limit } => {
-                t_smol!(
+                t!(
                     translate,
                     "error.financial_index.index_limit",
                     limit = limit
@@ -702,7 +701,7 @@ impl IndexSelector {
 
         if let Some(limit) = self.limit {
             let current = self.selected.len() as u32;
-            let quota_text = t_smol!(
+            let quota_text = t!(
                 lang.translate(),
                 "widget.financial_index.selector.selection_count",
                 current = current,

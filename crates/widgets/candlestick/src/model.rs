@@ -1,24 +1,20 @@
 use std::collections::BTreeMap;
 
 use ahash::AHashSet;
-use market_participants_connector::market::timeframe::{Adjustment, TimeFrame};
-use market_participants_model::{
-    decimal::{Price, Quantity},
-    market::book::ListingCandlestick,
-};
+use data_core::Decimal;
+use market_model::{Adjustment, Candle, TimeFrame};
+use rust_decimal::prelude::ToPrimitive as _;
 
-pub const INITIAL_HISTORY_LIMIT: u16 = 300;
+pub const INITIAL_HISTORY_LIMIT: usize = 300;
 pub const MAX_CANDLES: usize = 1_500;
 pub const WARM_CANDLE_LIMIT: usize = 300;
 pub const DEFAULT_CANDLE_WIDTH: f32 = 10.0;
 pub const MIN_CANDLE_WIDTH: f32 = 5.0;
 pub const MAX_CANDLE_WIDTH: f32 = 25.0;
 
-const DECIMAL_DIVISOR: f64 = 1_000_000_000_000_000_000.0;
-
 #[derive(Clone, Debug)]
 pub struct CandlestickWarm {
-    pub candles: Vec<ListingCandlestick>,
+    pub candles: Vec<Candle>,
     pub candle_width: f32,
     pub scroll_offset: f32,
     pub timeframe: TimeFrame,
@@ -38,18 +34,18 @@ pub struct CandlePoint {
 }
 
 impl CandlePoint {
-    pub fn from_listing(candle: &ListingCandlestick) -> Self {
-        let volume = candle
-            .traded_quantity
-            .as_ref()
-            .or(candle.traded_notional.as_ref())
-            .map_or(0.0, |q| quantity_to_f64(q.value));
+    pub fn from_candle(candle: &Candle) -> Self {
+        let volume = if candle.volume > Decimal::ZERO {
+            decimal_to_f64(candle.volume)
+        } else {
+            decimal_to_f64(candle.quote_volume)
+        };
         Self {
-            timestamp: candle.timestamp,
-            open: price_to_f64(candle.open.value),
-            high: price_to_f64(candle.high.value),
-            low: price_to_f64(candle.low.value),
-            close: price_to_f64(candle.close.value),
+            timestamp: candle.open_time.as_i64(),
+            open: decimal_to_f64(candle.open),
+            high: decimal_to_f64(candle.high),
+            low: decimal_to_f64(candle.low),
+            close: decimal_to_f64(candle.close),
             volume,
         }
     }
@@ -87,7 +83,7 @@ pub struct LiveMergeOutcome {
 
 #[derive(Default)]
 pub struct CandleSeries {
-    by_timestamp: BTreeMap<i64, ListingCandlestick>,
+    by_timestamp: BTreeMap<i64, Candle>,
     points: Vec<CandlePoint>,
     live_timestamps: AHashSet<i64>,
 }
@@ -123,43 +119,45 @@ impl CandleSeries {
         self.points.last().copied()
     }
 
-    pub fn seed_warm(&mut self, candles: Vec<ListingCandlestick>) {
+    pub fn seed_warm(&mut self, candles: Vec<Candle>) {
         self.clear();
         for candle in candles {
-            self.by_timestamp.insert(candle.timestamp, candle);
+            self.by_timestamp.insert(candle.open_time.as_i64(), candle);
         }
         self.trim_oldest();
         self.rebuild_points();
     }
 
-    pub fn export_warm(&self) -> Vec<ListingCandlestick> {
+    pub fn export_warm(&self) -> Vec<Candle> {
         let total = self.by_timestamp.len();
         let skip = total.saturating_sub(WARM_CANDLE_LIMIT);
-        self.by_timestamp.values().skip(skip).cloned().collect()
+        self.by_timestamp.values().skip(skip).copied().collect()
     }
 
-    pub fn merge_initial_history(&mut self, incoming: Vec<ListingCandlestick>) {
+    pub fn merge_initial_history(&mut self, incoming: Vec<Candle>) {
         for candle in incoming {
-            if self.live_timestamps.contains(&candle.timestamp) {
+            let ts = candle.open_time.as_i64();
+            if self.live_timestamps.contains(&ts) {
                 continue;
             }
-            self.by_timestamp.insert(candle.timestamp, candle);
+            self.by_timestamp.insert(ts, candle);
         }
         self.trim_oldest();
         self.rebuild_points();
     }
 
-    pub fn merge_older_history(&mut self, mut incoming: Vec<ListingCandlestick>) -> usize {
-        incoming.sort_by_key(|c| std::cmp::Reverse(c.timestamp));
+    pub fn merge_older_history(&mut self, mut incoming: Vec<Candle>) -> usize {
+        incoming.sort_by_key(|c| std::cmp::Reverse(c.open_time));
         let mut inserted = 0usize;
         for candle in incoming {
-            if self.by_timestamp.contains_key(&candle.timestamp) {
+            let ts = candle.open_time.as_i64();
+            if self.by_timestamp.contains_key(&ts) {
                 continue;
             }
             if self.by_timestamp.len() >= MAX_CANDLES {
                 break;
             }
-            self.by_timestamp.insert(candle.timestamp, candle);
+            self.by_timestamp.insert(ts, candle);
             inserted += 1;
         }
         if inserted > 0 {
@@ -168,20 +166,20 @@ impl CandleSeries {
         inserted
     }
 
-    pub fn upsert_live(&mut self, candle: ListingCandlestick) -> LiveMergeOutcome {
-        let ts = candle.timestamp;
+    pub fn upsert_live(&mut self, candle: Candle) -> LiveMergeOutcome {
+        let ts = candle.open_time.as_i64();
         let prev_last_ts = self.by_timestamp.keys().next_back().copied();
         let prev_close = self
             .by_timestamp
             .get(&ts)
-            .map(|c| price_to_f64(c.close.value))
+            .map(|c| decimal_to_f64(c.close))
             .or_else(|| {
                 self.by_timestamp
                     .values()
                     .next_back()
-                    .map(|c| price_to_f64(c.close.value))
+                    .map(|c| decimal_to_f64(c.close))
             });
-        let next_close = price_to_f64(candle.close.value);
+        let next_close = decimal_to_f64(candle.close);
         let price_direction = prev_close.and_then(|prev| {
             if (next_close - prev).abs() > 1e-12 {
                 Some(next_close > prev)
@@ -210,15 +208,11 @@ impl CandleSeries {
         self.points.clear();
         self.points.reserve(self.by_timestamp.len());
         for candle in self.by_timestamp.values() {
-            self.points.push(CandlePoint::from_listing(candle));
+            self.points.push(CandlePoint::from_candle(candle));
         }
     }
 }
 
-pub fn price_to_f64(price: Price) -> f64 {
-    price.inner() as f64 / DECIMAL_DIVISOR
-}
-
-pub fn quantity_to_f64(quantity: Quantity) -> f64 {
-    quantity.inner() as f64 / DECIMAL_DIVISOR
+pub fn decimal_to_f64(value: Decimal) -> f64 {
+    value.to_f64().unwrap_or(0.0)
 }

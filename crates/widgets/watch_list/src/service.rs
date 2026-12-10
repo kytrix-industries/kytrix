@@ -1,11 +1,8 @@
 use std::sync::Arc;
 
 use ahash::AHashMap;
-use futures::StreamExt;
-use market_participants_connector::connector::MarketParticipantsConnector;
-use market_participants_model::{
-    listing::route::VenueListingKey, market::selection::ListingTicker,
-};
+use data_core::{StreamCloseReason, StreamEvent, StreamState};
+use market_model::{ListingKey, MarketDataSource, Ticker};
 use tokio::{runtime::Handle, sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use ui_core::platform::Dispatcher;
@@ -16,25 +13,20 @@ use crate::model::{RowError, accept_monotonic};
 #[derive(Clone, Debug)]
 pub enum WatchListStreamEvent {
     Ticker {
-        key: VenueListingKey,
+        key: ListingKey,
         generation: u64,
-        ticker: Box<ListingTicker>,
+        ticker: Box<Ticker>,
     },
     Failed {
-        key: VenueListingKey,
+        key: ListingKey,
         generation: u64,
         error: RowError,
     },
 }
 
 enum StreamCommand {
-    Start {
-        key: VenueListingKey,
-        generation: u64,
-    },
-    Stop {
-        key: VenueListingKey,
-    },
+    Start { key: ListingKey, generation: u64 },
+    Stop { key: ListingKey },
 }
 
 pub struct WatchListStreamService {
@@ -44,23 +36,14 @@ pub struct WatchListStreamService {
 }
 
 impl WatchListStreamService {
-    pub fn new(
-        connector: Arc<MarketParticipantsConnector>,
-        runtime: Handle,
-        dispatcher: Dispatcher,
-    ) -> Self {
+    pub fn new(market: Arc<dyn MarketDataSource>, runtime: Handle, dispatcher: Dispatcher) -> Self {
         let channel = WidgetChannel::new(512, dispatcher);
         let sender = channel.sender();
         let (commands, command_rx) = mpsc::unbounded_channel();
         let root_token = CancellationToken::new();
         let supervisor_token = root_token.clone();
 
-        runtime.spawn(run_supervisor(
-            connector,
-            command_rx,
-            sender,
-            supervisor_token,
-        ));
+        runtime.spawn(run_supervisor(market, command_rx, sender, supervisor_token));
 
         Self {
             channel,
@@ -69,11 +52,11 @@ impl WatchListStreamService {
         }
     }
 
-    pub fn start(&self, key: VenueListingKey, generation: u64) {
+    pub fn start(&self, key: ListingKey, generation: u64) {
         let _ = self.commands.send(StreamCommand::Start { key, generation });
     }
 
-    pub fn stop(&self, key: &VenueListingKey) {
+    pub fn stop(&self, key: &ListingKey) {
         let _ = self.commands.send(StreamCommand::Stop { key: key.clone() });
     }
 
@@ -94,12 +77,12 @@ impl Drop for WatchListStreamService {
 }
 
 async fn run_supervisor(
-    connector: Arc<MarketParticipantsConnector>,
+    market: Arc<dyn MarketDataSource>,
     mut command_rx: mpsc::UnboundedReceiver<StreamCommand>,
     sender: ChannelSender<WatchListStreamEvent>,
     root_token: CancellationToken,
 ) {
-    let mut active: AHashMap<VenueListingKey, CancellationToken> = AHashMap::with_capacity(16);
+    let mut active: AHashMap<ListingKey, CancellationToken> = AHashMap::with_capacity(16);
     let mut join_set: JoinSet<()> = JoinSet::new();
 
     loop {
@@ -121,11 +104,11 @@ async fn run_supervisor(
                         }
                         let token = root_token.child_token();
                         active.insert(key.clone(), token.clone());
-                        let task_connector = Arc::clone(&connector);
+                        let task_market = Arc::clone(&market);
                         let task_sender = sender.clone();
                         join_set.spawn(async move {
                             run_listing_stream(
-                                task_connector,
+                                task_market,
                                 key,
                                 generation,
                                 task_sender,
@@ -155,17 +138,16 @@ async fn run_supervisor(
 }
 
 async fn run_listing_stream(
-    connector: Arc<MarketParticipantsConnector>,
-    key: VenueListingKey,
+    market: Arc<dyn MarketDataSource>,
+    key: ListingKey,
     generation: u64,
     sender: ChannelSender<WatchListStreamEvent>,
     cancel: CancellationToken,
 ) {
-    let market = connector.market().market(key.route.clone());
     let stream_res = tokio::select! {
         biased;
         () = cancel.cancelled() => return,
-        res = market.ticker(key.clone()).subscribe() => res,
+        res = market.subscribe_ticker(key.clone()) => res,
     };
 
     let mut stream = match stream_res {
@@ -176,7 +158,7 @@ async fn run_listing_stream(
                     .send_event(WatchListStreamEvent::Failed {
                         key,
                         generation,
-                        error: RowError::from_market_error(&error),
+                        error: RowError::Market(error),
                     })
                     .await;
             }
@@ -184,7 +166,7 @@ async fn run_listing_stream(
         }
     };
 
-    let mut fetch_fut = Box::pin(market.ticker(key.clone()).fetch());
+    let mut fetch_fut = market.ticker(key.clone());
     let mut fetch_pending = true;
     let mut received_ws_ticker = false;
     let mut highest_monotonic: Option<i64> = None;
@@ -193,9 +175,9 @@ async fn run_listing_stream(
         tokio::select! {
             biased;
             () = cancel.cancelled() => return,
-            next_item = stream.next() => {
+            next_item = stream.recv() => {
                 match next_item {
-                    Some(Ok(ticker)) => {
+                    Some(StreamEvent::Item(ticker)) => {
                         received_ws_ticker = true;
                         fetch_pending = false;
                         if accept_monotonic(&mut highest_monotonic, ticker.monotonic_id) {
@@ -208,25 +190,27 @@ async fn run_listing_stream(
                                 .await;
                         }
                     }
-                    Some(Err(error)) => {
+                    Some(StreamEvent::GapDetected) => {}
+                    Some(StreamEvent::Status(StreamState::Closed(reason))) => {
                         if !cancel.is_cancelled() {
                             let _ = sender
                                 .send_event(WatchListStreamEvent::Failed {
                                     key,
                                     generation,
-                                    error: RowError::from_market_error(&error),
+                                    error: RowError::StreamClosed(reason),
                                 })
                                 .await;
                         }
                         return;
                     }
+                    Some(StreamEvent::Status(_)) => {}
                     None => {
                         if !cancel.is_cancelled() {
                             let _ = sender
                                 .send_event(WatchListStreamEvent::Failed {
                                     key,
                                     generation,
-                                    error: RowError::StreamClosed,
+                                    error: RowError::StreamClosed(StreamCloseReason::Disconnected),
                                 })
                                 .await;
                         }
@@ -256,7 +240,7 @@ async fn run_listing_stream(
                                 .send_event(WatchListStreamEvent::Failed {
                                     key: key.clone(),
                                     generation,
-                                    error: RowError::from_market_error(&error),
+                                    error: RowError::Market(error),
                                 })
                                 .await;
                         }

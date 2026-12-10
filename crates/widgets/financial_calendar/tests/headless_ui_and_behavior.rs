@@ -1,27 +1,18 @@
 use std::{
-    rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use app_config::{
-    widget::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion},
-    workspace::{
-        PaneContentSpec, PaneSpec, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId,
-        WorkspaceLayout, WorkspacesDocument,
-    },
-};
+use data_core::UnixMillis;
 use financial_calendar::{
     CalendarEvent, CalendarParseError, CalendarRow, CalendarSnapshot, CalendarTable,
     FinancialCalendarConfig, FinancialCalendarWidget, Importance, REFRESH_INTERVAL,
     model::{day_label_text, format_countdown, format_time, strip_paragraph_markup},
 };
-use i18n::{language::codes::LanguageCode, translate::Translate};
-use kytrix_proto::types::v1 as proto_types;
-use kytrix_service_provider::service::{
-    connector::KytrixServiceConnector,
-    engine::ErrorCode,
-    fake_server::{FakeKytrixServer, FakeServiceState},
+use i18n::{Locale, Translate};
+use kytrix_model::{
+    CalendarEvent as ModelCalendarEvent, CalendarImportance, FinancialCalendar, KytrixDataSource,
+    KytrixError, test_support::FakeKytrixHub,
 };
 use smol_str::SmolStr;
 use time::{Date, Month, UtcOffset};
@@ -41,96 +32,81 @@ use widget::{
     },
 };
 
-fn proto_timed(
+fn model_timed(
     ymd: (u32, u32, u32),
     hm: (u32, u32),
     country: &str,
     name: &str,
-    importance: proto_types::FinancialCalendarEventImportance,
+    importance: CalendarImportance,
     reference: Option<&str>,
-) -> proto_types::FinancialCalendarEvent {
-    proto_types::FinancialCalendarEvent {
+) -> ModelCalendarEvent {
+    ModelCalendarEvent {
         year: ymd.0,
         month: ymd.1,
         day: ymd.2,
         seconds_of_day: Some(hm.0 * 3_600 + hm.1 * 60),
-        country_code: country.to_owned(),
-        name: name.to_owned(),
-        importance: importance as i32,
-        reference: reference.map(str::to_owned),
+        country_code: SmolStr::new(country),
+        name: SmolStr::new(name),
+        importance,
+        reference: reference.map(SmolStr::new),
     }
 }
 
-fn proto_all_day(
+fn model_all_day(
     year: u32,
     month: u32,
     day: u32,
     country: &str,
     name: &str,
-    importance: proto_types::FinancialCalendarEventImportance,
-) -> proto_types::FinancialCalendarEvent {
-    proto_types::FinancialCalendarEvent {
+    importance: CalendarImportance,
+) -> ModelCalendarEvent {
+    ModelCalendarEvent {
         year,
         month,
         day,
         seconds_of_day: None,
-        country_code: country.to_owned(),
-        name: name.to_owned(),
-        importance: importance as i32,
+        country_code: SmolStr::new(country),
+        name: SmolStr::new(name),
+        importance,
         reference: None,
     }
 }
 
-fn wire_calendar(
-    events: Vec<proto_types::FinancialCalendarEvent>,
-) -> proto_types::FinancialCalendar {
-    proto_types::FinancialCalendar {
+fn model_calendar(events: Vec<ModelCalendarEvent>) -> FinancialCalendar {
+    FinancialCalendar {
         events,
-        timestamp: 1_792_900_000_000,
-    }
-}
-
-fn state_with_calendar(
-    result: Result<proto_types::FinancialCalendar, ErrorCode>,
-) -> FakeServiceState {
-    FakeServiceState {
-        financial_calendar: result,
-        ..FakeServiceState::default()
+        timestamp: UnixMillis::new(1_792_900_000_000).expect("valid ts"),
     }
 }
 
 struct TestRig {
-    server: Arc<FakeKytrixServer>,
+    hub: Arc<FakeKytrixHub>,
     user_id: SmolStr,
 }
 
 impl TestRig {
-    fn set_calendar(&self, result: Result<proto_types::FinancialCalendar, ErrorCode>) {
-        self.server
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .financial_calendar = result;
+    fn set_calendar(&self, result: Result<FinancialCalendar, KytrixError>) {
+        self.hub.state.write().calendar = result;
     }
 }
 
 fn spawn_widget_harness(
-    initial: Result<proto_types::FinancialCalendar, ErrorCode>,
+    initial: Result<FinancialCalendar, KytrixError>,
     signed_in: bool,
 ) -> (WidgetTestHarness, TestRig) {
     let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));
     let rig_init = Arc::clone(&rig_slot);
     let harness = WidgetTestHarness::for_widget::<FinancialCalendarWidget>(
         FinancialCalendarConfig,
-        move |rt, services, host| {
-            let server = Arc::new(FakeKytrixServer::spawn_on(rt, state_with_calendar(initial)));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-            services.insert(Arc::new(connector));
+        move |_rt, services, host| {
+            let hub = Arc::new(FakeKytrixHub::new());
+            hub.state.write().calendar = initial;
+            let user_id = SmolStr::new_static("test-user");
+            services.insert::<dyn KytrixDataSource>(Arc::clone(&hub) as Arc<dyn KytrixDataSource>);
             if signed_in {
                 host.account.set(Some(user_id.clone()));
             }
-            *rig_init.lock().expect("rig slot") = Some(TestRig { server, user_id });
+            *rig_init.lock().expect("rig slot") = Some(TestRig { hub, user_id });
         },
     );
     let rig = rig_slot
@@ -141,83 +117,83 @@ fn spawn_widget_harness(
     (harness, rig)
 }
 
-fn sample_diverse_events() -> Vec<proto_types::FinancialCalendarEvent> {
+fn sample_diverse_events() -> Vec<ModelCalendarEvent> {
     vec![
-        proto_all_day(
+        model_all_day(
             2026,
             10,
             25,
             "us",
             "US Bank Holiday",
-            proto_types::FinancialCalendarEventImportance::Unspecified,
+            CalendarImportance::Unspecified,
         ),
-        proto_timed(
+        model_timed(
             (2026, 10, 25),
             (9, 0),
             " de ",
             "DE Ifo Business Climate",
-            proto_types::FinancialCalendarEventImportance::Low,
+            CalendarImportance::Low,
             Some("Oct"),
         ),
-        proto_timed(
+        model_timed(
             (2026, 10, 25),
             (13, 30),
             "US",
             "US Core CPI YoY",
-            proto_types::FinancialCalendarEventImportance::High,
+            CalendarImportance::High,
             Some("Sep"),
         ),
-        proto_timed(
+        model_timed(
             (2026, 10, 25),
             (15, 0),
             "GB",
             "GB BoE Governor Speech",
-            proto_types::FinancialCalendarEventImportance::Medium,
+            CalendarImportance::Medium,
             None,
         ),
-        proto_timed(
+        model_timed(
             (2026, 10, 26),
             (1, 0),
             "JP",
             "JP BoJ Rate Decision",
-            proto_types::FinancialCalendarEventImportance::High,
+            CalendarImportance::High,
             Some("Q4"),
         ),
-        proto_timed(
+        model_timed(
             (2026, 10, 26),
             (8, 15),
             "FR",
             "FR Consumer Confidence",
-            proto_types::FinancialCalendarEventImportance::Low,
+            CalendarImportance::Low,
             None,
         ),
     ]
 }
 
-fn sample_midnight_boundary_events() -> Vec<proto_types::FinancialCalendarEvent> {
+fn sample_midnight_boundary_events() -> Vec<ModelCalendarEvent> {
     vec![
-        proto_all_day(
+        model_all_day(
             2026,
             10,
             25,
             "CA",
             "CA Civic Holiday",
-            proto_types::FinancialCalendarEventImportance::Unspecified,
+            CalendarImportance::Unspecified,
         ),
-        proto_timed(
+        model_timed(
             (2026, 10, 25),
             (9, 0),
             "DE",
             "DE Early PMI",
-            proto_types::FinancialCalendarEventImportance::Medium,
+            CalendarImportance::Medium,
             None,
         ),
-        proto_timed(
+        model_timed(
             (2026, 10, 25),
             (23, 0),
             "US",
             "US Late FOMC Minutes",
-            proto_types::FinancialCalendarEventImportance::High,
+            CalendarImportance::High,
             Some("Oct"),
         ),
     ]
@@ -250,19 +226,20 @@ fn model_metadata_config_validation_grouping_and_cascading_filters() {
 
     let encoded = VersionedWidgetConfig::encode(&FinancialCalendarConfig).expect("encode config");
     assert_eq!(
-        encoded.schema_version(),
+        encoded.schema_version,
         FinancialCalendarConfig::SCHEMA_VERSION
     );
     assert_eq!(
         encoded.decode::<FinancialCalendarConfig>(),
-        FinancialCalendarConfig
+        Some(FinancialCalendarConfig)
     );
     let malformed = serde_json::from_str::<VersionedWidgetConfig>(
         r#"{"schema_version":1,"payload":"invalid"}"#,
     )
     .expect("envelope parse");
+    assert_eq!(malformed.decode::<FinancialCalendarConfig>(), None);
     assert_eq!(
-        malformed.decode::<FinancialCalendarConfig>(),
+        decode_or_default::<FinancialCalendarConfig>(Some(malformed)),
         FinancialCalendarConfig
     );
     assert_eq!(
@@ -270,23 +247,15 @@ fn model_metadata_config_validation_grouping_and_cascading_filters() {
         WidgetConfigSchemaVersion::V1
     );
 
-    assert_eq!(Importance::from_proto(0).marks(), 0);
-    assert_eq!(Importance::from_proto(1).marks(), 1);
-    assert_eq!(Importance::from_proto(2).marks(), 2);
-    assert_eq!(Importance::from_proto(3).marks(), 3);
-    assert_eq!(Importance::from_proto(99).marks(), 0);
+    assert_eq!(Importance::from(CalendarImportance::Unspecified).marks(), 0);
+    assert_eq!(Importance::from(CalendarImportance::Low).marks(), 1);
+    assert_eq!(Importance::from(CalendarImportance::Medium).marks(), 2);
+    assert_eq!(Importance::from(CalendarImportance::High).marks(), 3);
 
-    let mut invalid_date = proto_all_day(
-        2026,
-        13,
-        25,
-        "US",
-        "Bad Date",
-        proto_types::FinancialCalendarEventImportance::Low,
-    );
+    let mut invalid_date = model_all_day(2026, 13, 25, "US", "Bad Date", CalendarImportance::Low);
     invalid_date.month = 13;
     assert_eq!(
-        CalendarSnapshot::from_proto(wire_calendar(vec![invalid_date])),
+        CalendarSnapshot::from_model(model_calendar(vec![invalid_date])),
         Err(CalendarParseError::InvalidDate {
             year: 2026,
             month: 13,
@@ -294,37 +263,38 @@ fn model_metadata_config_validation_grouping_and_cascading_filters() {
         })
     );
 
-    let mut invalid_time = proto_timed(
+    let mut invalid_time = model_timed(
         (2026, 10, 25),
         (9, 0),
         "US",
         "Bad Time",
-        proto_types::FinancialCalendarEventImportance::Low,
+        CalendarImportance::Low,
         None,
     );
     invalid_time.seconds_of_day = Some(86_400);
     assert_eq!(
-        CalendarSnapshot::from_proto(wire_calendar(vec![invalid_time])),
+        CalendarSnapshot::from_model(model_calendar(vec![invalid_time])),
         Err(CalendarParseError::InvalidTimeOfDay { seconds: 86_400 })
     );
 
-    let mut blank_ref = proto_timed(
+    let mut blank_ref = model_timed(
         (2026, 10, 25),
         (9, 0),
         " de ",
         "  Trimmed Event  ",
-        proto_types::FinancialCalendarEventImportance::High,
+        CalendarImportance::High,
         Some("   "),
     );
-    blank_ref.reference = Some("   ".to_owned());
+    blank_ref.reference = Some(SmolStr::new_static("   "));
     let parsed_single =
-        CalendarSnapshot::from_proto(wire_calendar(vec![blank_ref])).expect("parse");
+        CalendarSnapshot::from_model(model_calendar(vec![blank_ref])).expect("parse");
     assert_eq!(parsed_single.events()[0].country.as_str(), "DE");
     assert_eq!(parsed_single.events()[0].name.as_str(), "Trimmed Event");
     assert_eq!(parsed_single.events()[0].reference, None);
 
     let snapshot = Arc::new(
-        CalendarSnapshot::from_proto(wire_calendar(sample_diverse_events())).expect("parse sample"),
+        CalendarSnapshot::from_model(model_calendar(sample_diverse_events()))
+            .expect("parse sample"),
     );
     let mut table = CalendarTable::default();
     assert_eq!(table.empty_message_key(), "common.no_data");
@@ -390,7 +360,7 @@ fn model_metadata_config_validation_grouping_and_cascading_filters() {
     assert_eq!(table.matched_events(), 6);
 
     let boundary = Arc::new(
-        CalendarSnapshot::from_proto(wire_calendar(sample_midnight_boundary_events()))
+        CalendarSnapshot::from_model(model_calendar(sample_midnight_boundary_events()))
             .expect("boundary parse"),
     );
     let mut tz_table = CalendarTable::default();
@@ -415,9 +385,9 @@ fn model_metadata_config_validation_grouping_and_cascading_filters() {
     };
     assert_eq!(format_time(&bad_instant, UtcOffset::UTC).as_str(), "--:--");
 
-    let store = Rc::new(i18n::embedded::load().expect("embedded i18n"));
-    let en = Translate::new(Rc::clone(&store), LanguageCode::En);
-    let zh = Translate::new(store, LanguageCode::ZhCn);
+    let store = Arc::new(i18n_locales::load_embedded().expect("embedded i18n"));
+    let en = Translate::new(Arc::clone(&store), Locale::En);
+    let zh = Translate::new(store, Locale::ZhCn);
     assert_eq!(
         day_label_text(day25, &en).as_str(),
         "Sunday, October 25, 2026"
@@ -437,7 +407,7 @@ fn model_metadata_config_validation_grouping_and_cascading_filters() {
 #[test]
 fn signed_out_sign_in_grouped_grid_ordering_and_importance_dots() {
     let (mut harness, rig) =
-        spawn_widget_harness(Ok(wire_calendar(sample_diverse_events())), false);
+        spawn_widget_harness(Ok(model_calendar(sample_diverse_events())), false);
 
     assert_contains_text(
         harness.window(),
@@ -566,7 +536,7 @@ fn signed_out_sign_in_grouped_grid_ordering_and_importance_dots() {
 #[test]
 fn interactive_cascading_filters_reset_and_escape_dismiss() {
     let (mut harness, _rig) =
-        spawn_widget_harness(Ok(wire_calendar(sample_diverse_events())), true);
+        spawn_widget_harness(Ok(model_calendar(sample_diverse_events())), true);
 
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -650,16 +620,16 @@ fn virtualized_grid_wheel_scroll() {
         let day = 25 + (idx / 20);
         let minute = (idx % 20) * 3;
         let hour = 8 + (idx % 10);
-        events.push(proto_timed(
+        events.push(model_timed(
             (2026, 10, day),
             (hour, minute),
             if idx % 2 == 0 { "US" } else { "EU" },
             &format!("Macro Release #{idx:02}"),
-            proto_types::FinancialCalendarEventImportance::Medium,
+            CalendarImportance::Medium,
             None,
         ));
     }
-    let (mut harness, _rig) = spawn_widget_harness(Ok(wire_calendar(events)), true);
+    let (mut harness, _rig) = spawn_widget_harness(Ok(model_calendar(events)), true);
 
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -697,7 +667,7 @@ fn virtualized_grid_wheel_scroll() {
 #[test]
 fn time_zone_switch_rebuckets_midnight_event_and_updates_times() {
     let (mut harness, _rig) =
-        spawn_widget_harness(Ok(wire_calendar(sample_midnight_boundary_events())), true);
+        spawn_widget_harness(Ok(model_calendar(sample_midnight_boundary_events())), true);
 
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -744,7 +714,7 @@ fn time_zone_switch_rebuckets_midnight_event_and_updates_times() {
 
 #[test]
 fn empty_state_rpc_error_entitlement_retry_and_manual_refresh() {
-    let (mut harness, rig) = spawn_widget_harness(Ok(wire_calendar(Vec::new())), true);
+    let (mut harness, rig) = spawn_widget_harness(Ok(model_calendar(Vec::new())), true);
 
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("No data"))
@@ -752,7 +722,7 @@ fn empty_state_rpc_error_entitlement_retry_and_manual_refresh() {
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(120).idle);
 
-    rig.set_calendar(Err(ErrorCode::UpstreamUnavailable));
+    rig.set_calendar(Err(KytrixError::UpstreamUnavailable));
     harness.click_a11y(accesskit::Role::Button, "Refresh");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -761,12 +731,12 @@ fn empty_state_rpc_error_entitlement_retry_and_manual_refresh() {
     });
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
-    rig.set_calendar(Ok(wire_calendar(vec![proto_timed(
+    rig.set_calendar(Ok(model_calendar(vec![model_timed(
         (2026, 10, 25),
         (12, 15),
         "EU",
         "EU ECB Rate Decision",
-        proto_types::FinancialCalendarEventImportance::High,
+        CalendarImportance::High,
         None,
     )])));
     harness.click_a11y(accesskit::Role::Button, "Retry");
@@ -777,7 +747,7 @@ fn empty_state_rpc_error_entitlement_retry_and_manual_refresh() {
     });
     assert_not_contains_text(harness.window(), "The upstream service is unavailable");
 
-    rig.set_calendar(Err(ErrorCode::EntitlementRequired));
+    rig.set_calendar(Err(KytrixError::EntitlementRequired));
     harness.click_a11y(accesskit::Role::Button, "Refresh");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -786,12 +756,12 @@ fn empty_state_rpc_error_entitlement_retry_and_manual_refresh() {
     });
     assert_not_contains_text(harness.window(), "EU ECB Rate Decision");
 
-    rig.set_calendar(Ok(wire_calendar(vec![proto_timed(
+    rig.set_calendar(Ok(model_calendar(vec![model_timed(
         (2026, 10, 25),
         (14, 0),
         "US",
         "US Nonfarm Payrolls",
-        proto_types::FinancialCalendarEventImportance::High,
+        CalendarImportance::High,
         Some("Oct"),
     )])));
     harness.click_a11y(accesskit::Role::Button, "Retry");
@@ -819,20 +789,19 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
     );
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
-    let server = FakeKytrixServer::spawn_on(
-        harness.runtime.handle(),
-        state_with_calendar(Ok(wire_calendar(vec![proto_timed(
-            (2026, 10, 25),
-            (11, 0),
-            "US",
-            "US Retail Sales",
-            proto_types::FinancialCalendarEventImportance::High,
-            None,
-        )]))),
-    );
-    let (connector, _) =
-        KytrixServiceConnector::spawn_for_test_server(harness.runtime.handle(), server.url.clone());
-    harness.host.services.insert(Arc::new(connector));
+    let hub = Arc::new(FakeKytrixHub::new());
+    hub.state.write().calendar = Ok(model_calendar(vec![model_timed(
+        (2026, 10, 25),
+        (11, 0),
+        "US",
+        "US Retail Sales",
+        CalendarImportance::High,
+        None,
+    )]));
+    harness
+        .host
+        .services
+        .insert::<dyn KytrixDataSource>(hub as Arc<dyn KytrixDataSource>);
     harness.click_a11y(accesskit::Role::Button, "Retry");
 
     harness.pump_until(Duration::from_secs(5), |h| {
@@ -842,7 +811,6 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
     });
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(120).idle);
-    drop(server);
 }
 
 #[test]
@@ -893,16 +861,13 @@ fn locale_dark_light_resize_standard_gates_and_warm_cache_workspace_switch() {
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, host| {
-            let server = Arc::new(FakeKytrixServer::spawn_on(
-                rt,
-                state_with_calendar(Ok(wire_calendar(sample_diverse_events()))),
-            ));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-            services.insert(Arc::new(connector));
+        move |_rt, services, host| {
+            let hub = Arc::new(FakeKytrixHub::new());
+            hub.state.write().calendar = Ok(model_calendar(sample_diverse_events()));
+            let user_id = SmolStr::new_static("test-user");
+            services.insert::<dyn KytrixDataSource>(Arc::clone(&hub) as Arc<dyn KytrixDataSource>);
             host.account.set(Some(user_id.clone()));
-            *rig_init.lock().expect("rig slot") = Some(TestRig { server, user_id });
+            *rig_init.lock().expect("rig slot") = Some(TestRig { hub, user_id });
         },
     );
     let rig = rig_slot
@@ -922,7 +887,7 @@ fn locale_dark_light_resize_standard_gates_and_warm_cache_workspace_switch() {
     assert_contains_text(harness.window(), "US Core CPI YoY");
     assert_not_contains_text(harness.window(), "DE Ifo Business Climate");
 
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "财经日历");
     assert_contains_text(harness.window(), "重要性");
     assert_contains_text(harness.window(), "时间");
@@ -938,7 +903,7 @@ fn locale_dark_light_resize_standard_gates_and_warm_cache_workspace_switch() {
     assert_not_blank(&harness.readback());
     harness.resize(1280.0, 800.0);
 
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
     assert_contains_text(harness.window(), "Sunday, October 25, 2026");
 
     {
@@ -958,7 +923,7 @@ fn locale_dark_light_resize_standard_gates_and_warm_cache_workspace_switch() {
     harness.pump_frame(16.6);
     assert_not_contains_text(harness.window(), "US Core CPI YoY");
 
-    rig.set_calendar(Err(ErrorCode::UpstreamUnavailable));
+    rig.set_calendar(Err(KytrixError::UpstreamUnavailable));
 
     {
         let (window, reactive) = harness
@@ -980,7 +945,7 @@ fn locale_dark_light_resize_standard_gates_and_warm_cache_workspace_switch() {
     assert_not_contains_text(harness.window(), "DE Ifo Business Climate");
     assert_not_contains_text(harness.window(), "The upstream service is unavailable");
 
-    rig.set_calendar(Ok(wire_calendar(sample_diverse_events())));
+    rig.set_calendar(Ok(model_calendar(sample_diverse_events())));
     harness.run_standard_ui_gates();
 
     harness.resize(420.0, 340.0);

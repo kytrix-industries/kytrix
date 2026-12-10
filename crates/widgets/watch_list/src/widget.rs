@@ -1,12 +1,8 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
-use app_config::widget::WidgetConfig;
-use market_participants_connector::{
-    catalog::generation::CatalogGenerationId, connector::MarketParticipantsConnector,
-};
-use market_participants_model::{
-    listing::route::VenueListingKey, market::selection::InstrumentSelection, routing::CapabilityId,
+use market_model::{
+    CapabilityId, CatalogReader, InstrumentSelection, ListingKey, MarketDataSource,
 };
 use smol_str::SmolStr;
 use ui_core::tree::NodeId;
@@ -17,8 +13,7 @@ use crate::{
     config::{MAX_WATCH_LIST_ENTRIES, WatchListConfig},
     model::{
         EntryState, PriceDirection, TickerApplyOutcome, WatchListError, WatchListWarm,
-        has_any_loaded_ticker_route, is_route_loaded, resolve_entry_metadata,
-        unloaded_route_notice,
+        has_any_loaded_ticker_route, resolve_entry_metadata, unloaded_route_notice,
     },
     service::{WatchListStreamEvent, WatchListStreamService},
     table::{
@@ -31,30 +26,34 @@ pub struct WatchListWidget {
     body_slot: NodeId,
     toolbar_slot: NodeId,
     entries: Vec<EntryState>,
-    highlighted: Option<VenueListingKey>,
+    highlighted: Option<ListingKey>,
     feedback_banner: Option<SmolStr>,
     scroll: TableScrollOffsets,
-    connector: Option<Arc<MarketParticipantsConnector>>,
+    catalog: Option<Arc<dyn CatalogReader>>,
+    market: Option<Arc<dyn MarketDataSource>>,
     service: Option<WatchListStreamService>,
     actions: UiActionQueue,
     active_picker: Option<PickerHandle>,
     last_host_catalog_gen: u64,
-    last_connector_catalog_gen: Option<CatalogGenerationId>,
-    pending_flashes: AHashMap<VenueListingKey, PriceDirection>,
+    last_catalog_gen: Option<u64>,
+    pending_flashes: AHashMap<ListingKey, PriceDirection>,
     pending_config_dirty: bool,
     ui_dirty: bool,
 }
 
 impl WatchListWidget {
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) {
-        if self.connector.is_none() {
-            self.connector = ctx.host.service::<MarketParticipantsConnector>();
+        if self.catalog.is_none() {
+            self.catalog = ctx.host.service::<dyn CatalogReader>();
+        }
+        if self.market.is_none() {
+            self.market = ctx.host.service::<dyn MarketDataSource>();
         }
         if self.service.is_none()
-            && let Some(connector) = &self.connector
+            && let Some(market) = &self.market
         {
             self.service = Some(WatchListStreamService::new(
-                Arc::clone(connector),
+                Arc::clone(market),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             ));
@@ -77,8 +76,7 @@ impl WatchListWidget {
 
     fn reconcile_catalog(&mut self, ctx: &mut WidgetContext<'_>, mark_dirty_now: bool) {
         self.ensure_service(ctx);
-        let connector = self.connector.clone();
-        let Some(connector) = connector else {
+        let Some(catalog) = self.catalog.clone() else {
             for entry in &mut self.entries {
                 resolve_entry_metadata(entry, None, ctx.host);
                 entry.stream_running = false;
@@ -87,15 +85,15 @@ impl WatchListWidget {
             return;
         };
 
-        let mut pruned_keys: Vec<VenueListingKey> = Vec::new();
+        let snapshot = catalog.snapshot();
+        let mut pruned_keys: Vec<ListingKey> = Vec::new();
         self.entries.retain(|entry| {
-            if !is_route_loaded(&connector, &entry.key.route) {
+            if !snapshot.is_route_loaded(&entry.key.route) {
                 return true;
             }
-            let keep = connector
-                .catalog()
-                .cached_listing(&entry.key)
-                .is_some_and(|listing| !listing.snapshot.status.is_terminal());
+            let keep = snapshot
+                .get(&entry.key)
+                .is_some_and(|listing| !listing.status.is_terminal());
             if !keep {
                 pruned_keys.push(entry.key.clone());
             }
@@ -121,7 +119,7 @@ impl WatchListWidget {
 
         for entry in &mut self.entries {
             let was_loaded = entry.route_loaded;
-            resolve_entry_metadata(entry, Some(&connector), ctx.host);
+            resolve_entry_metadata(entry, Some(&snapshot), ctx.host);
             if entry.route_loaded && !entry.stream_running {
                 entry.stream_generation = entry.stream_generation.wrapping_add(1).max(1);
                 entry.stream_running = true;
@@ -142,12 +140,12 @@ impl WatchListWidget {
         }
 
         self.last_host_catalog_gen = ctx.host.catalog.generation();
-        self.last_connector_catalog_gen = Some(connector.catalog().generation_id());
+        self.last_catalog_gen = Some(snapshot.generation());
         self.ui_dirty = true;
     }
 
     fn sync_surface_status(&self, ctx: &mut WidgetContext<'_>) {
-        let Some(connector) = &self.connector else {
+        let Some(catalog) = &self.catalog else {
             ctx.set_status(
                 WidgetStatusState::Waiting(
                     NoticeSpec::new(LocalizedText::key("instrument_selector.market_not_loaded"))
@@ -158,8 +156,9 @@ impl WatchListWidget {
             return;
         };
 
+        let snapshot = catalog.snapshot();
         let ready = if self.entries.is_empty() {
-            has_any_loaded_ticker_route(connector)
+            has_any_loaded_ticker_route(&snapshot)
         } else {
             self.entries.iter().any(|entry| entry.route_loaded)
         };
@@ -202,10 +201,7 @@ impl WatchListWidget {
         let request = InstrumentPickerRequest {
             pane_id: ctx.pane_id.clone(),
             tab_id: None,
-            current: self
-                .highlighted
-                .clone()
-                .map(|listing| InstrumentSelection { listing }),
+            current: self.highlighted.clone().map(InstrumentSelection::new),
             capability: InstrumentCapabilitySpec::new(CapabilityId::Tickers),
             purpose: InstrumentPickerPurpose::AddTab,
         };
@@ -243,7 +239,8 @@ impl WatchListWidget {
         self.ensure_service(ctx);
         self.feedback_banner = None;
         let mut entry = EntryState::new(key.clone(), None, ctx.host);
-        resolve_entry_metadata(&mut entry, self.connector.as_deref(), ctx.host);
+        let snapshot = self.catalog.as_ref().map(|c| c.snapshot());
+        resolve_entry_metadata(&mut entry, snapshot.as_deref(), ctx.host);
         if entry.route_loaded {
             entry.stream_generation = 1;
             entry.stream_running = true;
@@ -256,7 +253,7 @@ impl WatchListWidget {
         self.ui_dirty = true;
     }
 
-    fn handle_select_row(&mut self, key: VenueListingKey, ctx: &mut WidgetContext<'_>) {
+    fn handle_select_row(&mut self, key: ListingKey, ctx: &mut WidgetContext<'_>) {
         if !self
             .entries
             .iter()
@@ -266,11 +263,11 @@ impl WatchListWidget {
         }
         self.feedback_banner = None;
         self.highlighted = Some(key.clone());
-        ctx.publish_follow(InstrumentSelection { listing: key });
+        ctx.publish_follow(InstrumentSelection::new(key));
         self.ui_dirty = true;
     }
 
-    fn handle_retry_entry(&mut self, key: &VenueListingKey, ctx: &mut WidgetContext<'_>) {
+    fn handle_retry_entry(&mut self, key: &ListingKey, ctx: &mut WidgetContext<'_>) {
         self.ensure_service(ctx);
         let Some(entry) = self.entries.iter_mut().find(|e| &e.key == key) else {
             return;
@@ -289,7 +286,7 @@ impl WatchListWidget {
         self.ui_dirty = true;
     }
 
-    fn handle_remove_entry(&mut self, key: &VenueListingKey, ctx: &mut WidgetContext<'_>) {
+    fn handle_remove_entry(&mut self, key: &ListingKey, ctx: &mut WidgetContext<'_>) {
         let Some(pos) = self.entries.iter().position(|entry| &entry.key == key) else {
             return;
         };
@@ -373,8 +370,7 @@ impl Widget for WatchListWidget {
 
     fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
         let mut warm = init.warm.unwrap_or_default();
-        let mut seen: AHashSet<VenueListingKey> =
-            AHashSet::with_capacity(init.config.entries.len());
+        let mut seen: AHashSet<ListingKey> = AHashSet::with_capacity(init.config.entries.len());
         let mut entries: Vec<EntryState> =
             Vec::with_capacity(init.config.entries.len().min(MAX_WATCH_LIST_ENTRIES));
         for key in init.config.entries {
@@ -390,10 +386,11 @@ impl Widget for WatchListWidget {
             .highlighted
             .filter(|key| entries.iter().any(|entry| &entry.key == key));
 
-        let connector = ctx.host.service::<MarketParticipantsConnector>();
-        let service = connector.as_ref().map(|conn| {
+        let catalog = ctx.host.service::<dyn CatalogReader>();
+        let market = ctx.host.service::<dyn MarketDataSource>();
+        let service = market.as_ref().map(|source| {
             WatchListStreamService::new(
-                Arc::clone(conn),
+                Arc::clone(source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             )
@@ -406,12 +403,13 @@ impl Widget for WatchListWidget {
             highlighted,
             feedback_banner: None,
             scroll: TableScrollOffsets::default(),
-            connector,
+            catalog,
+            market,
             service,
             actions: Rc::new(RefCell::new(Vec::new())),
             active_picker: None,
             last_host_catalog_gen: ctx.host.catalog.generation(),
-            last_connector_catalog_gen: None,
+            last_catalog_gen: None,
             pending_flashes: AHashMap::new(),
             pending_config_dirty: false,
             ui_dirty: true,
@@ -429,18 +427,16 @@ impl Widget for WatchListWidget {
             ctx.mark_config_dirty();
         }
 
-        if self.connector.is_none() {
+        if self.catalog.is_none() || self.market.is_none() {
             self.ensure_service(ctx);
-            if self.connector.is_some() {
+            if self.catalog.is_some() && self.market.is_some() {
                 self.reconcile_catalog(ctx, true);
             }
         }
 
         let host_gen = ctx.host.catalog.generation();
-        let connector_gen = self.connector.as_ref().map(|c| c.catalog().generation_id());
-        if host_gen != self.last_host_catalog_gen
-            || connector_gen != self.last_connector_catalog_gen
-        {
+        let catalog_gen = self.catalog.as_ref().map(|c| c.snapshot().generation());
+        if host_gen != self.last_host_catalog_gen || catalog_gen != self.last_catalog_gen {
             self.reconcile_catalog(ctx, true);
         }
 
@@ -479,7 +475,7 @@ impl Widget for WatchListWidget {
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
         self.reconcile_catalog(ctx, true);
-        let errored_keys: Vec<VenueListingKey> = self
+        let errored_keys: Vec<ListingKey> = self
             .entries
             .iter()
             .filter(|e| e.route_loaded && e.error.is_some())
@@ -492,9 +488,9 @@ impl Widget for WatchListWidget {
     }
 
     fn on_theme_or_locale(&mut self, ctx: &mut WidgetContext<'_>) {
-        let connector = self.connector.clone();
+        let snapshot = self.catalog.as_ref().map(|c| c.snapshot());
         for entry in &mut self.entries {
-            resolve_entry_metadata(entry, connector.as_deref(), ctx.host);
+            resolve_entry_metadata(entry, snapshot.as_deref(), ctx.host);
         }
         self.mount_toolbar(ctx);
         self.flush_render(ctx);

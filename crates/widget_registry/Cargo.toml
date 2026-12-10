@@ -33,15 +33,12 @@ x = { workspace = true }
 
 [dev-dependencies]
 accesskit = { workspace = true }
-app_config = { workspace = true }
-app_config_provider = { workspace = true }
+data_core = { workspace = true }
 i18n = { workspace = true }
+i18n_locales = { workspace = true }
 image = { workspace = true }
-kytrix_proto = { workspace = true }
-kytrix_service_provider = { workspace = true, features = ["test-support"] }
-market_participants_connector = { workspace = true, features = ["test-support"] }
-market_participants_model = { workspace = true }
-network = { workspace = true }
+kytrix_model = { workspace = true, features = ["test-support"] }
+market_model = { workspace = true, features = ["test-support"] }
 serde_json = { workspace = true }
 smol_str = { workspace = true }
 time = { workspace = true }

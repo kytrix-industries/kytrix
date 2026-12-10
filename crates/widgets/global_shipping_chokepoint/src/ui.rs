@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use i18n::language::codes::LanguageCode;
+use i18n::Locale;
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     chart::ChartContent,
@@ -101,8 +101,8 @@ pub struct HudRenderInput<'a> {
 
 pub fn reset_view_label(lang: &LanguageState) -> SmolStr {
     match lang.current() {
-        LanguageCode::ZhCn => SmolStr::new_static("重置视图"),
-        _ => SmolStr::new_static("Reset view"),
+        Locale::ZhCn => SmolStr::new_static("重置视图"),
+        Locale::En => SmolStr::new_static("Reset view"),
     }
 }
 

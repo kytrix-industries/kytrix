@@ -6,30 +6,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-use app_config::{
-    widget::{VersionedWidgetConfig, WidgetConfigSchemaVersion},
-    workspace::{
-        PaneContentSpec, PaneSpec, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId,
-        WorkspaceLayout, WorkspacesDocument,
-    },
-};
-use i18n::language::codes::LanguageCode;
-use kytrix_proto::{event as proto_event, types::v1 as proto_types};
-use kytrix_service_provider::{
-    auth::constants::ACCOUNT_ORIGIN,
-    service::{
-        connector::KytrixServiceConnector,
-        engine::{ErrorCode, NewsEvent, NewsKind},
-        fake_server::{FakeKytrixServer, FakeServiceState},
-    },
+use data_core::{BoxFuture, DataStream, LocalizedError as _, StreamState, UnixMillis};
+use i18n::Locale;
+use kytrix_model::{
+    CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
+    FinancialIndicesCatalog, KytrixDataSource, KytrixError, MutationOutcome,
+    NewsItem as StreamNewsItem, NewsKind, PentagonPizzaIndex, SessionEntitlements, ShippingArea,
+    ShippingUpdate, WalletChain, WalletSelection, WalletSelectionsPage, WalletTransfer,
+    XPostsBatch, XSelection, XSelectionsPage, XStreamEvent, XUserProfile,
+    test_support::FakeKytrixHub,
 };
 use news::{
     DefaultNewsSoundPlayer, MAX_NEWS_ITEMS, NewsCategory, NewsConfig, NewsError, NewsFeed,
     NewsSoundPlayer, NewsSoundPlayerHandle, NewsWidget, SOUND_THROTTLE_INTERVAL, SoundThrottle,
     extract_first_url, format_timestamp, sound_toggle_icon, strip_paragraph_markup,
 };
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
+use tokio::sync::watch;
 use ui_core::{
     event::Modifiers,
     headless::HeadlessBackend,
@@ -68,67 +62,203 @@ impl NewsSoundPlayer for SpySoundPlayer {
     }
 }
 
+struct TestSource {
+    hub: FakeKytrixHub,
+    subscribe_error: Mutex<Option<KytrixError>>,
+}
+
+impl TestSource {
+    fn new(subscribe_error: Option<KytrixError>) -> Self {
+        Self {
+            hub: FakeKytrixHub::new(),
+            subscribe_error: Mutex::new(subscribe_error),
+        }
+    }
+
+    fn set_subscribe_error(&self, error: Option<KytrixError>) {
+        *self
+            .subscribe_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
+    }
+
+    fn push_news(&self, timestamp: i64, kind: NewsKind, title: Option<&str>, content: &str) {
+        let item = StreamNewsItem {
+            kind,
+            title: title.map(SmolStr::new),
+            content: SmolStr::new(content),
+            timestamp: UnixMillis::new(timestamp).expect("non-negative timestamp"),
+        };
+        let state = self.hub.state.read();
+        for producer in &state.news_producers {
+            if !producer.is_closed() {
+                let _ = producer.try_push(item.clone());
+            }
+        }
+    }
+}
+
+impl KytrixDataSource for TestSource {
+    fn account_portal_url(&self) -> &str {
+        self.hub.account_portal_url()
+    }
+
+    fn subscribe_entitlements(&self) -> watch::Receiver<Option<SessionEntitlements>> {
+        self.hub.subscribe_entitlements()
+    }
+
+    fn fetch_cryptocurrency_etf(&self) -> BoxFuture<'_, Result<CryptocurrencyEtf, KytrixError>> {
+        self.hub.fetch_cryptocurrency_etf()
+    }
+
+    fn fetch_financial_indices(
+        &self,
+    ) -> BoxFuture<'_, Result<FinancialIndicesCatalog, KytrixError>> {
+        self.hub.fetch_financial_indices()
+    }
+
+    fn fetch_financial_calendar(&self) -> BoxFuture<'_, Result<FinancialCalendar, KytrixError>> {
+        self.hub.fetch_financial_calendar()
+    }
+
+    fn fetch_fear_and_greed(&self) -> BoxFuture<'_, Result<FearAndGreedIndex, KytrixError>> {
+        self.hub.fetch_fear_and_greed()
+    }
+
+    fn fetch_pentagon_pizza(&self) -> BoxFuture<'_, Result<PentagonPizzaIndex, KytrixError>> {
+        self.hub.fetch_pentagon_pizza()
+    }
+
+    fn subscribe_news(&self) -> BoxFuture<'_, Result<DataStream<StreamNewsItem>, KytrixError>> {
+        if let Some(error) = self
+            .subscribe_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Box::pin(async move { Err(error) });
+        }
+        let fut = self.hub.subscribe_news();
+        if let Some(producer) = self.hub.state.read().news_producers.last() {
+            producer.set_state(StreamState::Live);
+        }
+        fut
+    }
+
+    fn subscribe_financial_indices(
+        &self,
+        codes: Vec<SmolStr>,
+    ) -> BoxFuture<'_, Result<DataStream<FinancialIndexTick>, KytrixError>> {
+        self.hub.subscribe_financial_indices(codes)
+    }
+
+    fn subscribe_shipping_chokepoint(
+        &self,
+        area: ShippingArea,
+    ) -> BoxFuture<'_, Result<DataStream<ShippingUpdate>, KytrixError>> {
+        self.hub.subscribe_shipping_chokepoint(area)
+    }
+
+    fn wallet_selections(
+        &self,
+        chain: WalletChain,
+    ) -> BoxFuture<'_, Result<WalletSelectionsPage, KytrixError>> {
+        self.hub.wallet_selections(chain)
+    }
+
+    fn add_wallet_selection(
+        &self,
+        chain: WalletChain,
+        address: SmolStr,
+    ) -> BoxFuture<'_, MutationOutcome<WalletSelection>> {
+        self.hub.add_wallet_selection(chain, address)
+    }
+
+    fn remove_wallet_selection(
+        &self,
+        chain: WalletChain,
+        address: SmolStr,
+    ) -> BoxFuture<'_, MutationOutcome<()>> {
+        self.hub.remove_wallet_selection(chain, address)
+    }
+
+    fn subscribe_wallet_transfers(
+        &self,
+        chain: WalletChain,
+    ) -> BoxFuture<'_, Result<DataStream<WalletTransfer>, KytrixError>> {
+        self.hub.subscribe_wallet_transfers(chain)
+    }
+
+    fn search_x_users(
+        &self,
+        query: SmolStr,
+    ) -> BoxFuture<'_, Result<Vec<XUserProfile>, KytrixError>> {
+        self.hub.search_x_users(query)
+    }
+
+    fn x_selections(&self) -> BoxFuture<'_, Result<XSelectionsPage, KytrixError>> {
+        self.hub.x_selections()
+    }
+
+    fn add_x_selection(&self, username: SmolStr) -> BoxFuture<'_, MutationOutcome<XSelection>> {
+        self.hub.add_x_selection(username)
+    }
+
+    fn remove_x_selection(&self, x_user_id: SmolStr) -> BoxFuture<'_, MutationOutcome<()>> {
+        self.hub.remove_x_selection(x_user_id)
+    }
+
+    fn fetch_x_posts(&self) -> BoxFuture<'_, Result<XPostsBatch, KytrixError>> {
+        self.hub.fetch_x_posts()
+    }
+
+    fn subscribe_x(&self) -> BoxFuture<'_, Result<DataStream<XStreamEvent>, KytrixError>> {
+        self.hub.subscribe_x()
+    }
+}
+
 struct TestRig {
-    server: Arc<FakeKytrixServer>,
+    source: Arc<TestSource>,
     user_id: SmolStr,
     sound: Arc<SpySoundPlayer>,
 }
 
 impl TestRig {
-    fn set_subscribe_error(&self, error: Option<ErrorCode>) {
-        self.server
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .subscribe_error = error;
+    fn set_subscribe_error(&self, error: Option<KytrixError>) {
+        self.source.set_subscribe_error(error);
     }
 
-    fn push_news(
-        &self,
-        timestamp: i64,
-        kind: proto_types::NewsKind,
-        title: Option<&str>,
-        content: &str,
-    ) {
-        self.server
-            .push_event(proto_event::Event::News(proto_types::News {
-                timestamp,
-                title: title.map(ToOwned::to_owned),
-                content: content.to_owned(),
-                kind: kind as i32,
-            }));
+    fn push_news(&self, timestamp: i64, kind: NewsKind, title: Option<&str>, content: &str) {
+        self.source.push_news(timestamp, kind, title, content);
     }
 }
 
 fn spawn_widget_harness(
     config: NewsConfig,
-    subscribe_error: Option<ErrorCode>,
+    subscribe_error: Option<KytrixError>,
     signed_in: bool,
 ) -> (WidgetTestHarness, TestRig) {
     let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));
     let rig_init = Arc::clone(&rig_slot);
-    let harness = WidgetTestHarness::for_widget::<NewsWidget>(config, move |rt, services, host| {
-        let state = FakeServiceState {
-            subscribe_error,
-            ..FakeServiceState::default()
-        };
-        let server = Arc::new(FakeKytrixServer::spawn_on(rt, state));
-        let (connector, user_id) =
-            KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-        let sound = Arc::new(SpySoundPlayer::default());
-        services.insert(Arc::new(connector));
-        services.insert(Arc::new(NewsSoundPlayerHandle::from_arc(
-            Arc::clone(&sound) as Arc<dyn NewsSoundPlayer>,
-        )));
-        if signed_in {
-            host.account.set(Some(user_id.clone()));
-        }
-        *rig_init.lock().expect("rig slot") = Some(TestRig {
-            server,
-            user_id,
-            sound,
+    let harness =
+        WidgetTestHarness::for_widget::<NewsWidget>(config, move |_rt, services, host| {
+            let source = Arc::new(TestSource::new(subscribe_error));
+            let user_id = SmolStr::new_static("news-test-user");
+            let sound = Arc::new(SpySoundPlayer::default());
+            services
+                .insert::<dyn KytrixDataSource>(Arc::clone(&source) as Arc<dyn KytrixDataSource>);
+            services.insert(Arc::new(NewsSoundPlayerHandle::from_arc(
+                Arc::clone(&sound) as Arc<dyn NewsSoundPlayer>,
+            )));
+            if signed_in {
+                host.account.set(Some(user_id.clone()));
+            }
+            *rig_init.lock().expect("rig slot") = Some(TestRig {
+                source,
+                user_id,
+                sound,
+            });
         });
-    });
     let rig = rig_slot
         .lock()
         .expect("rig slot")
@@ -173,12 +303,12 @@ fn descriptor_config_model_throttle_timestamp_and_audio_invariants() {
     let default_cfg = NewsConfig::default();
     assert!(default_cfg.sound);
     let encoded = VersionedWidgetConfig::encode(&default_cfg).expect("encode default config");
-    assert_eq!(encoded.schema_version(), WidgetConfigSchemaVersion::V1);
-    assert_eq!(encoded.decode::<NewsConfig>(), default_cfg);
+    assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::V1);
+    assert_eq!(encoded.decode::<NewsConfig>(), Some(default_cfg));
 
     let muted_cfg = NewsConfig { sound: false };
     let encoded_muted = VersionedWidgetConfig::encode(&muted_cfg).expect("encode muted config");
-    assert_eq!(encoded_muted.decode::<NewsConfig>(), muted_cfg);
+    assert_eq!(encoded_muted.decode::<NewsConfig>(), Some(muted_cfg));
 
     let empty_obj =
         serde_json::from_str::<NewsConfig>("{}").expect("empty object uses sound default");
@@ -188,7 +318,10 @@ fn descriptor_config_model_throttle_timestamp_and_audio_invariants() {
         r#"{"schema_version":1,"payload":"corrupt"}"#,
     )
     .expect("envelope parses");
-    assert_eq!(malformed.decode::<NewsConfig>(), NewsConfig::default());
+    assert_eq!(
+        decode_or_default::<NewsConfig>(Some(malformed)),
+        NewsConfig::default()
+    );
 
     assert_eq!(sound_toggle_icon(true), IconName::VolumeOn);
     assert_eq!(sound_toggle_icon(false), IconName::VolumeOff);
@@ -207,35 +340,35 @@ fn descriptor_config_model_throttle_timestamp_and_audio_invariants() {
 
     let mut feed = NewsFeed::new();
     for ts in 0..(MAX_NEWS_ITEMS as i64 + 10) {
-        assert!(feed.push(NewsEvent {
-            timestamp: ts,
-            title: Some(SmolStr::new(format!("Title {ts}"))),
-            content: SmolStr::new(format!("Body {ts}")),
-            category: NewsKind::General,
+        assert!(feed.push(StreamNewsItem {
+            timestamp: UnixMillis::new(ts).expect("valid ts"),
+            title: Some(format_smolstr!("Title {ts}")),
+            content: format_smolstr!("Body {ts}"),
+            kind: NewsKind::General,
         }));
     }
     assert_eq!(feed.len(), MAX_NEWS_ITEMS);
     assert_eq!(feed.items()[0].timestamp, MAX_NEWS_ITEMS as i64 + 9);
     assert_eq!(feed.items()[MAX_NEWS_ITEMS - 1].timestamp, 10);
-    assert!(!feed.push(NewsEvent {
-        timestamp: 5,
+    assert!(!feed.push(StreamNewsItem {
+        timestamp: UnixMillis::new(5).expect("valid ts"),
         title: None,
         content: SmolStr::new_static("Stale"),
-        category: NewsKind::Crypto,
+        kind: NewsKind::Crypto,
     }));
 
     let mut tied = NewsFeed::new();
-    tied.push(NewsEvent {
-        timestamp: 100,
+    tied.push(StreamNewsItem {
+        timestamp: UnixMillis::new(100).expect("valid ts"),
         title: None,
         content: SmolStr::new_static("First"),
-        category: NewsKind::General,
+        kind: NewsKind::General,
     });
-    tied.push(NewsEvent {
-        timestamp: 100,
+    tied.push(StreamNewsItem {
+        timestamp: UnixMillis::new(100).expect("valid ts"),
         title: None,
         content: SmolStr::new_static("Second"),
-        category: NewsKind::Political,
+        kind: NewsKind::Political,
     });
     assert_eq!(tied.len(), 2);
     assert_eq!(tied.items()[0].content.as_str(), "Second");
@@ -301,19 +434,19 @@ fn signed_out_sign_in_silent_initial_snapshot_categories_timezone_and_link_open(
 
     rig.push_news(
         BASE_TIMESTAMP_MS,
-        proto_types::NewsKind::General,
+        NewsKind::General,
         Some("Global Macro Update"),
         "Central bank policy minutes released today.",
     );
     rig.push_news(
         BASE_TIMESTAMP_MS + 60_000,
-        proto_types::NewsKind::Crypto,
+        NewsKind::Crypto,
         Some("Spot ETF Inflows"),
         "Full breakdown available at https://kytrix.xyz/report/etf.",
     );
     rig.push_news(
         BASE_TIMESTAMP_MS + 120_000,
-        proto_types::NewsKind::Political,
+        NewsKind::Political,
         Some("Trade Summit Statement"),
         "Ministers concluded talks with a joint communique.",
     );
@@ -392,7 +525,7 @@ fn signed_out_sign_in_silent_initial_snapshot_categories_timezone_and_link_open(
     harness.set_time_zone(UtcOffset::UTC);
     assert_contains_text(harness.window(), "2023-11-14 22:13:20");
 
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "新闻");
     assert_contains_text(harness.window(), "综合");
     assert_contains_text(harness.window(), "加密货币");
@@ -401,7 +534,7 @@ fn signed_out_sign_in_silent_initial_snapshot_categories_timezone_and_link_open(
     assert_has_a11y_role(harness.window(), accesskit::Role::List, "垂直滚动新闻列表");
     assert_no_visible_text_overlap(harness.window());
 
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
     assert_contains_text(harness.window(), "General");
     assert_contains_text(harness.window(), "Crypto");
     assert_contains_text(harness.window(), "Political");
@@ -415,7 +548,7 @@ fn live_sound_throttle_mute_toggle_fifty_item_cap_and_virtual_wheel_scroll() {
 
     rig.push_news(
         BASE_TIMESTAMP_MS,
-        proto_types::NewsKind::General,
+        NewsKind::General,
         Some("Initial Seed Headline"),
         "Initial baseline feed entry.",
     );
@@ -436,7 +569,7 @@ fn live_sound_throttle_mute_toggle_fifty_item_cap_and_virtual_wheel_scroll() {
 
     rig.push_news(
         BASE_TIMESTAMP_MS + 10_000,
-        proto_types::NewsKind::Crypto,
+        NewsKind::Crypto,
         Some("Breaking Live Alert One"),
         "First live pushed news item triggers chime.",
     );
@@ -449,7 +582,7 @@ fn live_sound_throttle_mute_toggle_fifty_item_cap_and_virtual_wheel_scroll() {
 
     rig.push_news(
         BASE_TIMESTAMP_MS - 10_000,
-        proto_types::NewsKind::General,
+        NewsKind::General,
         Some("Older Backfill Entry"),
         "Inserted below the lead item and never chimes.",
     );
@@ -462,7 +595,7 @@ fn live_sound_throttle_mute_toggle_fifty_item_cap_and_virtual_wheel_scroll() {
 
     rig.push_news(
         BASE_TIMESTAMP_MS + 20_000,
-        proto_types::NewsKind::Political,
+        NewsKind::Political,
         Some("Breaking Live Alert Two"),
         "Second live item within ten seconds is throttled.",
     );
@@ -527,10 +660,9 @@ fn live_sound_throttle_mute_toggle_fifty_item_cap_and_virtual_wheel_scroll() {
         .expect("toggling sound marks config dirty and saves document");
     let saved_cfg = match &saved_doc.entries[0].layout {
         WorkspaceLayout::Pane { pane } => match &pane.content {
-            PaneContentSpec::Widget { config, .. } => config
-                .clone()
-                .expect("encoded widget config")
-                .decode::<NewsConfig>(),
+            PaneContentSpec::Widget { config, .. } => {
+                decode_or_default::<NewsConfig>(config.clone())
+            }
             _ => panic!("expected widget pane"),
         },
         _ => panic!("expected single pane layout"),
@@ -541,9 +673,9 @@ fn live_sound_throttle_mute_toggle_fifty_item_cap_and_virtual_wheel_scroll() {
         rig.push_news(
             BASE_TIMESTAMP_MS + 100_000 + idx * 1_000,
             match idx % 3 {
-                0 => proto_types::NewsKind::General,
-                1 => proto_types::NewsKind::Crypto,
-                _ => proto_types::NewsKind::Political,
+                0 => NewsKind::General,
+                1 => NewsKind::Crypto,
+                _ => NewsKind::Political,
             },
             Some(&format!("Feed Item {idx:02}")),
             &format!("Chronological payload number {idx:02}."),
@@ -592,7 +724,7 @@ fn muted_config_suppresses_live_sound_until_unmuted() {
 
     rig.push_news(
         BASE_TIMESTAMP_MS,
-        proto_types::NewsKind::General,
+        NewsKind::General,
         Some("Muted Seed"),
         "Initial snapshot while muted.",
     );
@@ -603,7 +735,7 @@ fn muted_config_suppresses_live_sound_until_unmuted() {
 
     rig.push_news(
         BASE_TIMESTAMP_MS + 10_000,
-        proto_types::NewsKind::Crypto,
+        NewsKind::Crypto,
         Some("Muted Live Item"),
         "Must stay silent while muted.",
     );
@@ -624,7 +756,7 @@ fn muted_config_suppresses_live_sound_until_unmuted() {
     harness.set_reduce_motion(true);
     rig.push_news(
         BASE_TIMESTAMP_MS + 20_000,
-        proto_types::NewsKind::Political,
+        NewsKind::Political,
         Some("Unmuted Live Item"),
         "Chimes after unmuting.",
     );
@@ -641,7 +773,7 @@ fn muted_config_suppresses_live_sound_until_unmuted() {
 fn entitlement_view_plans_rpc_error_retry_and_empty_state() {
     let (mut harness, rig) = spawn_widget_harness(
         NewsConfig::default(),
-        Some(ErrorCode::EntitlementRequired),
+        Some(KytrixError::EntitlementRequired),
         true,
     );
 
@@ -657,7 +789,7 @@ fn entitlement_view_plans_rpc_error_retry_and_empty_state() {
     harness.click_a11y(accesskit::Role::Button, "View plans");
     assert_eq!(
         harness.spy.open_urls(),
-        vec![SmolStr::new_static(ACCOUNT_ORIGIN)]
+        vec![SmolStr::new(rig.source.account_portal_url())]
     );
 
     harness.set_account(None);
@@ -666,12 +798,16 @@ fn entitlement_view_plans_rpc_error_retry_and_empty_state() {
         "You need to register or log in to use this feature.",
     );
 
-    rig.set_subscribe_error(Some(ErrorCode::UpstreamUnavailable));
+    let expected_upstream = harness
+        .host
+        .language
+        .text(KytrixError::UpstreamUnavailable.i18n_key());
+    rig.set_subscribe_error(Some(KytrixError::UpstreamUnavailable));
     harness.set_account(Some(rig.user_id.as_str()));
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
             .iter()
-            .any(|t| t.contains("The upstream service is unavailable"))
+            .any(|t| t.contains(expected_upstream.as_str()))
     });
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
     assert_no_visible_text_overlap(harness.window());
@@ -680,7 +816,7 @@ fn entitlement_view_plans_rpc_error_retry_and_empty_state() {
     harness.click_a11y(accesskit::Role::Button, "Retry");
     wait_for_empty_active(&mut harness);
     assert_contains_text(harness.window(), "No data");
-    assert_not_contains_text(harness.window(), "upstream service is unavailable");
+    assert_not_contains_text(harness.window(), expected_upstream.as_str());
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(60).idle);
 }
@@ -700,16 +836,16 @@ fn missing_connector_reports_error_and_recovers_on_retry() {
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
     assert_no_visible_text_overlap(harness.window());
 
-    let server = FakeKytrixServer::spawn_on(harness.runtime.handle(), FakeServiceState::default());
-    let (connector, _) =
-        KytrixServiceConnector::spawn_for_test_server(harness.runtime.handle(), server.url.clone());
-    harness.host.services.insert(Arc::new(connector));
+    let source = Arc::new(TestSource::new(None));
+    harness
+        .host
+        .services
+        .insert::<dyn KytrixDataSource>(source as Arc<dyn KytrixDataSource>);
     harness.click_a11y(accesskit::Role::Button, "Retry");
 
     wait_for_empty_active(&mut harness);
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(60).idle);
-    drop(server);
 }
 
 #[test]
@@ -758,18 +894,18 @@ fn warm_cache_frame_one_restore_theme_resize_and_standard_ui_gates() {
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, host| {
-            let server = Arc::new(FakeKytrixServer::spawn_on(rt, FakeServiceState::default()));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
+        move |_rt, services, host| {
+            let source = Arc::new(TestSource::new(None));
+            let user_id = SmolStr::new_static("news-test-user");
             let sound = Arc::new(SpySoundPlayer::default());
-            services.insert(Arc::new(connector));
+            services
+                .insert::<dyn KytrixDataSource>(Arc::clone(&source) as Arc<dyn KytrixDataSource>);
             services.insert(Arc::new(NewsSoundPlayerHandle::from_arc(
                 Arc::clone(&sound) as Arc<dyn NewsSoundPlayer>,
             )));
             host.account.set(Some(user_id.clone()));
             *rig_init.lock().expect("rig slot") = Some(TestRig {
-                server,
+                source,
                 user_id,
                 sound,
             });
@@ -784,13 +920,13 @@ fn warm_cache_frame_one_restore_theme_resize_and_standard_ui_gates() {
     wait_for_empty_active(&mut harness);
     rig.push_news(
         BASE_TIMESTAMP_MS,
-        proto_types::NewsKind::General,
+        NewsKind::General,
         Some("Warm Cached General Story"),
         "Must survive workspace switch without flashing.",
     );
     rig.push_news(
         BASE_TIMESTAMP_MS + 30_000,
-        proto_types::NewsKind::Crypto,
+        NewsKind::Crypto,
         Some("Warm Cached Crypto Story"),
         "Restored immediately on frame one.",
     );

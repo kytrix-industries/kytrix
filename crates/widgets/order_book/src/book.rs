@@ -1,15 +1,17 @@
 use std::collections::BTreeMap;
 
-use market_participants_model::{
-    decimal::{Price, Quantity, Tick},
-    listing::rules::ListingPrecision,
-    market::book::{
-        ListingOrderBook, ListingOrderBookLevel, ListingOrderBookUpdate, MarketSequence,
-    },
-};
+use data_core::{Decimal, decimal_ceil_to_tick, decimal_floor_to_tick, format_decimal_places};
+use market_model::{OrderBookLevel, OrderBookSnapshot, OrderBookUpdate};
+use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
 
 pub const MAX_RAW_LEVELS_PER_SIDE: usize = 5_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListingPrecision {
+    pub price_tick: Decimal,
+    pub quantity_tick: Decimal,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TickDirection {
@@ -30,8 +32,8 @@ pub enum ContinuityOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncReconcile {
     Synced {
-        snapshot: ListingOrderBook,
-        buffered: Vec<ListingOrderBookUpdate>,
+        snapshot: OrderBookSnapshot,
+        buffered: Vec<OrderBookUpdate>,
     },
     SnapshotBehind,
     BufferGap,
@@ -39,9 +41,9 @@ pub enum SyncReconcile {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroupedLevel {
-    pub price: Price,
-    pub amount: Quantity,
-    pub total: Quantity,
+    pub price: Decimal,
+    pub amount: Decimal,
+    pub total: Decimal,
     pub price_text: SmolStr,
     pub amount_text: SmolStr,
     pub total_text: SmolStr,
@@ -52,8 +54,8 @@ pub struct GroupedLevel {
 pub struct GroupedBookSnapshot {
     pub asks: Vec<GroupedLevel>,
     pub bids: Vec<GroupedLevel>,
-    pub mid_price: Option<Price>,
-    pub spread: Option<Price>,
+    pub mid_price: Option<Decimal>,
+    pub spread: Option<Decimal>,
     pub mid_price_text: SmolStr,
     pub spread_text: SmolStr,
     pub tick_direction: TickDirection,
@@ -102,10 +104,10 @@ pub struct OrderBookWarm {
 
 #[derive(Clone, Debug, Default)]
 pub struct OrderBookEngine {
-    asks: BTreeMap<Price, Quantity>,
-    bids: BTreeMap<Price, Quantity>,
-    sequence: Option<MarketSequence>,
-    last_mid: Option<Price>,
+    asks: BTreeMap<Decimal, Decimal>,
+    bids: BTreeMap<Decimal, Decimal>,
+    sequence: Option<u64>,
+    last_mid: Option<Decimal>,
     tick_direction: TickDirection,
 }
 
@@ -122,8 +124,8 @@ impl OrderBookEngine {
         self.tick_direction = TickDirection::Flat;
     }
 
-    pub fn sequence(&self) -> Option<&MarketSequence> {
-        self.sequence.as_ref()
+    pub const fn sequence(&self) -> Option<u64> {
+        self.sequence
     }
 
     pub fn is_empty(&self) -> bool {
@@ -138,15 +140,15 @@ impl OrderBookEngine {
         self.bids.len()
     }
 
-    pub fn best_ask(&self) -> Option<Price> {
+    pub fn best_ask(&self) -> Option<Decimal> {
         self.asks.keys().next().copied()
     }
 
-    pub fn best_bid(&self) -> Option<Price> {
+    pub fn best_bid(&self) -> Option<Decimal> {
         self.bids.keys().next_back().copied()
     }
 
-    pub fn mid_price(&self) -> Option<Price> {
+    pub fn mid_price(&self) -> Option<Decimal> {
         match (self.best_bid(), self.best_ask()) {
             (Some(bid), Some(ask)) => Some(average_price(bid, ask)),
             (Some(bid), None) => Some(bid),
@@ -155,43 +157,43 @@ impl OrderBookEngine {
         }
     }
 
-    pub fn spread(&self) -> Option<Price> {
+    pub fn spread(&self) -> Option<Decimal> {
         let bid = self.best_bid()?;
         let ask = self.best_ask()?;
-        ask.checked_sub(bid)
+        ask.checked_sub(bid).filter(|s| *s >= Decimal::ZERO)
     }
 
     pub const fn tick_direction(&self) -> TickDirection {
         self.tick_direction
     }
 
-    pub fn apply_snapshot(&mut self, snapshot: &ListingOrderBook) -> Option<TickDirection> {
+    pub fn apply_snapshot(&mut self, snapshot: &OrderBookSnapshot) -> Option<TickDirection> {
         self.asks.clear();
         self.bids.clear();
         apply_side_levels(&mut self.asks, &snapshot.asks);
         apply_side_levels(&mut self.bids, &snapshot.bids);
         trim_asks(&mut self.asks);
         trim_bids(&mut self.bids);
-        self.sequence = Some(snapshot.sequence.clone());
+        self.sequence = Some(snapshot.sequence);
         self.update_mid_tick()
     }
 
     pub fn apply_update(
         &mut self,
-        update: &ListingOrderBookUpdate,
+        update: &OrderBookUpdate,
     ) -> (ContinuityOutcome, Option<TickDirection>) {
-        if update.snapshot {
+        if update.is_snapshot {
             self.asks.clear();
             self.bids.clear();
             apply_side_levels(&mut self.asks, &update.asks);
             apply_side_levels(&mut self.bids, &update.bids);
             trim_asks(&mut self.asks);
             trim_bids(&mut self.bids);
-            self.sequence = Some(update.last_sequence.clone());
+            self.sequence = Some(update.last_sequence);
             return (ContinuityOutcome::Snapshot, self.update_mid_tick());
         }
 
-        let outcome = match &self.sequence {
+        let outcome = match self.sequence {
             Some(current) => check_live_continuity(current, update),
             None => ContinuityOutcome::Contiguous,
         };
@@ -203,18 +205,18 @@ impl OrderBookEngine {
         apply_side_levels(&mut self.bids, &update.bids);
         trim_asks(&mut self.asks);
         trim_bids(&mut self.bids);
-        self.sequence = Some(update.last_sequence.clone());
+        self.sequence = Some(update.last_sequence);
         (ContinuityOutcome::Contiguous, self.update_mid_tick())
     }
 
     pub fn apply_synced(
         &mut self,
-        snapshot: &ListingOrderBook,
-        buffered: &[ListingOrderBookUpdate],
+        snapshot: &OrderBookSnapshot,
+        buffered: &[OrderBookUpdate],
     ) -> Option<TickDirection> {
         let mut tick = self.apply_snapshot(snapshot);
         for update in buffered {
-            if update.snapshot {
+            if update.is_snapshot {
                 self.asks.clear();
                 self.bids.clear();
             }
@@ -222,7 +224,7 @@ impl OrderBookEngine {
             apply_side_levels(&mut self.bids, &update.bids);
             trim_asks(&mut self.asks);
             trim_bids(&mut self.bids);
-            self.sequence = Some(update.last_sequence.clone());
+            self.sequence = Some(update.last_sequence);
             if let Some(next_tick) = self.update_mid_tick() {
                 tick = Some(next_tick);
             }
@@ -237,61 +239,65 @@ impl OrderBookEngine {
         window_size: usize,
     ) -> GroupedBookSnapshot {
         let step = effective_price_step(precision.price_tick, price_multiplier);
-        let qty_tick = precision.quantity_tick;
+        let step_places = step.normalize().scale();
+        let qty_places = precision.quantity_tick.normalize().scale();
+        let tick_places = precision.price_tick.normalize().scale();
 
-        let mut grouped_asks: BTreeMap<Price, Quantity> = BTreeMap::new();
+        let mut grouped_asks: BTreeMap<Decimal, Decimal> = BTreeMap::new();
         for (&price, &qty) in &self.asks {
             let bucket = ceil_to_step(price, step);
-            let entry = grouped_asks.entry(bucket).or_insert(Quantity::ZERO);
-            *entry = saturating_add_qty(*entry, qty);
+            let entry = grouped_asks.entry(bucket).or_insert(Decimal::ZERO);
+            *entry = entry.saturating_add(qty);
         }
 
-        let mut grouped_bids: BTreeMap<Price, Quantity> = BTreeMap::new();
+        let mut grouped_bids: BTreeMap<Decimal, Decimal> = BTreeMap::new();
         for (&price, &qty) in &self.bids {
             let bucket = floor_to_step(price, step);
-            let entry = grouped_bids.entry(bucket).or_insert(Quantity::ZERO);
-            *entry = saturating_add_qty(*entry, qty);
+            let entry = grouped_bids.entry(bucket).or_insert(Decimal::ZERO);
+            *entry = entry.saturating_add(qty);
         }
 
         let mut asks = Vec::with_capacity(window_size.min(grouped_asks.len()));
-        let mut ask_cum = Quantity::ZERO;
+        let mut ask_cum = Decimal::ZERO;
         for (price, amount) in grouped_asks.into_iter().take(window_size) {
-            ask_cum = saturating_add_qty(ask_cum, amount);
+            ask_cum = ask_cum.saturating_add(amount);
             asks.push(GroupedLevel {
                 price,
                 amount,
                 total: ask_cum,
-                price_text: price.format_and_round_tick(step),
-                amount_text: amount.format_and_round_tick(qty_tick),
-                total_text: ask_cum.format_and_round_tick(qty_tick),
+                price_text: format_decimal_places(price, step_places),
+                amount_text: format_decimal_places(amount, qty_places),
+                total_text: format_decimal_places(ask_cum, qty_places),
                 depth_ratio: 0.0,
             });
         }
-        let ask_max = ask_cum.inner() as f64;
+        let ask_max = ask_cum.to_f64().unwrap_or(0.0);
         if ask_max > 0.0 {
             for level in &mut asks {
-                level.depth_ratio = ((level.total.inner() as f64) / ask_max).clamp(0.0, 1.0) as f32;
+                level.depth_ratio =
+                    (level.total.to_f64().unwrap_or(0.0) / ask_max).clamp(0.0, 1.0) as f32;
             }
         }
 
         let mut bids = Vec::with_capacity(window_size.min(grouped_bids.len()));
-        let mut bid_cum = Quantity::ZERO;
+        let mut bid_cum = Decimal::ZERO;
         for (price, amount) in grouped_bids.into_iter().rev().take(window_size) {
-            bid_cum = saturating_add_qty(bid_cum, amount);
+            bid_cum = bid_cum.saturating_add(amount);
             bids.push(GroupedLevel {
                 price,
                 amount,
                 total: bid_cum,
-                price_text: price.format_and_round_tick(step),
-                amount_text: amount.format_and_round_tick(qty_tick),
-                total_text: bid_cum.format_and_round_tick(qty_tick),
+                price_text: format_decimal_places(price, step_places),
+                amount_text: format_decimal_places(amount, qty_places),
+                total_text: format_decimal_places(bid_cum, qty_places),
                 depth_ratio: 0.0,
             });
         }
-        let bid_max = bid_cum.inner() as f64;
+        let bid_max = bid_cum.to_f64().unwrap_or(0.0);
         if bid_max > 0.0 {
             for level in &mut bids {
-                level.depth_ratio = ((level.total.inner() as f64) / bid_max).clamp(0.0, 1.0) as f32;
+                level.depth_ratio =
+                    (level.total.to_f64().unwrap_or(0.0) / bid_max).clamp(0.0, 1.0) as f32;
             }
         }
 
@@ -311,7 +317,7 @@ impl OrderBookEngine {
         );
         let spread_text = spread.map_or_else(
             || SmolStr::new_static("--"),
-            |price| price.format_and_round_tick(precision.price_tick),
+            |price| format_decimal_places(price, tick_places),
         );
         let is_empty = asks.is_empty() && bids.is_empty();
 
@@ -355,145 +361,99 @@ impl OrderBookEngine {
     }
 }
 
-pub fn effective_price_step(base_tick: Tick, multiplier: u32) -> Tick {
-    let mult = u128::from(multiplier.max(1));
-    base_tick
-        .inner()
-        .checked_mul(mult)
-        .and_then(|scaled| Tick::from_inner(scaled).ok())
-        .unwrap_or(base_tick)
+pub fn effective_price_step(base_tick: Decimal, multiplier: u32) -> Decimal {
+    let mult = Decimal::from(multiplier.max(1));
+    base_tick.checked_mul(mult).unwrap_or(base_tick).normalize()
 }
 
-pub fn ceil_to_step(price: Price, step: Tick) -> Price {
-    price.checked_ceil_to_tick(step).unwrap_or(price)
+pub fn ceil_to_step(price: Decimal, step: Decimal) -> Decimal {
+    decimal_ceil_to_tick(price, step).unwrap_or(price)
 }
 
-pub fn floor_to_step(price: Price, step: Tick) -> Price {
-    price.checked_floor_to_tick(step)
+pub fn floor_to_step(price: Decimal, step: Decimal) -> Decimal {
+    decimal_floor_to_tick(price, step).unwrap_or(price)
 }
 
-pub fn format_step_label(base_tick: Tick, multiplier: u32) -> SmolStr {
+pub fn format_step_label(base_tick: Decimal, multiplier: u32) -> SmolStr {
     let step = effective_price_step(base_tick, multiplier);
-    format_smolstr!("{step}")
+    format_smolstr!("{}", step.normalize())
 }
 
-pub fn format_mid_price(price: Price, base_tick: Tick) -> SmolStr {
-    let base_places = base_tick.decimal_places();
-    let needed_places = price.decimal_places();
+pub fn format_mid_price(price: Decimal, base_tick: Decimal) -> SmolStr {
+    let base_places = base_tick.normalize().scale();
+    let needed_places = price.normalize().scale();
     if needed_places <= base_places {
-        return price.format_and_round_tick(base_tick);
+        return format_decimal_places(price, base_places);
     }
     let display_places = (base_places + 1).min(18);
-    format_fixed_places(price.inner(), display_places)
+    format_decimal_places(price, display_places)
 }
 
-fn format_fixed_places(raw: u128, places: usize) -> SmolStr {
-    const SCALE: u128 = 1_000_000_000_000_000_000;
-    let integer = raw / SCALE;
-    if places == 0 {
-        return format_smolstr!("{integer}");
-    }
-    let frac_scale = 10_u128.pow((18 - places) as u32);
-    let fractional = (raw % SCALE) / frac_scale;
-    format_smolstr!("{integer}.{fractional:0>places$}")
+fn average_price(bid: Decimal, ask: Decimal) -> Decimal {
+    bid.checked_add(ask).map_or_else(
+        || (bid / Decimal::TWO) + (ask / Decimal::TWO),
+        |sum| sum / Decimal::TWO,
+    )
 }
 
-fn average_price(bid: Price, ask: Price) -> Price {
-    let a = bid.inner();
-    let b = ask.inner();
-    Price::from_inner((a / 2) + (b / 2) + ((a & 1) & (b & 1)))
-}
-
-fn saturating_add_qty(left: Quantity, right: Quantity) -> Quantity {
-    Quantity::from_inner(left.inner().saturating_add(right.inner()))
-}
-
-fn apply_side_levels(side: &mut BTreeMap<Price, Quantity>, levels: &[ListingOrderBookLevel]) {
+fn apply_side_levels(side: &mut BTreeMap<Decimal, Decimal>, levels: &[OrderBookLevel]) {
     for level in levels {
-        if level.quantity.value.is_zero() {
-            side.remove(&level.price.value);
+        if level.quantity <= Decimal::ZERO {
+            side.remove(&level.price);
         } else {
-            side.insert(level.price.value, level.quantity.value);
+            side.insert(level.price, level.quantity);
         }
     }
 }
 
-fn trim_asks(asks: &mut BTreeMap<Price, Quantity>) {
+fn trim_asks(asks: &mut BTreeMap<Decimal, Decimal>) {
     while asks.len() > MAX_RAW_LEVELS_PER_SIDE {
         asks.pop_last();
     }
 }
 
-fn trim_bids(bids: &mut BTreeMap<Price, Quantity>) {
+fn trim_bids(bids: &mut BTreeMap<Decimal, Decimal>) {
     while bids.len() > MAX_RAW_LEVELS_PER_SIDE {
         bids.pop_first();
     }
 }
 
-pub fn check_live_continuity(
-    current: &MarketSequence,
-    update: &ListingOrderBookUpdate,
-) -> ContinuityOutcome {
-    if update.snapshot {
+pub fn check_live_continuity(current: u64, update: &OrderBookUpdate) -> ContinuityOutcome {
+    if update.is_snapshot {
         return ContinuityOutcome::Snapshot;
     }
-    match (current, &update.first_sequence, &update.last_sequence) {
-        (
-            MarketSequence::Numeric(cur),
-            MarketSequence::Numeric(first),
-            MarketSequence::Numeric(last),
-        ) => {
-            if *last <= *cur {
-                return ContinuityOutcome::Stale;
-            }
-            if let Some(MarketSequence::Numeric(prev)) = &update.previous_sequence {
-                if *prev == *cur {
-                    ContinuityOutcome::Contiguous
-                } else {
-                    ContinuityOutcome::GapDetected
-                }
-            } else if *first <= cur.saturating_add(1) {
-                ContinuityOutcome::Contiguous
-            } else {
-                ContinuityOutcome::GapDetected
-            }
+    if update.last_sequence <= current {
+        return ContinuityOutcome::Stale;
+    }
+    if let Some(prev) = update.previous_sequence {
+        if prev == current {
+            ContinuityOutcome::Contiguous
+        } else {
+            ContinuityOutcome::GapDetected
         }
-        (MarketSequence::Native(cur), MarketSequence::Native(_), MarketSequence::Native(last)) => {
-            if last <= cur {
-                return ContinuityOutcome::Stale;
-            }
-            if let Some(MarketSequence::Native(prev)) = &update.previous_sequence {
-                if prev == cur {
-                    ContinuityOutcome::Contiguous
-                } else {
-                    ContinuityOutcome::GapDetected
-                }
-            } else {
-                ContinuityOutcome::Contiguous
-            }
-        }
-        _ => ContinuityOutcome::GapDetected,
+    } else if update.first_sequence <= current.saturating_add(1) {
+        ContinuityOutcome::Contiguous
+    } else {
+        ContinuityOutcome::GapDetected
     }
 }
 
 pub fn reconcile_snapshot_and_buffer(
-    snapshot: ListingOrderBook,
-    buffered: &[ListingOrderBookUpdate],
+    snapshot: OrderBookSnapshot,
+    buffered: &[OrderBookUpdate],
 ) -> SyncReconcile {
     let mut start_idx = 0usize;
-    if let Some(ws_snap_idx) = buffered.iter().rposition(|u| u.snapshot) {
+    if let Some(ws_snap_idx) = buffered.iter().rposition(|u| u.is_snapshot) {
         let ws_snap = &buffered[ws_snap_idx];
-        if ws_snap.last_sequence.is_after(&snapshot.sequence) == Some(true)
-            || ws_snap.last_sequence == snapshot.sequence
-        {
+        if ws_snap.last_sequence >= snapshot.sequence {
             start_idx = ws_snap_idx;
             let mut applied = Vec::with_capacity(buffered.len() - start_idx);
-            let mut cursor = ws_snap.last_sequence.clone();
+            let mut cursor = ws_snap.last_sequence;
             applied.push(ws_snap.clone());
             for update in &buffered[(start_idx + 1)..] {
-                match check_live_continuity(&cursor, update) {
+                match check_live_continuity(cursor, update) {
                     ContinuityOutcome::Snapshot | ContinuityOutcome::Contiguous => {
-                        cursor = update.last_sequence.clone();
+                        cursor = update.last_sequence;
                         applied.push(update.clone());
                     }
                     ContinuityOutcome::Stale => {}
@@ -508,9 +468,9 @@ pub fn reconcile_snapshot_and_buffer(
         start_idx = ws_snap_idx + 1;
     }
 
-    let relevant: Vec<&ListingOrderBookUpdate> = buffered[start_idx..]
+    let relevant: Vec<&OrderBookUpdate> = buffered[start_idx..]
         .iter()
-        .filter(|u| u.last_sequence.is_after(&snapshot.sequence) == Some(true))
+        .filter(|u| u.last_sequence > snapshot.sequence)
         .collect();
 
     let Some(first_update) = relevant.first() else {
@@ -520,18 +480,18 @@ pub fn reconcile_snapshot_and_buffer(
         };
     };
 
-    if !snapshot_bridges_first_update(&snapshot.sequence, first_update) {
+    if !snapshot_bridges_first_update(snapshot.sequence, first_update) {
         return SyncReconcile::SnapshotBehind;
     }
 
     let mut applied = Vec::with_capacity(relevant.len());
-    let mut cursor = first_update.last_sequence.clone();
+    let mut cursor = first_update.last_sequence;
     applied.push((*first_update).clone());
 
     for update in relevant.into_iter().skip(1) {
-        match check_live_continuity(&cursor, update) {
+        match check_live_continuity(cursor, update) {
             ContinuityOutcome::Snapshot | ContinuityOutcome::Contiguous => {
-                cursor = update.last_sequence.clone();
+                cursor = update.last_sequence;
                 applied.push(update.clone());
             }
             ContinuityOutcome::Stale => {}
@@ -545,42 +505,16 @@ pub fn reconcile_snapshot_and_buffer(
     }
 }
 
-fn snapshot_bridges_first_update(
-    snapshot_seq: &MarketSequence,
-    update: &ListingOrderBookUpdate,
-) -> bool {
-    if update.snapshot {
+fn snapshot_bridges_first_update(snapshot_seq: u64, update: &OrderBookUpdate) -> bool {
+    if update.is_snapshot {
         return true;
     }
-    match (snapshot_seq, &update.first_sequence, &update.last_sequence) {
-        (
-            MarketSequence::Numeric(snap),
-            MarketSequence::Numeric(first),
-            MarketSequence::Numeric(last),
-        ) => {
-            if *last <= *snap {
-                return true;
-            }
-            if let Some(MarketSequence::Numeric(prev)) = &update.previous_sequence {
-                *prev <= *snap || *first <= snap.saturating_add(1)
-            } else {
-                *first <= snap.saturating_add(1)
-            }
-        }
-        (
-            MarketSequence::Native(snap),
-            MarketSequence::Native(first),
-            MarketSequence::Native(last),
-        ) => {
-            if last <= snap {
-                return true;
-            }
-            if let Some(MarketSequence::Native(prev)) = &update.previous_sequence {
-                prev <= snap || first <= snap
-            } else {
-                true
-            }
-        }
-        _ => false,
+    if update.last_sequence <= snapshot_seq {
+        return true;
+    }
+    if let Some(prev) = update.previous_sequence {
+        prev <= snapshot_seq || update.first_sequence <= snapshot_seq.saturating_add(1)
+    } else {
+        update.first_sequence <= snapshot_seq.saturating_add(1)
     }
 }

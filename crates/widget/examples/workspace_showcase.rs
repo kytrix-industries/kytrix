@@ -1,22 +1,7 @@
-use std::rc::Rc;
+use std::sync::Arc;
 
-use app_config::{
-    widget::{WidgetConfig, WidgetConfigSchemaVersion},
-    workspace::{
-        FollowGroup, InstrumentTabSpec, PaneSpec, SplitOrientation, SplitRatio, WorkspaceEntry,
-        WorkspaceId, WorkspaceLayout, WorkspacesDocument,
-    },
-};
-use i18n::{language::codes::LanguageCode, translate::Translate, translator::types::I18n};
-use market_participants_model::{
-    identifier::{VenueId, VenueScopeId},
-    listing::{
-        route::{VenueListingKey, VenueRoute},
-        venue::VenueListingId,
-    },
-    market::selection::InstrumentSelection,
-    routing::CapabilityId,
-};
+use i18n::{I18n, Locale, Translate};
+use market_model::{CapabilityId, InstrumentSelection, ListingKey, VenueId, VenueRoute};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ui_core::{
@@ -27,35 +12,24 @@ use ui_core::{
     tree::NodeId,
 };
 use ui_kit::prelude::*;
-use widget::prelude::*;
+use widget::{persistence::SplitOrientation, prelude::*};
 
 fn showcase_translate() -> Translate {
     let yaml = "widget:\n  empty:\n    title: Empty Pane\n    hint: Select a widget to mount\n  tab:\n    new: New Tab\n  showcase:\n    candlestick: Candlestick\n    order_book: Order Book\n    watch_list: Watch List\n    news: Macro Wire\nwindow:\n  pane:\n    select_widget: Select Widget\n";
-    let i18n = I18n::builder()
-        .locale_yaml(LanguageCode::En, yaml)
-        .expect("yaml")
-        .fallback(LanguageCode::En)
-        .build()
-        .expect("i18n");
-    Translate::new(Rc::new(i18n), LanguageCode::En)
+    let i18n = I18n::from_yaml(yaml, yaml).expect("i18n");
+    Translate::new(Arc::new(i18n), Locale::En)
 }
 
 fn sym(tag: char) -> InstrumentSelection {
     let raw = format!("listing-id/v1/{}", tag.to_string().repeat(64));
-    InstrumentSelection {
-        listing: VenueListingKey::new(
-            VenueRoute::new(
-                VenueId::Binance,
-                VenueScopeId::new("usd-m-perp").expect("scope"),
-            ),
-            VenueListingId::from_identity_value(&raw).expect("id"),
-        ),
-    }
+    InstrumentSelection::new(ListingKey::new(
+        VenueRoute::new(VenueId::Binance, "usd-m-perp"),
+        raw,
+    ))
 }
 
 fn format_sym(sel: &InstrumentSelection) -> SmolStr {
-    let id = sel.listing.listing_id.as_str();
-    let s: &str = id.as_ref();
+    let s = sel.listing.symbol.as_str();
     if s.ends_with("aaaa") {
         SmolStr::new_static("BTC-PERP")
     } else if s.ends_with("bbbb") {

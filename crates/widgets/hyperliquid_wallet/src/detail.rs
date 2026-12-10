@@ -1,17 +1,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use market_participants_connector::account::shared::{OrderKind, PositionDirection};
-use market_participants_model::{
-    asset::AssetId,
-    decimal::{Price, ProfitOrLoss, Quantity, SignedQuantity},
-    identifier::WalletAddress,
-    listing::route::VenueListingKey,
-    market::{
-        account::AssetAmount,
-        price::MarketPrice,
-        units::{MarketQuantity, Side},
-    },
-};
+use data_core::{Decimal, EvmAddress};
+use market_model::{ListingKey, PositionSide, TradeSide, hyperliquid::HyperliquidOrderKind};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::{
@@ -32,7 +22,7 @@ use crate::model::{
 #[derive(Clone, Debug)]
 pub enum DetailUiAction {
     Back,
-    CopyAddress(WalletAddress),
+    CopyAddress(EvmAddress),
     Refresh,
     SelectTab(DetailTab),
     Retry,
@@ -42,7 +32,7 @@ pub enum DetailUiAction {
 pub type DetailActionQueue = Rc<RefCell<Vec<DetailUiAction>>>;
 
 pub struct DetailRenderState<'a> {
-    pub address: &'a WalletAddress,
+    pub address: EvmAddress,
     pub tab: DetailTab,
     pub snapshot: Option<&'a Arc<DetailSnapshot>>,
     pub loading: bool,
@@ -111,7 +101,7 @@ pub fn render_detail_page(
     addr_style.max_lines = Some(1);
     ctx.mount_text_styled(
         left_group,
-        SmolStr::new(state.address.as_str()),
+        state.address.to_hex(),
         addr_style,
         LayoutStyle::default()
             .flex_grow(1.0)
@@ -129,7 +119,7 @@ pub fn render_detail_page(
         VisualStyle::default(),
     );
 
-    let copy_addr = state.address.clone();
+    let copy_addr = state.address;
     let copy_actions = Rc::clone(state.actions);
     let copy_wake = state.dispatcher.clone();
     IconButton::new(
@@ -141,7 +131,7 @@ pub fn render_detail_page(
     .mount_with(ctx, right_group, move || {
         copy_actions
             .borrow_mut()
-            .push(DetailUiAction::CopyAddress(copy_addr.clone()));
+            .push(DetailUiAction::CopyAddress(copy_addr));
         copy_wake.wake();
     });
 
@@ -741,33 +731,28 @@ fn spot_cell(
     };
     let precision = &snapshot.precision;
     match col {
-        0 => DisplayCell::text(precision.asset_label(&entry.asset, lang)),
+        0 => DisplayCell::text(precision.asset_label(entry.asset.as_str(), lang)),
         1 => entry
             .asset_share
             .clone()
             .map_or_else(DisplayCell::missing, DisplayCell::numeric),
-        2 => asset_qty_cell(precision, &entry.asset, entry.total, lang).tone(
-            if entry.total.inner() < 0 {
+        2 => asset_qty_cell(precision, entry.asset.as_str(), entry.total, lang).tone(
+            if entry.total.is_sign_negative() {
                 CellTone::Negative
             } else {
                 CellTone::Default
             },
         ),
         3 => entry.value.map_or_else(DisplayCell::missing, |val| {
-            DisplayCell::numeric(precision.format_money_signed_quantity(val)).tone(
-                if val.inner() < 0 {
-                    CellTone::Negative
-                } else {
-                    CellTone::Default
-                },
-            )
+            DisplayCell::numeric(precision.format_money(val)).tone(if val.is_sign_negative() {
+                CellTone::Negative
+            } else {
+                CellTone::Default
+            })
         }),
-        4 => entry
-            .price
-            .as_ref()
-            .map_or_else(DisplayCell::missing, |price| {
-                balance_price_cell(precision, entry, price, lang)
-            }),
+        4 => entry.price.map_or_else(DisplayCell::missing, |price| {
+            balance_price_cell(precision, entry, price, lang)
+        }),
         _ => DisplayCell::missing(),
     }
 }
@@ -785,40 +770,31 @@ fn perpetual_cell(
         return DisplayCell::missing();
     };
     let precision = &snapshot.precision;
-    let has_pnl = pos.entry_price.is_some() && pos.mark_price.is_some()
-        || !pos.unrealized_pnl.value.is_zero();
+    let has_pnl =
+        pos.entry_price.is_some() && pos.mark_price.is_some() || !pos.unrealized_pnl.is_zero();
     match col {
         0 => DisplayCell::text(precision.listing_label(&pos.listing, lang)),
-        1 => match pos.direction {
-            PositionDirection::Long => {
-                DisplayCell::text(lang.text("widget.hyperliquid_wallet.long"))
-                    .tone(CellTone::Positive)
-            }
-            PositionDirection::Short => {
-                DisplayCell::text(lang.text("widget.hyperliquid_wallet.short"))
-                    .tone(CellTone::Negative)
-            }
+        1 => match pos.side {
+            PositionSide::Long => DisplayCell::text(lang.text("widget.hyperliquid_wallet.long"))
+                .tone(CellTone::Positive),
+            PositionSide::Short => DisplayCell::text(lang.text("widget.hyperliquid_wallet.short"))
+                .tone(CellTone::Negative),
         },
-        2 => money_amount_cell(precision, pos.position_value.as_ref()),
+        2 => money_amount_cell(precision, pos.position_value),
         3 => {
             if has_pnl {
-                let pnl = pos.unrealized_pnl.value;
+                let pnl = pos.unrealized_pnl;
                 DisplayCell::numeric(precision.format_money_profit(pnl)).tone(signed_tone(pnl))
             } else {
                 DisplayCell::missing()
             }
         }
-        4 => optional_price_cell(precision, &pos.listing, pos.entry_price.as_ref(), lang),
-        5 => optional_price_cell(precision, &pos.listing, pos.mark_price.as_ref(), lang),
-        6 => optional_price_cell(
-            precision,
-            &pos.listing,
-            pos.liquidation_price.as_ref(),
-            lang,
-        ),
-        7 => money_amount_cell(precision, pos.margin.as_ref()),
+        4 => optional_price_cell(precision, &pos.listing, pos.entry_price, lang),
+        5 => optional_price_cell(precision, &pos.listing, pos.mark_price, lang),
+        6 => optional_price_cell(precision, &pos.listing, pos.liquidation_price, lang),
+        7 => money_amount_cell(precision, pos.margin),
         8 => {
-            let funding = pos.funding_since_open.value;
+            let funding = pos.funding_since_open;
             DisplayCell::numeric(precision.format_money_profit(funding)).tone(signed_tone(funding))
         }
         _ => DisplayCell::missing(),
@@ -841,28 +817,16 @@ fn open_order_cell(
     let precision = &snapshot.precision;
     match col {
         0 => DisplayCell::text(precision.listing_label(&order.listing, lang)),
-        1 => DisplayCell::text(precision.listing_collateral_label(&order.listing, lang)),
+        1 => DisplayCell::text(precision.listing_collateral_label(&order.listing)),
         2 => side_cell(order.side, lang),
-        3 => market_qty_cell(precision, &order.listing, &order.quantity, lang),
-        4 => money_amount_cell(
-            precision,
-            order_notional(order.quantity.value, &order.price).as_ref(),
-        ),
-        5 => market_price_cell(precision, &order.listing, &order.price, lang),
+        3 => market_qty_cell(precision, &order.listing, order.quantity),
+        4 => money_amount_cell(precision, order.quantity.checked_mul(order.price)),
+        5 => market_price_cell(precision, &order.listing, order.price, lang),
         6 => trigger_price(&order.kind).map_or_else(DisplayCell::missing, |price| {
-            market_price_cell(
-                precision,
-                &order.listing,
-                &MarketPrice {
-                    value: price,
-                    quote_asset: order.price.quote_asset.clone(),
-                    basis: order.price.basis.clone(),
-                },
-                lang,
-            )
+            market_price_cell(precision, &order.listing, price, lang)
         }),
         7 => bool_cell(order.reduce_only, lang),
-        8 => DisplayCell::numeric(format_absolute_time(order.timestamp, time_zone))
+        8 => DisplayCell::numeric(format_absolute_time(order.timestamp.as_i64(), time_zone))
             .tone(CellTone::Muted),
         _ => DisplayCell::missing(),
     }
@@ -885,31 +849,33 @@ fn trade_cell(
     match col {
         0 => DisplayCell::text(precision.listing_label(&fill.listing, lang)),
         1 => side_cell(fill.side, lang),
-        2 => market_qty_cell(precision, &fill.listing, &fill.quantity, lang),
+        2 => market_qty_cell(precision, &fill.listing, fill.quantity),
         3 => precision
-            .format_listing_signed_quantity(&fill.listing, fill.start_position)
+            .format_listing_quantity(&fill.listing, fill.start_position)
             .map_or_else(
                 |_| DisplayCell::missing(),
                 |formatted| {
-                    DisplayCell::numeric(formatted).tone(if fill.start_position.inner() < 0 {
-                        CellTone::Negative
-                    } else {
-                        CellTone::Positive
-                    })
+                    DisplayCell::numeric(formatted).tone(
+                        if fill.start_position.is_sign_negative() {
+                            CellTone::Negative
+                        } else {
+                            CellTone::Positive
+                        },
+                    )
                 },
             ),
-        4 => market_price_cell(precision, &fill.listing, &fill.price, lang),
+        4 => market_price_cell(precision, &fill.listing, fill.price, lang),
         5 => {
-            let pnl = fill.closed_pnl.value;
+            let pnl = fill.closed_pnl;
             DisplayCell::numeric(precision.format_money_profit(pnl)).tone(signed_tone(pnl))
         }
         6 => {
-            let fee = fill.fee.value;
+            let fee = fill.fee;
             DisplayCell::numeric(precision.format_money_profit(fee))
-                .unit(precision.asset_label(&fill.fee.asset, lang))
+                .unit(precision.asset_label(fill.fee_token.as_str(), lang))
                 .tone(signed_tone(fee))
         }
-        7 => DisplayCell::numeric(format_absolute_time(fill.timestamp, time_zone))
+        7 => DisplayCell::numeric(format_absolute_time(fill.timestamp.as_i64(), time_zone))
             .tone(CellTone::Muted),
         _ => DisplayCell::missing(),
     }
@@ -932,27 +898,15 @@ fn historical_order_cell(
     match col {
         0 => DisplayCell::text(precision.listing_label(&order.listing, lang)),
         1 => side_cell(order.side, lang),
-        2 => market_qty_cell(precision, &order.listing, &order.quantity, lang),
-        3 => money_amount_cell(
-            precision,
-            order_notional(order.quantity.value, &order.price).as_ref(),
-        ),
-        4 => market_price_cell(precision, &order.listing, &order.price, lang),
+        2 => market_qty_cell(precision, &order.listing, order.quantity),
+        3 => money_amount_cell(precision, order.quantity.checked_mul(order.price)),
+        4 => market_price_cell(precision, &order.listing, order.price, lang),
         5 => trigger_price(&order.kind).map_or_else(DisplayCell::missing, |price| {
-            market_price_cell(
-                precision,
-                &order.listing,
-                &MarketPrice {
-                    value: price,
-                    quote_asset: order.price.quote_asset.clone(),
-                    basis: order.price.basis.clone(),
-                },
-                lang,
-            )
+            market_price_cell(precision, &order.listing, price, lang)
         }),
         6 => bool_cell(order.reduce_only, lang),
         7 => DisplayCell::text(order.status.clone()),
-        8 => DisplayCell::numeric(format_absolute_time(order.timestamp, time_zone))
+        8 => DisplayCell::numeric(format_absolute_time(order.timestamp.as_i64(), time_zone))
             .tone(CellTone::Muted),
         _ => DisplayCell::missing(),
     }
@@ -975,33 +929,33 @@ fn ledger_cell(
     match col {
         0 => event
             .asset
-            .as_ref()
+            .as_deref()
             .map_or_else(DisplayCell::missing, |asset| {
                 DisplayCell::text(precision.asset_label(asset, lang))
             }),
         1 => DisplayCell::text(event.kind.clone()),
-        2 => money_amount_cell(precision, event.amount.as_ref()),
-        3 => money_amount_cell(precision, event.value.as_ref()),
-        4 => DisplayCell::numeric(format_absolute_time(event.timestamp, time_zone))
+        2 => money_amount_cell(precision, event.amount),
+        3 => money_amount_cell(precision, event.value),
+        4 => DisplayCell::numeric(format_absolute_time(event.timestamp.as_i64(), time_zone))
             .tone(CellTone::Muted),
         _ => DisplayCell::missing(),
     }
 }
 
-fn signed_tone(value: SignedQuantity) -> CellTone {
-    match ProfitOrLoss::from_inner(value.inner()).inner().cmp(&0) {
+fn signed_tone(value: Decimal) -> CellTone {
+    match value.cmp(&Decimal::ZERO) {
         std::cmp::Ordering::Less => CellTone::Negative,
         std::cmp::Ordering::Equal => CellTone::Muted,
         std::cmp::Ordering::Greater => CellTone::Positive,
     }
 }
 
-fn side_cell(side: Side, lang: &LanguageState) -> DisplayCell {
+fn side_cell(side: TradeSide, lang: &LanguageState) -> DisplayCell {
     match side {
-        Side::Buy => {
+        TradeSide::Buy => {
             DisplayCell::text(lang.text("widget.hyperliquid_wallet.buy")).tone(CellTone::Positive)
         }
-        Side::Sell => {
+        TradeSide::Sell => {
             DisplayCell::text(lang.text("widget.hyperliquid_wallet.sell")).tone(CellTone::Negative)
         }
     }
@@ -1015,25 +969,22 @@ fn bool_cell(value: bool, lang: &LanguageState) -> DisplayCell {
     })
 }
 
-fn money_amount_cell(precision: &DisplayPrecision, value: Option<&AssetAmount>) -> DisplayCell {
+fn money_amount_cell(precision: &DisplayPrecision, value: Option<Decimal>) -> DisplayCell {
     value.map_or_else(DisplayCell::missing, |amount| {
-        DisplayCell::numeric(precision.format_money_signed_quantity(amount.value))
+        DisplayCell::numeric(precision.format_money(amount))
     })
 }
 
 fn market_qty_cell(
     precision: &DisplayPrecision,
-    listing: &VenueListingKey,
-    quantity: &MarketQuantity,
-    lang: &LanguageState,
+    listing: &ListingKey,
+    quantity: Decimal,
 ) -> DisplayCell {
-    let Ok(formatted) = precision.format_listing_quantity(listing, quantity.value) else {
+    let Ok(formatted) = precision.format_listing_quantity(listing, quantity) else {
         return DisplayCell::missing();
     };
     let mut cell = DisplayCell::numeric(formatted);
-    if let Some(unit) = precision.quantity_unit_label(&quantity.unit, lang)
-        && !quantity.unit.is_notional()
-    {
+    if let Some(unit) = precision.listing_quantity_unit_label(listing) {
         cell = cell.unit(unit);
     }
     cell
@@ -1041,20 +992,20 @@ fn market_qty_cell(
 
 fn market_price_cell(
     precision: &DisplayPrecision,
-    listing: &VenueListingKey,
-    price: &MarketPrice,
+    listing: &ListingKey,
+    price: Decimal,
     lang: &LanguageState,
 ) -> DisplayCell {
-    let Ok(formatted) = precision.format_listing_price(listing, price.value) else {
+    let Ok(formatted) = precision.format_listing_price(listing, price) else {
         return DisplayCell::missing();
     };
-    DisplayCell::numeric(formatted).unit(precision.asset_label(&price.quote_asset, lang))
+    DisplayCell::numeric(formatted).unit(precision.listing_quote_label(listing, lang))
 }
 
 fn optional_price_cell(
     precision: &DisplayPrecision,
-    listing: &VenueListingKey,
-    price: Option<&MarketPrice>,
+    listing: &ListingKey,
+    price: Option<Decimal>,
     lang: &LanguageState,
 ) -> DisplayCell {
     price.map_or_else(DisplayCell::missing, |p| {
@@ -1065,17 +1016,18 @@ fn optional_price_cell(
 fn balance_price_cell(
     precision: &DisplayPrecision,
     row: &SpotBalanceRow,
-    price: &MarketPrice,
+    price: Decimal,
     lang: &LanguageState,
 ) -> DisplayCell {
     match row.price_listing.as_ref() {
         Some(listing) => market_price_cell(precision, listing, price, lang),
         None => precision
-            .format_asset_price(&row.asset, price.value)
+            .format_asset_price(row.asset.as_str(), price)
             .map_or_else(
                 |_| DisplayCell::missing(),
                 |formatted| {
-                    DisplayCell::numeric(formatted).unit(precision.asset_label(&row.asset, lang))
+                    DisplayCell::numeric(formatted)
+                        .unit(precision.asset_label(row.asset.as_str(), lang))
                 },
             ),
     }
@@ -1083,8 +1035,8 @@ fn balance_price_cell(
 
 fn asset_qty_cell(
     precision: &DisplayPrecision,
-    asset: &AssetId,
-    value: SignedQuantity,
+    asset: &str,
+    value: Decimal,
     lang: &LanguageState,
 ) -> DisplayCell {
     precision.format_asset_quantity(asset, value).map_or_else(
@@ -1093,21 +1045,12 @@ fn asset_qty_cell(
     )
 }
 
-fn order_notional(quantity: Quantity, price: &MarketPrice) -> Option<AssetAmount> {
-    quantity.checked_mul_price(price.value).and_then(|val| {
-        i128::try_from(val.inner()).ok().map(|signed| AssetAmount {
-            asset: price.quote_asset.clone(),
-            value: SignedQuantity::from_inner(signed),
-        })
-    })
-}
-
-fn trigger_price(kind: &OrderKind) -> Option<Price> {
+fn trigger_price(kind: &HyperliquidOrderKind) -> Option<Decimal> {
     match kind {
-        OrderKind::StopMarket { trigger_price, .. }
-        | OrderKind::StopLimit { trigger_price, .. }
-        | OrderKind::TakeProfitMarket { trigger_price, .. }
-        | OrderKind::TakeProfitLimit { trigger_price, .. } => Some(*trigger_price),
-        OrderKind::Market | OrderKind::Limit { .. } => None,
+        HyperliquidOrderKind::StopMarket { trigger_price }
+        | HyperliquidOrderKind::StopLimit { trigger_price }
+        | HyperliquidOrderKind::TakeProfitMarket { trigger_price }
+        | HyperliquidOrderKind::TakeProfitLimit { trigger_price } => Some(*trigger_price),
+        HyperliquidOrderKind::Market | HyperliquidOrderKind::Limit => None,
     }
 }

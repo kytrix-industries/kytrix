@@ -1,19 +1,17 @@
 use std::sync::Arc;
 
 use ahash::{AHashMap, AHashSet};
-use kytrix_service_provider::service::{
-    connector::KytrixServiceConnector,
-    engine::{FinancialIndexTopic, KytrixSessionState},
-};
-use network::transport::{error::TransportError, subscription::SubscriptionStatus};
+use data_core::{StreamCloseReason, StreamEvent, StreamState};
+use kytrix_model::{KytrixDataSource, SessionEntitlements};
+use smol_str::SmolStr;
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
 use ui_core::platform::Dispatcher;
 use widget::prelude::{ChannelSender, KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel};
 
 use crate::model::{
-    FinancialIndexCatalog, FinancialIndexError, FinancialIndexQuote, MAX_SELECTED_INDICES,
-    extract_session_limit, prepare_catalog,
+    FinancialIndexCatalog, FinancialIndexError, FinancialIndexQuote, FinancialIndexTopic,
+    MAX_SELECTED_INDICES, extract_session_limit, prepare_catalog,
 };
 
 const QUOTE_EVENT_CAPACITY: usize = 32;
@@ -45,7 +43,7 @@ enum StreamSlot {
 }
 
 pub struct FinancialIndexService {
-    connector: Arc<KytrixServiceConnector>,
+    source: Arc<dyn KytrixDataSource>,
     rpc: KeyedRpcRunner<ManifestSlot, Result<ManifestPayload, FinancialIndexError>>,
     streams: StreamScope<StreamSlot>,
     quote_channel: WidgetChannel<QuoteStreamEvent, FinancialIndexTopic, FinancialIndexQuote>,
@@ -53,13 +51,9 @@ pub struct FinancialIndexService {
 }
 
 impl FinancialIndexService {
-    pub fn new(
-        connector: Arc<KytrixServiceConnector>,
-        runtime: Handle,
-        dispatcher: Dispatcher,
-    ) -> Self {
+    pub fn new(source: Arc<dyn KytrixDataSource>, runtime: Handle, dispatcher: Dispatcher) -> Self {
         Self {
-            connector,
+            source,
             rpc: KeyedRpcRunner::new(runtime.clone(), dispatcher.clone()),
             streams: StreamScope::new(runtime),
             quote_channel: WidgetChannel::new(QUOTE_EVENT_CAPACITY, dispatcher.clone()),
@@ -68,7 +62,7 @@ impl FinancialIndexService {
     }
 
     pub fn current_session_limit(&self) -> Option<u32> {
-        let rx = self.connector.subscribe_session_state();
+        let rx = self.source.subscribe_entitlements();
         read_session_limit(&rx)
     }
 
@@ -78,22 +72,22 @@ impl FinancialIndexService {
         }
         let epoch = self.session_channel.advance_epoch();
         let sender = self.session_channel.sender_for_epoch(epoch);
-        let connector = Arc::clone(&self.connector);
+        let source = Arc::clone(&self.source);
         self.streams
             .start_or_replace(StreamSlot::Session, move |_epoch, token| async move {
-                run_session_watch(connector, sender, token).await;
+                run_session_watch(source, sender, token).await;
             });
     }
 
     pub fn fetch_manifest(&mut self, slot: ManifestSlot) {
-        let connector = Arc::clone(&self.connector);
+        let source = Arc::clone(&self.source);
         self.rpc.call(slot, move |token| async move {
             let result = tokio::select! {
                 biased;
                 () = token.cancelled() => return Err(FinancialIndexError::Unavailable),
-                result = connector.fetch_financial_index() => result,
+                result = source.fetch_financial_indices() => result,
             };
-            let session_rx = connector.subscribe_session_state();
+            let session_rx = source.subscribe_entitlements();
             let limit = read_session_limit(&session_rx);
             let wire = result.map_err(|err| FinancialIndexError::from_service(err, limit))?;
             let catalog = prepare_catalog(wire)?;
@@ -116,10 +110,10 @@ impl FinancialIndexService {
         }
         let epoch = self.quote_channel.advance_epoch();
         let sender = self.quote_channel.sender_for_epoch(epoch);
-        let connector = Arc::clone(&self.connector);
+        let source = Arc::clone(&self.source);
         self.streams
             .start_or_replace(StreamSlot::Quotes, move |_epoch, token| async move {
-                run_quote_stream(connector, topics, sender, token).await;
+                run_quote_stream(source, topics, sender, token).await;
             });
     }
 
@@ -158,16 +152,16 @@ impl FinancialIndexService {
     }
 }
 
-fn read_session_limit(rx: &watch::Receiver<Option<KytrixSessionState>>) -> Option<u32> {
+fn read_session_limit(rx: &watch::Receiver<Option<SessionEntitlements>>) -> Option<u32> {
     rx.borrow().as_ref().map(extract_session_limit)
 }
 
 async fn run_session_watch(
-    connector: Arc<KytrixServiceConnector>,
+    source: Arc<dyn KytrixDataSource>,
     sender: ChannelSender<Option<u32>, (), ()>,
     token: CancellationToken,
 ) {
-    let mut rx = connector.subscribe_session_state();
+    let mut rx = source.subscribe_entitlements();
     let mut last = rx.borrow_and_update().as_ref().map(extract_session_limit);
     if last.is_some() && sender.send_event(last).await.is_err() {
         return;
@@ -194,7 +188,7 @@ async fn run_session_watch(
 }
 
 async fn run_quote_stream(
-    connector: Arc<KytrixServiceConnector>,
+    source: Arc<dyn KytrixDataSource>,
     topics: Arc<[FinancialIndexTopic]>,
     sender: ChannelSender<QuoteStreamEvent, FinancialIndexTopic, FinancialIndexQuote>,
     token: CancellationToken,
@@ -207,15 +201,19 @@ async fn run_quote_stream(
         return;
     }
 
-    let session_rx = connector.subscribe_session_state();
+    let session_rx = source.subscribe_entitlements();
+    let codes: Vec<SmolStr> = topics
+        .iter()
+        .map(|topic| topic.as_smol_str().clone())
+        .collect();
     let setup = tokio::select! {
         biased;
         () = token.cancelled() => return,
-        result = connector.subscribe_financial_index(&topics) => result,
+        result = source.subscribe_financial_indices(codes) => result,
     };
 
-    let mut subscription = match setup {
-        Ok(subscription) => subscription,
+    let mut stream = match setup {
+        Ok(stream) => stream,
         Err(error) => {
             let limit = read_session_limit(&session_rx);
             let mapped = FinancialIndexError::from_service(error, limit);
@@ -224,7 +222,6 @@ async fn run_quote_stream(
         }
     };
 
-    let mut status_rx = subscription.observe_status();
     let mut membership = AHashSet::with_capacity(topics.len());
     for topic in topics.iter() {
         membership.insert(topic.clone());
@@ -233,8 +230,7 @@ async fn run_quote_stream(
         AHashMap::with_capacity(topics.len());
     let mut published_active = false;
 
-    let initial_status = status_rx.borrow_and_update().clone();
-    if !handle_subscription_status(initial_status, &sender, &mut published_active).await {
+    if !handle_stream_state(stream.state(), &sender, &mut published_active).await {
         return;
     }
 
@@ -242,49 +238,55 @@ async fn run_quote_stream(
         tokio::select! {
             biased;
             () = token.cancelled() => return,
-            changed = status_rx.changed() => {
-                let next_status = if changed.is_err() {
-                    SubscriptionStatus::Closed
-                } else {
-                    status_rx.borrow_and_update().clone()
-                };
-                if !handle_subscription_status(next_status, &sender, &mut published_active).await {
-                    return;
-                }
-            }
-            event = subscription.recv() => {
-                let event = match event {
-                    Ok(event) => event,
-                    Err(error) => {
+            event = stream.recv() => {
+                match event {
+                    None => {
                         let _ = sender
-                            .send_event(QuoteStreamEvent::Failed(FinancialIndexError::Transport(error)))
+                            .send_event(QuoteStreamEvent::Failed(
+                                FinancialIndexError::from_stream_closed(
+                                    StreamCloseReason::Disconnected,
+                                ),
+                            ))
                             .await;
                         return;
                     }
-                };
-                if !membership.contains(&event.topic) {
-                    continue;
+                    Some(StreamEvent::Status(state)) => {
+                        if !handle_stream_state(state, &sender, &mut published_active).await {
+                            return;
+                        }
+                    }
+                    Some(StreamEvent::GapDetected) => {
+                        last_quotes.clear();
+                    }
+                    Some(StreamEvent::Item(tick)) => {
+                        let Some(topic) = FinancialIndexTopic::from_code(tick.code.as_str()) else {
+                            continue;
+                        };
+                        if !membership.contains(&topic) {
+                            continue;
+                        }
+                        let quote = FinancialIndexQuote::from_tick(&tick);
+                        match last_quotes.get(&topic) {
+                            Some(previous) if previous.timestamp > quote.timestamp => continue,
+                            Some(previous) if *previous == quote => continue,
+                            _ => {}
+                        }
+                        last_quotes.insert(topic.clone(), quote);
+                        sender.publish_latest(topic, quote);
+                    }
                 }
-                let quote = FinancialIndexQuote::from_event(&event);
-                match last_quotes.get(&event.topic) {
-                    Some(previous) if previous.timestamp > quote.timestamp => continue,
-                    Some(previous) if *previous == quote => continue,
-                    _ => {}
-                }
-                last_quotes.insert(event.topic.clone(), quote);
-                sender.publish_latest(event.topic, quote);
             }
         }
     }
 }
 
-async fn handle_subscription_status(
-    status: SubscriptionStatus,
+async fn handle_stream_state(
+    state: StreamState,
     sender: &ChannelSender<QuoteStreamEvent, FinancialIndexTopic, FinancialIndexQuote>,
     published_active: &mut bool,
 ) -> bool {
-    match status {
-        SubscriptionStatus::Connecting | SubscriptionStatus::Reconnecting => {
+    match state {
+        StreamState::Connecting | StreamState::Reconnecting { .. } | StreamState::Resyncing => {
             if *published_active {
                 *published_active = false;
                 return sender
@@ -294,27 +296,18 @@ async fn handle_subscription_status(
             }
             true
         }
-        SubscriptionStatus::Active => {
+        StreamState::Live => {
             if !*published_active {
                 *published_active = true;
                 return sender.send_event(QuoteStreamEvent::Active).await.is_ok();
             }
             true
         }
-        SubscriptionStatus::Closing => true,
-        SubscriptionStatus::Closed => {
+        StreamState::Closed(reason) => {
             let _ = sender
-                .send_event(QuoteStreamEvent::Failed(FinancialIndexError::Transport(
-                    TransportError::Closed,
-                )))
-                .await;
-            false
-        }
-        SubscriptionStatus::Failed(error) => {
-            let _ = sender
-                .send_event(QuoteStreamEvent::Failed(FinancialIndexError::Transport(
-                    error,
-                )))
+                .send_event(QuoteStreamEvent::Failed(
+                    FinancialIndexError::from_stream_closed(reason),
+                ))
                 .await;
             false
         }

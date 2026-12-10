@@ -7,57 +7,21 @@ use std::{
 };
 
 use ahash::AHashMap;
-use app_config::{
-    settings::Config,
-    widget::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion},
-    workspace::{
-        PaneContentSpec, PaneSpec, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId,
-        WorkspaceLayout, WorkspacesDocument,
-    },
+use data_core::{BoxFuture, DataStream, Decimal, UnixMillis, parse_decimal};
+use i18n::Locale;
+use market_model::{
+    Adjustment, BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CapabilitySet,
+    CatalogReader, CatalogSnapshot, ForceOrder, InstrumentKind, ListingInfo, ListingKey,
+    ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OKX_SPOT,
+    OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail,
+    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
+    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
+    QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
+    VenueRoute, test_support::FakeMarketHub,
 };
-use app_config_provider::notification::ConfigNotification;
-use i18n::language::codes::LanguageCode;
-use market_participants_connector::{
-    adapter::{
-        request::ProtocolRequest,
-        response::{NativeListing, NativeTicker, ProtocolResponse},
-    },
-    catalog::{
-        batch::CatalogEntry, registry::asset::AssetTerms, store::Catalog, test_support as cat,
-    },
-    connector::{MarketParticipantsConnector, MarketParticipantsConnectorInput},
-    error::MarketParticipantError,
-    routing::PERPETUAL_SCOPE,
-    runtime::MarketParticipantNetworkSnapshot,
-    test_support::{FakeMarketAdapter, definitions},
-};
-use market_participants_model::{
-    asset::{DerivativeUnderlying, UnderlyingRef},
-    decimal::{Fraction, Price, Quantity, Ratio, Tick},
-    identifier::{NativeSymbol, ReferenceSourceId, ReferenceTermsVersion, VenueId, VenueScopeId},
-    instrument::{Instrument, InstrumentTerms, PerpetualTerms},
-    listing::{
-        continuity::{ListingContinuityKey, ListingContinuityTerms},
-        identifiers::{BinanceListingIdentifiers, OkxListingIdentifiers, VenueListingIdentifiers},
-        listing_impl::{ListingSnapshot, ListingStatus, VenueListing},
-        route::{VenueListingKey, VenueRoute},
-        rules::{
-            CommonTradingRules, FundingInterval, FundingSchedule, LeverageTier, MarginMode,
-            MarginProfile, PerpetualMarginTerms, PerpetualRisk, PerpetualTradingRules, PriceRule,
-            ProductTradingRules, QuantityRule, TradingRules, VenueTradingPolicy,
-        },
-        venue::{BinanceProduct, OkxInstrumentType, PriceBasis},
-    },
-    market::units::QuantityUnit,
-    reference::{
-        PriceReferenceTerms, ReferenceAggregation, ReferenceObservation, ReferenceObservationKind,
-        ReferenceSessionConvention, ReferenceSettlementConvention,
-    },
-    settlement::{ContractSize, ContractUnit, DerivativePnlModel},
-};
-use network::transport::hub::{TransportHub, TransportPolicy};
 use parking_lot::Mutex;
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
+use tokio::sync::watch;
 use ui_core::{
     event::InputKind,
     headless::HeadlessBackend,
@@ -78,18 +42,23 @@ use widget::{
     },
 };
 
-type RouteTickersAnswer = Result<Vec<NativeListing<NativeTicker>>, MarketParticipantError>;
+const ALL_TICKERS_CAPS: CapabilitySet = CapabilitySet::EMPTY
+    .with(CapabilityId::Tickers)
+    .with(CapabilityId::AllTickers);
+
+type RouteTickersAnswer = Result<Vec<Ticker>, MarketError>;
 
 struct FakeHeatmapRig {
-    connector: Arc<MarketParticipantsConnector>,
+    hub: FakeMarketHub,
     binance_spot: VenueRoute,
     binance_perp: VenueRoute,
     okx_spot: VenueRoute,
+    scopes: Mutex<Vec<ScopeDescriptor>>,
+    listings: Mutex<Vec<ListingInfo>>,
     answers: Arc<Mutex<AHashMap<VenueRoute, RouteTickersAnswer>>>,
     fetch_counts: Arc<Mutex<AHashMap<VenueRoute, usize>>>,
     delay_ms: Arc<AtomicUsize>,
     block_binance: Arc<AtomicBool>,
-    asset_terms: Mutex<Vec<AssetTerms>>,
 }
 
 struct UnblockGuard(Arc<AtomicBool>);
@@ -101,147 +70,74 @@ impl Drop for UnblockGuard {
 }
 
 impl FakeHeatmapRig {
-    fn new(runtime: tokio::runtime::Handle) -> Self {
-        let snapshot = Arc::new(MarketParticipantNetworkSnapshot::new(Config::default()));
-        let notification = ConfigNotification::new(snapshot);
-        let catalog = Arc::new(Catalog::new());
-
-        let answers: Arc<Mutex<AHashMap<VenueRoute, RouteTickersAnswer>>> =
-            Arc::new(Mutex::new(AHashMap::new()));
-        let fetch_counts: Arc<Mutex<AHashMap<VenueRoute, usize>>> =
-            Arc::new(Mutex::new(AHashMap::new()));
-        let delay_ms = Arc::new(AtomicUsize::new(0));
-        let block_binance = Arc::new(AtomicBool::new(false));
-
-        let binance = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-        let okx = Arc::new(FakeMarketAdapter::new(VenueId::Okx));
-
-        for adapter in [&binance, &okx] {
-            let answers_map = Arc::clone(&answers);
-            let counts_map = Arc::clone(&fetch_counts);
-            let delay_ref = Arc::clone(&delay_ms);
-            let block_ref = Arc::clone(&block_binance);
-            adapter.on_execute(move |route, req| match req {
-                ProtocolRequest::FetchAllTickers(_) => {
-                    *counts_map.lock().entry(route.clone()).or_insert(0) += 1;
-                    let sleep_ms = delay_ref.load(Ordering::Acquire);
-                    if sleep_ms > 0 {
-                        std::thread::sleep(Duration::from_millis(sleep_ms as u64));
-                    }
-                    if route.venue == VenueId::Binance {
-                        let started = std::time::Instant::now();
-                        while block_ref.load(Ordering::Acquire)
-                            && started.elapsed() < Duration::from_secs(3)
-                        {
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                    }
-                    let answer = answers_map
-                        .lock()
-                        .get(&route)
-                        .cloned()
-                        .unwrap_or_else(|| Ok(Vec::new()));
-                    answer.map(ProtocolResponse::Tickers)
-                }
-                _ => Err(MarketParticipantError::Configuration(SmolStr::new_static(
-                    "unexpected execute request",
-                ))),
-            });
-        }
-
-        let connector = Arc::new(
-            MarketParticipantsConnector::new_with_fake_adapters(
-                MarketParticipantsConnectorInput::new(
-                    Arc::new(TransportHub::new(TransportPolicy::default())),
-                    notification,
-                )
-                .with_runtime(runtime),
-                catalog,
-                vec![binance, okx],
-            )
-            .expect("build fake connector"),
-        );
-
-        let binance_spot = VenueRoute::new(
-            VenueId::Binance,
-            VenueScopeId::new("spot").expect("spot scope"),
-        );
-        let binance_perp = VenueRoute::new(
-            VenueId::Binance,
-            VenueScopeId::new(PERPETUAL_SCOPE).expect("perp scope"),
-        );
-        let okx_spot =
-            VenueRoute::new(VenueId::Okx, VenueScopeId::new("spot").expect("spot scope"));
-
-        let mut initial_terms: Vec<AssetTerms> = Vec::new();
-        for code in cat::FIXTURE_CODES {
-            initial_terms.push(AssetTerms::Currency(cat::currency_terms(code)));
-        }
-        for issuer in ["binance", "okx"] {
-            for code in cat::FIXTURE_TOKENS {
-                initial_terms.push(AssetTerms::CryptoToken(cat::token_terms(issuer, code)));
-            }
-        }
-
+    fn new() -> Self {
         Self {
-            connector,
-            binance_spot,
-            binance_perp,
-            okx_spot,
-            answers,
-            fetch_counts,
-            delay_ms,
-            block_binance,
-            asset_terms: Mutex::new(initial_terms),
+            hub: FakeMarketHub::new(),
+            binance_spot: VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+            binance_perp: VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP),
+            okx_spot: VenueRoute::new_static(VenueId::Okx, OKX_SPOT),
+            scopes: Mutex::new(Vec::new()),
+            listings: Mutex::new(Vec::new()),
+            answers: Arc::new(Mutex::new(AHashMap::new())),
+            fetch_counts: Arc::new(Mutex::new(AHashMap::new())),
+            delay_ms: Arc::new(AtomicUsize::new(0)),
+            block_binance: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn register_tokens(&self, issuer: &str, codes: &[&str]) {
-        let mut guard = self.asset_terms.lock();
-        for code in codes {
-            let term = AssetTerms::CryptoToken(cat::token_terms(issuer, code));
-            let id = term.asset_id();
-            if !guard.iter().any(|existing| existing.asset_id() == id) {
-                guard.push(term);
-            }
-        }
+    fn upsert_venue(
+        &self,
+        venue: VenueId,
+        new_scopes: Vec<ScopeDescriptor>,
+        new_listings: Vec<ListingInfo>,
+    ) {
+        let mut scopes = self.scopes.lock();
+        scopes.retain(|s| s.route.venue != venue);
+        scopes.extend(new_scopes);
+        let mut listings = self.listings.lock();
+        listings.retain(|l| l.key.route.venue != venue);
+        listings.extend(new_listings);
+        self.hub.set_catalog(scopes.clone(), listings.clone());
     }
 
-    fn install_registered_terms(&self) {
-        let terms = self.asset_terms.lock().clone();
-        cat::install_asset_terms(self.connector.catalog(), &terms);
+    fn load_binance(&self, spot_entries: Vec<ListingInfo>, perp_entries: Vec<ListingInfo>) {
+        let mut combined = spot_entries;
+        combined.extend(perp_entries);
+        self.upsert_venue(
+            VenueId::Binance,
+            vec![
+                ScopeDescriptor {
+                    route: self.binance_spot.clone(),
+                    capabilities: ALL_TICKERS_CAPS,
+                    has_catalog: true,
+                },
+                ScopeDescriptor {
+                    route: self.binance_perp.clone(),
+                    capabilities: ALL_TICKERS_CAPS,
+                    has_catalog: true,
+                },
+            ],
+            combined,
+        );
     }
 
-    fn load_binance(&self, spot_entries: Vec<CatalogEntry>, perp_entries: Vec<CatalogEntry>) {
-        self.install_registered_terms();
-        self.connector
-            .load_fixture(
-                &definitions(&[VenueId::Binance]),
-                &[],
-                &[
-                    (self.binance_spot.clone(), spot_entries),
-                    (self.binance_perp.clone(), perp_entries),
-                ],
-            )
-            .expect("load binance fixture");
+    fn load_okx(&self, spot_entries: Vec<ListingInfo>) {
+        self.upsert_venue(
+            VenueId::Okx,
+            vec![ScopeDescriptor {
+                route: self.okx_spot.clone(),
+                capabilities: ALL_TICKERS_CAPS,
+                has_catalog: true,
+            }],
+            spot_entries,
+        );
     }
 
-    fn load_okx(&self, spot_entries: Vec<CatalogEntry>) {
-        self.install_registered_terms();
-        self.connector
-            .load_fixture(
-                &definitions(&[VenueId::Okx]),
-                &[],
-                &[(self.okx_spot.clone(), spot_entries)],
-            )
-            .expect("load okx fixture");
-    }
-
-    fn set_route_tickers(&self, route: VenueRoute, tickers: Vec<NativeListing<NativeTicker>>) {
+    fn set_route_tickers(&self, route: VenueRoute, tickers: Vec<Ticker>) {
         self.answers.lock().insert(route, Ok(tickers));
     }
 
-    fn set_route_error(&self, route: VenueRoute, error: MarketParticipantError) {
+    fn set_route_error(&self, route: VenueRoute, error: MarketError) {
         self.answers.lock().insert(route, Err(error));
     }
 
@@ -259,176 +155,252 @@ impl FakeHeatmapRig {
     }
 }
 
-fn binance_spot_entry(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> CatalogEntry {
-    cat::entry(route, cat::spot_token("binance", base, quote), symbol)
+impl CatalogReader for FakeHeatmapRig {
+    fn snapshot(&self) -> Arc<CatalogSnapshot> {
+        self.hub.snapshot()
+    }
+
+    fn subscribe_generation(&self) -> watch::Receiver<u64> {
+        self.hub.subscribe_generation()
+    }
+
+    fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        self.hub.supported_timeframes(route)
+    }
+
+    fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        self.hub.supported_adjustments(route)
+    }
+
+    fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
+        self.hub.order_book_depth(route)
+    }
 }
 
-fn binance_currency_quote_entry(
+impl MarketDataSource for FakeHeatmapRig {
+    fn candles(&self, query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+        self.hub.candles(query)
+    }
+
+    fn subscribe_candles(
+        &self,
+        listing: ListingKey,
+        timeframe: TimeFrame,
+        adjustment: Adjustment,
+    ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
+        self.hub.subscribe_candles(listing, timeframe, adjustment)
+    }
+
+    fn order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
+        self.hub.order_book(listing, depth)
+    }
+
+    fn subscribe_order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        self.hub.subscribe_order_book(listing, depth)
+    }
+
+    fn trades(
+        &self,
+        listing: ListingKey,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
+        self.hub.trades(listing, limit)
+    }
+
+    fn subscribe_trades(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
+        self.hub.subscribe_trades(listing)
+    }
+
+    fn subscribe_force_orders(
+        &self,
+        route: VenueRoute,
+    ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
+        self.hub.subscribe_force_orders(route)
+    }
+
+    fn ticker(&self, listing: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        self.hub.ticker(listing)
+    }
+
+    fn all_tickers(&self, route: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+        *self.fetch_counts.lock().entry(route.clone()).or_insert(0) += 1;
+        let answers = Arc::clone(&self.answers);
+        let delay_ref = Arc::clone(&self.delay_ms);
+        let block_ref = Arc::clone(&self.block_binance);
+        Box::pin(async move {
+            let sleep_ms = delay_ref.load(Ordering::Acquire);
+            if sleep_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(sleep_ms as u64)).await;
+            }
+            if route.venue == VenueId::Binance {
+                let started = tokio::time::Instant::now();
+                while block_ref.load(Ordering::Acquire)
+                    && started.elapsed() < Duration::from_secs(3)
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            answers
+                .lock()
+                .get(&route)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        })
+    }
+
+    fn subscribe_ticker(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
+        self.hub.subscribe_ticker(listing)
+    }
+
+    fn open_interest(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
+        self.hub.open_interest(query)
+    }
+
+    fn top_trader_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.hub.top_trader_account_ratio(query)
+    }
+
+    fn top_trader_position_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.hub.top_trader_position_ratio(query)
+    }
+
+    fn long_short_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.hub.long_short_account_ratio(query)
+    }
+
+    fn taker_volume(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
+        self.hub.taker_volume(query)
+    }
+
+    fn prediction_events(
+        &self,
+        query: PredictionEventsQuery,
+    ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
+        self.hub.prediction_events(query)
+    }
+
+    fn prediction_event(
+        &self,
+        event: PredictionEventRef,
+    ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
+        self.hub.prediction_event(event)
+    }
+
+    fn prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        range: PredictionRange,
+    ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
+        self.hub.prediction_series(event, legs, range)
+    }
+
+    fn subscribe_prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
+        self.hub.subscribe_prediction_series(event, legs)
+    }
+
+    fn prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
+        self.hub.prediction_order_book(event, legs, leg)
+    }
+
+    fn subscribe_prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
+        self.hub.subscribe_prediction_order_book(event, legs, leg)
+    }
+}
+
+fn register_rig(services: &ServiceMap, rig: &Arc<FakeHeatmapRig>) {
+    services.insert::<dyn CatalogReader>(Arc::clone(rig) as Arc<dyn CatalogReader>);
+    services.insert::<dyn MarketDataSource>(Arc::clone(rig) as Arc<dyn MarketDataSource>);
+}
+
+fn listing_entry(
     route: &VenueRoute,
+    kind: InstrumentKind,
     base: &str,
-    quote_currency: &str,
+    quote: &str,
     symbol: &str,
-) -> CatalogEntry {
-    cat::entry(
-        route,
-        cat::spot(cat::token("binance", base), cat::currency(quote_currency)),
-        symbol,
-    )
-}
-
-fn binance_perp_entry(route: &VenueRoute, base_code: &str, symbol: &str) -> CatalogEntry {
-    let base = cat::token("binance", base_code);
-    let quote = cat::token("binance", "USDT");
-    let contract_size = ContractSize::new(
-        ContractUnit::asset_quantity(Quantity::from(1_u8), quote.clone()).expect("contract unit"),
-    )
-    .expect("contract size");
-    let reference = PriceReferenceTerms {
-        underlying: UnderlyingRef::Asset(base.clone()),
-        quote_asset: quote.clone(),
-        basis: PriceBasis::PerAssetUnit,
-        observation: ReferenceObservation {
-            source: ReferenceSourceId::new("binance").expect("source"),
-            kind: ReferenceObservationKind::Mark,
-        },
-        aggregation: ReferenceAggregation::Direct,
-        session: ReferenceSessionConvention::Continuous,
-        settlement: ReferenceSettlementConvention::Continuous,
-        schema_version: ReferenceTermsVersion::new("v1").expect("version"),
-    }
-    .reference_id()
-    .expect("reference id");
-    let instrument = Instrument::new(InstrumentTerms::Perpetual(
-        PerpetualTerms::new(
-            DerivativeUnderlying::new(UnderlyingRef::Asset(base.clone()), reference),
-            quote.clone(),
-            quote.clone(),
-            contract_size,
-            DerivativePnlModel::Linear,
-            None,
-        )
-        .expect("perp terms"),
-    ))
-    .expect("perp instrument");
-    let key = cat::continuity_key(route, symbol, BinanceProduct::Perpetual);
-    let listing = VenueListing::new(
-        key.clone(),
-        *instrument.id(),
-        Some(NativeSymbol::new(symbol).expect("symbol")),
-        Vec::new(),
-        VenueListingIdentifiers::Binance(BinanceListingIdentifiers {
-            product: BinanceProduct::Perpetual,
-            future_series: None,
-            option_series: None,
-        }),
-    )
-    .expect("perp listing");
-    let initial = Fraction::new("0.1".parse::<Ratio>().expect("ratio")).expect("fraction");
-    let maintenance = Fraction::new("0.05".parse::<Ratio>().expect("ratio")).expect("fraction");
-    let tick = Tick::try_from("0.01".parse::<Quantity>().expect("tick qty")).expect("tick");
-    let rules = TradingRules {
-        common: CommonTradingRules {
-            price: PriceRule {
-                quote_asset: quote.clone(),
-                basis: PriceBasis::PerAssetUnit,
-                tick,
-                minimum: None,
-                maximum: None,
-            },
-            quantity: QuantityRule {
-                unit: QuantityUnit::AssetUnits { asset: base },
-                step: "0.001".parse::<Quantity>().expect("step"),
-                minimum: None,
-                maximum: None,
-            },
-            notional: None,
-            venue_policy: Arc::new(VenueTradingPolicy::continuous()),
-        },
-        product: Arc::new(ProductTradingRules::Perpetual(PerpetualTradingRules {
-            risk: PerpetualRisk::Published(
-                PerpetualMarginTerms::new(
-                    MarginProfile::new(MarginMode::Cross, initial, maintenance, quote.clone())
-                        .expect("margin profile"),
-                    vec![
-                        LeverageTier::new(Quantity::from(1_000_u64), 10, maintenance)
-                            .expect("tier"),
-                    ],
-                )
-                .expect("margin terms"),
-            ),
-            funding: FundingSchedule::new(FundingInterval::Adaptive, None, None, quote)
-                .expect("funding"),
-            open_interest_cap: None,
-        })),
-    };
-    let snapshot = ListingSnapshot::new(key, rules, ListingStatus::Trading, None, None, 0)
-        .expect("perp snapshot");
-    CatalogEntry {
-        instrument,
-        listing,
-        snapshot,
+) -> ListingInfo {
+    ListingInfo {
+        key: ListingKey::new(route.clone(), symbol),
+        kind,
+        status: ListingStatus::Trading,
+        base: SmolStr::new(base),
+        quote: SmolStr::new(quote),
+        display_name: format_smolstr!("{base}/{quote}"),
+        native_symbol: SmolStr::new(symbol),
+        price_tick: parse_decimal("0.01").expect("price tick"),
+        qty_step: parse_decimal("0.001").expect("qty step"),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: ALL_TICKERS_CAPS,
     }
 }
 
-fn okx_spot_entry(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> CatalogEntry {
-    let instrument = cat::spot_token("okx", base, quote);
-    let key = ListingContinuityKey {
-        route: route.clone(),
-        terms: ListingContinuityTerms::Okx {
-            instrument_id: NativeSymbol::new(symbol).expect("okx symbol"),
-            instrument_type: OkxInstrumentType::Spot,
-        },
-    }
-    .listing_key()
-    .expect("okx listing key");
-    let listing = VenueListing::new(
-        key.clone(),
-        *instrument.id(),
-        Some(NativeSymbol::new(symbol).expect("okx symbol")),
-        Vec::new(),
-        VenueListingIdentifiers::Okx(OkxListingIdentifiers {
-            instrument_type: OkxInstrumentType::Spot,
-            instrument_family: None,
-            future_series: None,
-            option_series: None,
-        }),
-    )
-    .expect("okx spot listing");
-    let (quote_asset, base_asset) = cat::spot_assets(&instrument);
-    let snapshot = ListingSnapshot::new(
-        key,
-        cat::rules(quote_asset, base_asset),
-        ListingStatus::Trading,
-        None,
-        None,
-        0,
-    )
-    .expect("okx spot snapshot");
-    CatalogEntry {
-        instrument,
-        listing,
-        snapshot,
-    }
+fn spot_entry(route: &VenueRoute, base: &str, quote: &str, symbol: &str) -> ListingInfo {
+    listing_entry(route, InstrumentKind::Spot, base, quote, symbol)
 }
 
-fn native_ticker(
-    key: VenueListingKey,
-    open: &str,
-    close: &str,
-    notional: &str,
-) -> NativeListing<NativeTicker> {
-    NativeListing::new(
-        key,
-        NativeTicker {
-            monotonic_id: Some(1),
-            open: open.parse::<Price>().expect("open"),
-            high: None,
-            low: None,
-            close: close.parse::<Price>().expect("close"),
-            traded_quantity: None,
-            traded_notional: Some(notional.parse::<Quantity>().expect("notional")),
-        },
-    )
+fn perp_entry(route: &VenueRoute, base: &str, symbol: &str) -> ListingInfo {
+    listing_entry(route, InstrumentKind::Perpetual, base, "USDT", symbol)
+}
+
+fn make_ticker(key: ListingKey, open: &str, last: &str, quote_volume: &str) -> Ticker {
+    Ticker {
+        listing: key,
+        timestamp: UnixMillis::ZERO,
+        monotonic_id: Some(1),
+        open: parse_decimal(open).expect("open"),
+        high: None,
+        low: None,
+        last: parse_decimal(last).expect("last"),
+        volume: Decimal::ZERO,
+        quote_volume: Some(parse_decimal(quote_volume).expect("quote_volume")),
+        mark_price: None,
+        index_price: None,
+    }
 }
 
 fn decode_saved_heatmap_config(harness: &WidgetTestHarness) -> VolumeHeatmapConfig {
@@ -443,11 +415,7 @@ fn decode_saved_heatmap_config(harness: &WidgetTestHarness) -> VolumeHeatmapConf
                 PaneContentSpec::Widget { widget_id, config }
                     if widget_id.as_str() == "kytrix.volume_heatmap" =>
                 {
-                    Some(
-                        app_config::widget::decode_or_default::<VolumeHeatmapConfig>(
-                            config.clone(),
-                        ),
-                    )
+                    Some(decode_or_default::<VolumeHeatmapConfig>(config.clone()))
                 }
                 _ => None,
             },
@@ -516,7 +484,7 @@ fn config_roundtrip_and_descriptor_metadata() {
         venue: Some(VenueId::Okx),
     };
     let encoded = VersionedWidgetConfig::encode(&cfg).expect("encode config");
-    assert_eq!(encoded.decode::<VolumeHeatmapConfig>(), cfg);
+    assert_eq!(encoded.decode::<VolumeHeatmapConfig>(), Some(cfg));
 }
 
 #[test]
@@ -525,9 +493,9 @@ fn waiting_state_to_loaded_spot_filtering_stablecoin_exclusion_and_top_20_rankin
     let rig_init = Arc::clone(&rig_slot);
     let mut harness = WidgetTestHarness::for_widget::<VolumeHeatmapWidget>(
         VolumeHeatmapConfig::default(),
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeHeatmapRig::new(rt.clone()));
-            services.insert(Arc::clone(&rig.connector));
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeHeatmapRig::new());
+            register_rig(services, &rig);
             *rig_init.lock() = Some(rig);
         },
     );
@@ -538,16 +506,6 @@ fn waiting_state_to_loaded_spot_filtering_stablecoin_exclusion_and_top_20_rankin
     assert!(harness.pump_until_idle(120).idle);
 
     let rig = rig_slot.lock().clone().expect("rig");
-    let coin_codes: Vec<String> = (0..22usize).map(|i| format!("C{i:02}")).collect();
-    let coin_code_refs: Vec<&str> = coin_codes.iter().map(String::as_str).collect();
-    rig.register_tokens("binance", &coin_code_refs);
-    rig.register_tokens(
-        "binance",
-        &[
-            "U", "USDC", "USD1", "USD", "FDUSD", "USDS", "NOQ1", "USDT0", "NOQ2", "NOQ3",
-            "PERPONLY",
-        ],
-    );
     let mut spot_entries = Vec::new();
     let mut spot_tickers = Vec::new();
 
@@ -555,8 +513,8 @@ fn waiting_state_to_loaded_spot_filtering_stablecoin_exclusion_and_top_20_rankin
         let base = format!("C{i:02}");
         let quote = if i % 3 == 0 { "USDC" } else { "USDT" };
         let symbol = format!("{base}{quote}");
-        let entry = binance_spot_entry(&rig.binance_spot, &base, quote, &symbol);
-        let key = entry.listing.key.clone();
+        let entry = spot_entry(&rig.binance_spot, &base, quote, &symbol);
+        let key = entry.key.clone();
         let (open, close) = match i % 3 {
             0 => ("100", "112"),
             1 => ("100", "91"),
@@ -564,50 +522,50 @@ fn waiting_state_to_loaded_spot_filtering_stablecoin_exclusion_and_top_20_rankin
         };
         let notional = format!("{}", (25 - i) * 10_000_000);
         spot_entries.push(entry);
-        spot_tickers.push(native_ticker(key, open, close, &notional));
+        spot_tickers.push(make_ticker(key, open, close, &notional));
     }
 
     for excluded in ["U", "USDC", "USD1", "USD", "FDUSD", "USDS"] {
         let symbol = format!("{excluded}USDT");
-        let entry = binance_spot_entry(&rig.binance_spot, excluded, "USDT", &symbol);
-        let key = entry.listing.key.clone();
+        let entry = spot_entry(&rig.binance_spot, excluded, "USDT", &symbol);
+        let key = entry.key.clone();
         spot_entries.push(entry);
-        spot_tickers.push(native_ticker(key, "1", "1", "999000000000"));
+        spot_tickers.push(make_ticker(key, "1", "1", "999000000000"));
     }
 
-    let non_exact_quote = binance_spot_entry(&rig.binance_spot, "NOQ1", "USDT0", "NOQ1USDT0");
-    spot_tickers.push(native_ticker(
-        non_exact_quote.listing.key.clone(),
+    let non_exact_quote = spot_entry(&rig.binance_spot, "NOQ1", "USDT0", "NOQ1USDT0");
+    spot_tickers.push(make_ticker(
+        non_exact_quote.key.clone(),
         "10",
         "12",
         "888000000000",
     ));
     spot_entries.push(non_exact_quote);
 
-    let btc_quote = binance_spot_entry(&rig.binance_spot, "NOQ2", "BTC", "NOQ2BTC");
-    spot_tickers.push(native_ticker(
-        btc_quote.listing.key.clone(),
+    let btc_quote = spot_entry(&rig.binance_spot, "NOQ2", "BTC", "NOQ2BTC");
+    spot_tickers.push(make_ticker(
+        btc_quote.key.clone(),
         "10",
         "12",
         "777000000000",
     ));
     spot_entries.push(btc_quote);
 
-    let fiat_quote = binance_currency_quote_entry(&rig.binance_spot, "NOQ3", "USD", "NOQ3USD");
-    spot_tickers.push(native_ticker(
-        fiat_quote.listing.key.clone(),
+    let fiat_quote = spot_entry(&rig.binance_spot, "NOQ3", "USD", "NOQ3USD");
+    spot_tickers.push(make_ticker(
+        fiat_quote.key.clone(),
         "10",
         "12",
         "666000000000",
     ));
     spot_entries.push(fiat_quote);
 
-    let perp_entry = binance_perp_entry(&rig.binance_perp, "PERPONLY", "PERPONLYUSDT");
-    let perp_ticker = native_ticker(perp_entry.listing.key.clone(), "50", "55", "950000000000");
+    let perp_listing = perp_entry(&rig.binance_perp, "PERPONLY", "PERPONLYUSDT");
+    let perp_ticker = make_ticker(perp_listing.key.clone(), "50", "55", "950000000000");
 
     rig.set_route_tickers(rig.binance_spot.clone(), spot_tickers);
     rig.set_route_tickers(rig.binance_perp.clone(), vec![perp_ticker]);
-    rig.load_binance(spot_entries, vec![perp_entry]);
+    rig.load_binance(spot_entries, vec![perp_listing]);
     harness.bump_catalog();
 
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -664,34 +622,33 @@ fn venue_switcher_dropdown_manual_refresh_and_error_retry_recovery() {
     let rig_init = Arc::clone(&rig_slot);
     let mut harness = WidgetTestHarness::for_widget::<VolumeHeatmapWidget>(
         VolumeHeatmapConfig::default(),
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeHeatmapRig::new(rt.clone()));
-            rig.register_tokens("okx", &["SOL", "AVAX", "DOGE", "LINK", "USDT", "USDC"]);
-            let btc = binance_spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
-            let eth = binance_spot_entry(&rig.binance_spot, "ETH", "USDT", "ETHUSDT");
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeHeatmapRig::new());
+            let btc = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
+            let eth = spot_entry(&rig.binance_spot, "ETH", "USDT", "ETHUSDT");
             rig.set_route_tickers(
                 rig.binance_spot.clone(),
                 vec![
-                    native_ticker(btc.listing.key.clone(), "60000", "64000", "150000000"),
-                    native_ticker(eth.listing.key.clone(), "3000", "2900", "80000000"),
+                    make_ticker(btc.key.clone(), "60000", "64000", "150000000"),
+                    make_ticker(eth.key.clone(), "3000", "2900", "80000000"),
                 ],
             );
             rig.load_binance(vec![btc, eth], Vec::new());
 
-            let sol = okx_spot_entry(&rig.okx_spot, "SOL", "USDT", "SOL-USDT");
-            let avax = okx_spot_entry(&rig.okx_spot, "AVAX", "USDC", "AVAX-USDC");
-            let doge = okx_spot_entry(&rig.okx_spot, "DOGE", "USDT", "DOGE-USDT");
-            let link = okx_spot_entry(&rig.okx_spot, "LINK", "USDT", "LINK-USDT");
+            let sol = spot_entry(&rig.okx_spot, "SOL", "USDT", "SOL-USDT");
+            let avax = spot_entry(&rig.okx_spot, "AVAX", "USDC", "AVAX-USDC");
+            let doge = spot_entry(&rig.okx_spot, "DOGE", "USDT", "DOGE-USDT");
+            let link = spot_entry(&rig.okx_spot, "LINK", "USDT", "LINK-USDT");
             rig.set_route_tickers(
                 rig.okx_spot.clone(),
                 vec![
-                    native_ticker(sol.listing.key.clone(), "140", "154", "95000000"),
-                    native_ticker(avax.listing.key.clone(), "35", "32", "45000000"),
+                    make_ticker(sol.key.clone(), "140", "154", "95000000"),
+                    make_ticker(avax.key.clone(), "35", "32", "45000000"),
                 ],
             );
             rig.load_okx(vec![sol, avax, doge, link]);
 
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
             *rig_init.lock() = Some(rig);
         },
     );
@@ -718,40 +675,16 @@ fn venue_switcher_dropdown_manual_refresh_and_error_retry_recovery() {
     assert_no_visible_text_overlap(harness.window());
 
     let rig = rig_slot.lock().clone().expect("rig");
-    let okx_sol_key = ListingContinuityKey {
-        route: rig.okx_spot.clone(),
-        terms: ListingContinuityTerms::Okx {
-            instrument_id: NativeSymbol::new("SOL-USDT").expect("sym"),
-            instrument_type: OkxInstrumentType::Spot,
-        },
-    }
-    .listing_key()
-    .expect("sol key");
-    let okx_doge_key = ListingContinuityKey {
-        route: rig.okx_spot.clone(),
-        terms: ListingContinuityTerms::Okx {
-            instrument_id: NativeSymbol::new("DOGE-USDT").expect("sym"),
-            instrument_type: OkxInstrumentType::Spot,
-        },
-    }
-    .listing_key()
-    .expect("doge key");
-    let okx_link_key = ListingContinuityKey {
-        route: rig.okx_spot.clone(),
-        terms: ListingContinuityTerms::Okx {
-            instrument_id: NativeSymbol::new("LINK-USDT").expect("sym"),
-            instrument_type: OkxInstrumentType::Spot,
-        },
-    }
-    .listing_key()
-    .expect("link key");
+    let okx_sol_key = ListingKey::new(rig.okx_spot.clone(), "SOL-USDT");
+    let okx_doge_key = ListingKey::new(rig.okx_spot.clone(), "DOGE-USDT");
+    let okx_link_key = ListingKey::new(rig.okx_spot.clone(), "LINK-USDT");
 
     let count_before_refresh = rig.fetch_count(&rig.okx_spot);
     rig.set_route_tickers(
         rig.okx_spot.clone(),
         vec![
-            native_ticker(okx_sol_key.clone(), "140", "160", "110000000"),
-            native_ticker(okx_doge_key, "0.15", "0.18", "75000000"),
+            make_ticker(okx_sol_key.clone(), "140", "160", "110000000"),
+            make_ticker(okx_doge_key, "0.15", "0.18", "75000000"),
         ],
     );
     harness.click_a11y(accesskit::Role::Button, "Refresh the volume heat map now");
@@ -760,7 +693,7 @@ fn venue_switcher_dropdown_manual_refresh_and_error_retry_recovery() {
     });
     assert!(rig.fetch_count(&rig.okx_spot) > count_before_refresh);
 
-    rig.set_route_error(rig.okx_spot.clone(), MarketParticipantError::ServiceClosed);
+    rig.set_route_error(rig.okx_spot.clone(), MarketError::ServiceClosed);
     harness.click_a11y(accesskit::Role::Button, "Refresh the volume heat map now");
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("Retry"))
@@ -772,8 +705,8 @@ fn venue_switcher_dropdown_manual_refresh_and_error_retry_recovery() {
     rig.set_route_tickers(
         rig.okx_spot.clone(),
         vec![
-            native_ticker(okx_sol_key, "140", "165", "120000000"),
-            native_ticker(okx_link_key, "14", "17", "90000000"),
+            make_ticker(okx_sol_key, "140", "165", "120000000"),
+            make_ticker(okx_link_key, "14", "17", "90000000"),
         ],
     );
     harness.click_a11y(accesskit::Role::Button, "Retry");
@@ -793,21 +726,16 @@ fn initial_load_timeout_error_and_retry_recovery() {
         VolumeHeatmapConfig {
             venue: Some(VenueId::Binance),
         },
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeHeatmapRig::new(rt.clone()));
-            let btc = binance_spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeHeatmapRig::new());
+            let btc = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
             rig.set_route_tickers(
                 rig.binance_spot.clone(),
-                vec![native_ticker(
-                    btc.listing.key.clone(),
-                    "60000",
-                    "63000",
-                    "90000000",
-                )],
+                vec![make_ticker(btc.key.clone(), "60000", "63000", "90000000")],
             );
             rig.set_delay_ms(220);
             rig.load_binance(vec![btc], Vec::new());
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
             services.insert(Arc::new(HeatmapTiming {
                 refresh_interval: Duration::from_secs(600),
                 attempt_timeout: Duration::from_millis(60),
@@ -838,21 +766,21 @@ fn initial_load_timeout_error_and_retry_recovery() {
 fn hover_tooltip_shows_all_metrics_changes_pixels_and_hides_on_leave() {
     let mut harness = WidgetTestHarness::for_widget::<VolumeHeatmapWidget>(
         VolumeHeatmapConfig::default(),
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeHeatmapRig::new(rt.clone()));
-            let btc = binance_spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
-            let eth = binance_spot_entry(&rig.binance_spot, "ETH", "USDT", "ETHUSDT");
-            let sol = binance_spot_entry(&rig.binance_spot, "SOL", "USDC", "SOLUSDC");
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeHeatmapRig::new());
+            let btc = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
+            let eth = spot_entry(&rig.binance_spot, "ETH", "USDT", "ETHUSDT");
+            let sol = spot_entry(&rig.binance_spot, "SOL", "USDC", "SOLUSDC");
             rig.set_route_tickers(
                 rig.binance_spot.clone(),
                 vec![
-                    native_ticker(btc.listing.key.clone(), "60000", "65000", "81250000"),
-                    native_ticker(eth.listing.key.clone(), "3000", "2850", "40000000"),
-                    native_ticker(sol.listing.key.clone(), "150", "150", "20000000"),
+                    make_ticker(btc.key.clone(), "60000", "65000", "81250000"),
+                    make_ticker(eth.key.clone(), "3000", "2850", "40000000"),
+                    make_ticker(sol.key.clone(), "150", "150", "20000000"),
                 ],
             );
             rig.load_binance(vec![btc, eth, sol], Vec::new());
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
         },
     );
 
@@ -989,9 +917,8 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeHeatmapRig::new(rt.clone()));
-            rig.register_tokens("binance", &["BNB", "XRP", "ADA", "AVAX", "DOT"]);
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeHeatmapRig::new());
             let coins = [
                 ("BTC", "USDT", "60000", "66000", "200000000"),
                 ("ETH", "USDT", "3000", "2700", "140000000"),
@@ -1006,18 +933,13 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
             let mut tickers = Vec::new();
             for (base, quote, open, close, notional) in coins {
                 let sym = format!("{base}{quote}");
-                let entry = binance_spot_entry(&rig.binance_spot, base, quote, &sym);
-                tickers.push(native_ticker(
-                    entry.listing.key.clone(),
-                    open,
-                    close,
-                    notional,
-                ));
+                let entry = spot_entry(&rig.binance_spot, base, quote, &sym);
+                tickers.push(make_ticker(entry.key.clone(), open, close, notional));
                 entries.push(entry);
             }
             rig.set_route_tickers(rig.binance_spot.clone(), tickers);
             rig.load_binance(entries, Vec::new());
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
             *rig_init.lock() = Some(rig);
         },
     );
@@ -1066,11 +988,11 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
     }
     harness.pump_frames(2, 16.6);
 
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     harness.pump_frames(2, 16.6);
     assert_has_a11y_role(harness.window(), accesskit::Role::ComboBox, "币安");
     assert_no_visible_text_overlap(harness.window());
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
 
     harness.set_appearance(Appearance::Light);
     harness.pump_frames(2, 16.6);
@@ -1185,20 +1107,15 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
 fn empty_qualifying_tickers_renders_no_data_state_and_settles_idle() {
     let mut harness = WidgetTestHarness::for_widget::<VolumeHeatmapWidget>(
         VolumeHeatmapConfig::default(),
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeHeatmapRig::new(rt.clone()));
-            let usdc = binance_spot_entry(&rig.binance_spot, "USDC", "USDT", "USDCUSDT");
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeHeatmapRig::new());
+            let usdc = spot_entry(&rig.binance_spot, "USDC", "USDT", "USDCUSDT");
             rig.set_route_tickers(
                 rig.binance_spot.clone(),
-                vec![native_ticker(
-                    usdc.listing.key.clone(),
-                    "1",
-                    "1",
-                    "50000000",
-                )],
+                vec![make_ticker(usdc.key.clone(), "1", "1", "50000000")],
             );
             rig.load_binance(vec![usdc], Vec::new());
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
         },
     );
 
@@ -1216,20 +1133,20 @@ fn route_ticker_cap_and_automatic_poll_refresh() {
     let rig_init = Arc::clone(&rig_slot);
     let mut harness = WidgetTestHarness::for_widget::<VolumeHeatmapWidget>(
         VolumeHeatmapConfig::default(),
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeHeatmapRig::new(rt.clone()));
-            let btc = binance_spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
-            let eth = binance_spot_entry(&rig.binance_spot, "ETH", "USDT", "ETHUSDT");
-            let over_cap: Vec<NativeListing<NativeTicker>> = (0..=MAX_TICKERS_PER_ROUTE)
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeHeatmapRig::new());
+            let btc = spot_entry(&rig.binance_spot, "BTC", "USDT", "BTCUSDT");
+            let eth = spot_entry(&rig.binance_spot, "ETH", "USDT", "ETHUSDT");
+            let over_cap: Vec<Ticker> = (0..=MAX_TICKERS_PER_ROUTE)
                 .map(|i| {
-                    let mut item = native_ticker(btc.listing.key.clone(), "100", "110", "50000");
-                    item.data.monotonic_id = Some(i as i64);
+                    let mut item = make_ticker(btc.key.clone(), "100", "110", "50000");
+                    item.monotonic_id = Some(i as i64);
                     item
                 })
                 .collect();
             rig.set_route_tickers(rig.binance_spot.clone(), over_cap);
             rig.load_binance(vec![btc, eth], Vec::new());
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
             services.insert(Arc::new(HeatmapTiming {
                 refresh_interval: Duration::from_millis(90),
                 attempt_timeout: Duration::from_secs(5),
@@ -1244,11 +1161,11 @@ fn route_ticker_cap_and_automatic_poll_refresh() {
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
     let rig = rig_slot.lock().clone().expect("rig");
-    let btc_key = cat::listing_key(&rig.binance_spot, "BTCUSDT");
-    let eth_key = cat::listing_key(&rig.binance_spot, "ETHUSDT");
+    let btc_key = ListingKey::new(rig.binance_spot.clone(), "BTCUSDT");
+    let eth_key = ListingKey::new(rig.binance_spot.clone(), "ETHUSDT");
     rig.set_route_tickers(
         rig.binance_spot.clone(),
-        vec![native_ticker(btc_key.clone(), "60000", "64000", "95000000")],
+        vec![make_ticker(btc_key.clone(), "60000", "64000", "95000000")],
     );
     harness.click_a11y(accesskit::Role::Button, "Retry");
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -1258,8 +1175,8 @@ fn route_ticker_cap_and_automatic_poll_refresh() {
     rig.set_route_tickers(
         rig.binance_spot.clone(),
         vec![
-            native_ticker(btc_key, "60000", "64000", "95000000"),
-            native_ticker(eth_key, "3000", "3200", "70000000"),
+            make_ticker(btc_key, "60000", "64000", "95000000"),
+            make_ticker(eth_key, "3000", "3200", "70000000"),
         ],
     );
     harness.pump_until(Duration::from_secs(3), |h| {

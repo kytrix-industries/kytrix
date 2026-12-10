@@ -6,58 +6,25 @@ use std::{
     time::Duration,
 };
 
-use app_config::{
-    widget::VersionedWidgetConfig,
-    workspace::{
-        FollowGroup, InstrumentTabSpec, PaneContentSpec, PaneSpec, SplitOrientation,
-        WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId, WorkspaceLayout,
-        WorkspacesDocument,
-    },
-};
-use app_config_provider::notification::ConfigNotification;
 use candlestick::{
     CandlestickIndicatorConfig, CandlestickTabConfig, CandlestickWidget, IndicatorLineConfig,
     PERIOD_MAX, PERIOD_MIN, view::CandlestickConfig,
 };
-use i18n::language::codes::LanguageCode;
-use market_participants_connector::{
-    adapter::{
-        request::ProtocolRequest,
-        response::{NativeCandlestick, NativeListing, ProtocolEvent, ProtocolResponse},
-        r#trait::AdapterLimits,
-    },
-    catalog::{batch::CatalogEntry, store::Catalog, test_support as cat},
-    connector::{MarketParticipantsConnector, MarketParticipantsConnectorInput},
-    error::MarketParticipantError,
-    market::timeframe::{Adjustment, TimeFrame},
-    routing::PERPETUAL_SCOPE,
-    runtime::MarketParticipantNetworkSnapshot,
-    test_support::{FakeMarketAdapter, definitions, subscription_channel},
+use data_core::{
+    BoxFuture, DataStream, Decimal, StreamProducer, UnixMillis, data_stream_channel,
+    format_decimal_places, parse_decimal,
 };
-use market_participants_model::{
-    asset::{DerivativeUnderlying, UnderlyingRef},
-    decimal::{Fraction, Price, Quantity, Ratio, Tick},
-    identifier::{NativeSymbol, ReferenceSourceId, ReferenceTermsVersion, VenueId},
-    instrument::{Instrument, InstrumentTerms, PerpetualTerms},
-    listing::{
-        identifiers::{BinanceListingIdentifiers, VenueListingIdentifiers},
-        listing_impl::{ListingSnapshot, ListingStatus, VenueListing},
-        route::{VenueListingKey, VenueRoute},
-        rules::{
-            CommonTradingRules, FundingInterval, FundingSchedule, LeverageTier, MarginMode,
-            MarginProfile, PerpetualMarginTerms, PerpetualRisk, PerpetualTradingRules, PriceRule,
-            ProductTradingRules, QuantityRule, TradingRules, VenueTradingPolicy,
-        },
-        venue::{BinanceProduct, PriceBasis},
-    },
-    market::{selection::InstrumentSelection, units::QuantityUnit},
-    reference::{
-        PriceReferenceTerms, ReferenceAggregation, ReferenceObservation, ReferenceObservationKind,
-        ReferenceSessionConvention, ReferenceSettlementConvention,
-    },
-    settlement::{ContractSize, ContractUnit, DerivativePnlModel},
+use i18n::Locale;
+use market_model::{
+    Adjustment, BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CapabilitySet,
+    CatalogReader, CatalogSnapshot, ForceOrder, InstrumentKind, InstrumentSelection, ListingInfo,
+    ListingKey, ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade,
+    OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail,
+    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
+    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
+    QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
+    VenueRoute, test_support::FakeMarketHub,
 };
-use network::transport::hub::{TransportHub, TransportPolicy};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::{
@@ -66,8 +33,6 @@ use ui_core::{
     math::{LogicalRect, LogicalSize, px},
 };
 use widget::{
-    identity::{PaneId, TabId},
-    pane::SplitPlacement,
     prelude::*,
     test_support::{
         WidgetTestHarness,
@@ -79,172 +44,345 @@ use widget::{
     },
 };
 
-type WsSender = tokio::sync::mpsc::UnboundedSender<Result<ProtocolEvent, MarketParticipantError>>;
+type CandlesFn = Box<dyn Fn(CandleQuery) -> Result<Vec<Candle>, MarketError> + Send + Sync>;
+type SubscribeCandlesFn = Box<
+    dyn Fn(ListingKey, TimeFrame, Adjustment) -> Result<DataStream<Candle>, MarketError>
+        + Send
+        + Sync,
+>;
 
-fn make_perp_entry(symbol: &str, base_code: &str) -> (VenueRoute, VenueListingKey, CatalogEntry) {
-    let route = cat::route(cat::VENUE, PERPETUAL_SCOPE);
-    let base = cat::token(cat::VENUE, base_code);
-    let quote = cat::token(cat::VENUE, "USDT");
-    let contract_size = ContractSize::new(
-        ContractUnit::asset_quantity(Quantity::from(1_u8), quote.clone()).expect("contract unit"),
-    )
-    .expect("contract size");
-    let reference = PriceReferenceTerms {
-        underlying: UnderlyingRef::Asset(base.clone()),
-        quote_asset: quote.clone(),
-        basis: PriceBasis::PerAssetUnit,
-        observation: ReferenceObservation {
-            source: ReferenceSourceId::new("binance").expect("source"),
-            kind: ReferenceObservationKind::Mark,
-        },
-        aggregation: ReferenceAggregation::Direct,
-        session: ReferenceSessionConvention::Continuous,
-        settlement: ReferenceSettlementConvention::Continuous,
-        schema_version: ReferenceTermsVersion::new("v1").expect("version"),
+struct MockCandlestickHub {
+    inner: FakeMarketHub,
+    on_candles: Mutex<Option<CandlesFn>>,
+    on_subscribe_candles: Mutex<Option<SubscribeCandlesFn>>,
+}
+
+impl MockCandlestickHub {
+    fn new() -> Self {
+        Self {
+            inner: FakeMarketHub::new(),
+            on_candles: Mutex::new(None),
+            on_subscribe_candles: Mutex::new(None),
+        }
     }
-    .reference_id()
-    .expect("reference id");
-    let instrument = Instrument::new(InstrumentTerms::Perpetual(
-        PerpetualTerms::new(
-            DerivativeUnderlying::new(UnderlyingRef::Asset(base.clone()), reference),
-            quote.clone(),
-            quote.clone(),
-            contract_size,
-            DerivativePnlModel::Linear,
-            None,
-        )
-        .expect("perp terms"),
-    ))
-    .expect("perp instrument");
-    let key = cat::continuity_key(&route, symbol, BinanceProduct::Perpetual);
-    let listing = VenueListing::new(
-        key.clone(),
-        *instrument.id(),
-        Some(NativeSymbol::new(symbol).expect("symbol")),
-        Vec::new(),
-        VenueListingIdentifiers::Binance(BinanceListingIdentifiers {
-            product: BinanceProduct::Perpetual,
-            future_series: None,
-            option_series: None,
-        }),
-    )
-    .expect("perp listing");
-    let initial = Fraction::new("0.1".parse::<Ratio>().expect("ratio")).expect("fraction");
-    let maintenance = Fraction::new("0.05".parse::<Ratio>().expect("ratio")).expect("fraction");
-    let tick = Tick::try_from("0.01".parse::<Quantity>().expect("tick qty")).expect("tick");
-    let rules = TradingRules {
-        common: CommonTradingRules {
-            price: PriceRule {
-                quote_asset: quote.clone(),
-                basis: PriceBasis::PerAssetUnit,
-                tick,
-                minimum: None,
-                maximum: None,
-            },
-            quantity: QuantityRule {
-                unit: QuantityUnit::AssetUnits { asset: base },
-                step: "0.001".parse::<Quantity>().expect("step"),
-                minimum: None,
-                maximum: None,
-            },
-            notional: None,
-            venue_policy: Arc::new(VenueTradingPolicy::continuous()),
-        },
-        product: Arc::new(ProductTradingRules::Perpetual(PerpetualTradingRules {
-            risk: PerpetualRisk::Published(
-                PerpetualMarginTerms::new(
-                    MarginProfile::new(MarginMode::Cross, initial, maintenance, quote.clone())
-                        .expect("margin profile"),
-                    vec![
-                        LeverageTier::new(Quantity::from(1_000_u64), 10, maintenance)
-                            .expect("tier"),
-                    ],
-                )
-                .expect("margin terms"),
-            ),
-            funding: FundingSchedule::new(FundingInterval::Adaptive, None, None, quote)
-                .expect("funding"),
-            open_interest_cap: None,
-        })),
+
+    fn set_catalog(&self, scopes: Vec<ScopeDescriptor>, listings: Vec<ListingInfo>) -> u64 {
+        self.inner.set_catalog(scopes, listings)
+    }
+
+    fn set_timeframes(&self, route: VenueRoute, timeframes: Vec<TimeFrame>) {
+        self.inner
+            .state
+            .write()
+            .timeframes
+            .insert(route, timeframes);
+    }
+
+    fn set_adjustments(&self, route: VenueRoute, adjustments: Vec<Adjustment>) {
+        self.inner
+            .state
+            .write()
+            .adjustments
+            .insert(route, adjustments);
+    }
+
+    fn set_on_candles<F>(&self, f: F)
+    where
+        F: Fn(CandleQuery) -> Result<Vec<Candle>, MarketError> + Send + Sync + 'static,
+    {
+        *self.on_candles.lock().expect("lock") = Some(Box::new(f));
+    }
+
+    fn set_on_subscribe_candles<F>(&self, f: F)
+    where
+        F: Fn(ListingKey, TimeFrame, Adjustment) -> Result<DataStream<Candle>, MarketError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        *self.on_subscribe_candles.lock().expect("lock") = Some(Box::new(f));
+    }
+}
+
+impl CatalogReader for MockCandlestickHub {
+    fn snapshot(&self) -> Arc<CatalogSnapshot> {
+        self.inner.snapshot()
+    }
+
+    fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.subscribe_generation()
+    }
+
+    fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        self.inner.supported_timeframes(route)
+    }
+
+    fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        self.inner.supported_adjustments(route)
+    }
+
+    fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
+        self.inner.order_book_depth(route)
+    }
+}
+
+impl MarketDataSource for MockCandlestickHub {
+    fn candles(&self, query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+        let guard = self.on_candles.lock().expect("lock");
+        if let Some(f) = guard.as_ref() {
+            let res = f(query);
+            return Box::pin(async move { res });
+        }
+        drop(guard);
+        self.inner.candles(query)
+    }
+
+    fn subscribe_candles(
+        &self,
+        listing: ListingKey,
+        timeframe: TimeFrame,
+        adjustment: Adjustment,
+    ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
+        let guard = self.on_subscribe_candles.lock().expect("lock");
+        if let Some(f) = guard.as_ref() {
+            let res = f(listing, timeframe, adjustment);
+            return Box::pin(async move { res });
+        }
+        drop(guard);
+        self.inner.subscribe_candles(listing, timeframe, adjustment)
+    }
+
+    fn order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
+        self.inner.order_book(listing, depth)
+    }
+
+    fn subscribe_order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        self.inner.subscribe_order_book(listing, depth)
+    }
+
+    fn trades(
+        &self,
+        listing: ListingKey,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
+        self.inner.trades(listing, limit)
+    }
+
+    fn subscribe_trades(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
+        self.inner.subscribe_trades(listing)
+    }
+
+    fn subscribe_force_orders(
+        &self,
+        route: VenueRoute,
+    ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
+        self.inner.subscribe_force_orders(route)
+    }
+
+    fn ticker(&self, listing: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        self.inner.ticker(listing)
+    }
+
+    fn all_tickers(&self, route: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+        self.inner.all_tickers(route)
+    }
+
+    fn subscribe_ticker(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
+        self.inner.subscribe_ticker(listing)
+    }
+
+    fn open_interest(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
+        self.inner.open_interest(query)
+    }
+
+    fn top_trader_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_account_ratio(query)
+    }
+
+    fn top_trader_position_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_position_ratio(query)
+    }
+
+    fn long_short_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.long_short_account_ratio(query)
+    }
+
+    fn taker_volume(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
+        self.inner.taker_volume(query)
+    }
+
+    fn prediction_events(
+        &self,
+        query: PredictionEventsQuery,
+    ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
+        self.inner.prediction_events(query)
+    }
+
+    fn prediction_event(
+        &self,
+        event: PredictionEventRef,
+    ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
+        self.inner.prediction_event(event)
+    }
+
+    fn prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        range: PredictionRange,
+    ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
+        self.inner.prediction_series(event, legs, range)
+    }
+
+    fn subscribe_prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
+        self.inner.subscribe_prediction_series(event, legs)
+    }
+
+    fn prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
+        self.inner.prediction_order_book(event, legs, leg)
+    }
+
+    fn subscribe_prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
+        self.inner.subscribe_prediction_order_book(event, legs, leg)
+    }
+}
+
+fn dec(raw: &str) -> Decimal {
+    parse_decimal(raw).expect("valid decimal")
+}
+
+fn perp_route() -> VenueRoute {
+    VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP)
+}
+
+fn spot_route() -> VenueRoute {
+    VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT)
+}
+
+fn candle_caps() -> CapabilitySet {
+    CapabilitySet::EMPTY
+        .with(CapabilityId::Candlesticks)
+        .with(CapabilityId::OrderBook)
+        .with(CapabilityId::MarketTrade)
+        .with(CapabilityId::Tickers)
+        .with(CapabilityId::AllTickers)
+}
+
+fn scope_for(route: &VenueRoute) -> ScopeDescriptor {
+    ScopeDescriptor {
+        route: route.clone(),
+        capabilities: candle_caps(),
+        has_catalog: true,
+    }
+}
+
+fn make_perp_listing(symbol: &str, base_code: &str) -> (VenueRoute, ListingKey, ListingInfo) {
+    let route = perp_route();
+    let key = ListingKey::new(route.clone(), symbol);
+    let info = ListingInfo {
+        key: key.clone(),
+        kind: InstrumentKind::Perpetual,
+        status: ListingStatus::Trading,
+        base: SmolStr::new(base_code),
+        quote: SmolStr::new_static("USDT"),
+        display_name: SmolStr::new(format!("{base_code}/USDT PERP")),
+        native_symbol: SmolStr::new(symbol),
+        price_tick: dec("0.01"),
+        qty_step: dec("0.001"),
+        contract_size: Some(Decimal::ONE),
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: candle_caps(),
     };
-    let snapshot = ListingSnapshot::new(key.clone(), rules, ListingStatus::Trading, None, None, 0)
-        .expect("perp snapshot");
-    (
-        route,
-        key,
-        CatalogEntry {
-            instrument,
-            listing,
-            snapshot,
-        },
-    )
+    (route, key, info)
 }
 
-fn make_spot_entry(symbol: &str, base_code: &str) -> (VenueRoute, VenueListingKey, CatalogEntry) {
-    let route = cat::spot_route();
-    let instrument = cat::spot_token(cat::VENUE, base_code, "USDT");
-    let mut entry = cat::entry(&route, instrument, symbol);
-    entry.snapshot.rules.common.price.tick =
-        Tick::try_from("0.01".parse::<Quantity>().expect("tick")).expect("tick");
-    let key = entry.listing.key.clone();
-    (route, key, entry)
+fn make_spot_listing(symbol: &str, base_code: &str) -> (VenueRoute, ListingKey, ListingInfo) {
+    let route = spot_route();
+    let key = ListingKey::new(route.clone(), symbol);
+    let info = ListingInfo {
+        key: key.clone(),
+        kind: InstrumentKind::Spot,
+        status: ListingStatus::Trading,
+        base: SmolStr::new(base_code),
+        quote: SmolStr::new_static("USDT"),
+        display_name: SmolStr::new(format!("{base_code}/USDT")),
+        native_symbol: SmolStr::new(symbol),
+        price_tick: dec("0.01"),
+        qty_step: dec("0.001"),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: candle_caps(),
+    };
+    (route, key, info)
 }
 
-fn build_connector(
-    runtime: &tokio::runtime::Handle,
-    adapter: Arc<FakeMarketAdapter>,
-    load_binance: bool,
-    catalogs: &[(VenueRoute, Vec<CatalogEntry>)],
-) -> Arc<MarketParticipantsConnector> {
-    let transport = Arc::new(TransportHub::new(TransportPolicy {
-        allow_plaintext: true,
-        extra_root_certificates: Vec::new(),
-    }));
-    let snapshot = ConfigNotification::new(Arc::new(MarketParticipantNetworkSnapshot::default()));
-    let catalog = Arc::new(Catalog::new());
-    let connector = MarketParticipantsConnector::new_with_fake_adapters(
-        MarketParticipantsConnectorInput::new(transport, snapshot).with_runtime(runtime.clone()),
-        catalog,
-        vec![adapter],
-    )
-    .expect("connector");
-    if load_binance {
-        connector
-            .load_fixture(&definitions(&[VenueId::Binance]), &[], catalogs)
-            .expect("load fixture");
+fn register_hub(services: &ServiceMap, hub: &Arc<MockCandlestickHub>) {
+    services.insert::<dyn MarketDataSource>(Arc::clone(hub) as Arc<dyn MarketDataSource>);
+    services.insert::<dyn CatalogReader>(Arc::clone(hub) as Arc<dyn CatalogReader>);
+}
+
+fn make_candle(timestamp: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> Candle {
+    Candle {
+        open_time: UnixMillis::new(timestamp).expect("valid timestamp"),
+        open: dec(&format!("{open:.2}")),
+        high: dec(&format!("{high:.2}")),
+        low: dec(&format!("{low:.2}")),
+        close: dec(&format!("{close:.2}")),
+        volume: dec(&format!("{volume:.2}")),
+        quote_volume: Decimal::ZERO,
+        is_closed: true,
     }
-    Arc::new(connector)
-}
-
-fn make_native_candle(
-    listing: &VenueListingKey,
-    timestamp: i64,
-    open: f64,
-    high: f64,
-    low: f64,
-    close: f64,
-    volume: f64,
-) -> NativeListing<NativeCandlestick> {
-    NativeListing::new(
-        listing.clone(),
-        NativeCandlestick {
-            timestamp,
-            open: format!("{open:.2}").parse::<Price>().expect("open"),
-            high: format!("{high:.2}").parse::<Price>().expect("high"),
-            low: format!("{low:.2}").parse::<Price>().expect("low"),
-            close: format!("{close:.2}").parse::<Price>().expect("close"),
-            volume: format!("{volume:.2}").parse::<Quantity>().expect("volume"),
-        },
-    )
 }
 
 fn generate_candle_series(
-    listing: &VenueListingKey,
     start_ts: i64,
     step_ms: i64,
     count: usize,
     base_price: f64,
-) -> Vec<NativeListing<NativeCandlestick>> {
+) -> Vec<Candle> {
     let mut out = Vec::with_capacity(count);
     let mut prev_close = base_price;
     for i in 0..count {
@@ -254,8 +392,7 @@ fn generate_candle_series(
         let high = open.max(close) + 38.0 + ((i % 5) as f64) * 7.0;
         let low = (open.min(close) - 34.0 - ((i % 4) as f64) * 6.0).max(5.0);
         let volume = 120.0 + ((i * 37) % 400) as f64;
-        out.push(make_native_candle(
-            listing,
+        out.push(make_candle(
             start_ts + (i as i64) * step_ms,
             open,
             high,
@@ -386,81 +523,65 @@ fn config_defaults_sanitization_and_v1_round_trip() {
     assert_eq!(dirty.indicator.kdj.smoothing_2, PERIOD_MIN);
 
     let encoded = VersionedWidgetConfig::encode(&dirty).expect("encode");
-    let decoded: CandlestickTabConfig = encoded.decode();
+    let decoded: CandlestickTabConfig = encoded.decode().expect("decode");
     assert_eq!(decoded, dirty);
 }
 
 #[test]
 fn initial_history_live_ws_updates_hover_zoom_pan_and_older_prefetch() {
-    let (perp_route, btc_key, btc_entry) = make_perp_entry("BTCUSDT", "BTC");
-    let (spot_route, eth_key, eth_entry) = make_spot_entry("ETHUSDT", "ETH");
+    let (p_route, btc_key, btc_info) = make_perp_listing("BTCUSDT", "BTC");
+    let (s_route, eth_key, eth_info) = make_spot_listing("ETHUSDT", "ETH");
 
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
+    let hub = Arc::new(MockCandlestickHub::new());
+    hub.set_catalog(
+        vec![scope_for(&p_route), scope_for(&s_route)],
+        vec![btc_info, eth_info],
+    );
+
     let call_log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let ws_tx_slot: Arc<Mutex<Option<WsSender>>> = Arc::new(Mutex::new(None));
+    let ws_tx_slot: Arc<Mutex<Option<StreamProducer<Candle>>>> = Arc::new(Mutex::new(None));
     let older_fetches = Arc::new(AtomicUsize::new(0));
 
     let base_ts: i64 = 1_710_000_000_000;
-    let initial_bars = generate_candle_series(&btc_key, base_ts, 60_000, 90, 64_000.0);
-    let older_bars = generate_candle_series(&btc_key, base_ts - 60 * 60_000, 60_000, 60, 62_500.0);
-    let expected_last_close = initial_bars.last().expect("last bar").data.close;
+    let initial_bars = generate_candle_series(base_ts, 60_000, 90, 64_000.0);
+    let older_bars = generate_candle_series(base_ts - 60 * 60_000, 60_000, 60, 62_500.0);
+    let expected_last_close = initial_bars.last().expect("last bar").close;
 
     let log_sub = Arc::clone(&call_log);
     let tx_slot_sub = Arc::clone(&ws_tx_slot);
-    adapter.on_subscribe(move |_route, req| {
-        if matches!(req, ProtocolRequest::SubscribeCandlesticks(_)) {
-            log_sub.lock().expect("lock").push("subscribe".to_owned());
-            let (tx, handle) = subscription_channel();
-            *tx_slot_sub.lock().expect("lock") = Some(tx);
-            Ok(handle)
-        } else {
-            Err(MarketParticipantError::Configuration(
-                "unexpected sub".into(),
-            ))
-        }
+    hub.set_on_subscribe_candles(move |_listing, _tf, _adj| {
+        log_sub.lock().expect("lock").push("subscribe".to_owned());
+        let (prod, stream) = data_stream_channel(64);
+        *tx_slot_sub.lock().expect("lock") = Some(prod);
+        Ok(stream)
     });
 
     let log_exec = Arc::clone(&call_log);
-    let init_clone = initial_bars.clone();
-    let older_clone = older_bars.clone();
+    let init_clone = initial_bars;
+    let older_clone = older_bars;
     let older_counter = Arc::clone(&older_fetches);
-    adapter.on_execute(move |_route, req| match req {
-        ProtocolRequest::FetchCandlesticks(q) => {
-            log_exec.lock().expect("lock").push("fetch".to_owned());
-            if q.end_timestamp.is_some() {
-                older_counter.fetch_add(1, Ordering::SeqCst);
-                Ok(ProtocolResponse::Candlesticks(older_clone.clone()))
-            } else {
-                Ok(ProtocolResponse::Candlesticks(init_clone.clone()))
-            }
+    hub.set_on_candles(move |q| {
+        log_exec.lock().expect("lock").push("fetch".to_owned());
+        if q.end.is_some() {
+            older_counter.fetch_add(1, Ordering::SeqCst);
+            Ok(older_clone.clone())
+        } else {
+            Ok(init_clone.clone())
         }
-        _ => Err(MarketParticipantError::Configuration(
-            "unexpected exec".into(),
-        )),
     });
 
-    let selection = InstrumentSelection {
-        listing: btc_key.clone(),
-    };
-    let adapter_for_setup = Arc::clone(&adapter);
-    let catalogs = vec![
-        (perp_route.clone(), vec![btc_entry]),
-        (spot_route.clone(), vec![eth_entry]),
-    ];
+    let selection = InstrumentSelection::new(btc_key);
+    let hub_setup = Arc::clone(&hub);
 
     let mut harness = WidgetTestHarness::for_tabbed_widget::<CandlestickWidget>(
         vec![tab_spec(Some(selection), CandlestickTabConfig::default())],
         0,
-        move |rt, services, _host| {
-            let connector = build_connector(rt, adapter_for_setup, true, &catalogs);
-            services.insert(connector);
+        move |_rt, services, _host| {
+            register_hub(services, &hub_setup);
         },
     );
 
-    let last_close_str = format!(
-        "{:.2}",
-        expected_last_close.inner() as f64 / 1_000_000_000_000_000_000.0
-    );
+    let last_close_str = format_decimal_places(expected_last_close, 2);
     let last_close_tail = &last_close_str[last_close_str.len().saturating_sub(5)..];
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts()
@@ -488,16 +609,12 @@ fn initial_history_live_ws_updates_hover_zoom_pan_and_older_prefetch() {
     assert_region_non_uniform(&img_initial, canvas);
 
     let live_ts = base_ts + 90 * 60_000;
-    let live_bar = make_native_candle(
-        &btc_key, live_ts, 64_500.0, 68_420.0, 64_400.0, 68_123.45, 980.0,
-    );
-    ws_tx_slot
-        .lock()
-        .expect("lock")
-        .as_ref()
-        .expect("ws sender")
-        .send(Ok(ProtocolEvent::Candlestick(live_bar)))
-        .expect("send live candle");
+    let live_bar = make_candle(live_ts, 64_500.0, 68_420.0, 64_400.0, 68_123.45, 980.0);
+    {
+        let guard = ws_tx_slot.lock().expect("lock");
+        let prod = guard.as_ref().expect("ws producer");
+        let _ = prod.try_push(live_bar);
+    }
 
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("68,123.45"))
@@ -544,27 +661,29 @@ fn initial_history_live_ws_updates_hover_zoom_pan_and_older_prefetch() {
 
 #[test]
 fn indicator_panel_toggle_and_enabling_macd_rsi_updates_dom_and_pixels() {
-    let (perp_route, btc_key, btc_entry) = make_perp_entry("BTCUSDT", "BTC");
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-    let bars = generate_candle_series(&btc_key, 1_710_000_000_000, 60_000, 80, 50_000.0);
-    let keep_tx: Arc<Mutex<Vec<WsSender>>> = Arc::new(Mutex::new(Vec::new()));
+    let (p_route, btc_key, btc_info) = make_perp_listing("BTCUSDT", "BTC");
+    let hub = Arc::new(MockCandlestickHub::new());
+    hub.set_catalog(vec![scope_for(&p_route)], vec![btc_info]);
+
+    let bars = generate_candle_series(1_710_000_000_000, 60_000, 80, 50_000.0);
+    let keep_tx: Arc<Mutex<Vec<StreamProducer<Candle>>>> = Arc::new(Mutex::new(Vec::new()));
     let keep_tx_sub = Arc::clone(&keep_tx);
 
-    adapter.on_subscribe(move |_route, _req| {
-        let (tx, handle) = subscription_channel();
-        keep_tx_sub.lock().expect("lock").push(tx);
-        Ok(handle)
+    hub.set_on_subscribe_candles(move |_listing, _tf, _adj| {
+        let (prod, stream) = data_stream_channel(64);
+        keep_tx_sub.lock().expect("lock").push(prod);
+        Ok(stream)
     });
-    adapter.on_execute(move |_route, _req| Ok(ProtocolResponse::Candlesticks(bars.clone())));
+    hub.set_on_candles(move |_q| Ok(bars.clone()));
 
-    let selection = InstrumentSelection { listing: btc_key };
-    let catalogs = vec![(perp_route, vec![btc_entry])];
+    let selection = InstrumentSelection::new(btc_key);
+    let hub_setup = Arc::clone(&hub);
 
     let mut harness = WidgetTestHarness::for_tabbed_widget::<CandlestickWidget>(
         vec![tab_spec(Some(selection), CandlestickTabConfig::default())],
         0,
-        move |rt, services, _host| {
-            services.insert(build_connector(rt, adapter, true, &catalogs));
+        move |_rt, services, _host| {
+            register_hub(services, &hub_setup);
         },
     );
 
@@ -630,7 +749,8 @@ fn indicator_panel_toggle_and_enabling_macd_rsi_updates_dom_and_pixels() {
                 .config
                 .clone()
                 .expect("encoded tab config")
-                .decode::<CandlestickTabConfig>(),
+                .decode::<CandlestickTabConfig>()
+                .expect("decode tab config"),
             other => panic!("unexpected pane content: {other:?}"),
         },
         other => panic!("unexpected layout: {other:?}"),
@@ -651,92 +771,79 @@ fn indicator_panel_toggle_and_enabling_macd_rsi_updates_dom_and_pixels() {
 
 #[test]
 fn timeframe_adjustment_multi_tab_warm_cache_and_follow_group() {
-    let (perp_route, btc_key, btc_entry) = make_perp_entry("BTCUSDT", "BTC");
-    let (spot_route, eth_key, eth_entry) = make_spot_entry("ETHUSDT", "ETH");
+    let (p_route, btc_key, btc_info) = make_perp_listing("BTCUSDT", "BTC");
+    let (s_route, eth_key, eth_info) = make_spot_listing("ETHUSDT", "ETH");
 
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-    adapter.set_route_limits(
-        perp_route.clone(),
-        AdapterLimits {
-            order_book_depth_limit: 1000,
-            timeframes: vec![
-                TimeFrame::Minute1,
-                TimeFrame::Minute5,
-                TimeFrame::Hour1,
-                TimeFrame::Day1,
-            ],
-            adjustments: vec![Adjustment::None, Adjustment::Forward],
-        },
+    let hub = Arc::new(MockCandlestickHub::new());
+    hub.set_catalog(
+        vec![scope_for(&p_route), scope_for(&s_route)],
+        vec![btc_info, eth_info],
     );
-    adapter.set_route_limits(
-        spot_route.clone(),
-        AdapterLimits {
-            order_book_depth_limit: 1000,
-            timeframes: vec![TimeFrame::Minute1, TimeFrame::Minute5, TimeFrame::Hour1],
-            adjustments: vec![Adjustment::None],
-        },
+    hub.set_timeframes(
+        p_route.clone(),
+        vec![
+            TimeFrame::Minute1,
+            TimeFrame::Minute5,
+            TimeFrame::Hour1,
+            TimeFrame::Day1,
+        ],
     );
+    hub.set_adjustments(p_route, vec![Adjustment::None, Adjustment::Forward]);
+    hub.set_timeframes(
+        s_route.clone(),
+        vec![TimeFrame::Minute1, TimeFrame::Minute5, TimeFrame::Hour1],
+    );
+    hub.set_adjustments(s_route, vec![Adjustment::None]);
 
-    let requested_queries: Arc<Mutex<Vec<(VenueListingKey, TimeFrame, Adjustment)>>> =
+    let requested_queries: Arc<Mutex<Vec<(ListingKey, TimeFrame, Adjustment)>>> =
         Arc::new(Mutex::new(Vec::new()));
     let block_btc_fetch = Arc::new(AtomicBool::new(false));
 
-    let btc_bars = generate_candle_series(&btc_key, 1_710_000_000_000, 60_000, 60, 71_000.0);
-    let eth_bars = generate_candle_series(&eth_key, 1_710_000_000_000, 60_000, 60, 3_400.0);
-    let keep_tx: Arc<Mutex<Vec<WsSender>>> = Arc::new(Mutex::new(Vec::new()));
+    let btc_bars = generate_candle_series(1_710_000_000_000, 60_000, 60, 71_000.0);
+    let eth_bars = generate_candle_series(1_710_000_000_000, 60_000, 60, 3_400.0);
+    let keep_tx: Arc<Mutex<Vec<StreamProducer<Candle>>>> = Arc::new(Mutex::new(Vec::new()));
     let keep_tx_sub = Arc::clone(&keep_tx);
 
-    adapter.on_subscribe(move |_route, _req| {
-        let (tx, handle) = subscription_channel();
-        keep_tx_sub.lock().expect("lock").push(tx);
-        Ok(handle)
+    hub.set_on_subscribe_candles(move |_listing, _tf, _adj| {
+        let (prod, stream) = data_stream_channel(64);
+        keep_tx_sub.lock().expect("lock").push(prod);
+        Ok(stream)
     });
 
     let q_log = Arc::clone(&requested_queries);
     let block_flag = Arc::clone(&block_btc_fetch);
     let btc_key_exec = btc_key.clone();
-    let btc_bars_exec = btc_bars.clone();
-    let eth_bars_exec = eth_bars.clone();
-    adapter.on_execute(move |_route, req| match req {
-        ProtocolRequest::FetchCandlesticks(q) => {
-            q_log
-                .lock()
-                .expect("lock")
-                .push((q.listing.clone(), q.timeframe, q.adjustment));
-            if q.listing == btc_key_exec {
-                if block_flag.load(Ordering::SeqCst) {
-                    return Err(MarketParticipantError::Configuration("blocked".into()));
-                }
-                Ok(ProtocolResponse::Candlesticks(btc_bars_exec.clone()))
-            } else {
-                Ok(ProtocolResponse::Candlesticks(eth_bars_exec.clone()))
+    hub.set_on_candles(move |q| {
+        q_log
+            .lock()
+            .expect("lock")
+            .push((q.listing.clone(), q.timeframe, q.adjustment));
+        if q.listing == btc_key_exec {
+            if block_flag.load(Ordering::SeqCst) {
+                return Err(MarketError::InvalidRequest {
+                    reason: SmolStr::new_static("blocked"),
+                });
             }
+            Ok(btc_bars.clone())
+        } else {
+            Ok(eth_bars.clone())
         }
-        _ => Err(MarketParticipantError::Configuration("unexpected".into())),
     });
 
-    let btc_sel = InstrumentSelection {
-        listing: btc_key.clone(),
-    };
-    let eth_sel = InstrumentSelection {
-        listing: eth_key.clone(),
-    };
+    let btc_sel = InstrumentSelection::new(btc_key);
+    let eth_sel = InstrumentSelection::new(eth_key);
 
-    let tab_btc = tab_spec(Some(btc_sel.clone()), CandlestickTabConfig::default());
+    let tab_btc = tab_spec(Some(btc_sel), CandlestickTabConfig::default());
     let tab_eth = tab_spec(Some(eth_sel.clone()), CandlestickTabConfig::default());
     let tab_btc_id = tab_btc.id.clone();
     let tab_eth_id = tab_eth.id.clone();
 
-    let catalogs = vec![
-        (perp_route.clone(), vec![btc_entry]),
-        (spot_route.clone(), vec![eth_entry]),
-    ];
-
+    let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_tabbed_widget::<CandlestickWidget>(
         vec![tab_btc, tab_eth],
         0,
-        move |rt, services, _host| {
-            services.insert(build_connector(rt, adapter, true, &catalogs));
+        move |_rt, services, _host| {
+            register_hub(services, &hub_setup);
         },
     );
 
@@ -951,20 +1058,15 @@ fn layout_pane_has_selection(
 
 #[test]
 fn error_retry_recovery_and_empty_waiting_states() {
-    let (perp_route, btc_key, btc_entry) = make_perp_entry("BTCUSDT", "BTC");
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-    let connector_slot: Arc<Mutex<Option<Arc<MarketParticipantsConnector>>>> =
-        Arc::new(Mutex::new(None));
-    let slot_setup = Arc::clone(&connector_slot);
-    let adapter_setup = Arc::clone(&adapter);
+    let (p_route, btc_key, btc_info) = make_perp_listing("BTCUSDT", "BTC");
+    let unloaded_hub = Arc::new(MockCandlestickHub::new());
+    let unloaded_hub_setup = Arc::clone(&unloaded_hub);
 
     let mut empty_harness = WidgetTestHarness::for_tabbed_widget::<CandlestickWidget>(
         vec![tab_spec(None, CandlestickTabConfig::default())],
         0,
-        move |rt, services, _host| {
-            let connector = build_connector(rt, adapter_setup, false, &[]);
-            *slot_setup.lock().expect("lock") = Some(Arc::clone(&connector));
-            services.insert(connector);
+        move |_rt, services, _host| {
+            register_hub(services, &unloaded_hub_setup);
         },
     );
     empty_harness.pump_frames(2, 16.6);
@@ -973,17 +1075,7 @@ fn error_retry_recovery_and_empty_waiting_states() {
         "This market has not been loaded yet",
     );
 
-    connector_slot
-        .lock()
-        .expect("lock")
-        .as_ref()
-        .expect("connector")
-        .load_fixture(
-            &definitions(&[VenueId::Binance]),
-            &[],
-            &[(perp_route.clone(), vec![btc_entry.clone()])],
-        )
-        .expect("load fixture");
+    unloaded_hub.set_catalog(vec![scope_for(&p_route)], vec![btc_info.clone()]);
     empty_harness.bump_catalog();
     empty_harness.pump_frames(2, 16.6);
     assert_contains_text(
@@ -996,38 +1088,37 @@ fn error_retry_recovery_and_empty_waiting_states() {
     let return_empty = Arc::new(AtomicBool::new(false));
     let fail_exec = Arc::clone(&should_fail);
     let empty_exec = Arc::clone(&return_empty);
-    let bars = generate_candle_series(&btc_key, 1_710_000_000_000, 60_000, 40, 60_000.0);
+    let bars = generate_candle_series(1_710_000_000_000, 60_000, 40, 60_000.0);
 
-    let err_adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-    let err_keep_tx: Arc<Mutex<Vec<WsSender>>> = Arc::new(Mutex::new(Vec::new()));
+    let err_hub = Arc::new(MockCandlestickHub::new());
+    err_hub.set_catalog(vec![scope_for(&p_route)], vec![btc_info.clone()]);
+    let err_keep_tx: Arc<Mutex<Vec<StreamProducer<Candle>>>> = Arc::new(Mutex::new(Vec::new()));
     let err_keep_sub = Arc::clone(&err_keep_tx);
-    err_adapter.on_subscribe(move |_route, _req| {
-        let (tx, handle) = subscription_channel();
-        err_keep_sub.lock().expect("lock").push(tx);
-        Ok(handle)
+    err_hub.set_on_subscribe_candles(move |_listing, _tf, _adj| {
+        let (prod, stream) = data_stream_channel(64);
+        err_keep_sub.lock().expect("lock").push(prod);
+        Ok(stream)
     });
-    err_adapter.on_execute(move |_route, _req| {
+    err_hub.set_on_candles(move |_q| {
         if fail_exec.load(Ordering::SeqCst) {
-            Err(MarketParticipantError::Configuration(
-                "simulated upstream outage".into(),
-            ))
+            Err(MarketError::Network {
+                reason: SmolStr::new_static("simulated upstream outage"),
+                retryable: true,
+            })
         } else if empty_exec.load(Ordering::SeqCst) {
-            Ok(ProtocolResponse::Candlesticks(Vec::new()))
+            Ok(Vec::new())
         } else {
-            Ok(ProtocolResponse::Candlesticks(bars.clone()))
+            Ok(bars.clone())
         }
     });
 
-    let selection = InstrumentSelection { listing: btc_key };
-    let catalogs = vec![(perp_route, vec![btc_entry])];
+    let selection = InstrumentSelection::new(btc_key);
+    let err_hub_setup = Arc::clone(&err_hub);
     let mut err_harness = WidgetTestHarness::for_tabbed_widget::<CandlestickWidget>(
-        vec![tab_spec(
-            Some(selection.clone()),
-            CandlestickTabConfig::default(),
-        )],
+        vec![tab_spec(Some(selection), CandlestickTabConfig::default())],
         0,
-        move |rt, services, _host| {
-            services.insert(build_connector(rt, err_adapter, true, &catalogs));
+        move |_rt, services, _host| {
+            register_hub(services, &err_hub_setup);
         },
     );
 
@@ -1061,25 +1152,26 @@ fn error_retry_recovery_and_empty_waiting_states() {
     });
     err_harness.pump_until_idle(30);
 
-    let empty_adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-    let empty_keep_tx: Arc<Mutex<Vec<WsSender>>> = Arc::new(Mutex::new(Vec::new()));
+    let empty_hub = Arc::new(MockCandlestickHub::new());
+    let (empty_route, empty_key, empty_info) = make_perp_listing("BTCUSDT", "BTC");
+    empty_hub.set_catalog(vec![scope_for(&empty_route)], vec![empty_info]);
+    let empty_keep_tx: Arc<Mutex<Vec<StreamProducer<Candle>>>> = Arc::new(Mutex::new(Vec::new()));
     let empty_keep_sub = Arc::clone(&empty_keep_tx);
-    empty_adapter.on_subscribe(move |_, _| {
-        let (tx, handle) = subscription_channel();
-        empty_keep_sub.lock().expect("lock").push(tx);
-        Ok(handle)
+    empty_hub.set_on_subscribe_candles(move |_, _, _| {
+        let (prod, stream) = data_stream_channel(64);
+        empty_keep_sub.lock().expect("lock").push(prod);
+        Ok(stream)
     });
-    empty_adapter.on_execute(|_, _| Ok(ProtocolResponse::Candlesticks(Vec::new())));
-    let (_, empty_key, empty_entry) = make_perp_entry("BTCUSDT", "BTC");
-    let empty_catalogs = vec![(cat::route(cat::VENUE, PERPETUAL_SCOPE), vec![empty_entry])];
+    empty_hub.set_on_candles(|_| Ok(Vec::new()));
+    let empty_hub_setup = Arc::clone(&empty_hub);
     let mut no_data_harness = WidgetTestHarness::for_tabbed_widget::<CandlestickWidget>(
         vec![tab_spec(
-            Some(InstrumentSelection { listing: empty_key }),
+            Some(InstrumentSelection::new(empty_key)),
             CandlestickTabConfig::default(),
         )],
         0,
-        move |rt, services, _host| {
-            services.insert(build_connector(rt, empty_adapter, true, &empty_catalogs));
+        move |_rt, services, _host| {
+            register_hub(services, &empty_hub_setup);
         },
     );
     no_data_harness.pump_until(Duration::from_secs(3), |h| {
@@ -1090,25 +1182,26 @@ fn error_retry_recovery_and_empty_waiting_states() {
 
 #[test]
 fn standard_ui_gates_timezone_locale_and_idle() {
-    let (perp_route, btc_key, btc_entry) = make_perp_entry("BTCUSDT", "BTC");
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-    let bars = generate_candle_series(&btc_key, 1_710_028_800_000, 3_600_000, 60, 62_000.0);
-    let gates_keep_tx: Arc<Mutex<Vec<WsSender>>> = Arc::new(Mutex::new(Vec::new()));
+    let (p_route, btc_key, btc_info) = make_perp_listing("BTCUSDT", "BTC");
+    let hub = Arc::new(MockCandlestickHub::new());
+    hub.set_catalog(vec![scope_for(&p_route)], vec![btc_info]);
+
+    let bars = generate_candle_series(1_710_028_800_000, 3_600_000, 60, 62_000.0);
+    let gates_keep_tx: Arc<Mutex<Vec<StreamProducer<Candle>>>> = Arc::new(Mutex::new(Vec::new()));
     let gates_keep_sub = Arc::clone(&gates_keep_tx);
 
-    adapter.on_subscribe(move |_, _| {
-        let (tx, handle) = subscription_channel();
-        gates_keep_sub.lock().expect("lock").push(tx);
-        Ok(handle)
+    hub.set_on_subscribe_candles(move |_, _, _| {
+        let (prod, stream) = data_stream_channel(64);
+        gates_keep_sub.lock().expect("lock").push(prod);
+        Ok(stream)
     });
-    adapter.on_execute(move |_, _| Ok(ProtocolResponse::Candlesticks(bars.clone())));
+    hub.set_on_candles(move |_| Ok(bars.clone()));
 
     let cfg = CandlestickTabConfig {
         timeframe: TimeFrame::Hour1,
         ..CandlestickTabConfig::default()
     };
-    let selection = InstrumentSelection { listing: btc_key };
-    let catalogs = vec![(perp_route, vec![btc_entry])];
+    let selection = InstrumentSelection::new(btc_key);
 
     let mut registry = WidgetRegistry::new();
     registry
@@ -1136,13 +1229,14 @@ fn standard_ui_gates_timezone_locale_and_idle() {
         }],
     };
 
+    let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_workspace(
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, _host| {
-            services.insert(build_connector(rt, adapter, true, &catalogs));
+        move |_rt, services, _host| {
+            register_hub(services, &hub_setup);
         },
     );
 
@@ -1161,12 +1255,12 @@ fn standard_ui_gates_timezone_locale_and_idle() {
     );
     assert_no_visible_text_overlap(harness.window());
 
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     harness.pump_frames(2, 16.6);
     assert_has_a11y_role(harness.window(), accesskit::Role::Canvas, "K 线图");
     assert_no_visible_text_overlap(harness.window());
 
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
     harness.pump_frames(2, 16.6);
 
     harness.run_standard_ui_gates();

@@ -1,11 +1,12 @@
 use std::{
+    fmt,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use i18n::t_smol;
-use kytrix_proto::types::v1 as proto_types;
-use kytrix_service_provider::service::engine::{ErrorCode, KytrixServiceError};
+use data_core::LocalizedError as _;
+use i18n::t;
+use kytrix_model::{FearAndGreedIndex, FearAndGreedPoint as ModelFearAndGreedPoint, KytrixError};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
@@ -111,9 +112,7 @@ impl FearAndGreedSnapshot {
         SentimentLevel::from_score(self.current)
     }
 
-    pub fn from_wire(
-        index: proto_types::CoinMarketCapFearAndGreedIndex,
-    ) -> Result<Self, FearAndGreedDataError> {
+    pub fn from_model(index: FearAndGreedIndex) -> Result<Self, FearAndGreedDataError> {
         Ok(Self {
             current: validate_score(index.current)?,
             yesterday: index.yesterday.map(parse_point).transpose()?,
@@ -122,16 +121,14 @@ impl FearAndGreedSnapshot {
             last_year: index.last_year.map(parse_point).transpose()?,
             yearly_high: index.yearly_high.map(parse_point).transpose()?,
             yearly_low: index.yearly_low.map(parse_point).transpose()?,
-            collected_at: index.timestamp,
+            collected_at: index.timestamp.as_i64(),
         })
     }
 }
 
-fn parse_point(
-    point: proto_types::CoinMarketCapFearAndGreedIndexPoint,
-) -> Result<FearAndGreedPoint, FearAndGreedDataError> {
+fn parse_point(point: ModelFearAndGreedPoint) -> Result<FearAndGreedPoint, FearAndGreedDataError> {
     Ok(FearAndGreedPoint {
-        date: SmolStr::new(point.date),
+        date: point.date,
         score: validate_score(point.score)?,
     })
 }
@@ -165,7 +162,7 @@ impl FearAndGreedDataError {
 
     pub fn localized_message(self, lang: &LanguageState) -> SmolStr {
         match self {
-            Self::ScoreOutOfRange { value } => t_smol!(
+            Self::ScoreOutOfRange { value } => t!(
                 lang.translate(),
                 "error.coin_market_cap_fear_and_greed_index.score_out_of_range",
                 value = value
@@ -181,73 +178,50 @@ pub enum FearAndGreedError {
     #[error("the fear and greed service is unavailable")]
     Unavailable,
     #[error("the fear and greed request failed: {0}")]
-    Service(KytrixServiceError),
+    Service(KytrixError),
     #[error("the fear and greed answer was invalid: {0}")]
     Data(#[from] FearAndGreedDataError),
 }
 
-impl From<KytrixServiceError> for FearAndGreedError {
-    fn from(error: KytrixServiceError) -> Self {
+impl From<KytrixError> for FearAndGreedError {
+    fn from(error: KytrixError) -> Self {
         match error {
-            KytrixServiceError::Server(ErrorCode::EntitlementRequired) => Self::EntitlementRequired,
+            KytrixError::EntitlementRequired => Self::EntitlementRequired,
             other => Self::Service(other),
         }
     }
 }
 
 impl FearAndGreedError {
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::EntitlementRequired => "entitlement_required",
             Self::Unavailable => "unavailable",
             Self::Data(data) => data.code(),
-            Self::Service(service) => match service {
-                KytrixServiceError::InvalidUrl(_) => "invalid_url",
-                KytrixServiceError::Connect(_) => "connect",
-                KytrixServiceError::Authentication(_) => "authentication",
-                KytrixServiceError::Read(_) => "read",
-                KytrixServiceError::Write(_) => "write",
-                KytrixServiceError::Timeout => "timeout",
-                KytrixServiceError::Closed => "closed",
-                KytrixServiceError::Protocol(_) => "protocol",
-                KytrixServiceError::Disconnected => "disconnected",
-                KytrixServiceError::SlowSubscriber => "slow_subscriber",
-                KytrixServiceError::AccountChanged => "account_changed",
-                KytrixServiceError::RouteChanged => "route_changed",
-                KytrixServiceError::Server(code) => match code {
-                    ErrorCode::Unspecified => "server_unspecified",
-                    ErrorCode::RateLimit => "server_rate_limit",
-                    ErrorCode::EntitlementRequired => "entitlement_required",
-                    ErrorCode::FinancialIndexTopicLimitExceeded => "server_index_limit",
-                    ErrorCode::InvalidTopic => "server_invalid_topic",
-                    ErrorCode::AuthenticationUnavailable => "server_authentication_unavailable",
-                    ErrorCode::InvalidRequest => "server_invalid_request",
-                    ErrorCode::NotReady => "server_not_ready",
-                    ErrorCode::InvalidArgument => "server_invalid_argument",
-                    ErrorCode::NotFound => "server_not_found",
-                    ErrorCode::QuotaExceeded => "server_quota_exceeded",
-                    ErrorCode::ProtectedAccount => "server_protected_account",
-                    ErrorCode::UpstreamUnavailable => "server_upstream_unavailable",
-                    ErrorCode::Timeout => "server_timeout",
-                    ErrorCode::MutationUnknown => "server_mutation_unknown",
-                    ErrorCode::Protocol => "server_protocol",
-                },
-            },
+            Self::Service(service) => {
+                let key = service.i18n_key();
+                key.strip_prefix("error.kytrix.").unwrap_or(key)
+            }
         }
     }
 
     pub const fn is_entitlement_required(&self) -> bool {
-        matches!(self, Self::EntitlementRequired)
+        matches!(
+            self,
+            Self::EntitlementRequired | Self::Service(KytrixError::EntitlementRequired)
+        )
     }
 
     pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
         match self {
-            Self::EntitlementRequired => lang.text("error.kytrix.server_entitlement_required"),
+            Self::EntitlementRequired => {
+                localize_kytrix_error(&KytrixError::EntitlementRequired, lang)
+            }
             Self::Unavailable => {
                 lang.text("error.coin_market_cap_fear_and_greed_index.stream_unavailable")
             }
             Self::Data(data) => data.localized_message(lang),
-            Self::Service(service) => localize_kytrix_service_error(service, lang),
+            Self::Service(service) => localize_kytrix_error(service, lang),
         }
     }
 
@@ -259,54 +233,26 @@ impl FearAndGreedError {
     }
 }
 
-fn localize_kytrix_service_error(error: &KytrixServiceError, lang: &LanguageState) -> SmolStr {
+fn localize_kytrix_error(error: &KytrixError, lang: &LanguageState) -> SmolStr {
+    let key = error.i18n_key();
+    let detail: &dyn fmt::Display = match error {
+        KytrixError::Network { reason }
+        | KytrixError::Protocol { reason }
+        | KytrixError::InvalidArgument { reason } => reason,
+        other => other,
+    };
+    let args: &[(&str, &dyn fmt::Display)] = &[("detail", detail)];
     let translate = lang.translate();
-    match error {
-        KytrixServiceError::InvalidUrl(detail) => {
-            t_smol!(translate, "error.kytrix.invalid_url", detail = detail)
-        }
-        KytrixServiceError::Connect(detail) => {
-            t_smol!(translate, "error.kytrix.connect", detail = detail)
-        }
-        KytrixServiceError::Authentication(detail) => {
-            t_smol!(translate, "error.kytrix.authentication", detail = detail)
-        }
-        KytrixServiceError::Read(detail) => {
-            t_smol!(translate, "error.kytrix.read", detail = detail)
-        }
-        KytrixServiceError::Write(detail) => {
-            t_smol!(translate, "error.kytrix.write", detail = detail)
-        }
-        KytrixServiceError::Timeout => lang.text("error.kytrix.timeout"),
-        KytrixServiceError::Closed => lang.text("error.kytrix.closed"),
-        KytrixServiceError::Protocol(detail) => {
-            t_smol!(translate, "error.kytrix.protocol", detail = detail)
-        }
-        KytrixServiceError::Disconnected => lang.text("error.kytrix.disconnected"),
-        KytrixServiceError::SlowSubscriber => lang.text("error.kytrix.slow_subscriber"),
-        KytrixServiceError::AccountChanged => lang.text("error.kytrix.account_changed"),
-        KytrixServiceError::RouteChanged => lang.text("error.kytrix.route_changed"),
-        KytrixServiceError::Server(code) => lang.text(match code {
-            ErrorCode::Unspecified => "error.kytrix.server_unspecified",
-            ErrorCode::RateLimit => "error.kytrix.server_rate_limit",
-            ErrorCode::EntitlementRequired => "error.kytrix.server_entitlement_required",
-            ErrorCode::FinancialIndexTopicLimitExceeded => "error.kytrix.server_index_limit",
-            ErrorCode::InvalidTopic => "error.kytrix.server_invalid_topic",
-            ErrorCode::AuthenticationUnavailable => {
-                "error.kytrix.server_authentication_unavailable"
-            }
-            ErrorCode::InvalidRequest => "error.kytrix.server_invalid_request",
-            ErrorCode::NotReady => "error.kytrix.server_not_ready",
-            ErrorCode::InvalidArgument => "error.kytrix.server_invalid_argument",
-            ErrorCode::NotFound => "error.kytrix.server_not_found",
-            ErrorCode::QuotaExceeded => "error.kytrix.server_quota_exceeded",
-            ErrorCode::ProtectedAccount => "error.kytrix.server_protected_account",
-            ErrorCode::UpstreamUnavailable => "error.kytrix.server_upstream_unavailable",
-            ErrorCode::Timeout => "error.kytrix.server_timeout",
-            ErrorCode::MutationUnknown => "error.kytrix.server_mutation_unknown",
-            ErrorCode::Protocol => "error.kytrix.server_protocol",
-        }),
+    if let Some(text) = translate.try_format(key, args) {
+        return text;
     }
+    if let Some(suffix) = key.strip_prefix("error.kytrix.") {
+        let server_key = format_smolstr!("error.kytrix.server_{suffix}");
+        if let Some(text) = translate.try_format(server_key.as_str(), args) {
+            return text;
+        }
+    }
+    lang.text(key)
 }
 
 pub fn logged_out_notice(lang: &LanguageState) -> NoticeSpec {

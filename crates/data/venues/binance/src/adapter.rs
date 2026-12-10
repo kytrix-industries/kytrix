@@ -1,0 +1,281 @@
+use std::sync::atomic::AtomicU64;
+
+use data_core::{BoxFuture, DataStream};
+use market_model::{
+    Adjustment, Candle, CandleQuery, CapabilityId, ForceOrder, ListingKey, LongShortRatioPoint,
+    MarketError, MarketTrade, OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, StatsQuery,
+    TakerVolumePoint, Ticker, TimeFrame, VenueId, VenueRoute,
+};
+use market_runtime::{
+    HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
+    PredictionAdapter, VenueAdapter, VenueContext,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    endpoints::{BinanceEndpoints, BinanceScope, order_book_max_depth, supported_timeframes},
+    rest, ws,
+};
+
+pub struct BinanceAdapter {
+    endpoints: Option<BinanceEndpoints>,
+    next_ws_id: AtomicU64,
+}
+
+impl Default for BinanceAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BinanceAdapter {
+    pub fn new() -> Self {
+        Self {
+            endpoints: None,
+            next_ws_id: AtomicU64::new(0),
+        }
+    }
+
+    pub fn with_endpoints(endpoints: BinanceEndpoints) -> Self {
+        Self {
+            endpoints: Some(endpoints),
+            next_ws_id: AtomicU64::new(0),
+        }
+    }
+}
+
+impl VenueAdapter for BinanceAdapter {
+    fn venue_id(&self) -> VenueId {
+        VenueId::Binance
+    }
+
+    fn load_catalog<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<LoadedCatalog, MarketError>> {
+        Box::pin(rest::load_catalog(self.endpoints.as_ref(), ctx, cancel))
+    }
+
+    fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        let scope = BinanceScope::from_route(route)?;
+        Ok(supported_timeframes(scope))
+    }
+
+    fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        let _ = BinanceScope::from_route(route)?;
+        Ok(vec![Adjustment::None])
+    }
+
+    fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
+        let scope = BinanceScope::from_route(route)?;
+        Ok(order_book_max_depth(scope))
+    }
+
+    fn market_feed(&self) -> Option<&dyn MarketFeedAdapter> {
+        Some(self)
+    }
+
+    fn perp_stats(&self) -> Option<&dyn PerpStatsAdapter> {
+        Some(self)
+    }
+
+    fn prediction_feed(&self) -> Option<&dyn PredictionAdapter> {
+        None
+    }
+
+    fn hyperliquid_wallet(&self) -> Option<&dyn HyperliquidWalletAdapter> {
+        None
+    }
+}
+
+impl MarketFeedAdapter for BinanceAdapter {
+    fn candles<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        query: CandleQuery,
+    ) -> BoxFuture<'a, Result<Vec<Candle>, MarketError>> {
+        Box::pin(rest::fetch_candles(self.endpoints.as_ref(), ctx, query))
+    }
+
+    fn subscribe_candles<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listing: ListingKey,
+        timeframe: TimeFrame,
+        adjustment: Adjustment,
+    ) -> BoxFuture<'a, Result<DataStream<Candle>, MarketError>> {
+        Box::pin(ws::subscribe_candles(
+            self.endpoints.as_ref(),
+            ctx,
+            listing,
+            timeframe,
+            adjustment,
+            &self.next_ws_id,
+        ))
+    }
+
+    fn order_book<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'a, Result<OrderBookSnapshot, MarketError>> {
+        Box::pin(async move {
+            let cancel = ctx.transport.lifecycle().token();
+            rest::fetch_order_book(self.endpoints.as_ref(), ctx, listing, depth, &cancel).await
+        })
+    }
+
+    fn subscribe_order_book<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'a, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        Box::pin(ws::subscribe_order_book(
+            self.endpoints.as_ref(),
+            ctx,
+            listing,
+            depth,
+            &self.next_ws_id,
+        ))
+    }
+
+    fn trades<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listing: ListingKey,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MarketTrade>, MarketError>> {
+        Box::pin(rest::fetch_trades(
+            self.endpoints.as_ref(),
+            ctx,
+            listing,
+            limit,
+        ))
+    }
+
+    fn subscribe_trades<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listing: ListingKey,
+    ) -> BoxFuture<'a, Result<DataStream<MarketTrade>, MarketError>> {
+        Box::pin(ws::subscribe_trades(
+            self.endpoints.as_ref(),
+            ctx,
+            listing,
+            &self.next_ws_id,
+        ))
+    }
+
+    fn subscribe_force_orders<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        route: VenueRoute,
+    ) -> BoxFuture<'a, Result<DataStream<ForceOrder>, MarketError>> {
+        Box::pin(ws::subscribe_force_orders(
+            self.endpoints.as_ref(),
+            ctx,
+            route,
+            &self.next_ws_id,
+        ))
+    }
+
+    fn ticker<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listing: ListingKey,
+    ) -> BoxFuture<'a, Result<Ticker, MarketError>> {
+        Box::pin(rest::fetch_ticker(self.endpoints.as_ref(), ctx, listing))
+    }
+
+    fn all_tickers<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        route: VenueRoute,
+    ) -> BoxFuture<'a, Result<Vec<Ticker>, MarketError>> {
+        Box::pin(rest::fetch_all_tickers(self.endpoints.as_ref(), ctx, route))
+    }
+
+    fn subscribe_ticker<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listing: ListingKey,
+    ) -> BoxFuture<'a, Result<DataStream<Ticker>, MarketError>> {
+        Box::pin(ws::subscribe_ticker(
+            self.endpoints.as_ref(),
+            ctx,
+            listing,
+            &self.next_ws_id,
+        ))
+    }
+}
+
+impl PerpStatsAdapter for BinanceAdapter {
+    fn open_interest<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        query: StatsQuery,
+    ) -> BoxFuture<'a, Result<Vec<OpenInterestPoint>, MarketError>> {
+        Box::pin(rest::fetch_open_interest(
+            self.endpoints.as_ref(),
+            ctx,
+            query,
+        ))
+    }
+
+    fn top_trader_account_ratio<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        query: StatsQuery,
+    ) -> BoxFuture<'a, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        Box::pin(rest::fetch_ratio(
+            self.endpoints.as_ref(),
+            ctx,
+            query,
+            CapabilityId::TopTraderAccountRatio,
+            "/futures/data/topLongShortAccountRatio",
+        ))
+    }
+
+    fn top_trader_position_ratio<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        query: StatsQuery,
+    ) -> BoxFuture<'a, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        Box::pin(rest::fetch_ratio(
+            self.endpoints.as_ref(),
+            ctx,
+            query,
+            CapabilityId::TopTraderPositionRatio,
+            "/futures/data/topLongShortPositionRatio",
+        ))
+    }
+
+    fn long_short_account_ratio<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        query: StatsQuery,
+    ) -> BoxFuture<'a, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        Box::pin(rest::fetch_ratio(
+            self.endpoints.as_ref(),
+            ctx,
+            query,
+            CapabilityId::LongShortAccountRatio,
+            "/futures/data/globalLongShortAccountRatio",
+        ))
+    }
+
+    fn taker_volume<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        query: StatsQuery,
+    ) -> BoxFuture<'a, Result<Vec<TakerVolumePoint>, MarketError>> {
+        Box::pin(rest::fetch_taker_volume(
+            self.endpoints.as_ref(),
+            ctx,
+            query,
+        ))
+    }
+}

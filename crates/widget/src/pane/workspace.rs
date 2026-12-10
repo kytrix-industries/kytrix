@@ -1,11 +1,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
-use app_config::workspace::{
-    FollowGroup, PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio,
-    WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceLayout, WorkspacesDocument,
-};
-use market_participants_model::market::selection::InstrumentSelection;
+use market_model::InstrumentSelection;
 use smol_str::SmolStr;
 use ui_core::{
     app::Window,
@@ -34,6 +30,11 @@ use crate::{
             transform::{GalleryOpenParams, GalleryTickOutcome},
         },
         tree::{DockZone, SplitNode, SplitPlacement, SplitTree},
+    },
+    persistence::{
+        FollowGroup, PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio,
+        WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceLayout, WorkspaceNameError,
+        WorkspacesDocument, validate_workspace_name,
     },
     registry::{MountPayload, WidgetRegistry},
     services::{InstrumentPickerPurpose, InstrumentPickerRequest, PickerHandle, WidgetHost},
@@ -2255,10 +2256,10 @@ impl WorkspaceManager {
         reactive: &mut ReactiveRuntime,
         registry: &WidgetRegistry,
         host: &WidgetHost,
-    ) -> Result<WorkspaceId, app_config::workspace::WorkspaceNameError> {
-        let name = app_config::workspace::validate_workspace_name(name.into().as_str())?;
+    ) -> Result<WorkspaceId, WorkspaceNameError> {
+        let name = validate_workspace_name(name.into().as_str())?;
         if self.entries.iter().any(|e| e.name == name) {
-            return Err(app_config::workspace::WorkspaceNameError::Taken);
+            return Err(WorkspaceNameError::Taken);
         }
         let entry = WorkspaceEntry::new_empty(name);
         let new_id = entry.id.clone();
@@ -2271,14 +2272,14 @@ impl WorkspaceManager {
         &mut self,
         id: &WorkspaceId,
         new_name: &str,
-    ) -> Result<bool, app_config::workspace::WorkspaceNameError> {
-        let validated = app_config::workspace::validate_workspace_name(new_name)?;
+    ) -> Result<bool, WorkspaceNameError> {
+        let validated = validate_workspace_name(new_name)?;
         if self
             .entries
             .iter()
             .any(|e| e.name == validated && &e.id != id)
         {
-            return Err(app_config::workspace::WorkspaceNameError::Taken);
+            return Err(WorkspaceNameError::Taken);
         }
         let Some(entry) = self.entries.iter_mut().find(|e| &e.id == id) else {
             return Ok(false);

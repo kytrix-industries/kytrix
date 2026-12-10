@@ -1,0 +1,23 @@
+[package]
+name = "config"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+
+[dependencies]
+ahash.workspace = true
+arc-swap.workspace = true
+dirs.workspace = true
+i18n.workspace = true
+keyring.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol_str = { workspace = true, features = ["serde"] }
+tempfile.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+url = { workspace = true, features = ["serde"] }
+zeroize.workspace = true

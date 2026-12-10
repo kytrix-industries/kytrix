@@ -1,25 +1,25 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/ai_provider",
-    "crates/ai_translator",
-    "crates/kytrix",
     "crates/ui_core",
-    "crates/llama_sys",
     "crates/ui_kit",
-    "crates/i18n",
-    "crates/network",
-    "crates/market_participants_model",
-    "crates/app_config",
-    "crates/app_config_provider",
-    "crates/download_provider",
-    "crates/market_participants_connector",
-    "crates/instrument_selector_ui",
-    "crates/kytrix_service_provider",
-    "crates/market_participants_ui",
-    "crates/profile_ui",
-    "crates/settings_ui",
-    "crates/updater_ui",
+    "crates/foundation/i18n",
+    "crates/foundation/i18n_locales",
+    "crates/foundation/transport",
+    "crates/foundation/config",
+    "crates/data/data_core",
+    "crates/data/market_model",
+    "crates/data/kytrix_model",
+    "crates/data/market_runtime",
+    "crates/data/venues/binance",
+    "crates/data/venues/okx",
+    "crates/data/venues/hyperliquid",
+    "crates/data/venues/longbridge",
+    "crates/data/venues/polymarket",
+    "crates/data/kytrix_client",
+    "crates/data/download",
+    "crates/ai/llama_sys",
+    "crates/ai/local_ai",
     "crates/widget",
     "crates/widget_registry",
     "crates/widgets/candlestick",
@@ -43,7 +43,13 @@ members = [
     "crates/widgets/x",
     "xtask",
 ]
-default-members = ["crates/kytrix"]
+exclude = [
+    "crates/kytrix",
+    "crates/settings_ui",
+    "crates/profile_ui",
+    "crates/instrument_selector_ui",
+    "crates/updater_ui",
+]
 
 [workspace.package]
 version = "0.0.3"
@@ -57,8 +63,7 @@ accesskit_macos = "0.27.2"
 accesskit_unix = { version = "0.24.1", default-features = false, features = ["tokio"] }
 accesskit_windows = "0.35.2"
 ahash = { version = "0.8.12", features = ["serde"] }
-alloy-primitives = { version = "1.7.3", default-features = false }
-alloy-sol-types = { version = "1.7.3", default-features = false }
+arc-swap = "1.9.5"
 ash = { version = "0.38.0", default-features = false, features = [
     "std",
     "loaded",
@@ -76,7 +81,6 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 bytes = "1.12.1"
 calloop = "0.14.5"
 calloop-wayland-source = "0.4.1"
-cargo-packager-updater = "0.2.3"
 color = "0.3.3"
 const-hex = "1.19.3"
 core-foundation = "0.10.1"
@@ -84,12 +88,11 @@ core-foundation-sys = "0.8.7"
 criterion = { version = "0.8.2", default-features = false, features = [
     "cargo_bench_support",
 ] }
+dashmap = "6.2.1"
 dicebear-core = "10.7.0"
 dicebear-styles = { version = "10.6.0", default-features = false }
 dirs = "7.0.0"
 dispatch2 = "0.3.1"
-ed25519-dalek = "3.0.0"
-either = "1.19.0"
 embed-resource = "3.0.12"
 # P4-5：应用日志 sink。外壳不再由工具包提供初始化，`log` 宏需要实现；
 # env_logger 由 `RUST_LOG` 配置，未设置时按 `info` 输出到 stderr。
@@ -111,14 +114,14 @@ image = { version = "0.25.10", default-features = false, features = [
     "webp",
 ] }
 jiff = "0.2.42"
-k256 = { version = "0.14.0", default-features = false }
 keyring = "4.2.0"
 kytrix_proto = { git = "https://github.com/kytrix-industries/kytrix_proto", rev = "fdb7d2b533c7737773aa5e0e7cb254dcc190f64b" }
 # A4：Linux 呈现证据要把 `wp_presentation` 的呈现时钟（POSIX clockid_t）搬到 `Instant`，
 # 需要在同一时钟域取 `clock_gettime` 锚点。已在 Cargo.lock（传递依赖 0.2.191），这里只把它
 # 提为直接依赖，不引入新 crate。
 libc = "0.2.191"
-llama_sys = { path = "crates/llama_sys" }
+llama_sys = { path = "crates/ai/llama_sys", default-features = false }
+local_ai = { path = "crates/ai/local_ai" }
 log = "0.4.35"
 longbridge-proto = "5.3.0"
 # W6：`global_shipping_chokepoint` 的海岸线资产要在装载期三角化（偶奇填充、带洞）。
@@ -229,19 +232,18 @@ p256 = "0.14.0"
 parking_lot = "0.13.0"
 parley = { version = "0.12.0", features = ["complex-scripts"] }
 percent-encoding = "2.3.2"
-pkcs8 = "0.11.0"
 pollster = "1.0.3"
 prost = "0.14.5"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 rand = "0.10.3"
 raw-window-handle = "0.6.2"
 reqwest = { version = "0.13.5", default-features = false }
-rmp-serde = "1.3.1"
 rodio = { version = "0.23.0", default-features = false }
 # 图标矢量栅格：`ui_core` 的资源管线按**物理像素**用 resvg 栅格 SVG（引擎内建 SVG 资源），
 # `ui_kit` 只在构建期把 Phosphor SVG 改写成白色模板。resvg 与 usvg 同版 0.46.0；
 # 关掉默认特性（text / system-fonts / raster-images）——图标是纯路径，不需要字体与内嵌位图解码。
 resvg = { version = "0.46.0", default-features = false }
+rust_decimal = { version = "1.43.0", features = ["serde", "std", "serde-with-str"] }
 usvg = { version = "0.46.0", default-features = false }
 semver = "1.0.28"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
@@ -298,45 +300,43 @@ yawc = { version = "0.5.0", default-features = false }
 zeroize = "1.9.1"
 
 # Workspace members
-ai_provider = { path = "crates/ai_provider" }
-ai_translator = { path = "crates/ai_translator" }
-app_config = { path = "crates/app_config" }
-app_config_provider = { path = "crates/app_config_provider" }
 ui_kit = { path = "crates/ui_kit" }
 candlestick = { path = "crates/widgets/candlestick" }
 coin_market_cap_fear_and_greed_index = { path = "crates/widgets/coin_market_cap_fear_and_greed_index" }
 cryptocurrency_etf = { path = "crates/widgets/cryptocurrency_etf" }
-download_provider = { path = "crates/download_provider" }
 ethereum_wallet = { path = "crates/widgets/ethereum_wallet" }
 financial_calendar = { path = "crates/widgets/financial_calendar" }
 financial_index = { path = "crates/widgets/financial_index" }
 force_order = { path = "crates/widgets/force_order" }
 global_shipping_chokepoint = { path = "crates/widgets/global_shipping_chokepoint" }
 hyperliquid_wallet = { path = "crates/widgets/hyperliquid_wallet" }
-i18n = { path = "crates/i18n" }
-instrument_selector_ui = { path = "crates/instrument_selector_ui" }
-kytrix_service_provider = { path = "crates/kytrix_service_provider" }
-market_participants_connector = { path = "crates/market_participants_connector" }
-market_participants_model = { path = "crates/market_participants_model" }
-market_participants_ui = { path = "crates/market_participants_ui" }
+i18n = { path = "crates/foundation/i18n" }
+i18n_locales = { path = "crates/foundation/i18n_locales" }
+transport = { path = "crates/foundation/transport" }
+config = { path = "crates/foundation/config" }
+data_core = { path = "crates/data/data_core" }
+market_model = { path = "crates/data/market_model" }
+kytrix_model = { path = "crates/data/kytrix_model" }
+market_runtime = { path = "crates/data/market_runtime" }
+venue_binance = { path = "crates/data/venues/binance" }
+venue_okx = { path = "crates/data/venues/okx" }
+venue_hyperliquid = { path = "crates/data/venues/hyperliquid" }
+venue_longbridge = { path = "crates/data/venues/longbridge" }
+venue_polymarket = { path = "crates/data/venues/polymarket" }
+kytrix_client = { path = "crates/data/kytrix_client" }
+download = { path = "crates/data/download" }
 market_trade = { path = "crates/widgets/market_trade" }
-network = { path = "crates/network" }
 news = { path = "crates/widgets/news" }
 order_book = { path = "crates/widgets/order_book" }
 perpetual_statistics = { path = "crates/widgets/perpetual_statistics" }
 pentagon_pizza_index = { path = "crates/widgets/pentagon_pizza_index" }
 prediction_market = { path = "crates/widgets/prediction_market" }
-profile_ui = { path = "crates/profile_ui" }
-settings_ui = { path = "crates/settings_ui" }
 solana_wallet = { path = "crates/widgets/solana_wallet" }
 ui_core = { path = "crates/ui_core" }
-updater_ui = { path = "crates/updater_ui" }
 volume_heatmap = { path = "crates/widgets/volume_heatmap" }
 watch_list = { path = "crates/widgets/watch_list" }
 x = { path = "crates/widgets/x" }
 widget = { path = "crates/widget" }
-# The registry's default enables the notification audio backend; the application's `audio`
-# feature decides whether its build has one (the acceptance build may run without ALSA).
 widget_registry = { path = "crates/widget_registry", default-features = false }
 
 [workspace.lints.clippy]

@@ -3,13 +3,6 @@ use std::{
     time::Duration,
 };
 
-use app_config::{
-    widget::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion},
-    workspace::{
-        PaneContentSpec, PaneSpec, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId,
-        WorkspaceLayout, WorkspacesDocument,
-    },
-};
 use coin_market_cap_fear_and_greed_index::{
     CoinMarketCapFearAndGreedIndexConfig, CoinMarketCapFearAndGreedIndexWidget,
     FearAndGreedDataError, FearAndGreedSnapshot, MISSING_VALUE, SentimentLevel,
@@ -19,12 +12,11 @@ use coin_market_cap_fear_and_greed_index::{
     },
     ui::band_colors,
 };
-use i18n::language::codes::LanguageCode;
-use kytrix_proto::types::v1 as proto_types;
-use kytrix_service_provider::service::{
-    connector::KytrixServiceConnector,
-    engine::ErrorCode,
-    fake_server::{FakeKytrixServer, FakeServiceState},
+use data_core::UnixMillis;
+use i18n::Locale;
+use kytrix_model::{
+    FearAndGreedIndex, FearAndGreedPoint as ModelFearAndGreedPoint, KytrixDataSource, KytrixError,
+    test_support::FakeKytrixHub,
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
@@ -47,80 +39,67 @@ use widget::{
 const COLLECTED_AT_UTC_0600: i64 = 1_792_821_600_000;
 const COLLECTED_AT_UTC_0700: i64 = 1_792_825_200_000;
 
-fn wire_point(date: &str, score: u32) -> proto_types::CoinMarketCapFearAndGreedIndexPoint {
-    proto_types::CoinMarketCapFearAndGreedIndexPoint {
-        date: date.to_owned(),
+fn model_point(date: &str, score: u32) -> ModelFearAndGreedPoint {
+    ModelFearAndGreedPoint {
+        date: SmolStr::new(date),
         score,
     }
 }
 
-fn wire_fear_snapshot() -> proto_types::CoinMarketCapFearAndGreedIndex {
-    proto_types::CoinMarketCapFearAndGreedIndex {
+fn model_fear_snapshot() -> FearAndGreedIndex {
+    FearAndGreedIndex {
         current: 22,
-        yesterday: Some(wire_point("2026-10-23", 18)),
-        last_week: Some(wire_point("2026-10-17", 45)),
-        last_month: Some(wire_point("2026-09-24", 63)),
-        last_year: Some(wire_point("2025-10-24", 84)),
-        yearly_high: Some(wire_point("2025-11-20T22:00:00Z", 91)),
-        yearly_low: Some(wire_point("2026-04-15", 11)),
-        timestamp: COLLECTED_AT_UTC_0600,
+        yesterday: Some(model_point("2026-10-23", 18)),
+        last_week: Some(model_point("2026-10-17", 45)),
+        last_month: Some(model_point("2026-09-24", 63)),
+        last_year: Some(model_point("2025-10-24", 84)),
+        yearly_high: Some(model_point("2025-11-20T22:00:00Z", 91)),
+        yearly_low: Some(model_point("2026-04-15", 11)),
+        timestamp: UnixMillis::new(COLLECTED_AT_UTC_0600).expect("valid timestamp"),
     }
 }
 
-fn wire_greed_snapshot() -> proto_types::CoinMarketCapFearAndGreedIndex {
-    proto_types::CoinMarketCapFearAndGreedIndex {
+fn model_greed_snapshot() -> FearAndGreedIndex {
+    FearAndGreedIndex {
         current: 78,
-        yesterday: Some(wire_point("2026-10-23", 68)),
-        last_week: Some(wire_point("2026-10-17", 52)),
-        last_month: Some(wire_point("2026-09-24", 35)),
-        last_year: Some(wire_point("2025-10-24", 15)),
-        yearly_high: Some(wire_point("2025-11-20T22:00:00Z", 93)),
-        yearly_low: Some(wire_point("2026-04-15", 12)),
-        timestamp: COLLECTED_AT_UTC_0700,
-    }
-}
-
-fn state_with_index(
-    result: Result<proto_types::CoinMarketCapFearAndGreedIndex, ErrorCode>,
-) -> FakeServiceState {
-    FakeServiceState {
-        fear_and_greed: result,
-        ..FakeServiceState::default()
+        yesterday: Some(model_point("2026-10-23", 68)),
+        last_week: Some(model_point("2026-10-17", 52)),
+        last_month: Some(model_point("2026-09-24", 35)),
+        last_year: Some(model_point("2025-10-24", 15)),
+        yearly_high: Some(model_point("2025-11-20T22:00:00Z", 93)),
+        yearly_low: Some(model_point("2026-04-15", 12)),
+        timestamp: UnixMillis::new(COLLECTED_AT_UTC_0700).expect("valid timestamp"),
     }
 }
 
 struct TestRig {
-    server: Arc<FakeKytrixServer>,
+    hub: Arc<FakeKytrixHub>,
     user_id: SmolStr,
 }
 
 impl TestRig {
-    fn set_index(&self, result: Result<proto_types::CoinMarketCapFearAndGreedIndex, ErrorCode>) {
-        self.server
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fear_and_greed = result;
+    fn set_index(&self, result: Result<FearAndGreedIndex, KytrixError>) {
+        self.hub.state.write().fear_and_greed = result;
     }
 }
 
 fn spawn_widget_harness(
-    initial: Result<proto_types::CoinMarketCapFearAndGreedIndex, ErrorCode>,
+    initial: Result<FearAndGreedIndex, KytrixError>,
     signed_in: bool,
 ) -> (WidgetTestHarness, TestRig) {
     let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));
     let rig_init = Arc::clone(&rig_slot);
     let harness = WidgetTestHarness::for_widget::<CoinMarketCapFearAndGreedIndexWidget>(
         CoinMarketCapFearAndGreedIndexConfig,
-        move |rt, services, host| {
-            let server = Arc::new(FakeKytrixServer::spawn_on(rt, state_with_index(initial)));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-            services.insert(Arc::new(connector));
+        move |_rt, services, host| {
+            let hub = Arc::new(FakeKytrixHub::new());
+            hub.state.write().fear_and_greed = initial;
+            let user_id = SmolStr::new_static("test-user");
+            services.insert::<dyn KytrixDataSource>(Arc::clone(&hub) as Arc<dyn KytrixDataSource>);
             if signed_in {
                 host.account.set(Some(user_id.clone()));
             }
-            *rig_init.lock().expect("rig slot") = Some(TestRig { server, user_id });
+            *rig_init.lock().expect("rig slot") = Some(TestRig { hub, user_id });
         },
     );
     let rig = rig_slot
@@ -157,12 +136,12 @@ fn model_validation_config_roundtrip_bands_and_formatting() {
     let encoded = VersionedWidgetConfig::encode(&CoinMarketCapFearAndGreedIndexConfig)
         .expect("encode config");
     assert_eq!(
-        encoded.schema_version(),
+        encoded.schema_version,
         CoinMarketCapFearAndGreedIndexConfig::SCHEMA_VERSION
     );
     assert_eq!(
         encoded.decode::<CoinMarketCapFearAndGreedIndexConfig>(),
-        CoinMarketCapFearAndGreedIndexConfig
+        Some(CoinMarketCapFearAndGreedIndexConfig)
     );
     let malformed = serde_json::from_str::<VersionedWidgetConfig>(
         r#"{"schema_version":1,"payload":"invalid"}"#,
@@ -170,6 +149,10 @@ fn model_validation_config_roundtrip_bands_and_formatting() {
     .expect("envelope parse");
     assert_eq!(
         malformed.decode::<CoinMarketCapFearAndGreedIndexConfig>(),
+        None
+    );
+    assert_eq!(
+        decode_or_default::<CoinMarketCapFearAndGreedIndexConfig>(Some(malformed)),
         CoinMarketCapFearAndGreedIndexConfig
     );
     assert_eq!(
@@ -202,19 +185,18 @@ fn model_validation_config_roundtrip_bands_and_formatting() {
     }
 
     let empty =
-        FearAndGreedSnapshot::from_wire(proto_types::CoinMarketCapFearAndGreedIndex::default())
-            .expect("empty response parses");
+        FearAndGreedSnapshot::from_model(FearAndGreedIndex::default()).expect("empty parses");
     assert!(empty.is_empty());
 
-    let parsed = FearAndGreedSnapshot::from_wire(wire_fear_snapshot()).expect("valid snapshot");
+    let parsed = FearAndGreedSnapshot::from_model(model_fear_snapshot()).expect("valid snapshot");
     assert!(!parsed.is_empty());
     assert_eq!(parsed.current, 22);
     assert_eq!(parsed.current_level(), SentimentLevel::Fear);
 
-    let mut bad_point = wire_fear_snapshot();
-    bad_point.yesterday = Some(wire_point("2026-10-23", 150));
+    let mut bad_point = model_fear_snapshot();
+    bad_point.yesterday = Some(model_point("2026-10-23", 150));
     assert_eq!(
-        FearAndGreedSnapshot::from_wire(bad_point),
+        FearAndGreedSnapshot::from_model(bad_point),
         Err(FearAndGreedDataError::ScoreOutOfRange { value: 150 })
     );
 
@@ -280,7 +262,7 @@ fn model_validation_config_roundtrip_bands_and_formatting() {
 
 #[test]
 fn signed_out_sign_in_live_gauge_manual_refresh_info_toggles_and_pixel_change() {
-    let (mut harness, rig) = spawn_widget_harness(Ok(wire_fear_snapshot()), false);
+    let (mut harness, rig) = spawn_widget_harness(Ok(model_fear_snapshot()), false);
 
     assert_contains_text(
         harness.window(),
@@ -368,7 +350,7 @@ fn signed_out_sign_in_live_gauge_manual_refresh_info_toggles_and_pixel_change() 
     assert_region_non_uniform(&img_fear, gauge_rect);
     assert_region_non_uniform(&img_fear, pane_rect);
 
-    rig.set_index(Ok(wire_greed_snapshot()));
+    rig.set_index(Ok(model_greed_snapshot()));
     harness.click_a11y(accesskit::Role::Button, "Refresh");
 
     harness.pump_until(Duration::from_secs(5), |h| {
@@ -420,7 +402,7 @@ fn signed_out_sign_in_live_gauge_manual_refresh_info_toggles_and_pixel_change() 
     harness.pump_frame(16.6);
 
     harness.set_reduce_motion(true);
-    let mut extreme_greed = wire_greed_snapshot();
+    let mut extreme_greed = model_greed_snapshot();
     extreme_greed.current = 92;
     rig.set_index(Ok(extreme_greed));
     harness.click_a11y(accesskit::Role::Button, "Refresh");
@@ -445,12 +427,12 @@ fn signed_out_sign_in_live_gauge_manual_refresh_info_toggles_and_pixel_change() 
 
 #[test]
 fn empty_state_validation_errors_rpc_errors_missing_rows_and_retry_recovery() {
-    let empty_wire = proto_types::CoinMarketCapFearAndGreedIndex {
+    let empty_model = FearAndGreedIndex {
         current: 50,
-        timestamp: 0,
-        ..proto_types::CoinMarketCapFearAndGreedIndex::default()
+        timestamp: UnixMillis::ZERO,
+        ..FearAndGreedIndex::default()
     };
-    let (mut harness, rig) = spawn_widget_harness(Ok(empty_wire), true);
+    let (mut harness, rig) = spawn_widget_harness(Ok(empty_model), true);
 
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("No data"))
@@ -458,15 +440,15 @@ fn empty_state_validation_errors_rpc_errors_missing_rows_and_retry_recovery() {
     assert_has_a11y_role(harness.window(), accesskit::Role::Status, "No data");
     assert_no_visible_text_overlap(harness.window());
 
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "暂无数据");
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
     assert_contains_text(harness.window(), "No data");
 
-    let invalid_over_100 = proto_types::CoinMarketCapFearAndGreedIndex {
+    let invalid_over_100 = FearAndGreedIndex {
         current: 101,
-        timestamp: COLLECTED_AT_UTC_0600,
-        ..proto_types::CoinMarketCapFearAndGreedIndex::default()
+        timestamp: UnixMillis::new(COLLECTED_AT_UTC_0600).expect("ts"),
+        ..FearAndGreedIndex::default()
     };
     rig.set_index(Ok(invalid_over_100));
     harness.click_a11y(accesskit::Role::Button, "Refresh");
@@ -478,10 +460,10 @@ fn empty_state_validation_errors_rpc_errors_missing_rows_and_retry_recovery() {
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
     assert_no_visible_text_overlap(harness.window());
 
-    let invalid_negative_wrapped = proto_types::CoinMarketCapFearAndGreedIndex {
+    let invalid_negative_wrapped = FearAndGreedIndex {
         current: (-1_i32) as u32,
-        timestamp: COLLECTED_AT_UTC_0600,
-        ..proto_types::CoinMarketCapFearAndGreedIndex::default()
+        timestamp: UnixMillis::new(COLLECTED_AT_UTC_0600).expect("ts"),
+        ..FearAndGreedIndex::default()
     };
     rig.set_index(Ok(invalid_negative_wrapped));
     harness.click_a11y(accesskit::Role::Button, "Retry");
@@ -491,7 +473,7 @@ fn empty_state_validation_errors_rpc_errors_missing_rows_and_retry_recovery() {
             .any(|t| t.contains("invalid score: 4294967295"))
     });
 
-    rig.set_index(Err(ErrorCode::UpstreamUnavailable));
+    rig.set_index(Err(KytrixError::UpstreamUnavailable));
     harness.click_a11y(accesskit::Role::Button, "Retry");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -499,10 +481,10 @@ fn empty_state_validation_errors_rpc_errors_missing_rows_and_retry_recovery() {
             .any(|t| t.contains("The upstream service is unavailable"))
     });
 
-    let current_only = proto_types::CoinMarketCapFearAndGreedIndex {
+    let current_only = FearAndGreedIndex {
         current: 46,
-        timestamp: COLLECTED_AT_UTC_0600,
-        ..proto_types::CoinMarketCapFearAndGreedIndex::default()
+        timestamp: UnixMillis::new(COLLECTED_AT_UTC_0600).expect("ts"),
+        ..FearAndGreedIndex::default()
     };
     rig.set_index(Ok(current_only));
     harness.click_a11y(accesskit::Role::Button, "Retry");
@@ -515,8 +497,8 @@ fn empty_state_validation_errors_rpc_errors_missing_rows_and_retry_recovery() {
     assert_contains_text(harness.window(), "Yearly Low (—)");
     assert_no_visible_text_overlap(harness.window());
 
-    let mut invalid_point = wire_fear_snapshot();
-    invalid_point.last_week = Some(wire_point("2026-10-17", 180));
+    let mut invalid_point = model_fear_snapshot();
+    invalid_point.last_week = Some(model_point("2026-10-17", 180));
     rig.set_index(Ok(invalid_point));
     harness.click_a11y(accesskit::Role::Button, "Refresh");
     harness.pump_until(Duration::from_secs(5), |h| {
@@ -532,14 +514,14 @@ fn empty_state_validation_errors_rpc_errors_missing_rows_and_retry_recovery() {
     );
     assert_no_visible_text_overlap(harness.window());
 
-    rig.set_index(Ok(wire_fear_snapshot()));
+    rig.set_index(Ok(model_fear_snapshot()));
     harness.click_a11y(accesskit::Role::Button, "Retry");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t == "22")
     });
     assert_not_contains_text(harness.window(), "invalid score: 180");
 
-    rig.set_index(Err(ErrorCode::EntitlementRequired));
+    rig.set_index(Err(KytrixError::EntitlementRequired));
     harness.click_a11y(accesskit::Role::Button, "Refresh");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -600,16 +582,13 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, host| {
-            let server = Arc::new(FakeKytrixServer::spawn_on(
-                rt,
-                state_with_index(Ok(wire_fear_snapshot())),
-            ));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-            services.insert(Arc::new(connector));
+        move |_rt, services, host| {
+            let hub = Arc::new(FakeKytrixHub::new());
+            hub.state.write().fear_and_greed = Ok(model_fear_snapshot());
+            let user_id = SmolStr::new_static("test-user");
+            services.insert::<dyn KytrixDataSource>(Arc::clone(&hub) as Arc<dyn KytrixDataSource>);
             host.account.set(Some(user_id.clone()));
-            *rig_init.lock().expect("rig slot") = Some(TestRig { server, user_id });
+            *rig_init.lock().expect("rig slot") = Some(TestRig { hub, user_id });
         },
     );
     let rig = rig_slot
@@ -639,7 +618,7 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     harness.set_time_zone(UtcOffset::UTC);
     assert_contains_text(harness.window(), "Time · 2026-10-24 06:00");
 
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "恐惧");
     assert_contains_text(harness.window(), "历史数据");
     assert_contains_text(harness.window(), "昨天");
@@ -658,7 +637,7 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     assert_not_blank(&harness.readback());
     harness.resize(1280.0, 800.0);
 
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
     assert_contains_text(harness.window(), "Historical Values");
     assert_contains_text(harness.window(), "Yearly High (2025-11-20)");
 
@@ -679,7 +658,7 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     harness.pump_frame(16.6);
     assert_not_contains_text(harness.window(), "Historical Values");
 
-    rig.set_index(Err(ErrorCode::UpstreamUnavailable));
+    rig.set_index(Err(KytrixError::UpstreamUnavailable));
 
     {
         let (window, reactive) = harness
@@ -700,7 +679,7 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     assert_contains_text(harness.window(), "Fear");
     assert_contains_text(harness.window(), "Yearly High (2025-11-20)");
 
-    rig.set_index(Ok(wire_fear_snapshot()));
+    rig.set_index(Ok(model_fear_snapshot()));
     harness.run_standard_ui_gates();
 
     harness.resize(420.0, 340.0);
@@ -735,13 +714,12 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
     );
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
-    let server = FakeKytrixServer::spawn_on(
-        harness.runtime.handle(),
-        state_with_index(Ok(wire_greed_snapshot())),
-    );
-    let (connector, _) =
-        KytrixServiceConnector::spawn_for_test_server(harness.runtime.handle(), server.url.clone());
-    harness.host.services.insert(Arc::new(connector));
+    let hub = Arc::new(FakeKytrixHub::new());
+    hub.state.write().fear_and_greed = Ok(model_greed_snapshot());
+    harness
+        .host
+        .services
+        .insert::<dyn KytrixDataSource>(hub as Arc<dyn KytrixDataSource>);
     harness.click_a11y(accesskit::Role::Button, "Retry");
 
     harness.pump_until(Duration::from_secs(5), |h| {
@@ -751,5 +729,4 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
     assert_no_visible_text_overlap(harness.window());
     let idle = harness.pump_until_idle(120);
     assert!(idle.idle);
-    drop(server);
 }

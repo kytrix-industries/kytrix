@@ -5,13 +5,11 @@ use std::{
 };
 
 use ahash::AHashMap;
-use app_config::widget::WidgetConfigSchemaVersion;
-use i18n::{language::codes::LanguageCode, t_smol};
-use market_participants_connector::connector::MarketParticipantsConnector;
-use market_participants_model::{
-    decimal::{Fraction, Quantity},
-    identifier::VenueId,
-    prediction::{PredictionEventRef, PredictionOrderBook, PredictionRange},
+use data_core::Decimal;
+use i18n::Locale;
+use market_model::{
+    CatalogReader, MarketDataSource, PredictionEventRef, PredictionEventsPage, PredictionLegRef,
+    PredictionOrderBook, PredictionRange, VenueId,
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
@@ -130,10 +128,7 @@ pub struct PredictionMarketWidget {
     series_channel: WidgetChannel<SeriesEvent>,
     book_channel: WidgetChannel<BookEvent>,
     streams: StreamScope<StreamSlot>,
-    dialog_rpc: KeyedRpcRunner<
-        DialogRpcSlot,
-        Result<market_participants_model::prediction::PredictionEventsPage, PredictionMarketError>,
-    >,
+    dialog_rpc: KeyedRpcRunner<DialogRpcSlot, Result<PredictionEventsPage, PredictionMarketError>>,
     revisions: Arc<AtomicU64>,
     snapshot: Option<Arc<PredictionMarketSnapshot>>,
     series_error: Option<PredictionMarketError>,
@@ -141,15 +136,12 @@ pub struct PredictionMarketWidget {
     book_snapshot: Option<Arc<PredictionOrderBook>>,
     grouped_book: Option<GroupedPredictionBook>,
     book_leg_label: Option<SmolStr>,
-    book_target_key: Option<(
-        PredictionEventRef,
-        market_participants_model::outcome::OutcomeLegRef,
-    )>,
+    book_target_key: Option<(PredictionEventRef, PredictionLegRef)>,
     book_loading: bool,
     book_missing: bool,
     book_error: Option<PredictionBookError>,
-    prev_ask_sizes: AHashMap<Fraction, Quantity>,
-    prev_bid_sizes: AHashMap<Fraction, Quantity>,
+    prev_ask_sizes: AHashMap<Decimal, Decimal>,
+    prev_bid_sizes: AHashMap<Decimal, Decimal>,
     book_scroll_offset: usize,
     pointer_local_x: Option<f32>,
     split_drag: Option<SplitDragState>,
@@ -163,7 +155,7 @@ pub struct PredictionMarketWidget {
     actions: WidgetActionQueue,
     dialog_actions: DialogActionQueue,
     seen_catalog_gen: u64,
-    last_language: LanguageCode,
+    last_language: Locale,
     last_time_zone: UtcOffset,
     last_viewport: LogicalSize,
     last_chart_size: LogicalSize,
@@ -413,7 +405,7 @@ impl Widget for PredictionMarketWidget {
             dialog: None,
             actions,
             dialog_actions,
-            seen_catalog_gen: ctx.host.catalog.generation(),
+            seen_catalog_gen: combined_catalog_gen(ctx),
             last_language: ctx.host.language.current(),
             last_time_zone: ctx.host.current_time_zone(ctx.reactive),
             last_viewport: ctx.ui.window.viewport,
@@ -456,7 +448,7 @@ impl Widget for PredictionMarketWidget {
 
         self.reconcile_external_popup_dismiss(ctx);
 
-        let catalog_gen = ctx.host.catalog.generation();
+        let catalog_gen = combined_catalog_gen(ctx);
         if catalog_gen != self.seen_catalog_gen {
             self.seen_catalog_gen = catalog_gen;
             let waiting_unloaded = matches!(self.waiting, Some(WaitingState::MarketUnloaded(_)));
@@ -890,14 +882,14 @@ impl Widget for PredictionMarketWidget {
 
 impl PredictionMarketWidget {
     fn has_loaded_prediction_route(&self, ctx: &WidgetContext<'_>) -> bool {
-        let Some(connector) = ctx.host.service::<MarketParticipantsConnector>() else {
+        let Some(catalog) = ctx.host.service::<dyn CatalogReader>() else {
             return false;
         };
-        if loaded_event_venues(&connector).is_empty() {
+        if loaded_event_venues(catalog.as_ref()).is_empty() {
             return false;
         }
         match &self.config.event {
-            Some(event) => is_route_loaded(&connector, &event.route),
+            Some(event) => is_route_loaded(catalog.as_ref(), &event.route),
             None => true,
         }
     }
@@ -928,7 +920,7 @@ impl PredictionMarketWidget {
             self.book_target_key = None;
         }
 
-        let Some(connector) = ctx.host.service::<MarketParticipantsConnector>() else {
+        let Some(market_source) = ctx.host.service::<dyn MarketDataSource>() else {
             self.waiting = Some(WaitingState::MarketUnloaded(supported_event_venues()));
             self.snapshot = None;
             self.clear_book_state();
@@ -962,11 +954,10 @@ impl PredictionMarketWidget {
         let market = self.config.market.clone();
         let range = self.config.range;
         let revisions = Arc::clone(&self.revisions);
-        let conn_for_series = Arc::clone(&connector);
         self.streams
             .start_or_replace(StreamSlot::Series, move |_epoch, cancel| {
                 run_series_stream(
-                    conn_for_series,
+                    market_source,
                     event_ref,
                     market,
                     range,
@@ -1025,7 +1016,7 @@ impl PredictionMarketWidget {
         self.book_target_key = Some(key);
         self.book_loading = self.book_snapshot.is_none();
 
-        let Some(connector) = ctx.host.service::<MarketParticipantsConnector>() else {
+        let Some(market_source) = ctx.host.service::<dyn MarketDataSource>() else {
             self.book_loading = false;
             return;
         };
@@ -1033,7 +1024,7 @@ impl PredictionMarketWidget {
         let sender = self.book_channel.sender();
         self.streams
             .start_or_replace(StreamSlot::OrderBook, move |_epoch, cancel| {
-                run_order_book_stream(connector, target, cancel, sender)
+                run_order_book_stream(market_source, target, cancel, sender)
             });
     }
 
@@ -1058,10 +1049,13 @@ impl PredictionMarketWidget {
     }
 
     fn open_event_dialog(&mut self, ctx: &mut WidgetContext<'_>) {
-        let Some(connector) = ctx.host.service::<MarketParticipantsConnector>() else {
+        let (Some(market_source), Some(catalog)) = (
+            ctx.host.service::<dyn MarketDataSource>(),
+            ctx.host.service::<dyn CatalogReader>(),
+        ) else {
             return;
         };
-        let venues = loaded_event_venues(&connector);
+        let venues = loaded_event_venues(catalog.as_ref());
         if venues.is_empty() {
             return;
         }
@@ -1091,7 +1085,7 @@ impl PredictionMarketWidget {
         self.dialog = Some(dialog);
         self.dialog_rpc
             .call(DialogRpcSlot::EventsPage, move |cancel| {
-                fetch_events_page(connector, req, cancel)
+                fetch_events_page(market_source, req, cancel)
             });
     }
 
@@ -1099,7 +1093,7 @@ impl PredictionMarketWidget {
         let Some(dialog) = self.dialog.as_ref() else {
             return;
         };
-        let Some(connector) = ctx.host.service::<MarketParticipantsConnector>() else {
+        let Some(market_source) = ctx.host.service::<dyn MarketDataSource>() else {
             if let Some(dialog) = self.dialog.as_mut() {
                 dialog.fail(PredictionMarketError::ServiceUnavailable);
             }
@@ -1108,7 +1102,7 @@ impl PredictionMarketWidget {
         let req = dialog.current_request();
         self.dialog_rpc
             .call(DialogRpcSlot::EventsPage, move |cancel| {
-                fetch_events_page(connector, req, cancel)
+                fetch_events_page(market_source, req, cancel)
             });
     }
 
@@ -1576,7 +1570,7 @@ impl PredictionMarketWidget {
             .iter()
             .map(|c| {
                 SelectOption::new(
-                    SmolStr::new(c.market.native_market.as_str()),
+                    c.market.market_id.clone(),
                     truncate_chars(&c.label, max_chars),
                 )
             })
@@ -1777,7 +1771,7 @@ impl PredictionMarketWidget {
         }
 
         if hidden > 0 {
-            let more = t_smol!(
+            let more = i18n::t!(
                 ctx.host.language.translate(),
                 "widget.prediction_market.more_lines",
                 count = hidden
@@ -2218,7 +2212,7 @@ impl PredictionMarketWidget {
             .last_text
             .as_ref()
             .map(|price| {
-                t_smol!(
+                i18n::t!(
                     ctx.host.language.translate(),
                     "widget.prediction_market.book.last",
                     price = price
@@ -2235,7 +2229,7 @@ impl PredictionMarketWidget {
             );
         }
         if let Some(spread) = &grouped.spread_text {
-            let spread_label = t_smol!(
+            let spread_label = i18n::t!(
                 ctx.host.language.translate(),
                 "widget.prediction_market.book.spread",
                 spread = spread
@@ -2434,6 +2428,15 @@ fn wire_book_scroll(
             }
             Propagation::Continue
         });
+}
+
+fn combined_catalog_gen(ctx: &WidgetContext<'_>) -> u64 {
+    let host_gen = ctx.host.catalog.generation();
+    let reader_gen = ctx
+        .host
+        .service::<dyn CatalogReader>()
+        .map_or(0, |catalog| catalog.snapshot().generation());
+    host_gen ^ reader_gen.rotate_left(17)
 }
 
 fn trigger_rect(ui: &UiContext<'_>, node: Option<NodeId>) -> LogicalRect {

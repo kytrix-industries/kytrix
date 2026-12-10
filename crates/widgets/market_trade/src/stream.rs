@@ -1,130 +1,61 @@
 use std::sync::Arc;
 
-use futures::StreamExt;
-use market_participants_connector::{
-    catalog::error::CatalogError, connector::MarketParticipantsConnector,
-    market::error::MarketError,
-};
-use market_participants_model::{
-    decimal::validate_timestamp,
-    listing::route::VenueListingKey,
-    market::{book::ListingTrade, selection::InstrumentSelection},
-};
+use data_core::{LocalizedError as _, StreamCloseReason, StreamEvent, StreamState};
+use market_model::{InstrumentSelection, MarketDataSource, MarketError, MarketTrade};
 use smol_str::{SmolStr, format_smolstr};
 use widget::prelude::{ChannelSender, FailureSpec, LanguageState, LocalizedText, StreamScope};
 
-use crate::model::MAX_TRADES;
+use crate::model::{MAX_TRADES, is_valid_trade};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarketTradeError {
-    MarketNotLoaded,
-    UnsupportedCapability { route: SmolStr, capability: SmolStr },
-    Disconnected { cause: SmolStr },
-    Timeout { operation: SmolStr, timeout_ms: u64 },
-    ServiceClosed,
-    Network { cause: SmolStr },
-    Protocol { operation: SmolStr },
-    Configuration { detail: SmolStr },
-    Catalog { detail: SmolStr },
+    Market(MarketError),
+    StreamClosed(StreamCloseReason),
 }
 
 impl MarketTradeError {
-    pub fn from_market_error(error: &MarketError) -> Self {
-        if error.is_venue_not_loaded() {
-            return Self::MarketNotLoaded;
-        }
-        match error {
-            MarketError::Catalog(catalog_error)
-                if matches!(
-                    catalog_error.as_ref(),
-                    CatalogError::RouteNotRegistered { .. } | CatalogError::CatalogNotLoaded { .. }
-                ) =>
-            {
-                Self::MarketNotLoaded
-            }
-            MarketError::UnsupportedCapability { route, capability } => {
-                Self::UnsupportedCapability {
-                    route: format_smolstr!("{route}"),
-                    capability: format_smolstr!("{capability}"),
-                }
-            }
-            MarketError::Disconnected(reason) => Self::Disconnected {
-                cause: format_smolstr!("{reason}"),
-            },
-            MarketError::Timeout {
-                operation,
-                timeout_ms,
-            } => Self::Timeout {
-                operation: operation.clone(),
-                timeout_ms: *timeout_ms,
-            },
-            MarketError::ServiceClosed => Self::ServiceClosed,
-            MarketError::Network(network) => Self::Network {
-                cause: format_smolstr!("{network}"),
-            },
-            MarketError::Protocol { operation } => Self::Protocol {
-                operation: operation.clone(),
-            },
-            MarketError::Configuration(detail) => Self::Configuration {
-                detail: detail.clone(),
-            },
-            MarketError::Catalog(catalog_error) => Self::Catalog {
-                detail: format_smolstr!("{catalog_error}"),
-            },
-            MarketError::CatalogSource(source_error) => Self::Catalog {
-                detail: format_smolstr!("{source_error}"),
-            },
-            MarketError::ListingRouteMismatch { .. }
-            | MarketError::Model(_)
-            | MarketError::InvalidRequest { .. } => Self::Configuration {
-                detail: format_smolstr!("{error}"),
-            },
-        }
+    pub const fn is_market_unloaded(&self) -> bool {
+        matches!(self, Self::Market(MarketError::VenueNotLoaded(_)))
     }
 
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
-            Self::MarketNotLoaded => "market_not_loaded",
-            Self::UnsupportedCapability { .. } => "unsupported_capability",
-            Self::Disconnected { .. } => "disconnected",
-            Self::Timeout { .. } => "timeout",
-            Self::ServiceClosed => "service_closed",
-            Self::Network { .. } => "network",
-            Self::Protocol { .. } => "protocol",
-            Self::Configuration { .. } => "configuration",
-            Self::Catalog { .. } => "catalog",
+            Self::Market(error) => error.i18n_key(),
+            Self::StreamClosed(reason) => reason.i18n_key(),
         }
     }
 
     pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
         let tr = lang.translate();
         match self {
-            Self::MarketNotLoaded => lang.text("instrument_selector.market_not_loaded"),
-            Self::UnsupportedCapability { route, capability } => tr.translate_with(
-                "error.market.unsupported_capability",
-                &[("capability", capability), ("route", route)],
-            ),
-            Self::Disconnected { cause } => {
-                tr.translate_with("error.market.disconnected", &[("cause", cause)])
+            Self::Market(error) => {
+                let key = error.i18n_key();
+                match error {
+                    MarketError::VenueNotLoaded(_) => {
+                        lang.text("instrument_selector.market_not_loaded")
+                    }
+                    MarketError::CredentialsRequired(venue) => {
+                        let market = lang.text(venue.display_name_key());
+                        tr.format(key, &[("market", &market)])
+                    }
+                    MarketError::UnsupportedCapability { route, capability } => {
+                        let route_s =
+                            format_smolstr!("{}:{}", route.venue.as_str(), route.scope.as_str());
+                        let cap_s = format_smolstr!("{capability:?}");
+                        tr.format(key, &[("capability", &cap_s), ("route", &route_s)])
+                    }
+                    MarketError::Network { reason, .. } => tr.format(key, &[("cause", reason)]),
+                    MarketError::Protocol { reason } => tr.format(key, &[("operation", reason)]),
+                    MarketError::ListingNotFound(_)
+                    | MarketError::NoOrderBook
+                    | MarketError::RateLimited
+                    | MarketError::Timeout
+                    | MarketError::InvalidRequest { .. }
+                    | MarketError::Cancelled
+                    | MarketError::ServiceClosed => lang.text(key),
+                }
             }
-            Self::Timeout {
-                operation,
-                timeout_ms,
-            } => tr.translate_with(
-                "error.market.timeout",
-                &[("operation", operation), ("timeout_ms", timeout_ms)],
-            ),
-            Self::ServiceClosed => lang.text("error.market.service_closed"),
-            Self::Network { cause } => {
-                tr.translate_with("error.market.network", &[("cause", cause)])
-            }
-            Self::Protocol { operation } => {
-                tr.translate_with("error.market.protocol", &[("operation", operation)])
-            }
-            Self::Configuration { detail } => {
-                tr.translate_with("error.market.configuration", &[("detail", detail)])
-            }
-            Self::Catalog { detail } => detail.clone(),
+            Self::StreamClosed(reason) => lang.text(reason.i18n_key()),
         }
     }
 
@@ -140,35 +71,31 @@ impl MarketTradeError {
 pub enum TradeStreamEvent {
     LoadingHistory,
     HistoryLoaded {
-        history: Vec<ListingTrade>,
-        buffered: Vec<ListingTrade>,
+        history: Vec<MarketTrade>,
+        buffered: Vec<MarketTrade>,
     },
-    LiveTrade(Box<ListingTrade>),
+    LiveTrade(MarketTrade),
     Failed(MarketTradeError),
 }
 
 pub fn spawn_trade_stream(
     scope: &mut StreamScope<()>,
-    connector: Arc<MarketParticipantsConnector>,
+    source: Arc<dyn MarketDataSource>,
     selection: InstrumentSelection,
     sender: ChannelSender<TradeStreamEvent>,
 ) {
     let listing = selection.listing;
-    let route = listing.route.clone();
     scope.start_or_replace((), move |_epoch, cancel| async move {
-        let market = connector.market();
         let subscribed = tokio::select! {
             biased;
             () = cancel.cancelled() => return,
-            res = market.market(route.clone()).trades(listing.clone()).subscribe() => res,
+            res = source.subscribe_trades(listing.clone()) => res,
         };
         let mut trade_stream = match subscribed {
             Ok(stream) => stream,
             Err(error) => {
                 let _ = sender
-                    .send_event(TradeStreamEvent::Failed(
-                        MarketTradeError::from_market_error(&error),
-                    ))
+                    .send_event(TradeStreamEvent::Failed(MarketTradeError::Market(error)))
                     .await;
                 return;
             }
@@ -182,14 +109,10 @@ pub fn spawn_trade_stream(
             return;
         }
 
-        let history_fut = market
-            .market(route)
-            .trades(listing.clone())
-            .limit(MAX_TRADES as u16)
-            .fetch();
+        let history_fut = source.trades(listing.clone(), MAX_TRADES);
         tokio::pin!(history_fut);
 
-        let mut buffered: Vec<ListingTrade> = Vec::with_capacity(32);
+        let mut buffered: Vec<MarketTrade> = Vec::with_capacity(32);
         let mut stream_ended_during_fetch = false;
 
         let history_result = loop {
@@ -197,21 +120,30 @@ pub fn spawn_trade_stream(
                 biased;
                 () = cancel.cancelled() => return,
                 res = &mut history_fut => break res,
-                next = trade_stream.next(), if !stream_ended_during_fetch => {
+                next = trade_stream.recv(), if !stream_ended_during_fetch => {
                     match next {
-                        Some(Ok(trade)) => {
-                            if is_valid_trade_for_listing(&listing, &trade) {
+                        Some(StreamEvent::Item(trade)) => {
+                            if is_valid_trade(&trade) {
                                 buffered.push(trade);
                             }
                         }
-                        Some(Err(error)) => {
-                            let _ = sender
-                                .send_event(TradeStreamEvent::Failed(
-                                    MarketTradeError::from_market_error(&error),
-                                ))
-                                .await;
-                            return;
+                        Some(StreamEvent::GapDetected) => {}
+                        Some(StreamEvent::Status(StreamState::Closed(reason))) => {
+                            if matches!(
+                                reason,
+                                StreamCloseReason::Completed | StreamCloseReason::Cancelled
+                            ) {
+                                stream_ended_during_fetch = true;
+                            } else {
+                                let _ = sender
+                                    .send_event(TradeStreamEvent::Failed(
+                                        MarketTradeError::StreamClosed(reason),
+                                    ))
+                                    .await;
+                                return;
+                            }
                         }
+                        Some(StreamEvent::Status(_)) => {}
                         None => {
                             stream_ended_during_fetch = true;
                         }
@@ -221,15 +153,10 @@ pub fn spawn_trade_stream(
         };
 
         let history = match history_result {
-            Ok(trades) => trades
-                .into_iter()
-                .filter(|trade| is_valid_trade_for_listing(&listing, trade))
-                .collect(),
+            Ok(trades) => trades.into_iter().filter(is_valid_trade).collect(),
             Err(error) => {
                 let _ = sender
-                    .send_event(TradeStreamEvent::Failed(
-                        MarketTradeError::from_market_error(&error),
-                    ))
+                    .send_event(TradeStreamEvent::Failed(MarketTradeError::Market(error)))
                     .await;
                 return;
             }
@@ -251,36 +178,66 @@ pub fn spawn_trade_stream(
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                next = trade_stream.next() => {
+                next = trade_stream.recv() => {
                     match next {
-                        Some(Ok(trade)) => {
-                            if is_valid_trade_for_listing(&listing, &trade)
+                        Some(StreamEvent::Item(trade)) => {
+                            if is_valid_trade(&trade)
                                 && sender
-                                    .send_event(TradeStreamEvent::LiveTrade(Box::new(trade)))
+                                    .send_event(TradeStreamEvent::LiveTrade(trade))
                                     .await
                                     .is_err()
                             {
                                 return;
                             }
                         }
-                        Some(Err(error)) => {
-                            let _ = sender
-                                .send_event(TradeStreamEvent::Failed(
-                                    MarketTradeError::from_market_error(&error),
-                                ))
-                                .await;
+                        Some(StreamEvent::GapDetected) => {
+                            let resync = tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => return,
+                                res = source.trades(listing.clone(), MAX_TRADES) => res,
+                            };
+                            match resync {
+                                Ok(trades) => {
+                                    let valid = trades.into_iter().filter(is_valid_trade).collect();
+                                    if sender
+                                        .send_event(TradeStreamEvent::HistoryLoaded {
+                                            history: valid,
+                                            buffered: Vec::new(),
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                Err(error) => {
+                                    let _ = sender
+                                        .send_event(TradeStreamEvent::Failed(
+                                            MarketTradeError::Market(error),
+                                        ))
+                                        .await;
+                                    return;
+                                }
+                            }
+                        }
+                        Some(StreamEvent::Status(StreamState::Closed(reason))) => {
+                            if !matches!(
+                                reason,
+                                StreamCloseReason::Completed | StreamCloseReason::Cancelled
+                            ) {
+                                let _ = sender
+                                    .send_event(TradeStreamEvent::Failed(
+                                        MarketTradeError::StreamClosed(reason),
+                                    ))
+                                    .await;
+                            }
                             return;
                         }
+                        Some(StreamEvent::Status(_)) => {}
                         None => return,
                     }
                 }
             }
         }
     });
-}
-
-fn is_valid_trade_for_listing(expected: &VenueListingKey, trade: &ListingTrade) -> bool {
-    trade.listing == *expected
-        && validate_timestamp(trade.timestamp, "trade.timestamp").is_ok()
-        && trade.validate().is_ok()
 }

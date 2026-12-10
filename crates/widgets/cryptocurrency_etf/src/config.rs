@@ -1,5 +1,5 @@
-use app_config::widget::{WidgetConfig, WidgetConfigSchemaVersion};
 use serde::{Deserialize, Serialize};
+use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
 
 use crate::model::{EtfAsset, EtfDataset, EtfFundSelection, EtfWindow};
 

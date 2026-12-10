@@ -1,12 +1,8 @@
 use std::{cell::RefCell, rc::Rc};
 
-use app_config::widget::WidgetConfigSchemaVersion;
-use market_participants_connector::{
-    connector::MarketParticipantsConnector, venue::definition::venues_supporting,
-};
-use market_participants_model::{
-    market::{selection::InstrumentSelection, units::Side},
-    routing::CapabilityId,
+use market_model::{
+    CapabilityId, CatalogReader, InstrumentSelection, MarketDataSource, MarketError, TradeSide,
+    venues_supporting,
 };
 use time::UtcOffset;
 use ui_core::{math::px, style::LayoutStyle, tree::NodeId};
@@ -61,7 +57,8 @@ pub struct MarketTradeWidget {
     scroll_y: f32,
     viewport_height: f32,
     pending_scroll_delta: Rc<RefCell<f32>>,
-    catalog_generation: u64,
+    host_catalog_generation: u64,
+    reader_catalog_generation: u64,
     last_time_zone: UtcOffset,
 }
 
@@ -119,7 +116,8 @@ impl MarketTradeWidget {
         self.streams.stop_all();
         let _ = self.channel.advance_epoch();
         *self.pending_scroll_delta.borrow_mut() = 0.0;
-        self.catalog_generation = ctx.host.catalog.generation();
+        self.host_catalog_generation = ctx.host.catalog.generation();
+        self.reader_catalog_generation = current_reader_generation(ctx);
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
 
         if !keep_existing_store {
@@ -134,8 +132,8 @@ impl MarketTradeWidget {
             self.active_selection = None;
             let loaded = ctx
                 .host
-                .service::<MarketParticipantsConnector>()
-                .is_some_and(|connector| any_supported_venue_loaded(&connector));
+                .service::<dyn CatalogReader>()
+                .is_some_and(|catalog| any_supported_venue_loaded(catalog.as_ref()));
             self.phase = if loaded {
                 ActivePhase::NoSelectionReady
             } else {
@@ -160,36 +158,48 @@ impl MarketTradeWidget {
             }
         }
 
-        let Some(connector) = ctx.host.service::<MarketParticipantsConnector>() else {
+        let (Some(catalog), Some(source)) = (
+            ctx.host.service::<dyn CatalogReader>(),
+            ctx.host.service::<dyn MarketDataSource>(),
+        ) else {
             self.phase = ActivePhase::MarketUnloaded;
             self.sync_tab_status(tab, &ctx.host.language);
             return;
         };
 
-        if connector.venues().scope(&selection.listing.route).is_none() {
+        let snapshot = catalog.snapshot();
+        if snapshot.scope(&selection.listing.route).is_none() {
             self.phase = ActivePhase::MarketUnloaded;
             self.sync_tab_status(tab, &ctx.host.language);
             return;
         }
 
-        match connector.market().resolve_listing(&selection.listing) {
-            Ok(resolved) => {
-                let display = connector.catalog().cached_display();
-                self.metadata = Some(ListingDisplayMetadata::resolve(&resolved, &display));
+        match snapshot.get(&selection.listing) {
+            Some(listing_info)
+                if listing_info
+                    .capabilities
+                    .contains(CapabilityId::MarketTrade) =>
+            {
+                self.metadata = Some(ListingDisplayMetadata::from_listing(listing_info));
                 if !self.store.is_empty() {
                     self.render_grid(ctx, None);
                 }
                 self.phase = ActivePhase::Connecting;
                 let sender = self.channel.sender();
-                spawn_trade_stream(&mut self.streams, connector, selection, sender);
+                spawn_trade_stream(&mut self.streams, source, selection, sender);
             }
-            Err(error) => {
-                let mapped = MarketTradeError::from_market_error(&error);
-                self.phase = if mapped == MarketTradeError::MarketNotLoaded {
-                    ActivePhase::MarketUnloaded
-                } else {
-                    ActivePhase::Failed(mapped)
-                };
+            Some(_) => {
+                self.phase = ActivePhase::Failed(MarketTradeError::Market(
+                    MarketError::UnsupportedCapability {
+                        route: selection.listing.route,
+                        capability: CapabilityId::MarketTrade,
+                    },
+                ));
+            }
+            None => {
+                self.phase = ActivePhase::Failed(MarketTradeError::Market(
+                    MarketError::ListingNotFound(selection.listing),
+                ));
             }
         }
 
@@ -218,7 +228,7 @@ impl MarketTradeWidget {
         model
     }
 
-    fn render_grid(&mut self, ctx: &mut WidgetContext<'_>, flash_top_side: Option<Side>) {
+    fn render_grid(&mut self, ctx: &mut WidgetContext<'_>, flash_top_side: Option<TradeSide>) {
         clear_children(&mut ctx.ui, self.body_slot);
         if self.store.is_empty() {
             return;
@@ -269,7 +279,7 @@ impl MarketTradeWidget {
                 match col_idx {
                     0 => {
                         let text = format_trade_price(trade, precision);
-                        let color = ui.theme.market_color(trade.side == Side::Buy);
+                        let color = ui.theme.market_color(trade.side == TradeSide::Buy);
                         NumericText::raw(text)
                             .color(color)
                             .mount(ui, cell, LayoutStyle::default());
@@ -302,7 +312,7 @@ impl MarketTradeWidget {
             && !ctx.ui.theme.config.reduce_motion
             && let Some(&top_row) = mounted_rows.first()
         {
-            ctx.ui.trigger_tick_flash(top_row, side == Side::Buy);
+            ctx.ui.trigger_tick_flash(top_row, side == TradeSide::Buy);
         }
     }
 }
@@ -336,7 +346,8 @@ impl InstrumentTabWidget for MarketTradeWidget {
             scroll_y: 0.0,
             viewport_height: DEFAULT_VIEWPORT_HEIGHT_PX,
             pending_scroll_delta: Rc::new(RefCell::new(0.0)),
-            catalog_generation: ctx.host.catalog.generation(),
+            host_catalog_generation: ctx.host.catalog.generation(),
+            reader_catalog_generation: current_reader_generation(ctx),
             last_time_zone: ctx.host.current_time_zone(ctx.reactive),
         }
     }
@@ -348,13 +359,10 @@ impl InstrumentTabWidget for MarketTradeWidget {
         if !spec.accepts_venue(selection.listing.route.venue) {
             return false;
         }
-        if let Some(connector) = ctx.host.service::<MarketParticipantsConnector>()
-            && let Some(scope) = connector.venues().scope(&selection.listing.route)
+        if let Some(catalog) = ctx.host.service::<dyn CatalogReader>()
+            && let Some(scope) = catalog.snapshot().scope(&selection.listing.route)
         {
-            return scope
-                .capabilities
-                .iter()
-                .any(|cap| cap.capability == CapabilityId::MarketTrade);
+            return scope.capabilities.contains(CapabilityId::MarketTrade);
         }
         venues_supporting(CapabilityId::MarketTrade).contains(&selection.listing.route.venue)
     }
@@ -402,8 +410,11 @@ impl InstrumentTabWidget for MarketTradeWidget {
         active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
-        let current_gen = ctx.host.catalog.generation();
-        if current_gen != self.catalog_generation {
+        let current_host_gen = ctx.host.catalog.generation();
+        let current_reader_gen = current_reader_generation(ctx);
+        if current_host_gen != self.host_catalog_generation
+            || current_reader_gen != self.reader_catalog_generation
+        {
             let should_restart = matches!(
                 self.phase,
                 ActivePhase::NoSelectionUnloaded
@@ -411,7 +422,8 @@ impl InstrumentTabWidget for MarketTradeWidget {
                     | ActivePhase::MarketUnloaded
                     | ActivePhase::Failed(_)
             );
-            self.catalog_generation = current_gen;
+            self.host_catalog_generation = current_host_gen;
+            self.reader_catalog_generation = current_reader_gen;
             if should_restart {
                 let keep = !self.store.is_empty();
                 self.start_active_selection(active_tab, ctx, keep);
@@ -420,7 +432,7 @@ impl InstrumentTabWidget for MarketTradeWidget {
         }
 
         let mut needs_render = false;
-        let mut flash_top_side: Option<Side> = None;
+        let mut flash_top_side: Option<TradeSide> = None;
 
         let scroll_delta = std::mem::replace(&mut *self.pending_scroll_delta.borrow_mut(), 0.0);
         if scroll_delta.abs() > 1e-3 && !self.store.is_empty() {
@@ -451,9 +463,7 @@ impl InstrumentTabWidget for MarketTradeWidget {
         }
 
         let events = self.channel.drain_events();
-        if !events.is_empty()
-            && let Some(selection) = self.active_selection.clone()
-        {
+        if !events.is_empty() && self.active_selection.is_some() {
             for event in events {
                 match event {
                     TradeStreamEvent::LoadingHistory => {
@@ -462,11 +472,7 @@ impl InstrumentTabWidget for MarketTradeWidget {
                         }
                     }
                     TradeStreamEvent::HistoryLoaded { history, buffered } => {
-                        self.store.replace_with_history_and_live(
-                            &selection.listing,
-                            history,
-                            buffered,
-                        );
+                        self.store.replace_with_history_and_live(history, buffered);
                         self.loaded_once = true;
                         if self.store.is_empty() {
                             self.phase = ActivePhase::Empty;
@@ -476,24 +482,22 @@ impl InstrumentTabWidget for MarketTradeWidget {
                             needs_render = true;
                         }
                     }
-                    TradeStreamEvent::LiveTrade(trade) => {
-                        match self.store.insert_live(&selection.listing, *trade) {
-                            TradeInsertOutcome::InsertedTop(side) => {
-                                self.loaded_once = true;
-                                self.phase = ActivePhase::Ready;
-                                flash_top_side = Some(side);
-                                needs_render = true;
-                            }
-                            TradeInsertOutcome::Inserted | TradeInsertOutcome::Updated => {
-                                self.loaded_once = true;
-                                self.phase = ActivePhase::Ready;
-                                needs_render = true;
-                            }
-                            TradeInsertOutcome::DroppedOlder | TradeInsertOutcome::Ignored => {}
+                    TradeStreamEvent::LiveTrade(trade) => match self.store.insert_live(trade) {
+                        TradeInsertOutcome::InsertedTop(side) => {
+                            self.loaded_once = true;
+                            self.phase = ActivePhase::Ready;
+                            flash_top_side = Some(side);
+                            needs_render = true;
                         }
-                    }
+                        TradeInsertOutcome::Inserted | TradeInsertOutcome::Updated => {
+                            self.loaded_once = true;
+                            self.phase = ActivePhase::Ready;
+                            needs_render = true;
+                        }
+                        TradeInsertOutcome::DroppedOlder | TradeInsertOutcome::Ignored => {}
+                    },
                     TradeStreamEvent::Failed(error) => {
-                        self.phase = if error == MarketTradeError::MarketNotLoaded {
+                        self.phase = if error.is_market_unloaded() {
                             ActivePhase::MarketUnloaded
                         } else {
                             ActivePhase::Failed(error)
@@ -541,11 +545,16 @@ impl InstrumentTabWidget for MarketTradeWidget {
     }
 }
 
-fn any_supported_venue_loaded(connector: &MarketParticipantsConnector) -> bool {
-    connector.venues().entries().iter().any(|(_, entry)| {
-        entry
-            .capabilities
-            .iter()
-            .any(|cap| cap.capability == CapabilityId::MarketTrade)
-    })
+fn current_reader_generation(ctx: &WidgetContext<'_>) -> u64 {
+    ctx.host
+        .service::<dyn CatalogReader>()
+        .map_or(0, |catalog| catalog.snapshot().generation())
+}
+
+fn any_supported_venue_loaded(catalog: &dyn CatalogReader) -> bool {
+    catalog
+        .snapshot()
+        .scopes()
+        .iter()
+        .any(|scope| scope.capabilities.contains(CapabilityId::MarketTrade))
 }

@@ -1,6 +1,5 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use app_config::workspace::SplitOrientation;
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     chart::{ChartContent, ChartLayer, DiscInstance},
@@ -21,6 +20,7 @@ use crate::{
     contract::TabHeaderItem,
     follow::{follow_group_colors, follow_group_label},
     identity::{FollowGroup, PaneId, TabId},
+    persistence::SplitOrientation,
     services::LanguageState,
     status::clear_children,
 };
@@ -50,7 +50,7 @@ pub enum ChromeAction {
         pane_id: PaneId,
         tab_id: Option<TabId>,
         purpose: crate::services::InstrumentPickerPurpose,
-        selection: market_participants_model::market::selection::InstrumentSelection,
+        selection: market_model::InstrumentSelection,
     },
     ToggleFollowPicker {
         pane_id: PaneId,

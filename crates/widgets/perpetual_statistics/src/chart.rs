@@ -1,3 +1,4 @@
+use market_model::{LongShortRatioPoint, OpenInterestPoint, TakerVolumePoint};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui_core::{
@@ -9,10 +10,9 @@ use ui_kit::prelude::*;
 use widget::prelude::LanguageState;
 
 use crate::model::{
-    ListingMeta, LongShortRatioPoint, MetricKind, OpenInterestPoint, QuantityUnitLabel,
-    StatisticsSeries, TakerVolumePoint, format_axis_time, format_compact, format_price_value,
-    format_quantity_value, format_ratio, format_share, format_tooltip_time, quantity_as_f64,
-    ratio_as_f64, ratio_shares,
+    ListingMeta, MetricKind, QuantityUnitLabel, StatisticsSeries, decimal_as_f64, format_axis_time,
+    format_compact, format_price_value, format_quantity_value, format_ratio, format_share,
+    format_tooltip_time, ratio_shares,
 };
 
 const PLOT_PAD_X: f32 = 10.0;
@@ -241,18 +241,13 @@ fn build_open_interest(
     let col_amount = theme.series_color(0);
     let col_value = theme.series_color(1);
     let glow = theme.palette.glow;
-    let qty_tick = meta.map(|m| m.precision.quantity_tick);
-    let price_tick = meta.map(|m| m.precision.price_tick);
+    let qty_tick = meta.map(|m| m.qty_step);
+    let price_tick = meta.map(|m| m.price_tick);
 
-    let amount_scale = compute_line_scale(points.iter().map(|p| quantity_as_f64(p.quantity)));
+    let amount_scale = compute_line_scale(points.iter().map(|p| decimal_as_f64(p.quantity)));
     let has_notional = points.iter().any(|p| p.notional.is_some());
     let value_scale = if has_notional {
-        compute_line_scale(
-            points
-                .iter()
-                .filter_map(|p| p.notional)
-                .map(quantity_as_f64),
-        )
+        compute_line_scale(points.iter().filter_map(|p| p.notional).map(decimal_as_f64))
     } else {
         compute_nice_scale(0.0, 1.0, 5)
     };
@@ -272,7 +267,7 @@ fn build_open_interest(
             LogicalPoint::new(
                 px(plot.index_to_x(i, count)),
                 px(plot.value_to_y(
-                    quantity_as_f64(p.quantity),
+                    decimal_as_f64(p.quantity),
                     amount_scale.min,
                     amount_scale.max,
                 )),
@@ -309,7 +304,7 @@ fn build_open_interest(
         if let Some(notional) = p.notional {
             let pt = LogicalPoint::new(
                 px(plot.index_to_x(i, count)),
-                px(plot.value_to_y(quantity_as_f64(notional), value_scale.min, value_scale.max)),
+                px(plot.value_to_y(decimal_as_f64(notional), value_scale.min, value_scale.max)),
             );
             current_seg.push(pt);
             value_discs.push(DiscInstance::new(pt, 2.2, col_value));
@@ -336,7 +331,7 @@ fn build_open_interest(
         let pt = points.get(idx)?;
         let x = plot.index_to_x(idx, count);
         let y_amount = plot.value_to_y(
-            quantity_as_f64(pt.quantity),
+            decimal_as_f64(pt.quantity),
             amount_scale.min,
             amount_scale.max,
         );
@@ -352,8 +347,7 @@ fn build_open_interest(
         ];
         let mut anchor_y = y_amount;
         if let Some(notional) = pt.notional {
-            let y_val =
-                plot.value_to_y(quantity_as_f64(notional), value_scale.min, value_scale.max);
+            let y_val = plot.value_to_y(decimal_as_f64(notional), value_scale.min, value_scale.max);
             beacons.push(
                 DiscInstance::new(LogicalPoint::new(px(x), px(y_val)), 4.0, col_value)
                     .with_glow(glow.beacon_width, glow.beacon_alpha),
@@ -362,15 +356,15 @@ fn build_open_interest(
         }
         content.layers.push(ChartLayer::Discs(beacons));
 
-        let amount_val = format_quantity_value(quantity_as_f64(pt.quantity), qty_tick);
+        let amount_val = format_quantity_value(pt.quantity, qty_tick);
         let notional_val = pt.notional.map_or_else(
             || SmolStr::new_static("--"),
-            |n| format_price_value(quantity_as_f64(n), price_tick),
+            |n| format_price_value(n, price_tick),
         );
         Some(HoverTooltip {
             anchor_x: x,
             anchor_y,
-            title: format_tooltip_time(pt.timestamp, time_zone),
+            title: format_tooltip_time(pt.timestamp.as_i64(), time_zone),
             lines: vec![
                 PlotTooltipLine {
                     label: amount_name.clone(),
@@ -408,7 +402,7 @@ fn build_open_interest(
     } else {
         Vec::new()
     };
-    let x_ticks = compute_x_ticks(count, |i| points[i].timestamp, plot, time_zone);
+    let x_ticks = compute_x_ticks(count, |i| points[i].timestamp.as_i64(), plot, time_zone);
 
     let legend = vec![
         LegendEntry {
@@ -427,21 +421,21 @@ fn build_open_interest(
     if let Some(last) = points.last() {
         stats.push(StatPill {
             label: amount_name,
-            value: format_quantity_value(quantity_as_f64(last.quantity), qty_tick),
+            value: format_quantity_value(last.quantity, qty_tick),
             color: col_amount,
         });
         if let Some(notional) = last.notional {
             stats.push(StatPill {
                 label: value_name,
-                value: format_price_value(quantity_as_f64(notional), price_tick),
+                value: format_price_value(notional, price_tick),
                 color: col_value,
             });
         }
         if let Some(first) = points.first()
             && points.len() >= 2
         {
-            let start = quantity_as_f64(first.quantity);
-            let end = quantity_as_f64(last.quantity);
+            let start = decimal_as_f64(first.quantity);
+            let end = decimal_as_f64(last.quantity);
             if start > 0.0 && end.is_finite() {
                 let pct = ((end - start) / start) * 100.0;
                 stats.push(StatPill {
@@ -493,7 +487,7 @@ fn build_ratio(
         points
             .iter()
             .filter(|p| ratio_shares(p.ratio).is_some())
-            .map(|p| ratio_as_f64(p.ratio)),
+            .map(|p| decimal_as_f64(p.ratio)),
     );
 
     let share_ticks: [(f64, &'static str); 5] = [
@@ -554,7 +548,7 @@ fn build_ratio(
         bars.push(long_bar);
         bars.push(short_bar);
 
-        let ry = plot.value_to_y(ratio_as_f64(pt.ratio), ratio_scale.min, ratio_scale.max);
+        let ry = plot.value_to_y(decimal_as_f64(pt.ratio), ratio_scale.min, ratio_scale.max);
         let rpt = LogicalPoint::new(px(cx), px(ry));
         current_seg.push(rpt);
         ratio_discs.push(DiscInstance::new(rpt, 2.2, col_ratio));
@@ -596,7 +590,7 @@ fn build_ratio(
         let pt = points.get(idx)?;
         let (long_share, short_share) = ratio_shares(pt.ratio)?;
         let x = plot.index_to_x(idx, count);
-        let ry = plot.value_to_y(ratio_as_f64(pt.ratio), ratio_scale.min, ratio_scale.max);
+        let ry = plot.value_to_y(decimal_as_f64(pt.ratio), ratio_scale.min, ratio_scale.max);
         push_vertical_crosshair(
             &mut content,
             plot,
@@ -610,7 +604,7 @@ fn build_ratio(
         Some(HoverTooltip {
             anchor_x: x,
             anchor_y: ry,
-            title: format_tooltip_time(pt.timestamp, time_zone),
+            title: format_tooltip_time(pt.timestamp.as_i64(), time_zone),
             lines: vec![
                 PlotTooltipLine {
                     label: long_label.clone(),
@@ -624,7 +618,7 @@ fn build_ratio(
                 },
                 PlotTooltipLine {
                     label: ratio_label.clone(),
-                    value: format_ratio(ratio_as_f64(pt.ratio)),
+                    value: format_ratio(decimal_as_f64(pt.ratio)),
                     color: col_ratio,
                 },
             ],
@@ -647,7 +641,7 @@ fn build_ratio(
             text: format_ratio(v),
         })
         .collect();
-    let x_ticks = compute_x_ticks(count, |i| points[i].timestamp, plot, time_zone);
+    let x_ticks = compute_x_ticks(count, |i| points[i].timestamp.as_i64(), plot, time_zone);
 
     let legend = vec![
         LegendEntry {
@@ -685,7 +679,7 @@ fn build_ratio(
         });
         stats.push(StatPill {
             label: ratio_label,
-            value: format_ratio(ratio_as_f64(last.ratio)),
+            value: format_ratio(decimal_as_f64(last.ratio)),
             color: col_ratio,
         });
     }
@@ -718,16 +712,11 @@ fn build_taker_volume(
     let col_buy = theme.market_color(true);
     let col_sell = theme.market_color(false);
     let glow = theme.palette.glow;
-    let qty_tick = meta.map(|m| m.precision.quantity_tick);
+    let qty_tick = meta.map(|m| m.qty_step);
 
     let max_vol = points
         .iter()
-        .flat_map(|p| {
-            [
-                quantity_as_f64(p.buy_volume),
-                quantity_as_f64(p.sell_volume),
-            ]
-        })
+        .flat_map(|p| [decimal_as_f64(p.buy_volume), decimal_as_f64(p.sell_volume)])
         .filter(|v| v.is_finite())
         .fold(0.0f64, f64::max);
     let vol_scale = compute_nice_scale(0.0, if max_vol > 0.0 { max_vol } else { 1.0 }, 5);
@@ -753,8 +742,8 @@ fn build_taker_volume(
     let mut bars = Vec::with_capacity(count * 2);
     for (i, pt) in points.iter().enumerate() {
         let cx = plot.index_to_x(i, count);
-        let buy_y = plot.value_to_y(quantity_as_f64(pt.buy_volume), 0.0, vol_scale.max);
-        let sell_y = plot.value_to_y(quantity_as_f64(pt.sell_volume), 0.0, vol_scale.max);
+        let buy_y = plot.value_to_y(decimal_as_f64(pt.buy_volume), 0.0, vol_scale.max);
+        let sell_y = plot.value_to_y(decimal_as_f64(pt.sell_volume), 0.0, vol_scale.max);
         let is_hovered = hovered_index == Some(i);
         let alpha = if is_hovered { 0.96 } else { 0.80 };
 
@@ -786,8 +775,8 @@ fn build_taker_volume(
     let tooltip = hovered_index.and_then(|idx| {
         let pt = points.get(idx)?;
         let cx = plot.index_to_x(idx, count);
-        let buy_y = plot.value_to_y(quantity_as_f64(pt.buy_volume), 0.0, vol_scale.max);
-        let sell_y = plot.value_to_y(quantity_as_f64(pt.sell_volume), 0.0, vol_scale.max);
+        let buy_y = plot.value_to_y(decimal_as_f64(pt.buy_volume), 0.0, vol_scale.max);
+        let sell_y = plot.value_to_y(decimal_as_f64(pt.sell_volume), 0.0, vol_scale.max);
         push_vertical_crosshair(
             &mut content,
             plot,
@@ -797,16 +786,16 @@ fn build_taker_volume(
         Some(HoverTooltip {
             anchor_x: cx,
             anchor_y: buy_y.min(sell_y),
-            title: format_tooltip_time(pt.timestamp, time_zone),
+            title: format_tooltip_time(pt.timestamp.as_i64(), time_zone),
             lines: vec![
                 PlotTooltipLine {
                     label: buy_label.clone(),
-                    value: format_quantity_value(quantity_as_f64(pt.buy_volume), qty_tick),
+                    value: format_quantity_value(pt.buy_volume, qty_tick),
                     color: col_buy,
                 },
                 PlotTooltipLine {
                     label: sell_label.clone(),
-                    value: format_quantity_value(quantity_as_f64(pt.sell_volume), qty_tick),
+                    value: format_quantity_value(pt.sell_volume, qty_tick),
                     color: col_sell,
                 },
             ],
@@ -822,7 +811,7 @@ fn build_taker_volume(
             text: format_compact(v, vol_scale.step),
         })
         .collect();
-    let x_ticks = compute_x_ticks(count, |i| points[i].timestamp, plot, time_zone);
+    let x_ticks = compute_x_ticks(count, |i| points[i].timestamp.as_i64(), plot, time_zone);
 
     let legend = vec![
         LegendEntry {
@@ -841,12 +830,12 @@ fn build_taker_volume(
     if let Some(last) = points.last() {
         stats.push(StatPill {
             label: buy_label,
-            value: format_quantity_value(quantity_as_f64(last.buy_volume), qty_tick),
+            value: format_quantity_value(last.buy_volume, qty_tick),
             color: col_buy,
         });
         stats.push(StatPill {
             label: sell_label,
-            value: format_quantity_value(quantity_as_f64(last.sell_volume), qty_tick),
+            value: format_quantity_value(last.sell_volume, qty_tick),
             color: col_sell,
         });
     }

@@ -1,10 +1,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
-use app_config::widget::WidgetConfig;
-use i18n::language::codes::LanguageCode;
-use kytrix_service_provider::{
-    auth::constants::ACCOUNT_ORIGIN, service::connector::KytrixServiceConnector,
-};
+use i18n::Locale;
+use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::tree::NodeId;
@@ -26,7 +23,7 @@ pub struct NewsWidget {
     body_slot: NodeId,
     toolbar_slot: NodeId,
     config: NewsConfig,
-    connector: Option<Arc<KytrixServiceConnector>>,
+    source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<NewsStreamService>,
     sound_handle: Option<Arc<NewsSoundPlayerHandle>>,
     default_sound: DefaultNewsSoundPlayer,
@@ -34,7 +31,7 @@ pub struct NewsWidget {
     actions: UiActionQueue,
     account_id: Option<SmolStr>,
     last_account_gen: u64,
-    last_language: LanguageCode,
+    last_language: Locale,
     last_time_zone: UtcOffset,
     last_viewport: [f32; 2],
     feed: NewsFeed,
@@ -50,14 +47,14 @@ pub struct NewsWidget {
 
 impl NewsWidget {
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) -> bool {
-        if self.connector.is_none() {
-            self.connector = ctx.host.service::<KytrixServiceConnector>();
+        if self.source.is_none() {
+            self.source = ctx.host.service::<dyn KytrixDataSource>();
         }
         if self.service.is_none()
-            && let Some(connector) = &self.connector
+            && let Some(source) = &self.source
         {
             self.service = Some(NewsStreamService::new(
-                Arc::clone(connector),
+                Arc::clone(source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             ));
@@ -335,7 +332,7 @@ impl Widget for NewsWidget {
             body_slot: init.body_slot,
             toolbar_slot: init.toolbar_slot,
             config: init.config,
-            connector: None,
+            source: None,
             service: None,
             sound_handle,
             default_sound: DefaultNewsSoundPlayer::new(),
@@ -373,7 +370,7 @@ impl Widget for NewsWidget {
             }
         }
 
-        if self.connector.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
+        if self.source.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
             let keep = !self.feed.is_empty();
             self.start_for_current_account(ctx, keep);
         }
@@ -401,7 +398,13 @@ impl Widget for NewsWidget {
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
         if matches!(self.error, Some(NewsError::EntitlementRequired)) {
-            ctx.host.open_url(ACCOUNT_ORIGIN);
+            if let Some(source) = self
+                .source
+                .clone()
+                .or_else(|| ctx.host.service::<dyn KytrixDataSource>())
+            {
+                ctx.host.open_url(source.account_portal_url());
+            }
             return;
         }
         let keep_existing = !self.feed.is_empty();

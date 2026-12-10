@@ -1,71 +1,31 @@
 use std::{sync::Arc, time::Duration};
 
 use ahash::AHashMap;
-use app_config::{
-    settings::Config,
-    widget::{VersionedWidgetConfig, WidgetConfigSchemaVersion, decode_or_default},
-    workspace::{
-        PaneContentSpec, PaneSpec, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId,
-        WorkspaceLayout, WorkspacesDocument,
-    },
+use data_core::{
+    BoxFuture, DataStream, Decimal, StreamCloseReason, StreamProducer, UnixMillis,
+    data_stream_channel, parse_decimal,
 };
-use app_config_provider::notification::ConfigNotification;
 use force_order::{
-    ForceOrderConfig, ForceOrderEntry, ForceOrderStore, ForceOrderWidget, MAX_FORCE_ORDERS,
+    ForceOrderConfig, ForceOrderEntry, ForceOrderPrecision, ForceOrderStore, ForceOrderWidget,
+    MAX_FORCE_ORDERS,
     format::{format_force_order_amount, format_force_order_price, format_force_order_time},
     model::ForceOrderListingMeta,
 };
-use i18n::language::codes::LanguageCode;
-use market_participants_connector::{
-    adapter::{
-        request::ProtocolRequest,
-        response::{NativeForceOrder, NativeListing, ProtocolEvent},
-    },
-    catalog::{batch::CatalogEntry, source::CatalogSourceId, store::Catalog, test_support as cat},
-    connector::{MarketParticipantsConnector, MarketParticipantsConnectorInput},
-    error::MarketParticipantError,
-    routing::{PERPETUAL_SCOPE, SPOT_SCOPE, SWAP_SCOPE},
-    runtime::MarketParticipantNetworkSnapshot,
-    test_support::{FakeMarketAdapter, definitions, subscription_channel},
-    venue::definition::{CapabilitySupport, ScopeEntry},
+use i18n::Locale;
+use market_model::{
+    Adjustment, BINANCE_SPOT, BINANCE_USD_M_PERP, Candle, CandleQuery, CapabilityId, CapabilitySet,
+    CatalogReader, CatalogSnapshot, ForceOrder, InstrumentKind, ListingInfo, ListingKey,
+    ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade, OKX_SWAP,
+    OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, PositionSide, PredictionEventDetail,
+    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
+    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
+    QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
+    VenueRoute, test_support::FakeMarketHub,
 };
-use market_participants_model::{
-    asset::{DerivativeUnderlying, UnderlyingRef},
-    decimal::{Fraction, Price, Quantity, Ratio, Tick},
-    identifier::{NativeSymbol, ReferenceSourceId, ReferenceTermsVersion, VenueId, VenueScopeId},
-    instrument::{Instrument, InstrumentKind, InstrumentTerms, PerpetualTerms},
-    listing::{
-        continuity::{ListingContinuityKey, ListingContinuityTerms},
-        identifiers::{BinanceListingIdentifiers, OkxListingIdentifiers, VenueListingIdentifiers},
-        listing_impl::{ListingSnapshot, ListingStatus, VenueListing},
-        route::{VenueListingKey, VenueRoute},
-        rules::{
-            CommonTradingRules, FundingInterval, FundingSchedule, LeverageTier, ListingPrecision,
-            MarginMode, MarginProfile, PerpetualMarginTerms, PerpetualRisk, PerpetualTradingRules,
-            PriceRule, ProductTradingRules, QuantityRule, TradingRules, VenueTradingPolicy,
-        },
-        venue::{BinanceProduct, OkxInstrumentType, PriceBasis},
-    },
-    market::{
-        book::ListingForceOrder,
-        price::MarketPrice,
-        units::{MarketQuantity, PositionSide, QuantityUnit},
-    },
-    reference::{
-        PriceReferenceTerms, ReferenceAggregation, ReferenceObservation, ReferenceObservationKind,
-        ReferenceSessionConvention, ReferenceSettlementConvention,
-    },
-    routing::{
-        CapabilityId, IdentifierNormalizationProduct, IdentifierNormalizationRule,
-        ListingIdentifierKind, SymbolNormalization,
-    },
-    settlement::{ContractSize, ContractUnit, DerivativePnlModel},
-};
-use network::transport::hub::{TransportHub, TransportPolicy};
 use parking_lot::Mutex;
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::watch;
 use ui_core::{
     event::Modifiers,
     headless::HeadlessBackend,
@@ -82,192 +42,107 @@ use widget::{
     },
 };
 
-type EventSender = UnboundedSender<Result<ProtocolEvent, MarketParticipantError>>;
+const PERP_CAPS: CapabilitySet = CapabilitySet::EMPTY
+    .with(CapabilityId::ForceOrder)
+    .with(CapabilityId::Tickers)
+    .with(CapabilityId::AllTickers);
+
+const SPOT_CAPS: CapabilitySet = CapabilitySet::EMPTY
+    .with(CapabilityId::Tickers)
+    .with(CapabilityId::AllTickers);
 
 struct FakeForceOrderRig {
-    connector: Arc<MarketParticipantsConnector>,
+    hub: FakeMarketHub,
     binance_perp_route: VenueRoute,
     binance_spot_route: VenueRoute,
     okx_swap_route: VenueRoute,
-    subscribe_errors: Arc<Mutex<AHashMap<VenueRoute, MarketParticipantError>>>,
-    channels: Arc<Mutex<AHashMap<VenueRoute, Vec<EventSender>>>>,
-    subscribe_counts: Arc<Mutex<AHashMap<VenueRoute, usize>>>,
+    scopes: Mutex<Vec<ScopeDescriptor>>,
+    listings: Mutex<Vec<ListingInfo>>,
+    subscribe_errors: Mutex<AHashMap<VenueRoute, MarketError>>,
+    producers: Mutex<AHashMap<VenueRoute, Vec<StreamProducer<ForceOrder>>>>,
+    subscribe_counts: Mutex<AHashMap<VenueRoute, usize>>,
 }
 
 impl FakeForceOrderRig {
-    fn new(runtime: tokio::runtime::Handle) -> Self {
-        let snapshot = Arc::new(MarketParticipantNetworkSnapshot::new(Config::default()));
-        let notification = ConfigNotification::new(snapshot);
-        let catalog = Arc::new(Catalog::new());
-
-        let subscribe_errors: Arc<Mutex<AHashMap<VenueRoute, MarketParticipantError>>> =
-            Arc::new(Mutex::new(AHashMap::new()));
-        let channels: Arc<Mutex<AHashMap<VenueRoute, Vec<EventSender>>>> =
-            Arc::new(Mutex::new(AHashMap::new()));
-        let subscribe_counts: Arc<Mutex<AHashMap<VenueRoute, usize>>> =
-            Arc::new(Mutex::new(AHashMap::new()));
-
-        let binance = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-        let okx = Arc::new(FakeMarketAdapter::new(VenueId::Okx));
-
-        for adapter in [&binance, &okx] {
-            let err_map = Arc::clone(&subscribe_errors);
-            let ch_map = Arc::clone(&channels);
-            let count_map = Arc::clone(&subscribe_counts);
-            adapter.on_subscribe(move |_route, req| match req {
-                ProtocolRequest::SubscribeForceOrder(query) => {
-                    *count_map.lock().entry(query.route.clone()).or_insert(0) += 1;
-                    if let Some(err) = err_map.lock().get(&query.route).cloned() {
-                        return Err(err);
-                    }
-                    let (tx, handle) = subscription_channel();
-                    ch_map.lock().entry(query.route).or_default().push(tx);
-                    Ok(handle)
-                }
-                _ => Err(MarketParticipantError::Configuration(SmolStr::new_static(
-                    "unexpected subscribe request",
-                ))),
-            });
-        }
-
-        let connector = Arc::new(
-            MarketParticipantsConnector::new_with_fake_adapters(
-                MarketParticipantsConnectorInput::new(
-                    Arc::new(TransportHub::new(TransportPolicy::default())),
-                    notification,
-                )
-                .with_runtime(runtime),
-                catalog,
-                vec![binance, okx],
-            )
-            .expect("build fake connector"),
-        );
-
-        let binance_perp_route = VenueRoute::new(
-            VenueId::Binance,
-            VenueScopeId::new(PERPETUAL_SCOPE).expect("perp scope"),
-        );
-        let binance_spot_route = VenueRoute::new(
-            VenueId::Binance,
-            VenueScopeId::new(SPOT_SCOPE).expect("spot scope"),
-        );
-        let okx_swap_route = VenueRoute::new(
-            VenueId::Okx,
-            VenueScopeId::new(SWAP_SCOPE).expect("swap scope"),
-        );
-
+    fn new() -> Self {
         Self {
-            connector,
-            binance_perp_route,
-            binance_spot_route,
-            okx_swap_route,
-            subscribe_errors,
-            channels,
-            subscribe_counts,
+            hub: FakeMarketHub::new(),
+            binance_perp_route: VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP),
+            binance_spot_route: VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT),
+            okx_swap_route: VenueRoute::new_static(VenueId::Okx, OKX_SWAP),
+            scopes: Mutex::new(Vec::new()),
+            listings: Mutex::new(Vec::new()),
+            subscribe_errors: Mutex::new(AHashMap::new()),
+            producers: Mutex::new(AHashMap::new()),
+            subscribe_counts: Mutex::new(AHashMap::new()),
         }
     }
 
-    fn load_binance(&self, entries: Vec<CatalogEntry>) {
-        self.connector
-            .load_fixture(
-                &definitions(&[VenueId::Binance]),
-                &[],
-                &[(self.binance_perp_route.clone(), entries)],
-            )
-            .expect("load binance perp fixture");
+    fn upsert_venue(
+        &self,
+        venue: VenueId,
+        new_scopes: Vec<ScopeDescriptor>,
+        new_listings: Vec<ListingInfo>,
+    ) {
+        let mut scopes = self.scopes.lock();
+        scopes.retain(|s| s.route.venue != venue);
+        scopes.extend(new_scopes);
+        let mut listings = self.listings.lock();
+        listings.retain(|l| l.key.route.venue != venue);
+        listings.extend(new_listings);
+        self.hub.set_catalog(scopes.clone(), listings.clone());
+    }
+
+    fn load_binance(&self, entries: Vec<ListingInfo>) {
+        self.upsert_venue(
+            VenueId::Binance,
+            vec![ScopeDescriptor {
+                route: self.binance_perp_route.clone(),
+                capabilities: PERP_CAPS,
+                has_catalog: true,
+            }],
+            entries,
+        );
     }
 
     fn load_binance_mixed_perp_and_spot(
         &self,
-        perp_entries: Vec<CatalogEntry>,
-        spot_entries: Vec<CatalogEntry>,
+        perp_entries: Vec<ListingInfo>,
+        spot_entries: Vec<ListingInfo>,
     ) {
-        let mut normalization = vec![
-            IdentifierNormalizationRule::new(
-                ListingIdentifierKind::Symbol,
-                Some(IdentifierNormalizationProduct::Instrument(
-                    InstrumentKind::Perpetual,
-                )),
-                SymbolNormalization::AsciiCaseInsensitive,
-            ),
-            IdentifierNormalizationRule::new(
-                ListingIdentifierKind::Symbol,
-                Some(IdentifierNormalizationProduct::Instrument(
-                    InstrumentKind::Spot,
-                )),
-                SymbolNormalization::AsciiCaseInsensitive,
-            ),
-            IdentifierNormalizationRule::new(
-                ListingIdentifierKind::BinanceInstrument,
-                Some(IdentifierNormalizationProduct::Binance(
-                    BinanceProduct::Perpetual,
-                )),
-                SymbolNormalization::AsciiCaseInsensitive,
-            ),
-            IdentifierNormalizationRule::new(
-                ListingIdentifierKind::BinanceInstrument,
-                Some(IdentifierNormalizationProduct::Binance(
-                    BinanceProduct::Spot,
-                )),
-                SymbolNormalization::AsciiCaseInsensitive,
-            ),
-        ];
-        normalization.sort_by_key(|rule| (rule.identifier, rule.product));
-
-        let scopes = vec![
-            ScopeEntry {
-                scope: VenueScopeId::new(PERPETUAL_SCOPE).expect("perp scope"),
-                catalog_source: Some(
-                    CatalogSourceId::new("binance-usd-m-perp-catalog").expect("source id"),
-                ),
-                normalization: normalization.clone(),
-                capabilities: vec![
-                    CapabilitySupport {
-                        capability: CapabilityId::MarketCatalog,
-                        needs_auth: false,
-                    },
-                    CapabilitySupport {
-                        capability: CapabilityId::ForceOrder,
-                        needs_auth: false,
-                    },
-                ],
-            },
-            ScopeEntry {
-                scope: VenueScopeId::new(SPOT_SCOPE).expect("spot scope"),
-                catalog_source: Some(
-                    CatalogSourceId::new("binance-spot-catalog").expect("source id"),
-                ),
-                normalization,
-                capabilities: vec![CapabilitySupport {
-                    capability: CapabilityId::MarketCatalog,
-                    needs_auth: false,
-                }],
-            },
-        ];
-
-        self.connector
-            .load_fixture(
-                &definitions(&[VenueId::Binance]),
-                &[(VenueId::Binance, scopes)],
-                &[
-                    (self.binance_perp_route.clone(), perp_entries),
-                    (self.binance_spot_route.clone(), spot_entries),
-                ],
-            )
-            .expect("load mixed binance fixture");
+        let mut combined = perp_entries;
+        combined.extend(spot_entries);
+        self.upsert_venue(
+            VenueId::Binance,
+            vec![
+                ScopeDescriptor {
+                    route: self.binance_perp_route.clone(),
+                    capabilities: PERP_CAPS,
+                    has_catalog: true,
+                },
+                ScopeDescriptor {
+                    route: self.binance_spot_route.clone(),
+                    capabilities: SPOT_CAPS,
+                    has_catalog: true,
+                },
+            ],
+            combined,
+        );
     }
 
-    fn load_okx(&self, entries: Vec<CatalogEntry>) {
-        self.connector
-            .load_fixture(
-                &definitions(&[VenueId::Okx]),
-                &[],
-                &[(self.okx_swap_route.clone(), entries)],
-            )
-            .expect("load okx swap fixture");
+    fn load_okx(&self, entries: Vec<ListingInfo>) {
+        self.upsert_venue(
+            VenueId::Okx,
+            vec![ScopeDescriptor {
+                route: self.okx_swap_route.clone(),
+                capabilities: PERP_CAPS,
+                has_catalog: true,
+            }],
+            entries,
+        );
     }
 
-    fn set_subscribe_err(&self, route: VenueRoute, error: MarketParticipantError) {
+    fn set_subscribe_err(&self, route: VenueRoute, error: MarketError) {
         self.subscribe_errors.lock().insert(route, error);
     }
 
@@ -276,7 +151,7 @@ impl FakeForceOrderRig {
     }
 
     fn has_channel(&self, route: &VenueRoute) -> bool {
-        self.channels
+        self.producers
             .lock()
             .get(route)
             .is_some_and(|list| !list.is_empty())
@@ -293,126 +168,246 @@ impl FakeForceOrderRig {
     fn push_force_order(
         &self,
         route: &VenueRoute,
-        listing: &VenueListingKey,
+        listing: &ListingKey,
         position_side: PositionSide,
         price: &str,
         quantity: &str,
         timestamp: i64,
     ) {
-        let senders = self.channels.lock().get(route).cloned().unwrap_or_default();
-        assert!(
-            !senders.is_empty(),
-            "expected active force order subscription for {route}"
-        );
-        if let Some(last) = senders.last() {
-            let _ = last.send(Ok(ProtocolEvent::ForceOrder(NativeListing::new(
-                listing.clone(),
-                NativeForceOrder {
-                    position_side,
-                    price: price.parse::<Price>().expect("valid price"),
-                    quantity: quantity.parse::<Quantity>().expect("valid quantity"),
-                    timestamp,
-                },
-            ))));
-        }
+        let guard = self.producers.lock();
+        let senders = guard.get(route).expect("active force order subscription");
+        let last = senders.last().expect("active force order producer");
+        let _ = last.try_push(ForceOrder {
+            listing: listing.clone(),
+            position_side,
+            price: parse_decimal(price).expect("valid price"),
+            quantity: parse_decimal(quantity).expect("valid quantity"),
+            timestamp: UnixMillis::new(timestamp).expect("valid timestamp"),
+        });
     }
 
-    fn push_error(&self, route: &VenueRoute, error: MarketParticipantError) {
-        let senders = self.channels.lock().get(route).cloned().unwrap_or_default();
-        assert!(
-            !senders.is_empty(),
-            "expected active force order subscription for {route}"
-        );
-        if let Some(last) = senders.last() {
-            let _ = last.send(Err(error));
-        }
+    fn close_stream(&self, route: &VenueRoute, reason: StreamCloseReason) {
+        let producer = self
+            .producers
+            .lock()
+            .get_mut(route)
+            .and_then(Vec::pop)
+            .expect("active force order producer to close");
+        producer.close(reason);
     }
 }
 
-fn perpetual_instrument(base_code: &str, quote_code: &str) -> Instrument {
-    let base = cat::token(cat::VENUE, base_code);
-    let quote = cat::token(cat::VENUE, quote_code);
-    let contract_size = ContractSize::new(
-        ContractUnit::asset_quantity(Quantity::from(1_u8), quote.clone()).expect("contract unit"),
-    )
-    .expect("contract size");
-    let reference = PriceReferenceTerms {
-        underlying: UnderlyingRef::Asset(base.clone()),
-        quote_asset: quote.clone(),
-        basis: PriceBasis::PerAssetUnit,
-        observation: ReferenceObservation {
-            source: ReferenceSourceId::new("binance").expect("source id"),
-            kind: ReferenceObservationKind::Mark,
-        },
-        aggregation: ReferenceAggregation::Direct,
-        session: ReferenceSessionConvention::Continuous,
-        settlement: ReferenceSettlementConvention::Continuous,
-        schema_version: ReferenceTermsVersion::new("v1").expect("schema version"),
+impl CatalogReader for FakeForceOrderRig {
+    fn snapshot(&self) -> Arc<CatalogSnapshot> {
+        self.hub.snapshot()
     }
-    .reference_id()
-    .expect("reference id");
 
-    Instrument::new(InstrumentTerms::Perpetual(
-        PerpetualTerms::new(
-            DerivativeUnderlying::new(UnderlyingRef::Asset(base), reference),
-            quote.clone(),
-            quote,
-            contract_size,
-            DerivativePnlModel::Linear,
-            None,
-        )
-        .expect("perpetual terms"),
-    ))
-    .expect("perpetual instrument")
+    fn subscribe_generation(&self) -> watch::Receiver<u64> {
+        self.hub.subscribe_generation()
+    }
+
+    fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        self.hub.supported_timeframes(route)
+    }
+
+    fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        self.hub.supported_adjustments(route)
+    }
+
+    fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
+        self.hub.order_book_depth(route)
+    }
 }
 
-fn perpetual_rules(
-    base_code: &str,
-    quote_code: &str,
-    price_tick: &str,
-    qty_step: &str,
-) -> TradingRules {
-    let base = cat::token(cat::VENUE, base_code);
-    let quote = cat::token(cat::VENUE, quote_code);
-    let initial = Fraction::new("0.1".parse::<Ratio>().expect("initial ratio")).expect("fraction");
-    let maintenance =
-        Fraction::new("0.05".parse::<Ratio>().expect("maintenance ratio")).expect("fraction");
+impl MarketDataSource for FakeForceOrderRig {
+    fn candles(&self, query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+        self.hub.candles(query)
+    }
 
-    TradingRules {
-        common: CommonTradingRules {
-            price: PriceRule {
-                quote_asset: quote.clone(),
-                basis: PriceBasis::PerAssetUnit,
-                tick: Tick::try_from(price_tick.parse::<Quantity>().expect("price tick"))
-                    .expect("tick"),
-                minimum: None,
-                maximum: None,
-            },
-            quantity: QuantityRule {
-                unit: QuantityUnit::AssetUnits { asset: base },
-                step: qty_step.parse::<Quantity>().expect("qty step"),
-                minimum: None,
-                maximum: None,
-            },
-            notional: None,
-            venue_policy: Arc::new(VenueTradingPolicy::continuous()),
-        },
-        product: Arc::new(ProductTradingRules::Perpetual(PerpetualTradingRules {
-            risk: PerpetualRisk::Published(
-                PerpetualMarginTerms::new(
-                    MarginProfile::new(MarginMode::Cross, initial, maintenance, quote.clone())
-                        .expect("margin profile"),
-                    vec![
-                        LeverageTier::new(Quantity::from(1_000_u64), 10, maintenance)
-                            .expect("leverage tier"),
-                    ],
-                )
-                .expect("margin terms"),
-            ),
-            funding: FundingSchedule::new(FundingInterval::Adaptive, None, None, quote)
-                .expect("funding schedule"),
-            open_interest_cap: None,
-        })),
+    fn subscribe_candles(
+        &self,
+        listing: ListingKey,
+        timeframe: TimeFrame,
+        adjustment: Adjustment,
+    ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
+        self.hub.subscribe_candles(listing, timeframe, adjustment)
+    }
+
+    fn order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
+        self.hub.order_book(listing, depth)
+    }
+
+    fn subscribe_order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        self.hub.subscribe_order_book(listing, depth)
+    }
+
+    fn trades(
+        &self,
+        listing: ListingKey,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
+        self.hub.trades(listing, limit)
+    }
+
+    fn subscribe_trades(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
+        self.hub.subscribe_trades(listing)
+    }
+
+    fn subscribe_force_orders(
+        &self,
+        route: VenueRoute,
+    ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
+        *self
+            .subscribe_counts
+            .lock()
+            .entry(route.clone())
+            .or_insert(0) += 1;
+        if let Some(err) = self.subscribe_errors.lock().get(&route).cloned() {
+            return Box::pin(async move { Err(err) });
+        }
+        let (prod, stream) = data_stream_channel(512);
+        self.producers.lock().entry(route).or_default().push(prod);
+        Box::pin(async move { Ok(stream) })
+    }
+
+    fn ticker(&self, listing: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        self.hub.ticker(listing)
+    }
+
+    fn all_tickers(&self, route: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+        self.hub.all_tickers(route)
+    }
+
+    fn subscribe_ticker(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
+        self.hub.subscribe_ticker(listing)
+    }
+
+    fn open_interest(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
+        self.hub.open_interest(query)
+    }
+
+    fn top_trader_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.hub.top_trader_account_ratio(query)
+    }
+
+    fn top_trader_position_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.hub.top_trader_position_ratio(query)
+    }
+
+    fn long_short_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.hub.long_short_account_ratio(query)
+    }
+
+    fn taker_volume(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
+        self.hub.taker_volume(query)
+    }
+
+    fn prediction_events(
+        &self,
+        query: PredictionEventsQuery,
+    ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
+        self.hub.prediction_events(query)
+    }
+
+    fn prediction_event(
+        &self,
+        event: PredictionEventRef,
+    ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
+        self.hub.prediction_event(event)
+    }
+
+    fn prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        range: PredictionRange,
+    ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
+        self.hub.prediction_series(event, legs, range)
+    }
+
+    fn subscribe_prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
+        self.hub.subscribe_prediction_series(event, legs)
+    }
+
+    fn prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
+        self.hub.prediction_order_book(event, legs, leg)
+    }
+
+    fn subscribe_prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
+        self.hub.subscribe_prediction_order_book(event, legs, leg)
+    }
+}
+
+fn register_rig(services: &ServiceMap, rig: &Arc<FakeForceOrderRig>) {
+    services.insert::<dyn CatalogReader>(Arc::clone(rig) as Arc<dyn CatalogReader>);
+    services.insert::<dyn MarketDataSource>(Arc::clone(rig) as Arc<dyn MarketDataSource>);
+}
+
+fn listing_info(
+    route: &VenueRoute,
+    kind: InstrumentKind,
+    base: &str,
+    quote: &str,
+    symbol: &str,
+    ticks: (&str, &str),
+    capabilities: CapabilitySet,
+) -> ListingInfo {
+    ListingInfo {
+        key: ListingKey::new(route.clone(), symbol),
+        kind,
+        status: ListingStatus::Trading,
+        base: SmolStr::new(base),
+        quote: SmolStr::new(quote),
+        display_name: format_smolstr!("{base}/{quote}"),
+        native_symbol: SmolStr::new(symbol),
+        price_tick: parse_decimal(ticks.0).expect("price tick"),
+        qty_step: parse_decimal(ticks.1).expect("qty step"),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities,
     }
 }
 
@@ -423,35 +418,16 @@ fn binance_perp_entry(
     symbol: &str,
     price_tick: &str,
     qty_step: &str,
-) -> CatalogEntry {
-    let instrument = perpetual_instrument(base, quote);
-    let key = cat::continuity_key(route, symbol, BinanceProduct::Perpetual);
-    let listing = VenueListing::new(
-        key.clone(),
-        *instrument.id(),
-        Some(NativeSymbol::new(symbol).expect("symbol")),
-        Vec::new(),
-        VenueListingIdentifiers::Binance(BinanceListingIdentifiers {
-            product: BinanceProduct::Perpetual,
-            future_series: None,
-            option_series: None,
-        }),
+) -> ListingInfo {
+    listing_info(
+        route,
+        InstrumentKind::Perpetual,
+        base,
+        quote,
+        symbol,
+        (price_tick, qty_step),
+        PERP_CAPS,
     )
-    .expect("binance perp listing");
-    let snapshot = ListingSnapshot::new(
-        key,
-        perpetual_rules(base, quote, price_tick, qty_step),
-        ListingStatus::Trading,
-        None,
-        None,
-        0,
-    )
-    .expect("binance perp snapshot");
-    CatalogEntry {
-        instrument,
-        listing,
-        snapshot,
-    }
 }
 
 fn okx_swap_entry(
@@ -459,55 +435,26 @@ fn okx_swap_entry(
     base: &str,
     quote: &str,
     symbol: &str,
-    family: &str,
     price_tick: &str,
     qty_step: &str,
-) -> CatalogEntry {
-    let instrument = perpetual_instrument(base, quote);
-    let key = ListingContinuityKey {
-        route: route.clone(),
-        terms: ListingContinuityTerms::Okx {
-            instrument_id: NativeSymbol::new(symbol).expect("okx symbol"),
-            instrument_type: OkxInstrumentType::Perpetual,
-        },
-    }
-    .listing_key()
-    .expect("okx listing key");
-    let listing = VenueListing::new(
-        key.clone(),
-        *instrument.id(),
-        Some(NativeSymbol::new(symbol).expect("okx symbol")),
-        Vec::new(),
-        VenueListingIdentifiers::Okx(OkxListingIdentifiers {
-            instrument_type: OkxInstrumentType::Perpetual,
-            instrument_family: Some(NativeSymbol::new(family).expect("okx family")),
-            future_series: None,
-            option_series: None,
-        }),
+) -> ListingInfo {
+    listing_info(
+        route,
+        InstrumentKind::Perpetual,
+        base,
+        quote,
+        symbol,
+        (price_tick, qty_step),
+        PERP_CAPS,
     )
-    .expect("okx swap listing");
-    let snapshot = ListingSnapshot::new(
-        key,
-        perpetual_rules(base, quote, price_tick, qty_step),
-        ListingStatus::Trading,
-        None,
-        None,
-        0,
-    )
-    .expect("okx swap snapshot");
-    CatalogEntry {
-        instrument,
-        listing,
-        snapshot,
-    }
 }
 
 #[test]
 fn config_round_trip_descriptor_and_store_formatting_rules() {
     let cfg = ForceOrderConfig;
     let encoded = VersionedWidgetConfig::encode(&cfg).expect("encode config");
-    assert_eq!(encoded.schema_version(), WidgetConfigSchemaVersion::V1);
-    assert_eq!(encoded.clone().decode::<ForceOrderConfig>(), cfg);
+    assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::V1);
+    assert_eq!(encoded.decode::<ForceOrderConfig>(), Some(cfg.clone()));
     assert_eq!(decode_or_default::<ForceOrderConfig>(None), cfg);
     assert_eq!(decode_or_default::<ForceOrderConfig>(Some(encoded)), cfg);
 
@@ -522,24 +469,19 @@ fn config_round_trip_descriptor_and_store_formatting_rules() {
     assert_eq!(desc.icon, IconName::Flame);
     assert_eq!(desc.instrument_role, InstrumentRole::None);
 
-    let route = cat::route("binance", PERPETUAL_SCOPE);
-    let listing = cat::listing_key(&route, "BTCUSDT");
-    let precision = ListingPrecision {
-        price_tick: "0.01".parse().expect("tick"),
-        quantity_tick: "0.001".parse().expect("step"),
+    let route = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
+    let listing = ListingKey::new(route, "BTCUSDT");
+    let precision = ForceOrderPrecision {
+        price_tick: parse_decimal("0.01").expect("tick"),
+        qty_step: parse_decimal("0.001").expect("step"),
     };
     let make_entry = |ts: i64, price: u64, qty: u64, side: PositionSide, prec| ForceOrderEntry {
-        order: ListingForceOrder {
+        order: ForceOrder {
             listing: listing.clone(),
-            price: MarketPrice {
-                value: Price::from(price),
-                quote_asset: cat::token("binance", "USDT"),
-                basis: PriceBasis::PerAssetUnit,
-            },
-            quantity: MarketQuantity::traded(Quantity::from(qty), QuantityUnit::Contracts)
-                .expect("traded quantity"),
+            price: Decimal::from(price),
+            quantity: Decimal::from(qty),
             position_side: side,
-            timestamp: ts,
+            timestamp: UnixMillis::new(ts).expect("ts"),
         },
         meta: ForceOrderListingMeta {
             label: Some(SmolStr::new_static("BTC/USDT")),
@@ -571,11 +513,21 @@ fn config_round_trip_descriptor_and_store_formatting_rules() {
     ));
     assert_eq!(store.len(), 2);
     assert_eq!(
-        store.get_newest_first(0).expect("row 0").order.timestamp,
+        store
+            .get_newest_first(0)
+            .expect("row 0")
+            .order
+            .timestamp
+            .as_i64(),
         300
     );
     assert_eq!(
-        store.get_newest_first(1).expect("row 1").order.timestamp,
+        store
+            .get_newest_first(1)
+            .expect("row 1")
+            .order
+            .timestamp
+            .as_i64(),
         200
     );
 
@@ -598,12 +550,15 @@ fn config_round_trip_descriptor_and_store_formatting_rules() {
     assert_eq!(format_force_order_amount(&top.order, None), "5");
 
     assert_eq!(
-        format_force_order_time(1_700_000_000_123, UtcOffset::UTC),
+        format_force_order_time(
+            UnixMillis::new(1_700_000_000_123).expect("ts"),
+            UtcOffset::UTC
+        ),
         "22:13:20.123"
     );
     assert_eq!(
         format_force_order_time(
-            1_700_000_000_123,
+            UnixMillis::new(1_700_000_000_123).expect("ts"),
             UtcOffset::from_hms(8, 0, 0).expect("utc+8")
         ),
         "06:13:20.123"
@@ -618,7 +573,10 @@ fn config_round_trip_descriptor_and_store_formatting_rules() {
     )
     .expect("millis");
     assert_eq!(
-        format_force_order_time(max_ts, UtcOffset::from_hms(14, 0, 0).expect("utc+14")),
+        format_force_order_time(
+            UnixMillis::new(max_ts).expect("max ts"),
+            UtcOffset::from_hms(14, 0, 0).expect("utc+14")
+        ),
         "--:--:--.---"
     );
 }
@@ -630,9 +588,9 @@ fn waiting_dynamic_load_multiplexed_two_venues_cap_and_non_perpetual_filtering()
 
     let mut harness = WidgetTestHarness::for_widget::<ForceOrderWidget>(
         ForceOrderConfig,
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeForceOrderRig::new(rt.clone()));
-            services.insert(Arc::clone(&rig.connector));
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeForceOrderRig::new());
+            register_rig(services, &rig);
             *rig_init.lock() = Some(rig);
         },
     );
@@ -655,18 +613,26 @@ fn waiting_dynamic_load_multiplexed_two_venues_cap_and_non_perpetual_filtering()
         "0.01",
         "0.001",
     );
-    let non_perp_on_perp_route = cat::entry(
+    let non_perp_on_perp_route = listing_info(
         &rig.binance_perp_route,
-        cat::spot_token("binance", "SOL", "USDT"),
+        InstrumentKind::Spot,
+        "SOL",
+        "USDT",
         "SOLUSDT",
+        ("0.01", "0.001"),
+        PERP_CAPS,
     );
-    let spot_only_entry = cat::entry(
+    let spot_only_entry = listing_info(
         &rig.binance_spot_route,
-        cat::spot_token("binance", "BTC", "USDT"),
+        InstrumentKind::Spot,
+        "BTC",
+        "USDT",
         "BTCUSDT",
+        ("0.01", "0.001"),
+        SPOT_CAPS,
     );
-    let btc_perp_key = btc_perp.listing.key.clone();
-    let non_perp_key = non_perp_on_perp_route.listing.key.clone();
+    let btc_perp_key = btc_perp.key.clone();
+    let non_perp_key = non_perp_on_perp_route.key.clone();
 
     rig.load_binance_mixed_perp_and_spot(
         vec![btc_perp, non_perp_on_perp_route],
@@ -711,11 +677,10 @@ fn waiting_dynamic_load_multiplexed_two_venues_cap_and_non_perpetual_filtering()
         "ETH",
         "USDT",
         "ETH-USDT-SWAP",
-        "ETH-USDT",
         "0.01",
         "0.01",
     );
-    let eth_okx_key = eth_okx.listing.key.clone();
+    let eth_okx_key = eth_okx.key.clone();
     rig.load_okx(vec![eth_okx]);
     harness.bump_catalog();
 
@@ -831,13 +796,13 @@ fn waiting_dynamic_load_multiplexed_two_venues_cap_and_non_perpetual_filtering()
 fn stream_error_resilience_total_failure_retry_and_partial_venue_isolation() {
     let rig_slot: Arc<Mutex<Option<Arc<FakeForceOrderRig>>>> = Arc::new(Mutex::new(None));
     let rig_init = Arc::clone(&rig_slot);
-    let btc_key_slot: Arc<Mutex<Option<VenueListingKey>>> = Arc::new(Mutex::new(None));
+    let btc_key_slot: Arc<Mutex<Option<ListingKey>>> = Arc::new(Mutex::new(None));
     let btc_key_init = Arc::clone(&btc_key_slot);
 
     let mut harness = WidgetTestHarness::for_widget::<ForceOrderWidget>(
         ForceOrderConfig,
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeForceOrderRig::new(rt.clone()));
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeForceOrderRig::new());
             let btc = binance_perp_entry(
                 &rig.binance_perp_route,
                 "BTC",
@@ -846,13 +811,10 @@ fn stream_error_resilience_total_failure_retry_and_partial_venue_isolation() {
                 "0.01",
                 "0.001",
             );
-            *btc_key_init.lock() = Some(btc.listing.key.clone());
-            rig.set_subscribe_err(
-                rig.binance_perp_route.clone(),
-                MarketParticipantError::ServiceClosed,
-            );
+            *btc_key_init.lock() = Some(btc.key.clone());
+            rig.set_subscribe_err(rig.binance_perp_route.clone(), MarketError::ServiceClosed);
             rig.load_binance(vec![btc]);
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
             *rig_init.lock() = Some(rig);
         },
     );
@@ -894,11 +856,10 @@ fn stream_error_resilience_total_failure_retry_and_partial_venue_isolation() {
         "ETH",
         "USDT",
         "ETH-USDT-SWAP",
-        "ETH-USDT",
         "0.01",
         "0.01",
     );
-    let eth_key = eth.listing.key.clone();
+    let eth_key = eth.key.clone();
     rig.load_okx(vec![eth]);
     harness.bump_catalog();
     harness.pump_until(Duration::from_secs(3), |_| {
@@ -919,7 +880,7 @@ fn stream_error_resilience_total_failure_retry_and_partial_venue_isolation() {
 
     let binance_subs_before_partial = rig.subscribe_count(&rig.binance_perp_route);
     let okx_subs_before_partial = rig.subscribe_count(&rig.okx_swap_route);
-    rig.push_error(&rig.okx_swap_route, MarketParticipantError::ServiceClosed);
+    rig.close_stream(&rig.okx_swap_route, StreamCloseReason::ServiceClosed);
 
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts()
@@ -977,13 +938,13 @@ fn stream_error_resilience_total_failure_retry_and_partial_venue_isolation() {
 fn virtualized_wheel_scrolling_pointer_hover_and_row_selection() {
     let rig_slot: Arc<Mutex<Option<Arc<FakeForceOrderRig>>>> = Arc::new(Mutex::new(None));
     let rig_init = Arc::clone(&rig_slot);
-    let btc_key_slot: Arc<Mutex<Option<VenueListingKey>>> = Arc::new(Mutex::new(None));
+    let btc_key_slot: Arc<Mutex<Option<ListingKey>>> = Arc::new(Mutex::new(None));
     let btc_key_init = Arc::clone(&btc_key_slot);
 
     let mut harness = WidgetTestHarness::for_widget::<ForceOrderWidget>(
         ForceOrderConfig,
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeForceOrderRig::new(rt.clone()));
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeForceOrderRig::new());
             let btc = binance_perp_entry(
                 &rig.binance_perp_route,
                 "BTC",
@@ -992,9 +953,9 @@ fn virtualized_wheel_scrolling_pointer_hover_and_row_selection() {
                 "0.01",
                 "0.001",
             );
-            *btc_key_init.lock() = Some(btc.listing.key.clone());
+            *btc_key_init.lock() = Some(btc.key.clone());
             rig.load_binance(vec![btc]);
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
             *rig_init.lock() = Some(rig);
         },
     );
@@ -1115,8 +1076,7 @@ fn timezone_market_color_scheme_warm_cache_and_standard_ui_gates() {
 
     let rig_slot: Arc<Mutex<Option<Arc<FakeForceOrderRig>>>> = Arc::new(Mutex::new(None));
     let rig_init = Arc::clone(&rig_slot);
-    let keys_slot: Arc<Mutex<Option<(VenueListingKey, VenueListingKey)>>> =
-        Arc::new(Mutex::new(None));
+    let keys_slot: Arc<Mutex<Option<(ListingKey, ListingKey)>>> = Arc::new(Mutex::new(None));
     let keys_init = Arc::clone(&keys_slot);
 
     let mut harness = WidgetTestHarness::for_workspace(
@@ -1124,8 +1084,8 @@ fn timezone_market_color_scheme_warm_cache_and_standard_ui_gates() {
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, _host| {
-            let rig = Arc::new(FakeForceOrderRig::new(rt.clone()));
+        move |_rt, services, _host| {
+            let rig = Arc::new(FakeForceOrderRig::new());
             let btc = binance_perp_entry(
                 &rig.binance_perp_route,
                 "BTC",
@@ -1139,14 +1099,13 @@ fn timezone_market_color_scheme_warm_cache_and_standard_ui_gates() {
                 "ETH",
                 "USDT",
                 "ETH-USDT-SWAP",
-                "ETH-USDT",
                 "0.01",
                 "0.01",
             );
-            *keys_init.lock() = Some((btc.listing.key.clone(), eth.listing.key.clone()));
+            *keys_init.lock() = Some((btc.key.clone(), eth.key.clone()));
             rig.load_binance(vec![btc]);
             rig.load_okx(vec![eth]);
-            services.insert(Arc::clone(&rig.connector));
+            register_rig(services, &rig);
             *rig_init.lock() = Some(rig);
         },
     );
@@ -1297,7 +1256,7 @@ fn timezone_market_color_scheme_warm_cache_and_standard_ui_gates() {
     assert_contains_text(harness.window(), "3600.25");
     assert!(harness.pump_until_idle(120).idle);
 
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "路由");
     assert_contains_text(harness.window(), "交易对");
     assert_contains_text(harness.window(), "价格");
@@ -1306,7 +1265,7 @@ fn timezone_market_color_scheme_warm_cache_and_standard_ui_gates() {
     assert_contains_text(harness.window(), "币安");
     assert_contains_text(harness.window(), "欧易");
     assert_no_visible_text_overlap(harness.window());
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
 
     harness.run_standard_ui_gates();
 

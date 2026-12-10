@@ -1,10 +1,6 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use app_config::widget::WidgetConfig;
-use market_participants_connector::{
-    catalog::generation::CatalogGenerationId, connector::MarketParticipantsConnector,
-};
-use market_participants_model::{identifier::VenueId, listing::route::VenueRoute};
+use market_model::{CatalogReader, MarketDataSource, VenueId, VenueRoute};
 use smol_str::SmolStr;
 use ui_core::{
     math::{LogicalPoint, LogicalSize, px},
@@ -33,7 +29,8 @@ pub struct VolumeHeatmapWidget {
     body_slot: NodeId,
     toolbar_slot: NodeId,
     config: VolumeHeatmapConfig,
-    connector: Option<Arc<MarketParticipantsConnector>>,
+    catalog: Option<Arc<dyn CatalogReader>>,
+    market: Option<Arc<dyn MarketDataSource>>,
     timing: HeatmapTiming,
     service: Option<VolumeHeatmapService>,
     venues: Vec<VenueId>,
@@ -53,7 +50,7 @@ pub struct VolumeHeatmapWidget {
     body_handles: BodyHandles,
     actions: UiActionQueue,
     last_host_catalog_gen: u64,
-    last_connector_catalog_gen: Option<CatalogGenerationId>,
+    last_catalog_gen: Option<u64>,
     last_viewport: LogicalSize,
     last_body_size: LogicalSize,
     pending_config_dirty: bool,
@@ -63,14 +60,18 @@ pub struct VolumeHeatmapWidget {
 
 impl VolumeHeatmapWidget {
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) {
-        if self.connector.is_none() {
-            self.connector = ctx.host.service::<MarketParticipantsConnector>();
+        if self.catalog.is_none() {
+            self.catalog = ctx.host.service::<dyn CatalogReader>();
+        }
+        if self.market.is_none() {
+            self.market = ctx.host.service::<dyn MarketDataSource>();
         }
         if self.service.is_none()
-            && let Some(connector) = &self.connector
+            && let (Some(catalog), Some(market)) = (&self.catalog, &self.market)
         {
             self.service = Some(VolumeHeatmapService::new(
-                Arc::clone(connector),
+                Arc::clone(catalog),
+                Arc::clone(market),
                 self.timing,
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
@@ -101,15 +102,15 @@ impl VolumeHeatmapWidget {
     fn reconcile_catalog(&mut self, ctx: &mut WidgetContext<'_>, mark_dirty_now: bool) {
         self.ensure_service(ctx);
         self.last_host_catalog_gen = ctx.host.catalog.generation();
-        self.last_connector_catalog_gen =
-            self.connector.as_ref().map(|c| c.catalog().generation_id());
+        self.last_catalog_gen = self.catalog.as_ref().map(|c| c.snapshot().generation());
 
-        let Some(connector) = self.connector.clone() else {
+        let (Some(catalog), Some(_market)) = (self.catalog.clone(), self.market.as_ref()) else {
             self.enter_waiting_for_market(ctx, false, mark_dirty_now);
             return;
         };
 
-        let venues = readable_venues(&connector);
+        let snapshot = catalog.snapshot();
+        let venues = readable_venues(&snapshot);
         if venues.is_empty() {
             self.venues = venues;
             self.enter_waiting_for_market(ctx, false, mark_dirty_now);
@@ -146,7 +147,7 @@ impl VolumeHeatmapWidget {
             }
         }
 
-        let routes = routes_of(&connector, venue);
+        let routes = routes_of(&snapshot, venue);
         if routes.is_empty() {
             self.enter_waiting_for_market(ctx, false, mark_dirty_now);
             return;
@@ -355,11 +356,12 @@ impl VolumeHeatmapWidget {
         self.config.venue = Some(venue);
         ctx.mark_config_dirty();
 
-        let Some(connector) = self.connector.clone() else {
+        let Some(catalog) = self.catalog.clone() else {
             self.enter_waiting_for_market(ctx, false, true);
             return;
         };
-        let routes = routes_of(&connector, venue);
+        let snapshot = catalog.snapshot();
+        let routes = routes_of(&snapshot, venue);
         if routes.is_empty() {
             self.enter_waiting_for_market(ctx, false, true);
             return;
@@ -476,20 +478,23 @@ impl Widget for VolumeHeatmapWidget {
     .with_min_size(320.0, 200.0);
 
     fn mount(init: WidgetInit<Self::Config, Self::Warm>, ctx: &mut WidgetContext<'_>) -> Self {
-        let connector = ctx.host.service::<MarketParticipantsConnector>();
+        let catalog = ctx.host.service::<dyn CatalogReader>();
+        let market = ctx.host.service::<dyn MarketDataSource>();
         let timing = ctx
             .host
             .service::<HeatmapTiming>()
             .map(|t| *t)
             .unwrap_or_default();
-        let service = connector.as_ref().map(|conn| {
-            VolumeHeatmapService::new(
-                Arc::clone(conn),
+        let service = match (&catalog, &market) {
+            (Some(c), Some(m)) => Some(VolumeHeatmapService::new(
+                Arc::clone(c),
+                Arc::clone(m),
                 timing,
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
-            )
-        });
+            )),
+            _ => None,
+        };
 
         let mut config = init.config;
         let (warm_venue, warm_tiles, warm_next_refresh_ms, has_warm) = match init.warm {
@@ -509,7 +514,8 @@ impl Widget for VolumeHeatmapWidget {
             body_slot: init.body_slot,
             toolbar_slot: init.toolbar_slot,
             config,
-            connector,
+            catalog,
+            market,
             timing,
             service,
             venues: Vec::new(),
@@ -529,7 +535,7 @@ impl Widget for VolumeHeatmapWidget {
             body_handles: BodyHandles::default(),
             actions: Rc::new(RefCell::new(Vec::new())),
             last_host_catalog_gen: ctx.host.catalog.generation(),
-            last_connector_catalog_gen: None,
+            last_catalog_gen: None,
             last_viewport: LogicalSize::ZERO,
             last_body_size: LogicalSize::ZERO,
             pending_config_dirty: false,
@@ -550,18 +556,16 @@ impl Widget for VolumeHeatmapWidget {
             ctx.mark_config_dirty();
         }
 
-        if self.connector.is_none() {
+        if self.catalog.is_none() || self.market.is_none() {
             self.ensure_service(ctx);
-            if self.connector.is_some() {
+            if self.catalog.is_some() && self.market.is_some() {
                 self.reconcile_catalog(ctx, true);
             }
         }
 
         let host_gen = ctx.host.catalog.generation();
-        let connector_gen = self.connector.as_ref().map(|c| c.catalog().generation_id());
-        if host_gen != self.last_host_catalog_gen
-            || connector_gen != self.last_connector_catalog_gen
-        {
+        let catalog_gen = self.catalog.as_ref().map(|c| c.snapshot().generation());
+        if host_gen != self.last_host_catalog_gen || catalog_gen != self.last_catalog_gen {
             self.reconcile_catalog(ctx, true);
         }
 

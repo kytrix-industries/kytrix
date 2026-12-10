@@ -9,12 +9,11 @@ audio = ["dep:rodio"]
 
 [dependencies]
 accesskit.workspace = true
-app_config.workspace = true
 bytes.workspace = true
+data_core.workspace = true
 i18n.workspace = true
-kytrix_service_provider.workspace = true
+kytrix_model.workspace = true
 log.workspace = true
-network.workspace = true
 rodio = { workspace = true, features = ["playback", "hound"], optional = true }
 serde.workspace = true
 smol_str = { workspace = true, features = ["serde"] }
@@ -27,7 +26,7 @@ ui_kit.workspace = true
 widget.workspace = true
 
 [dev-dependencies]
-kytrix_proto.workspace = true
-kytrix_service_provider = { workspace = true, features = ["test-support"] }
+i18n_locales.workspace = true
+kytrix_model = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 widget = { workspace = true, features = ["test-support"] }

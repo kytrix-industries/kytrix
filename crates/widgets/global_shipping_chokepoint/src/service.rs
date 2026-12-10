@@ -1,10 +1,7 @@
 use std::sync::Arc;
 
-use kytrix_service_provider::service::{
-    connector::KytrixServiceConnector,
-    global_shipping_chokepoint::{GlobalShippingChokepointArea, GlobalShippingChokepointUpdate},
-};
-use smol_str::SmolStr;
+use data_core::{StreamCloseReason, StreamEvent, StreamState, UnixMillis};
+use kytrix_model::{KytrixDataSource, ShippingArea, ShippingUpdate};
 use tokio::{runtime::Handle, time::Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 use ui_core::platform::Dispatcher;
@@ -17,38 +14,34 @@ const STREAM_EVENT_CAPACITY: usize = 128;
 #[derive(Clone, Debug)]
 pub enum ChokepointStreamEvent {
     Subscribed,
-    Update(GlobalShippingChokepointUpdate),
+    Update(ShippingUpdate),
     StaleSilence,
     Failed(ChokepointError),
 }
 
 pub struct ChokepointStreamService {
-    connector: Arc<KytrixServiceConnector>,
+    source: Arc<dyn KytrixDataSource>,
     scope: StreamScope<()>,
     channel: WidgetChannel<ChokepointStreamEvent, (), ()>,
 }
 
 impl ChokepointStreamService {
-    pub fn new(
-        connector: Arc<KytrixServiceConnector>,
-        runtime: Handle,
-        dispatcher: Dispatcher,
-    ) -> Self {
+    pub fn new(source: Arc<dyn KytrixDataSource>, runtime: Handle, dispatcher: Dispatcher) -> Self {
         Self {
-            connector,
+            source,
             scope: StreamScope::new(runtime),
             channel: WidgetChannel::new(STREAM_EVENT_CAPACITY, dispatcher),
         }
     }
 
-    pub fn start(&mut self, account_id: SmolStr, has_initial_state: bool) {
+    pub fn start(&mut self, has_initial_state: bool) {
         self.stop();
         let epoch = self.channel.advance_epoch();
         let sender = self.channel.sender_for_epoch(epoch);
-        let connector = Arc::clone(&self.connector);
+        let source = Arc::clone(&self.source);
         self.scope
             .start_or_replace((), move |_epoch, token| async move {
-                run_stream(connector, account_id, has_initial_state, sender, token).await;
+                run_stream(source, has_initial_state, sender, token).await;
             });
     }
 
@@ -67,31 +60,15 @@ impl ChokepointStreamService {
 }
 
 async fn run_stream(
-    connector: Arc<KytrixServiceConnector>,
-    account_id: SmolStr,
+    source: Arc<dyn KytrixDataSource>,
     has_initial_state: bool,
     sender: ChannelSender<ChokepointStreamEvent, (), ()>,
     token: CancellationToken,
 ) {
-    let session = tokio::select! {
-        biased;
-        () = token.cancelled() => return,
-        result = connector.acquire_account_session(account_id.as_str()) => result,
-    };
-    let session = match session {
-        Ok(session) => session,
-        Err(error) => {
-            let _ = sender
-                .send_event(ChokepointStreamEvent::Failed(ChokepointError::from(error)))
-                .await;
-            return;
-        }
-    };
-
     let subscription = tokio::select! {
         biased;
         () = token.cancelled() => return,
-        result = session.subscribe_global_shipping_chokepoint(GlobalShippingChokepointArea::Hormuz) => result,
+        result = source.subscribe_shipping_chokepoint(ShippingArea::Hormuz) => result,
     };
     let mut subscription = match subscription {
         Ok(subscription) => subscription,
@@ -139,8 +116,8 @@ async fn run_stream(
         };
 
         match received {
-            Ok(update) => {
-                if !update.keyframe || update.timestamp != 0 {
+            Some(StreamEvent::Item(update)) => {
+                if !update.keyframe || update.timestamp != UnixMillis::ZERO {
                     stale_deadline = Some(TokioInstant::now() + STALE_AFTER);
                 } else {
                     stale_deadline = None;
@@ -153,9 +130,44 @@ async fn run_stream(
                     return;
                 }
             }
-            Err(error) => {
+            Some(StreamEvent::GapDetected) => {
+                drop(subscription);
+                let resubscribed = tokio::select! {
+                    biased;
+                    () = token.cancelled() => return,
+                    result = source.subscribe_shipping_chokepoint(ShippingArea::Hormuz) => result,
+                };
+                match resubscribed {
+                    Ok(next) => {
+                        subscription = next;
+                    }
+                    Err(error) => {
+                        let _ = sender
+                            .send_event(ChokepointStreamEvent::Failed(ChokepointError::from(error)))
+                            .await;
+                        return;
+                    }
+                }
+            }
+            Some(StreamEvent::Status(StreamState::Closed(reason))) => {
                 let _ = sender
-                    .send_event(ChokepointStreamEvent::Failed(ChokepointError::from(error)))
+                    .send_event(ChokepointStreamEvent::Failed(ChokepointError::from(reason)))
+                    .await;
+                return;
+            }
+            Some(StreamEvent::Status(
+                StreamState::Connecting
+                | StreamState::Live
+                | StreamState::Reconnecting { .. }
+                | StreamState::Resyncing,
+            )) => {}
+            None => {
+                let reason = match subscription.state() {
+                    StreamState::Closed(reason) => reason,
+                    _ => StreamCloseReason::Disconnected,
+                };
+                let _ = sender
+                    .send_event(ChokepointStreamEvent::Failed(ChokepointError::from(reason)))
                     .await;
                 return;
             }

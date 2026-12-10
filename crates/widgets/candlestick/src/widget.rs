@@ -1,19 +1,9 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use app_config::widget::WidgetConfigSchemaVersion;
-use futures::StreamExt;
-use market_participants_connector::{
-    connector::MarketParticipantsConnector,
-    market::{
-        error::MarketError,
-        timeframe::{Adjustment, TimeFrame},
-    },
-    venue::definition::venues_supporting,
-};
-use market_participants_model::{
-    listing::rules::ListingPrecision,
-    market::{book::ListingCandlestick, selection::InstrumentSelection},
-    routing::CapabilityId,
+use data_core::{LocalizedError as _, StreamCloseReason, StreamEvent, StreamState, UnixMillis};
+use market_model::{
+    Adjustment, Candle, CandleQuery, CapabilityId, CatalogReader, InstrumentSelection,
+    MarketDataSource, MarketError, TimeFrame, venues_supporting,
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
@@ -74,10 +64,11 @@ enum WaitingReason {
 #[derive(Clone, Debug)]
 enum FeedEvent {
     Connected,
-    InitialHistory(Vec<ListingCandlestick>),
-    LiveCandle(Box<ListingCandlestick>),
-    StreamClosed,
-    Failed { code: SmolStr, message: SmolStr },
+    Reconnecting { attempt: u32 },
+    InitialHistory(Vec<Candle>),
+    LiveCandle(Box<Candle>),
+    StreamClosed(StreamCloseReason),
+    Failed(MarketError),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -128,9 +119,10 @@ pub struct CandlestickWidget {
 
     channel: WidgetChannel<FeedEvent>,
     streams: StreamScope<StreamSlot>,
-    rpc: KeyedRpcRunner<RpcSlot, Result<Vec<ListingCandlestick>, MarketError>>,
+    rpc: KeyedRpcRunner<RpcSlot, Result<Vec<Candle>, MarketError>>,
 
-    last_catalog_generation: u64,
+    last_host_catalog_generation: u64,
+    last_reader_catalog_generation: u64,
     active_selection: Option<InstrumentSelection>,
     display_symbol: SmolStr,
     price_decimals: usize,
@@ -150,6 +142,7 @@ pub struct CandlestickWidget {
     oldest_requested_before: Option<i64>,
     feed_status: FeedStatus,
     waiting_reason: Option<WaitingReason>,
+    last_error: Option<MarketError>,
     last_readout_index: Option<usize>,
     close_flash_node: Option<NodeId>,
 }
@@ -378,7 +371,8 @@ impl InstrumentTabWidget for CandlestickWidget {
             channel,
             streams,
             rpc,
-            last_catalog_generation: ctx.host.catalog.generation(),
+            last_host_catalog_generation: ctx.host.catalog.generation(),
+            last_reader_catalog_generation: current_reader_generation(ctx),
             active_selection: None,
             display_symbol: SmolStr::new_static("--"),
             price_decimals: 2,
@@ -397,6 +391,7 @@ impl InstrumentTabWidget for CandlestickWidget {
             oldest_requested_before: None,
             feed_status: FeedStatus::Disconnected,
             waiting_reason: None,
+            last_error: None,
             last_readout_index: None,
             close_flash_node: None,
         }
@@ -409,13 +404,10 @@ impl InstrumentTabWidget for CandlestickWidget {
         if !spec.accepts_venue(selection.listing.route.venue) {
             return false;
         }
-        if let Some(connector) = ctx.host.service::<MarketParticipantsConnector>()
-            && let Some(scope) = connector.venues().scope(&selection.listing.route)
+        if let Some(catalog) = ctx.host.service::<dyn CatalogReader>()
+            && let Some(scope) = catalog.snapshot().scope(&selection.listing.route)
         {
-            return scope
-                .capabilities
-                .iter()
-                .any(|cap| cap.capability == CapabilityId::Candlesticks);
+            return scope.capabilities.contains(CapabilityId::Candlesticks);
         }
         true
     }
@@ -427,13 +419,11 @@ impl InstrumentTabWidget for CandlestickWidget {
         ctx: &WidgetContext<'_>,
     ) {
         config.sanitize();
-        if let Some(connector) = ctx.host.service::<MarketParticipantsConnector>() {
-            let tfs = connector
-                .market()
+        if let Some(catalog) = ctx.host.service::<dyn CatalogReader>() {
+            let tfs = catalog
                 .supported_timeframes(&selection.listing.route)
                 .unwrap_or_default();
-            let adjs = connector
-                .market()
+            let adjs = catalog
                 .supported_adjustments(&selection.listing.route)
                 .unwrap_or_default();
             config.sanitize_for_route(&tfs, &adjs);
@@ -455,8 +445,10 @@ impl InstrumentTabWidget for CandlestickWidget {
         self.oldest_requested_before = None;
         self.last_readout_index = None;
         self.close_flash_node = None;
+        self.last_error = None;
         self.active_selection = tab.selection.clone();
-        self.last_catalog_generation = ctx.host.catalog.generation();
+        self.last_host_catalog_generation = ctx.host.catalog.generation();
+        self.last_reader_catalog_generation = current_reader_generation(ctx);
 
         tab.config.sanitize();
 
@@ -545,9 +537,13 @@ impl InstrumentTabWidget for CandlestickWidget {
             }
         }
 
-        let catalog_gen = ctx.host.catalog.generation();
-        if catalog_gen != self.last_catalog_generation {
-            self.last_catalog_generation = catalog_gen;
+        let host_gen = ctx.host.catalog.generation();
+        let reader_gen = current_reader_generation(ctx);
+        if host_gen != self.last_host_catalog_generation
+            || reader_gen != self.last_reader_catalog_generation
+        {
+            self.last_host_catalog_generation = host_gen;
+            self.last_reader_catalog_generation = reader_gen;
             self.reconcile_catalog_change(active_tab, ctx);
         }
 
@@ -726,11 +722,16 @@ impl InstrumentTabWidget for CandlestickWidget {
                     }
                     needs_readout = true;
                 }
+                FeedEvent::Reconnecting { attempt } => {
+                    self.feed_status = FeedStatus::Reconnecting { attempt, max: 3 };
+                    needs_readout = true;
+                }
                 FeedEvent::InitialHistory(candles) => {
                     self.series.merge_initial_history(candles);
                     self.viewport
                         .clamp(self.series.len(), self.last_plot_size.0);
                     self.recompute_indicators(&active_tab.config);
+                    self.last_error = None;
                     if self.series.is_empty() {
                         self.waiting_reason = Some(WaitingReason::NoData);
                         active_tab.status = WidgetStatusState::Waiting(NoticeSpec::new(
@@ -754,6 +755,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                         .clamp(self.series.len(), self.last_plot_size.0);
                     self.recompute_indicators(&active_tab.config);
                     self.waiting_reason = None;
+                    self.last_error = None;
                     self.feed_status = FeedStatus::Connected {
                         latency_ms: 8,
                         hz: 60,
@@ -766,17 +768,21 @@ impl InstrumentTabWidget for CandlestickWidget {
                     needs_chart = true;
                     needs_readout = true;
                 }
-                FeedEvent::StreamClosed => {
+                FeedEvent::StreamClosed(reason) => {
                     self.feed_status = FeedStatus::Disconnected;
+                    self.last_error = None;
                     active_tab.status = WidgetStatusState::Failed(FailureSpec::new(
-                        SmolStr::new_static("stream_closed"),
+                        SmolStr::new_static(reason.i18n_key()),
                         LocalizedText::key("error.candlestick.stream_closed"),
                     ));
                     active_tab.has_content = true;
                     needs_readout = true;
                 }
-                FeedEvent::Failed { code, message } => {
+                FeedEvent::Failed(err) => {
                     self.feed_status = FeedStatus::Disconnected;
+                    let message = localize_market_error(&err, &ctx.host.language);
+                    let code = SmolStr::new_static(err.i18n_key());
+                    self.last_error = Some(err);
                     active_tab.status = WidgetStatusState::Failed(FailureSpec::new(
                         code,
                         LocalizedText::literal(message),
@@ -884,6 +890,13 @@ impl InstrumentTabWidget for CandlestickWidget {
         if let Some(reason) = self.waiting_reason {
             active_tab.status = notice_for_waiting_reason(reason, &ctx.host.language);
             ctx.set_status(active_tab.status.clone(), active_tab.has_content);
+        } else if let Some(err) = &self.last_error {
+            let message = localize_market_error(err, &ctx.host.language);
+            active_tab.status = WidgetStatusState::Failed(FailureSpec::new(
+                SmolStr::new_static(err.i18n_key()),
+                LocalizedText::literal(message),
+            ));
+            ctx.set_status(active_tab.status.clone(), active_tab.has_content);
         }
 
         ctx.ui.set_a11y(
@@ -934,15 +947,17 @@ impl CandlestickWidget {
         ctx: &mut WidgetContext<'_>,
         warm_restored: bool,
     ) {
-        let connector = ctx.host.service::<MarketParticipantsConnector>();
+        let catalog = ctx.host.service::<dyn CatalogReader>();
+        let source = ctx.host.service::<dyn MarketDataSource>();
         let Some(selection) = tab.selection.clone() else {
-            let any_loaded = connector.as_deref().is_some_and(has_any_candlestick_route);
+            let any_loaded = catalog.as_deref().is_some_and(has_any_candlestick_route);
             let reason = if any_loaded {
                 WaitingReason::SelectInstrument
             } else {
                 WaitingReason::MarketNotLoaded
             };
             self.waiting_reason = Some(reason);
+            self.last_error = None;
             self.display_symbol = SmolStr::new_static("--");
             self.supported_timeframes = vec![tab.config.timeframe];
             self.supported_adjustments = vec![Adjustment::None];
@@ -955,54 +970,38 @@ impl CandlestickWidget {
             return;
         };
 
-        let Some(connector) = connector else {
+        let (Some(catalog), Some(source)) = (catalog, source) else {
             self.set_route_unavailable(tab, ctx);
             return;
         };
 
         let route = selection.listing.route.clone();
-        let route_loaded = connector.venues().scope(&route).is_some()
-            && connector.catalog().cached_listings(&route).is_some();
-        if !route_loaded {
+        let snapshot = catalog.snapshot();
+        if !snapshot.is_route_loaded(&route) {
             self.set_route_unavailable(tab, ctx);
             return;
         }
 
-        let resolved = match connector.market().resolve_listing(&selection.listing) {
-            Ok(resolved) => resolved,
-            Err(_) => {
-                self.set_route_unavailable(tab, ctx);
-                return;
-            }
+        let Some(info) = snapshot.get(&selection.listing) else {
+            self.set_route_unavailable(tab, ctx);
+            return;
         };
 
-        let precision = ListingPrecision::of(&resolved.rules);
-        self.price_decimals = precision.price_tick.decimal_places().min(8);
-        self.quantity_decimals = precision.quantity_tick.decimal_places().min(8);
-        self.display_symbol = connector
-            .catalog()
-            .cached_listing_instrument(&selection.listing)
-            .ok()
-            .map(|d| SmolStr::new(d.as_str()))
-            .or_else(|| {
-                resolved
-                    .native_symbol
-                    .as_ref()
-                    .map(|s| SmolStr::new(s.as_str()))
-            })
-            .unwrap_or_else(|| ctx.host.format_instrument(&selection));
+        self.price_decimals = (info.price_decimals() as usize).min(8);
+        self.quantity_decimals = (info.qty_decimals() as usize).min(8);
+        self.display_symbol = if !info.display_name.is_empty() {
+            info.display_name.clone()
+        } else if !info.native_symbol.is_empty() {
+            info.native_symbol.clone()
+        } else {
+            ctx.host.format_instrument(&selection)
+        };
 
-        let mut tfs = connector
-            .market()
-            .supported_timeframes(&route)
-            .unwrap_or_default();
+        let mut tfs = catalog.supported_timeframes(&route).unwrap_or_default();
         if tfs.is_empty() {
             tfs.push(tab.config.timeframe);
         }
-        let mut adjs = connector
-            .market()
-            .supported_adjustments(&route)
-            .unwrap_or_default();
+        let mut adjs = catalog.supported_adjustments(&route).unwrap_or_default();
         if adjs.is_empty() {
             adjs.push(Adjustment::None);
         }
@@ -1012,6 +1011,7 @@ impl CandlestickWidget {
         self.supported_timeframes = tfs;
         self.supported_adjustments = adjs;
         self.waiting_reason = None;
+        self.last_error = None;
 
         if warm_restored && !self.series.is_empty() {
             self.recompute_indicators(&tab.config);
@@ -1031,7 +1031,7 @@ impl CandlestickWidget {
         self.rebuild_indicator_panel(tab, ctx);
         self.rebuild_readout_strip(tab, ctx);
         self.start_live_feed(
-            connector,
+            source,
             selection,
             tab.config.timeframe,
             tab.config.adjustment,
@@ -1044,6 +1044,7 @@ impl CandlestickWidget {
         ctx: &mut WidgetContext<'_>,
     ) {
         self.waiting_reason = Some(WaitingReason::RouteNotLoaded);
+        self.last_error = None;
         self.feed_status = FeedStatus::Disconnected;
         self.display_symbol = tab.selection.as_ref().map_or_else(
             || SmolStr::new_static("--"),
@@ -1063,10 +1064,10 @@ impl CandlestickWidget {
         tab: &mut TabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
-        let connector = ctx.host.service::<MarketParticipantsConnector>();
-        match (&tab.selection, connector) {
-            (None, Some(conn)) => {
-                let any_loaded = has_any_candlestick_route(&conn);
+        let catalog = ctx.host.service::<dyn CatalogReader>();
+        match (&tab.selection, catalog) {
+            (None, Some(cat)) => {
+                let any_loaded = has_any_candlestick_route(cat.as_ref());
                 let next_reason = if any_loaded {
                     WaitingReason::SelectInstrument
                 } else {
@@ -1078,9 +1079,10 @@ impl CandlestickWidget {
                     tab.has_content = false;
                 }
             }
-            (Some(sel), Some(conn)) => {
-                let loaded = conn.venues().scope(&sel.listing.route).is_some()
-                    && conn.catalog().cached_listings(&sel.listing.route).is_some();
+            (Some(sel), Some(cat)) => {
+                let snapshot = cat.snapshot();
+                let loaded = snapshot.is_route_loaded(&sel.listing.route)
+                    && snapshot.get(&sel.listing).is_some();
                 if loaded && self.waiting_reason == Some(WaitingReason::RouteNotLoaded) {
                     self.activate_or_wait(tab, ctx, false);
                 } else if !loaded && self.waiting_reason != Some(WaitingReason::RouteNotLoaded) {
@@ -1110,7 +1112,7 @@ impl CandlestickWidget {
 
     fn start_live_feed(
         &mut self,
-        connector: Arc<MarketParticipantsConnector>,
+        source: Arc<dyn MarketDataSource>,
         selection: InstrumentSelection,
         timeframe: TimeFrame,
         adjustment: Adjustment,
@@ -1118,39 +1120,36 @@ impl CandlestickWidget {
         self.series.reset_live_marks();
         let epoch = self.channel.advance_epoch();
         let sender = self.channel.sender_for_epoch(epoch);
-        let route = selection.listing.route.clone();
         let listing = selection.listing;
 
         self.streams
             .start_or_replace(StreamSlot::LiveFeed, move |_scope_epoch, cancel| async move {
-                let market = connector.market().market(route);
                 let subscribe_res = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
-                    res = market.candlesticks(listing.clone(), timeframe).adjustment(adjustment).subscribe() => res,
+                    res = source.subscribe_candles(listing.clone(), timeframe, adjustment) => res,
                 };
                 let mut stream = match subscribe_res {
                     Ok(s) => s,
                     Err(err) => {
-                        let _ = sender
-                            .send_event(FeedEvent::Failed {
-                                code: error_code(&err),
-                                message: format_smolstr!("{err}"),
-                            })
-                            .await;
+                        let _ = sender.send_event(FeedEvent::Failed(err)).await;
                         return;
                     }
                 };
                 let _ = sender.send_event(FeedEvent::Connected).await;
 
+                let initial_query = CandleQuery {
+                    listing: listing.clone(),
+                    timeframe,
+                    adjustment,
+                    start: None,
+                    end: None,
+                    limit: INITIAL_HISTORY_LIMIT,
+                };
                 let history_res = tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
-                    res = market
-                        .candlesticks(listing.clone(), timeframe)
-                        .adjustment(adjustment)
-                        .limit(INITIAL_HISTORY_LIMIT)
-                        .fetch() => res,
+                    res = source.candles(initial_query) => res,
                 };
                 match history_res {
                     Ok(candles) => {
@@ -1159,12 +1158,7 @@ impl CandlestickWidget {
                         }
                     }
                     Err(err) => {
-                        let _ = sender
-                            .send_event(FeedEvent::Failed {
-                                code: error_code(&err),
-                                message: format_smolstr!("{err}"),
-                            })
-                            .await;
+                        let _ = sender.send_event(FeedEvent::Failed(err)).await;
                         return;
                     }
                 }
@@ -1173,9 +1167,9 @@ impl CandlestickWidget {
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => break,
-                        item = stream.next() => {
+                        item = stream.recv() => {
                             match item {
-                                Some(Ok(candle)) => {
+                                Some(StreamEvent::Item(candle)) => {
                                     if sender
                                         .send_event(FeedEvent::LiveCandle(Box::new(candle)))
                                         .await
@@ -1184,17 +1178,55 @@ impl CandlestickWidget {
                                         break;
                                     }
                                 }
-                                Some(Err(err)) => {
+                                Some(StreamEvent::GapDetected) => {
+                                    let resync_query = CandleQuery {
+                                        listing: listing.clone(),
+                                        timeframe,
+                                        adjustment,
+                                        start: None,
+                                        end: None,
+                                        limit: INITIAL_HISTORY_LIMIT,
+                                    };
+                                    let resync = tokio::select! {
+                                        biased;
+                                        () = cancel.cancelled() => break,
+                                        res = source.candles(resync_query) => res,
+                                    };
+                                    match resync {
+                                        Ok(candles) => {
+                                            if sender
+                                                .send_event(FeedEvent::InitialHistory(candles))
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let _ = sender.send_event(FeedEvent::Failed(err)).await;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Some(StreamEvent::Status(StreamState::Live)) => {
+                                    let _ = sender.send_event(FeedEvent::Connected).await;
+                                }
+                                Some(StreamEvent::Status(StreamState::Reconnecting { attempt })) => {
                                     let _ = sender
-                                        .send_event(FeedEvent::Failed {
-                                            code: error_code(&err),
-                                            message: format_smolstr!("{err}"),
-                                        })
+                                        .send_event(FeedEvent::Reconnecting { attempt })
                                         .await;
+                                }
+                                Some(StreamEvent::Status(StreamState::Closed(reason))) => {
+                                    let _ = sender.send_event(FeedEvent::StreamClosed(reason)).await;
                                     break;
                                 }
+                                Some(StreamEvent::Status(_)) => {}
                                 None => {
-                                    let _ = sender.send_event(FeedEvent::StreamClosed).await;
+                                    let _ = sender
+                                        .send_event(FeedEvent::StreamClosed(
+                                            StreamCloseReason::Disconnected,
+                                        ))
+                                        .await;
                                     break;
                                 }
                             }
@@ -1224,27 +1256,29 @@ impl CandlestickWidget {
         let Some(selection) = tab.selection.clone() else {
             return;
         };
-        let Some(connector) = ctx.host.service::<MarketParticipantsConnector>() else {
+        let Some(source) = ctx.host.service::<dyn MarketDataSource>() else {
             return;
         };
         self.oldest_requested_before = Some(earliest);
-        let route = selection.listing.route.clone();
         let listing = selection.listing;
         let timeframe = tab.config.timeframe;
         let adjustment = tab.config.adjustment;
+        let end = UnixMillis::new(earliest - 1);
 
         self.rpc
             .call(RpcSlot::OlderHistory, move |cancel| async move {
-                let market = connector.market().market(route);
+                let query = CandleQuery {
+                    listing,
+                    timeframe,
+                    adjustment,
+                    start: None,
+                    end,
+                    limit: INITIAL_HISTORY_LIMIT,
+                };
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => Ok(Vec::new()),
-                    res = market
-                        .candlesticks(listing, timeframe)
-                        .adjustment(adjustment)
-                        .to(earliest - 1)
-                        .limit(INITIAL_HISTORY_LIMIT)
-                        .fetch() => res,
+                    res = source.candles(query) => res,
                 }
             });
     }
@@ -1845,13 +1879,17 @@ fn wire_chart_events(
         });
 }
 
-fn has_any_candlestick_route(connector: &MarketParticipantsConnector) -> bool {
-    connector.venues().entries().iter().any(|(route, scope)| {
-        scope
-            .capabilities
-            .iter()
-            .any(|cap| cap.capability == CapabilityId::Candlesticks)
-            && connector.catalog().cached_listings(route).is_some()
+fn current_reader_generation(ctx: &WidgetContext<'_>) -> u64 {
+    ctx.host
+        .service::<dyn CatalogReader>()
+        .map_or(0, |catalog| catalog.snapshot().generation())
+}
+
+fn has_any_candlestick_route(catalog: &dyn CatalogReader) -> bool {
+    let snapshot = catalog.snapshot();
+    snapshot.scopes().iter().any(|scope| {
+        scope.capabilities.contains(CapabilityId::Candlesticks)
+            && snapshot.listings_for_route(&scope.route).next().is_some()
     })
 }
 
@@ -1860,10 +1898,7 @@ fn notice_for_waiting_reason(reason: WaitingReason, lang: &LanguageState) -> Wid
         WaitingReason::MarketNotLoaded => {
             let markets: Vec<SmolStr> = venues_supporting(CapabilityId::Candlesticks)
                 .into_iter()
-                .map(|v| {
-                    let key = format_smolstr!("venue.{}", v.as_str());
-                    lang.text(key.as_str())
-                })
+                .map(|v| lang.text(v.display_name_key()))
                 .collect();
             let desc = SmolStr::new(markets.join(", "));
             WidgetStatusState::Waiting(
@@ -1898,19 +1933,28 @@ fn strip_html_tags(input: &str) -> SmolStr {
     SmolStr::new(out.trim())
 }
 
-fn error_code(err: &MarketError) -> SmolStr {
-    SmolStr::new_static(match err {
-        MarketError::CatalogSource(_) => "catalog_source",
-        MarketError::Network(_) => "network",
-        MarketError::Catalog(_) => "catalog",
-        MarketError::ListingRouteMismatch { .. } => "listing_route_mismatch",
-        MarketError::UnsupportedCapability { .. } => "unsupported_capability",
-        MarketError::Model(_) => "model",
-        MarketError::Protocol { .. } => "protocol",
-        MarketError::InvalidRequest { .. } => "invalid_request",
-        MarketError::Disconnected(_) => "disconnected",
-        MarketError::ServiceClosed => "service_closed",
-        MarketError::Configuration(_) => "configuration",
-        MarketError::Timeout { .. } => "timeout",
-    })
+fn localize_market_error(err: &MarketError, lang: &LanguageState) -> SmolStr {
+    let tr = lang.translate();
+    let key = err.i18n_key();
+    match err {
+        MarketError::VenueNotLoaded(_) => lang.text("instrument_selector.market_not_loaded"),
+        MarketError::CredentialsRequired(venue) => {
+            let market = lang.text(venue.display_name_key());
+            tr.format(key, &[("market", &market)])
+        }
+        MarketError::UnsupportedCapability { route, capability } => {
+            let route_s = format_smolstr!("{}:{}", route.venue.as_str(), route.scope.as_str());
+            let cap_s = format_smolstr!("{capability:?}");
+            tr.format(key, &[("capability", &cap_s), ("route", &route_s)])
+        }
+        MarketError::Network { reason, .. } => tr.format(key, &[("cause", reason)]),
+        MarketError::Protocol { reason } => tr.format(key, &[("operation", reason)]),
+        MarketError::ListingNotFound(_)
+        | MarketError::NoOrderBook
+        | MarketError::RateLimited
+        | MarketError::Timeout
+        | MarketError::InvalidRequest { .. }
+        | MarketError::Cancelled
+        | MarketError::ServiceClosed => lang.text(key),
+    }
 }

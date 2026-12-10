@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
-use i18n::t_smol;
+use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use ui_core::{
@@ -187,7 +187,7 @@ pub fn render_toolbar(ctx: &mut UiContext<'_>, state: ToolbarRenderState<'_>) {
                     .flex_shrink(0.0),
             )
             .mount(ctx, toolbar_slot);
-        let quota_a11y = t_smol!(
+        let quota_a11y = t!(
             lang.translate(),
             "widget.x.monitored_accounts",
             current = count,
@@ -417,11 +417,11 @@ fn render_tweet_row(
     let handle = format_smolstr!("@{}", author.username);
     let open_url = tweet_url(author.username.as_str(), displayed.tweet_id.as_str());
 
-    let row_a11y = t_smol!(
+    let row_a11y = t!(
         env.lang.translate(),
         "widget.x.tweet",
-        author = handle.clone(),
-        time = formatted_time.clone()
+        author = handle,
+        time = formatted_time
     );
     ctx.set_a11y(slot, accesskit::Role::ListItem, row_a11y, None);
 
@@ -491,10 +491,10 @@ fn render_repost_banner(
         .size(px(12.0))
         .color(ctx.theme.palette.text_muted)
         .mount(ctx, banner);
-    let label = t_smol!(
+    let label = t!(
         lang.translate(),
         "widget.x.reposted",
-        name = reposter.display_name.clone()
+        name = reposter.display_name
     );
     let mut style = ctx
         .theme
@@ -983,11 +983,11 @@ fn render_quote_card(
     ctx.set_a11y(
         card,
         accesskit::Role::Group,
-        t_smol!(
+        t!(
             env.lang.translate(),
             "widget.x.tweet",
-            author = handle.clone(),
-            time = formatted_time.clone()
+            author = handle,
+            time = formatted_time
         ),
         None,
     );

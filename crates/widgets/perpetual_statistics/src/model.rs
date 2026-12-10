@@ -1,18 +1,15 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use market_participants_connector::market::timeframe::StatisticsTimeFrame;
-use market_participants_model::{
-    decimal::{Price, Quantity, Ratio, Tick},
-    error::ModelError,
-    listing::rules::ListingPrecision,
-    market::book::{ListingLongShortRatio, ListingOpenInterest, ListingTakerVolume},
-    routing::CapabilityId,
+use data_core::{Decimal, UnixMillis, format_decimal_places};
+use market_model::{
+    CapabilityId, LongShortRatioPoint, MarketError, OpenInterestPoint, StatisticsTimeFrame,
+    TakerVolumePoint,
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::{OffsetDateTime, UtcOffset};
 
 pub const POINT_LIMIT: u16 = 30;
-const DECIMAL_SCALE: f64 = 1_000_000_000_000_000_000.0;
+const COMPACT_SCI_THRESHOLD: f64 = 1_000_000_000_000_000_000.0;
 const NOT_A_READING: SmolStr = SmolStr::new_static("--");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -56,26 +53,6 @@ impl MetricKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OpenInterestPoint {
-    pub timestamp: i64,
-    pub quantity: Quantity,
-    pub notional: Option<Quantity>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LongShortRatioPoint {
-    pub timestamp: i64,
-    pub ratio: Ratio,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TakerVolumePoint {
-    pub timestamp: i64,
-    pub buy_volume: Quantity,
-    pub sell_volume: Quantity,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatisticsSeries {
     OpenInterest(Arc<[OpenInterestPoint]>),
@@ -96,7 +73,7 @@ impl StatisticsSeries {
         self.len() == 0
     }
 
-    pub fn timestamp_at(&self, index: usize) -> Option<i64> {
+    pub fn timestamp_at(&self, index: usize) -> Option<UnixMillis> {
         match self {
             Self::OpenInterest(points) => points.get(index).map(|point| point.timestamp),
             Self::LongShortRatio(points) => points.get(index).map(|point| point.timestamp),
@@ -114,7 +91,8 @@ pub enum QuantityUnitLabel {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListingMeta {
-    pub precision: ListingPrecision,
+    pub price_tick: Decimal,
+    pub qty_step: Decimal,
     pub base_unit: QuantityUnitLabel,
     pub quote_label: SmolStr,
 }
@@ -127,75 +105,62 @@ pub struct PerpetualStatisticsWarm {
 }
 
 pub fn normalize_open_interest(
-    items: impl IntoIterator<Item = ListingOpenInterest>,
-) -> Result<StatisticsSeries, ModelError> {
+    items: impl IntoIterator<Item = OpenInterestPoint>,
+) -> Result<StatisticsSeries, MarketError> {
     let mut points = BTreeMap::new();
     for item in items {
-        if item.timestamp <= 0 {
+        if item.timestamp.as_i64() <= 0 {
             continue;
         }
-        item.quantity.validate_traded("open_interest.quantity")?;
-        let notional = match &item.notional {
-            Some(value) => {
-                value.validate_amount("open_interest.notional")?;
-                Some(value.value)
-            }
-            None => None,
-        };
-        insert_latest(
-            &mut points,
-            item.timestamp,
-            OpenInterestPoint {
-                timestamp: item.timestamp,
-                quantity: item.quantity.value,
-                notional,
-            },
-        );
+        if item.quantity.is_sign_negative() {
+            return Err(MarketError::Protocol {
+                reason: SmolStr::new_static("negative open interest quantity"),
+            });
+        }
+        if item.notional.is_some_and(|v| v.is_sign_negative()) {
+            return Err(MarketError::Protocol {
+                reason: SmolStr::new_static("negative open interest notional"),
+            });
+        }
+        insert_latest(&mut points, item.timestamp.as_i64(), item);
     }
     let latest: Vec<OpenInterestPoint> = points.into_values().collect();
     Ok(StatisticsSeries::OpenInterest(latest.into()))
 }
 
 pub fn normalize_long_short_ratio(
-    items: impl IntoIterator<Item = ListingLongShortRatio>,
-) -> Result<StatisticsSeries, ModelError> {
+    items: impl IntoIterator<Item = LongShortRatioPoint>,
+) -> Result<StatisticsSeries, MarketError> {
     let mut points = BTreeMap::new();
     for item in items {
-        if item.timestamp <= 0 {
+        if item.timestamp.as_i64() <= 0 {
             continue;
         }
-        insert_latest(
-            &mut points,
-            item.timestamp,
-            LongShortRatioPoint {
-                timestamp: item.timestamp,
-                ratio: item.ratio,
-            },
-        );
+        if item.ratio.is_sign_negative() {
+            return Err(MarketError::Protocol {
+                reason: SmolStr::new_static("negative long/short ratio"),
+            });
+        }
+        insert_latest(&mut points, item.timestamp.as_i64(), item);
     }
     let latest: Vec<LongShortRatioPoint> = points.into_values().collect();
     Ok(StatisticsSeries::LongShortRatio(latest.into()))
 }
 
 pub fn normalize_taker_volume(
-    items: impl IntoIterator<Item = ListingTakerVolume>,
-) -> Result<StatisticsSeries, ModelError> {
+    items: impl IntoIterator<Item = TakerVolumePoint>,
+) -> Result<StatisticsSeries, MarketError> {
     let mut points = BTreeMap::new();
     for item in items {
-        if item.timestamp <= 0 {
+        if item.timestamp.as_i64() <= 0 {
             continue;
         }
-        item.buy.validate_traded("taker_volume.buy")?;
-        item.sell.validate_traded("taker_volume.sell")?;
-        insert_latest(
-            &mut points,
-            item.timestamp,
-            TakerVolumePoint {
-                timestamp: item.timestamp,
-                buy_volume: item.buy.value,
-                sell_volume: item.sell.value,
-            },
-        );
+        if item.buy_volume.is_sign_negative() || item.sell_volume.is_sign_negative() {
+            return Err(MarketError::Protocol {
+                reason: SmolStr::new_static("negative taker volume"),
+            });
+        }
+        insert_latest(&mut points, item.timestamp.as_i64(), item);
     }
     let latest: Vec<TakerVolumePoint> = points.into_values().collect();
     Ok(StatisticsSeries::TakerVolume(latest.into()))
@@ -217,16 +182,12 @@ fn insert_latest<T>(points: &mut BTreeMap<i64, T>, timestamp: i64, point: T) {
     }
 }
 
-pub fn quantity_as_f64(quantity: Quantity) -> f64 {
-    quantity.inner() as f64 / DECIMAL_SCALE
+pub fn decimal_as_f64(value: Decimal) -> f64 {
+    f64::try_from(value).unwrap_or(0.0)
 }
 
-pub fn ratio_as_f64(ratio: Ratio) -> f64 {
-    ratio.inner() as f64 / DECIMAL_SCALE
-}
-
-pub fn ratio_shares(ratio: Ratio) -> Option<(f64, f64)> {
-    let value = ratio_as_f64(ratio);
+pub fn ratio_shares(ratio: Decimal) -> Option<(f64, f64)> {
+    let value = decimal_as_f64(ratio);
     if !value.is_finite() || value <= 0.0 {
         return None;
     }
@@ -236,27 +197,36 @@ pub fn ratio_shares(ratio: Ratio) -> Option<(f64, f64)> {
         .then_some((long_share, 1.0 - long_share))
 }
 
-pub fn format_quantity_value(value: f64, tick: Option<Tick>) -> SmolStr {
-    if !value.is_finite() || value < 0.0 {
-        return NOT_A_READING;
-    }
-    match (tick, decimal_inner(value)) {
-        (Some(tick), Some(inner)) => {
-            group_digits(&Quantity::from_inner(inner).format_and_round_tick(tick))
-        }
-        _ => format_compact(value, value),
-    }
+pub fn format_quantity_value(value: Decimal, tick: Option<Decimal>) -> SmolStr {
+    format_decimal_with_tick(value, tick)
 }
 
-pub fn format_price_value(value: f64, tick: Option<Tick>) -> SmolStr {
-    if !value.is_finite() || value < 0.0 {
+pub fn format_price_value(value: Decimal, tick: Option<Decimal>) -> SmolStr {
+    format_decimal_with_tick(value, tick)
+}
+
+fn format_decimal_with_tick(value: Decimal, tick: Option<Decimal>) -> SmolStr {
+    if value.is_sign_negative() {
         return NOT_A_READING;
     }
-    match (tick, decimal_inner(value)) {
-        (Some(tick), Some(inner)) => {
-            group_digits(&Price::from_inner(inner).format_and_round_tick(tick))
+    match tick {
+        Some(step) if step > Decimal::ZERO => {
+            let norm = step.normalize();
+            let places = norm.scale();
+            let snapped = if norm.mantissa() == 1 {
+                value
+            } else {
+                value
+                    .checked_div(step)
+                    .and_then(|q| q.round().checked_mul(step))
+                    .unwrap_or(value)
+            };
+            group_digits(&format_decimal_places(snapped, places))
         }
-        _ => format_compact(value, value),
+        _ => {
+            let f = decimal_as_f64(value);
+            format_compact(f, f)
+        }
     }
 }
 
@@ -265,7 +235,7 @@ pub fn format_compact(value: f64, step: f64) -> SmolStr {
         return NOT_A_READING;
     }
     let absolute = value.abs();
-    if absolute >= DECIMAL_SCALE {
+    if absolute >= COMPACT_SCI_THRESHOLD {
         return format_smolstr!("{value:.2e}");
     }
     let step = step.abs();
@@ -345,16 +315,6 @@ pub fn format_countdown(remaining_secs: u64) -> SmolStr {
     let mins = remaining_secs / 60;
     let secs = remaining_secs % 60;
     format_smolstr!("{mins:02}:{secs:02}")
-}
-
-fn decimal_inner(value: f64) -> Option<u128> {
-    if !value.is_finite() || value < 0.0 {
-        return None;
-    }
-    let inner = (value * DECIMAL_SCALE).round();
-    inner
-        .is_finite()
-        .then_some(inner.min(u128::MAX as f64) as u128)
 }
 
 fn group_digits(input: &str) -> SmolStr {

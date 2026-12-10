@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
-use kytrix_service_provider::service::connector::KytrixServiceConnector;
-use network::transport::{error::TransportError, subscription::SubscriptionStatus};
+use data_core::{StreamCloseReason, StreamEvent, StreamState};
+use kytrix_model::KytrixDataSource;
 use tokio::{runtime::Handle, time::Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
 use ui_core::platform::Dispatcher;
@@ -20,19 +20,15 @@ pub enum NewsStreamEvent {
 }
 
 pub struct NewsStreamService {
-    connector: Arc<KytrixServiceConnector>,
+    source: Arc<dyn KytrixDataSource>,
     scope: StreamScope<()>,
     channel: WidgetChannel<NewsStreamEvent, (), NewsSnapshot>,
 }
 
 impl NewsStreamService {
-    pub fn new(
-        connector: Arc<KytrixServiceConnector>,
-        runtime: Handle,
-        dispatcher: Dispatcher,
-    ) -> Self {
+    pub fn new(source: Arc<dyn KytrixDataSource>, runtime: Handle, dispatcher: Dispatcher) -> Self {
         Self {
-            connector,
+            source,
             scope: StreamScope::new(runtime),
             channel: WidgetChannel::new(STREAM_EVENT_CAPACITY, dispatcher),
         }
@@ -42,10 +38,10 @@ impl NewsStreamService {
         self.stop();
         let epoch = self.channel.advance_epoch();
         let sender = self.channel.sender_for_epoch(epoch);
-        let connector = Arc::clone(&self.connector);
+        let source = Arc::clone(&self.source);
         self.scope
             .start_or_replace((), move |_epoch, token| async move {
-                run_stream(connector, seed_items, sender, token).await;
+                run_stream(source, seed_items, sender, token).await;
             });
     }
 
@@ -72,7 +68,7 @@ impl NewsStreamService {
 }
 
 async fn run_stream(
-    connector: Arc<KytrixServiceConnector>,
+    source: Arc<dyn KytrixDataSource>,
     seed_items: Vec<NewsItem>,
     sender: ChannelSender<NewsStreamEvent, (), NewsSnapshot>,
     token: CancellationToken,
@@ -88,11 +84,11 @@ async fn run_stream(
     let setup = tokio::select! {
         biased;
         () = token.cancelled() => return,
-        result = connector.subscribe_news() => result,
+        result = source.subscribe_news() => result,
     };
 
-    let mut subscription = match setup {
-        Ok(subscription) => subscription,
+    let mut stream = match setup {
+        Ok(stream) => stream,
         Err(error) => {
             let _ = sender
                 .send_event(NewsStreamEvent::Failed(NewsError::from(error)))
@@ -101,14 +97,12 @@ async fn run_stream(
         }
     };
 
-    let mut status_rx = subscription.observe_status();
     let mut feed = NewsFeed::from_items(seed_items);
     let mut initial_batch_flushed = !feed.is_empty();
     let mut burst_deadline: Option<TokioInstant> = None;
     let mut published_active = false;
 
-    let initial_status = status_rx.borrow_and_update().clone();
-    if !handle_subscription_status(initial_status, &sender, &mut published_active).await {
+    if !handle_stream_state(stream.state(), &sender, &mut published_active).await {
         return;
     }
 
@@ -118,19 +112,23 @@ async fn run_stream(
                 tokio::select! {
                     biased;
                     () = token.cancelled() => return,
-                    changed = status_rx.changed() => {
-                        let next_status = if changed.is_err() {
-                            SubscriptionStatus::Closed
-                        } else {
-                            status_rx.borrow_and_update().clone()
-                        };
-                        if !handle_subscription_status(next_status, &sender, &mut published_active).await {
-                            return;
-                        }
-                    }
-                    received = subscription.recv() => {
+                    received = stream.recv() => {
                         match received {
-                            Ok(event) => {
+                            None => {
+                                let _ = sender
+                                    .send_event(NewsStreamEvent::Failed(NewsError::from(
+                                        StreamCloseReason::Disconnected,
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            Some(StreamEvent::Status(state)) => {
+                                if !handle_stream_state(state, &sender, &mut published_active).await {
+                                    return;
+                                }
+                            }
+                            Some(StreamEvent::GapDetected) => {}
+                            Some(StreamEvent::Item(event)) => {
                                 if feed.push(event) {
                                     if feed.len() >= MAX_NEWS_ITEMS {
                                         sender.publish_latest((), feed.snapshot());
@@ -140,12 +138,6 @@ async fn run_stream(
                                         burst_deadline = Some(TokioInstant::now() + INITIAL_BURST_COALESCE);
                                     }
                                 }
-                            }
-                            Err(error) => {
-                                let _ = sender
-                                    .send_event(NewsStreamEvent::Failed(NewsError::from(error)))
-                                    .await;
-                                return;
                             }
                         }
                     }
@@ -160,19 +152,23 @@ async fn run_stream(
                 tokio::select! {
                     biased;
                     () = token.cancelled() => return,
-                    changed = status_rx.changed() => {
-                        let next_status = if changed.is_err() {
-                            SubscriptionStatus::Closed
-                        } else {
-                            status_rx.borrow_and_update().clone()
-                        };
-                        if !handle_subscription_status(next_status, &sender, &mut published_active).await {
-                            return;
-                        }
-                    }
-                    received = subscription.recv() => {
+                    received = stream.recv() => {
                         match received {
-                            Ok(event) => {
+                            None => {
+                                let _ = sender
+                                    .send_event(NewsStreamEvent::Failed(NewsError::from(
+                                        StreamCloseReason::Disconnected,
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            Some(StreamEvent::Status(state)) => {
+                                if !handle_stream_state(state, &sender, &mut published_active).await {
+                                    return;
+                                }
+                            }
+                            Some(StreamEvent::GapDetected) => {}
+                            Some(StreamEvent::Item(event)) => {
                                 if !feed.push(event) {
                                     continue;
                                 }
@@ -187,12 +183,6 @@ async fn run_stream(
                                     sender.publish_latest((), feed.snapshot());
                                 }
                             }
-                            Err(error) => {
-                                let _ = sender
-                                    .send_event(NewsStreamEvent::Failed(NewsError::from(error)))
-                                    .await;
-                                return;
-                            }
                         }
                     }
                 }
@@ -201,38 +191,29 @@ async fn run_stream(
     }
 }
 
-async fn handle_subscription_status(
-    status: SubscriptionStatus,
+async fn handle_stream_state(
+    state: StreamState,
     sender: &ChannelSender<NewsStreamEvent, (), NewsSnapshot>,
     published_active: &mut bool,
 ) -> bool {
-    match status {
-        SubscriptionStatus::Connecting | SubscriptionStatus::Reconnecting => {
+    match state {
+        StreamState::Connecting | StreamState::Reconnecting { .. } | StreamState::Resyncing => {
             if *published_active {
                 *published_active = false;
                 return sender.send_event(NewsStreamEvent::Connecting).await.is_ok();
             }
             true
         }
-        SubscriptionStatus::Active => {
+        StreamState::Live => {
             if !*published_active {
                 *published_active = true;
                 return sender.send_event(NewsStreamEvent::Active).await.is_ok();
             }
             true
         }
-        SubscriptionStatus::Closing => true,
-        SubscriptionStatus::Closed => {
+        StreamState::Closed(reason) => {
             let _ = sender
-                .send_event(NewsStreamEvent::Failed(NewsError::Transport(
-                    TransportError::Closed,
-                )))
-                .await;
-            false
-        }
-        SubscriptionStatus::Failed(error) => {
-            let _ = sender
-                .send_event(NewsStreamEvent::Failed(NewsError::Transport(error)))
+                .send_event(NewsStreamEvent::Failed(NewsError::from(reason)))
                 .await;
             false
         }

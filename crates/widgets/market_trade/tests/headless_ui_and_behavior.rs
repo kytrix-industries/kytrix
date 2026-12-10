@@ -7,49 +7,25 @@ use std::{
 };
 
 use accesskit::Role;
-use app_config::{
-    widget::{VersionedWidgetConfig, WidgetConfigSchemaVersion},
-    workspace::{
-        FollowGroup, InstrumentTabSpec, PaneContentSpec, PaneSpec, SplitOrientation,
-        WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId, WorkspaceLayout,
-        WorkspacesDocument,
-    },
+use data_core::{
+    BoxFuture, DataStream, Decimal, StreamCloseReason, StreamProducer, UnixMillis,
+    data_stream_channel, parse_decimal,
 };
-use app_config_provider::notification::ConfigNotification;
-use i18n::language::codes::LanguageCode;
-use market_participants_connector::{
-    adapter::{
-        request::ProtocolRequest,
-        response::{NativeListing, NativeTrade, ProtocolEvent, ProtocolResponse},
-    },
-    catalog::{store::Catalog, test_support as catalog_ts},
-    connector::{MarketParticipantsConnector, MarketParticipantsConnectorInput},
-    error::MarketParticipantError,
-    runtime::MarketParticipantNetworkSnapshot,
-    test_support::{FakeMarketAdapter, definitions, subscription_channel},
-};
-use market_participants_model::{
-    decimal::{Price, Quantity, Tick},
-    identifier::{VenueId, VenueScopeId},
-    listing::{
-        route::{VenueListingKey, VenueRoute},
-        venue::VenueListingId,
-    },
-    market::{
-        selection::InstrumentSelection,
-        units::{MarketTradeId, Side},
-    },
-    routing::CapabilityId,
+use i18n::Locale;
+use market_model::{
+    Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
+    CatalogSnapshot, ForceOrder, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey,
+    ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade,
+    OpenInterestPoint, OrderBookSnapshot, OrderBookUpdate, POLYMARKET_PREDICT,
+    PredictionEventDetail, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery,
+    PredictionLegRef, PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange,
+    PredictionSeries, QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker,
+    TimeFrame, TradeSide, VenueId, VenueRoute, test_support::FakeMarketHub,
 };
 use market_trade::{MarketTradeTabConfig, MarketTradeWidget};
-use network::{
-    error::NetworkError,
-    transport::hub::{TransportHub, TransportPolicy},
-};
 use parking_lot::Mutex;
 use smol_str::SmolStr;
 use time::UtcOffset;
-use tokio::sync::mpsc::UnboundedSender;
 use ui_core::{
     event::Modifiers,
     headless::HeadlessBackend,
@@ -65,65 +41,291 @@ use widget::{
     },
 };
 
-type TradeSender = UnboundedSender<Result<ProtocolEvent, MarketParticipantError>>;
+type TradesFn =
+    Box<dyn Fn(ListingKey, usize) -> Result<Vec<MarketTrade>, MarketError> + Send + Sync>;
+type SubscribeTradesFn =
+    Box<dyn Fn(ListingKey) -> Result<DataStream<MarketTrade>, MarketError> + Send + Sync>;
 
-fn make_spot_entry(
+struct MockTradeHub {
+    inner: FakeMarketHub,
+    on_trades: Mutex<Option<TradesFn>>,
+    on_subscribe_trades: Mutex<Option<SubscribeTradesFn>>,
+}
+
+impl MockTradeHub {
+    fn new() -> Self {
+        Self {
+            inner: FakeMarketHub::new(),
+            on_trades: Mutex::new(None),
+            on_subscribe_trades: Mutex::new(None),
+        }
+    }
+
+    fn set_catalog(&self, scopes: Vec<ScopeDescriptor>, listings: Vec<ListingInfo>) -> u64 {
+        self.inner.set_catalog(scopes, listings)
+    }
+
+    fn set_on_trades<F>(&self, f: F)
+    where
+        F: Fn(ListingKey, usize) -> Result<Vec<MarketTrade>, MarketError> + Send + Sync + 'static,
+    {
+        *self.on_trades.lock() = Some(Box::new(f));
+    }
+
+    fn set_on_subscribe_trades<F>(&self, f: F)
+    where
+        F: Fn(ListingKey) -> Result<DataStream<MarketTrade>, MarketError> + Send + Sync + 'static,
+    {
+        *self.on_subscribe_trades.lock() = Some(Box::new(f));
+    }
+}
+
+impl CatalogReader for MockTradeHub {
+    fn snapshot(&self) -> Arc<CatalogSnapshot> {
+        self.inner.snapshot()
+    }
+
+    fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.subscribe_generation()
+    }
+
+    fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        self.inner.supported_timeframes(route)
+    }
+
+    fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        self.inner.supported_adjustments(route)
+    }
+
+    fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
+        self.inner.order_book_depth(route)
+    }
+}
+
+impl MarketDataSource for MockTradeHub {
+    fn candles(&self, query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+        self.inner.candles(query)
+    }
+
+    fn subscribe_candles(
+        &self,
+        listing: ListingKey,
+        timeframe: TimeFrame,
+        adjustment: Adjustment,
+    ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
+        self.inner.subscribe_candles(listing, timeframe, adjustment)
+    }
+
+    fn order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
+        self.inner.order_book(listing, depth)
+    }
+
+    fn subscribe_order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        self.inner.subscribe_order_book(listing, depth)
+    }
+
+    fn trades(
+        &self,
+        listing: ListingKey,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
+        let guard = self.on_trades.lock();
+        if let Some(f) = guard.as_ref() {
+            let res = f(listing, limit);
+            return Box::pin(async move { res });
+        }
+        drop(guard);
+        self.inner.trades(listing, limit)
+    }
+
+    fn subscribe_trades(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
+        let guard = self.on_subscribe_trades.lock();
+        if let Some(f) = guard.as_ref() {
+            let res = f(listing);
+            return Box::pin(async move { res });
+        }
+        drop(guard);
+        self.inner.subscribe_trades(listing)
+    }
+
+    fn subscribe_force_orders(
+        &self,
+        route: VenueRoute,
+    ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
+        self.inner.subscribe_force_orders(route)
+    }
+
+    fn ticker(&self, listing: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        self.inner.ticker(listing)
+    }
+
+    fn all_tickers(&self, route: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+        self.inner.all_tickers(route)
+    }
+
+    fn subscribe_ticker(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
+        self.inner.subscribe_ticker(listing)
+    }
+
+    fn open_interest(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
+        self.inner.open_interest(query)
+    }
+
+    fn top_trader_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_account_ratio(query)
+    }
+
+    fn top_trader_position_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_position_ratio(query)
+    }
+
+    fn long_short_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.long_short_account_ratio(query)
+    }
+
+    fn taker_volume(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
+        self.inner.taker_volume(query)
+    }
+
+    fn prediction_events(
+        &self,
+        query: PredictionEventsQuery,
+    ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
+        self.inner.prediction_events(query)
+    }
+
+    fn prediction_event(
+        &self,
+        event: PredictionEventRef,
+    ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
+        self.inner.prediction_event(event)
+    }
+
+    fn prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        range: PredictionRange,
+    ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
+        self.inner.prediction_series(event, legs, range)
+    }
+
+    fn subscribe_prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
+        self.inner.subscribe_prediction_series(event, legs)
+    }
+
+    fn prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
+        self.inner.prediction_order_book(event, legs, leg)
+    }
+
+    fn subscribe_prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
+        self.inner.subscribe_prediction_order_book(event, legs, leg)
+    }
+}
+
+fn dec(raw: &str) -> Decimal {
+    parse_decimal(raw).expect("valid decimal")
+}
+
+fn spot_route() -> VenueRoute {
+    VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT)
+}
+
+fn spot_scope(route: &VenueRoute) -> ScopeDescriptor {
+    ScopeDescriptor {
+        route: route.clone(),
+        capabilities: CapabilitySet::EMPTY
+            .with(CapabilityId::Candlesticks)
+            .with(CapabilityId::OrderBook)
+            .with(CapabilityId::MarketTrade)
+            .with(CapabilityId::Tickers)
+            .with(CapabilityId::AllTickers),
+        has_catalog: true,
+    }
+}
+
+fn make_spot_listing(
     route: &VenueRoute,
     base: &str,
     quote: &str,
     symbol: &str,
     price_tick: &str,
     qty_step: &str,
-) -> (
-    VenueListingKey,
-    market_participants_connector::catalog::batch::CatalogEntry,
-) {
-    let instrument = catalog_ts::spot_token("binance", base, quote);
-    let mut entry = catalog_ts::entry(route, instrument, symbol);
-    entry.snapshot.rules.common.price.tick = price_tick.parse::<Tick>().expect("valid price tick");
-    entry.snapshot.rules.common.quantity.step =
-        qty_step.parse::<Quantity>().expect("valid qty step");
-    let key = entry.listing.key.clone();
-    (key, entry)
+) -> (ListingKey, ListingInfo) {
+    let key = ListingKey::new(route.clone(), symbol);
+    let info = ListingInfo {
+        key: key.clone(),
+        kind: InstrumentKind::Spot,
+        status: ListingStatus::Trading,
+        base: SmolStr::new(base),
+        quote: SmolStr::new(quote),
+        display_name: SmolStr::new(format!("{base}/{quote}")),
+        native_symbol: SmolStr::new(symbol),
+        price_tick: dec(price_tick),
+        qty_step: dec(qty_step),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: spot_scope(route).capabilities,
+    };
+    (key, info)
 }
 
-fn native_trade(id: u64, price: &str, qty: &str, side: Side, timestamp: i64) -> NativeTrade {
-    NativeTrade {
-        id: MarketTradeId::Numeric(id),
-        price: price.parse::<Price>().expect("valid price"),
-        quantity: qty.parse::<Quantity>().expect("valid qty"),
+fn make_trade(id: u64, price: &str, qty: &str, side: TradeSide, timestamp: i64) -> MarketTrade {
+    MarketTrade {
+        id,
+        timestamp: UnixMillis::new(timestamp).expect("valid timestamp"),
         side,
-        timestamp,
+        price: dec(price),
+        quantity: dec(qty),
     }
 }
 
-fn build_connector(
-    rt: &tokio::runtime::Handle,
-    adapter: Arc<FakeMarketAdapter>,
-    load_entries: Option<(
-        VenueRoute,
-        Vec<market_participants_connector::catalog::batch::CatalogEntry>,
-    )>,
-) -> Arc<MarketParticipantsConnector> {
-    let snapshot = Arc::new(MarketParticipantNetworkSnapshot::default());
-    let notification = ConfigNotification::new(snapshot);
-    let catalog = Arc::new(Catalog::new());
-    let connector = MarketParticipantsConnector::new_with_fake_adapters(
-        MarketParticipantsConnectorInput::new(
-            Arc::new(TransportHub::new(TransportPolicy::default())),
-            notification,
-        )
-        .with_runtime(rt.clone()),
-        catalog,
-        vec![adapter],
-    )
-    .expect("connector builds");
-    if let Some((route, entries)) = load_entries {
-        connector
-            .load_fixture(&definitions(&[VenueId::Binance]), &[], &[(route, entries)])
-            .expect("fixture loads");
-    }
-    Arc::new(connector)
+fn register_hub(services: &ServiceMap, hub: &Arc<MockTradeHub>) {
+    services.insert::<dyn MarketDataSource>(Arc::clone(hub) as Arc<dyn MarketDataSource>);
+    services.insert::<dyn CatalogReader>(Arc::clone(hub) as Arc<dyn CatalogReader>);
 }
 
 fn tab_spec(selection: Option<InstrumentSelection>) -> InstrumentTabSpec {
@@ -136,15 +338,8 @@ fn tab_spec(selection: Option<InstrumentSelection>) -> InstrumentTabSpec {
 }
 
 fn format_test_instrument(selection: &InstrumentSelection) -> SmolStr {
-    let id = selection.listing.listing_id.as_str();
-    let id_str: &str = id.as_ref();
-    let tail: String = id_str
-        .rsplit('/')
-        .next()
-        .unwrap_or(id_str)
-        .chars()
-        .take(6)
-        .collect();
+    let sym = selection.listing.symbol.as_str();
+    let tail: String = sym.chars().take(6).collect();
     SmolStr::new(format!("BIN:{tail}"))
 }
 
@@ -162,8 +357,8 @@ fn descriptor_and_config_roundtrip() {
     );
 
     let encoded = VersionedWidgetConfig::encode(&MarketTradeTabConfig).expect("encode config");
-    assert_eq!(encoded.schema_version(), WidgetConfigSchemaVersion::V1);
-    let decoded: MarketTradeTabConfig = encoded.decode();
+    assert_eq!(encoded.schema_version, WidgetConfigSchemaVersion::V1);
+    let decoded: MarketTradeTabConfig = encoded.decode().expect("decode config");
     assert_eq!(decoded, MarketTradeTabConfig);
 
     let view_cfg: market_trade::view::MarketTradeConfig = MarketTradeTabConfig;
@@ -172,70 +367,62 @@ fn descriptor_and_config_roundtrip() {
 
 #[test]
 fn history_fetch_live_ws_merge_dedup_newest_first_cap_and_wheel_scroll() {
-    let route = catalog_ts::spot_route();
-    let (btc_key, btc_entry) = make_spot_entry(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
-    let btc_sel = InstrumentSelection {
-        listing: btc_key.clone(),
-    };
+    let route = spot_route();
+    let (btc_key, btc_info) = make_spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key);
 
-    let live_tx_slot: Arc<Mutex<Option<TradeSender>>> = Arc::new(Mutex::new(None));
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
+    let live_tx_slot: Arc<Mutex<Option<StreamProducer<MarketTrade>>>> = Arc::new(Mutex::new(None));
+    let hub = Arc::new(MockTradeHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
 
-    let sub_listing = btc_key.clone();
     let sub_tx_slot = Arc::clone(&live_tx_slot);
-    adapter.on_subscribe(move |_route, req| match req {
-        ProtocolRequest::SubscribeTrades(_) => {
-            let (tx, handle) = subscription_channel();
-            let _ = tx.send(Ok(ProtocolEvent::Trade(NativeListing::new(
-                sub_listing.clone(),
-                native_trade(200, "67999.99", "2.500", Side::Buy, 1_700_000_200_000),
-            ))));
-            let _ = tx.send(Ok(ProtocolEvent::Trade(NativeListing::new(
-                sub_listing.clone(),
-                native_trade(201, "68111.25", "1.250", Side::Buy, 1_700_000_201_000),
-            ))));
-            *sub_tx_slot.lock() = Some(tx);
-            Ok(handle)
-        }
-        other => panic!("unexpected subscribe request: {other:?}"),
+    hub.set_on_subscribe_trades(move |_listing| {
+        let (prod, stream) = data_stream_channel(64);
+        let _ = prod.try_push(make_trade(
+            200,
+            "67999.99",
+            "2.500",
+            TradeSide::Buy,
+            1_700_000_200_000,
+        ));
+        let _ = prod.try_push(make_trade(
+            201,
+            "68111.25",
+            "1.250",
+            TradeSide::Buy,
+            1_700_000_201_000,
+        ));
+        *sub_tx_slot.lock() = Some(prod);
+        Ok(stream)
     });
 
-    let exec_listing = btc_key.clone();
-    adapter.on_execute(move |_route, req| match req {
-        ProtocolRequest::FetchTrades(query) => {
-            assert_eq!(query.limit, 200);
-            let mut history = Vec::with_capacity(200);
-            for i in 1..=200_u64 {
-                let price = format!("{}.50", 67_000 + i);
-                let side = if i % 2 == 0 { Side::Buy } else { Side::Sell };
-                history.push(NativeListing::new(
-                    exec_listing.clone(),
-                    native_trade(
-                        i,
-                        &price,
-                        "0.500",
-                        side,
-                        1_700_000_000_000 + (i as i64) * 1_000,
-                    ),
-                ));
-            }
-            Ok(ProtocolResponse::Trades(history))
+    hub.set_on_trades(move |_listing, limit| {
+        assert_eq!(limit, 200);
+        let mut history = Vec::with_capacity(200);
+        for i in 1..=200_u64 {
+            let price = format!("{}.50", 67_000 + i);
+            let side = if i % 2 == 0 {
+                TradeSide::Buy
+            } else {
+                TradeSide::Sell
+            };
+            history.push(make_trade(
+                i,
+                &price,
+                "0.500",
+                side,
+                1_700_000_000_000 + (i as i64) * 1_000,
+            ));
         }
-        other => panic!("unexpected execute request: {other:?}"),
+        Ok(history)
     });
 
-    let adapter_for_setup = Arc::clone(&adapter);
-    let route_for_setup = route.clone();
+    let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_tabbed_widget::<MarketTradeWidget>(
         vec![tab_spec(Some(btc_sel))],
         0,
-        move |rt, services, host| {
-            let connector = build_connector(
-                rt,
-                adapter_for_setup,
-                Some((route_for_setup, vec![btc_entry])),
-            );
-            services.insert(connector);
+        move |_rt, services, host| {
+            register_hub(services, &hub_setup);
             host.set_instrument_formatter(format_test_instrument);
         },
     );
@@ -266,21 +453,24 @@ fn history_fetch_live_ws_merge_dedup_newest_first_cap_and_wheel_scroll() {
     assert_has_a11y_role(harness.window(), Role::Row, "row 0");
     assert_no_visible_text_overlap(harness.window());
 
-    let tx = live_tx_slot
-        .lock()
-        .as_ref()
-        .expect("subscription sender active")
-        .clone();
-    tx.send(Ok(ProtocolEvent::Trade(NativeListing::new(
-        btc_key.clone(),
-        native_trade(202, "68250.75", "3.333", Side::Sell, 1_700_000_202_500),
-    ))))
-    .expect("send live trade");
-    tx.send(Ok(ProtocolEvent::Trade(NativeListing::new(
-        btc_key,
-        native_trade(999, "50000.00", "9.999", Side::Buy, 1_699_999_000_000),
-    ))))
-    .expect("send stale trade");
+    {
+        let guard = live_tx_slot.lock();
+        let prod = guard.as_ref().expect("subscription producer active");
+        let _ = prod.try_push(make_trade(
+            202,
+            "68250.75",
+            "3.333",
+            TradeSide::Sell,
+            1_700_000_202_500,
+        ));
+        let _ = prod.try_push(make_trade(
+            999,
+            "50000.00",
+            "9.999",
+            TradeSide::Buy,
+            1_699_999_000_000,
+        ));
+    }
 
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("68250.75"))
@@ -339,52 +529,35 @@ fn history_fetch_live_ws_merge_dedup_newest_first_cap_and_wheel_scroll() {
 
 #[test]
 fn buy_sell_coloring_market_scheme_timezone_and_locale_switching() {
-    let route = catalog_ts::spot_route();
-    let (btc_key, btc_entry) = make_spot_entry(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
-    let btc_sel = InstrumentSelection {
-        listing: btc_key.clone(),
-    };
+    let route = spot_route();
+    let (btc_key, btc_info) = make_spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key);
 
-    let live_tx_slot: Arc<Mutex<Option<TradeSender>>> = Arc::new(Mutex::new(None));
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
+    let live_tx_slot: Arc<Mutex<Option<StreamProducer<MarketTrade>>>> = Arc::new(Mutex::new(None));
+    let hub = Arc::new(MockTradeHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
 
     let sub_tx_slot = Arc::clone(&live_tx_slot);
-    adapter.on_subscribe(move |_route, _req| {
-        let (tx, handle) = subscription_channel();
-        *sub_tx_slot.lock() = Some(tx);
-        Ok(handle)
+    hub.set_on_subscribe_trades(move |_listing| {
+        let (prod, stream) = data_stream_channel(64);
+        *sub_tx_slot.lock() = Some(prod);
+        Ok(stream)
     });
 
-    let exec_listing = btc_key.clone();
-    adapter.on_execute(move |_route, _req| {
-        Ok(ProtocolResponse::Trades(vec![
-            NativeListing::new(
-                exec_listing.clone(),
-                native_trade(1, "100.10", "1.000", Side::Buy, 1_700_000_000_456),
-            ),
-            NativeListing::new(
-                exec_listing.clone(),
-                native_trade(2, "99.90", "2.000", Side::Sell, 1_700_000_000_123),
-            ),
-            NativeListing::new(
-                exec_listing.clone(),
-                native_trade(3, "98.50", "0.500", Side::Buy, i64::MAX),
-            ),
-        ]))
+    hub.set_on_trades(move |_listing, _limit| {
+        Ok(vec![
+            make_trade(1, "100.10", "1.000", TradeSide::Buy, 1_700_000_000_456),
+            make_trade(2, "99.90", "2.000", TradeSide::Sell, 1_700_000_000_123),
+            make_trade(3, "98.50", "0.500", TradeSide::Buy, i64::MAX),
+        ])
     });
 
-    let adapter_for_setup = Arc::clone(&adapter);
-    let route_for_setup = route.clone();
+    let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_tabbed_widget::<MarketTradeWidget>(
         vec![tab_spec(Some(btc_sel))],
         0,
-        move |rt, services, host| {
-            let connector = build_connector(
-                rt,
-                adapter_for_setup,
-                Some((route_for_setup, vec![btc_entry])),
-            );
-            services.insert(connector);
+        move |_rt, services, host| {
+            register_hub(services, &hub_setup);
             host.set_instrument_formatter(format_test_instrument);
         },
     );
@@ -481,24 +654,29 @@ fn buy_sell_coloring_market_scheme_timezone_and_locale_switching() {
     assert_contains_text(harness.window(), "06:13:20.456");
     assert_contains_text(harness.window(), "06:13:20.123");
 
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "价格（USDT）");
     assert_contains_text(harness.window(), "数量（BTC）");
     assert_contains_text(harness.window(), "时间");
     assert_no_visible_text_overlap(harness.window());
 
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
     assert_contains_text(harness.window(), "Price (USDT)");
     assert_contains_text(harness.window(), "Amount (BTC)");
     assert_contains_text(harness.window(), "Time");
 
     harness.set_reduce_motion(true);
-    let tx = live_tx_slot.lock().as_ref().expect("tx active").clone();
-    tx.send(Ok(ProtocolEvent::Trade(NativeListing::new(
-        btc_key,
-        native_trade(4, "101.25", "0.750", Side::Buy, i64::MAX - 1),
-    ))))
-    .expect("send trade");
+    {
+        let guard = live_tx_slot.lock();
+        let prod = guard.as_ref().expect("producer active");
+        let _ = prod.try_push(make_trade(
+            4,
+            "101.25",
+            "0.750",
+            TradeSide::Buy,
+            i64::MAX - 1,
+        ));
+    }
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("101.25"))
     });
@@ -508,50 +686,51 @@ fn buy_sell_coloring_market_scheme_timezone_and_locale_switching() {
 
 #[test]
 fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
-    let route = catalog_ts::spot_route();
-    let (btc_key, btc_entry) = make_spot_entry(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
-    let (eth_key, eth_entry) = make_spot_entry(&route, "ETH", "USDT", "ETHUSDT", "0.01", "0.001");
-    let btc_sel = InstrumentSelection {
-        listing: btc_key.clone(),
-    };
-    let eth_sel = InstrumentSelection {
-        listing: eth_key.clone(),
-    };
+    let route = spot_route();
+    let (btc_key, btc_info) = make_spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let (eth_key, eth_info) = make_spot_listing(&route, "ETH", "USDT", "ETHUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+    let eth_sel = InstrumentSelection::new(eth_key.clone());
 
-    let active_senders: Arc<Mutex<Vec<TradeSender>>> = Arc::new(Mutex::new(Vec::new()));
+    let active_producers: Arc<Mutex<Vec<StreamProducer<MarketTrade>>>> =
+        Arc::new(Mutex::new(Vec::new()));
     let stall_btc_refresh = Arc::new(AtomicBool::new(false));
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
+    let hub = Arc::new(MockTradeHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info, eth_info]);
 
-    let senders_for_sub = Arc::clone(&active_senders);
-    adapter.on_subscribe(move |_route, _req| {
-        let (tx, handle) = subscription_channel();
-        senders_for_sub.lock().push(tx);
-        Ok(handle)
+    let producers_for_sub = Arc::clone(&active_producers);
+    hub.set_on_subscribe_trades(move |_listing| {
+        let (prod, stream) = data_stream_channel(64);
+        producers_for_sub.lock().push(prod);
+        Ok(stream)
     });
 
-    let btc_for_exec = btc_key.clone();
-    let eth_for_exec = eth_key.clone();
+    let btc_for_exec = btc_key;
+    let eth_for_exec = eth_key;
     let stall_flag = Arc::clone(&stall_btc_refresh);
-    adapter.on_execute(move |_route, req| match req {
-        ProtocolRequest::FetchTrades(query) if query.listing == btc_for_exec => {
+    hub.set_on_trades(move |listing, _limit| {
+        if listing == btc_for_exec {
             if stall_flag.load(Ordering::Acquire) {
-                return Err(MarketParticipantError::Timeout {
-                    operation: SmolStr::new_static("fetch_trades"),
-                    timeout_ms: 1000,
-                });
+                return Err(MarketError::Timeout);
             }
-            Ok(ProtocolResponse::Trades(vec![NativeListing::new(
-                btc_for_exec.clone(),
-                native_trade(10, "67500.00", "1.500", Side::Buy, 1_700_000_010_000),
-            )]))
+            Ok(vec![make_trade(
+                10,
+                "67500.00",
+                "1.500",
+                TradeSide::Buy,
+                1_700_000_010_000,
+            )])
+        } else if listing == eth_for_exec {
+            Ok(vec![make_trade(
+                20,
+                "3420.50",
+                "8.250",
+                TradeSide::Sell,
+                1_700_000_020_000,
+            )])
+        } else {
+            panic!("unexpected listing: {listing:?}");
         }
-        ProtocolRequest::FetchTrades(query) if query.listing == eth_for_exec => {
-            Ok(ProtocolResponse::Trades(vec![NativeListing::new(
-                eth_for_exec.clone(),
-                native_trade(20, "3420.50", "8.250", Side::Sell, 1_700_000_020_000),
-            )]))
-        }
-        other => panic!("unexpected execute: {other:?}"),
     });
 
     let mut registry = WidgetRegistry::new();
@@ -575,7 +754,7 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
             name: SmolStr::new_static("Desk 1"),
             layout: WorkspaceLayout::Split {
                 orientation: SplitOrientation::Horizontal,
-                ratio: app_config::workspace::SplitRatio::HALF,
+                ratio: SplitRatio::HALF,
                 head: Box::new(WorkspaceLayout::Pane {
                     pane: PaneSpec {
                         id: pane_a.clone(),
@@ -592,7 +771,7 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
                         id: pane_b.clone(),
                         content: PaneContentSpec::TabbedWidget {
                             widget_id: SmolStr::new_static("kytrix.market_trade"),
-                            tabs: vec![tab_spec(Some(btc_sel.clone()))],
+                            tabs: vec![tab_spec(Some(btc_sel))],
                             active_tab: 0,
                         },
                         follow_group: Some(FollowGroup::GROUP_1),
@@ -602,20 +781,14 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
         }],
     };
 
-    let adapter_for_setup = Arc::clone(&adapter);
-    let route_for_setup = route.clone();
+    let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_workspace(
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, host| {
-            let connector = build_connector(
-                rt,
-                adapter_for_setup,
-                Some((route_for_setup, vec![btc_entry, eth_entry])),
-            );
-            services.insert(connector);
+        move |_rt, services, host| {
+            register_hub(services, &hub_setup);
             host.set_instrument_formatter(format_test_instrument);
         },
     );
@@ -625,8 +798,8 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
     });
     assert_contains_text(harness.window(), "Amount (BTC)");
 
-    let initial_sender_count = active_senders.lock().len();
-    assert!(initial_sender_count >= 2);
+    let initial_producer_count = active_producers.lock().len();
+    assert!(initial_producer_count >= 2);
 
     {
         let (window, reactive) = harness
@@ -703,13 +876,16 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
     assert_eq!(harness.manager.warm_cache().cached_workspace_count(), 1);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while active_senders.lock().iter().any(|tx| !tx.is_closed())
+    while active_producers.lock().iter().any(|p| !p.is_closed())
         && std::time::Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        active_senders.lock().iter().all(UnboundedSender::is_closed),
+        active_producers
+            .lock()
+            .iter()
+            .all(StreamProducer::is_closed),
         "all background streams must cancel cleanly on workspace switch"
     );
 
@@ -734,16 +910,10 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
         .expect("warm frame 1");
     assert_contains_text(harness.window(), "67500.00");
 
-    let poly_sel = InstrumentSelection {
-        listing: VenueListingKey::new(
-            VenueRoute::new(
-                VenueId::Polymarket,
-                VenueScopeId::new("predict").expect("scope"),
-            ),
-            VenueListingId::from_identity_value(&format!("listing-id/v1/{}", "1".repeat(64)))
-                .expect("id"),
-        ),
-    };
+    let poly_sel = InstrumentSelection::new(ListingKey::new(
+        VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT),
+        "poly-outcome-1",
+    ));
     let tabs_before = harness
         .manager
         .stage()
@@ -779,25 +949,18 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
 
 #[test]
 fn empty_unloaded_no_selection_and_error_retry_recovery() {
-    let route = catalog_ts::spot_route();
-    let (btc_key, btc_entry) = make_spot_entry(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
-    let btc_sel = InstrumentSelection {
-        listing: btc_key.clone(),
-    };
+    let route = spot_route();
+    let (btc_key, btc_info) = make_spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key);
 
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-    let connector_slot: Arc<Mutex<Option<Arc<MarketParticipantsConnector>>>> =
-        Arc::new(Mutex::new(None));
-    let connector_slot_setup = Arc::clone(&connector_slot);
-    let adapter_setup = Arc::clone(&adapter);
+    let unloaded_hub = Arc::new(MockTradeHub::new());
+    let unloaded_hub_setup = Arc::clone(&unloaded_hub);
 
     let mut unloaded_harness = WidgetTestHarness::for_tabbed_widget::<MarketTradeWidget>(
         vec![tab_spec(None)],
         0,
-        move |rt, services, host| {
-            let connector = build_connector(rt, adapter_setup, None);
-            *connector_slot_setup.lock() = Some(Arc::clone(&connector));
-            services.insert(connector);
+        move |_rt, services, host| {
+            register_hub(services, &unloaded_hub_setup);
             host.set_instrument_formatter(format_test_instrument);
         },
     );
@@ -805,16 +968,7 @@ fn empty_unloaded_no_selection_and_error_retry_recovery() {
     assert_contains_text(unloaded_harness.window(), "supported market participant");
     assert_no_visible_text_overlap(unloaded_harness.window());
 
-    connector_slot
-        .lock()
-        .as_ref()
-        .expect("connector")
-        .load_fixture(
-            &definitions(&[VenueId::Binance]),
-            &[],
-            &[(route.clone(), vec![btc_entry.clone()])],
-        )
-        .expect("load fixture");
+    unloaded_hub.set_catalog(vec![spot_scope(&route)], vec![btc_info.clone()]);
     unloaded_harness.bump_catalog();
     unloaded_harness.pump_frame(16.6);
 
@@ -822,7 +976,7 @@ fn empty_unloaded_no_selection_and_error_retry_recovery() {
         unloaded_harness.window(),
         "Select an instrument from the picker in the top left",
     );
-    unloaded_harness.set_language(LanguageCode::ZhCn);
+    unloaded_harness.set_language(Locale::ZhCn);
     assert_contains_text(
         unloaded_harness.window(),
         "请从左上角的标的物选择器中选择标的",
@@ -831,47 +985,41 @@ fn empty_unloaded_no_selection_and_error_retry_recovery() {
     assert!(idle.idle);
 
     let fail_mode = Arc::new(AtomicUsize::new(0));
-    let live_tx_slot: Arc<Mutex<Option<TradeSender>>> = Arc::new(Mutex::new(None));
-    let retry_adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
+    let live_tx_slot: Arc<Mutex<Option<StreamProducer<MarketTrade>>>> = Arc::new(Mutex::new(None));
+    let retry_hub = Arc::new(MockTradeHub::new());
+    retry_hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
 
     let sub_tx_slot = Arc::clone(&live_tx_slot);
-    retry_adapter.on_subscribe(move |_route, _req| {
-        let (tx, handle) = subscription_channel();
-        *sub_tx_slot.lock() = Some(tx);
-        Ok(handle)
+    retry_hub.set_on_subscribe_trades(move |_listing| {
+        let (prod, stream) = data_stream_channel(64);
+        *sub_tx_slot.lock() = Some(prod);
+        Ok(stream)
     });
 
     let exec_mode = Arc::clone(&fail_mode);
-    let exec_key = btc_key.clone();
-    retry_adapter.on_execute(
-        move |req_route, _req| match exec_mode.load(Ordering::Acquire) {
-            0 => Err(MarketParticipantError::ConnectionFailed {
-                route: req_route,
-                endpoint: SmolStr::new_static("https://api.binance.com"),
-                source: NetworkError::Io {
-                    message: SmolStr::new_static("connection reset"),
-                },
+    retry_hub.set_on_trades(
+        move |_listing, _limit| match exec_mode.load(Ordering::Acquire) {
+            0 => Err(MarketError::Network {
+                reason: SmolStr::new_static("connection reset"),
+                retryable: true,
             }),
-            1 => Ok(ProtocolResponse::Trades(Vec::new())),
-            _ => Ok(ProtocolResponse::Trades(vec![NativeListing::new(
-                exec_key.clone(),
-                native_trade(55, "69000.25", "0.420", Side::Buy, 1_700_000_055_000),
-            )])),
+            1 => Ok(Vec::new()),
+            _ => Ok(vec![make_trade(
+                55,
+                "69000.25",
+                "0.420",
+                TradeSide::Buy,
+                1_700_000_055_000,
+            )]),
         },
     );
 
-    let retry_adapter_setup = Arc::clone(&retry_adapter);
-    let route_setup = route;
+    let retry_hub_setup = Arc::clone(&retry_hub);
     let mut harness = WidgetTestHarness::for_tabbed_widget::<MarketTradeWidget>(
         vec![tab_spec(Some(btc_sel))],
         0,
-        move |rt, services, host| {
-            let connector = build_connector(
-                rt,
-                retry_adapter_setup,
-                Some((route_setup, vec![btc_entry])),
-            );
-            services.insert(connector);
+        move |_rt, services, host| {
+            register_hub(services, &retry_hub_setup);
             host.set_instrument_formatter(format_test_instrument);
         },
     );
@@ -888,26 +1036,30 @@ fn empty_unloaded_no_selection_and_error_retry_recovery() {
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("No data"))
     });
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "暂无数据");
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
 
-    let tx = live_tx_slot.lock().as_ref().expect("tx").clone();
-    tx.send(Ok(ProtocolEvent::Trade(NativeListing::new(
-        btc_key,
-        native_trade(56, "69123.45", "1.111", Side::Sell, 1_700_000_056_000),
-    ))))
-    .expect("send trade from empty");
+    {
+        let guard = live_tx_slot.lock();
+        let prod = guard.as_ref().expect("producer");
+        let _ = prod.try_push(make_trade(
+            56,
+            "69123.45",
+            "1.111",
+            TradeSide::Sell,
+            1_700_000_056_000,
+        ));
+    }
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("69123.45"))
     });
     assert_contains_text(harness.window(), "1.111");
 
-    tx.send(Err(MarketParticipantError::Timeout {
-        operation: SmolStr::new_static("trades_stream"),
-        timeout_ms: 5000,
-    }))
-    .expect("send stream error");
+    {
+        let prod = live_tx_slot.lock().take().expect("producer");
+        prod.close(StreamCloseReason::Disconnected);
+    }
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("Retry"))
     });

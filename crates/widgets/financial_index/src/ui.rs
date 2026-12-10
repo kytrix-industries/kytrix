@@ -1,7 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
 use ahash::AHashMap;
-use kytrix_service_provider::service::engine::FinancialIndexTopic;
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     color::Color,
@@ -19,8 +18,8 @@ use widget::services::LanguageState;
 use crate::{
     config::FinancialIndexDisplayMode,
     model::{
-        FinancialIndexDirection, FinancialIndexQuote, SelectedFinancialIndex, format_percent,
-        format_price, format_signed_cents,
+        FinancialIndexDirection, FinancialIndexQuote, FinancialIndexTopic, SelectedFinancialIndex,
+        format_percent, format_price, format_signed_cents,
     },
 };
 

@@ -5,15 +5,10 @@ use std::{
 };
 
 use ahash::AHashMap;
-use app_config::widget::WidgetConfigSchemaVersion;
-use i18n::t_smol;
-use market_participants_connector::{
-    connector::MarketParticipantsConnector, market::error::MarketError,
-};
-use market_participants_model::{
-    decimal::{Price, Quantity},
-    market::selection::InstrumentSelection,
-    routing::CapabilityId,
+use data_core::{Decimal, LocalizedError as _};
+use i18n::t;
+use market_model::{
+    CapabilityId, CatalogReader, InstrumentSelection, MarketDataSource, MarketError,
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
@@ -92,14 +87,15 @@ pub struct OrderBookWidget {
     displayed: Option<GroupedBookSnapshot>,
     warm_fallback: Option<OrderBookWarm>,
     live_synced: bool,
-    prev_ask_sizes: AHashMap<Price, Quantity>,
-    prev_bid_sizes: AHashMap<Price, Quantity>,
+    prev_ask_sizes: AHashMap<Decimal, Decimal>,
+    prev_bid_sizes: AHashMap<Decimal, Decimal>,
     asks_scroll_offset: usize,
     bids_scroll_offset: usize,
     last_viewport: LogicalSize,
     last_asks_cap: usize,
     last_bids_cap: usize,
-    seen_catalog_gen: u64,
+    seen_host_catalog_gen: u64,
+    seen_reader_catalog_gen: u64,
     waiting_kind: Option<WaitingKind>,
     last_error: Option<OrderBookError>,
     sanitized_dirty: Cell<bool>,
@@ -308,7 +304,8 @@ impl InstrumentTabWidget for OrderBookWidget {
             last_viewport: ctx.ui.window.viewport,
             last_asks_cap: 0,
             last_bids_cap: 0,
-            seen_catalog_gen: ctx.host.catalog.generation(),
+            seen_host_catalog_gen: ctx.host.catalog.generation(),
+            seen_reader_catalog_gen: current_reader_generation(ctx),
             waiting_kind: None,
             last_error: None,
             sanitized_dirty: Cell::new(false),
@@ -329,15 +326,16 @@ impl InstrumentTabWidget for OrderBookWidget {
         if !spec.accepts_venue(selection.listing.route.venue) {
             return false;
         }
-        if let Some(connector) = ctx.host.service::<MarketParticipantsConnector>()
-            && matches!(
-                connector
-                    .market()
-                    .order_book_depth(&selection.listing.route),
+        if let Some(catalog) = ctx.host.service::<dyn CatalogReader>() {
+            if matches!(
+                catalog.order_book_depth(&selection.listing.route),
                 Err(MarketError::UnsupportedCapability { .. })
-            )
-        {
-            return false;
+            ) {
+                return false;
+            }
+            if let Some(scope) = catalog.snapshot().scope(&selection.listing.route) {
+                return scope.capabilities.contains(CapabilityId::OrderBook);
+            }
         }
         true
     }
@@ -350,8 +348,8 @@ impl InstrumentTabWidget for OrderBookWidget {
     ) {
         let route_depth = ctx
             .host
-            .service::<MarketParticipantsConnector>()
-            .and_then(|c| c.market().order_book_depth(&selection.listing.route).ok());
+            .service::<dyn CatalogReader>()
+            .and_then(|c| c.order_book_depth(&selection.listing.route).ok());
         if config.normalize(route_depth) {
             self.sanitized_dirty.set(true);
         }
@@ -379,7 +377,8 @@ impl InstrumentTabWidget for OrderBookWidget {
         self.bids_scroll_offset = 0;
         self.waiting_kind = None;
         self.last_error = None;
-        self.seen_catalog_gen = ctx.host.catalog.generation();
+        self.seen_host_catalog_gen = ctx.host.catalog.generation();
+        self.seen_reader_catalog_gen = current_reader_generation(ctx);
 
         let mut config_changed = self.sanitized_dirty.replace(false);
 
@@ -407,7 +406,10 @@ impl InstrumentTabWidget for OrderBookWidget {
             self.warm_fallback = Some(warm);
         }
 
-        let Some(connector) = ctx.host.service::<MarketParticipantsConnector>() else {
+        let (Some(catalog), Some(source)) = (
+            ctx.host.service::<dyn CatalogReader>(),
+            ctx.host.service::<dyn MarketDataSource>(),
+        ) else {
             if tab
                 .config
                 .normalize(self.active_meta.as_ref().map(|m| m.route_depth))
@@ -418,17 +420,14 @@ impl InstrumentTabWidget for OrderBookWidget {
                 ctx.mark_config_dirty();
                 self.pending_config_dirty = true;
             }
-            let err = OrderBookError::Network {
-                detail: SmolStr::new_static("market service closed"),
-                retryable: true,
-            };
+            let err = OrderBookError::Market(MarketError::ServiceClosed);
             self.set_error(tab, err, ctx);
             self.render_toolbar(tab, ctx);
             self.render_body(tab, ctx, false, None);
             return;
         };
 
-        match resolve_listing_meta(&connector, &selection) {
+        match resolve_listing_meta(catalog.as_ref(), &selection) {
             Ok(meta) => {
                 if tab.config.normalize(Some(meta.route_depth)) {
                     config_changed = true;
@@ -462,7 +461,7 @@ impl InstrumentTabWidget for OrderBookWidget {
                 let sender = self.channel.sender();
                 let listing = selection.listing;
                 self.streams.start_or_replace((), move |_epoch, cancel| {
-                    run_order_book_stream(connector, listing, route_depth, cancel, sender)
+                    run_order_book_stream(source, listing, route_depth, cancel, sender)
                 });
             }
             Err(err) => {
@@ -522,9 +521,11 @@ impl InstrumentTabWidget for OrderBookWidget {
         }
         self.reconcile_external_popup_dismiss(active_tab, ctx);
 
-        let catalog_gen = ctx.host.catalog.generation();
-        if catalog_gen != self.seen_catalog_gen {
-            self.seen_catalog_gen = catalog_gen;
+        let host_gen = ctx.host.catalog.generation();
+        let reader_gen = current_reader_generation(ctx);
+        if host_gen != self.seen_host_catalog_gen || reader_gen != self.seen_reader_catalog_gen {
+            self.seen_host_catalog_gen = host_gen;
+            self.seen_reader_catalog_gen = reader_gen;
             if matches!(self.waiting_kind, Some(WaitingKind::MarketUnloaded { .. }))
                 && active_tab.selection.is_some()
             {
@@ -805,7 +806,7 @@ impl OrderBookWidget {
                     .with_icon(Some(IconName::Layers))
             }
             WaitingKind::MarketUnloaded { venue, scope } => {
-                let desc = t_smol!(
+                let desc = t!(
                     ctx.host.language.translate(),
                     "error.market_participants.venue_not_loaded",
                     venue = venue,
@@ -832,20 +833,42 @@ impl OrderBookWidget {
         error: OrderBookError,
         ctx: &mut WidgetContext<'_>,
     ) {
+        let lang = &ctx.host.language;
+        let tr = lang.translate();
         let message = match &error {
             OrderBookError::UnsupportedCapability => {
                 LocalizedText::key("error.market.unsupported_capability")
             }
-            OrderBookError::Disconnected { detail } => LocalizedText::literal(t_smol!(
-                ctx.host.language.translate(),
-                "error.market.disconnected",
-                cause = detail
-            )),
-            OrderBookError::Network { detail, .. } => LocalizedText::literal(detail.clone()),
+            OrderBookError::Market(market_err) => {
+                let key = market_err.i18n_key();
+                let rendered = match market_err {
+                    MarketError::CredentialsRequired(venue) => {
+                        let market = lang.text(venue.display_name_key());
+                        tr.format(key, &[("market", &market)])
+                    }
+                    MarketError::UnsupportedCapability { route, capability } => {
+                        let route_s =
+                            format_smolstr!("{}:{}", route.venue.as_str(), route.scope.as_str());
+                        let cap_s = format_smolstr!("{capability:?}");
+                        tr.format(key, &[("capability", &cap_s), ("route", &route_s)])
+                    }
+                    MarketError::Network { reason, .. } => tr.format(key, &[("cause", reason)]),
+                    MarketError::Protocol { reason } => tr.format(key, &[("operation", reason)]),
+                    MarketError::VenueNotLoaded(_)
+                    | MarketError::ListingNotFound(_)
+                    | MarketError::NoOrderBook
+                    | MarketError::RateLimited
+                    | MarketError::Timeout
+                    | MarketError::InvalidRequest { .. }
+                    | MarketError::Cancelled
+                    | MarketError::ServiceClosed => lang.text(key),
+                };
+                LocalizedText::literal(rendered)
+            }
+            OrderBookError::StreamClosed(reason) => LocalizedText::key(reason.i18n_key()),
             OrderBookError::SyncFailed => LocalizedText::literal(format_smolstr!("{error}")),
-            OrderBookError::Data { detail } => LocalizedText::literal(detail.clone()),
-            OrderBookError::MarketUnloaded { venue, scope } => LocalizedText::literal(t_smol!(
-                ctx.host.language.translate(),
+            OrderBookError::MarketUnloaded { venue, scope } => LocalizedText::literal(t!(
+                tr,
                 "error.market_participants.venue_not_loaded",
                 venue = venue,
                 scope = scope
@@ -956,7 +979,7 @@ impl OrderBookWidget {
         let window_options: Vec<SelectOption> = allowed_windows
             .iter()
             .map(|&count| {
-                let label = t_smol!(
+                let label = t!(
                     ctx.host.language.translate(),
                     "widget.order_book.rows",
                     count = count
@@ -1168,13 +1191,13 @@ impl OrderBookWidget {
                     }
                 };
                 (
-                    t_smol!(
+                    t!(
                         lang,
                         "widget.order_book.price_with_unit",
                         unit = meta.quote_label
                     ),
-                    t_smol!(lang, "widget.order_book.amount_with_unit", unit = unit_text),
-                    t_smol!(lang, "widget.order_book.total_with_unit", unit = unit_text),
+                    t!(lang, "widget.order_book.amount_with_unit", unit = unit_text),
+                    t!(lang, "widget.order_book.total_with_unit", unit = unit_text),
                 )
             }
             None => (
@@ -1258,7 +1281,7 @@ impl OrderBookWidget {
             .color(icon_color)
             .mount(&mut ctx.ui, left);
 
-        let spread_label = t_smol!(
+        let spread_label = t!(
             ctx.host.language.translate(),
             "widget.order_book.spread",
             value = snapshot.spread_text
@@ -1353,6 +1376,12 @@ impl OrderBookWidget {
             self.prev_bid_sizes.insert(level.price, level.amount);
         }
     }
+}
+
+fn current_reader_generation(ctx: &WidgetContext<'_>) -> u64 {
+    ctx.host
+        .service::<dyn CatalogReader>()
+        .map_or(0, |catalog| catalog.snapshot().generation())
 }
 
 fn invalidate_layout(ui: &mut UiContext<'_>) {

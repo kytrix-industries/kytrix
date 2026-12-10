@@ -5,13 +5,9 @@ use std::{
     sync::Arc,
 };
 
-use app_config::widget::WidgetConfigSchemaVersion;
-use i18n::t_smol;
-use market_participants_connector::{
-    catalog::error::CatalogError, connector::MarketParticipantsConnector,
-    venue::definition::venues_supporting,
+use market_model::{
+    CatalogReader, InstrumentSelection, MarketDataSource, StatisticsTimeFrame, venues_supporting,
 };
-use market_participants_model::market::selection::InstrumentSelection;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use tokio::sync::mpsc;
@@ -407,7 +403,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
             timeframe_trigger: None,
             waiting_kind: None,
             last_error: None,
-            seen_catalog_gen: ctx.host.catalog.generation(),
+            seen_catalog_gen: combined_catalog_gen(ctx),
             last_time_zone: ctx.host.current_time_zone(ctx.reactive),
             last_viewport: vp,
             last_plot_size: est_plot,
@@ -429,28 +425,21 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
         if !venues_supporting(spec.required_capability).contains(&selection.listing.route.venue) {
             return false;
         }
-        let Some(connector) = ctx.host.service::<MarketParticipantsConnector>() else {
+        let Some(catalog) = ctx.host.service::<dyn CatalogReader>() else {
             return false;
         };
-        let Some(scope) = connector.venues().scope(&selection.listing.route) else {
+        let snapshot = catalog.snapshot();
+        let Some(scope) = snapshot.scope(&selection.listing.route) else {
             return false;
         };
-        if !scope
-            .capabilities
-            .iter()
-            .any(|cap| cap.capability == spec.required_capability)
-        {
+        if !scope.capabilities.contains(spec.required_capability) {
             return false;
         }
-        match connector.catalog().resolve_listing(&selection.listing) {
-            Ok(resolved) => {
-                spec.kind_filter.matches(resolved.instrument.kind())
-                    && !resolved.status.is_terminal()
+        match snapshot.get(&selection.listing) {
+            Some(listing) => {
+                spec.kind_filter.matches(listing.kind) && !listing.status.is_terminal()
             }
-            Err(CatalogError::ListingNotFound { .. } | CatalogError::RouteNotRegistered { .. }) => {
-                false
-            }
-            Err(_) => true,
+            None => false,
         }
     }
 
@@ -486,7 +475,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
         self.countdown_secs = None;
         self.waiting_kind = None;
         self.last_error = None;
-        self.seen_catalog_gen = ctx.host.catalog.generation();
+        self.seen_catalog_gen = combined_catalog_gen(ctx);
         self.last_time_zone = ctx.host.current_time_zone(ctx.reactive);
 
         let mut config_changed = self.sanitized_dirty.replace(false);
@@ -513,14 +502,17 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
             self.warm_fallback = Some(warm);
         }
 
-        let Some(connector) = ctx.host.service::<MarketParticipantsConnector>() else {
+        let (Some(market), Some(catalog)) = (
+            ctx.host.service::<dyn MarketDataSource>(),
+            ctx.host.service::<dyn CatalogReader>(),
+        ) else {
             self.set_error(tab, StatisticsError::ServiceUnavailable, ctx);
             self.render_toolbar(tab, ctx);
             self.render_body(ctx);
             return;
         };
 
-        match resolve_listing_meta(&connector, M::METRIC, &selection) {
+        match resolve_listing_meta(catalog.as_ref(), M::METRIC, &selection) {
             Ok(meta) => {
                 self.active_meta = Some(meta.clone());
                 if let Some(series) = &self.series {
@@ -540,7 +532,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
                 }
                 self.render_toolbar(tab, ctx);
                 self.render_body(ctx);
-                self.spawn_poller(connector, selection, tab.config.timeframe, Some(meta));
+                self.spawn_poller(market, catalog, selection, tab.config.timeframe, Some(meta));
             }
             Err(StatisticsError::MarketUnloaded { venue, scope }) => {
                 self.set_waiting(tab, WaitingKind::MarketUnloaded { venue, scope }, ctx);
@@ -593,7 +585,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
         }
         self.reconcile_external_popup_dismiss(active_tab, ctx);
 
-        let catalog_gen = ctx.host.catalog.generation();
+        let catalog_gen = combined_catalog_gen(ctx);
         if catalog_gen != self.seen_catalog_gen {
             self.seen_catalog_gen = catalog_gen;
             if matches!(self.waiting_kind, Some(WaitingKind::MarketUnloaded { .. }))
@@ -819,9 +811,10 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
 impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
     fn spawn_poller(
         &mut self,
-        connector: Arc<MarketParticipantsConnector>,
+        market: Arc<dyn MarketDataSource>,
+        catalog: Arc<dyn CatalogReader>,
         selection: InstrumentSelection,
-        timeframe: market_participants_connector::market::timeframe::StatisticsTimeFrame,
+        timeframe: StatisticsTimeFrame,
         meta: Option<ListingMeta>,
     ) {
         let (cmd_tx, cmd_rx) = mpsc::channel(4);
@@ -834,7 +827,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
             initial_meta: meta,
         };
         self.streams.start_or_replace((), move |_epoch, cancel| {
-            run_statistics_poller(connector, params, cmd_rx, cancel, sender)
+            run_statistics_poller(market, catalog, params, cmd_rx, cancel, sender)
         });
     }
 
@@ -861,7 +854,10 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
             self.clear_body_dom(&mut ctx.ui);
             return;
         };
-        let Some(connector) = ctx.host.service::<MarketParticipantsConnector>() else {
+        let (Some(market), Some(catalog)) = (
+            ctx.host.service::<dyn MarketDataSource>(),
+            ctx.host.service::<dyn CatalogReader>(),
+        ) else {
             self.set_error(tab, StatisticsError::ServiceUnavailable, ctx);
             self.render_toolbar(tab, ctx);
             self.clear_body_dom(&mut ctx.ui);
@@ -873,7 +869,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
         self.render_toolbar(tab, ctx);
         self.clear_body_dom(&mut ctx.ui);
         let meta = self.active_meta.clone();
-        self.spawn_poller(connector, selection, tab.config.timeframe, meta);
+        self.spawn_poller(market, catalog, selection, tab.config.timeframe, meta);
     }
 
     fn trigger_manual_refresh(
@@ -940,7 +936,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
                 .with_icon(Some(M::ICON))
             }
             WaitingKind::MarketUnloaded { venue, scope } => {
-                let desc = t_smol!(
+                let desc = i18n::t!(
                     ctx.host.language.translate(),
                     "error.market_participants.venue_not_loaded",
                     venue = venue,
@@ -1598,6 +1594,15 @@ fn mark_root_layout_dirty(ui: &mut UiContext<'_>) {
         .tree
         .mark_dirty(root, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
     ui.window.mark_scene_dirty();
+}
+
+fn combined_catalog_gen(ctx: &WidgetContext<'_>) -> u64 {
+    let host_gen = ctx.host.catalog.generation();
+    let reader_gen = ctx
+        .host
+        .service::<dyn CatalogReader>()
+        .map_or(0, |catalog| catalog.snapshot().generation());
+    host_gen ^ reader_gen.rotate_left(17)
 }
 
 fn strip_html_tags(input: &str) -> SmolStr {

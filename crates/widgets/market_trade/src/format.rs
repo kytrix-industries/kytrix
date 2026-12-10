@@ -1,18 +1,17 @@
-use market_participants_connector::{
-    catalog::{display::catalog::DisplaySnapshot, resolved::ResolvedListing},
-    venue::definition::venues_supporting,
-};
-use market_participants_model::{
-    decimal::UnixMillis,
-    identifier::VenueId,
-    listing::rules::ListingPrecision,
-    market::{book::ListingTrade, units::QuantityUnit},
-    routing::CapabilityId,
+use data_core::{UnixMillis, format_decimal_places};
+use market_model::{
+    CapabilityId, ListingInfo, MarketTrade, QuantityKind, VenueId, venues_supporting,
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::{OffsetDateTime, UtcOffset};
 use ui_kit::kit::IconName;
 use widget::prelude::{LanguageState, LocalizedText, NoticeSpec};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListingPrecision {
+    pub price_decimals: u32,
+    pub qty_decimals: u32,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuantityUnitDisplay {
@@ -30,21 +29,29 @@ pub struct ListingDisplayMetadata {
 }
 
 impl ListingDisplayMetadata {
-    pub fn resolve(resolved: &ResolvedListing, display: &DisplaySnapshot) -> Self {
-        let precision = ListingPrecision::of(&resolved.rules);
-        let resolver = display.resolver();
-        let quote_label = resolver
-            .asset_code(&resolved.rules.common.price.quote_asset)
-            .ok()
-            .map(|code| SmolStr::new(code.as_str()));
-        let quantity_unit = match &resolved.rules.common.quantity.unit {
-            QuantityUnit::AssetUnits { asset } | QuantityUnit::Notional { asset } => resolver
-                .asset_code(asset)
-                .ok()
-                .map(|code| QuantityUnitDisplay::Asset(SmolStr::new(code.as_str())))
-                .unwrap_or(QuantityUnitDisplay::Unknown),
-            QuantityUnit::Contracts => QuantityUnitDisplay::Contracts,
-            QuantityUnit::OutcomeTokens { .. } => QuantityUnitDisplay::OutcomeTokens,
+    pub fn from_listing(info: &ListingInfo) -> Self {
+        let precision = ListingPrecision {
+            price_decimals: info.price_decimals(),
+            qty_decimals: info.qty_decimals(),
+        };
+        let quote_label = (!info.quote.is_empty()).then(|| info.quote.clone());
+        let quantity_unit = match info.quantity_kind {
+            QuantityKind::BaseUnits => {
+                if !info.base.is_empty() {
+                    QuantityUnitDisplay::Asset(info.base.clone())
+                } else {
+                    QuantityUnitDisplay::Unknown
+                }
+            }
+            QuantityKind::QuoteNotional => {
+                if !info.quote.is_empty() {
+                    QuantityUnitDisplay::Asset(info.quote.clone())
+                } else {
+                    QuantityUnitDisplay::Unknown
+                }
+            }
+            QuantityKind::Contracts => QuantityUnitDisplay::Contracts,
+            QuantityKind::OutcomeShares => QuantityUnitDisplay::OutcomeTokens,
         };
         Self {
             precision,
@@ -54,28 +61,22 @@ impl ListingDisplayMetadata {
     }
 }
 
-pub fn format_trade_price(trade: &ListingTrade, precision: Option<ListingPrecision>) -> SmolStr {
+pub fn format_trade_price(trade: &MarketTrade, precision: Option<ListingPrecision>) -> SmolStr {
     match precision {
-        Some(precision) => trade
-            .price
-            .value
-            .format_and_round_tick(precision.price_tick),
-        None => format_smolstr!("{}", trade.price.value),
+        Some(precision) => format_decimal_places(trade.price, precision.price_decimals),
+        None => format_smolstr!("{}", trade.price.normalize()),
     }
 }
 
-pub fn format_trade_amount(trade: &ListingTrade, precision: Option<ListingPrecision>) -> SmolStr {
+pub fn format_trade_amount(trade: &MarketTrade, precision: Option<ListingPrecision>) -> SmolStr {
     match precision {
-        Some(precision) => trade
-            .quantity
-            .value
-            .format_and_round_tick(precision.quantity_tick),
-        None => format_smolstr!("{}", trade.quantity.value),
+        Some(precision) => format_decimal_places(trade.quantity, precision.qty_decimals),
+        None => format_smolstr!("{}", trade.quantity.normalize()),
     }
 }
 
 pub fn format_trade_time(timestamp: UnixMillis, offset: UtcOffset) -> SmolStr {
-    let nanos = i128::from(timestamp) * 1_000_000;
+    let nanos = i128::from(timestamp.as_i64()) * 1_000_000;
     let Ok(utc) = OffsetDateTime::from_unix_timestamp_nanos(nanos) else {
         return SmolStr::new_static("--:--:--.---");
     };
@@ -98,7 +99,7 @@ pub fn price_column_label(
     match metadata.and_then(|meta| meta.quote_label.as_ref()) {
         Some(unit) => lang
             .translate()
-            .translate_with("widget.market_trade.price_with_unit", &[("unit", unit)]),
+            .format("widget.market_trade.price_with_unit", &[("unit", unit)]),
         None => lang.text("common.price"),
     }
 }
@@ -116,7 +117,7 @@ pub fn amount_column_label(
     match unit {
         Some(unit) => lang
             .translate()
-            .translate_with("widget.market_trade.amount_with_unit", &[("unit", &unit)]),
+            .format("widget.market_trade.amount_with_unit", &[("unit", &unit)]),
         None => lang.text("common.amount"),
     }
 }
@@ -137,7 +138,7 @@ pub fn market_unloaded_notice(lang: &LanguageState) -> NoticeSpec {
     let markets_btn = lang.text("window.market_participants.title");
     let raw = lang
         .translate()
-        .translate_with("common.market_not_loaded", &[("markets", &markets)]);
+        .format("common.market_not_loaded", &[("markets", &markets)]);
     let stripped = strip_paragraph_markup(raw.as_str()).replace(
         "<kbd>![](file://icons/phosphoricons/bank.svg)</kbd>",
         markets_btn.as_str(),
@@ -165,8 +166,7 @@ fn format_venue_list(venues: &[VenueId], lang: &LanguageState) -> SmolStr {
         if idx > 0 {
             out.push_str(", ");
         }
-        let key = format_smolstr!("venue.{}", venue.as_str());
-        out.push_str(lang.text(key.as_str()).as_str());
+        out.push_str(lang.text(venue.display_name_key()).as_str());
     }
     SmolStr::new(out)
 }

@@ -1,18 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
-use i18n::t_smol;
-use market_participants_connector::{
-    catalog::{display::catalog::DisplaySnapshot, error::CatalogError},
-    connector::MarketParticipantsConnector,
-    market::{error::MarketError, timeframe::StatisticsTimeFrame},
+use data_core::LocalizedError as _;
+use market_model::{
+    CatalogReader, InstrumentKind, InstrumentSelection, ListingKey, MarketDataSource, MarketError,
+    QuantityKind, StatisticsTimeFrame, StatsQuery,
 };
-use market_participants_model::{
-    asset::AssetId,
-    instrument::InstrumentKind,
-    listing::{route::VenueListingKey, rules::ListingPrecision},
-    market::{selection::InstrumentSelection, units::QuantityUnit},
-};
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 use thiserror::Error;
 use tokio::{
     sync::mpsc,
@@ -54,9 +47,9 @@ pub enum StatisticsError {
     UnsupportedCapability,
     #[error("statistics request timed out after {seconds}s")]
     Timeout { seconds: u64 },
-    #[error("statistics request failed: {detail}")]
-    Market { detail: SmolStr, retryable: bool },
-    #[error("market participants service is unavailable")]
+    #[error("statistics request failed: {0}")]
+    Market(MarketError),
+    #[error("market data service is unavailable")]
     ServiceUnavailable,
 }
 
@@ -67,7 +60,7 @@ impl StatisticsError {
             Self::UnsupportedInstrument => "unsupported_instrument",
             Self::UnsupportedCapability => "unsupported_capability",
             Self::Timeout { .. } => "timeout",
-            Self::Market { .. } => "market_error",
+            Self::Market(_) => "market_error",
             Self::ServiceUnavailable => "service_unavailable",
         })
     }
@@ -76,14 +69,14 @@ impl StatisticsError {
         match self {
             Self::MarketUnloaded { .. } | Self::Timeout { .. } | Self::ServiceUnavailable => true,
             Self::UnsupportedInstrument | Self::UnsupportedCapability => false,
-            Self::Market { retryable, .. } => *retryable,
+            Self::Market(err) => err.is_retryable(),
         }
     }
 
     pub fn localized_message(&self, lang: &LanguageState) -> LocalizedText {
         let translate = lang.translate();
         match self {
-            Self::MarketUnloaded { venue, scope } => LocalizedText::literal(t_smol!(
+            Self::MarketUnloaded { venue, scope } => LocalizedText::literal(i18n::t!(
                 translate,
                 "error.market_participants.venue_not_loaded",
                 venue = venue,
@@ -92,12 +85,12 @@ impl StatisticsError {
             Self::UnsupportedInstrument | Self::UnsupportedCapability => {
                 LocalizedText::key("error.market.unsupported_capability")
             }
-            Self::Timeout { seconds } => LocalizedText::literal(t_smol!(
+            Self::Timeout { seconds } => LocalizedText::literal(i18n::t!(
                 translate,
                 "error.statistics.timeout",
                 seconds = *seconds
             )),
-            Self::Market { detail, .. } => LocalizedText::literal(detail.clone()),
+            Self::Market(err) => LocalizedText::key(err.i18n_key()),
             Self::ServiceUnavailable => LocalizedText::key("error.statistics.stream_unavailable"),
         }
     }
@@ -121,152 +114,93 @@ pub enum PollCommand {
 }
 
 pub fn resolve_listing_meta(
-    connector: &MarketParticipantsConnector,
+    catalog: &dyn CatalogReader,
     metric: MetricKind,
     selection: &InstrumentSelection,
 ) -> Result<ListingMeta, StatisticsError> {
+    let snapshot = catalog.snapshot();
     let route = &selection.listing.route;
-    let Some(scope) = connector.venues().scope(route) else {
+    let Some(scope) = snapshot.scope(route) else {
         return Err(StatisticsError::MarketUnloaded {
-            venue: SmolStr::new(route.venue.as_str()),
+            venue: SmolStr::new_static(route.venue.as_str()),
             scope: SmolStr::new(route.scope.as_str()),
         });
     };
-    if !scope
-        .capabilities
-        .iter()
-        .any(|cap| cap.capability == metric.capability())
-    {
+    if !scope.capabilities.contains(metric.capability()) {
         return Err(StatisticsError::UnsupportedCapability);
     }
-    let resolved = connector
-        .catalog()
-        .resolve_listing(&selection.listing)
-        .map_err(|err| classify_catalog_error(err, &selection.listing))?;
-    if resolved.instrument.kind() != InstrumentKind::Perpetual || resolved.status.is_terminal() {
+    let Some(listing) = snapshot.get(&selection.listing) else {
+        return Err(StatisticsError::UnsupportedInstrument);
+    };
+    if listing.kind != InstrumentKind::Perpetual || listing.status.is_terminal() {
         return Err(StatisticsError::UnsupportedInstrument);
     }
-    let display = connector.catalog().cached_display();
-    let base_unit = match &resolved.rules.common.quantity.unit {
-        QuantityUnit::AssetUnits { asset } | QuantityUnit::Notional { asset } => {
-            QuantityUnitLabel::Asset(asset_code(&display, asset))
-        }
-        QuantityUnit::Contracts => QuantityUnitLabel::Contracts,
-        QuantityUnit::OutcomeTokens { .. } => QuantityUnitLabel::OutcomeTokens,
+    let base_unit = match listing.quantity_kind {
+        QuantityKind::BaseUnits => QuantityUnitLabel::Asset(listing.base.clone()),
+        QuantityKind::QuoteNotional => QuantityUnitLabel::Asset(listing.quote.clone()),
+        QuantityKind::Contracts => QuantityUnitLabel::Contracts,
+        QuantityKind::OutcomeShares => QuantityUnitLabel::OutcomeTokens,
     };
-    let quote_label = asset_code(&display, &resolved.rules.common.price.quote_asset);
     Ok(ListingMeta {
-        precision: ListingPrecision::of(&resolved.rules),
+        price_tick: listing.price_tick,
+        qty_step: listing.qty_step,
         base_unit,
-        quote_label,
+        quote_label: listing.quote.clone(),
     })
 }
 
-fn asset_code(display: &DisplaySnapshot, asset: &AssetId) -> SmolStr {
-    display
-        .resolver()
-        .asset_code(asset)
-        .map(|code| SmolStr::new(code.as_str()))
-        .unwrap_or_else(|_| SmolStr::new_static(""))
-}
-
-fn classify_catalog_error(error: CatalogError, listing: &VenueListingKey) -> StatisticsError {
+fn classify_market_error(error: MarketError, listing: &ListingKey) -> StatisticsError {
     match error {
-        CatalogError::CatalogNotLoaded { .. } | CatalogError::RouteNotRegistered { .. } => {
-            StatisticsError::MarketUnloaded {
-                venue: SmolStr::new(listing.route.venue.as_str()),
-                scope: SmolStr::new(listing.route.scope.as_str()),
-            }
-        }
-        CatalogError::ListingNotFound { .. } => StatisticsError::UnsupportedInstrument,
-        other => StatisticsError::Market {
-            detail: format_smolstr!("{other}"),
-            retryable: true,
-        },
-    }
-}
-
-fn classify_market_error(error: MarketError, listing: &VenueListingKey) -> StatisticsError {
-    if error.is_venue_not_loaded() {
-        return StatisticsError::MarketUnloaded {
-            venue: SmolStr::new(listing.route.venue.as_str()),
+        MarketError::VenueNotLoaded(_) => StatisticsError::MarketUnloaded {
+            venue: SmolStr::new_static(listing.route.venue.as_str()),
             scope: SmolStr::new(listing.route.scope.as_str()),
-        };
-    }
-    match error {
-        MarketError::Catalog(cat) => classify_catalog_error(*cat, listing),
+        },
+        MarketError::ListingNotFound(_) => StatisticsError::UnsupportedInstrument,
         MarketError::UnsupportedCapability { .. } => StatisticsError::UnsupportedCapability,
-        MarketError::Timeout { timeout_ms, .. } => StatisticsError::Timeout {
-            seconds: (timeout_ms / 1_000).max(1),
+        MarketError::Timeout => StatisticsError::Timeout {
+            seconds: ATTEMPT_TIMEOUT.as_secs(),
         },
         MarketError::ServiceClosed => StatisticsError::ServiceUnavailable,
-        MarketError::Network(net) => StatisticsError::Market {
-            retryable: net.is_retryable(),
-            detail: format_smolstr!("{net}"),
-        },
-        other => StatisticsError::Market {
-            detail: format_smolstr!("{other}"),
-            retryable: true,
-        },
+        other => StatisticsError::Market(other),
     }
 }
 
 async fn fetch_metric(
-    connector: &MarketParticipantsConnector,
+    market: &dyn MarketDataSource,
     metric: MetricKind,
-    listing: &VenueListingKey,
+    listing: &ListingKey,
     timeframe: StatisticsTimeFrame,
 ) -> Result<StatisticsSeries, MarketError> {
-    let analytics = connector.market().market(listing.route.clone()).analytics();
-    let result = match metric {
-        MetricKind::OpenInterest => analytics
-            .open_interest(listing.clone())
-            .timeframe(timeframe)
-            .limit(POINT_LIMIT)
-            .fetch()
-            .await
-            .map(normalize_open_interest),
-        MetricKind::TopTraderAccountRatio => analytics
-            .top_trader_account_ratio(listing.clone())
-            .timeframe(timeframe)
-            .limit(POINT_LIMIT)
-            .fetch()
-            .await
-            .map(normalize_long_short_ratio),
-        MetricKind::TopTraderPositionRatio => analytics
-            .top_trader_position_ratio(listing.clone())
-            .timeframe(timeframe)
-            .limit(POINT_LIMIT)
-            .fetch()
-            .await
-            .map(normalize_long_short_ratio),
-        MetricKind::LongShortAccountRatio => analytics
-            .long_short_ratio(listing.clone())
-            .timeframe(timeframe)
-            .limit(POINT_LIMIT)
-            .fetch()
-            .await
-            .map(normalize_long_short_ratio),
-        MetricKind::TakerVolume => analytics
-            .taker_volume(listing.clone())
-            .timeframe(timeframe)
-            .limit(POINT_LIMIT)
-            .fetch()
-            .await
-            .map(normalize_taker_volume),
-    }?;
-    result.map_err(MarketError::from)
+    let query = StatsQuery {
+        listing: listing.clone(),
+        timeframe,
+        limit: usize::from(POINT_LIMIT),
+    };
+    match metric {
+        MetricKind::OpenInterest => normalize_open_interest(market.open_interest(query).await?),
+        MetricKind::TopTraderAccountRatio => {
+            normalize_long_short_ratio(market.top_trader_account_ratio(query).await?)
+        }
+        MetricKind::TopTraderPositionRatio => {
+            normalize_long_short_ratio(market.top_trader_position_ratio(query).await?)
+        }
+        MetricKind::LongShortAccountRatio => {
+            normalize_long_short_ratio(market.long_short_account_ratio(query).await?)
+        }
+        MetricKind::TakerVolume => normalize_taker_volume(market.taker_volume(query).await?),
+    }
 }
 
 pub struct PollParams {
     pub metric: MetricKind,
-    pub listing: VenueListingKey,
+    pub listing: ListingKey,
     pub timeframe: StatisticsTimeFrame,
     pub initial_meta: Option<ListingMeta>,
 }
 
 pub async fn run_statistics_poller(
-    connector: Arc<MarketParticipantsConnector>,
+    market: Arc<dyn MarketDataSource>,
+    catalog: Arc<dyn CatalogReader>,
     params: PollParams,
     mut commands: mpsc::Receiver<PollCommand>,
     cancel: CancellationToken,
@@ -289,14 +223,14 @@ pub async fn run_statistics_poller(
             let selection = InstrumentSelection {
                 listing: listing.clone(),
             };
-            if let Ok(meta) = resolve_listing_meta(&connector, metric, &selection) {
+            if let Ok(meta) = resolve_listing_meta(catalog.as_ref(), metric, &selection) {
                 initial_meta = Some(meta);
             }
         }
         let outcome = tokio::select! {
             biased;
             () = cancel.cancelled() => return,
-            res = timeout(ATTEMPT_TIMEOUT, fetch_metric(&connector, metric, &listing, timeframe)) => res,
+            res = timeout(ATTEMPT_TIMEOUT, fetch_metric(market.as_ref(), metric, &listing, timeframe)) => res,
         };
         let scheduled = match outcome {
             Ok(Ok(series)) => {

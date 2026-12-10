@@ -1,0 +1,866 @@
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use data_core::{
+    BoxFuture, DataStream, Decimal, StreamCloseReason, StreamProducer, StreamState, UnixMillis,
+    data_stream_channel, parse_decimal, parse_non_negative_decimal, parse_positive_decimal,
+};
+use jiff::Span;
+use longbridge_proto::quote::{
+    Candlestick, Command as QuoteCommand, Depth, Direction, HistoryCandlestickQueryType,
+    MarketTradeDayRequest, MarketTradeDayResponse, MultiSecurityRequest, PushDepth, PushQuote,
+    PushTrade, SecurityCandlestickRequest, SecurityCandlestickResponse, SecurityDepthResponse,
+    SecurityHistoryCandlestickRequest, SecurityQuote, SecurityQuoteResponse, SecurityRequest,
+    SecurityTradeRequest, SecurityTradeResponse, SubType, Trade,
+    security_history_candlestick_request::OffsetQuery,
+};
+use market_model::{
+    Adjustment, Candle, CandleQuery, CapabilityId, ForceOrder, ListingKey, MarketError,
+    MarketTrade, OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, Ticker, TimeFrame, TradeSide,
+    VenueId, VenueRoute,
+};
+use market_runtime::{
+    HyperliquidWalletAdapter, LoadedCatalog, MarketFeedAdapter, PerpStatsAdapter,
+    PredictionAdapter, VenueAdapter, VenueContext,
+};
+use prost::Message;
+use smol_str::SmolStr;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    candle_synth::{
+        CandleSynthesizer, MarketCalendar, adjustment_to_proto, format_ny_offset_query,
+        format_yyyymmdd, ny_timezone, supported_us_timeframes, timeframe_to_period,
+    },
+    catalog::fetch_us_catalog,
+    credentials::load_credentials,
+    endpoints::{LongbridgeEndpoints, normalize_us_symbol, validate_us_route},
+    session::{PushSubGuard, QuoteSession},
+};
+
+const TRADE_SESSION_ALL: i32 = 100;
+const CALENDAR_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_CANDLESTICK_COUNT: usize = 1000;
+const MAX_TRADE_COUNT: usize = 1000;
+const DEFAULT_ORDER_BOOK_DEPTH: u16 = 10;
+const STREAM_CAPACITY: usize = 128;
+
+struct CachedCalendar {
+    calendar: MarketCalendar,
+    fetched_at: Instant,
+}
+
+pub struct LongbridgeAdapter {
+    endpoints_override: Option<LongbridgeEndpoints>,
+    session: tokio::sync::Mutex<Option<Arc<QuoteSession>>>,
+    calendar: tokio::sync::Mutex<Option<CachedCalendar>>,
+}
+
+impl Default for LongbridgeAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LongbridgeAdapter {
+    pub fn new() -> Self {
+        Self {
+            endpoints_override: None,
+            session: tokio::sync::Mutex::new(None),
+            calendar: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn with_endpoints(endpoints: LongbridgeEndpoints) -> Self {
+        Self {
+            endpoints_override: Some(endpoints),
+            session: tokio::sync::Mutex::new(None),
+            calendar: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    fn resolve_endpoints(&self, ctx: &VenueContext) -> LongbridgeEndpoints {
+        match &self.endpoints_override {
+            Some(ep) => ep.clone(),
+            None => LongbridgeEndpoints::for_region(
+                ctx.venues_config.borrow().settings.longbridge_region,
+            ),
+        }
+    }
+
+    async fn ensure_session(
+        &self,
+        ctx: &VenueContext,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<QuoteSession>, MarketError> {
+        let venues_snap = ctx.venues_config.borrow().clone();
+        let region = venues_snap.settings.longbridge_region;
+        let venues_gen = venues_snap.generation;
+        let route_gen = ctx.transport.router().current_table().generation;
+
+        let mut slot = self.session.lock().await;
+        if let Some(existing) = slot.as_ref() {
+            if existing.matches(venues_gen, region, route_gen) {
+                return Ok(Arc::clone(existing));
+            }
+            existing.close();
+            *slot = None;
+        }
+
+        let endpoints = self.resolve_endpoints(ctx);
+        let fresh = QuoteSession::connect(ctx, &endpoints, venues_gen, region, cancel).await?;
+        *slot = Some(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+
+    async fn prepare_listing_session(
+        &self,
+        ctx: &VenueContext,
+        listing: &ListingKey,
+        capability: CapabilityId,
+        cancel: &CancellationToken,
+    ) -> Result<(SmolStr, Arc<QuoteSession>), MarketError> {
+        validate_us_route(&listing.route, capability)?;
+        let native = normalize_us_symbol(listing.symbol.as_str())?;
+        let session = self.ensure_session(ctx, cancel).await?;
+        Ok((native, session))
+    }
+
+    async fn ensure_calendar(
+        &self,
+        session: &QuoteSession,
+        cancel: &CancellationToken,
+    ) -> Result<MarketCalendar, MarketError> {
+        let mut slot = self.calendar.lock().await;
+        if let Some(cached) = slot.as_ref()
+            && cached.fetched_at.elapsed() < CALENDAR_TTL
+        {
+            return Ok(cached.calendar.clone());
+        }
+
+        let today = jiff::Timestamp::now().to_zoned(ny_timezone()).date();
+        let beg = today
+            .checked_sub(Span::new().days(5))
+            .expect("today minus 5 days is valid");
+        let end = today
+            .checked_add(Span::new().days(30))
+            .expect("today plus 30 days is valid");
+        let req = MarketTradeDayRequest {
+            market: "US".to_owned(),
+            beg_day: format_yyyymmdd(beg),
+            end_day: format_yyyymmdd(end),
+        };
+        let raw = session
+            .rpc(
+                QuoteCommand::QueryMarketTradeDay as u8,
+                &req.encode_to_vec(),
+                cancel,
+            )
+            .await?;
+        let resp = MarketTradeDayResponse::decode(raw).map_err(|_| MarketError::Protocol {
+            reason: SmolStr::new_static("invalid market trade day response"),
+        })?;
+        let calendar = MarketCalendar::from_yyyymmdd(&resp.half_trade_day);
+        *slot = Some(CachedCalendar {
+            calendar: calendar.clone(),
+            fetched_at: Instant::now(),
+        });
+        Ok(calendar)
+    }
+}
+
+impl VenueAdapter for LongbridgeAdapter {
+    fn venue_id(&self) -> VenueId {
+        VenueId::Longbridge
+    }
+
+    fn load_catalog<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<LoadedCatalog, MarketError>> {
+        Box::pin(async move {
+            let _ = load_credentials(ctx.secrets.as_ref()).await?;
+            let endpoints = self.resolve_endpoints(ctx);
+            fetch_us_catalog(ctx, &endpoints, cancel).await
+        })
+    }
+
+    fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        validate_us_route(route, CapabilityId::Candlesticks)?;
+        Ok(supported_us_timeframes())
+    }
+
+    fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        validate_us_route(route, CapabilityId::Candlesticks)?;
+        Ok(vec![Adjustment::None, Adjustment::Forward])
+    }
+
+    fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
+        validate_us_route(route, CapabilityId::OrderBook)?;
+        Ok(DEFAULT_ORDER_BOOK_DEPTH)
+    }
+
+    fn market_feed(&self) -> Option<&dyn MarketFeedAdapter> {
+        Some(self)
+    }
+
+    fn perp_stats(&self) -> Option<&dyn PerpStatsAdapter> {
+        None
+    }
+
+    fn prediction_feed(&self) -> Option<&dyn PredictionAdapter> {
+        None
+    }
+
+    fn hyperliquid_wallet(&self) -> Option<&dyn HyperliquidWalletAdapter> {
+        None
+    }
+}
+
+impl MarketFeedAdapter for LongbridgeAdapter {
+    fn candles<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        query: CandleQuery,
+    ) -> BoxFuture<'a, Result<Vec<Candle>, MarketError>> {
+        Box::pin(async move {
+            let period = timeframe_to_period(query.timeframe)?;
+            let adjust = adjustment_to_proto(query.adjustment);
+            let cancel = ctx.transport.lifecycle().token().child_token();
+            let (native, session) = self
+                .prepare_listing_session(ctx, &query.listing, CapabilityId::Candlesticks, &cancel)
+                .await?;
+
+            let max_limit = if session.history_candlestick_limit() > 0 {
+                MAX_CANDLESTICK_COUNT.min(session.history_candlestick_limit())
+            } else {
+                MAX_CANDLESTICK_COUNT
+            };
+            let count = query.limit.clamp(1, max_limit);
+
+            let raw = if query.start.is_none() && query.end.is_none() {
+                let req = SecurityCandlestickRequest {
+                    symbol: native.to_string(),
+                    period: period as i32,
+                    count: i32::try_from(count).expect("clamped count fits i32"),
+                    adjust_type: adjust as i32,
+                    trade_session: TRADE_SESSION_ALL,
+                };
+                session
+                    .rpc(
+                        QuoteCommand::QueryCandlestick as u8,
+                        &req.encode_to_vec(),
+                        &cancel,
+                    )
+                    .await?
+            } else {
+                let (direction, anchor) = match query.end {
+                    Some(end) => (Direction::Backward, end),
+                    None => (
+                        Direction::Forward,
+                        query.start.expect("start or end is set"),
+                    ),
+                };
+                let (date, minute) = format_ny_offset_query(anchor, query.timeframe)?;
+                let req = SecurityHistoryCandlestickRequest {
+                    symbol: native.to_string(),
+                    period: period as i32,
+                    adjust_type: adjust as i32,
+                    query_type: HistoryCandlestickQueryType::QueryByOffset as i32,
+                    offset_request: Some(OffsetQuery {
+                        direction: direction as i32,
+                        date,
+                        minute,
+                        count: i32::try_from(count).expect("clamped count fits i32"),
+                    }),
+                    date_request: None,
+                    trade_session: TRADE_SESSION_ALL,
+                };
+                session
+                    .rpc(
+                        QuoteCommand::QueryHistoryCandlestick as u8,
+                        &req.encode_to_vec(),
+                        &cancel,
+                    )
+                    .await?
+            };
+
+            let resp =
+                SecurityCandlestickResponse::decode(raw).map_err(|_| MarketError::Protocol {
+                    reason: SmolStr::new_static("invalid candlestick response"),
+                })?;
+
+            let mut candles: Vec<Candle> = resp
+                .candlesticks
+                .iter()
+                .filter_map(parse_candlestick)
+                .filter(|c| query.start.is_none_or(|s| c.open_time >= s))
+                .filter(|c| query.end.is_none_or(|e| c.open_time <= e))
+                .collect();
+            candles.sort_by_key(|c| c.open_time);
+            candles.dedup_by_key(|c| c.open_time);
+            if candles.len() > count {
+                let start_idx = candles.len() - count;
+                candles.drain(0..start_idx);
+            }
+            Ok(candles)
+        })
+    }
+
+    fn subscribe_candles<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listing: ListingKey,
+        timeframe: TimeFrame,
+        _adjustment: Adjustment,
+    ) -> BoxFuture<'a, Result<DataStream<Candle>, MarketError>> {
+        Box::pin(async move {
+            let _ = timeframe_to_period(timeframe)?;
+            let cancel = ctx.transport.lifecycle().token().child_token();
+            let (native, session) = self
+                .prepare_listing_session(ctx, &listing, CapabilityId::Candlesticks, &cancel)
+                .await?;
+            let calendar = self.ensure_calendar(&session, &cancel).await?;
+
+            let (rx, guard) = session
+                .subscribe_push(
+                    native.clone(),
+                    vec![SubType::Quote as i32, SubType::Trade as i32],
+                    vec![
+                        QuoteCommand::PushQuoteData as u8,
+                        QuoteCommand::PushTradeData as u8,
+                    ],
+                    &cancel,
+                )
+                .await?;
+
+            let (producer, stream) = data_stream_channel(STREAM_CAPACITY);
+            producer.set_state(StreamState::Live);
+            ctx.runtime.spawn(pump_candles(
+                native,
+                CandleSynthesizer::new(timeframe, calendar),
+                rx,
+                guard,
+                producer,
+            ));
+            Ok(stream)
+        })
+    }
+
+    fn order_book<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'a, Result<OrderBookSnapshot, MarketError>> {
+        Box::pin(async move {
+            let cancel = ctx.transport.lifecycle().token().child_token();
+            let (native, session) = self
+                .prepare_listing_session(ctx, &listing, CapabilityId::OrderBook, &cancel)
+                .await?;
+
+            let req = SecurityRequest {
+                symbol: native.to_string(),
+            };
+            let raw = session
+                .rpc(
+                    QuoteCommand::QueryDepth as u8,
+                    &req.encode_to_vec(),
+                    &cancel,
+                )
+                .await?;
+            let resp = SecurityDepthResponse::decode(raw).map_err(|_| MarketError::Protocol {
+                reason: SmolStr::new_static("invalid depth response"),
+            })?;
+
+            Ok(OrderBookSnapshot {
+                listing,
+                sequence: 0,
+                timestamp: now_unix_millis(),
+                bids: parse_depth_levels(&resp.bid, depth),
+                asks: parse_depth_levels(&resp.ask, depth),
+            })
+        })
+    }
+
+    fn subscribe_order_book<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'a, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        Box::pin(async move {
+            let cancel = ctx.transport.lifecycle().token().child_token();
+            let (native, session) = self
+                .prepare_listing_session(ctx, &listing, CapabilityId::OrderBook, &cancel)
+                .await?;
+
+            let (rx, guard) = session
+                .subscribe_push(
+                    native.clone(),
+                    vec![SubType::Depth as i32],
+                    vec![QuoteCommand::PushDepthData as u8],
+                    &cancel,
+                )
+                .await?;
+
+            let (producer, stream) = data_stream_channel(STREAM_CAPACITY);
+            producer.set_state(StreamState::Live);
+            ctx.runtime
+                .spawn(pump_order_book(native, listing, depth, rx, guard, producer));
+            Ok(stream)
+        })
+    }
+
+    fn trades<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listing: ListingKey,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<MarketTrade>, MarketError>> {
+        Box::pin(async move {
+            let cancel = ctx.transport.lifecycle().token().child_token();
+            let (native, session) = self
+                .prepare_listing_session(ctx, &listing, CapabilityId::MarketTrade, &cancel)
+                .await?;
+
+            let count = limit.clamp(1, MAX_TRADE_COUNT);
+            let req = SecurityTradeRequest {
+                symbol: native.to_string(),
+                count: i32::try_from(count).expect("clamped trade count fits i32"),
+            };
+            let raw = session
+                .rpc(
+                    QuoteCommand::QueryTrade as u8,
+                    &req.encode_to_vec(),
+                    &cancel,
+                )
+                .await?;
+            let resp = SecurityTradeResponse::decode(raw).map_err(|_| MarketError::Protocol {
+                reason: SmolStr::new_static("invalid trade response"),
+            })?;
+
+            let mut trades = Vec::with_capacity(resp.trades.len());
+            for (idx, trade) in resp.trades.iter().enumerate() {
+                if let Some(parsed) = parse_trade(trade, (idx + 1) as u64) {
+                    trades.push(parsed);
+                }
+            }
+            Ok(trades)
+        })
+    }
+
+    fn subscribe_trades<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listing: ListingKey,
+    ) -> BoxFuture<'a, Result<DataStream<MarketTrade>, MarketError>> {
+        Box::pin(async move {
+            let cancel = ctx.transport.lifecycle().token().child_token();
+            let (native, session) = self
+                .prepare_listing_session(ctx, &listing, CapabilityId::MarketTrade, &cancel)
+                .await?;
+
+            let (rx, guard) = session
+                .subscribe_push(
+                    native.clone(),
+                    vec![SubType::Trade as i32],
+                    vec![QuoteCommand::PushTradeData as u8],
+                    &cancel,
+                )
+                .await?;
+
+            let (producer, stream) = data_stream_channel(STREAM_CAPACITY);
+            producer.set_state(StreamState::Live);
+            ctx.runtime.spawn(pump_trades(native, rx, guard, producer));
+            Ok(stream)
+        })
+    }
+
+    fn subscribe_force_orders<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        route: VenueRoute,
+    ) -> BoxFuture<'a, Result<DataStream<ForceOrder>, MarketError>> {
+        Box::pin(async move {
+            Err(MarketError::UnsupportedCapability {
+                route,
+                capability: CapabilityId::ForceOrder,
+            })
+        })
+    }
+
+    fn ticker<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listing: ListingKey,
+    ) -> BoxFuture<'a, Result<Ticker, MarketError>> {
+        Box::pin(async move {
+            let cancel = ctx.transport.lifecycle().token().child_token();
+            let (native, session) = self
+                .prepare_listing_session(ctx, &listing, CapabilityId::Tickers, &cancel)
+                .await?;
+
+            let req = MultiSecurityRequest {
+                symbol: vec![native.to_string()],
+            };
+            let raw = session
+                .rpc(
+                    QuoteCommand::QuerySecurityQuote as u8,
+                    &req.encode_to_vec(),
+                    &cancel,
+                )
+                .await?;
+            let resp = SecurityQuoteResponse::decode(raw).map_err(|_| MarketError::Protocol {
+                reason: SmolStr::new_static("invalid security quote response"),
+            })?;
+            let quote = resp
+                .secu_quote
+                .iter()
+                .find(|q| q.symbol.eq_ignore_ascii_case(native.as_str()))
+                .ok_or_else(|| MarketError::ListingNotFound(listing.clone()))?;
+            parse_security_quote(listing, quote).ok_or(MarketError::Protocol {
+                reason: SmolStr::new_static("malformed security quote fields"),
+            })
+        })
+    }
+
+    fn all_tickers<'a>(
+        &'a self,
+        _ctx: &'a VenueContext,
+        route: VenueRoute,
+    ) -> BoxFuture<'a, Result<Vec<Ticker>, MarketError>> {
+        Box::pin(async move {
+            Err(MarketError::UnsupportedCapability {
+                route,
+                capability: CapabilityId::AllTickers,
+            })
+        })
+    }
+
+    fn subscribe_ticker<'a>(
+        &'a self,
+        ctx: &'a VenueContext,
+        listing: ListingKey,
+    ) -> BoxFuture<'a, Result<DataStream<Ticker>, MarketError>> {
+        Box::pin(async move {
+            let cancel = ctx.transport.lifecycle().token().child_token();
+            let (native, session) = self
+                .prepare_listing_session(ctx, &listing, CapabilityId::Tickers, &cancel)
+                .await?;
+
+            let (rx, guard) = session
+                .subscribe_push(
+                    native.clone(),
+                    vec![SubType::Quote as i32],
+                    vec![QuoteCommand::PushQuoteData as u8],
+                    &cancel,
+                )
+                .await?;
+
+            let (producer, stream) = data_stream_channel(STREAM_CAPACITY);
+            producer.set_state(StreamState::Live);
+            ctx.runtime
+                .spawn(pump_ticker(native, listing, rx, guard, producer));
+            Ok(stream)
+        })
+    }
+}
+
+async fn pump_candles(
+    native: SmolStr,
+    mut synth: CandleSynthesizer,
+    mut rx: mpsc::Receiver<(u8, bytes::Bytes)>,
+    _guard: PushSubGuard,
+    producer: StreamProducer<Candle>,
+) {
+    let cancel = producer.cancel_token();
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                producer.close(StreamCloseReason::Cancelled);
+                return;
+            }
+            item = rx.recv() => {
+                let Some((cmd, body)) = item else {
+                    producer.close(StreamCloseReason::Disconnected);
+                    return;
+                };
+                if cmd == QuoteCommand::PushTradeData as u8 {
+                    if let Ok(push) = PushTrade::decode(body)
+                        && push.symbol.eq_ignore_ascii_case(native.as_str())
+                    {
+                        for trade in &push.trade {
+                            if let Some(price) = parse_positive_decimal(&trade.price) {
+                                let volume = Decimal::from(trade.volume);
+                                for candle in synth.apply_trade(
+                                    trade.timestamp,
+                                    price,
+                                    volume,
+                                    &trade.trade_type,
+                                ) {
+                                    let _ = producer.try_push(candle);
+                                }
+                            }
+                        }
+                    }
+                } else if let Ok(push) = PushQuote::decode(body)
+                    && push.symbol.eq_ignore_ascii_case(native.as_str())
+                    && let Some(price) = parse_positive_decimal(&push.last_done)
+                {
+                    let volume = Decimal::from(push.current_volume);
+                    let turnover = parse_non_negative_decimal(&push.current_turnover)
+                        .unwrap_or(Decimal::ZERO);
+                    for candle in synth.apply_quote(push.timestamp, price, volume, turnover) {
+                        let _ = producer.try_push(candle);
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn pump_order_book(
+    native: SmolStr,
+    listing: ListingKey,
+    depth: u16,
+    mut rx: mpsc::Receiver<(u8, bytes::Bytes)>,
+    _guard: PushSubGuard,
+    producer: StreamProducer<OrderBookUpdate>,
+) {
+    let cancel = producer.cancel_token();
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                producer.close(StreamCloseReason::Cancelled);
+                return;
+            }
+            item = rx.recv() => {
+                let Some((_, body)) = item else {
+                    producer.close(StreamCloseReason::Disconnected);
+                    return;
+                };
+                if let Ok(push) = PushDepth::decode(body)
+                    && push.symbol.eq_ignore_ascii_case(native.as_str())
+                {
+                    let seq = u64::try_from(push.sequence.max(0)).expect("non-negative");
+                    let update = OrderBookUpdate {
+                        listing: listing.clone(),
+                        is_snapshot: true,
+                        first_sequence: seq,
+                        last_sequence: seq,
+                        previous_sequence: None,
+                        timestamp: now_unix_millis(),
+                        bids: parse_depth_levels(&push.bid, depth),
+                        asks: parse_depth_levels(&push.ask, depth),
+                    };
+                    let _ = producer.try_push(update);
+                }
+            }
+        }
+    }
+}
+
+async fn pump_trades(
+    native: SmolStr,
+    mut rx: mpsc::Receiver<(u8, bytes::Bytes)>,
+    _guard: PushSubGuard,
+    producer: StreamProducer<MarketTrade>,
+) {
+    let cancel = producer.cancel_token();
+    let mut next_id: u64 = 0;
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                producer.close(StreamCloseReason::Cancelled);
+                return;
+            }
+            item = rx.recv() => {
+                let Some((_, body)) = item else {
+                    producer.close(StreamCloseReason::Disconnected);
+                    return;
+                };
+                if let Ok(push) = PushTrade::decode(body)
+                    && push.symbol.eq_ignore_ascii_case(native.as_str())
+                {
+                    for trade in &push.trade {
+                        next_id += 1;
+                        if let Some(parsed) = parse_trade(trade, next_id) {
+                            let _ = producer.try_push(parsed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn pump_ticker(
+    native: SmolStr,
+    listing: ListingKey,
+    mut rx: mpsc::Receiver<(u8, bytes::Bytes)>,
+    _guard: PushSubGuard,
+    producer: StreamProducer<Ticker>,
+) {
+    let cancel = producer.cancel_token();
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                producer.close(StreamCloseReason::Cancelled);
+                return;
+            }
+            item = rx.recv() => {
+                let Some((_, body)) = item else {
+                    producer.close(StreamCloseReason::Disconnected);
+                    return;
+                };
+                if let Ok(push) = PushQuote::decode(body)
+                    && push.symbol.eq_ignore_ascii_case(native.as_str())
+                    && let Some(ticker) = parse_push_quote(listing.clone(), &push)
+                {
+                    let _ = producer.try_push(ticker);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_candlestick(raw: &Candlestick) -> Option<Candle> {
+    let open_time = UnixMillis::from_secs(raw.timestamp)?;
+    let open = parse_positive_decimal(&raw.open)?;
+    let high = parse_positive_decimal(&raw.high)?;
+    let low = parse_positive_decimal(&raw.low)?;
+    let close = parse_positive_decimal(&raw.close)?;
+    let volume = Decimal::from(raw.volume.max(0));
+    let quote_volume = parse_non_negative_decimal(&raw.turnover).unwrap_or(Decimal::ZERO);
+    Some(Candle {
+        open_time,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        quote_volume,
+        is_closed: true,
+    })
+}
+
+fn parse_depth_levels(levels: &[Depth], max_depth: u16) -> Vec<OrderBookLevel> {
+    let cap = if max_depth > 0 {
+        levels.len().min(usize::from(max_depth))
+    } else {
+        levels.len()
+    };
+    let mut out = Vec::with_capacity(cap);
+    for level in levels {
+        if max_depth > 0 && out.len() >= usize::from(max_depth) {
+            break;
+        }
+        if level.volume > 0
+            && let Some(price) = parse_positive_decimal(&level.price)
+        {
+            out.push(OrderBookLevel {
+                price,
+                quantity: Decimal::from(level.volume),
+            });
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_trade(raw: &Trade, id: u64) -> Option<MarketTrade> {
+    if raw.volume <= 0 {
+        return None;
+    }
+    let timestamp = UnixMillis::from_secs(raw.timestamp)?;
+    let price = parse_positive_decimal(&raw.price)?;
+    let side = if raw.direction == 1 {
+        TradeSide::Sell
+    } else {
+        TradeSide::Buy
+    };
+    Some(MarketTrade {
+        id,
+        timestamp,
+        side,
+        price,
+        quantity: Decimal::from(raw.volume),
+    })
+}
+
+pub(crate) fn parse_security_quote(listing: ListingKey, q: &SecurityQuote) -> Option<Ticker> {
+    let mut best_ts = q.timestamp;
+    let mut best_last = q.last_done.as_str();
+    let mut best_high = q.high.as_str();
+    let mut best_low = q.low.as_str();
+    let mut best_vol = q.volume;
+    let mut best_turnover = q.turnover.as_str();
+
+    for ext in [
+        q.pre_market_quote.as_ref(),
+        q.post_market_quote.as_ref(),
+        q.over_night_quote.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if ext.timestamp > best_ts && parse_positive_decimal(&ext.last_done).is_some() {
+            best_ts = ext.timestamp;
+            best_last = ext.last_done.as_str();
+            best_high = ext.high.as_str();
+            best_low = ext.low.as_str();
+            best_vol = ext.volume;
+            best_turnover = ext.turnover.as_str();
+        }
+    }
+
+    let timestamp = UnixMillis::from_secs(best_ts)?;
+    let last = parse_decimal(best_last)?;
+    let open = parse_positive_decimal(&q.open)
+        .or_else(|| parse_positive_decimal(&q.prev_close))
+        .unwrap_or(last);
+    Some(Ticker {
+        listing,
+        timestamp,
+        monotonic_id: None,
+        open,
+        high: parse_positive_decimal(best_high),
+        low: parse_positive_decimal(best_low),
+        last,
+        volume: Decimal::from(best_vol.max(0)),
+        quote_volume: parse_non_negative_decimal(best_turnover),
+        mark_price: None,
+        index_price: None,
+    })
+}
+
+pub(crate) fn parse_push_quote(listing: ListingKey, q: &PushQuote) -> Option<Ticker> {
+    let timestamp = UnixMillis::from_secs(q.timestamp)?;
+    let last = parse_decimal(&q.last_done)?;
+    let open = parse_positive_decimal(&q.open).unwrap_or(last);
+    Some(Ticker {
+        listing,
+        timestamp,
+        monotonic_id: Some(q.sequence),
+        open,
+        high: parse_positive_decimal(&q.high),
+        low: parse_positive_decimal(&q.low),
+        last,
+        volume: Decimal::from(q.volume.max(0)),
+        quote_volume: parse_non_negative_decimal(&q.turnover),
+        mark_price: None,
+        index_price: None,
+    })
+}
+
+fn now_unix_millis() -> UnixMillis {
+    UnixMillis::new(jiff::Timestamp::now().as_millisecond()).unwrap_or(UnixMillis::ZERO)
+}

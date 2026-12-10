@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use app_config::workspace::{SplitOrientation, SplitRatio};
 use ui_core::{
     math::{LogicalPoint, LogicalRect, px},
     style::{LayoutStyle, VisualStyle},
@@ -11,6 +10,7 @@ use ui_kit::kit::UiContext;
 use crate::{
     identity::{PaneId, SplitId, TabId},
     pane::tree::DockZone,
+    persistence::{SplitOrientation, SplitRatio},
 };
 
 pub const DRAG_THRESHOLD_PX: f32 = 6.0;

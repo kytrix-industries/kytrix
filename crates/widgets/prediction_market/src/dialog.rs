@@ -3,11 +3,8 @@ use std::{
     rc::Rc,
 };
 
-use i18n::t_smol;
-use market_participants_connector::market::prediction::PredictionEventsRequest;
-use market_participants_model::{
-    identifier::VenueId,
-    prediction::{PredictionEventCard, PredictionEventRef, PredictionEventsPage},
+use market_model::{
+    PredictionEventCard, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, VenueId,
 };
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
@@ -27,7 +24,7 @@ use crate::{
 };
 
 const EVENT_ROW_HEIGHT: f32 = 48.0;
-const DIALOG_PAGE_SIZE: u16 = 24;
+const DIALOG_PAGE_SIZE: usize = 24;
 
 #[derive(Clone, Debug)]
 pub enum DialogAction {
@@ -103,14 +100,16 @@ impl PredictionEventDialog {
         }
     }
 
-    pub fn current_request(&self) -> PredictionEventsRequest {
+    pub fn current_request(&self) -> PredictionEventsQuery {
         let trimmed = self.search_query.trim();
         let search = (!trimmed.is_empty()).then(|| SmolStr::new(trimmed));
-        PredictionEventsRequest::first(self.active_venue)
-            .category(self.active_category.clone())
-            .search(search)
-            .cursor(self.current_cursor.clone())
-            .page_size(DIALOG_PAGE_SIZE)
+        PredictionEventsQuery {
+            venue: self.active_venue,
+            category: self.active_category.clone(),
+            search,
+            cursor: self.current_cursor.clone(),
+            page_size: DIALOG_PAGE_SIZE,
+        }
     }
 
     pub fn set_loading(&mut self) {
@@ -540,7 +539,7 @@ impl PredictionEventDialog {
             let page_num = self.cursor_stack.len() + 1;
             ui.mount_text(
                 pager,
-                t_smol!(
+                i18n::t!(
                     lang.translate(),
                     "prediction_selector.page",
                     page = page_num

@@ -1,5 +1,5 @@
-use app_config::widget::{WidgetConfig, WidgetConfigSchemaVersion};
 use serde::{Deserialize, Serialize};
+use widget::prelude::{WidgetConfig, WidgetConfigSchemaVersion};
 
 pub const PRICE_MULTIPLIERS: [u32; 5] = [1, 10, 100, 1_000, 10_000];
 pub const STANDARD_WINDOW_SIZES: [usize; 3] = [25, 50, 100];

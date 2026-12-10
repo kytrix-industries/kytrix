@@ -1,8 +1,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
-use app_config::widget::WidgetConfig;
-use i18n::language::codes::LanguageCode;
-use kytrix_service_provider::service::connector::KytrixServiceConnector;
+use i18n::Locale;
+use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::{
@@ -33,12 +32,12 @@ pub struct FinancialCalendarWidget {
     body_slot: NodeId,
     toolbar_slot: NodeId,
     body_slots: BodySlots,
-    connector: Option<Arc<KytrixServiceConnector>>,
+    data_source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<CalendarPollService>,
     actions: UiActionQueue,
     account_id: Option<SmolStr>,
     last_account_gen: u64,
-    last_language: LanguageCode,
+    last_language: Locale,
     last_time_zone: UtcOffset,
     last_viewport: LogicalSize,
     last_narrow: bool,
@@ -61,14 +60,14 @@ pub struct FinancialCalendarWidget {
 
 impl FinancialCalendarWidget {
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) -> bool {
-        if self.connector.is_none() {
-            self.connector = ctx.host.service::<KytrixServiceConnector>();
+        if self.data_source.is_none() {
+            self.data_source = ctx.host.service::<dyn KytrixDataSource>();
         }
         if self.service.is_none()
-            && let Some(connector) = &self.connector
+            && let Some(data_source) = &self.data_source
         {
             self.service = Some(CalendarPollService::new(
-                Arc::clone(connector),
+                Arc::clone(data_source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             ));
@@ -554,7 +553,7 @@ impl Widget for FinancialCalendarWidget {
             body_slot: init.body_slot,
             toolbar_slot: init.toolbar_slot,
             body_slots,
-            connector: None,
+            data_source: None,
             service: None,
             actions: Rc::new(RefCell::new(Vec::new())),
             account_id,
@@ -599,7 +598,7 @@ impl Widget for FinancialCalendarWidget {
             }
         }
 
-        if self.connector.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
+        if self.data_source.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
             self.start_for_current_account(ctx, None);
         }
 

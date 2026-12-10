@@ -1,10 +1,12 @@
 use ahash::AHashSet;
-use app_config::widget::{WidgetConfig, WidgetConfigSchemaVersion};
-use market_participants_model::identifier::WalletAddress;
+use data_core::EvmAddress;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
-use widget::services::LanguageState;
+use widget::{
+    prelude::{WidgetConfig, WidgetConfigSchemaVersion},
+    services::LanguageState,
+};
 
 pub const MAX_WALLET_ADDRESSES: usize = 10;
 
@@ -30,7 +32,7 @@ impl AddressValidationError {
     }
 }
 
-pub fn normalize_wallet_address(raw: &str) -> Result<WalletAddress, AddressValidationError> {
+pub fn normalize_wallet_address(raw: &str) -> Result<EvmAddress, AddressValidationError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(AddressValidationError::Empty);
@@ -43,13 +45,13 @@ pub fn normalize_wallet_address(raw: &str) -> Result<WalletAddress, AddressValid
         return Err(AddressValidationError::Invalid);
     }
     let canonical = format_smolstr!("0x{}", hex.to_ascii_lowercase());
-    WalletAddress::new(canonical).map_err(|_| AddressValidationError::Invalid)
+    EvmAddress::parse(canonical.as_str()).map_err(|_| AddressValidationError::Invalid)
 }
 
 pub fn validate_add_address(
-    existing: &[WalletAddress],
+    existing: &[EvmAddress],
     raw: &str,
-) -> Result<WalletAddress, AddressValidationError> {
+) -> Result<EvmAddress, AddressValidationError> {
     let address = normalize_wallet_address(raw)?;
     if existing.contains(&address) {
         return Err(AddressValidationError::Duplicate);
@@ -60,25 +62,18 @@ pub fn validate_add_address(
     Ok(address)
 }
 
-pub fn sanitize_addresses(raw: Vec<WalletAddress>) -> (Vec<WalletAddress>, bool) {
-    let mut seen: AHashSet<WalletAddress> =
+pub fn sanitize_addresses(raw: Vec<EvmAddress>) -> (Vec<EvmAddress>, bool) {
+    let mut seen: AHashSet<EvmAddress> =
         AHashSet::with_capacity(raw.len().min(MAX_WALLET_ADDRESSES));
-    let mut cleaned: Vec<WalletAddress> = Vec::with_capacity(raw.len().min(MAX_WALLET_ADDRESSES));
+    let mut cleaned: Vec<EvmAddress> = Vec::with_capacity(raw.len().min(MAX_WALLET_ADDRESSES));
     let mut changed = false;
-    for entry in raw {
-        let Ok(normalized) = normalize_wallet_address(entry.as_str()) else {
-            changed = true;
-            continue;
-        };
-        if normalized != entry {
-            changed = true;
-        }
+    for address in raw {
         if cleaned.len() >= MAX_WALLET_ADDRESSES {
             changed = true;
             break;
         }
-        if seen.insert(normalized.clone()) {
-            cleaned.push(normalized);
+        if seen.insert(address) {
+            cleaned.push(address);
         } else {
             changed = true;
         }
@@ -93,14 +88,14 @@ pub struct HyperliquidWalletConfig {
         rename = "addresses",
         deserialize_with = "deserialize_addresses"
     )]
-    pub addresses: Vec<WalletAddress>,
+    pub addresses: Vec<EvmAddress>,
 }
 
 impl WidgetConfig for HyperliquidWalletConfig {
     const SCHEMA_VERSION: WidgetConfigSchemaVersion = WidgetConfigSchemaVersion::V1;
 }
 
-fn deserialize_addresses<'de, D>(deserializer: D) -> Result<Vec<WalletAddress>, D::Error>
+fn deserialize_addresses<'de, D>(deserializer: D) -> Result<Vec<EvmAddress>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -111,14 +106,14 @@ where
             raw.len()
         )));
     }
-    let mut normalized: Vec<WalletAddress> = Vec::with_capacity(raw.len());
-    let mut seen: AHashSet<WalletAddress> = AHashSet::with_capacity(raw.len());
+    let mut normalized: Vec<EvmAddress> = Vec::with_capacity(raw.len());
+    let mut seen: AHashSet<EvmAddress> = AHashSet::with_capacity(raw.len());
     for entry in raw {
         let address = normalize_wallet_address(entry.as_str()).map_err(de::Error::custom)?;
-        if !seen.insert(address.clone()) {
+        if !seen.insert(address) {
             return Err(de::Error::custom(format!(
                 "duplicate Hyperliquid wallet address: {}",
-                address.as_str()
+                address.to_hex()
             )));
         }
         normalized.push(address);

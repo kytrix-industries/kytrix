@@ -1,10 +1,7 @@
 use std::sync::Arc;
 
-use i18n::t_smol;
-use kytrix_service_provider::service::engine::{
-    ErrorCode, KytrixServiceError, NewsEvent, NewsKind,
-};
-use network::transport::error::{TransportError, UpgradeFailure};
+use data_core::{LocalizedError as _, StreamCloseReason};
+use kytrix_model::{KytrixError, NewsItem as StreamNewsItem, NewsKind};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
@@ -51,7 +48,7 @@ pub struct NewsItem {
 }
 
 impl NewsItem {
-    pub fn from_event(id: u64, event: NewsEvent) -> Self {
+    pub fn from_event(id: u64, event: StreamNewsItem) -> Self {
         let title = event
             .title
             .map(|t| SmolStr::new(t.trim()))
@@ -59,10 +56,10 @@ impl NewsItem {
         let url = extract_first_url(event.content.as_str());
         Self {
             id,
-            timestamp: event.timestamp,
+            timestamp: event.timestamp.as_i64(),
             title,
             content: event.content,
-            category: NewsCategory::from(event.category),
+            category: NewsCategory::from(event.kind),
             url,
         }
     }
@@ -128,12 +125,12 @@ impl NewsFeed {
         self.items.clear();
     }
 
-    pub fn push(&mut self, event: NewsEvent) -> bool {
+    pub fn push(&mut self, event: StreamNewsItem) -> bool {
         if self.items.len() == MAX_NEWS_ITEMS
             && self
                 .items
                 .last()
-                .is_some_and(|oldest| event.timestamp < oldest.timestamp)
+                .is_some_and(|oldest| event.timestamp.as_i64() < oldest.timestamp)
         {
             return false;
         }
@@ -188,84 +185,36 @@ pub enum NewsError {
     #[error("the Kytrix service connector is unavailable")]
     Unavailable,
     #[error("the Kytrix service request failed: {0}")]
-    Service(KytrixServiceError),
-    #[error("the news stream transport failed: {0}")]
-    Transport(TransportError),
+    Service(KytrixError),
+    #[error("the news stream closed: {0:?}")]
+    StreamClosed(StreamCloseReason),
 }
 
-impl From<KytrixServiceError> for NewsError {
-    fn from(error: KytrixServiceError) -> Self {
+impl From<KytrixError> for NewsError {
+    fn from(error: KytrixError) -> Self {
         match error {
-            KytrixServiceError::Server(ErrorCode::EntitlementRequired) => Self::EntitlementRequired,
+            KytrixError::EntitlementRequired => Self::EntitlementRequired,
             other => Self::Service(other),
         }
     }
 }
 
-impl From<TransportError> for NewsError {
-    fn from(error: TransportError) -> Self {
-        Self::Transport(error)
+impl From<StreamCloseReason> for NewsError {
+    fn from(reason: StreamCloseReason) -> Self {
+        match reason {
+            StreamCloseReason::EntitlementRequired => Self::EntitlementRequired,
+            other => Self::StreamClosed(other),
+        }
     }
 }
 
 impl NewsError {
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::EntitlementRequired => "entitlement_required",
             Self::Unavailable => "unavailable",
-            Self::Service(service) => match service {
-                KytrixServiceError::InvalidUrl(_) => "invalid_url",
-                KytrixServiceError::Connect(_) => "connect",
-                KytrixServiceError::Authentication(_) => "authentication",
-                KytrixServiceError::Read(_) => "read",
-                KytrixServiceError::Write(_) => "write",
-                KytrixServiceError::Timeout => "timeout",
-                KytrixServiceError::Closed => "closed",
-                KytrixServiceError::Protocol(_) => "protocol",
-                KytrixServiceError::Disconnected => "disconnected",
-                KytrixServiceError::SlowSubscriber => "slow_subscriber",
-                KytrixServiceError::AccountChanged => "account_changed",
-                KytrixServiceError::RouteChanged => "route_changed",
-                KytrixServiceError::Server(code) => match code {
-                    ErrorCode::Unspecified => "server_unspecified",
-                    ErrorCode::RateLimit => "server_rate_limit",
-                    ErrorCode::EntitlementRequired => "entitlement_required",
-                    ErrorCode::FinancialIndexTopicLimitExceeded => "server_index_limit",
-                    ErrorCode::InvalidTopic => "server_invalid_topic",
-                    ErrorCode::AuthenticationUnavailable => "server_authentication_unavailable",
-                    ErrorCode::InvalidRequest => "server_invalid_request",
-                    ErrorCode::NotReady => "server_not_ready",
-                    ErrorCode::InvalidArgument => "server_invalid_argument",
-                    ErrorCode::NotFound => "server_not_found",
-                    ErrorCode::QuotaExceeded => "server_quota_exceeded",
-                    ErrorCode::ProtectedAccount => "server_protected_account",
-                    ErrorCode::UpstreamUnavailable => "server_upstream_unavailable",
-                    ErrorCode::Timeout => "server_timeout",
-                    ErrorCode::MutationUnknown => "server_mutation_unknown",
-                    ErrorCode::Protocol => "server_protocol",
-                },
-            },
-            Self::Transport(transport) => match transport {
-                TransportError::ProxyConfiguration => "transport_proxy",
-                TransportError::HttpClientConfiguration => "transport_http_client",
-                TransportError::ClientPoolUnavailable => "transport_client_pool",
-                TransportError::RequestTimedOut => "transport_timeout",
-                TransportError::ResponseReadFailed => "transport_response_read",
-                TransportError::ResponseBodyTooLarge { .. } => "transport_response_too_large",
-                TransportError::Cancelled => "transport_cancelled",
-                TransportError::Disconnected => "transport_disconnected",
-                TransportError::SlowSubscriber => "transport_slow_subscriber",
-                TransportError::RouteChanged => "transport_route_changed",
-                TransportError::CredentialChanged => "transport_credential_changed",
-                TransportError::ResyncFailed => "transport_resync_failed",
-                TransportError::Protocol { .. } => "transport_protocol",
-                TransportError::SubscriptionRejected { .. } => "transport_rejected",
-                TransportError::Closed => "transport_closed",
-                TransportError::InvalidSubscriptionCapacity => "transport_invalid_capacity",
-                TransportError::InvalidWebSocketEndpoint => "transport_invalid_endpoint",
-                TransportError::WebSocketConnect { .. } => "transport_websocket_connect",
-                TransportError::WebSocketIo => "transport_websocket_io",
-            },
+            Self::Service(error) => error.i18n_key(),
+            Self::StreamClosed(reason) => reason.i18n_key(),
         }
     }
 
@@ -277,8 +226,8 @@ impl NewsError {
         match self {
             Self::EntitlementRequired => lang.text("error.news.entitlement_required"),
             Self::Unavailable => lang.text("error.kytrix.closed"),
-            Self::Service(error) => localize_kytrix_service_error(error, lang),
-            Self::Transport(error) => localize_transport_error(error, lang),
+            Self::Service(error) => lang.text(error.i18n_key()),
+            Self::StreamClosed(reason) => lang.text(reason.i18n_key()),
         }
     }
 
@@ -291,116 +240,6 @@ impl NewsError {
             spec.retry_label = Some(LocalizedText::key("widget.news.view_plans"));
         }
         spec
-    }
-}
-
-fn localize_kytrix_service_error(error: &KytrixServiceError, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        KytrixServiceError::InvalidUrl(detail) => {
-            t_smol!(translate, "error.kytrix.invalid_url", detail = detail)
-        }
-        KytrixServiceError::Connect(detail) => {
-            t_smol!(translate, "error.kytrix.connect", detail = detail)
-        }
-        KytrixServiceError::Authentication(detail) => {
-            t_smol!(translate, "error.kytrix.authentication", detail = detail)
-        }
-        KytrixServiceError::Read(detail) => {
-            t_smol!(translate, "error.kytrix.read", detail = detail)
-        }
-        KytrixServiceError::Write(detail) => {
-            t_smol!(translate, "error.kytrix.write", detail = detail)
-        }
-        KytrixServiceError::Timeout => lang.text("error.kytrix.timeout"),
-        KytrixServiceError::Closed => lang.text("error.kytrix.closed"),
-        KytrixServiceError::Protocol(detail) => {
-            t_smol!(translate, "error.kytrix.protocol", detail = detail)
-        }
-        KytrixServiceError::Disconnected => lang.text("error.kytrix.disconnected"),
-        KytrixServiceError::SlowSubscriber => lang.text("error.kytrix.slow_subscriber"),
-        KytrixServiceError::AccountChanged => lang.text("error.kytrix.account_changed"),
-        KytrixServiceError::RouteChanged => lang.text("error.kytrix.route_changed"),
-        KytrixServiceError::Server(code) => lang.text(match code {
-            ErrorCode::Unspecified => "error.kytrix.server_unspecified",
-            ErrorCode::RateLimit => "error.kytrix.server_rate_limit",
-            ErrorCode::EntitlementRequired => "error.news.entitlement_required",
-            ErrorCode::FinancialIndexTopicLimitExceeded => "error.kytrix.server_index_limit",
-            ErrorCode::InvalidTopic => "error.kytrix.server_invalid_topic",
-            ErrorCode::AuthenticationUnavailable => {
-                "error.kytrix.server_authentication_unavailable"
-            }
-            ErrorCode::InvalidRequest => "error.kytrix.server_invalid_request",
-            ErrorCode::NotReady => "error.kytrix.server_not_ready",
-            ErrorCode::InvalidArgument => "error.kytrix.server_invalid_argument",
-            ErrorCode::NotFound => "error.kytrix.server_not_found",
-            ErrorCode::QuotaExceeded => "error.kytrix.server_quota_exceeded",
-            ErrorCode::ProtectedAccount => "error.kytrix.server_protected_account",
-            ErrorCode::UpstreamUnavailable => "error.kytrix.server_upstream_unavailable",
-            ErrorCode::Timeout => "error.kytrix.server_timeout",
-            ErrorCode::MutationUnknown => "error.kytrix.server_mutation_unknown",
-            ErrorCode::Protocol => "error.kytrix.server_protocol",
-        }),
-    }
-}
-
-fn localize_transport_error(error: &TransportError, lang: &LanguageState) -> SmolStr {
-    let translate = lang.translate();
-    match error {
-        TransportError::ProxyConfiguration => lang.text("error.transport.proxy"),
-        TransportError::HttpClientConfiguration => lang.text("error.transport.http_client"),
-        TransportError::ClientPoolUnavailable => lang.text("error.transport.client_pool"),
-        TransportError::RequestTimedOut => lang.text("error.transport.timeout"),
-        TransportError::ResponseReadFailed => lang.text("error.transport.response_read"),
-        TransportError::ResponseBodyTooLarge { limit } => {
-            t_smol!(
-                translate,
-                "error.transport.response_too_large",
-                limit = limit
-            )
-        }
-        TransportError::Cancelled => lang.text("error.transport.cancelled"),
-        TransportError::Disconnected => lang.text("error.transport.disconnected"),
-        TransportError::SlowSubscriber => lang.text("error.transport.slow_subscriber"),
-        TransportError::RouteChanged => lang.text("error.transport.route_changed"),
-        TransportError::CredentialChanged => lang.text("error.transport.credential_changed"),
-        TransportError::ResyncFailed => lang.text("error.transport.resync_failed"),
-        TransportError::Protocol { operation } => {
-            t_smol!(translate, "error.transport.protocol", operation = operation)
-        }
-        TransportError::SubscriptionRejected { code, message } => t_smol!(
-            translate,
-            "error.transport.rejected",
-            code = code,
-            message = message
-        ),
-        TransportError::Closed => lang.text("error.transport.closed"),
-        TransportError::InvalidSubscriptionCapacity => {
-            lang.text("error.transport.invalid_capacity")
-        }
-        TransportError::InvalidWebSocketEndpoint => {
-            lang.text("error.transport.invalid_websocket_endpoint")
-        }
-        TransportError::WebSocketConnect { failure } => {
-            let cause = match failure {
-                UpgradeFailure::Timeout => lang.text("error.upgrade.timeout"),
-                UpgradeFailure::Transport { detail } => {
-                    t_smol!(translate, "error.upgrade.transport", detail = detail)
-                }
-                UpgradeFailure::Rejected { status } => {
-                    t_smol!(translate, "error.upgrade.rejected", status = status)
-                }
-                UpgradeFailure::Handshake { detail } => {
-                    t_smol!(translate, "error.upgrade.handshake", detail = detail)
-                }
-            };
-            t_smol!(
-                translate,
-                "error.transport.websocket_connect",
-                cause = cause
-            )
-        }
-        TransportError::WebSocketIo => lang.text("error.transport.websocket_io"),
     }
 }
 

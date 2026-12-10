@@ -1,10 +1,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use app_config::widget::WidgetConfig;
-use i18n::language::codes::LanguageCode;
-use kytrix_service_provider::{
-    auth::constants::ACCOUNT_ORIGIN, service::connector::KytrixServiceConnector,
-};
+use i18n::Locale;
+use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::{math::LogicalPoint, tree::NodeId};
@@ -35,12 +32,12 @@ pub struct GlobalShippingChokepointWidget {
     toolbar_slot: NodeId,
     stage: MapStageHandles,
     toolbar_handles: ToolbarHandles,
-    connector: Option<Arc<KytrixServiceConnector>>,
+    source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<ChokepointStreamService>,
     actions: UiActionQueue,
     account_id: Option<SmolStr>,
     last_account_gen: u64,
-    last_language: LanguageCode,
+    last_language: Locale,
     last_time_zone: UtcOffset,
     last_window_width: f32,
     viewport_size: [f32; 2],
@@ -68,14 +65,14 @@ pub struct GlobalShippingChokepointWidget {
 
 impl GlobalShippingChokepointWidget {
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) -> bool {
-        if self.connector.is_none() {
-            self.connector = ctx.host.service::<KytrixServiceConnector>();
+        if self.source.is_none() {
+            self.source = ctx.host.service::<dyn KytrixDataSource>();
         }
         if self.service.is_none()
-            && let Some(connector) = &self.connector
+            && let Some(source) = &self.source
         {
             self.service = Some(ChokepointStreamService::new(
-                Arc::clone(connector),
+                Arc::clone(source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             ));
@@ -155,13 +152,13 @@ impl GlobalShippingChokepointWidget {
         self.error = None;
         self.subscribed = false;
 
-        let Some(account_id) = self.account_id.clone() else {
+        if self.account_id.is_none() {
             self.clear_vessels();
             self.dropdown_open = false;
             self.status_dirty = true;
             self.toolbar_dirty = true;
             return;
-        };
+        }
 
         if let Err(error) = self.ensure_scene() {
             self.clear_vessels();
@@ -184,7 +181,7 @@ impl GlobalShippingChokepointWidget {
 
         let has_initial_state = self.store.has_state();
         if let Some(service) = self.service.as_mut() {
-            service.start(account_id, has_initial_state);
+            service.start(has_initial_state);
         }
 
         self.status_dirty = true;
@@ -616,7 +613,7 @@ impl Widget for GlobalShippingChokepointWidget {
             toolbar_slot: init.toolbar_slot,
             stage,
             toolbar_handles: ToolbarHandles::default(),
-            connector: None,
+            source: None,
             service: None,
             actions,
             account_id,
@@ -667,7 +664,7 @@ impl Widget for GlobalShippingChokepointWidget {
             }
         }
 
-        if self.connector.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
+        if self.source.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
             self.start_for_current_account(ctx, self.store.has_state());
         }
 
@@ -699,7 +696,13 @@ impl Widget for GlobalShippingChokepointWidget {
 
     fn retry(&mut self, ctx: &mut WidgetContext<'_>) {
         if matches!(self.error, Some(ChokepointError::EntitlementRequired)) {
-            ctx.host.open_url(ACCOUNT_ORIGIN);
+            if let Some(source) = self
+                .source
+                .clone()
+                .or_else(|| ctx.host.service::<dyn KytrixDataSource>())
+            {
+                ctx.host.open_url(source.account_portal_url());
+            }
             return;
         }
         let keep_existing = self.store.has_state();

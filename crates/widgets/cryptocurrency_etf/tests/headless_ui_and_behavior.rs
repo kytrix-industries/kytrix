@@ -1,16 +1,9 @@
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use app_config::{
-    widget::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion},
-    workspace::{
-        PaneContentSpec, PaneSpec, WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceId,
-        WorkspaceLayout, WorkspacesDocument,
-    },
-};
 use cryptocurrency_etf::{
     CryptocurrencyEtfConfig, CryptocurrencyEtfWidget, EtfAsset, EtfFundSelection, EtfParseError,
     EtfWindow,
@@ -20,12 +13,11 @@ use cryptocurrency_etf::{
     },
     parse_accounting_number, parse_etf,
 };
-use i18n::language::codes::LanguageCode;
-use kytrix_proto::types::v1::{self as proto_types, cryptocurrency_etf as proto_etf};
-use kytrix_service_provider::service::{
-    connector::KytrixServiceConnector,
-    engine::ErrorCode,
-    fake_server::{FakeKytrixServer, FakeServiceState},
+use data_core::UnixMillis;
+use i18n::Locale;
+use kytrix_model::{
+    BtcEtfRow, CryptocurrencyEtf, EthEtfRow, HypeEtfRow, KytrixDataSource, KytrixError,
+    test_support::FakeKytrixHub,
 };
 use smol_str::SmolStr;
 use time::{Date, Month};
@@ -45,155 +37,144 @@ use widget::{
     },
 };
 
-fn build_rich_wire_etf() -> proto_types::CryptocurrencyEtf {
-    let mut btc = HashMap::new();
+fn build_rich_model_etf() -> CryptocurrencyEtf {
+    let mut btc = BTreeMap::new();
     let start_julian = Date::from_calendar_date(2026, Month::February, 4)
         .expect("start date")
         .to_julian_day();
     for offset in 0..40_i32 {
         let date = Date::from_julian_day(start_julian + offset).expect("day date");
-        let date_str = format_header_date(date).to_string();
+        let date_str = format_header_date(date);
         let row = if offset == 39 {
-            proto_etf::Btc {
-                ibit: "120.5".into(),
-                fbtc: "(45.2)".into(),
+            BtcEtfRow {
+                ibit: SmolStr::new_static("120.5"),
+                fbtc: SmolStr::new_static("(45.2)"),
                 ..Default::default()
             }
         } else if offset == 0 {
-            proto_etf::Btc {
-                ibit: "1,000.0".into(),
-                fbtc: "-".into(),
+            BtcEtfRow {
+                ibit: SmolStr::new_static("1,000.0"),
+                fbtc: SmolStr::new_static("-"),
                 ..Default::default()
             }
         } else if offset % 3 == 0 {
-            proto_etf::Btc {
-                ibit: "50.0".into(),
-                fbtc: "(80.0)".into(),
+            BtcEtfRow {
+                ibit: SmolStr::new_static("50.0"),
+                fbtc: SmolStr::new_static("(80.0)"),
                 ..Default::default()
             }
         } else {
-            proto_etf::Btc {
-                ibit: "40.0".into(),
-                fbtc: "10.0".into(),
+            BtcEtfRow {
+                ibit: SmolStr::new_static("40.0"),
+                fbtc: SmolStr::new_static("10.0"),
                 ..Default::default()
             }
         };
         btc.insert(date_str, row);
     }
 
-    let eth = HashMap::from([
+    let eth = BTreeMap::from([
         (
-            "2026-03-11".into(),
-            proto_etf::Eth {
-                etha: "210.0".into(),
-                feth: "40.0".into(),
+            SmolStr::new_static("2026-03-11"),
+            EthEtfRow {
+                etha: SmolStr::new_static("210.0"),
+                feth: SmolStr::new_static("40.0"),
                 ..Default::default()
             },
         ),
         (
-            "2026-03-12".into(),
-            proto_etf::Eth {
-                etha: "(30.0)".into(),
-                feth: "15.0".into(),
+            SmolStr::new_static("2026-03-12"),
+            EthEtfRow {
+                etha: SmolStr::new_static("(30.0)"),
+                feth: SmolStr::new_static("15.0"),
                 ..Default::default()
             },
         ),
         (
-            "2026-03-13".into(),
-            proto_etf::Eth {
-                etha: "95.0".into(),
-                feth: "-".into(),
+            SmolStr::new_static("2026-03-13"),
+            EthEtfRow {
+                etha: SmolStr::new_static("95.0"),
+                feth: SmolStr::new_static("-"),
                 ..Default::default()
             },
         ),
         (
-            "2026-03-14".into(),
-            proto_etf::Eth {
-                etha: "45.0".into(),
-                feth: "(15.0)".into(),
+            SmolStr::new_static("2026-03-14"),
+            EthEtfRow {
+                etha: SmolStr::new_static("45.0"),
+                feth: SmolStr::new_static("(15.0)"),
                 ..Default::default()
             },
         ),
         (
-            "2026-03-15".into(),
-            proto_etf::Eth {
-                etha: "(80.5)".into(),
-                feth: "20.0".into(),
+            SmolStr::new_static("2026-03-15"),
+            EthEtfRow {
+                etha: SmolStr::new_static("(80.5)"),
+                feth: SmolStr::new_static("20.0"),
                 ..Default::default()
             },
         ),
     ]);
 
-    let hype = HashMap::from([(
-        "2026-03-15".into(),
-        proto_etf::Hype {
-            bhyp: "12.5".into(),
+    let hype = BTreeMap::from([(
+        SmolStr::new_static("2026-03-15"),
+        HypeEtfRow {
+            bhyp: SmolStr::new_static("12.5"),
             ..Default::default()
         },
     )]);
 
-    proto_types::CryptocurrencyEtf {
+    CryptocurrencyEtf {
         btc,
         eth,
-        sol: HashMap::new(),
+        sol: BTreeMap::new(),
         hype,
-        timestamp: 1_773_532_800_000,
+        timestamp: UnixMillis::new(1_773_532_800_000).expect("valid ts"),
     }
 }
 
-fn build_updated_wire_etf() -> proto_types::CryptocurrencyEtf {
-    let mut wire = build_rich_wire_etf();
-    wire.btc.insert(
-        "2026-03-16".into(),
-        proto_etf::Btc {
-            ibit: "310.0".into(),
-            fbtc: "(10.0)".into(),
+fn build_updated_model_etf() -> CryptocurrencyEtf {
+    let mut data = build_rich_model_etf();
+    data.btc.insert(
+        SmolStr::new_static("2026-03-16"),
+        BtcEtfRow {
+            ibit: SmolStr::new_static("310.0"),
+            fbtc: SmolStr::new_static("(10.0)"),
             ..Default::default()
         },
     );
-    wire
-}
-
-fn state_with_etf(result: Result<proto_types::CryptocurrencyEtf, ErrorCode>) -> FakeServiceState {
-    FakeServiceState {
-        etf: result,
-        ..FakeServiceState::default()
-    }
+    data
 }
 
 struct TestRig {
-    server: Arc<FakeKytrixServer>,
+    hub: Arc<FakeKytrixHub>,
     user_id: SmolStr,
 }
 
 impl TestRig {
-    fn set_etf(&self, result: Result<proto_types::CryptocurrencyEtf, ErrorCode>) {
-        self.server
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .etf = result;
+    fn set_etf(&self, result: Result<CryptocurrencyEtf, KytrixError>) {
+        self.hub.state.write().etf = result;
     }
 }
 
 fn spawn_widget_harness(
     config: CryptocurrencyEtfConfig,
-    initial: Result<proto_types::CryptocurrencyEtf, ErrorCode>,
+    initial: Result<CryptocurrencyEtf, KytrixError>,
     signed_in: bool,
 ) -> (WidgetTestHarness, TestRig) {
     let rig_slot: Arc<Mutex<Option<TestRig>>> = Arc::new(Mutex::new(None));
     let rig_init = Arc::clone(&rig_slot);
     let harness = WidgetTestHarness::for_widget::<CryptocurrencyEtfWidget>(
         config,
-        move |rt, services, host| {
-            let server = Arc::new(FakeKytrixServer::spawn_on(rt, state_with_etf(initial)));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-            services.insert(Arc::new(connector));
+        move |_rt, services, host| {
+            let hub = Arc::new(FakeKytrixHub::new());
+            hub.state.write().etf = initial;
+            let user_id = SmolStr::new_static("test-user");
+            services.insert::<dyn KytrixDataSource>(Arc::clone(&hub) as Arc<dyn KytrixDataSource>);
             if signed_in {
                 host.account.set(Some(user_id.clone()));
             }
-            *rig_init.lock().expect("rig slot") = Some(TestRig { server, user_id });
+            *rig_init.lock().expect("rig slot") = Some(TestRig { hub, user_id });
         },
     );
     let rig = rig_slot
@@ -251,10 +232,13 @@ fn model_accounting_parsing_validation_and_config_roundtrip() {
     };
     let encoded = VersionedWidgetConfig::encode(&custom_cfg).expect("encode config");
     assert_eq!(
-        encoded.schema_version(),
+        encoded.schema_version,
         CryptocurrencyEtfConfig::SCHEMA_VERSION
     );
-    assert_eq!(encoded.decode::<CryptocurrencyEtfConfig>(), custom_cfg);
+    assert_eq!(
+        encoded.decode::<CryptocurrencyEtfConfig>(),
+        Some(custom_cfg)
+    );
     assert_eq!(
         CryptocurrencyEtfConfig::SCHEMA_VERSION,
         WidgetConfigSchemaVersion::V1
@@ -268,8 +252,9 @@ fn model_accounting_parsing_validation_and_config_roundtrip() {
         r#"{"schema_version":1,"payload":"corrupt"}"#,
     )
     .expect("envelope parse");
+    assert_eq!(malformed.decode::<CryptocurrencyEtfConfig>(), None);
     assert_eq!(
-        malformed.decode::<CryptocurrencyEtfConfig>(),
+        decode_or_default::<CryptocurrencyEtfConfig>(Some(malformed)),
         CryptocurrencyEtfConfig::default()
     );
 
@@ -290,7 +275,7 @@ fn model_accounting_parsing_validation_and_config_roundtrip() {
     assert_eq!(parse_accounting_number("inf"), None);
     assert_eq!(parse_accounting_number("abc"), None);
 
-    let parsed = parse_etf(build_rich_wire_etf()).expect("valid rich snapshot");
+    let parsed = parse_etf(build_rich_model_etf()).expect("valid rich snapshot");
     let btc = parsed.dataset(EtfAsset::Btc);
     assert_eq!(btc.days.len(), 40);
     assert_eq!(
@@ -315,45 +300,45 @@ fn model_accounting_parsing_validation_and_config_roundtrip() {
     assert!(bad_fund_cfg.sanitize_for_dataset(&btc));
     assert_eq!(bad_fund_cfg.fund, EtfFundSelection::All);
 
-    let mut invalid_date_wire = proto_types::CryptocurrencyEtf::default();
-    invalid_date_wire
+    let mut invalid_date_data = CryptocurrencyEtf::default();
+    invalid_date_data
         .btc
-        .insert("2026-02-30".into(), proto_etf::Btc::default());
+        .insert(SmolStr::new_static("2026-02-30"), BtcEtfRow::default());
     assert!(matches!(
-        parse_etf(invalid_date_wire),
+        parse_etf(invalid_date_data),
         Err(EtfParseError::InvalidDate {
             asset: EtfAsset::Btc,
             ..
         })
     ));
 
-    let mut invalid_num_wire = proto_types::CryptocurrencyEtf::default();
-    invalid_num_wire.eth.insert(
-        "2026-03-15".into(),
-        proto_etf::Eth {
-            etha: "(bad)".into(),
+    let mut invalid_num_data = CryptocurrencyEtf::default();
+    invalid_num_data.eth.insert(
+        SmolStr::new_static("2026-03-15"),
+        EthEtfRow {
+            etha: SmolStr::new_static("(bad)"),
             ..Default::default()
         },
     );
     assert!(matches!(
-        parse_etf(invalid_num_wire),
+        parse_etf(invalid_num_data),
         Err(EtfParseError::InvalidNumber {
             asset: EtfAsset::Eth,
             ..
         })
     ));
 
-    let mut overflow_wire = proto_types::CryptocurrencyEtf::default();
-    overflow_wire.btc.insert(
-        "2026-03-15".into(),
-        proto_etf::Btc {
-            ibit: "1e308".into(),
-            fbtc: "1e308".into(),
+    let mut overflow_data = CryptocurrencyEtf::default();
+    overflow_data.btc.insert(
+        SmolStr::new_static("2026-03-15"),
+        BtcEtfRow {
+            ibit: SmolStr::new_static("1e308"),
+            fbtc: SmolStr::new_static("1e308"),
             ..Default::default()
         },
     );
     assert!(matches!(
-        parse_etf(overflow_wire),
+        parse_etf(overflow_data),
         Err(EtfParseError::NonFiniteTotal {
             asset: EtfAsset::Btc,
             ..
@@ -383,7 +368,7 @@ fn model_accounting_parsing_validation_and_config_roundtrip() {
 fn signed_out_sign_in_selectors_hover_and_pixel_updates() {
     let (mut harness, rig) = spawn_widget_harness(
         CryptocurrencyEtfConfig::default(),
-        Ok(build_rich_wire_etf()),
+        Ok(build_rich_model_etf()),
         false,
     );
 
@@ -562,7 +547,7 @@ fn signed_out_sign_in_selectors_hover_and_pixel_updates() {
 fn empty_state_errors_entitlement_retry_and_manual_refresh() {
     let (mut harness, rig) = spawn_widget_harness(
         CryptocurrencyEtfConfig::default(),
-        Ok(proto_types::CryptocurrencyEtf::default()),
+        Ok(CryptocurrencyEtf::default()),
         true,
     );
 
@@ -574,14 +559,14 @@ fn empty_state_errors_entitlement_retry_and_manual_refresh() {
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(60).idle);
 
-    rig.set_etf(Ok(build_rich_wire_etf()));
+    rig.set_etf(Ok(build_rich_model_etf()));
     harness.click_a11y(accesskit::Role::Button, "Refresh ETF data now");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("+$75.30M"))
     });
     assert_no_visible_text_overlap(harness.window());
 
-    rig.set_etf(Err(ErrorCode::UpstreamUnavailable));
+    rig.set_etf(Err(KytrixError::UpstreamUnavailable));
     harness.click_a11y(accesskit::Role::Button, "Refresh ETF data now");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -593,7 +578,7 @@ fn empty_state_errors_entitlement_retry_and_manual_refresh() {
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
     assert_no_visible_text_overlap(harness.window());
 
-    rig.set_etf(Err(ErrorCode::EntitlementRequired));
+    rig.set_etf(Err(KytrixError::EntitlementRequired));
     harness.click_a11y(accesskit::Role::Button, "Retry");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts()
@@ -603,11 +588,11 @@ fn empty_state_errors_entitlement_retry_and_manual_refresh() {
     assert_not_contains_text(harness.window(), "+$75.30M");
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
-    let mut bad_payload = proto_types::CryptocurrencyEtf::default();
+    let mut bad_payload = CryptocurrencyEtf::default();
     bad_payload.btc.insert(
-        "2026-03-15".into(),
-        proto_etf::Btc {
-            ibit: "(abc)".into(),
+        SmolStr::new_static("2026-03-15"),
+        BtcEtfRow {
+            ibit: SmolStr::new_static("(abc)"),
             ..Default::default()
         },
     );
@@ -619,7 +604,7 @@ fn empty_state_errors_entitlement_retry_and_manual_refresh() {
             .any(|t| t.contains("Invalid ETF number: (abc)"))
     });
 
-    rig.set_etf(Ok(build_updated_wire_etf()));
+    rig.set_etf(Ok(build_updated_model_etf()));
     harness.click_a11y(accesskit::Role::Button, "Retry");
     harness.pump_until(Duration::from_secs(5), |h| {
         h.visible_texts().iter().any(|t| t.contains("+$300.00M"))
@@ -676,16 +661,13 @@ fn theme_market_scheme_locale_warm_cache_resize_and_standard_ui_gates() {
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |rt, services, host| {
-            let server = Arc::new(FakeKytrixServer::spawn_on(
-                rt,
-                state_with_etf(Ok(build_rich_wire_etf())),
-            ));
-            let (connector, user_id) =
-                KytrixServiceConnector::spawn_for_test_server(rt, server.url.clone());
-            services.insert(Arc::new(connector));
+        move |_rt, services, host| {
+            let hub = Arc::new(FakeKytrixHub::new());
+            hub.state.write().etf = Ok(build_rich_model_etf());
+            let user_id = SmolStr::new_static("test-user");
+            services.insert::<dyn KytrixDataSource>(Arc::clone(&hub) as Arc<dyn KytrixDataSource>);
             host.account.set(Some(user_id.clone()));
-            *rig_init.lock().expect("rig slot") = Some(TestRig { server, user_id });
+            *rig_init.lock().expect("rig slot") = Some(TestRig { hub, user_id });
         },
     );
     let rig = rig_slot
@@ -715,7 +697,7 @@ fn theme_market_scheme_locale_warm_cache_resize_and_standard_ui_gates() {
     assert_no_visible_text_overlap(harness.window());
     harness.set_appearance(Appearance::Dark);
 
-    harness.set_language(LanguageCode::ZhCn);
+    harness.set_language(Locale::ZhCn);
     assert_contains_text(harness.window(), "加密货币 ETF");
     assert_contains_text(harness.window(), "日期");
     assert_contains_text(harness.window(), "总净资产");
@@ -734,7 +716,7 @@ fn theme_market_scheme_locale_warm_cache_resize_and_standard_ui_gates() {
         .headless
         .inject_input(harness.win, InputKind::PointerLeave);
     harness.pump_frame(16.6);
-    harness.set_language(LanguageCode::En);
+    harness.set_language(Locale::En);
 
     harness.click_a11y(accesskit::Role::Tab, "ETH");
     harness.pump_frame(16.6);
@@ -757,7 +739,7 @@ fn theme_market_scheme_locale_warm_cache_resize_and_standard_ui_gates() {
     harness.pump_frame(16.6);
     assert_not_contains_text(harness.window(), "-$60.50M");
 
-    rig.set_etf(Err(ErrorCode::UpstreamUnavailable));
+    rig.set_etf(Err(KytrixError::UpstreamUnavailable));
 
     {
         let (window, reactive) = harness
@@ -781,7 +763,7 @@ fn theme_market_scheme_locale_warm_cache_resize_and_standard_ui_gates() {
     assert_no_visible_text_overlap(harness.window());
     harness.set_time_zone(time::UtcOffset::UTC);
 
-    rig.set_etf(Ok(build_rich_wire_etf()));
+    rig.set_etf(Ok(build_rich_model_etf()));
     harness.run_standard_ui_gates();
 
     harness.resize(420.0, 340.0);
@@ -816,13 +798,12 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
     assert_contains_text(harness.window(), "The ETF data stream is unavailable");
     assert_has_a11y_role(harness.window(), accesskit::Role::Button, "Retry");
 
-    let server = FakeKytrixServer::spawn_on(
-        harness.runtime.handle(),
-        state_with_etf(Ok(build_rich_wire_etf())),
-    );
-    let (connector, _) =
-        KytrixServiceConnector::spawn_for_test_server(harness.runtime.handle(), server.url.clone());
-    harness.host.services.insert(Arc::new(connector));
+    let hub = Arc::new(FakeKytrixHub::new());
+    hub.state.write().etf = Ok(build_rich_model_etf());
+    harness
+        .host
+        .services
+        .insert::<dyn KytrixDataSource>(hub as Arc<dyn KytrixDataSource>);
     harness.click_a11y(accesskit::Role::Button, "Retry");
 
     harness.pump_until(Duration::from_secs(5), |h| {
@@ -831,5 +812,4 @@ fn missing_connector_reports_unavailable_and_recovers_when_injected() {
     assert_contains_text(harness.window(), "2026-03-15");
     assert_no_visible_text_overlap(harness.window());
     assert!(harness.pump_until_idle(120).idle);
-    drop(server);
 }

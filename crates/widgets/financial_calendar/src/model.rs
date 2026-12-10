@@ -1,11 +1,14 @@
 use std::{
+    fmt,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use i18n::{t_smol, translate::Translate};
-use kytrix_proto::types::v1 as proto_types;
-use kytrix_service_provider::service::engine::{ErrorCode, KytrixServiceError};
+use data_core::LocalizedError as _;
+use i18n::{Translate, t};
+use kytrix_model::{
+    CalendarEvent as ModelCalendarEvent, CalendarImportance, FinancialCalendar, KytrixError,
+};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{Date, Month, OffsetDateTime, UtcOffset, Weekday};
@@ -23,19 +26,19 @@ pub enum Importance {
     High,
 }
 
-impl Importance {
-    pub const DISPLAY_ORDER: [Self; 4] = [Self::High, Self::Medium, Self::Low, Self::Unspecified];
-
-    pub fn from_proto(code: i32) -> Self {
-        match proto_types::FinancialCalendarEventImportance::try_from(code) {
-            Ok(proto_types::FinancialCalendarEventImportance::Low) => Self::Low,
-            Ok(proto_types::FinancialCalendarEventImportance::Medium) => Self::Medium,
-            Ok(proto_types::FinancialCalendarEventImportance::High) => Self::High,
-            Ok(proto_types::FinancialCalendarEventImportance::Unspecified) | Err(_) => {
-                Self::Unspecified
-            }
+impl From<CalendarImportance> for Importance {
+    fn from(importance: CalendarImportance) -> Self {
+        match importance {
+            CalendarImportance::Low => Self::Low,
+            CalendarImportance::Medium => Self::Medium,
+            CalendarImportance::High => Self::High,
+            CalendarImportance::Unspecified => Self::Unspecified,
         }
     }
+}
+
+impl Importance {
+    pub const DISPLAY_ORDER: [Self; 4] = [Self::High, Self::Medium, Self::Low, Self::Unspecified];
 
     pub const fn marks(self) -> usize {
         match self {
@@ -81,9 +84,7 @@ pub struct CalendarEvent {
 }
 
 impl CalendarEvent {
-    pub fn from_proto(
-        event: proto_types::FinancialCalendarEvent,
-    ) -> Result<Self, CalendarParseError> {
+    pub fn from_model(event: ModelCalendarEvent) -> Result<Self, CalendarParseError> {
         let utc_date = parse_calendar_date(event.year, event.month, event.day)?;
         let seconds_of_day = match event.seconds_of_day {
             Some(seconds) if seconds < SECONDS_PER_DAY => Some(seconds),
@@ -102,7 +103,7 @@ impl CalendarEvent {
                 .reference
                 .map(|reference| SmolStr::new(reference.trim()))
                 .filter(|reference| !reference.is_empty()),
-            importance: Importance::from_proto(event.importance),
+            importance: Importance::from(event.importance),
             all_day: seconds_of_day.is_none(),
         })
     }
@@ -133,12 +134,10 @@ pub struct CalendarSnapshot {
 }
 
 impl CalendarSnapshot {
-    pub fn from_proto(
-        calendar: proto_types::FinancialCalendar,
-    ) -> Result<Self, CalendarParseError> {
+    pub fn from_model(calendar: FinancialCalendar) -> Result<Self, CalendarParseError> {
         let mut events = Vec::with_capacity(calendar.events.len());
         for event in calendar.events {
-            events.push(CalendarEvent::from_proto(event)?);
+            events.push(CalendarEvent::from_model(event)?);
         }
         events.sort_by(|one, other| {
             one.at
@@ -428,14 +427,14 @@ impl CalendarParseError {
     pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
         let translate = lang.translate();
         match self {
-            Self::InvalidDate { year, month, day } => t_smol!(
+            Self::InvalidDate { year, month, day } => t!(
                 translate,
                 "error.financial_calendar.invalid_date",
                 year = year,
                 month = month,
                 day = day
             ),
-            Self::InvalidTimeOfDay { seconds } => t_smol!(
+            Self::InvalidTimeOfDay { seconds } => t!(
                 translate,
                 "error.financial_calendar.invalid_time_of_day",
                 seconds = seconds
@@ -451,71 +450,48 @@ pub enum FinancialCalendarError {
     #[error("the financial calendar service is unavailable")]
     Unavailable,
     #[error("the financial calendar request failed: {0}")]
-    Service(KytrixServiceError),
+    Service(KytrixError),
     #[error("the financial calendar could not be read: {0}")]
     Parse(#[from] CalendarParseError),
 }
 
-impl From<KytrixServiceError> for FinancialCalendarError {
-    fn from(error: KytrixServiceError) -> Self {
+impl From<KytrixError> for FinancialCalendarError {
+    fn from(error: KytrixError) -> Self {
         match error {
-            KytrixServiceError::Server(ErrorCode::EntitlementRequired) => Self::EntitlementRequired,
+            KytrixError::EntitlementRequired => Self::EntitlementRequired,
             other => Self::Service(other),
         }
     }
 }
 
 impl FinancialCalendarError {
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::EntitlementRequired => "entitlement_required",
             Self::Unavailable => "unavailable",
             Self::Parse(parse) => parse.code(),
-            Self::Service(service) => match service {
-                KytrixServiceError::InvalidUrl(_) => "invalid_url",
-                KytrixServiceError::Connect(_) => "connect",
-                KytrixServiceError::Authentication(_) => "authentication",
-                KytrixServiceError::Read(_) => "read",
-                KytrixServiceError::Write(_) => "write",
-                KytrixServiceError::Timeout => "timeout",
-                KytrixServiceError::Closed => "closed",
-                KytrixServiceError::Protocol(_) => "protocol",
-                KytrixServiceError::Disconnected => "disconnected",
-                KytrixServiceError::SlowSubscriber => "slow_subscriber",
-                KytrixServiceError::AccountChanged => "account_changed",
-                KytrixServiceError::RouteChanged => "route_changed",
-                KytrixServiceError::Server(code) => match code {
-                    ErrorCode::Unspecified => "server_unspecified",
-                    ErrorCode::RateLimit => "server_rate_limit",
-                    ErrorCode::EntitlementRequired => "entitlement_required",
-                    ErrorCode::FinancialIndexTopicLimitExceeded => "server_index_limit",
-                    ErrorCode::InvalidTopic => "server_invalid_topic",
-                    ErrorCode::AuthenticationUnavailable => "server_authentication_unavailable",
-                    ErrorCode::InvalidRequest => "server_invalid_request",
-                    ErrorCode::NotReady => "server_not_ready",
-                    ErrorCode::InvalidArgument => "server_invalid_argument",
-                    ErrorCode::NotFound => "server_not_found",
-                    ErrorCode::QuotaExceeded => "server_quota_exceeded",
-                    ErrorCode::ProtectedAccount => "server_protected_account",
-                    ErrorCode::UpstreamUnavailable => "server_upstream_unavailable",
-                    ErrorCode::Timeout => "server_timeout",
-                    ErrorCode::MutationUnknown => "server_mutation_unknown",
-                    ErrorCode::Protocol => "server_protocol",
-                },
-            },
+            Self::Service(service) => {
+                let key = service.i18n_key();
+                key.strip_prefix("error.kytrix.").unwrap_or(key)
+            }
         }
     }
 
     pub const fn is_entitlement_required(&self) -> bool {
-        matches!(self, Self::EntitlementRequired)
+        matches!(
+            self,
+            Self::EntitlementRequired | Self::Service(KytrixError::EntitlementRequired)
+        )
     }
 
     pub fn localized_message(&self, lang: &LanguageState) -> SmolStr {
         match self {
-            Self::EntitlementRequired => lang.text("error.kytrix.server_entitlement_required"),
+            Self::EntitlementRequired => {
+                localize_kytrix_error(&KytrixError::EntitlementRequired, lang)
+            }
             Self::Unavailable => lang.text("error.financial_calendar.stream_unavailable"),
             Self::Parse(parse) => parse.localized_message(lang),
-            Self::Service(service) => localize_kytrix_service_error(service, lang),
+            Self::Service(service) => localize_kytrix_error(service, lang),
         }
     }
 
@@ -527,54 +503,26 @@ impl FinancialCalendarError {
     }
 }
 
-fn localize_kytrix_service_error(error: &KytrixServiceError, lang: &LanguageState) -> SmolStr {
+fn localize_kytrix_error(error: &KytrixError, lang: &LanguageState) -> SmolStr {
+    let key = error.i18n_key();
+    let detail: &dyn fmt::Display = match error {
+        KytrixError::Network { reason }
+        | KytrixError::Protocol { reason }
+        | KytrixError::InvalidArgument { reason } => reason,
+        other => other,
+    };
+    let args: &[(&str, &dyn fmt::Display)] = &[("detail", detail)];
     let translate = lang.translate();
-    match error {
-        KytrixServiceError::InvalidUrl(detail) => {
-            t_smol!(translate, "error.kytrix.invalid_url", detail = detail)
-        }
-        KytrixServiceError::Connect(detail) => {
-            t_smol!(translate, "error.kytrix.connect", detail = detail)
-        }
-        KytrixServiceError::Authentication(detail) => {
-            t_smol!(translate, "error.kytrix.authentication", detail = detail)
-        }
-        KytrixServiceError::Read(detail) => {
-            t_smol!(translate, "error.kytrix.read", detail = detail)
-        }
-        KytrixServiceError::Write(detail) => {
-            t_smol!(translate, "error.kytrix.write", detail = detail)
-        }
-        KytrixServiceError::Timeout => lang.text("error.kytrix.timeout"),
-        KytrixServiceError::Closed => lang.text("error.kytrix.closed"),
-        KytrixServiceError::Protocol(detail) => {
-            t_smol!(translate, "error.kytrix.protocol", detail = detail)
-        }
-        KytrixServiceError::Disconnected => lang.text("error.kytrix.disconnected"),
-        KytrixServiceError::SlowSubscriber => lang.text("error.kytrix.slow_subscriber"),
-        KytrixServiceError::AccountChanged => lang.text("error.kytrix.account_changed"),
-        KytrixServiceError::RouteChanged => lang.text("error.kytrix.route_changed"),
-        KytrixServiceError::Server(code) => lang.text(match code {
-            ErrorCode::Unspecified => "error.kytrix.server_unspecified",
-            ErrorCode::RateLimit => "error.kytrix.server_rate_limit",
-            ErrorCode::EntitlementRequired => "error.kytrix.server_entitlement_required",
-            ErrorCode::FinancialIndexTopicLimitExceeded => "error.kytrix.server_index_limit",
-            ErrorCode::InvalidTopic => "error.kytrix.server_invalid_topic",
-            ErrorCode::AuthenticationUnavailable => {
-                "error.kytrix.server_authentication_unavailable"
-            }
-            ErrorCode::InvalidRequest => "error.kytrix.server_invalid_request",
-            ErrorCode::NotReady => "error.kytrix.server_not_ready",
-            ErrorCode::InvalidArgument => "error.kytrix.server_invalid_argument",
-            ErrorCode::NotFound => "error.kytrix.server_not_found",
-            ErrorCode::QuotaExceeded => "error.kytrix.server_quota_exceeded",
-            ErrorCode::ProtectedAccount => "error.kytrix.server_protected_account",
-            ErrorCode::UpstreamUnavailable => "error.kytrix.server_upstream_unavailable",
-            ErrorCode::Timeout => "error.kytrix.server_timeout",
-            ErrorCode::MutationUnknown => "error.kytrix.server_mutation_unknown",
-            ErrorCode::Protocol => "error.kytrix.server_protocol",
-        }),
+    if let Some(text) = translate.try_format(key, args) {
+        return text;
     }
+    if let Some(suffix) = key.strip_prefix("error.kytrix.") {
+        let server_key = format_smolstr!("error.kytrix.server_{suffix}");
+        if let Some(text) = translate.try_format(server_key.as_str(), args) {
+            return text;
+        }
+    }
+    lang.text(key)
 }
 
 pub fn format_time(event: &CalendarEvent, zone: UtcOffset) -> SmolStr {
@@ -591,9 +539,9 @@ pub fn format_time(event: &CalendarEvent, zone: UtcOffset) -> SmolStr {
 }
 
 pub fn day_label_text(date: Date, translate: &Translate) -> SmolStr {
-    let weekday = t_smol!(translate, weekday_key(date.weekday()));
-    let month = t_smol!(translate, month_key(date.month()));
-    t_smol!(
+    let weekday = translate.text(weekday_key(date.weekday()));
+    let month = translate.text(month_key(date.month()));
+    t!(
         translate,
         "widget.financial_calendar.day_label",
         weekday = weekday,
@@ -633,7 +581,7 @@ pub const fn weekday_key(weekday: Weekday) -> &'static str {
 }
 
 pub fn filter_choice_text(translate: &Translate, filter: &SmolStr, value: &SmolStr) -> SmolStr {
-    t_smol!(
+    t!(
         translate,
         "widget.financial_calendar.filter_choice",
         filter = filter,

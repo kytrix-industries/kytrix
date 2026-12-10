@@ -1,12 +1,8 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use ahash::AHashSet;
-use app_config::widget::WidgetConfig;
-use i18n::language::codes::LanguageCode;
-use kytrix_service_provider::service::{
-    connector::KytrixServiceConnector, engine::KytrixAccountSession,
-    ethereum_wallet::EthereumWalletMutationOutcome,
-};
+use i18n::Locale;
+use kytrix_model::{KytrixDataSource, MutationOutcome};
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::{
@@ -38,13 +34,12 @@ const DEFAULT_FEED_VIEWPORT_HEIGHT_PX: f32 = 420.0;
 pub struct EthereumWalletWidget {
     body_slot: NodeId,
     toolbar_slot: NodeId,
-    connector: Option<Arc<KytrixServiceConnector>>,
+    source: Option<Arc<dyn KytrixDataSource>>,
     service: Option<EthereumWalletService>,
-    session: Option<KytrixAccountSession>,
     actions: UiActionQueue,
     account_id: Option<SmolStr>,
     last_account_gen: u64,
-    last_language: LanguageCode,
+    last_language: Locale,
     last_time_zone: UtcOffset,
     last_viewport: LogicalSize,
     selections: Option<SelectionData>,
@@ -59,8 +54,8 @@ pub struct EthereumWalletWidget {
     warm_restored: bool,
     fetching_selections: bool,
     mutating_selections: bool,
-    pending_fetch_on_session: bool,
-    error: Option<EthereumWalletError>,
+    stream_error: Option<EthereumWalletError>,
+    selection_error: Option<EthereumWalletError>,
     dialog_load_error: Option<DialogError>,
     dialog: Option<ManageAddressesDialog>,
     toolbar_dirty: bool,
@@ -70,14 +65,14 @@ pub struct EthereumWalletWidget {
 
 impl EthereumWalletWidget {
     fn ensure_service(&mut self, ctx: &WidgetContext<'_>) -> bool {
-        if self.connector.is_none() {
-            self.connector = ctx.host.service::<KytrixServiceConnector>();
+        if self.source.is_none() {
+            self.source = ctx.host.service::<dyn KytrixDataSource>();
         }
         if self.service.is_none()
-            && let Some(connector) = &self.connector
+            && let Some(source) = &self.source
         {
             self.service = Some(EthereumWalletService::new(
-                Arc::clone(connector),
+                Arc::clone(source),
                 ctx.host.runtime.clone(),
                 ctx.host.dispatcher.clone(),
             ));
@@ -146,7 +141,16 @@ impl EthereumWalletWidget {
         if self.account_id.is_none() {
             return (WidgetStatusState::Waiting(logged_out_notice(lang)), false);
         }
-        if let Some(error) = &self.error {
+        if let Some(error) = &self.stream_error {
+            let has_content = !error.is_entitlement_required()
+                && self.has_monitored_addresses()
+                && (self.stream_active || !self.feed.is_empty());
+            return (
+                WidgetStatusState::Failed(error.to_failure_spec(lang)),
+                has_content,
+            );
+        }
+        if let Some(error) = &self.selection_error {
             let has_content = !error.is_entitlement_required()
                 && self.has_monitored_addresses()
                 && (self.stream_active || !self.feed.is_empty());
@@ -190,7 +194,6 @@ impl EthereumWalletWidget {
         if let Some(mut dialog) = self.dialog.take() {
             dialog.close(&mut ctx.ui);
         }
-        self.session = None;
         self.selections = None;
         self.monitored_set.clear();
         self.session_limit = None;
@@ -202,8 +205,8 @@ impl EthereumWalletWidget {
         self.warm_restored = false;
         self.fetching_selections = false;
         self.mutating_selections = false;
-        self.pending_fetch_on_session = false;
-        self.error = None;
+        self.stream_error = None;
+        self.selection_error = None;
         self.dialog_load_error = None;
         self.toolbar_dirty = true;
         self.body_dirty = true;
@@ -214,8 +217,8 @@ impl EthereumWalletWidget {
         if let Some(service) = self.service.as_mut() {
             service.stop_all();
         }
-        self.session = None;
-        self.error = None;
+        self.stream_error = None;
+        self.selection_error = None;
         self.dialog_load_error = None;
         self.stream_active = false;
         self.fetching_selections = false;
@@ -235,23 +238,20 @@ impl EthereumWalletWidget {
             self.scroll_y = 0.0;
         }
 
-        let Some(account_id) = self.account_id.clone() else {
-            return;
-        };
-
         if !self.ensure_service(ctx) {
-            self.error = Some(EthereumWalletError::Unavailable);
+            self.stream_error = Some(EthereumWalletError::Unavailable);
             self.toolbar_dirty = true;
             self.body_dirty = true;
             self.status_dirty = true;
             return;
         }
 
-        self.pending_fetch_on_session = true;
         let initial_limit = if let Some(service) = self.service.as_mut() {
             service.start_session_watch();
             let limit = service.current_session_limit();
-            service.start_stream(account_id);
+            service.start_stream();
+            self.fetching_selections = true;
+            service.fetch_selections();
             limit
         } else {
             None
@@ -268,13 +268,9 @@ impl EthereumWalletWidget {
             return;
         }
         self.dialog_load_error = None;
-        if let (Some(service), Some(session)) = (self.service.as_mut(), self.session.clone()) {
+        if let Some(service) = self.service.as_mut() {
             self.fetching_selections = true;
-            self.pending_fetch_on_session = false;
-            service.fetch_selections(session);
-        } else {
-            self.pending_fetch_on_session = true;
-            self.fetching_selections = true;
+            service.fetch_selections();
         }
         if let Some(dialog) = self.dialog.as_mut() {
             dialog.mark_body_dirty();
@@ -320,7 +316,7 @@ impl EthereumWalletWidget {
             }
             return;
         }
-        let (Some(service), Some(session)) = (self.service.as_mut(), self.session.clone()) else {
+        let Some(service) = self.service.as_mut() else {
             if let Some(dialog) = self.dialog.as_mut() {
                 dialog.set_notice(Some(DialogNotice::Error(DialogError::StreamUnavailable)));
             }
@@ -331,14 +327,14 @@ impl EthereumWalletWidget {
             dialog.mark_body_dirty();
         }
         self.mutating_selections = true;
-        service.add_selection(session, canonical);
+        service.add_selection(canonical);
     }
 
     fn submit_delete_address(&mut self, address: SmolStr) {
         if self.account_id.is_none() || self.fetching_selections || self.mutating_selections {
             return;
         }
-        let (Some(service), Some(session)) = (self.service.as_mut(), self.session.clone()) else {
+        let Some(service) = self.service.as_mut() else {
             if let Some(dialog) = self.dialog.as_mut() {
                 dialog.set_notice(Some(DialogNotice::Error(DialogError::StreamUnavailable)));
             }
@@ -349,7 +345,7 @@ impl EthereumWalletWidget {
             dialog.mark_body_dirty();
         }
         self.mutating_selections = true;
-        service.delete_selection(session, address);
+        service.delete_selection(address);
     }
 
     fn drain_service_updates(&mut self) {
@@ -364,6 +360,7 @@ impl EthereumWalletWidget {
             self.apply_session_limit(limit);
         }
 
+        let mut should_resync = false;
         for event in stream_events {
             match event {
                 WalletStreamEvent::Connecting => {
@@ -373,30 +370,17 @@ impl EthereumWalletWidget {
                         dialog.mark_body_dirty();
                     }
                 }
-                WalletStreamEvent::SessionReady(session) => {
-                    self.session = Some(session.clone());
-                    if self.pending_fetch_on_session || self.selections.is_none() {
-                        self.pending_fetch_on_session = false;
-                        self.fetching_selections = true;
-                        self.dialog_load_error = None;
-                        if let Some(service) = self.service.as_mut() {
-                            service.fetch_selections(session);
-                        }
-                    }
-                    if let Some(dialog) = self.dialog.as_mut() {
-                        dialog.mark_body_dirty();
-                    }
-                }
                 WalletStreamEvent::Active => {
                     self.stream_active = true;
-                    if !matches!(self.error, Some(EthereumWalletError::Api(_))) {
-                        self.error = None;
-                    }
+                    self.stream_error = None;
                     self.status_dirty = true;
                     self.body_dirty = true;
                     if let Some(dialog) = self.dialog.as_mut() {
                         dialog.mark_body_dirty();
                     }
+                }
+                WalletStreamEvent::GapDetected => {
+                    should_resync = true;
                 }
                 WalletStreamEvent::Transfer(transfer) => {
                     let event_id = transfer.event_id.clone();
@@ -417,7 +401,7 @@ impl EthereumWalletWidget {
                         self.monitored_set.clear();
                         self.warm_restored = false;
                     }
-                    self.error = Some(error);
+                    self.stream_error = Some(error);
                     self.toolbar_dirty = true;
                     self.body_dirty = true;
                     self.status_dirty = true;
@@ -434,14 +418,19 @@ impl EthereumWalletWidget {
                     self.fetching_selections = false;
                     match result {
                         Ok(data) => {
-                            self.dialog_load_error = None;
-                            if matches!(self.error, Some(EthereumWalletError::Api(_))) {
-                                self.error = None;
+                            if self
+                                .stream_error
+                                .as_ref()
+                                .is_some_and(EthereumWalletError::is_entitlement_required)
+                            {
+                                continue;
                             }
+                            self.dialog_load_error = None;
+                            self.selection_error = None;
                             self.set_selections(Some(data));
                         }
-                        Err(api_err) => {
-                            let dialog_err = DialogError::Api(api_err.clone());
+                        Err(service_err) => {
+                            let dialog_err = DialogError::Service(service_err.clone());
                             self.dialog_load_error = Some(dialog_err.clone());
                             if let Some(dialog) = self.dialog.as_mut() {
                                 if self.selections.is_some() {
@@ -450,8 +439,9 @@ impl EthereumWalletWidget {
                                     dialog.mark_body_dirty();
                                 }
                             }
-                            if self.selections.is_none() && self.error.is_none() {
-                                self.error = Some(EthereumWalletError::from_api(api_err));
+                            if self.selections.is_none() && self.selection_error.is_none() {
+                                self.selection_error =
+                                    Some(EthereumWalletError::from_service(service_err));
                                 self.status_dirty = true;
                             }
                         }
@@ -460,7 +450,7 @@ impl EthereumWalletWidget {
                 (SelectionRpcSlot::Mutate, SelectionRpcOutput::Added { requested, outcome }) => {
                     self.mutating_selections = false;
                     match outcome {
-                        EthereumWalletMutationOutcome::Confirmed(selection) => {
+                        MutationOutcome::Confirmed(selection) => {
                             let effective = self.effective_limit().unwrap_or_else(|| {
                                 self.selections.as_ref().map_or(0, SelectionData::limit)
                             });
@@ -484,14 +474,14 @@ impl EthereumWalletWidget {
                                 }
                             }
                         }
-                        EthereumWalletMutationOutcome::Rejected(api_err) => {
+                        MutationOutcome::Rejected(err) => {
                             if let Some(dialog) = self.dialog.as_mut() {
-                                dialog.set_notice(Some(DialogNotice::Error(DialogError::Api(
-                                    api_err,
+                                dialog.set_notice(Some(DialogNotice::Error(DialogError::Service(
+                                    err,
                                 ))));
                             }
                         }
-                        EthereumWalletMutationOutcome::Unknown(unknown) => {
+                        MutationOutcome::Unknown(unknown) => {
                             if let Some(dialog) = self.dialog.as_mut() {
                                 dialog.set_notice(Some(DialogNotice::Error(DialogError::Unknown(
                                     unknown,
@@ -503,7 +493,7 @@ impl EthereumWalletWidget {
                 (SelectionRpcSlot::Mutate, SelectionRpcOutput::Deleted { requested, outcome }) => {
                     self.mutating_selections = false;
                     match outcome {
-                        EthereumWalletMutationOutcome::Confirmed(()) => {
+                        MutationOutcome::Confirmed(()) => {
                             let updated = self
                                 .selections
                                 .as_ref()
@@ -524,14 +514,14 @@ impl EthereumWalletWidget {
                                 }
                             }
                         }
-                        EthereumWalletMutationOutcome::Rejected(api_err) => {
+                        MutationOutcome::Rejected(err) => {
                             if let Some(dialog) = self.dialog.as_mut() {
-                                dialog.set_notice(Some(DialogNotice::Error(DialogError::Api(
-                                    api_err,
+                                dialog.set_notice(Some(DialogNotice::Error(DialogError::Service(
+                                    err,
                                 ))));
                             }
                         }
-                        EthereumWalletMutationOutcome::Unknown(unknown) => {
+                        MutationOutcome::Unknown(unknown) => {
                             if let Some(dialog) = self.dialog.as_mut() {
                                 dialog.set_notice(Some(DialogNotice::Error(DialogError::Unknown(
                                     unknown,
@@ -542,6 +532,10 @@ impl EthereumWalletWidget {
                 }
                 _ => {}
             }
+        }
+
+        if should_resync {
+            self.request_fetch_selections();
         }
     }
 
@@ -767,9 +761,8 @@ impl Widget for EthereumWalletWidget {
         let mut widget = Self {
             body_slot: init.body_slot,
             toolbar_slot: init.toolbar_slot,
-            connector: None,
+            source: None,
             service: None,
-            session: None,
             actions: Rc::new(RefCell::new(Vec::new())),
             account_id,
             last_account_gen,
@@ -788,8 +781,8 @@ impl Widget for EthereumWalletWidget {
             warm_restored,
             fetching_selections: false,
             mutating_selections: false,
-            pending_fetch_on_session: false,
-            error: None,
+            stream_error: None,
+            selection_error: None,
             dialog_load_error: None,
             dialog: None,
             toolbar_dirty: true,
@@ -814,7 +807,7 @@ impl Widget for EthereumWalletWidget {
             }
         }
 
-        if self.connector.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
+        if self.source.is_none() && self.account_id.is_some() && self.ensure_service(ctx) {
             self.start_for_current_account(ctx, self.warm_restored);
         }
 

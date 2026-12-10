@@ -6,49 +6,28 @@ use std::{
     time::Duration,
 };
 
-use app_config::{
-    widget::{VersionedWidgetConfig, WidgetConfig, WidgetConfigSchemaVersion},
-    workspace::{
-        FollowGroup, InstrumentTabSpec, PaneContentSpec, PaneSpec, SplitOrientation,
-        WORKSPACES_SCHEMA_VERSION, WorkspaceEntry, WorkspaceLayout, WorkspacesDocument,
-    },
+use data_core::{
+    BoxFuture, DataStream, Decimal, StreamCloseReason, StreamProducer, UnixMillis,
+    data_stream_channel, parse_decimal,
 };
-use app_config_provider::notification::ConfigNotification;
-use i18n::language::codes::LanguageCode;
-use market_participants_connector::{
-    adapter::{
-        request::ProtocolRequest,
-        response::{
-            NativeListing, NativeOrderBook, NativeOrderBookUpdate, ProtocolEvent, ProtocolResponse,
-        },
-        r#trait::AdapterLimits,
-    },
-    catalog::{batch::CatalogEntry, store::Catalog, test_support as cat},
-    connector::{MarketParticipantsConnector, MarketParticipantsConnectorInput},
-    error::MarketParticipantError,
-    runtime::MarketParticipantNetworkSnapshot,
-    test_support::{FakeMarketAdapter, definitions, subscription_channel},
+use i18n::Locale;
+use market_model::{
+    Adjustment, BINANCE_SPOT, Candle, CandleQuery, CapabilityId, CapabilitySet, CatalogReader,
+    CatalogSnapshot, ForceOrder, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey,
+    ListingStatus, LongShortRatioPoint, MarketDataSource, MarketError, MarketTrade,
+    OpenInterestPoint, OrderBookLevel, OrderBookSnapshot, OrderBookUpdate, PredictionEventDetail,
+    PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, PredictionLegRef,
+    PredictionOrderBook, PredictionOrderBookUpdate, PredictionRange, PredictionSeries,
+    QuantityKind, ScopeDescriptor, StatsQuery, TakerVolumePoint, Ticker, TimeFrame, VenueId,
+    VenueRoute, test_support::FakeMarketHub,
 };
-use market_participants_model::{
-    decimal::{Price, Quantity, Tick},
-    identifier::VenueId,
-    listing::{route::VenueListingKey, rules::ListingPrecision},
-    market::{
-        book::{ListingOrderBook, ListingOrderBookLevel, ListingOrderBookUpdate, MarketSequence},
-        price::MarketPrice,
-        selection::InstrumentSelection,
-        units::{MarketQuantity, QuantityUnit},
-    },
-};
-use network::transport::hub::{TransportHub, TransportPolicy};
 use order_book::{
     OrderBookTabConfig, OrderBookWidget,
-    book::{OrderBookEngine, TickDirection},
+    book::{ListingPrecision, OrderBookEngine, TickDirection},
     view::OrderBookConfig,
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
-use tokio::sync::mpsc::UnboundedSender;
 use ui_core::{
     event::Modifiers,
     headless::HeadlessBackend,
@@ -56,9 +35,7 @@ use ui_core::{
 };
 use ui_kit::theme::Appearance;
 use widget::{
-    identity::{PaneId, TabId, WorkspaceId},
-    pane::{SplitPlacement, StageEnv},
-    registry::WidgetRegistry,
+    prelude::*,
     test_support::{
         WidgetTestHarness, assert_contains_text, assert_has_a11y_role,
         assert_no_visible_text_overlap, assert_not_blank, assert_not_contains_text,
@@ -66,68 +43,306 @@ use widget::{
     },
 };
 
-type EventSender = UnboundedSender<Result<ProtocolEvent, MarketParticipantError>>;
+type FetchBookFn =
+    Box<dyn Fn(ListingKey, u16) -> Result<OrderBookSnapshot, MarketError> + Send + Sync>;
+type SubscribeBookFn =
+    Box<dyn Fn(ListingKey, u16) -> Result<DataStream<OrderBookUpdate>, MarketError> + Send + Sync>;
 
-fn parse_price(text: &str) -> Price {
-    text.parse().expect("valid price")
+struct MockOrderBookHub {
+    inner: FakeMarketHub,
+    on_order_book: Mutex<Option<FetchBookFn>>,
+    on_subscribe_order_book: Mutex<Option<SubscribeBookFn>>,
 }
 
-fn parse_qty(text: &str) -> Quantity {
-    text.parse().expect("valid quantity")
+impl MockOrderBookHub {
+    fn new() -> Self {
+        Self {
+            inner: FakeMarketHub::new(),
+            on_order_book: Mutex::new(None),
+            on_subscribe_order_book: Mutex::new(None),
+        }
+    }
+
+    fn set_catalog(&self, scopes: Vec<ScopeDescriptor>, listings: Vec<ListingInfo>) -> u64 {
+        self.inner.set_catalog(scopes, listings)
+    }
+
+    fn set_order_book_depth(&self, route: VenueRoute, depth: u16) {
+        self.inner
+            .state
+            .write()
+            .order_book_depths
+            .insert(route, depth);
+    }
+
+    fn set_on_order_book<F>(&self, f: F)
+    where
+        F: Fn(ListingKey, u16) -> Result<OrderBookSnapshot, MarketError> + Send + Sync + 'static,
+    {
+        *self.on_order_book.lock().unwrap() = Some(Box::new(f));
+    }
+
+    fn set_on_subscribe_order_book<F>(&self, f: F)
+    where
+        F: Fn(ListingKey, u16) -> Result<DataStream<OrderBookUpdate>, MarketError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        *self.on_subscribe_order_book.lock().unwrap() = Some(Box::new(f));
+    }
 }
 
-fn parse_tick(text: &str) -> Tick {
-    text.parse().expect("valid tick")
+impl CatalogReader for MockOrderBookHub {
+    fn snapshot(&self) -> Arc<CatalogSnapshot> {
+        self.inner.snapshot()
+    }
+
+    fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inner.subscribe_generation()
+    }
+
+    fn supported_timeframes(&self, route: &VenueRoute) -> Result<Vec<TimeFrame>, MarketError> {
+        self.inner.supported_timeframes(route)
+    }
+
+    fn supported_adjustments(&self, route: &VenueRoute) -> Result<Vec<Adjustment>, MarketError> {
+        self.inner.supported_adjustments(route)
+    }
+
+    fn order_book_depth(&self, route: &VenueRoute) -> Result<u16, MarketError> {
+        self.inner.order_book_depth(route)
+    }
 }
 
-fn native_levels<T: serde::de::DeserializeOwned>(pairs: &[(&str, &str)]) -> Vec<T> {
+impl MarketDataSource for MockOrderBookHub {
+    fn candles(&self, query: CandleQuery) -> BoxFuture<'_, Result<Vec<Candle>, MarketError>> {
+        self.inner.candles(query)
+    }
+
+    fn subscribe_candles(
+        &self,
+        listing: ListingKey,
+        timeframe: TimeFrame,
+        adjustment: Adjustment,
+    ) -> BoxFuture<'_, Result<DataStream<Candle>, MarketError>> {
+        self.inner.subscribe_candles(listing, timeframe, adjustment)
+    }
+
+    fn order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<OrderBookSnapshot, MarketError>> {
+        let guard = self.on_order_book.lock().unwrap();
+        if let Some(f) = guard.as_ref() {
+            let res = f(listing, depth);
+            return Box::pin(async move { res });
+        }
+        drop(guard);
+        self.inner.order_book(listing, depth)
+    }
+
+    fn subscribe_order_book(
+        &self,
+        listing: ListingKey,
+        depth: u16,
+    ) -> BoxFuture<'_, Result<DataStream<OrderBookUpdate>, MarketError>> {
+        let guard = self.on_subscribe_order_book.lock().unwrap();
+        if let Some(f) = guard.as_ref() {
+            let res = f(listing, depth);
+            return Box::pin(async move { res });
+        }
+        drop(guard);
+        self.inner.subscribe_order_book(listing, depth)
+    }
+
+    fn trades(
+        &self,
+        listing: ListingKey,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<MarketTrade>, MarketError>> {
+        self.inner.trades(listing, limit)
+    }
+
+    fn subscribe_trades(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<MarketTrade>, MarketError>> {
+        self.inner.subscribe_trades(listing)
+    }
+
+    fn subscribe_force_orders(
+        &self,
+        route: VenueRoute,
+    ) -> BoxFuture<'_, Result<DataStream<ForceOrder>, MarketError>> {
+        self.inner.subscribe_force_orders(route)
+    }
+
+    fn ticker(&self, listing: ListingKey) -> BoxFuture<'_, Result<Ticker, MarketError>> {
+        self.inner.ticker(listing)
+    }
+
+    fn all_tickers(&self, route: VenueRoute) -> BoxFuture<'_, Result<Vec<Ticker>, MarketError>> {
+        self.inner.all_tickers(route)
+    }
+
+    fn subscribe_ticker(
+        &self,
+        listing: ListingKey,
+    ) -> BoxFuture<'_, Result<DataStream<Ticker>, MarketError>> {
+        self.inner.subscribe_ticker(listing)
+    }
+
+    fn open_interest(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<OpenInterestPoint>, MarketError>> {
+        self.inner.open_interest(query)
+    }
+
+    fn top_trader_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_account_ratio(query)
+    }
+
+    fn top_trader_position_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.top_trader_position_ratio(query)
+    }
+
+    fn long_short_account_ratio(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<LongShortRatioPoint>, MarketError>> {
+        self.inner.long_short_account_ratio(query)
+    }
+
+    fn taker_volume(
+        &self,
+        query: StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<TakerVolumePoint>, MarketError>> {
+        self.inner.taker_volume(query)
+    }
+
+    fn prediction_events(
+        &self,
+        query: PredictionEventsQuery,
+    ) -> BoxFuture<'_, Result<PredictionEventsPage, MarketError>> {
+        self.inner.prediction_events(query)
+    }
+
+    fn prediction_event(
+        &self,
+        event: PredictionEventRef,
+    ) -> BoxFuture<'_, Result<PredictionEventDetail, MarketError>> {
+        self.inner.prediction_event(event)
+    }
+
+    fn prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        range: PredictionRange,
+    ) -> BoxFuture<'_, Result<Vec<PredictionSeries>, MarketError>> {
+        self.inner.prediction_series(event, legs, range)
+    }
+
+    fn subscribe_prediction_series(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionSeries>>, MarketError>> {
+        self.inner.subscribe_prediction_series(event, legs)
+    }
+
+    fn prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<PredictionOrderBook, MarketError>> {
+        self.inner.prediction_order_book(event, legs, leg)
+    }
+
+    fn subscribe_prediction_order_book(
+        &self,
+        event: PredictionEventRef,
+        legs: Vec<PredictionLegRef>,
+        leg: PredictionLegRef,
+    ) -> BoxFuture<'_, Result<DataStream<Vec<PredictionOrderBookUpdate>>, MarketError>> {
+        self.inner.subscribe_prediction_order_book(event, legs, leg)
+    }
+}
+
+fn dec(text: &str) -> Decimal {
+    parse_decimal(text).expect("valid decimal")
+}
+
+fn ts(ms: i64) -> UnixMillis {
+    UnixMillis::new(ms).expect("valid timestamp")
+}
+
+fn levels(pairs: &[(&str, &str)]) -> Vec<OrderBookLevel> {
     pairs
         .iter()
-        .map(|(price, quantity)| {
-            serde_json::from_value(serde_json::json!({
-                "price": price,
-                "quantity": quantity,
-            }))
-            .expect("decode native level")
+        .map(|(price, quantity)| OrderBookLevel {
+            price: dec(price),
+            quantity: dec(quantity),
         })
         .collect()
 }
 
-fn spot_entry(
-    route: &market_participants_model::listing::route::VenueRoute,
+fn spot_route() -> VenueRoute {
+    VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT)
+}
+
+fn spot_scope(route: &VenueRoute) -> ScopeDescriptor {
+    ScopeDescriptor {
+        route: route.clone(),
+        capabilities: CapabilitySet::EMPTY
+            .with(CapabilityId::Candlesticks)
+            .with(CapabilityId::OrderBook)
+            .with(CapabilityId::MarketTrade)
+            .with(CapabilityId::Tickers)
+            .with(CapabilityId::AllTickers),
+        has_catalog: true,
+    }
+}
+
+fn spot_listing(
+    route: &VenueRoute,
     base: &str,
     quote: &str,
     symbol: &str,
     price_tick: &str,
     qty_step: &str,
-) -> CatalogEntry {
-    let mut entry = cat::entry(route, cat::spot_token("binance", base, quote), symbol);
-    entry.snapshot.rules.common.price.tick = parse_tick(price_tick);
-    entry.snapshot.rules.common.quantity.step = parse_qty(qty_step);
-    entry
+) -> (ListingKey, ListingInfo) {
+    let key = ListingKey::new(route.clone(), symbol);
+    let info = ListingInfo {
+        key: key.clone(),
+        kind: InstrumentKind::Spot,
+        status: ListingStatus::Trading,
+        base: SmolStr::new(base),
+        quote: SmolStr::new(quote),
+        display_name: SmolStr::new(format!("{base}/{quote}")),
+        native_symbol: SmolStr::new(symbol),
+        price_tick: dec(price_tick),
+        qty_step: dec(qty_step),
+        contract_size: None,
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: spot_scope(route).capabilities,
+    };
+    (key, info)
 }
 
-fn build_connector(
-    runtime: &tokio::runtime::Handle,
-    adapter: Arc<FakeMarketAdapter>,
-    entries: Vec<CatalogEntry>,
-) -> Arc<MarketParticipantsConnector> {
-    let transport = Arc::new(TransportHub::new(TransportPolicy::default()));
-    let snapshot = ConfigNotification::new(Arc::new(MarketParticipantNetworkSnapshot::default()));
-    let catalog = Arc::new(Catalog::new());
-    let connector = MarketParticipantsConnector::new_with_fake_adapters(
-        MarketParticipantsConnectorInput::new(transport, snapshot).with_runtime(runtime.clone()),
-        catalog,
-        vec![adapter],
-    )
-    .expect("build connector");
-    if !entries.is_empty() {
-        let route = cat::spot_route();
-        connector
-            .load_fixture(&definitions(&[VenueId::Binance]), &[], &[(route, entries)])
-            .expect("load fixture");
-    }
-    Arc::new(connector)
+fn register_hub(services: &ServiceMap, hub: &Arc<MockOrderBookHub>) {
+    services.insert::<dyn MarketDataSource>(Arc::clone(hub) as Arc<dyn MarketDataSource>);
+    services.insert::<dyn CatalogReader>(Arc::clone(hub) as Arc<dyn CatalogReader>);
 }
 
 fn tab_spec(
@@ -143,11 +358,10 @@ fn tab_spec(
 }
 
 fn raw_tab_spec(selection: Option<InstrumentSelection>, payload_json: &str) -> InstrumentTabSpec {
-    let config: VersionedWidgetConfig = serde_json::from_value(serde_json::json!({
-        "schema_version": 1,
-        "payload": payload_json,
-    }))
-    .expect("decode versioned config");
+    let config = VersionedWidgetConfig {
+        schema_version: WidgetConfigSchemaVersion::V1,
+        payload: payload_json.to_owned(),
+    };
     InstrumentTabSpec {
         id: TabId::generate(),
         selection,
@@ -165,27 +379,15 @@ fn extract_first_tab_config(doc: &WorkspacesDocument) -> OrderBookTabConfig {
         panic!("expected tabbed widget");
     };
     let encoded = tabs[0].config.clone().expect("encoded tab config");
-    encoded.decode::<OrderBookTabConfig>()
+    encoded
+        .decode::<OrderBookTabConfig>()
+        .expect("decode config")
 }
 
-fn make_listing_level(
-    price: &str,
-    qty: &str,
-    quote_symbol: &str,
-    base_symbol: &str,
-) -> ListingOrderBookLevel {
-    ListingOrderBookLevel {
-        price: MarketPrice {
-            value: parse_price(price),
-            quote_asset: cat::token("binance", quote_symbol),
-            basis: market_participants_model::listing::venue::PriceBasis::PerAssetUnit,
-        },
-        quantity: MarketQuantity {
-            value: parse_qty(qty),
-            unit: QuantityUnit::AssetUnits {
-                asset: cat::token("binance", base_symbol),
-            },
-        },
+fn make_level(price: &str, qty: &str) -> OrderBookLevel {
+    OrderBookLevel {
+        price: dec(price),
+        quantity: dec(qty),
     }
 }
 
@@ -209,11 +411,11 @@ fn click_exact_option(harness: &mut WidgetTestHarness, label: &str) {
 
 #[test]
 fn pure_book_engine_grouping_cap_mid_spread_tick_and_imbalance() {
-    let route = cat::spot_route();
-    let listing = cat::listing_key(&route, "BTCUSDT");
+    let route = spot_route();
+    let listing = ListingKey::new(route, "BTCUSDT");
     let precision = ListingPrecision {
-        price_tick: parse_tick("0.01"),
-        quantity_tick: parse_tick("0.001"),
+        price_tick: dec("0.01"),
+        quantity_tick: dec("0.001"),
     };
 
     let mut engine = OrderBookEngine::new();
@@ -230,37 +432,37 @@ fn pure_book_engine_grouping_cap_mid_spread_tick_and_imbalance() {
     for i in 1..=5_050u64 {
         let ask_p = format!("{:.2}", 100.0 + (i as f64) * 0.01);
         let bid_p = format!("{:.3}", 100.0 - (i as f64) * 0.005);
-        asks.push(make_listing_level(&ask_p, "1.000", "USDT", "BTC"));
-        bids.push(make_listing_level(&bid_p, "1.000", "USDT", "BTC"));
+        asks.push(make_level(&ask_p, "1.000"));
+        bids.push(make_level(&bid_p, "1.000"));
     }
-    let big_snap = ListingOrderBook {
+    let big_snap = OrderBookSnapshot {
         listing: listing.clone(),
-        sequence: MarketSequence::Numeric(1),
-        timestamp: Some(1_700_000_000_000),
+        sequence: 1,
+        timestamp: ts(1_700_000_000_000),
         bids,
         asks,
     };
     engine.apply_snapshot(&big_snap);
     assert_eq!(engine.raw_ask_count(), 5_000);
     assert_eq!(engine.raw_bid_count(), 5_000);
-    assert_eq!(engine.best_ask(), Some(parse_price("100.01")));
-    assert_eq!(engine.best_bid(), Some(parse_price("99.995")));
+    assert_eq!(engine.best_ask(), Some(dec("100.01")));
+    assert_eq!(engine.best_bid(), Some(dec("99.995")));
 
-    let grouped_snap = ListingOrderBook {
+    let grouped_snap = OrderBookSnapshot {
         listing: listing.clone(),
-        sequence: MarketSequence::Numeric(10),
-        timestamp: Some(1_700_000_001_000),
+        sequence: 10,
+        timestamp: ts(1_700_000_001_000),
         asks: vec![
-            make_listing_level("100.01", "2.000", "USDT", "BTC"),
-            make_listing_level("100.45", "3.000", "USDT", "BTC"),
-            make_listing_level("101.00", "5.000", "USDT", "BTC"),
-            make_listing_level("101.05", "1.000", "USDT", "BTC"),
+            make_level("100.01", "2.000"),
+            make_level("100.45", "3.000"),
+            make_level("101.00", "5.000"),
+            make_level("101.05", "1.000"),
         ],
         bids: vec![
-            make_listing_level("99.95", "4.000", "USDT", "BTC"),
-            make_listing_level("99.10", "6.000", "USDT", "BTC"),
-            make_listing_level("99.00", "2.000", "USDT", "BTC"),
-            make_listing_level("98.80", "3.000", "USDT", "BTC"),
+            make_level("99.95", "4.000"),
+            make_level("99.10", "6.000"),
+            make_level("99.00", "2.000"),
+            make_level("98.80", "3.000"),
         ],
     };
     engine.clear();
@@ -269,49 +471,49 @@ fn pure_book_engine_grouping_cap_mid_spread_tick_and_imbalance() {
 
     let grouped = engine.group(precision, 100, 25);
     assert_eq!(grouped.asks.len(), 2);
-    assert_eq!(grouped.asks[0].price, parse_price("101"));
-    assert_eq!(grouped.asks[0].amount, parse_qty("10"));
-    assert_eq!(grouped.asks[0].total, parse_qty("10"));
-    assert_eq!(grouped.asks[1].price, parse_price("102"));
-    assert_eq!(grouped.asks[1].amount, parse_qty("1"));
-    assert_eq!(grouped.asks[1].total, parse_qty("11"));
+    assert_eq!(grouped.asks[0].price, dec("101"));
+    assert_eq!(grouped.asks[0].amount, dec("10"));
+    assert_eq!(grouped.asks[0].total, dec("10"));
+    assert_eq!(grouped.asks[1].price, dec("102"));
+    assert_eq!(grouped.asks[1].amount, dec("1"));
+    assert_eq!(grouped.asks[1].total, dec("11"));
 
     assert_eq!(grouped.bids.len(), 2);
-    assert_eq!(grouped.bids[0].price, parse_price("99"));
-    assert_eq!(grouped.bids[0].amount, parse_qty("12"));
-    assert_eq!(grouped.bids[0].total, parse_qty("12"));
-    assert_eq!(grouped.bids[1].price, parse_price("98"));
-    assert_eq!(grouped.bids[1].amount, parse_qty("3"));
-    assert_eq!(grouped.bids[1].total, parse_qty("15"));
+    assert_eq!(grouped.bids[0].price, dec("99"));
+    assert_eq!(grouped.bids[0].amount, dec("12"));
+    assert_eq!(grouped.bids[0].total, dec("12"));
+    assert_eq!(grouped.bids[1].price, dec("98"));
+    assert_eq!(grouped.bids[1].amount, dec("3"));
+    assert_eq!(grouped.bids[1].total, dec("15"));
 
-    assert_eq!(grouped.mid_price, Some(parse_price("99.98")));
-    assert_eq!(grouped.spread, Some(parse_price("0.06")));
+    assert_eq!(grouped.mid_price, Some(dec("99.98")));
+    assert_eq!(grouped.spread, Some(dec("0.06")));
     assert!((grouped.bid_ratio - (15.0 / 26.0)).abs() < 1e-4);
     assert!((grouped.ask_ratio - (11.0 / 26.0)).abs() < 1e-4);
 
-    let up_update = ListingOrderBookUpdate {
+    let up_update = OrderBookUpdate {
         listing: listing.clone(),
-        snapshot: false,
-        first_sequence: MarketSequence::Numeric(11),
-        last_sequence: MarketSequence::Numeric(11),
-        previous_sequence: Some(MarketSequence::Numeric(10)),
-        timestamp: Some(1_700_000_002_000),
-        asks: vec![make_listing_level("100.01", "0", "USDT", "BTC")],
+        is_snapshot: false,
+        first_sequence: 11,
+        last_sequence: 11,
+        previous_sequence: Some(10),
+        timestamp: ts(1_700_000_002_000),
+        asks: vec![make_level("100.01", "0")],
         bids: vec![],
     };
     let (_, tick_up) = engine.apply_update(&up_update);
     assert_eq!(tick_up, Some(TickDirection::Up));
     assert_eq!(engine.tick_direction(), TickDirection::Up);
 
-    let down_update = ListingOrderBookUpdate {
+    let down_update = OrderBookUpdate {
         listing,
-        snapshot: false,
-        first_sequence: MarketSequence::Numeric(12),
-        last_sequence: MarketSequence::Numeric(12),
-        previous_sequence: Some(MarketSequence::Numeric(11)),
-        timestamp: Some(1_700_000_003_000),
-        asks: vec![make_listing_level("100.00", "2.000", "USDT", "BTC")],
-        bids: vec![make_listing_level("99.95", "0", "USDT", "BTC")],
+        is_snapshot: false,
+        first_sequence: 12,
+        last_sequence: 12,
+        previous_sequence: Some(11),
+        timestamp: ts(1_700_000_003_000),
+        asks: vec![make_level("100.00", "2.000")],
+        bids: vec![make_level("99.95", "0")],
     };
     let (_, tick_down) = engine.apply_update(&down_update);
     assert_eq!(tick_down, Some(TickDirection::Down));
@@ -334,42 +536,38 @@ fn pure_book_engine_grouping_cap_mid_spread_tick_and_imbalance() {
 
 #[test]
 fn ws_first_snapshot_sync_buffered_retry_live_delta_gap_resync_and_ui_gates() {
-    let route = cat::spot_route();
-    let btc_entry = spot_entry(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
-    let btc_key = btc_entry.listing.key.clone();
-    let btc_sel = InstrumentSelection {
-        listing: btc_key.clone(),
-    };
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
 
     let order_log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
     let fetch_count = Arc::new(AtomicUsize::new(0));
-    let ws_sender: Arc<Mutex<Option<EventSender>>> = Arc::new(Mutex::new(None));
+    let ws_producer: Arc<Mutex<Option<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(None));
 
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
 
     {
         let order_log = Arc::clone(&order_log);
-        let ws_sender = Arc::clone(&ws_sender);
+        let ws_producer = Arc::clone(&ws_producer);
         let btc_key = btc_key.clone();
-        adapter.on_subscribe(move |_route, req| {
-            assert!(matches!(req, ProtocolRequest::SubscribeOrderBook(_)));
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
             order_log.lock().unwrap().push("subscribe");
-            let (tx, handle) = subscription_channel();
-            let buffered_delta = NativeOrderBookUpdate {
-                snapshot: false,
-                first_sequence: MarketSequence::Numeric(105),
-                last_sequence: MarketSequence::Numeric(105),
-                previous_sequence: Some(MarketSequence::Numeric(104)),
-                timestamp: Some(1_700_000_000_100),
-                asks: native_levels(&[("50001.20", "4.500")]),
-                bids: native_levels(&[("49999.80", "5.250")]),
+            let (prod, stream) = data_stream_channel(64);
+            let buffered_delta = OrderBookUpdate {
+                listing: btc_key.clone(),
+                is_snapshot: false,
+                first_sequence: 105,
+                last_sequence: 105,
+                previous_sequence: Some(104),
+                timestamp: ts(1_700_000_000_100),
+                asks: levels(&[("50001.20", "4.500")]),
+                bids: levels(&[("49999.80", "5.250")]),
             };
-            let _ = tx.send(Ok(ProtocolEvent::OrderBook(NativeListing::new(
-                btc_key.clone(),
-                buffered_delta,
-            ))));
-            *ws_sender.lock().unwrap() = Some(tx);
-            Ok(handle)
+            let _ = prod.try_push(buffered_delta);
+            *ws_producer.lock().unwrap() = Some(prod);
+            Ok(stream)
         });
     }
 
@@ -377,16 +575,16 @@ fn ws_first_snapshot_sync_buffered_retry_live_delta_gap_resync_and_ui_gates() {
         let order_log = Arc::clone(&order_log);
         let fetch_count = Arc::clone(&fetch_count);
         let btc_key = btc_key.clone();
-        adapter.on_execute(move |_route, req| {
-            assert!(matches!(req, ProtocolRequest::FetchOrderBook(_)));
+        hub.set_on_order_book(move |_listing, _depth| {
             order_log.lock().unwrap().push("fetch");
             let call = fetch_count.fetch_add(1, Ordering::AcqRel) + 1;
             let book = match call {
-                1 => NativeOrderBook {
-                    sequence: MarketSequence::Numeric(100),
-                    timestamp: Some(1_700_000_000_000),
-                    asks: native_levels(&[("50001.00", "1.000")]),
-                    bids: native_levels(&[("49999.00", "1.000")]),
+                1 => OrderBookSnapshot {
+                    listing: btc_key.clone(),
+                    sequence: 100,
+                    timestamp: ts(1_700_000_000_000),
+                    asks: levels(&[("50001.00", "1.000")]),
+                    bids: levels(&[("49999.00", "1.000")]),
                 },
                 2 => {
                     let mut ask_pairs = Vec::with_capacity(20);
@@ -409,34 +607,33 @@ fn ws_first_snapshot_sync_buffered_retry_live_delta_gap_resync_and_ui_gates() {
                         .iter()
                         .map(|(p, q)| (p.as_str(), q.as_str()))
                         .collect();
-                    NativeOrderBook {
-                        sequence: MarketSequence::Numeric(104),
-                        timestamp: Some(1_700_000_000_050),
-                        asks: native_levels(&ask_refs),
-                        bids: native_levels(&bid_refs),
+                    OrderBookSnapshot {
+                        listing: btc_key.clone(),
+                        sequence: 104,
+                        timestamp: ts(1_700_000_000_050),
+                        asks: levels(&ask_refs),
+                        bids: levels(&bid_refs),
                     }
                 }
-                _ => NativeOrderBook {
-                    sequence: MarketSequence::Numeric(200),
-                    timestamp: Some(1_700_000_005_000),
-                    asks: native_levels(&[("52001.00", "2.000"), ("52002.00", "3.000")]),
-                    bids: native_levels(&[("51999.00", "4.000"), ("51998.00", "2.500")]),
+                _ => OrderBookSnapshot {
+                    listing: btc_key.clone(),
+                    sequence: 200,
+                    timestamp: ts(1_700_000_005_000),
+                    asks: levels(&[("52001.00", "2.000"), ("52002.00", "3.000")]),
+                    bids: levels(&[("51999.00", "4.000"), ("51998.00", "2.500")]),
                 },
             };
-            Ok(ProtocolResponse::OrderBook(NativeListing::new(
-                btc_key.clone(),
-                book,
-            )))
+            Ok(book)
         });
     }
 
     let tabs = vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())];
+    let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
         tabs,
         0,
-        move |runtime, services, _host| {
-            let connector = build_connector(runtime, adapter, vec![btc_entry]);
-            services.insert(connector);
+        move |_runtime, services, _host| {
+            register_hub(services, &hub_setup);
         },
     );
 
@@ -498,21 +695,21 @@ fn ws_first_snapshot_sync_buffered_retry_live_delta_gap_resync_and_ui_gates() {
     assert_not_blank(&before_delta_img);
     assert_region_non_uniform(&before_delta_img, pane_rect);
 
-    let tx = ws_sender.lock().unwrap().clone().expect("active ws sender");
-    let live_delta = NativeOrderBookUpdate {
-        snapshot: false,
-        first_sequence: MarketSequence::Numeric(106),
-        last_sequence: MarketSequence::Numeric(106),
-        previous_sequence: Some(MarketSequence::Numeric(105)),
-        timestamp: Some(1_700_000_001_000),
-        asks: native_levels(&[("50001.00", "0")]),
-        bids: native_levels(&[("50000.40", "150.000")]),
-    };
-    tx.send(Ok(ProtocolEvent::OrderBook(NativeListing::new(
-        btc_key.clone(),
-        live_delta,
-    ))))
-    .expect("send live delta");
+    {
+        let guard = ws_producer.lock().unwrap();
+        let prod = guard.as_ref().expect("active ws producer");
+        let live_delta = OrderBookUpdate {
+            listing: btc_key.clone(),
+            is_snapshot: false,
+            first_sequence: 106,
+            last_sequence: 106,
+            previous_sequence: Some(105),
+            timestamp: ts(1_700_000_001_000),
+            asks: levels(&[("50001.00", "0")]),
+            bids: levels(&[("50000.40", "150.000")]),
+        };
+        let _ = prod.try_push(live_delta);
+    }
 
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("50000.40"))
@@ -535,19 +732,21 @@ fn ws_first_snapshot_sync_buffered_retry_live_delta_gap_resync_and_ui_gates() {
     harness.pump_frames(2, 16.6);
     assert_no_visible_text_overlap(harness.window());
 
-    let gap_delta = NativeOrderBookUpdate {
-        snapshot: false,
-        first_sequence: MarketSequence::Numeric(200),
-        last_sequence: MarketSequence::Numeric(200),
-        previous_sequence: Some(MarketSequence::Numeric(199)),
-        timestamp: Some(1_700_000_004_000),
-        asks: native_levels(&[("52001.00", "2.000")]),
-        bids: native_levels(&[("51999.00", "4.000")]),
-    };
-    tx.send(Ok(ProtocolEvent::OrderBook(NativeListing::new(
-        btc_key, gap_delta,
-    ))))
-    .expect("send gap delta");
+    {
+        let guard = ws_producer.lock().unwrap();
+        let prod = guard.as_ref().expect("active ws producer");
+        let gap_delta = OrderBookUpdate {
+            listing: btc_key,
+            is_snapshot: false,
+            first_sequence: 200,
+            last_sequence: 200,
+            previous_sequence: Some(199),
+            timestamp: ts(1_700_000_004_000),
+            asks: levels(&[("52001.00", "2.000")]),
+            bids: levels(&[("51999.00", "4.000")]),
+        };
+        let _ = prod.try_push(gap_delta);
+    }
 
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("52001.00"))
@@ -569,50 +768,45 @@ fn ws_first_snapshot_sync_buffered_retry_live_delta_gap_resync_and_ui_gates() {
 
 #[test]
 fn price_multiplier_and_window_select_ui_grouping_and_config_persistence() {
-    let route = cat::spot_route();
-    let btc_entry = spot_entry(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
-    let btc_key = btc_entry.listing.key.clone();
-    let btc_sel = InstrumentSelection {
-        listing: btc_key.clone(),
-    };
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
 
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-    let _ws_hold: Arc<Mutex<Vec<EventSender>>> = Arc::new(Mutex::new(Vec::new()));
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    let ws_hold: Arc<Mutex<Vec<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(Vec::new()));
     {
-        let hold = Arc::clone(&_ws_hold);
-        adapter.on_subscribe(move |_route, _req| {
-            let (tx, handle) = subscription_channel();
-            hold.lock().unwrap().push(tx);
-            Ok(handle)
+        let hold = Arc::clone(&ws_hold);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            hold.lock().unwrap().push(prod);
+            Ok(stream)
         });
     }
     {
-        let btc_key = btc_key.clone();
-        adapter.on_execute(move |_route, _req| {
-            let book = NativeOrderBook {
-                sequence: MarketSequence::Numeric(50),
-                timestamp: Some(1_700_000_000_000),
-                asks: native_levels(&[
+        hub.set_on_order_book(move |_listing, _depth| {
+            Ok(OrderBookSnapshot {
+                listing: btc_key.clone(),
+                sequence: 50,
+                timestamp: ts(1_700_000_000_000),
+                asks: levels(&[
                     ("100.01", "2.000"),
                     ("100.45", "3.000"),
                     ("101.05", "1.000"),
                 ]),
-                bids: native_levels(&[("99.95", "4.000"), ("99.10", "6.000"), ("98.80", "3.000")]),
-            };
-            Ok(ProtocolResponse::OrderBook(NativeListing::new(
-                btc_key.clone(),
-                book,
-            )))
+                bids: levels(&[("99.95", "4.000"), ("99.10", "6.000"), ("98.80", "3.000")]),
+            })
         });
     }
 
     let invalid_tab = raw_tab_spec(Some(btc_sel), r#"{"price_multiplier":7,"window_size":999}"#);
+    let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
         vec![invalid_tab],
         0,
-        move |runtime, services, _host| {
-            let connector = build_connector(runtime, adapter, vec![btc_entry]);
-            services.insert(connector);
+        move |_runtime, services, _host| {
+            register_hub(services, &hub_setup);
         },
     );
 
@@ -679,35 +873,26 @@ fn price_multiplier_and_window_select_ui_grouping_and_config_persistence() {
 
 #[test]
 fn shallow_depth_route_adapts_window_options_and_persists() {
-    let route = cat::spot_route();
-    let btc_entry = spot_entry(&route, "BTC", "USDT", "BTCUSDT", "0.1", "0.01");
-    let btc_key = btc_entry.listing.key.clone();
-    let btc_sel = InstrumentSelection {
-        listing: btc_key.clone(),
-    };
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.1", "0.01");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
 
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-    adapter.set_route_limits(
-        route.clone(),
-        AdapterLimits {
-            order_book_depth_limit: 20,
-            timeframes: Vec::new(),
-            adjustments: Vec::new(),
-        },
-    );
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
+    hub.set_order_book_depth(route, 20);
 
-    let _ws_hold: Arc<Mutex<Vec<EventSender>>> = Arc::new(Mutex::new(Vec::new()));
+    let ws_hold: Arc<Mutex<Vec<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(Vec::new()));
     {
-        let hold = Arc::clone(&_ws_hold);
-        adapter.on_subscribe(move |_route, _req| {
-            let (tx, handle) = subscription_channel();
-            hold.lock().unwrap().push(tx);
-            Ok(handle)
+        let hold = Arc::clone(&ws_hold);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            hold.lock().unwrap().push(prod);
+            Ok(stream)
         });
     }
     {
-        let btc_key = btc_key.clone();
-        adapter.on_execute(move |_route, _req| {
+        hub.set_on_order_book(move |_listing, _depth| {
             let mut ask_pairs = Vec::with_capacity(10);
             let mut bid_pairs = Vec::with_capacity(10);
             for i in 0..10 {
@@ -728,25 +913,23 @@ fn shallow_depth_route_adapts_window_options_and_persists() {
                 .iter()
                 .map(|(p, q)| (p.as_str(), q.as_str()))
                 .collect();
-            Ok(ProtocolResponse::OrderBook(NativeListing::new(
-                btc_key.clone(),
-                NativeOrderBook {
-                    sequence: MarketSequence::Numeric(1),
-                    timestamp: Some(1_700_000_000_000),
-                    asks: native_levels(&ask_refs),
-                    bids: native_levels(&bid_refs),
-                },
-            )))
+            Ok(OrderBookSnapshot {
+                listing: btc_key.clone(),
+                sequence: 1,
+                timestamp: ts(1_700_000_000_000),
+                asks: levels(&ask_refs),
+                bids: levels(&bid_refs),
+            })
         });
     }
 
     let tabs = vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())];
+    let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
         tabs,
         0,
-        move |runtime, services, _host| {
-            let connector = build_connector(runtime, adapter, vec![btc_entry]);
-            services.insert(connector);
+        move |_runtime, services, _host| {
+            register_hub(services, &hub_setup);
         },
     );
 
@@ -787,61 +970,50 @@ fn shallow_depth_route_adapts_window_options_and_persists() {
 
 #[test]
 fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
-    let route = cat::spot_route();
-    let btc_entry = spot_entry(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
-    let eth_entry = spot_entry(&route, "ETH", "USDT", "ETHUSDT", "0.01", "0.01");
-    let btc_key = btc_entry.listing.key.clone();
-    let eth_key = eth_entry.listing.key.clone();
-    let btc_sel = InstrumentSelection {
-        listing: btc_key.clone(),
-    };
-    let eth_sel = InstrumentSelection {
-        listing: eth_key.clone(),
-    };
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let (eth_key, eth_info) = spot_listing(&route, "ETH", "USDT", "ETHUSDT", "0.01", "0.01");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
+    let eth_sel = InstrumentSelection::new(eth_key.clone());
 
     let block_btc = Arc::new(AtomicBool::new(false));
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
-    let _ws_hold: Arc<Mutex<Vec<EventSender>>> = Arc::new(Mutex::new(Vec::new()));
+    let hub = Arc::new(MockOrderBookHub::new());
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info, eth_info]);
+    let ws_hold: Arc<Mutex<Vec<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(Vec::new()));
 
     {
-        let hold = Arc::clone(&_ws_hold);
-        adapter.on_subscribe(move |_route, _req| {
-            let (tx, handle) = subscription_channel();
-            hold.lock().unwrap().push(tx);
-            Ok(handle)
+        let hold = Arc::clone(&ws_hold);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            hold.lock().unwrap().push(prod);
+            Ok(stream)
         });
     }
     {
-        let btc_key = btc_key.clone();
-        let eth_key = eth_key.clone();
         let block_btc = Arc::clone(&block_btc);
-        adapter.on_execute(move |_route, req| {
-            let ProtocolRequest::FetchOrderBook(query) = req else {
-                panic!("expected FetchOrderBook");
-            };
-            if query.listing == btc_key {
+        hub.set_on_order_book(move |listing, _depth| {
+            if listing == btc_key {
                 if block_btc.load(Ordering::Acquire) {
-                    return Err(MarketParticipantError::Configuration("gated".into()));
+                    return Err(MarketError::InvalidRequest {
+                        reason: SmolStr::new_static("gated"),
+                    });
                 }
-                Ok(ProtocolResponse::OrderBook(NativeListing::new(
-                    btc_key.clone(),
-                    NativeOrderBook {
-                        sequence: MarketSequence::Numeric(10),
-                        timestamp: Some(1_700_000_000_000),
-                        asks: native_levels(&[("61001.00", "2.000")]),
-                        bids: native_levels(&[("60999.00", "3.000")]),
-                    },
-                )))
-            } else if query.listing == eth_key {
-                Ok(ProtocolResponse::OrderBook(NativeListing::new(
-                    eth_key.clone(),
-                    NativeOrderBook {
-                        sequence: MarketSequence::Numeric(20),
-                        timestamp: Some(1_700_000_000_000),
-                        asks: native_levels(&[("3201.00", "10.00")]),
-                        bids: native_levels(&[("3199.00", "12.00")]),
-                    },
-                )))
+                Ok(OrderBookSnapshot {
+                    listing: btc_key.clone(),
+                    sequence: 10,
+                    timestamp: ts(1_700_000_000_000),
+                    asks: levels(&[("61001.00", "2.000")]),
+                    bids: levels(&[("60999.00", "3.000")]),
+                })
+            } else if listing == eth_key {
+                Ok(OrderBookSnapshot {
+                    listing: eth_key.clone(),
+                    sequence: 20,
+                    timestamp: ts(1_700_000_000_000),
+                    asks: levels(&[("3201.00", "10.00")]),
+                    bids: levels(&[("3199.00", "12.00")]),
+                })
             } else {
                 panic!("unexpected listing");
             }
@@ -853,7 +1025,7 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
     let initial_tabs = vec![
         InstrumentTabSpec {
             id: btc_tab_id.clone(),
-            selection: Some(btc_sel.clone()),
+            selection: Some(btc_sel),
             pinned: true,
             config: Some(VersionedWidgetConfig::encode(&OrderBookTabConfig::default()).unwrap()),
         },
@@ -891,14 +1063,14 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
         }],
     };
 
+    let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_workspace(
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
         HeadlessBackend::CpuReference,
-        move |runtime, services, _host| {
-            let connector = build_connector(runtime, adapter, vec![btc_entry, eth_entry]);
-            services.insert(connector);
+        move |_runtime, services, _host| {
+            register_hub(services, &hub_setup);
         },
     );
 
@@ -925,7 +1097,7 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
             .expect("split pane");
         assert!(harness.manager.set_pane_widget(
             &new_pane,
-            &widget::identity::WidgetId::new_static("kytrix.order_book"),
+            &WidgetId::new_static("kytrix.order_book"),
             env.window,
             env.reactive,
             env.registry,
@@ -1040,12 +1212,9 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
 
 #[test]
 fn error_retry_empty_waiting_and_unloaded_market_recovery() {
-    let route = cat::spot_route();
-    let btc_entry = spot_entry(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
-    let btc_key: VenueListingKey = btc_entry.listing.key.clone();
-    let btc_sel = InstrumentSelection {
-        listing: btc_key.clone(),
-    };
+    let route = spot_route();
+    let (btc_key, btc_info) = spot_listing(&route, "BTC", "USDT", "BTCUSDT", "0.01", "0.001");
+    let btc_sel = InstrumentSelection::new(btc_key.clone());
 
     let empty_harness_tabs = vec![tab_spec(None, &OrderBookTabConfig::default())];
     let mut waiting_harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
@@ -1056,69 +1225,59 @@ fn error_retry_empty_waiting_and_unloaded_market_recovery() {
     waiting_harness.pump_frames(2, 16.6);
     assert_contains_text(waiting_harness.window(), "Select instrument");
     assert_not_contains_text(waiting_harness.window(), "<p");
-    waiting_harness.set_language(LanguageCode::ZhCn);
+    waiting_harness.set_language(Locale::ZhCn);
     assert_contains_text(waiting_harness.window(), "选择标的");
-    waiting_harness.set_language(LanguageCode::En);
+    waiting_harness.set_language(Locale::En);
     assert_no_visible_text_overlap(waiting_harness.window());
     waiting_harness.pump_until_idle(30);
 
     let fail_first = Arc::new(AtomicBool::new(true));
     let return_empty = Arc::new(AtomicBool::new(false));
-    let ws_sender: Arc<Mutex<Option<EventSender>>> = Arc::new(Mutex::new(None));
-    let adapter = Arc::new(FakeMarketAdapter::new(VenueId::Binance));
+    let ws_producer: Arc<Mutex<Option<StreamProducer<OrderBookUpdate>>>> =
+        Arc::new(Mutex::new(None));
+    let hub = Arc::new(MockOrderBookHub::new());
 
     {
-        let ws_sender = Arc::clone(&ws_sender);
-        adapter.on_subscribe(move |_route, _req| {
-            let (tx, handle) = subscription_channel();
-            *ws_sender.lock().unwrap() = Some(tx);
-            Ok(handle)
+        let ws_producer = Arc::clone(&ws_producer);
+        hub.set_on_subscribe_order_book(move |_listing, _depth| {
+            let (prod, stream) = data_stream_channel(64);
+            *ws_producer.lock().unwrap() = Some(prod);
+            Ok(stream)
         });
     }
     {
         let fail_first = Arc::clone(&fail_first);
         let return_empty = Arc::clone(&return_empty);
         let btc_key = btc_key.clone();
-        adapter.on_execute(move |_route, _req| {
+        hub.set_on_order_book(move |_listing, _depth| {
             if fail_first.swap(false, Ordering::AcqRel) {
-                return Err(MarketParticipantError::RateLimited {
-                    retry_after_ms: Some(1_000),
-                    remaining_quota: Some(0),
-                });
+                return Err(MarketError::RateLimited);
             }
             if return_empty.load(Ordering::Acquire) {
-                return Ok(ProtocolResponse::OrderBook(NativeListing::new(
-                    btc_key.clone(),
-                    NativeOrderBook {
-                        sequence: MarketSequence::Numeric(1),
-                        timestamp: Some(1_700_000_000_000),
-                        asks: Vec::new(),
-                        bids: Vec::new(),
-                    },
-                )));
+                return Ok(OrderBookSnapshot {
+                    listing: btc_key.clone(),
+                    sequence: 1,
+                    timestamp: ts(1_700_000_000_000),
+                    asks: Vec::new(),
+                    bids: Vec::new(),
+                });
             }
-            Ok(ProtocolResponse::OrderBook(NativeListing::new(
-                btc_key.clone(),
-                NativeOrderBook {
-                    sequence: MarketSequence::Numeric(1),
-                    timestamp: Some(1_700_000_000_000),
-                    asks: native_levels(&[("41001.00", "2.000")]),
-                    bids: native_levels(&[("40999.00", "3.000")]),
-                },
-            )))
+            Ok(OrderBookSnapshot {
+                listing: btc_key.clone(),
+                sequence: 1,
+                timestamp: ts(1_700_000_000_000),
+                asks: levels(&[("41001.00", "2.000")]),
+                bids: levels(&[("40999.00", "3.000")]),
+            })
         });
     }
 
-    let connector_holder: Arc<Mutex<Option<Arc<MarketParticipantsConnector>>>> =
-        Arc::new(Mutex::new(None));
-    let holder_for_setup = Arc::clone(&connector_holder);
+    let hub_setup = Arc::clone(&hub);
     let mut harness = WidgetTestHarness::for_tabbed_widget::<OrderBookWidget>(
         vec![tab_spec(Some(btc_sel), &OrderBookTabConfig::default())],
         0,
-        move |runtime, services, _host| {
-            let connector = build_connector(runtime, adapter, Vec::new());
-            *holder_for_setup.lock().unwrap() = Some(Arc::clone(&connector));
-            services.insert(connector);
+        move |_runtime, services, _host| {
+            register_hub(services, &hub_setup);
         },
     );
 
@@ -1127,14 +1286,7 @@ fn error_retry_empty_waiting_and_unloaded_market_recovery() {
     assert_no_visible_text_overlap(harness.window());
     harness.pump_until_idle(30);
 
-    let connector = connector_holder.lock().unwrap().clone().expect("connector");
-    connector
-        .load_fixture(
-            &definitions(&[VenueId::Binance]),
-            &[],
-            &[(route, vec![btc_entry])],
-        )
-        .expect("load fixture dynamically");
+    hub.set_catalog(vec![spot_scope(&route)], vec![btc_info]);
     harness.bump_catalog();
 
     harness.pump_until(Duration::from_secs(3), |h| {
@@ -1151,24 +1303,20 @@ fn error_retry_empty_waiting_and_unloaded_market_recovery() {
     assert_no_visible_text_overlap(harness.window());
     harness.pump_until_idle(30);
 
-    let tx = ws_sender
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("ws sender after empty sync");
-    tx.send(Ok(ProtocolEvent::OrderBook(NativeListing::new(
-        btc_key.clone(),
-        NativeOrderBookUpdate {
-            snapshot: false,
-            first_sequence: MarketSequence::Numeric(2),
-            last_sequence: MarketSequence::Numeric(2),
-            previous_sequence: Some(MarketSequence::Numeric(1)),
-            timestamp: Some(1_700_000_001_000),
-            asks: native_levels(&[("41001.00", "2.000")]),
-            bids: native_levels(&[("40999.00", "3.000")]),
-        },
-    ))))
-    .expect("send non-empty delta");
+    {
+        let guard = ws_producer.lock().unwrap();
+        let prod = guard.as_ref().expect("ws producer after empty sync");
+        let _ = prod.try_push(OrderBookUpdate {
+            listing: btc_key,
+            is_snapshot: false,
+            first_sequence: 2,
+            last_sequence: 2,
+            previous_sequence: Some(1),
+            timestamp: ts(1_700_000_001_000),
+            asks: levels(&[("41001.00", "2.000")]),
+            bids: levels(&[("40999.00", "3.000")]),
+        });
+    }
 
     harness.pump_until(Duration::from_secs(3), |h| {
         h.visible_texts().iter().any(|t| t.contains("41001.00"))
@@ -1177,13 +1325,16 @@ fn error_retry_empty_waiting_and_unloaded_market_recovery() {
     harness.pump_until_idle(60);
 
     return_empty.store(false, Ordering::Release);
-    tx.send(Err(MarketParticipantError::RateLimited {
-        retry_after_ms: Some(1_000),
-        remaining_quota: Some(0),
-    }))
-    .expect("send stream error");
+    {
+        let prod = ws_producer
+            .lock()
+            .unwrap()
+            .take()
+            .expect("ws producer active");
+        prod.close(StreamCloseReason::Disconnected);
+    }
     harness.pump_until(Duration::from_secs(3), |h| {
-        find_node_by_a11y(h.window(), accesskit::Role::Alert, "rate").is_some()
+        find_node_by_a11y(h.window(), accesskit::Role::Alert, "disconnected").is_some()
             || h.visible_texts().iter().any(|t| t.contains("Retry"))
     });
     assert_contains_text(harness.window(), "41001.00");
