@@ -1437,3 +1437,100 @@ prediction_selector:
   translate_tooltip_page_loading: 等待页面加载完成
   translate_tooltip_unavailable: 当前版本不支持本地翻译
   translating: 翻译中…
+
+shell:
+  market_hours:
+    americas: 美股
+    europe: 欧股
+    asia: 亚太
+    pre: 盘前
+    open: 盘中
+    lunch: 午休
+    post: 盘后
+    overnight: 夜盘
+    closed: 休市
+    title: 全球主要股市交易时段
+    nyse_nasdaq: 美洲 · NYSE / NASDAQ
+    lse_xetra: 欧洲 · LSE / XETRA
+    tse_hkex_sse: 亚洲 · TSE / HKEX / SSE
+  ws_status:
+    title: 活跃 WebSocket 连接延迟
+    connected: 已连接
+    connecting: 连接中
+    reconnecting: 重连中
+    no_connections: 空闲
+    active_count: "%{count} 已连接"
+  workspace:
+    title: 工作区
+    add: 新建工作区
+    rename: 重命名
+    delete: 删除
+    pin: 钉住面板
+    unpin: 取消钉住
+    name_placeholder: 工作区名称
+    empty_name: 工作区名称不能为空
+    duplicate_name: 已存在同名工作区
+    shortcut_hint: Ctrl+1..9 快速切换
+    delete_confirm: 确定删除工作区“%{name}”及其窗格布局吗？
+  settings:
+    market_color_scheme: 涨跌配色方案
+    market_color_international: 国际（绿涨红跌）
+    market_color_asia: 亚洲（红涨绿跌）
+    density: 信息密度
+    density_compact: 紧凑
+    density_balanced: 平衡
+    density_comfortable: 舒适
+    glass_restraint: 磨砂强度
+    glass_subtle: 柔和
+    glass_standard: 标准
+    glass_crisp: 清透
+    reduce_motion: 减少动效
+    protocol: 协议类型
+    protocol_http: HTTP
+    protocol_socks5: SOCKS5
+    check_updates: 检查更新
+    checking_updates: 正在检查…
+    up_to_date: 当前已是最新版本
+    update_available: "发现新版本：v%{version}"
+    view_release_notes: 查看发行说明
+    account_card_signed_out: 登录 Kytrix 账户
+    account_card_signed_out_sub: 解锁云端情报与订阅权益
+    account_card_manage: 账户与订阅管理
+    entitlements_title: 当前套餐权益
+    copy_address: 复制地址
+    copied: 已复制
+    sign_in_browser: 使用浏览器登录
+    cancel_sign_in: 取消登录
+    sign_in_waiting: 请在浏览器中完成登录并授权。
+    sign_out: 退出登录
+    open_dashboard: 打开网页控制台
+    account_title: 账户与订阅
+    venues_public_note: 公开行情接入已就绪，无需配置交易私钥。
+  venues:
+    title: 市场数据源目录
+    loaded_count: "%{loaded}/%{total}"
+    load: 加载
+    reload: 刷新
+    loading: 加载中…
+    failed: 加载失败
+    credentials_needed: 需要配置凭据
+    configure_credentials: 去配置
+  selector:
+    trading_title: 选择交易标的
+    prediction_title: 选择预测事件
+    filter_placeholder: 搜索标的代码或名称…
+    no_instruments: 没有匹配的标的
+    unloaded_market: 请先在顶栏数据源菜单中加载至少一个市场
+    scopes: 市场范围
+  updater:
+    update_now: 下载并更新
+    install_now: 安装并重启
+    installing: 正在安装更新…
+    ready_title: 更新已就绪
+    ready_message: 新版本已下载完成，点击安装后 Kytrix 将退出以完成安装流程。
+    open_releases: 打开发布页面
+    unsupported_platform: 当前安装格式不支持应用内自动安装，请前往发布页手动下载。
+    pause: 暂停
+    resume: 继续
+    downloading: "正在下载 %{percent}% (%{speed})"
+    paused: "已暂停 %{percent}%"

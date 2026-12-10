@@ -706,6 +706,14 @@ impl KytrixAuthService for AuthClient {
         })
     }
 
+    fn cancel_pending_login(&self) {
+        AuthClient::cancel_pending_login(self);
+    }
+
+    fn restore_session(&self) -> BoxFuture<'_, Result<AuthSessionState, KytrixError>> {
+        Box::pin(AuthClient::restore_session(self))
+    }
+
     fn dashboard_handoff_url(&self) -> BoxFuture<'_, Result<SmolStr, KytrixError>> {
         Box::pin(async move {
             let (access_token, dpop_key) = self.access_token(DEFAULT_EARLY_REFRESH_SECS).await?;

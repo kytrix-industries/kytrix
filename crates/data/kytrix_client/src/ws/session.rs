@@ -2,7 +2,10 @@ use std::{sync::Arc, time::Duration};
 
 use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
-use data_core::{BoxFuture, StreamCloseReason, StreamProducer, StreamState};
+use data_core::{
+    BoxFuture, StreamCloseReason, StreamProducer, StreamState, UnixMillis, WsConnectionMetrics,
+    WsConnectionState,
+};
 use http::{HeaderMap, HeaderName, HeaderValue, header::AUTHORIZATION};
 use kytrix_model::{
     AuthSessionState, FinancialIndexTick, KytrixAuthService, KytrixError, MutationUnknown,
@@ -208,7 +211,7 @@ struct LiveConnection {
     user_id: SmolStr,
     route_proxy: ResolvedProxy,
     next_ping_at: Instant,
-    pending_ping: Option<(Bytes, Instant)>,
+    pending_ping: Option<(Bytes, Instant, Instant)>,
     idle_deadline: Option<Instant>,
     active_topics: AHashSet<SubscriptionTopic>,
     pending_reauth: Option<PendingReauth>,
@@ -501,6 +504,7 @@ pub(crate) struct SessionActorArgs {
     pub(crate) clock: ClockFn,
     pub(crate) connector: WsConnectFn,
     pub(crate) entitlements_tx: watch::Sender<Option<SessionEntitlements>>,
+    pub(crate) ws_metrics_tx: watch::Sender<Option<WsConnectionMetrics>>,
     pub(crate) shutdown: CancellationToken,
 }
 
@@ -513,6 +517,7 @@ pub(crate) struct SessionActor {
     clock: ClockFn,
     connector: WsConnectFn,
     entitlements_tx: watch::Sender<Option<SessionEntitlements>>,
+    ws_metrics_tx: watch::Sender<Option<WsConnectionMetrics>>,
     session_rx: watch::Receiver<AuthSessionState>,
     proxy_rx: watch::Receiver<Arc<ProxyTable>>,
     cmd_tx: mpsc::WeakUnboundedSender<SessionCommand>,
@@ -544,6 +549,7 @@ impl SessionActor {
             clock: args.clock,
             connector: args.connector,
             entitlements_tx: args.entitlements_tx,
+            ws_metrics_tx: args.ws_metrics_tx,
             session_rx,
             proxy_rx,
             cmd_tx: cmd_tx.downgrade(),
@@ -596,8 +602,22 @@ impl SessionActor {
         if let Some(ws) = self.ws.take() {
             ws.stream.close().await;
         }
+        self.publish_ws_metrics(None);
         self.fail_all_pending(RpcFailure::Rejected(KytrixError::Closed));
         self.subscribers.close_all(StreamCloseReason::ServiceClosed);
+    }
+
+    fn publish_ws_metrics(&self, state: Option<(WsConnectionState, Option<u32>)>) {
+        let next = state.map(|(conn_state, rtt_ms)| WsConnectionMetrics {
+            id: SmolStr::new_static("kytrix:cloud"),
+            label: SmolStr::new_static("Kytrix Cloud"),
+            short_label: SmolStr::new_static("KX"),
+            scope: SmolStr::new_static("Intel"),
+            state: conn_state,
+            rtt_ms,
+            updated_at: UnixMillis::now(),
+        });
+        let _ = self.ws_metrics_tx.send_replace(next);
     }
 
     async fn handle_command(&mut self, cmd: SessionCommand) {
@@ -669,6 +689,7 @@ impl SessionActor {
         });
         self.reconnect_at = None;
         self.reconnect_attempt = 0;
+        self.publish_ws_metrics(Some((WsConnectionState::Connected, None)));
         Ok(())
     }
 
@@ -818,12 +839,17 @@ impl SessionActor {
                 self.handle_binary_frame(&bytes).await;
             }
             Ok(Some(WsMessage::Pong(payload))) => {
+                let mut measured_rtt: Option<u32> = None;
                 let ws = self.ws.as_mut().expect("ws active during recv");
-                if let Some((expected, _)) = &ws.pending_ping
+                if let Some((expected, sent_at, _)) = &ws.pending_ping
                     && *expected == payload
                 {
+                    measured_rtt = Some(sent_at.elapsed().as_millis().min(u32::MAX as u128) as u32);
                     ws.pending_ping = None;
                     ws.next_ping_at = Instant::now() + sample_ping_interval(&self.config);
+                }
+                if let Some(rtt) = measured_rtt {
+                    self.publish_ws_metrics(Some((WsConnectionState::Connected, Some(rtt))));
                 }
             }
             Ok(Some(WsMessage::Ping(_))) => {}
@@ -1104,6 +1130,9 @@ impl SessionActor {
                 attempt: self.reconnect_attempt,
             });
             self.reconnect_at = Some(Instant::now() + delay);
+            self.publish_ws_metrics(Some((WsConnectionState::Reconnecting, None)));
+        } else {
+            self.publish_ws_metrics(None);
         }
     }
 
@@ -1115,6 +1144,7 @@ impl SessionActor {
         if let Some(ws) = self.ws.take() {
             ws.stream.close().await;
         }
+        self.publish_ws_metrics(None);
         self.index_cache.clear();
         self.shipping_states.clear();
         self.reconnect_at = None;
@@ -1165,7 +1195,7 @@ impl SessionActor {
             if let Some(idle) = ws.idle_deadline {
                 consider(idle);
             }
-            if let Some((_, pong_deadline)) = &ws.pending_ping {
+            if let Some((_, _, pong_deadline)) = &ws.pending_ping {
                 consider(*pong_deadline);
             } else {
                 consider(ws.next_ping_at);
@@ -1227,6 +1257,7 @@ impl SessionActor {
                 .stream
                 .close()
                 .await;
+            self.publish_ws_metrics(None);
             self.index_cache.clear();
             self.shipping_states.clear();
             return;
@@ -1235,7 +1266,7 @@ impl SessionActor {
         let pong_expired = self
             .ws
             .as_ref()
-            .and_then(|ws| ws.pending_ping.as_ref().map(|(_, d)| *d))
+            .and_then(|ws| ws.pending_ping.as_ref().map(|(_, _, d)| *d))
             .is_some_and(|d| d <= now);
         if pong_expired {
             self.handle_transient_disconnect(MutationUnknown::Timeout)
@@ -1258,7 +1289,7 @@ impl SessionActor {
                 .await
                 .is_ok()
             {
-                ws.pending_ping = Some((payload, now + self.config.pong_timeout));
+                ws.pending_ping = Some((payload, now, now + self.config.pong_timeout));
             } else {
                 self.handle_transient_disconnect(MutationUnknown::Write)
                     .await;

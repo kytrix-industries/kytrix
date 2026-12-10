@@ -881,8 +881,10 @@ fn auth_replay_barrier_and_error_branches() {
         let (_s1, c1) = auth.start_browser_login().await.unwrap();
         let (_s2, c2) = auth.start_browser_login().await.unwrap();
         assert_eq!(c1.await, Err(KytrixError::Cancelled));
-        auth.cancel_pending_login();
+        let auth_dyn: &dyn KytrixAuthService = &auth;
+        auth_dyn.cancel_pending_login();
         assert_eq!(c2.await, Err(KytrixError::Cancelled));
+        let _ = auth_dyn.restore_session().await;
 
         secrets.fail_delete.store(1, Ordering::SeqCst);
         assert_eq!(auth.sign_out().await, Err(KytrixError::Authentication));

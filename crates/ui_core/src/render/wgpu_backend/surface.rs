@@ -3,6 +3,8 @@ use crate::error::RenderError;
 pub struct WgpuSurface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    supports_copy_src: bool,
+    supports_copy_dst: bool,
 }
 
 impl WgpuSurface {
@@ -46,8 +48,12 @@ impl WgpuSurface {
             .or_else(|| caps.alpha_modes.first().copied())
             .unwrap_or(wgpu::CompositeAlphaMode::Auto);
 
+        let supports_copy_src = caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
+        let supports_copy_dst = caps.usages.contains(wgpu::TextureUsages::COPY_DST);
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | (caps.usages & wgpu::TextureUsages::COPY_SRC)
+                | (caps.usages & wgpu::TextureUsages::COPY_DST),
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: width.max(1),
@@ -58,7 +64,26 @@ impl WgpuSurface {
             view_formats: Vec::new(),
         };
         surface.configure(device, &config);
-        Ok(Self { surface, config })
+        Ok(Self {
+            surface,
+            config,
+            supports_copy_src,
+            supports_copy_dst,
+        })
+    }
+
+    pub fn from_configured(
+        surface: wgpu::Surface<'static>,
+        config: wgpu::SurfaceConfiguration,
+    ) -> Self {
+        let supports_copy_src = config.usage.contains(wgpu::TextureUsages::COPY_SRC);
+        let supports_copy_dst = config.usage.contains(wgpu::TextureUsages::COPY_DST);
+        Self {
+            surface,
+            config,
+            supports_copy_src,
+            supports_copy_dst,
+        }
     }
 
     pub fn format(&self) -> wgpu::TextureFormat {
@@ -67,6 +92,14 @@ impl WgpuSurface {
 
     pub fn size(&self) -> (u32, u32) {
         (self.config.width, self.config.height)
+    }
+
+    pub fn supports_copy_src(&self) -> bool {
+        self.supports_copy_src
+    }
+
+    pub fn supports_copy_dst(&self) -> bool {
+        self.supports_copy_dst
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {

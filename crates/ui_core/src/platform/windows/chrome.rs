@@ -14,11 +14,12 @@ use windows::Win32::{
     },
 };
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ChromeLayout {
     pub titlebar_height: i32,
     pub resize_border: i32,
     pub maximize_button_rect: Option<[i32; 4]>,
+    pub drag_rects: Vec<[i32; 4]>,
 }
 
 pub fn extend_frame_into_client(hwnd: HWND) {
@@ -61,7 +62,7 @@ pub fn handle_nccalcsize(hwnd: HWND, wparam_nonzero: bool, lparam: isize) -> LRE
     LRESULT(0)
 }
 
-pub fn handle_nchittest(hwnd: HWND, screen_pt: POINT, chrome: ChromeLayout) -> Option<LRESULT> {
+pub fn handle_nchittest(hwnd: HWND, screen_pt: POINT, chrome: &ChromeLayout) -> Option<LRESULT> {
     let mut wr = RECT::default();
     unsafe {
         if GetWindowRect(hwnd, &mut wr).is_err() {
@@ -103,6 +104,15 @@ pub fn handle_nchittest(hwnd: HWND, screen_pt: POINT, chrome: ChromeLayout) -> O
         && y < my + mh
     {
         return Some(LRESULT(HTMAXBUTTON as isize));
+    }
+
+    if !chrome.drag_rects.is_empty() {
+        for &[dx, dy, dw, dh] in &chrome.drag_rects {
+            if x >= dx && x < dx + dw && y >= dy && y < dy + dh {
+                return Some(LRESULT(HTCAPTION as isize));
+            }
+        }
+        return Some(LRESULT(HTCLIENT as isize));
     }
 
     if chrome.titlebar_height > 0 && y >= 0 && y < chrome.titlebar_height {

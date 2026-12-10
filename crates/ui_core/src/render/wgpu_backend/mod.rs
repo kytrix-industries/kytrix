@@ -76,6 +76,36 @@ impl WgpuRenderer {
         })
     }
 
+    pub fn new_for_window(
+        window: &dyn crate::platform::PlatformWindow,
+        mode: WgpuBackendMode,
+        prefer_low_latency: bool,
+    ) -> Result<(Self, WgpuSurface), RenderError> {
+        let raw_display_handle = window
+            .raw_display_handle()
+            .map_err(|e| RenderError::Surface(e.to_string().into()))?;
+        let raw_window_handle = window
+            .raw_window_handle()
+            .map_err(|e| RenderError::Surface(e.to_string().into()))?;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
+            Box::new(StaticDisplayHandle(raw_display_handle)),
+        ));
+        let surface = unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(raw_display_handle),
+                raw_window_handle,
+            })
+        }
+        .map_err(|e| RenderError::Surface(e.to_string().into()))?;
+        let size = window.size();
+        let dpr = window.scale_factor().value().max(1.0);
+        let width = (size.width.value() * dpr).round().max(1.0) as u32;
+        let height = (size.height.value() * dpr).round().max(1.0) as u32;
+        let (renderer, config) =
+            Self::new_for_surface(instance, &surface, mode, width, height, prefer_low_latency)?;
+        Ok((renderer, WgpuSurface::from_configured(surface, config)))
+    }
+
     pub fn new_for_surface(
         instance: wgpu::Instance,
         surface: &wgpu::Surface<'static>,
@@ -114,7 +144,8 @@ impl WgpuRenderer {
             .unwrap_or(wgpu::CompositeAlphaMode::Auto);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | (caps.usages & wgpu::TextureUsages::COPY_SRC),
+                | (caps.usages & wgpu::TextureUsages::COPY_SRC)
+                | (caps.usages & wgpu::TextureUsages::COPY_DST),
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: width.max(1),
@@ -197,26 +228,67 @@ impl WgpuRenderer {
             }
             other => return Err(RenderError::Surface(format!("{other:?}").into())),
         };
-        let view = frame_tex
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
         let plan = BatchPlan::build(dl);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ui_core_surface_encoder"),
             });
-        let chart_tris = self.pipelines.record_frame(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            &frame_tex.texture,
-            &view,
-            dl,
-            &plan,
-            motion,
-            &self.atlas_pool,
-        );
+        let (surf_w, surf_h) = surface.size();
+        let use_intermediate = !surface.supports_copy_src() && surface.supports_copy_dst();
+        let chart_tris = if use_intermediate {
+            self.ensure_offscreen(surf_w, surf_h);
+            let offscreen = self
+                .offscreen
+                .as_ref()
+                .ok_or_else(|| RenderError::Surface("missing offscreen target".into()))?;
+            let tris = self.pipelines.record_frame(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &offscreen.texture,
+                &offscreen.view,
+                dl,
+                &plan,
+                motion,
+                &self.atlas_pool,
+            );
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &offscreen.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &frame_tex.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: surf_w.min(offscreen.width),
+                    height: surf_h.min(offscreen.height),
+                    depth_or_array_layers: 1,
+                },
+            );
+            tris
+        } else {
+            let view = frame_tex
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            self.pipelines.record_frame(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &frame_tex.texture,
+                &view,
+                dl,
+                &plan,
+                motion,
+                &self.atlas_pool,
+            )
+        };
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.present(frame_tex);
         self.fence += 1;
@@ -252,6 +324,57 @@ impl WgpuRenderer {
                 self.pipelines.format,
             ));
         }
+    }
+}
+
+#[derive(Debug)]
+struct StaticDisplayHandle(raw_window_handle::RawDisplayHandle);
+
+unsafe impl Send for StaticDisplayHandle {}
+unsafe impl Sync for StaticDisplayHandle {}
+
+impl raw_window_handle::HasDisplayHandle for StaticDisplayHandle {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(self.0) })
+    }
+}
+
+pub struct WgpuSurfaceBackend<'a> {
+    renderer: &'a mut WgpuRenderer,
+    surface: &'a mut WgpuSurface,
+}
+
+impl<'a> WgpuSurfaceBackend<'a> {
+    pub fn new(renderer: &'a mut WgpuRenderer, surface: &'a mut WgpuSurface) -> Self {
+        Self { renderer, surface }
+    }
+}
+
+impl RendererBackend for WgpuSurfaceBackend<'_> {
+    fn backend_name(&self) -> &'static str {
+        self.renderer.backend_label
+    }
+
+    fn completed_fence(&self) -> u64 {
+        self.renderer.fence
+    }
+
+    fn render_frame(
+        &mut self,
+        dl: &DisplayList,
+        motion: &MotionTable,
+        atlas: &mut GlyphAtlas,
+    ) -> Result<RenderStats, RenderError> {
+        self.renderer
+            .render_to_surface(self.surface, dl, motion, atlas)
+    }
+
+    fn readback(&mut self) -> Result<RgbaImage, RenderError> {
+        Err(RenderError::Readback(
+            "surface backend does not support readback".into(),
+        ))
     }
 }
 

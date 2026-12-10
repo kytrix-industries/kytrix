@@ -587,9 +587,25 @@ fn schema_enums_time_zone_and_full_config_serde() {
     let mut c = clone_value(&cfg_default);
     c.translation.download_site = DownloadSite::ModelScope;
     assert_ne!(cfg_default, c);
+    let mut c = clone_value(&cfg_default);
+    c.market_color_scheme = crate::MarketColorScheme::Asia;
+    assert_ne!(cfg_default, c);
+    let mut c = clone_value(&cfg_default);
+    c.density = crate::UiDensity::Compact;
+    assert_ne!(cfg_default, c);
+    let mut c = clone_value(&cfg_default);
+    c.glass_restraint = crate::GlassRestraint::Crisp;
+    assert_ne!(cfg_default, c);
+    let mut c = clone_value(&cfg_default);
+    c.reduce_motion = true;
+    assert_ne!(cfg_default, c);
 
     let mut full = AppConfig {
         appearance: Appearance::System,
+        market_color_scheme: crate::MarketColorScheme::Asia,
+        density: crate::UiDensity::Compact,
+        glass_restraint: crate::GlassRestraint::Crisp,
+        reduce_motion: true,
         locale: Locale::ZhCn,
         data_time_zone: tz_pos,
         account: Some(account),
@@ -1367,4 +1383,61 @@ fn config_hub_lifecycle_atomicity_and_subscriptions() {
     let (recovered_hub, recovery) = ConfigHub::open_at(corrupt_hub_path, secrets).unwrap();
     assert!(recovery.is_some());
     assert_eq!(*recovered_hub.current(), AppConfig::default());
+}
+
+#[test]
+fn visual_theme_config_enums_roundtrip() {
+    use crate::{GlassRestraint, MarketColorScheme, UiDensity};
+
+    let schemes = [MarketColorScheme::International, MarketColorScheme::Asia];
+    for s in schemes {
+        assert_eq!(clone_value(&s), s);
+        assert!(!format!("{s:?}").is_empty());
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<MarketColorScheme>(&json).unwrap(), s);
+    }
+    assert_eq!(
+        MarketColorScheme::default(),
+        MarketColorScheme::International
+    );
+    assert!(serde_json::from_str::<MarketColorScheme>("\"bad\"").is_err());
+
+    let densities = [
+        UiDensity::Compact,
+        UiDensity::Balanced,
+        UiDensity::Comfortable,
+    ];
+    for d in densities {
+        assert_eq!(clone_value(&d), d);
+        assert!(!format!("{d:?}").is_empty());
+        let json = serde_json::to_string(&d).unwrap();
+        assert_eq!(serde_json::from_str::<UiDensity>(&json).unwrap(), d);
+    }
+    assert_eq!(UiDensity::default(), UiDensity::Balanced);
+    assert!(serde_json::from_str::<UiDensity>("\"bad\"").is_err());
+
+    let restraints = [
+        GlassRestraint::Subtle,
+        GlassRestraint::Standard,
+        GlassRestraint::Crisp,
+    ];
+    for r in restraints {
+        assert_eq!(clone_value(&r), r);
+        assert!(!format!("{r:?}").is_empty());
+        let json = serde_json::to_string(&r).unwrap();
+        assert_eq!(serde_json::from_str::<GlassRestraint>(&json).unwrap(), r);
+    }
+    assert_eq!(GlassRestraint::default(), GlassRestraint::Standard);
+    assert!(serde_json::from_str::<GlassRestraint>("\"bad\"").is_err());
+
+    let cfg = AppConfig {
+        market_color_scheme: MarketColorScheme::Asia,
+        density: UiDensity::Compact,
+        glass_restraint: GlassRestraint::Crisp,
+        reduce_motion: true,
+        ..AppConfig::default()
+    };
+    let raw = serde_json::to_string(&cfg).unwrap();
+    let parsed: AppConfig = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed, cfg);
 }

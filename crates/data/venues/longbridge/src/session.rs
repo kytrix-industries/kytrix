@@ -10,6 +10,7 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use bytes::Bytes;
 use config::LongbridgeRegion;
+use data_core::{UnixMillis, WsConnectionMetrics, WsConnectionState};
 use longbridge_proto::{
     control::{AuthRequest, AuthResponse, Command as ControlCommand, Heartbeat},
     quote::{
@@ -36,6 +37,7 @@ use crate::{
 };
 
 const PUSH_CHANNEL_CAPACITY: usize = 256;
+const LONGBRIDGE_METRIC_ID: &str = "longbridge:us";
 
 struct TokenBucket {
     capacity: f64,
@@ -292,6 +294,7 @@ impl QuoteSession {
             liveness_timeout: endpoints.liveness_timeout,
             subscribe_limit: profile.subscribe_limit,
             next_req_id: Arc::clone(&next_req_id),
+            ws_pool: Arc::clone(&ctx.ws_pool),
             cancel: session_cancel.clone(),
         };
         ctx.runtime.spawn(async move {
@@ -495,7 +498,20 @@ struct ActorConfig {
     liveness_timeout: Duration,
     subscribe_limit: usize,
     next_req_id: Arc<AtomicU32>,
+    ws_pool: Arc<market_runtime::WsConnectionPool>,
     cancel: CancellationToken,
+}
+
+fn longbridge_ws_metric(rtt_ms: Option<u32>) -> WsConnectionMetrics {
+    WsConnectionMetrics {
+        id: SmolStr::new_static(LONGBRIDGE_METRIC_ID),
+        label: SmolStr::new_static("Longbridge"),
+        short_label: SmolStr::new_static("LB"),
+        scope: SmolStr::new_static("US"),
+        state: WsConnectionState::Connected,
+        rtt_ms,
+        updated_at: UnixMillis::now(),
+    }
 }
 
 async fn run_session_actor(
@@ -507,8 +523,11 @@ async fn run_session_actor(
     let mut subs: AHashMap<u64, PushSubscription> = AHashMap::new();
     let mut refcounts: AHashMap<(SmolStr, i32), usize> = AHashMap::new();
     let mut hb_seq: i32 = 0;
+    let mut pending_hb: Option<(u32, Instant)> = None;
     let mut next_hb = tokio::time::Instant::now() + cfg.heartbeat_interval;
     let mut liveness_deadline = tokio::time::Instant::now() + cfg.liveness_timeout;
+    cfg.ws_pool
+        .upsert_external_metric(longbridge_ws_metric(None));
 
     let close_err: MarketError = loop {
         tokio::select! {
@@ -576,6 +595,7 @@ async fn run_session_actor(
                     &hb.encode_to_vec(),
                 )
                 .expect("heartbeat frame fits within frame limit");
+                pending_hb = Some((req_id, Instant::now()));
                 let _ = stream.send_binary(frame, &cfg.cancel).await;
             }
             _ = tokio::time::sleep_until(liveness_deadline) => {
@@ -588,6 +608,18 @@ async fn run_session_actor(
                         if let Ok(decoded) = decode_frame(&raw) {
                             match decoded {
                                 DecodedFrame::Response { cmd, req_id, status, body } => {
+                                    if let Some((hb_req_id, sent_at)) = pending_hb
+                                        && hb_req_id == req_id
+                                    {
+                                        pending_hb = None;
+                                        let rtt_ms = sent_at
+                                            .elapsed()
+                                            .as_millis()
+                                            .min(u32::MAX as u128)
+                                            as u32;
+                                        cfg.ws_pool
+                                            .upsert_external_metric(longbridge_ws_metric(Some(rtt_ms)));
+                                    }
                                     if let Some(reply) = pending.remove(&req_id) {
                                         let result = if status == 0 {
                                             Ok(body)
@@ -635,6 +667,7 @@ async fn run_session_actor(
     };
 
     cfg.cancel.cancel();
+    cfg.ws_pool.remove_external_metric(LONGBRIDGE_METRIC_ID);
     for (_, reply) in pending.drain() {
         let _ = reply.send(Err(close_err.clone()));
     }

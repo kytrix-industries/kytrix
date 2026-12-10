@@ -4,7 +4,7 @@ pub mod wgpu_backend;
 use std::path::Path;
 
 pub use cpu_ref::CpuReferenceRenderer;
-pub use wgpu_backend::{WgpuBackendMode, WgpuRenderer, WgpuSurface};
+pub use wgpu_backend::{WgpuBackendMode, WgpuRenderer, WgpuSurface, WgpuSurfaceBackend};
 
 use crate::{animation::MotionTable, error::RenderError, scene::DisplayList, text::GlyphAtlas};
 

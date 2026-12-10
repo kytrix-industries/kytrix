@@ -10,15 +10,16 @@ use ahash::AHashMap;
 use bytes::Bytes;
 use dashmap::DashMap;
 use data_core::{
-    DataStream, PushOutcome, StreamCloseReason, StreamProducer, StreamState, data_stream_channel,
+    DataStream, PushOutcome, StreamCloseReason, StreamProducer, StreamState, UnixMillis,
+    WsConnectionMetrics, WsConnectionState, data_stream_channel,
 };
 use http::HeaderMap;
 use market_model::{MarketError, VenueId};
 use parking_lot::Mutex;
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use tokio::{
     runtime::Handle,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
 use transport::{RouteKey, TransportError, TransportHub, WsMessage, WsStream};
@@ -204,11 +205,89 @@ impl Drop for WsSession {
     }
 }
 
+struct WsMetricsTracker {
+    entries: Mutex<AHashMap<SmolStr, WsConnectionMetrics>>,
+    tx: watch::Sender<Arc<[WsConnectionMetrics]>>,
+}
+
+impl WsMetricsTracker {
+    fn new() -> Self {
+        let (tx, _) = watch::channel(Arc::from([]));
+        Self {
+            entries: Mutex::new(AHashMap::new()),
+            tx,
+        }
+    }
+
+    fn subscribe(&self) -> watch::Receiver<Arc<[WsConnectionMetrics]>> {
+        self.tx.subscribe()
+    }
+
+    fn publish_locked(
+        guard: &AHashMap<SmolStr, WsConnectionMetrics>,
+        tx: &watch::Sender<Arc<[WsConnectionMetrics]>>,
+    ) {
+        let mut list: Vec<WsConnectionMetrics> = guard.values().cloned().collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        let _ = tx.send_replace(Arc::from(list));
+    }
+
+    fn upsert(&self, metric: WsConnectionMetrics) {
+        let mut guard = self.entries.lock();
+        guard.insert(metric.id.clone(), metric);
+        Self::publish_locked(&guard, &self.tx);
+    }
+
+    fn remove(&self, id: &str) {
+        let mut guard = self.entries.lock();
+        if guard.remove(id).is_some() {
+            Self::publish_locked(&guard, &self.tx);
+        }
+    }
+}
+
+fn venue_metric_labels(venue: VenueId) -> (&'static str, &'static str) {
+    match venue {
+        VenueId::Binance => ("Binance", "BN"),
+        VenueId::Okx => ("OKX", "OKX"),
+        VenueId::Hyperliquid => ("Hyperliquid", "HL"),
+        VenueId::Longbridge => ("Longbridge", "LB"),
+        VenueId::Polymarket => ("Polymarket", "PM"),
+    }
+}
+
+fn build_conn_metric(
+    id: &SmolStr,
+    key: &WsConnKey,
+    state: WsConnectionState,
+    rtt_ms: Option<u32>,
+) -> WsConnectionMetrics {
+    let (label, short_label) = venue_metric_labels(key.venue);
+    WsConnectionMetrics {
+        id: id.clone(),
+        label: SmolStr::new_static(label),
+        short_label: SmolStr::new_static(short_label),
+        scope: key.scope.clone(),
+        state,
+        rtt_ms,
+        updated_at: UnixMillis::now(),
+    }
+}
+
+fn is_pong_message(msg: &WsMessage) -> bool {
+    match msg {
+        WsMessage::Pong(_) => true,
+        WsMessage::Text(text) => text.eq_ignore_ascii_case("pong") || text.contains("\"pong\""),
+        _ => false,
+    }
+}
+
 pub struct WsConnectionPool {
     runtime: Handle,
     transport: Arc<TransportHub>,
     reconnect: ReconnectPolicy,
     slots: DashMap<WsConnKey, Arc<tokio::sync::Mutex<Option<Arc<WsSession>>>>>,
+    metrics: Arc<WsMetricsTracker>,
 }
 
 impl WsConnectionPool {
@@ -218,7 +297,20 @@ impl WsConnectionPool {
             transport,
             reconnect,
             slots: DashMap::new(),
+            metrics: Arc::new(WsMetricsTracker::new()),
         }
+    }
+
+    pub fn subscribe_metrics(&self) -> watch::Receiver<Arc<[WsConnectionMetrics]>> {
+        self.metrics.subscribe()
+    }
+
+    pub fn upsert_external_metric(&self, metric: WsConnectionMetrics) {
+        self.metrics.upsert(metric);
+    }
+
+    pub fn remove_external_metric(&self, id: &str) {
+        self.metrics.remove(id);
     }
 
     pub fn active_sessions(&self) -> usize {
@@ -288,7 +380,11 @@ impl WsConnectionPool {
             next_sub_id: AtomicU64::new(0),
         });
 
+        let metric_id = format_smolstr!("{}:{}", key.venue.as_str(), key.scope);
         let actor_cfg = SessionActorConfig {
+            key,
+            metric_id,
+            metrics: Arc::clone(&self.metrics),
             route_generation,
             os_fingerprint,
             transport: Arc::clone(&self.transport),
@@ -351,6 +447,9 @@ impl WsConnectionPool {
 }
 
 struct SessionActorConfig {
+    key: WsConnKey,
+    metric_id: SmolStr,
+    metrics: Arc<WsMetricsTracker>,
     route_generation: Arc<AtomicU64>,
     os_fingerprint: Arc<AtomicU64>,
     transport: Arc<TransportHub>,
@@ -374,21 +473,22 @@ async fn run_session_actor(
     loop {
         if let Some(mut stream) = active_stream.take() {
             attempt = 0;
+            cfg.metrics.upsert(build_conn_metric(
+                &cfg.metric_id,
+                &cfg.key,
+                WsConnectionState::Connected,
+                None,
+            ));
             for sub in subs.lock().values() {
                 sub.producer.set_state(StreamState::Live);
             }
 
-            let disconnected = drive_connected_stream(
-                &mut stream,
-                &mut cmd_rx,
-                &subs,
-                cfg.heartbeat.as_ref(),
-                &cancel,
-            )
-            .await;
+            let disconnected =
+                drive_connected_stream(&mut stream, &mut cmd_rx, &subs, &cfg, &cancel).await;
 
             stream.close().await;
             if !disconnected || cancel.is_cancelled() {
+                cfg.metrics.remove(&cfg.metric_id);
                 close_all_subs(&subs, StreamCloseReason::Cancelled);
                 return;
             }
@@ -396,10 +496,17 @@ async fn run_session_actor(
 
         if !cfg.reconnect.allows_attempt(attempt) {
             cancel.cancel();
+            cfg.metrics.remove(&cfg.metric_id);
             close_all_subs(&subs, StreamCloseReason::Disconnected);
             return;
         }
 
+        cfg.metrics.upsert(build_conn_metric(
+            &cfg.metric_id,
+            &cfg.key,
+            WsConnectionState::Reconnecting,
+            None,
+        ));
         for sub in subs.lock().values() {
             sub.producer.set_state(StreamState::Reconnecting {
                 attempt: attempt + 1,
@@ -415,6 +522,7 @@ async fn run_session_actor(
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
+                    cfg.metrics.remove(&cfg.metric_id);
                     close_all_subs(&subs, StreamCloseReason::Cancelled);
                     return;
                 }
@@ -496,10 +604,14 @@ async fn drive_connected_stream(
     stream: &mut WsStream,
     cmd_rx: &mut mpsc::UnboundedReceiver<SessionCmd>,
     subs: &Mutex<AHashMap<u64, RegisteredSub>>,
-    heartbeat: Option<&HeartbeatSpec>,
+    cfg: &SessionActorConfig,
     cancel: &CancellationToken,
 ) -> bool {
-    let mut hb_state = heartbeat.map(|h| (h, tokio::time::Instant::now() + h.interval));
+    let mut hb_state = cfg
+        .heartbeat
+        .as_ref()
+        .map(|h| (h, tokio::time::Instant::now() + h.interval));
+    let mut last_hb_sent: Option<tokio::time::Instant> = None;
 
     loop {
         let hb_sleep = async {
@@ -538,13 +650,26 @@ async fn drive_connected_stream(
                 }
             }
             hb = hb_sleep => {
-                hb_state = Some((hb, tokio::time::Instant::now() + hb.interval));
+                let sent_at = tokio::time::Instant::now();
+                hb_state = Some((hb, sent_at + hb.interval));
+                last_hb_sent = Some(sent_at);
                 let _ = send_ws_message(stream, hb.payload.clone(), cancel).await;
             }
             incoming = stream.recv(cancel) => {
                 match incoming {
                     Ok(Some(WsMessage::Close)) | Ok(None) | Err(_) => return true,
                     Ok(Some(msg)) => {
+                        if is_pong_message(&msg)
+                            && let Some(sent_at) = last_hb_sent.take()
+                        {
+                            let rtt_ms = sent_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                            cfg.metrics.upsert(build_conn_metric(
+                                &cfg.metric_id,
+                                &cfg.key,
+                                WsConnectionState::Connected,
+                                Some(rtt_ms),
+                            ));
+                        }
                         if let Some((hb, _)) = hb_state
                             && !hb.send_while_active
                         {

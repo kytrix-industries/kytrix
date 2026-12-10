@@ -6,6 +6,13 @@ pub struct UnixMillis(i64);
 impl UnixMillis {
     pub const ZERO: Self = Self(0);
 
+    pub fn now() -> Self {
+        let dur = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after unix epoch");
+        Self(dur.as_millis() as i64)
+    }
+
     pub const fn new(ms: i64) -> Option<Self> {
         if ms >= 0 { Some(Self(ms)) } else { None }
     }

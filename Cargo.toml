@@ -41,15 +41,10 @@ members = [
     "crates/widgets/volume_heatmap",
     "crates/widgets/watch_list",
     "crates/widgets/x",
+    "crates/kytrix",
     "xtask",
 ]
-exclude = [
-    "crates/kytrix",
-    "crates/settings_ui",
-    "crates/profile_ui",
-    "crates/instrument_selector_ui",
-    "crates/updater_ui",
-]
+default-members = ["crates/kytrix"]
 
 [workspace.package]
 version = "0.0.3"
@@ -64,11 +59,6 @@ accesskit_unix = { version = "0.24.1", default-features = false, features = ["to
 accesskit_windows = "0.35.2"
 ahash = { version = "0.8.12", features = ["serde"] }
 arc-swap = "1.9.5"
-ash = { version = "0.38.0", default-features = false, features = [
-    "std",
-    "loaded",
-    "debug",
-] }
 base64 = "0.23.1"
 bindgen = "0.73.2"
 bitflags = "2.13.2"
@@ -85,9 +75,6 @@ color = "0.3.3"
 const-hex = "1.19.3"
 core-foundation = "0.10.1"
 core-foundation-sys = "0.8.7"
-criterion = { version = "0.8.2", default-features = false, features = [
-    "cargo_bench_support",
-] }
 dashmap = "6.2.1"
 dicebear-core = "10.7.0"
 dicebear-styles = { version = "10.6.0", default-features = false }
@@ -275,9 +262,6 @@ tokio-util = "0.7.20"
 # （CJK 3 字节/字、emoji 4 字节/代理对、ZWJ 家族 18 字节仍是一个可选单元）。已在 Cargo.lock 里
 # （parley 的传递依赖 1.13.3），这里提为直接依赖，不引入新 crate。
 unicode-segmentation = "1.13.3"
-# 数字快速路径的断行机会判定（D-2）：UAX #14 真实现。已在 Cargo.lock 里（cosmic-text 的传递
-# 依赖 0.1.5），这里提为直接依赖，不引入新编译单元。
-unicode-linebreak = "0.1.5"
 url = "2.5.8"
 uuid = { version = "1.29.2", features = ["v4"] }
 wayland-client = "0.31.15"

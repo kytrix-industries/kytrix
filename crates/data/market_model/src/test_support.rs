@@ -105,7 +105,7 @@ impl FakeMarketHub {
         let mut guard = self.catalog.write();
         let next_gen = guard.generation() + 1;
         *guard = Arc::new(CatalogSnapshot::new(next_gen, scopes, listings));
-        let _ = self.gen_tx.send(next_gen);
+        let _ = self.gen_tx.send_replace(next_gen);
         next_gen
     }
 
@@ -124,7 +124,7 @@ impl FakeMarketHub {
                 )
             })
             .collect();
-        let _ = self.states_tx.send(snap);
+        let _ = self.states_tx.send_replace(snap);
     }
 }
 

@@ -1,0 +1,1196 @@
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use config::{
+    AppConfig, Appearance, ConfigHub, DataTimeZone, GlassRestraint, InMemorySecretStore,
+    MarketColorScheme, NamedProxyConfig, ProxyProtocol, ProxyRoute, SecretKey, SecretStore,
+    UiDensity,
+};
+use data_core::{
+    BoxFuture, DownloadFailure, DownloadId, DownloadManager, DownloadRequest, DownloadStatus,
+    DownloadTask, LocalTranslator, ReleaseFetchError, ReleaseFetcher, ReleaseFormat,
+    ReleaseManifest, ReleasePlatformAsset, UnixMillis, WsConnectionMetrics, WsConnectionState,
+    parse_decimal,
+};
+use i18n::{Locale, Translate};
+use jiff::Timestamp;
+use kytrix::{
+    app::{
+        ShellApp, ShellHostCommand,
+        ai_runtime::SwappableLocalTranslator,
+        services::{ShellServices, build_proxy_table},
+    },
+    chrome::{PANEL_WIDTH, PeekPhase, STRIP_WIDTH},
+    market_hours::{EquityRegion, MarketSessionStatus, evaluate_global_sessions, format_countdown},
+    selector::SelectorKind,
+    settings::{
+        account::{generate_gaze_avatar_svg, rasterize_svg_rgba, shorten_wallet_address},
+        search::{SettingsPageId, filter_nav_items},
+    },
+    updater::{
+        UpdaterController, UpdaterPhase, current_platform_key,
+        install::{InstallError, InstallerBackend},
+    },
+};
+use kytrix_model::{
+    AccountIdentity, AuthSessionState, EntitlementFeature, EntitlementValue, KytrixAuthService,
+    KytrixDataSource, MediaStore, PlanCode, SessionEntitlements, WalletKind,
+    test_support::FakeKytrixHub,
+};
+use market_model::{
+    BINANCE_SPOT, BINANCE_USD_M_PERP, CapabilityId, CapabilitySet, CatalogReader,
+    HyperliquidWalletSource, InstrumentKind, InstrumentSelection, ListingInfo, ListingKey,
+    ListingStatus, MarketDataSource, POLYMARKET_PREDICT, PredictionCategory, PredictionEventCard,
+    PredictionEventRef, PredictionEventsPage, PredictionOptionSummary, QuantityKind,
+    ScopeDescriptor, VenueDirectory, VenueId, VenueLoadState, VenueRoute,
+    test_support::FakeMarketHub,
+};
+use parking_lot::Mutex;
+use semver::Version;
+use smol_str::{SmolStr, format_smolstr};
+use tempfile::TempDir;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use transport::{ProxyRule, RouteKey};
+use ui_core::{
+    event::{InputKind, KeyCode, KeyState, Modifiers},
+    headless::{HeadlessApp, HeadlessBackend},
+    math::{LogicalSize, ScaleFactor, px},
+    platform::Dispatcher,
+    tree::WindowId,
+};
+use ui_kit::theme::{
+    Appearance as KitAppearance, Density as KitDensity, GlassRestraint as KitGlassRestraint,
+    MarketColorScheme as KitMarketColorScheme,
+};
+use url::Url;
+use widget::{
+    descriptor::{InstrumentCapabilitySpec, InstrumentKindFilter},
+    identity::PaneId,
+    services::{InstrumentPickerPurpose, InstrumentPickerRequest},
+};
+use zeroize::Zeroizing;
+
+struct FakeReleaseFetcher {
+    response: Mutex<Result<Option<ReleaseManifest>, ReleaseFetchError>>,
+}
+
+impl FakeReleaseFetcher {
+    fn with_manifest(manifest: Option<ReleaseManifest>) -> Self {
+        Self {
+            response: Mutex::new(Ok(manifest)),
+        }
+    }
+}
+
+impl ReleaseFetcher for FakeReleaseFetcher {
+    fn fetch_latest<'a>(
+        &'a self,
+        _current_version: &'a Version,
+        _cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<Option<ReleaseManifest>, ReleaseFetchError>> {
+        let res = self.response.lock().clone();
+        Box::pin(async move { res })
+    }
+}
+
+struct FakeDownloadManager {
+    tasks: Mutex<Vec<DownloadTask>>,
+    tx: watch::Sender<Arc<[DownloadTask]>>,
+}
+
+impl FakeDownloadManager {
+    fn new() -> Self {
+        let (tx, _) = watch::channel(Arc::from(Vec::<DownloadTask>::new()));
+        Self {
+            tasks: Mutex::new(Vec::new()),
+            tx,
+        }
+    }
+
+    fn publish(&self) {
+        let snap: Arc<[DownloadTask]> = Arc::from(self.tasks.lock().clone());
+        let _ = self.tx.send(snap);
+    }
+
+    fn set_progress(&self, id: DownloadId, downloaded: u64, total: u64, speed: f32) {
+        let mut guard = self.tasks.lock();
+        if let Some(t) = guard.iter_mut().find(|t| t.id == id) {
+            t.downloaded_bytes = downloaded;
+            t.total_bytes = Some(total);
+            t.mb_per_second = speed;
+            t.status = DownloadStatus::Downloading;
+        }
+        drop(guard);
+        self.publish();
+    }
+
+    fn complete(&self, id: DownloadId) {
+        let mut guard = self.tasks.lock();
+        if let Some(t) = guard.iter_mut().find(|t| t.id == id) {
+            t.status = DownloadStatus::Completed;
+            if let Some(tot) = t.total_bytes {
+                t.downloaded_bytes = tot;
+            }
+            let _ = std::fs::write(&t.destination, b"installer-payload");
+        }
+        drop(guard);
+        self.publish();
+    }
+}
+
+impl DownloadManager for FakeDownloadManager {
+    fn enqueue(&self, request: DownloadRequest) -> BoxFuture<'_, Result<(), DownloadFailure>> {
+        let mut guard = self.tasks.lock();
+        guard.push(DownloadTask {
+            id: request.id,
+            url: request.url,
+            destination: request.destination,
+            status: DownloadStatus::Downloading,
+            downloaded_bytes: 0,
+            total_bytes: Some(1_000_000),
+            mb_per_second: 12.5,
+        });
+        drop(guard);
+        self.publish();
+        Box::pin(async { Ok(()) })
+    }
+
+    fn pause(&self, id: DownloadId) -> BoxFuture<'_, ()> {
+        let mut guard = self.tasks.lock();
+        if let Some(t) = guard.iter_mut().find(|t| t.id == id) {
+            t.status = DownloadStatus::Paused;
+            t.mb_per_second = 0.0;
+        }
+        drop(guard);
+        self.publish();
+        Box::pin(async {})
+    }
+
+    fn resume(&self, id: DownloadId) -> BoxFuture<'_, ()> {
+        let mut guard = self.tasks.lock();
+        if let Some(t) = guard.iter_mut().find(|t| t.id == id) {
+            t.status = DownloadStatus::Downloading;
+            t.mb_per_second = 14.0;
+        }
+        drop(guard);
+        self.publish();
+        Box::pin(async {})
+    }
+
+    fn delete(&self, id: DownloadId) -> BoxFuture<'_, ()> {
+        self.tasks.lock().retain(|t| t.id != id);
+        self.publish();
+        Box::pin(async {})
+    }
+
+    fn tasks(&self) -> Vec<DownloadTask> {
+        self.tasks.lock().clone()
+    }
+
+    fn subscribe(&self) -> watch::Receiver<Arc<[DownloadTask]>> {
+        self.tx.subscribe()
+    }
+}
+
+struct FakeInstallerBackend {
+    installed: AtomicBool,
+}
+
+impl FakeInstallerBackend {
+    fn new() -> Self {
+        Self {
+            installed: AtomicBool::new(false),
+        }
+    }
+}
+
+impl InstallerBackend for FakeInstallerBackend {
+    fn is_supported(&self, _format: ReleaseFormat) -> bool {
+        true
+    }
+
+    fn install(&self, _installer_path: &Path, _format: ReleaseFormat) -> Result<(), InstallError> {
+        self.installed.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+struct FakeLocalTranslator;
+
+impl LocalTranslator for FakeLocalTranslator {
+    fn translate_batch<'a>(
+        &'a self,
+        target_language: &'a str,
+        items: Vec<(SmolStr, String)>,
+    ) -> BoxFuture<'a, Result<Vec<(SmolStr, String)>, SmolStr>> {
+        let lang = target_language.to_owned();
+        Box::pin(async move {
+            Ok(items
+                .into_iter()
+                .map(|(k, v)| (k, format!("[{lang}] {v}")))
+                .collect())
+        })
+    }
+}
+
+struct TestHarness {
+    _tmp: TempDir,
+    rt: tokio::runtime::Runtime,
+    headless: HeadlessApp,
+    win_id: WindowId,
+    shell: ShellApp,
+    market: Arc<FakeMarketHub>,
+    kytrix: Arc<FakeKytrixHub>,
+    secrets: Arc<InMemorySecretStore>,
+    downloads: Arc<FakeDownloadManager>,
+    installer: Arc<FakeInstallerBackend>,
+    market_ws_tx: watch::Sender<Arc<[WsConnectionMetrics]>>,
+    kytrix_ws_tx: watch::Sender<Option<WsConnectionMetrics>>,
+}
+
+impl TestHarness {
+    fn build(corrupt_config: bool, manifest: Option<ReleaseManifest>, clock_ts: Timestamp) -> Self {
+        Self::build_with_workspaces(corrupt_config, manifest, clock_ts, None)
+    }
+
+    fn build_with_workspaces(
+        corrupt_config: bool,
+        manifest: Option<ReleaseManifest>,
+        clock_ts: Timestamp,
+        workspace_count: Option<usize>,
+    ) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("config.json");
+        let ws_path = tmp.path().join("workspaces.json");
+        if corrupt_config {
+            std::fs::write(&cfg_path, "{broken json!!!").expect("write corrupt config");
+        }
+        if let Some(count) = workspace_count {
+            let mut entries = Vec::with_capacity(count);
+            for idx in 1..=count {
+                entries.push(widget::persistence::WorkspaceEntry {
+                    id: widget::persistence::WorkspaceId::generate(),
+                    name: format_smolstr!("Workspace {idx}"),
+                    layout: widget::persistence::WorkspaceLayout::Pane {
+                        pane: widget::persistence::PaneSpec::empty(),
+                    },
+                });
+            }
+            let doc = widget::persistence::WorkspacesDocument {
+                schema_version: widget::persistence::WORKSPACES_SCHEMA_VERSION,
+                active: entries.first().map(|e| e.id.clone()),
+                entries,
+            };
+            std::fs::write(
+                &ws_path,
+                serde_json::to_string_pretty(&doc).expect("serialize workspaces"),
+            )
+            .expect("write workspaces");
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let handle = rt.handle().clone();
+
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let (config_hub, config_recovery) =
+            ConfigHub::open_at(cfg_path, Arc::clone(&secrets) as Arc<dyn SecretStore>)
+                .expect("config hub");
+
+        let market = Arc::new(FakeMarketHub::new());
+        let kytrix = Arc::new(FakeKytrixHub::new());
+        let downloads = Arc::new(FakeDownloadManager::new());
+        let fetcher: Arc<dyn ReleaseFetcher> =
+            Arc::new(FakeReleaseFetcher::with_manifest(manifest));
+        let installer = Arc::new(FakeInstallerBackend::new());
+        let updater = UpdaterController::new(
+            handle.clone(),
+            Version::new(0, 0, 3),
+            fetcher,
+            Arc::clone(&downloads) as Arc<dyn DownloadManager>,
+            Arc::clone(&installer) as Arc<dyn InstallerBackend>,
+        );
+        let ai_translator = SwappableLocalTranslator::new(handle.clone());
+        let (market_ws_tx, market_ws_metrics) =
+            watch::channel(Arc::from(Vec::<WsConnectionMetrics>::new()));
+        let (kytrix_ws_tx, kytrix_ws_metrics) = watch::channel(None);
+
+        let services = ShellServices {
+            runtime: handle,
+            config: Arc::new(config_hub),
+            config_recovery,
+            workspaces_path: ws_path,
+            secrets: Arc::clone(&secrets) as Arc<dyn SecretStore>,
+            transport: None,
+            venue_directory: Arc::clone(&market) as Arc<dyn VenueDirectory>,
+            catalog: Arc::clone(&market) as Arc<dyn CatalogReader>,
+            market_data: Arc::clone(&market) as Arc<dyn MarketDataSource>,
+            hl_wallet: Arc::clone(&market) as Arc<dyn HyperliquidWalletSource>,
+            auth: Arc::clone(&kytrix) as Arc<dyn KytrixAuthService>,
+            kytrix_data: Arc::clone(&kytrix) as Arc<dyn KytrixDataSource>,
+            media_store: Arc::clone(&kytrix) as Arc<dyn MediaStore>,
+            downloads: Arc::clone(&downloads) as Arc<dyn DownloadManager>,
+            updater,
+            ai_translator,
+            market_ws_metrics,
+            kytrix_ws_metrics,
+        };
+
+        let mut headless = HeadlessApp::new(HeadlessBackend::CpuReference);
+        let win_id = headless
+            .create_window(
+                "Kytrix Test",
+                LogicalSize::new(px(1024.0), px(640.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("headless window");
+        let dispatcher = Dispatcher::new();
+        let shell = {
+            let (win, reactive) = headless
+                .app
+                .window_and_reactive_mut(win_id)
+                .expect("window + reactive");
+            ShellApp::mount_with_clock(
+                win,
+                reactive,
+                services,
+                dispatcher,
+                true,
+                false,
+                Arc::new(move || clock_ts),
+            )
+        };
+
+        let mut h = Self {
+            _tmp: tmp,
+            rt,
+            headless,
+            win_id,
+            shell,
+            market,
+            kytrix,
+            secrets,
+            downloads,
+            installer,
+            market_ws_tx,
+            kytrix_ws_tx,
+        };
+        h.step_ms(16.0);
+        h
+    }
+
+    fn step_ms(&mut self, dt_ms: f64) -> bool {
+        let anim = {
+            let (win, reactive) = self
+                .headless
+                .app
+                .window_and_reactive_mut(self.win_id)
+                .expect("window");
+            self.shell.tick_frame(win, reactive, dt_ms / 1000.0)
+        };
+        self.headless
+            .step_window(self.win_id, dt_ms)
+            .expect("step window");
+        anim
+    }
+
+    fn key_down(&mut self, code: KeyCode, modifiers: Modifiers) -> bool {
+        let input = InputKind::Key {
+            code,
+            state: KeyState::Down,
+            modifiers,
+            repeat: false,
+            text: None,
+        };
+        let (win, reactive) = self
+            .headless
+            .app
+            .window_and_reactive_mut(self.win_id)
+            .expect("window");
+        self.shell.handle_input(win, reactive, &input)
+    }
+
+    fn sync_config(&mut self) {
+        let (win, reactive) = self
+            .headless
+            .app
+            .window_and_reactive_mut(self.win_id)
+            .expect("window");
+        self.shell.sync_theme_and_locale(win, reactive);
+    }
+
+    fn wait_until(&mut self, max: Duration, mut pred: impl FnMut(&mut Self) -> bool) {
+        let start = std::time::Instant::now();
+        while start.elapsed() < max {
+            self.step_ms(16.0);
+            if pred(self) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("condition not satisfied within {:?}", max);
+    }
+}
+
+fn spot_caps() -> CapabilitySet {
+    CapabilitySet::EMPTY
+        .with(CapabilityId::Candlesticks)
+        .with(CapabilityId::OrderBook)
+        .with(CapabilityId::MarketTrade)
+        .with(CapabilityId::Tickers)
+}
+
+fn perp_caps() -> CapabilitySet {
+    spot_caps()
+        .with(CapabilityId::OpenInterest)
+        .with(CapabilityId::ForceOrder)
+}
+
+fn make_listing(route: VenueRoute, symbol: &str, base: &str, kind: InstrumentKind) -> ListingInfo {
+    ListingInfo {
+        key: ListingKey::new(route, symbol),
+        kind,
+        status: ListingStatus::Trading,
+        base: SmolStr::new(base),
+        quote: SmolStr::new_static("USDT"),
+        display_name: format_smolstr!("{base}/USDT"),
+        native_symbol: SmolStr::new(symbol),
+        price_tick: parse_decimal("0.01").expect("dec"),
+        qty_step: parse_decimal("0.001").expect("dec"),
+        contract_size: (kind == InstrumentKind::Perpetual)
+            .then(|| parse_decimal("1").expect("dec")),
+        quantity_kind: QuantityKind::BaseUnits,
+        capabilities: if kind == InstrumentKind::Perpetual {
+            perp_caps()
+        } else {
+            spot_caps()
+        },
+    }
+}
+
+#[test]
+fn market_hours_global_sessions_cover_all_states_and_dst() {
+    let us_open_summer: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let snap = evaluate_global_sessions(us_open_summer);
+    assert_eq!(snap.americas.region, EquityRegion::Americas);
+    assert_eq!(snap.americas.status, MarketSessionStatus::Open);
+    assert_eq!(snap.americas.tz_abbr.as_str(), "EDT");
+    assert_eq!(snap.europe.region, EquityRegion::Europe);
+    assert_eq!(snap.europe.status, MarketSessionStatus::Open);
+    assert_eq!(snap.europe.tz_abbr.as_str(), "BST");
+    assert_eq!(snap.asia.region, EquityRegion::Asia);
+    assert_eq!(snap.asia.status, MarketSessionStatus::Closed);
+    assert_eq!(snap.utc_clock.as_str(), "UTC 14:30:00");
+
+    let us_pre_winter: Timestamp = "2026-01-14T12:00:00Z".parse().expect("ts");
+    let snap_w = evaluate_global_sessions(us_pre_winter);
+    assert_eq!(snap_w.americas.status, MarketSessionStatus::Pre);
+    assert_eq!(snap_w.americas.tz_abbr.as_str(), "EST");
+    assert_eq!(snap_w.europe.status, MarketSessionStatus::Open);
+    assert_eq!(snap_w.europe.tz_abbr.as_str(), "GMT");
+
+    let us_post: Timestamp = "2026-07-15T21:15:00Z".parse().expect("ts");
+    assert_eq!(
+        evaluate_global_sessions(us_post).americas.status,
+        MarketSessionStatus::Post
+    );
+
+    let us_overnight: Timestamp = "2026-07-16T02:00:00Z".parse().expect("ts");
+    assert_eq!(
+        evaluate_global_sessions(us_overnight).americas.status,
+        MarketSessionStatus::Overnight
+    );
+
+    let saturday: Timestamp = "2026-07-18T14:00:00Z".parse().expect("ts");
+    let sat = evaluate_global_sessions(saturday);
+    assert_eq!(sat.americas.status, MarketSessionStatus::Closed);
+    assert_eq!(sat.europe.status, MarketSessionStatus::Closed);
+    assert_eq!(sat.asia.status, MarketSessionStatus::Closed);
+
+    let asia_open: Timestamp = "2026-07-15T02:15:00Z".parse().expect("ts");
+    assert_eq!(
+        evaluate_global_sessions(asia_open).asia.status,
+        MarketSessionStatus::Open
+    );
+
+    let asia_lunch: Timestamp = "2026-07-15T04:15:00Z".parse().expect("ts");
+    assert_eq!(
+        evaluate_global_sessions(asia_lunch).asia.status,
+        MarketSessionStatus::Lunch
+    );
+
+    assert_eq!(format_countdown(45).as_str(), "45m");
+    assert_eq!(format_countdown(135).as_str(), "2h 15m");
+}
+
+#[test]
+fn shell_three_zone_mount_recovery_and_shortcuts() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build_with_workspaces(true, None, fixed, Some(2));
+
+    assert!(h.shell.has_recovery_alert());
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    h.step_ms(16.0);
+    assert!(!h.shell.has_recovery_alert());
+
+    let primary = if cfg!(target_os = "macos") {
+        Modifiers::META
+    } else {
+        Modifiers::CTRL
+    };
+
+    assert!(!h.shell.settings_modal().is_open());
+    assert!(h.key_down(KeyCode::Comma, primary));
+    h.step_ms(16.0);
+    assert!(h.shell.settings_modal().is_open());
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    h.step_ms(16.0);
+    assert!(!h.shell.settings_modal().is_open());
+
+    assert_eq!(h.shell.manager().entries().len(), 2);
+    let ws1_id = h.shell.manager().entries()[0].id.clone();
+    let ws2_id = h.shell.manager().entries()[1].id.clone();
+    assert_eq!(h.shell.manager().active_id(), &ws1_id);
+
+    assert!(h.key_down(KeyCode::Digit2, primary));
+    h.step_ms(16.0);
+    assert_eq!(h.shell.manager().active_id(), &ws2_id);
+
+    assert!(h.key_down(KeyCode::Digit1, primary));
+    h.step_ms(16.0);
+    assert_eq!(h.shell.manager().active_id(), &ws1_id);
+
+    h.shell.shutdown();
+    assert!(h.shell.services().workspaces_path.exists());
+}
+
+#[test]
+fn peek_workspace_container_transform_and_crud() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+
+    let initial = h.shell.peek_overlay().snapshot();
+    assert_eq!(initial.phase, PeekPhase::Collapsed);
+    assert!((initial.morph_rect.size.width.0 - STRIP_WIDTH).abs() < 0.5);
+    assert!((initial.strip_opacity - 1.0).abs() < 0.01);
+    assert!(initial.panel_opacity < 0.01);
+
+    h.shell.peek_overlay_mut().hover_enter();
+    h.step_ms(50.0);
+    assert_eq!(
+        h.shell.peek_overlay().snapshot().phase,
+        PeekPhase::Collapsed
+    );
+
+    h.step_ms(80.0);
+    let mid_start = h.shell.peek_overlay().snapshot();
+    assert_eq!(mid_start.phase, PeekPhase::Expanding);
+
+    h.step_ms(80.0);
+    let mid = h.shell.peek_overlay().snapshot();
+    assert!(
+        mid.morph_rect.size.width.0 > STRIP_WIDTH && mid.morph_rect.size.width.0 < PANEL_WIDTH,
+        "expected mid width between {STRIP_WIDTH} and {PANEL_WIDTH}, got {}",
+        mid.morph_rect.size.width.0
+    );
+
+    for _ in 0..4 {
+        h.step_ms(80.0);
+    }
+    let expanded = h.shell.peek_overlay().snapshot();
+    assert_eq!(expanded.phase, PeekPhase::Expanded);
+    assert!((expanded.morph_rect.size.width.0 - PANEL_WIDTH).abs() < 0.5);
+    assert!(expanded.panel_opacity > 0.99);
+    assert!(expanded.strip_opacity < 0.01);
+
+    h.shell.peek_overlay_mut().toggle_pin();
+    h.shell.peek_overlay_mut().hover_leave();
+    for _ in 0..4 {
+        h.step_ms(100.0);
+    }
+    assert!(h.shell.peek_overlay().snapshot().pinned);
+    assert_eq!(h.shell.peek_overlay().snapshot().phase, PeekPhase::Expanded);
+
+    h.shell.peek_overlay_mut().toggle_pin();
+    assert!(!h.shell.peek_overlay().snapshot().pinned);
+    for _ in 0..6 {
+        h.step_ms(100.0);
+    }
+    assert_eq!(
+        h.shell.peek_overlay().snapshot().phase,
+        PeekPhase::Collapsed
+    );
+    assert!((h.shell.peek_overlay().snapshot().morph_rect.size.width.0 - STRIP_WIDTH).abs() < 0.5);
+}
+
+#[test]
+fn settings_antigravity_search_live_theme_proxy_venues_and_account() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+
+    let store = Arc::new(i18n_locales::load_embedded().expect("locales"));
+    let tr_en = Translate::new(Arc::clone(&store), Locale::En);
+    let tr_zh = Translate::new(store, Locale::ZhCn);
+
+    let proxy_hits = filter_nav_items("proxy", &tr_en);
+    assert!(proxy_hits.contains(&SettingsPageId::ProxyServers));
+    assert!(proxy_hits.contains(&SettingsPageId::ProxyRoutes));
+
+    assert!(filter_nav_items("磨砂", &tr_zh).contains(&SettingsPageId::Appearance));
+    assert!(filter_nav_items("时区", &tr_zh).contains(&SettingsPageId::TimeZone));
+    assert!(filter_nav_items("长桥", &tr_zh).contains(&SettingsPageId::MarketSources));
+    assert!(filter_nav_items("xyz_no_match", &tr_en).is_empty());
+
+    h.shell
+        .settings_modal_mut()
+        .open(SettingsPageId::Appearance);
+    h.step_ms(16.0);
+    assert!(h.shell.settings_modal().is_open());
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.appearance = Appearance::Light;
+            cfg.market_color_scheme = MarketColorScheme::Asia;
+            cfg.density = UiDensity::Compact;
+            cfg.glass_restraint = GlassRestraint::Crisp;
+            cfg.reduce_motion = true;
+            cfg.locale = Locale::ZhCn;
+            cfg.data_time_zone = DataTimeZone::new(8).expect("utc+8");
+            Ok(())
+        })
+        .expect("update config");
+    h.sync_config();
+    h.step_ms(16.0);
+
+    let theme = h.shell.host().current_theme(&h.headless.app.reactive);
+    assert_eq!(theme.config.appearance, KitAppearance::Light);
+    assert_eq!(theme.config.market_scheme, KitMarketColorScheme::Asia);
+    assert_eq!(theme.config.density, KitDensity::Compact);
+    assert_eq!(theme.config.restraint, KitGlassRestraint::Crisp);
+    assert!(theme.config.reduce_motion);
+    assert_eq!(h.shell.host().language.translate().locale(), Locale::ZhCn);
+    assert_eq!(
+        h.shell
+            .host()
+            .current_time_zone(&h.headless.app.reactive)
+            .whole_hours(),
+        8
+    );
+
+    h.rt.block_on(async {
+        h.secrets
+            .set(
+                &SecretKey::ProxyPassword(SmolStr::new_static("corp")),
+                Zeroizing::new("s3cr3t".to_owned()),
+            )
+            .await
+            .expect("set proxy pw");
+        h.secrets
+            .set(
+                &SecretKey::VenueCredential {
+                    venue: SmolStr::new_static("longbridge"),
+                    slot: SmolStr::new_static("app_key"),
+                },
+                Zeroizing::new("lb-key".to_owned()),
+            )
+            .await
+            .expect("set lb key");
+        h.secrets
+            .set(
+                &SecretKey::VenueCredential {
+                    venue: SmolStr::new_static("longbridge"),
+                    slot: SmolStr::new_static("app_secret"),
+                },
+                Zeroizing::new("lb-secret".to_owned()),
+            )
+            .await
+            .expect("set lb secret");
+        h.secrets
+            .set(
+                &SecretKey::VenueCredential {
+                    venue: SmolStr::new_static("longbridge"),
+                    slot: SmolStr::new_static("access_token"),
+                },
+                Zeroizing::new("lb-token".to_owned()),
+            )
+            .await
+            .expect("set lb token");
+    });
+
+    let mut net = h.shell.services().config.current().network.clone();
+    net.proxies.insert(
+        SmolStr::new_static("corp"),
+        NamedProxyConfig {
+            protocol: ProxyProtocol::Socks5,
+            host: SmolStr::new_static("127.0.0.1"),
+            port: 1080,
+            username: Some(SmolStr::new_static("alice")),
+            has_password: true,
+            resolve_dns_at_remote: true,
+        },
+    );
+    net.default_route = ProxyRoute::System;
+    net.route_overrides.insert(
+        SmolStr::new_static("venue:binance"),
+        ProxyRoute::Named {
+            name: SmolStr::new_static("corp"),
+        },
+    );
+    let table =
+        h.rt.block_on(build_proxy_table(&net, h.secrets.as_ref(), 42));
+    assert_eq!(table.generation, 42);
+    assert!(matches!(table.default, ProxyRule::System));
+    match table.overrides.get(&RouteKey::new_static("venue:binance")) {
+        Some(ProxyRule::Socks5(ep)) => {
+            assert_eq!(ep.host.as_str(), "127.0.0.1");
+            assert_eq!(ep.port, 1080);
+            assert!(ep.resolve_dns_at_remote);
+            let auth = ep.auth.as_ref().expect("auth");
+            assert_eq!(auth.username.as_str(), "alice");
+            assert_eq!(auth.password.as_str(), "s3cr3t");
+        }
+        other => panic!("expected socks5 proxy rule, got {other:?}"),
+    }
+
+    h.shell.services().config.bump_venue_credentials();
+
+    let eth_short = shorten_wallet_address(
+        WalletKind::Ethereum,
+        "0x1234567890abcdef1234567890abcdef12345678",
+    );
+    assert_eq!(eth_short.as_str(), "0x12345678...12345678");
+    let sol_short = shorten_wallet_address(
+        WalletKind::Solana,
+        "So11111111111111111111111111111111111111112",
+    );
+    assert_eq!(sol_short.as_str(), "So111111...11111112");
+
+    let svg = generate_gaze_avatar_svg("user-42");
+    assert!(svg.contains("<svg"));
+    let (rw, rh, rgba) = rasterize_svg_rgba(&svg, 64).expect("rasterize avatar");
+    assert_eq!((rw, rh), (64, 64));
+    assert_eq!(rgba.len(), 64 * 64 * 4);
+    assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+
+    let identity = AccountIdentity {
+        user_id: SmolStr::new_static("user-42"),
+        wallet_kind: WalletKind::Ethereum,
+        wallet_address: SmolStr::new_static("0x1234567890abcdef1234567890abcdef12345678"),
+        plan: PlanCode::Pro,
+    };
+    h.kytrix.set_session(AuthSessionState::SignedIn(identity));
+    let mut values = BTreeMap::new();
+    values.insert(SmolStr::new_static("x"), EntitlementValue::Limit(50));
+    h.kytrix.set_entitlements(Some(SessionEntitlements {
+        revision: 1,
+        plan: PlanCode::Pro,
+        values,
+        catalog: vec![EntitlementFeature {
+            key: SmolStr::new_static("x"),
+            display_name_en: SmolStr::new_static("X Accounts"),
+            display_name_zh: SmolStr::new_static("X 账号跟踪"),
+            description: SmolStr::new_static("Tracked X profiles"),
+            unit: SmolStr::new_static("accounts"),
+            min_value: 0,
+            max_value: 100,
+            sort_order: 1,
+        }],
+        next_change_at: None,
+    }));
+    h.shell.settings_modal_mut().open(SettingsPageId::Account);
+    h.step_ms(16.0);
+    assert_eq!(h.shell.host().account.current().as_deref(), Some("user-42"));
+    assert_eq!(
+        h.shell
+            .services()
+            .config
+            .current()
+            .account
+            .as_ref()
+            .map(|a| a.user_id.as_str()),
+        Some("user-42")
+    );
+
+    h.kytrix.set_session(AuthSessionState::SignedOut);
+    h.step_ms(16.0);
+    assert!(h.shell.host().account.current().is_none());
+}
+
+#[test]
+fn instrument_selector_trading_and_prediction_flows() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+
+    let binance_spot = VenueRoute::new_static(VenueId::Binance, BINANCE_SPOT);
+    let binance_perp = VenueRoute::new_static(VenueId::Binance, BINANCE_USD_M_PERP);
+    let polymarket = VenueRoute::new_static(VenueId::Polymarket, POLYMARKET_PREDICT);
+
+    let scopes = vec![
+        ScopeDescriptor {
+            route: binance_spot.clone(),
+            capabilities: spot_caps(),
+            has_catalog: true,
+        },
+        ScopeDescriptor {
+            route: binance_perp.clone(),
+            capabilities: perp_caps(),
+            has_catalog: true,
+        },
+        ScopeDescriptor {
+            route: polymarket.clone(),
+            capabilities: CapabilitySet::EMPTY.with(CapabilityId::PredictionEvents),
+            has_catalog: false,
+        },
+    ];
+    let listings = vec![
+        make_listing(binance_spot.clone(), "BTCUSDT", "BTC", InstrumentKind::Spot),
+        make_listing(binance_spot.clone(), "ETHUSDT", "ETH", InstrumentKind::Spot),
+        make_listing(binance_spot, "SOLUSDT", "SOL", InstrumentKind::Spot),
+        make_listing(binance_perp, "BTCUSDT", "BTC", InstrumentKind::Perpetual),
+    ];
+    h.market.set_catalog(scopes, listings);
+    h.market
+        .set_venue_state(VenueId::Binance, VenueLoadState::Loaded);
+    h.market
+        .set_venue_state(VenueId::Polymarket, VenueLoadState::Loaded);
+
+    let picked: Arc<Mutex<Option<InstrumentSelection>>> = Arc::new(Mutex::new(None));
+    let picked_cb = Arc::clone(&picked);
+    let _handle = h.shell.open_instrument_picker(
+        InstrumentPickerRequest {
+            pane_id: PaneId::generate(),
+            tab_id: None,
+            capability: InstrumentCapabilitySpec {
+                required_capability: CapabilityId::Candlesticks,
+                kind_filter: InstrumentKindFilter::All,
+                venue_only: None,
+            },
+            current: None,
+            purpose: InstrumentPickerPurpose::ReplaceTab,
+        },
+        Box::new(move |sel| {
+            *picked_cb.lock() = Some(sel);
+        }),
+    );
+    h.step_ms(16.0);
+    assert_eq!(h.shell.selector_modal().kind(), Some(SelectorKind::Trading));
+
+    {
+        let trading = h
+            .shell
+            .selector_modal_mut()
+            .trading_mut()
+            .expect("trading selector");
+        trading.set_query(SmolStr::new_static("eth"));
+        assert_eq!(trading.filtered_listings().len(), 1);
+        assert_eq!(
+            trading.filtered_listings()[0].key.symbol.as_str(),
+            "ETHUSDT"
+        );
+    }
+    assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
+    h.step_ms(16.0);
+    assert!(!h.shell.selector_modal().is_open());
+    assert_eq!(
+        picked.lock().as_ref().map(|s| s.listing.symbol.as_str()),
+        Some("ETHUSDT")
+    );
+
+    let auto_close_handle = h.shell.open_instrument_picker(
+        InstrumentPickerRequest {
+            pane_id: PaneId::generate(),
+            tab_id: None,
+            capability: InstrumentCapabilitySpec {
+                required_capability: CapabilityId::Candlesticks,
+                kind_filter: InstrumentKindFilter::All,
+                venue_only: None,
+            },
+            current: None,
+            purpose: InstrumentPickerPurpose::AddTab,
+        },
+        Box::new(|_| {}),
+    );
+    h.step_ms(16.0);
+    assert!(h.shell.selector_modal().is_open());
+    drop(auto_close_handle);
+    h.step_ms(16.0);
+    assert!(!h.shell.selector_modal().is_open());
+
+    let ev_ref = PredictionEventRef {
+        route: polymarket,
+        event_id: SmolStr::new_static("fed-rate-cut-2026"),
+    };
+    let cat_macro = PredictionCategory {
+        key: SmolStr::new_static("macro"),
+        label: SmolStr::new_static("Macro"),
+    };
+    h.market.state.write().prediction_pages.insert(
+        VenueId::Polymarket,
+        Ok(PredictionEventsPage {
+            events: vec![PredictionEventCard {
+                event: ev_ref.clone(),
+                title: SmolStr::new_static("Will the Fed cut rates in July 2026?"),
+                category: cat_macro.clone(),
+                options: vec![
+                    PredictionOptionSummary {
+                        label: SmolStr::new_static("Yes"),
+                        probability: Some(parse_decimal("0.64").expect("dec")),
+                    },
+                    PredictionOptionSummary {
+                        label: SmolStr::new_static("No"),
+                        probability: Some(parse_decimal("0.36").expect("dec")),
+                    },
+                ],
+                volume: Some(parse_decimal("4200000").expect("dec")),
+                liquidity: Some(parse_decimal("850000").expect("dec")),
+                end_time: UnixMillis::new(1_785_500_000_000),
+            }],
+            categories: vec![cat_macro],
+            next_cursor: None,
+        }),
+    );
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.locale = Locale::ZhCn;
+            Ok(())
+        })
+        .expect("set zh-CN");
+    h.sync_config();
+    h.shell.services().ai_translator.set_custom_backend(
+        SmolStr::new_static("fake-hy-mt2"),
+        Arc::new(FakeLocalTranslator),
+    );
+
+    let pred_picked: Arc<Mutex<Option<InstrumentSelection>>> = Arc::new(Mutex::new(None));
+    let pred_cb = Arc::clone(&pred_picked);
+    let _pred_handle = h.shell.open_instrument_picker(
+        InstrumentPickerRequest {
+            pane_id: PaneId::generate(),
+            tab_id: None,
+            capability: InstrumentCapabilitySpec {
+                required_capability: CapabilityId::PredictionEvents,
+                kind_filter: InstrumentKindFilter::Kind(InstrumentKind::Outcome),
+                venue_only: None,
+            },
+            current: None,
+            purpose: InstrumentPickerPurpose::ReplaceTab,
+        },
+        Box::new(move |sel| {
+            *pred_cb.lock() = Some(sel);
+        }),
+    );
+    assert_eq!(
+        h.shell.selector_modal().kind(),
+        Some(SelectorKind::Prediction)
+    );
+    h.wait_until(Duration::from_secs(3), |h| {
+        h.shell
+            .selector_modal()
+            .prediction()
+            .is_some_and(|p| p.cards().len() == 1)
+    });
+
+    let started = {
+        let services = h.shell.services().clone();
+        let tr = h.shell.host().language.translate().clone();
+        let pred = h
+            .shell
+            .selector_modal_mut()
+            .prediction_mut()
+            .expect("prediction selector");
+        pred.start_translation(&services, &tr)
+    };
+    assert!(started);
+    let ev_check = ev_ref.clone();
+    h.wait_until(Duration::from_secs(3), |h| {
+        h.shell
+            .selector_modal()
+            .prediction()
+            .and_then(|p| p.translated_title(&ev_check))
+            .is_some()
+    });
+    let translated = h
+        .shell
+        .selector_modal()
+        .prediction()
+        .expect("pred")
+        .translated_title(&ev_ref)
+        .expect("translated title")
+        .clone();
+    assert!(translated.starts_with("[zh-CN] "));
+
+    h.shell
+        .selector_modal_mut()
+        .prediction_mut()
+        .expect("pred")
+        .select_event(ev_ref.clone());
+    assert!(h.key_down(KeyCode::Enter, Modifiers::default()));
+    h.step_ms(16.0);
+    assert!(!h.shell.selector_modal().is_open());
+    assert_eq!(
+        pred_picked
+            .lock()
+            .as_ref()
+            .map(|s| s.listing.symbol.as_str()),
+        Some("fed-rate-cut-2026")
+    );
+}
+
+#[test]
+fn updater_lifecycle_and_statusbar_ws_telemetry() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut platforms = BTreeMap::new();
+    platforms.insert(
+        SmolStr::new_static(current_platform_key()),
+        ReleasePlatformAsset {
+            url: Url::parse("https://releases.kytrix.xyz/kytrix-0.1.0-setup.exe").expect("url"),
+            format: ReleaseFormat::Nsis,
+        },
+    );
+    let mut notes = BTreeMap::new();
+    notes.insert(
+        SmolStr::new_static("en"),
+        "Improved Obsidian Quartz rendering and low-latency feeds.".to_owned(),
+    );
+    let manifest = ReleaseManifest {
+        version: Version::new(0, 1, 0),
+        notes,
+        pub_date: Some(SmolStr::new_static("2026-07-15")),
+        platforms,
+    };
+
+    let mut h = TestHarness::build(false, Some(manifest.clone()), fixed);
+
+    h.shell.services().updater.check_now();
+    h.wait_until(Duration::from_secs(3), |h| {
+        matches!(
+            h.shell.services().updater.phase(),
+            UpdaterPhase::Available(_)
+        )
+    });
+    assert!(h.shell.services().updater.phase().shows_titlebar_badge());
+
+    h.shell.updater_dialog_mut().open();
+    h.step_ms(16.0);
+    assert!(h.shell.updater_dialog().is_open());
+
+    h.shell.services().updater.start_download(manifest);
+    h.wait_until(Duration::from_secs(3), |h| !h.downloads.tasks().is_empty());
+    let task_id = h.downloads.tasks()[0].id;
+    h.downloads.set_progress(task_id, 500_000, 1_000_000, 18.4);
+    h.wait_until(Duration::from_secs(3), |h| {
+        matches!(
+            h.shell.services().updater.phase(),
+            UpdaterPhase::Downloading {
+                percent: Some(50),
+                ..
+            }
+        )
+    });
+
+    h.shell.services().updater.pause_download();
+    h.wait_until(Duration::from_secs(3), |h| {
+        matches!(
+            h.shell.services().updater.phase(),
+            UpdaterPhase::Downloading { paused: true, .. }
+        )
+    });
+
+    h.shell.services().updater.resume_download();
+    h.wait_until(Duration::from_secs(3), |h| {
+        matches!(
+            h.shell.services().updater.phase(),
+            UpdaterPhase::Downloading { paused: false, .. }
+        )
+    });
+
+    h.downloads.complete(task_id);
+    h.wait_until(Duration::from_secs(3), |h| {
+        matches!(
+            h.shell.services().updater.phase(),
+            UpdaterPhase::ReadyToInstall { .. }
+        )
+    });
+
+    h.shell.services().updater.install_ready();
+    h.wait_until(Duration::from_secs(3), |h| {
+        h.installer.installed.load(Ordering::Acquire) && h.shell.services().updater.quit_requested()
+    });
+    h.step_ms(16.0);
+    let cmds = h.shell.drain_host_commands();
+    assert!(cmds.contains(&ShellHostCommand::CloseWindow));
+    h.shell.updater_dialog_mut().close();
+    h.step_ms(16.0);
+    assert!(!h.shell.updater_dialog().is_open());
+
+    let updated_at = UnixMillis::new(1_784_125_800_000).expect("ts");
+    let _ = h.market_ws_tx.send(Arc::from(vec![
+        WsConnectionMetrics {
+            id: SmolStr::new_static("binance:spot"),
+            label: SmolStr::new_static("Binance"),
+            short_label: SmolStr::new_static("BIN"),
+            scope: SmolStr::new_static("spot"),
+            state: WsConnectionState::Connected,
+            rtt_ms: Some(24),
+            updated_at,
+        },
+        WsConnectionMetrics {
+            id: SmolStr::new_static("okx:swap"),
+            label: SmolStr::new_static("OKX"),
+            short_label: SmolStr::new_static("OKX"),
+            scope: SmolStr::new_static("swap"),
+            state: WsConnectionState::Connected,
+            rtt_ms: Some(92),
+            updated_at,
+        },
+        WsConnectionMetrics {
+            id: SmolStr::new_static("longbridge"),
+            label: SmolStr::new_static("Longbridge"),
+            short_label: SmolStr::new_static("LB"),
+            scope: SmolStr::new_static("quote"),
+            state: WsConnectionState::Reconnecting,
+            rtt_ms: Some(185),
+            updated_at,
+        },
+    ]));
+    let _ = h.kytrix_ws_tx.send(Some(WsConnectionMetrics {
+        id: SmolStr::new_static("kytrix:cloud"),
+        label: SmolStr::new_static("Kytrix"),
+        short_label: SmolStr::new_static("KX"),
+        scope: SmolStr::new_static("cloud"),
+        state: WsConnectionState::Connected,
+        rtt_ms: Some(18),
+        updated_at,
+    }));
+    h.step_ms(16.0);
+
+    h.shell.statusbar_mut().toggle_sessions_popover();
+    h.step_ms(16.0);
+    assert!(h.shell.statusbar().sessions_popover_open());
+
+    h.shell.statusbar_mut().toggle_ws_popover();
+    h.step_ms(16.0);
+    assert!(h.shell.statusbar().ws_popover_open());
+    assert!(!h.shell.statusbar().sessions_popover_open());
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    h.step_ms(16.0);
+    assert!(!h.shell.statusbar().ws_popover_open());
+}

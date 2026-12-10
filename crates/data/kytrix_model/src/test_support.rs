@@ -93,11 +93,11 @@ impl FakeKytrixHub {
     }
 
     pub fn set_session(&self, state: AuthSessionState) {
-        let _ = self.session_tx.send(state);
+        let _ = self.session_tx.send_replace(state);
     }
 
     pub fn set_entitlements(&self, entitlements: Option<SessionEntitlements>) {
-        let _ = self.entitlements_tx.send(entitlements);
+        let _ = self.entitlements_tx.send_replace(entitlements);
     }
 }
 
@@ -129,11 +129,18 @@ impl KytrixAuthService for FakeKytrixHub {
             let started = LoginFlowStarted { authorize_url: url };
             let completion: BoxFuture<'static, Result<AccountIdentity, KytrixError>> =
                 Box::pin(async move {
-                    let _ = tx.send(AuthSessionState::SignedIn(identity.clone()));
+                    let _ = tx.send_replace(AuthSessionState::SignedIn(identity.clone()));
                     Ok(identity)
                 });
             Ok((started, completion))
         })
+    }
+
+    fn cancel_pending_login(&self) {}
+
+    fn restore_session(&self) -> BoxFuture<'_, Result<AuthSessionState, KytrixError>> {
+        let current = self.session_tx.borrow().clone();
+        Box::pin(async move { Ok(current) })
     }
 
     fn dashboard_handoff_url(&self) -> BoxFuture<'_, Result<SmolStr, KytrixError>> {
@@ -142,7 +149,7 @@ impl KytrixAuthService for FakeKytrixHub {
     }
 
     fn sign_out(&self) -> BoxFuture<'_, Result<(), KytrixError>> {
-        let _ = self.session_tx.send(AuthSessionState::SignedOut);
+        let _ = self.session_tx.send_replace(AuthSessionState::SignedOut);
         Box::pin(async { Ok(()) })
     }
 }

@@ -66,6 +66,7 @@ fn decimal_helpers_and_formatting() {
 #[test]
 fn unix_millis_arithmetic_and_serde() {
     assert_eq!(UnixMillis::default(), UnixMillis::ZERO);
+    assert!(UnixMillis::now().as_i64() > 0);
     assert_eq!(UnixMillis::new(-1), None);
     let ts = UnixMillis::new(1_700_000_000_000).unwrap();
     assert_eq!(ts.as_i64(), 1_700_000_000_000);
@@ -433,4 +434,34 @@ fn download_and_release_contracts() {
         platforms: BTreeMap::new(),
     };
     assert_eq!(empty_manifest.note_for("en"), None);
+}
+
+#[test]
+fn ws_connection_metrics_roundtrip_and_traits() {
+    use crate::{WsConnectionMetrics, WsConnectionState};
+
+    for state in [
+        WsConnectionState::Connecting,
+        WsConnectionState::Connected,
+        WsConnectionState::Reconnecting,
+    ] {
+        assert_eq!(clone_val(&state), state);
+        assert!(!format!("{state:?}").is_empty());
+    }
+    assert_ne!(WsConnectionState::Connecting, WsConnectionState::Connected);
+
+    let metrics = WsConnectionMetrics {
+        id: SmolStr::new_static("binance:spot"),
+        label: SmolStr::new_static("Binance"),
+        short_label: SmolStr::new_static("BN"),
+        scope: SmolStr::new_static("SPOT"),
+        state: WsConnectionState::Connected,
+        rtt_ms: Some(18),
+        updated_at: UnixMillis::new(1_700_000_000_000).unwrap(),
+    };
+    assert_eq!(clone_val(&metrics), metrics);
+    assert!(!format!("{metrics:?}").is_empty());
+    let mut different = metrics.clone();
+    different.rtt_ms = Some(42);
+    assert_ne!(metrics, different);
 }

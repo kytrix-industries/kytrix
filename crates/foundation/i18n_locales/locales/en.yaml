@@ -1439,3 +1439,100 @@ prediction_selector:
   translate_tooltip_page_loading: Wait for the page to finish loading
   translate_tooltip_unavailable: Local translation is not available in this build
   translating: Translating…
+
+shell:
+  market_hours:
+    americas: US
+    europe: EU
+    asia: ASIA
+    pre: Pre
+    open: Open
+    lunch: Lunch
+    post: Post
+    overnight: Overnight
+    closed: Closed
+    title: Global Equity Sessions
+    nyse_nasdaq: Americas · NYSE / NASDAQ
+    lse_xetra: Europe · LSE / XETRA
+    tse_hkex_sse: Asia · TSE / HKEX / SSE
+  ws_status:
+    title: Active WebSocket Connections
+    connected: Connected
+    connecting: Connecting
+    reconnecting: Reconnecting
+    no_connections: Idle
+    active_count: "%{count} active"
+  workspace:
+    title: Workspaces
+    add: New workspace
+    rename: Rename
+    delete: Delete
+    pin: Pin panel
+    unpin: Unpin panel
+    name_placeholder: Workspace name
+    empty_name: Workspace name cannot be empty
+    duplicate_name: A workspace with this name already exists
+    shortcut_hint: Switch with Ctrl+1..9
+    delete_confirm: 'Delete workspace "%{name}" and its pane layout?'
+  settings:
+    market_color_scheme: Market color scheme
+    market_color_international: International (Green Up)
+    market_color_asia: Asia (Red Up)
+    density: Density
+    density_compact: Compact
+    density_balanced: Balanced
+    density_comfortable: Comfortable
+    glass_restraint: Glass frost intensity
+    glass_subtle: Subtle
+    glass_standard: Standard
+    glass_crisp: Crisp
+    reduce_motion: Reduce motion
+    protocol: Protocol
+    protocol_http: HTTP
+    protocol_socks5: SOCKS5
+    check_updates: Check for updates
+    checking_updates: Checking…
+    up_to_date: Kytrix is up to date
+    update_available: "Update available: v%{version}"
+    view_release_notes: View release notes
+    account_card_signed_out: Sign in to Kytrix
+    account_card_signed_out_sub: Unlock cloud intelligence & entitlements
+    account_card_manage: Account & subscription
+    entitlements_title: Active Entitlements
+    copy_address: Copy address
+    copied: Copied
+    sign_in_browser: Sign in with browser
+    cancel_sign_in: Cancel sign-in
+    sign_in_waiting: Finish signing in and authorizing in your browser.
+    sign_out: Sign out
+    open_dashboard: Open dashboard
+    account_title: Account & Subscription
+    venues_public_note: Public market data enabled; no API credentials required.
+  venues:
+    title: Market Data Sources
+    loaded_count: "%{loaded}/%{total}"
+    load: Load
+    reload: Reload
+    loading: Loading…
+    failed: Failed
+    credentials_needed: Credentials required
+    configure_credentials: Configure
+  selector:
+    trading_title: Select Instrument
+    prediction_title: Select Prediction Event
+    filter_placeholder: Filter symbols…
+    no_instruments: No matching instruments
+    unloaded_market: Load a market source from the top bar first
+    scopes: Market Scopes
+  updater:
+    update_now: Download & Update
+    install_now: Install & Restart
+    installing: Installing update…
+    ready_title: Update Ready
+    ready_message: The new version has been downloaded. Installing will close Kytrix to finish setup.
+    open_releases: Open release page
+    unsupported_platform: Automatic install is not available for this package format. Download the latest release manually.
+    pause: Pause
+    resume: Resume
+    downloading: "Downloading %{percent}% (%{speed})"
+    paused: "Paused %{percent}%"

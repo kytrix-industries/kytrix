@@ -1419,6 +1419,8 @@ fn ws_client_edge_cases_all_streams_reauth_and_proxy_errors() {
         );
 
         let _ = client.fetch_pentagon_pizza().await;
+        let ws_metrics_rx = client.subscribe_ws_metrics();
+        let _ = ws_metrics_rx.borrow().clone();
         client.shutdown();
     });
 }

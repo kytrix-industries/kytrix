@@ -5,7 +5,7 @@ use std::sync::{
 
 use ahash::AHashMap;
 use config::{SecretStore, VenuesSnapshot};
-use data_core::{BoxFuture, DataStream, EvmAddress, UnixMillis};
+use data_core::{BoxFuture, DataStream, EvmAddress, UnixMillis, WsConnectionMetrics};
 use market_model::{
     Adjustment, Candle, CandleQuery, CapabilityId, CatalogReader, CatalogSnapshot, ForceOrder,
     HyperliquidWalletSource, ListingKey, LongShortRatioPoint, MarketDataSource, MarketError,
@@ -106,6 +106,10 @@ impl MarketHub {
 
     pub fn ws_pool(&self) -> &Arc<WsConnectionPool> {
         &self.ctx.ws_pool
+    }
+
+    pub fn subscribe_ws_metrics(&self) -> watch::Receiver<Arc<[WsConnectionMetrics]>> {
+        self.ctx.ws_pool.subscribe_metrics()
     }
 
     fn adapter(&self, venue: VenueId) -> Result<&Arc<dyn VenueAdapter>, MarketError> {
@@ -210,7 +214,9 @@ async fn watch_config_changes(
             }
             Ok(()) = venues_rx.changed() => {
                 let snap = venues_rx.borrow_and_update().clone();
-                pool.invalidate_stale(0, None, Some((VenueId::Longbridge, snap.generation)));
+                for venue in [VenueId::Binance, VenueId::Okx, VenueId::Longbridge] {
+                    pool.invalidate_stale(0, None, Some((venue, snap.generation)));
+                }
             }
         }
     }

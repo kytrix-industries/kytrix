@@ -4,6 +4,7 @@ mod download;
 mod error;
 mod stream;
 mod time;
+mod ws_metrics;
 
 #[cfg(test)]
 mod data_core_tests;
@@ -24,3 +25,4 @@ pub use stream::{
     data_stream_channel,
 };
 pub use time::UnixMillis;
+pub use ws_metrics::{WsConnectionMetrics, WsConnectionState};

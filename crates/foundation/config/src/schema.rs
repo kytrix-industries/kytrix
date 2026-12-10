@@ -19,6 +19,37 @@ pub enum Appearance {
     System,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum MarketColorScheme {
+    #[default]
+    #[serde(rename = "international")]
+    International,
+    #[serde(rename = "asia")]
+    Asia,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum UiDensity {
+    #[serde(rename = "compact")]
+    Compact,
+    #[default]
+    #[serde(rename = "balanced")]
+    Balanced,
+    #[serde(rename = "comfortable")]
+    Comfortable,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum GlassRestraint {
+    #[serde(rename = "subtle")]
+    Subtle,
+    #[default]
+    #[serde(rename = "standard")]
+    Standard,
+    #[serde(rename = "crisp")]
+    Crisp,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DataTimeZone(i8);
 
@@ -301,6 +332,10 @@ pub struct TranslationSettings {
 #[serde(default)]
 pub struct AppConfig {
     pub appearance: Appearance,
+    pub market_color_scheme: MarketColorScheme,
+    pub density: UiDensity,
+    pub glass_restraint: GlassRestraint,
+    pub reduce_motion: bool,
     pub locale: Locale,
     pub data_time_zone: DataTimeZone,
     pub account: Option<AccountMeta>,

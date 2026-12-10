@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use ahash::AHashSet;
-use data_core::{BoxFuture, DataStream, data_stream_channel};
+use data_core::{BoxFuture, DataStream, WsConnectionMetrics, data_stream_channel};
 use kytrix_model::{
     CryptocurrencyEtf, FearAndGreedIndex, FinancialCalendar, FinancialIndexTick,
     FinancialIndicesCatalog, KytrixDataSource, KytrixError, MutationOutcome, NewsItem,
@@ -37,6 +37,7 @@ struct ClientInner {
     endpoints: KytrixEndpoints,
     stream_capacity: usize,
     entitlements_tx: watch::Sender<Option<SessionEntitlements>>,
+    ws_metrics_tx: watch::Sender<Option<WsConnectionMetrics>>,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     shutdown: CancellationToken,
 }
@@ -103,6 +104,7 @@ impl KytrixClient {
         connector: WsConnectFn,
     ) -> Self {
         let (entitlements_tx, _) = watch::channel(None);
+        let (ws_metrics_tx, _) = watch::channel(None);
         let shutdown = transport.lifecycle().token().child_token();
         let stream_capacity = config.stream_capacity;
         let cmd_tx = SessionActor::spawn(SessionActorArgs {
@@ -114,6 +116,7 @@ impl KytrixClient {
             clock,
             connector,
             entitlements_tx: entitlements_tx.clone(),
+            ws_metrics_tx: ws_metrics_tx.clone(),
             shutdown: shutdown.clone(),
         });
         Self {
@@ -121,10 +124,15 @@ impl KytrixClient {
                 endpoints,
                 stream_capacity,
                 entitlements_tx,
+                ws_metrics_tx,
                 cmd_tx,
                 shutdown,
             }),
         }
+    }
+
+    pub fn subscribe_ws_metrics(&self) -> watch::Receiver<Option<WsConnectionMetrics>> {
+        self.inner.ws_metrics_tx.subscribe()
     }
 
     pub fn shutdown(&self) {

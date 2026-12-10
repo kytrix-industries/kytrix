@@ -24,6 +24,8 @@ pub trait KytrixAuthService: Send + Sync {
     fn start_browser_login(
         &self,
     ) -> BoxFuture<'_, Result<(LoginFlowStarted, LoginCompletion), KytrixError>>;
+    fn cancel_pending_login(&self);
+    fn restore_session(&self) -> BoxFuture<'_, Result<AuthSessionState, KytrixError>>;
     fn dashboard_handoff_url(&self) -> BoxFuture<'_, Result<SmolStr, KytrixError>>;
     fn sign_out(&self) -> BoxFuture<'_, Result<(), KytrixError>>;
 }

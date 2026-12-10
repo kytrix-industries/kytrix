@@ -42,6 +42,14 @@ impl WaylandWindow {
     pub fn ime_mut(&mut self) -> &mut WaylandTextInputV3 {
         &mut self.ime
     }
+
+    pub fn close_requested(&self) -> bool {
+        self.closed
+    }
+
+    pub fn is_system_dark_mode() -> bool {
+        true
+    }
 }
 
 impl PlatformWindow for WaylandWindow {

@@ -1,0 +1,876 @@
+use std::sync::{Arc, OnceLock, mpsc::Sender};
+
+use ahash::AHashMap;
+use bytes::Bytes;
+use config::{AccountMeta, AccountWalletKind, AppConfig};
+use i18n::Locale;
+use kytrix_model::{AccountIdentity, AuthSessionState, EntitlementValue, PlanCode, WalletKind};
+use smol_str::{SmolStr, format_smolstr};
+use ui_core::{
+    chart::{ChartContent, ChartLayer, PolylineLayer},
+    math::{LogicalEdges, LogicalPoint, px},
+    resources::{DecodedImage, ImageContent, ImageFit, ResourceId, ResourceManager},
+    style::{LayoutStyle, VisualStyle},
+    tree::NodeId,
+};
+use ui_kit::{
+    controls::{AlertBanner, AlertTone, Badge, BadgeTone, Button, ButtonTone, Spinner},
+    kit::{IconName, Separator, UiContext},
+    theme::{ControlSize, TextRole},
+};
+
+use super::{
+    ActionQueue, AsyncResult, SettingsAction, SettingsContext, SettingsEvent, SubModal,
+    mount_section_card, mount_submodal_frame, push_action, strip_html_paragraph,
+};
+
+const AVATAR_RESOURCE_BASE: u32 = 500_000;
+
+#[derive(Clone, Debug)]
+pub enum AccountAction {
+    StartSignIn,
+    CancelSignIn,
+    CopyWalletAddress(SmolStr),
+    OpenDashboard,
+    RequestSignOut,
+    ConfirmSignOut,
+}
+
+#[derive(Default)]
+pub(super) struct AccountState {
+    pub error: Option<SmolStr>,
+    pub copied_address: bool,
+    pub login_cancelled: bool,
+    pub dashboard_loading: bool,
+    pub sign_out_pending: bool,
+}
+
+pub(super) struct AvatarImageCache {
+    resources: ResourceManager,
+    svg_seed: Option<SmolStr>,
+    svg_id: Option<ResourceId>,
+    rasters: AHashMap<u32, (ResourceId, Arc<DecodedImage>)>,
+}
+
+impl Default for AvatarImageCache {
+    fn default() -> Self {
+        Self {
+            resources: ResourceManager::new(16 * 1024 * 1024),
+            svg_seed: None,
+            svg_id: None,
+            rasters: AHashMap::with_capacity(4),
+        }
+    }
+}
+
+impl AvatarImageCache {
+    pub fn avatar_for(
+        &mut self,
+        seed: &str,
+        stored_svg: Option<&str>,
+        size_px: u32,
+    ) -> Option<(ResourceId, Arc<DecodedImage>)> {
+        let key = SmolStr::new(seed);
+        if self.svg_seed.as_ref() != Some(&key) {
+            self.rasters.clear();
+            let svg = match stored_svg {
+                Some(raw) if !raw.trim().is_empty() => raw.to_owned(),
+                _ => generate_gaze_avatar_svg(seed),
+            };
+            self.svg_seed = Some(key);
+            self.svg_id = if svg.is_empty() {
+                None
+            } else {
+                self.resources
+                    .load_svg_sync(Bytes::from(svg.into_bytes()))
+                    .ok()
+            };
+        }
+
+        if let Some(existing) = self.rasters.get(&size_px) {
+            return Some((existing.0, Arc::clone(&existing.1)));
+        }
+
+        let svg_id = self.svg_id?;
+        let image = self.resources.svg_raster(svg_id, size_px, size_px)?;
+        let size_slot = if size_px <= 32 { 0 } else { 1 };
+        let gpu_id = ResourceId(
+            AVATAR_RESOURCE_BASE
+                .saturating_add(svg_id.0.saturating_mul(4))
+                .saturating_add(size_slot),
+        );
+        self.rasters.insert(size_px, (gpu_id, Arc::clone(&image)));
+        Some((gpu_id, image))
+    }
+}
+
+pub fn shorten_wallet_address(kind: WalletKind, addr: &str) -> SmolStr {
+    let prefix_len = match kind {
+        WalletKind::Ethereum => 10,
+        WalletKind::Solana => 8,
+    };
+    let suffix_len = 8;
+    let total_chars = addr.chars().count();
+    if total_chars <= prefix_len + suffix_len + 3 {
+        return SmolStr::new(addr);
+    }
+    let prefix: String = addr.chars().take(prefix_len).collect();
+    let suffix: String = addr
+        .chars()
+        .skip(total_chars - suffix_len)
+        .take(suffix_len)
+        .collect();
+    format_smolstr!("{prefix}...{suffix}")
+}
+
+fn json_escape_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn generate_gaze_avatar_svg(seed: &str) -> String {
+    static STYLE: OnceLock<Option<dicebear_core::Style>> = OnceLock::new();
+    let style = STYLE
+        .get_or_init(|| dicebear_core::Style::from_str(dicebear_styles::GAZE).ok())
+        .as_ref();
+    let Some(style) = style else {
+        return String::new();
+    };
+    let escaped = json_escape_string(seed);
+    let payload = format!("{{\"seed\":{escaped}}}");
+    let options = payload.parse().unwrap_or_default();
+    dicebear_core::Avatar::new(style, options)
+        .map(|avatar| avatar.to_svg().to_owned())
+        .unwrap_or_default()
+}
+
+pub fn rasterize_svg_rgba(svg: &str, size_px: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if size_px == 0 || svg.trim().is_empty() {
+        return None;
+    }
+    let dim = size_px.min(1024);
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).ok()?;
+    let natural = tree.size();
+    let nw = natural.width().max(1.0);
+    let nh = natural.height().max(1.0);
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(dim, dim)?;
+    let transform = resvg::tiny_skia::Transform::from_scale(dim as f32 / nw, dim as f32 / nh);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    Some((dim, dim, pixmap.take()))
+}
+
+pub(super) fn plan_badge(plan: PlanCode) -> (SmolStr, BadgeTone) {
+    match plan {
+        PlanCode::Free => (SmolStr::new_static("Free"), BadgeTone::Neutral),
+        PlanCode::Plus => (SmolStr::new_static("Plus"), BadgeTone::Info),
+        PlanCode::Pro => (SmolStr::new_static("Pro"), BadgeTone::Accent),
+    }
+}
+
+fn chain_badge(kind: WalletKind) -> (SmolStr, BadgeTone) {
+    match kind {
+        WalletKind::Ethereum => (SmolStr::new_static("ETH"), BadgeTone::Info),
+        WalletKind::Solana => (SmolStr::new_static("SOL"), BadgeTone::Up),
+    }
+}
+
+fn wallet_monogram(addr: &str) -> SmolStr {
+    let trimmed = addr.strip_prefix("0x").unwrap_or(addr);
+    let chars: String = trimmed.chars().take(2).collect();
+    if chars.is_empty() {
+        SmolStr::new_static("KX")
+    } else {
+        SmolStr::new(chars.to_ascii_uppercase())
+    }
+}
+
+fn to_account_wallet_kind(kind: WalletKind) -> AccountWalletKind {
+    match kind {
+        WalletKind::Ethereum => AccountWalletKind::Ethereum,
+        WalletKind::Solana => AccountWalletKind::Solana,
+    }
+}
+
+pub(super) fn mount_user_silhouette(ui: &mut UiContext<'_>, parent: NodeId, size: f32) -> NodeId {
+    let s = size.max(12.0);
+    let color = ui.theme.palette.text_secondary;
+    let sw = px((1.4 * (s / 16.0)).clamp(1.1, 2.0));
+    let mut content = ChartContent::default();
+
+    let mut head = Vec::with_capacity(14);
+    for i in 0..14 {
+        let a = (i as f32 / 14.0) * std::f32::consts::TAU;
+        head.push(LogicalPoint::new(
+            px((0.50 + 0.17 * a.cos()) * s),
+            px((0.34 + 0.17 * a.sin()) * s),
+        ));
+    }
+    content.layers.push(ChartLayer::Polyline(
+        PolylineLayer::new(head, sw, color).closed(true),
+    ));
+
+    let mut shoulders = Vec::with_capacity(11);
+    for i in 0..=10 {
+        let t = i as f32 / 10.0;
+        let angle = std::f32::consts::PI + t * std::f32::consts::PI;
+        shoulders.push(LogicalPoint::new(
+            px((0.50 + 0.30 * angle.cos()) * s),
+            px((0.84 + 0.22 * angle.sin()) * s),
+        ));
+    }
+    content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
+        shoulders, sw, color,
+    )));
+
+    ui.mount_chart(
+        parent,
+        content,
+        LayoutStyle::default().size(px(s), px(s)).flex_shrink(0.0),
+    )
+}
+
+pub(super) fn mount_avatar_circle(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    identity: &AccountIdentity,
+    cfg: &AppConfig,
+    cache: &mut AvatarImageCache,
+    size_px: f32,
+) -> NodeId {
+    let radius = px(size_px * 0.5);
+    let raster_dim = (size_px.round().max(16.0) as u32).saturating_mul(2);
+    if let Some((resource_id, image)) = cache.avatar_for(
+        identity.wallet_address.as_str(),
+        cfg.avatar.as_deref(),
+        raster_dim,
+    ) {
+        let content = ImageContent::new(resource_id, image).with_fit(ImageFit::Cover);
+        return ui.mount_image(
+            parent,
+            content,
+            LayoutStyle::default()
+                .size(px(size_px), px(size_px))
+                .flex_shrink(0.0),
+            radius,
+        );
+    }
+
+    let badge = ui.mount_box(
+        parent,
+        LayoutStyle::default()
+            .row()
+            .size(px(size_px), px(size_px))
+            .align_center()
+            .justify_center()
+            .flex_shrink(0.0),
+        VisualStyle::default()
+            .with_background(ui.theme.palette.accent_soft)
+            .with_radius(radius)
+            .with_border(px(1.0), ui.theme.palette.accent_border),
+    );
+    ui.mount_text(
+        badge,
+        wallet_monogram(identity.wallet_address.as_str()),
+        if size_px >= 40.0 {
+            TextRole::PanelTitle
+        } else {
+            TextRole::Micro
+        },
+        ui.theme.palette.accent,
+        LayoutStyle::default(),
+    );
+    badge
+}
+
+pub(super) fn apply_action(
+    action: AccountAction,
+    state: &mut AccountState,
+    sub_modal: &mut Option<SubModal>,
+    ctx: &SettingsContext<'_>,
+    async_tx: &Sender<AsyncResult>,
+    events: &mut Vec<SettingsEvent>,
+) {
+    match action {
+        AccountAction::StartSignIn => {
+            state.error = None;
+            state.login_cancelled = false;
+            *sub_modal = Some(SubModal::SignInWaiting);
+            let auth = Arc::clone(&ctx.services.auth);
+            let config = Arc::clone(&ctx.services.config);
+            let tx = async_tx.clone();
+            ctx.services.runtime.spawn(async move {
+                match auth.start_browser_login().await {
+                    Ok((started, completion)) => {
+                        let _ = tx.send(AsyncResult::LoginFlowStarted {
+                            authorize_url: started.authorize_url,
+                        });
+                        match completion.await {
+                            Ok(identity) => {
+                                let svg =
+                                    generate_gaze_avatar_svg(identity.wallet_address.as_str());
+                                let meta = AccountMeta {
+                                    user_id: identity.user_id.clone(),
+                                    wallet_address: identity.wallet_address.clone(),
+                                    wallet_kind: to_account_wallet_kind(identity.wallet_kind),
+                                };
+                                let avatar_opt = (!svg.is_empty()).then_some(svg);
+                                let _ = config.update(|cfg| {
+                                    cfg.account = Some(meta);
+                                    cfg.avatar = avatar_opt;
+                                    Ok(())
+                                });
+                                let _ = tx.send(AsyncResult::LoginCompleted(Ok(identity)));
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AsyncResult::LoginCompleted(Err(SmolStr::new(
+                                    err.to_string(),
+                                ))));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(AsyncResult::LoginCompleted(Err(SmolStr::new(
+                            err.to_string(),
+                        ))));
+                    }
+                }
+            });
+        }
+        AccountAction::CancelSignIn => {
+            state.login_cancelled = true;
+            ctx.services.auth.cancel_pending_login();
+            if matches!(sub_modal, Some(SubModal::SignInWaiting)) {
+                *sub_modal = None;
+            }
+        }
+        AccountAction::CopyWalletAddress(addr) => {
+            state.copied_address = true;
+            events.push(SettingsEvent::CopyClipboard(addr));
+        }
+        AccountAction::OpenDashboard => {
+            if state.dashboard_loading {
+                return;
+            }
+            state.error = None;
+            state.dashboard_loading = true;
+            let auth = Arc::clone(&ctx.services.auth);
+            let tx = async_tx.clone();
+            ctx.services.runtime.spawn(async move {
+                let outcome = auth
+                    .dashboard_handoff_url()
+                    .await
+                    .map_err(|err| SmolStr::new(err.to_string()));
+                let _ = tx.send(AsyncResult::DashboardUrlReady(outcome));
+            });
+        }
+        AccountAction::RequestSignOut => {
+            state.error = None;
+            *sub_modal = Some(SubModal::SignOutConfirm);
+        }
+        AccountAction::ConfirmSignOut => {
+            if state.sign_out_pending {
+                return;
+            }
+            state.sign_out_pending = true;
+            state.copied_address = false;
+            *sub_modal = None;
+            let auth = Arc::clone(&ctx.services.auth);
+            let config = Arc::clone(&ctx.services.config);
+            let tx = async_tx.clone();
+            ctx.services.runtime.spawn(async move {
+                let sign_out_res = auth.sign_out().await;
+                let config_res = config.update(|cfg| {
+                    cfg.account = None;
+                    cfg.avatar = None;
+                    Ok(())
+                });
+                let result = match (sign_out_res, config_res) {
+                    (Ok(()), Ok(_)) => Ok(()),
+                    (Err(err), _) => Err(SmolStr::new(err.to_string())),
+                    (Ok(()), Err(err)) => Err(SmolStr::new(err.to_string())),
+                };
+                let _ = tx.send(AsyncResult::SignOutCompleted(result));
+            });
+        }
+    }
+}
+
+pub(super) fn mount_account(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    cfg: &AppConfig,
+    state: &AccountState,
+    avatar_cache: &mut AvatarImageCache,
+    ctx: &SettingsContext<'_>,
+    actions: &ActionQueue,
+) {
+    let tr = ctx.tr;
+    if let Some(err) = &state.error {
+        AlertBanner::new(err.clone(), AlertTone::Danger).mount(ui, parent);
+    }
+
+    match ctx.auth_state {
+        AuthSessionState::SignedIn(identity) => {
+            mount_signed_in_panel(
+                ui,
+                parent,
+                SignedInView {
+                    identity,
+                    cfg,
+                    state,
+                    ctx,
+                },
+                avatar_cache,
+                actions,
+            );
+        }
+        AuthSessionState::SignedOut
+        | AuthSessionState::Invalidated
+        | AuthSessionState::RefreshOutcomeUnknown => {
+            mount_signed_out_panel(ui, parent, ctx.auth_state, tr, actions);
+        }
+    }
+}
+
+fn mount_signed_out_panel(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    auth_state: &AuthSessionState,
+    tr: &i18n::Translate,
+    actions: &ActionQueue,
+) {
+    match auth_state {
+        AuthSessionState::Invalidated => {
+            AlertBanner::new(tr.text("error.account.invalid_grant"), AlertTone::Warning)
+                .mount(ui, parent);
+        }
+        AuthSessionState::RefreshOutcomeUnknown => {
+            AlertBanner::new(tr.text("error.account.refresh_unknown"), AlertTone::Warning)
+                .mount(ui, parent);
+        }
+        _ => {}
+    }
+
+    let card = mount_section_card(ui, parent, None, None);
+    let content = ui.mount_box(
+        card,
+        LayoutStyle::default()
+            .column()
+            .width_percent(1.0)
+            .padding(LogicalEdges::xy(px(8.0), px(12.0)))
+            .align_center()
+            .gap(px(0.0), px(10.0)),
+        VisualStyle::default(),
+    );
+
+    let icon_ring = ui.mount_box(
+        content,
+        LayoutStyle::default()
+            .row()
+            .size(px(48.0), px(48.0))
+            .align_center()
+            .justify_center(),
+        VisualStyle::default()
+            .with_background(ui.theme.palette.sunken)
+            .with_radius(px(24.0))
+            .with_border(px(1.0), ui.theme.palette.divider),
+    );
+    mount_user_silhouette(ui, icon_ring, 24.0);
+
+    ui.mount_text(
+        content,
+        tr.text("shell.settings.account_card_signed_out"),
+        TextRole::Heading,
+        ui.theme.palette.text_primary,
+        LayoutStyle::default(),
+    );
+    ui.mount_text(
+        content,
+        tr.text("shell.settings.account_card_signed_out_sub"),
+        TextRole::Body,
+        ui.theme.palette.text_secondary,
+        LayoutStyle::default(),
+    );
+
+    let sign_in_actions = actions.clone();
+    Button::new(tr.text("shell.settings.sign_in_browser"))
+        .tone(ButtonTone::Primary)
+        .size(ControlSize::Md)
+        .leading_icon(IconName::ExternalLink)
+        .mount_with(ui, content, move || {
+            push_action(
+                &sign_in_actions,
+                SettingsAction::Account(AccountAction::StartSignIn),
+            );
+        });
+}
+
+struct SignedInView<'a> {
+    identity: &'a AccountIdentity,
+    cfg: &'a AppConfig,
+    state: &'a AccountState,
+    ctx: &'a SettingsContext<'a>,
+}
+
+fn mount_signed_in_panel(
+    ui: &mut UiContext<'_>,
+    parent: NodeId,
+    view: SignedInView<'_>,
+    avatar_cache: &mut AvatarImageCache,
+    actions: &ActionQueue,
+) {
+    let SignedInView {
+        identity,
+        cfg,
+        state,
+        ctx,
+    } = view;
+    let entitlements = ctx.entitlements;
+    let tr = ctx.tr;
+    let profile_card = mount_section_card(ui, parent, None, None);
+    let top_row = ui.mount_box(
+        profile_card,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .align_center()
+            .gap(px(14.0), px(0.0)),
+        VisualStyle::default(),
+    );
+    mount_avatar_circle(ui, top_row, identity, cfg, avatar_cache, 56.0);
+
+    let info_col = ui.mount_box(
+        top_row,
+        LayoutStyle::default()
+            .column()
+            .flex_grow(1.0)
+            .gap(px(0.0), px(5.0)),
+        VisualStyle::default(),
+    );
+    let badge_row = ui.mount_box(
+        info_col,
+        LayoutStyle::default()
+            .row()
+            .align_center()
+            .gap(px(6.0), px(0.0)),
+        VisualStyle::default(),
+    );
+    let (chain_label, chain_tone) = chain_badge(identity.wallet_kind);
+    Badge::new(chain_label)
+        .tone(chain_tone)
+        .mount(ui, badge_row);
+
+    let effective_plan = entitlements.map_or(identity.plan, |ent| ent.plan);
+    let (plan_label, plan_tone) = plan_badge(effective_plan);
+    Badge::new(plan_label).tone(plan_tone).mount(ui, badge_row);
+
+    ui.mount_text(
+        info_col,
+        shorten_wallet_address(identity.wallet_kind, identity.wallet_address.as_str()),
+        TextRole::Heading,
+        ui.theme.palette.text_primary,
+        LayoutStyle::default(),
+    );
+    ui.mount_text(
+        info_col,
+        identity.wallet_address.clone(),
+        TextRole::Code,
+        ui.theme.palette.text_muted,
+        LayoutStyle::default(),
+    );
+
+    let copy_label = if state.copied_address {
+        tr.text("shell.settings.copied")
+    } else {
+        tr.text("shell.settings.copy_address")
+    };
+    let copy_addr = identity.wallet_address.clone();
+    let copy_actions = actions.clone();
+    Button::new(copy_label)
+        .tone(ButtonTone::Glass)
+        .size(ControlSize::Sm)
+        .leading_icon(if state.copied_address {
+            IconName::Check
+        } else {
+            IconName::Copy
+        })
+        .mount_with(ui, top_row, move || {
+            push_action(
+                &copy_actions,
+                SettingsAction::Account(AccountAction::CopyWalletAddress(copy_addr.clone())),
+            );
+        });
+
+    Separator::horizontal().mount(ui, profile_card);
+
+    let btn_row = ui.mount_box(
+        profile_card,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .align_center()
+            .justify_between()
+            .gap(px(8.0), px(0.0)),
+        VisualStyle::default(),
+    );
+    let dash_actions = actions.clone();
+    Button::new(tr.text("shell.settings.open_dashboard"))
+        .tone(ButtonTone::Glass)
+        .size(ControlSize::Sm)
+        .leading_icon(IconName::ExternalLink)
+        .disabled(state.dashboard_loading)
+        .mount_with(ui, btn_row, move || {
+            push_action(
+                &dash_actions,
+                SettingsAction::Account(AccountAction::OpenDashboard),
+            );
+        });
+
+    let sign_out_actions = actions.clone();
+    Button::new(tr.text("shell.settings.sign_out"))
+        .tone(ButtonTone::Danger)
+        .size(ControlSize::Sm)
+        .disabled(state.sign_out_pending)
+        .mount_with(ui, btn_row, move || {
+            push_action(
+                &sign_out_actions,
+                SettingsAction::Account(AccountAction::RequestSignOut),
+            );
+        });
+
+    let ent_card = mount_section_card(
+        ui,
+        parent,
+        Some(tr.text("shell.settings.entitlements_title")),
+        None,
+    );
+
+    let Some(ent) = entitlements else {
+        ui.mount_text(
+            ent_card,
+            tr.text("window.account.plan_unavailable"),
+            TextRole::Meta,
+            ui.theme.palette.text_muted,
+            LayoutStyle::default(),
+        );
+        return;
+    };
+
+    if !ent.catalog.is_empty() {
+        let mut features = ent.catalog.clone();
+        features.sort_by_key(|f| f.sort_order);
+        for (idx, feature) in features.iter().enumerate() {
+            if idx > 0 {
+                Separator::horizontal().mount(ui, ent_card);
+            }
+            let row = ui.mount_box(
+                ent_card,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .align_center()
+                    .justify_between()
+                    .gap(px(12.0), px(0.0)),
+                VisualStyle::default(),
+            );
+            let label_col = ui.mount_box(
+                row,
+                LayoutStyle::default()
+                    .column()
+                    .flex_grow(1.0)
+                    .gap(px(0.0), px(2.0)),
+                VisualStyle::default(),
+            );
+            let title = match tr.locale() {
+                Locale::En => feature.display_name_en.clone(),
+                Locale::ZhCn => {
+                    if feature.display_name_zh.is_empty() {
+                        feature.display_name_en.clone()
+                    } else {
+                        feature.display_name_zh.clone()
+                    }
+                }
+            };
+            ui.mount_text(
+                label_col,
+                title,
+                TextRole::Label,
+                ui.theme.palette.text_primary,
+                LayoutStyle::default(),
+            );
+            if !feature.description.is_empty() {
+                ui.mount_text(
+                    label_col,
+                    feature.description.clone(),
+                    TextRole::Meta,
+                    ui.theme.palette.text_muted,
+                    LayoutStyle::default(),
+                );
+            }
+            let (val_label, val_tone) = format_entitlement_value(
+                ent.values.get(&feature.key).copied(),
+                feature.unit.as_str(),
+                tr,
+            );
+            Badge::new(val_label).tone(val_tone).mount(ui, row);
+        }
+    } else if !ent.values.is_empty() {
+        for (idx, (key, value)) in ent.values.iter().enumerate() {
+            if idx > 0 {
+                Separator::horizontal().mount(ui, ent_card);
+            }
+            let row = ui.mount_box(
+                ent_card,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .align_center()
+                    .justify_between(),
+                VisualStyle::default(),
+            );
+            ui.mount_text(
+                row,
+                key.clone(),
+                TextRole::Label,
+                ui.theme.palette.text_primary,
+                LayoutStyle::default(),
+            );
+            let (val_label, val_tone) = format_entitlement_value(Some(*value), "", tr);
+            Badge::new(val_label).tone(val_tone).mount(ui, row);
+        }
+    } else {
+        ui.mount_text(
+            ent_card,
+            tr.text("window.account.plan_unavailable"),
+            TextRole::Meta,
+            ui.theme.palette.text_muted,
+            LayoutStyle::default(),
+        );
+    }
+}
+
+fn format_entitlement_value(
+    value: Option<EntitlementValue>,
+    unit: &str,
+    tr: &i18n::Translate,
+) -> (SmolStr, BadgeTone) {
+    match value {
+        Some(EntitlementValue::Enabled(true)) => (tr.text("common.yes"), BadgeTone::Up),
+        Some(EntitlementValue::Enabled(false)) | None => (tr.text("common.no"), BadgeTone::Neutral),
+        Some(EntitlementValue::Limit(limit)) => {
+            let label = if unit.is_empty() {
+                format_smolstr!("{limit}")
+            } else {
+                format_smolstr!("{limit} {unit}")
+            };
+            (label, BadgeTone::Accent)
+        }
+    }
+}
+
+pub(super) fn mount_sign_in_waiting_dialog(
+    ui: &mut UiContext<'_>,
+    overlay_root: NodeId,
+    ctx: &SettingsContext<'_>,
+    actions: &ActionQueue,
+) {
+    let tr = ctx.tr;
+    let (body, footer) = mount_submodal_frame(
+        ui,
+        overlay_root,
+        tr.text("shell.settings.sign_in_browser"),
+        px(400.0),
+        false,
+        actions,
+    );
+
+    let wait_row = ui.mount_box(
+        body,
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .align_center()
+            .gap(px(10.0), px(0.0)),
+        VisualStyle::default(),
+    );
+    Spinner::new(px(18.0)).mount(ui, wait_row);
+    ui.mount_text(
+        wait_row,
+        tr.text("shell.settings.sign_in_waiting"),
+        TextRole::Body,
+        ui.theme.palette.text_secondary,
+        LayoutStyle::default().flex_grow(1.0),
+    );
+
+    let cancel_actions = actions.clone();
+    Button::new(tr.text("shell.settings.cancel_sign_in"))
+        .tone(ButtonTone::Glass)
+        .size(ControlSize::Sm)
+        .mount_with(ui, footer, move || {
+            push_action(
+                &cancel_actions,
+                SettingsAction::Account(AccountAction::CancelSignIn),
+            );
+        });
+}
+
+pub(super) fn mount_sign_out_confirm_dialog(
+    ui: &mut UiContext<'_>,
+    overlay_root: NodeId,
+    ctx: &SettingsContext<'_>,
+    actions: &ActionQueue,
+) {
+    let tr = ctx.tr;
+    let (body, footer) = mount_submodal_frame(
+        ui,
+        overlay_root,
+        tr.text("shell.settings.sign_out"),
+        px(400.0),
+        true,
+        actions,
+    );
+
+    let msg = strip_html_paragraph(tr.text("window.account.sign_out_confirm"));
+    ui.mount_text(
+        body,
+        msg,
+        TextRole::Body,
+        ui.theme.palette.text_secondary,
+        LayoutStyle::default(),
+    );
+
+    let cancel_actions = actions.clone();
+    Button::new(tr.text("common.cancel"))
+        .tone(ButtonTone::Glass)
+        .size(ControlSize::Sm)
+        .mount_with(ui, footer, move || {
+            push_action(&cancel_actions, SettingsAction::DismissSubModal);
+        });
+
+    let confirm_actions = actions.clone();
+    Button::new(tr.text("shell.settings.sign_out"))
+        .tone(ButtonTone::Danger)
+        .size(ControlSize::Sm)
+        .mount_with(ui, footer, move || {
+            push_action(
+                &confirm_actions,
+                SettingsAction::Account(AccountAction::ConfirmSignOut),
+            );
+        });
+}

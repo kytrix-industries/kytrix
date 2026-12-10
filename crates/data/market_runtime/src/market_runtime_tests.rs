@@ -972,6 +972,22 @@ async fn market_hub_dispatch_loading_and_config_watch() {
     assert!(hub.needs_credentials(VenueId::Longbridge));
     let _states_rx = hub.subscribe_states();
     let _gen_rx = hub.subscribe_generation();
+    let metrics_rx = hub.subscribe_ws_metrics();
+    assert!(metrics_rx.borrow().is_empty());
+    hub.ws_pool()
+        .upsert_external_metric(data_core::WsConnectionMetrics {
+            id: SmolStr::new_static("longbridge:us"),
+            label: SmolStr::new_static("Longbridge"),
+            short_label: SmolStr::new_static("LB"),
+            scope: SmolStr::new_static("US"),
+            state: data_core::WsConnectionState::Connected,
+            rtt_ms: Some(12),
+            updated_at: UnixMillis::now(),
+        });
+    assert_eq!(metrics_rx.borrow().len(), 1);
+    hub.ws_pool().remove_external_metric("longbridge:us");
+    hub.ws_pool().remove_external_metric("missing");
+    assert!(metrics_rx.borrow().is_empty());
 
     assert!(matches!(
         hub.load(VenueId::Longbridge).await,
@@ -1259,4 +1275,85 @@ async fn market_hub_dispatch_loading_and_config_watch() {
     assert!(!hub.needs_credentials(VenueId::Longbridge));
     transport.lifecycle().cancel();
     tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+#[tokio::test]
+async fn ws_pool_metrics_tracks_rtt_for_all_venues() {
+    let rt = tokio::runtime::Handle::try_current().unwrap();
+    let transport = Arc::new(TransportHub::new(TransportPolicy {
+        allow_plaintext: true,
+        ..TransportPolicy::default()
+    }));
+    let drop_first = Arc::new(AtomicBool::new(false));
+    let addr = spawn_ws_server(
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::clone(&drop_first),
+    )
+    .await;
+
+    let pool = WsConnectionPool::new(
+        rt.clone(),
+        Arc::clone(&transport),
+        ReconnectPolicy::default(),
+    );
+    let rx = pool.subscribe_metrics();
+    let cancel = CancellationToken::new();
+    let route_key = RouteKey::new_static("test");
+
+    let cases = [
+        (VenueId::Binance, "spot", WsMessage::Pong(Bytes::new())),
+        (
+            VenueId::Okx,
+            "spot",
+            WsMessage::Text(SmolStr::new_static("pong")),
+        ),
+        (
+            VenueId::Hyperliquid,
+            "perp",
+            WsMessage::Text(SmolStr::new_static("{\"channel\":\"pong\"}")),
+        ),
+        (
+            VenueId::Longbridge,
+            "us",
+            WsMessage::Binary(Bytes::from_static(b"x")),
+        ),
+        (
+            VenueId::Polymarket,
+            "clob",
+            WsMessage::Text(SmolStr::new_static("PONG")),
+        ),
+    ];
+
+    for (venue, scope, payload) in cases {
+        let key = WsConnKey {
+            venue,
+            scope: SmolStr::new_static(scope),
+            url: SmolStr::new(format!("ws://{addr}/ws")),
+            credential_generation: 1,
+        };
+        let _s = pool
+            .get_or_connect(
+                key,
+                route_key.clone(),
+                HeaderMap::new(),
+                Some(HeartbeatSpec {
+                    interval: Duration::from_millis(15),
+                    send_while_active: true,
+                    payload,
+                }),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    let snap = rx.borrow().clone();
+    assert_eq!(snap.len(), 5);
+    assert!(snap.iter().any(|m| m.rtt_ms.is_some()));
+
+    pool.close_all();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(rx.borrow().is_empty());
 }

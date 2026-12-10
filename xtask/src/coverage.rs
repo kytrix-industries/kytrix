@@ -101,7 +101,11 @@ pub enum CoverageError {
 }
 
 pub fn run(root: &Path, scope: CoverageScope) -> Result<Vec<CrateCoverageReport>, CoverageError> {
-    let targets = discover_targets(root, &scope)?;
+    let root = std::path::absolute(root).map_err(|source| CoverageError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    let targets = discover_targets(&root, &scope)?;
     if targets.is_empty() {
         return Err(CoverageError::NoTargets);
     }
@@ -118,7 +122,7 @@ pub fn run(root: &Path, scope: CoverageScope) -> Result<Vec<CrateCoverageReport>
     let mut failed_crates = 0usize;
 
     for target in &targets {
-        let report = measure_crate(root, &target_dir, &prof_root, &tools, target)?;
+        let report = measure_crate(&root, &target_dir, &prof_root, &tools, target)?;
         if !report.failures.is_empty() {
             failed_crates += 1;
         }
@@ -298,7 +302,8 @@ fn measure_crate(
         source,
     })?;
 
-    let executables = compile_test_binaries(root, target_dir, &target.package)?;
+    let build_prof_dir = prof_root.join("_build");
+    let executables = compile_test_binaries(root, target_dir, &build_prof_dir, &target.package)?;
     let prof_pattern = crate_prof_dir.join("%p-%m.profraw");
 
     let run_out = Command::new("cargo")
@@ -437,8 +442,21 @@ fn measure_crate(
 fn compile_test_binaries(
     root: &Path,
     target_dir: &Path,
+    build_prof_dir: &Path,
     package: &str,
 ) -> Result<Vec<PathBuf>, CoverageError> {
+    if build_prof_dir.exists() {
+        fs::remove_dir_all(build_prof_dir).map_err(|source| CoverageError::Io {
+            path: build_prof_dir.to_path_buf(),
+            source,
+        })?;
+    }
+    fs::create_dir_all(build_prof_dir).map_err(|source| CoverageError::Io {
+        path: build_prof_dir.to_path_buf(),
+        source,
+    })?;
+
+    let build_prof_pattern = build_prof_dir.join("%p-%m.profraw");
     let out = Command::new("cargo")
         .current_dir(root)
         .args([
@@ -451,6 +469,7 @@ fn compile_test_binaries(
         ])
         .env("CARGO_TARGET_DIR", target_dir)
         .env("RUSTFLAGS", "-C instrument-coverage")
+        .env("LLVM_PROFILE_FILE", &build_prof_pattern)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -458,6 +477,8 @@ fn compile_test_binaries(
             program: "cargo".to_owned(),
             source,
         })?;
+
+    let _ = fs::remove_dir_all(build_prof_dir);
 
     if !out.status.success() {
         return Err(CoverageError::CommandFailed {
