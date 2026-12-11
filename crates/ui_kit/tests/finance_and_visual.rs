@@ -351,12 +351,11 @@ fn switch_and_radio_symmetric_centering_across_dprs() {
                         .padding(LogicalEdges::all(px(13.0)))
                         .gap(px(0.0), px(11.0)),
                 );
-                let (sw_row, thumb) =
+                let sw =
                     Switch::new(checked)
                         .label("Auto-Follow")
                         .mount_with(&mut ctx, root, || {});
-                let track = ctx.window.tree.first_child(sw_row).expect("track");
-                (track, thumb)
+                (sw.track(), sw.thumb())
             };
 
             headless.step_window(win, 16.0).expect("step");
@@ -449,11 +448,11 @@ fn checkbox_equal_size_centered_symbols_and_whole_row_hover_press() {
                 Checkbox::new("Mixed", CheckState::Indeterminate).mount_with(&mut ctx, root, || {});
             let r_chk =
                 Checkbox::new("Checked", CheckState::Checked).mount_with(&mut ctx, root, || {});
-            let b_un = ctx.window.tree.first_child(r_un).expect("b_un");
-            let b_mix = ctx.window.tree.first_child(r_mix).expect("b_mix");
-            let mix_bar = ctx.window.tree.first_child(b_mix).expect("mix_bar");
-            let b_chk = ctx.window.tree.first_child(r_chk).expect("b_chk");
-            let chk_icon = ctx.window.tree.first_child(b_chk).expect("chk_icon");
+            let b_un = r_un.box_node();
+            let b_mix = r_mix.box_node();
+            let mix_bar = r_mix.dash_node();
+            let b_chk = r_chk.box_node();
+            let chk_icon = r_chk.check_node();
             (b_un, b_mix, mix_bar, b_chk, chk_icon)
         };
 
@@ -586,17 +585,17 @@ fn checkbox_equal_size_centered_symbols_and_whole_row_hover_press() {
                 c1.fetch_add(1, Ordering::SeqCst);
             },
         );
-        let chk_box = ctx.window.tree.first_child(chk_row).expect("chk_box");
+        let chk_box = chk_row.box_node();
         let chk_lbl = ctx.window.tree.next_sibling(chk_box).expect("chk_lbl");
 
         let c2 = Arc::clone(&sw_clicks);
-        let (sw_row, _) =
+        let sw =
             Switch::new(false)
                 .label("Switch Label Target")
                 .mount_with(&mut ctx, root, move || {
                     c2.fetch_add(1, Ordering::SeqCst);
                 });
-        let sw_track = ctx.window.tree.first_child(sw_row).expect("sw_track");
+        let sw_track = sw.track();
         let sw_lbl = ctx.window.tree.next_sibling(sw_track).expect("sw_lbl");
         (chk_box, chk_lbl, sw_track, sw_lbl)
     };

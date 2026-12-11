@@ -109,19 +109,23 @@ fn selection_controls_usize_max_dialog_trap_and_toggle_dpr_invariants() {
         let w = app.window_mut(win).unwrap();
         let mut ctx = UiContext::new(w, Theme::dark());
         let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
-        let (_, tnodes) = TabBar::new(
+        let tnodes = TabBar::new(
             vec![TabItem::new("a", "A"), TabItem::new("b", "B")],
             usize::MAX,
         )
-        .mount_with(&mut ctx, root, move |i| p1.set(i + 1));
-        let (_, snodes) = SegmentedControl::new(
+        .mount_with(&mut ctx, root, move |i| p1.set(i + 1))
+        .tabs()
+        .to_vec();
+        let snodes = SegmentedControl::new(
             vec![
                 SegmentedOption::new("x", "X"),
                 SegmentedOption::new("y", "Y"),
             ],
             usize::MAX,
         )
-        .mount_with(&mut ctx, root, move |i| p2.set(i + 10));
+        .mount_with(&mut ctx, root, move |i| p2.set(i + 10))
+        .buttons()
+        .to_vec();
         let st = Select::new(
             vec![SelectOption::new("long", "L".repeat(200))],
             Some(usize::MAX),

@@ -76,11 +76,12 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
             let phys_w = (size.width.value() * scale.value()).round().max(1.0) as u32;
             let phys_h = (size.height.value() * scale.value()).round().max(1.0) as u32;
             renderer.resize(phys_w, phys_h);
+            let now_s = start_instant.elapsed().as_secs_f64();
             if let Some((window, reactive)) = app.window_and_reactive_mut(win_id) {
+                window.set_clock(now_s);
                 window.resize(size, scale);
                 let _ = shell.tick_frame(window, reactive, 0.0);
             }
-            let now_s = start_instant.elapsed().as_secs_f64();
             let _ = app.step_window_with(win_id, now_s, 0.0, &mut renderer);
         });
         if !alive || os_window.close_requested() {
@@ -88,7 +89,9 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
         }
 
         let inputs = os_window.drain_inputs();
+        let input_now_s = start_instant.elapsed().as_secs_f64();
         if let Some((window, reactive)) = app.window_and_reactive_mut(win_id) {
+            window.set_clock(input_now_s);
             for input in &inputs {
                 if let ui_core::event::InputKind::WindowResized { size, scale } = input {
                     window.resize(*size, *scale);
@@ -158,9 +161,7 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
             os_window.sync_ime_state(window.focused_editor_ime_snapshot().as_ref());
         }
 
-        let window_needs_work = app
-            .window(win_id)
-            .is_some_and(ui_core::app::Window::needs_work);
+        let window_needs_work = app.window_needs_work(win_id);
         let now_after = start_instant.elapsed().as_secs_f64();
         if let Some(deadline) =
             pacer.next_deadline_s(now_after, animating || !outcome.idle || window_needs_work)

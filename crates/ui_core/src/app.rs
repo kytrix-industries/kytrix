@@ -8,7 +8,7 @@ use crate::{
     a11y::A11yProjector,
     animation::{
         AnimationHandle, AnimationTimeline, Easing, MotionTable, PropertyKind, RepeatMode,
-        TransitionCurve,
+        TransitionCurve, union_phys_rect,
     },
     chart::ChartStore,
     color::{Color, ColorSpace},
@@ -20,7 +20,7 @@ use crate::{
     layout::{LayoutReport, LayoutStore},
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     platform::types::{Clipboard, EditorImeSnapshot},
-    reactive::{GenSlab, ReactiveRuntime},
+    reactive::{GenSlab, ReactiveRuntime, ScopeId},
     render::types::{RenderStats, RendererBackend},
     resources::{ImageContent, ResourceManager},
     scene::{DisplayList, paint_scene},
@@ -96,6 +96,7 @@ pub struct FrameOutcome {
     pub did_render: bool,
     pub motion_only_update: bool,
     pub idle: bool,
+    pub damage_rect: Option<[f32; 4]>,
     pub layout_report: LayoutReport,
     pub render_stats: RenderStats,
 }
@@ -128,6 +129,8 @@ pub struct Window {
     pub editor_layouts: AHashMap<NodeId, Arc<ShapedParagraph>>,
     pub text_to_editor: AHashMap<NodeId, NodeId>,
     deferred_removals: Vec<(NodeId, AnimationHandle)>,
+    node_scopes: AHashMap<NodeId, ScopeId>,
+    pending_disposed_scopes: Vec<ScopeId>,
     caret_reset_s: f64,
     last_caret_visible: bool,
     scene_dirty: bool,
@@ -172,6 +175,8 @@ impl Window {
             editor_layouts: AHashMap::new(),
             text_to_editor: AHashMap::new(),
             deferred_removals: Vec::new(),
+            node_scopes: AHashMap::new(),
+            pending_disposed_scopes: Vec::new(),
             caret_reset_s: 0.0,
             last_caret_visible: true,
             scene_dirty: true,
@@ -182,6 +187,24 @@ impl Window {
 
     pub fn set_clipboard(&mut self, c: Box<dyn Clipboard>) {
         self.clipboard = c;
+    }
+    pub fn set_clock(&mut self, now_s: f64) {
+        self.timeline.sync_clock(now_s);
+        self.interaction.set_clock(now_s);
+    }
+    pub fn bind_scope(&mut self, node: NodeId, scope: ScopeId) {
+        if self.tree.is_alive(node) {
+            if let Some(prev) = self.node_scopes.insert(node, scope)
+                && prev != scope
+            {
+                self.pending_disposed_scopes.push(prev);
+            }
+        } else {
+            self.pending_disposed_scopes.push(scope);
+        }
+    }
+    pub fn take_disposed_scopes(&mut self) -> Vec<ScopeId> {
+        std::mem::take(&mut self.pending_disposed_scopes)
     }
     pub fn viewport_px(&self) -> [u32; 2] {
         let dpr = self.scale.value().max(1.0);
@@ -297,7 +320,8 @@ impl Window {
         self.state_styles.insert(node, style);
         self.applied_states.entry(node).or_default();
         self.reconcile_dirty = true;
-        self.mark_scene_dirty();
+        self.tree.mark_dirty(node, DirtyFlags::PAINT);
+        self.pacer.request_redraw();
     }
     pub fn close_popup(&mut self, id: PopupId) -> Vec<PopupId> {
         self.interaction
@@ -416,6 +440,7 @@ impl Window {
         if self.viewport != viewport || self.scale != scale {
             (self.viewport, self.scale) = (viewport, scale);
             let root = self.tree.root();
+            self.tree.dirty.full_paint = true;
             self.tree
                 .mark_dirty(root, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
             self.mark_scene_dirty();
@@ -435,6 +460,11 @@ impl Window {
         if !self.tree.is_alive(node) {
             return;
         }
+        let dpr = self.scale.value().max(1.0);
+        let removed_rect = self.node_screen_phys_rect(node, dpr);
+        if removed_rect[2] > 0.0 && removed_rect[3] > 0.0 {
+            self.tree.dirty.removed_rects.push(removed_rect);
+        }
         let owned = if self.interaction.popups.is_empty() {
             Vec::new()
         } else {
@@ -449,7 +479,11 @@ impl Window {
                 let set: AHashSet<NodeId> = nodes.iter().copied().collect();
                 self.purge_removed(&nodes, |n| set.contains(&n));
             }
-            let (has_ed, has_st) = (!self.editors.is_empty(), !self.state_styles.is_empty());
+            let (has_ed, has_st, has_sc) = (
+                !self.editors.is_empty(),
+                !self.state_styles.is_empty(),
+                !self.node_scopes.is_empty(),
+            );
             for n in nodes {
                 self.timeline.cancel_node(n);
                 self.motion.remove_node(n);
@@ -466,6 +500,9 @@ impl Window {
                     self.state_styles.remove(&n);
                     self.applied_states.remove(&n);
                 }
+                if has_sc && let Some(sc) = self.node_scopes.remove(&n) {
+                    self.pending_disposed_scopes.push(sc);
+                }
             }
         }
         for (_, root) in owned {
@@ -474,7 +511,7 @@ impl Window {
             }
         }
         self.reconcile_dirty = true;
-        self.mark_scene_dirty();
+        self.pacer.request_redraw();
     }
 
     pub fn handle_input(&mut self, input: &InputKind) -> DispatchOutcome {
@@ -780,7 +817,7 @@ impl Window {
             if ((prev ^ next) & SK_FOCUS_VIS != 0 && style.focus_ring.is_some())
                 || !self.motion.has_slot(node)
             {
-                self.scene_dirty = true;
+                self.tree.mark_dirty(node, DirtyFlags::PAINT);
             }
             self.pacer.request_redraw();
         }
@@ -816,13 +853,47 @@ impl Window {
         })
     }
 
+    fn node_screen_phys_rect(&self, node: NodeId, dpr: f32) -> [f32; 4] {
+        let Some(g) = self.tree.geometry(node) else {
+            return [0.0; 4];
+        };
+        let (sx, sy) = self.ancestor_scroll(node);
+        let pad = self
+            .tree
+            .visual_style(node)
+            .map_or(0.0, |v| {
+                let sh = v.shadow.map_or(0.0, |s| {
+                    s.blur.0.max(0.0) * 2.5
+                        + s.spread.0.abs()
+                        + s.offset.x.0.abs().max(s.offset.y.0.abs())
+                });
+                let fr = v
+                    .focus_ring
+                    .map_or(0.0, |r| r.offset.0.max(0.0) + r.width.0.max(0.0));
+                sh.max(fr) * dpr
+            })
+            .max(
+                self.state_styles
+                    .get(&node)
+                    .and_then(|s| s.focus_ring)
+                    .map_or(0.0, |r| (r.offset.0.max(0.0) + r.width.0.max(0.0)) * dpr),
+            )
+            + 2.0 * dpr;
+        [
+            g.physical_rect[0] - (sx * dpr).round() - pad,
+            g.physical_rect[1] - (sy * dpr).round() - pad,
+            g.physical_rect[2] + pad * 2.0,
+            g.physical_rect[3] + pad * 2.0,
+        ]
+    }
+
     pub fn needs_work(&self) -> bool {
         self.scene_dirty
             || !self.has_ever_painted
             || self.tree.dirty.paint_dirty
             || self.tree.dirty.layout_dirty
             || !self.tree.dirty.style_cascade.is_empty()
-            || self.timeline.has_active()
+            || self.timeline.has_active_matching(|n| self.is_paintable(n))
             || !self.deferred_removals.is_empty()
             || self.pacer.redraw_requested
     }
@@ -852,16 +923,20 @@ impl Window {
             }
         });
         rm.into_iter().for_each(|n| self.remove_node(n));
-        let f_ed = self
+        let f_ed_node = self
             .interaction
             .focus
             .focused()
-            .is_some_and(|f| self.editors.contains_key(&f));
+            .filter(|f| self.editors.contains_key(f));
+        let f_ed = f_ed_node.is_some();
         let caret_vis = !f_ed
             || self.timeline.reduce_motion()
             || (((now_s - self.caret_reset_s).max(0.0) / 0.53) as u64).is_multiple_of(2);
-        if f_ed && caret_vis != self.last_caret_visible {
-            (self.last_caret_visible, self.scene_dirty) = (caret_vis, true);
+        if let Some(en) = f_ed_node
+            && caret_vis != self.last_caret_visible
+        {
+            self.last_caret_visible = caret_vis;
+            self.tree.mark_dirty(en, DirtyFlags::PAINT);
         }
         if anim > 0
             && self.timeline.any_animated_node(|n| {
@@ -882,10 +957,12 @@ impl Window {
                 ..Default::default()
             });
         }
+        let vp = self.viewport_px();
         self.frame_index += 1;
         atlas.begin_frame(self.frame_index, renderer.completed_fence());
         if !structural && anim > 0 && self.has_ever_painted {
-            if !self.motion.refresh_from_timeline(&self.timeline) {
+            let (changed, dmg) = self.motion.refresh_from_timeline_damage(&self.timeline);
+            if !changed {
                 return Ok(FrameOutcome {
                     frame_index: self.frame_index,
                     idle: true,
@@ -900,9 +977,29 @@ impl Window {
                 frame_index: self.frame_index,
                 did_render: true,
                 motion_only_update: true,
+                damage_rect: clamp_damage(dmg, vp),
                 render_stats: stats,
                 ..Default::default()
             });
+        }
+        let dpr = self.scale.value().max(1.0);
+        let full_damage = !self.has_ever_painted
+            || self.tree.dirty.full_paint
+            || (self.scene_dirty
+                && self.tree.dirty.paint_nodes.is_empty()
+                && self.tree.dirty.removed_rects.is_empty()
+                && self.tree.dirty.layout_roots.is_empty());
+        let mut tracked_dirty = Vec::new();
+        let mut damage: Option<[f32; 4]> = None;
+        if !full_damage {
+            for &r in &self.tree.dirty.removed_rects {
+                damage = union_phys_rect(damage, r);
+            }
+            tracked_dirty.extend_from_slice(&self.tree.dirty.paint_nodes);
+            tracked_dirty.extend_from_slice(&self.tree.dirty.layout_roots);
+            for &n in &tracked_dirty {
+                damage = union_phys_rect(damage, self.node_screen_phys_rect(n, dpr));
+            }
         }
         let did_cascade = !self.tree.dirty.style_cascade.is_empty();
         if did_cascade {
@@ -925,6 +1022,23 @@ impl Window {
             LayoutReport::default()
         };
         self.apply_popups();
+        if !full_damage {
+            for &n in &tracked_dirty {
+                if self.tree.is_alive(n) {
+                    damage = union_phys_rect(damage, self.node_screen_phys_rect(n, dpr));
+                }
+            }
+            for &n in &self.tree.dirty.paint_nodes {
+                if self.tree.is_alive(n) {
+                    damage = union_phys_rect(damage, self.node_screen_phys_rect(n, dpr));
+                }
+            }
+        }
+        let frame_damage = if full_damage {
+            Some([0.0, 0.0, vp[0] as f32, vp[1] as f32])
+        } else {
+            clamp_damage(damage, vp).or(Some([0.0, 0.0, vp[0] as f32, vp[1] as f32]))
+        };
         self.text_to_editor.clear();
         for (&id, ed) in &self.editors {
             self.text_to_editor
@@ -945,6 +1059,7 @@ impl Window {
             did_render: true,
             motion_only_update: false,
             idle: false,
+            damage_rect: frame_damage,
             layout_report,
             render_stats: stats,
         })
@@ -1106,6 +1221,22 @@ impl App {
             &mut self.reactive,
         ))
     }
+    pub fn flush_reactive(&mut self, id: WindowId) -> usize {
+        let Some(w) = self.windows.get_mut(id.index(), id.generation()) else {
+            return 0;
+        };
+        for sc in w.take_disposed_scopes() {
+            self.reactive.dispose_scope(sc);
+        }
+        let ran = self.reactive.flush(w);
+        for sc in w.take_disposed_scopes() {
+            self.reactive.dispose_scope(sc);
+        }
+        ran
+    }
+    pub fn window_needs_work(&self, id: WindowId) -> bool {
+        self.reactive.has_pending_work() || self.window(id).is_some_and(Window::needs_work)
+    }
     pub fn step_window_with(
         &mut self,
         id: WindowId,
@@ -1113,10 +1244,21 @@ impl App {
         dt_s: f64,
         renderer: &mut dyn RendererBackend,
     ) -> Result<FrameOutcome, RenderError> {
+        let _ = self.flush_reactive(id);
         let w = self
             .windows
             .get_mut(id.index(), id.generation())
             .ok_or_else(|| RenderError::Surface("invalid or closed window id".into()))?;
         w.step_frame(now_s, dt_s, &mut self.shaper, &mut self.atlas, renderer)
     }
+}
+
+fn clamp_damage(rect: Option<[f32; 4]>, vp: [u32; 2]) -> Option<[f32; 4]> {
+    let r = rect?;
+    let (vw, vh) = (vp[0] as f32, vp[1] as f32);
+    let x0 = r[0].clamp(0.0, vw);
+    let y0 = r[1].clamp(0.0, vh);
+    let x1 = (r[0] + r[2]).clamp(0.0, vw);
+    let y1 = (r[1] + r[3]).clamp(0.0, vh);
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
 }

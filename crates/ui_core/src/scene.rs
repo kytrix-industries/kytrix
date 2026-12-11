@@ -372,6 +372,12 @@ impl BatchPlan {
             match item {
                 RenderBatch::Quads { start, count } => {
                     for &q in &dl.quads[start as usize..(start + count) as usize] {
+                        if motion.is_some_and(|m| m.is_affine_animated(q.meta[2])) {
+                            flush(self, &mut sc);
+                            sc.0.push(q);
+                            flush(self, &mut sc);
+                            continue;
+                        }
                         if sc.2.mask != 0 {
                             let pad = if q.flags() == 0 {
                                 1.0
@@ -410,6 +416,20 @@ impl BatchPlan {
                     source,
                 } => {
                     let sl = &dl.tex_quads[start as usize..(start + count) as usize];
+                    if motion.is_some_and(|m| sl.iter().any(|q| m.is_affine_animated(q.meta[1]))) {
+                        flush(self, &mut sc);
+                        if !sl.is_empty() {
+                            let s0 = self.tex_quads.len() as u32;
+                            self.tex_quads.extend_from_slice(sl);
+                            self.batches.push(RenderBatch::TexQuads {
+                                start: s0,
+                                count: sl.len() as u32,
+                                source,
+                            });
+                            self.draw_call_count += 1;
+                        }
+                        continue;
+                    }
                     let Some(r) = tex_bounds(sl, motion) else {
                         continue;
                     };
@@ -658,33 +678,45 @@ impl Painter<'_> {
         let st = (!self.w.state_styles.is_empty())
             .then(|| self.w.state_styles.get(&node).cloned())
             .flatten();
-        let (snap, need_slot) = match self.w.timeline.node_motion_state(node) {
-            Some((s, act)) => (s, act || !s.is_effective_identity() || st.is_some()),
-            None => (NodeMotionSnapshot::IDENTITY, st.is_some()),
-        };
         let static_tf = vis.transform.to_affine(lr);
+        let has_static_tf = !static_tf.is_identity();
+        let (snap, need_slot) = match self.w.timeline.node_motion_state(node) {
+            Some((s, act)) => (
+                s,
+                act || !s.is_effective_identity() || st.is_some() || has_static_tf,
+            ),
+            None => (NodeMotionSnapshot::IDENTITY, st.is_some() || has_static_tf),
+        };
         let (own_slot, inherit_slot) = if need_slot {
-            self.w.motion.bind_node_with_parent(
+            let affine_anim = self.w.timeline.node_has_affine_track(node);
+            let static_phys = if has_static_tf {
+                Affine2D {
+                    tx: static_tf.tx * dpr,
+                    ty: static_tf.ty * dpr,
+                    ..static_tf
+                }
+            } else {
+                Affine2D::IDENTITY
+            };
+            self.w.motion.bind_node_full(
                 node,
                 w.inherit_slot,
                 Vec2::new(dr[0] + dr[2] * 0.5, dr[1] + dr[3] * 0.5),
                 dpr,
                 snap,
+                affine_anim,
+                dr,
+                static_phys,
             )
         } else {
             (w.inherit_slot, w.inherit_slot)
         };
-        let base_tf = if own_slot != 0 {
+        let world_tf = if own_slot != 0 {
             let mut a = self.w.motion.get(own_slot).affine();
             (a.tx, a.ty) = (a.tx / dpr, a.ty / dpr);
             a
         } else {
             w.tf
-        };
-        let world_tf = if static_tf.is_identity() {
-            base_tf
-        } else {
-            base_tf.then(static_tf)
         };
         let untr = own_slot == 0 && world_tf.is_identity();
         let on_screen = !untr || hits_aabb(dr, w.clip_aabb);

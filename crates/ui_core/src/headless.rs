@@ -111,6 +111,11 @@ impl HeadlessApp {
     pub fn window_mut(&mut self, id: WindowId) -> Option<&mut Window> {
         self.app.window_mut(id)
     }
+    pub fn batch_rebuilds(&self, id: WindowId) -> u64 {
+        self.renderers
+            .get(&id)
+            .map_or(0, WgpuRenderer::batch_rebuilds)
+    }
     pub fn create_window(
         &mut self,
         title: impl Into<String>,

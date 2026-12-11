@@ -389,11 +389,37 @@ impl AnimationTimeline {
     pub fn now_s(&self) -> f64 {
         self.now_s
     }
+    pub fn sync_clock(&mut self, now_s: f64) {
+        if now_s.is_finite() {
+            self.now_s = now_s.max(self.now_s);
+        }
+    }
     pub fn reduce_motion(&self) -> bool {
         self.reduce_motion
     }
     pub fn has_active(&self) -> bool {
         !self.active_running.is_empty()
+    }
+    pub fn has_active_matching(&self, pred: impl Fn(NodeId) -> bool) -> bool {
+        self.active_running.iter().any(|&idx| {
+            self.tracks
+                .get_by_index(idx)
+                .is_some_and(|(_, e)| !e.finished && e.node.is_none_or(&pred))
+        })
+    }
+    pub fn node_has_affine_track(&self, node: NodeId) -> bool {
+        self.node_bindings.get(&node).is_some_and(|list| {
+            list.iter().any(|&(p, _)| {
+                matches!(
+                    p,
+                    PropertyKind::TranslateX
+                        | PropertyKind::TranslateY
+                        | PropertyKind::ScaleX
+                        | PropertyKind::ScaleY
+                        | PropertyKind::Rotate
+                )
+            })
+        })
     }
     pub fn has_any_for(&self, n: NodeId) -> bool {
         self.node_bindings.get(&n).is_some_and(|l| !l.is_empty())
@@ -451,6 +477,50 @@ impl AnimationTimeline {
             }
         };
         self.register(node, prop, delay_s, AnimationValue::Scalar(f0), v0, state)
+    }
+
+    pub fn start_scalar_phase_locked(
+        &mut self,
+        node: Option<NodeId>,
+        prop: PropertyKind,
+        from: f32,
+        to: f32,
+        period_s: f64,
+        easing: Easing,
+    ) -> AnimationHandle {
+        let _ = self.take_prev(node, prop);
+        let (f0, t0, dur) = (fin_f32(from, 0.0), fin_f32(to, 0.0), fin64_pos(period_s));
+        let state = TrackState::Timed(dur, easing, RepeatMode::Infinite, TimedKind::Scalar(f0, t0));
+        let done = self.reduce_motion || dur <= 0.0;
+        let cur = if done {
+            AnimationValue::Scalar(t0)
+        } else {
+            let (t, _) = timed_progress(self.now_s, dur, RepeatMode::Infinite);
+            AnimationValue::Scalar(f0 + (t0 - f0) * easing.eval(t as f32))
+        };
+        let (index, generation) = self.tracks.insert(TrackEntry {
+            node,
+            property: prop,
+            start_s: 0.0,
+            delay_s: 0.0,
+            current: cur,
+            velocity: 0.0,
+            finished: done,
+            state,
+        });
+        let h = AnimationHandle { index, generation };
+        if let Some(n) = node {
+            let list = self.node_bindings.entry(n).or_default();
+            if let Some(s) = list.iter_mut().find(|(p, _)| *p == prop) {
+                s.1 = h;
+            } else {
+                list.push((prop, h));
+            }
+        }
+        if !done {
+            self.active_running.push(index);
+        }
+        h
     }
 
     pub fn start_color(
@@ -802,7 +872,30 @@ impl GpuMotionSlot {
     }
 }
 
-type SlotMeta = (Option<NodeId>, u32, Vec2, f32, bool);
+#[derive(Clone, Copy, Debug)]
+struct SlotMeta {
+    node: Option<NodeId>,
+    parent_slot: u32,
+    pivot: Vec2,
+    dpr: f32,
+    inherit_only: bool,
+    affine_animated: bool,
+    base_rect: [f32; 4],
+    static_tf: Affine2D,
+}
+
+impl SlotMeta {
+    const ROOT: Self = Self {
+        node: None,
+        parent_slot: 0,
+        pivot: Vec2::ZERO,
+        dpr: 1.0,
+        inherit_only: true,
+        affine_animated: false,
+        base_rect: [0.0; 4],
+        static_tf: Affine2D::IDENTITY,
+    };
+}
 
 #[derive(Clone, Debug)]
 pub struct MotionTable {
@@ -822,7 +915,7 @@ impl MotionTable {
     pub fn new() -> Self {
         Self {
             slots: vec![GpuMotionSlot::IDENTITY],
-            meta: vec![(None, 0, Vec2::ZERO, 1.0, true)],
+            meta: vec![SlotMeta::ROOT],
             node_slots: AHashMap::new(),
             generation: 1,
         }
@@ -840,7 +933,12 @@ impl MotionTable {
         if let Some((o, i)) = self.node_slots.remove(&node) {
             for id in [o, i] {
                 if let Some(m) = self.meta.get_mut(id as usize) {
-                    (m.0, m.1, self.slots[id as usize]) = (None, 0, GpuMotionSlot::IDENTITY);
+                    (
+                        m.node,
+                        m.parent_slot,
+                        m.affine_animated,
+                        self.slots[id as usize],
+                    ) = (None, 0, false, GpuMotionSlot::IDENTITY);
                 }
             }
         }
@@ -852,8 +950,12 @@ impl MotionTable {
         snap: NodeMotionSnapshot,
         pivot: Vec2,
         dpr: f32,
+        static_tf: Affine2D,
     ) -> GpuMotionSlot {
-        let loc = GpuMotionSlot::from_snapshot_scaled(snap, pivot, dpr);
+        let mut loc = GpuMotionSlot::from_snapshot_scaled(snap, pivot, dpr);
+        if !static_tf.is_identity() {
+            loc = loc.with_affine(static_tf.then(loc.affine()));
+        }
         if vp != 0 && (vp as usize) < self.slots.len() {
             loc.compose_with_parent(self.slots[vp as usize])
         } else {
@@ -869,13 +971,47 @@ impl MotionTable {
         dpr: f32,
         snap: NodeMotionSnapshot,
     ) -> (u32, u32) {
+        self.bind_node_full(
+            node,
+            parent_slot,
+            pivot,
+            dpr,
+            snap,
+            false,
+            [0.0; 4],
+            Affine2D::IDENTITY,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_node_full(
+        &mut self,
+        node: NodeId,
+        parent_slot: u32,
+        pivot: Vec2,
+        dpr: f32,
+        snap: NodeMotionSnapshot,
+        affine_animated: bool,
+        base_rect: [f32; 4],
+        static_tf: Affine2D,
+    ) -> (u32, u32) {
         let vp = if (parent_slot as usize) < self.slots.len() {
             parent_slot
         } else {
             0
         };
-        let comp = self.compose_local(vp, snap, pivot, dpr);
-        let own_m = (Some(node), vp, pivot, dpr, false);
+        let eff_affine = affine_animated || self.meta[vp as usize].affine_animated;
+        let comp = self.compose_local(vp, snap, pivot, dpr, static_tf);
+        let own_m = SlotMeta {
+            node: Some(node),
+            parent_slot: vp,
+            pivot,
+            dpr,
+            inherit_only: false,
+            affine_animated: eff_affine,
+            base_rect,
+            static_tf,
+        };
         let (o, i) = match self.node_slots.get(&node).copied() {
             Some((o, i)) if vp < o && o < i => (o, i),
             _ => {
@@ -887,8 +1023,19 @@ impl MotionTable {
             }
         };
         (self.slots[o as usize], self.meta[o as usize]) = (comp, own_m);
-        (self.slots[i as usize], self.meta[i as usize]) =
-            (comp.without_paint_overrides(), (None, o, pivot, dpr, true));
+        (self.slots[i as usize], self.meta[i as usize]) = (
+            comp.without_paint_overrides(),
+            SlotMeta {
+                node: None,
+                parent_slot: o,
+                pivot,
+                dpr,
+                inherit_only: true,
+                affine_animated: eff_affine,
+                base_rect,
+                static_tf: Affine2D::IDENTITY,
+            },
+        );
         self.generation = self.generation.wrapping_add(1);
         (o, i)
     }
@@ -902,24 +1049,42 @@ impl MotionTable {
     pub fn inherit_slot_of(&self, n: NodeId) -> u32 {
         self.node_slots.get(&n).map_or(0, |&(_, i)| i)
     }
+    pub fn is_affine_animated(&self, slot: u32) -> bool {
+        self.meta
+            .get(slot as usize)
+            .is_some_and(|m| m.affine_animated)
+    }
 
     pub fn refresh_from_timeline(&mut self, tl: &AnimationTimeline) -> bool {
+        self.refresh_from_timeline_damage(tl).0
+    }
+
+    pub fn refresh_from_timeline_damage(
+        &mut self,
+        tl: &AnimationTimeline,
+    ) -> (bool, Option<[f32; 4]>) {
         let mut chg = false;
+        let mut dmg: Option<[f32; 4]> = None;
         for idx in 1..self.slots.len() {
-            let (node, parent_slot, pivot, dpr, inherit_only) = self.meta[idx];
-            let vp = if (parent_slot as usize) < idx {
-                parent_slot
+            let m = self.meta[idx];
+            let vp = if (m.parent_slot as usize) < idx {
+                m.parent_slot
             } else {
                 0
             };
-            let next = if inherit_only {
+            let next = if m.inherit_only {
                 self.slots[vp as usize].without_paint_overrides()
-            } else if let Some(n) = node {
-                self.compose_local(vp, tl.node_motion(n), pivot, dpr)
+            } else if let Some(n) = m.node {
+                self.compose_local(vp, tl.node_motion(n), m.pivot, m.dpr, m.static_tf)
             } else {
                 GpuMotionSlot::IDENTITY
             };
             if self.slots[idx] != next {
+                if !m.inherit_only && m.base_rect[2] > 0.0 && m.base_rect[3] > 0.0 {
+                    let old_r = transform_phys_rect(m.base_rect, self.slots[idx].affine());
+                    let new_r = transform_phys_rect(m.base_rect, next.affine());
+                    dmg = union_phys_rect(union_phys_rect(dmg, old_r), new_r);
+                }
                 self.slots[idx] = next;
                 chg = true;
             }
@@ -927,7 +1092,7 @@ impl MotionTable {
         if chg {
             self.generation = self.generation.wrapping_add(1);
         }
-        chg
+        (chg, dmg)
     }
 
     pub fn slots(&self) -> &[GpuMotionSlot] {
@@ -942,4 +1107,42 @@ impl MotionTable {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+}
+
+fn transform_phys_rect(r: [f32; 4], aff: Affine2D) -> [f32; 4] {
+    if aff.is_identity() {
+        return r;
+    }
+    let lr = crate::math::LogicalRect::new(
+        crate::math::px(r[0]),
+        crate::math::px(r[1]),
+        crate::math::px(r[2]),
+        crate::math::px(r[3]),
+    );
+    let tr = aff.transform_rect(lr);
+    [
+        tr.origin.x.0,
+        tr.origin.y.0,
+        tr.size.width.0,
+        tr.size.height.0,
+    ]
+}
+
+pub(crate) fn union_phys_rect(acc: Option<[f32; 4]>, r: [f32; 4]) -> Option<[f32; 4]> {
+    if !(r[0].is_finite() && r[1].is_finite() && r[2].is_finite() && r[3].is_finite())
+        || r[2] <= 0.0
+        || r[3] <= 0.0
+    {
+        return acc;
+    }
+    Some(match acc {
+        None => r,
+        Some(a) => {
+            let x0 = a[0].min(r[0]);
+            let y0 = a[1].min(r[1]);
+            let x1 = (a[0] + a[2]).max(r[0] + r[2]);
+            let y1 = (a[1] + a[3]).max(r[1] + r[3]);
+            [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+        }
+    })
 }

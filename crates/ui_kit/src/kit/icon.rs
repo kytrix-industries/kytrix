@@ -2,11 +2,12 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use ahash::AHashMap;
 use ui_core::{
+    app::Window,
     color::Color,
     math::{LogicalPx, ScaleFactor, px},
     resources::{DecodedImage, ImageContent, ImageFit, ParsedSvg, ResourceId},
     style::LayoutStyle,
-    tree::NodeId,
+    tree::{DirtyFlags, NodeId},
 };
 
 use crate::{kit::context::UiContext, theme::clamp_f32};
@@ -129,5 +130,16 @@ impl Icon {
     ) -> NodeId {
         let img = rasterize_icon(self.name, physical_px.max(1));
         self.mount_sized(ctx, parent, img, LayoutStyle::default().fill())
+    }
+    pub fn update_node(&self, window: &mut Window, node: NodeId, fallback_color: Color) {
+        if !window.tree.is_alive(node) {
+            return;
+        }
+        let img = self.rasterize(window.scale);
+        let content = ImageContent::new(self.name.resource_id(), img)
+            .with_fit(ImageFit::Contain)
+            .with_tint(self.color.unwrap_or(fallback_color));
+        window.images.insert(node, content);
+        window.tree.mark_dirty(node, DirtyFlags::PAINT);
     }
 }

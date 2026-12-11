@@ -1256,8 +1256,9 @@ fn mount_overview_card(
     );
 
     if let (Some(err), None) = (overview_err, overview_snap) {
-        let err_banner =
-            AlertBanner::new(err.localize(lang), AlertTone::Danger).mount(ui, metrics_row);
+        let err_banner = AlertBanner::new(err.localize(lang), AlertTone::Danger)
+            .mount(ui, metrics_row)
+            .root();
         let retry_q = Rc::clone(actions);
         let retry_wake = dispatcher.clone();
         Button::new(lang.text("common.retry"))

@@ -111,7 +111,8 @@ pub fn render_toolbar(
         let label = format_smolstr!("{count}/{limit}");
         let badge = Badge::new(label.clone())
             .tone(tone)
-            .mount(ctx, toolbar_slot);
+            .mount(ctx, toolbar_slot)
+            .root();
         ctx.set_a11y(
             badge,
             accesskit::Role::Status,

@@ -163,7 +163,9 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, state: &mut BodyR
                 .padding(LogicalEdges::xy(px(6.0), px(4.0))),
             VisualStyle::default(),
         );
-        let banner = AlertBanner::new(message.clone(), AlertTone::Warning).mount(ctx, banner_wrap);
+        let banner = AlertBanner::new(message.clone(), AlertTone::Warning)
+            .mount(ctx, banner_wrap)
+            .root();
         let actions = Rc::clone(state.actions);
         let dispatcher = state.dispatcher.clone();
         IconButton::new(IconName::Close, state.lang.text("common.close"))

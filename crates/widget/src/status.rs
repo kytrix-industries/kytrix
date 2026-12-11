@@ -257,7 +257,8 @@ impl WidgetSurface {
 
         if let Some(failure) = self.state.failure().filter(|_| show_banner) {
             let banner = AlertBanner::new(failure.message.resolve(lang), AlertTone::Danger)
-                .mount(ctx, self.banner_slot);
+                .mount(ctx, self.banner_slot)
+                .root();
             if let Some(label) = &failure.retry_label {
                 let retry = self.retry_handler.clone();
                 Button::new(label.resolve(lang))

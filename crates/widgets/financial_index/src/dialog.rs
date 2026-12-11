@@ -729,7 +729,8 @@ impl IndexSelector {
             };
             let badge = Badge::new(quota_text.clone())
                 .tone(tone)
-                .mount(ctx, top_bar);
+                .mount(ctx, top_bar)
+                .root();
             ctx.set_a11y(
                 badge,
                 accesskit::Role::Status,

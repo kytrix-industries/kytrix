@@ -293,8 +293,9 @@ fn mount_gauge_hero(
         VisualStyle::default(),
     );
 
-    let gauge_host =
-        ArcGauge::new(score, level_label.clone(), px(228.0), px(124.0), colors).mount(ctx, hero);
+    let gauge_host = ArcGauge::new(score, level_label.clone(), px(228.0), px(124.0), colors)
+        .mount(ctx, hero)
+        .root();
     ctx.set_a11y(
         gauge_host,
         accesskit::Role::Meter,

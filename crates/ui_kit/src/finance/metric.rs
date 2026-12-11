@@ -40,5 +40,6 @@ impl FeedStatusPill {
             .tone(tone)
             .live_dot(dot)
             .mount(ctx, parent)
+            .root()
     }
 }

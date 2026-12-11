@@ -69,10 +69,10 @@ fn buttons_checkbox_switch_and_gpu_spring_settle() {
                 c3.fetch_add(1, Ordering::SeqCst);
             },
         );
-        let (_, thumb) = Switch::new(true)
+        let sw = Switch::new(true)
             .label("Live Stream")
             .mount_with(&mut ctx, root, || {});
-        (b1, b2, chk, thumb)
+        (b1, b2, chk.root(), sw.thumb())
     };
 
     headless.step_window(win, 16.0).expect("initial paint");
@@ -110,13 +110,14 @@ fn buttons_checkbox_switch_and_gpu_spring_settle() {
         }
     }
     assert!(settled, "switch GPU spring should settle to zero-idle");
-    let vis = headless
+    let tx = headless
         .window(win)
         .unwrap()
-        .tree
-        .visual_style(switch_thumb)
-        .expect("thumb visual");
-    assert!((vis.transform.translate.x.value() - 14.0).abs() < 0.1);
+        .timeline
+        .node_motion(switch_thumb)
+        .translate
+        .x;
+    assert!((tx - 14.0).abs() < 0.1);
 }
 
 #[test]

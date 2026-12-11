@@ -2066,7 +2066,7 @@ fn unmount_pane_runtime(
         widget.unmount(&mut ctx);
     }
     window.remove_node(pane.chrome.container);
-    let _ = reactive.dispose_scope(pane.scope);
+    reactive.dispose_scope(pane.scope);
 }
 
 fn wire_sash_pointer_down(

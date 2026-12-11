@@ -30,6 +30,7 @@ pub struct WgpuRenderer {
     pipelines: RenderPipelines,
     plan: BatchPlan,
     plan_dl_gen: u64,
+    batch_rebuilds: u64,
     offscreen: Option<(Texture, TextureView, u32, u32)>,
     fence: u64,
     backend_label: &'static str,
@@ -56,6 +57,7 @@ impl WgpuRenderer {
             pipelines,
             plan: BatchPlan::default(),
             plan_dl_gen: 0,
+            batch_rebuilds: 0,
             fence: 0,
             backend_label,
         }
@@ -151,6 +153,10 @@ impl WgpuRenderer {
         &self.device
     }
 
+    pub fn batch_rebuilds(&self) -> u64 {
+        self.batch_rebuilds
+    }
+
     pub fn resize(&mut self, w: u32, h: u32) {
         let (w, h) = (w.max(1), h.max(1));
         if let Some((surf, cfg)) = self.surface.as_mut()
@@ -174,17 +180,11 @@ impl WgpuRenderer {
         } else {
             self.pipelines.sync_atlas(&self.device, &self.queue, atlas)
         };
-        let can_reuse = motion_only
-            && self.plan_dl_gen == dl.generation
-            && dl.generation != 0
-            && !motion
-                .slots()
-                .iter()
-                .skip(1)
-                .any(|s| !s.affine().is_identity());
+        let can_reuse = motion_only && self.plan_dl_gen == dl.generation && dl.generation != 0;
         if !can_reuse {
             self.plan.rebuild(dl, Some(motion));
             self.plan_dl_gen = dl.generation;
+            self.batch_rebuilds += 1;
         }
         let mut enc = self.device.create_command_encoder(&Default::default());
         let (surf_tex, use_inter, (sw, sh)) = match &self.surface {

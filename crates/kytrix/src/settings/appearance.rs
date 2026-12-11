@@ -2,18 +2,19 @@ use config::{AppConfig, DataTimeZone, MarketColorScheme, UiDensity};
 use i18n::Locale;
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
+    app::Window,
     math::{LogicalEdges, px},
     style::{LayoutStyle, VisualStyle},
     tree::NodeId,
 };
 use ui_kit::{
     controls::{
-        button::{Button, ButtonTone, SegmentedControl, SegmentedOption},
+        button::{Button, ButtonTone, SegmentedControl, SegmentedControlHandle, SegmentedOption},
         feedback::{Badge, BadgeTone},
-        toggle::Switch,
+        toggle::{Switch, SwitchHandle},
     },
     kit::{context::UiContext, surface::Separator},
-    theme::{ControlSize, TextRole},
+    theme::{ControlSize, TextRole, Theme},
 };
 
 use super::{
@@ -115,13 +116,43 @@ pub(super) fn apply_action(
     }
 }
 
+pub(super) struct AppearanceView {
+    market: SegmentedControlHandle,
+    density: SegmentedControlHandle,
+    reduce_motion: SwitchHandle,
+    lang: SegmentedControlHandle,
+}
+
+impl AppearanceView {
+    pub(super) fn sync(&mut self, window: &mut Window, cfg: &AppConfig, theme: &Theme) {
+        let scheme_idx = match cfg.market_color_scheme {
+            MarketColorScheme::International => 0,
+            MarketColorScheme::Asia => 1,
+        };
+        let density_idx = match cfg.density {
+            UiDensity::Compact => 0,
+            UiDensity::Balanced => 1,
+            UiDensity::Comfortable => 2,
+        };
+        let lang_idx = match cfg.locale {
+            Locale::En => 0,
+            Locale::ZhCn => 1,
+        };
+        self.market.set_selected(window, scheme_idx, theme);
+        self.density.set_selected(window, density_idx, theme);
+        self.reduce_motion
+            .set_checked(window, cfg.reduce_motion, theme);
+        self.lang.set_selected(window, lang_idx, theme);
+    }
+}
+
 pub(super) fn mount_appearance(
     ui: &mut UiContext<'_>,
     parent: NodeId,
     cfg: &AppConfig,
     ctx: &SettingsContext<'_>,
     actions: &ActionQueue,
-) {
+) -> AppearanceView {
     let tr = ctx.tr;
     let theme_card = mount_section_card(
         ui,
@@ -141,7 +172,7 @@ pub(super) fn mount_appearance(
         MarketColorScheme::Asia => 1,
     };
     let scheme_actions = actions.clone();
-    SegmentedControl::new(
+    let market = SegmentedControl::new(
         vec![
             SegmentedOption::new(
                 "international",
@@ -173,7 +204,7 @@ pub(super) fn mount_appearance(
         UiDensity::Comfortable => 2,
     };
     let density_actions = actions.clone();
-    SegmentedControl::new(
+    let density = SegmentedControl::new(
         vec![
             SegmentedOption::new("compact", tr.text("shell.settings.density_compact")),
             SegmentedOption::new("balanced", tr.text("shell.settings.density_balanced")),
@@ -203,7 +234,7 @@ pub(super) fn mount_appearance(
         None,
     );
     let motion_actions = actions.clone();
-    Switch::new(cfg.reduce_motion).mount_with(ui, motion_slot, move || {
+    let reduce_motion = Switch::new(cfg.reduce_motion).mount_with(ui, motion_slot, move || {
         push_action(
             &motion_actions,
             SettingsAction::Appearance(AppearanceAction::ToggleReduceMotion),
@@ -227,7 +258,7 @@ pub(super) fn mount_appearance(
         Locale::ZhCn => 1,
     };
     let lang_actions = actions.clone();
-    SegmentedControl::new(
+    let lang = SegmentedControl::new(
         vec![
             SegmentedOption::new("en", tr.text("settings_ui.appearance.language_en")),
             SegmentedOption::new("zh-CN", tr.text("settings_ui.appearance.language_zh_cn")),
@@ -242,6 +273,13 @@ pub(super) fn mount_appearance(
             SettingsAction::Appearance(AppearanceAction::SetLocale(next)),
         );
     });
+
+    AppearanceView {
+        market,
+        density,
+        reduce_motion,
+        lang,
+    }
 }
 
 pub(super) fn mount_time_zone(

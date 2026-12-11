@@ -1904,7 +1904,8 @@ impl PredictionMarketWidget {
                 error.localized_message(&ctx.host.language),
                 AlertTone::Danger,
             )
-            .mount(&mut ctx.ui, banner_wrap);
+            .mount(&mut ctx.ui, banner_wrap)
+            .root();
             let q = Rc::clone(&self.actions);
             let wake = ctx.host.dispatcher.clone();
             Button::new(ctx.text("common.retry"))

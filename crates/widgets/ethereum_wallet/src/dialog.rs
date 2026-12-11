@@ -326,7 +326,8 @@ impl ManageAddressesDialog {
             };
             let badge = Badge::new(quota_badge_text.clone())
                 .tone(tone)
-                .mount(ctx, header_right);
+                .mount(ctx, header_right)
+                .root();
             ctx.set_a11y(
                 badge,
                 accesskit::Role::Status,

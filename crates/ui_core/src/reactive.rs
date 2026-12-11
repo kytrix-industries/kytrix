@@ -1,4 +1,17 @@
-use std::{any::Any, marker::PhantomData};
+use std::{
+    any::{Any, TypeId},
+    cell::RefCell,
+    marker::PhantomData,
+    rc::Rc,
+};
+
+use smallvec::SmallVec;
+use smol_str::SmolStr;
+
+use crate::app::Window;
+
+const NONE: u32 = u32::MAX;
+const MAX_FLUSH_PASSES: usize = 64;
 
 macro_rules! define_gen_id {
     ($($name:ident),*) => {$(
@@ -12,7 +25,7 @@ macro_rules! define_gen_id {
     )*};
 }
 
-define_gen_id!(SignalId, ScopeId);
+define_gen_id!(SignalId, ScopeId, EffectId);
 
 #[derive(Debug)]
 pub struct Signal<T: 'static> {
@@ -98,23 +111,254 @@ impl<T> GenSlab<T> {
     }
 }
 
-#[derive(Default)]
-struct ScopeEntry {
-    parent: Option<ScopeId>,
-    children: Vec<ScopeId>,
-    signals: Vec<SignalId>,
+enum SignalValue {
+    Bool(bool),
+    U8(u8),
+    U32(u32),
+    Usize(usize),
+    OptUsize(Option<usize>),
+    F32(f32),
+    F64(f64),
+    Smol(SmolStr),
+    Boxed(Box<dyn Any>),
+}
+
+impl SignalValue {
+    #[inline]
+    fn from_typed<T: 'static>(value: T) -> Self {
+        let mut slot = Some(value);
+        let any: &mut dyn Any = &mut slot;
+        macro_rules! try_inline {
+            ($($ty:ty => $var:ident),* $(,)?) => {
+                $(
+                    if TypeId::of::<T>() == TypeId::of::<$ty>() {
+                        return Self::$var(
+                            any.downcast_mut::<Option<$ty>>()
+                                .and_then(Option::take)
+                                .expect("matched inline type"),
+                        );
+                    }
+                )*
+            };
+        }
+        try_inline!(
+            bool => Bool,
+            u8 => U8,
+            u32 => U32,
+            usize => Usize,
+            Option<usize> => OptUsize,
+            f32 => F32,
+            f64 => F64,
+            SmolStr => Smol,
+        );
+        Self::Boxed(Box::new(slot.expect("boxed value")))
+    }
+
+    #[inline]
+    fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        match self {
+            Self::Bool(v) => (v as &dyn Any).downcast_ref::<T>(),
+            Self::U8(v) => (v as &dyn Any).downcast_ref::<T>(),
+            Self::U32(v) => (v as &dyn Any).downcast_ref::<T>(),
+            Self::Usize(v) => (v as &dyn Any).downcast_ref::<T>(),
+            Self::OptUsize(v) => (v as &dyn Any).downcast_ref::<T>(),
+            Self::F32(v) => (v as &dyn Any).downcast_ref::<T>(),
+            Self::F64(v) => (v as &dyn Any).downcast_ref::<T>(),
+            Self::Smol(v) => (v as &dyn Any).downcast_ref::<T>(),
+            Self::Boxed(b) => b.downcast_ref::<T>(),
+        }
+    }
+
+    #[inline]
+    fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Bool(v) => (v as &mut dyn Any).downcast_mut::<T>(),
+            Self::U8(v) => (v as &mut dyn Any).downcast_mut::<T>(),
+            Self::U32(v) => (v as &mut dyn Any).downcast_mut::<T>(),
+            Self::Usize(v) => (v as &mut dyn Any).downcast_mut::<T>(),
+            Self::OptUsize(v) => (v as &mut dyn Any).downcast_mut::<T>(),
+            Self::F32(v) => (v as &mut dyn Any).downcast_mut::<T>(),
+            Self::F64(v) => (v as &mut dyn Any).downcast_mut::<T>(),
+            Self::Smol(v) => (v as &mut dyn Any).downcast_mut::<T>(),
+            Self::Boxed(b) => b.downcast_mut::<T>(),
+        }
+    }
+}
+
+struct SignalSlot {
+    value: SignalValue,
+    sub_head: u32,
+    last_track_epoch: u64,
+    version: u32,
+}
+
+#[derive(Clone, Copy)]
+struct DepLink {
+    signal: u32,
+    signal_gen: u32,
+    effect: u32,
+    effect_gen: u32,
+    prev_sub: u32,
+    next_sub: u32,
+    prev_dep: u32,
+    next_dep: u32,
+}
+
+impl DepLink {
+    const EMPTY: Self = Self {
+        signal: NONE,
+        signal_gen: 0,
+        effect: NONE,
+        effect_gen: 0,
+        prev_sub: NONE,
+        next_sub: NONE,
+        prev_dep: NONE,
+        next_dep: NONE,
+    };
+}
+
+type EffectCallback = Box<dyn FnMut(&mut ReactiveRuntime, &mut Window)>;
+
+struct EffectSlot {
+    dep_head: u32,
+    dep_tail: u32,
+    dep_cursor: u32,
+    dirty: bool,
+    callback: Option<EffectCallback>,
 }
 
 #[derive(Default)]
+struct ScopeEntry {
+    parent: Option<ScopeId>,
+    children: SmallVec<[ScopeId; 4]>,
+    signals: SmallVec<[SignalId; 8]>,
+    effects: SmallVec<[EffectId; 8]>,
+}
+
+enum QueuedOp {
+    Bool(SignalId, bool),
+    U8(SignalId, u8),
+    U32(SignalId, u32),
+    Usize(SignalId, usize),
+    OptUsize(SignalId, Option<usize>),
+    F32(SignalId, f32),
+    F64(SignalId, f64),
+    Smol(SignalId, SmolStr),
+    Boxed(Box<dyn FnOnce(&mut ReactiveRuntime)>),
+}
+
+#[derive(Clone)]
+pub struct ReactiveTx {
+    queue: Rc<RefCell<Vec<QueuedOp>>>,
+}
+
+impl ReactiveTx {
+    #[inline]
+    pub fn write<T: PartialEq + 'static>(&self, signal: Signal<T>, value: T) {
+        let mut slot = Some(value);
+        let any: &mut dyn Any = &mut slot;
+        macro_rules! try_queue {
+            ($($ty:ty => $var:ident),* $(,)?) => {
+                $(
+                    if TypeId::of::<T>() == TypeId::of::<$ty>() {
+                        let v = any
+                            .downcast_mut::<Option<$ty>>()
+                            .and_then(Option::take)
+                            .expect("matched queued type");
+                        self.queue.borrow_mut().push(QueuedOp::$var(signal.id, v));
+                        return;
+                    }
+                )*
+            };
+        }
+        try_queue!(
+            bool => Bool,
+            u8 => U8,
+            u32 => U32,
+            usize => Usize,
+            Option<usize> => OptUsize,
+            f32 => F32,
+            f64 => F64,
+            SmolStr => Smol,
+        );
+        let val = slot.expect("boxed queued value");
+        self.queue
+            .borrow_mut()
+            .push(QueuedOp::Boxed(Box::new(move |rt| {
+                rt.write(signal, val);
+            })));
+    }
+
+    pub fn update<T: 'static>(
+        &self,
+        signal: Signal<T>,
+        mutate: impl FnOnce(&mut T) -> bool + 'static,
+    ) {
+        self.queue
+            .borrow_mut()
+            .push(QueuedOp::Boxed(Box::new(move |rt| {
+                rt.update(signal, mutate);
+            })));
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.queue.borrow().is_empty()
+    }
+}
+
 pub struct ReactiveRuntime {
-    signals: GenSlab<Box<dyn Any>>,
+    signals: GenSlab<SignalSlot>,
+    effects: GenSlab<EffectSlot>,
     scopes: GenSlab<ScopeEntry>,
+    links: Vec<DepLink>,
+    link_free: Vec<u32>,
+    tracking_stack: SmallVec<[(u32, u32, u64); 8]>,
+    track_epoch: u64,
+    dirty_queue: Vec<(u32, u32)>,
+    flush_scratch: Vec<(u32, u32)>,
+    tx_queue: Rc<RefCell<Vec<QueuedOp>>>,
+    tx_scratch: Vec<QueuedOp>,
+    batch_depth: u32,
+}
+
+impl Default for ReactiveRuntime {
+    fn default() -> Self {
+        Self {
+            signals: GenSlab::default(),
+            effects: GenSlab::default(),
+            scopes: GenSlab::default(),
+            links: Vec::with_capacity(64),
+            link_free: Vec::with_capacity(16),
+            tracking_stack: SmallVec::new(),
+            track_epoch: 0,
+            dirty_queue: Vec::with_capacity(32),
+            flush_scratch: Vec::with_capacity(32),
+            tx_queue: Rc::new(RefCell::new(Vec::with_capacity(16))),
+            tx_scratch: Vec::with_capacity(16),
+            batch_depth: 0,
+        }
+    }
 }
 
 impl ReactiveRuntime {
     pub fn new() -> Self {
         Self::default()
     }
+
+    pub fn tx(&self) -> ReactiveTx {
+        ReactiveTx {
+            queue: Rc::clone(&self.tx_queue),
+        }
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        !self.dirty_queue.is_empty() || !self.tx_queue.borrow().is_empty()
+    }
+
+    pub fn live_link_count(&self) -> usize {
+        self.links.len().saturating_sub(self.link_free.len())
+    }
+
     pub fn create_scope(&mut self, parent: Option<ScopeId>) -> ScopeId {
         let (i, g) = self.scopes.insert(ScopeEntry {
             parent,
@@ -128,41 +372,64 @@ impl ReactiveRuntime {
         }
         id
     }
+
     pub fn dispose_scope(&mut self, scope: ScopeId) {
         if let Some(pid) = self.scope_parent(scope)
             && let Some(p) = self.scopes.get_mut(pid.index, pid.generation)
         {
-            p.children.retain(|&c| c != scope);
+            p.children.retain(|c| *c != scope);
         }
-        let mut stack = vec![scope];
+        let mut stack = SmallVec::<[ScopeId; 8]>::new();
+        stack.push(scope);
+        let mut signals_to_rm = SmallVec::<[SignalId; 16]>::new();
+        let mut effects_to_rm = SmallVec::<[EffectId; 16]>::new();
         while let Some(cur) = stack.pop() {
             let Some(e) = self.scopes.remove(cur.index, cur.generation) else {
                 continue;
             };
             stack.extend(e.children);
-            for s in e.signals {
-                let _ = self.signals.remove(s.index, s.generation);
-            }
+            signals_to_rm.extend(e.signals);
+            effects_to_rm.extend(e.effects);
+        }
+        for eff in effects_to_rm {
+            self.dispose_effect(eff);
+        }
+        for sig in signals_to_rm {
+            self.dispose_signal(sig);
         }
     }
+
     pub fn is_scope_alive(&self, s: ScopeId) -> bool {
         self.scopes.alive(s.index, s.generation)
     }
+
     pub fn scope_parent(&self, s: ScopeId) -> Option<ScopeId> {
         self.scopes.get(s.index, s.generation)?.parent
     }
+
     pub fn is_signal_alive(&self, id: SignalId) -> bool {
         self.signals.alive(id.index, id.generation)
     }
+
+    pub fn is_effect_alive(&self, id: EffectId) -> bool {
+        self.effects.alive(id.index, id.generation)
+    }
+
     pub fn create_signal<T: 'static>(&mut self, value: T) -> Signal<T> {
         self.create_signal_scoped(value, None)
     }
+
     pub fn create_signal_scoped<T: 'static>(
         &mut self,
         value: T,
         scope: Option<ScopeId>,
     ) -> Signal<T> {
-        let (i, g) = self.signals.insert(Box::new(value));
+        let (i, g) = self.signals.insert(SignalSlot {
+            value: SignalValue::from_typed(value),
+            sub_head: NONE,
+            last_track_epoch: 0,
+            version: 0,
+        });
         let id = SignalId::new(i, g);
         if let Some(sid) = scope
             && let Some(e) = self.scopes.get_mut(sid.index, sid.generation)
@@ -174,14 +441,73 @@ impl ReactiveRuntime {
             marker: PhantomData,
         }
     }
+
+    pub fn create_effect(
+        &mut self,
+        window: &mut Window,
+        scope: Option<ScopeId>,
+        f: impl FnMut(&mut Self, &mut Window) + 'static,
+    ) -> EffectId {
+        let (i, g) = self.effects.insert(EffectSlot {
+            dep_head: NONE,
+            dep_tail: NONE,
+            dep_cursor: NONE,
+            dirty: false,
+            callback: Some(Box::new(f)),
+        });
+        let id = EffectId::new(i, g);
+        if let Some(sid) = scope
+            && let Some(e) = self.scopes.get_mut(sid.index, sid.generation)
+        {
+            e.effects.push(id);
+        }
+        self.run_effect(i, g, window);
+        id
+    }
+
+    pub fn dispose_effect(&mut self, id: EffectId) {
+        let Some(e) = self.effects.remove(id.index, id.generation) else {
+            return;
+        };
+        let mut cur = e.dep_head;
+        while cur != NONE {
+            let next = self.links[cur as usize].next_dep;
+            self.unlink_edge_from_signal(cur);
+            self.free_link(cur);
+            cur = next;
+        }
+    }
+
+    fn dispose_signal(&mut self, id: SignalId) {
+        let Some(s) = self.signals.remove(id.index, id.generation) else {
+            return;
+        };
+        let mut cur = s.sub_head;
+        while cur != NONE {
+            let next = self.links[cur as usize].next_sub;
+            self.unlink_edge_from_effect(cur);
+            self.free_link(cur);
+            cur = next;
+        }
+    }
+
+    #[inline]
     pub fn read<T: 'static>(&mut self, signal: Signal<T>) -> Option<&T> {
+        if !self.tracking_stack.is_empty() {
+            self.track_read(signal.id);
+        }
         self.read_untracked(signal)
     }
+
+    #[inline]
     pub fn read_untracked<T: 'static>(&self, signal: Signal<T>) -> Option<&T> {
         self.signals
             .get(signal.id.index, signal.id.generation)?
+            .value
             .downcast_ref::<T>()
     }
+
+    #[inline]
     pub fn write<T: PartialEq + 'static>(&mut self, signal: Signal<T>, value: T) -> bool {
         self.update(signal, |slot| {
             let chg = *slot != value;
@@ -191,14 +517,328 @@ impl ReactiveRuntime {
             chg
         })
     }
+
+    #[inline]
     pub fn update<T: 'static>(
         &mut self,
         signal: Signal<T>,
         mutate: impl FnOnce(&mut T) -> bool,
     ) -> bool {
-        self.signals
-            .get_mut(signal.id.index, signal.id.generation)
-            .and_then(|s| s.downcast_mut::<T>())
-            .is_some_and(mutate)
+        let sub_head = {
+            let Some(slot) = self.signals.get_mut(signal.id.index, signal.id.generation) else {
+                return false;
+            };
+            let Some(val) = slot.value.downcast_mut::<T>() else {
+                return false;
+            };
+            if !mutate(val) {
+                return false;
+            }
+            slot.version = slot.version.wrapping_add(1);
+            slot.sub_head
+        };
+        if sub_head != NONE {
+            self.notify_subscribers(sub_head);
+        }
+        true
+    }
+
+    pub fn batch<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.batch_depth += 1;
+        let r = f(self);
+        self.batch_depth -= 1;
+        r
+    }
+
+    pub fn batch_flush(&mut self, window: &mut Window, f: impl FnOnce(&mut Self)) -> usize {
+        self.batch_depth += 1;
+        f(self);
+        self.batch_depth -= 1;
+        if self.batch_depth == 0 {
+            self.flush(window)
+        } else {
+            0
+        }
+    }
+
+    pub fn drain_tx(&mut self) -> usize {
+        {
+            let mut q = self.tx_queue.borrow_mut();
+            if q.is_empty() {
+                return 0;
+            }
+            std::mem::swap(&mut self.tx_scratch, &mut *q);
+        }
+        let mut ops = std::mem::take(&mut self.tx_scratch);
+        let count = ops.len();
+        for op in ops.drain(..) {
+            match op {
+                QueuedOp::Bool(id, v) => {
+                    self.write_by_id(id, v);
+                }
+                QueuedOp::U8(id, v) => {
+                    self.write_by_id(id, v);
+                }
+                QueuedOp::U32(id, v) => {
+                    self.write_by_id(id, v);
+                }
+                QueuedOp::Usize(id, v) => {
+                    self.write_by_id(id, v);
+                }
+                QueuedOp::OptUsize(id, v) => {
+                    self.write_by_id(id, v);
+                }
+                QueuedOp::F32(id, v) => {
+                    self.write_by_id(id, v);
+                }
+                QueuedOp::F64(id, v) => {
+                    self.write_by_id(id, v);
+                }
+                QueuedOp::Smol(id, v) => {
+                    self.write_by_id(id, v);
+                }
+                QueuedOp::Boxed(f) => f(self),
+            }
+        }
+        self.tx_scratch = ops;
+        count
+    }
+
+    #[inline]
+    fn write_by_id<T: PartialEq + 'static>(&mut self, id: SignalId, value: T) -> bool {
+        self.write(
+            Signal {
+                id,
+                marker: PhantomData,
+            },
+            value,
+        )
+    }
+
+    pub fn flush(&mut self, window: &mut Window) -> usize {
+        if self.batch_depth > 0 {
+            return 0;
+        }
+        let mut executed = 0usize;
+        for _ in 0..MAX_FLUSH_PASSES {
+            self.drain_tx();
+            if self.dirty_queue.is_empty() {
+                break;
+            }
+            std::mem::swap(&mut self.flush_scratch, &mut self.dirty_queue);
+            let mut batch = std::mem::take(&mut self.flush_scratch);
+            for (ei, eg) in batch.drain(..) {
+                let is_dirty = self
+                    .effects
+                    .get_mut(ei, eg)
+                    .is_some_and(|e| std::mem::replace(&mut e.dirty, false));
+                if is_dirty {
+                    self.run_effect(ei, eg, window);
+                    executed += 1;
+                }
+            }
+            self.flush_scratch = batch;
+        }
+        executed
+    }
+
+    #[inline]
+    fn notify_subscribers(&mut self, mut cur: u32) {
+        while cur != NONE {
+            let link = self.links[cur as usize];
+            if let Some(eff) = self.effects.get_mut(link.effect, link.effect_gen)
+                && !eff.dirty
+            {
+                eff.dirty = true;
+                self.dirty_queue.push((link.effect, link.effect_gen));
+            }
+            cur = link.next_sub;
+        }
+    }
+
+    fn run_effect(&mut self, ei: u32, eg: u32, window: &mut Window) {
+        let Some(mut cb) = self.effects.get_mut(ei, eg).and_then(|e| e.callback.take()) else {
+            return;
+        };
+        if let Some(e) = self.effects.get_mut(ei, eg) {
+            e.dep_cursor = e.dep_head;
+        }
+        self.track_epoch = self.track_epoch.wrapping_add(1).max(1);
+        let epoch = self.track_epoch;
+        self.tracking_stack.push((ei, eg, epoch));
+        cb(self, window);
+        self.tracking_stack.pop();
+        if let Some(tail_start) = self.effects.get_mut(ei, eg).map(|e| {
+            e.callback = Some(cb);
+            std::mem::replace(&mut e.dep_cursor, NONE)
+        }) && tail_start != NONE
+        {
+            self.prune_dep_tail(ei, eg, tail_start);
+        }
+    }
+
+    #[inline]
+    fn track_read(&mut self, sig_id: SignalId) {
+        let Some(&(ei, eg, epoch)) = self.tracking_stack.last() else {
+            return;
+        };
+        let Some(sig) = self.signals.get(sig_id.index, sig_id.generation) else {
+            return;
+        };
+        if sig.last_track_epoch == epoch {
+            return;
+        }
+        let Some(cursor) = self.effects.get(ei, eg).map(|e| e.dep_cursor) else {
+            return;
+        };
+        if cursor != NONE {
+            let l = self.links[cursor as usize];
+            if l.signal == sig_id.index && l.signal_gen == sig_id.generation {
+                if let Some(s) = self.signals.get_mut(sig_id.index, sig_id.generation) {
+                    s.last_track_epoch = epoch;
+                }
+                if let Some(e) = self.effects.get_mut(ei, eg) {
+                    e.dep_cursor = l.next_dep;
+                }
+                return;
+            }
+        }
+        self.track_read_slow(ei, eg, epoch, cursor, sig_id);
+    }
+
+    #[cold]
+    fn track_read_slow(&mut self, ei: u32, eg: u32, epoch: u64, cursor: u32, sig_id: SignalId) {
+        if self.tracking_stack.len() > 1
+            && let Some(head) = self.effects.get(ei, eg).map(|e| e.dep_head)
+        {
+            let mut cur = head;
+            while cur != cursor && cur != NONE {
+                let l = self.links[cur as usize];
+                if l.signal == sig_id.index && l.signal_gen == sig_id.generation {
+                    if let Some(s) = self.signals.get_mut(sig_id.index, sig_id.generation) {
+                        s.last_track_epoch = epoch;
+                    }
+                    return;
+                }
+                cur = l.next_dep;
+            }
+        }
+        let idx = self.alloc_link();
+        let old_sub_head = {
+            let Some(s) = self.signals.get_mut(sig_id.index, sig_id.generation) else {
+                self.free_link(idx);
+                return;
+            };
+            s.last_track_epoch = epoch;
+            std::mem::replace(&mut s.sub_head, idx)
+        };
+        if old_sub_head != NONE {
+            self.links[old_sub_head as usize].prev_sub = idx;
+        }
+        let (prev_dep, next_dep) = if cursor != NONE {
+            let prev = self.links[cursor as usize].prev_dep;
+            self.links[cursor as usize].prev_dep = idx;
+            if prev != NONE {
+                self.links[prev as usize].next_dep = idx;
+            } else if let Some(e) = self.effects.get_mut(ei, eg) {
+                e.dep_head = idx;
+            }
+            (prev, cursor)
+        } else {
+            let prev = self.effects.get(ei, eg).map_or(NONE, |e| e.dep_tail);
+            if prev != NONE {
+                self.links[prev as usize].next_dep = idx;
+            } else if let Some(e) = self.effects.get_mut(ei, eg) {
+                e.dep_head = idx;
+            }
+            if let Some(e) = self.effects.get_mut(ei, eg) {
+                e.dep_tail = idx;
+            }
+            (prev, NONE)
+        };
+        self.links[idx as usize] = DepLink {
+            signal: sig_id.index,
+            signal_gen: sig_id.generation,
+            effect: ei,
+            effect_gen: eg,
+            prev_sub: NONE,
+            next_sub: old_sub_head,
+            prev_dep,
+            next_dep,
+        };
+    }
+
+    fn prune_dep_tail(&mut self, ei: u32, eg: u32, tail_start: u32) {
+        let prev = self.links[tail_start as usize].prev_dep;
+        if prev != NONE {
+            self.links[prev as usize].next_dep = NONE;
+        }
+        if let Some(e) = self.effects.get_mut(ei, eg) {
+            if prev == NONE {
+                e.dep_head = NONE;
+            }
+            e.dep_tail = prev;
+        }
+        let mut cur = tail_start;
+        while cur != NONE {
+            let next = self.links[cur as usize].next_dep;
+            self.unlink_edge_from_signal(cur);
+            self.free_link(cur);
+            cur = next;
+        }
+    }
+
+    fn unlink_edge_from_signal(&mut self, idx: u32) {
+        let l = self.links[idx as usize];
+        if l.prev_sub != NONE {
+            self.links[l.prev_sub as usize].next_sub = l.next_sub;
+        } else if let Some(s) = self.signals.get_mut(l.signal, l.signal_gen)
+            && s.sub_head == idx
+        {
+            s.sub_head = l.next_sub;
+        }
+        if l.next_sub != NONE {
+            self.links[l.next_sub as usize].prev_sub = l.prev_sub;
+        }
+    }
+
+    fn unlink_edge_from_effect(&mut self, idx: u32) {
+        let l = self.links[idx as usize];
+        if let Some(e) = self.effects.get_mut(l.effect, l.effect_gen)
+            && e.dep_cursor == idx
+        {
+            e.dep_cursor = l.next_dep;
+        }
+        if l.prev_dep != NONE {
+            self.links[l.prev_dep as usize].next_dep = l.next_dep;
+        } else if let Some(e) = self.effects.get_mut(l.effect, l.effect_gen)
+            && e.dep_head == idx
+        {
+            e.dep_head = l.next_dep;
+        }
+        if l.next_dep != NONE {
+            self.links[l.next_dep as usize].prev_dep = l.prev_dep;
+        } else if let Some(e) = self.effects.get_mut(l.effect, l.effect_gen)
+            && e.dep_tail == idx
+        {
+            e.dep_tail = l.prev_dep;
+        }
+    }
+
+    #[inline]
+    fn alloc_link(&mut self) -> u32 {
+        if let Some(idx) = self.link_free.pop() {
+            idx
+        } else {
+            let idx = self.links.len() as u32;
+            self.links.push(DepLink::EMPTY);
+            idx
+        }
+    }
+
+    #[inline]
+    fn free_link(&mut self, idx: u32) {
+        self.links[idx as usize] = DepLink::EMPTY;
+        self.link_free.push(idx);
     }
 }

@@ -13,7 +13,12 @@ fn main() {
 
 #[cfg(windows)]
 fn run_gallery() -> Result<(), ui_core::error::EngineError> {
-    use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        sync::Arc,
+        time::Instant,
+    };
 
     use smol_str::{SmolStr, format_smolstr};
     use ui_core::{
@@ -25,6 +30,7 @@ fn run_gallery() -> Result<(), ui_core::error::EngineError> {
             types::{Dispatcher, WindowConfig},
             windows::{clipboard::Win32Clipboard, event_loop::Win32EventLoop, window::Win32Window},
         },
+        reactive::{ReactiveRuntime, ReactiveTx, ScopeId, Signal},
         render::wgpu_backend::{WgpuBackendMode, WgpuRenderer},
         style::{Cursor, LayoutStyle, VisualStyle},
         tree::{DirtyFlags, NodeId},
@@ -67,110 +73,52 @@ fn run_gallery() -> Result<(), ui_core::error::EngineError> {
         "LINK 0.0%",
     ];
 
-    struct GalleryState {
-        market: MarketColorScheme,
-        density: Density,
-        reduce_motion: bool,
-        segment: usize,
-        active_tab: usize,
-        margin_idx: Option<usize>,
-        post_only: CheckState,
-        reduce_only: bool,
-        progress: f32,
-        gauge_score: u8,
-        hovered_tile: Option<usize>,
-        treemap_width: f32,
-        input_text: SmolStr,
-        status_title: SmolStr,
-        status_detail: SmolStr,
-        status_tone: AlertTone,
-        click_count: u32,
-        grid_model: DataGridModel,
-        open_dialog_req: bool,
-        pending_dialog_action: Option<bool>,
-        active_dialog: Option<(NodeId, NodeId, PopupId)>,
+    type StatusPayload = (AlertTone, SmolStr, SmolStr);
+
+    #[derive(Clone, Copy)]
+    struct GallerySignals {
+        market: Signal<MarketColorScheme>,
+        density: Signal<Density>,
+        reduce_motion: Signal<bool>,
+        segment: Signal<usize>,
+        active_tab: Signal<usize>,
+        margin_idx: Signal<Option<usize>>,
+        post_only: Signal<CheckState>,
+        reduce_only: Signal<bool>,
+        progress: Signal<f32>,
+        hovered_tile: Signal<Option<usize>>,
+        treemap_width: Signal<f32>,
+        input_text: Signal<SmolStr>,
+        status: Signal<StatusPayload>,
+        grid_scroll_y: Signal<f32>,
+        grid_selected: Signal<Option<usize>>,
+        open_dialog_seq: Signal<u32>,
+        dialog_action: Signal<Option<bool>>,
+    }
+
+    struct ShellNodes {
         canvas_root: Option<NodeId>,
         left_vp: Option<NodeId>,
         right_vp: Option<NodeId>,
-        echo_node: Option<NodeId>,
         stats_node: Option<NodeId>,
-        status_slot: Option<NodeId>,
-        treemap_slot: Option<NodeId>,
-        treemap_hover_node: Option<NodeId>,
-        grid_slot: Option<NodeId>,
-        grid_range_node: Option<NodeId>,
-        dirty: bool,
-        status_dirty: bool,
-        treemap_dirty: bool,
-        grid_dirty: bool,
-    }
-
-    impl GalleryState {
-        fn new(initial_w: f32) -> Self {
-            let theme = Theme::dark();
-            Self {
-                market: MarketColorScheme::International,
-                density: Density::Balanced,
-                reduce_motion: false,
-                segment: 1,
-                active_tab: 0,
-                margin_idx: Some(0),
-                post_only: CheckState::Checked,
-                reduce_only: true,
-                progress: 0.68,
-                gauge_score: 68,
-                hovered_tile: None,
-                treemap_width: calc_treemap_width(initial_w),
-                input_text: SmolStr::new_static("BTC-USDT-PERP"),
-                status_title: SmolStr::new_static("Interactive Gallery Ready"),
-                status_detail: SmolStr::new_static(
-                    "Click controls, scroll the 50k DataGrid, hover Treemap tiles, or open Dialog.",
-                ),
-                status_tone: AlertTone::Info,
-                click_count: 0,
-                grid_model: DataGridModel::uniform(50_000, theme.density.row_height, px(220.0)),
-                open_dialog_req: false,
-                pending_dialog_action: None,
-                active_dialog: None,
-                canvas_root: None,
-                left_vp: None,
-                right_vp: None,
-                echo_node: None,
-                stats_node: None,
-                status_slot: None,
-                treemap_slot: None,
-                treemap_hover_node: None,
-                grid_slot: None,
-                grid_range_node: None,
-                dirty: true,
-                status_dirty: false,
-                treemap_dirty: false,
-                grid_dirty: false,
-            }
-        }
-
-        fn theme(&self) -> Arc<Theme> {
-            Theme::from_config(ThemeConfig {
-                market_scheme: self.market,
-                density: self.density,
-                reduce_motion: self.reduce_motion,
-            })
-        }
-
-        fn set_status(&mut self, tone: AlertTone, title: SmolStr, detail: SmolStr, rebuild: bool) {
-            self.status_tone = tone;
-            self.status_title = title;
-            self.status_detail = detail;
-            if rebuild {
-                self.dirty = true;
-            } else {
-                self.status_dirty = true;
-            }
-        }
+        active_dialog: Option<(NodeId, NodeId, PopupId)>,
+        mounted_theme: (MarketColorScheme, Density),
+        last_dialog_seq: u32,
+        click_count: u32,
     }
 
     fn calc_treemap_width(viewport_w: f32) -> f32 {
         (viewport_w - 520.0 - 68.0).clamp(240.0, 900.0).round()
+    }
+
+    fn gauge_label(score: u8) -> &'static str {
+        match score {
+            0..=24 => "Extreme Fear",
+            25..=44 => "Fear",
+            45..=55 => "Neutral",
+            56..=74 => "Greed",
+            _ => "Extreme Greed",
+        }
     }
 
     fn clear_children(window: &mut Window, parent: NodeId) {
@@ -194,43 +142,31 @@ fn run_gallery() -> Result<(), ui_core::error::EngineError> {
         );
     }
 
-    fn mount_status_into(
-        ctx: &mut UiContext<'_>,
-        slot: NodeId,
-        title: SmolStr,
-        detail: SmolStr,
-        tone: AlertTone,
-    ) {
-        AlertBanner::new(title, tone)
-            .detail(detail)
-            .mount(ctx, slot);
-    }
-
-    fn remount_status(window: &mut Window, shared: &Rc<RefCell<GalleryState>>) {
-        let (slot, theme, title, detail, tone) = {
-            let mut st = shared.borrow_mut();
-            st.status_dirty = false;
-            (
-                st.status_slot,
-                st.theme(),
-                st.status_title.clone(),
-                st.status_detail.clone(),
-                st.status_tone,
-            )
-        };
-        if let Some(slot) = slot
-            && window.tree.is_alive(slot)
-        {
-            clear_children(window, slot);
-            let mut ctx = UiContext::new(window, theme);
-            mount_status_into(&mut ctx, slot, title, detail, tone);
-        }
+    fn current_theme(rt: &ReactiveRuntime, sigs: GallerySignals) -> Arc<Theme> {
+        let market = rt
+            .read_untracked(sigs.market)
+            .copied()
+            .unwrap_or(MarketColorScheme::International);
+        let density = rt
+            .read_untracked(sigs.density)
+            .copied()
+            .unwrap_or(Density::Balanced);
+        let reduce_motion = rt
+            .read_untracked(sigs.reduce_motion)
+            .copied()
+            .unwrap_or(false);
+        Theme::from_config(ThemeConfig {
+            market_scheme: market,
+            density,
+            reduce_motion,
+        })
     }
 
     fn mount_treemap_into(
         ctx: &mut UiContext<'_>,
         slot: NodeId,
-        shared: &Rc<RefCell<GalleryState>>,
+        tx: ReactiveTx,
+        sigs: GallerySignals,
         width: f32,
         hovered_tile: Option<usize>,
     ) {
@@ -278,94 +214,65 @@ fn run_gallery() -> Result<(), ui_core::error::EngineError> {
                 tone: TreemapTone::Flat,
             },
         ];
-        let st_tm = Rc::clone(shared);
         TreemapView::new(&items, LogicalSize::new(px(width), px(120.0)))
             .hovered(hovered_tile)
             .mount(
                 ctx,
                 slot,
                 Some(Rc::new(RefCell::new(move |idx| {
-                    let mut s = st_tm.borrow_mut();
-                    if s.hovered_tile != idx {
-                        s.hovered_tile = idx;
-                        s.treemap_dirty = true;
-                    }
+                    tx.write(sigs.hovered_tile, idx);
                 }))),
             );
-    }
-
-    fn remount_treemap(window: &mut Window, shared: &Rc<RefCell<GalleryState>>) {
-        let (slot, hover_node, theme, width, hovered_tile) = {
-            let mut st = shared.borrow_mut();
-            st.treemap_dirty = false;
-            (
-                st.treemap_slot,
-                st.treemap_hover_node,
-                st.theme(),
-                st.treemap_width,
-                st.hovered_tile,
-            )
-        };
-        if let Some(hn) = hover_node
-            && window.tree.is_alive(hn)
-        {
-            let lbl = hovered_tile
-                .and_then(|i| TREEMAP_LABELS.get(i).copied())
-                .unwrap_or("Hover any tile");
-            if window.texts.set_plain(hn, lbl) {
-                window
-                    .tree
-                    .mark_dirty(hn, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
-                window.mark_scene_dirty();
-            }
-        }
-        if let Some(slot) = slot
-            && window.tree.is_alive(slot)
-        {
-            clear_children(window, slot);
-            let mut ctx = UiContext::new(window, theme);
-            mount_treemap_into(&mut ctx, slot, shared, width, hovered_tile);
-        }
     }
 
     fn mount_grid_into(
         ctx: &mut UiContext<'_>,
         slot: NodeId,
-        shared: &Rc<RefCell<GalleryState>>,
+        tx: ReactiveTx,
+        sigs: GallerySignals,
+        scroll_y: f32,
+        selected_row: Option<usize>,
     ) -> std::ops::Range<usize> {
+        let mut model = DataGridModel::uniform(50_000, ctx.theme.density.row_height, px(220.0));
+        model.scroll_to(px(scroll_y));
+        model.selected_row = selected_row;
+        let max_y = (model.list.total_height().0 - model.viewport_height.0).max(0.0);
         let cols = vec![
             GridColumn::new("sym", "Instrument", 1.3),
             GridColumn::new("last", "Last Price", 1.0).numeric(),
             GridColumn::new("chg", "24h Chg", 0.9).numeric(),
             GridColumn::new("vol", "Volume", 1.0).numeric(),
         ];
-        let st_click = Rc::clone(shared);
-        let st_scroll = Rc::clone(shared);
+        let tx_click = tx.clone();
+        let tx_scroll = tx;
         let grid = DataGrid::new(cols)
             .on_row_click(Some(Rc::new(RefCell::new(move |row| {
-                let mut s = st_click.borrow_mut();
-                s.grid_model.selected_row = Some(row);
-                s.grid_dirty = true;
-                s.set_status(
-                    AlertTone::Info,
-                    format_smolstr!("Selected Row #{row}"),
-                    SmolStr::new_static("50,000-row virtualized DataGrid row selection active."),
-                    false,
+                tx_click.write(sigs.grid_selected, Some(row));
+                tx_click.write(
+                    sigs.status,
+                    (
+                        AlertTone::Info,
+                        format_smolstr!("Selected Row #{row}"),
+                        SmolStr::new_static(
+                            "50,000-row virtualized DataGrid row selection active.",
+                        ),
+                    ),
                 );
             }))))
-            .on_scroll(Some(Rc::new(RefCell::new(move |dy| {
-                let mut s = st_scroll.borrow_mut();
-                let before = s.grid_model.scroll_y.0;
-                s.grid_model.scroll_to(px(before + dy));
-                if (s.grid_model.scroll_y.0 - before).abs() > 0.1 {
-                    s.grid_dirty = true;
-                }
+            .on_scroll(Some(Rc::new(RefCell::new(move |dy: f32| {
+                tx_scroll.update(sigs.grid_scroll_y, move |y: &mut f32| {
+                    let next = (*y + dy).clamp(0.0, max_y);
+                    let chg = (next - *y).abs() > 0.1;
+                    if chg {
+                        *y = next;
+                    }
+                    chg
+                });
             }))));
-        let st_ref = shared.borrow();
         let (_, range, _) = grid.mount_virtual_with(
             ctx,
             slot,
-            &st_ref.grid_model,
+            &model,
             |_| DataGridRowKind::Cells,
             |ctx, cell, row, col, _| {
                 let pal = ctx.theme.palette;
@@ -401,818 +308,984 @@ fn run_gallery() -> Result<(), ui_core::error::EngineError> {
         range
     }
 
-    fn remount_grid(window: &mut Window, shared: &Rc<RefCell<GalleryState>>) {
-        let (slot, range_node, theme) = {
-            let mut st = shared.borrow_mut();
-            st.grid_dirty = false;
-            (st.grid_slot, st.grid_range_node, st.theme())
-        };
-        if let Some(slot) = slot
-            && window.tree.is_alive(slot)
-        {
-            clear_children(window, slot);
-            let range = {
-                let mut ctx = UiContext::new(window, theme);
-                mount_grid_into(&mut ctx, slot, shared)
-            };
-            if let Some(rn) = range_node
-                && window.tree.is_alive(rn)
-                && window.texts.set_plain(
-                    rn,
-                    format_smolstr!("Rows {}..{} / 50,000", range.start, range.end),
-                )
-            {
-                window
-                    .tree
-                    .mark_dirty(rn, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
-                window.mark_scene_dirty();
-            }
-        }
-    }
-
-    fn rebuild_ui(window: &mut Window, shared: &Rc<RefCell<GalleryState>>) {
+    fn mount_gallery_tree(
+        window: &mut Window,
+        rt: &mut ReactiveRuntime,
+        sigs: GallerySignals,
+        shell: &Rc<RefCell<ShellNodes>>,
+    ) {
         let (left_scroll, right_scroll) = {
-            let st = shared.borrow();
+            let sh = shell.borrow();
             (
-                st.left_vp
+                sh.left_vp
                     .map_or(LogicalPoint::ZERO, |n| window.scroll.offset(n)),
-                st.right_vp
+                sh.right_vp
                     .map_or(LogicalPoint::ZERO, |n| window.scroll.offset(n)),
             )
         };
-        let (
-            theme,
-            market,
-            density,
-            reduce_motion,
-            segment,
-            active_tab,
-            margin_idx,
-            post_only,
-            reduce_only,
-            progress,
-            gauge_score,
-            hovered_tile,
-            treemap_width,
-            input_text,
-            status_title,
-            status_detail,
-            status_tone,
-        ) = {
-            let mut st = shared.borrow_mut();
-            st.dirty = false;
-            st.status_dirty = false;
-            st.treemap_dirty = false;
-            st.grid_dirty = false;
-            st.active_dialog = None;
-            st.treemap_width = calc_treemap_width(window.viewport.width.0);
-            st.grid_model.list.item_height = st.theme().density.row_height;
-            (
-                st.theme(),
-                st.market,
-                st.density,
-                st.reduce_motion,
-                st.segment,
-                st.active_tab,
-                st.margin_idx,
-                st.post_only,
-                st.reduce_only,
-                st.progress,
-                st.gauge_score,
-                st.hovered_tile,
-                st.treemap_width,
-                st.input_text.clone(),
-                st.status_title.clone(),
-                st.status_detail.clone(),
-                st.status_tone,
-            )
-        };
+        let theme = current_theme(rt, sigs);
+        let market = *rt.read_untracked(sigs.market).expect("market");
+        let density = *rt.read_untracked(sigs.density).expect("density");
+        let reduce_motion = *rt.read_untracked(sigs.reduce_motion).expect("rm");
+        let segment = *rt.read_untracked(sigs.segment).expect("segment");
+        let active_tab = *rt.read_untracked(sigs.active_tab).expect("tab");
+        let margin_idx = *rt.read_untracked(sigs.margin_idx).expect("margin");
+        let post_only = *rt.read_untracked(sigs.post_only).expect("post_only");
+        let reduce_only = *rt.read_untracked(sigs.reduce_only).expect("reduce_only");
+        let progress = *rt.read_untracked(sigs.progress).expect("progress");
+        let gauge_score = (progress * 100.0).round() as u8;
+        let input_text = rt.read_untracked(sigs.input_text).expect("input").clone();
+        let (status_tone, status_title, status_detail) =
+            rt.read_untracked(sigs.status).expect("status").clone();
 
-        window.timeline.set_reduce_motion(reduce_motion);
         clear_children(window, window.tree.root());
+        for sc in window.take_disposed_scopes() {
+            rt.dispose_scope(sc);
+        }
+        window.timeline.set_reduce_motion(reduce_motion);
 
-        let mut ctx = UiContext::new(window, Arc::clone(&theme));
-        let p = ctx.theme.palette;
-        let root = CanvasRoot::mount(
-            &mut ctx,
-            LayoutStyle::default()
-                .column()
-                .padding(LogicalEdges::all(px(14.0)))
-                .gap(px(0.0), px(12.0)),
-        );
+        let scope: ScopeId = rt.create_scope(None);
+        let tx = rt.tx();
 
-        let header = GlassPanel::new()
-            .layout(
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .align_center()
-                    .justify_between()
-                    .padding(LogicalEdges::xy(px(14.0), px(10.0)))
-                    .gap(px(12.0), px(0.0)),
-            )
-            .mount(&mut ctx, root);
-
-        let title_group = plain_box(
-            &mut ctx,
-            header,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(px(10.0), px(0.0)),
-        );
-        ctx.mount_text(
-            title_group,
-            "Kytrix UI Kit Gallery",
-            TextRole::Heading,
-            p.text_primary,
-            LayoutStyle::default(),
-        );
-        FeedStatusPill::new(FeedStatus::Connected {
-            latency_ms: 8,
-            hz: 144,
-        })
-        .mount(&mut ctx, title_group);
-        let stats_node = ctx.mount_text(
-            title_group,
-            "WGPU Live",
-            TextRole::Meta,
-            p.text_muted,
-            LayoutStyle::default(),
-        );
-
-        let header_controls = plain_box(
-            &mut ctx,
-            header,
-            LayoutStyle::default()
-                .row()
-                .align_center()
-                .gap(px(10.0), px(0.0)),
-        );
-        let st_mkt = Rc::clone(shared);
-        SegmentedControl::new(
-            vec![
-                SegmentedOption::new("intl", "Intl"),
-                SegmentedOption::new("asia", "Asia"),
-            ],
-            usize::from(market == MarketColorScheme::Asia),
-        )
-        .mount_with(&mut ctx, header_controls, move |idx| {
-            let mut s = st_mkt.borrow_mut();
-            s.market = if idx == 0 {
-                MarketColorScheme::International
-            } else {
-                MarketColorScheme::Asia
-            };
-            let name = if idx == 0 {
-                "International (Green Up)"
-            } else {
-                "Asia (Red Up)"
-            };
-            s.set_status(
-                AlertTone::Info,
-                format_smolstr!("Market Scheme: {name}"),
-                SmolStr::new_static("Market colors updated across all controls and charts."),
-                true,
-            );
-        });
-
-        let st_den = Rc::clone(shared);
-        SegmentedControl::new(
-            vec![
-                SegmentedOption::new("compact", "Compact"),
-                SegmentedOption::new("balanced", "Balanced"),
-                SegmentedOption::new("comfy", "Comfy"),
-            ],
-            density as usize,
-        )
-        .mount_with(&mut ctx, header_controls, move |idx| {
-            let mut s = st_den.borrow_mut();
-            let den = [Density::Compact, Density::Balanced, Density::Comfortable][idx.min(2)];
-            s.density = den;
-            s.set_status(
-                AlertTone::Info,
-                format_smolstr!("Density: {den:?}"),
-                SmolStr::new_static("Row heights, control sizes, and font metrics updated."),
-                true,
-            );
-        });
-
-        let st_rm = Rc::clone(shared);
-        Switch::new(reduce_motion)
-            .label("Reduce Motion")
-            .mount_with(&mut ctx, header_controls, move || {
-                let mut s = st_rm.borrow_mut();
-                s.reduce_motion = !s.reduce_motion;
-                let en = s.reduce_motion;
-                s.set_status(
-                    AlertTone::Info,
-                    format_smolstr!("Reduce Motion: {}", if en { "ON" } else { "OFF" }),
-                    SmolStr::new_static("Animation timeline reduced-motion gate toggled."),
-                    true,
-                );
-            });
-
-        let st_dlg = Rc::clone(shared);
-        Button::new("Open Dialog")
-            .tone(ButtonTone::Primary)
-            .leading_icon(IconName::Activity)
-            .mount_with(&mut ctx, header_controls, move || {
-                st_dlg.borrow_mut().open_dialog_req = true;
-            });
-
-        let body = plain_box(
-            &mut ctx,
+        let (
             root,
-            LayoutStyle::default()
-                .row()
-                .flex_grow(1.0)
-                .width_percent(1.0)
-                .min_height(px(0.0))
-                .gap(px(12.0), px(0.0)),
-        );
-
-        let left_panel = GlassPanel::new()
-            .layout(
-                LayoutStyle::default()
-                    .column()
-                    .width(px(520.0))
-                    .height_percent(1.0)
-                    .min_height(px(0.0))
-                    .padding(LogicalEdges::all(px(12.0))),
-            )
-            .mount(&mut ctx, body);
-        let (_, left_vp) = ScrollArea::new().mount(&mut ctx, left_panel);
-        if let Some(sc) = ctx.window.scroll.get_mut(left_vp) {
-            sc.offset = left_scroll;
-        }
-        let left = plain_box(
-            &mut ctx,
             left_vp,
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .gap(px(0.0), px(10.0)),
-        );
-
-        mount_section_title(&mut ctx, left, "Buttons & Interactive Motion");
-        let btn_row = plain_box(
-            &mut ctx,
-            left,
-            LayoutStyle::default()
-                .row()
-                .wrap()
-                .width_percent(1.0)
-                .gap(px(6.0), px(6.0)),
-        );
-        for (label, tone, icon) in [
-            ("Primary", ButtonTone::Primary, Some(IconName::Activity)),
-            ("Default", ButtonTone::Default, None),
-            ("Secondary", ButtonTone::Secondary, None),
-            ("Ghost", ButtonTone::Ghost, None),
-            ("Buy BTC", ButtonTone::Buy, Some(IconName::ArrowUp)),
-            ("Sell BTC", ButtonTone::Sell, Some(IconName::ArrowDown)),
-            ("Danger", ButtonTone::Danger, Some(IconName::AlertTriangle)),
-        ] {
-            let st = Rc::clone(shared);
-            let mut b = Button::new(label).tone(tone);
-            if let Some(ic) = icon {
-                b = b.leading_icon(ic);
-            }
-            b.mount_with(&mut ctx, btn_row, move || {
-                let mut s = st.borrow_mut();
-                s.click_count += 1;
-                let n = s.click_count;
-                let alert = match tone {
-                    ButtonTone::Buy | ButtonTone::Primary => AlertTone::Success,
-                    ButtonTone::Sell | ButtonTone::Danger => AlertTone::Danger,
-                    _ => AlertTone::Info,
-                };
-                s.set_status(
-                    alert,
-                    format_smolstr!("Clicked {label} (#{n})"),
-                    SmolStr::new_static(
-                        "Hover/press color & scale spring transitions verified live.",
-                    ),
-                    false,
-                );
-            });
-        }
-        Button::new("Disabled")
-            .disabled(true)
-            .mount(&mut ctx, btn_row);
-        let st_ic = Rc::clone(shared);
-        IconButton::new(IconName::Settings, "Settings")
-            .tone(ButtonTone::Default)
-            .size(ControlSize::Sm)
-            .mount_with(&mut ctx, btn_row, move || {
-                st_ic.borrow_mut().set_status(
-                    AlertTone::Info,
-                    SmolStr::new_static("IconButton Activated"),
-                    SmolStr::new_static("Monochrome white-matte icon tinting active."),
-                    false,
-                );
-            });
-
-        Separator::horizontal().mount(&mut ctx, left);
-        mount_section_title(&mut ctx, left, "Toggles, Select & Tabs");
-
-        let toggle_row = plain_box(
-            &mut ctx,
-            left,
-            LayoutStyle::default()
-                .row()
-                .wrap()
-                .align_center()
-                .width_percent(1.0)
-                .gap(px(14.0), px(8.0)),
-        );
-        let st_cb = Rc::clone(shared);
-        Checkbox::new("Post Only (3-state)", post_only).mount_with(
-            &mut ctx,
-            toggle_row,
-            move || {
-                let mut s = st_cb.borrow_mut();
-                s.post_only = match s.post_only {
-                    CheckState::Unchecked => CheckState::Indeterminate,
-                    CheckState::Indeterminate => CheckState::Checked,
-                    CheckState::Checked => CheckState::Unchecked,
-                };
-                let next = s.post_only;
-                s.set_status(
-                    AlertTone::Info,
-                    format_smolstr!("Checkbox: {next:?}"),
-                    SmolStr::new_static("Tri-state checkbox toggled."),
-                    true,
-                );
-            },
-        );
-        Checkbox::new("Disabled", CheckState::Unchecked)
-            .disabled(true)
-            .mount_with(&mut ctx, toggle_row, || {});
-        let st_sw = Rc::clone(shared);
-        Switch::new(reduce_only)
-            .label("Reduce Only")
-            .mount_with(&mut ctx, toggle_row, move || {
-                let mut s = st_sw.borrow_mut();
-                s.reduce_only = !s.reduce_only;
-                let on = s.reduce_only;
-                s.set_status(
-                    AlertTone::Info,
-                    format_smolstr!("Reduce Only: {}", if on { "ON" } else { "OFF" }),
-                    SmolStr::new_static("Switch track and thumb translated cleanly."),
-                    true,
-                );
-            });
-
-        let sel_row = plain_box(
-            &mut ctx,
-            left,
-            LayoutStyle::default()
-                .row()
-                .wrap()
-                .align_center()
-                .width_percent(1.0)
-                .gap(px(10.0), px(8.0)),
-        );
-        let st_seg = Rc::clone(shared);
-        SegmentedControl::new(
-            vec![
-                SegmentedOption::new("spot", "Spot"),
-                SegmentedOption::new("perp", "Perp"),
-                SegmentedOption::new("opt", "Options"),
-            ],
-            segment,
-        )
-        .mount_with(&mut ctx, sel_row, move |idx| {
-            let mut s = st_seg.borrow_mut();
-            s.segment = idx;
-            let lbl = ["Spot", "Perp", "Options"][idx.min(2)];
-            s.set_status(
-                AlertTone::Info,
-                format_smolstr!("Instrument: {lbl}"),
-                SmolStr::new_static("Segmented control selection changed."),
-                true,
-            );
-        });
-
-        let st_sel = Rc::clone(shared);
-        Select::new(
-            vec![
-                SelectOption::new("cross", "Cross Margin").meta("20x"),
-                SelectOption::new("iso", "Isolated Margin").meta("10x"),
-                SelectOption::new("pm", "Portfolio Margin").meta("50x"),
-            ],
-            margin_idx,
-        )
-        .width(px(210.0))
-        .mount_with(&mut ctx, sel_row, move |idx| {
-            let mut s = st_sel.borrow_mut();
-            s.margin_idx = Some(idx);
-            let lbl = ["Cross Margin", "Isolated Margin", "Portfolio Margin"][idx.min(2)];
-            s.set_status(
-                AlertTone::Success,
-                format_smolstr!("Select: {lbl}"),
-                SmolStr::new_static("Dropdown popup anchored & dismissed with in-place animation."),
-                false,
-            );
-        });
-
-        let st_tab = Rc::clone(shared);
-        TabBar::new(
-            vec![
-                TabItem::new("ov", "Overview"),
-                TabItem::new("fb", "Feedback"),
-                TabItem::new("md", "Markdown"),
-            ],
-            active_tab,
-        )
-        .style(TabStyle::Underline)
-        .mount_with(&mut ctx, left, move |idx| {
-            let mut s = st_tab.borrow_mut();
-            s.active_tab = idx;
-            s.dirty = true;
-        });
-
-        let tab_card = ContentBox::new()
-            .layout(
+            right_vp,
+            stats_node,
+            rm_switch,
+            post_cb,
+            ro_switch,
+            seg_handle,
+            tab_handle,
+            tab_panes,
+            prog_handle,
+            ratio_handle,
+            gauge_handle,
+            echo_node,
+            status_handle,
+            treemap_slot,
+            treemap_hover_node,
+            grid_slot,
+            grid_range_node,
+        ) = {
+            let mut ctx = UiContext::new(window, Arc::clone(&theme));
+            let p = ctx.theme.palette;
+            let root = CanvasRoot::mount(
+                &mut ctx,
                 LayoutStyle::default()
                     .column()
-                    .width_percent(1.0)
-                    .padding(LogicalEdges::all(px(10.0)))
-                    .gap(px(0.0), px(8.0)),
-            )
-            .mount(&mut ctx, left);
+                    .padding(LogicalEdges::all(px(14.0)))
+                    .gap(px(0.0), px(12.0)),
+            );
 
-        match active_tab {
-            0 => {
-                let badges = plain_box(
-                    &mut ctx,
-                    tab_card,
-                    LayoutStyle::default()
-                        .row()
-                        .wrap()
-                        .align_center()
-                        .gap(px(6.0), px(6.0)),
-                );
-                for (lbl, tone, dot) in [
-                    ("LIVE", BadgeTone::Up, true),
-                    ("SHORT", BadgeTone::Down, false),
-                    ("PRO", BadgeTone::Accent, false),
-                    ("WARN", BadgeTone::Warning, false),
-                    ("INFO", BadgeTone::Info, false),
-                    ("ERR", BadgeTone::Danger, false),
-                    ("META", BadgeTone::Neutral, false),
-                ] {
-                    Badge::new(lbl)
-                        .tone(tone)
-                        .live_dot(dot)
-                        .mount(&mut ctx, badges);
-                }
-                Spinner::new(px(16.0)).mount(&mut ctx, badges);
-
-                let prog_row = plain_box(
-                    &mut ctx,
-                    tab_card,
+            let header = GlassPanel::new()
+                .layout(
                     LayoutStyle::default()
                         .row()
                         .width_percent(1.0)
                         .align_center()
-                        .gap(px(8.0), px(0.0)),
-                );
-                let st_dec = Rc::clone(shared);
-                Button::new("-10%").size(ControlSize::Xs).mount_with(
-                    &mut ctx,
-                    prog_row,
-                    move || {
-                        let mut s = st_dec.borrow_mut();
-                        s.progress = (s.progress - 0.1).clamp(0.0, 1.0);
-                        s.gauge_score = (s.progress * 100.0).round() as u8;
-                        s.dirty = true;
-                    },
-                );
-                let bar_wrap = plain_box(
-                    &mut ctx,
-                    prog_row,
-                    LayoutStyle::default().column().flex_grow(1.0),
-                );
-                ProgressBar::new(progress)
-                    .height(px(6.0))
-                    .tone(BadgeTone::Up)
-                    .mount(&mut ctx, bar_wrap);
-                let st_inc = Rc::clone(shared);
-                Button::new("+10%").size(ControlSize::Xs).mount_with(
-                    &mut ctx,
-                    prog_row,
-                    move || {
-                        let mut s = st_inc.borrow_mut();
-                        s.progress = (s.progress + 0.1).clamp(0.0, 1.0);
-                        s.gauge_score = (s.progress * 100.0).round() as u8;
-                        s.dirty = true;
-                    },
-                );
-                RatioBar::new(progress).mount(&mut ctx, tab_card);
-            }
-            1 => {
-                AlertBanner::new("Order Engine Connected", AlertTone::Success)
-                    .detail("Zero-copy WGPU frame pacing active.")
-                    .mount(&mut ctx, tab_card);
-                AlertBanner::new("Margin Ratio Approaching Threshold", AlertTone::Warning)
-                    .detail("Maintenance margin at 74.2%.")
-                    .mount(&mut ctx, tab_card);
-                AlertBanner::new("Simulated Reject Notice", AlertTone::Danger)
-                    .detail("Post-only order would cross the book.")
-                    .mount(&mut ctx, tab_card);
-            }
-            _ => {
-                MarkdownView::new(
-                    "### Market Snapshot\n- **BTC-USDT** `94,284.50` (+2.34%)\n  - Funding: *0.0100%* every 8h\n- 中文与 Emoji 混排验证 🚀",
+                        .justify_between()
+                        .padding(LogicalEdges::xy(px(14.0), px(10.0)))
+                        .gap(px(12.0), px(0.0)),
                 )
-                .mount(&mut ctx, tab_card);
-            }
-        }
+                .mount(&mut ctx, root);
 
-        Separator::horizontal().mount(&mut ctx, left);
-        mount_section_title(&mut ctx, left, "TextInput & Live IME / Clipboard");
-        let input_row = plain_box(
-            &mut ctx,
-            left,
-            LayoutStyle::default()
-                .row()
-                .wrap()
-                .width_percent(1.0)
-                .align_center()
-                .gap(px(8.0), px(8.0)),
-        );
-        let echo_node = ctx.mount_text(
-            left,
-            format_smolstr!("Editor value: {input_text}"),
-            TextRole::Meta,
-            p.text_secondary,
-            LayoutStyle::default(),
-        );
-        let st_chg = Rc::clone(shared);
-        let st_sub = Rc::clone(shared);
-        TextInput::new(input_text)
-            .placeholder("Type English or 中文 (Ctrl+C/V/Z)...")
-            .leading_icon(IconName::Search)
-            .width(px(300.0))
-            .mount_with(
+            let title_group = plain_box(
                 &mut ctx,
-                input_row,
-                move |next| {
-                    st_chg.borrow_mut().input_text = next;
-                },
-                move |val| {
-                    st_sub.borrow_mut().set_status(
-                        AlertTone::Success,
-                        format_smolstr!("Submitted: {val}"),
+                header,
+                LayoutStyle::default()
+                    .row()
+                    .align_center()
+                    .gap(px(10.0), px(0.0)),
+            );
+            ctx.mount_text(
+                title_group,
+                "Kytrix UI Kit Gallery",
+                TextRole::Heading,
+                p.text_primary,
+                LayoutStyle::default(),
+            );
+            FeedStatusPill::new(FeedStatus::Connected {
+                latency_ms: 8,
+                hz: 144,
+            })
+            .mount(&mut ctx, title_group);
+            let stats_node = ctx.mount_text(
+                title_group,
+                "WGPU Live",
+                TextRole::Meta,
+                p.text_muted,
+                LayoutStyle::default(),
+            );
+
+            let header_controls = plain_box(
+                &mut ctx,
+                header,
+                LayoutStyle::default()
+                    .row()
+                    .align_center()
+                    .gap(px(10.0), px(0.0)),
+            );
+            let tx_mkt = tx.clone();
+            SegmentedControl::new(
+                vec![
+                    SegmentedOption::new("intl", "Intl"),
+                    SegmentedOption::new("asia", "Asia"),
+                ],
+                usize::from(market == MarketColorScheme::Asia),
+            )
+            .mount_with(&mut ctx, header_controls, move |idx| {
+                let next = if idx == 0 {
+                    MarketColorScheme::International
+                } else {
+                    MarketColorScheme::Asia
+                };
+                let name = if idx == 0 {
+                    "International (Green Up)"
+                } else {
+                    "Asia (Red Up)"
+                };
+                tx_mkt.write(sigs.market, next);
+                tx_mkt.write(
+                    sigs.status,
+                    (
+                        AlertTone::Info,
+                        format_smolstr!("Market Scheme: {name}"),
                         SmolStr::new_static(
-                            "Enter key submit callback fired without dropping focus.",
+                            "Market colors updated across all controls and charts.",
                         ),
-                        false,
+                    ),
+                );
+            });
+
+            let tx_den = tx.clone();
+            SegmentedControl::new(
+                vec![
+                    SegmentedOption::new("compact", "Compact"),
+                    SegmentedOption::new("balanced", "Balanced"),
+                    SegmentedOption::new("comfy", "Comfy"),
+                ],
+                density as usize,
+            )
+            .mount_with(&mut ctx, header_controls, move |idx| {
+                let den = [Density::Compact, Density::Balanced, Density::Comfortable][idx.min(2)];
+                tx_den.write(sigs.density, den);
+                tx_den.write(
+                    sigs.status,
+                    (
+                        AlertTone::Info,
+                        format_smolstr!("Density: {den:?}"),
+                        SmolStr::new_static(
+                            "Row heights, control sizes, and font metrics updated.",
+                        ),
+                    ),
+                );
+            });
+
+            let tx_rm = tx.clone();
+            let rm_switch = Switch::new(reduce_motion)
+                .label("Reduce Motion")
+                .mount_with(&mut ctx, header_controls, move || {
+                    let tx_st = tx_rm.clone();
+                    tx_rm.update(sigs.reduce_motion, move |en| {
+                        *en = !*en;
+                        let on = *en;
+                        tx_st.write(
+                            sigs.status,
+                            (
+                                AlertTone::Info,
+                                format_smolstr!("Reduce Motion: {}", if on { "ON" } else { "OFF" }),
+                                SmolStr::new_static(
+                                    "Animation timeline reduced-motion gate toggled in-place.",
+                                ),
+                            ),
+                        );
+                        true
+                    });
+                });
+
+            let tx_dlg = tx.clone();
+            Button::new("Open Dialog")
+                .tone(ButtonTone::Primary)
+                .leading_icon(IconName::Activity)
+                .mount_with(&mut ctx, header_controls, move || {
+                    tx_dlg.update(sigs.open_dialog_seq, |n| {
+                        *n = n.wrapping_add(1);
+                        true
+                    });
+                });
+
+            let body = plain_box(
+                &mut ctx,
+                root,
+                LayoutStyle::default()
+                    .row()
+                    .flex_grow(1.0)
+                    .width_percent(1.0)
+                    .min_height(px(0.0))
+                    .gap(px(12.0), px(0.0)),
+            );
+
+            let left_panel = GlassPanel::new()
+                .layout(
+                    LayoutStyle::default()
+                        .column()
+                        .width(px(520.0))
+                        .height_percent(1.0)
+                        .min_height(px(0.0))
+                        .padding(LogicalEdges::all(px(12.0))),
+                )
+                .mount(&mut ctx, body);
+            let (_, left_vp) = ScrollArea::new().mount(&mut ctx, left_panel);
+            if let Some(sc) = ctx.window.scroll.get_mut(left_vp) {
+                sc.offset = left_scroll;
+            }
+            let left = plain_box(
+                &mut ctx,
+                left_vp,
+                LayoutStyle::default()
+                    .column()
+                    .width_percent(1.0)
+                    .gap(px(0.0), px(10.0)),
+            );
+
+            mount_section_title(&mut ctx, left, "Buttons & Interactive Motion");
+            let btn_row = plain_box(
+                &mut ctx,
+                left,
+                LayoutStyle::default()
+                    .row()
+                    .wrap()
+                    .width_percent(1.0)
+                    .gap(px(6.0), px(6.0)),
+            );
+            for (label, tone, icon) in [
+                ("Primary", ButtonTone::Primary, Some(IconName::Activity)),
+                ("Default", ButtonTone::Default, None),
+                ("Secondary", ButtonTone::Secondary, None),
+                ("Ghost", ButtonTone::Ghost, None),
+                ("Buy BTC", ButtonTone::Buy, Some(IconName::ArrowUp)),
+                ("Sell BTC", ButtonTone::Sell, Some(IconName::ArrowDown)),
+                ("Danger", ButtonTone::Danger, Some(IconName::AlertTriangle)),
+            ] {
+                let tx_b = tx.clone();
+                let sh_b = Rc::clone(shell);
+                let mut b = Button::new(label).tone(tone);
+                if let Some(ic) = icon {
+                    b = b.leading_icon(ic);
+                }
+                b.mount_with(&mut ctx, btn_row, move || {
+                    let n = {
+                        let mut sh = sh_b.borrow_mut();
+                        sh.click_count += 1;
+                        sh.click_count
+                    };
+                    let alert = match tone {
+                        ButtonTone::Buy | ButtonTone::Primary => AlertTone::Success,
+                        ButtonTone::Sell | ButtonTone::Danger => AlertTone::Danger,
+                        _ => AlertTone::Info,
+                    };
+                    tx_b.write(
+                        sigs.status,
+                        (
+                            alert,
+                            format_smolstr!("Clicked {label} (#{n})"),
+                            SmolStr::new_static(
+                                "Retained hover/press spring preserved; zero sibling reset.",
+                            ),
+                        ),
                     );
+                });
+            }
+            Button::new("Disabled")
+                .disabled(true)
+                .mount(&mut ctx, btn_row);
+            let tx_ic = tx.clone();
+            IconButton::new(IconName::Settings, "Settings")
+                .tone(ButtonTone::Default)
+                .size(ControlSize::Sm)
+                .mount_with(&mut ctx, btn_row, move || {
+                    tx_ic.write(
+                        sigs.status,
+                        (
+                            AlertTone::Info,
+                            SmolStr::new_static("IconButton Activated"),
+                            SmolStr::new_static("Monochrome white-matte icon tinting active."),
+                        ),
+                    );
+                });
+
+            Separator::horizontal().mount(&mut ctx, left);
+            mount_section_title(&mut ctx, left, "Toggles, Select & Tabs");
+
+            let toggle_row = plain_box(
+                &mut ctx,
+                left,
+                LayoutStyle::default()
+                    .row()
+                    .wrap()
+                    .align_center()
+                    .width_percent(1.0)
+                    .gap(px(14.0), px(8.0)),
+            );
+            let tx_cb = tx.clone();
+            let post_cb = Checkbox::new("Post Only (3-state)", post_only).mount_with(
+                &mut ctx,
+                toggle_row,
+                move || {
+                    let tx_st = tx_cb.clone();
+                    tx_cb.update(sigs.post_only, move |st| {
+                        *st = match *st {
+                            CheckState::Unchecked => CheckState::Indeterminate,
+                            CheckState::Indeterminate => CheckState::Checked,
+                            CheckState::Checked => CheckState::Unchecked,
+                        };
+                        let next = *st;
+                        tx_st.write(
+                            sigs.status,
+                            (
+                                AlertTone::Info,
+                                format_smolstr!("Checkbox: {next:?}"),
+                                SmolStr::new_static("In-place tri-state update via Signal Effect."),
+                            ),
+                        );
+                        true
+                    });
                 },
             );
-        TextInput::new("Invalid qty")
-            .invalid(true)
-            .width(px(140.0))
-            .mount(&mut ctx, input_row);
+            Checkbox::new("Disabled", CheckState::Unchecked)
+                .disabled(true)
+                .mount_with(&mut ctx, toggle_row, || {});
+            let tx_sw = tx.clone();
+            let ro_switch = Switch::new(reduce_only).label("Reduce Only").mount_with(
+                &mut ctx,
+                toggle_row,
+                move || {
+                    let tx_st = tx_sw.clone();
+                    tx_sw.update(sigs.reduce_only, move |on| {
+                        *on = !*on;
+                        let v = *on;
+                        tx_st.write(
+                            sigs.status,
+                            (
+                                AlertTone::Info,
+                                format_smolstr!("Reduce Only: {}", if v { "ON" } else { "OFF" }),
+                                SmolStr::new_static(
+                                    "Spring thumb slide & Oklab track fade without DOM rebuild.",
+                                ),
+                            ),
+                        );
+                        true
+                    });
+                },
+            );
 
-        let status_slot = plain_box(
-            &mut ctx,
-            left,
-            LayoutStyle::default().column().width_percent(1.0),
-        );
-        mount_status_into(
-            &mut ctx,
-            status_slot,
-            status_title,
-            status_detail,
-            status_tone,
-        );
+            let sel_row = plain_box(
+                &mut ctx,
+                left,
+                LayoutStyle::default()
+                    .row()
+                    .wrap()
+                    .align_center()
+                    .width_percent(1.0)
+                    .gap(px(10.0), px(8.0)),
+            );
+            let tx_seg = tx.clone();
+            let seg_handle = SegmentedControl::new(
+                vec![
+                    SegmentedOption::new("spot", "Spot"),
+                    SegmentedOption::new("perp", "Perp"),
+                    SegmentedOption::new("opt", "Options"),
+                ],
+                segment,
+            )
+            .mount_with(&mut ctx, sel_row, move |idx| {
+                let lbl = ["Spot", "Perp", "Options"][idx.min(2)];
+                tx_seg.write(sigs.segment, idx);
+                tx_seg.write(
+                    sigs.status,
+                    (
+                        AlertTone::Info,
+                        format_smolstr!("Instrument: {lbl}"),
+                        SmolStr::new_static("Segmented control updated in-place via Signal."),
+                    ),
+                );
+            });
 
-        let right_panel = GlassPanel::new()
-            .layout(
+            let tx_sel = tx.clone();
+            Select::new(
+                vec![
+                    SelectOption::new("cross", "Cross Margin").meta("20x"),
+                    SelectOption::new("iso", "Isolated Margin").meta("10x"),
+                    SelectOption::new("pm", "Portfolio Margin").meta("50x"),
+                ],
+                margin_idx,
+            )
+            .width(px(210.0))
+            .mount_with(&mut ctx, sel_row, move |idx| {
+                let lbl = ["Cross Margin", "Isolated Margin", "Portfolio Margin"][idx.min(2)];
+                tx_sel.write(sigs.margin_idx, Some(idx));
+                tx_sel.write(
+                    sigs.status,
+                    (
+                        AlertTone::Success,
+                        format_smolstr!("Select: {lbl}"),
+                        SmolStr::new_static(
+                            "Dropdown popup anchored & dismissed with in-place animation.",
+                        ),
+                    ),
+                );
+            });
+
+            let tx_tab = tx.clone();
+            let tab_handle = TabBar::new(
+                vec![
+                    TabItem::new("ov", "Overview"),
+                    TabItem::new("fb", "Feedback"),
+                    TabItem::new("md", "Markdown"),
+                ],
+                active_tab,
+            )
+            .style(TabStyle::Underline)
+            .mount_with(&mut ctx, left, move |idx| {
+                tx_tab.write(sigs.active_tab, idx);
+            });
+
+            let tab_card = ContentBox::new()
+                .layout(
+                    LayoutStyle::default()
+                        .column()
+                        .width_percent(1.0)
+                        .padding(LogicalEdges::all(px(10.0)))
+                        .gap(px(0.0), px(8.0)),
+                )
+                .mount(&mut ctx, left);
+
+            let pane_layout = |vis: bool| {
+                let l = LayoutStyle::default()
+                    .column()
+                    .width_percent(1.0)
+                    .gap(px(0.0), px(8.0));
+                if vis { l } else { l.display_none() }
+            };
+
+            let pane_ov = plain_box(&mut ctx, tab_card, pane_layout(active_tab == 0));
+            let badges = plain_box(
+                &mut ctx,
+                pane_ov,
+                LayoutStyle::default()
+                    .row()
+                    .wrap()
+                    .align_center()
+                    .gap(px(6.0), px(6.0)),
+            );
+            for (lbl, tone, dot) in [
+                ("LIVE", BadgeTone::Up, true),
+                ("SHORT", BadgeTone::Down, false),
+                ("PRO", BadgeTone::Accent, false),
+                ("WARN", BadgeTone::Warning, false),
+                ("INFO", BadgeTone::Info, false),
+                ("ERR", BadgeTone::Danger, false),
+                ("META", BadgeTone::Neutral, false),
+            ] {
+                Badge::new(lbl)
+                    .tone(tone)
+                    .live_dot(dot)
+                    .mount(&mut ctx, badges);
+            }
+            Spinner::new(px(16.0)).mount(&mut ctx, badges);
+
+            let prog_row = plain_box(
+                &mut ctx,
+                pane_ov,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .align_center()
+                    .gap(px(8.0), px(0.0)),
+            );
+            let tx_dec = tx.clone();
+            Button::new("-10%")
+                .size(ControlSize::Xs)
+                .mount_with(&mut ctx, prog_row, move || {
+                    tx_dec.update(sigs.progress, |v| {
+                        let next = (*v - 0.1).clamp(0.0, 1.0);
+                        let chg = (next - *v).abs() > 1e-4;
+                        *v = next;
+                        chg
+                    });
+                });
+            let bar_wrap = plain_box(
+                &mut ctx,
+                prog_row,
+                LayoutStyle::default().column().flex_grow(1.0),
+            );
+            let prog_handle = ProgressBar::new(progress)
+                .height(px(6.0))
+                .tone(BadgeTone::Up)
+                .mount(&mut ctx, bar_wrap);
+            let tx_inc = tx.clone();
+            Button::new("+10%")
+                .size(ControlSize::Xs)
+                .mount_with(&mut ctx, prog_row, move || {
+                    tx_inc.update(sigs.progress, |v| {
+                        let next = (*v + 0.1).clamp(0.0, 1.0);
+                        let chg = (next - *v).abs() > 1e-4;
+                        *v = next;
+                        chg
+                    });
+                });
+            let ratio_handle = RatioBar::new(progress).mount(&mut ctx, pane_ov);
+
+            let pane_fb = plain_box(&mut ctx, tab_card, pane_layout(active_tab == 1));
+            AlertBanner::new("Order Engine Connected", AlertTone::Success)
+                .detail("Zero-copy WGPU frame pacing active.")
+                .mount(&mut ctx, pane_fb);
+            AlertBanner::new("Margin Ratio Approaching Threshold", AlertTone::Warning)
+                .detail("Maintenance margin at 74.2%.")
+                .mount(&mut ctx, pane_fb);
+            AlertBanner::new("Simulated Reject Notice", AlertTone::Danger)
+                .detail("Post-only order would cross the book.")
+                .mount(&mut ctx, pane_fb);
+
+            let pane_md = plain_box(&mut ctx, tab_card, pane_layout(active_tab == 2));
+            MarkdownView::new(
+                "### Market Snapshot\n- **BTC-USDT** `94,284.50` (+2.34%)\n  - Funding: *0.0100%* every 8h\n- 中文与 Emoji 混排验证 🚀",
+            )
+            .mount(&mut ctx, pane_md);
+
+            Separator::horizontal().mount(&mut ctx, left);
+            mount_section_title(&mut ctx, left, "TextInput & Live IME / Clipboard");
+            let input_row = plain_box(
+                &mut ctx,
+                left,
+                LayoutStyle::default()
+                    .row()
+                    .wrap()
+                    .width_percent(1.0)
+                    .align_center()
+                    .gap(px(8.0), px(8.0)),
+            );
+            let echo_node = ctx.mount_text(
+                left,
+                format_smolstr!("Editor value: {input_text}"),
+                TextRole::Meta,
+                p.text_secondary,
+                LayoutStyle::default(),
+            );
+            let tx_chg = tx.clone();
+            let tx_sub = tx.clone();
+            TextInput::new(input_text)
+                .placeholder("Type English or 中文 (Ctrl+C/V/Z)...")
+                .leading_icon(IconName::Search)
+                .width(px(300.0))
+                .mount_with(
+                    &mut ctx,
+                    input_row,
+                    move |next| {
+                        tx_chg.write(sigs.input_text, next);
+                    },
+                    move |val| {
+                        tx_sub.write(
+                            sigs.status,
+                            (
+                                AlertTone::Success,
+                                format_smolstr!("Submitted: {val}"),
+                                SmolStr::new_static(
+                                    "Enter key submit callback fired without dropping focus.",
+                                ),
+                            ),
+                        );
+                    },
+                );
+            TextInput::new("Invalid qty")
+                .invalid(true)
+                .width(px(140.0))
+                .mount(&mut ctx, input_row);
+
+            let status_handle = AlertBanner::new(status_title, status_tone)
+                .detail(status_detail)
+                .mount(&mut ctx, left);
+
+            let right_panel = GlassPanel::new()
+                .layout(
+                    LayoutStyle::default()
+                        .column()
+                        .flex_grow(1.0)
+                        .height_percent(1.0)
+                        .min_width(px(0.0))
+                        .min_height(px(0.0))
+                        .padding(LogicalEdges::all(px(12.0))),
+                )
+                .mount(&mut ctx, body);
+            let (_, right_vp) = ScrollArea::new().mount(&mut ctx, right_panel);
+            if let Some(sc) = ctx.window.scroll.get_mut(right_vp) {
+                sc.offset = right_scroll;
+            }
+            let right = plain_box(
+                &mut ctx,
+                right_vp,
+                LayoutStyle::default()
+                    .column()
+                    .width_percent(1.0)
+                    .gap(px(0.0), px(10.0)),
+            );
+
+            mount_section_title(&mut ctx, right, "Financial Telemetry & Order Book");
+            let kpi_row = plain_box(
+                &mut ctx,
+                right,
+                LayoutStyle::default()
+                    .row()
+                    .wrap()
+                    .width_percent(1.0)
+                    .align_center()
+                    .gap(px(16.0), px(6.0)),
+            );
+            NumericText::raw(format_price(94_284.50, 2))
+                .role(TextRole::Kpi)
+                .unit("USDT")
+                .dim_trailing_zeros(true)
+                .mount(&mut ctx, kpi_row, LayoutStyle::default());
+            NumericText::raw(format_signed_delta(2_154.25, 2))
+                .color(p.market_up)
+                .mount(&mut ctx, kpi_row, LayoutStyle::default());
+            NumericText::raw(format_percent(2.34, 2, true))
+                .color(p.market_up)
+                .mount(&mut ctx, kpi_row, LayoutStyle::default());
+            NumericText::raw(format_compact_volume(4_820_000_000.0))
+                .unit("24h Vol")
+                .mount(&mut ctx, kpi_row, LayoutStyle::default());
+
+            let mid_row = plain_box(
+                &mut ctx,
+                right,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .gap(px(12.0), px(0.0)),
+            );
+            let book_col = plain_box(
+                &mut ctx,
+                mid_row,
                 LayoutStyle::default()
                     .column()
                     .flex_grow(1.0)
-                    .height_percent(1.0)
                     .min_width(px(0.0))
-                    .min_height(px(0.0))
-                    .padding(LogicalEdges::all(px(12.0))),
+                    .gap(px(0.0), px(2.0)),
+            );
+            for (px_s, sz, tot, fill) in [
+                ("94,287.0", "2.15", "18.42", 0.92),
+                ("94,286.5", "3.40", "16.27", 0.78),
+                ("94,286.0", "5.12", "12.87", 0.61),
+                ("94,285.5", "4.82", "7.75", 0.38),
+            ] {
+                DepthRow::new(px_s, sz, tot, fill, DepthSide::Ask).mount(&mut ctx, book_col);
+            }
+            Separator::horizontal().mount(&mut ctx, book_col);
+            for (px_s, sz, tot, fill) in [
+                ("94,284.5", "6.14", "6.14", 0.34),
+                ("94,284.0", "4.90", "11.04", 0.58),
+                ("94,283.5", "3.72", "14.76", 0.77),
+                ("94,283.0", "5.88", "20.64", 0.96),
+            ] {
+                DepthRow::new(px_s, sz, tot, fill, DepthSide::Bid).mount(&mut ctx, book_col);
+            }
+
+            let gauge_col = plain_box(
+                &mut ctx,
+                mid_row,
+                LayoutStyle::default()
+                    .column()
+                    .align_center()
+                    .justify_center()
+                    .width(px(196.0))
+                    .flex_shrink(0.0),
+            );
+            let bands = [p.danger, p.warning, p.text_muted, p.info, p.market_up];
+            let gauge_handle = ArcGauge::new(
+                gauge_score,
+                gauge_label(gauge_score),
+                px(188.0),
+                px(118.0),
+                bands,
             )
-            .mount(&mut ctx, body);
-        let (_, right_vp) = ScrollArea::new().mount(&mut ctx, right_panel);
-        if let Some(sc) = ctx.window.scroll.get_mut(right_vp) {
-            sc.offset = right_scroll;
-        }
-        let right = plain_box(
-            &mut ctx,
-            right_vp,
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .gap(px(0.0), px(10.0)),
-        );
+            .mount(&mut ctx, gauge_col);
 
-        mount_section_title(&mut ctx, right, "Financial Telemetry & Order Book");
-        let kpi_row = plain_box(
-            &mut ctx,
-            right,
-            LayoutStyle::default()
-                .row()
-                .wrap()
-                .width_percent(1.0)
-                .align_center()
-                .gap(px(16.0), px(6.0)),
-        );
-        NumericText::raw(format_price(94_284.50, 2))
-            .role(TextRole::Kpi)
-            .unit("USDT")
-            .dim_trailing_zeros(true)
-            .mount(&mut ctx, kpi_row, LayoutStyle::default());
-        NumericText::raw(format_signed_delta(2_154.25, 2))
-            .color(p.market_up)
-            .mount(&mut ctx, kpi_row, LayoutStyle::default());
-        NumericText::raw(format_percent(2.34, 2, true))
-            .color(p.market_up)
-            .mount(&mut ctx, kpi_row, LayoutStyle::default());
-        NumericText::raw(format_compact_volume(4_820_000_000.0))
-            .unit("24h Vol")
-            .mount(&mut ctx, kpi_row, LayoutStyle::default());
+            Separator::horizontal().mount(&mut ctx, right);
+            let tm_hdr = plain_box(
+                &mut ctx,
+                right,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .justify_between()
+                    .align_center(),
+            );
+            mount_section_title(&mut ctx, tm_hdr, "Treemap (Hover Tiles)");
+            let treemap_hover_node = ctx.mount_text(
+                tm_hdr,
+                "Hover any tile",
+                TextRole::Meta,
+                p.text_secondary,
+                LayoutStyle::default(),
+            );
+            let treemap_slot = plain_box(
+                &mut ctx,
+                right,
+                LayoutStyle::default().column().width_percent(1.0),
+            );
 
-        let mid_row = plain_box(
-            &mut ctx,
-            right,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .gap(px(12.0), px(0.0)),
-        );
-        let book_col = plain_box(
-            &mut ctx,
-            mid_row,
-            LayoutStyle::default()
-                .column()
-                .flex_grow(1.0)
-                .min_width(px(0.0))
-                .gap(px(0.0), px(2.0)),
-        );
-        for (px_s, sz, tot, fill) in [
-            ("94,287.0", "2.15", "18.42", 0.92),
-            ("94,286.5", "3.40", "16.27", 0.78),
-            ("94,286.0", "5.12", "12.87", 0.61),
-            ("94,285.5", "4.82", "7.75", 0.38),
-        ] {
-            DepthRow::new(px_s, sz, tot, fill, DepthSide::Ask).mount(&mut ctx, book_col);
-        }
-        Separator::horizontal().mount(&mut ctx, book_col);
-        for (px_s, sz, tot, fill) in [
-            ("94,284.5", "6.14", "6.14", 0.34),
-            ("94,284.0", "4.90", "11.04", 0.58),
-            ("94,283.5", "3.72", "14.76", 0.77),
-            ("94,283.0", "5.88", "20.64", 0.96),
-        ] {
-            DepthRow::new(px_s, sz, tot, fill, DepthSide::Bid).mount(&mut ctx, book_col);
-        }
+            Separator::horizontal().mount(&mut ctx, right);
+            let grid_hdr = plain_box(
+                &mut ctx,
+                right,
+                LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .justify_between()
+                    .align_center(),
+            );
+            mount_section_title(
+                &mut ctx,
+                grid_hdr,
+                "Virtual DataGrid (50,000 Rows — Wheel Scroll & Click)",
+            );
+            let grid_slot = plain_box(
+                &mut ctx,
+                right,
+                LayoutStyle::default()
+                    .column()
+                    .width_percent(1.0)
+                    .height(px(250.0)),
+            );
+            let grid_range_node = ctx.mount_text(
+                grid_hdr,
+                "Rows 0..10 / 50,000",
+                TextRole::Meta,
+                p.text_secondary,
+                LayoutStyle::default(),
+            );
 
-        let gauge_col = plain_box(
-            &mut ctx,
-            mid_row,
-            LayoutStyle::default()
-                .column()
-                .align_center()
-                .justify_center()
-                .width(px(196.0))
-                .flex_shrink(0.0),
-        );
-        let bands = [p.danger, p.warning, p.text_muted, p.info, p.market_up];
-        let label = match gauge_score {
-            0..=24 => "Extreme Fear",
-            25..=44 => "Fear",
-            45..=55 => "Neutral",
-            56..=74 => "Greed",
-            _ => "Extreme Greed",
+            (
+                root,
+                left_vp,
+                right_vp,
+                stats_node,
+                rm_switch,
+                post_cb,
+                ro_switch,
+                seg_handle,
+                tab_handle,
+                [pane_ov, pane_fb, pane_md],
+                prog_handle,
+                ratio_handle,
+                gauge_handle,
+                echo_node,
+                status_handle,
+                treemap_slot,
+                treemap_hover_node,
+                grid_slot,
+                grid_range_node,
+            )
         };
-        ArcGauge::new(gauge_score, label, px(188.0), px(118.0), bands).mount(&mut ctx, gauge_col);
 
-        Separator::horizontal().mount(&mut ctx, right);
-        let tm_hdr = plain_box(
-            &mut ctx,
-            right,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .justify_between()
-                .align_center(),
-        );
-        mount_section_title(&mut ctx, tm_hdr, "Treemap (Hover Tiles)");
-        let hover_lbl = hovered_tile
-            .and_then(|i| TREEMAP_LABELS.get(i).copied())
-            .unwrap_or("Hover any tile");
-        let treemap_hover_node = ctx.mount_text(
-            tm_hdr,
-            hover_lbl,
-            TextRole::Meta,
-            p.text_secondary,
-            LayoutStyle::default(),
-        );
-        let treemap_slot = plain_box(
-            &mut ctx,
-            right,
-            LayoutStyle::default().column().width_percent(1.0),
-        );
-        mount_treemap_into(&mut ctx, treemap_slot, shared, treemap_width, hovered_tile);
+        window.bind_scope(root, scope);
 
-        Separator::horizontal().mount(&mut ctx, right);
-        let grid_hdr = plain_box(
-            &mut ctx,
-            right,
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .justify_between()
-                .align_center(),
-        );
-        mount_section_title(
-            &mut ctx,
-            grid_hdr,
-            "Virtual DataGrid (50,000 Rows — Wheel Scroll & Click)",
-        );
-        let grid_slot = plain_box(
-            &mut ctx,
-            right,
-            LayoutStyle::default()
-                .column()
-                .width_percent(1.0)
-                .height(px(250.0)),
-        );
-        let range = mount_grid_into(&mut ctx, grid_slot, shared);
-        let grid_range_node = ctx.mount_text(
-            grid_hdr,
-            format_smolstr!("Rows {}..{} / 50,000", range.start, range.end),
-            TextRole::Meta,
-            p.text_secondary,
-            LayoutStyle::default(),
-        );
+        {
+            let mut sh = shell.borrow_mut();
+            sh.canvas_root = Some(root);
+            sh.left_vp = Some(left_vp);
+            sh.right_vp = Some(right_vp);
+            sh.stats_node = Some(stats_node);
+            sh.active_dialog = None;
+            sh.mounted_theme = (market, density);
+        }
 
-        let mut st = shared.borrow_mut();
-        st.canvas_root = Some(root);
-        st.left_vp = Some(left_vp);
-        st.right_vp = Some(right_vp);
-        st.echo_node = Some(echo_node);
-        st.stats_node = Some(stats_node);
-        st.status_slot = Some(status_slot);
-        st.treemap_slot = Some(treemap_slot);
-        st.treemap_hover_node = Some(treemap_hover_node);
-        st.grid_slot = Some(grid_slot);
-        st.grid_range_node = Some(grid_range_node);
+        let th_rm = Arc::clone(&theme);
+        let mut rm_sw = rm_switch;
+        rt.create_effect(window, Some(scope), move |rt, win| {
+            let on = *rt.read(sigs.reduce_motion).expect("rm");
+            win.timeline.set_reduce_motion(on);
+            rm_sw.set_checked(win, on, &th_rm);
+        });
+
+        let th_cb = Arc::clone(&theme);
+        let mut cb_h = post_cb;
+        rt.create_effect(window, Some(scope), move |rt, win| {
+            let st = *rt.read(sigs.post_only).expect("post_only");
+            cb_h.set_state(win, st, &th_cb);
+        });
+
+        let th_ro = Arc::clone(&theme);
+        let mut ro_sw = ro_switch;
+        rt.create_effect(window, Some(scope), move |rt, win| {
+            let on = *rt.read(sigs.reduce_only).expect("reduce_only");
+            ro_sw.set_checked(win, on, &th_ro);
+        });
+
+        let th_seg = Arc::clone(&theme);
+        let mut seg_h = seg_handle;
+        rt.create_effect(window, Some(scope), move |rt, win| {
+            let idx = *rt.read(sigs.segment).expect("segment");
+            seg_h.set_selected(win, idx, &th_seg);
+        });
+
+        let th_tab = Arc::clone(&theme);
+        let mut tab_h = tab_handle;
+        let last_tab = Cell::new(active_tab);
+        rt.create_effect(window, Some(scope), move |rt, win| {
+            let idx = (*rt.read(sigs.active_tab).expect("tab")).min(2);
+            tab_h.set_active(win, idx, &th_tab);
+            let prev = last_tab.replace(idx);
+            if prev != idx {
+                let show = Rc::new(
+                    LayoutStyle::default()
+                        .column()
+                        .width_percent(1.0)
+                        .gap(px(0.0), px(8.0)),
+                );
+                let hide = Rc::new(
+                    LayoutStyle::default()
+                        .column()
+                        .width_percent(1.0)
+                        .gap(px(0.0), px(8.0))
+                        .display_none(),
+                );
+                let _ = win.tree.set_layout_style(tab_panes[prev], hide);
+                let _ = win.tree.set_layout_style(tab_panes[idx], show);
+            }
+        });
+
+        let th_pr = Arc::clone(&theme);
+        let mut prog_h = prog_handle;
+        let mut ratio_h = ratio_handle;
+        let mut gauge_h = gauge_handle;
+        rt.create_effect(window, Some(scope), move |rt, win| {
+            let v = *rt.read(sigs.progress).expect("progress");
+            let score = (v * 100.0).round().clamp(0.0, 100.0) as u8;
+            prog_h.set_value(win, v);
+            ratio_h.set_ratio(win, v);
+            gauge_h.set_score(win, score, gauge_label(score), &th_pr);
+        });
+
+        rt.create_effect(window, Some(scope), move |rt, win| {
+            let txt = rt.read(sigs.input_text).expect("input").clone();
+            if win.tree.is_alive(echo_node)
+                && win
+                    .texts
+                    .set_plain(echo_node, format_smolstr!("Editor value: {txt}"))
+            {
+                win.tree
+                    .mark_dirty(echo_node, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+            }
+        });
+
+        let th_st = Arc::clone(&theme);
+        let mut st_h = status_handle;
+        rt.create_effect(window, Some(scope), move |rt, win| {
+            let (tone, title, detail) = rt.read(sigs.status).expect("status").clone();
+            st_h.set_content(win, tone, title, Some(detail), &th_st);
+        });
+
+        let th_tm = Arc::clone(&theme);
+        let tx_tm = tx.clone();
+        rt.create_effect(window, Some(scope), move |rt, win| {
+            let w = *rt.read(sigs.treemap_width).expect("tm_w");
+            let hov = *rt.read(sigs.hovered_tile).expect("tm_hov");
+            if win.tree.is_alive(treemap_hover_node) {
+                let lbl = hov
+                    .and_then(|i| TREEMAP_LABELS.get(i).copied())
+                    .unwrap_or("Hover any tile");
+                if win.texts.set_plain(treemap_hover_node, lbl) {
+                    win.tree
+                        .mark_dirty(treemap_hover_node, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+                }
+            }
+            if win.tree.is_alive(treemap_slot) {
+                clear_children(win, treemap_slot);
+                let mut ctx = UiContext::new(win, Arc::clone(&th_tm));
+                mount_treemap_into(&mut ctx, treemap_slot, tx_tm.clone(), sigs, w, hov);
+            }
+        });
+
+        let th_gr = Arc::clone(&theme);
+        let tx_gr = tx;
+        rt.create_effect(window, Some(scope), move |rt, win| {
+            let sy = *rt.read(sigs.grid_scroll_y).expect("grid_y");
+            let sel = *rt.read(sigs.grid_selected).expect("grid_sel");
+            if win.tree.is_alive(grid_slot) {
+                clear_children(win, grid_slot);
+                let range = {
+                    let mut ctx = UiContext::new(win, Arc::clone(&th_gr));
+                    mount_grid_into(&mut ctx, grid_slot, tx_gr.clone(), sigs, sy, sel)
+                };
+                if win.tree.is_alive(grid_range_node)
+                    && win.texts.set_plain(
+                        grid_range_node,
+                        format_smolstr!("Rows {}..{} / 50,000", range.start, range.end),
+                    )
+                {
+                    win.tree
+                        .mark_dirty(grid_range_node, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+                }
+            }
+        });
     }
 
-    fn dismiss_dialog(window: &mut Window, shared: &Rc<RefCell<GalleryState>>, confirmed: bool) {
-        let (act, theme) = {
-            let mut st = shared.borrow_mut();
-            (st.active_dialog.take(), st.theme())
-        };
+    fn dismiss_dialog(
+        window: &mut Window,
+        rt: &mut ReactiveRuntime,
+        sigs: GallerySignals,
+        shell: &Rc<RefCell<ShellNodes>>,
+        confirmed: bool,
+    ) {
+        let act = shell.borrow_mut().active_dialog.take();
         if let Some((sc, mo, id)) = act {
+            let theme = current_theme(rt, sigs);
             Dialog::dismiss(window, sc, Some(mo), id, &theme);
-            let mut s = shared.borrow_mut();
-            if confirmed {
-                s.set_status(
+            let msg = if confirmed {
+                (
                     AlertTone::Success,
                     SmolStr::new_static("Dialog Confirmed"),
                     SmolStr::new_static(
                         "Modal dismissed with exit animation and focus trap released.",
                     ),
-                    false,
-                );
+                )
             } else {
-                s.set_status(
+                (
                     AlertTone::Info,
                     SmolStr::new_static("Dialog Cancelled"),
                     SmolStr::new_static("Modal dismissed cleanly without confirming."),
-                    false,
-                );
-            }
+                )
+            };
+            rt.write(sigs.status, msg);
         }
     }
 
-    fn open_dialog(window: &mut Window, shared: &Rc<RefCell<GalleryState>>) {
-        let (root, theme) = {
-            let st = shared.borrow();
-            if st.active_dialog.is_some() {
+    fn open_dialog(
+        window: &mut Window,
+        rt: &ReactiveRuntime,
+        sigs: GallerySignals,
+        shell: &Rc<RefCell<ShellNodes>>,
+    ) {
+        let root = {
+            let sh = shell.borrow();
+            if sh.active_dialog.is_some() {
                 return;
             }
-            let Some(r) = st.canvas_root else {
+            let Some(r) = sh.canvas_root else {
                 return;
             };
-            (r, st.theme())
+            r
         };
-        let mut ctx = UiContext::new(window, Arc::clone(&theme));
-        let st_cf = Rc::clone(shared);
-        let st_cn = Rc::clone(shared);
-        let st_dis = Rc::clone(shared);
+        let theme = current_theme(rt, sigs);
+        let tx_cf = rt.tx();
+        let tx_cn = rt.tx();
+        let tx_esc = rt.tx();
+        let sh_dis = Rc::clone(shell);
+        let th_dis = Arc::clone(&theme);
+        let mut ctx = UiContext::new(window, theme);
         let (scrim, body, pid) = Dialog::new("Confirm Live Order")
             .description(
                 "Verify glass overlay backdrop blur, focus trapping (Tab), Esc dismiss, and scrim click.",
@@ -1221,26 +1294,24 @@ fn run_gallery() -> Result<(), ui_core::error::EngineError> {
             .mount_with(
                 &mut ctx,
                 root,
-                move || st_cf.borrow_mut().pending_dialog_action = Some(true),
-                move || st_cn.borrow_mut().pending_dialog_action = Some(false),
+                move || tx_cf.write(sigs.dialog_action, Some(true)),
+                move || tx_cn.write(sigs.dialog_action, Some(false)),
                 Some(Box::new(move |_, win| {
-                    let (act, th) = {
-                        let mut s = st_dis.borrow_mut();
-                        (s.active_dialog.take(), s.theme())
-                    };
-                    if let Some((sc, mo, id)) = act {
-                        Dialog::dismiss(win, sc, Some(mo), id, &th);
-                        st_dis.borrow_mut().set_status(
-                            AlertTone::Info,
-                            SmolStr::new_static("Dialog Dismissed (Esc)"),
-                            SmolStr::new_static("Escape key closed modal with exit animation."),
-                            false,
+                    if let Some((sc, mo, id)) = sh_dis.borrow_mut().active_dialog.take() {
+                        Dialog::dismiss(win, sc, Some(mo), id, &th_dis);
+                        tx_esc.write(
+                            sigs.status,
+                            (
+                                AlertTone::Info,
+                                SmolStr::new_static("Dialog Dismissed (Esc)"),
+                                SmolStr::new_static("Escape key closed modal with exit animation."),
+                            ),
                         );
                     }
                 })),
             );
         let modal = ctx.window.tree.parent(body).unwrap_or(scrim);
-        shared.borrow_mut().active_dialog = Some((scrim, modal, pid));
+        shell.borrow_mut().active_dialog = Some((scrim, modal, pid));
     }
 
     let dispatcher = Dispatcher::new();
@@ -1266,16 +1337,53 @@ fn run_gallery() -> Result<(), ui_core::error::EngineError> {
         w.set_clipboard(Box::new(Win32Clipboard::new(os_window.hwnd())));
     }
 
-    let state = Rc::new(RefCell::new(GalleryState::new(os_window.size().width.0)));
+    let sigs = {
+        let rt = &mut app.reactive;
+        GallerySignals {
+            market: rt.create_signal(MarketColorScheme::International),
+            density: rt.create_signal(Density::Balanced),
+            reduce_motion: rt.create_signal(false),
+            segment: rt.create_signal(1usize),
+            active_tab: rt.create_signal(0usize),
+            margin_idx: rt.create_signal(Some(0usize)),
+            post_only: rt.create_signal(CheckState::Checked),
+            reduce_only: rt.create_signal(true),
+            progress: rt.create_signal(0.68f32),
+            hovered_tile: rt.create_signal(None),
+            treemap_width: rt.create_signal(calc_treemap_width(os_window.size().width.0)),
+            input_text: rt.create_signal(SmolStr::new_static("BTC-USDT-PERP")),
+            status: rt.create_signal((
+                AlertTone::Info,
+                SmolStr::new_static("Interactive Gallery Ready"),
+                SmolStr::new_static(
+                    "Fine-grained Signal effects active: Spinner & transitions never reset on sibling updates.",
+                ),
+            )),
+            grid_scroll_y: rt.create_signal(0.0f32),
+            grid_selected: rt.create_signal(None),
+            open_dialog_seq: rt.create_signal(0u32),
+            dialog_action: rt.create_signal(None),
+        }
+    };
+
+    let shell = Rc::new(RefCell::new(ShellNodes {
+        canvas_root: None,
+        left_vp: None,
+        right_vp: None,
+        stats_node: None,
+        active_dialog: None,
+        mounted_theme: (MarketColorScheme::International, Density::Balanced),
+        last_dialog_seq: 0,
+        click_count: 0,
+    }));
+
     let mut pacer = FramePacer::new(os_window.refresh_rate_hz());
     let start = Instant::now();
     let mut last_tick = start;
     let mut last_cursor = Cursor::Default;
-    let mut last_echo = SmolStr::new_static("");
 
-    if let Some(w) = app.window_mut(win_id) {
-        rebuild_ui(w, &state);
-        last_echo = state.borrow().input_text.clone();
+    if let Some((w, rt)) = app.window_and_reactive_mut(win_id) {
+        mount_gallery_tree(w, rt, sigs, &shell);
     }
 
     loop {
@@ -1283,15 +1391,18 @@ fn run_gallery() -> Result<(), ui_core::error::EngineError> {
             let pw = (size.width.value() * scale.value()).round().max(1.0) as u32;
             let ph = (size.height.value() * scale.value()).round().max(1.0) as u32;
             renderer.resize(pw, ph);
-            if let Some(w) = app.window_mut(win_id) {
+            let now_s = start.elapsed().as_secs_f64();
+            if let Some((w, rt)) = app.window_and_reactive_mut(win_id) {
+                w.set_clock(now_s);
                 w.resize(size, scale);
                 let next_w = calc_treemap_width(size.width.0);
-                if (next_w - state.borrow().treemap_width).abs() >= 4.0 {
-                    state.borrow_mut().treemap_width = next_w;
-                    remount_treemap(w, &state);
+                if rt
+                    .read_untracked(sigs.treemap_width)
+                    .is_some_and(|&cur| (next_w - cur).abs() >= 4.0)
+                {
+                    rt.write(sigs.treemap_width, next_w);
                 }
             }
-            let now_s = start.elapsed().as_secs_f64();
             let _ = app.step_window_with(win_id, now_s, 0.0, &mut renderer);
         });
         if !alive || os_window.close_requested() {
@@ -1299,7 +1410,9 @@ fn run_gallery() -> Result<(), ui_core::error::EngineError> {
         }
 
         let inputs = os_window.drain_inputs();
-        if let Some(w) = app.window_mut(win_id) {
+        let input_now_s = start.elapsed().as_secs_f64();
+        if let Some((w, rt)) = app.window_and_reactive_mut(win_id) {
+            w.set_clock(input_now_s);
             for input in &inputs {
                 if let InputKind::WindowResized { size, scale } = input {
                     w.resize(*size, *scale);
@@ -1307,10 +1420,11 @@ fn run_gallery() -> Result<(), ui_core::error::EngineError> {
                     let ph = (size.height.value() * scale.value()).round().max(1.0) as u32;
                     renderer.resize(pw, ph);
                     let next_w = calc_treemap_width(size.width.0);
-                    if (next_w - state.borrow().treemap_width).abs() >= 4.0 {
-                        let mut st = state.borrow_mut();
-                        st.treemap_width = next_w;
-                        st.treemap_dirty = true;
+                    if rt
+                        .read_untracked(sigs.treemap_width)
+                        .is_some_and(|&cur| (next_w - cur).abs() >= 4.0)
+                    {
+                        rt.write(sigs.treemap_width, next_w);
                     }
                 } else if let InputKind::WindowScaleChanged { scale } = input {
                     w.resize(os_window.size(), *scale);
@@ -1326,64 +1440,27 @@ fn run_gallery() -> Result<(), ui_core::error::EngineError> {
                     last_cursor = out.cursor;
                 }
             }
-        }
 
-        let (
-            need_rebuild,
-            need_dialog,
-            dialog_action,
-            need_status,
-            need_treemap,
-            need_grid,
-            cur_input,
-            echo_node,
-        ) = {
-            let mut st = state.borrow_mut();
-            let od = std::mem::take(&mut st.open_dialog_req);
-            let da = st.pending_dialog_action.take();
-            (
-                st.dirty,
-                od,
-                da,
-                st.status_dirty,
-                st.treemap_dirty,
-                st.grid_dirty,
-                st.input_text.clone(),
-                st.echo_node,
-            )
-        };
-        if let Some(w) = app.window_mut(win_id) {
-            if let Some(confirmed) = dialog_action {
-                dismiss_dialog(w, &state, confirmed);
+            rt.drain_tx();
+
+            let next_theme = (
+                *rt.read_untracked(sigs.market).expect("market"),
+                *rt.read_untracked(sigs.density).expect("density"),
+            );
+            if shell.borrow().mounted_theme != next_theme {
+                mount_gallery_tree(w, rt, sigs, &shell);
             }
-            if need_rebuild {
-                rebuild_ui(w, &state);
-                last_echo = state.borrow().input_text.clone();
-            } else {
-                if need_status || state.borrow().status_dirty {
-                    remount_status(w, &state);
-                }
-                if need_treemap {
-                    remount_treemap(w, &state);
-                }
-                if need_grid {
-                    remount_grid(w, &state);
-                }
-                if cur_input != last_echo {
-                    last_echo = cur_input.clone();
-                    if let Some(en) = echo_node
-                        && w.tree.is_alive(en)
-                        && w.texts
-                            .set_plain(en, format_smolstr!("Editor value: {cur_input}"))
-                    {
-                        w.tree
-                            .mark_dirty(en, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
-                        w.mark_scene_dirty();
-                    }
-                }
+
+            let dlg_action = rt.read_untracked(sigs.dialog_action).copied().flatten();
+            if let Some(confirmed) = dlg_action {
+                rt.write(sigs.dialog_action, None);
+                dismiss_dialog(w, rt, sigs, &shell, confirmed);
             }
-            if need_dialog {
-                open_dialog(w, &state);
+
+            let dlg_seq = *rt.read_untracked(sigs.open_dialog_seq).expect("dlg_seq");
+            if shell.borrow().last_dialog_seq != dlg_seq {
+                shell.borrow_mut().last_dialog_seq = dlg_seq;
+                open_dialog(w, rt, sigs, &shell);
             }
         }
 
@@ -1396,7 +1473,7 @@ fn run_gallery() -> Result<(), ui_core::error::EngineError> {
         if !outcome.idle {
             pacer.record_rendered(now_s, dt_s * 1000.0);
             if outcome.did_paint
-                && let (Some(sn), Some(w)) = (state.borrow().stats_node, app.window_mut(win_id))
+                && let (Some(sn), Some(w)) = (shell.borrow().stats_node, app.window_mut(win_id))
                 && w.tree.is_alive(sn)
             {
                 let s = outcome.render_stats;
@@ -1419,7 +1496,7 @@ fn run_gallery() -> Result<(), ui_core::error::EngineError> {
             os_window.sync_ime_state(w.focused_editor_ime_snapshot().as_ref());
         }
 
-        let needs_work = app.window(win_id).is_some_and(Window::needs_work);
+        let needs_work = app.window_needs_work(win_id);
         let now_after = start.elapsed().as_secs_f64();
         if let Some(deadline) = pacer.next_deadline_s(now_after, !outcome.idle || needs_work) {
             let sleep_ms = ((deadline - now_after) * 1000.0).clamp(1.0, 16.0);

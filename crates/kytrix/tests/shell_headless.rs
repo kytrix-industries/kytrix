@@ -1237,3 +1237,126 @@ fn shell_overlays_animate_enter_and_deferred_exit_cleanly() {
     assert!(!h.shell.statusbar().sessions_popover_open());
     h.step_ms(140.0);
 }
+
+#[test]
+fn settings_modal_retained_shell_and_about_spinner() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut platforms = BTreeMap::new();
+    platforms.insert(
+        SmolStr::new_static(current_platform_key()),
+        ReleasePlatformAsset {
+            url: Url::parse("https://releases.kytrix.xyz/kytrix-0.2.0-setup.exe").expect("url"),
+            format: ReleaseFormat::Nsis,
+        },
+    );
+    let manifest = ReleaseManifest {
+        version: Version::new(0, 2, 0),
+        notes: BTreeMap::new(),
+        pub_date: Some(SmolStr::new_static("2026-07-15")),
+        platforms,
+    };
+
+    let mut h = TestHarness::build(false, Some(manifest.clone()), fixed);
+    h.shell
+        .settings_modal_mut()
+        .open(SettingsPageId::Appearance);
+    h.step_ms(16.0);
+
+    let scrim0 = h.shell.settings_modal().active_scrim_node().expect("scrim");
+    let modal0 = h.shell.settings_modal().active_modal_node().expect("modal");
+    let search0 = h
+        .shell
+        .settings_modal()
+        .search_input_node()
+        .expect("search");
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.reduce_motion = true;
+            Ok(())
+        })
+        .expect("toggle reduce motion");
+    h.sync_config();
+    h.step_ms(16.0);
+
+    assert_eq!(h.shell.settings_modal().active_scrim_node(), Some(scrim0));
+    assert_eq!(h.shell.settings_modal().active_modal_node(), Some(modal0));
+    assert_eq!(h.shell.settings_modal().search_input_node(), Some(search0));
+
+    h.shell
+        .services()
+        .config
+        .update(|cfg: &mut AppConfig| {
+            cfg.reduce_motion = false;
+            Ok(())
+        })
+        .expect("restore motion");
+    h.sync_config();
+    h.step_ms(16.0);
+
+    h.shell
+        .settings_modal_mut()
+        .set_search_query(SmolStr::new_static("about"));
+    h.step_ms(16.0);
+    assert_eq!(h.shell.settings_modal().active_scrim_node(), Some(scrim0));
+    assert_eq!(h.shell.settings_modal().active_modal_node(), Some(modal0));
+    assert_eq!(h.shell.settings_modal().search_input_node(), Some(search0));
+    assert_eq!(
+        h.shell.settings_modal().active_page(),
+        SettingsPageId::About
+    );
+
+    h.shell.services().updater.start_download(manifest);
+    h.wait_until(Duration::from_secs(3), |h| !h.downloads.tasks().is_empty());
+    let task_id = h.downloads.tasks()[0].id;
+    h.downloads.set_progress(task_id, 200_000, 1_000_000, 10.0);
+    h.wait_until(Duration::from_secs(3), |h| {
+        matches!(
+            h.shell.services().updater.phase(),
+            UpdaterPhase::Downloading {
+                percent: Some(20),
+                ..
+            }
+        )
+    });
+    h.step_ms(100.0);
+    let spin0 = h
+        .shell
+        .settings_modal()
+        .about_spinner_node()
+        .expect("about spinner");
+    let ang0 = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .timeline
+        .node_motion(spin0)
+        .rotate_rad;
+
+    h.downloads.set_progress(task_id, 600_000, 1_000_000, 15.0);
+    h.wait_until(Duration::from_secs(3), |h| {
+        matches!(
+            h.shell.services().updater.phase(),
+            UpdaterPhase::Downloading {
+                percent: Some(60),
+                ..
+            }
+        )
+    });
+    h.step_ms(50.0);
+
+    assert_eq!(h.shell.settings_modal().active_scrim_node(), Some(scrim0));
+    assert_eq!(h.shell.settings_modal().active_modal_node(), Some(modal0));
+    assert_eq!(h.shell.settings_modal().search_input_node(), Some(search0));
+    assert_eq!(h.shell.settings_modal().about_spinner_node(), Some(spin0));
+    let ang1 = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .timeline
+        .node_motion(spin0)
+        .rotate_rad;
+    assert_ne!(ang0, ang1);
+}

@@ -884,7 +884,7 @@ impl ShellApp {
             viewport: window.viewport,
         };
         self.settings_modal
-            .rebuild(window, &theme, &settings_ctx_render);
+            .sync(window, reactive, &theme, &settings_ctx_render);
 
         self.selector_modal
             .tick(window, &theme, &self.services, tr_now, dt_s);

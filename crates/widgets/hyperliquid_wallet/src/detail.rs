@@ -254,8 +254,9 @@ pub fn render_detail_page(
                 .padding(LogicalEdges::xy(px(8.0), px(4.0))),
             VisualStyle::default(),
         );
-        let banner =
-            AlertBanner::new(error.localize(state.lang), AlertTone::Danger).mount(ctx, banner_wrap);
+        let banner = AlertBanner::new(error.localize(state.lang), AlertTone::Danger)
+            .mount(ctx, banner_wrap)
+            .root();
         let retry_actions = Rc::clone(state.actions);
         let retry_wake = state.dispatcher.clone();
         Button::new(state.lang.text("common.retry"))

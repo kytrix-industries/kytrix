@@ -1,4 +1,7 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use ui_core::{
     animation::{AnimationHandle, PropertyKind, TransitionCurve},
@@ -70,13 +73,12 @@ pub(crate) fn wire_roving_keys(
     ctx: &mut UiContext<'_>,
     node: NodeId,
     count: usize,
-    current: usize,
+    current: Rc<Cell<usize>>,
     cb: Rc<RefCell<dyn FnMut(usize)>>,
 ) {
     if count <= 1 {
         return;
     }
-    let cur = current.min(count - 1);
     ctx.window
         .interaction
         .on_event(node, EventPhase::Bubble, move |ev, _| {
@@ -84,6 +86,7 @@ pub(crate) fn wire_roving_keys(
                 key, repeat: false, ..
             } = ev.event
             {
+                let cur = current.get().min(count - 1);
                 let next = match key {
                     KeyCode::ArrowRight => Some((cur + 1) % count),
                     KeyCode::ArrowLeft => Some((cur + count - 1) % count),
@@ -129,18 +132,13 @@ pub(crate) fn st_b(fill: Color, border: Color) -> StateStyleTarget {
     state_target(fill, Some(border), None, None)
 }
 
-pub fn attach_button_motion(
-    ctx: &mut UiContext<'_>,
-    node: NodeId,
+pub(crate) fn build_button_state_style(
+    theme: &Theme,
     rest_bg: Color,
     rest_b: Option<Color>,
     has_rim: bool,
-    disabled: bool,
-) {
-    if disabled {
-        return;
-    }
-    let (p, m) = (ctx.theme.palette, ctx.theme.motion);
+) -> NodeStateStyle {
+    let (p, m) = (theme.palette, theme.motion);
     let (hbg, pbg) = if rest_bg == p.accent {
         (p.accent_hover, p.accent_press)
     } else if rest_bg == p.control {
@@ -153,7 +151,7 @@ pub fn attach_button_motion(
     };
     let hb = rest_b.map(|b| blend_over(Color::srgb(1.0, 1.0, 1.0, 0.03), b));
     let pb = rest_b.map(|b| blend_over(Color::srgb(0.0, 0.0, 0.0, 0.12), b));
-    let st = NodeStateStyle::default()
+    NodeStateStyle::default()
         .with_rest(state_target(
             rest_bg,
             rest_b,
@@ -172,8 +170,23 @@ pub fn attach_button_motion(
             Some(m.press_scale),
             has_rim.then_some(m.rim_boost_press),
         ))
-        .with_focus_ring(ctx.theme.focus_ring());
-    ctx.set_state(node, st);
+        .with_focus_ring(theme.focus_ring())
+        .with_durations(m.hover_duration_s, m.press_duration_s)
+}
+
+pub fn attach_button_motion(
+    ctx: &mut UiContext<'_>,
+    node: NodeId,
+    rest_bg: Color,
+    rest_b: Option<Color>,
+    has_rim: bool,
+    disabled: bool,
+) {
+    if disabled {
+        return;
+    }
+    let st = build_button_state_style(&ctx.theme, rest_bg, rest_b, has_rim);
+    ctx.window.set_state_style(node, st);
 }
 
 pub fn attach_row_motion(ctx: &mut UiContext<'_>, node: NodeId, rest_bg: Color, disabled: bool) {

@@ -94,8 +94,11 @@ bitflags! {
 pub struct DirtyQueues {
     pub style_cascade: Vec<NodeId>,
     pub layout_roots: Vec<NodeId>,
+    pub paint_nodes: Vec<NodeId>,
+    pub removed_rects: Vec<[f32; 4]>,
     pub paint_dirty: bool,
     pub layout_dirty: bool,
+    pub full_paint: bool,
 }
 
 fn in_rounded(r: LogicalRect, radii: CornerRadii, tf: Affine2D, pt: LogicalPoint) -> bool {
@@ -433,8 +436,11 @@ impl DomTree {
             dirty: DirtyQueues {
                 style_cascade: vec![root],
                 layout_roots: vec![root],
+                paint_nodes: vec![root],
+                removed_rects: Vec::new(),
                 paint_dirty: true,
                 layout_dirty: true,
+                full_paint: true,
             },
         }
     }
@@ -712,7 +718,12 @@ impl DomTree {
         if added.contains(DirtyFlags::STYLE_CASCADE) {
             self.dirty.style_cascade.push(id);
         }
-        self.dirty.paint_dirty |= flags.contains(DirtyFlags::PAINT);
+        if flags.contains(DirtyFlags::PAINT) {
+            self.dirty.paint_dirty = true;
+            if added.contains(DirtyFlags::PAINT) {
+                self.dirty.paint_nodes.push(id);
+            }
+        }
         if flags.contains(DirtyFlags::LAYOUT) {
             self.dirty.layout_dirty = true;
             if added.contains(DirtyFlags::LAYOUT) {
@@ -749,7 +760,13 @@ impl DomTree {
     pub fn clear_all_dirty_queues(&mut self) {
         let _ = self.drain_dirty(false);
         let _ = self.drain_dirty(true);
+        let paint_nodes = std::mem::take(&mut self.dirty.paint_nodes);
+        for id in paint_nodes {
+            self.clear_dirty_flag(id, DirtyFlags::PAINT);
+        }
+        self.dirty.removed_rects.clear();
         self.dirty.paint_dirty = false;
+        self.dirty.full_paint = false;
     }
 
     pub(crate) fn cascade_inputs(

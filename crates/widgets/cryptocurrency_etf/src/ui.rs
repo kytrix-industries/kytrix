@@ -550,14 +550,15 @@ pub fn render_controls(
     let active_asset_idx = input.asset.index();
     let q_asset = Rc::clone(input.actions);
     let wake_asset = input.dispatcher.clone();
-    let (asset_bar, _) = TabBar::new(asset_items, active_asset_idx)
+    let asset_bar = TabBar::new(asset_items, active_asset_idx)
         .style(TabStyle::Segmented)
         .mount_with(ctx, controls_bar, move |idx| {
             if let Some(&chosen) = EtfAsset::ALL.get(idx) {
                 q_asset.borrow_mut().push(UiAction::SelectAsset(chosen));
                 wake_asset.wake();
             }
-        });
+        })
+        .root();
     ctx.set_a11y(
         asset_bar,
         accesskit::Role::TabList,

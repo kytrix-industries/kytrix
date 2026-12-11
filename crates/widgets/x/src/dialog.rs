@@ -361,7 +361,8 @@ impl ManageAccountsDialog {
             };
             let badge = Badge::new(badge_value.clone())
                 .tone(tone)
-                .mount(ctx, right_controls);
+                .mount(ctx, right_controls)
+                .root();
             ctx.set_a11y(
                 badge,
                 accesskit::Role::Status,

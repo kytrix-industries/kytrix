@@ -105,15 +105,17 @@ fn buttons_icon_buttons_segmented_and_feedback_full_coverage() {
         SegmentedControl::new(vec![SegmentedOption::new("only", "Only")], 0)
             .size(ControlSize::Sm)
             .mount(&mut ctx, root);
-        let (_, sm_nodes) = SegmentedControl::new(
+        let sm_nodes = SegmentedControl::new(
             vec![
                 SegmentedOption::new("a", "A"),
                 SegmentedOption::new("b", "B"),
             ],
             0,
         )
-        .mount(&mut ctx, root);
-        let (_, s_nodes) = SegmentedControl::new(
+        .mount(&mut ctx, root)
+        .buttons()
+        .to_vec();
+        let s_nodes = SegmentedControl::new(
             vec![
                 SegmentedOption::new("a", "A"),
                 SegmentedOption::new("b", "B"),
@@ -121,7 +123,9 @@ fn buttons_icon_buttons_segmented_and_feedback_full_coverage() {
             ],
             1,
         )
-        .mount_with(&mut ctx, root, move |i| sp.borrow_mut().push(i));
+        .mount_with(&mut ctx, root, move |i| sp.borrow_mut().push(i))
+        .buttons()
+        .to_vec();
 
         for tone in [
             BadgeTone::Neutral,
@@ -228,7 +232,7 @@ fn menu_tabs_select_and_virtual_list_full_coverage() {
         TabBar::new(vec![TabItem::new("a", "A"), TabItem::new("b", "B")], 1)
             .style(TabStyle::Segmented)
             .mount(&mut ctx, root);
-        let (_, t_nodes) = TabBar::new(
+        let t_nodes = TabBar::new(
             vec![
                 TabItem::new("a", "A"),
                 TabItem::new("b", "B"),
@@ -237,7 +241,9 @@ fn menu_tabs_select_and_virtual_list_full_coverage() {
             1,
         )
         .style(TabStyle::Underline)
-        .mount_with(&mut ctx, root, move |i| tp.borrow_mut().push(i));
+        .mount_with(&mut ctx, root, move |i| tp.borrow_mut().push(i))
+        .tabs()
+        .to_vec();
 
         let s_empty_trig = Select::new(vec![], None)
             .placeholder("None")
