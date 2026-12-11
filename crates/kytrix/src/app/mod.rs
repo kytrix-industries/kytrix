@@ -13,7 +13,7 @@ use config::{AccountMeta, AccountWalletKind, AppConfig};
 use data_core::{DownloadTask, WsConnectionMetrics};
 use i18n::{Locale, Translate};
 use jiff::{Timestamp, tz::TimeZone};
-use kytrix_model::{AuthSessionState, PlanCode, SessionEntitlements, WalletKind};
+use kytrix_model::{AuthSessionState, SessionEntitlements, WalletKind};
 use market_model::{VenueId, VenueLoadState};
 use smol_str::{SmolStr, format_smolstr};
 use tokio::sync::watch;
@@ -22,7 +22,7 @@ use ui::{
     controls::button::{Button, ButtonTone},
     event::{InputKind, KeyCode, KeyState, Modifiers},
     kit::{context::UiContext, surface::GlassOverlay},
-    math::{LogicalEdges, LogicalSize, px},
+    math::{LogicalEdges, px},
     reactive::ReactiveRuntime,
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
@@ -43,16 +43,13 @@ use crate::{
         services::{ShellServices, format_instrument_label, theme_config_from_app_config},
     },
     chrome::{
-        BACKDROP_QUANTIZE_SECS, PeekAccountSummary, PeekWorkspaceAction, PeekWorkspaceOverlay,
-        STATUSBAR_HEIGHT, StatusBar, TITLEBAR_HEIGHT, TitleBar, TitleBarAction, TitleBarState,
-        VenuesPopover, VenuesPopoverAction, evaluate_circadian_backdrop,
+        BACKDROP_QUANTIZE_SECS, STATUSBAR_HEIGHT, StatusBar, TITLEBAR_HEIGHT, TitleBar,
+        TitleBarAction, TitleBarState, VenuesPopover, VenuesPopoverAction, WorkspacePopover,
+        WorkspacePopoverAction, WorkspacePopoverInput, evaluate_circadian_backdrop,
     },
     market_hours::{GlobalSessionsSnapshot, evaluate_global_sessions},
     selector::InstrumentSelectorModal,
-    settings::{
-        SettingsContext, SettingsEvent, SettingsModal, account::shorten_wallet_address,
-        search::SettingsPageId,
-    },
+    settings::{SettingsContext, SettingsEvent, SettingsModal, search::SettingsPageId},
     updater::{
         UpdaterPhase,
         dialog::{UpdaterDialog, UpdaterDialogEvent},
@@ -81,8 +78,8 @@ pub struct ShellApp {
     workspace_store: Arc<WorkspaceStore>,
     manager: WorkspaceManager,
     titlebar: TitleBar,
+    workspace_popover: WorkspacePopover,
     venues_popover: VenuesPopover,
-    peek_overlay: PeekWorkspaceOverlay,
     statusbar: StatusBar,
     settings_modal: SettingsModal,
     selector_modal: InstrumentSelectorModal,
@@ -90,9 +87,9 @@ pub struct ShellApp {
     recovery_modal_node: Option<NodeId>,
     recovery_dismiss_requested: Rc<Cell<bool>>,
     canvas_node: NodeId,
-    middle_stage_node: NodeId,
     workspace_slot_node: NodeId,
     overlay_root: NodeId,
+    cached_workspace_anchor_x: Option<f32>,
     pending_pickers: PendingPickerQueue,
     pending_commands: PendingCommandQueue,
     venue_states_rx: watch::Receiver<Arc<[(VenueId, VenueLoadState)]>>,
@@ -256,15 +253,7 @@ impl ShellApp {
             &backdrop_tz,
             theme.palette.canvas,
         )));
-        let (
-            canvas_node,
-            titlebar,
-            middle_stage_node,
-            workspace_slot_node,
-            statusbar,
-            overlay_root,
-            peek_overlay,
-        ) = {
+        let (canvas_node, titlebar, workspace_slot_node, statusbar, overlay_root) = {
             let mut ui = UiContext::new(window, Arc::clone(&theme));
             let root = ui.root();
             ui.set_layout_style(root, LayoutStyle::default().fill());
@@ -282,21 +271,12 @@ impl ShellApp {
                     .flex_shrink(0.0),
                 VisualStyle::default(),
             );
-            let middle = ui.mount_box(
+            let workspace_slot = ui.mount_box(
                 canvas,
                 LayoutStyle::default()
                     .column()
                     .width_percent(1.0)
                     .flex_grow(1.0)
-                    .min_size(px(0.0), px(0.0))
-                    .relative(),
-                VisualStyle::default(),
-            );
-            let workspace_slot = ui.mount_box(
-                middle,
-                LayoutStyle::default()
-                    .column()
-                    .fill()
                     .min_size(px(0.0), px(0.0))
                     .padding(LogicalEdges::xy(px(WORKSPACE_INSET_X_PX), px(0.0))),
                 VisualStyle::default(),
@@ -314,8 +294,7 @@ impl ShellApp {
 
             let tb = TitleBar::mount(window, title_slot, &theme);
             let sb = StatusBar::mount(window, status_slot, canvas, &theme);
-            let peek = PeekWorkspaceOverlay::mount(window, middle, &theme);
-            (canvas, tb, middle, workspace_slot, sb, canvas, peek)
+            (canvas, tb, workspace_slot, sb, canvas)
         };
 
         let mut manager = WorkspaceManager::mount(
@@ -332,6 +311,7 @@ impl ShellApp {
             let _ = store_save.schedule_save(doc);
         });
 
+        let workspace_popover = WorkspacePopover::mount(overlay_root);
         let venues_popover = VenuesPopover::mount(window, overlay_root, &theme);
         let settings_modal = SettingsModal::mount(window, overlay_root);
         let selector_modal = InstrumentSelectorModal::new();
@@ -357,8 +337,8 @@ impl ShellApp {
             workspace_store,
             manager,
             titlebar,
+            workspace_popover,
             venues_popover,
-            peek_overlay,
             statusbar,
             settings_modal,
             selector_modal,
@@ -366,9 +346,9 @@ impl ShellApp {
             recovery_modal_node: None,
             recovery_dismiss_requested: Rc::new(Cell::new(false)),
             canvas_node,
-            middle_stage_node,
             workspace_slot_node,
             overlay_root,
+            cached_workspace_anchor_x: None,
             pending_pickers,
             pending_commands,
             venue_states_rx,
@@ -415,12 +395,12 @@ impl ShellApp {
         &mut self.manager
     }
 
-    pub fn peek_overlay(&self) -> &PeekWorkspaceOverlay {
-        &self.peek_overlay
+    pub fn workspace_popover(&self) -> &WorkspacePopover {
+        &self.workspace_popover
     }
 
-    pub fn peek_overlay_mut(&mut self) -> &mut PeekWorkspaceOverlay {
-        &mut self.peek_overlay
+    pub fn workspace_popover_mut(&mut self) -> &mut WorkspacePopover {
+        &mut self.workspace_popover
     }
 
     pub fn settings_modal(&self) -> &SettingsModal {
@@ -553,6 +533,10 @@ impl ShellApp {
                 self.chrome_dirty = true;
                 return true;
             }
+            if self.workspace_popover.handle_escape() {
+                self.chrome_dirty = true;
+                return true;
+            }
             if self.venues_popover.is_open() {
                 self.venues_popover.set_open(false);
                 self.chrome_dirty = true;
@@ -561,10 +545,6 @@ impl ShellApp {
             if self.statusbar.sessions_popover_open() || self.statusbar.ws_popover_open() {
                 self.statusbar.close_popovers();
                 self.chrome_dirty = true;
-                return true;
-            }
-            if self.peek_overlay.snapshot().phase != crate::chrome::PeekPhase::Collapsed {
-                self.peek_overlay.close_immediate();
                 return true;
             }
             return false;
@@ -578,6 +558,7 @@ impl ShellApp {
             if self.settings_modal.is_open() {
                 self.settings_modal.close();
             } else {
+                self.workspace_popover.close();
                 self.venues_popover.set_open(false);
                 self.statusbar.close_popovers();
                 self.settings_modal.open(SettingsPageId::Appearance);
@@ -590,9 +571,11 @@ impl ShellApp {
             && !self.settings_modal.is_open()
             && !self.selector_modal.is_open()
             && !self.updater_dialog.is_open()
+            && !self.workspace_popover.has_active_form()
             && let Some(idx) = digit_shortcut_index(code)
             && let Some(entry) = self.manager.entries().get(idx).cloned()
         {
+            self.workspace_popover.close();
             self.manager
                 .switch_workspace(&entry.id, window, reactive, &self.registry, &self.host);
             self.chrome_dirty = true;
@@ -681,16 +664,33 @@ impl ShellApp {
         let mut theme = self.host.current_theme(reactive);
         let tr = self.host.language.translate();
 
+        refresh_workspace_anchor_x(&self.titlebar, &mut self.cached_workspace_anchor_x, window);
+
+        if self
+            .workspace_popover
+            .process_events(window, self.manager.entries(), tr)
+        {
+            self.chrome_dirty = true;
+        }
+
         for action in self.titlebar.drain_actions() {
             match action {
-                TitleBarAction::TogglePeek => self.peek_overlay.toggle(),
+                TitleBarAction::ToggleWorkspaces => {
+                    let next = !self.workspace_popover.is_open();
+                    self.venues_popover.set_open(false);
+                    self.statusbar.close_popovers();
+                    self.workspace_popover.set_open(next);
+                    self.chrome_dirty = true;
+                }
                 TitleBarAction::ToggleVenues => {
                     let next = !self.venues_popover.is_open();
+                    self.workspace_popover.close();
                     self.statusbar.close_popovers();
                     self.venues_popover.set_open(next);
                     self.chrome_dirty = true;
                 }
                 TitleBarAction::OpenUpdater => {
+                    self.workspace_popover.close();
                     self.venues_popover.set_open(false);
                     self.statusbar.close_popovers();
                     self.updater_dialog.open();
@@ -700,6 +700,7 @@ impl ShellApp {
                     if self.settings_modal.is_open() {
                         self.settings_modal.close();
                     } else {
+                        self.workspace_popover.close();
                         self.venues_popover.set_open(false);
                         self.statusbar.close_popovers();
                         self.settings_modal.open(SettingsPageId::Appearance);
@@ -722,6 +723,14 @@ impl ShellApp {
                         .push(ShellHostCommand::CloseWindow);
                 }
             }
+        }
+
+        if self.statusbar.popover_dirty()
+            && (self.statusbar.sessions_popover_open() || self.statusbar.ws_popover_open())
+        {
+            self.workspace_popover.close();
+            self.venues_popover.set_open(false);
+            self.chrome_dirty = true;
         }
 
         for action in self.venues_popover.drain_actions() {
@@ -747,9 +756,9 @@ impl ShellApp {
             }
         }
 
-        for action in self.peek_overlay.drain_actions() {
+        for action in self.workspace_popover.drain_actions() {
             match action {
-                PeekWorkspaceAction::SwitchWorkspace(id) => {
+                WorkspacePopoverAction::SwitchWorkspace(id) => {
                     self.manager.switch_workspace(
                         &id,
                         window,
@@ -759,7 +768,7 @@ impl ShellApp {
                     );
                     self.chrome_dirty = true;
                 }
-                PeekWorkspaceAction::AddWorkspace(name) => {
+                WorkspacePopoverAction::AddWorkspace(name) => {
                     let _ = self.manager.add_workspace(
                         name,
                         window,
@@ -769,11 +778,11 @@ impl ShellApp {
                     );
                     self.chrome_dirty = true;
                 }
-                PeekWorkspaceAction::RenameWorkspace(id, name) => {
+                WorkspacePopoverAction::RenameWorkspace(id, name) => {
                     let _ = self.manager.rename_workspace(&id, name.as_str());
                     self.chrome_dirty = true;
                 }
-                PeekWorkspaceAction::DeleteWorkspace(id) => {
+                WorkspacePopoverAction::DeleteWorkspace(id) => {
                     let _ = self.manager.delete_workspace(
                         &id,
                         window,
@@ -781,12 +790,6 @@ impl ShellApp {
                         &self.registry,
                         &self.host,
                     );
-                    self.chrome_dirty = true;
-                }
-                PeekWorkspaceAction::OpenSettings(page) => {
-                    self.venues_popover.set_open(false);
-                    self.statusbar.close_popovers();
-                    self.settings_modal.open(page);
                     self.chrome_dirty = true;
                 }
             }
@@ -881,6 +884,7 @@ impl ShellApp {
                 .flatten(),
             is_maximized: self.is_maximized,
             macos_insets: self.macos_insets,
+            workspaces_open: self.workspace_popover.is_open(),
             venues_open: self.venues_popover.is_open(),
             settings_open: self.settings_modal.is_open(),
         };
@@ -907,28 +911,15 @@ impl ShellApp {
                 .update(window, &theme, &self.cached_sessions, &combined_ws, tr_now);
         }
 
-        let stage_size = window
-            .node_geometry(self.middle_stage_node)
-            .map(|g| g.world_rect.size)
-            .filter(|s| s.width.value() > 1.0 && s.height.value() > 1.0)
-            .unwrap_or_else(|| {
-                let vp = window.viewport();
-                LogicalSize::new(
-                    vp.width,
-                    px((vp.height.value() - TITLEBAR_HEIGHT - STATUSBAR_HEIGHT).max(120.0)),
-                )
-            });
-
-        let account_summary = build_peek_account_summary(&auth_state);
-        let peek_animating = self.peek_overlay.tick(
+        refresh_workspace_anchor_x(&self.titlebar, &mut self.cached_workspace_anchor_x, window);
+        self.workspace_popover.sync(
             window,
             &theme,
-            crate::chrome::PeekTickInput {
-                stage_size,
-                dt_s,
+            WorkspacePopoverInput {
+                viewport: window.viewport(),
+                anchor_x: self.cached_workspace_anchor_x,
                 entries: self.manager.entries(),
                 active_id: Some(self.manager.active_id()),
-                account: &account_summary,
                 tr: tr_now,
             },
         );
@@ -959,7 +950,7 @@ impl ShellApp {
             tr_now,
         );
 
-        peek_animating || self.manager.gallery_phase().is_animating()
+        self.manager.gallery_phase().is_animating()
     }
 
     pub fn sync_theme_and_locale(&mut self, window: &mut Window, reactive: &mut ReactiveRuntime) {
@@ -1128,25 +1119,12 @@ impl ShellApp {
     }
 }
 
-fn build_peek_account_summary(auth: &AuthSessionState) -> PeekAccountSummary {
-    match auth {
-        AuthSessionState::SignedIn(id) => PeekAccountSummary {
-            signed_in: true,
-            short_address: Some(shorten_wallet_address(
-                id.wallet_kind,
-                id.wallet_address.as_str(),
-            )),
-            plan_label: Some(match id.plan {
-                PlanCode::Free => SmolStr::new_static("Free"),
-                PlanCode::Plus => SmolStr::new_static("Plus"),
-                PlanCode::Pro => SmolStr::new_static("Pro"),
-            }),
-        },
-        _ => PeekAccountSummary {
-            signed_in: false,
-            short_address: None,
-            plan_label: None,
-        },
+fn refresh_workspace_anchor_x(titlebar: &TitleBar, cached: &mut Option<f32>, window: &Window) {
+    if let Some(node) = titlebar.workspace_trigger_node()
+        && let Some(geom) = window.node_geometry(node)
+        && geom.world_rect.size.width.value() > 1.0
+    {
+        *cached = Some(geom.world_rect.origin.x.value());
     }
 }
 

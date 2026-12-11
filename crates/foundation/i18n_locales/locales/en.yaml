@@ -1462,8 +1462,6 @@ shell:
     add: New workspace
     rename: Rename
     delete: Delete
-    pin: Pin panel
-    unpin: Unpin panel
     name_placeholder: Workspace name
     empty_name: Workspace name cannot be empty
     duplicate_name: A workspace with this name already exists
@@ -1488,7 +1486,6 @@ shell:
     view_release_notes: View release notes
     account_card_signed_out: Sign in to Kytrix
     account_card_signed_out_sub: Unlock cloud intelligence & entitlements
-    account_card_manage: Account & subscription
     entitlements_title: Active Entitlements
     copy_address: Copy address
     copied: Copied

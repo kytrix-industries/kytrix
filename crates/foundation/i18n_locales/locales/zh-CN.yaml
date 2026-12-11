@@ -1460,8 +1460,6 @@ shell:
     add: 新建工作区
     rename: 重命名
     delete: 删除
-    pin: 钉住面板
-    unpin: 取消钉住
     name_placeholder: 工作区名称
     empty_name: 工作区名称不能为空
     duplicate_name: 已存在同名工作区
@@ -1486,7 +1484,6 @@ shell:
     view_release_notes: 查看发行说明
     account_card_signed_out: 登录 Kytrix 账户
     account_card_signed_out_sub: 解锁云端情报与订阅权益
-    account_card_manage: 账户与订阅管理
     entitlements_title: 当前套餐权益
     copy_address: 复制地址
     copied: 已复制

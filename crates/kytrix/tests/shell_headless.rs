@@ -27,8 +27,8 @@ use kytrix::{
         services::{ShellServices, build_proxy_table},
     },
     chrome::{
-        FROST_EDGE_HEIGHT_PX, PANEL_WIDTH, PeekPhase, STATUSBAR_HEIGHT, STRIP_WIDTH,
-        TITLEBAR_HEIGHT, evaluate_circadian_backdrop,
+        FROST_EDGE_HEIGHT_PX, STATUSBAR_HEIGHT, TITLEBAR_HEIGHT, WORKSPACE_POPOVER_WIDTH,
+        evaluate_circadian_backdrop,
     },
     market_hours::{EquityRegion, MarketSessionStatus, evaluate_global_sessions, format_countdown},
     selector::SelectorKind,
@@ -62,13 +62,13 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use transport::{ProxyRule, RouteKey};
 use ui::{
-    event::{InputKind, KeyCode, KeyState, Modifiers},
+    event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
     headless::{HeadlessApp, HeadlessBackend},
-    math::{LogicalSize, ScaleFactor, px},
+    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
     style::Clip,
     theme::{Density as KitDensity, MarketColorScheme as KitMarketColorScheme},
-    tree::WindowId,
+    tree::{NodeId, WindowId},
 };
 use url::Url;
 use widget::{
@@ -417,6 +417,84 @@ impl TestHarness {
         self.shell.handle_input(win, reactive, &input)
     }
 
+    fn type_text(&mut self, text: &str) {
+        let input = InputKind::Key {
+            code: KeyCode::KeyA,
+            state: KeyState::Down,
+            modifiers: Modifiers::default(),
+            repeat: false,
+            text: Some(SmolStr::new(text)),
+        };
+        let (win, reactive) = self
+            .headless
+            .window_and_reactive_mut(self.win_id)
+            .expect("window");
+        let _ = self.shell.handle_input(win, reactive, &input);
+    }
+
+    fn click_point(&mut self, position: LogicalPoint) {
+        let (win, reactive) = self
+            .headless
+            .window_and_reactive_mut(self.win_id)
+            .expect("window");
+        let _ = self.shell.handle_input(
+            win,
+            reactive,
+            &InputKind::PointerMove {
+                position,
+                modifiers: Modifiers::default(),
+            },
+        );
+        let _ = self.shell.handle_input(
+            win,
+            reactive,
+            &InputKind::PointerDown {
+                position,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::default(),
+            },
+        );
+        let _ = self.shell.handle_input(
+            win,
+            reactive,
+            &InputKind::PointerUp {
+                position,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::default(),
+            },
+        );
+    }
+
+    fn click_node(&mut self, node: NodeId) {
+        let rect = self
+            .headless
+            .window(self.win_id)
+            .expect("win")
+            .node_geometry(node)
+            .expect("node geometry")
+            .world_rect;
+        let center = LogicalPoint::new(
+            px(rect.origin.x.0 + rect.size.width.0 * 0.5),
+            px(rect.origin.y.0 + rect.size.height.0 * 0.5),
+        );
+        self.click_point(center);
+    }
+
+    fn collect_subtree_texts(&self, root: NodeId) -> Vec<(NodeId, SmolStr)> {
+        let win = self.headless.window(self.win_id).expect("win");
+        let mut stack = vec![root];
+        let mut out = Vec::new();
+        while let Some(node) = stack.pop() {
+            if let Some(content) = win.text_content(node) {
+                out.push((node, content.text.clone()));
+            }
+            for child in win.children(node) {
+                stack.push(child);
+            }
+        }
+        out
+    }
+
     fn sync_config(&mut self) {
         let (win, reactive) = self
             .headless
@@ -572,77 +650,240 @@ fn shell_three_zone_mount_recovery_and_shortcuts() {
 }
 
 #[test]
-fn peek_workspace_container_transform_and_crud() {
+fn workspace_popover_anchor_crud_escape_and_mutual_exclusion() {
     let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
     let mut h = TestHarness::build(false, None, fixed);
 
-    let initial = h.shell.peek_overlay().snapshot();
-    assert_eq!(initial.phase, PeekPhase::Collapsed);
-    assert!((initial.morph_rect.size.width.0 - STRIP_WIDTH).abs() < 0.5);
-    assert!((initial.strip_opacity - 1.0).abs() < 0.01);
-    assert!(initial.panel_opacity < 0.01);
+    assert!(!h.shell.workspace_popover().is_open());
+    assert!(h.shell.workspace_popover().active_card_node().is_none());
 
-    h.shell.peek_overlay_mut().hover_enter();
-    h.step_ms(50.0);
-    assert_eq!(
-        h.shell.peek_overlay().snapshot().phase,
-        PeekPhase::Collapsed
-    );
+    let trigger = h
+        .shell
+        .titlebar()
+        .workspace_trigger_node()
+        .expect("workspace trigger");
+    let trigger_rect = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .node_geometry(trigger)
+        .expect("trigger geom")
+        .world_rect;
 
-    h.step_ms(80.0);
-    let mid_start = h.shell.peek_overlay().snapshot();
-    assert_eq!(mid_start.phase, PeekPhase::Expanding);
-
-    h.step_ms(80.0);
-    let mid = h.shell.peek_overlay().snapshot();
+    h.click_node(trigger);
+    h.step_ms(16.0);
+    assert!(h.shell.workspace_popover().is_open());
     assert!(
-        mid.morph_rect.size.width.0 > STRIP_WIDTH && mid.morph_rect.size.width.0 < PANEL_WIDTH,
-        "expected mid width between {STRIP_WIDTH} and {PANEL_WIDTH}, got {}",
-        mid.morph_rect.size.width.0
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .has_active_animations(),
+        "Opening workspace popover must launch enter animation"
     );
+    h.step_ms(160.0);
 
-    for _ in 0..4 {
-        h.step_ms(80.0);
-    }
-    let expanded = h.shell.peek_overlay().snapshot();
-    assert_eq!(expanded.phase, PeekPhase::Expanded);
-    assert!((expanded.morph_rect.size.width.0 - PANEL_WIDTH).abs() < 0.5);
-    assert!(expanded.panel_opacity > 0.99);
-    assert!(expanded.strip_opacity < 0.01);
+    let card0 = h
+        .shell
+        .workspace_popover()
+        .active_card_node()
+        .expect("popover card");
     {
         let win = h.headless.window(h.win_id).expect("win");
-        let middle = win
-            .parent(h.shell.workspace_slot_node())
-            .expect("middle stage");
-        let morph_node = *win.children(middle).last().expect("peek morph container");
-        let morph_world = win
-            .node_geometry(morph_node)
-            .expect("morph geom")
-            .world_rect;
+        let card_rect = win.node_geometry(card0).expect("card geom").world_rect;
         assert!(
-            morph_world.origin.y.0 >= TITLEBAR_HEIGHT + 7.0,
-            "peek drawer must stay below titlebar: {morph_world:?}"
+            (card_rect.origin.x.0 - trigger_rect.origin.x.0).abs() < 1.5,
+            "workspace popover must align with top workspace pill: card={card_rect:?}, trigger={trigger_rect:?}"
+        );
+        assert!(
+            card_rect.origin.y.0 >= TITLEBAR_HEIGHT + 3.0,
+            "workspace popover must sit below titlebar: {card_rect:?}"
+        );
+        assert!(
+            (card_rect.size.width.0 - WORKSPACE_POPOVER_WIDTH).abs() < 1.0,
+            "unexpected popover width: {card_rect:?}"
         );
     }
 
-    h.shell.peek_overlay_mut().toggle_pin();
-    h.shell.peek_overlay_mut().hover_leave();
-    for _ in 0..4 {
-        h.step_ms(100.0);
+    let texts = h.collect_subtree_texts(card0);
+    for (_, text) in &texts {
+        let lower = text.to_ascii_lowercase();
+        assert!(
+            !lower.contains("settings")
+                && !lower.contains("sign in")
+                && !lower.contains("account")
+                && !lower.contains("pin"),
+            "workspace popover must only contain workspace controls, found: {text}"
+        );
     }
-    assert!(h.shell.peek_overlay().snapshot().pinned);
-    assert_eq!(h.shell.peek_overlay().snapshot().phase, PeekPhase::Expanded);
 
-    h.shell.peek_overlay_mut().toggle_pin();
-    assert!(!h.shell.peek_overlay().snapshot().pinned);
-    for _ in 0..6 {
-        h.step_ms(100.0);
-    }
+    h.shell.workspace_popover_mut().begin_add();
+    h.step_ms(16.0);
+    let text_node0 = h
+        .shell
+        .workspace_popover()
+        .form_text_node()
+        .expect("add input");
+    assert_eq!(h.shell.workspace_popover().active_card_node(), Some(card0));
+
+    h.step_ms(16.0);
+    assert_eq!(h.shell.workspace_popover().active_card_node(), Some(card0));
     assert_eq!(
-        h.shell.peek_overlay().snapshot().phase,
-        PeekPhase::Collapsed
+        h.shell.workspace_popover().form_text_node(),
+        Some(text_node0)
     );
-    assert!((h.shell.peek_overlay().snapshot().morph_rect.size.width.0 - STRIP_WIDTH).abs() < 0.5);
+
+    h.key_down(KeyCode::Enter, Modifiers::default());
+    h.step_ms(16.0);
+    assert!(h.shell.workspace_popover().form_error().is_some());
+    assert!(h.shell.workspace_popover().is_open());
+    assert_eq!(h.shell.manager().entries().len(), 1);
+
+    h.type_text("Workspace 1");
+    h.key_down(KeyCode::Enter, Modifiers::default());
+    h.step_ms(16.0);
+    assert!(h.shell.workspace_popover().form_error().is_some());
+    assert_eq!(h.shell.manager().entries().len(), 1);
+
+    h.shell.workspace_popover_mut().begin_add();
+    h.step_ms(16.0);
+    h.type_text("Macro Desk");
+    h.key_down(KeyCode::Enter, Modifiers::default());
+    h.step_ms(16.0);
+    assert_eq!(h.shell.manager().entries().len(), 2);
+    let ws1_id = h.shell.manager().entries()[0].id.clone();
+    let ws2_id = h.shell.manager().entries()[1].id.clone();
+    assert_eq!(h.shell.manager().active_id(), &ws2_id);
+    assert!(
+        !h.shell.workspace_popover().is_open(),
+        "Adding a workspace must auto-close the dropdown"
+    );
+    assert!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .has_active_animations(),
+        "Closing workspace popover must run exit animation"
+    );
+    h.step_ms(160.0);
+
+    h.shell
+        .workspace_popover_mut()
+        .begin_rename(ws2_id.clone(), "Macro Desk");
+    h.step_ms(16.0);
+    assert!(h.shell.workspace_popover().is_open());
+    assert!(h.shell.workspace_popover().has_active_form());
+
+    let primary = if cfg!(target_os = "macos") {
+        Modifiers::META
+    } else {
+        Modifiers::CTRL
+    };
+    assert!(!h.key_down(KeyCode::Digit1, primary));
+    assert_eq!(h.shell.manager().active_id(), &ws2_id);
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    h.step_ms(16.0);
+    assert!(!h.shell.workspace_popover().has_active_form());
+    assert!(
+        h.shell.workspace_popover().is_open(),
+        "First Escape with active form must only cancel the form"
+    );
+
+    h.shell
+        .workspace_popover_mut()
+        .begin_rename(ws2_id.clone(), "Macro Desk");
+    h.step_ms(16.0);
+    h.type_text(" Pro");
+    h.key_down(KeyCode::Enter, Modifiers::default());
+    h.step_ms(16.0);
+    assert_eq!(h.shell.manager().entries()[1].name.as_str(), "Macro Desk Pro");
+    assert!(!h.shell.workspace_popover().has_active_form());
+    assert!(
+        h.shell.workspace_popover().is_open(),
+        "Renaming a workspace must keep the dropdown open"
+    );
+
+    let card_for_switch = h
+        .shell
+        .workspace_popover()
+        .active_card_node()
+        .expect("card");
+    let ws1_text_node = h
+        .collect_subtree_texts(card_for_switch)
+        .into_iter()
+        .find(|(_, t)| t.as_str() == "Workspace 1")
+        .map(|(n, _)| n)
+        .expect("ws1 row text");
+    h.click_node(ws1_text_node);
+    h.step_ms(16.0);
+    assert_eq!(h.shell.manager().active_id(), &ws1_id);
+    assert!(
+        !h.shell.workspace_popover().is_open(),
+        "Switching workspace must auto-close the dropdown"
+    );
+    h.step_ms(160.0);
+
+    h.shell
+        .workspace_popover_mut()
+        .begin_delete_confirm(ws2_id.clone());
+    h.step_ms(16.0);
+    let card_for_del = h
+        .shell
+        .workspace_popover()
+        .active_card_node()
+        .expect("card");
+    let del_btn_node = h
+        .collect_subtree_texts(card_for_del)
+        .into_iter()
+        .find(|(_, t)| t.as_str() == "Delete")
+        .map(|(n, _)| n)
+        .expect("delete confirm button");
+    h.click_node(del_btn_node);
+    h.step_ms(16.0);
+    assert_eq!(h.shell.manager().entries().len(), 1);
+    assert_eq!(h.shell.manager().active_id(), &ws1_id);
+    assert!(!h.shell.workspace_popover().has_active_form());
+    assert!(
+        h.shell.workspace_popover().is_open(),
+        "Deleting a workspace must keep the dropdown open"
+    );
+
+    h.shell
+        .workspace_popover_mut()
+        .begin_delete_confirm(ws1_id.clone());
+    h.step_ms(16.0);
+    assert!(!h.shell.workspace_popover().has_active_form());
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    h.step_ms(16.0);
+    assert!(!h.shell.workspace_popover().is_open());
+    h.step_ms(160.0);
+
+    h.shell.workspace_popover_mut().open();
+    h.step_ms(16.0);
+    assert!(h.shell.workspace_popover().is_open());
+    h.click_point(LogicalPoint::new(px(900.0), px(500.0)));
+    h.step_ms(16.0);
+    assert!(!h.shell.workspace_popover().is_open());
+    h.step_ms(160.0);
+
+    h.shell.workspace_popover_mut().open();
+    h.step_ms(16.0);
+    assert!(h.shell.workspace_popover().is_open());
+    assert!(h.key_down(KeyCode::Comma, primary));
+    h.step_ms(16.0);
+    assert!(!h.shell.workspace_popover().is_open());
+    assert!(h.shell.settings_modal().is_open());
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    h.step_ms(160.0);
+
+    h.shell.workspace_popover_mut().open();
+    h.step_ms(16.0);
+    h.shell.statusbar_mut().toggle_sessions_popover();
+    h.step_ms(16.0);
+    assert!(!h.shell.workspace_popover().is_open());
+    assert!(h.shell.statusbar().sessions_popover_open());
 }
 
 #[test]
@@ -1509,10 +1750,10 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         assert_eq!(win.children(sb_root).len(), 1);
 
         let ws_slot = shell.workspace_slot_node();
-        let middle = win.parent(ws_slot).expect("middle");
+        let canvas = win.parent(ws_slot).expect("canvas");
         let stage_node = win.children(ws_slot)[0];
         let layout_root = win.children(stage_node)[0];
-        for node in [middle, ws_slot, stage_node, layout_root] {
+        for node in [canvas, ws_slot, stage_node, layout_root] {
             assert_eq!(
                 win.layout_style(node).expect("layout").clip,
                 Clip::None,
@@ -1524,11 +1765,6 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         assert!(pane_vis.shadow.is_none());
         assert!(pane_vis.gradient.is_none());
         assert_eq!(pane_vis.border.width, px(0.0));
-        let peek_morph = *win.children(middle).last().expect("peek morph");
-        let peek_vis = win.visual_style(peek_morph).expect("peek vis");
-        assert!(peek_vis.shadow.is_some());
-        assert!(peek_vis.gradient.is_none());
-        assert_eq!(peek_vis.border.width, px(0.0));
         let stage_rect = win
             .node_geometry(stage_node)
             .expect("stage geom")

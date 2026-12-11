@@ -23,7 +23,7 @@ pub const TITLEBAR_HEIGHT: f32 = 34.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TitleBarAction {
-    TogglePeek,
+    ToggleWorkspaces,
     ToggleVenues,
     OpenUpdater,
     OpenSettings,
@@ -40,6 +40,7 @@ pub struct TitleBarState {
     pub update_badge: Option<SmolStr>,
     pub is_maximized: bool,
     pub macos_insets: bool,
+    pub workspaces_open: bool,
     pub venues_open: bool,
     pub settings_open: bool,
 }
@@ -49,6 +50,7 @@ pub struct TitleBar {
     content_slot: NodeId,
     left_drag_spacer: Option<NodeId>,
     right_drag_spacer: Option<NodeId>,
+    workspace_trigger: Option<NodeId>,
     venues_trigger: Option<NodeId>,
     maximize_button: Option<NodeId>,
     actions: Rc<RefCell<Vec<TitleBarAction>>>,
@@ -80,6 +82,7 @@ impl TitleBar {
             content_slot,
             left_drag_spacer: None,
             right_drag_spacer: None,
+            workspace_trigger: None,
             venues_trigger: None,
             maximize_button: None,
             actions: Rc::new(RefCell::new(Vec::new())),
@@ -118,6 +121,7 @@ impl TitleBar {
         ctx.clear_children(self.content_slot);
         self.left_drag_spacer = None;
         self.right_drag_spacer = None;
+        self.workspace_trigger = None;
         self.venues_trigger = None;
         self.maximize_button = None;
 
@@ -150,7 +154,9 @@ impl TitleBar {
                 .flex_shrink(0.0),
             VisualStyle::default().with_background(p.divider),
         );
-        mount_workspace_pill(&mut ctx, left_cluster, theme, state, &self.actions);
+        let workspace_node =
+            mount_workspace_pill(&mut ctx, left_cluster, theme, state, &self.actions);
+        self.workspace_trigger = Some(workspace_node);
 
         let left_spacer = ctx.mount_box(
             self.content_slot,
@@ -276,6 +282,10 @@ impl TitleBar {
         self.root
     }
 
+    pub const fn workspace_trigger_node(&self) -> Option<NodeId> {
+        self.workspace_trigger
+    }
+
     pub const fn venues_trigger_node(&self) -> Option<NodeId> {
         self.venues_trigger
     }
@@ -337,8 +347,19 @@ fn mount_workspace_pill(
     theme: &Theme,
     state: &TitleBarState,
     actions: &Rc<RefCell<Vec<TitleBarAction>>>,
-) {
+) -> NodeId {
     let p = theme.palette;
+    let visual = if state.workspaces_open {
+        VisualStyle::default()
+            .with_background(p.accent_soft)
+            .with_border(px(1.0), p.accent_border)
+            .with_radius(theme.radius.control)
+    } else {
+        VisualStyle::default()
+            .with_background(p.content)
+            .with_border(px(1.0), p.content_border)
+            .with_radius(theme.radius.control)
+    };
     let pill = ctx.mount_box(
         parent,
         LayoutStyle::default()
@@ -349,16 +370,13 @@ fn mount_workspace_pill(
             .align_center()
             .gap(px(5.0), px(0.0))
             .overflow_hidden(),
-        VisualStyle::default()
-            .with_background(p.content)
-            .with_border(px(1.0), p.content_border)
-            .with_radius(theme.radius.control),
+        visual,
     );
     ctx.set_cursor(pill, Cursor::Pointer);
     ctx.set_focusable(pill, FocusPolicy::TabStop);
     let q = Rc::clone(actions);
     wire_click_handler(ctx, pill, false, move || {
-        q.borrow_mut().push(TitleBarAction::TogglePeek);
+        q.borrow_mut().push(TitleBarAction::ToggleWorkspaces);
     });
 
     Icon::new(IconName::Layers)
@@ -376,10 +394,16 @@ fn mount_workspace_pill(
         name_style,
         LayoutStyle::default().flex_shrink(1.0),
     );
-    Icon::new(IconName::ChevronDown)
+    let chevron = if state.workspaces_open {
+        IconName::ChevronUp
+    } else {
+        IconName::ChevronDown
+    };
+    Icon::new(chevron)
         .size(px(10.0))
         .color(p.text_muted)
         .mount(ctx, pill);
+    pill
 }
 
 fn mount_venues_trigger(

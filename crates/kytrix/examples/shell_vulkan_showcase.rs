@@ -766,19 +766,14 @@ fn main() {
     };
     save(&mut headless, "kytrix_main_dark.png");
 
-    shell.peek_overlay_mut().open_immediate();
-    for _ in 0..2 {
+    shell.workspace_popover_mut().open();
+    for _ in 0..10 {
         step_and_render(&mut shell, &mut headless, win_id, 16.6);
     }
-    save(&mut headless, "kytrix_peek_mid_dark.png");
+    save(&mut headless, "kytrix_workspace_popover_dark.png");
 
-    for _ in 0..18 {
-        step_and_render(&mut shell, &mut headless, win_id, 16.6);
-    }
-    save(&mut headless, "kytrix_peek_open_dark.png");
-
-    shell.peek_overlay_mut().close_immediate();
-    for _ in 0..16 {
+    shell.workspace_popover_mut().close();
+    for _ in 0..10 {
         step_and_render(&mut shell, &mut headless, win_id, 16.6);
     }
 
@@ -839,7 +834,7 @@ fn main() {
 
     shell.shutdown();
     println!(
-        "Rendered 6 Vulkan kytrix shell showcase PNGs into {}",
+        "Rendered 5 Vulkan kytrix shell showcase PNGs into {}",
         out_dir.display()
     );
 }
