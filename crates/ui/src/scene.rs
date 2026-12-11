@@ -779,8 +779,18 @@ impl Painter<'_> {
                 cursor,
             });
         }
+        let is_image = matches!(kind, NodeKind::Image(_));
         if on_screen || has_out || has_bd {
-            self.emit_box_visual(&vis, st.as_ref(), &snap, dr, dev_r, eff_op, own_slot);
+            self.emit_box_visual(
+                &vis,
+                (!is_image).then_some(st.as_ref()).flatten(),
+                &snap,
+                dr,
+                dev_r,
+                eff_op,
+                if is_image { inherit_slot } else { own_slot },
+                !is_image,
+            );
         }
         let (clip_pushed, child_hc, child_aabb) = match clip {
             Clip::None => (
@@ -827,9 +837,7 @@ impl Painter<'_> {
                     inherit_slot,
                 );
             }
-            NodeKind::Image(_) if on_screen => {
-                self.emit_image(node, dr, dev_r, eff_op, inherit_slot)
-            }
+            NodeKind::Image(_) if on_screen => self.emit_image(node, dr, dev_r, eff_op, own_slot),
             NodeKind::Chart(_) if on_screen => {
                 let scale = self.w.scale();
                 if let Some(tess) = self
@@ -928,6 +936,7 @@ impl Painter<'_> {
         dev_r: [f32; 4],
         op: f32,
         motion_id: u32,
+        allow_anim_fill: bool,
     ) {
         let (dpr, clip_id) = (self.dpr, self.w.display_list().current_clip());
         if vis.backdrop_blur.0 > 0.0 && dr[2] > 0.5 && dr[3] > 0.5 {
@@ -947,7 +956,8 @@ impl Painter<'_> {
         let has_bd = vis.border.width.0 > 0.0 && !vis.border.color.is_transparent();
         let anim_bd =
             snap.border_color.is_some() || st.is_some_and(NodeStateStyle::animates_border);
-        let anim_fill = snap.fill.is_some() || st.is_some_and(NodeStateStyle::animates_fill);
+        let anim_fill = allow_anim_fill
+            && (snap.fill.is_some() || st.is_some_and(NodeStateStyle::animates_fill));
         if !(has_sh || has_bd || vis.gradient.is_some() || anim_bd) {
             if !vis.background.is_transparent() || anim_fill {
                 self.emit_solid(dr, dev_r, premul_opt(vis.background, op), motion_id);

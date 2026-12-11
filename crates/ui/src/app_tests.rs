@@ -1137,3 +1137,94 @@ fn app_and_window_facade_dead_nodes_a11y_actions_and_editor_paths_covered() {
     assert_eq!(raw_app.flush_reactive(rwid), 0);
     assert!(raw_app.step_window_with(rwid, 0.1, 0.016, &mut fm).is_err());
 }
+
+#[test]
+fn stationary_pointer_hover_syncs_after_node_rebuild_and_ignores_never_entered_window() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let wid = app
+        .create_window(
+            "hover-sync",
+            LogicalSize::new(px(160.0), px(96.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+
+    let box_a = {
+        let w = app.window_mut(wid).unwrap();
+        let root = w.root();
+        w.create_box(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .size(px(80.0), px(40.0)),
+            VisualStyle::default(),
+        )
+        .unwrap()
+    };
+
+    app.step_window(wid, 16.0).unwrap();
+    assert!(!app.window(wid).unwrap().is_hovered(box_a));
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(20.0), px(20.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(wid, 16.0).unwrap();
+    assert!(app.window(wid).unwrap().is_hovered(box_a));
+
+    let box_b = {
+        let w = app.window_mut(wid).unwrap();
+        let root = w.root();
+        w.remove_node(box_a);
+        let b = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(80.0), px(40.0)),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        w.set_state_style(
+            b,
+            NodeStateStyle::default()
+                .with_rest(StateStyleTarget {
+                    fill: Some(Color::hex(0x222222)),
+                    ..Default::default()
+                })
+                .with_hover(StateStyleTarget {
+                    fill: Some(Color::hex(0x60A5FA)),
+                    ..Default::default()
+                })
+                .with_durations(0.05, 0.05),
+        );
+        b
+    };
+
+    assert!(!app.window(wid).unwrap().is_hovered(box_b));
+    app.step_window(wid, 16.0).unwrap();
+    assert!(app.window(wid).unwrap().is_hovered(box_b));
+
+    app.inject_input(wid, InputKind::PointerLeave);
+    let box_c = {
+        let w = app.window_mut(wid).unwrap();
+        let root = w.root();
+        w.remove_node(box_b);
+        w.create_box(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .size(px(80.0), px(40.0)),
+            VisualStyle::default(),
+        )
+        .unwrap()
+    };
+    app.step_window(wid, 16.0).unwrap();
+    assert!(!app.window(wid).unwrap().is_hovered(box_c));
+}

@@ -127,13 +127,14 @@ impl PlatformHost for MockHost {
     }
     fn pump_with_live_resize(
         &mut self,
-        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor),
+        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout,
     ) -> bool {
         if let Some((alive, resize)) = self.pump_steps.pop_front() {
             if let Some((sz, sc)) = resize {
                 self.size = sz;
                 self.scale = sc;
-                on_resize(sz, sc);
+                let chrome = on_resize(sz, sc);
+                self.chrome_layouts.push(chrome);
             }
             alive
         } else {
@@ -382,6 +383,9 @@ fn desktop_app_run_with_host_exercises_commands_inputs_resize_and_pacing() {
     assert!(!host.chrome_layouts.is_empty());
     assert!(host.chrome_layouts[0].maximize_button_rect.is_some());
     assert_eq!(host.chrome_layouts[0].drag_rects.len(), 1);
+    assert!(host.chrome_layouts.iter().any(|c| {
+        c.titlebar_height == (34.0 * 1.5_f32).round() as i32 && c.maximize_button_rect.is_some()
+    }));
 }
 
 #[test]

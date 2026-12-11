@@ -436,6 +436,7 @@ pub struct InteractionEngine {
     hovered_chain: Vec<NodeId>,
     pub pointer_capture: Option<NodeId>,
     pub pressed_node: Option<NodeId>,
+    pointer_inside: bool,
     last_pointer_pos: LogicalPoint,
     clock_s: f64,
     last_down_time_s: f64,
@@ -502,6 +503,12 @@ impl InteractionEngine {
     pub fn is_hovered(&self, n: NodeId) -> bool {
         self.hovered_chain.contains(&n)
     }
+    pub fn pointer_inside(&self) -> bool {
+        self.pointer_inside
+    }
+    pub fn last_pointer_pos(&self) -> LogicalPoint {
+        self.last_pointer_pos
+    }
     pub fn on_node_removed(&mut self, tree: &DomTree, removed: NodeId) {
         let (mut list, mut stack) = (Vec::new(), vec![removed]);
         while let Some(n) = stack.pop() {
@@ -560,7 +567,11 @@ pub(crate) fn dispatch_window_input(win: &mut Window, input: &InputKind) -> Disp
             position,
             modifiers,
         } => {
-            win.interaction_mut().last_pointer_pos = position;
+            {
+                let ie = win.interaction_mut();
+                ie.pointer_inside = true;
+                ie.last_pointer_pos = position;
+            }
             let (tgt, mut cur) = resolve_pointer(win, position);
             out.hovered_changed = update_hover(win, tgt, position);
             out.handled = tgt.is_some_and(|t| {
@@ -579,12 +590,20 @@ pub(crate) fn dispatch_window_input(win: &mut Window, input: &InputKind) -> Disp
             (out.target, out.cursor) = (tgt, cur);
         }
         InputKind::PointerLeave => {
-            let last_pos = win.interaction().last_pointer_pos;
+            let last_pos = {
+                let ie = win.interaction_mut();
+                ie.pointer_inside = false;
+                ie.last_pointer_pos
+            };
             out.hovered_changed = update_hover(win, None, last_pos);
         }
         InputKind::WindowFocusChanged { focused: false } => {
             cancel_pointer(win);
-            let last_pos = win.interaction().last_pointer_pos;
+            let last_pos = {
+                let ie = win.interaction_mut();
+                ie.pointer_inside = false;
+                ie.last_pointer_pos
+            };
             out.hovered_changed = update_hover(win, None, last_pos);
             if let Some(f) = win.interaction().focus.focused()
                 && let Some(ed) = win.editors_mut().get_mut(&f)
@@ -886,6 +905,15 @@ fn ancestor_path(tree: &DomTree, start: Option<NodeId>) -> Vec<NodeId> {
     let mut path: Vec<NodeId> = std::iter::successors(start, |&n| tree.parent(n)).collect();
     path.reverse();
     path
+}
+
+pub(crate) fn sync_hover_from_hitboxes(win: &mut Window) -> bool {
+    if !win.interaction().pointer_inside {
+        return false;
+    }
+    let pos = win.interaction().last_pointer_pos;
+    let (tgt, _) = resolve_pointer(win, pos);
+    update_hover(win, tgt, pos)
 }
 
 fn update_hover(win: &mut Window, tgt: Option<NodeId>, pos: LogicalPoint) -> bool {

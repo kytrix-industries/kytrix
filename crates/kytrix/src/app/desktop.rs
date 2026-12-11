@@ -55,10 +55,13 @@ impl WindowDelegate for KytrixDelegate {
             .is_some_and(|s| s.tick_frame(window, reactive, dt_s))
     }
 
-    fn chrome_regions(&self, _window: &Window) -> ChromeRegions {
+    fn chrome_regions(&self, window: &Window) -> ChromeRegions {
         let Some(shell) = self.shell.as_ref() else {
             return ChromeRegions::default();
         };
+        if shell.has_blocking_overlay() || window.has_open_popups() {
+            return ChromeRegions::default();
+        }
         ChromeRegions {
             titlebar_height: TITLEBAR_HEIGHT,
             resize_border: 8.0,

@@ -38,7 +38,7 @@ use crate::{
         windows::{
             a11y::Win32A11yAdapter,
             chrome::{
-                apply_immersive_dark_mode, extend_frame_into_client, handle_nccalcsize,
+                apply_immersive_dark_mode, configure_borderless_frame, handle_nccalcsize,
                 handle_nchittest,
             },
             clipboard::Win32Clipboard,
@@ -114,9 +114,12 @@ struct Win32WindowState {
     pending_inputs: Vec<InputKind>,
     size: LogicalSize,
     scale: ScaleFactor,
+    nc_size_delta: (i32, i32),
     cursor: Cursor,
     last_hittest: u32,
     nc_max_pressed: bool,
+    nc_max_hovered: bool,
+    nc_mouse_tracked: bool,
     mouse_inside: bool,
     mouse_captured: bool,
     pressed_buttons: u8,
@@ -124,7 +127,7 @@ struct Win32WindowState {
     high_surrogate: Option<u16>,
     last_dark_mode: bool,
     close_requested: bool,
-    live_resize_cb: Option<*mut dyn FnMut(LogicalSize, ScaleFactor)>,
+    live_resize_cb: Option<*mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout>,
     in_live_resize: bool,
     a11y: Option<Win32A11yAdapter>,
 }
@@ -233,7 +236,7 @@ impl Win32Window {
             st.a11y = Some(Win32A11yAdapter::new(hwnd, false, dispatcher));
         }
         if cfg.borderless_chrome {
-            extend_frame_into_client(hwnd, dark);
+            configure_borderless_frame(hwnd, dark);
         }
         unsafe {
             let _ = SetWindowPos(
@@ -241,8 +244,19 @@ impl Win32Window {
                 None,
                 0,
                 0,
-                (cfg.size.width.0 * dpr).round().max(1.0) as i32,
-                (cfg.size.height.0 * dpr).round().max(1.0) as i32,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let nc_delta = measure_nc_size_delta(hwnd);
+            (*state_ptr).nc_size_delta = nc_delta;
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                (cfg.size.width.0 * dpr).round().max(1.0) as i32 + nc_delta.0,
+                (cfg.size.height.0 * dpr).round().max(1.0) as i32 + nc_delta.1,
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
             (*state_ptr).pending_inputs.clear();
@@ -327,12 +341,12 @@ impl Win32Window {
     pub fn pump_with_live_resize(
         &mut self,
         event_loop: &Win32EventLoop,
-        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor),
+        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout,
     ) -> bool {
-        let cb: *mut dyn FnMut(LogicalSize, ScaleFactor) = unsafe {
+        let cb: *mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout = unsafe {
             std::mem::transmute::<
-                *mut (dyn FnMut(LogicalSize, ScaleFactor) + '_),
-                *mut (dyn FnMut(LogicalSize, ScaleFactor) + 'static),
+                *mut (dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout + '_),
+                *mut (dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout + 'static),
             >(on_resize as *mut _)
         };
         unsafe { (*self.state_ptr).live_resize_cb = Some(cb) };
@@ -480,7 +494,7 @@ impl PlatformHost for Win32Host {
     }
     fn pump_with_live_resize(
         &mut self,
-        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor),
+        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout,
     ) -> bool {
         self.window
             .pump_with_live_resize(&self.event_loop, on_resize)
@@ -545,6 +559,18 @@ pub(crate) fn win32_raw_window_handle(
     let mut h = Win32WindowHandle::new(hwnd);
     h.hinstance = NonZeroIsize::new(hinstance);
     Ok(RawWindowHandle::Win32(h))
+}
+
+pub(crate) fn measure_nc_size_delta(hwnd: HWND) -> (i32, i32) {
+    let mut wr = RECT::default();
+    let mut cr = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut wr).is_ok() && GetClientRect(hwnd, &mut cr).is_ok() } {
+        let dw = (wr.right - wr.left) - (cr.right - cr.left);
+        let dh = (wr.bottom - wr.top) - (cr.bottom - cr.top);
+        (dw.max(0), dh.max(0))
+    } else {
+        (0, 0)
+    }
 }
 
 pub(crate) fn client_logical_size(hwnd: HWND, fallback: LogicalSize) -> LogicalSize {
@@ -775,14 +801,60 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return def();
         }
         WM_ERASEBKGND => return LRESULT(1),
-        WM_NCCALCSIZE if borderless => return handle_nccalcsize(hwnd, wp.0 != 0, lp.0),
-        WM_NCACTIVATE if borderless => return unsafe { DefWindowProcW(hwnd, msg, wp, LPARAM(-1)) },
+        WM_NCCALCSIZE if borderless => return handle_nccalcsize(hwnd, wp, lp),
         WM_NCHITTEST if borderless => {
-            let ((x, y), chrome) = (lparam_xy(lp), st!(s => s.chrome.clone()));
-            return handle_nchittest(hwnd, POINT { x, y }, &chrome).map_or_else(def, |hit| {
-                st!(s => s.last_hittest = hit.0 as u32);
-                hit
-            });
+            let chrome = st!(s => s.chrome.clone());
+            let hit = handle_nchittest(hwnd, lp, &chrome);
+            st!(s => s.last_hittest = hit.0 as u32);
+            return hit;
+        }
+        WM_NCMOUSEMOVE if borderless => {
+            let need_track = if wp.0 as u32 == HTMAXBUTTON {
+                let (x, y) = lparam_xy(lp);
+                let mut pt = POINT { x, y };
+                let ok = unsafe { ScreenToClient(hwnd, &mut pt).as_bool() };
+                let modifiers = current_modifiers();
+                st!(s => {
+                    if ok {
+                        let dpr = s.scale.value().max(1.0);
+                        let position =
+                            LogicalPoint::new(px(pt.x as f32 / dpr), px(pt.y as f32 / dpr));
+                        let was_any = s.mouse_inside || s.nc_max_hovered;
+                        s.nc_max_hovered = true;
+                        if !was_any {
+                            s.pending_inputs.push(InputKind::PointerEnter {
+                                position,
+                                modifiers,
+                            });
+                        }
+                        s.pending_inputs.push(InputKind::PointerMove {
+                            position,
+                            modifiers,
+                        });
+                    }
+                    !std::mem::replace(&mut s.nc_mouse_tracked, true)
+                })
+            } else {
+                st!(s => {
+                    s.nc_max_pressed = false;
+                    if std::mem::take(&mut s.nc_max_hovered) && !s.mouse_inside {
+                        s.pending_inputs.push(InputKind::PointerLeave);
+                    }
+                    false
+                })
+            };
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_NONCLIENT | TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+            }
+            return def();
         }
         WM_NCLBUTTONDOWN | WM_NCLBUTTONUP if borderless && wp.0 as u32 == HTMAXBUTTON => {
             if msg == WM_NCLBUTTONDOWN {
@@ -792,7 +864,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
         }
         WM_NCMOUSELEAVE => {
-            st!(s => s.nc_max_pressed = false);
+            st!(s => {
+                s.nc_max_pressed = false;
+                s.nc_mouse_tracked = false;
+                if std::mem::take(&mut s.nc_max_hovered) && !s.mouse_inside {
+                    s.pending_inputs.push(InputKind::PointerLeave);
+                }
+            });
             return def();
         }
         WM_CAPTURECHANGED => {
@@ -805,12 +883,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return def();
         }
         WM_GETMINMAXINFO => {
-            let (dpr, min_sz, max_sz) =
-                st!(s => (s.scale.value().max(1.0), s.min_size, s.max_size));
+            let (dpr, min_sz, max_sz, (nc_w, nc_h)) =
+                st!(s => (s.scale.value().max(1.0), s.min_size, s.max_size, s.nc_size_delta));
             let mmi = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
             let pt = |s: LogicalSize| POINT {
-                x: (s.width.0 * dpr).round() as i32,
-                y: (s.height.0 * dpr).round() as i32,
+                x: (s.width.0 * dpr).round() as i32 + nc_w,
+                y: (s.height.0 * dpr).round() as i32 + nc_h,
             };
             if let Some(s) = min_sz {
                 mmi.ptMinTrackSize = pt(s);
@@ -835,7 +913,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let scale = ScaleFactor::new(dpi as f32 / 96.0);
                 st!(s => { s.scale = scale; s.pending_inputs.push(InputKind::WindowScaleChanged { scale }); });
             }
-            unsafe {
+            let zoomed = unsafe {
                 let r = *(lp.0 as *const RECT);
                 let _ = SetWindowPos(
                     hwnd,
@@ -846,6 +924,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     r.bottom - r.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                IsZoomed(hwnd).as_bool()
+            };
+            if !zoomed {
+                let nc_delta = measure_nc_size_delta(hwnd);
+                st!(s => s.nc_size_delta = nc_delta);
             }
         }
         WM_SIZE => {
@@ -864,13 +947,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             });
             if let Some((cb, size, scale)) = live {
                 let _g = StateResetGuard(ptr, false);
-                unsafe { (*cb)(size, scale) };
+                let next_chrome = unsafe { (*cb)(size, scale) };
+                st!(s => s.chrome = next_chrome);
             }
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
             let focused = msg == WM_SETFOCUS;
             st!(s => {
                 s.window_focused = focused;
+                if !focused {
+                    s.nc_max_pressed = false;
+                    s.nc_max_hovered = false;
+                }
                 s.pending_inputs.push(InputKind::WindowFocusChanged { focused });
                 s.a11y.iter_mut().for_each(|a| a.update_window_focus(focused));
             });
@@ -887,8 +975,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let modifiers = current_modifiers();
             let entered = st!(s => {
                 let position = lparam_pt(lp, s.scale);
+                let was_any = s.mouse_inside || s.nc_max_hovered;
                 let entered = !std::mem::replace(&mut s.mouse_inside, true);
-                if entered {
+                s.nc_max_hovered = false;
+                if !was_any {
                     s.pending_inputs.push(InputKind::PointerEnter { position, modifiers });
                 }
                 s.pending_inputs.push(InputKind::PointerMove { position, modifiers });
@@ -907,7 +997,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
         }
         WM_MOUSELEAVE => {
-            st!(s => { s.mouse_inside = false; s.pending_inputs.push(InputKind::PointerLeave); });
+            st!(s => {
+                s.mouse_inside = false;
+                if !s.nc_max_hovered {
+                    s.pending_inputs.push(InputKind::PointerLeave);
+                }
+            });
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONUP
         | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {

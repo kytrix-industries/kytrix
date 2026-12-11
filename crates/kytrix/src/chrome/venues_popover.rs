@@ -20,7 +20,7 @@ use ui::{
     math::{LogicalEdges, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, TextRole, Theme},
+    theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
     tree::NodeId,
 };
 
@@ -38,11 +38,20 @@ pub enum VenuesPopoverAction {
     Dismiss,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct VenuesPopoverSignature {
+    theme: ThemeConfig,
+    locale: Locale,
+    rows: Vec<(VenueId, VenueLoadState, bool)>,
+}
+
 pub struct VenuesPopover {
     overlay_root: NodeId,
     active_scrim: Option<NodeId>,
     active_card: Option<NodeId>,
     open: bool,
+    last_sig: Option<VenuesPopoverSignature>,
+    last_shell_theme: Option<ThemeConfig>,
     actions: Rc<RefCell<Vec<VenuesPopoverAction>>>,
 }
 
@@ -54,6 +63,8 @@ impl VenuesPopover {
             active_scrim: None,
             active_card: None,
             open: false,
+            last_sig: None,
+            last_shell_theme: None,
             actions,
         }
     }
@@ -66,7 +77,15 @@ impl VenuesPopover {
         self.open = open;
     }
 
-    pub fn rebuild(
+    pub const fn active_scrim_node(&self) -> Option<NodeId> {
+        self.active_scrim
+    }
+
+    pub const fn active_card_node(&self) -> Option<NodeId> {
+        self.active_card
+    }
+
+    pub fn sync(
         &mut self,
         window: &mut Window,
         theme: &Arc<Theme>,
@@ -84,72 +103,107 @@ impl VenuesPopover {
                     OverlayDirection::FromTop,
                 );
             }
+            self.active_card = None;
+            self.last_sig = None;
+            self.last_shell_theme = None;
             return;
         }
 
-        let is_entering = self.active_scrim.is_none();
-        if let Some(prev) = self.active_scrim.take()
-            && window.is_alive(prev)
-        {
-            window.remove_node(prev);
+        let shell_missing = self.active_scrim.is_none_or(|s| !window.is_alive(s))
+            || self.active_card.is_none_or(|c| !window.is_alive(c));
+
+        let card = if shell_missing {
+            if let Some(prev) = self.active_scrim.take()
+                && window.is_alive(prev)
+            {
+                window.remove_node(prev);
+            }
+            let mut ctx = UiContext::new(window, Arc::clone(theme));
+            let scrim = ctx.mount_box(
+                self.overlay_root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_all(px(0.0))
+                    .column()
+                    .align_center()
+                    .padding(LogicalEdges::new(
+                        px(0.0),
+                        px(POPOVER_TOP_OFFSET),
+                        px(0.0),
+                        px(0.0),
+                    )),
+                VisualStyle::default().with_background(Color::TRANSPARENT),
+            );
+            ctx.set_z_index(scrim, POPOVER_Z_INDEX);
+            let q_dismiss = Rc::clone(&self.actions);
+            ctx.window
+                .on_event(scrim, EventPhase::Target, move |ev, _| {
+                    if let RoutedEvent::PointerDown {
+                        button: PointerButton::Primary,
+                        ..
+                    } = ev.event
+                    {
+                        q_dismiss.borrow_mut().push(VenuesPopoverAction::Dismiss);
+                        return Propagation::Stop;
+                    }
+                    Propagation::Continue
+                });
+
+            let card = GlassOverlay::new()
+                .layout(
+                    LayoutStyle::default()
+                        .column()
+                        .width(px(POPOVER_WIDTH))
+                        .padding(LogicalEdges::all(px(10.0)))
+                        .gap(px(0.0), px(8.0)),
+                )
+                .z_index(POPOVER_Z_INDEX)
+                .mount(&mut ctx, scrim);
+            OverlayTransition::animate_enter(&mut ctx, card, OverlayDirection::FromTop);
+            self.active_scrim = Some(scrim);
+            self.active_card = Some(card);
+            self.last_shell_theme = Some(theme.config);
+            self.last_sig = None;
+            card
+        } else {
+            let card = self.active_card.expect("alive card");
+            if self.last_shell_theme != Some(theme.config) {
+                let _ =
+                    window.set_visual_style(card, theme.surface_visual(SurfaceRole::GlassOverlay));
+                self.last_shell_theme = Some(theme.config);
+                window.mark_scene_dirty();
+            }
+            card
+        };
+
+        let rows: Vec<(VenueId, VenueLoadState, bool)> = VenueId::ALL
+            .iter()
+            .map(|&venue| {
+                let state = states
+                    .iter()
+                    .find(|(v, _)| *v == venue)
+                    .map(|(_, s)| s.clone())
+                    .unwrap_or(VenueLoadState::Unloaded);
+                (venue, state, needs_creds(venue))
+            })
+            .collect();
+
+        let sig = VenuesPopoverSignature {
+            theme: theme.config,
+            locale: tr.locale(),
+            rows,
+        };
+        if self.last_sig.as_ref() == Some(&sig) {
+            return;
         }
-        self.active_card = None;
 
         let mut ctx = UiContext::new(window, Arc::clone(theme));
-        let scrim = ctx.mount_box(
-            self.overlay_root,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .column()
-                .align_center()
-                .padding(LogicalEdges::new(
-                    px(0.0),
-                    px(POPOVER_TOP_OFFSET),
-                    px(0.0),
-                    px(0.0),
-                )),
-            VisualStyle::default().with_background(Color::TRANSPARENT),
-        );
-        ctx.set_z_index(scrim, POPOVER_Z_INDEX);
-        let q_dismiss = Rc::clone(&self.actions);
-        ctx.window
-            .on_event(scrim, EventPhase::Target, move |ev, _| {
-                if let RoutedEvent::PointerDown {
-                    button: PointerButton::Primary,
-                    ..
-                } = ev.event
-                {
-                    q_dismiss.borrow_mut().push(VenuesPopoverAction::Dismiss);
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
+        ctx.clear_children(card);
 
-        let card = GlassOverlay::new()
-            .layout(
-                LayoutStyle::default()
-                    .column()
-                    .width(px(POPOVER_WIDTH))
-                    .padding(LogicalEdges::all(px(10.0)))
-                    .gap(px(0.0), px(8.0)),
-            )
-            .z_index(POPOVER_Z_INDEX)
-            .mount(&mut ctx, scrim);
-        if is_entering {
-            OverlayTransition::animate_enter(&mut ctx, card, OverlayDirection::FromTop);
-        }
-        self.active_scrim = Some(scrim);
-        self.active_card = Some(card);
-
-        let loaded_count = VenueId::ALL
+        let loaded_count = sig
+            .rows
             .iter()
-            .filter(|&&v| {
-                states
-                    .iter()
-                    .find(|(id, _)| *id == v)
-                    .is_some_and(|(_, s)| matches!(s, VenueLoadState::Loaded))
-            })
+            .filter(|(_, s, _)| matches!(s, VenueLoadState::Loaded))
             .count();
         let total_count = VenueId::ALL.len();
         let p = theme.palette;
@@ -194,24 +248,19 @@ impl VenuesPopover {
             VisualStyle::default(),
         );
 
-        for venue in VenueId::ALL {
-            let state = states
-                .iter()
-                .find(|(v, _)| *v == venue)
-                .map(|(_, s)| s)
-                .unwrap_or(&VenueLoadState::Unloaded);
-            let missing_creds = needs_creds(venue);
+        for (venue, state, missing_creds) in &sig.rows {
             mount_venue_row(
                 &mut ctx,
                 list,
-                venue,
+                *venue,
                 state,
-                missing_creds,
+                *missing_creds,
                 tr,
                 &self.actions,
             );
         }
 
+        self.last_sig = Some(sig);
         ctx.window.mark_scene_dirty();
     }
 

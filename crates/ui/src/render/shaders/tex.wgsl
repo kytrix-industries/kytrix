@@ -20,18 +20,20 @@ fn vs_tex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> T
 @fragment
 fn fs_tex(in: TexVsOut) -> @location(0) vec4<f32> {
     let q = tex_quads[in.idx];
+    let m = motions[q.info.y];
     let s = textureSample(src_tex, src_samp, in.uv);
     var cov = eval_clip(in.world_pos, q.info.x);
     if q.info.z == 2u { cov *= clamp(0.5 - sd_rounded_rect(in.local_pos, q.rect.zw * 0.5, q.radii), 0.0, 1.0); }
-    let op = motions[q.info.y].params.x;
+    let op = m.params.x;
+    let col = select(q.color, m.color_override, q.info.z == 2u && m.params.y > 0.5);
     if q.info.z == 0u {
-        let m = s.a * cov;
-        if m <= 0.0001 { discard; }
-        return q.color * (op * m);
+        let mask = s.a * cov;
+        if mask <= 0.0001 { discard; }
+        return col * (op * mask);
     }
     let a = clamp(s.a, 0.0, 1.0);
     if a <= 0.0001 || cov <= 0.0001 { discard; }
     let lin = srgb_premul_to_linear(s, a);
-    let mul = select(q.color * (op * cov), vec4<f32>(q.color.a * op * cov), q.info.z == 1u);
+    let mul = select(col * (op * cov), vec4<f32>(col.a * op * cov), q.info.z == 1u);
     return lin * mul;
 }

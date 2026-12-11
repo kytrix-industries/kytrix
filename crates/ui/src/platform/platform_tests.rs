@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
+        Graphics::Gdi::ClientToScreen,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::WM_MOUSELEAVE,
@@ -22,6 +22,7 @@ use windows::{
                 Ime::{GCS_COMPSTR, GCS_RESULTSTR},
                 KeyboardAndMouse::*,
             },
+            Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP},
             WindowsAndMessaging::*,
         },
     },
@@ -46,8 +47,8 @@ use crate::{
         windows::{
             a11y::{QueuedActionHandler, Win32A11yAdapter},
             chrome::{
-                apply_maximized_client_rect, compute_maximized_client_rect, compute_nchittest_code,
-                handle_nccalcsize, handle_nchittest, monitor_work_rect,
+                apply_autohide_taskbar_inset, compute_client_nchittest_code, frame_thickness_y,
+                handle_nccalcsize, handle_nchittest,
             },
             clipboard::{
                 ClipboardApi, RealWin32ClipboardApi, Win32Clipboard, alloc_and_write_unicode_text,
@@ -268,7 +269,7 @@ fn ime_clauses_and_char_index_mapping_handle_cjk_and_emoji() {
 
 #[cfg(target_os = "windows")]
 #[test]
-fn borderless_window_has_zero_nc_frame_and_four_edge_resize_hittest() {
+fn borderless_window_has_native_nc_borders_and_four_edge_resize_hittest() {
     let mut win = Win32Window::create_hidden(
         &WindowConfig {
             title: String::from("Kytrix Borderless Test"),
@@ -285,18 +286,24 @@ fn borderless_window_has_zero_nc_frame_and_four_edge_resize_hittest() {
 
     let mut wr = RECT::default();
     let mut cr = RECT::default();
+    let mut cli_origin = POINT::default();
     unsafe {
         GetWindowRect(win.hwnd(), &mut wr).expect("GetWindowRect");
         GetClientRect(win.hwnd(), &mut cr).expect("GetClientRect");
+        assert!(ClientToScreen(win.hwnd(), &mut cli_origin).as_bool());
     }
     let win_w = wr.right - wr.left;
     let win_h = wr.bottom - wr.top;
     let cli_w = cr.right - cr.left;
     let cli_h = cr.bottom - cr.top;
-    assert_eq!(win_w, cli_w);
-    assert_eq!(win_h, cli_h);
-
     let dpr = win.scale_factor().value().max(1.0);
+    assert_eq!(cli_w, (900.0 * dpr).round() as i32);
+    assert_eq!(cli_h, (640.0 * dpr).round() as i32);
+    assert_eq!(cli_origin.y, wr.top);
+    assert!(cli_origin.x > wr.left);
+    assert!(wr.right > cli_origin.x + cli_w);
+    assert!(wr.bottom > cli_origin.y + cli_h);
+
     let border = (8.0 * dpr).round() as i32;
     win.set_chrome_layout(ChromeLayout {
         titlebar_height: (34.0 * dpr).round() as i32,
@@ -305,7 +312,7 @@ fn borderless_window_has_zero_nc_frame_and_four_edge_resize_hittest() {
         drag_rects: vec![[160, 0, 200, 34]],
     });
 
-    let hit = |dx: i32, dy: i32| -> u32 {
+    let hit_win = |dx: i32, dy: i32| -> u32 {
         unsafe {
             SendMessageW(
                 win.hwnd(),
@@ -316,18 +323,30 @@ fn borderless_window_has_zero_nc_frame_and_four_edge_resize_hittest() {
             .0 as u32
         }
     };
+    let hit_cli = |cx: i32, cy: i32| -> u32 {
+        unsafe {
+            SendMessageW(
+                win.hwnd(),
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(pack_pt(cli_origin.x + cx, cli_origin.y + cy)),
+            )
+            .0 as u32
+        }
+    };
 
-    assert_eq!(hit(2, 2), HTTOPLEFT);
-    assert_eq!(hit(win_w - 2, 2), HTTOPRIGHT);
-    assert_eq!(hit(2, win_h - 2), HTBOTTOMLEFT);
-    assert_eq!(hit(win_w - 2, win_h - 2), HTBOTTOMRIGHT);
-    assert_eq!(hit(2, win_h / 2), HTLEFT);
-    assert_eq!(hit(win_w - 2, win_h / 2), HTRIGHT);
-    assert_eq!(hit(win_w / 2, 2), HTTOP);
-    assert_eq!(hit(win_w / 2, win_h - 2), HTBOTTOM);
-    assert_eq!(hit(200, 18), HTCAPTION);
-    assert_eq!(hit(cli_w - 60, 18), HTMAXBUTTON);
-    assert_eq!(hit(win_w / 2, win_h / 2), HTCLIENT);
+    assert_eq!(hit_win(2, 2), HTTOPLEFT);
+    assert_eq!(hit_win(win_w - 2, 2), HTTOPRIGHT);
+    assert_eq!(hit_win(2, win_h - 2), HTBOTTOMLEFT);
+    assert_eq!(hit_win(win_w - 2, win_h - 2), HTBOTTOMRIGHT);
+    assert_eq!(hit_win(2, win_h / 2), HTLEFT);
+    assert_eq!(hit_win(win_w - 2, win_h / 2), HTRIGHT);
+    assert_eq!(hit_cli(cli_w / 2, 2), HTTOP);
+    assert_eq!(hit_win(win_w / 2, win_h - 2), HTBOTTOM);
+    assert_eq!(hit_cli(200, 18), HTCAPTION);
+    assert_eq!(hit_cli(cli_w - 60, 1), HTMAXBUTTON);
+    assert_eq!(hit_cli(cli_w - 60, 18), HTMAXBUTTON);
+    assert_eq!(hit_cli(cli_w / 2, cli_h / 2), HTCLIENT);
 }
 
 #[cfg(target_os = "windows")]
@@ -493,59 +512,109 @@ fn win32_a11y_adapter_lifecycle_and_actions() {
 #[cfg(target_os = "windows")]
 #[test]
 fn chrome_nccalcsize_and_nchittest_all_branches() {
-    let work = RECT {
+    let base = RECT {
         left: 0,
         top: 0,
         right: 1920,
-        bottom: 1040,
+        bottom: 1080,
     };
-    assert_eq!(compute_maximized_client_rect(work, false).bottom, 1040);
-    assert_eq!(compute_maximized_client_rect(work, true).bottom, 1039);
+    let mut r = base;
+    apply_autohide_taskbar_inset(&mut r, None);
+    assert_eq!(r, base);
+    apply_autohide_taskbar_inset(&mut r, Some(ABE_TOP));
+    assert_eq!(r.top, 1);
+    apply_autohide_taskbar_inset(&mut r, Some(ABE_LEFT));
+    assert_eq!(r.left, 1);
+    apply_autohide_taskbar_inset(&mut r, Some(ABE_RIGHT));
+    assert_eq!(r.right, 1919);
+    apply_autohide_taskbar_inset(&mut r, Some(ABE_BOTTOM));
+    assert_eq!(r.bottom, 1079);
+
+    assert!(frame_thickness_y(0) > 0);
+    assert!(frame_thickness_y(96) > 0);
 
     let win = Win32Window::create_hidden(&test_config(true, true), Dispatcher::new())
         .expect("create hidden borderless window");
-    assert!(monitor_work_rect(HMONITOR::default()).is_none());
-    let hmon = unsafe { MonitorFromWindow(win.hwnd(), MONITOR_DEFAULTTONEAREST) };
-    assert!(monitor_work_rect(hmon).is_some());
 
+    assert_eq!(
+        handle_nccalcsize(win.hwnd(), WPARAM(0), LPARAM(0)),
+        LRESULT(0)
+    );
+    assert_eq!(
+        handle_nccalcsize(win.hwnd(), WPARAM(1), LPARAM(0)),
+        LRESULT(0)
+    );
+
+    let mut plain_rect = RECT {
+        left: 100,
+        top: 100,
+        right: 900,
+        bottom: 700,
+    };
+    let plain_ptr = LPARAM(&mut plain_rect as *mut RECT as isize);
+    let _ = handle_nccalcsize(win.hwnd(), WPARAM(0), plain_ptr);
+    assert_eq!(plain_rect.top, 100);
+    assert!(plain_rect.left > 100);
+    assert!(plain_rect.right < 900);
+    assert!(plain_rect.bottom < 700);
+
+    let mut wp = WINDOWPOS {
+        hwnd: win.hwnd(),
+        x: 100,
+        y: 100,
+        cx: 800,
+        cy: 600,
+        ..Default::default()
+    };
     let mut params = NCCALCSIZE_PARAMS {
         rgrc: [
             RECT {
-                left: 10,
-                top: 20,
-                right: 300,
-                bottom: 200,
+                left: 100,
+                top: 100,
+                right: 900,
+                bottom: 700,
             },
             RECT::default(),
             RECT::default(),
         ],
-        ..Default::default()
+        lppos: &mut wp,
     };
-    apply_maximized_client_rect(&mut params, None, false);
-    assert_eq!(params.rgrc[0].right, 300);
-    apply_maximized_client_rect(&mut params, Some(work), true);
-    assert_eq!(params.rgrc[0].bottom, 1039);
-
-    assert_eq!(handle_nccalcsize(win.hwnd(), false, 0), LRESULT(0));
-    assert_eq!(handle_nccalcsize(win.hwnd(), true, 0), LRESULT(0));
-    let params_ptr = &mut params as *mut NCCALCSIZE_PARAMS as isize;
-    assert_eq!(handle_nccalcsize(win.hwnd(), true, params_ptr), LRESULT(0));
+    let params_ptr = LPARAM(&mut params as *mut NCCALCSIZE_PARAMS as isize);
+    assert_eq!(
+        handle_nccalcsize(win.hwnd(), WPARAM(1), params_ptr),
+        LRESULT(0)
+    );
+    assert_eq!(params.rgrc[0].top, 100);
+    assert!(params.rgrc[0].left > 100);
+    assert!(params.rgrc[0].right < 900);
+    assert!(params.rgrc[0].bottom < 700);
 
     let orig_style = unsafe { GetWindowLongW(win.hwnd(), GWL_STYLE) };
     unsafe {
         let _ = SetWindowLongW(win.hwnd(), GWL_STYLE, orig_style | WS_MAXIMIZE.0 as i32);
     }
     assert!(win.is_maximized());
-    assert_eq!(handle_nccalcsize(win.hwnd(), true, params_ptr), LRESULT(0));
+    params.rgrc[0] = RECT {
+        left: -9,
+        top: -9,
+        right: 1929,
+        bottom: 1089,
+    };
+    let params_ptr = LPARAM(&mut params as *mut NCCALCSIZE_PARAMS as isize);
+    assert_eq!(
+        handle_nccalcsize(win.hwnd(), WPARAM(1), params_ptr),
+        LRESULT(0)
+    );
+    assert!(params.rgrc[0].top > -9);
     unsafe {
         let _ = SetWindowLongW(win.hwnd(), GWL_STYLE, orig_style);
     }
 
-    let wr = RECT {
-        left: 100,
-        top: 50,
-        right: 500,
-        bottom: 350,
+    let cr = RECT {
+        left: 0,
+        top: 0,
+        right: 400,
+        bottom: 300,
     };
     let chrome = ChromeLayout {
         titlebar_height: 34,
@@ -553,10 +622,13 @@ fn chrome_nccalcsize_and_nchittest_all_branches() {
         maximize_button_rect: Some([340, 4, 32, 26]),
         drag_rects: vec![[20, 4, 200, 26]],
     };
-    assert!(handle_nchittest(HWND::default(), POINT { x: 0, y: 0 }, &chrome).is_none());
+    assert_eq!(
+        handle_nchittest(HWND::default(), LPARAM(0), &chrome),
+        LRESULT(HTNOWHERE as isize)
+    );
 
     assert_eq!(
-        compute_nchittest_code(wr, POINT { x: 102, y: 52 }, None, true, &chrome),
+        compute_client_nchittest_code(cr, POINT { x: 2, y: 2 }, true, &chrome),
         HTCLIENT
     );
     let no_border = ChromeLayout {
@@ -564,58 +636,40 @@ fn chrome_nccalcsize_and_nchittest_all_branches() {
         ..chrome.clone()
     };
     assert_eq!(
-        compute_nchittest_code(wr, POINT { x: 102, y: 52 }, None, false, &no_border),
+        compute_client_nchittest_code(cr, POINT { x: 2, y: 2 }, false, &no_border),
         HTCLIENT
     );
     let zero_w = RECT {
-        left: 100,
-        top: 50,
-        right: 100,
-        bottom: 350,
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 300,
     };
     assert_eq!(
-        compute_nchittest_code(zero_w, POINT { x: 100, y: 50 }, None, false, &chrome),
+        compute_client_nchittest_code(zero_w, POINT { x: 0, y: 0 }, false, &chrome),
         HTCLIENT
     );
     let zero_h = RECT {
-        left: 100,
-        top: 50,
-        right: 500,
-        bottom: 50,
+        left: 0,
+        top: 0,
+        right: 400,
+        bottom: 0,
     };
     assert_eq!(
-        compute_nchittest_code(zero_h, POINT { x: 100, y: 50 }, None, false, &chrome),
+        compute_client_nchittest_code(zero_h, POINT { x: 0, y: 0 }, false, &chrome),
         HTCLIENT
     );
 
     assert_eq!(
-        compute_nchittest_code(
-            wr,
-            POINT { x: 450, y: 65 },
-            Some(POINT { x: 350, y: 15 }),
-            false,
-            &chrome
-        ),
+        compute_client_nchittest_code(cr, POINT { x: 350, y: 15 }, false, &chrome),
         HTMAXBUTTON
     );
     assert_eq!(
-        compute_nchittest_code(
-            wr,
-            POINT { x: 180, y: 65 },
-            Some(POINT { x: 80, y: 15 }),
-            false,
-            &chrome
-        ),
+        compute_client_nchittest_code(cr, POINT { x: 80, y: 15 }, false, &chrome),
         HTCAPTION
     );
     assert_eq!(
-        compute_nchittest_code(
-            wr,
-            POINT { x: 380, y: 65 },
-            Some(POINT { x: 280, y: 15 }),
-            false,
-            &chrome
-        ),
+        compute_client_nchittest_code(cr, POINT { x: 280, y: 15 }, false, &chrome),
         HTCLIENT
     );
 
@@ -626,37 +680,19 @@ fn chrome_nccalcsize_and_nchittest_all_branches() {
         drag_rects: vec![[10, 10, 20, 0], [50, 50, 20, 20]],
     };
     assert_eq!(
-        compute_nchittest_code(wr, POINT { x: 115, y: 65 }, None, false, &invalid_rects),
+        compute_client_nchittest_code(cr, POINT { x: 15, y: 15 }, false, &invalid_rects),
         HTCLIENT
     );
     assert_eq!(
-        compute_nchittest_code(
-            wr,
-            POINT { x: 180, y: 110 },
-            Some(POINT { x: 80, y: 60 }),
-            false,
-            &invalid_rects
-        ),
+        compute_client_nchittest_code(cr, POINT { x: 80, y: 60 }, false, &invalid_rects),
         HTCLIENT
     );
     assert_eq!(
-        compute_nchittest_code(
-            wr,
-            POINT { x: 160, y: 70 },
-            Some(POINT { x: 60, y: 20 }),
-            false,
-            &invalid_rects
-        ),
+        compute_client_nchittest_code(cr, POINT { x: 60, y: 20 }, false, &invalid_rects),
         HTCLIENT
     );
     assert_eq!(
-        compute_nchittest_code(
-            wr,
-            POINT { x: 160, y: 140 },
-            Some(POINT { x: 60, y: 90 }),
-            false,
-            &invalid_rects
-        ),
+        compute_client_nchittest_code(cr, POINT { x: 60, y: 90 }, false, &invalid_rects),
         HTCLIENT
     );
 
@@ -667,23 +703,11 @@ fn chrome_nccalcsize_and_nchittest_all_branches() {
         drag_rects: Vec::new(),
     };
     assert_eq!(
-        compute_nchittest_code(
-            wr,
-            POINT { x: 200, y: 70 },
-            Some(POINT { x: 100, y: 20 }),
-            false,
-            &titlebar_only
-        ),
+        compute_client_nchittest_code(cr, POINT { x: 100, y: 20 }, false, &titlebar_only),
         HTCAPTION
     );
     assert_eq!(
-        compute_nchittest_code(
-            wr,
-            POINT { x: 200, y: 120 },
-            Some(POINT { x: 100, y: 70 }),
-            false,
-            &titlebar_only
-        ),
+        compute_client_nchittest_code(cr, POINT { x: 100, y: 70 }, false, &titlebar_only),
         HTCLIENT
     );
     let no_titlebar = ChromeLayout {
@@ -691,13 +715,7 @@ fn chrome_nccalcsize_and_nchittest_all_branches() {
         ..titlebar_only
     };
     assert_eq!(
-        compute_nchittest_code(
-            wr,
-            POINT { x: 200, y: 70 },
-            Some(POINT { x: 100, y: 20 }),
-            false,
-            &no_titlebar
-        ),
+        compute_client_nchittest_code(cr, POINT { x: 100, y: 20 }, false, &no_titlebar),
         HTCLIENT
     );
 }
@@ -1297,6 +1315,7 @@ fn window_helpers_and_wndproc_complete() {
                 Some(pack_pt(430, 310)),
             );
         }
+        ChromeLayout::default()
     }));
     assert_eq!(resize_hits, 1);
 
@@ -1495,7 +1514,7 @@ fn win32_host_trait_methods_complete() {
     host.sync_a11y(ui_win);
     let _ = host.drain_inputs();
     assert!(host.drain_a11y_actions().is_empty());
-    assert!(host.pump_with_live_resize(&mut |_, _| {}));
+    assert!(host.pump_with_live_resize(&mut |_, _| ChromeLayout::default()));
 
     host.minimize();
     host.toggle_maximize();
@@ -1505,6 +1524,186 @@ fn win32_host_trait_methods_complete() {
     disp.wake();
     host.wait_for_next_frame(true, 2.0);
     host.wait_for_next_frame(false, 0.5);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn chrome_nchittest_maximize_priority_over_top_border_and_default_client() {
+    let cr = RECT {
+        left: 0,
+        top: 0,
+        right: 400,
+        bottom: 300,
+    };
+    let chrome = ChromeLayout {
+        titlebar_height: 34,
+        resize_border: 8,
+        maximize_button_rect: Some([324, 0, 38, 34]),
+        drag_rects: vec![[20, 0, 200, 34]],
+    };
+    for y in [0, 2, 4, 16, 33] {
+        assert_eq!(
+            compute_client_nchittest_code(cr, POINT { x: 340, y }, false, &chrome),
+            HTMAXBUTTON
+        );
+    }
+    assert_eq!(
+        compute_client_nchittest_code(cr, POINT { x: 180, y: 2 }, false, &chrome),
+        HTTOP
+    );
+    assert_eq!(
+        compute_client_nchittest_code(cr, POINT { x: 2, y: 2 }, false, &chrome),
+        HTTOPLEFT
+    );
+    assert_eq!(
+        compute_client_nchittest_code(cr, POINT { x: 398, y: 2 }, false, &chrome),
+        HTTOPRIGHT
+    );
+
+    let default_chrome = ChromeLayout::default();
+    for (dx, dy) in [(0, 0), (2, 2), (200, 2), (340, 12), (398, 2), (200, 150)] {
+        assert_eq!(
+            compute_client_nchittest_code(cr, POINT { x: dx, y: dy }, false, &default_chrome),
+            HTCLIENT
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn win32_nc_maximize_hover_and_interleaved_client_transitions() {
+    let mut win = Win32Window::create_hidden(&test_config(true, true), Dispatcher::new())
+        .expect("create hidden borderless window");
+    let hwnd = win.hwnd();
+    let send = |msg: u32, wp: WPARAM, lp: LPARAM| -> LRESULT {
+        unsafe { SendMessageW(hwnd, msg, Some(wp), Some(lp)) }
+    };
+    let screen_lp = |cx: i32, cy: i32| -> LPARAM {
+        let mut pt = POINT { x: cx, y: cy };
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut pt);
+        }
+        pack_pt(pt.x, pt.y)
+    };
+    let dpr = win.scale_factor().value().max(1.0);
+    let _ = win.drain_inputs();
+
+    let _ = send(
+        WM_NCMOUSEMOVE,
+        WPARAM(HTMAXBUTTON as usize),
+        screen_lp(340, 12),
+    );
+    let evs1 = win.drain_inputs();
+    assert_eq!(
+        evs1.iter()
+            .filter(|e| matches!(e, InputKind::PointerEnter { .. }))
+            .count(),
+        1
+    );
+    assert!(evs1.iter().any(|e| matches!(
+        e,
+        InputKind::PointerMove { position, .. }
+            if (position.x.0 - 340.0 / dpr).abs() < 1.0
+                && (position.y.0 - 12.0 / dpr).abs() < 1.0
+    )));
+
+    let _ = send(
+        WM_NCMOUSEMOVE,
+        WPARAM(HTMAXBUTTON as usize),
+        screen_lp(344, 14),
+    );
+    let evs2 = win.drain_inputs();
+    assert!(
+        !evs2
+            .iter()
+            .any(|e| matches!(e, InputKind::PointerEnter { .. }))
+    );
+    assert!(
+        evs2.iter()
+            .any(|e| matches!(e, InputKind::PointerMove { .. }))
+    );
+
+    let _ = send(WM_MOUSEMOVE, WPARAM(0), pack_pt(300, 14));
+    let _ = send(WM_NCMOUSELEAVE, WPARAM(0), LPARAM(0));
+    let evs3 = win.drain_inputs();
+    assert!(!evs3.iter().any(|e| matches!(e, InputKind::PointerLeave)));
+
+    let _ = send(
+        WM_NCMOUSEMOVE,
+        WPARAM(HTMAXBUTTON as usize),
+        screen_lp(344, 14),
+    );
+    let _ = send(WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+    let evs4 = win.drain_inputs();
+    assert!(!evs4.iter().any(|e| matches!(e, InputKind::PointerLeave)));
+
+    let _ = send(WM_NCMOUSELEAVE, WPARAM(0), LPARAM(0));
+    let evs5 = win.drain_inputs();
+    assert!(evs5.iter().any(|e| matches!(e, InputKind::PointerLeave)));
+
+    let _ = send(
+        WM_NCMOUSEMOVE,
+        WPARAM(HTMAXBUTTON as usize),
+        screen_lp(344, 14),
+    );
+    let _ = win.drain_inputs();
+    let _ = send(
+        WM_NCMOUSEMOVE,
+        WPARAM(HTCAPTION as usize),
+        screen_lp(120, 14),
+    );
+    let evs6 = win.drain_inputs();
+    assert!(evs6.iter().any(|e| matches!(e, InputKind::PointerLeave)));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn win32_live_resize_immediately_applies_returned_chrome_layout() {
+    let ev_loop = Win32EventLoop::new(Dispatcher::new()).expect("event loop");
+    let mut win =
+        Win32Window::create_hidden(&test_config(true, true), ev_loop.dispatcher().clone())
+            .expect("create hidden borderless window");
+    win.set_chrome_layout(ChromeLayout {
+        titlebar_height: 34,
+        resize_border: 8,
+        maximize_button_rect: Some([100, 0, 38, 34]),
+        drag_rects: vec![],
+    });
+    unsafe {
+        let _ = PostMessageW(
+            Some(win.hwnd()),
+            WM_SIZE,
+            WPARAM(SIZE_RESTORED as usize),
+            pack_pt(480, 320),
+        );
+    }
+    let mut called = 0usize;
+    assert!(win.pump_with_live_resize(&ev_loop, &mut |_, _| {
+        called += 1;
+        ChromeLayout {
+            titlebar_height: 34,
+            resize_border: 8,
+            maximize_button_rect: Some([300, 0, 38, 34]),
+            drag_rects: vec![[50, 0, 200, 34]],
+        }
+    }));
+    assert_eq!(called, 1);
+
+    let hit_client = |cx: i32, cy: i32| -> u32 {
+        let mut pt = POINT { x: cx, y: cy };
+        unsafe {
+            let _ = ClientToScreen(win.hwnd(), &mut pt);
+            SendMessageW(
+                win.hwnd(),
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(pack_pt(pt.x, pt.y)),
+            )
+            .0 as u32
+        }
+    };
+    assert_eq!(hit_client(315, 2), HTMAXBUTTON);
+    assert_eq!(hit_client(115, 16), HTCAPTION);
 }
 
 #[cfg(target_os = "windows")]

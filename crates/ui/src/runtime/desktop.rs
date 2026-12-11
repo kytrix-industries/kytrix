@@ -76,6 +76,9 @@ impl DesktopApp {
                 window.resize(size, scale);
                 let _ = delegate.tick(window, reactive, 0.0);
                 let _ = app.step_window_with(win_id, now_s, 0.0, renderer);
+                let window = app.window(win_id).expect("desktop window");
+                let regions = delegate.chrome_regions(window);
+                Self::compute_chrome_layout(window, &regions)
             });
             if !alive || host.close_requested() {
                 break;

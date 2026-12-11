@@ -20,6 +20,7 @@ use crate::{
         DispatchOutcome, DispatchedEvent, EventPhase, InteractionEngine, PopupDismissHandler,
         PopupId, PopupKind, PopupPlacement, Propagation, RoutedEvent, dispatch_path,
         dispatch_window_input, emit_focus_diff, reveal_node, route_scroll,
+        sync_hover_from_hitboxes,
     },
     layout::LayoutStore,
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
@@ -1842,6 +1843,10 @@ impl Window {
             .record_rendered(now_s, stats.frame_time_us as f64 / 1000.0);
         self.tree.clear_all_dirty_queues();
         (self.scene_dirty, self.backdrop_dirty, self.has_ever_painted) = (false, false, true);
+        if sync_hover_from_hitboxes(self) {
+            self.reconcile_interactive_states();
+            self.pacer.request_redraw();
+        }
         Ok(FrameOutcome {
             frame_index: self.frame_index,
             did_cascade,

@@ -1251,3 +1251,107 @@ fn scene_batch_plan_transforms_shadows_images_and_text_editor_align() {
 
     app.step_window(win, 16.0).unwrap();
 }
+
+#[test]
+fn image_node_animates_tint_via_motion_slot_without_background_quad() {
+    use crate::{
+        event::InputKind,
+        style::{NodeStateStyle, StateStyleTarget},
+    };
+
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "icon-tint",
+            LogicalSize::new(px(120.0), px(80.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+
+    let (btn, icon) = {
+        let w = app.window_mut(win).unwrap();
+        w.set_clear_color(Color::BLACK);
+        let root = w.root();
+        let btn = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(10.0))
+                    .size(px(40.0), px(40.0))
+                    .align_center()
+                    .justify_center(),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        let white = Arc::new(DecodedImage::from_premul_rgba8(
+            8,
+            8,
+            Bytes::from(vec![255u8; 8 * 8 * 4]),
+        ));
+        let rest = Color::hex(0x667788);
+        let hover = Color::hex(0xEF4444);
+        let icon = w
+            .create_image(
+                btn,
+                ImageNodeId(501),
+                LayoutStyle::default().size(px(20.0), px(20.0)),
+                VisualStyle::default(),
+                ImageContent::new(ResourceId(501), white).with_tint(rest),
+            )
+            .unwrap();
+        w.set_state_style(
+            icon,
+            NodeStateStyle::default()
+                .with_state_source(btn)
+                .with_rest(StateStyleTarget {
+                    fill: Some(rest),
+                    ..Default::default()
+                })
+                .with_hover(StateStyleTarget {
+                    fill: Some(hover),
+                    ..Default::default()
+                })
+                .with_durations(0.05, 0.05),
+        );
+        (btn, icon)
+    };
+
+    app.step_window(win, 16.0).unwrap();
+    let slot_id = {
+        let w = app.window(win).unwrap();
+        assert!(w.display_list().quads.is_empty());
+        assert_eq!(w.display_list().tex_quads.len(), 1);
+        let tq = w.display_list().tex_quads[0];
+        assert_eq!(tq.meta[2], TexQuad::MODE_IMAGE);
+        assert_ne!(tq.meta[1], 0);
+        let slot = w.motion().get(tq.meta[1]);
+        assert!(slot.params[1] < 0.5);
+        tq.meta[1]
+    };
+
+    let rest_img = app.readback(win).unwrap();
+    let rest_px = rest_img.pixel_at(30, 30);
+    assert!(rest_px[2] > rest_px[0]);
+    assert_eq!(rest_img.pixel_at(14, 14), [0, 0, 0, 255]);
+
+    app.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(30.0), px(30.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(win, 120.0).unwrap();
+    {
+        let w = app.window(win).unwrap();
+        assert!(w.is_hovered(btn));
+        assert!(w.display_list().quads.is_empty());
+        assert!(w.motion().get(slot_id).params[1] > 0.5);
+    }
+    let hover_img = app.readback(win).unwrap();
+    let hover_px = hover_img.pixel_at(30, 30);
+    assert!(hover_px[0] > 200 && hover_px[1] < 100 && hover_px[2] < 100);
+    assert_eq!(hover_img.pixel_at(14, 14), [0, 0, 0, 255]);
+    let _ = icon;
+}

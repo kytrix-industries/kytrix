@@ -10,7 +10,7 @@ use std::{
 };
 
 use config::{AccountMeta, AccountWalletKind, AppConfig};
-use data_core::{DownloadTask, WsConnectionMetrics};
+use data_core::DownloadTask;
 use i18n::{Locale, Translate};
 use jiff::{Timestamp, tz::TimeZone};
 use kytrix_model::{AuthSessionState, SessionEntitlements, WalletKind};
@@ -43,11 +43,10 @@ use crate::{
         services::{ShellServices, format_instrument_label, theme_config_from_app_config},
     },
     chrome::{
-        BACKDROP_QUANTIZE_SECS, STATUSBAR_HEIGHT, StatusBar, TITLEBAR_HEIGHT, TitleBar,
-        TitleBarAction, TitleBarState, VenuesPopover, VenuesPopoverAction, WorkspacePopover,
-        WorkspacePopoverAction, WorkspacePopoverInput, evaluate_circadian_backdrop,
+        CircadianBackdropController, STATUSBAR_HEIGHT, StatusBar, StatusBarSources,
+        TITLEBAR_HEIGHT, TitleBar, TitleBarAction, TitleBarState, VenuesPopover,
+        VenuesPopoverAction, WorkspacePopover, WorkspacePopoverAction, WorkspacePopoverInput,
     },
-    market_hours::{GlobalSessionsSnapshot, evaluate_global_sessions},
     selector::InstrumentSelectorModal,
     settings::{SettingsContext, SettingsEvent, SettingsModal, search::SettingsPageId},
     updater::{
@@ -81,6 +80,7 @@ pub struct ShellApp {
     workspace_popover: WorkspacePopover,
     venues_popover: VenuesPopover,
     statusbar: StatusBar,
+    backdrop: CircadianBackdropController,
     settings_modal: SettingsModal,
     selector_modal: InstrumentSelectorModal,
     updater_dialog: UpdaterDialog,
@@ -99,18 +99,9 @@ pub struct ShellApp {
     downloads_rx: watch::Receiver<Arc<[DownloadTask]>>,
     updater_rx: watch::Receiver<UpdaterPhase>,
     ai_state_rx: watch::Receiver<AiModelRuntimeState>,
-    market_ws_rx: watch::Receiver<Arc<[WsConnectionMetrics]>>,
-    kytrix_ws_rx: watch::Receiver<Option<WsConnectionMetrics>>,
     is_maximized: bool,
     macos_insets: bool,
     last_cursor: ui::style::Cursor,
-    last_sessions_sec: i64,
-    last_backdrop_bucket: i64,
-    cached_sessions: GlobalSessionsSnapshot,
-    now_fn: Arc<dyn Fn() -> Timestamp + Send + Sync>,
-    backdrop_tz: TimeZone,
-    chrome_dirty: bool,
-    last_titlebar_state: Option<TitleBarState>,
 }
 
 impl ShellApp {
@@ -246,13 +237,14 @@ impl ShellApp {
         let workspace_store = Arc::new(workspace_store);
         let initial_doc: WorkspacesDocument = workspace_store.current();
 
-        let now_ts = now_fn();
         let theme = host.current_theme(reactive);
-        window.set_canvas_backdrop(Some(evaluate_circadian_backdrop(
-            now_ts,
-            &backdrop_tz,
-            theme.palette.canvas,
-        )));
+        let mut backdrop = CircadianBackdropController::new(
+            &services.runtime,
+            host.dispatcher.clone(),
+            Arc::clone(&now_fn),
+            backdrop_tz,
+        );
+        backdrop.sync(window, theme.palette.canvas);
         let (canvas_node, titlebar, workspace_slot_node, statusbar, overlay_root) = {
             let mut ui = UiContext::new(window, Arc::clone(&theme));
             let root = ui.root();
@@ -293,7 +285,19 @@ impl ShellApp {
             drop(ui);
 
             let tb = TitleBar::mount(window, title_slot, &theme);
-            let sb = StatusBar::mount(window, status_slot, canvas, &theme);
+            let sb = StatusBar::mount(
+                window,
+                status_slot,
+                canvas,
+                &theme,
+                StatusBarSources {
+                    runtime: services.runtime.clone(),
+                    dispatcher: host.dispatcher.clone(),
+                    market_ws_rx: services.market_ws_metrics.clone(),
+                    kytrix_ws_rx: services.kytrix_ws_metrics.clone(),
+                    clock: now_fn,
+                },
+            );
             (canvas, tb, workspace_slot, sb, canvas)
         };
 
@@ -325,10 +329,6 @@ impl ShellApp {
         let downloads_rx = services.downloads.subscribe();
         let updater_rx = services.updater.subscribe();
         let ai_state_rx = services.ai_translator.subscribe();
-        let market_ws_rx = services.market_ws_metrics.clone();
-        let kytrix_ws_rx = services.kytrix_ws_metrics.clone();
-
-        let cached_sessions = evaluate_global_sessions(now_ts);
 
         let mut app = Self {
             services,
@@ -340,6 +340,7 @@ impl ShellApp {
             workspace_popover,
             venues_popover,
             statusbar,
+            backdrop,
             settings_modal,
             selector_modal,
             updater_dialog,
@@ -358,18 +359,9 @@ impl ShellApp {
             downloads_rx,
             updater_rx,
             ai_state_rx,
-            market_ws_rx,
-            kytrix_ws_rx,
             is_maximized: false,
             macos_insets,
             last_cursor: ui::style::Cursor::Default,
-            last_sessions_sec: now_ts.as_second(),
-            last_backdrop_bucket: now_ts.as_second().div_euclid(BACKDROP_QUANTIZE_SECS),
-            cached_sessions,
-            now_fn,
-            backdrop_tz,
-            chrome_dirty: true,
-            last_titlebar_state: None,
         };
 
         if app.services.config_recovery.is_some() {
@@ -467,11 +459,19 @@ impl ShellApp {
         self.last_cursor
     }
 
+    pub fn has_blocking_overlay(&self) -> bool {
+        self.workspace_popover.is_open()
+            || self.venues_popover.is_open()
+            || self.statusbar.sessions_popover_open()
+            || self.statusbar.ws_popover_open()
+            || self.settings_modal.is_open()
+            || self.selector_modal.is_open()
+            || self.updater_dialog.is_open()
+            || self.recovery_modal_node.is_some()
+    }
+
     pub fn set_maximized(&mut self, maximized: bool) {
-        if self.is_maximized != maximized {
-            self.is_maximized = maximized;
-            self.chrome_dirty = true;
-        }
+        self.is_maximized = maximized;
     }
 
     pub fn drain_host_commands(&self) -> Vec<ShellHostCommand> {
@@ -522,7 +522,6 @@ impl ShellApp {
                 return true;
             }
             if self.updater_dialog.handle_escape() {
-                self.chrome_dirty = true;
                 return true;
             }
             if self.selector_modal.is_open() {
@@ -530,21 +529,17 @@ impl ShellApp {
                 return true;
             }
             if self.settings_modal.handle_escape() {
-                self.chrome_dirty = true;
                 return true;
             }
             if self.workspace_popover.handle_escape() {
-                self.chrome_dirty = true;
                 return true;
             }
             if self.venues_popover.is_open() {
                 self.venues_popover.set_open(false);
-                self.chrome_dirty = true;
                 return true;
             }
             if self.statusbar.sessions_popover_open() || self.statusbar.ws_popover_open() {
                 self.statusbar.close_popovers();
-                self.chrome_dirty = true;
                 return true;
             }
             return false;
@@ -563,7 +558,6 @@ impl ShellApp {
                 self.statusbar.close_popovers();
                 self.settings_modal.open(SettingsPageId::Appearance);
             }
-            self.chrome_dirty = true;
             return true;
         }
 
@@ -578,7 +572,6 @@ impl ShellApp {
             self.workspace_popover.close();
             self.manager
                 .switch_workspace(&entry.id, window, reactive, &self.registry, &self.host);
-            self.chrome_dirty = true;
             return true;
         }
 
@@ -599,57 +592,10 @@ impl ShellApp {
         if self.catalog_gen_rx.has_changed().unwrap_or(false) {
             let _ = self.catalog_gen_rx.borrow_and_update();
             self.host.catalog.bump();
-            self.chrome_dirty = true;
-        }
-        if self.venue_states_rx.has_changed().unwrap_or(false) {
-            let _ = self.venue_states_rx.borrow_and_update();
-            self.chrome_dirty = true;
         }
         if self.auth_rx.has_changed().unwrap_or(false) {
             let auth = self.auth_rx.borrow_and_update().clone();
             self.on_auth_state_updated(&auth);
-            self.chrome_dirty = true;
-        }
-        if self.entitlements_rx.has_changed().unwrap_or(false) {
-            let _ = self.entitlements_rx.borrow_and_update();
-            self.chrome_dirty = true;
-        }
-        if self.downloads_rx.has_changed().unwrap_or(false) {
-            let _ = self.downloads_rx.borrow_and_update();
-            self.chrome_dirty = true;
-        }
-        if self.updater_rx.has_changed().unwrap_or(false) {
-            let _ = self.updater_rx.borrow_and_update();
-            self.chrome_dirty = true;
-        }
-        if self.ai_state_rx.has_changed().unwrap_or(false) {
-            let _ = self.ai_state_rx.borrow_and_update();
-            self.chrome_dirty = true;
-        }
-        if self.market_ws_rx.has_changed().unwrap_or(false) {
-            let _ = self.market_ws_rx.borrow_and_update();
-            self.chrome_dirty = true;
-        }
-        if self.kytrix_ws_rx.has_changed().unwrap_or(false) {
-            let _ = self.kytrix_ws_rx.borrow_and_update();
-            self.chrome_dirty = true;
-        }
-
-        let now_ts = (self.now_fn)();
-        if now_ts.as_second() != self.last_sessions_sec {
-            self.last_sessions_sec = now_ts.as_second();
-            self.cached_sessions = evaluate_global_sessions(now_ts);
-            self.chrome_dirty = true;
-        }
-        let backdrop_bucket = now_ts.as_second().div_euclid(BACKDROP_QUANTIZE_SECS);
-        if backdrop_bucket != self.last_backdrop_bucket {
-            self.last_backdrop_bucket = backdrop_bucket;
-            let base = self.host.current_theme(reactive).palette.canvas;
-            window.set_canvas_backdrop(Some(evaluate_circadian_backdrop(
-                now_ts,
-                &self.backdrop_tz,
-                base,
-            )));
         }
 
         self.manager
@@ -666,12 +612,9 @@ impl ShellApp {
 
         refresh_workspace_anchor_x(&self.titlebar, &mut self.cached_workspace_anchor_x, window);
 
-        if self
+        let _ = self
             .workspace_popover
-            .process_events(window, self.manager.entries(), tr)
-        {
-            self.chrome_dirty = true;
-        }
+            .process_events(window, self.manager.entries(), tr);
 
         for action in self.titlebar.drain_actions() {
             match action {
@@ -680,21 +623,18 @@ impl ShellApp {
                     self.venues_popover.set_open(false);
                     self.statusbar.close_popovers();
                     self.workspace_popover.set_open(next);
-                    self.chrome_dirty = true;
                 }
                 TitleBarAction::ToggleVenues => {
                     let next = !self.venues_popover.is_open();
                     self.workspace_popover.close();
                     self.statusbar.close_popovers();
                     self.venues_popover.set_open(next);
-                    self.chrome_dirty = true;
                 }
                 TitleBarAction::OpenUpdater => {
                     self.workspace_popover.close();
                     self.venues_popover.set_open(false);
                     self.statusbar.close_popovers();
                     self.updater_dialog.open();
-                    self.chrome_dirty = true;
                 }
                 TitleBarAction::OpenSettings => {
                     if self.settings_modal.is_open() {
@@ -705,7 +645,6 @@ impl ShellApp {
                         self.statusbar.close_popovers();
                         self.settings_modal.open(SettingsPageId::Appearance);
                     }
-                    self.chrome_dirty = true;
                 }
                 TitleBarAction::Minimize => {
                     self.pending_commands
@@ -730,7 +669,6 @@ impl ShellApp {
         {
             self.workspace_popover.close();
             self.venues_popover.set_open(false);
-            self.chrome_dirty = true;
         }
 
         for action in self.venues_popover.drain_actions() {
@@ -747,11 +685,9 @@ impl ShellApp {
                 VenuesPopoverAction::OpenVenueSettings => {
                     self.venues_popover.set_open(false);
                     self.settings_modal.open(SettingsPageId::MarketSources);
-                    self.chrome_dirty = true;
                 }
                 VenuesPopoverAction::Dismiss => {
                     self.venues_popover.set_open(false);
-                    self.chrome_dirty = true;
                 }
             }
         }
@@ -766,7 +702,6 @@ impl ShellApp {
                         &self.registry,
                         &self.host,
                     );
-                    self.chrome_dirty = true;
                 }
                 WorkspacePopoverAction::AddWorkspace(name) => {
                     let _ = self.manager.add_workspace(
@@ -776,11 +711,9 @@ impl ShellApp {
                         &self.registry,
                         &self.host,
                     );
-                    self.chrome_dirty = true;
                 }
                 WorkspacePopoverAction::RenameWorkspace(id, name) => {
                     let _ = self.manager.rename_workspace(&id, name.as_str());
-                    self.chrome_dirty = true;
                 }
                 WorkspacePopoverAction::DeleteWorkspace(id) => {
                     let _ = self.manager.delete_workspace(
@@ -790,16 +723,15 @@ impl ShellApp {
                         &self.registry,
                         &self.host,
                     );
-                    self.chrome_dirty = true;
                 }
             }
         }
 
-        let updater_phase = self.updater_rx.borrow().clone();
+        let updater_phase = self.updater_rx.borrow_and_update().clone();
         let auth_state = self.auth_rx.borrow().clone();
-        let entitlements = self.entitlements_rx.borrow().clone();
-        let downloads = self.downloads_rx.borrow().clone();
-        let ai_state = self.ai_state_rx.borrow().clone();
+        let entitlements = self.entitlements_rx.borrow_and_update().clone();
+        let downloads = self.downloads_rx.borrow_and_update().clone();
+        let ai_state = self.ai_state_rx.borrow_and_update().clone();
 
         let settings_ctx = SettingsContext {
             services: &self.services,
@@ -818,7 +750,6 @@ impl ShellApp {
                 SettingsEvent::ConfigChanged => {
                     self.sync_theme_and_locale(window, reactive);
                     theme = self.host.current_theme(reactive);
-                    self.chrome_dirty = true;
                 }
                 SettingsEvent::OpenUrl(url) => {
                     self.pending_commands
@@ -833,11 +764,8 @@ impl ShellApp {
                 SettingsEvent::OpenUpdaterDialog => {
                     self.settings_modal.close();
                     self.updater_dialog.open();
-                    self.chrome_dirty = true;
                 }
-                SettingsEvent::Closed => {
-                    self.chrome_dirty = true;
-                }
+                SettingsEvent::Closed => {}
             }
         }
 
@@ -848,9 +776,7 @@ impl ShellApp {
                         .lock()
                         .push(ShellHostCommand::OpenUrl(url));
                 }
-                UpdaterDialogEvent::Closed => {
-                    self.chrome_dirty = true;
-                }
+                UpdaterDialogEvent::Closed => {}
             }
         }
 
@@ -860,8 +786,10 @@ impl ShellApp {
                 .push(ShellHostCommand::CloseWindow);
         }
 
+        self.backdrop.sync(window, theme.palette.canvas);
+
         let tr_now = self.host.language.translate();
-        let venue_states = self.venue_states_rx.borrow().clone();
+        let venue_states = self.venue_states_rx.borrow_and_update().clone();
         let loaded_venues = venue_states
             .iter()
             .filter(|(_, s)| matches!(s, VenueLoadState::Loaded))
@@ -889,27 +817,16 @@ impl ShellApp {
             settings_open: self.settings_modal.is_open(),
         };
 
-        let chrome_rebuilt =
-            self.chrome_dirty || self.last_titlebar_state.as_ref() != Some(&titlebar_state);
-        if chrome_rebuilt {
-            self.titlebar
-                .rebuild(window, &theme, &titlebar_state, tr_now);
-            self.last_titlebar_state = Some(titlebar_state);
-            let dir = Arc::clone(&self.services.venue_directory);
-            self.venues_popover.rebuild(
-                window,
-                &theme,
-                venue_states.as_ref(),
-                &|v| dir.needs_credentials(v),
-                tr_now,
-            );
-            self.chrome_dirty = false;
-        }
-        if chrome_rebuilt || self.statusbar.popover_dirty() {
-            let combined_ws = self.combined_ws_metrics();
-            self.statusbar
-                .update(window, &theme, &self.cached_sessions, &combined_ws, tr_now);
-        }
+        self.titlebar.sync(window, &theme, &titlebar_state, tr_now);
+        let dir = Arc::clone(&self.services.venue_directory);
+        self.venues_popover.sync(
+            window,
+            &theme,
+            venue_states.as_ref(),
+            &|v| dir.needs_credentials(v),
+            tr_now,
+        );
+        self.statusbar.sync(window, &theme, tr_now);
 
         refresh_workspace_anchor_x(&self.titlebar, &mut self.cached_workspace_anchor_x, window);
         self.workspace_popover.sync(
@@ -969,16 +886,9 @@ impl ShellApp {
         });
         let theme = self.host.current_theme(reactive);
         let _ = window.set_visual_style(self.canvas_node, VisualStyle::default());
-        let now_ts = (self.now_fn)();
-        self.last_backdrop_bucket = now_ts.as_second().div_euclid(BACKDROP_QUANTIZE_SECS);
-        window.set_canvas_backdrop(Some(evaluate_circadian_backdrop(
-            now_ts,
-            &self.backdrop_tz,
-            theme.palette.canvas,
-        )));
+        self.backdrop.sync(window, theme.palette.canvas);
         self.manager
             .refresh_theme_or_locale(window, reactive, &self.host);
-        self.chrome_dirty = true;
     }
 
     fn on_auth_state_updated(&self, auth: &AuthSessionState) {
@@ -1019,17 +929,6 @@ impl ShellApp {
                 }
             }
         }
-    }
-
-    fn combined_ws_metrics(&self) -> Vec<WsConnectionMetrics> {
-        let market = self.market_ws_rx.borrow();
-        let kytrix = self.kytrix_ws_rx.borrow();
-        let mut out = Vec::with_capacity(market.len() + usize::from(kytrix.is_some()));
-        out.extend(market.iter().cloned());
-        if let Some(kx) = kytrix.as_ref() {
-            out.push(kx.clone());
-        }
-        out
     }
 
     fn mount_recovery_dialog(&mut self, window: &mut Window, reactive: &mut ReactiveRuntime) {

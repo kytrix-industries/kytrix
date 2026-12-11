@@ -254,6 +254,7 @@ struct TestHarness {
     installer: Arc<FakeInstallerBackend>,
     market_ws_tx: watch::Sender<Arc<[WsConnectionMetrics]>>,
     kytrix_ws_tx: watch::Sender<Option<WsConnectionMetrics>>,
+    clock: Arc<Mutex<Timestamp>>,
 }
 
 impl TestHarness {
@@ -356,6 +357,8 @@ impl TestHarness {
             )
             .expect("headless window");
         let dispatcher = Dispatcher::new();
+        let clock = Arc::new(Mutex::new(clock_ts));
+        let clock_reader = Arc::clone(&clock);
         let shell = {
             let (win, reactive) = headless
                 .window_and_reactive_mut(win_id)
@@ -366,7 +369,7 @@ impl TestHarness {
                 services,
                 dispatcher,
                 false,
-                Arc::new(move || clock_ts),
+                Arc::new(move || *clock_reader.lock()),
             )
         };
 
@@ -383,6 +386,7 @@ impl TestHarness {
             installer,
             market_ws_tx,
             kytrix_ws_tx,
+            clock,
         };
         h.step_ms(16.0);
         h
@@ -432,7 +436,25 @@ impl TestHarness {
         let _ = self.shell.handle_input(win, reactive, &input);
     }
 
-    fn click_point(&mut self, position: LogicalPoint) {
+    fn set_clock(&self, ts: Timestamp) {
+        *self.clock.lock() = ts;
+    }
+
+    fn node_center(&self, node: NodeId) -> LogicalPoint {
+        let rect = self
+            .headless
+            .window(self.win_id)
+            .expect("win")
+            .node_geometry(node)
+            .expect("node geometry")
+            .world_rect;
+        LogicalPoint::new(
+            px(rect.origin.x.0 + rect.size.width.0 * 0.5),
+            px(rect.origin.y.0 + rect.size.height.0 * 0.5),
+        )
+    }
+
+    fn move_pointer(&mut self, position: LogicalPoint) {
         let (win, reactive) = self
             .headless
             .window_and_reactive_mut(self.win_id)
@@ -445,6 +467,13 @@ impl TestHarness {
                 modifiers: Modifiers::default(),
             },
         );
+    }
+
+    fn pointer_down(&mut self, position: LogicalPoint) {
+        let (win, reactive) = self
+            .headless
+            .window_and_reactive_mut(self.win_id)
+            .expect("window");
         let _ = self.shell.handle_input(
             win,
             reactive,
@@ -454,6 +483,13 @@ impl TestHarness {
                 modifiers: Modifiers::default(),
             },
         );
+    }
+
+    fn pointer_up(&mut self, position: LogicalPoint) {
+        let (win, reactive) = self
+            .headless
+            .window_and_reactive_mut(self.win_id)
+            .expect("window");
         let _ = self.shell.handle_input(
             win,
             reactive,
@@ -465,18 +501,14 @@ impl TestHarness {
         );
     }
 
+    fn click_point(&mut self, position: LogicalPoint) {
+        self.move_pointer(position);
+        self.pointer_down(position);
+        self.pointer_up(position);
+    }
+
     fn click_node(&mut self, node: NodeId) {
-        let rect = self
-            .headless
-            .window(self.win_id)
-            .expect("win")
-            .node_geometry(node)
-            .expect("node geometry")
-            .world_rect;
-        let center = LogicalPoint::new(
-            px(rect.origin.x.0 + rect.size.width.0 * 0.5),
-            px(rect.origin.y.0 + rect.size.height.0 * 0.5),
-        );
+        let center = self.node_center(node);
         self.click_point(center);
     }
 
@@ -796,7 +828,10 @@ fn workspace_popover_anchor_crud_escape_and_mutual_exclusion() {
     h.type_text(" Pro");
     h.key_down(KeyCode::Enter, Modifiers::default());
     h.step_ms(16.0);
-    assert_eq!(h.shell.manager().entries()[1].name.as_str(), "Macro Desk Pro");
+    assert_eq!(
+        h.shell.manager().entries()[1].name.as_str(),
+        "Macro Desk Pro"
+    );
     assert!(!h.shell.workspace_popover().has_active_form());
     assert!(
         h.shell.workspace_popover().is_open(),
@@ -1814,4 +1849,378 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         .visual_style(shell.workspace_slot_node())
         .expect("slot vis");
     assert!(ws_slot_vis.background.is_transparent());
+}
+
+fn assert_color_close(actual: ui::color::Color, expected: ui::color::Color) {
+    let a = actual.to_srgb_u8();
+    let e = expected.to_srgb_u8();
+    for i in 0..4 {
+        assert!(
+            a[i].abs_diff(e[i]) <= 4,
+            "color mismatch channel {i}: actual={a:?}, expected={e:?}"
+        );
+    }
+}
+
+#[test]
+fn titlebar_and_popovers_survive_clock_ticks_ws_updates_and_cross_second_clicks() {
+    let t0: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, t0);
+
+    let ws_trigger0 = h
+        .shell
+        .titlebar()
+        .workspace_trigger_node()
+        .expect("workspace trigger");
+    let venues_trigger0 = h
+        .shell
+        .titlebar()
+        .venues_trigger_node()
+        .expect("venues trigger");
+    let settings_btn0 = h
+        .shell
+        .titlebar()
+        .settings_button_node()
+        .expect("settings button");
+    let min_btn0 = h
+        .shell
+        .titlebar()
+        .minimize_button_node()
+        .expect("minimize button");
+    let max_btn0 = h
+        .shell
+        .titlebar()
+        .maximize_button_node()
+        .expect("maximize button");
+    let close_btn0 = h
+        .shell
+        .titlebar()
+        .close_button_node()
+        .expect("close button");
+    let sb_left_children0: Vec<NodeId> = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .children(h.shell.statusbar().left_slot_node())
+        .to_vec();
+    assert_eq!(sb_left_children0.len(), 3);
+
+    let send_ws = |h: &TestHarness, rtt_ms: u32| {
+        let updated_at = UnixMillis::new(1_784_125_800_000 + i64::from(rtt_ms) * 1000).expect("ts");
+        let _ = h.market_ws_tx.send(Arc::from(vec![WsConnectionMetrics {
+            id: SmolStr::new_static("binance:spot"),
+            label: SmolStr::new_static("Binance"),
+            short_label: SmolStr::new_static("BIN"),
+            scope: SmolStr::new_static("spot"),
+            state: WsConnectionState::Connected,
+            rtt_ms: Some(rtt_ms),
+            updated_at,
+        }]));
+        let _ = h.kytrix_ws_tx.send(Some(WsConnectionMetrics {
+            id: SmolStr::new_static("kytrix:ws"),
+            label: SmolStr::new_static("Kytrix"),
+            short_label: SmolStr::new_static("KYX"),
+            scope: SmolStr::new_static("api"),
+            state: WsConnectionState::Connected,
+            rtt_ms: Some(rtt_ms + 5),
+            updated_at,
+        }));
+    };
+
+    for (sec, rtt) in [(1, 18), (2, 24), (3, 30)] {
+        let ts: Timestamp = format!("2026-07-15T14:30:0{sec}Z").parse().expect("ts");
+        h.set_clock(ts);
+        send_ws(&h, rtt);
+        h.step_ms(16.0);
+        assert_eq!(
+            h.shell.titlebar().workspace_trigger_node(),
+            Some(ws_trigger0)
+        );
+        assert_eq!(
+            h.shell.titlebar().venues_trigger_node(),
+            Some(venues_trigger0)
+        );
+        assert_eq!(
+            h.shell.titlebar().settings_button_node(),
+            Some(settings_btn0)
+        );
+        assert_eq!(h.shell.titlebar().minimize_button_node(), Some(min_btn0));
+        assert_eq!(h.shell.titlebar().maximize_button_node(), Some(max_btn0));
+        assert_eq!(h.shell.titlebar().close_button_node(), Some(close_btn0));
+        assert_eq!(
+            h.headless
+                .window(h.win_id)
+                .expect("win")
+                .children(h.shell.statusbar().left_slot_node()),
+            sb_left_children0.as_slice()
+        );
+    }
+
+    h.shell.statusbar_mut().toggle_sessions_popover();
+    h.step_ms(16.0);
+    assert!(h.shell.statusbar().sessions_popover_open());
+    let sb_scrim0 = h
+        .shell
+        .statusbar()
+        .active_scrim_node()
+        .expect("sessions scrim");
+    let sb_card0 = h
+        .shell
+        .statusbar()
+        .active_card_node()
+        .expect("sessions card");
+    let utc_node0 = h
+        .shell
+        .statusbar()
+        .sessions_utc_node()
+        .expect("sessions utc");
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .text_content(utc_node0)
+            .expect("utc text")
+            .text
+            .as_str(),
+        "UTC 14:30:03"
+    );
+
+    h.set_clock("2026-07-15T14:30:04Z".parse().expect("ts"));
+    send_ws(&h, 33);
+    h.step_ms(16.0);
+    h.set_clock("2026-07-15T14:30:05Z".parse().expect("ts"));
+    h.step_ms(16.0);
+    assert_eq!(h.shell.statusbar().active_scrim_node(), Some(sb_scrim0));
+    assert_eq!(h.shell.statusbar().active_card_node(), Some(sb_card0));
+    assert_eq!(h.shell.statusbar().sessions_utc_node(), Some(utc_node0));
+    assert_eq!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .text_content(utc_node0)
+            .expect("utc text")
+            .text
+            .as_str(),
+        "UTC 14:30:05"
+    );
+    h.shell.statusbar_mut().close_popovers();
+    h.step_ms(180.0);
+
+    let ws_pt = h.node_center(ws_trigger0);
+    h.move_pointer(ws_pt);
+    h.pointer_down(ws_pt);
+    h.set_clock("2026-07-15T14:30:06Z".parse().expect("ts"));
+    send_ws(&h, 40);
+    h.step_ms(16.0);
+    h.pointer_up(ws_pt);
+    h.step_ms(16.0);
+    assert!(h.shell.workspace_popover().is_open());
+    h.key_down(KeyCode::Escape, Modifiers::default());
+    h.step_ms(180.0);
+    assert!(!h.shell.workspace_popover().is_open());
+
+    let venues_trigger = h
+        .shell
+        .titlebar()
+        .venues_trigger_node()
+        .expect("venues trigger");
+    let venues_pt = h.node_center(venues_trigger);
+    h.move_pointer(venues_pt);
+    h.pointer_down(venues_pt);
+    h.set_clock("2026-07-15T14:30:07Z".parse().expect("ts"));
+    send_ws(&h, 45);
+    h.step_ms(16.0);
+    h.pointer_up(venues_pt);
+    h.step_ms(16.0);
+    assert!(h.shell.venues_popover().is_open());
+
+    let v_scrim0 = h
+        .shell
+        .venues_popover()
+        .active_scrim_node()
+        .expect("venues scrim");
+    let v_card0 = h
+        .shell
+        .venues_popover()
+        .active_card_node()
+        .expect("venues card");
+    for sec in [8, 9] {
+        let ts: Timestamp = format!("2026-07-15T14:30:0{sec}Z").parse().expect("ts");
+        h.set_clock(ts);
+        send_ws(&h, 50 + sec);
+        h.step_ms(16.0);
+        assert_eq!(h.shell.venues_popover().active_scrim_node(), Some(v_scrim0));
+        assert_eq!(h.shell.venues_popover().active_card_node(), Some(v_card0));
+    }
+    h.key_down(KeyCode::Escape, Modifiers::default());
+    h.step_ms(180.0);
+    assert!(!h.shell.venues_popover().is_open());
+
+    let settings_btn = h
+        .shell
+        .titlebar()
+        .settings_button_node()
+        .expect("settings button");
+    let settings_pt = h.node_center(settings_btn);
+    h.move_pointer(settings_pt);
+    h.step_ms(16.0);
+    assert!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .is_hovered(settings_btn)
+    );
+    for sec in 10..15 {
+        let ts: Timestamp = format!("2026-07-15T14:30:{sec}Z").parse().expect("ts");
+        h.set_clock(ts);
+        send_ws(&h, 60 + sec);
+        h.step_ms(16.0);
+        assert_eq!(
+            h.shell.titlebar().settings_button_node(),
+            Some(settings_btn)
+        );
+        assert!(
+            h.headless
+                .window(h.win_id)
+                .expect("win")
+                .is_hovered(settings_btn)
+        );
+    }
+}
+
+#[test]
+fn window_controls_icon_tint_only_and_overlay_titlebar_dismiss() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+
+    let min_btn = h
+        .shell
+        .titlebar()
+        .minimize_button_node()
+        .expect("minimize button");
+    let max_btn = h
+        .shell
+        .titlebar()
+        .maximize_button_node()
+        .expect("maximize button");
+    let close_btn = h
+        .shell
+        .titlebar()
+        .close_button_node()
+        .expect("close button");
+
+    let palette = {
+        let (_, reactive) = h
+            .headless
+            .window_and_reactive_mut(h.win_id)
+            .expect("window");
+        h.shell.host().current_theme(reactive).palette
+    };
+
+    for btn in [min_btn, max_btn, close_btn] {
+        let win = h.headless.window(h.win_id).expect("win");
+        assert!(
+            win.visual_style(btn)
+                .expect("btn vis")
+                .background
+                .is_transparent()
+        );
+        assert_eq!(win.children(btn).len(), 1);
+    }
+    let min_icon = h.headless.window(h.win_id).expect("win").children(min_btn)[0];
+    let max_icon = h.headless.window(h.win_id).expect("win").children(max_btn)[0];
+    let close_icon = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .children(close_btn)[0];
+
+    for (btn, icon, expected) in [
+        (min_btn, min_icon, palette.text_primary),
+        (max_btn, max_icon, palette.text_primary),
+        (close_btn, close_icon, palette.danger),
+    ] {
+        let pt = h.node_center(btn);
+        h.move_pointer(pt);
+        h.step_ms(16.0);
+        h.step_ms(260.0);
+        let win = h.headless.window(h.win_id).expect("win");
+        assert!(win.is_hovered(btn));
+        assert!(
+            win.visual_style(btn)
+                .expect("btn vis")
+                .background
+                .is_transparent()
+        );
+        assert_color_close(win.node_motion(icon).fill.expect("icon fill"), expected);
+    }
+
+    h.move_pointer(LogicalPoint::new(px(512.0), px(300.0)));
+    h.step_ms(16.0);
+    h.step_ms(260.0);
+    assert_color_close(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .node_motion(close_icon)
+            .fill
+            .expect("close rest fill"),
+        palette.text_secondary,
+    );
+
+    assert!(!h.shell.has_blocking_overlay());
+    let drag_nodes = h.shell.titlebar().drag_nodes();
+    assert!(!drag_nodes.is_empty());
+    let titlebar_blank = h.node_center(drag_nodes[0]);
+    assert!(titlebar_blank.y.0 < TITLEBAR_HEIGHT);
+
+    let ws_trigger = h
+        .shell
+        .titlebar()
+        .workspace_trigger_node()
+        .expect("workspace trigger");
+    h.click_node(ws_trigger);
+    h.step_ms(16.0);
+    assert!(h.shell.workspace_popover().is_open());
+    assert!(h.shell.has_blocking_overlay());
+
+    h.click_point(titlebar_blank);
+    h.step_ms(16.0);
+    assert!(!h.shell.workspace_popover().is_open());
+    assert!(!h.shell.has_blocking_overlay());
+    h.step_ms(180.0);
+
+    let venues_trigger = h
+        .shell
+        .titlebar()
+        .venues_trigger_node()
+        .expect("venues trigger");
+    h.click_node(venues_trigger);
+    h.step_ms(16.0);
+    assert!(h.shell.venues_popover().is_open());
+    assert!(h.shell.has_blocking_overlay());
+
+    h.click_point(titlebar_blank);
+    h.step_ms(16.0);
+    assert!(!h.shell.venues_popover().is_open());
+    assert!(!h.shell.has_blocking_overlay());
+    h.step_ms(180.0);
+
+    h.shell
+        .settings_modal_mut()
+        .open(SettingsPageId::Appearance);
+    h.step_ms(16.0);
+    assert!(h.shell.has_blocking_overlay());
+    h.key_down(KeyCode::Escape, Modifiers::default());
+    h.step_ms(180.0);
+    assert!(!h.shell.has_blocking_overlay());
+
+    h.shell.statusbar_mut().toggle_sessions_popover();
+    h.step_ms(16.0);
+    assert!(h.shell.statusbar().sessions_popover_open());
+    assert!(h.shell.has_blocking_overlay());
+    h.click_point(titlebar_blank);
+    h.step_ms(16.0);
+    assert!(!h.shell.statusbar().sessions_popover_open());
+    assert!(!h.shell.has_blocking_overlay());
 }

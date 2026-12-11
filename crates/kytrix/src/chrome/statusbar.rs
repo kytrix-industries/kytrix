@@ -1,8 +1,19 @@
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use data_core::{WsConnectionMetrics, WsConnectionState};
 use i18n::{Locale, Translate};
+use jiff::Timestamp;
 use smol_str::{SmolStr, format_smolstr};
+use tokio::{runtime::Handle, sync::watch, time::MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
 use ui::{
     app::Window,
     color::Color,
@@ -15,6 +26,7 @@ use ui::{
         surface::{GlassOverlay, Separator, StatusBeacon},
     },
     math::{LogicalEdges, px},
+    runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
     theme::{TextRole, Theme, ThemeConfig},
@@ -23,7 +35,7 @@ use ui::{
 
 use crate::market_hours::{
     EquityRegion, GlobalSessionsSnapshot, MarketSessionStatus, RegionSessionSnapshot,
-    format_countdown,
+    evaluate_global_sessions, format_countdown,
 };
 
 pub const STATUSBAR_HEIGHT: f32 = 24.0;
@@ -41,12 +53,51 @@ enum ActivePopover {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct RenderSignature {
+struct SessionsBarSignature {
     theme: ThemeConfig,
     locale: Locale,
-    popover: ActivePopover,
-    sessions: GlobalSessionsSnapshot,
+    open: bool,
+    statuses: [MarketSessionStatus; 3],
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WsBarSignature {
+    theme: ThemeConfig,
+    locale: Locale,
+    open: bool,
     ws_metrics: Vec<WsConnectionMetrics>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SessionsPopoverSignature {
+    theme: ThemeConfig,
+    locale: Locale,
+    americas: RegionSessionSnapshot,
+    europe: RegionSessionSnapshot,
+    asia: RegionSessionSnapshot,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WsPopoverSignature {
+    theme: ThemeConfig,
+    locale: Locale,
+    ws_metrics: Vec<WsConnectionMetrics>,
+}
+
+fn session_statuses(sessions: &GlobalSessionsSnapshot) -> [MarketSessionStatus; 3] {
+    [
+        sessions.americas.status,
+        sessions.europe.status,
+        sessions.asia.status,
+    ]
+}
+
+pub struct StatusBarSources {
+    pub runtime: Handle,
+    pub dispatcher: Dispatcher,
+    pub market_ws_rx: watch::Receiver<Arc<[WsConnectionMetrics]>>,
+    pub kytrix_ws_rx: watch::Receiver<Option<WsConnectionMetrics>>,
+    pub clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
 }
 
 pub struct StatusBar {
@@ -56,9 +107,21 @@ pub struct StatusBar {
     overlay_root: NodeId,
     active_scrim: Option<NodeId>,
     active_card: Option<NodeId>,
+    sessions_utc_node: Option<NodeId>,
     last_popover: ActivePopover,
     active_popover: Rc<Cell<ActivePopover>>,
-    last_sig: Option<RenderSignature>,
+    sessions_popover_flag: Arc<AtomicBool>,
+    clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    market_ws_rx: watch::Receiver<Arc<[WsConnectionMetrics]>>,
+    kytrix_ws_rx: watch::Receiver<Option<WsConnectionMetrics>>,
+    ws_dirty: Arc<AtomicBool>,
+    cached_ws: Vec<WsConnectionMetrics>,
+    last_sessions_bar_sig: Option<SessionsBarSignature>,
+    last_ws_bar_sig: Option<WsBarSignature>,
+    last_sessions_popover_sig: Option<SessionsPopoverSignature>,
+    last_ws_popover_sig: Option<WsPopoverSignature>,
+    last_utc_clock: Option<SmolStr>,
+    cancel: CancellationToken,
 }
 
 impl StatusBar {
@@ -67,7 +130,15 @@ impl StatusBar {
         bar_parent: NodeId,
         overlay_root: NodeId,
         theme: &Arc<Theme>,
+        sources: StatusBarSources,
     ) -> Self {
+        let StatusBarSources {
+            runtime,
+            dispatcher,
+            market_ws_rx,
+            kytrix_ws_rx,
+            clock,
+        } = sources;
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let active_popover = Rc::new(Cell::new(ActivePopover::None));
 
@@ -111,6 +182,71 @@ impl StatusBar {
             VisualStyle::default(),
         );
 
+        let cancel = CancellationToken::new();
+        let sessions_popover_flag = Arc::new(AtomicBool::new(false));
+        let ws_dirty = Arc::new(AtomicBool::new(true));
+
+        let sess_cancel = cancel.clone();
+        let sess_clock = Arc::clone(&clock);
+        let sess_open = Arc::clone(&sessions_popover_flag);
+        let sess_disp = dispatcher.clone();
+        let init_now = sess_clock();
+        let mut last_sec = init_now.as_second();
+        let mut last_statuses = session_statuses(&evaluate_global_sessions(init_now));
+        runtime.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    () = sess_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let now = sess_clock();
+                        let sec = now.as_second();
+                        if sec == last_sec {
+                            continue;
+                        }
+                        last_sec = sec;
+                        let statuses = session_statuses(&evaluate_global_sessions(now));
+                        if sess_open.load(Ordering::Relaxed) || statuses != last_statuses {
+                            last_statuses = statuses;
+                            sess_disp.wake();
+                        }
+                    }
+                }
+            }
+        });
+
+        let ws_cancel = cancel.clone();
+        let ws_dirty_flag = Arc::clone(&ws_dirty);
+        let mut m_rx = market_ws_rx.clone();
+        let mut k_rx = kytrix_ws_rx.clone();
+        runtime.spawn(async move {
+            let mut market_open = true;
+            let mut kytrix_open = true;
+            while market_open || kytrix_open {
+                tokio::select! {
+                    () = ws_cancel.cancelled() => break,
+                    res = m_rx.changed(), if market_open => {
+                        if res.is_ok() {
+                            ws_dirty_flag.store(true, Ordering::Release);
+                            dispatcher.wake();
+                        } else {
+                            market_open = false;
+                        }
+                    }
+                    res = k_rx.changed(), if kytrix_open => {
+                        if res.is_ok() {
+                            ws_dirty_flag.store(true, Ordering::Release);
+                            dispatcher.wake();
+                        } else {
+                            kytrix_open = false;
+                        }
+                    }
+                }
+            }
+        });
+
         Self {
             root,
             left_slot,
@@ -118,80 +254,134 @@ impl StatusBar {
             overlay_root,
             active_scrim: None,
             active_card: None,
+            sessions_utc_node: None,
             last_popover: ActivePopover::None,
             active_popover,
-            last_sig: None,
+            sessions_popover_flag,
+            clock,
+            market_ws_rx,
+            kytrix_ws_rx,
+            ws_dirty,
+            cached_ws: Vec::new(),
+            last_sessions_bar_sig: None,
+            last_ws_bar_sig: None,
+            last_sessions_popover_sig: None,
+            last_ws_popover_sig: None,
+            last_utc_clock: None,
+            cancel,
         }
     }
 
-    pub fn update(
-        &mut self,
-        window: &mut Window,
-        theme: &Arc<Theme>,
-        sessions: &GlobalSessionsSnapshot,
-        ws_metrics: &[WsConnectionMetrics],
-        tr: &Translate,
-    ) {
-        let current_popover = self.active_popover.get();
-        let sig = RenderSignature {
-            theme: theme.config,
-            locale: tr.locale(),
-            popover: current_popover,
-            sessions: sessions.clone(),
-            ws_metrics: ws_metrics.to_vec(),
-        };
-        if self.last_sig.as_ref() == Some(&sig) {
-            return;
-        }
-        self.last_sig = Some(sig);
-
-        let mut ctx = UiContext::new(window, Arc::clone(theme));
-        ctx.set_visual_style(self.root, VisualStyle::default());
-
-        ctx.clear_children(self.left_slot);
-        let sessions_open = current_popover == ActivePopover::Sessions;
-        for snap in [&sessions.americas, &sessions.europe, &sessions.asia] {
-            mount_session_chip(
-                &mut ctx,
-                self.left_slot,
-                theme,
-                snap,
-                sessions_open,
-                tr,
-                &self.active_popover,
-            );
-        }
-
-        ctx.clear_children(self.right_slot);
-        let ws_open = current_popover == ActivePopover::Ws;
-        if ws_metrics.is_empty() {
-            mount_idle_ws_chip(
-                &mut ctx,
-                self.right_slot,
-                theme,
-                ws_open,
-                tr,
-                &self.active_popover,
-            );
-        } else {
-            for metric in ws_metrics {
-                mount_ws_chip(
-                    &mut ctx,
-                    self.right_slot,
-                    theme,
-                    metric,
-                    ws_open,
-                    &self.active_popover,
-                );
+    pub fn sync(&mut self, window: &mut Window, theme: &Arc<Theme>, tr: &Translate) {
+        let ws_changed = self.ws_dirty.swap(false, Ordering::AcqRel)
+            || self.market_ws_rx.has_changed().unwrap_or(false)
+            || self.kytrix_ws_rx.has_changed().unwrap_or(false)
+            || self.last_ws_bar_sig.is_none();
+        if ws_changed {
+            let market = self.market_ws_rx.borrow_and_update();
+            let kytrix = self.kytrix_ws_rx.borrow_and_update();
+            self.cached_ws.clear();
+            self.cached_ws.extend(market.iter().cloned());
+            if let Some(kx) = kytrix.as_ref() {
+                self.cached_ws.push(kx.clone());
             }
         }
 
-        self.rebuild_popover(&mut ctx, theme, current_popover, sessions, ws_metrics, tr);
-        ctx.window.mark_scene_dirty();
+        let current_popover = self.active_popover.get();
+        self.sessions_popover_flag.store(
+            current_popover == ActivePopover::Sessions,
+            Ordering::Relaxed,
+        );
+        let sessions = evaluate_global_sessions((self.clock)());
+        let mut dirty = false;
+
+        let sessions_sig = SessionsBarSignature {
+            theme: theme.config,
+            locale: tr.locale(),
+            open: current_popover == ActivePopover::Sessions,
+            statuses: session_statuses(&sessions),
+        };
+        if self.last_sessions_bar_sig.as_ref() != Some(&sessions_sig) {
+            self.last_sessions_bar_sig = Some(sessions_sig);
+            let mut ctx = UiContext::new(window, Arc::clone(theme));
+            ctx.set_visual_style(self.root, VisualStyle::default());
+            ctx.clear_children(self.left_slot);
+            let sessions_open = current_popover == ActivePopover::Sessions;
+            for snap in [&sessions.americas, &sessions.europe, &sessions.asia] {
+                mount_session_chip(
+                    &mut ctx,
+                    self.left_slot,
+                    theme,
+                    snap,
+                    sessions_open,
+                    tr,
+                    &self.active_popover,
+                );
+            }
+            dirty = true;
+        }
+
+        let ws_sig = WsBarSignature {
+            theme: theme.config,
+            locale: tr.locale(),
+            open: current_popover == ActivePopover::Ws,
+            ws_metrics: self.cached_ws.clone(),
+        };
+        if self.last_ws_bar_sig.as_ref() != Some(&ws_sig) {
+            self.last_ws_bar_sig = Some(ws_sig);
+            let mut ctx = UiContext::new(window, Arc::clone(theme));
+            ctx.clear_children(self.right_slot);
+            let ws_open = current_popover == ActivePopover::Ws;
+            if self.cached_ws.is_empty() {
+                mount_idle_ws_chip(
+                    &mut ctx,
+                    self.right_slot,
+                    theme,
+                    ws_open,
+                    tr,
+                    &self.active_popover,
+                );
+            } else {
+                for metric in &self.cached_ws {
+                    mount_ws_chip(
+                        &mut ctx,
+                        self.right_slot,
+                        theme,
+                        metric,
+                        ws_open,
+                        &self.active_popover,
+                    );
+                }
+            }
+            dirty = true;
+        }
+
+        if self.sync_popover(window, theme, current_popover, &sessions, tr) {
+            dirty = true;
+        }
+        if dirty {
+            window.mark_scene_dirty();
+        }
     }
 
     pub const fn root_node(&self) -> NodeId {
         self.root
+    }
+
+    pub const fn left_slot_node(&self) -> NodeId {
+        self.left_slot
+    }
+
+    pub const fn active_scrim_node(&self) -> Option<NodeId> {
+        self.active_scrim
+    }
+
+    pub const fn active_card_node(&self) -> Option<NodeId> {
+        self.active_card
+    }
+
+    pub const fn sessions_utc_node(&self) -> Option<NodeId> {
+        self.sessions_utc_node
     }
 
     pub fn toggle_sessions_popover(&mut self) {
@@ -226,114 +416,173 @@ impl StatusBar {
         self.active_popover.get() != self.last_popover
     }
 
-    fn rebuild_popover(
+    fn sync_popover(
         &mut self,
-        ctx: &mut UiContext<'_>,
-        theme: &Theme,
+        window: &mut Window,
+        theme: &Arc<Theme>,
         popover: ActivePopover,
         sessions: &GlobalSessionsSnapshot,
-        ws_metrics: &[WsConnectionMetrics],
         tr: &Translate,
-    ) {
+    ) -> bool {
         let changed_kind = popover != self.last_popover;
         self.last_popover = popover;
 
         if popover == ActivePopover::None {
+            self.last_sessions_popover_sig = None;
+            self.last_ws_popover_sig = None;
+            self.last_utc_clock = None;
+            self.sessions_utc_node = None;
             if let Some(scrim) = self.active_scrim.take() {
                 OverlayTransition::animate_scrim_exit_and_remove(
-                    ctx.window,
+                    window,
                     scrim,
                     self.active_card.take(),
                     theme,
                     OverlayDirection::FromBottom,
                 );
+                return true;
             }
-            return;
+            self.active_card = None;
+            return false;
         }
 
-        if changed_kind {
+        let shell_missing = changed_kind
+            || self.active_scrim.is_none_or(|s| !window.is_alive(s))
+            || self.active_card.is_none_or(|c| !window.is_alive(c));
+
+        let mut dirty = false;
+        let card = if shell_missing {
             if let Some(old_scrim) = self.active_scrim.take() {
-                OverlayTransition::animate_scrim_exit_and_remove(
-                    ctx.window,
-                    old_scrim,
-                    self.active_card.take(),
-                    theme,
-                    OverlayDirection::FromBottom,
-                );
-            }
-        } else if let Some(prev) = self.active_scrim.take()
-            && ctx.window.is_alive(prev)
-        {
-            ctx.window.remove_node(prev);
-        }
-        self.active_card = None;
-
-        let scrim = ctx.mount_box(
-            self.overlay_root,
-            LayoutStyle::default()
-                .absolute()
-                .inset_all(px(0.0))
-                .column()
-                .justify_end()
-                .padding(LogicalEdges::new(
-                    px(POPOVER_EDGE_MARGIN),
-                    px(0.0),
-                    px(POPOVER_EDGE_MARGIN),
-                    px(POPOVER_BOTTOM_OFFSET),
-                )),
-            VisualStyle::default().with_background(Color::TRANSPARENT),
-        );
-        ctx.set_z_index(scrim, POPOVER_Z_INDEX);
-        let pop_dismiss = Rc::clone(&self.active_popover);
-        ctx.window
-            .on_event(scrim, EventPhase::Target, move |ev, _| {
-                if let RoutedEvent::PointerDown {
-                    button: PointerButton::Primary,
-                    ..
-                } = ev.event
-                {
-                    pop_dismiss.set(ActivePopover::None);
-                    return Propagation::Stop;
+                if changed_kind {
+                    OverlayTransition::animate_scrim_exit_and_remove(
+                        window,
+                        old_scrim,
+                        self.active_card.take(),
+                        theme,
+                        OverlayDirection::FromBottom,
+                    );
+                } else if window.is_alive(old_scrim) {
+                    window.remove_node(old_scrim);
                 }
-                Propagation::Continue
-            });
+            }
+            self.active_card = None;
+            self.sessions_utc_node = None;
+            self.last_sessions_popover_sig = None;
+            self.last_ws_popover_sig = None;
+            self.last_utc_clock = None;
 
-        let anchor_layout = match popover {
-            ActivePopover::Sessions => LayoutStyle::default().row().width_percent(1.0),
-            ActivePopover::Ws => LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .justify_end(),
-            ActivePopover::None => return,
-        };
-        let anchor_row = ctx.mount_box(scrim, anchor_layout, VisualStyle::default());
-        ctx.window.set_pointer_transparent(anchor_row, true);
-
-        let card = GlassOverlay::new()
-            .layout(
+            let mut ctx = UiContext::new(window, Arc::clone(theme));
+            let scrim = ctx.mount_box(
+                self.overlay_root,
                 LayoutStyle::default()
+                    .absolute()
+                    .inset_all(px(0.0))
                     .column()
-                    .width(px(POPOVER_WIDTH))
-                    .padding(LogicalEdges::all(px(10.0)))
-                    .gap(px(0.0), px(8.0)),
-            )
-            .z_index(POPOVER_Z_INDEX + 1)
-            .mount(ctx, anchor_row);
-        if changed_kind {
-            OverlayTransition::animate_enter(ctx, card, OverlayDirection::FromBottom);
-        }
-        self.active_scrim = Some(scrim);
-        self.active_card = Some(card);
+                    .justify_end()
+                    .padding(LogicalEdges::new(
+                        px(POPOVER_EDGE_MARGIN),
+                        px(0.0),
+                        px(POPOVER_EDGE_MARGIN),
+                        px(POPOVER_BOTTOM_OFFSET),
+                    )),
+                VisualStyle::default().with_background(Color::TRANSPARENT),
+            );
+            ctx.set_z_index(scrim, POPOVER_Z_INDEX);
+            let pop_dismiss = Rc::clone(&self.active_popover);
+            ctx.window
+                .on_event(scrim, EventPhase::Target, move |ev, _| {
+                    if let RoutedEvent::PointerDown {
+                        button: PointerButton::Primary,
+                        ..
+                    } = ev.event
+                    {
+                        pop_dismiss.set(ActivePopover::None);
+                        return Propagation::Stop;
+                    }
+                    Propagation::Continue
+                });
+
+            let anchor_layout = match popover {
+                ActivePopover::Sessions => LayoutStyle::default().row().width_percent(1.0),
+                ActivePopover::Ws => LayoutStyle::default()
+                    .row()
+                    .width_percent(1.0)
+                    .justify_end(),
+                ActivePopover::None => return false,
+            };
+            let anchor_row = ctx.mount_box(scrim, anchor_layout, VisualStyle::default());
+            ctx.window.set_pointer_transparent(anchor_row, true);
+
+            let card = GlassOverlay::new()
+                .layout(
+                    LayoutStyle::default()
+                        .column()
+                        .width(px(POPOVER_WIDTH))
+                        .padding(LogicalEdges::all(px(10.0)))
+                        .gap(px(0.0), px(8.0)),
+                )
+                .z_index(POPOVER_Z_INDEX + 1)
+                .mount(&mut ctx, anchor_row);
+            if changed_kind {
+                OverlayTransition::animate_enter(&mut ctx, card, OverlayDirection::FromBottom);
+            }
+            self.active_scrim = Some(scrim);
+            self.active_card = Some(card);
+            dirty = true;
+            card
+        } else {
+            self.active_card.expect("alive card")
+        };
 
         match popover {
             ActivePopover::Sessions => {
-                mount_sessions_popover_body(ctx, card, theme, sessions, tr);
+                let sig = SessionsPopoverSignature {
+                    theme: theme.config,
+                    locale: tr.locale(),
+                    americas: sessions.americas.clone(),
+                    europe: sessions.europe.clone(),
+                    asia: sessions.asia.clone(),
+                };
+                if self.last_sessions_popover_sig.as_ref() != Some(&sig) {
+                    self.last_sessions_popover_sig = Some(sig);
+                    let mut ctx = UiContext::new(window, Arc::clone(theme));
+                    ctx.clear_children(card);
+                    let utc_node = mount_sessions_popover_body(&mut ctx, card, theme, sessions, tr);
+                    self.sessions_utc_node = Some(utc_node);
+                    self.last_utc_clock = Some(sessions.utc_clock.clone());
+                    dirty = true;
+                } else if self.last_utc_clock.as_ref() != Some(&sessions.utc_clock)
+                    && let Some(utc_node) = self.sessions_utc_node
+                    && window.is_alive(utc_node)
+                {
+                    window.set_text(utc_node, sessions.utc_clock.clone());
+                    self.last_utc_clock = Some(sessions.utc_clock.clone());
+                }
             }
             ActivePopover::Ws => {
-                mount_ws_popover_body(ctx, card, theme, ws_metrics, tr);
+                let sig = WsPopoverSignature {
+                    theme: theme.config,
+                    locale: tr.locale(),
+                    ws_metrics: self.cached_ws.clone(),
+                };
+                if self.last_ws_popover_sig.as_ref() != Some(&sig) {
+                    self.last_ws_popover_sig = Some(sig);
+                    let mut ctx = UiContext::new(window, Arc::clone(theme));
+                    ctx.clear_children(card);
+                    mount_ws_popover_body(&mut ctx, card, theme, &self.cached_ws, tr);
+                    dirty = true;
+                }
             }
             ActivePopover::None => {}
         }
+
+        dirty
+    }
+}
+
+impl Drop for StatusBar {
+    fn drop(&mut self) {
+        self.cancel.cancel();
     }
 }
 
@@ -526,7 +775,7 @@ fn mount_sessions_popover_body(
     theme: &Theme,
     sessions: &GlobalSessionsSnapshot,
     tr: &Translate,
-) {
+) -> NodeId {
     let p = theme.palette;
     let header = ctx.mount_box(
         card,
@@ -545,7 +794,7 @@ fn mount_sessions_popover_body(
         p.text_primary,
         LayoutStyle::default(),
     );
-    ctx.mount_text(
+    let utc_node = ctx.mount_text(
         header,
         sessions.utc_clock.clone(),
         TextRole::Micro,
@@ -646,6 +895,7 @@ fn mount_sessions_popover_body(
             );
         }
     }
+    utc_node
 }
 
 fn mount_ws_popover_body(

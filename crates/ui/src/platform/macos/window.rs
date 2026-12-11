@@ -464,7 +464,10 @@ impl MacOsWindow {
         }
     }
 
-    pub fn poll_geometry_changes(&mut self, on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor)) {
+    pub fn poll_geometry_changes(
+        &mut self,
+        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout,
+    ) {
         let size = self.size();
         let scale = self.scale_factor();
         if size != self.last_size || scale != self.last_scale {
@@ -472,7 +475,7 @@ impl MacOsWindow {
             self.last_scale = scale;
             self.pending_inputs
                 .push(InputKind::WindowResized { size, scale });
-            on_resize(size, scale);
+            self.chrome = on_resize(size, scale);
         }
         let focused = self.window.isKeyWindow();
         if focused != self.last_focused {
@@ -576,7 +579,7 @@ impl PlatformHost for MacOsHost {
     }
     fn pump_with_live_resize(
         &mut self,
-        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor),
+        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout,
     ) -> bool {
         let alive = self
             .event_loop

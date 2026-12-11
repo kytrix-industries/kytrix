@@ -790,7 +790,7 @@ impl PlatformHost for WaylandHost {
     }
     fn pump_with_live_resize(
         &mut self,
-        _on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor),
+        _on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout,
     ) -> bool {
         self.event_loop.pump(&mut self.state)
     }

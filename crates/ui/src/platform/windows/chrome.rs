@@ -2,7 +2,11 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        UI::{Controls::MARGINS, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::BOOL,
 };
@@ -29,16 +33,7 @@ fn set_dwm_attr<T>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, val: &T) {
     }
 }
 
-pub fn extend_frame_into_client(hwnd: HWND, dark_mode: bool) {
-    let m = MARGINS {
-        cxLeftWidth: 0,
-        cxRightWidth: 0,
-        cyTopHeight: 1,
-        cyBottomHeight: 0,
-    };
-    unsafe {
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
-    }
+pub fn configure_borderless_frame(hwnd: HWND, dark_mode: bool) {
     set_dwm_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
     apply_immersive_dark_mode(hwnd, dark_mode);
 }
@@ -47,97 +42,112 @@ pub fn apply_immersive_dark_mode(hwnd: HWND, dark_mode: bool) {
     set_dwm_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &BOOL::from(dark_mode));
 }
 
-pub(crate) fn compute_maximized_client_rect(work: RECT, autohide: bool) -> RECT {
-    RECT {
-        left: work.left,
-        top: work.top,
-        right: work.right,
-        bottom: if autohide {
-            work.bottom.saturating_sub(1)
-        } else {
-            work.bottom
-        },
+pub(crate) fn frame_thickness_y(dpi: u32) -> i32 {
+    let dpi = if dpi > 0 { dpi } else { 96 };
+    unsafe {
+        GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
+            .saturating_add(GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi))
     }
 }
 
-pub(crate) fn monitor_work_rect(hmon: HMONITOR) -> Option<RECT> {
+pub(crate) fn apply_autohide_taskbar_inset(rect: &mut RECT, edge: Option<u32>) {
+    match edge {
+        Some(ABE_TOP) => rect.top = rect.top.saturating_add(1),
+        Some(ABE_LEFT) => rect.left = rect.left.saturating_add(1),
+        Some(ABE_RIGHT) => rect.right = rect.right.saturating_sub(1),
+        Some(ABE_BOTTOM) => rect.bottom = rect.bottom.saturating_sub(1),
+        _ => {}
+    }
+}
+
+fn autohide_taskbar_edge(hwnd: HWND) -> Option<u32> {
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
+    if (state & (ABS_AUTOHIDE as usize)) == 0 {
+        return None;
+    }
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() }.then_some(mi.rcWork)
-}
-
-pub(crate) fn apply_maximized_client_rect(
-    params: &mut NCCALCSIZE_PARAMS,
-    work_rect: Option<RECT>,
-    autohide: bool,
-) {
-    if let Some(work) = work_rect {
-        params.rgrc[0] = compute_maximized_client_rect(work, autohide);
+    if !unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } || mi.rcWork != mi.rcMonitor {
+        return None;
+    }
+    if unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd) } != 0 {
+        Some(abd.uEdge)
+    } else {
+        Some(ABE_BOTTOM)
     }
 }
 
-pub fn handle_nccalcsize(hwnd: HWND, wparam_nonzero: bool, lparam: isize) -> LRESULT {
-    if !wparam_nonzero || lparam == 0 {
+pub fn handle_nccalcsize(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if lparam.0 == 0 {
         return LRESULT(0);
     }
     unsafe {
-        let params = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
-        if IsZoomed(hwnd).as_bool() {
-            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut abd = APPBARDATA {
-                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                ..Default::default()
-            };
-            let autohide = (SHAppBarMessage(ABM_GETSTATE, &mut abd) & (ABS_AUTOHIDE as usize)) != 0;
-            apply_maximized_client_rect(params, monitor_work_rect(hmon), autohide);
+        let zoomed = IsZoomed(hwnd).as_bool();
+        let top_inset = if zoomed {
+            frame_thickness_y(GetDpiForWindow(hwnd))
+        } else {
+            0
+        };
+        if wparam.0 == 0 {
+            let rect = &mut *(lparam.0 as *mut RECT);
+            let orig_top = rect.top;
+            let res = DefWindowProcW(hwnd, WM_NCCALCSIZE, wparam, lparam);
+            rect.top = orig_top.saturating_add(top_inset);
+            if zoomed {
+                apply_autohide_taskbar_inset(rect, autohide_taskbar_edge(hwnd));
+            }
+            res
+        } else {
+            let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+            let orig_top = params.rgrc[0].top;
+            let res = DefWindowProcW(hwnd, WM_NCCALCSIZE, wparam, lparam);
+            params.rgrc[0].top = orig_top.saturating_add(top_inset);
+            if zoomed {
+                apply_autohide_taskbar_inset(&mut params.rgrc[0], autohide_taskbar_edge(hwnd));
+            }
+            res
         }
     }
-    LRESULT(0)
 }
 
-pub(crate) fn compute_nchittest_code(
-    wr: RECT,
-    pt: POINT,
-    client_pt: Option<POINT>,
+pub(crate) fn compute_client_nchittest_code(
+    cr: RECT,
+    cp: POINT,
     zoomed: bool,
     chrome: &ChromeLayout,
 ) -> u32 {
-    let (wx, wy) = (pt.x.saturating_sub(wr.left), pt.y.saturating_sub(wr.top));
     let (w, h) = (
-        wr.right.saturating_sub(wr.left),
-        wr.bottom.saturating_sub(wr.top),
+        cr.right.saturating_sub(cr.left),
+        cr.bottom.saturating_sub(cr.top),
     );
-    if !zoomed && chrome.resize_border > 0 && w > 0 && h > 0 {
-        let (b, top_b, c) = (
-            chrome.resize_border,
-            (chrome.resize_border.saturating_mul(2) / 3).max(5),
-            chrome.resize_border.saturating_mul(2).max(12),
-        );
-        let z = |v: i32, lim: i32| usize::from(v >= c) + usize::from(v >= lim.saturating_sub(c));
-        let hit = if (0..b).contains(&wx) {
-            Some([HTTOPLEFT, HTLEFT, HTBOTTOMLEFT][z(wy, h)])
-        } else if (w.saturating_sub(b)..w).contains(&wx) {
-            Some([HTTOPRIGHT, HTRIGHT, HTBOTTOMRIGHT][z(wy, h)])
-        } else if (0..top_b).contains(&wy) {
-            Some([HTTOPLEFT, HTTOP, HTTOPRIGHT][z(wx, w)])
-        } else if (h.saturating_sub(b)..h).contains(&wy) {
-            Some([HTBOTTOMLEFT, HTBOTTOM, HTBOTTOMRIGHT][z(wx, w)])
-        } else {
-            None
-        };
-        if let Some(code) = hit {
-            return code;
-        }
-    }
-    let (cx, cy) = client_pt.map_or((wx, wy), |cp| (cp.x, cp.y));
+    let (cx, cy) = (cp.x, cp.y);
     if chrome
         .maximize_button_rect
         .is_some_and(|r| rect_contains(r, cx, cy))
     {
-        HTMAXBUTTON
-    } else if (!chrome.drag_rects.is_empty()
+        return HTMAXBUTTON;
+    }
+    if !zoomed && chrome.resize_border > 0 && w > 0 && h > 0 {
+        let top_b = (chrome.resize_border.saturating_mul(2) / 3).max(5);
+        let corner = chrome.resize_border.max(top_b);
+        if (0..w).contains(&cx) && (0..top_b).contains(&cy) {
+            if cx < corner {
+                return HTTOPLEFT;
+            }
+            if cx >= w.saturating_sub(corner) {
+                return HTTOPRIGHT;
+            }
+            return HTTOP;
+        }
+    }
+    if (!chrome.drag_rects.is_empty()
         && chrome.drag_rects.iter().any(|&r| rect_contains(r, cx, cy)))
         || (chrome.drag_rects.is_empty()
             && chrome.titlebar_height > 0
@@ -149,15 +159,22 @@ pub(crate) fn compute_nchittest_code(
     }
 }
 
-pub fn handle_nchittest(hwnd: HWND, pt: POINT, chrome: &ChromeLayout) -> Option<LRESULT> {
-    let mut wr = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut wr) }.is_err() {
-        return None;
+pub fn handle_nchittest(hwnd: HWND, lp: LPARAM, chrome: &ChromeLayout) -> LRESULT {
+    let def_hit = unsafe { DefWindowProcW(hwnd, WM_NCHITTEST, WPARAM(0), lp) };
+    if def_hit.0 as u32 != HTCLIENT {
+        return def_hit;
     }
-    let mut cp = pt;
-    let client_pt = unsafe { ScreenToClient(hwnd, &mut cp).as_bool() }.then_some(cp);
+    let mut cr = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut cr) }.is_err() {
+        return def_hit;
+    }
+    let mut cp = POINT {
+        x: (lp.0 & 0xFFFF) as i16 as i32,
+        y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32,
+    };
+    if !unsafe { ScreenToClient(hwnd, &mut cp).as_bool() } {
+        return def_hit;
+    }
     let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
-    Some(LRESULT(
-        compute_nchittest_code(wr, pt, client_pt, zoomed, chrome) as isize,
-    ))
+    LRESULT(compute_client_nchittest_code(cr, cp, zoomed, chrome) as isize)
 }

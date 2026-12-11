@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use i18n::Translate;
+use i18n::{Locale, Translate};
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
     app::Window,
@@ -13,9 +13,9 @@ use ui::{
         surface::{StatusBeacon, VectorGlyph},
     },
     math::{LogicalEdges, LogicalPoint, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::shaper::{TextOverflow, TextStyle, TextWrap},
-    theme::{ControlSize, TextRole, Theme},
+    theme::{ControlSize, TextRole, Theme, ThemeConfig},
     tree::{FocusPolicy, NodeId},
 };
 
@@ -45,6 +45,13 @@ pub struct TitleBarState {
     pub settings_open: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct TitleBarSignature {
+    theme: ThemeConfig,
+    locale: Locale,
+    state: TitleBarState,
+}
+
 pub struct TitleBar {
     root: NodeId,
     content_slot: NodeId,
@@ -52,7 +59,11 @@ pub struct TitleBar {
     right_drag_spacer: Option<NodeId>,
     workspace_trigger: Option<NodeId>,
     venues_trigger: Option<NodeId>,
+    settings_button: Option<NodeId>,
+    minimize_button: Option<NodeId>,
     maximize_button: Option<NodeId>,
+    close_button: Option<NodeId>,
+    last_sig: Option<TitleBarSignature>,
     actions: Rc<RefCell<Vec<TitleBarAction>>>,
 }
 
@@ -84,18 +95,32 @@ impl TitleBar {
             right_drag_spacer: None,
             workspace_trigger: None,
             venues_trigger: None,
+            settings_button: None,
+            minimize_button: None,
             maximize_button: None,
+            close_button: None,
+            last_sig: None,
             actions: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
-    pub fn rebuild(
+    pub fn sync(
         &mut self,
         window: &mut Window,
         theme: &Arc<Theme>,
         state: &TitleBarState,
         tr: &Translate,
     ) {
+        let sig = TitleBarSignature {
+            theme: theme.config,
+            locale: tr.locale(),
+            state: state.clone(),
+        };
+        if self.last_sig.as_ref() == Some(&sig) {
+            return;
+        }
+        self.last_sig = Some(sig);
+
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let p = theme.palette;
 
@@ -123,7 +148,10 @@ impl TitleBar {
         self.right_drag_spacer = None;
         self.workspace_trigger = None;
         self.venues_trigger = None;
+        self.settings_button = None;
+        self.minimize_button = None;
         self.maximize_button = None;
+        self.close_button = None;
 
         let left_cluster = ctx.mount_box(
             self.content_slot,
@@ -201,13 +229,14 @@ impl TitleBar {
         }
 
         let q_settings = Rc::clone(&self.actions);
-        IconButton::new(IconName::Settings, tr.text("window.settings"))
+        let settings_node = IconButton::new(IconName::Settings, tr.text("window.settings"))
             .size(ControlSize::Xs)
             .tone(ButtonTone::Ghost)
             .active(state.settings_open)
             .mount_with(&mut ctx, right_cluster, move || {
                 q_settings.borrow_mut().push(TitleBarAction::OpenSettings);
             });
+        self.settings_button = Some(settings_node);
 
         if !state.macos_insets {
             ctx.mount_box(
@@ -230,23 +259,26 @@ impl TitleBar {
             );
 
             let q_min = Rc::clone(&self.actions);
-            mount_window_control(
+            let min_node = mount_window_control(
                 &mut ctx,
                 win_controls,
-                VisualStyle::default(),
                 p.text_secondary,
+                p.text_primary,
+                p.text_primary.with_opacity(0.72),
                 IconName::Minimize,
                 move || {
                     q_min.borrow_mut().push(TitleBarAction::Minimize);
                 },
             );
+            self.minimize_button = Some(min_node);
 
             let q_max = Rc::clone(&self.actions);
             let max_node = mount_window_control(
                 &mut ctx,
                 win_controls,
-                VisualStyle::default(),
                 p.text_secondary,
+                p.text_primary,
+                p.text_primary.with_opacity(0.72),
                 if state.is_maximized {
                     IconName::Restore
                 } else {
@@ -259,16 +291,18 @@ impl TitleBar {
             self.maximize_button = Some(max_node);
 
             let q_close = Rc::clone(&self.actions);
-            mount_window_control(
+            let close_node = mount_window_control(
                 &mut ctx,
                 win_controls,
-                VisualStyle::default().with_background(p.danger_soft),
+                p.text_secondary,
                 p.danger,
+                p.danger.with_opacity(0.75),
                 IconName::Close,
                 move || {
                     q_close.borrow_mut().push(TitleBarAction::CloseWindow);
                 },
             );
+            self.close_button = Some(close_node);
         }
 
         ctx.window.mark_scene_dirty();
@@ -290,8 +324,20 @@ impl TitleBar {
         self.venues_trigger
     }
 
+    pub const fn settings_button_node(&self) -> Option<NodeId> {
+        self.settings_button
+    }
+
+    pub const fn minimize_button_node(&self) -> Option<NodeId> {
+        self.minimize_button
+    }
+
     pub const fn maximize_button_node(&self) -> Option<NodeId> {
         self.maximize_button
+    }
+
+    pub const fn close_button_node(&self) -> Option<NodeId> {
+        self.close_button
     }
 
     pub fn drag_nodes(&self) -> Vec<NodeId> {
@@ -540,8 +586,9 @@ fn mount_update_badge(
 fn mount_window_control(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
-    visual: VisualStyle,
-    icon_color: Color,
+    rest_color: Color,
+    hover_color: Color,
+    press_color: Color,
     icon: IconName,
     on_click: impl FnMut() + 'static,
 ) -> NodeId {
@@ -554,14 +601,37 @@ fn mount_window_control(
             .align_center()
             .justify_center()
             .flex_shrink(0.0),
-        visual,
+        VisualStyle::default(),
     );
     ctx.set_cursor(btn, Cursor::Pointer);
     ctx.set_focusable(btn, FocusPolicy::TabStop);
+    let m = ctx.theme.motion;
+    ctx.window.set_state_style(
+        btn,
+        NodeStateStyle::default()
+            .with_focus_ring(ctx.theme.focus_ring())
+            .with_durations(m.hover_duration_s, m.press_duration_s),
+    );
     wire_click_handler(ctx, btn, false, on_click);
-    Icon::new(icon)
+    let icon_node = Icon::new(icon)
         .size(px(11.0))
-        .color(icon_color)
+        .color(rest_color)
         .mount(ctx, btn);
+    let icon_state = NodeStateStyle::default()
+        .with_state_source(btn)
+        .with_rest(StateStyleTarget {
+            fill: Some(rest_color),
+            ..Default::default()
+        })
+        .with_hover(StateStyleTarget {
+            fill: Some(hover_color),
+            ..Default::default()
+        })
+        .with_pressed(StateStyleTarget {
+            fill: Some(press_color),
+            ..Default::default()
+        })
+        .with_durations(m.hover_duration_s, m.press_duration_s);
+    ctx.window.set_state_style(icon_node, icon_state);
     btn
 }

@@ -54,7 +54,7 @@ pub(crate) trait PlatformHost {
     fn drain_a11y_actions(&mut self) -> Vec<ActionRequest>;
     fn pump_with_live_resize(
         &mut self,
-        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor),
+        on_resize: &mut dyn FnMut(LogicalSize, ScaleFactor) -> ChromeLayout,
     ) -> bool;
     fn minimize(&mut self);
     fn toggle_maximize(&mut self);
