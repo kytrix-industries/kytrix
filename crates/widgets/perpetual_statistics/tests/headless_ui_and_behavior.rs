@@ -36,7 +36,7 @@ use ui_core::{
     math::{LogicalRect, LogicalSize, px},
     tree::NodeId,
 };
-use ui_kit::prelude::*;
+use ui_kit::kit::icon::IconName;
 use widget::{
     descriptor::{InstrumentCapabilitySpec, InstrumentKindFilter, InstrumentRole, WidgetCategory},
     identity::{PaneId, TabId, WidgetId, WorkspaceId},

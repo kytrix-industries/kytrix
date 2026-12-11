@@ -6,7 +6,7 @@ use ui_core::{
     reactive::{ReactiveRuntime, ScopeId},
     tree::NodeId,
 };
-use ui_kit::kit::UiContext;
+use ui_kit::kit::context::UiContext;
 
 use crate::{
     descriptor::WidgetDescriptor,

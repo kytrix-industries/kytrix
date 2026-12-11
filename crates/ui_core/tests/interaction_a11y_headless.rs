@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use ui_core::{
@@ -8,14 +11,14 @@ use ui_core::{
     chart::{BarInstance, ChartContent, PolylineLayer},
     color::Color,
     event::{InputKind, KeyCode, Modifiers, PointerButton},
-    headless::{HeadlessApp, HeadlessBackend, compare_snapshots, save_snapshot_png},
+    headless::{HeadlessApp, HeadlessBackend},
     interaction::{EventPhase, PopupKind, Propagation, RoutedEvent},
     math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     style::{
         BorderStyle, Cursor, GradientKind, GradientStyle, LayoutStyle, ShadowStyle, VisualStyle,
     },
-    text::{TextAlign, TextContent, TextStyle},
+    text::shaper::{TextAlign, TextContent, TextStyle},
     tree::{ChartNodeId, FocusPolicy, NodeKind, TextNodeId},
 };
 
@@ -35,13 +38,13 @@ fn popup_modal_dismissible_and_submenu_cascade_and_pointer_capture_cleanup() {
         let root = w.tree.root();
         let _ = w
             .tree
-            .set_layout_style(root, Arc::new(LayoutStyle::default().column().fill()));
+            .set_layout_style(root, Rc::new(LayoutStyle::default().column().fill()));
         let bg_btn = w
             .tree
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(LayoutStyle::default().size(px(120.0), px(40.0))),
+                Rc::new(LayoutStyle::default().size(px(120.0), px(40.0))),
                 Arc::new(VisualStyle {
                     background: Color::hex(0x2563EB),
                     ..Default::default()
@@ -55,7 +58,7 @@ fn popup_modal_dismissible_and_submenu_cascade_and_pointer_capture_cleanup() {
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(200.0), px(120.0))
@@ -72,7 +75,7 @@ fn popup_modal_dismissible_and_submenu_cascade_and_pointer_capture_cleanup() {
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(LayoutStyle::default().size(px(100.0), px(80.0))),
+                Rc::new(LayoutStyle::default().size(px(100.0), px(80.0))),
                 VisualStyle::default_arc(),
             )
             .unwrap();
@@ -81,7 +84,7 @@ fn popup_modal_dismissible_and_submenu_cascade_and_pointer_capture_cleanup() {
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(LayoutStyle::default().size(px(100.0), px(80.0))),
+                Rc::new(LayoutStyle::default().size(px(100.0), px(80.0))),
                 VisualStyle::default_arc(),
             )
             .unwrap();
@@ -121,26 +124,18 @@ fn popup_modal_dismissible_and_submenu_cascade_and_pointer_capture_cleanup() {
     {
         let w = headless.window_mut(win).unwrap();
         let c1 = Arc::clone(&cascade_count);
-        let menu_id = w.interaction.popups.open(
+        let pop_id = w.interaction.popups.open(
             menu_root,
-            PopupKind::Menu,
+            PopupKind::Popover,
             None,
             Some(Box::new(move |_, _| {
                 c1.fetch_add(1, Ordering::SeqCst);
             })),
         );
-        let c2 = Arc::clone(&cascade_count);
-        w.interaction.popups.open(
-            sub_root,
-            PopupKind::Submenu { parent: menu_id },
-            None,
-            Some(Box::new(move |_, _| {
-                c2.fetch_add(1, Ordering::SeqCst);
-            })),
-        );
-        let closed = w.close_popup(menu_id);
-        assert_eq!(closed.len(), 2);
-        assert_eq!(cascade_count.load(Ordering::SeqCst), 2);
+        let _ = sub_root;
+        let closed = w.close_popup(pop_id);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(cascade_count.load(Ordering::SeqCst), 1);
 
         w.interaction.capture_pointer(bg_btn);
         assert_eq!(w.interaction.pointer_capture(), Some(bg_btn));
@@ -168,7 +163,7 @@ fn a11y_zero_cost_gate_and_accesskit_consumer_validation() {
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(LayoutStyle::default().size(px(120.0), px(36.0))),
+                Rc::new(LayoutStyle::default().size(px(120.0), px(36.0))),
                 VisualStyle::default_arc(),
             )
             .unwrap();
@@ -187,7 +182,13 @@ fn a11y_zero_cost_gate_and_accesskit_consumer_validation() {
     headless.step_window(win, 16.0).unwrap();
     headless.key_tap(win, KeyCode::Tab, Modifiers::empty());
 
-    let update = headless.build_a11y_update(win).expect("active a11y update");
+    let update = {
+        let w = headless.window_mut(win).unwrap();
+        w.a11y.activate();
+        w.a11y
+            .build_update(&w.tree, &w.texts, &w.scroll, &w.interaction.focus)
+            .expect("active a11y update")
+    };
     let consumer = accesskit_consumer::Tree::new(update, true);
     let state = consumer.state();
     assert_eq!(state.root().label().as_deref(), Some("Kytrix A11y Window"));
@@ -219,7 +220,9 @@ fn dual_lane_cpu_vs_wgpu_parity_zero_idle_and_motion_only_gates() {
     }
 
     let cpu_img = cpu_app.readback(cpu_win).unwrap();
-    save_snapshot_png(&cpu_img, "target/ui_core_snapshots/terminal_cpu_ref.png").unwrap();
+    cpu_img
+        .save_png("target/ui_core_snapshots/terminal_cpu_ref.png")
+        .unwrap();
 
     if let Ok(mut wgpu_app) = HeadlessApp::new(HeadlessBackend::WgpuAuto)
         .create_window(
@@ -245,9 +248,11 @@ fn dual_lane_cpu_vs_wgpu_parity_zero_idle_and_motion_only_gates() {
         assert!(first_gpu.did_render);
         assert!(first_gpu.render_stats.draw_calls <= 12);
         let gpu_img = wgpu_app.0.readback(wgpu_app.1).unwrap();
-        save_snapshot_png(&gpu_img, "target/ui_core_snapshots/terminal_wgpu.png").unwrap();
+        gpu_img
+            .save_png("target/ui_core_snapshots/terminal_wgpu.png")
+            .unwrap();
 
-        let diff = compare_snapshots(&cpu_img, &gpu_img, 12).unwrap();
+        let diff = cpu_img.diff(&gpu_img, 12).unwrap();
         assert!(
             diff.differing_ratio() < 0.05,
             "CPU vs WGPU diff ratio too high: {:.4} (mean_abs={:.2}, max={})",
@@ -304,7 +309,7 @@ fn build_showcase_scene(
     let root = w.tree.root();
     let _ = w.tree.set_layout_style(
         root,
-        Arc::new(
+        Rc::new(
             LayoutStyle::default()
                 .column()
                 .fill()
@@ -318,7 +323,7 @@ fn build_showcase_scene(
         .create_node(
             root,
             NodeKind::Box,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .row()
                     .height(px(40.0))
@@ -353,7 +358,7 @@ fn build_showcase_scene(
         .create_node(
             header,
             NodeKind::Text(TextNodeId(1)),
-            Arc::new(LayoutStyle::default().flex_grow(1.0)),
+            Rc::new(LayoutStyle::default().flex_grow(1.0)),
             VisualStyle::default_arc(),
         )
         .unwrap();
@@ -373,7 +378,7 @@ fn build_showcase_scene(
         .create_node(
             root,
             NodeKind::Box,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .row()
                     .flex_grow(1.0)
@@ -389,7 +394,7 @@ fn build_showcase_scene(
         .create_node(
             body,
             NodeKind::Box,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .column()
                     .flex_grow(1.0)
@@ -413,7 +418,7 @@ fn build_showcase_scene(
         .create_node(
             chart_box,
             NodeKind::Chart(ChartNodeId(1)),
-            Arc::new(LayoutStyle::default().fill()),
+            Rc::new(LayoutStyle::default().fill()),
             VisualStyle::default_arc(),
         )
         .unwrap();
@@ -449,7 +454,7 @@ fn build_showcase_scene(
         .create_node(
             body,
             NodeKind::Box,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .column()
                     .width(px(220.0))
@@ -476,7 +481,7 @@ fn build_showcase_scene(
             .create_node(
                 book,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .row()
                         .height(px(20.0))
@@ -499,7 +504,7 @@ fn build_showcase_scene(
             .create_node(
                 rbox,
                 NodeKind::Text(TextNodeId(50 + row * 2)),
-                Arc::new(LayoutStyle::default().flex_grow(1.0)),
+                Rc::new(LayoutStyle::default().flex_grow(1.0)),
                 VisualStyle::default_arc(),
             )
             .unwrap();
@@ -522,7 +527,7 @@ fn build_showcase_scene(
             .create_node(
                 rbox,
                 NodeKind::Text(TextNodeId(51 + row * 2)),
-                Arc::new(LayoutStyle::default().width(px(72.0))),
+                Rc::new(LayoutStyle::default().width(px(72.0))),
                 VisualStyle::default_arc(),
             )
             .unwrap();
@@ -558,13 +563,13 @@ fn direct_window_event_mutation_capture_release_hover_and_self_removal() {
         let root = w.tree.root();
         let _ = w
             .tree
-            .set_layout_style(root, Arc::new(LayoutStyle::default().column().fill()));
+            .set_layout_style(root, Rc::new(LayoutStyle::default().column().fill()));
         let row = w
             .tree
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(LayoutStyle::default().row().size(px(300.0), px(60.0))),
+                Rc::new(LayoutStyle::default().row().size(px(300.0), px(60.0))),
                 VisualStyle::default_arc(),
             )
             .unwrap();
@@ -573,7 +578,7 @@ fn direct_window_event_mutation_capture_release_hover_and_self_removal() {
             .create_node(
                 row,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .height_percent(1.0)
                         .flex_grow(0.4)
@@ -589,7 +594,7 @@ fn direct_window_event_mutation_capture_release_hover_and_self_removal() {
             .create_node(
                 row,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .size(px(10.0), px(60.0))
                         .flex_shrink(0.0),
@@ -611,7 +616,7 @@ fn direct_window_event_mutation_capture_release_hover_and_self_removal() {
             .create_node(
                 row,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .height_percent(1.0)
                         .flex_grow(0.6)
@@ -627,7 +632,7 @@ fn direct_window_event_mutation_capture_release_hover_and_self_removal() {
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(LayoutStyle::default().size(px(80.0), px(30.0))),
+                Rc::new(LayoutStyle::default().size(px(80.0), px(30.0))),
                 VisualStyle::default_arc(),
             )
             .unwrap();
@@ -645,10 +650,10 @@ fn direct_window_event_mutation_capture_release_hover_and_self_removal() {
                     window.capture_pointer(sash);
                     let mut f_ls = (**window.tree.layout_style(first).unwrap()).clone();
                     f_ls.taffy.flex_grow = 0.7;
-                    let _ = window.tree.set_layout_style(first, Arc::new(f_ls));
+                    let _ = window.tree.set_layout_style(first, Rc::new(f_ls));
                     let mut s_ls = (**window.tree.layout_style(second).unwrap()).clone();
                     s_ls.taffy.flex_grow = 0.3;
-                    let _ = window.tree.set_layout_style(second, Arc::new(s_ls));
+                    let _ = window.tree.set_layout_style(second, Rc::new(s_ls));
                     window.mark_scene_dirty();
                     Propagation::Stop
                 }
@@ -740,7 +745,7 @@ fn popup_exit_freezes_position_clears_a11y_and_owner_lifecycle() {
     use ui_core::{
         animation::{Easing, PropertyKind, RepeatMode, TransitionCurve},
         interaction::{PopupPlacement, PopupSide},
-        tree::dirty::DirtyFlags,
+        tree::DirtyFlags,
     };
 
     let mut app = HeadlessApp::new(HeadlessBackend::CpuReference);
@@ -763,7 +768,7 @@ fn popup_exit_freezes_position_clears_a11y_and_owner_lifecycle() {
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(220.0), px(140.0))
@@ -793,7 +798,7 @@ fn popup_exit_freezes_position_clears_a11y_and_owner_lifecycle() {
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(LayoutStyle::default().absolute().size(px(180.0), px(100.0))),
+                Rc::new(LayoutStyle::default().absolute().size(px(180.0), px(100.0))),
                 VisualStyle::default_arc(),
             )
             .unwrap();
@@ -802,7 +807,7 @@ fn popup_exit_freezes_position_clears_a11y_and_owner_lifecycle() {
             .create_node(
                 popup,
                 NodeKind::Box,
-                Arc::new(LayoutStyle::default().size(px(180.0), px(28.0))),
+                Rc::new(LayoutStyle::default().size(px(180.0), px(28.0))),
                 VisualStyle::default_arc(),
             )
             .unwrap();
@@ -902,7 +907,7 @@ fn popup_exit_freezes_position_clears_a11y_and_owner_lifecycle() {
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(LayoutStyle::default().absolute().size(px(120.0), px(60.0))),
+                Rc::new(LayoutStyle::default().absolute().size(px(120.0), px(60.0))),
                 VisualStyle::default_arc(),
             )
             .unwrap();

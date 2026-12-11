@@ -1,11 +1,49 @@
+use std::sync::LazyLock;
+
 use ahash::AHashMap;
 use etagere::{AtlasAllocator, size2};
 use parley::FontData;
-
-use crate::{
-    resources::ResourceId,
-    text::raster::{GlyphKey, GlyphPixelFormat, GlyphRasterizer, RasterizedGlyph},
+use swash::{
+    FontRef,
+    scale::{Render, ScaleContext, Source, StrikeWith, image::Content},
+    zeno::{Angle, Format, Transform, Vector},
 };
+
+use crate::{math::fin_f32, resources::premultiply_srgba8, text::shaper::FontKey};
+
+static DARKEN_LUT: LazyLock<[u8; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|i| match i {
+        0 | 255 => i as u8,
+        _ => ((i as f32 / 255.0).powf(0.86) * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+    })
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GlyphKey {
+    pub font_key: FontKey,
+    pub glyph_id: u16,
+    pub size_q: u16,
+    pub subpx_x: u8,
+    pub slant_q: i8,
+}
+
+impl GlyphKey {
+    pub fn new(
+        font_key: FontKey,
+        glyph_id: u16,
+        device_font_size: f32,
+        subpx_x: u8,
+        skew_deg: f32,
+    ) -> Self {
+        Self {
+            font_key,
+            glyph_id,
+            size_q: (fin_f32(device_font_size, 14.0).clamp(1.0, 1024.0) * 4.0).round() as u16,
+            subpx_x: subpx_x & 3,
+            slant_q: (fin_f32(skew_deg, 0.0).clamp(-30.0, 30.0) * 2.0).round() as i8,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AtlasKind {
@@ -17,7 +55,6 @@ pub enum AtlasKind {
 pub struct AtlasEntry {
     pub page: u16,
     pub kind: AtlasKind,
-    pub is_subpixel: bool,
     pub x: u16,
     pub y: u16,
     pub width: u16,
@@ -30,7 +67,8 @@ pub struct AtlasEntry {
 #[derive(Clone, Debug)]
 pub struct AtlasDirtyRect {
     pub page: u16,
-    pub kind: AtlasKind,
+    pub epoch: u64,
+    pub seq: u64,
     pub x: u16,
     pub y: u16,
     pub width: u16,
@@ -43,51 +81,22 @@ struct AtlasPage {
     size: u16,
     allocator: AtlasAllocator,
     epoch: u64,
+    revision: u64,
     last_used_frame: u64,
     backing_rgba8: Vec<u8>,
-}
-
-impl AtlasPage {
-    fn new(kind: AtlasKind, size: u16, epoch: u64, frame: u64) -> Self {
-        let len = (size as usize) * (size as usize) * 4;
-        Self {
-            kind,
-            size,
-            allocator: AtlasAllocator::new(size2(size as i32, size as i32)),
-            epoch,
-            last_used_frame: frame,
-            backing_rgba8: vec![0u8; len],
-        }
-    }
-
-    fn write_subrect(&mut self, x: u16, y: u16, w: u16, h: u16, rgba: &[u8]) {
-        let stride = self.size as usize * 4;
-        let row_bytes = w as usize * 4;
-        for row in 0..(h as usize) {
-            let dst_off = (y as usize + row) * stride + x as usize * 4;
-            let src_off = row * row_bytes;
-            self.backing_rgba8[dst_off..dst_off + row_bytes]
-                .copy_from_slice(&rgba[src_off..src_off + row_bytes]);
-        }
-    }
-}
-
-struct PendingEviction {
-    page: u16,
-    retire_fence: u64,
 }
 
 pub struct GlyphAtlas {
     page_size: u16,
     max_pages: usize,
     pages: Vec<AtlasPage>,
-    glyph_map: AHashMap<GlyphKey, AtlasEntry>,
-    icon_map: AHashMap<(ResourceId, u16, u16), AtlasEntry>,
+    glyph_map: AHashMap<GlyphKey, Option<AtlasEntry>>,
     pending_uploads: Vec<AtlasDirtyRect>,
-    pending_evictions: Vec<PendingEviction>,
-    rasterizer: GlyphRasterizer,
+    scale_cx: ScaleContext,
     current_frame: u64,
     next_epoch: u64,
+    next_seq: u64,
+    min_seq: u64,
     total_upload_bytes: u64,
 }
 
@@ -104,12 +113,12 @@ impl GlyphAtlas {
             max_pages: max_pages.max(2),
             pages: Vec::with_capacity(max_pages.max(2)),
             glyph_map: AHashMap::with_capacity(1024),
-            icon_map: AHashMap::with_capacity(64),
             pending_uploads: Vec::with_capacity(64),
-            pending_evictions: Vec::new(),
-            rasterizer: GlyphRasterizer::new(),
+            scale_cx: ScaleContext::new(),
             current_frame: 1,
             next_epoch: 1,
+            next_seq: 0,
+            min_seq: 0,
             total_upload_bytes: 0,
         }
     }
@@ -117,289 +126,227 @@ impl GlyphAtlas {
     pub fn page_size(&self) -> u16 {
         self.page_size
     }
-
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
-
-    pub fn page_pixels(&self, page: u16) -> Option<(u16, &[u8])> {
-        let p = self.pages.get(page as usize)?;
-        Some((p.size, &p.backing_rgba8))
+    pub fn page_info(&self, p: u16) -> Option<(AtlasKind, u16, u64, u64, &[u8])> {
+        self.pages.get(p as usize).map(|pg| {
+            (
+                pg.kind,
+                pg.size,
+                pg.epoch,
+                pg.revision,
+                pg.backing_rgba8.as_slice(),
+            )
+        })
     }
-
-    pub fn page_kind(&self, page: u16) -> Option<AtlasKind> {
-        self.pages.get(page as usize).map(|p| p.kind)
+    pub fn current_seq(&self) -> u64 {
+        self.next_seq
     }
-
-    pub fn begin_frame(&mut self, frame: u64, completed_gpu_fence: u64) {
+    pub fn dirty_since(&self, after_seq: u64) -> Option<&[AtlasDirtyRect]> {
+        if after_seq < self.min_seq {
+            return None;
+        }
+        let pos = self.pending_uploads.partition_point(|r| r.seq <= after_seq);
+        Some(&self.pending_uploads[pos..])
+    }
+    pub fn drain_dirty_uploads(&mut self) -> Vec<AtlasDirtyRect> {
+        self.min_seq = self.next_seq;
+        std::mem::take(&mut self.pending_uploads)
+    }
+    pub fn total_upload_bytes(&self) -> u64 {
+        self.total_upload_bytes
+    }
+    pub fn begin_frame(&mut self, frame: u64, _completed_gpu_fence: u64) {
         self.current_frame = frame;
-        self.reclaim_retired_pages(completed_gpu_fence);
     }
 
     pub fn get_or_rasterize(
         &mut self,
         font_data: &FontData,
         key: GlyphKey,
-        current_gpu_fence: u64,
+        _gpu_fence: u64,
     ) -> Option<AtlasEntry> {
-        if let Some(&entry) = self.glyph_map.get(&key) {
-            if let Some(page) = self.pages.get_mut(entry.page as usize)
-                && page.epoch == entry.epoch
+        if let Some(&opt) = self.glyph_map.get(&key) {
+            let entry = opt?;
+            if let Some(p) = self.pages.get_mut(entry.page as usize)
+                && p.epoch == entry.epoch
             {
-                page.last_used_frame = self.current_frame;
+                p.last_used_frame = self.current_frame;
                 return Some(entry);
             }
             self.glyph_map.remove(&key);
         }
-        let rasterized = self.rasterizer.rasterize(font_data, key)?;
-        let entry = self.insert_rasterized(rasterized, current_gpu_fence)?;
-        self.glyph_map.insert(key, entry);
-        Some(entry)
-    }
-
-    pub fn insert_icon(
-        &mut self,
-        resource: ResourceId,
-        width: u16,
-        height: u16,
-        premul_rgba8: &[u8],
-        current_gpu_fence: u64,
-    ) -> Option<AtlasEntry> {
-        if width == 0 || height == 0 || width > 512 || height > 512 {
+        let fref = FontRef::from_index(font_data.data.as_ref(), font_data.index as usize)?;
+        let size = (key.size_q as f32 * 0.25).max(0.25);
+        let mut scaler = self
+            .scale_cx
+            .builder(fref)
+            .size(size)
+            .hint(size <= 48.0)
+            .normalized_coords([0i16; 0])
+            .build();
+        let mut render = Render::new(&[
+            Source::ColorOutline(0),
+            Source::ColorBitmap(StrikeWith::BestFit),
+            Source::Outline,
+            Source::Bitmap(StrikeWith::BestFit),
+        ]);
+        render.format(Format::Alpha);
+        render.offset(Vector::new(key.subpx_x as f32 * 0.25, 0.0));
+        if key.slant_q != 0 {
+            render.transform(Some(Transform::skew(
+                Angle::from_radians(-(key.slant_q as f32 * 0.5).to_radians()),
+                Angle::ZERO,
+            )));
+        }
+        let Some(img) = render.render(&mut scaler, key.glyph_id) else {
+            self.glyph_map.insert(key, None);
+            return None;
+        };
+        let (w, h) = (img.placement.width, img.placement.height);
+        if w == 0 || h == 0 || w > u16::MAX as u32 || h > u16::MAX as u32 {
+            self.glyph_map.insert(key, None);
             return None;
         }
-        let key = (resource, width, height);
-        if let Some(&entry) = self.icon_map.get(&key)
-            && let Some(page) = self.pages.get_mut(entry.page as usize)
-            && page.epoch == entry.epoch
-        {
-            page.last_used_frame = self.current_frame;
-            return Some(entry);
-        }
-        let entry = self.allocate_and_upload(
-            AtlasKind::Color,
-            false,
-            width,
-            height,
-            0,
-            0,
-            premul_rgba8,
-            current_gpu_fence,
-        )?;
-        self.icon_map.insert(key, entry);
+        let (bx, by) = (
+            img.placement.left.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            img.placement.top.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        );
+        let (kind, rgba) = if img.content == Content::Color {
+            let mut px = img.data;
+            premultiply_srgba8(&mut px);
+            (AtlasKind::Color, px)
+        } else {
+            let (lut, darken) = (&*DARKEN_LUT, size <= 28.0);
+            let mut out = vec![0u8; img.data.len() * 4];
+            for (dst, &a) in out.as_chunks_mut::<4>().0.iter_mut().zip(&img.data) {
+                *dst = [if darken { lut[a as usize] } else { a }; 4];
+            }
+            (AtlasKind::Mask, out)
+        };
+        let entry = self.alloc_upload(kind, w as u16, h as u16, bx, by, &rgba)?;
+        self.glyph_map.insert(key, Some(entry));
         Some(entry)
     }
 
-    pub fn drain_dirty_uploads(&mut self) -> Vec<AtlasDirtyRect> {
-        std::mem::take(&mut self.pending_uploads)
-    }
-
-    pub fn total_upload_bytes(&self) -> u64 {
-        self.total_upload_bytes
-    }
-
-    pub fn cached_glyph_count(&self) -> usize {
-        self.glyph_map.len()
-    }
-
-    fn insert_rasterized(
-        &mut self,
-        glyph: RasterizedGlyph,
-        current_gpu_fence: u64,
-    ) -> Option<AtlasEntry> {
-        let (kind, is_subpixel, rgba) = match glyph.format {
-            GlyphPixelFormat::Alpha8 => {
-                let mut out = vec![0u8; glyph.pixels.len() * 4];
-                for (i, &a) in glyph.pixels.iter().enumerate() {
-                    let off = i * 4;
-                    out[off] = a;
-                    out[off + 1] = a;
-                    out[off + 2] = a;
-                    out[off + 3] = a;
-                }
-                (AtlasKind::Mask, false, out)
-            }
-            GlyphPixelFormat::SubpixelRgba8 => (AtlasKind::Mask, true, glyph.pixels),
-            GlyphPixelFormat::ColorPremulRgba8 => (AtlasKind::Color, false, glyph.pixels),
-        };
-        self.allocate_and_upload(
-            kind,
-            is_subpixel,
-            glyph.width,
-            glyph.height,
-            glyph.bearing_x,
-            glyph.bearing_y,
-            &rgba,
-            current_gpu_fence,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn allocate_and_upload(
+    fn alloc_upload(
         &mut self,
         kind: AtlasKind,
-        is_subpixel: bool,
-        width: u16,
-        height: u16,
-        bearing_x: i16,
-        bearing_y: i16,
+        w: u16,
+        h: u16,
+        bx: i16,
+        by: i16,
         rgba8: &[u8],
-        current_gpu_fence: u64,
     ) -> Option<AtlasEntry> {
-        let padded_w = width.saturating_add(2);
-        let padded_h = height.saturating_add(2);
-        if padded_w > self.page_size || padded_h > self.page_size {
+        let (pw, ph) = (w.saturating_add(2), h.saturating_add(2));
+        if rgba8.len() < w as usize * h as usize * 4 || pw > self.page_size || ph > self.page_size {
             return None;
         }
-        let alloc_size = size2(padded_w as i32, padded_h as i32);
-
-        for (idx, page) in self.pages.iter_mut().enumerate() {
-            if page.kind != kind {
-                continue;
-            }
-            if let Some(alloc) = page.allocator.allocate(alloc_size) {
-                let x = alloc.rectangle.min.x as u16 + 1;
-                let y = alloc.rectangle.min.y as u16 + 1;
-                page.last_used_frame = self.current_frame;
-                return Some(self.record_upload(
-                    idx as u16,
-                    kind,
-                    is_subpixel,
-                    x,
-                    y,
-                    width,
-                    height,
-                    bearing_x,
-                    bearing_y,
-                    rgba8,
-                ));
-            }
-        }
-
-        if self.pages.len() < self.max_pages {
+        let sz = size2(pw as i32, ph as i32);
+        let (page_idx, rect) = if let Some(hit) =
+            self.pages.iter_mut().enumerate().find_map(|(i, p)| {
+                (p.kind == kind)
+                    .then(|| p.allocator.allocate(sz).map(|a| (i as u16, a.rectangle)))
+                    .flatten()
+            }) {
+            self.pages[hit.0 as usize].last_used_frame = self.current_frame;
+            hit
+        } else {
             let epoch = self.next_epoch;
             self.next_epoch += 1;
-            let page_idx = self.pages.len() as u16;
-            self.pages.push(AtlasPage::new(
-                kind,
-                self.page_size,
-                epoch,
-                self.current_frame,
-            ));
-            let alloc = self.pages[page_idx as usize]
-                .allocator
-                .allocate(alloc_size)?;
-            let x = alloc.rectangle.min.x as u16 + 1;
-            let y = alloc.rectangle.min.y as u16 + 1;
-            return Some(self.record_upload(
-                page_idx,
-                kind,
-                is_subpixel,
-                x,
-                y,
-                width,
-                height,
-                bearing_x,
-                bearing_y,
-                rgba8,
-            ));
+            let idx = if self.pages.len() < self.max_pages {
+                let (i, s) = (self.pages.len() as u16, self.page_size);
+                self.pages.push(AtlasPage {
+                    kind,
+                    size: s,
+                    allocator: AtlasAllocator::new(size2(s as i32, s as i32)),
+                    epoch,
+                    revision: 0,
+                    last_used_frame: self.current_frame,
+                    backing_rgba8: vec![0u8; s as usize * s as usize * 4],
+                });
+                i
+            } else {
+                let v = self
+                    .pages
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, p)| (p.kind != kind, p.last_used_frame))?
+                    .0 as u16;
+                let p = &mut self.pages[v as usize];
+                p.kind = kind;
+                p.allocator.clear();
+                p.backing_rgba8.fill(0);
+                (p.epoch, p.last_used_frame) = (epoch, self.current_frame);
+                self.glyph_map.retain(|_, e| e.is_none_or(|e| e.page != v));
+                self.pending_uploads.retain(|u| u.page != v);
+                v
+            };
+            (
+                idx,
+                self.pages[idx as usize].allocator.allocate(sz)?.rectangle,
+            )
+        };
+        let (x, y, sr, dr) = (
+            rect.min.x as u16 + 1,
+            rect.min.y as u16 + 1,
+            w as usize * 4,
+            pw as usize * 4,
+        );
+        let mut padded = vec![0u8; pw as usize * ph as usize * 4];
+        for row in 0..h as usize {
+            let (so, doff) = (row * sr, (row + 1) * dr + 4);
+            padded[doff..doff + sr].copy_from_slice(&rgba8[so..so + sr]);
+            if kind == AtlasKind::Color {
+                padded[doff - 4..doff].copy_from_slice(&rgba8[so..so + 4]);
+                padded[doff + sr..doff + sr + 4].copy_from_slice(&rgba8[so + sr - 4..so + sr]);
+            }
         }
-
-        let victim = self
-            .pages
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.kind == kind)
-            .min_by_key(|(_, p)| p.last_used_frame)
-            .map(|(i, _)| i as u16)?;
-        self.evict_page(victim, current_gpu_fence);
-        let alloc = self.pages[victim as usize].allocator.allocate(alloc_size)?;
-        let x = alloc.rectangle.min.x as u16 + 1;
-        let y = alloc.rectangle.min.y as u16 + 1;
-        Some(self.record_upload(
-            victim,
-            kind,
-            is_subpixel,
-            x,
-            y,
-            width,
-            height,
-            bearing_x,
-            bearing_y,
-            rgba8,
-        ))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_upload(
-        &mut self,
-        page_idx: u16,
-        kind: AtlasKind,
-        is_subpixel: bool,
-        x: u16,
-        y: u16,
-        width: u16,
-        height: u16,
-        bearing_x: i16,
-        bearing_y: i16,
-        rgba8: &[u8],
-    ) -> AtlasEntry {
-        let padded_w = width + 2;
-        let padded_h = height + 2;
-        let mut padded = vec![0u8; (padded_w as usize) * (padded_h as usize) * 4];
-        let src_row = width as usize * 4;
-        let dst_row = padded_w as usize * 4;
-        for row in 0..(height as usize) {
-            let src_off = row * src_row;
-            let dst_off = (row + 1) * dst_row + 4;
-            padded[dst_off..dst_off + src_row].copy_from_slice(&rgba8[src_off..src_off + src_row]);
+        if kind == AtlasKind::Color && h > 0 {
+            padded.copy_within(dr..dr * 2, 0);
+            padded.copy_within(
+                h as usize * dr..(h as usize + 1) * dr,
+                (h as usize + 1) * dr,
+            );
         }
         let page = &mut self.pages[page_idx as usize];
-        page.write_subrect(x - 1, y - 1, padded_w, padded_h, &padded);
+        let stride = page.size as usize * 4;
+        for row in 0..ph as usize {
+            let doff = ((y - 1) as usize + row) * stride + (x - 1) as usize * 4;
+            page.backing_rgba8[doff..doff + dr].copy_from_slice(&padded[row * dr..(row + 1) * dr]);
+        }
         let epoch = page.epoch;
+        page.revision += 1;
+        self.next_seq += 1;
         self.total_upload_bytes += padded.len() as u64;
+        if self.pending_uploads.len() >= 512 {
+            self.pending_uploads.drain(..256);
+            self.min_seq = self
+                .pending_uploads
+                .first()
+                .map_or(self.next_seq, |r| r.seq);
+        }
         self.pending_uploads.push(AtlasDirtyRect {
             page: page_idx,
-            kind,
+            epoch,
+            seq: self.next_seq,
             x: x - 1,
             y: y - 1,
-            width: padded_w,
-            height: padded_h,
+            width: pw,
+            height: ph,
             pixels: padded,
         });
-        AtlasEntry {
+        Some(AtlasEntry {
             page: page_idx,
             kind,
-            is_subpixel,
             x,
             y,
-            width,
-            height,
-            bearing_x,
-            bearing_y,
+            width: w,
+            height: h,
+            bearing_x: bx,
+            bearing_y: by,
             epoch,
-        }
-    }
-
-    fn evict_page(&mut self, page_idx: u16, current_gpu_fence: u64) {
-        let epoch = self.next_epoch;
-        self.next_epoch += 1;
-        let page = &mut self.pages[page_idx as usize];
-        page.allocator.clear();
-        page.backing_rgba8.fill(0);
-        page.epoch = epoch;
-        page.last_used_frame = self.current_frame;
-        self.glyph_map.retain(|_, v| v.page != page_idx);
-        self.icon_map.retain(|_, v| v.page != page_idx);
-        self.pending_evictions.push(PendingEviction {
-            page: page_idx,
-            retire_fence: current_gpu_fence,
-        });
-    }
-
-    fn reclaim_retired_pages(&mut self, completed_gpu_fence: u64) {
-        self.pending_evictions.retain(|e| {
-            e.retire_fence > completed_gpu_fence || (e.page as usize) >= self.pages.len()
-        });
+        })
     }
 }

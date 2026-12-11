@@ -26,10 +26,13 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
         app::{App, FramePacer},
         math::{LogicalSize, px},
         platform::{
-            Clipboard, Dispatcher, PlatformWindow, WindowConfig,
-            windows::{ChromeLayout, Win32Clipboard, Win32EventLoop, Win32Window},
+            types::{Clipboard, Dispatcher, WindowConfig},
+            windows::{
+                chrome::ChromeLayout, clipboard::Win32Clipboard, event_loop::Win32EventLoop,
+                window::Win32Window,
+            },
         },
-        render::{WgpuBackendMode, WgpuRenderer, WgpuSurfaceBackend},
+        render::wgpu_backend::{WgpuBackendMode, WgpuRenderer},
     };
 
     use crate::{
@@ -45,12 +48,10 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
         min_size: Some(LogicalSize::new(px(800.0), px(600.0))),
         max_size: None,
         resizable: true,
-        decorated: false,
         borderless_chrome: true,
     })?;
 
-    let (mut renderer, mut surface) =
-        WgpuRenderer::new_for_window(&os_window, WgpuBackendMode::Auto, true)?;
+    let mut renderer = WgpuRenderer::new_for_window(&os_window, WgpuBackendMode::Auto, true)?;
 
     let mut app = App::new();
     let win_id = app.create_window("Kytrix", os_window.size(), os_window.scale_factor());
@@ -74,14 +75,13 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
         let alive = os_window.pump_with_live_resize(&event_loop, |size, scale| {
             let phys_w = (size.width.value() * scale.value()).round().max(1.0) as u32;
             let phys_h = (size.height.value() * scale.value()).round().max(1.0) as u32;
-            surface.resize(renderer.device(), phys_w, phys_h);
+            renderer.resize(phys_w, phys_h);
             if let Some((window, reactive)) = app.window_and_reactive_mut(win_id) {
                 window.resize(size, scale);
                 let _ = shell.tick_frame(window, reactive, 0.0);
             }
             let now_s = start_instant.elapsed().as_secs_f64();
-            let mut backend = WgpuSurfaceBackend::new(&mut renderer, &mut surface);
-            let _ = app.step_window_with(win_id, now_s, 0.0, &mut backend);
+            let _ = app.step_window_with(win_id, now_s, 0.0, &mut renderer);
         });
         if !alive || os_window.close_requested() {
             break;
@@ -94,7 +94,7 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
                     window.resize(*size, *scale);
                     let phys_w = (size.width.value() * scale.value()).round().max(1.0) as u32;
                     let phys_h = (size.height.value() * scale.value()).round().max(1.0) as u32;
-                    surface.resize(renderer.device(), phys_w, phys_h);
+                    renderer.resize(phys_w, phys_h);
                 } else if let ui_core::event::InputKind::WindowScaleChanged { scale } = input {
                     window.resize(os_window.size(), *scale);
                 }
@@ -132,11 +132,8 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
         }
 
         let now_s = start_instant.elapsed().as_secs_f64();
-        let mut backend = WgpuSurfaceBackend::new(&mut renderer, &mut surface);
-        let outcome = app.step_window_with(win_id, now_s, dt_s, &mut backend)?;
-        if outcome.idle {
-            pacer.record_idle();
-        } else {
+        let outcome = app.step_window_with(win_id, now_s, dt_s, &mut renderer)?;
+        if !outcome.idle {
             pacer.record_rendered(now_s, dt_s * 1000.0);
         }
 
@@ -148,12 +145,7 @@ pub fn run_desktop_app(services: ShellServices) -> Result<(), ui_core::error::En
                 .and_then(|n| window.tree.geometry(n))
                 .map(|g| {
                     let (_, dev) = window.scale.snap_rect(g.world_rect);
-                    [
-                        dev.x0.value(),
-                        dev.y0.value(),
-                        dev.width().value(),
-                        dev.height().value(),
-                    ]
+                    [dev[0], dev[1], dev[2] - dev[0], dev[3] - dev[1]]
                 });
             let drag_rects = shell.titlebar().compute_drag_rects(window);
             os_window.set_chrome_layout(ChromeLayout {

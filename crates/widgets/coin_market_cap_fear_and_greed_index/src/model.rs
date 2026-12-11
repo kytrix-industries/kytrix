@@ -258,7 +258,8 @@ fn localize_kytrix_error(error: &KytrixError, lang: &LanguageState) -> SmolStr {
 pub fn logged_out_notice(lang: &LanguageState) -> NoticeSpec {
     let raw = lang.text("widget.coin_market_cap_fear_and_greed_index.logged_out");
     let clean = strip_paragraph_markup(raw.as_str());
-    NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(ui_kit::kit::IconName::Lock))
+    NoticeSpec::new(LocalizedText::literal(clean))
+        .with_icon(Some(ui_kit::kit::icon::IconName::Lock))
 }
 
 pub fn strip_paragraph_markup(raw: &str) -> SmolStr {

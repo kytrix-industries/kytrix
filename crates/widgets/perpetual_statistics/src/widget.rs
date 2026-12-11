@@ -16,10 +16,18 @@ use ui_core::{
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPoint, LogicalSize, px},
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
-    text::{TextAlign, TextContent},
+    text::shaper::{TextAlign, TextContent},
     tree::{DirtyFlags, NodeId},
 };
-use ui_kit::prelude::*;
+use ui_kit::{
+    controls::{
+        button::{ButtonTone, IconButton},
+        select::{Select, SelectOption},
+    },
+    finance::plot_frame::{PlotTooltipPlacement, mount_clamped_tooltip},
+    kit::{context::UiContext, icon::IconName},
+    theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
+};
 use widget::prelude::*;
 
 use crate::{
@@ -1151,7 +1159,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
         if has_left {
             let _ = ctx.ui.window.tree.set_layout_style(
                 self.left_axis_col,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .column()
                         .width(px(left_w))
@@ -1164,7 +1172,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
         }
         let _ = ctx.ui.window.tree.set_layout_style(
             self.right_axis_col,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .column()
                     .width(px(right_w))
@@ -1507,13 +1515,11 @@ fn clear_subtree(ui: &mut UiContext<'_>, parent: NodeId) {
     for child in children {
         remove_subtree_clean(ui, child);
     }
-    ui.window.layout.clear_cache(parent);
 }
 
 fn remove_subtree_clean(ui: &mut UiContext<'_>, root: NodeId) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        ui.window.layout.clear_cache(node);
         let mut child = ui.window.tree.first_child(node);
         while let Some(c) = child {
             stack.push(c);

@@ -14,8 +14,11 @@ use ui_core::{
     tree::NodeId,
 };
 use ui_kit::{
-    controls::{AlertBanner, AlertTone, Badge, BadgeTone, Button, ButtonTone, Spinner},
-    kit::{IconName, Separator, UiContext},
+    controls::{
+        button::{Button, ButtonTone},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
+    },
+    kit::{context::UiContext, icon::IconName, surface::Separator},
     theme::{ControlSize, TextRole},
 };
 

@@ -10,12 +10,27 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     interaction::PopupId,
     math::{LogicalEdges, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::{TextOverflow, TextWrap},
+    text::shaper::{TextOverflow, TextWrap},
     tree::{FocusPolicy, NodeId},
 };
-use ui_kit::{controls::virtual_list::ScrollCallback, kit::wire_click_handler, prelude::*};
+use ui_kit::{
+    controls::{
+        button::{Button, ButtonTone},
+        feedback::{Badge, BadgeTone, Spinner},
+        input::TextInput,
+        overlay::Dialog,
+        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+    },
+    kit::{
+        context::UiContext,
+        icon::IconName,
+        interactive::wire_click_handler,
+        surface::{ContentBox, EmptyState},
+    },
+    theme::{ControlSize, SurfaceRole, TextRole},
+};
 use widget::services::LanguageState;
 
 use crate::{
@@ -688,7 +703,6 @@ fn mount_event_card_row(
 pub fn clear_layout_cache_recursive(ui: &mut UiContext<'_>, root: NodeId) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        ui.window.layout.clear_cache(node);
         let mut child = ui.window.tree.first_child(node);
         while let Some(c) = child {
             stack.push(c);
@@ -698,20 +712,7 @@ pub fn clear_layout_cache_recursive(ui: &mut UiContext<'_>, root: NodeId) {
 }
 
 pub fn remove_subtree_and_cache(ui: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    let mut removed = Vec::with_capacity(16);
-    while let Some(node) = stack.pop() {
-        removed.push(node);
-        let mut child = ui.window.tree.first_child(node);
-        while let Some(c) = child {
-            stack.push(c);
-            child = ui.window.tree.next_sibling(c);
-        }
-    }
     ui.window.remove_node(root);
-    for node in removed {
-        ui.window.layout.clear_cache(node);
-    }
 }
 
 pub fn clear_children_and_cache(ui: &mut UiContext<'_>, parent: NodeId) {
@@ -719,5 +720,4 @@ pub fn clear_children_and_cache(ui: &mut UiContext<'_>, parent: NodeId) {
     for child in children {
         remove_subtree_and_cache(ui, child);
     }
-    ui.window.layout.clear_cache(parent);
 }

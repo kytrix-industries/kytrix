@@ -17,7 +17,3 @@ pub mod scene;
 pub mod style;
 pub mod text;
 pub mod tree;
-
-pub fn engine_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
-}

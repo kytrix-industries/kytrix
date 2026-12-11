@@ -7,8 +7,12 @@ use ui_core::{
     tree::NodeId,
 };
 use ui_kit::{
-    controls::{Badge, BadgeTone, Button, ButtonTone, SegmentedControl, SegmentedOption, Switch},
-    kit::{Separator, UiContext},
+    controls::{
+        button::{Button, ButtonTone, SegmentedControl, SegmentedOption},
+        feedback::{Badge, BadgeTone},
+        toggle::Switch,
+    },
+    kit::{context::UiContext, surface::Separator},
     theme::{ControlSize, TextRole},
 };
 

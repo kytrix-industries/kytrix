@@ -4,12 +4,15 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     math::{LogicalEdges, px},
     style::{LayoutStyle, VisualStyle},
-    text::TextWrap,
+    text::shaper::TextWrap,
     tree::{NodeId, ScrollAxes},
 };
 use ui_kit::{
-    controls::{ButtonTone, CheckState, Checkbox, IconButton},
-    kit::{IconName, UiContext},
+    controls::{
+        button::{ButtonTone, IconButton},
+        toggle::{CheckState, Checkbox},
+    },
+    kit::{context::UiContext, icon::IconName},
     theme::{ControlSize, SurfaceRole, TextRole},
 };
 use widget::services::LanguageState;

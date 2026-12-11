@@ -1,32 +1,26 @@
 use std::ptr;
 
 use windows::Win32::{
-    Foundation::{HANDLE, HGLOBAL, HWND},
-    System::{
-        DataExchange::{
-            CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
-        },
-        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-        Ole::CF_UNICODETEXT,
-    },
+    Foundation::*,
+    System::{DataExchange::*, Memory::*, Ole::CF_UNICODETEXT},
 };
 
-use crate::{error::PlatformError, platform::Clipboard};
+use crate::{
+    error::PlatformError,
+    platform::{types::Clipboard, windows::window::to_wide},
+};
 
-struct ClipboardGuard;
-
-impl Drop for ClipboardGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseClipboard();
-        }
-    }
-}
-
-fn open_clipboard_bounded(owner: HWND) -> Result<ClipboardGuard, PlatformError> {
+fn with_clipboard<R>(
+    owner: HWND,
+    f: impl FnOnce() -> Result<R, PlatformError>,
+) -> Result<R, PlatformError> {
     for _ in 0..8 {
         if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
-            return Ok(ClipboardGuard);
+            let res = f();
+            unsafe {
+                let _ = CloseClipboard();
+            }
+            return res;
         }
         std::thread::yield_now();
     }
@@ -46,45 +40,47 @@ impl Win32Clipboard {
 
 impl Clipboard for Win32Clipboard {
     fn get_text(&mut self) -> Result<String, PlatformError> {
-        let _guard = open_clipboard_bounded(self.owner)?;
-        let handle = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }
-            .map_err(|e| PlatformError::Clipboard(e.to_string().into()))?;
-        let hglobal = HGLOBAL(handle.0);
-        let ptr_u16 = unsafe { GlobalLock(hglobal) } as *const u16;
-        if ptr_u16.is_null() {
-            return Err(PlatformError::Clipboard("failed to lock clipboard".into()));
-        }
-        let mut len = 0usize;
-        unsafe {
-            while *ptr_u16.add(len) != 0 {
-                len += 1;
+        with_clipboard(self.owner, || {
+            let h = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }
+                .map_err(|e| PlatformError::Clipboard(e.to_string().into()))?;
+            let (hg, max) = (HGLOBAL(h.0), unsafe { GlobalSize(HGLOBAL(h.0)) } / 2);
+            let p = unsafe { GlobalLock(hg) } as *const u16;
+            if p.is_null() {
+                return Err(PlatformError::Clipboard("failed to lock clipboard".into()));
             }
-            let slice = std::slice::from_raw_parts(ptr_u16, len);
-            let text = String::from_utf16_lossy(slice);
-            let _ = GlobalUnlock(hglobal);
-            Ok(text)
-        }
+            unsafe {
+                let len = (0..max).take_while(|&i| *p.add(i) != 0).count();
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+                let _ = GlobalUnlock(hg);
+                Ok(text)
+            }
+        })
     }
 
     fn set_text(&mut self, text: &str) -> Result<(), PlatformError> {
-        let _guard = open_clipboard_bounded(self.owner)?;
-        unsafe { EmptyClipboard() }.map_err(|e| PlatformError::Clipboard(e.to_string().into()))?;
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = wide.len() * std::mem::size_of::<u16>();
-        let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }
-            .map_err(|e| PlatformError::Clipboard(e.to_string().into()))?;
-        let dst = unsafe { GlobalLock(hglobal) } as *mut u16;
-        if dst.is_null() {
-            return Err(PlatformError::Clipboard(
-                "failed to lock global alloc".into(),
-            ));
-        }
-        unsafe {
-            ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-            let _ = GlobalUnlock(hglobal);
-            SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hglobal.0)))
-                .map_err(|e| PlatformError::Clipboard(e.to_string().into()))?;
-        }
-        Ok(())
+        with_clipboard(self.owner, || {
+            let err = |e: windows::core::Error| PlatformError::Clipboard(e.to_string().into());
+            unsafe { EmptyClipboard() }.map_err(err)?;
+            let wide = to_wide(text);
+            let hg = unsafe { GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) }.map_err(err)?;
+            let dst = unsafe { GlobalLock(hg) } as *mut u16;
+            if dst.is_null() {
+                unsafe {
+                    let _ = GlobalFree(Some(hg));
+                }
+                return Err(PlatformError::Clipboard(
+                    "failed to lock global alloc".into(),
+                ));
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                let _ = GlobalUnlock(hg);
+                if let Err(e) = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hg.0))) {
+                    let _ = GlobalFree(Some(hg));
+                    return Err(err(e));
+                }
+            }
+            Ok(())
+        })
     }
 }

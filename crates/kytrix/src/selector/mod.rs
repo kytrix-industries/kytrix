@@ -11,7 +11,7 @@ use market_model::{CapabilityId, InstrumentKind};
 use smol_str::SmolStr;
 use ui_core::{app::Window, event::KeyCode, math::LogicalSize, tree::NodeId};
 use ui_kit::{
-    kit::{OverlayDirection, OverlayTransition},
+    kit::interactive::{OverlayDirection, OverlayTransition},
     theme::{Theme, ThemeConfig},
 };
 use widget::{

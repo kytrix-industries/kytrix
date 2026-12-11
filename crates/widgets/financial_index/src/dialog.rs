@@ -9,12 +9,27 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     interaction::PopupId,
     math::{LogicalEdges, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::{TextOverflow, TextStyle, TextWrap},
+    text::shaper::{TextOverflow, TextStyle, TextWrap},
     tree::{FocusPolicy, NodeId},
 };
-use ui_kit::{controls::virtual_list::ScrollCallback, kit::wire_click_handler, prelude::*};
+use ui_kit::{
+    controls::{
+        button::{Button, ButtonTone},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
+        input::TextInput,
+        overlay::Dialog,
+        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+    },
+    kit::{
+        context::UiContext,
+        icon::{Icon, IconName},
+        interactive::wire_click_handler,
+        surface::{ContentBox, EmptyState, Separator},
+    },
+    theme::{ControlSize, SurfaceRole, TextRole},
+};
 use widget::services::LanguageState;
 
 use crate::{

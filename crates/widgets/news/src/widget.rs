@@ -5,7 +5,7 @@ use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::tree::NodeId;
-use ui_kit::kit::IconName;
+use ui_kit::kit::icon::IconName;
 use widget::prelude::*;
 
 use crate::{

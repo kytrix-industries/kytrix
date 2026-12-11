@@ -6,7 +6,13 @@ use market_model::{
 };
 use time::UtcOffset;
 use ui_core::{math::px, style::LayoutStyle, tree::NodeId};
-use ui_kit::prelude::*;
+use ui_kit::{
+    finance::{
+        data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
+        numeric::NumericText,
+    },
+    kit::icon::IconName,
+};
 use widget::{prelude::*, status::clear_children};
 
 use crate::{

@@ -12,12 +12,12 @@ use ui_core::{
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::{DomDumpNode, HeadlessApp, HeadlessBackend},
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
-    platform::Dispatcher,
-    render::RgbaImage,
+    platform::types::Dispatcher,
+    render::types::RgbaImage,
     tree::{NodeId, WindowId},
 };
 use ui_kit::{
-    kit::{CanvasRoot, UiContext},
+    kit::{context::UiContext, surface::CanvasRoot},
     theme::{Density, MarketColorScheme, ThemeConfig, ThemeSignal},
 };
 
@@ -532,9 +532,7 @@ impl WidgetTestHarness {
     }
 
     pub fn save_png(&mut self, path: impl AsRef<Path>) {
-        self.headless
-            .render_and_save_png(self.win, path)
-            .expect("save png");
+        self.readback().save_png(path).expect("save png");
     }
 
     pub fn run_standard_ui_gates(&mut self) {

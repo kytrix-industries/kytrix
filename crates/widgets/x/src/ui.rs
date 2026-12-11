@@ -9,13 +9,25 @@ use ui_core::{
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPoint, LogicalPx, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     resources::{ImageContent, ImageFit},
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::{TextContent, TextOverflow, TextSpan, TextWrap},
+    text::shaper::{TextContent, TextOverflow, TextSpan, TextWrap},
     tree::{DirtyFlags, NodeId, NodeKind, VirtualListState},
 };
-use ui_kit::{controls::virtual_list::ScrollCallback, kit::wire_click_handler, prelude::*};
+use ui_kit::{
+    controls::{
+        button::{Button, ButtonTone, IconButton},
+        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+    },
+    kit::{
+        context::UiContext,
+        icon::{Icon, IconName},
+        interactive::wire_click_handler,
+        surface::ContentBox,
+    },
+    theme::{ControlSize, SurfaceRole, TextRole, blend_over},
+};
 use widget::services::LanguageState;
 
 use crate::model::{
@@ -66,7 +78,6 @@ pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) 
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        ctx.window.layout.clear_cache(node);
         let mut child = ctx.window.tree.first_child(node);
         while let Some(next) = child {
             stack.push(next);
@@ -79,7 +90,6 @@ pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
 fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
     let mut cursor = Some(start);
     while let Some(node) = cursor {
-        ctx.window.layout.clear_cache(node);
         cursor = ctx.window.tree.parent(node);
     }
     let root = ctx.window.tree.root();
@@ -295,8 +305,13 @@ pub fn build_feed_virtual_model(
         .filter_map(|idx| feed.get(idx))
         .map(|item| estimate_tweet_row_height(item, avail_width))
         .collect();
+    let avg = if extents.is_empty() {
+        112.0
+    } else {
+        extents.iter().sum::<f32>() / extents.len() as f32
+    };
     VirtualListModel {
-        list: VirtualListState::variable(&extents, 0),
+        list: VirtualListState::uniform(extents.len(), px(avg), 0),
         scroll_y: LogicalPx::ZERO,
         viewport_height: viewport_height.max(px(80.0)),
         keep_on_newest: false,
@@ -700,7 +715,7 @@ fn render_tweet_text(
         .create_node(
             parent,
             NodeKind::Text(UiContext::alloc_text_id()),
-            Arc::new(LayoutStyle::default().width_percent(1.0).min_width(px(0.0))),
+            Rc::new(LayoutStyle::default().width_percent(1.0).min_width(px(0.0))),
             VisualStyle::default_arc(),
         )
         .expect("tweet text requires live parent");
@@ -869,7 +884,7 @@ fn render_media_tile(
             msg_style.wrap = TextWrap::NoWrap;
             msg_style.overflow = TextOverflow::Ellipsis;
             msg_style.max_lines = Some(1);
-            msg_style.align = ui_core::text::TextAlign::Center;
+            msg_style.align = ui_core::text::shaper::TextAlign::Center;
             ctx.mount_text_styled(
                 col,
                 failed_label,

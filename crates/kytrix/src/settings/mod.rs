@@ -30,11 +30,16 @@ use ui_core::{
 };
 use ui_kit::{
     controls::{
-        AlertBanner, AlertTone, Badge, Button, ButtonTone, IconButton, ScrollArea, TextInput,
+        button::{Button, ButtonTone, IconButton},
+        feedback::{AlertBanner, AlertTone, Badge},
+        input::TextInput,
+        navigation::ScrollArea,
     },
     kit::{
-        ContentBox, GlassOverlay, Icon, IconName, OverlayDirection, OverlayTransition, Separator,
-        UiContext, wire_click_handler,
+        context::UiContext,
+        icon::{Icon, IconName},
+        interactive::{OverlayDirection, OverlayTransition, wire_click_handler},
+        surface::{ContentBox, GlassOverlay, Separator},
     },
     theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
 };
@@ -231,7 +236,7 @@ impl SettingsModal {
             .create_node(
                 overlay_root,
                 NodeKind::Box,
-                Arc::new(LayoutStyle::default().absolute().inset_all(px(0.0))),
+                std::rc::Rc::new(LayoutStyle::default().absolute().inset_all(px(0.0))),
                 VisualStyle::default_arc(),
             )
             .expect("settings modal requires live overlay root");
@@ -1262,12 +1267,7 @@ fn nav_icon_for(page: SettingsPageId) -> IconName {
     }
 }
 
-fn clear_layout_cache_to_root(window: &mut Window, start: NodeId) {
-    let mut cursor = Some(start);
-    while let Some(node) = cursor {
-        window.layout.clear_cache(node);
-        cursor = window.tree.parent(node);
-    }
+fn clear_layout_cache_to_root(window: &mut Window, _start: NodeId) {
     let tree_root = window.tree.root();
     window.tree.mark_dirty(tree_root, DirtyFlags::LAYOUT);
     window.mark_scene_dirty();

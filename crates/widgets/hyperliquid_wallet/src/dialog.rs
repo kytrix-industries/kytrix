@@ -8,12 +8,26 @@ use smol_str::SmolStr;
 use ui_core::{
     interaction::PopupId,
     math::{LogicalEdges, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::{TextOverflow, TextWrap},
+    text::shaper::{TextOverflow, TextWrap},
     tree::NodeId,
 };
-use ui_kit::{controls::virtual_list::ScrollCallback, prelude::*};
+use ui_kit::{
+    controls::{
+        button::{Button, ButtonTone, IconButton},
+        feedback::{AlertBanner, AlertTone},
+        input::TextInput,
+        overlay::Dialog,
+        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+    },
+    kit::{
+        context::UiContext,
+        icon::IconName,
+        surface::{ContentBox, EmptyState},
+    },
+    theme::{ControlSize, SurfaceRole, TextRole},
+};
 use widget::services::LanguageState;
 
 use crate::config::{AddressValidationError, MAX_WALLET_ADDRESSES};
@@ -447,7 +461,6 @@ fn mount_address_row(
 pub fn clear_layout_cache_recursive(ui: &mut UiContext<'_>, root: NodeId) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        ui.window.layout.clear_cache(node);
         let mut child = ui.window.tree.first_child(node);
         while let Some(c) = child {
             stack.push(c);
@@ -459,20 +472,7 @@ pub fn clear_layout_cache_recursive(ui: &mut UiContext<'_>, root: NodeId) {
 
 pub fn remove_subtree_and_cache(ui: &mut UiContext<'_>, root: NodeId) {
     let parent = ui.window.tree.parent(root);
-    let mut stack = vec![root];
-    let mut removed = Vec::with_capacity(16);
-    while let Some(node) = stack.pop() {
-        removed.push(node);
-        let mut child = ui.window.tree.first_child(node);
-        while let Some(c) = child {
-            stack.push(c);
-            child = ui.window.tree.next_sibling(c);
-        }
-    }
     ui.window.remove_node(root);
-    for node in removed {
-        ui.window.layout.clear_cache(node);
-    }
     if let Some(p) = parent {
         invalidate_ancestors(ui, p);
     }
@@ -489,7 +489,6 @@ pub fn clear_children_and_cache(ui: &mut UiContext<'_>, parent: NodeId) {
 fn invalidate_ancestors(ui: &mut UiContext<'_>, start: NodeId) {
     let mut cursor = Some(start);
     while let Some(node) = cursor {
-        ui.window.layout.clear_cache(node);
         cursor = ui.window.tree.parent(node);
     }
     let root = ui.window.tree.root();

@@ -6,14 +6,25 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     color::Color,
     math::{LogicalEdges, LogicalPx, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::{TextAlign, TextOverflow, TextWrap},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     tree::NodeId,
 };
 use ui_kit::{
-    finance::data_grid::{GridScrollCallback, RowClickCallback},
-    prelude::*,
+    controls::{
+        button::{ButtonTone, IconButton},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
+    },
+    finance::{
+        data_grid::{
+            DataGrid, DataGridModel, DataGridRowKind, GridColumn, GridScrollCallback,
+            RowClickCallback,
+        },
+        numeric::NumericText,
+    },
+    kit::{context::UiContext, icon::IconName, surface::Separator},
+    theme::{ControlSize, TerminalPalette, TextRole, blend_over},
 };
 use widget::services::LanguageState;
 
@@ -108,7 +119,6 @@ pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) 
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        ctx.window.layout.clear_cache(node);
         let mut child = ctx.window.tree.first_child(node);
         while let Some(next) = child {
             stack.push(next);
@@ -121,7 +131,6 @@ pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
 fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
     let mut cursor = Some(start);
     while let Some(node) = cursor {
-        ctx.window.layout.clear_cache(node);
         cursor = ctx.window.tree.parent(node);
     }
     let root = ctx.window.tree.root();

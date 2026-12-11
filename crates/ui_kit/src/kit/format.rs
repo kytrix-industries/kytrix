@@ -1,141 +1,148 @@
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::SmolStr;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NumericParts {
-    pub main: SmolStr,
-    pub trailing_zeros: SmolStr,
+const POW10_F64: [f64; 13] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12,
+];
+const POW10_U64: [u64; 13] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+];
+
+fn format_scaled_stack(
+    scaled: u64,
+    decimals: usize,
+    sign: Option<u8>,
+    group: bool,
+    suffix: Option<u8>,
+) -> SmolStr {
+    let mut buf = [0u8; 40];
+    let mut pos = buf.len();
+    if let Some(s) = suffix {
+        pos -= 1;
+        buf[pos] = s;
+    }
+    let scale = POW10_U64[decimals];
+    let mut int_part = scaled / scale;
+    if decimals > 0 {
+        let mut frac = scaled % scale;
+        for _ in 0..decimals {
+            pos -= 1;
+            buf[pos] = b'0' + (frac % 10) as u8;
+            frac /= 10;
+        }
+        pos -= 1;
+        buf[pos] = b'.';
+    }
+    let mut digits = 0usize;
+    loop {
+        if group && digits > 0 && digits.is_multiple_of(3) {
+            pos -= 1;
+            buf[pos] = b',';
+        }
+        pos -= 1;
+        buf[pos] = b'0' + (int_part % 10) as u8;
+        int_part /= 10;
+        digits += 1;
+        if int_part == 0 {
+            break;
+        }
+    }
+    if scaled > 0
+        && let Some(s) = sign
+    {
+        pos -= 1;
+        buf[pos] = s;
+    }
+    SmolStr::new(std::str::from_utf8(&buf[pos..]).expect("ascii numeric"))
+}
+
+fn format_number(
+    value: f64,
+    decimals: usize,
+    signed: bool,
+    group: bool,
+    suffix: Option<u8>,
+) -> SmolStr {
+    if !value.is_finite() {
+        return SmolStr::new_static("--");
+    }
+    let d = decimals.min(12);
+    let abs = value.abs();
+    let sign = if value < 0.0 {
+        Some(b'-')
+    } else if signed && value > 0.0 {
+        Some(b'+')
+    } else {
+        None
+    };
+    let scaled_f = (abs * POW10_F64[d]).round();
+    if scaled_f < (u64::MAX as f64) * 0.5 {
+        return format_scaled_stack(scaled_f as u64, d, sign, group, suffix);
+    }
+    let raw = format!("{abs:.d$}");
+    let (ip, fp) = raw.split_once('.').unwrap_or((raw.as_str(), ""));
+    let mut out = String::with_capacity(raw.len() + raw.len() / 3 + 2);
+    out.extend(sign.map(char::from));
+    for (i, ch) in ip.bytes().enumerate() {
+        if group && i > 0 && (ip.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch as char);
+    }
+    if d > 0 {
+        out.extend(['.'].into_iter().chain(fp.chars()));
+    }
+    out.extend(suffix.map(char::from));
+    SmolStr::new(&out)
 }
 
 pub fn format_price(value: f64, decimals: usize) -> SmolStr {
-    if !value.is_finite() {
-        return SmolStr::new_static("--");
-    }
-    let sign = if value < 0.0 { "-" } else { "" };
-    let abs = value.abs();
-    let raw = format!("{abs:.decimals$}");
-    let (int_part, frac_part) = match raw.split_once('.') {
-        Some((i, f)) => (i, Some(f)),
-        None => (raw.as_str(), None),
-    };
-    let grouped = group_thousands(int_part);
-    match frac_part {
-        Some(f) => format_smolstr!("{sign}{grouped}.{f}"),
-        None => format_smolstr!("{sign}{grouped}"),
-    }
+    format_number(value, decimals, false, true, None)
 }
-
 pub fn format_signed_delta(value: f64, decimals: usize) -> SmolStr {
-    if !value.is_finite() {
-        return SmolStr::new_static("--");
-    }
-    let sign = if value > 0.0 {
-        "+"
-    } else if value < 0.0 {
-        "-"
-    } else {
-        ""
-    };
-    let abs = value.abs();
-    let formatted = format_price(abs, decimals);
-    format_smolstr!("{sign}{formatted}")
+    format_number(value, decimals, true, true, None)
 }
-
 pub fn format_percent(value: f64, decimals: usize, signed: bool) -> SmolStr {
-    if !value.is_finite() {
-        return SmolStr::new_static("--");
-    }
-    if signed {
-        let sign = if value > 0.0 {
-            "+"
-        } else if value < 0.0 {
-            "-"
-        } else {
-            ""
-        };
-        let abs = value.abs();
-        format_smolstr!("{sign}{abs:.decimals$}%")
-    } else {
-        format_smolstr!("{value:.decimals$}%")
-    }
+    format_number(value, decimals, signed, false, Some(b'%'))
 }
 
 pub fn format_compact_volume(value: f64) -> SmolStr {
     if !value.is_finite() {
         return SmolStr::new_static("--");
     }
-    let sign = if value < 0.0 { "-" } else { "" };
+    const TIERS: [(f64, Option<u8>); 5] = [
+        (1.0, None),
+        (1e3, Some(b'K')),
+        (1e6, Some(b'M')),
+        (1e9, Some(b'B')),
+        (1e12, Some(b'T')),
+    ];
     let abs = value.abs();
-    if abs >= 1_000_000_000_000.0 {
-        format_smolstr!("{sign}{:.2}T", abs / 1_000_000_000_000.0)
-    } else if abs >= 1_000_000_000.0 {
-        format_smolstr!("{sign}{:.2}B", abs / 1_000_000_000.0)
-    } else if abs >= 1_000_000.0 {
-        format_smolstr!("{sign}{:.2}M", abs / 1_000_000.0)
-    } else if abs >= 1_000.0 {
-        format_smolstr!("{sign}{:.2}K", abs / 1_000.0)
-    } else {
-        format_smolstr!("{sign}{abs:.2}")
+    let mut tier = 0usize;
+    while tier + 1 < TIERS.len() && abs >= TIERS[tier + 1].0 {
+        tier += 1;
     }
-}
-
-pub fn format_funding_rate(rate_percent: f64) -> SmolStr {
-    if !rate_percent.is_finite() {
-        return SmolStr::new_static("--");
+    let mut val = abs / TIERS[tier].0;
+    if tier + 1 < TIERS.len() && (val * 100.0).round() >= 100_000.0 {
+        tier += 1;
+        val = abs / TIERS[tier].0;
     }
-    let sign = if rate_percent > 0.0 {
-        "+"
-    } else if rate_percent < 0.0 {
-        "-"
-    } else {
-        ""
-    };
-    let abs = rate_percent.abs();
-    format_smolstr!("{sign}{abs:.4}%")
-}
-
-pub fn split_trailing_zeros(formatted: &str) -> NumericParts {
-    let Some((int_part, frac_part)) = formatted.split_once('.') else {
-        return NumericParts {
-            main: SmolStr::new(formatted),
-            trailing_zeros: SmolStr::new_static(""),
-        };
-    };
-    let trimmed = frac_part.trim_end_matches('0');
-    let zero_count = frac_part.len() - trimmed.len();
-    if zero_count == 0 {
-        return NumericParts {
-            main: SmolStr::new(formatted),
-            trailing_zeros: SmolStr::new_static(""),
-        };
-    }
-    if trimmed.is_empty() {
-        return NumericParts {
-            main: format_smolstr!("{int_part}."),
-            trailing_zeros: SmolStr::new(frac_part),
-        };
-    }
-    NumericParts {
-        main: format_smolstr!("{int_part}.{trimmed}"),
-        trailing_zeros: SmolStr::new(&frac_part[trimmed.len()..]),
-    }
-}
-
-pub fn format_quantity_split(value: f64, decimals: usize) -> NumericParts {
-    let full = format_price(value, decimals);
-    split_trailing_zeros(full.as_str())
-}
-
-fn group_thousands(digits: &str) -> String {
-    let len = digits.len();
-    if len <= 3 {
-        return digits.to_owned();
-    }
-    let mut out = String::with_capacity(len + len / 3);
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (len - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
+    format_number(
+        if value < 0.0 { -val } else { val },
+        2,
+        false,
+        false,
+        TIERS[tier].1,
+    )
 }

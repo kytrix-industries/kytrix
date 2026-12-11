@@ -5,13 +5,23 @@ use market_model::{CapabilityId, InstrumentSelection, ListingKey, VenueId, Venue
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ui_core::{
+    chart::{BarInstance, ChartContent, ChartLayer},
     headless::{HeadlessApp, HeadlessBackend},
     math::{LogicalEdges, LogicalSize, ScaleFactor, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     tree::NodeId,
 };
-use ui_kit::prelude::*;
+use ui_kit::{
+    controls::feedback::{Badge, BadgeTone},
+    finance::{
+        depth_bar::{DepthRow, DepthSide},
+        metric::{FeedStatus, FeedStatusPill},
+        numeric::NumericText,
+    },
+    kit::{context::UiContext, format::format_percent, icon::IconName, surface::CanvasRoot},
+    theme::{TextRole, ThemeConfig, ThemeSignal},
+};
 use widget::{persistence::SplitOrientation, prelude::*};
 
 fn showcase_translate() -> Translate {
@@ -43,30 +53,47 @@ fn format_sym(sel: &InstrumentSelection) -> SmolStr {
     }
 }
 
-fn sample_candles(seed: f32, base: f32) -> Vec<OhlcBar> {
+fn sample_candle_chart(seed: f32, base: f32, ctx: &UiContext<'_>) -> ChartContent {
     let deltas = [
         1.2f32, 1.8, -0.9, 1.5, 2.3, -1.1, 0.8, 2.7, -0.6, 1.7, -1.9, -0.7, 1.4, 2.1, 0.9, -1.3,
         2.2, 2.9, -1.0, 0.9, 1.9, -0.8, 1.5, 2.1, -1.5, 1.2, 2.0, 1.3, -0.7, 1.8, 2.4, -0.9, 1.4,
         1.1, -1.4, 2.2, 1.5, -0.8, 2.1, 1.3, -0.5, 1.9, 1.2, 1.6,
     ];
     let mut bars = Vec::with_capacity(deltas.len());
+    let (w, h) = (856.0f32, 406.0f32);
+    let step = w / deltas.len() as f32;
     let mut p = base;
+    let mut raw = Vec::with_capacity(deltas.len());
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
     for (i, &d) in deltas.iter().enumerate() {
         let open = p;
         let close = open + d * seed;
         let high = open.max(close) + (0.6 + ((i * 7) % 10) as f32 * 0.12) * seed;
         let low = open.min(close) - (0.5 + ((i * 5) % 10) as f32 * 0.11) * seed;
-        let volume = 180.0 + ((i * 83) % 520) as f32 + d.abs() * 90.0;
-        bars.push(OhlcBar {
-            open,
-            high,
-            low,
-            close,
-            volume,
-        });
+        lo = lo.min(low);
+        hi = hi.max(high);
+        raw.push((open, high, low, close));
         p = close;
     }
-    bars
+    let span = (hi - lo).max(1.0);
+    let map_y = |v: f32| h - ((v - lo) / span) * (h - 24.0) - 12.0;
+    for (i, &(open, high, low, close)) in raw.iter().enumerate() {
+        let color = ctx.theme.market_color(close >= open);
+        let cx = (i as f32 + 0.5) * step;
+        bars.push(BarInstance::candle(
+            cx,
+            step * 0.6,
+            map_y(open),
+            map_y(close),
+            map_y(high),
+            map_y(low),
+            color,
+        ));
+    }
+    ChartContent {
+        layers: vec![ChartLayer::Bars(bars)],
+        version: 1,
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -160,15 +187,21 @@ impl InstrumentTabWidget for ShowcaseCandlestick {
             .role(TextRole::Kpi)
             .color(ctx.ui.theme.palette.text_primary)
             .mount(&mut ctx.ui, left, LayoutStyle::default());
-        PriceDelta::percent(delta).mount(&mut ctx.ui, left);
+        NumericText::raw(format_percent(delta, 2, true))
+            .color(ctx.ui.theme.market_color(delta >= 0.0))
+            .mount(&mut ctx.ui, left, LayoutStyle::default());
         FeedStatusPill::new(FeedStatus::Connected {
             latency_ms: 8,
             hz: 144,
         })
         .mount(&mut ctx.ui, top);
 
-        let bars = sample_candles(seed, base);
-        CandlestickChartView::new(&bars, px(856.0), px(406.0)).mount(&mut ctx.ui, root);
+        let chart = sample_candle_chart(seed, base, &ctx.ui);
+        ctx.ui.mount_chart(
+            root,
+            chart,
+            LayoutStyle::default().size(px(856.0), px(406.0)),
+        );
     }
 
     fn deactivate_tab(
@@ -375,7 +408,9 @@ impl ShowcaseWatchList {
                 .role(TextRole::Numeric)
                 .color(ctx.ui.theme.palette.text_primary)
                 .mount(&mut ctx.ui, row, LayoutStyle::default());
-            PriceDelta::percent(chg).mount(&mut ctx.ui, row);
+            NumericText::raw(format_percent(chg, 2, true))
+                .color(ctx.ui.theme.market_color(chg >= 0.0))
+                .mount(&mut ctx.ui, row, LayoutStyle::default());
             ctx.ui.mount_text(
                 row,
                 SmolStr::new_static(vol),
@@ -614,8 +649,11 @@ fn render_workspace(out_path: &str) {
             &host,
         );
     }
+    headless.step_window(win, 16.6).expect("render");
     headless
-        .render_and_save_png(win, out_path)
+        .readback(win)
+        .expect("readback")
+        .save_png(out_path)
         .expect("render png");
     println!("saved {out_path}");
 }

@@ -1,4 +1,4 @@
-use std::{ops::Range, time::Instant};
+use std::ops::Range;
 
 use bitflags::bitflags;
 use smallvec::SmallVec;
@@ -18,172 +18,50 @@ bitflags! {
 
 impl Modifiers {
     pub fn primary_command(self) -> bool {
-        if cfg!(target_os = "macos") {
-            self.contains(Self::META)
+        self.contains(if cfg!(target_os = "macos") {
+            Self::META
         } else {
-            self.contains(Self::CTRL)
-        }
+            Self::CTRL
+        })
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum KeyCode {
-    KeyA,
-    KeyB,
-    KeyC,
-    KeyD,
-    KeyE,
-    KeyF,
-    KeyG,
-    KeyH,
-    KeyI,
-    KeyJ,
-    KeyK,
-    KeyL,
-    KeyM,
-    KeyN,
-    KeyO,
-    KeyP,
-    KeyQ,
-    KeyR,
-    KeyS,
-    KeyT,
-    KeyU,
-    KeyV,
-    KeyW,
-    KeyX,
-    KeyY,
-    KeyZ,
-    Digit0,
-    Digit1,
-    Digit2,
-    Digit3,
-    Digit4,
-    Digit5,
-    Digit6,
-    Digit7,
-    Digit8,
-    Digit9,
-    Enter,
-    Escape,
-    Backspace,
-    Tab,
-    Space,
-    Delete,
-    Insert,
-    Home,
-    End,
-    PageUp,
-    PageDown,
-    ArrowLeft,
-    ArrowRight,
-    ArrowUp,
-    ArrowDown,
-    ShiftLeft,
-    ShiftRight,
-    ControlLeft,
-    ControlRight,
-    AltLeft,
-    AltRight,
-    MetaLeft,
-    MetaRight,
-    F1,
-    F2,
-    F3,
-    F4,
-    F5,
-    F6,
-    F7,
-    F8,
-    F9,
-    F10,
-    F11,
-    F12,
-    Minus,
-    Equal,
-    BracketLeft,
-    BracketRight,
-    Backslash,
-    Semicolon,
-    Quote,
-    Backquote,
-    Comma,
-    Period,
-    Slash,
-    Unknown(u32),
+macro_rules! define_keycodes {
+    ($($v:ident)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum KeyCode { $($v,)* Unknown(u32) }
+    };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum KeyState {
-    Down,
-    Up,
+define_keycodes! {
+    KeyA KeyB KeyC KeyD KeyE KeyF KeyG KeyH KeyI KeyJ KeyK KeyL KeyM
+    KeyN KeyO KeyP KeyQ KeyR KeyS KeyT KeyU KeyV KeyW KeyX KeyY KeyZ
+    Digit0 Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9
+    Enter Escape Backspace Tab Space Delete Insert Home End PageUp PageDown
+    ArrowLeft ArrowRight ArrowUp ArrowDown
+    ShiftLeft ShiftRight ControlLeft ControlRight AltLeft AltRight MetaLeft MetaRight
+    F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12
+    Minus Equal BracketLeft BracketRight Backslash Semicolon Quote Backquote Comma Period Slash
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PointerButton {
-    Primary,
-    Secondary,
-    Middle,
-    Back,
-    Forward,
-    Other(u16),
+macro_rules! pub_enum {
+    ($($name:ident { $($v:tt)* })*) => {
+        $(#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum $name { $($v)* })*
+    };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ScrollPhase {
-    Begin,
-    Update,
-    Momentum,
-    End,
+pub_enum! {
+    KeyState { Down, Up }
+    PointerButton { Primary, Secondary, Middle, Back, Forward, Other(u16) }
+    ScrollPhase { Begin, Update, Momentum, End }
+    ImeClauseKind { Raw, Target, Converted }
+    Appearance { Light, Dark }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ScrollDelta {
     Pixels(LogicalPoint),
     Lines { x: f32, y: f32 },
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct GestureFlags {
-    pub begin: bool,
-    pub update: bool,
-    pub momentum: bool,
-    pub end: bool,
-    pub cancel: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GesturePhase {
-    Begin,
-    Update,
-    Momentum,
-    End,
-    Cancel,
-}
-
-impl GestureFlags {
-    pub fn phase(self) -> Option<GesturePhase> {
-        if self.cancel {
-            Some(GesturePhase::Cancel)
-        } else if self.end {
-            Some(GesturePhase::End)
-        } else if self.begin {
-            Some(GesturePhase::Begin)
-        } else if self.momentum {
-            Some(GesturePhase::Momentum)
-        } else if self.update {
-            Some(GesturePhase::Update)
-        } else {
-            None
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ImeClauseKind {
-    Raw,
-    Target,
-    Converted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,12 +92,6 @@ pub enum ImeEvent {
         after_bytes: usize,
     },
     Cancel,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Appearance {
-    Light,
-    Dark,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -265,40 +137,9 @@ pub enum InputKind {
     WindowScaleChanged {
         scale: ScaleFactor,
     },
-    WindowMoved {
-        position: LogicalPoint,
-    },
     WindowFocusChanged {
         focused: bool,
     },
     AppearanceChanged(Appearance),
     CloseRequested,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct StampedInput {
-    pub timestamp: Instant,
-    pub kind: InputKind,
-}
-
-impl StampedInput {
-    pub fn new(timestamp: Instant, kind: InputKind) -> Self {
-        Self { timestamp, kind }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum EventPhase {
-    Capture,
-    Target,
-    Bubble,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Event {
-    CloseRequested,
-    Resized(LogicalSize, ScaleFactor),
-    FocusChanged(bool),
-    AppearanceChanged(Appearance),
-    Input(StampedInput),
 }

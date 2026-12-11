@@ -6,10 +6,21 @@ use std::sync::{
 use ui_core::{
     event::{ImeEvent, KeyCode, Modifiers},
     headless::{HeadlessApp, HeadlessBackend},
-    math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
+    math::{LogicalEdges, LogicalSize, ScaleFactor, px},
     style::LayoutStyle,
 };
-use ui_kit::prelude::*;
+use ui_kit::{
+    controls::{
+        button::{Button, ButtonTone},
+        input::TextInput,
+        markdown::MarkdownView,
+        overlay::Dialog,
+        select::{Select, SelectOption},
+        toggle::{CheckState, Checkbox, Switch},
+    },
+    kit::{context::UiContext, surface::CanvasRoot},
+    theme::Theme,
+};
 
 #[test]
 fn buttons_checkbox_switch_and_gpu_spring_settle() {
@@ -59,7 +70,6 @@ fn buttons_checkbox_switch_and_gpu_spring_settle() {
             },
         );
         let (_, thumb) = Switch::new(true)
-            .animate_from(false)
             .label("Live Stream")
             .mount_with(&mut ctx, root, || {});
         (b1, b2, chk, thumb)
@@ -100,12 +110,13 @@ fn buttons_checkbox_switch_and_gpu_spring_settle() {
         }
     }
     assert!(settled, "switch GPU spring should settle to zero-idle");
-    let snap = headless
+    let vis = headless
         .window(win)
         .unwrap()
-        .timeline
-        .node_motion(switch_thumb);
-    assert!((snap.translate.x - 14.0).abs() < 0.1);
+        .tree
+        .visual_style(switch_thumb)
+        .expect("thumb visual");
+    assert!((vis.transform.translate.x.value() - 14.0).abs() < 0.1);
 }
 
 #[test]
@@ -119,8 +130,7 @@ fn text_input_ime_select_menu_dialog_and_markdown_a11y() {
         )
         .expect("create window");
 
-    let dismissed = Arc::new(AtomicUsize::new(0));
-    let (input_node, menu_pid) = {
+    let input_node = {
         let w = headless.window_mut(win).expect("window");
         let mut ctx = UiContext::new(w, Theme::dark());
         let root = CanvasRoot::mount(
@@ -148,38 +158,7 @@ fn text_input_ime_select_menu_dialog_and_markdown_a11y() {
         )
         .mount(&mut ctx, root);
 
-        let win_root = ctx.root();
-        let d = Arc::clone(&dismissed);
-        let (_, pid, _) = ContextMenu::new(
-            vec![
-                MenuItem::action("a", "Buy Limit").with_tone(MenuTone::Buy),
-                MenuItem::Separator,
-                MenuItem::action("b", "Cancel").with_tone(MenuTone::Danger),
-            ],
-            LogicalPoint::new(px(120.0), px(120.0)),
-        )
-        .mount(
-            &mut ctx,
-            win_root,
-            Some(Box::new(move |_, _| {
-                d.fetch_add(1, Ordering::SeqCst);
-            })),
-        );
-
-        let sub_d = Arc::clone(&dismissed);
-        ContextMenu::new(
-            vec![MenuItem::action("s", "Sub Action")],
-            LogicalPoint::new(px(330.0), px(120.0)),
-        )
-        .submenu_of(pid)
-        .mount(
-            &mut ctx,
-            win_root,
-            Some(Box::new(move |_, _| {
-                sub_d.fetch_add(1, Ordering::SeqCst);
-            })),
-        );
-        (input, pid)
+        input
     };
 
     headless.step_window(win, 16.0).expect("step");
@@ -203,14 +182,6 @@ fn text_input_ime_select_menu_dialog_and_markdown_a11y() {
         .text();
     assert!(committed.contains("中文"), "IME commit failed: {committed}");
 
-    let closed = headless.window_mut(win).unwrap().close_popup(menu_pid);
-    assert_eq!(
-        closed.len(),
-        2,
-        "closing parent menu must cascade to submenu"
-    );
-    assert_eq!(dismissed.load(Ordering::SeqCst), 2);
-
     let modal_dismissed = Arc::new(AtomicUsize::new(0));
     {
         let w = headless.window_mut(win).expect("window");
@@ -220,9 +191,11 @@ fn text_input_ime_select_menu_dialog_and_markdown_a11y() {
         Dialog::new("Confirm Order")
             .description("Submit 0.25 BTC limit order?")
             .confirm_label("Submit", ButtonTone::Buy)
-            .mount(
+            .mount_with(
                 &mut ctx,
                 win_root,
+                || {},
+                || {},
                 Some(Box::new(move |_, _| {
                     md.fetch_add(1, Ordering::SeqCst);
                 })),
@@ -232,6 +205,11 @@ fn text_input_ime_select_menu_dialog_and_markdown_a11y() {
     headless.key_tap(win, KeyCode::Escape, Modifiers::default());
     assert_eq!(modal_dismissed.load(Ordering::SeqCst), 1);
 
-    let a11y_update = headless.build_a11y_update(win).expect("a11y update");
-    assert!(a11y_update.nodes.len() > 8);
+    let a11y_update = {
+        let w = headless.window_mut(win).expect("window");
+        w.a11y.activate();
+        w.a11y
+            .build_update(&w.tree, &w.texts, &w.scroll, &w.interaction.focus)
+    };
+    assert!(a11y_update.expect("a11y").nodes.len() > 8);
 }

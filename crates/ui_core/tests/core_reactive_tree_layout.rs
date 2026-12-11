@@ -1,55 +1,28 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::rc::Rc;
 
 use ui_core::{
     color::{Color, ColorSpace},
-    layout::{LayoutStore, NoopMeasurer},
+    layout::LayoutStore,
     math::{LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
-    style::{
-        InheritValue, InheritedPatch, LayoutStyle, VisualStyle, cascade::resolve_dirty_subtrees,
-    },
-    tree::{
-        DomTree, FenwickExtents, NodeKind, ScrollAxes, ScrollStore, TextNodeId, VirtualListState,
-        WindowId,
-    },
+    style::{InheritValue, InheritedPatch, LayoutStyle, VisualStyle, resolve_dirty_subtrees},
+    tree::{DomTree, NodeKind, ScrollAxes, ScrollStore, TextNodeId, VirtualListState, WindowId},
 };
 
 #[test]
-fn reactive_signal_diamond_memo_glitch_free_and_scope_recycle() {
+fn reactive_signal_generation_safety_and_scope_recycle() {
     let mut rt = ReactiveRuntime::new();
     let root = rt.create_scope(None);
     let source = rt.create_signal_scoped(10i32, Some(root));
-    let left = rt.create_memo(
-        move |cx| cx.read(source).copied().unwrap_or(0) * 2,
-        Some(root),
-    );
-    let right = rt.create_memo(
-        move |cx| cx.read(source).copied().unwrap_or(0) + 5,
-        Some(root),
-    );
-    let eval_count = Arc::new(AtomicUsize::new(0));
-    let eval_clone = Arc::clone(&eval_count);
-    let sum = rt.create_memo(
-        move |cx| {
-            eval_clone.fetch_add(1, Ordering::SeqCst);
-            cx.read_memo(left).copied().unwrap_or(0) + cx.read_memo(right).copied().unwrap_or(0)
-        },
-        Some(root),
-    );
-
-    assert_eq!(rt.read_memo(sum).copied(), Some(35));
-    assert_eq!(eval_count.load(Ordering::SeqCst), 1);
-
-    rt.batch(|rt| {
-        rt.write(source, 20);
-        rt.write(source, 30);
-    });
-
-    assert_eq!(rt.read_memo(sum).copied(), Some(95));
-    assert_eq!(eval_count.load(Ordering::SeqCst), 2);
+    assert_eq!(rt.read(source).copied(), Some(10));
+    assert!(rt.write(source, 20));
+    assert!(!rt.write(source, 20));
+    assert_eq!(rt.read_untracked(source).copied(), Some(20));
+    assert!(rt.update(source, |v| {
+        *v += 10;
+        true
+    }));
+    assert_eq!(rt.read(source).copied(), Some(30));
 
     for i in 0..200 {
         let child = rt.create_scope(Some(root));
@@ -58,6 +31,8 @@ fn reactive_signal_diamond_memo_glitch_free_and_scope_recycle() {
         assert_eq!(rt.read_untracked(s).copied(), Some(i));
         rt.dispose_scope(child);
         assert_eq!(rt.read_untracked(s), None);
+        assert!(!rt.is_signal_alive(s.id()));
+        assert!(!rt.is_scope_alive(child));
     }
 }
 
@@ -85,13 +60,13 @@ fn layout_local_relayout_boundary_and_physical_edge_snapping() {
     );
     let mut tree = DomTree::new(wid);
     let root = tree.root();
-    let _ = tree.set_layout_style(root, Arc::new(LayoutStyle::default().row().fill()));
+    let _ = tree.set_layout_style(root, Rc::new(LayoutStyle::default().row().fill()));
 
     let left_panel = tree
         .create_node(
             root,
             NodeKind::Box,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .column()
                     .size(px(300.0), px(600.0))
@@ -104,7 +79,7 @@ fn layout_local_relayout_boundary_and_physical_edge_snapping() {
         .create_node(
             root,
             NodeKind::Box,
-            Arc::new(LayoutStyle::default().column().size(px(500.0), px(600.0))),
+            Rc::new(LayoutStyle::default().column().size(px(500.0), px(600.0))),
             VisualStyle::default_arc(),
         )
         .unwrap();
@@ -112,14 +87,20 @@ fn layout_local_relayout_boundary_and_physical_edge_snapping() {
         .create_node(
             left_panel,
             NodeKind::Box,
-            Arc::new(LayoutStyle::default().size(px(120.0), px(40.0))),
+            Rc::new(LayoutStyle::default().size(px(120.0), px(40.0))),
             VisualStyle::default_arc(),
         )
         .unwrap();
 
     let mut scroll = ScrollStore::new();
     let mut layout = LayoutStore::new();
-    let mut measurer = NoopMeasurer;
+    let mut measurer = |_: &DomTree,
+                        _: ui_core::tree::NodeId,
+                        _: NodeKind,
+                        k: taffy::Size<Option<f32>>,
+                        _: taffy::Size<taffy::AvailableSpace>| {
+        LogicalSize::new(px(k.width.unwrap_or(0.0)), px(k.height.unwrap_or(0.0)))
+    };
     let first = layout.compute(
         &mut tree,
         &mut scroll,
@@ -131,11 +112,11 @@ fn layout_local_relayout_boundary_and_physical_edge_snapping() {
 
     let g_left = tree.geometry(left_panel).unwrap();
     let g_right = tree.geometry(right_panel).unwrap();
-    assert_eq!(g_left.device_rect.x1.0, g_right.device_rect.x0.0);
+    assert_eq!(g_left.device_rect[2], g_right.device_rect[0]);
 
     let _ = tree.set_layout_style(
         inner,
-        Arc::new(LayoutStyle::default().size(px(180.0), px(50.0))),
+        Rc::new(LayoutStyle::default().size(px(180.0), px(50.0))),
     );
     let second = layout.compute(
         &mut tree,
@@ -144,7 +125,9 @@ fn layout_local_relayout_boundary_and_physical_edge_snapping() {
         ScaleFactor::new(1.25),
         &mut measurer,
     );
-    assert_eq!(second.local_boundary_runs, 1);
+    assert_eq!(second.roots_computed, 1);
+    assert_eq!(second.nodes_snapped, 1);
+    assert!(second.cache_misses <= 3);
     assert_eq!(
         tree.geometry(inner).unwrap().local_rect.size.width,
         px(180.0)
@@ -165,7 +148,7 @@ fn style_cascade_dirty_subtree_and_hidden_text_recovery() {
         .create_node(
             root,
             NodeKind::Box,
-            LayoutStyle::default_arc(),
+            LayoutStyle::default_rc(),
             VisualStyle::default_arc(),
         )
         .unwrap();
@@ -181,7 +164,7 @@ fn style_cascade_dirty_subtree_and_hidden_text_recovery() {
         .create_node(
             hidden_box,
             NodeKind::Text(TextNodeId(1)),
-            LayoutStyle::default_arc(),
+            LayoutStyle::default_rc(),
             VisualStyle::default_arc(),
         )
         .unwrap();
@@ -213,14 +196,10 @@ fn style_cascade_dirty_subtree_and_hidden_text_recovery() {
 }
 
 #[test]
-fn fenwick_virtual_list_and_scroll_inertia() {
-    let mut fenwick = FenwickExtents::from_slice(&[20.0; 10_000]);
-    assert!((fenwick.total() - 200_000.0).abs() < 1e-3);
-    fenwick.set(5, 50.0);
-    assert!((fenwick.total() - 200_030.0).abs() < 1e-3);
-    assert_eq!(fenwick.find_index(100.0), 5);
-
+fn uniform_virtual_list_and_scroll_clamp() {
     let vlist = VirtualListState::uniform(100_000, px(24.0), 2);
+    assert!((vlist.total_height().value() - 2_400_000.0).abs() < 1e-2);
+    assert_eq!(vlist.index_at(px(240.0)), 10);
     let range = vlist.compute_visible_range(px(2400.0), px(240.0));
     assert!(range.len() < 30);
     assert!(range.start <= 100 && range.end >= 110);
@@ -235,15 +214,12 @@ fn fenwick_virtual_list_and_scroll_inertia() {
     let root = tree.root();
     let mut store = ScrollStore::new();
     store.set_scroll(root, ScrollAxes::Both);
-    {
-        let st = store.get_mut(root).unwrap();
-        st.viewport = LogicalSize::new(px(400.0), px(300.0));
-        st.content = LogicalSize::new(px(1200.0), px(1200.0));
-        st.inertia.start(400.0, 0.0, ScrollAxes::Both);
-    }
-    let moved = store.step_inertia(1.0 / 60.0);
-    assert_eq!(moved, vec![root]);
-    assert!(store.offset(root).x.value() > 0.0);
+    let st = store.get_mut(root).unwrap();
+    st.viewport = LogicalSize::new(px(400.0), px(300.0));
+    st.content = LogicalSize::new(px(1200.0), px(1200.0));
+    let consumed = st.apply_delta(ui_core::math::LogicalPoint::new(px(120.0), px(0.0)));
+    assert_eq!(consumed.x, px(120.0));
+    assert_eq!(store.offset(root).x.value(), 120.0);
     assert_eq!(store.offset(root).y.value(), 0.0);
 }
 
@@ -259,14 +235,14 @@ fn dynamic_display_none_and_child_replacement_invalidates_layout_caches() {
     let root = win.tree.root();
     let _ = win
         .tree
-        .set_layout_style(root, Arc::new(LayoutStyle::default().column().fill()));
+        .set_layout_style(root, Rc::new(LayoutStyle::default().column().fill()));
 
     let wrapper = win
         .tree
         .create_node(
             root,
             NodeKind::Box,
-            Arc::new(LayoutStyle::default().column().flex_grow(1.0).fill()),
+            Rc::new(LayoutStyle::default().column().flex_grow(1.0).fill()),
             VisualStyle::default_arc(),
         )
         .unwrap();
@@ -277,7 +253,7 @@ fn dynamic_display_none_and_child_replacement_invalidates_layout_caches() {
         .create_node(
             wrapper,
             NodeKind::Box,
-            Arc::new(hidden_style),
+            Rc::new(hidden_style),
             VisualStyle::default_arc(),
         )
         .unwrap();
@@ -286,7 +262,7 @@ fn dynamic_display_none_and_child_replacement_invalidates_layout_caches() {
         .create_node(
             hidden,
             NodeKind::Box,
-            Arc::new(LayoutStyle::default().row().height(px(28.0))),
+            Rc::new(LayoutStyle::default().row().height(px(28.0))),
             VisualStyle::default_arc(),
         )
         .unwrap();
@@ -295,12 +271,18 @@ fn dynamic_display_none_and_child_replacement_invalidates_layout_caches() {
         .create_node(
             inner_row,
             NodeKind::Box,
-            Arc::new(LayoutStyle::default().flex_grow(1.0).height(px(24.0))),
+            Rc::new(LayoutStyle::default().flex_grow(1.0).height(px(24.0))),
             VisualStyle::default_arc(),
         )
         .unwrap();
 
-    let mut measurer = NoopMeasurer;
+    let mut measurer = |_: &DomTree,
+                        _: ui_core::tree::NodeId,
+                        _: NodeKind,
+                        k: taffy::Size<Option<f32>>,
+                        _: taffy::Size<taffy::AvailableSpace>| {
+        LogicalSize::new(px(k.width.unwrap_or(0.0)), px(k.height.unwrap_or(0.0)))
+    };
     let viewport = LogicalSize::new(px(640.0), px(400.0));
     let _ = win.layout.compute(
         &mut win.tree,
@@ -320,7 +302,7 @@ fn dynamic_display_none_and_child_replacement_invalidates_layout_caches() {
 
     let _ = win.tree.set_layout_style(
         hidden,
-        Arc::new(LayoutStyle::default().column().flex_grow(1.0)),
+        Rc::new(LayoutStyle::default().column().flex_grow(1.0)),
     );
     let _ = win.layout.compute(
         &mut win.tree,
@@ -366,7 +348,7 @@ fn dynamic_display_none_and_child_replacement_invalidates_layout_caches() {
         .create_node(
             hidden,
             NodeKind::Box,
-            Arc::new(LayoutStyle::default().row().height(px(36.0))),
+            Rc::new(LayoutStyle::default().row().height(px(36.0))),
             VisualStyle::default_arc(),
         )
         .unwrap();
@@ -375,7 +357,7 @@ fn dynamic_display_none_and_child_replacement_invalidates_layout_caches() {
         .create_node(
             replacement,
             NodeKind::Box,
-            Arc::new(LayoutStyle::default().flex_grow(1.0).height(px(36.0))),
+            Rc::new(LayoutStyle::default().flex_grow(1.0).height(px(36.0))),
             VisualStyle::default_arc(),
         )
         .unwrap();

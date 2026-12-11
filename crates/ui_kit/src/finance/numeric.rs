@@ -1,202 +1,66 @@
-use std::sync::Arc;
-
 use smol_str::SmolStr;
 use ui_core::{
     color::Color,
-    style::{LayoutStyle, VisualStyle},
-    text::{TextAlign, TextContent, TextSpan},
-    tree::{NodeId, NodeKind},
+    style::LayoutStyle,
+    text::shaper::{TextAlign, TextSpan},
+    tree::NodeId,
 };
 
-use crate::{
-    controls::{Badge, BadgeTone},
-    kit::{UiContext, format_percent, format_price, split_trailing_zeros},
-    theme::TextRole,
-};
+use crate::{kit::context::UiContext, theme::TextRole};
 
-pub struct NumericText {
-    pub text: SmolStr,
-    pub role: TextRole,
-    pub color: Option<Color>,
-    pub align: TextAlign,
-    pub dim_trailing_zeros: bool,
-    pub unit: Option<SmolStr>,
+widget_struct! {
+    pub struct NumericText {
+        role: TextRole = TextRole::Numeric,
+        color: Option<Color> = None,
+        align: TextAlign = TextAlign::End,
+        dim_trailing_zeros: bool = false,
+        unit: Option<SmolStr> = None,
+    }
+    new(text: impl Into<SmolStr> => text: SmolStr = text.into())
+    setters {
+        const role: TextRole;
+        const_some color: Color;
+        const align: TextAlign;
+        const dim_trailing_zeros: bool;
+        into_some unit: SmolStr;
+    }
 }
 
 impl NumericText {
-    pub fn from_price(value: f64, decimals: usize) -> Self {
-        Self {
-            text: format_price(value, decimals),
-            role: TextRole::Numeric,
-            color: None,
-            align: TextAlign::End,
-            dim_trailing_zeros: false,
-            unit: None,
-        }
-    }
-
     pub fn raw(text: impl Into<SmolStr>) -> Self {
-        Self {
-            text: text.into(),
-            role: TextRole::Numeric,
-            color: None,
-            align: TextAlign::End,
-            dim_trailing_zeros: false,
-            unit: None,
-        }
+        Self::new(text)
     }
-
-    pub const fn role(mut self, role: TextRole) -> Self {
-        self.role = role;
-        self
-    }
-
-    pub const fn color(mut self, color: Color) -> Self {
-        self.color = Some(color);
-        self
-    }
-
-    pub const fn align(mut self, align: TextAlign) -> Self {
-        self.align = align;
-        self
-    }
-
-    pub const fn dim_trailing_zeros(mut self, enabled: bool) -> Self {
-        self.dim_trailing_zeros = enabled;
-        self
-    }
-
-    pub fn unit(mut self, unit: impl Into<SmolStr>) -> Self {
-        self.unit = Some(unit.into());
-        self
-    }
-
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId, layout: LayoutStyle) -> NodeId {
-        let base_col = self.color.unwrap_or(ctx.theme.palette.text_primary);
-        let mut style = ctx.theme.text_style(self.role, base_col);
-        style.align = self.align;
-        style.tabular_nums = true;
-
-        let mut full = String::with_capacity(self.text.len() + 8);
+        let p = ctx.theme.palette;
+        let mut style = ctx
+            .theme
+            .text_style(self.role, self.color.unwrap_or(p.text_primary));
+        (style.align, style.tabular_nums) = (self.align, true);
         let mut spans = Vec::new();
-        if self.dim_trailing_zeros {
-            let parts = split_trailing_zeros(self.text.as_str());
-            full.push_str(parts.main.as_str());
-            if !parts.trailing_zeros.is_empty() {
-                let start = full.len();
-                full.push_str(parts.trailing_zeros.as_str());
-                let end = full.len();
-                spans.push(TextSpan {
-                    start,
-                    end,
-                    color: Some(ctx.theme.palette.text_dim),
-                    font_weight: None,
-                    font_slant: None,
-                    underline: None,
-                });
-            }
-        } else {
-            full.push_str(self.text.as_str());
-        }
-
-        if let Some(u) = &self.unit {
-            let start = full.len();
-            full.push(' ');
-            full.push_str(u.as_str());
-            let end = full.len();
-            spans.push(TextSpan {
-                start,
-                end,
-                color: Some(ctx.theme.palette.text_muted),
-                font_weight: None,
-                font_slant: None,
-                underline: None,
-            });
-        }
-
-        let node = ctx
-            .window
-            .tree
-            .create_node(
-                parent,
-                NodeKind::Text(UiContext::alloc_text_id()),
-                Arc::new(layout),
-                VisualStyle::default_arc(),
-            )
-            .expect("numeric text node");
-        ctx.window.texts.set(
-            node,
-            TextContent {
-                text: full.into(),
-                spans,
-                style_override: Some(style),
-                version: 1,
-            },
-        );
-        ctx.window.mark_scene_dirty();
-        node
-    }
-}
-
-pub struct PriceDelta {
-    pub percent: f64,
-    pub decimals: usize,
-    pub as_badge: bool,
-    pub flash_on_mount: bool,
-}
-
-impl PriceDelta {
-    pub const fn percent(percent: f64) -> Self {
-        Self {
-            percent,
-            decimals: 2,
-            as_badge: true,
-            flash_on_mount: false,
-        }
-    }
-
-    pub const fn decimals(mut self, decimals: usize) -> Self {
-        self.decimals = decimals;
-        self
-    }
-
-    pub const fn inline(mut self) -> Self {
-        self.as_badge = false;
-        self
-    }
-
-    pub const fn flash_on_mount(mut self, enabled: bool) -> Self {
-        self.flash_on_mount = enabled;
-        self
-    }
-
-    pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
-        let positive = self.percent >= 0.0;
-        let text = format_percent(self.percent, self.decimals, true);
-        let node = if self.as_badge {
-            Badge::new(text)
-                .tone(if positive {
-                    BadgeTone::Up
-                } else {
-                    BadgeTone::Down
-                })
-                .mount(ctx, parent)
-        } else {
-            let host = ctx.mount_box(
-                parent,
-                LayoutStyle::default().row().align_center(),
-                VisualStyle::default().with_radius(ctx.theme.radius.micro),
-            );
-            let mut ts = ctx
-                .theme
-                .text_style(TextRole::Numeric, ctx.theme.market_color(positive));
-            ts.align = TextAlign::End;
-            ctx.mount_text_styled(host, text, ts, LayoutStyle::default());
-            host
+        let col_span = |start, end, c| TextSpan {
+            start,
+            end,
+            color: Some(c),
+            font_weight: None,
+            font_slant: None,
+            underline: None,
         };
-        if self.flash_on_mount {
-            ctx.trigger_tick_flash(node, positive);
+        if self.dim_trailing_zeros
+            && let Some(dot) = self.text.find('.')
+        {
+            let frac = &self.text[dot + 1..];
+            let trimmed = frac.trim_end_matches('0').len();
+            if trimmed < frac.len() {
+                spans.push(col_span(dot + 1 + trimmed, self.text.len(), p.text_dim));
+            }
         }
-        node
+        let text = if let Some(u) = &self.unit {
+            let full = smol_str::format_smolstr!("{} {u}", self.text);
+            spans.push(col_span(self.text.len(), full.len(), p.text_muted));
+            full
+        } else {
+            self.text.clone()
+        };
+        ctx.mount_rich_text(parent, text, spans, style, layout)
     }
 }

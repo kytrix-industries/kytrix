@@ -1,11 +1,11 @@
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use ui_core::{
     math::{LogicalPoint, LogicalRect, px},
     style::{LayoutStyle, VisualStyle},
     tree::NodeId,
 };
-use ui_kit::kit::UiContext;
+use ui_kit::kit::context::UiContext;
 
 use crate::{
     identity::{PaneId, SplitId, TabId},
@@ -250,10 +250,7 @@ impl DropPreviewOverlay {
             .with_background(ctx.theme.palette.accent.with_opacity(0.08))
             .with_border(px(1.5), ctx.theme.palette.accent.with_opacity(0.76))
             .with_radius(ctx.theme.radius.panel);
-        let _ = ctx
-            .window
-            .tree
-            .set_layout_style(self.node, Arc::new(layout));
+        let _ = ctx.window.tree.set_layout_style(self.node, Rc::new(layout));
         let _ = ctx
             .window
             .tree
@@ -268,7 +265,7 @@ impl DropPreviewOverlay {
         }
         let _ = ctx.window.tree.set_layout_style(
             self.node,
-            Arc::new(LayoutStyle::default().absolute().display_none()),
+            Rc::new(LayoutStyle::default().absolute().display_none()),
         );
         self.visible = false;
         ctx.window.mark_scene_dirty();

@@ -5,12 +5,23 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::{TextAlign, TextOverflow, TextWrap},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     tree::{DirtyFlags, NodeId},
 };
-use ui_kit::prelude::*;
+use ui_kit::{
+    controls::{
+        button::{ButtonTone, IconButton},
+        select::{Select, SelectOption},
+    },
+    finance::{
+        plot_frame::{PlotTooltipLine, PlotTooltipPlacement, mount_clamped_tooltip},
+        treemap::{TreemapHoverCallback, TreemapItem, TreemapLayoutRect, TreemapView},
+    },
+    kit::{context::UiContext, icon::IconName, surface::EmptyState},
+    theme::{ControlSize, TextRole, blend_over},
+};
 use widget::services::LanguageState;
 
 use crate::model::{HeatmapTile, PriceDirection, venue_display_name};
@@ -79,7 +90,6 @@ pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) 
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        ctx.window.layout.clear_cache(node);
         let mut child = ctx.window.tree.first_child(node);
         while let Some(next) = child {
             stack.push(next);
@@ -95,7 +105,6 @@ pub fn remove_node_and_clear_layout(ctx: &mut UiContext<'_>, node: NodeId) {
         ctx.window.remove_node(node);
     }
     let root = ctx.window.tree.root();
-    ctx.window.layout.clear_cache(root);
     ctx.window.tree.mark_dirty(root, DirtyFlags::LAYOUT);
     ctx.window.mark_scene_dirty();
 }
@@ -103,7 +112,6 @@ pub fn remove_node_and_clear_layout(ctx: &mut UiContext<'_>, node: NodeId) {
 fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
     let mut cursor = Some(start);
     while let Some(node) = cursor {
-        ctx.window.layout.clear_cache(node);
         cursor = ctx.window.tree.parent(node);
     }
     let root = ctx.window.tree.root();
@@ -226,7 +234,6 @@ pub fn update_countdown_text(
             text.clone(),
             Some(text.clone()),
         );
-        ctx.window.layout.clear_cache(node);
         ctx.window
             .tree
             .mark_dirty(node, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
@@ -588,16 +595,13 @@ fn refine_tile_texts(ctx: &mut UiContext<'_>, tile_node: NodeId, rect: LogicalRe
             let _ = ctx
                 .window
                 .tree
-                .set_layout_style(text_node, Arc::new(LayoutStyle::default().display_none()));
+                .set_layout_style(text_node, Rc::new(LayoutStyle::default().display_none()));
             continue;
         }
         let layout = LayoutStyle::default()
             .max_size(px(max_text_w), px(tile_h))
             .min_width(px(0.0));
-        let _ = ctx
-            .window
-            .tree
-            .set_layout_style(text_node, Arc::new(layout));
+        let _ = ctx.window.tree.set_layout_style(text_node, Rc::new(layout));
 
         if let Some(content) = ctx.window.texts.get_mut(text_node)
             && let Some(style) = content.style_override.as_mut()

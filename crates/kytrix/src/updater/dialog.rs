@@ -18,10 +18,17 @@ use ui_core::{
 };
 use ui_kit::{
     controls::{
-        AlertBanner, AlertTone, Badge, BadgeTone, Button, ButtonTone, IconButton, MarkdownView,
-        ProgressBar, ScrollArea, Spinner,
+        button::{Button, ButtonTone, IconButton},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar, Spinner},
+        markdown::MarkdownView,
+        navigation::ScrollArea,
     },
-    kit::{GlassOverlay, IconName, OverlayDirection, OverlayTransition, Separator, UiContext},
+    kit::{
+        context::UiContext,
+        icon::IconName,
+        interactive::{OverlayDirection, OverlayTransition},
+        surface::{GlassOverlay, Separator},
+    },
     theme::{ControlSize, TextRole, Theme},
 };
 
@@ -97,7 +104,7 @@ impl UpdaterDialog {
             .create_node(
                 parent,
                 ui_core::tree::NodeKind::Box,
-                Arc::new(LayoutStyle::default().absolute().inset_all(px(0.0))),
+                std::rc::Rc::new(LayoutStyle::default().absolute().inset_all(px(0.0))),
                 VisualStyle::default_arc(),
             )
             .expect("updater dialog mount requires live parent");
@@ -242,8 +249,6 @@ impl UpdaterDialog {
         self.active_modal = Some(modal);
         if let Ok(rare) = ctx.window.tree.rare_mut(modal) {
             rare.is_popup_root = true;
-            rare.is_focus_scope = true;
-            rare.is_focus_trap = true;
             rare.a11y_label = Some(tr.text("window.updater.available"));
         }
 
@@ -857,7 +862,7 @@ impl UpdaterDialog {
             .create_node(
                 parent,
                 ui_core::tree::NodeKind::Box,
-                Arc::new(LayoutStyle::default().absolute().inset_all(px(0.0))),
+                std::rc::Rc::new(LayoutStyle::default().absolute().inset_all(px(0.0))),
                 VisualStyle::default_arc(),
             )
             .expect("updater dialog host node requires live parent");

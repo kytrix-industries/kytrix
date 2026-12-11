@@ -1,176 +1,135 @@
 use std::f32::consts::PI;
 
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     chart::{ChartContent, ChartLayer, ColoredMesh, ColoredVertex, DiscInstance},
     color::Color,
-    math::{LogicalPoint, LogicalPx, px},
-    style::{LayoutStyle, VisualStyle},
+    math::{LogicalEdges, LogicalPoint, LogicalPx, px},
     tree::NodeId,
 };
 
-use crate::{kit::UiContext, theme::TextRole};
+use crate::{
+    kit::context::{UiContext, col_g, ls},
+    theme::TextRole,
+};
 
-pub struct ArcGauge {
-    pub score: u8,
-    pub label: SmolStr,
-    pub width: LogicalPx,
-    pub height: LogicalPx,
-    pub band_colors: [Color; 5],
+widget_struct! {
+    pub struct ArcGauge {}
+    new(
+        score: u8 => score: u8 = score.min(100),
+        label: impl Into<SmolStr> => label: SmolStr = label.into(),
+        width: LogicalPx => width: LogicalPx = width,
+        height: LogicalPx => height: LogicalPx = height,
+        band_colors: [Color; 5] => band_colors: [Color; 5] = band_colors,
+    )
+    setters {}
 }
 
 impl ArcGauge {
-    pub fn new(
-        score: u8,
-        label: impl Into<SmolStr>,
-        width: LogicalPx,
-        height: LogicalPx,
-        band_colors: [Color; 5],
-    ) -> Self {
-        Self {
-            score: score.min(100),
-            label: label.into(),
-            width,
-            height,
-            band_colors,
-        }
-    }
-
     pub fn build_chart(&self, ctx: &UiContext<'_>) -> ChartContent {
         let mut content = ChartContent::default();
-        let w = self.width.value();
-        let h = self.height.value();
-        if w < 96.0 || h < 72.0 {
+        let (w, h) = (self.width.value(), self.height.value());
+        if !(w >= 96.0 && h >= 72.0) {
             return content;
         }
-        let cx = w * 0.5;
-        let cy = h * 0.80;
+        let (cx, cy) = (w * 0.5, h * 0.80);
         let outer_r = (w * 0.42).min(h * 0.68).max(24.0);
-        let thickness = (outer_r * 0.16).clamp(6.0, 14.0);
-        let inner_r = (outer_r - thickness).max(8.0);
-        let mid_r = (inner_r + outer_r) * 0.5;
-        let gap_rad = 0.045f32;
-        let band_span = PI / 5.0;
-
+        let thick = (outer_r * 0.16).clamp(6.0, 14.0);
+        let inner_r = (outer_r - thick).max(8.0);
+        let (mid_r, cap_r, band_span, steps) =
+            ((inner_r + outer_r) * 0.5, thick * 0.5, PI / 5.0, 16usize);
+        let mut vertices = Vec::with_capacity(5 * (steps + 1) * 2);
+        let mut indices = Vec::with_capacity(5 * steps * 6);
+        let mut discs = Vec::with_capacity(12);
         for (i, &col) in self.band_colors.iter().enumerate() {
-            let a0 = PI + i as f32 * band_span + gap_rad * 0.5;
-            let a1 = PI + (i + 1) as f32 * band_span - gap_rad * 0.5;
-            let steps = 16usize;
-            let mut vertices = Vec::with_capacity((steps + 1) * 2);
-            let mut indices = Vec::with_capacity(steps * 6);
+            let (a0, a1) = (
+                PI + i as f32 * band_span + 0.0225,
+                PI + (i + 1) as f32 * band_span - 0.0225,
+            );
+            let v_base = vertices.len() as u32;
             for s in 0..=steps {
-                let t = s as f32 / steps as f32;
-                let a = a0 + (a1 - a0) * t;
-                let (sin_a, cos_a) = a.sin_cos();
+                let (sa, ca) = (a0 + (a1 - a0) * (s as f32 / steps as f32)).sin_cos();
                 vertices.push(ColoredVertex::new(
-                    cx + inner_r * cos_a,
-                    cy + inner_r * sin_a,
+                    cx + inner_r * ca,
+                    cy + inner_r * sa,
                     col,
                 ));
                 vertices.push(ColoredVertex::new(
-                    cx + outer_r * cos_a,
-                    cy + outer_r * sin_a,
+                    cx + outer_r * ca,
+                    cy + outer_r * sa,
                     col,
                 ));
             }
             for s in 0..steps {
-                let base = (s * 2) as u32;
-                indices.extend_from_slice(&[
-                    base,
-                    base + 1,
-                    base + 2,
-                    base + 2,
-                    base + 1,
-                    base + 3,
-                ]);
+                let b = v_base + (s * 2) as u32;
+                indices.extend_from_slice(&[b, b + 1, b + 2, b + 2, b + 1, b + 3]);
             }
-            content
-                .layers
-                .push(ChartLayer::Mesh(ColoredMesh { vertices, indices }));
-            let cap_r = thickness * 0.5;
-            content.layers.push(ChartLayer::Discs(vec![
-                DiscInstance::new(
-                    LogicalPoint::new(px(cx + mid_r * a0.cos()), px(cy + mid_r * a0.sin())),
+            for a in [a0, a1] {
+                let (sa, ca) = a.sin_cos();
+                discs.push(DiscInstance::new(
+                    LogicalPoint::new(px(cx + mid_r * ca), px(cy + mid_r * sa)),
                     cap_r,
                     col,
-                ),
-                DiscInstance::new(
-                    LogicalPoint::new(px(cx + mid_r * a1.cos()), px(cy + mid_r * a1.sin())),
-                    cap_r,
-                    col,
-                ),
-            ]));
+                ));
+            }
         }
-
-        let frac = (self.score as f32 / 100.0).clamp(0.0, 1.0);
-        let theta = PI + PI * frac;
-        let dot_x = cx + mid_r * theta.cos();
-        let dot_y = cy + mid_r * theta.sin();
-        let dot_r = (thickness * 0.66).clamp(4.0, 9.0);
-        let halo_r = (dot_r + 3.0).clamp(6.0, 14.0);
-        let glow = ctx.theme.palette.glow;
-        content.layers.push(ChartLayer::Discs(vec![
-            DiscInstance::new(
-                LogicalPoint::new(px(dot_x), px(dot_y)),
-                halo_r,
-                ctx.theme.palette.content,
-            ),
-            DiscInstance::new(
-                LogicalPoint::new(px(dot_x), px(dot_y)),
-                dot_r,
-                ctx.theme.palette.text_primary,
-            )
-            .with_glow(glow.beacon_width, glow.beacon_alpha),
-        ]));
+        let (st, ct) = (PI + PI * (self.score as f32 / 100.0)).sin_cos();
+        let dot_pt = LogicalPoint::new(px(cx + mid_r * ct), px(cy + mid_r * st));
+        let dot_r = (thick * 0.66).clamp(4.0, 9.0);
+        let p = &ctx.theme.palette;
+        discs.push(DiscInstance::new(
+            dot_pt,
+            (dot_r + 3.0).clamp(6.0, 14.0),
+            p.content,
+        ));
+        discs.push(
+            DiscInstance::new(dot_pt, dot_r, p.text_primary)
+                .with_glow(p.glow.beacon_width, p.glow.beacon_alpha),
+        );
+        content
+            .layers
+            .push(ChartLayer::Mesh(ColoredMesh { vertices, indices }));
+        content.layers.push(ChartLayer::Discs(discs));
         content
     }
 
     pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
-        let host = ctx.mount_box(
+        let host = ctx.mount_box_plain(
             parent,
-            LayoutStyle::default()
-                .column()
+            ls().column()
                 .relative()
                 .size(self.width, self.height)
                 .align_center()
                 .justify_end()
                 .overflow_hidden(),
-            VisualStyle::default(),
         );
         if self.width.value() >= 96.0 && self.height.value() >= 72.0 {
             let chart = self.build_chart(ctx);
             ctx.mount_chart(
                 host,
                 chart,
-                LayoutStyle::default()
-                    .absolute()
+                ls().absolute()
                     .inset_all(px(0.0))
                     .size(self.width, self.height),
             );
         }
-        let readout = ctx.mount_box(
+        let readout = ctx.mount_box_plain(
             host,
-            LayoutStyle::default()
-                .column()
+            col_g(2.0)
                 .align_center()
-                .padding(ui_core::math::LogicalEdges::xy(px(4.0), px(8.0)))
-                .gap(px(0.0), px(2.0)),
-            VisualStyle::default(),
+                .padding(LogicalEdges::xy(px(4.0), px(8.0))),
         );
-        let band_idx = ((self.score as usize) / 20).min(4);
-        ctx.mount_text(
+        ctx.text(
             readout,
-            SmolStr::new(self.score.to_string()),
+            format_smolstr!("{}", self.score),
             TextRole::Kpi,
             ctx.theme.palette.text_primary,
-            LayoutStyle::default(),
         );
-        ctx.mount_text(
+        ctx.text(
             readout,
             self.label.clone(),
             TextRole::Label,
-            self.band_colors[band_idx],
-            LayoutStyle::default(),
+            self.band_colors[((self.score as usize) / 20).min(4)],
         );
         host
     }

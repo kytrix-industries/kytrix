@@ -10,12 +10,12 @@ use smol_str::SmolStr;
 use ui_core::{
     headless::{HeadlessApp, HeadlessBackend},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     style::LayoutStyle,
     tree::NodeId,
 };
 use ui_kit::{
-    kit::{CanvasRoot, IconName, UiContext},
+    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
     theme::{ThemeConfig, ThemeSignal},
 };
 use widget::prelude::*;

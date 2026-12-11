@@ -12,7 +12,7 @@ use ui_core::{
     tree::{FocusPolicy, NodeId},
 };
 use ui_kit::{
-    kit::UiContext,
+    kit::context::UiContext,
     theme::{SurfaceRole, Theme},
 };
 
@@ -256,7 +256,7 @@ impl GalleryOverlay {
 
         let _ = ctx.window.tree.set_layout_style(
             self.morph_pane_layer,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .absolute()
                     .inset_xy(px(0.0), px(0.0))
@@ -266,7 +266,7 @@ impl GalleryOverlay {
         );
         let _ = ctx.window.tree.set_layout_style(
             self.morph_gallery_layer,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .absolute()
                     .inset_xy(px(0.0), px(0.0))
@@ -357,7 +357,7 @@ impl GalleryOverlay {
 
         let _ = ctx.window.tree.set_layout_style(
             self.morph_gallery_layer,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .absolute()
                     .inset_xy(px(0.0), px(0.0))
@@ -367,7 +367,7 @@ impl GalleryOverlay {
         );
         let _ = ctx.window.tree.set_layout_style(
             self.morph_pane_layer,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .absolute()
                     .inset_xy(px(0.0), px(0.0))
@@ -705,7 +705,7 @@ impl GalleryOverlay {
         }
         let _ = ctx.window.tree.set_layout_style(
             self.morph_pane_layer,
-            Arc::new(LayoutStyle::default().display_none()),
+            Rc::new(LayoutStyle::default().display_none()),
         );
         let _ = ctx.window.tree.set_visual_style(
             self.morph_pane_layer,
@@ -714,7 +714,7 @@ impl GalleryOverlay {
 
         let _ = ctx.window.tree.set_layout_style(
             self.morph_gallery_layer,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .absolute()
                     .inset_xy(px(0.0), px(0.0))
@@ -753,7 +753,7 @@ impl GalleryOverlay {
         clear_children(ctx, self.morph_gallery_layer);
         let _ = ctx.window.tree.set_layout_style(
             self.scrim,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .absolute()
                     .inset_xy(px(0.0), px(0.0))
@@ -763,7 +763,7 @@ impl GalleryOverlay {
         );
         let _ = ctx.window.tree.set_layout_style(
             self.morph_container,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .absolute()
                     .inset_xy(px(0.0), px(0.0))
@@ -773,11 +773,11 @@ impl GalleryOverlay {
         );
         let _ = ctx.window.tree.set_layout_style(
             self.morph_pane_layer,
-            Arc::new(LayoutStyle::default().display_none()),
+            Rc::new(LayoutStyle::default().display_none()),
         );
         let _ = ctx.window.tree.set_layout_style(
             self.morph_gallery_layer,
-            Arc::new(LayoutStyle::default().display_none()),
+            Rc::new(LayoutStyle::default().display_none()),
         );
         ctx.window.mark_scene_dirty();
         pane_id
@@ -813,7 +813,7 @@ fn lerp_rect(a: LogicalRect, b: LogicalRect, p: f32) -> LogicalRect {
 fn apply_scrim_visual(window: &mut Window, theme: &Theme, scrim: NodeId, factor: f32) {
     let _ = window.tree.set_layout_style(
         scrim,
-        Arc::new(
+        Rc::new(
             LayoutStyle::default()
                 .absolute()
                 .inset_xy(px(0.0), px(0.0))
@@ -846,7 +846,7 @@ fn apply_morph_rect(
             .size(rect.size.width, rect.size.height)
     };
     layout.clip = Clip::Rounded(CornerRadii::all(theme.radius.overlay));
-    let _ = window.tree.set_layout_style(morph, Arc::new(layout));
+    let _ = window.tree.set_layout_style(morph, Rc::new(layout));
     let _ = window.tree.set_visual_style(
         morph,
         Arc::new(theme.surface_visual(SurfaceRole::GlassOverlay)),

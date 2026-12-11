@@ -16,14 +16,20 @@ use ui_core::{
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, px},
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::{TextOverflow, TextWrap},
+    text::shaper::{TextOverflow, TextWrap},
     tree::{FocusPolicy, NodeId},
 };
 use ui_kit::{
-    controls::{Badge, BadgeTone, Button, ButtonTone, IconButton, TextInput},
+    controls::{
+        button::{Button, ButtonTone, IconButton},
+        feedback::{Badge, BadgeTone},
+        input::TextInput,
+    },
     kit::{
-        EmptyState, GlassOverlay, IconName, OverlayDirection, OverlayTransition, Separator,
-        UiContext, wire_click_handler,
+        context::UiContext,
+        icon::IconName,
+        interactive::{OverlayDirection, OverlayTransition, wire_click_handler},
+        surface::{EmptyState, GlassOverlay, Separator},
     },
     theme::{ControlSize, SurfaceRole, TextRole, Theme},
 };
@@ -473,8 +479,6 @@ impl TradingSelector {
             .mount(&mut ctx, scrim);
         if let Ok(rare) = ctx.window.tree.rare_mut(modal) {
             rare.is_popup_root = true;
-            rare.is_focus_scope = true;
-            rare.is_focus_trap = true;
             rare.a11y_label = Some(tr.text("shell.selector.trading_title"));
         }
 

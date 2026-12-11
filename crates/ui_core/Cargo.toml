@@ -12,9 +12,6 @@ bench = false
 
 [features]
 default = []
-hud = []
-automation = []
-perf-probe = []
 test-support = []
 
 [[example]]
@@ -23,10 +20,12 @@ path = "examples/demo.rs"
 
 [dev-dependencies]
 accesskit_consumer = { workspace = true }
+proptest = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [dependencies]
+accesskit = { workspace = true }
 smol_str = { workspace = true }
 thiserror = { workspace = true }
 bitflags = { workspace = true }
@@ -37,11 +36,8 @@ unicode-segmentation = { workspace = true }
 ahash = { workspace = true }
 smallvec = { workspace = true }
 parking_lot = { workspace = true }
-tokio = { workspace = true }
-fontique = { workspace = true }
 parley = { workspace = true }
 swash = { workspace = true }
-skrifa = { workspace = true }
 taffy = { workspace = true }
 etagere = { workspace = true }
 image = { workspace = true }
@@ -49,65 +45,25 @@ moxcms = { workspace = true }
 resvg = { workspace = true }
 usvg = { workspace = true }
 sha2 = { workspace = true }
-log = { workspace = true }
 wgpu = { workspace = true }
 raw-window-handle = { workspace = true }
 pollster = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-core = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
-    "Win32_Globalization",
     "Win32_Graphics_Gdi",
-    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
-    "Win32_System_Performance",
     "Win32_System_Registry",
-    "Win32_System_SystemInformation",
-    "Win32_System_SystemServices",
     "Win32_System_Threading",
-    "Win32_System_Variant",
-    "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
-    "Win32_UI_TextServices",
     "Win32_UI_WindowsAndMessaging",
 ] }
-accesskit = { workspace = true }
-accesskit_windows = { workspace = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = { workspace = true }
-objc2-foundation = { workspace = true }
-objc2-app-kit = { workspace = true }
-objc2-quartz-core = { workspace = true }
-objc2-metal = { workspace = true }
-objc2-core-foundation = { workspace = true }
-objc2-core-graphics = { workspace = true }
-accesskit = { workspace = true }
-accesskit_macos = { workspace = true }
-block2 = { workspace = true }
-dispatch2 = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-accesskit = { workspace = true }
-accesskit_unix = { workspace = true }
-calloop = { workspace = true }
-calloop-wayland-source = { workspace = true }
-libc = { workspace = true }
-wayland-client = { workspace = true, features = ["system"] }
-wayland-cursor = { workspace = true }
-wayland-protocols = { workspace = true }
-xkbcommon = { workspace = true }
-
-

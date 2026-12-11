@@ -10,7 +10,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
-use ui_core::platform::Dispatcher;
+use ui_core::platform::types::Dispatcher;
 use widget::async_bridge::{ChannelSender, StreamEpoch, StreamScope, WidgetChannel};
 
 use crate::model::{

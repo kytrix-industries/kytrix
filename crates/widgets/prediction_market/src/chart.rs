@@ -8,7 +8,9 @@ use ui_core::{
     math::{LogicalPoint, px},
 };
 use ui_kit::{
-    finance::{PlotRect, PlotTooltipLine, push_horizontal_grid, push_vertical_crosshair},
+    finance::plot_frame::{
+        PlotRect, PlotTooltipLine, push_horizontal_grid, push_vertical_crosshair,
+    },
     theme::Theme,
 };
 use widget::services::LanguageState;

@@ -10,8 +10,16 @@ use ui_core::{
     tree::{FocusPolicy, NodeId, ScrollAxes},
 };
 use ui_kit::{
-    controls::{Button, ButtonTone, IconButton, TextInput},
-    kit::{EmptyState, Icon, IconName, UiContext, wire_click_handler},
+    controls::{
+        button::{Button, ButtonTone, IconButton},
+        input::TextInput,
+    },
+    kit::{
+        context::UiContext,
+        icon::{Icon, IconName},
+        interactive::wire_click_handler,
+        surface::EmptyState,
+    },
     theme::{ControlSize, TextRole, Theme},
 };
 
@@ -60,7 +68,7 @@ pub(crate) struct GalleryView {
     body_content: NodeId,
     count_text: Option<NodeId>,
     clear_button: Option<NodeId>,
-    clear_button_layout: Option<Arc<LayoutStyle>>,
+    clear_button_layout: Option<Rc<LayoutStyle>>,
     pub search_text_node: Option<NodeId>,
     pub search_placeholder_active: bool,
     pub visible_count: usize,
@@ -217,9 +225,9 @@ impl GalleryView {
             && let Some(base_layout) = &self.clear_button_layout
         {
             let target = if query.is_empty() {
-                Arc::new(LayoutStyle::default().display_none())
+                Rc::new(LayoutStyle::default().display_none())
             } else {
-                Arc::clone(base_layout)
+                Rc::clone(base_layout)
             };
             let _ = ctx.window.tree.set_layout_style(clear_node, target);
             ctx.window.mark_scene_dirty();
@@ -404,7 +412,7 @@ impl GalleryView {
             let _ = ctx
                 .window
                 .tree
-                .set_layout_style(clear_btn, Arc::new(LayoutStyle::default().display_none()));
+                .set_layout_style(clear_btn, Rc::new(LayoutStyle::default().display_none()));
         }
         self.clear_button = Some(clear_btn);
 
@@ -506,8 +514,6 @@ impl GalleryView {
         clear_children(ctx, self.body_content);
         if let Some(scroll_state) = ctx.window.scroll.get_mut(self.body_viewport) {
             scroll_state.offset = LogicalPoint::ZERO;
-            scroll_state.inertia.active_x = false;
-            scroll_state.inertia.active_y = false;
         }
         let q = input.query.trim().to_lowercase();
         let cols = cols_for_width(input.available_width);

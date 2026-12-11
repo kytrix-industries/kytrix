@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use ui_core::{
     chart::{BarInstance, ChartContent, PolylineLayer},
@@ -6,7 +6,7 @@ use ui_core::{
     headless::{HeadlessApp, HeadlessBackend},
     math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
     style::{BorderStyle, GradientKind, GradientStyle, LayoutStyle, ShadowStyle, VisualStyle},
-    text::{TextAlign, TextContent, TextStyle},
+    text::shaper::{TextAlign, TextContent, TextStyle},
     tree::{ChartNodeId, NodeKind, TextNodeId},
 };
 
@@ -51,10 +51,9 @@ fn main() {
 fn build_financial_terminal(headless: &mut HeadlessApp, win: ui_core::tree::WindowId) {
     let w = headless.window_mut(win).expect("window");
     w.clear_color = Color::hex(0x0B0F17);
-    w.hud.enabled = true;
     let root = w.tree.root();
 
-    let root_layout = Arc::new(
+    let root_layout = Rc::new(
         LayoutStyle::default()
             .column()
             .fill()
@@ -68,7 +67,7 @@ fn build_financial_terminal(headless: &mut HeadlessApp, win: ui_core::tree::Wind
         .create_node(
             root,
             NodeKind::Box,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .row()
                     .height(px(48.0))
@@ -104,7 +103,7 @@ fn build_financial_terminal(headless: &mut HeadlessApp, win: ui_core::tree::Wind
         .create_node(
             header,
             NodeKind::Text(TextNodeId(1)),
-            Arc::new(LayoutStyle::default().flex_grow(1.0)),
+            Rc::new(LayoutStyle::default().flex_grow(1.0)),
             VisualStyle::default_arc(),
         )
         .expect("title");
@@ -125,7 +124,7 @@ fn build_financial_terminal(headless: &mut HeadlessApp, win: ui_core::tree::Wind
         .create_node(
             root,
             NodeKind::Box,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .row()
                     .flex_grow(1.0)
@@ -141,7 +140,7 @@ fn build_financial_terminal(headless: &mut HeadlessApp, win: ui_core::tree::Wind
         .create_node(
             body,
             NodeKind::Box,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .column()
                     .flex_grow(2.0)
@@ -165,7 +164,7 @@ fn build_financial_terminal(headless: &mut HeadlessApp, win: ui_core::tree::Wind
         .create_node(
             chart_card,
             NodeKind::Chart(ChartNodeId(1)),
-            Arc::new(LayoutStyle::default().fill()),
+            Rc::new(LayoutStyle::default().fill()),
             VisualStyle::default_arc(),
         )
         .expect("chart");
@@ -200,7 +199,7 @@ fn build_financial_terminal(headless: &mut HeadlessApp, win: ui_core::tree::Wind
         .create_node(
             body,
             NodeKind::Box,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .column()
                     .width(px(340.0))
@@ -227,7 +226,7 @@ fn build_financial_terminal(headless: &mut HeadlessApp, win: ui_core::tree::Wind
             .create_node(
                 book_card,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .row()
                         .height(px(20.0))
@@ -251,7 +250,7 @@ fn build_financial_terminal(headless: &mut HeadlessApp, win: ui_core::tree::Wind
             .create_node(
                 row_box,
                 NodeKind::Text(TextNodeId(100 + row * 2)),
-                Arc::new(LayoutStyle::default().flex_grow(1.0)),
+                Rc::new(LayoutStyle::default().flex_grow(1.0)),
                 VisualStyle::default_arc(),
             )
             .expect("price");
@@ -276,7 +275,7 @@ fn build_financial_terminal(headless: &mut HeadlessApp, win: ui_core::tree::Wind
             .create_node(
                 row_box,
                 NodeKind::Text(TextNodeId(101 + row * 2)),
-                Arc::new(LayoutStyle::default().width(px(110.0))),
+                Rc::new(LayoutStyle::default().width(px(110.0))),
                 VisualStyle::default_arc(),
             )
             .expect("qty");

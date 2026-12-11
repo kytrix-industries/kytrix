@@ -16,10 +16,24 @@ use ui_core::{
     layout::LayoutStore,
     math::{LogicalEdges, LogicalSize, px},
     style::{LayoutStyle, VisualStyle},
-    text::TextAlign,
+    text::shaper::TextAlign,
     tree::NodeId,
 };
-use ui_kit::prelude::*;
+use ui_kit::{
+    controls::{
+        feedback::RatioBar,
+        select::{Select, SelectOption},
+    },
+    finance::{
+        depth_bar::{DepthRow, DepthSide},
+        numeric::NumericText,
+    },
+    kit::{
+        context::UiContext,
+        icon::{Icon, IconName},
+    },
+    theme::{ControlSize, TextRole},
+};
 use widget::prelude::*;
 
 use crate::{
@@ -1284,20 +1298,7 @@ fn invalidate_layout(ui: &mut UiContext<'_>) {
 }
 
 fn remove_node_and_clear_layout(ui: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    let mut removed = Vec::with_capacity(8);
-    while let Some(node) = stack.pop() {
-        removed.push(node);
-        let mut child = ui.window.tree.first_child(node);
-        while let Some(c) = child {
-            stack.push(c);
-            child = ui.window.tree.next_sibling(c);
-        }
-    }
     ui.window.remove_node(root);
-    for node in removed {
-        ui.window.layout.clear_cache(node);
-    }
 }
 
 fn clear_subtree(ui: &mut UiContext<'_>, parent: NodeId) {
@@ -1305,7 +1306,6 @@ fn clear_subtree(ui: &mut UiContext<'_>, parent: NodeId) {
     for child in children {
         remove_node_and_clear_layout(ui, child);
     }
-    ui.window.layout.clear_cache(parent);
 }
 
 fn strip_html_tags(input: &str) -> SmolStr {

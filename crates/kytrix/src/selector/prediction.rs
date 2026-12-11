@@ -19,17 +19,21 @@ use ui_core::{
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, px},
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::{TextAlign, TextOverflow, TextWrap},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     tree::{FocusPolicy, NodeId, ScrollAxes},
 };
 use ui_kit::{
     controls::{
-        AlertBanner, AlertTone, Badge, BadgeTone, Button, ButtonTone, IconButton, RatioBar,
-        ScrollArea, Spinner, TextInput,
+        button::{Button, ButtonTone, IconButton},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, RatioBar, Spinner},
+        input::TextInput,
+        navigation::ScrollArea,
     },
     kit::{
-        EmptyState, GlassOverlay, IconName, OverlayDirection, OverlayTransition, Separator,
-        UiContext,
+        context::UiContext,
+        icon::IconName,
+        interactive::{OverlayDirection, OverlayTransition},
+        surface::{EmptyState, GlassOverlay, Separator},
     },
     theme::{ControlSize, SurfaceRole, TextRole, Theme},
 };
@@ -827,8 +831,6 @@ impl PredictionSelector {
             .mount(&mut ctx, scrim);
         if let Ok(rare) = ctx.window.tree.rare_mut(modal) {
             rare.is_popup_root = true;
-            rare.is_focus_scope = true;
-            rare.is_focus_trap = true;
             rare.a11y_label = Some(tr.text("shell.selector.prediction_title"));
         }
 

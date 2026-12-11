@@ -7,12 +7,17 @@ use ui_core::{
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::TextStyle,
+    text::shaper::TextStyle,
     tree::{FocusPolicy, NodeId, ScrollAxes},
 };
 use ui_kit::{
-    controls::{Button, ButtonTone, IconButton},
-    kit::{EmptyState, GlassOverlay, GlassPanel, Icon, IconName, UiContext, wire_click_handler},
+    controls::button::{Button, ButtonTone, IconButton},
+    kit::{
+        context::UiContext,
+        icon::{Icon, IconName},
+        interactive::wire_click_handler,
+        surface::{EmptyState, GlassOverlay, GlassPanel},
+    },
     theme::{ControlSize, SurfaceRole, TextRole},
 };
 
@@ -388,7 +393,7 @@ impl PaneChrome {
         let _ = ctx
             .window
             .tree
-            .set_layout_style(self.close_button, Arc::new(layout));
+            .set_layout_style(self.close_button, Rc::new(layout));
         ctx.window.mark_scene_dirty();
     }
 

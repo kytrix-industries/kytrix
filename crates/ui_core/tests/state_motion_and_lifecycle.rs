@@ -6,12 +6,14 @@ use ui_core::{
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
     headless::{HeadlessApp, HeadlessBackend},
     math::{CornerRadii, LogicalPoint, LogicalSize, ScaleFactor, px},
-    platform::ImeInputPurpose,
     style::{
         Clip, FocusRingStyle, LayoutStyle, NodeStateStyle, RimLightStyle, StateStyleTarget,
         VisualStyle,
     },
-    text::{TextContent, TextEditor, TextStyle, TextWrap},
+    text::{
+        edit::TextEditor,
+        shaper::{TextContent, TextStyle, TextWrap},
+    },
     tree::{FocusPolicy, NodeKind, TextNodeId},
 };
 
@@ -44,7 +46,7 @@ fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
         let root = win.tree.root();
         let _ = win
             .tree
-            .set_layout_style(root, Arc::new(LayoutStyle::default().fill()));
+            .set_layout_style(root, Rc::new(LayoutStyle::default().fill()));
 
         let rim = RimLightStyle::new(
             Color::srgb(1.0, 1.0, 1.0, 0.45),
@@ -58,7 +60,7 @@ fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(40.0), px(40.0))
@@ -112,7 +114,7 @@ fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
             .create_node(
                 btn,
                 NodeKind::Text(TextNodeId(1)),
-                Arc::new(LayoutStyle::default()),
+                Rc::new(LayoutStyle::default()),
                 VisualStyle::default_arc(),
             )
             .expect("label");
@@ -126,7 +128,7 @@ fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(190.0), px(30.0))
@@ -164,7 +166,7 @@ fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
         w.motion.get(w.motion.slot_of(btn))
     };
     assert!(
-        slot_mid.rim_boost() > 1.05,
+        slot_mid.params[3] > 1.05,
         "rim_boost should brighten on hover"
     );
     let inherit_slot = {
@@ -309,13 +311,13 @@ fn text_editor_caret_selection_mask_and_change_callback() {
         let root = win.tree.root();
         let _ = win
             .tree
-            .set_layout_style(root, Arc::new(LayoutStyle::default().fill()));
+            .set_layout_style(root, Rc::new(LayoutStyle::default().fill()));
         let box_node = win
             .tree
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(20.0), px(20.0))
@@ -335,7 +337,7 @@ fn text_editor_caret_selection_mask_and_change_callback() {
             .create_node(
                 box_node,
                 NodeKind::Text(TextNodeId(7)),
-                Arc::new(LayoutStyle::default().width_percent(1.0)),
+                Rc::new(LayoutStyle::default().width_percent(1.0)),
                 VisualStyle::default_arc(),
             )
             .expect("text");
@@ -343,10 +345,10 @@ fn text_editor_caret_selection_mask_and_change_callback() {
             text_node,
             TextContent::styled("", TextStyle::default().with_color(Color::WHITE)),
         );
-        let mut editor = TextEditor::new(false);
-        editor.set_target_text_node(Some(text_node));
-        editor.set_caret_color(Color::hex(0x5DA8FF));
-        editor.set_selection_color(Color::hex(0x5DA8FF).with_opacity(0.35));
+        let mut editor = TextEditor::new();
+        editor.target_text_node = Some(text_node);
+        editor.caret_color = Color::hex(0x5DA8FF);
+        editor.selection_color = Color::hex(0x5DA8FF).with_opacity(0.35);
         win.editors.insert(box_node, editor);
         win.interaction.on_editor_change(box_node, move |s| {
             c_clone.borrow_mut().push(s.to_owned());
@@ -392,7 +394,7 @@ fn text_editor_caret_selection_mask_and_change_callback() {
     let sel_img = app.readback(win_id).expect("selected");
     assert!(
         !app.window(win_id).expect("win").editors[&box_node]
-            .selection()
+            .selection
             .is_collapsed(),
         "Ctrl+A must select all text"
     );
@@ -400,21 +402,6 @@ fn text_editor_caret_selection_mask_and_change_callback() {
         mean_abs_diff(&focused_caret.pixels, &sel_img.pixels) > 0.05,
         "selection highlight + glyphs must render visibly"
     );
-
-    app.window_mut(win_id)
-        .expect("win")
-        .editors
-        .get_mut(&box_node)
-        .unwrap()
-        .set_mask_char(Some('*'));
-    app.window_mut(win_id)
-        .expect("win")
-        .set_editor_text(box_node, "secret");
-    app.step_window(win_id, 20.0).expect("masked");
-    let w = app.window(win_id).expect("win");
-    let text_node = w.editors[&box_node].target_text_node().unwrap();
-    assert_eq!(w.texts.get(text_node).unwrap().text.as_str(), "******");
-    assert_eq!(w.editors[&box_node].text(), "secret");
 }
 
 #[test]
@@ -494,13 +481,13 @@ fn state_style_focused_beats_hovered_when_cursor_is_over_input() {
         let root = win.tree.root();
         let _ = win
             .tree
-            .set_layout_style(root, Arc::new(LayoutStyle::default().fill()));
+            .set_layout_style(root, Rc::new(LayoutStyle::default().fill()));
         let container = win
             .tree
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(20.0), px(20.0))
@@ -539,7 +526,7 @@ fn state_style_focused_beats_hovered_when_cursor_is_over_input() {
             .create_node(
                 container,
                 NodeKind::Text(TextNodeId(11)),
-                Arc::new(LayoutStyle::default().fill()),
+                Rc::new(LayoutStyle::default().fill()),
                 VisualStyle::default_arc(),
             )
             .expect("text");
@@ -548,7 +535,7 @@ fn state_style_focused_beats_hovered_when_cursor_is_over_input() {
             text_node,
             TextContent::styled("", TextStyle::default().with_color(Color::WHITE)),
         );
-        win.editors.insert(text_node, TextEditor::new(false));
+        win.editors.insert(text_node, TextEditor::new());
         (container, text_node)
     };
 
@@ -626,18 +613,18 @@ fn editor_ops_clear_counter_clipboard_first_click_and_ime_snapshot() {
         )
         .expect("window");
 
-    let (text_node, clear_btn, counter_node) = {
+    let text_node = {
         let win = app.window_mut(win_id).expect("win");
         let root = win.tree.root();
         let _ = win
             .tree
-            .set_layout_style(root, Arc::new(LayoutStyle::default().fill()));
+            .set_layout_style(root, Rc::new(LayoutStyle::default().fill()));
         let text_node = win
             .tree
             .create_node(
                 root,
                 NodeKind::Text(TextNodeId(21)),
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(20.0), px(20.0))
@@ -657,44 +644,10 @@ fn editor_ops_clear_counter_clipboard_first_click_and_ime_snapshot() {
                     .with_color(Color::WHITE),
             ),
         );
-        let clear_btn = win
-            .tree
-            .create_node(
-                root,
-                NodeKind::Box,
-                Arc::new(
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_xy(px(244.0), px(26.0))
-                        .size(px(16.0), px(16.0)),
-                ),
-                VisualStyle::default_arc(),
-            )
-            .expect("clear");
-        let counter_node = win
-            .tree
-            .create_node(
-                root,
-                NodeKind::Text(TextNodeId(22)),
-                Arc::new(
-                    LayoutStyle::default()
-                        .absolute()
-                        .inset_xy(px(270.0), px(26.0)),
-                ),
-                VisualStyle::default_arc(),
-            )
-            .expect("counter");
-        win.texts.set(
-            counter_node,
-            TextContent::styled("6/10", TextStyle::default().with_color(Color::WHITE)),
-        );
-        let mut editor = TextEditor::with_text("abcdef", false);
-        editor.set_max_chars(Some(10));
-        editor.set_clear_button_node(Some(clear_btn));
-        editor.set_counter_text_node(Some(counter_node));
+        let mut editor = TextEditor::with_text("abcdef");
         editor.set_placeholder("empty", Color::hex(0x888888));
         win.editors.insert(text_node, editor);
-        (text_node, clear_btn, counter_node)
+        text_node
     };
 
     app.step_window(win_id, 16.0)
@@ -704,7 +657,7 @@ fn editor_ops_clear_counter_clipboard_first_click_and_ime_snapshot() {
     app.step_window(win_id, 16.0)
         .expect("first click hits middle");
     let first_caret = app.window(win_id).expect("win").editors[&text_node]
-        .selection()
+        .selection
         .focus;
     assert!(
         first_caret > 0 && first_caret < 6,
@@ -717,7 +670,6 @@ fn editor_ops_clear_counter_clipboard_first_click_and_ime_snapshot() {
         .focused_editor_ime_snapshot()
         .expect("ime snapshot");
     assert_eq!(snap.text, "abcdef");
-    assert_eq!(snap.purpose, ImeInputPurpose::Text);
     assert!(snap.caret_rect.size.height.value() > 0.0);
 
     app.inject_input(
@@ -750,17 +702,6 @@ fn editor_ops_clear_counter_clipboard_first_click_and_ime_snapshot() {
         let w = app.window(win_id).expect("win");
         assert_eq!(w.editors[&text_node].text(), "");
         assert_eq!(w.interaction.focus.focused(), Some(text_node));
-        assert_eq!(
-            w.tree
-                .geometry(clear_btn)
-                .unwrap()
-                .local_rect
-                .size
-                .width
-                .value(),
-            0.0
-        );
-        assert_eq!(w.texts.get(counter_node).unwrap().text.as_str(), "0/10");
     }
 
     app.inject_input(
@@ -774,21 +715,10 @@ fn editor_ops_clear_counter_clipboard_first_click_and_ime_snapshot() {
         },
     );
     app.step_window(win_id, 16.0).expect("paste");
-    {
-        let w = app.window(win_id).expect("win");
-        assert_eq!(w.editors[&text_node].text(), "abcdef");
-        assert!(
-            w.tree
-                .geometry(clear_btn)
-                .unwrap()
-                .local_rect
-                .size
-                .width
-                .value()
-                > 0.0
-        );
-        assert_eq!(w.texts.get(counter_node).unwrap().text.as_str(), "6/10");
-    }
+    assert_eq!(
+        app.window(win_id).expect("win").editors[&text_node].text(),
+        "abcdef"
+    );
 
     app.window_mut(win_id)
         .expect("win")

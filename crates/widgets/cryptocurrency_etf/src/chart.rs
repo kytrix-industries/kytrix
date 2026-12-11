@@ -4,7 +4,13 @@ use ui_core::{
     color::Color,
     math::{LogicalPoint, px},
 };
-use ui_kit::prelude::*;
+use ui_kit::{
+    finance::plot_frame::{
+        NiceScale, PlotRect, PlotTooltipLine, compute_nice_scale, push_horizontal_grid,
+        push_vertical_crosshair,
+    },
+    theme::Theme,
+};
 use widget::prelude::LanguageState;
 
 use crate::model::{

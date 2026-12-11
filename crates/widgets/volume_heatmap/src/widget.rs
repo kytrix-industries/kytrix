@@ -6,7 +6,7 @@ use ui_core::{
     math::{LogicalPoint, LogicalSize, px},
     tree::NodeId,
 };
-use ui_kit::prelude::*;
+use ui_kit::kit::icon::IconName;
 use widget::prelude::*;
 
 use crate::{

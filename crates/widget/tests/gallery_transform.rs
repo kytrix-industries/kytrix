@@ -8,7 +8,7 @@ use ui_core::{
     style::LayoutStyle,
 };
 use ui_kit::{
-    kit::IconName,
+    kit::icon::IconName,
     theme::{Density, TextRole},
 };
 use widget::{

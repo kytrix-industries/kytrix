@@ -1,26 +1,80 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
+use std::{
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use smol_str::SmolStr;
 use ui_core::{
-    animation::{AnimationHandle, Easing, PropertyKind, RepeatMode, TransitionCurve},
+    animation::{AnimationHandle, Easing, PropertyKind, RepeatMode},
     app::Window,
     chart::ChartContent,
     color::{Color, ColorSpace},
-    math::LogicalPx,
+    math::{LogicalEdges, LogicalPx, px},
     resources::ImageContent,
-    style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
-    text::{TextContent, TextStyle},
-    tree::{ChartNodeId, FocusPolicy, ImageNodeId, NodeId, NodeKind, TextNodeId},
+    style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, VisualStyle},
+    text::shaper::{TextContent, TextOverflow, TextSpan, TextStyle, TextWrap},
+    tree::{ChartNodeId, FocusPolicy, ImageNodeId, NodeId, NodeKind, RareData, TextNodeId},
 };
 
-use crate::theme::{SurfaceRole, TextRole, Theme};
+use crate::{
+    kit::icon::{Icon, IconName},
+    theme::{SurfaceRole, TextRole, Theme},
+};
 
-static NEXT_TEXT_ID: AtomicU32 = AtomicU32::new(1);
-static NEXT_CHART_ID: AtomicU32 = AtomicU32::new(1);
-static NEXT_IMAGE_ID: AtomicU32 = AtomicU32::new(1);
+static NEXT_KIND_ID: AtomicU32 = AtomicU32::new(1);
+fn next_kind_id() -> u32 {
+    NEXT_KIND_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn ls() -> LayoutStyle {
+    LayoutStyle::default()
+}
+pub(crate) fn row_bar(h: LogicalPx, pad_x: LogicalPx, gap: f32) -> LayoutStyle {
+    ls().row()
+        .width_percent(1.0)
+        .height(h)
+        .padding(LogicalEdges::xy(pad_x, px(0.0)))
+        .align_center()
+        .gap(px(gap), px(0.0))
+}
+pub(crate) fn fill_col() -> LayoutStyle {
+    ls().column()
+        .fill()
+        .min_size(px(0.0), px(0.0))
+        .overflow_hidden()
+}
+pub(crate) fn row_c(gap: f32) -> LayoutStyle {
+    ls().row().align_center().gap(px(gap), px(0.0))
+}
+pub(crate) fn row_w(gap: f32) -> LayoutStyle {
+    ls().row().width_percent(1.0).gap(px(gap), px(0.0))
+}
+pub(crate) fn col_w(gap: f32) -> LayoutStyle {
+    ls().column().width_percent(1.0).gap(px(0.0), px(gap))
+}
+pub(crate) fn col_g(gap: f32) -> LayoutStyle {
+    ls().column().gap(px(0.0), px(gap))
+}
+pub(crate) fn bg_vis(bg: Color, r: LogicalPx) -> VisualStyle {
+    VisualStyle::default().with_background(bg).with_radius(r)
+}
+pub(crate) fn border_vis(bg: Color, r: LogicalPx, bc: Color) -> VisualStyle {
+    bg_vis(bg, r).with_border(px(1.0), bc)
+}
+pub(crate) fn mono_ts(size: LogicalPx, weight: u16, color: Color, mono: bool) -> TextStyle {
+    let mut ts = TextStyle::default()
+        .with_size(size)
+        .with_weight(weight)
+        .with_color(color);
+    ts.tabular_nums = mono;
+    if mono {
+        ts.font_family = SmolStr::new_static("monospace");
+    }
+    ts
+}
 
 pub struct UiContext<'a> {
     pub window: &'a mut Window,
@@ -35,50 +89,116 @@ impl<'a> UiContext<'a> {
             .set_reduce_motion(theme.config.reduce_motion);
         Self { window, theme }
     }
-
     pub fn root(&self) -> NodeId {
         self.window.tree.root()
     }
-
     pub fn theme(&self) -> &Theme {
         &self.theme
     }
-
     pub fn alloc_text_id() -> TextNodeId {
-        TextNodeId(NEXT_TEXT_ID.fetch_add(1, Ordering::Relaxed))
+        TextNodeId(next_kind_id())
     }
 
-    pub fn alloc_chart_id() -> ChartNodeId {
-        ChartNodeId(NEXT_CHART_ID.fetch_add(1, Ordering::Relaxed))
-    }
-
-    pub fn alloc_image_id() -> ImageNodeId {
-        ImageNodeId(NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed))
-    }
-
-    pub fn mount_box(
+    fn create(
         &mut self,
         parent: NodeId,
-        layout: LayoutStyle,
-        visual: VisualStyle,
+        kind: NodeKind,
+        layout: Rc<LayoutStyle>,
+        visual: Arc<VisualStyle>,
     ) -> NodeId {
         self.window.mark_scene_dirty();
         self.window
             .tree
-            .create_node(parent, NodeKind::Box, Arc::new(layout), Arc::new(visual))
-            .expect("mount_box requires live non-leaf parent")
+            .create_node(parent, kind, layout, visual)
+            .expect("mount requires live non-leaf parent")
     }
 
-    pub fn mount_surface(
+    pub fn mount_box(&mut self, parent: NodeId, layout: LayoutStyle, vis: VisualStyle) -> NodeId {
+        self.create(parent, NodeKind::Box, Rc::new(layout), Arc::new(vis))
+    }
+    pub(crate) fn mount_box_rc(
         &mut self,
         parent: NodeId,
-        role: SurfaceRole,
-        layout: LayoutStyle,
+        layout: Rc<LayoutStyle>,
+        visual: Arc<VisualStyle>,
     ) -> NodeId {
-        let visual = self.theme.surface_visual(role);
-        self.mount_box(parent, layout, visual)
+        self.create(parent, NodeKind::Box, layout, visual)
     }
-
+    pub(crate) fn mount_box_plain(&mut self, parent: NodeId, layout: LayoutStyle) -> NodeId {
+        self.create(
+            parent,
+            NodeKind::Box,
+            Rc::new(layout),
+            VisualStyle::default_arc(),
+        )
+    }
+    pub(crate) fn box_bg(
+        &mut self,
+        parent: NodeId,
+        layout: LayoutStyle,
+        bg: Color,
+        radius: LogicalPx,
+    ) -> NodeId {
+        self.mount_box(parent, layout, bg_vis(bg, radius))
+    }
+    pub(crate) fn box_bordered(
+        &mut self,
+        parent: NodeId,
+        layout: LayoutStyle,
+        bg: Color,
+        radius: LogicalPx,
+        border: Color,
+    ) -> NodeId {
+        self.mount_box(parent, layout, border_vis(bg, radius, border))
+    }
+    pub(crate) fn text_plain(
+        &mut self,
+        parent: NodeId,
+        text: impl Into<SmolStr>,
+        style: TextStyle,
+    ) -> NodeId {
+        self.mount_text_styled(parent, text, style, ls())
+    }
+    pub(crate) fn icon(&mut self, parent: NodeId, name: IconName, sz: f32, color: Color) -> NodeId {
+        Icon::new(name)
+            .size(px(sz))
+            .color(color)
+            .mount(self, parent)
+    }
+    pub(crate) fn text(
+        &mut self,
+        parent: NodeId,
+        s: impl Into<SmolStr>,
+        role: TextRole,
+        color: Color,
+    ) -> NodeId {
+        self.mount_text(parent, s, role, color, LayoutStyle::default())
+    }
+    pub(crate) fn mount_ellipsis(
+        &mut self,
+        parent: NodeId,
+        text: SmolStr,
+        role: TextRole,
+        color: Color,
+    ) -> NodeId {
+        let mut st = self.theme.text_style(role, color);
+        (st.wrap, st.overflow, st.max_lines) = (TextWrap::NoWrap, TextOverflow::Ellipsis, Some(1));
+        let n = self.mount_text_styled(
+            parent,
+            text,
+            st,
+            LayoutStyle::default()
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .min_width(px(0.0)),
+        );
+        self.set_pointer_transparent(n);
+        n
+    }
+    pub fn mount_surface(&mut self, parent: NodeId, role: SurfaceRole, lay: LayoutStyle) -> NodeId {
+        let vis = self.theme.surface_visual_arc(role);
+        self.create(parent, NodeKind::Box, Rc::new(lay), vis)
+    }
     pub fn mount_text(
         &mut self,
         parent: NodeId,
@@ -90,7 +210,6 @@ impl<'a> UiContext<'a> {
         let style = self.theme.text_style(role, color);
         self.mount_text_styled(parent, text, style, layout)
     }
-
     pub fn mount_text_styled(
         &mut self,
         parent: NodeId,
@@ -98,44 +217,48 @@ impl<'a> UiContext<'a> {
         style: TextStyle,
         layout: LayoutStyle,
     ) -> NodeId {
-        let node = self
-            .window
-            .tree
-            .create_node(
-                parent,
-                NodeKind::Text(Self::alloc_text_id()),
-                Arc::new(layout),
-                VisualStyle::default_arc(),
-            )
-            .expect("mount_text requires live non-leaf parent");
-        self.window
-            .texts
-            .set(node, TextContent::styled(text, style));
-        self.window.mark_scene_dirty();
+        self.mount_rich_text(parent, text.into(), Vec::new(), style, layout)
+    }
+    pub(crate) fn mount_rich_text(
+        &mut self,
+        parent: NodeId,
+        text: SmolStr,
+        spans: Vec<TextSpan>,
+        style: TextStyle,
+        layout: LayoutStyle,
+    ) -> NodeId {
+        let node = self.create(
+            parent,
+            NodeKind::Text(Self::alloc_text_id()),
+            Rc::new(layout),
+            VisualStyle::default_arc(),
+        );
+        self.window.texts.set(
+            node,
+            TextContent {
+                text,
+                spans,
+                style_override: Some(style),
+                version: 1,
+            },
+        );
         node
     }
-
     pub fn mount_chart(
         &mut self,
         parent: NodeId,
         content: ChartContent,
-        layout: LayoutStyle,
+        lay: LayoutStyle,
     ) -> NodeId {
-        let node = self
-            .window
-            .tree
-            .create_node(
-                parent,
-                NodeKind::Chart(Self::alloc_chart_id()),
-                Arc::new(layout),
-                VisualStyle::default_arc(),
-            )
-            .expect("mount_chart requires live non-leaf parent");
+        let node = self.create(
+            parent,
+            NodeKind::Chart(ChartNodeId(next_kind_id())),
+            Rc::new(lay),
+            VisualStyle::default_arc(),
+        );
         self.window.charts.set(node, content);
-        self.window.mark_scene_dirty();
         node
     }
-
     pub fn mount_image(
         &mut self,
         parent: NodeId,
@@ -143,25 +266,29 @@ impl<'a> UiContext<'a> {
         layout: LayoutStyle,
         radius: LogicalPx,
     ) -> NodeId {
-        let mut visual = VisualStyle::default();
-        if radius.value() > 0.0 {
-            visual = visual.with_radius(radius);
-        }
-        let node = self
-            .window
-            .tree
-            .create_node(
-                parent,
-                NodeKind::Image(Self::alloc_image_id()),
-                Arc::new(layout),
-                Arc::new(visual),
-            )
-            .expect("mount_image requires live non-leaf parent");
-        self.window.images.set(node, content);
-        self.window.mark_scene_dirty();
+        let vis = if radius.0 > 0.0 {
+            Arc::new(VisualStyle::default().with_radius(radius))
+        } else {
+            VisualStyle::default_arc()
+        };
+        let node = self.create(
+            parent,
+            NodeKind::Image(ImageNodeId(next_kind_id())),
+            Rc::new(layout),
+            vis,
+        );
+        self.window.images.insert(node, content);
         node
     }
 
+    fn set_rare(&mut self, node: NodeId, f: impl FnOnce(&mut RareData)) {
+        if let Ok(r) = self.window.tree.rare_mut(node) {
+            f(r);
+        }
+    }
+    fn patch_inh(&mut self, node: NodeId, patch: InheritedPatch) {
+        let _ = self.window.tree.merge_inherited_patch(node, patch);
+    }
     pub fn set_a11y(
         &mut self,
         node: NodeId,
@@ -169,31 +296,21 @@ impl<'a> UiContext<'a> {
         label: impl Into<SmolStr>,
         value: Option<SmolStr>,
     ) {
-        self.set_a11y_smol(node, role, label.into(), value);
+        self.set_rare(node, |r| {
+            (r.a11y_role, r.a11y_label, r.a11y_value) = (Some(role), Some(label.into()), value);
+        });
     }
-
-    fn set_a11y_smol(
-        &mut self,
-        node: NodeId,
-        role: accesskit::Role,
-        label: SmolStr,
-        value: Option<SmolStr>,
-    ) {
-        if let Ok(rare) = self.window.tree.rare_mut(node) {
-            rare.a11y_role = Some(role);
-            rare.a11y_label = Some(label);
-            rare.a11y_value = value;
-        }
-    }
-
     pub fn set_focusable(&mut self, node: NodeId, policy: FocusPolicy) {
-        if let Ok(rare) = self.window.tree.rare_mut(node) {
-            rare.focus_policy = policy;
-        }
+        self.set_rare(node, |r| r.focus_policy = policy);
     }
-
+    pub(crate) fn set_pointer_transparent(&mut self, node: NodeId) {
+        self.set_rare(node, |r| r.pointer_transparent = true);
+    }
+    pub fn set_z_index(&mut self, node: NodeId, z: i32) {
+        self.set_rare(node, |r| r.z_index = z);
+    }
     pub fn set_cursor(&mut self, node: NodeId, cursor: Cursor) {
-        let _ = self.window.tree.set_inherited_patch(
+        self.patch_inh(
             node,
             InheritedPatch {
                 cursor: InheritValue::Value(cursor),
@@ -201,9 +318,8 @@ impl<'a> UiContext<'a> {
             },
         );
     }
-
     pub fn set_enabled(&mut self, node: NodeId, enabled: bool) {
-        let _ = self.window.tree.set_inherited_patch(
+        self.patch_inh(
             node,
             InheritedPatch {
                 enabled: InheritValue::Value(enabled),
@@ -212,29 +328,49 @@ impl<'a> UiContext<'a> {
             },
         );
     }
-
-    pub fn set_z_index(&mut self, node: NodeId, z_index: i32) {
-        if let Ok(rare) = self.window.tree.rare_mut(node) {
-            rare.z_index = z_index;
-        }
+    pub(crate) fn configure_interactive(
+        &mut self,
+        node: NodeId,
+        role: accesskit::Role,
+        label: SmolStr,
+        value: Option<SmolStr>,
+        disabled: bool,
+        cursor: Cursor,
+    ) {
+        self.set_a11y(node, role, label, value);
+        self.set_focusable(
+            node,
+            if disabled {
+                FocusPolicy::None
+            } else {
+                FocusPolicy::TabStop
+            },
+        );
+        self.patch_inh(
+            node,
+            InheritedPatch {
+                cursor: InheritValue::Value(if disabled { Cursor::NotAllowed } else { cursor }),
+                enabled: InheritValue::Value(!disabled),
+                pointer_events: InheritValue::Value(!disabled),
+                ..Default::default()
+            },
+        );
     }
-
+    pub(crate) fn set_state(&mut self, node: NodeId, st: NodeStateStyle) {
+        let m = self.theme.motion;
+        self.window.set_state_style(
+            node,
+            st.with_durations(m.hover_duration_s, m.press_duration_s),
+        );
+    }
+    pub(crate) fn set_focus_ring_only(&mut self, node: NodeId) {
+        let ring = self.theme.focus_ring();
+        self.set_state(node, NodeStateStyle::default().with_focus_ring(ring));
+    }
     pub fn trigger_tick_flash(&mut self, node: NodeId, positive: bool) -> AnimationHandle {
         let peak = self.theme.market_color(positive).with_opacity(0.28);
-        let rest = Color::TRANSPARENT;
-        self.window.timeline.start_color(
-            Some(node),
-            PropertyKind::Fill,
-            peak,
-            rest,
-            ColorSpace::Oklab,
-            0.42,
-            Easing::EaseOut,
-            RepeatMode::Once,
-            0.0,
-        )
+        self.animate_fill(node, peak, Color::TRANSPARENT, 0.42)
     }
-
     pub fn animate_fill(
         &mut self,
         node: NodeId,
@@ -251,59 +387,6 @@ impl<'a> UiContext<'a> {
             duration_s,
             Easing::EaseOut,
             RepeatMode::Once,
-            0.0,
-        )
-    }
-
-    pub fn animate_spring_scalar(
-        &mut self,
-        node: NodeId,
-        property: PropertyKind,
-        from: f32,
-        to: f32,
-    ) -> AnimationHandle {
-        self.window.timeline.start_scalar(
-            Some(node),
-            property,
-            from,
-            to,
-            TransitionCurve::Spring(self.theme.motion.switch_spring),
-            0.0,
-        )
-    }
-
-    pub fn animate_infinite_spin(&mut self, node: NodeId) -> AnimationHandle {
-        self.window.timeline.start_scalar(
-            Some(node),
-            PropertyKind::Rotate,
-            0.0,
-            std::f32::consts::TAU,
-            TransitionCurve::Timed {
-                duration_s: self.theme.motion.spinner_period_s,
-                easing: Easing::Linear,
-                repeat: RepeatMode::Infinite,
-            },
-            0.0,
-        )
-    }
-
-    pub fn animate_pulse_opacity(
-        &mut self,
-        node: NodeId,
-        low: f32,
-        high: f32,
-        period_s: f64,
-    ) -> AnimationHandle {
-        self.window.timeline.start_scalar(
-            Some(node),
-            PropertyKind::Opacity,
-            low,
-            high,
-            TransitionCurve::Timed {
-                duration_s: period_s,
-                easing: Easing::EaseInOut,
-                repeat: RepeatMode::InfinitePingPong,
-            },
             0.0,
         )
     }

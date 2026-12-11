@@ -1,10 +1,25 @@
 use ui_core::{
     headless::{HeadlessApp, HeadlessBackend},
     math::{LogicalEdges, LogicalSize, ScaleFactor, px},
-    render::RgbaImage,
+    render::types::RgbaImage,
     style::LayoutStyle,
 };
-use ui_kit::prelude::*;
+use ui_kit::{
+    controls::toggle::{CheckState, Checkbox, Switch},
+    finance::{
+        data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
+        depth_bar::{DepthRow, DepthSide},
+        gauge::ArcGauge,
+        numeric::NumericText,
+    },
+    kit::{
+        context::UiContext,
+        format::format_price,
+        icon::{Icon, IconName},
+        surface::{CanvasRoot, GlassPanel},
+    },
+    theme::{TextRole, Theme},
+};
 
 fn luma_at(img: &RgbaImage, x: u32, y: u32) -> f32 {
     let idx = ((y * img.width + x) * 4) as usize;
@@ -24,52 +39,57 @@ fn virtual_data_grid_scales_to_50k_rows_and_tick_flash_uses_motion_only() {
         )
         .expect("window");
 
-    let (flash_row, mounted_count) = {
-        let w = headless.window_mut(win).expect("window");
-        let mut ctx = UiContext::new(w, Theme::dark());
-        let root = CanvasRoot::mount(
-            &mut ctx,
-            LayoutStyle::default()
-                .column()
-                .padding(LogicalEdges::all(px(10.0)))
-                .gap(px(0.0), px(8.0)),
-        );
-        let card = GlassPanel::new()
-            .layout(LayoutStyle::default().column().width_percent(1.0))
-            .mount(&mut ctx, root);
+    let (flash_row, mounted_count) =
+        {
+            let w = headless.window_mut(win).expect("window");
+            let mut ctx = UiContext::new(w, Theme::dark());
+            let root = CanvasRoot::mount(
+                &mut ctx,
+                LayoutStyle::default()
+                    .column()
+                    .padding(LogicalEdges::all(px(10.0)))
+                    .gap(px(0.0), px(8.0)),
+            );
+            let card = GlassPanel::new()
+                .layout(LayoutStyle::default().column().width_percent(1.0))
+                .mount(&mut ctx, root);
 
-        let mut model = DataGridModel::uniform(50_000, ctx.theme.density.row_height, px(260.0));
-        model.scroll_to(px(500_000.0));
-        let grid = DataGrid::new(vec![
-            GridColumn::new("sym", "Instrument", 1.2),
-            GridColumn::new("px", "Price", 1.0).numeric(),
-        ]);
-        let (_, range, rows) = grid.mount_virtual(&mut ctx, card, &model, |ctx, cell, r, c, _| {
-            if c == 0 {
-                ctx.mount_text(
-                    cell,
-                    format!("SYM-{r}"),
-                    TextRole::Label,
-                    ctx.theme.palette.text_primary,
-                    LayoutStyle::default(),
+            let mut model = DataGridModel::uniform(50_000, ctx.theme.density.row_height, px(260.0));
+            model.scroll_to(px(500_000.0));
+            let grid = DataGrid::new(vec![
+                GridColumn::new("sym", "Instrument", 1.2),
+                GridColumn::new("px", "Price", 1.0).numeric(),
+            ]);
+            let (_, range, rows) =
+                grid.mount_virtual_with(
+                    &mut ctx,
+                    card,
+                    &model,
+                    |_| DataGridRowKind::Cells,
+                    |ctx, cell, r, c, _| {
+                        if c == 0 {
+                            ctx.mount_text(
+                                cell,
+                                format!("SYM-{r}"),
+                                TextRole::Label,
+                                ctx.theme.palette.text_primary,
+                                LayoutStyle::default(),
+                            );
+                        } else {
+                            NumericText::raw(format_price(100.0 + (r % 500) as f64 * 0.25, 2))
+                                .mount(ctx, cell, LayoutStyle::default().width_percent(1.0));
+                        }
+                    },
                 );
-            } else {
-                NumericText::from_price(100.0 + (r % 500) as f64 * 0.25, 2).mount(
-                    ctx,
-                    cell,
-                    LayoutStyle::default().width_percent(1.0),
-                );
-            }
-        });
-        assert!(range.start > 10_000);
-        assert!(
-            rows.len() <= 20,
-            "expected virtualized window, mounted {}",
-            rows.len()
-        );
-        let first_row = rows[0];
-        (first_row, rows.len())
-    };
+            assert!(range.start > 10_000);
+            assert!(
+                rows.len() <= 20,
+                "expected virtualized window, mounted {}",
+                rows.len()
+            );
+            let first_row = rows[0];
+            (first_row, rows.len())
+        };
     assert!(mounted_count >= 10);
 
     let f1 = headless.step_window(win, 16.0).expect("f1");
@@ -129,47 +149,14 @@ fn render_graphite_panel_scene(backend: HeadlessBackend) -> RgbaImage {
                     .height_percent(1.0),
             )
             .mount(&mut ctx, root);
-        PanelHeader::new("BTC-PERP")
-            .subtitle("15m")
-            .mount(&mut ctx, left);
-        let bars = [
-            OhlcBar {
-                open: 100.0,
-                high: 108.0,
-                low: 97.0,
-                close: 105.0,
-                volume: 300.0,
-            },
-            OhlcBar {
-                open: 105.0,
-                high: 112.0,
-                low: 102.0,
-                close: 109.0,
-                volume: 420.0,
-            },
-            OhlcBar {
-                open: 109.0,
-                high: 111.0,
-                low: 103.0,
-                close: 104.0,
-                volume: 260.0,
-            },
-            OhlcBar {
-                open: 104.0,
-                high: 116.0,
-                low: 103.0,
-                close: 114.0,
-                volume: 540.0,
-            },
-            OhlcBar {
-                open: 114.0,
-                high: 120.0,
-                low: 110.0,
-                close: 118.0,
-                volume: 610.0,
-            },
+        let bands = [
+            ctx.theme.palette.danger,
+            ctx.theme.palette.warning,
+            ctx.theme.palette.text_muted,
+            ctx.theme.palette.info,
+            ctx.theme.palette.market_up,
         ];
-        CandlestickChartView::new(&bars, px(228.0), px(210.0)).mount(&mut ctx, left);
+        ArcGauge::new(72, "Greed", px(210.0), px(140.0), bands).mount(&mut ctx, left);
 
         let right = GlassPanel::new()
             .layout(
@@ -179,7 +166,6 @@ fn render_graphite_panel_scene(backend: HeadlessBackend) -> RgbaImage {
                     .height_percent(1.0),
             )
             .mount(&mut ctx, root);
-        PanelHeader::new("Order Book").mount(&mut ctx, right);
         DepthRow::new("94,285.5", "4.820", "12.40", 0.72, DepthSide::Ask).mount(&mut ctx, right);
         DepthRow::new("94,284.0", "6.140", "18.54", 0.85, DepthSide::Bid).mount(&mut ctx, right);
     }
@@ -218,7 +204,7 @@ fn graphite_glass_panel_cpu_vs_wgpu_parity_and_top_rim() {
 #[test]
 fn phosphor_icons_parse_and_rasterize_at_1x_and_2x_dpr() {
     let mut ids = ahash::AHashSet::with_capacity(IconName::ALL.len());
-    for name in IconName::ALL {
+    for &name in IconName::ALL {
         assert!(
             name.svg_source().contains("fill=\"currentColor\""),
             "{name:?} must be a monochrome currentColor Phosphor SVG"
@@ -355,7 +341,7 @@ fn switch_and_radio_symmetric_centering_across_dprs() {
                 )
                 .expect("window");
 
-            let (track_node, thumb_node, radio_outer, radio_dot) = {
+            let (track_node, thumb_node) = {
                 let w = headless.window_mut(win).expect("window");
                 let mut ctx = UiContext::new(w, Theme::dark());
                 let root = CanvasRoot::mount(
@@ -370,14 +356,7 @@ fn switch_and_radio_symmetric_centering_across_dprs() {
                         .label("Auto-Follow")
                         .mount_with(&mut ctx, root, || {});
                 let track = ctx.window.tree.first_child(sw_row).expect("track");
-                let (_, radio_rows) = RadioGroup::new(
-                    vec![RadioOption::new("a", "Cross"), RadioOption::new("b", "Iso")],
-                    0,
-                )
-                .mount(&mut ctx, root);
-                let r_outer = ctx.window.tree.first_child(radio_rows[0]).expect("outer");
-                let r_dot = ctx.window.tree.first_child(r_outer).expect("dot");
-                (track, thumb, r_outer, r_dot)
+                (track, thumb)
             };
 
             headless.step_window(win, 16.0).expect("step");
@@ -386,34 +365,18 @@ fn switch_and_radio_symmetric_centering_across_dprs() {
 
             let gt = w.tree.geometry(track_node).expect("track geom");
             let gth = w.tree.geometry(thumb_node).expect("thumb geom");
-            let top_gap = gth.physical_rect.origin.y.value() - gt.physical_rect.origin.y.value();
-            let bot_gap = (gt.physical_rect.origin.y.value()
-                + gt.physical_rect.size.height.value())
-                - (gth.physical_rect.origin.y.value() + gth.physical_rect.size.height.value());
+            let top_gap = gth.physical_rect[1] - gt.physical_rect[1];
+            let bot_gap = (gt.physical_rect[1] + gt.physical_rect[3])
+                - (gth.physical_rect[1] + gth.physical_rect[3]);
             assert!(
                 (top_gap - bot_gap).abs() < 0.01,
                 "dpr={dpr} checked={checked}: switch thumb vertical gaps top={top_gap} bot={bot_gap}"
             );
 
-            let gro = w.tree.geometry(radio_outer).expect("radio outer");
-            let grd = w.tree.geometry(radio_dot).expect("radio dot");
-            let r_top = grd.physical_rect.origin.y.value() - gro.physical_rect.origin.y.value();
-            let r_bot = (gro.physical_rect.origin.y.value()
-                + gro.physical_rect.size.height.value())
-                - (grd.physical_rect.origin.y.value() + grd.physical_rect.size.height.value());
-            let r_left = grd.physical_rect.origin.x.value() - gro.physical_rect.origin.x.value();
-            let r_right = (gro.physical_rect.origin.x.value()
-                + gro.physical_rect.size.width.value())
-                - (grd.physical_rect.origin.x.value() + grd.physical_rect.size.width.value());
-            assert!(
-                (r_top - r_bot).abs() < 0.01 && (r_left - r_right).abs() < 0.01,
-                "dpr={dpr}: radio dot asymmetric top={r_top} bot={r_bot} left={r_left} right={r_right}"
-            );
-
-            let y0 = gt.device_rect.y0.0 as u32;
-            let y1 = (gt.device_rect.y1.0 - 1) as u32;
-            let x0 = gt.device_rect.x0.0 as u32;
-            let x1 = (gt.device_rect.x1.0 - 1) as u32;
+            let y0 = gt.device_rect[1] as u32;
+            let y1 = (gt.device_rect[3] - 1) as u32;
+            let x0 = gt.device_rect[0] as u32;
+            let x1 = (gt.device_rect[2] - 1) as u32;
             let mut sum_x = 0u64;
             let mut cnt = 0u64;
             for y in y0..=y1 {
@@ -501,47 +464,41 @@ fn checkbox_equal_size_centered_symbols_and_whole_row_hover_press() {
         let gu = w.tree.geometry(b_un).expect("gu");
         let gm = w.tree.geometry(b_mix).expect("gm");
         let gc = w.tree.geometry(b_chk).expect("gc");
-        assert_eq!(gu.device_rect.width(), gm.device_rect.width(), "dpr={dpr}");
-        assert_eq!(
-            gu.device_rect.height(),
-            gm.device_rect.height(),
-            "dpr={dpr}"
-        );
-        assert_eq!(gu.device_rect.width(), gc.device_rect.width(), "dpr={dpr}");
-        assert_eq!(
-            gu.device_rect.height(),
-            gc.device_rect.height(),
-            "dpr={dpr}"
-        );
+        let dw = |r: [i32; 4]| r[2] - r[0];
+        let dh = |r: [i32; 4]| r[3] - r[1];
+        assert_eq!(dw(gu.device_rect), dw(gm.device_rect), "dpr={dpr}");
+        assert_eq!(dh(gu.device_rect), dh(gm.device_rect), "dpr={dpr}");
+        assert_eq!(dw(gu.device_rect), dw(gc.device_rect), "dpr={dpr}");
+        assert_eq!(dh(gu.device_rect), dh(gc.device_rect), "dpr={dpr}");
 
         let gb = w.tree.geometry(mix_bar).expect("gb");
-        let m_top = gb.physical_rect.origin.y.value() - gm.physical_rect.origin.y.value();
-        let m_bot = (gm.physical_rect.origin.y.value() + gm.physical_rect.size.height.value())
-            - (gb.physical_rect.origin.y.value() + gb.physical_rect.size.height.value());
-        let m_left = gb.physical_rect.origin.x.value() - gm.physical_rect.origin.x.value();
-        let m_right = (gm.physical_rect.origin.x.value() + gm.physical_rect.size.width.value())
-            - (gb.physical_rect.origin.x.value() + gb.physical_rect.size.width.value());
+        let m_top = gb.physical_rect[1] - gm.physical_rect[1];
+        let m_bot = (gm.physical_rect[1] + gm.physical_rect[3])
+            - (gb.physical_rect[1] + gb.physical_rect[3]);
+        let m_left = gb.physical_rect[0] - gm.physical_rect[0];
+        let m_right = (gm.physical_rect[0] + gm.physical_rect[2])
+            - (gb.physical_rect[0] + gb.physical_rect[2]);
         assert!(
             (m_top - m_bot).abs() < 0.01 && (m_left - m_right).abs() < 0.01,
             "dpr={dpr}: mixed bar layout off-center top={m_top} bot={m_bot} left={m_left} right={m_right}"
         );
 
         let gi = w.tree.geometry(chk_icon).expect("gi");
-        let c_top = gi.physical_rect.origin.y.value() - gc.physical_rect.origin.y.value();
-        let c_bot = (gc.physical_rect.origin.y.value() + gc.physical_rect.size.height.value())
-            - (gi.physical_rect.origin.y.value() + gi.physical_rect.size.height.value());
-        let c_left = gi.physical_rect.origin.x.value() - gc.physical_rect.origin.x.value();
-        let c_right = (gc.physical_rect.origin.x.value() + gc.physical_rect.size.width.value())
-            - (gi.physical_rect.origin.x.value() + gi.physical_rect.size.width.value());
+        let c_top = gi.physical_rect[1] - gc.physical_rect[1];
+        let c_bot = (gc.physical_rect[1] + gc.physical_rect[3])
+            - (gi.physical_rect[1] + gi.physical_rect[3]);
+        let c_left = gi.physical_rect[0] - gc.physical_rect[0];
+        let c_right = (gc.physical_rect[0] + gc.physical_rect[2])
+            - (gi.physical_rect[0] + gi.physical_rect[2]);
         assert!(
             (c_top - c_bot).abs() < 0.01 && (c_left - c_right).abs() < 0.01,
             "dpr={dpr}: check icon container off-center top={c_top} bot={c_bot} left={c_left} right={c_right}"
         );
 
-        let mx0 = gm.device_rect.x0.0 as u32;
-        let mx1 = (gm.device_rect.x1.0 - 1) as u32;
-        let my0 = gm.device_rect.y0.0 as u32;
-        let my1 = (gm.device_rect.y1.0 - 1) as u32;
+        let mx0 = gm.device_rect[0] as u32;
+        let mx1 = (gm.device_rect[2] - 1) as u32;
+        let my0 = gm.device_rect[1] as u32;
+        let my1 = (gm.device_rect[3] - 1) as u32;
         let mut bar_top = u32::MAX;
         let mut bar_bot = 0u32;
         let mut bar_left = u32::MAX;
@@ -571,10 +528,10 @@ fn checkbox_equal_size_centered_symbols_and_whole_row_hover_press() {
             mx1 - bar_right
         );
 
-        let cx0 = gc.device_rect.x0.0 as u32;
-        let cx1 = (gc.device_rect.x1.0 - 1) as u32;
-        let cy0 = gc.device_rect.y0.0 as u32;
-        let cy1 = (gc.device_rect.y1.0 - 1) as u32;
+        let cx0 = gc.device_rect[0] as u32;
+        let cx1 = (gc.device_rect[2] - 1) as u32;
+        let cy0 = gc.device_rect[1] as u32;
+        let cy1 = (gc.device_rect[3] - 1) as u32;
         let mut chk_top = u32::MAX;
         let mut chk_bot = 0u32;
         let mut chk_left = u32::MAX;
@@ -610,9 +567,8 @@ fn checkbox_equal_size_centered_symbols_and_whole_row_hover_press() {
 
     let chk_clicks = Arc::new(AtomicUsize::new(0));
     let sw_clicks = Arc::new(AtomicUsize::new(0));
-    let rad_clicks = Arc::new(AtomicUsize::new(0));
 
-    let (chk_box, chk_lbl, sw_track, sw_lbl, rad_outer, rad_lbl) = {
+    let (chk_box, chk_lbl, sw_track, sw_lbl) = {
         let w = headless.window_mut(win).expect("window");
         let mut ctx = UiContext::new(w, Theme::dark());
         let root = CanvasRoot::mount(
@@ -642,21 +598,7 @@ fn checkbox_equal_size_centered_symbols_and_whole_row_hover_press() {
                 });
         let sw_track = ctx.window.tree.first_child(sw_row).expect("sw_track");
         let sw_lbl = ctx.window.tree.next_sibling(sw_track).expect("sw_lbl");
-
-        let c3 = Arc::clone(&rad_clicks);
-        let (_, rad_rows) = RadioGroup::new(
-            vec![
-                RadioOption::new("a", "Radio Label Target"),
-                RadioOption::new("b", "Other"),
-            ],
-            1,
-        )
-        .mount_with(&mut ctx, root, move |_| {
-            c3.fetch_add(1, Ordering::SeqCst);
-        });
-        let rad_outer = ctx.window.tree.first_child(rad_rows[0]).expect("rad_outer");
-        let rad_lbl = ctx.window.tree.next_sibling(rad_outer).expect("rad_lbl");
-        (chk_box, chk_lbl, sw_track, sw_lbl, rad_outer, rad_lbl)
+        (chk_box, chk_lbl, sw_track, sw_lbl)
     };
 
     headless.step_window(win, 16.0).expect("initial");
@@ -664,7 +606,6 @@ fn checkbox_equal_size_centered_symbols_and_whole_row_hover_press() {
     for (name, indicator, label, counter) in [
         ("checkbox", chk_box, chk_lbl, &chk_clicks),
         ("switch", sw_track, sw_lbl, &sw_clicks),
-        ("radio", rad_outer, rad_lbl, &rad_clicks),
     ] {
         let (lbl_pt, ind_pt) = {
             let w = headless.window(win).expect("w");

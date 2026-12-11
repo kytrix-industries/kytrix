@@ -19,10 +19,22 @@ use ui_core::{
     layout::LayoutStore,
     math::{LogicalEdges, LogicalPoint, LogicalSize, px},
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::{TextAlign, TextOverflow, TextWrap},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     tree::NodeId,
 };
-use ui_kit::prelude::*;
+use ui_kit::{
+    controls::{
+        button::{Button, ButtonTone, IconButton},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
+        select::{Select, SelectOption},
+    },
+    finance::{
+        depth_bar::{DepthRow, DepthSide},
+        plot_frame::{PlotTooltipPlacement, mount_clamped_tooltip},
+    },
+    kit::{context::UiContext, icon::IconName, surface::EmptyState},
+    theme::{ControlSize, TextRole},
+};
 use widget::prelude::*;
 
 use crate::{
@@ -1218,11 +1230,11 @@ impl PredictionMarketWidget {
         let _ = ui
             .window
             .tree
-            .set_layout_style(self.splitter_node, Arc::new(splitter_layout));
+            .set_layout_style(self.splitter_node, Rc::new(splitter_layout));
         let _ = ui
             .window
             .tree
-            .set_layout_style(self.book_section, Arc::new(book_layout));
+            .set_layout_style(self.book_section, Rc::new(book_layout));
         invalidate_layout(ui);
     }
 
@@ -1357,14 +1369,14 @@ impl PredictionMarketWidget {
         let Some(snapshot) = self.snapshot.as_ref() else {
             let _ = ctx.ui.window.tree.set_layout_style(
                 self.market_bar,
-                Arc::new(LayoutStyle::default().display_none()),
+                Rc::new(LayoutStyle::default().display_none()),
             );
             return;
         };
         let Some(selected) = snapshot.selected_choice(self.config.market.as_ref()) else {
             let _ = ctx.ui.window.tree.set_layout_style(
                 self.market_bar,
-                Arc::new(LayoutStyle::default().display_none()),
+                Rc::new(LayoutStyle::default().display_none()),
             );
             return;
         };
@@ -1376,14 +1388,14 @@ impl PredictionMarketWidget {
         if groups.len() <= 1 && markets_in_group.len() <= 1 {
             let _ = ctx.ui.window.tree.set_layout_style(
                 self.market_bar,
-                Arc::new(LayoutStyle::default().display_none()),
+                Rc::new(LayoutStyle::default().display_none()),
             );
             return;
         }
 
         let _ = ctx.ui.window.tree.set_layout_style(
             self.market_bar,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .row()
                     .width_percent(1.0)
@@ -2158,7 +2170,7 @@ fn wire_chart_events(
     ui: &mut UiContext<'_>,
     node: NodeId,
     actions: &WidgetActionQueue,
-    dispatcher: &ui_core::platform::Dispatcher,
+    dispatcher: &ui_core::platform::types::Dispatcher,
 ) {
     let q = Rc::clone(actions);
     let wake = dispatcher.clone();
@@ -2185,7 +2197,7 @@ fn wire_splitter_events(
     splitter: NodeId,
     split_area: NodeId,
     actions: &WidgetActionQueue,
-    dispatcher: &ui_core::platform::Dispatcher,
+    dispatcher: &ui_core::platform::types::Dispatcher,
 ) {
     let q_t = Rc::clone(actions);
     let wake_t = dispatcher.clone();
@@ -2251,7 +2263,7 @@ fn wire_book_scroll(
     ui: &mut UiContext<'_>,
     book_content: NodeId,
     actions: &WidgetActionQueue,
-    dispatcher: &ui_core::platform::Dispatcher,
+    dispatcher: &ui_core::platform::types::Dispatcher,
 ) {
     let q = Rc::clone(actions);
     let wake = dispatcher.clone();

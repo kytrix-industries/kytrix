@@ -9,8 +9,10 @@ use ui_core::{
     math::{LogicalPoint, px},
 };
 use ui_kit::{
-    finance::{PlotRect, compute_nice_scale, push_horizontal_grid, push_vertical_crosshair},
-    kit::{format_compact_volume, format_price},
+    finance::plot_frame::{
+        PlotRect, compute_nice_scale, push_horizontal_grid, push_vertical_crosshair,
+    },
+    kit::format::{format_compact_volume, format_price},
     theme::Theme,
 };
 

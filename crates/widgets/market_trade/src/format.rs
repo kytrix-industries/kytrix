@@ -4,7 +4,7 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::{OffsetDateTime, UtcOffset};
-use ui_kit::kit::IconName;
+use ui_kit::kit::icon::IconName;
 use widget::prelude::{LanguageState, LocalizedText, NoticeSpec};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

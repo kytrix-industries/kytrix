@@ -4,7 +4,7 @@ use data_core::{StreamCloseReason, StreamEvent, StreamState};
 use kytrix_model::KytrixDataSource;
 use tokio::{runtime::Handle, time::Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
-use ui_core::platform::Dispatcher;
+use ui_core::platform::types::Dispatcher;
 use widget::prelude::{ChannelSender, StreamScope, WidgetChannel};
 
 use crate::model::{MAX_NEWS_ITEMS, NewsError, NewsFeed, NewsItem, NewsSnapshot};

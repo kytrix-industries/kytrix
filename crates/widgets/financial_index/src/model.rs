@@ -9,7 +9,7 @@ use kytrix_model::{
 use serde::{Deserialize, Deserializer, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
-use ui_kit::kit::IconName;
+use ui_kit::kit::icon::IconName;
 use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
 
 pub const MAX_SELECTED_INDICES: usize = 256;

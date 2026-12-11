@@ -13,7 +13,7 @@ use ui_core::{
     tree::NodeId,
 };
 use ui_kit::{
-    kit::{IconName, UiContext},
+    kit::{context::UiContext, icon::IconName},
     theme::SurfaceRole,
 };
 
@@ -1848,16 +1848,12 @@ impl WorkspaceStage {
             if let Some(old_head) = window.tree.layout_style(nodes.head_slot) {
                 let mut next = (**old_head).clone();
                 next.taffy.flex_grow = r;
-                let _ = window
-                    .tree
-                    .set_layout_style(nodes.head_slot, Arc::new(next));
+                let _ = window.tree.set_layout_style(nodes.head_slot, Rc::new(next));
             }
             if let Some(old_tail) = window.tree.layout_style(nodes.tail_slot) {
                 let mut next = (**old_tail).clone();
                 next.taffy.flex_grow = 1.0 - r;
-                let _ = window
-                    .tree
-                    .set_layout_style(nodes.tail_slot, Arc::new(next));
+                let _ = window.tree.set_layout_style(nodes.tail_slot, Rc::new(next));
             }
             window.mark_scene_dirty();
         }

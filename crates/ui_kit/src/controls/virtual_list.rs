@@ -1,15 +1,20 @@
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
 use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
-    color::Color,
-    interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalPx, px},
     style::{LayoutStyle, VisualStyle},
     tree::{NodeId, VirtualListState},
 };
 
-use crate::kit::{EmptyState, Separator, UiContext, attach_row_motion};
+use crate::{
+    kit::{
+        context::{UiContext, fill_col},
+        interactive::wire_scroll_bubble,
+        surface::{EmptyState, Separator},
+    },
+    theme::clamp_f32,
+};
 
 pub type ScrollCallback = Rc<RefCell<dyn FnMut(f32)>>;
 
@@ -29,35 +34,30 @@ impl VirtualListModel {
             keep_on_newest: false,
         }
     }
-
-    pub fn set_count(&mut self, row_count: usize, row_height: LogicalPx) {
-        self.list = VirtualListState::uniform(row_count, row_height, 2);
-        if self.keep_on_newest {
-            self.scroll_y = LogicalPx::ZERO;
-        } else {
-            self.scroll_by(0.0);
-        }
-    }
-
     pub fn scroll_by(&mut self, delta_y: f32) -> bool {
-        let max_y = (self.list.total_height().value() - self.viewport_height.value()).max(0.0);
-        let next = (self.scroll_y.value() + delta_y).clamp(0.0, max_y);
-        let changed = (next - self.scroll_y.value()).abs() > 0.25;
+        let dy = if delta_y.is_finite() { delta_y } else { 0.0 };
+        let max_y = (self.list.total_height().0 - self.viewport_height.0).max(0.0);
+        let next = clamp_f32(self.scroll_y.0 + dy, 0.0, max_y);
+        let changed = (next - self.scroll_y.0).abs() > 0.25;
         self.scroll_y = px(next);
         changed
     }
-
     pub fn visible_range(&self) -> Range<usize> {
         self.list
             .compute_visible_range(self.scroll_y, self.viewport_height)
     }
 }
 
-pub struct VirtualList {
-    pub a11y_label: SmolStr,
-    pub separators: bool,
-    pub interactive_rows: bool,
-    pub empty_title: Option<SmolStr>,
+widget_struct! {
+    pub struct VirtualList {
+        separators: bool = true,
+        empty_title: Option<SmolStr> = None,
+    }
+    new(a11y_label: impl Into<SmolStr> => a11y_label: SmolStr = a11y_label.into())
+    setters {
+        const separators: bool;
+        into_some empty_title: SmolStr;
+    }
 }
 
 impl Default for VirtualList {
@@ -67,41 +67,14 @@ impl Default for VirtualList {
 }
 
 impl VirtualList {
-    pub fn new(a11y_label: impl Into<SmolStr>) -> Self {
-        Self {
-            a11y_label: a11y_label.into(),
-            separators: true,
-            interactive_rows: false,
-            empty_title: None,
-        }
-    }
-
-    pub const fn separators(mut self, enabled: bool) -> Self {
-        self.separators = enabled;
-        self
-    }
-
-    pub const fn interactive_rows(mut self, enabled: bool) -> Self {
-        self.interactive_rows = enabled;
-        self
-    }
-
-    pub fn empty_title(mut self, title: impl Into<SmolStr>) -> Self {
-        self.empty_title = Some(title.into());
-        self
-    }
-
-    pub fn mount<F>(
+    pub fn mount<F: FnMut(&mut UiContext<'_>, NodeId, usize)>(
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
         model: &VirtualListModel,
         on_scroll: Option<ScrollCallback>,
         mut render_row: F,
-    ) -> (NodeId, Range<usize>, Vec<NodeId>)
-    where
-        F: FnMut(&mut UiContext<'_>, NodeId, usize),
-    {
+    ) -> (NodeId, Range<usize>, Vec<NodeId>) {
         self.mount_dyn(ctx, parent, model, on_scroll, &mut render_row)
     }
 
@@ -113,29 +86,11 @@ impl VirtualList {
         on_scroll: Option<ScrollCallback>,
         render_row: &mut dyn FnMut(&mut UiContext<'_>, NodeId, usize),
     ) -> (NodeId, Range<usize>, Vec<NodeId>) {
-        let root = ctx.mount_box(
-            parent,
-            LayoutStyle::default()
-                .column()
-                .fill()
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
+        let root = ctx.mount_box_plain(parent, fill_col());
         ctx.set_a11y(root, accesskit::Role::List, self.a11y_label.clone(), None);
-
-        if let Some(scroll_cb) = on_scroll {
-            ctx.window
-                .interaction
-                .on_event(root, EventPhase::Bubble, move |ev, _| {
-                    if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
-                        (scroll_cb.borrow_mut())(delta_y);
-                        return Propagation::Stop;
-                    }
-                    Propagation::Continue
-                });
+        if let Some(cb) = on_scroll {
+            wire_scroll_bubble(ctx, root, cb);
         }
-
         let range = model.visible_range();
         if range.is_empty() {
             if let Some(title) = &self.empty_title {
@@ -143,29 +98,25 @@ impl VirtualList {
             }
             return (root, range, Vec::new());
         }
-
         let mut mounted = Vec::with_capacity(range.len());
+        let slot_lay = Rc::new(
+            LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_shrink(0.0),
+        );
+        let def_vis = VisualStyle::default_arc();
         for (vis_idx, row_idx) in range.clone().enumerate() {
             if self.separators && vis_idx > 0 {
                 Separator::horizontal().mount(ctx, root);
             }
-            let slot = ctx.mount_box(
-                root,
-                LayoutStyle::default()
-                    .column()
-                    .width_percent(1.0)
-                    .flex_shrink(0.0),
-                VisualStyle::default(),
-            );
+            let slot = ctx.mount_box_rc(root, Rc::clone(&slot_lay), Arc::clone(&def_vis));
             ctx.set_a11y(
                 slot,
                 accesskit::Role::ListItem,
                 format_smolstr!("item {row_idx}"),
                 None,
             );
-            if self.interactive_rows {
-                attach_row_motion(ctx, slot, Color::TRANSPARENT, false);
-            }
             render_row(ctx, slot, row_idx);
             mounted.push(slot);
         }

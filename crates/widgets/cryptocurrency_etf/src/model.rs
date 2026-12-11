@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{Date, Month};
-use ui_kit::kit::IconName;
+use ui_kit::kit::icon::IconName;
 use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
 
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(8 * 60 * 60);

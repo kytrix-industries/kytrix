@@ -30,7 +30,7 @@ use ui_core::{
     math::{LogicalSize, px},
 };
 use ui_kit::{
-    kit::IconName,
+    kit::icon::IconName,
     theme::{Density, Theme},
 };
 use widget::{

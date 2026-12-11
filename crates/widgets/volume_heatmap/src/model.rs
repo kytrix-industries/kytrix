@@ -14,8 +14,8 @@ use market_model::{
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use ui_kit::{
-    finance::TreemapTone,
-    kit::{format_percent, format_price},
+    finance::treemap::TreemapTone,
+    kit::format::{format_percent, format_price},
 };
 use widget::services::LanguageState;
 

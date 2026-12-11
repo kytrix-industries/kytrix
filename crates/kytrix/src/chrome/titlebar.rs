@@ -8,12 +8,16 @@ use ui_core::{
     color::Color,
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::{TextOverflow, TextStyle, TextWrap},
+    text::shaper::{TextOverflow, TextStyle, TextWrap},
     tree::{FocusPolicy, NodeId},
 };
 use ui_kit::{
-    controls::{ButtonTone, IconButton},
-    kit::{Icon, IconName, UiContext, wire_click_handler},
+    controls::button::{ButtonTone, IconButton},
+    kit::{
+        context::UiContext,
+        icon::{Icon, IconName},
+        interactive::wire_click_handler,
+    },
     theme::{ControlSize, TextRole, Theme},
 };
 use widget::status::clear_children;
@@ -119,7 +123,7 @@ impl TitleBar {
         let right_pad = if state.macos_insets { 10.0 } else { 0.0 };
         let _ = ctx.window.tree.set_layout_style(
             self.content_slot,
-            Arc::new(
+            std::rc::Rc::new(
                 LayoutStyle::default()
                     .row()
                     .width_percent(1.0)
@@ -310,10 +314,10 @@ impl TitleBar {
         {
             if let Some(geom) = window.tree.geometry(node) {
                 let (_, dev) = window.scale.snap_rect(geom.world_rect);
-                let w = dev.x1.value() - dev.x0.value();
-                let h = dev.y1.value() - dev.y0.value();
+                let w = dev[2] - dev[0];
+                let h = dev[3] - dev[1];
                 if w > 0 && h > 0 {
-                    rects.push([dev.x0.value(), dev.y0.value(), w, h]);
+                    rects.push([dev[0], dev[1], w, h]);
                 }
             }
         }

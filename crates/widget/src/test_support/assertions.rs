@@ -2,7 +2,7 @@ use ui_core::{
     app::Window,
     headless::{DomDumpNode, dump_dom_nodes},
     math::LogicalRect,
-    render::RgbaImage,
+    render::types::RgbaImage,
     tree::NodeId,
 };
 

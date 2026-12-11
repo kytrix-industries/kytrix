@@ -6,7 +6,7 @@ use futures::future::select_all;
 use market_model::{ListingKey, MarketDataSource, MarketError, VenueRoute};
 use tokio::{runtime::Handle, sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
-use ui_core::platform::Dispatcher;
+use ui_core::platform::types::Dispatcher;
 use widget::async_bridge::{ChannelSender, WidgetChannel};
 
 use crate::model::{ForceOrderEntry, ForceOrderError, ForceOrderListingMeta};

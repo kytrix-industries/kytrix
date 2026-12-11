@@ -11,12 +11,27 @@ use smol_str::{SmolStr, format_smolstr};
 use ui_core::{
     interaction::PopupId,
     math::{LogicalEdges, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::{TextOverflow, TextWrap},
+    text::shaper::{TextOverflow, TextWrap},
     tree::NodeId,
 };
-use ui_kit::{controls::virtual_list::ScrollCallback, prelude::*};
+use ui_kit::{
+    controls::{
+        button::{Button, ButtonTone, IconButton},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
+        input::TextInput,
+        overlay::Dialog,
+        tabs::{TabBar, TabItem, TabStyle},
+        virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
+    },
+    kit::{
+        context::UiContext,
+        icon::{Icon, IconName},
+        surface::{ContentBox, EmptyState},
+    },
+    theme::{ControlSize, SurfaceRole, TextRole},
+};
 use widget::services::LanguageState;
 
 use crate::{
@@ -161,7 +176,8 @@ impl ManageAccountsDialog {
         !ctx.window
             .interaction
             .popups
-            .top()
+            .entries()
+            .last()
             .is_some_and(|entry| entry.id == mounted.popup_id)
     }
 

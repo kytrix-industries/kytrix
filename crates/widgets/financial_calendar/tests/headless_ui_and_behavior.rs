@@ -21,7 +21,7 @@ use ui_core::{
     headless::HeadlessBackend,
     math::{LogicalPx, LogicalSize, px},
 };
-use ui_kit::kit::IconName;
+use ui_kit::kit::icon::IconName;
 use widget::{
     prelude::*,
     test_support::{

@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use ui_core::{
-    animation::{AnimationHandle, PropertyKind},
+    animation::{AnimationHandle, PropertyKind, TransitionCurve},
     app::Window,
     color::Color,
     event::KeyCode,
@@ -11,51 +11,20 @@ use ui_core::{
 };
 
 use crate::{
-    kit::UiContext,
+    kit::context::UiContext,
     theme::{Theme, blend_over},
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct InteractiveState {
-    pub hovered: bool,
-    pub pressed: bool,
-    pub focused: bool,
-    pub selected: bool,
-    pub disabled: bool,
-    pub invalid: bool,
-}
-
-impl InteractiveState {
-    pub const fn enabled() -> Self {
-        Self {
-            hovered: false,
-            pressed: false,
-            focused: false,
-            selected: false,
-            disabled: false,
-            invalid: false,
-        }
-    }
-
-    pub const fn with_disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    pub const fn with_selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
-    pub const fn with_focused(mut self, focused: bool) -> Self {
-        self.focused = focused;
-        self
-    }
-
-    pub const fn with_invalid(mut self, invalid: bool) -> Self {
-        self.invalid = invalid;
-        self
-    }
+pub(crate) fn is_activate(ev: &RoutedEvent) -> bool {
+    matches!(
+        ev,
+        RoutedEvent::Click { .. }
+            | RoutedEvent::KeyDown {
+                key: KeyCode::Enter | KeyCode::Space,
+                repeat: false,
+                ..
+            }
+    )
 }
 
 pub fn wire_click_handler(
@@ -64,108 +33,147 @@ pub fn wire_click_handler(
     disabled: bool,
     on_activate: impl FnMut() + 'static,
 ) {
-    wire_click_handler_boxed(ctx, node, disabled, Box::new(on_activate));
-}
-
-fn wire_click_handler_boxed(
-    ctx: &mut UiContext<'_>,
-    node: NodeId,
-    disabled: bool,
-    on_activate: Box<dyn FnMut()>,
-) {
     if disabled {
         return;
     }
-    let cb: Rc<RefCell<Box<dyn FnMut()>>> = Rc::new(RefCell::new(on_activate));
+    let cb: Rc<RefCell<dyn FnMut()>> = Rc::new(RefCell::new(on_activate));
     for phase in [EventPhase::Target, EventPhase::Bubble] {
-        let cb_clone = Rc::clone(&cb);
-        ctx.window
-            .interaction
-            .on_event(node, phase, move |ev, _| match ev.event {
-                RoutedEvent::Click { .. } => {
-                    (cb_clone.borrow_mut())();
-                    Propagation::Stop
-                }
-                RoutedEvent::KeyDown {
-                    key: KeyCode::Enter | KeyCode::Space,
-                    repeat: false,
-                    ..
-                } => {
-                    (cb_clone.borrow_mut())();
-                    Propagation::Stop
-                }
-                _ => Propagation::Continue,
-            });
+        let cb = Rc::clone(&cb);
+        ctx.window.interaction.on_event(node, phase, move |ev, _| {
+            if is_activate(&ev.event) {
+                (cb.borrow_mut())();
+                Propagation::Stop
+            } else {
+                Propagation::Continue
+            }
+        });
     }
+}
+
+pub(crate) fn wire_scroll_bubble(
+    ctx: &mut UiContext<'_>,
+    node: NodeId,
+    cb: Rc<RefCell<dyn FnMut(f32)>>,
+) {
+    ctx.window
+        .interaction
+        .on_event(node, EventPhase::Bubble, move |ev, _| {
+            if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
+                (cb.borrow_mut())(delta_y);
+                return Propagation::Stop;
+            }
+            Propagation::Continue
+        });
+}
+
+pub(crate) fn wire_roving_keys(
+    ctx: &mut UiContext<'_>,
+    node: NodeId,
+    count: usize,
+    current: usize,
+    cb: Rc<RefCell<dyn FnMut(usize)>>,
+) {
+    if count <= 1 {
+        return;
+    }
+    let cur = current.min(count - 1);
+    ctx.window
+        .interaction
+        .on_event(node, EventPhase::Bubble, move |ev, _| {
+            if let RoutedEvent::KeyDown {
+                key, repeat: false, ..
+            } = ev.event
+            {
+                let next = match key {
+                    KeyCode::ArrowRight => Some((cur + 1) % count),
+                    KeyCode::ArrowLeft => Some((cur + count - 1) % count),
+                    KeyCode::Home => Some(0),
+                    KeyCode::End => Some(count - 1),
+                    _ => None,
+                };
+                if let Some(n) = next {
+                    (cb.borrow_mut())(n);
+                    return Propagation::Stop;
+                }
+            }
+            Propagation::Continue
+        });
+}
+
+fn blend_veil(veil: Color, base: Color) -> Color {
+    if base.is_transparent() {
+        veil
+    } else {
+        blend_over(veil, base)
+    }
+}
+
+pub(crate) fn state_target(
+    fill: Color,
+    border: Option<Color>,
+    scale: Option<f32>,
+    rim: Option<f32>,
+) -> StateStyleTarget {
+    StateStyleTarget {
+        fill: Some(fill),
+        border_color: border,
+        scale,
+        rim_boost: rim,
+        ..Default::default()
+    }
+}
+pub(crate) fn st_bg(fill: Color) -> StateStyleTarget {
+    state_target(fill, None, None, None)
+}
+pub(crate) fn st_b(fill: Color, border: Color) -> StateStyleTarget {
+    state_target(fill, Some(border), None, None)
 }
 
 pub fn attach_button_motion(
     ctx: &mut UiContext<'_>,
     node: NodeId,
     rest_bg: Color,
-    rest_border: Option<Color>,
+    rest_b: Option<Color>,
     has_rim: bool,
     disabled: bool,
 ) {
     if disabled {
         return;
     }
-    let p = ctx.theme.palette;
-    let m = ctx.theme.motion;
-    let is_primary = rest_bg == p.accent;
-    let is_control = rest_bg == p.control;
-    let hover_bg = if is_primary {
-        p.accent_hover
-    } else if is_control {
-        Color::hex(0x4B4A57)
-    } else if rest_bg.is_transparent() {
-        p.hover_veil
+    let (p, m) = (ctx.theme.palette, ctx.theme.motion);
+    let (hbg, pbg) = if rest_bg == p.accent {
+        (p.accent_hover, p.accent_press)
+    } else if rest_bg == p.control {
+        (Color::hex(0x4B4A57), Color::hex(0x34333D))
     } else {
-        blend_over(p.hover_veil, rest_bg)
+        (
+            blend_veil(p.hover_veil, rest_bg),
+            blend_veil(p.active_veil, rest_bg),
+        )
     };
-    let press_bg = if is_primary {
-        p.accent_press
-    } else if is_control {
-        Color::hex(0x34333D)
-    } else if rest_bg.is_transparent() {
-        p.active_veil
-    } else {
-        blend_over(p.active_veil, rest_bg)
-    };
-
-    let mut rest = StateStyleTarget::default()
-        .with_fill(rest_bg)
-        .with_scale(1.0);
-    let mut hover = StateStyleTarget::default()
-        .with_fill(hover_bg)
-        .with_scale(1.0);
-    let mut pressed = StateStyleTarget::default()
-        .with_fill(press_bg)
-        .with_scale(m.press_scale);
-
-    if let Some(rb) = rest_border {
-        let hover_b = blend_over(Color::srgb(1.0, 1.0, 1.0, 0.03), rb);
-        let press_b = blend_over(Color::srgb(0.0, 0.0, 0.0, 0.12), rb);
-        rest = rest.with_border_color(rb);
-        hover = hover.with_border_color(hover_b);
-        pressed = pressed.with_border_color(press_b);
-    }
-
-    if has_rim {
-        rest = rest.with_rim_boost(1.0);
-        hover = hover.with_rim_boost(m.rim_boost_hover);
-        pressed = pressed.with_rim_boost(m.rim_boost_press);
-    }
-
-    ctx.window.set_state_style(
-        node,
-        NodeStateStyle::default()
-            .with_rest(rest)
-            .with_hover(hover)
-            .with_pressed(pressed)
-            .with_focus_ring(ctx.theme.focus_ring())
-            .with_durations(m.hover_duration_s, m.press_duration_s),
-    );
+    let hb = rest_b.map(|b| blend_over(Color::srgb(1.0, 1.0, 1.0, 0.03), b));
+    let pb = rest_b.map(|b| blend_over(Color::srgb(0.0, 0.0, 0.0, 0.12), b));
+    let st = NodeStateStyle::default()
+        .with_rest(state_target(
+            rest_bg,
+            rest_b,
+            Some(1.0),
+            has_rim.then_some(1.0),
+        ))
+        .with_hover(state_target(
+            hbg,
+            hb,
+            Some(1.0),
+            has_rim.then_some(m.rim_boost_hover),
+        ))
+        .with_pressed(state_target(
+            pbg,
+            pb,
+            Some(m.press_scale),
+            has_rim.then_some(m.rim_boost_press),
+        ))
+        .with_focus_ring(ctx.theme.focus_ring());
+    ctx.set_state(node, st);
 }
 
 pub fn attach_row_motion(ctx: &mut UiContext<'_>, node: NodeId, rest_bg: Color, disabled: bool) {
@@ -173,26 +181,12 @@ pub fn attach_row_motion(ctx: &mut UiContext<'_>, node: NodeId, rest_bg: Color, 
         return;
     }
     let p = ctx.theme.palette;
-    let m = ctx.theme.motion;
-    let hover_bg = if rest_bg.is_transparent() {
-        p.hover_veil
-    } else {
-        blend_over(p.hover_veil, rest_bg)
-    };
-    let press_bg = if rest_bg.is_transparent() {
-        p.active_veil
-    } else {
-        blend_over(p.active_veil, rest_bg)
-    };
-    ctx.window.set_state_style(
-        node,
-        NodeStateStyle::default()
-            .with_rest(StateStyleTarget::default().with_fill(rest_bg))
-            .with_hover(StateStyleTarget::default().with_fill(hover_bg))
-            .with_pressed(StateStyleTarget::default().with_fill(press_bg))
-            .with_focus_ring(ctx.theme.focus_ring())
-            .with_durations(m.hover_duration_s, m.press_duration_s),
-    );
+    let st = NodeStateStyle::default()
+        .with_rest(st_bg(rest_bg))
+        .with_hover(st_bg(blend_veil(p.hover_veil, rest_bg)))
+        .with_pressed(st_bg(blend_veil(p.active_veil, rest_bg)))
+        .with_focus_ring(ctx.theme.focus_ring());
+    ctx.set_state(node, st);
 }
 
 pub fn attach_input_motion(
@@ -207,52 +201,22 @@ pub fn attach_input_motion(
         return;
     }
     let p = ctx.theme.palette;
-    let m = ctx.theme.motion;
-    let hover_border = if invalid {
+    let hb = if invalid {
         p.danger
     } else {
         p.text_muted.with_opacity(0.48)
     };
-    let focus_border = if invalid { p.danger } else { p.accent };
-    let hover_bg = blend_over(Color::srgb(1.0, 1.0, 1.0, 0.012), rest_bg);
-    ctx.window.set_state_style(
-        node,
-        NodeStateStyle::default()
-            .with_rest(
-                StateStyleTarget::default()
-                    .with_fill(rest_bg)
-                    .with_border_color(rest_border),
-            )
-            .with_hover(
-                StateStyleTarget::default()
-                    .with_fill(hover_bg)
-                    .with_border_color(hover_border),
-            )
-            .with_focused(
-                StateStyleTarget::default()
-                    .with_fill(rest_bg)
-                    .with_border_color(focus_border),
-            )
-            .with_focus_ring(ctx.theme.focus_ring())
-            .with_focus_within(true)
-            .with_durations(m.hover_duration_s, m.press_duration_s),
-    );
-}
-
-pub fn attach_swatch_motion(ctx: &mut UiContext<'_>, node: NodeId, disabled: bool) {
-    if disabled {
-        return;
-    }
-    let m = ctx.theme.motion;
-    ctx.window.set_state_style(
-        node,
-        NodeStateStyle::default()
-            .with_rest(StateStyleTarget::default().with_scale(1.0))
-            .with_hover(StateStyleTarget::default().with_scale(1.08))
-            .with_pressed(StateStyleTarget::default().with_scale(0.95))
-            .with_focus_ring(ctx.theme.focus_ring())
-            .with_durations(m.hover_duration_s, m.press_duration_s),
-    );
+    let fb = if invalid { p.danger } else { p.accent };
+    let st = NodeStateStyle::default()
+        .with_rest(st_b(rest_bg, rest_border))
+        .with_hover(st_b(
+            blend_over(Color::srgb(1.0, 1.0, 1.0, 0.012), rest_bg),
+            hb,
+        ))
+        .with_focused(st_b(rest_bg, fb))
+        .with_focus_ring(ctx.theme.focus_ring())
+        .with_focus_within(true);
+    ctx.set_state(node, st);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -266,22 +230,38 @@ pub enum OverlayDirection {
 }
 
 impl OverlayDirection {
-    fn enter_offset(self, dist: f32) -> (f32, f32) {
+    fn offset(self, d: f32) -> (f32, f32) {
         match self {
-            Self::Center => (0.0, dist),
-            Self::FromTop => (0.0, -dist),
-            Self::FromBottom => (0.0, dist),
-            Self::FromLeft => (-dist, 0.0),
-            Self::FromRight => (dist, 0.0),
+            Self::Center | Self::FromBottom => (0.0, d),
+            Self::FromTop => (0.0, -d),
+            Self::FromLeft => (-d, 0.0),
+            Self::FromRight => (d, 0.0),
         }
-    }
-
-    fn exit_offset(self, dist: f32) -> (f32, f32) {
-        self.enter_offset(dist)
     }
 }
 
 pub struct OverlayTransition;
+
+fn animate_panel(
+    w: &mut Window,
+    n: NodeId,
+    sf: (f32, f32),
+    st: f32,
+    tx: (f32, f32),
+    ty: (f32, f32),
+    c: TransitionCurve,
+) {
+    for (p, a, b, always) in [
+        (PropertyKind::ScaleX, sf.0, st, true),
+        (PropertyKind::ScaleY, sf.1, st, true),
+        (PropertyKind::TranslateX, tx.0, tx.1, false),
+        (PropertyKind::TranslateY, ty.0, ty.1, false),
+    ] {
+        if always || (a - b).abs() > 0.01 {
+            w.timeline.start_scalar(Some(n), p, a, b, c, 0.0);
+        }
+    }
+}
 
 impl OverlayTransition {
     pub fn animate_enter(
@@ -290,202 +270,78 @@ impl OverlayTransition {
         direction: OverlayDirection,
     ) -> AnimationHandle {
         let m = ctx.theme.motion;
-        let curve = m.overlay_curve;
-        let (dx, dy) = direction.enter_offset(m.overlay_enter_offset_px);
-        let h_op = ctx.window.timeline.start_scalar(
-            Some(node),
-            PropertyKind::Opacity,
-            0.0,
+        let (dx, dy) = direction.offset(m.overlay_enter_offset_px);
+        let h = Self::animate_scrim_enter(ctx, node);
+        animate_panel(
+            ctx.window,
+            node,
+            (m.overlay_scale_from, m.overlay_scale_from),
             1.0,
-            curve,
-            0.0,
+            (dx, 0.0),
+            (dy, 0.0),
+            m.overlay_curve,
         );
-        ctx.window.timeline.start_scalar(
-            Some(node),
-            PropertyKind::ScaleX,
-            m.overlay_scale_from,
-            1.0,
-            curve,
-            0.0,
-        );
-        ctx.window.timeline.start_scalar(
-            Some(node),
-            PropertyKind::ScaleY,
-            m.overlay_scale_from,
-            1.0,
-            curve,
-            0.0,
-        );
-        if dx.abs() > 0.01 {
-            ctx.window.timeline.start_scalar(
-                Some(node),
-                PropertyKind::TranslateX,
-                dx,
-                0.0,
-                curve,
-                0.0,
-            );
-        }
-        if dy.abs() > 0.01 {
-            ctx.window.timeline.start_scalar(
-                Some(node),
-                PropertyKind::TranslateY,
-                dy,
-                0.0,
-                curve,
-                0.0,
-            );
-        }
-        ctx.window.mark_scene_dirty();
-        h_op
+        h
     }
-
     pub fn animate_scrim_enter(ctx: &mut UiContext<'_>, scrim: NodeId) -> AnimationHandle {
-        let curve = ctx.theme.motion.overlay_curve;
-        let handle = ctx.window.timeline.start_scalar(
+        let h = ctx.window.timeline.start_scalar(
             Some(scrim),
             PropertyKind::Opacity,
             0.0,
             1.0,
-            curve,
+            ctx.theme.motion.overlay_curve,
             0.0,
         );
         ctx.window.mark_scene_dirty();
-        handle
+        h
     }
-
     pub fn animate_exit_and_remove(
         window: &mut Window,
         node: NodeId,
         theme: &Theme,
         direction: OverlayDirection,
     ) {
-        if !window.tree.is_alive(node) {
-            return;
-        }
-        if theme.config.reduce_motion || window.timeline.reduce_motion() {
-            window.remove_node(node);
-            return;
-        }
-        let m = theme.motion;
-        let curve = m.overlay_exit_curve;
-        let snap = window.timeline.node_motion(node);
-        let from_op = snap.opacity.unwrap_or(1.0);
-        let (dx, dy) = direction.exit_offset(m.overlay_exit_offset_px);
-        let handle = window.timeline.start_scalar(
-            Some(node),
-            PropertyKind::Opacity,
-            from_op,
-            0.0,
-            curve,
-            0.0,
-        );
-        window.timeline.start_scalar(
-            Some(node),
-            PropertyKind::ScaleX,
-            snap.scale.x,
-            m.overlay_scale_from,
-            curve,
-            0.0,
-        );
-        window.timeline.start_scalar(
-            Some(node),
-            PropertyKind::ScaleY,
-            snap.scale.y,
-            m.overlay_scale_from,
-            curve,
-            0.0,
-        );
-        if dx.abs() > 0.01 {
-            window.timeline.start_scalar(
-                Some(node),
-                PropertyKind::TranslateX,
-                snap.translate.x,
-                dx,
-                curve,
-                0.0,
-            );
-        }
-        if dy.abs() > 0.01 {
-            window.timeline.start_scalar(
-                Some(node),
-                PropertyKind::TranslateY,
-                snap.translate.y,
-                dy,
-                curve,
-                0.0,
-            );
-        }
-        window.schedule_exit_removal(node, handle);
+        Self::animate_scrim_exit_and_remove(window, node, Some(node), theme, direction);
     }
-
     pub fn animate_scrim_exit_and_remove(
         window: &mut Window,
-        scrim: NodeId,
+        root: NodeId,
         panel: Option<NodeId>,
         theme: &Theme,
         direction: OverlayDirection,
     ) {
-        if !window.tree.is_alive(scrim) {
+        if !window.tree.is_alive(root) {
             return;
         }
         if theme.config.reduce_motion || window.timeline.reduce_motion() {
-            window.remove_node(scrim);
+            window.remove_node(root);
             return;
         }
         let m = theme.motion;
-        let curve = m.overlay_exit_curve;
-        let scrim_snap = window.timeline.node_motion(scrim);
-        let handle = window.timeline.start_scalar(
-            Some(scrim),
+        let op = window.timeline.node_motion(root).opacity.unwrap_or(1.0);
+        let h = window.timeline.start_scalar(
+            Some(root),
             PropertyKind::Opacity,
-            scrim_snap.opacity.unwrap_or(1.0),
+            op,
             0.0,
-            curve,
+            m.overlay_exit_curve,
             0.0,
         );
         if let Some(p) = panel
             && window.tree.is_alive(p)
         {
             let snap = window.timeline.node_motion(p);
-            let (dx, dy) = direction.exit_offset(m.overlay_exit_offset_px);
-            window.timeline.start_scalar(
-                Some(p),
-                PropertyKind::ScaleX,
-                snap.scale.x,
+            let (dx, dy) = direction.offset(m.overlay_exit_offset_px);
+            animate_panel(
+                window,
+                p,
+                (snap.scale.x, snap.scale.y),
                 m.overlay_scale_from,
-                curve,
-                0.0,
+                (snap.translate.x, dx),
+                (snap.translate.y, dy),
+                m.overlay_exit_curve,
             );
-            window.timeline.start_scalar(
-                Some(p),
-                PropertyKind::ScaleY,
-                snap.scale.y,
-                m.overlay_scale_from,
-                curve,
-                0.0,
-            );
-            if dx.abs() > 0.01 {
-                window.timeline.start_scalar(
-                    Some(p),
-                    PropertyKind::TranslateX,
-                    snap.translate.x,
-                    dx,
-                    curve,
-                    0.0,
-                );
-            }
-            if dy.abs() > 0.01 {
-                window.timeline.start_scalar(
-                    Some(p),
-                    PropertyKind::TranslateY,
-                    snap.translate.y,
-                    dy,
-                    curve,
-                    0.0,
-                );
-            }
         }
-        window.schedule_exit_removal(scrim, handle);
+        window.schedule_exit_removal(root, h);
     }
 }

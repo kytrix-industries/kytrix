@@ -9,116 +9,58 @@ use ui_core::{
         EventPhase, PopupId, PopupKind, PopupPlacement, PopupSide, Propagation, RoutedEvent,
     },
     math::{LogicalEdges, LogicalPx, px},
-    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
-    text::{TextOverflow, TextWrap},
-    tree::{FocusPolicy, NodeId, dirty::DirtyFlags},
+    resources::{ImageContent, ImageFit},
+    style::{Cursor, NodeStateStyle},
+    text::shaper::TextWrap,
+    tree::{DirtyFlags, NodeId},
 };
 
 use crate::{
     kit::{
-        GlassOverlay, Icon, IconName, OverlayDirection, OverlayTransition, UiContext,
-        attach_row_motion,
+        context::{UiContext, ls, row_bar},
+        icon::{Icon, IconName},
+        interactive::{OverlayDirection, OverlayTransition, attach_row_motion, is_activate, st_b},
+        surface::GlassOverlay,
     },
     theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
 };
 
-#[derive(Clone, Debug)]
-pub struct SelectOption {
-    pub id: SmolStr,
-    pub label: SmolStr,
-    pub meta: Option<SmolStr>,
+widget_struct! {
+    #[derive(Clone, Debug)]
+    pub struct SelectOption { meta: Option<SmolStr> = None }
+    new(id: impl Into<SmolStr> => id: SmolStr = id.into(), label: impl Into<SmolStr> => label: SmolStr = label.into())
+    setters { into_some meta: SmolStr; }
 }
 
-impl SelectOption {
-    pub fn new(id: impl Into<SmolStr>, label: impl Into<SmolStr>) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            meta: None,
-        }
+widget_struct! {
+    pub struct Select {
+        placeholder: SmolStr = SmolStr::new_static("Select..."),
+        size: ControlSize = ControlSize::Sm,
+        width: LogicalPx = px(140.0),
+        popup_min_width: LogicalPx = px(0.0),
+        disabled: bool = false,
+        animate_enter: bool = true,
     }
-
-    pub fn meta(mut self, meta: impl Into<SmolStr>) -> Self {
-        self.meta = Some(meta.into());
-        self
+    new(options: Vec<SelectOption> => options: Vec<SelectOption> = options, selected: Option<usize> => selected: Option<usize> = selected)
+    setters {
+        const disabled: bool;
+        into placeholder: SmolStr;
+        const size: ControlSize;
+        const width: LogicalPx;
+        const popup_min_width: LogicalPx;
+        const animate_enter: bool;
     }
-}
-
-pub struct Select {
-    pub options: Vec<SelectOption>,
-    pub selected: Option<usize>,
-    pub placeholder: SmolStr,
-    pub size: ControlSize,
-    pub width: LogicalPx,
-    pub popup_min_width: LogicalPx,
-    pub disabled: bool,
-    pub animate_enter: bool,
 }
 
 impl Select {
-    pub fn new(options: Vec<SelectOption>, selected: Option<usize>) -> Self {
-        Self {
-            options,
-            selected,
-            placeholder: SmolStr::new_static("Select..."),
-            size: ControlSize::Sm,
-            width: px(140.0),
-            popup_min_width: px(0.0),
-            disabled: false,
-            animate_enter: true,
-        }
-    }
-
-    pub const fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    pub fn placeholder(mut self, text: impl Into<SmolStr>) -> Self {
-        self.placeholder = text.into();
-        self
-    }
-
-    pub const fn size(mut self, size: ControlSize) -> Self {
-        self.size = size;
-        self
-    }
-
-    pub const fn width(mut self, width: LogicalPx) -> Self {
-        self.width = width;
-        self
-    }
-
-    pub const fn popup_min_width(mut self, width: LogicalPx) -> Self {
-        self.popup_min_width = width;
-        self
-    }
-
-    pub const fn animate_enter(mut self, animate: bool) -> Self {
-        self.animate_enter = animate;
-        self
-    }
-
-    pub fn mount(&self, ctx: &mut UiContext<'_>, parent: NodeId) -> NodeId {
-        self.mount_boxed(ctx, parent, None)
-    }
-
-    pub fn mount_with(
-        &self,
-        ctx: &mut UiContext<'_>,
-        parent: NodeId,
-        on_select: impl FnMut(usize) + 'static,
-    ) -> NodeId {
-        self.mount_boxed(ctx, parent, Some(Box::new(on_select)))
-    }
+    mount_opt!(rc NodeId, FnMut(usize));
 
     fn mount_boxed(
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
-        on_select: Option<Box<dyn FnMut(usize)>>,
+        on_select: Option<Rc<RefCell<dyn FnMut(usize)>>>,
     ) -> NodeId {
-        let h = ctx.theme.density.control_height(self.size);
         let p = ctx.theme.palette;
         let mut vis = ctx
             .theme
@@ -129,431 +71,241 @@ impl Select {
         }
         let trigger = ctx.mount_box(
             parent,
-            LayoutStyle::default()
-                .row()
-                .size(self.width, h)
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                .align_center()
+            row_bar(ctx.theme.density.control_height(self.size), px(8.0), 6.0)
+                .width(self.width)
                 .justify_between()
-                .gap(px(6.0), px(0.0))
                 .overflow_hidden(),
             vis,
         );
-        let current_label = self
+        let sel = self
             .selected
             .and_then(|i| self.options.get(i))
-            .map(|o| o.label.clone())
-            .unwrap_or_else(|| self.placeholder.clone());
-        let fg = if self.selected.is_some() {
+            .map(|o| o.label.clone());
+        let cur = sel.clone().unwrap_or_else(|| self.placeholder.clone());
+        let fg = if sel.is_some() {
             p.text_primary
         } else {
             p.text_muted
         };
-        ctx.set_a11y(
+        ctx.configure_interactive(
             trigger,
             accesskit::Role::ComboBox,
-            current_label.clone(),
-            self.selected
-                .and_then(|i| self.options.get(i))
-                .map(|o| o.label.clone()),
+            cur.clone(),
+            sel,
+            self.disabled,
+            Cursor::Pointer,
         );
-        ctx.set_focusable(
-            trigger,
-            if self.disabled {
-                FocusPolicy::None
-            } else {
-                FocusPolicy::TabStop
-            },
-        );
-        ctx.set_cursor(
-            trigger,
-            if self.disabled {
-                Cursor::NotAllowed
-            } else {
-                Cursor::Pointer
-            },
-        );
-        ctx.set_enabled(trigger, !self.disabled);
-        apply_select_trigger_style(ctx.window, trigger, &ctx.theme, false, self.disabled);
-
-        let mut label_style = ctx.theme.text_style(TextRole::Body, fg);
-        label_style.wrap = TextWrap::NoWrap;
-        label_style.overflow = TextOverflow::Ellipsis;
-        label_style.max_lines = Some(1);
-        let label_node = ctx.mount_text_styled(
-            trigger,
-            current_label.clone(),
-            label_style,
-            LayoutStyle::default()
-                .flex_grow(1.0)
-                .flex_shrink(1.0)
-                .min_width(px(0.0)),
-        );
-        ctx.window
-            .tree
-            .rare_mut(label_node)
-            .expect("live select label")
-            .pointer_transparent = true;
-
-        let chevron_slot = ctx.mount_box(
-            trigger,
-            LayoutStyle::default()
-                .row()
-                .size(px(11.0), px(11.0))
-                .align_center()
-                .justify_center()
-                .flex_shrink(0.0),
-            VisualStyle::default(),
-        );
-        ctx.window
-            .tree
-            .rare_mut(chevron_slot)
-            .expect("live select chevron slot")
-            .pointer_transparent = true;
-        mount_chevron_icon(ctx, chevron_slot, false);
-
         if !self.disabled {
-            let on_select_shared = on_select.map(|cb| Rc::new(RefCell::new(cb)));
-            let runtime = Rc::new(RefCell::new(SelectRuntime {
-                options: self.options.clone(),
-                selected: self.selected,
-                width: self.width,
-                popup_min_width: self.popup_min_width,
-                animate_enter: self.animate_enter,
+            apply_trigger_style(ctx.window, trigger, &ctx.theme, false);
+        }
+        let label_node = ctx.mount_ellipsis(trigger, cur.clone(), TextRole::Body, fg);
+        let chevron_node = ctx.icon(trigger, IconName::ChevronDown, 11.0, p.text_muted);
+        ctx.set_pointer_transparent(chevron_node);
+        if !self.disabled {
+            let rt = Rc::new(SelectRt {
+                options: Arc::from(self.options.as_slice()),
+                min_w: self.width.0.max(self.popup_min_width.0),
+                anim: self.animate_enter,
                 theme: Arc::clone(&ctx.theme),
                 trigger,
                 label_node,
-                chevron_slot,
-                last_auto_a11y_label: current_label,
-                open_popup: None,
-                on_select: on_select_shared,
-            }));
-            ctx.window.interaction.on_event(
-                trigger,
-                EventPhase::Target,
-                move |ev, window| match ev.event {
-                    RoutedEvent::Click { .. } => {
-                        toggle_select_popup(&runtime, window, false);
-                        Propagation::Stop
+                chevron_node,
+                on_select,
+                state: RefCell::new((self.selected, cur, None)),
+            });
+            ctx.window
+                .interaction
+                .on_event(trigger, EventPhase::Target, move |ev, win| {
+                    if !is_activate(&ev.event) {
+                        return Propagation::Continue;
                     }
-                    RoutedEvent::KeyDown {
-                        key: KeyCode::Enter | KeyCode::Space,
-                        repeat: false,
-                        ..
-                    } => {
-                        toggle_select_popup(&runtime, window, true);
-                        Propagation::Stop
+                    if rt.state.borrow().2.is_some() {
+                        dismiss_popup(&rt, win, true);
+                    } else {
+                        open_popup(&rt, win, matches!(ev.event, RoutedEvent::KeyDown { .. }));
                     }
-                    _ => Propagation::Continue,
-                },
-            );
+                    Propagation::Stop
+                });
         }
-
         trigger
     }
 }
 
-type SelectCallback = Rc<RefCell<Box<dyn FnMut(usize)>>>;
-
-struct SelectRuntime {
-    options: Vec<SelectOption>,
-    selected: Option<usize>,
-    width: LogicalPx,
-    popup_min_width: LogicalPx,
-    animate_enter: bool,
+struct SelectRt {
+    options: Arc<[SelectOption]>,
+    min_w: f32,
+    anim: bool,
     theme: Arc<Theme>,
     trigger: NodeId,
     label_node: NodeId,
-    chevron_slot: NodeId,
-    last_auto_a11y_label: SmolStr,
-    open_popup: Option<(NodeId, PopupId)>,
-    on_select: Option<SelectCallback>,
+    chevron_node: NodeId,
+    on_select: Option<Rc<RefCell<dyn FnMut(usize)>>>,
+    state: RefCell<(Option<usize>, SmolStr, Option<(NodeId, PopupId)>)>,
 }
 
-fn mount_chevron_icon(ctx: &mut UiContext<'_>, slot: NodeId, open: bool) {
-    let icon = Icon::new(if open {
-        IconName::ChevronUp
+fn apply_trigger_style(window: &mut Window, trigger: NodeId, theme: &Theme, open: bool) {
+    let (p, m) = (theme.palette, theme.motion);
+    let border = if open {
+        (p.accent, p.accent, p.accent)
     } else {
-        IconName::ChevronDown
-    })
-    .size(px(11.0))
-    .color(ctx.theme.palette.text_muted)
-    .mount(ctx, slot);
-    ctx.window
-        .tree
-        .rare_mut(icon)
-        .expect("live select chevron")
-        .pointer_transparent = true;
-}
-
-fn apply_select_trigger_style(
-    window: &mut Window,
-    trigger: NodeId,
-    theme: &Theme,
-    open: bool,
-    disabled: bool,
-) {
-    if disabled {
-        return;
-    }
-    let p = theme.palette;
-    let m = theme.motion;
-    let rest_bg = p.content;
-    let hover_bg = blend_over(p.hover_veil, rest_bg);
-    let press_bg = blend_over(p.active_veil, rest_bg);
-    let rest_border = if open { p.accent } else { p.content_border };
-    let hover_border = if open {
-        p.accent
-    } else {
-        p.text_muted.with_opacity(0.48)
+        (
+            p.content_border,
+            p.text_muted.with_opacity(0.48),
+            p.accent_border,
+        )
     };
-    let press_border = if open { p.accent } else { p.accent_border };
     let _ = window.tree.set_visual_style(
         trigger,
         Arc::new(
             theme
                 .surface_visual(SurfaceRole::Content)
-                .with_border(px(1.0), rest_border),
+                .with_border(px(1.0), border.0),
         ),
     );
     window.set_state_style(
         trigger,
         NodeStateStyle::default()
-            .with_rest(
-                StateStyleTarget::default()
-                    .with_fill(rest_bg)
-                    .with_border_color(rest_border),
-            )
-            .with_hover(
-                StateStyleTarget::default()
-                    .with_fill(hover_bg)
-                    .with_border_color(hover_border),
-            )
-            .with_pressed(
-                StateStyleTarget::default()
-                    .with_fill(press_bg)
-                    .with_border_color(press_border),
-            )
-            .with_focused(
-                StateStyleTarget::default()
-                    .with_fill(rest_bg)
-                    .with_border_color(p.accent),
-            )
+            .with_rest(st_b(p.content, border.0))
+            .with_hover(st_b(blend_over(p.hover_veil, p.content), border.1))
+            .with_pressed(st_b(blend_over(p.active_veil, p.content), border.2))
+            .with_focused(st_b(p.content, p.accent))
             .with_focus_ring(theme.focus_ring())
             .with_durations(m.hover_duration_s, m.press_duration_s),
     );
 }
 
-fn sync_trigger_open_visual(
-    window: &mut Window,
-    trigger: NodeId,
-    chevron_slot: NodeId,
-    theme: &Arc<Theme>,
-    open: bool,
-) {
-    apply_select_trigger_style(window, trigger, theme, open, false);
-    while let Some(child) = window.tree.first_child(chevron_slot) {
-        window.remove_node(child);
-    }
-    let mut ctx = UiContext::new(window, Arc::clone(theme));
-    mount_chevron_icon(&mut ctx, chevron_slot, open);
+fn sync_open(win: &mut Window, rt: &SelectRt, open: bool) {
+    apply_trigger_style(win, rt.trigger, &rt.theme, open);
+    let icon = if open {
+        IconName::ChevronUp
+    } else {
+        IconName::ChevronDown
+    };
+    let img = Icon::new(icon).size(px(11.0)).rasterize(win.scale);
+    win.images.insert(
+        rt.chevron_node,
+        ImageContent::new(icon.resource_id(), img)
+            .with_fit(ImageFit::Contain)
+            .with_tint(rt.theme.palette.text_muted),
+    );
+    win.tree.mark_dirty(rt.chevron_node, DirtyFlags::PAINT);
+    win.mark_scene_dirty();
 }
 
-fn toggle_select_popup(
-    runtime: &Rc<RefCell<SelectRuntime>>,
-    window: &mut Window,
-    from_keyboard: bool,
-) {
-    if runtime.borrow().open_popup.is_some() {
-        dismiss_select_popup(runtime, window, true);
+fn open_popup(rt: &Rc<SelectRt>, window: &mut Window, from_kb: bool) {
+    if rt.options.is_empty() {
         return;
     }
-    open_select_popup(runtime, window, from_keyboard);
-}
-
-fn open_select_popup(
-    runtime: &Rc<RefCell<SelectRuntime>>,
-    window: &mut Window,
-    from_keyboard: bool,
-) {
-    let (options, selected, width, popup_min_width, animate_enter, theme, trigger, chevron_slot) = {
-        let rt = runtime.borrow();
-        if rt.options.is_empty() {
-            return;
-        }
-        (
-            rt.options.clone(),
-            rt.selected,
-            rt.width,
-            rt.popup_min_width,
-            rt.animate_enter,
-            Arc::clone(&rt.theme),
-            rt.trigger,
-            rt.chevron_slot,
-        )
-    };
-
-    let anchor = window.node_screen_rect(trigger);
-    let popup_w = width
-        .value()
-        .max(popup_min_width.value())
-        .max(anchor.size.width.value());
-    let max_popup_h = (window.viewport.height.value() - 16.0).max(80.0);
-    let init_y = anchor.origin.y.value() + anchor.size.height.value() + 4.0;
+    let selected = rt.state.borrow().0;
+    let anchor = window.node_screen_rect(rt.trigger);
+    let popup_w = rt.min_w.max(anchor.size.width.0);
+    let max_h = (window.viewport.height.0 - 16.0).max(80.0);
     let root = window.tree.root();
-
     let (list, pid, focus_row) = {
-        let mut ctx = UiContext::new(window, Arc::clone(&theme));
+        let mut ctx = UiContext::new(window, Arc::clone(&rt.theme));
         let list = GlassOverlay::new()
             .layout(
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(anchor.origin.x, px(init_y))
+                ls().absolute()
+                    .inset_xy(
+                        anchor.origin.x,
+                        px(anchor.origin.y.0 + anchor.size.height.0 + 4.0),
+                    )
                     .width(px(popup_w))
-                    .max_size(px(popup_w), px(max_popup_h))
+                    .max_size(px(popup_w), px(max_h))
                     .padding(LogicalEdges::all(px(4.0)))
                     .gap(px(0.0), px(2.0))
                     .overflow_hidden(),
             )
             .z_index(160)
             .mount(&mut ctx, root);
-        if animate_enter {
+        if rt.anim {
             OverlayTransition::animate_enter(&mut ctx, list, OverlayDirection::FromTop);
         }
-        ctx.set_a11y(
-            list,
-            accesskit::Role::ListBox,
-            SmolStr::new_static("options"),
-            None,
-        );
+        ctx.set_a11y(list, accesskit::Role::ListBox, "options", None);
         ctx.window
             .tree
             .rare_mut(list)
             .expect("live select list")
             .is_popup_root = true;
-
-        let mut rows = Vec::with_capacity(options.len());
-        for (idx, opt) in options.iter().enumerate() {
+        let p = ctx.theme.palette;
+        let mut rows = Vec::with_capacity(rt.options.len());
+        for (idx, opt) in rt.options.iter().enumerate() {
             let is_sel = selected == Some(idx);
-            let row_bg = if is_sel {
-                ctx.theme.palette.accent_soft
+            let bg = if is_sel {
+                p.accent_soft
             } else {
                 Color::TRANSPARENT
             };
-            let row = ctx.mount_box(
+            let row = ctx.box_bg(
                 list,
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .height(ctx.theme.density.row_height)
-                    .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                    .align_center()
+                row_bar(ctx.theme.density.row_height, px(8.0), 6.0)
                     .justify_between()
-                    .gap(px(6.0), px(0.0))
                     .overflow_hidden(),
-                VisualStyle::default()
-                    .with_background(row_bg)
-                    .with_radius(ctx.theme.radius.control),
+                bg,
+                ctx.theme.radius.control,
             );
             rows.push(row);
-            ctx.set_a11y(row, accesskit::Role::ListBoxOption, opt.label.clone(), None);
-            ctx.set_focusable(row, FocusPolicy::TabStop);
-            ctx.set_cursor(row, Cursor::Pointer);
-            attach_row_motion(&mut ctx, row, row_bg, false);
-
-            let rt_pick = Rc::clone(runtime);
+            ctx.configure_interactive(
+                row,
+                accesskit::Role::ListBoxOption,
+                opt.label.clone(),
+                None,
+                false,
+                Cursor::Pointer,
+            );
+            attach_row_motion(&mut ctx, row, bg, false);
+            let rt_pick = Rc::clone(rt);
             ctx.window
                 .interaction
-                .on_event(row, EventPhase::Target, move |ev, win| match ev.event {
-                    RoutedEvent::Click { .. }
-                    | RoutedEvent::KeyDown {
-                        key: KeyCode::Enter | KeyCode::Space,
-                        repeat: false,
-                        ..
-                    } => {
+                .on_event(row, EventPhase::Target, move |ev, win| {
+                    if is_activate(&ev.event) {
                         select_option(&rt_pick, win, idx, true);
                         Propagation::Stop
+                    } else {
+                        Propagation::Continue
                     }
-                    _ => Propagation::Continue,
                 });
-
-            let mut opt_style = ctx.theme.text_style(
-                TextRole::Body,
-                if is_sel {
-                    ctx.theme.palette.accent
-                } else {
-                    ctx.theme.palette.text_primary
-                },
-            );
-            opt_style.wrap = TextWrap::NoWrap;
-            opt_style.overflow = TextOverflow::Ellipsis;
-            opt_style.max_lines = Some(1);
-            let lbl = ctx.mount_text_styled(
+            ctx.mount_ellipsis(
                 row,
                 opt.label.clone(),
-                opt_style,
-                LayoutStyle::default()
-                    .flex_grow(1.0)
-                    .flex_shrink(1.0)
-                    .min_width(px(0.0)),
+                TextRole::Body,
+                if is_sel { p.accent } else { p.text_primary },
             );
-            ctx.window
-                .tree
-                .rare_mut(lbl)
-                .expect("live option label")
-                .pointer_transparent = true;
-
             if let Some(meta) = &opt.meta {
-                let mut meta_style = ctx
-                    .theme
-                    .text_style(TextRole::Micro, ctx.theme.palette.text_muted);
-                meta_style.wrap = TextWrap::NoWrap;
-                meta_style.max_lines = Some(1);
-                let mnode = ctx.mount_text_styled(
-                    row,
-                    meta.clone(),
-                    meta_style,
-                    LayoutStyle::default().flex_shrink(0.0),
-                );
-                ctx.window
-                    .tree
-                    .rare_mut(mnode)
-                    .expect("live option meta")
-                    .pointer_transparent = true;
+                let mut ms = ctx.theme.text_style(TextRole::Micro, p.text_muted);
+                (ms.wrap, ms.max_lines) = (TextWrap::NoWrap, Some(1));
+                let mn = ctx.mount_text_styled(row, meta.clone(), ms, ls().flex_shrink(0.0));
+                ctx.set_pointer_transparent(mn);
             }
         }
-
-        let rt_key = Rc::clone(runtime);
-        let count = options.len();
-        let rows_for_keys = rows.clone();
+        let (rt_key, count, focus_row) = (
+            Rc::clone(rt),
+            rt.options.len(),
+            rows[selected.unwrap_or(0).min(rows.len() - 1)],
+        );
         ctx.window
             .interaction
             .on_event(list, EventPhase::Bubble, move |ev, win| {
-                if let RoutedEvent::KeyDown {
+                let RoutedEvent::KeyDown {
                     key, repeat: false, ..
                 } = ev.event
-                {
-                    let cur = rt_key.borrow().selected.unwrap_or(0);
-                    let next = match key {
-                        KeyCode::ArrowDown => Some((cur + 1) % count),
-                        KeyCode::ArrowUp => Some((cur + count - 1) % count),
-                        _ => None,
-                    };
-                    if let Some(target_idx) = next {
-                        select_option(&rt_key, win, target_idx, false);
-                        win.interaction
-                            .focus
-                            .focus(&win.tree, rows_for_keys[target_idx], true);
-                        return Propagation::Stop;
-                    }
-                }
-                Propagation::Continue
+                else {
+                    return Propagation::Continue;
+                };
+                let cur = rt_key.state.borrow().0.unwrap_or(0).min(count - 1);
+                let next = match key {
+                    KeyCode::ArrowDown => (cur + 1) % count,
+                    KeyCode::ArrowUp => (cur + count - 1) % count,
+                    _ => return Propagation::Continue,
+                };
+                select_option(&rt_key, win, next, false);
+                win.interaction.focus.focus(&win.tree, rows[next], true);
+                Propagation::Stop
             });
-
-        let rt_dismiss = Rc::clone(runtime);
+        let rt_dis = Rc::clone(rt);
         let pid = ctx.window.interaction.popups.open_owned(
             list,
-            trigger,
+            rt.trigger,
             PopupKind::Popover,
             Some(PopupPlacement {
                 anchor,
@@ -561,92 +313,57 @@ fn open_select_popup(
                 offset: 4.0,
                 margin: 6.0,
             }),
-            Some(Box::new(move |_, win| {
-                dismiss_select_popup(&rt_dismiss, win, false);
-            })),
+            Some(Box::new(move |_, win| dismiss_popup(&rt_dis, win, false))),
         );
-        let focus_row = rows[selected.unwrap_or(0).min(rows.len() - 1)];
         (list, pid, focus_row)
     };
-
-    runtime.borrow_mut().open_popup = Some((list, pid));
+    rt.state.borrow_mut().2 = Some((list, pid));
     window
         .interaction
         .focus
-        .focus(&window.tree, focus_row, from_keyboard);
-    sync_trigger_open_visual(window, trigger, chevron_slot, &theme, true);
+        .focus(&window.tree, focus_row, from_kb);
+    sync_open(window, rt, true);
 }
 
-fn select_option(
-    runtime: &Rc<RefCell<SelectRuntime>>,
-    window: &mut Window,
-    idx: usize,
-    close_after: bool,
-) {
-    let (trigger, label_node, label, prev_auto, text_primary, cb_opt) = {
-        let mut rt = runtime.borrow_mut();
-        let label = rt.options[idx].label.clone();
-        rt.selected = Some(idx);
-        let prev_auto = std::mem::replace(&mut rt.last_auto_a11y_label, label.clone());
-        (
-            rt.trigger,
-            rt.label_node,
-            label,
-            prev_auto,
-            rt.theme.palette.text_primary,
-            rt.on_select.as_ref().map(Rc::clone),
-        )
+fn select_option(rt: &Rc<SelectRt>, window: &mut Window, idx: usize, close: bool) {
+    let label = rt.options[idx].label.clone();
+    let prev = {
+        let mut st = rt.state.borrow_mut();
+        st.0 = Some(idx);
+        std::mem::replace(&mut st.1, label.clone())
     };
-
-    let mut content = window
+    let mut c = window
         .texts
-        .get(label_node)
+        .get(rt.label_node)
         .cloned()
-        .expect("live select label text");
-    content.text = label.clone();
-    content.version = content.version.wrapping_add(1);
-    content
-        .style_override
-        .as_mut()
-        .expect("select label style")
-        .color = text_primary;
-    window.texts.set(label_node, content);
+        .expect("live select label");
+    (c.text, c.version) = (label.clone(), c.version.wrapping_add(1));
+    c.style_override.as_mut().expect("select label style").color = rt.theme.palette.text_primary;
+    window.texts.set(rt.label_node, c);
     window
         .tree
-        .mark_dirty(label_node, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
-
-    let rare = window.tree.rare_mut(trigger).expect("live select trigger");
+        .mark_dirty(rt.label_node, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+    let rare = window
+        .tree
+        .rare_mut(rt.trigger)
+        .expect("live select trigger");
     rare.a11y_value = Some(label.clone());
-    if rare.a11y_label.as_ref() == Some(&prev_auto) {
+    if rare.a11y_label.as_ref() == Some(&prev) {
         rare.a11y_label = Some(label);
     }
-
-    if close_after {
-        dismiss_select_popup(runtime, window, true);
+    if close {
+        dismiss_popup(rt, window, true);
     }
-
-    if let Some(cb) = cb_opt {
+    if let Some(cb) = &rt.on_select {
         (cb.borrow_mut())(idx);
     }
 }
 
-fn dismiss_select_popup(
-    runtime: &Rc<RefCell<SelectRuntime>>,
-    window: &mut Window,
-    discard_from_stack: bool,
-) {
-    let ((list, pid), trigger, chevron_slot, theme) = {
-        let mut rt = runtime.borrow_mut();
-        (
-            rt.open_popup.take().expect("open select popup"),
-            rt.trigger,
-            rt.chevron_slot,
-            Arc::clone(&rt.theme),
-        )
-    };
-    if discard_from_stack {
+fn dismiss_popup(rt: &Rc<SelectRt>, window: &mut Window, discard: bool) {
+    let (list, pid) = rt.state.borrow_mut().2.take().expect("open select popup");
+    if discard {
         window.interaction.popups.discard(pid);
     }
-    OverlayTransition::animate_exit_and_remove(window, list, &theme, OverlayDirection::FromTop);
-    sync_trigger_open_visual(window, trigger, chevron_slot, &theme, false);
+    OverlayTransition::animate_exit_and_remove(window, list, &rt.theme, OverlayDirection::FromTop);
+    sync_open(window, rt, false);
 }

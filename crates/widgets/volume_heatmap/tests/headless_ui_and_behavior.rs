@@ -27,7 +27,7 @@ use ui_core::{
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, px},
 };
-use ui_kit::{kit::IconName, theme::Density};
+use ui_kit::{kit::icon::IconName, theme::Density};
 use volume_heatmap::{
     DEFAULT_ATTEMPT_TIMEOUT, DEFAULT_REFRESH_INTERVAL, HeatmapTiming, MAX_TICKERS_PER_ROUTE,
     TILE_LIMIT, VolumeHeatmapConfig, VolumeHeatmapWidget,

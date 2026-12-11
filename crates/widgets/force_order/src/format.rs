@@ -2,7 +2,7 @@ use data_core::{Decimal, UnixMillis, format_decimal_places};
 use market_model::{CapabilityId, ForceOrder, VenueId, VenueRoute, venues_supporting};
 use smol_str::{SmolStr, format_smolstr};
 use time::{OffsetDateTime, UtcOffset};
-use ui_kit::kit::IconName;
+use ui_kit::kit::icon::IconName;
 use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
 
 use crate::model::{ForceOrderError, ForceOrderPrecision};

@@ -42,7 +42,7 @@ use tokio_util::sync::CancellationToken;
 use ui_core::{
     headless::{HeadlessApp, HeadlessBackend},
     math::{LogicalSize, ScaleFactor, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
 };
 use url::Url;
 use widget::{
@@ -762,24 +762,24 @@ fn main() {
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    headless
-        .render_and_save_png(win_id, out_dir.join("kytrix_main_dark.png"))
-        .expect("save kytrix_main_dark.png");
+    let save = |h: &mut HeadlessApp, name: &str| {
+        h.readback(win_id)
+            .expect("readback")
+            .save_png(out_dir.join(name))
+            .unwrap_or_else(|e| panic!("save {name}: {e}"));
+    };
+    save(&mut headless, "kytrix_main_dark.png");
 
     shell.peek_overlay_mut().open_immediate();
     for _ in 0..2 {
         step_and_render(&mut shell, &mut headless, win_id, 16.6);
     }
-    headless
-        .render_and_save_png(win_id, out_dir.join("kytrix_peek_mid_dark.png"))
-        .expect("save kytrix_peek_mid_dark.png");
+    save(&mut headless, "kytrix_peek_mid_dark.png");
 
     for _ in 0..18 {
         step_and_render(&mut shell, &mut headless, win_id, 16.6);
     }
-    headless
-        .render_and_save_png(win_id, out_dir.join("kytrix_peek_open_dark.png"))
-        .expect("save kytrix_peek_open_dark.png");
+    save(&mut headless, "kytrix_peek_open_dark.png");
 
     shell.peek_overlay_mut().close_immediate();
     for _ in 0..16 {
@@ -790,9 +790,7 @@ fn main() {
     for _ in 0..6 {
         step_and_render(&mut shell, &mut headless, win_id, 16.6);
     }
-    headless
-        .render_and_save_png(win_id, out_dir.join("kytrix_settings_dark.png"))
-        .expect("save kytrix_settings_dark.png");
+    save(&mut headless, "kytrix_settings_dark.png");
 
     shell.settings_modal_mut().close();
     for _ in 0..4 {
@@ -816,9 +814,7 @@ fn main() {
     for _ in 0..6 {
         step_and_render(&mut shell, &mut headless, win_id, 16.6);
     }
-    headless
-        .render_and_save_png(win_id, out_dir.join("kytrix_selector_trading_dark.png"))
-        .expect("save kytrix_selector_trading_dark.png");
+    save(&mut headless, "kytrix_selector_trading_dark.png");
     drop(trading_handle);
     for _ in 0..3 {
         step_and_render(&mut shell, &mut headless, win_id, 16.6);
@@ -842,9 +838,7 @@ fn main() {
         step_and_render(&mut shell, &mut headless, win_id, 16.6);
         std::thread::sleep(Duration::from_millis(15));
     }
-    headless
-        .render_and_save_png(win_id, out_dir.join("kytrix_selector_prediction_dark.png"))
-        .expect("save kytrix_selector_prediction_dark.png");
+    save(&mut headless, "kytrix_selector_prediction_dark.png");
     drop(pred_handle);
 
     shell.shutdown();

@@ -7,10 +7,10 @@ use smol_str::SmolStr;
 use time::UtcOffset;
 use ui_core::{
     math::{LogicalSize, px},
-    text::TextShaper,
+    text::shaper::TextShaper,
     tree::NodeId,
 };
-use ui_kit::kit::IconName;
+use ui_kit::kit::icon::IconName;
 use widget::prelude::*;
 
 use crate::{

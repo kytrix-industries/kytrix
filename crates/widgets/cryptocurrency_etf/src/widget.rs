@@ -8,7 +8,7 @@ use ui_core::{
     tree::NodeId,
 };
 use ui_kit::{
-    kit::{IconName, UiContext},
+    kit::{context::UiContext, icon::IconName},
     theme::MarketColorScheme,
 };
 use widget::prelude::*;

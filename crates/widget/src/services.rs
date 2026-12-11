@@ -16,7 +16,7 @@ use smol_str::SmolStr;
 use time::UtcOffset;
 use tokio::runtime::Handle;
 use ui_core::{
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     reactive::{ReactiveRuntime, Signal},
 };
 use ui_kit::theme::{Theme, ThemeSignal};

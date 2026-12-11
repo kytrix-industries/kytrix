@@ -11,9 +11,24 @@ use ui_core::{
     headless::{HeadlessApp, HeadlessBackend},
     math::{LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     style::LayoutStyle,
-    text::TextAlign,
+    text::shaper::TextAlign,
 };
-use ui_kit::prelude::*;
+use ui_kit::{
+    finance::{
+        data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
+        depth_bar::{DepthRow, DepthSide},
+        gauge::ArcGauge,
+        metric::{FeedStatus, FeedStatusPill},
+        numeric::NumericText,
+        plot_frame::{
+            PlotRect, PlotTooltipLine, PlotTooltipPlacement, compute_nice_scale,
+            mount_clamped_tooltip, push_horizontal_grid, push_vertical_crosshair,
+        },
+        treemap::{TreemapItem, TreemapTone, TreemapView, compute_treemap_layout},
+    },
+    kit::{context::UiContext, surface::CanvasRoot},
+    theme::{TextRole, Theme},
+};
 
 fn center_of(
     app: &HeadlessApp,
@@ -41,6 +56,7 @@ fn finance_charts_gauge_metrics_numeric_plot_frame_and_treemap_full_coverage() {
     assert!(!s_zero.ticks.is_empty());
     let s_const = compute_nice_scale(100.0, 100.0, 5);
     assert!(s_const.min < 100.0 && s_const.max > 100.0);
+    assert!(!compute_nice_scale(-1e308, 1e308, 5).ticks.is_empty());
     for (lo, hi, n) in [
         (0.0, 1.0, 2),
         (0.0, 1.4, 2),
@@ -59,13 +75,14 @@ fn finance_charts_gauge_metrics_numeric_plot_frame_and_treemap_full_coverage() {
     }
 
     let plot = PlotRect::new(10.0, 20.0, 200.0, 100.0);
-    assert_eq!(plot.to_logical().size.width, px(200.0));
+    assert_eq!(plot.width, 200.0);
     assert_eq!(plot.index_to_x(0, 1), 110.0);
     assert!(plot.index_to_x(2, 4) > plot.index_to_x(1, 4));
     assert_eq!(plot.x_to_index(5.0, 4), None);
     assert_eq!(plot.x_to_index(50.0, 0), None);
     assert_eq!(plot.x_to_index(110.0, 4), Some(2));
     assert!((plot.value_to_y(50.0, 0.0, 100.0) - 70.0).abs() < 0.01);
+    assert_eq!(plot.value_to_y(f64::NAN, 0.0, 100.0), plot.y + plot.height);
 
     let mut content = ChartContent::default();
     push_horizontal_grid(&mut content, plot, &[30.0, 60.0], Color::WHITE, true);
@@ -115,6 +132,12 @@ fn finance_charts_gauge_metrics_numeric_plot_frame_and_treemap_full_coverage() {
         2.0,
     );
     assert_eq!(even.len(), 4);
+    let mixed = compute_treemap_layout(
+        &[60.0, 0.0, -2.0, f64::NAN, 30.0],
+        LogicalRect::new(px(0.0), px(0.0), px(200.0), px(80.0)),
+        2.0,
+    );
+    assert_eq!(mixed.len(), 2);
 
     let mut app = HeadlessApp::new(HeadlessBackend::CpuReference);
     let win = app
@@ -141,60 +164,6 @@ fn finance_charts_gauge_metrics_numeric_plot_frame_and_treemap_full_coverage() {
                 .gap(px(0.0), px(6.0)),
         );
 
-        Sparkline::new(&[1.0], true).mount(&mut ctx, root);
-        let mut sp_no_area = Sparkline::new(&[1.0, 2.0, 1.5], false).size(px(80.0), px(24.0));
-        sp_no_area.area_fill = false;
-        sp_no_area.mount(&mut ctx, root);
-        Sparkline::new(&[1.0, 2.0, 3.0], true).mount(&mut ctx, root);
-
-        CandlestickChartView::new(&[], px(200.0), px(100.0)).mount(&mut ctx, root);
-        let bars = [
-            OhlcBar {
-                open: 10.0,
-                high: 12.0,
-                low: 9.0,
-                close: 11.0,
-                volume: 100.0,
-            },
-            OhlcBar {
-                open: 11.0,
-                high: 13.0,
-                low: 10.0,
-                close: 10.5,
-                volume: 80.0,
-            },
-        ];
-        let mut cc_plain = CandlestickChartView::new(&bars, px(200.0), px(100.0));
-        cc_plain.show_ema = false;
-        cc_plain.show_volume = false;
-        cc_plain.mount(&mut ctx, root);
-
-        DepthChartView::new(
-            &[DepthPoint {
-                offset_norm: 0.1,
-                cumulative_norm: 0.2,
-            }],
-            &[],
-            px(200.0),
-            px(80.0),
-        )
-        .mount(&mut ctx, root);
-        let pts = [
-            DepthPoint {
-                offset_norm: 0.1,
-                cumulative_norm: 0.2,
-            },
-            DepthPoint {
-                offset_norm: 0.5,
-                cumulative_norm: 0.7,
-            },
-            DepthPoint {
-                offset_norm: 1.0,
-                cumulative_norm: 1.0,
-            },
-        ];
-        DepthChartView::new(&pts, &pts, px(200.0), px(80.0)).mount(&mut ctx, root);
-
         let bands = [
             ctx.theme.palette.danger,
             ctx.theme.palette.warning,
@@ -219,38 +188,21 @@ fn finance_charts_gauge_metrics_numeric_plot_frame_and_treemap_full_coverage() {
             FeedStatusPill::new(status).mount(&mut ctx, root);
         }
 
-        MetricTile::new("Funding", "0.01%")
-            .unit("8h")
-            .delta_pct(2.4)
-            .subtitle("24h avg")
-            .ratio(0.62)
-            .value_color(ctx.theme.palette.accent)
-            .mount(&mut ctx, root);
-        MetricTile::new("Plain", "100").mount(&mut ctx, root);
-
-        TickerStrip::new("BTC-PERP", "94,284.5", 3.4)
-            .badge("125x")
-            .stats(vec![
-                TickerStat::new("24h Vol", "$1.8B"),
-                TickerStat::new("Funding", "+0.01%").color(ctx.theme.palette.market_up),
-            ])
-            .feed(FeedStatus::Stale)
-            .mount(&mut ctx, root);
-        TickerStrip::new("ETH-PERP", "3,418.2", -1.2).mount(&mut ctx, root);
-
-        NumericText::from_price(123.45, 2)
+        NumericText::raw("123.4500")
             .dim_trailing_zeros(true)
             .unit("USDT")
             .align(TextAlign::Center)
             .mount(&mut ctx, root, LayoutStyle::default());
-        PriceDelta::percent(1.5)
-            .decimals(1)
-            .flash_on_mount(true)
-            .mount(&mut ctx, root);
-        PriceDelta::percent(-1.5)
-            .inline()
-            .flash_on_mount(false)
-            .mount(&mut ctx, root);
+        NumericText::raw("123.45").dim_trailing_zeros(true).mount(
+            &mut ctx,
+            root,
+            LayoutStyle::default(),
+        );
+        NumericText::raw("123").dim_trailing_zeros(true).mount(
+            &mut ctx,
+            root,
+            LayoutStyle::default(),
+        );
 
         DepthRow::new("100", "1.00", "1.00", 0.0, DepthSide::Bid)
             .flash(true)
@@ -407,20 +359,16 @@ fn data_grid_all_variants_and_callbacks_full_coverage() {
         let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column().fill());
 
         let mut model = DataGridModel::uniform(5, px(26.0), px(180.0));
-        assert!(model.total_height().value() > 0.0);
+        model.scroll_to(px(f32::NAN));
+        assert_eq!(model.scroll_y, px(0.0));
+        assert!(model.list.total_height().value() > 0.0);
         model.selected_row = Some(2);
 
         let cols = vec![
-            GridColumn::new("a", "Left", 1.0).sort(SortDirection::Ascending),
-            GridColumn::new("b", "Center", 1.0)
-                .center()
-                .sort(SortDirection::Descending),
+            GridColumn::new("a", "Left", 1.0),
+            GridColumn::new("b", "Center", 1.0).center(),
             GridColumn::new("c", "Right", 1.0).right().fixed(px(80.0)),
         ];
-        let mut g_no_hdr = DataGrid::new(cols.clone());
-        g_no_hdr.sticky_header = false;
-        g_no_hdr.mount_virtual(&mut ctx, root, &model, |_, _, _, _, _| {});
-
         let mut g_no_hdr_w = DataGrid::new(cols.clone());
         g_no_hdr_w.sticky_header = false;
         g_no_hdr_w.mount_virtual_with(
@@ -432,7 +380,6 @@ fn data_grid_all_variants_and_callbacks_full_coverage() {
         );
 
         let (gr, _, rows) = DataGrid::new(cols)
-            .on_sort(|_| {})
             .on_row_click(Some(Rc::new(RefCell::new(move |r| rc.set(r + 1)))))
             .on_scroll(Some(Rc::new(RefCell::new(move |dy| {
                 sd.borrow_mut().push(dy)

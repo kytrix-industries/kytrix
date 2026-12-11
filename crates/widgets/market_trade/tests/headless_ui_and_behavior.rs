@@ -349,7 +349,7 @@ fn descriptor_and_config_roundtrip() {
     assert_eq!(desc.id.as_str(), "kytrix.market_trade");
     assert_eq!(desc.display_name_key, "widget.names.market_trade");
     assert_eq!(desc.category, WidgetCategory::Market);
-    assert_eq!(desc.icon, ui_kit::kit::IconName::Activity);
+    assert_eq!(desc.icon, ui_kit::kit::icon::IconName::Activity);
     assert_eq!(desc.config_schema_version, WidgetConfigSchemaVersion::V1);
     assert_eq!(
         desc.instrument_role,

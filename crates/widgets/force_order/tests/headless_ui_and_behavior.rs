@@ -31,7 +31,7 @@ use ui_core::{
     headless::HeadlessBackend,
     math::{LogicalSize, px},
 };
-use ui_kit::{kit::IconName, theme::MarketColorScheme};
+use ui_kit::{kit::icon::IconName, theme::MarketColorScheme};
 use widget::{
     prelude::*,
     test_support::{

@@ -5,12 +5,25 @@ use ui_core::{
     chart::ChartContent,
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPoint, LogicalSize, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
     tree::{DirtyFlags, NodeId},
 };
-use ui_kit::prelude::*;
+use ui_kit::{
+    controls::{
+        button::{ButtonTone, IconButton},
+        select::{Select, SelectOption},
+        tabs::{TabBar, TabItem, TabStyle},
+    },
+    finance::plot_frame::{PlotTooltipPlacement, mount_clamped_tooltip},
+    kit::{
+        context::UiContext,
+        icon::{Icon, IconName},
+        surface::{ContentBox, EmptyState},
+    },
+    theme::{ControlSize, TextRole, Theme, blend_over},
+};
 use widget::services::LanguageState;
 
 use crate::{
@@ -83,7 +96,6 @@ pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) 
 pub fn remove_subtree_clean(ctx: &mut UiContext<'_>, root: NodeId) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        ctx.window.layout.clear_cache(node);
         let mut child = ctx.window.tree.first_child(node);
         while let Some(next) = child {
             stack.push(next);
@@ -96,7 +108,6 @@ pub fn remove_subtree_clean(ctx: &mut UiContext<'_>, root: NodeId) {
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        ctx.window.layout.clear_cache(node);
         let mut child = ctx.window.tree.first_child(node);
         while let Some(next) = child {
             stack.push(next);
@@ -109,7 +120,6 @@ pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
 pub fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
     let mut cursor = Some(start);
     while let Some(node) = cursor {
-        ctx.window.layout.clear_cache(node);
         cursor = ctx.window.tree.parent(node);
     }
     let root = ctx.window.tree.root();
@@ -519,7 +529,7 @@ pub fn render_controls(
     let pad_x = if input.is_narrow { px(6.0) } else { px(8.0) };
     let _ = ctx.window.tree.set_layout_style(
         controls_bar,
-        Arc::new(
+        Rc::new(
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
@@ -649,14 +659,14 @@ pub fn render_kpi_strip(
         let _ = ctx
             .window
             .tree
-            .set_layout_style(kpi_strip, Arc::new(LayoutStyle::default().display_none()));
+            .set_layout_style(kpi_strip, Rc::new(LayoutStyle::default().display_none()));
         return;
     };
 
     let pad_x = if is_narrow { px(6.0) } else { px(8.0) };
     let _ = ctx.window.tree.set_layout_style(
         kpi_strip,
-        Arc::new(
+        Rc::new(
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
@@ -788,15 +798,15 @@ fn mount_kpi_tile(
 pub fn render_empty_asset_body(ctx: &mut UiContext<'_>, shell: &BodyShell, lang: &LanguageState) {
     let _ = ctx.window.tree.set_layout_style(
         shell.kpi_strip,
-        Arc::new(LayoutStyle::default().display_none()),
+        Rc::new(LayoutStyle::default().display_none()),
     );
     let _ = ctx.window.tree.set_layout_style(
         shell.chart_section,
-        Arc::new(LayoutStyle::default().display_none()),
+        Rc::new(LayoutStyle::default().display_none()),
     );
     let _ = ctx.window.tree.set_layout_style(
         shell.empty_body_slot,
-        Arc::new(
+        Rc::new(
             LayoutStyle::default()
                 .column()
                 .flex_grow(1.0)
@@ -857,11 +867,11 @@ pub fn render_chart_full(
 ) {
     let _ = ctx.window.tree.set_layout_style(
         shell.empty_body_slot,
-        Arc::new(LayoutStyle::default().display_none()),
+        Rc::new(LayoutStyle::default().display_none()),
     );
     let _ = ctx.window.tree.set_layout_style(
         shell.chart_section,
-        Arc::new(
+        Rc::new(
             LayoutStyle::default()
                 .column()
                 .flex_grow(1.0)
@@ -882,7 +892,7 @@ pub fn render_chart_full(
     };
     let _ = ctx.window.tree.set_layout_style(
         shell.left_axis_col,
-        Arc::new(
+        Rc::new(
             LayoutStyle::default()
                 .width(px(axis_w))
                 .height_percent(1.0)
@@ -895,7 +905,7 @@ pub fn render_chart_full(
     if built.show_net_assets {
         let _ = ctx.window.tree.set_layout_style(
             shell.right_divider,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .width(px(1.0))
                     .height_percent(1.0)
@@ -904,7 +914,7 @@ pub fn render_chart_full(
         );
         let _ = ctx.window.tree.set_layout_style(
             shell.right_axis_col,
-            Arc::new(
+            Rc::new(
                 LayoutStyle::default()
                     .width(px(axis_w))
                     .height_percent(1.0)
@@ -916,11 +926,11 @@ pub fn render_chart_full(
     } else {
         let _ = ctx.window.tree.set_layout_style(
             shell.right_divider,
-            Arc::new(LayoutStyle::default().display_none()),
+            Rc::new(LayoutStyle::default().display_none()),
         );
         let _ = ctx.window.tree.set_layout_style(
             shell.right_axis_col,
-            Arc::new(LayoutStyle::default().display_none()),
+            Rc::new(LayoutStyle::default().display_none()),
         );
     }
 

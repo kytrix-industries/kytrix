@@ -14,10 +14,14 @@ use ui_core::{
 };
 use ui_kit::{
     controls::{
-        AlertBanner, AlertTone, Badge, BadgeTone, Button, ButtonTone, SegmentedControl,
-        SegmentedOption,
+        button::{Button, ButtonTone, SegmentedControl, SegmentedOption},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
     },
-    kit::{EmptyState, IconName, Separator, UiContext},
+    kit::{
+        context::UiContext,
+        icon::IconName,
+        surface::{EmptyState, Separator},
+    },
     theme::{ControlSize, TextRole},
 };
 use zeroize::Zeroizing;

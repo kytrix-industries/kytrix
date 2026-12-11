@@ -1,11 +1,11 @@
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use ui_core::{
     chart::{BarInstance, ChartContent, ChartLayer, DiscInstance, PolylineLayer},
     color::Color,
     headless::{HeadlessApp, HeadlessBackend},
     math::{CornerRadii, LogicalPoint, LogicalSize, ScaleFactor, px},
-    render::RgbaImage,
+    render::types::RgbaImage,
     style::{Clip, LayoutStyle, RimLightStyle, ShadowStyle, VisualStyle},
     tree::{ChartNodeId, NodeKind},
 };
@@ -34,7 +34,7 @@ fn render_rim_scene(backend: HeadlessBackend) -> RgbaImage {
         let root = w.tree.root();
         let _ = w
             .tree
-            .set_layout_style(root, Arc::new(LayoutStyle::default().fill()));
+            .set_layout_style(root, Rc::new(LayoutStyle::default().fill()));
         let rim = RimLightStyle::new(
             Color::srgb(1.0, 0.99, 0.96, 0.55),
             Color::srgb(1.0, 0.99, 0.96, 0.30),
@@ -46,7 +46,7 @@ fn render_rim_scene(backend: HeadlessBackend) -> RgbaImage {
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(20.0), px(20.0))
@@ -127,12 +127,12 @@ fn render_shadows_with_rounded_clip(backend: HeadlessBackend) -> RgbaImage {
         let root = w.tree.root();
         let _ = w
             .tree
-            .set_layout_style(root, Arc::new(LayoutStyle::default().fill()));
+            .set_layout_style(root, Rc::new(LayoutStyle::default().fill()));
         w.tree
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(40.0), px(35.0))
@@ -207,13 +207,13 @@ fn render_glow_chart(backend: HeadlessBackend) -> RgbaImage {
         let root = w.tree.root();
         let _ = w
             .tree
-            .set_layout_style(root, Arc::new(LayoutStyle::default().fill()));
+            .set_layout_style(root, Rc::new(LayoutStyle::default().fill()));
         let chart = w
             .tree
             .create_node(
                 root,
                 NodeKind::Chart(ChartNodeId(1)),
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(0.0), px(0.0))
@@ -288,14 +288,14 @@ fn render_backdrop_scene(backend: HeadlessBackend) -> RgbaImage {
         let root = w.tree.root();
         let _ = w
             .tree
-            .set_layout_style(root, Arc::new(LayoutStyle::default().fill()));
+            .set_layout_style(root, Rc::new(LayoutStyle::default().fill()));
 
         for i in 0..10 {
             w.tree
                 .create_node(
                     root,
                     NodeKind::Box,
-                    Arc::new(
+                    Rc::new(
                         LayoutStyle::default()
                             .absolute()
                             .inset_xy(px((i * 20) as f32), px(0.0))
@@ -310,7 +310,7 @@ fn render_backdrop_scene(backend: HeadlessBackend) -> RgbaImage {
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(30.0), px(35.0))
@@ -391,7 +391,7 @@ fn render_image_scene(backend: HeadlessBackend) -> RgbaImage {
             .create_node(
                 root,
                 NodeKind::Image(ui_core::tree::ImageNodeId(1)),
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(20.0), px(20.0))
@@ -400,7 +400,7 @@ fn render_image_scene(backend: HeadlessBackend) -> RgbaImage {
                 Arc::new(VisualStyle::default().with_radius(px(8.0))),
             )
             .expect("img node");
-        w.images.set(
+        w.images.insert(
             node,
             ui_core::resources::ImageContent::new(ui_core::resources::ResourceId(42), decoded)
                 .with_fit(ui_core::resources::ImageFit::Cover),
@@ -432,7 +432,7 @@ fn dashed_polyline_keyboard_editor_double_click_and_pointer_transparent() {
     use ui_core::{
         event::{InputKind, KeyCode, KeyState, Modifiers, ScrollDelta, ScrollPhase},
         interaction::{EventPhase, Propagation, RoutedEvent},
-        text::{TextContent, TextEditor},
+        text::{edit::TextEditor, shaper::TextContent},
         tree::FocusPolicy,
     };
 
@@ -454,7 +454,7 @@ fn dashed_polyline_keyboard_editor_double_click_and_pointer_transparent() {
             .create_node(
                 root,
                 NodeKind::Chart(ui_core::tree::ChartNodeId(1)),
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(0.0), px(0.0))
@@ -482,7 +482,7 @@ fn dashed_polyline_keyboard_editor_double_click_and_pointer_transparent() {
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(10.0), px(70.0))
@@ -515,7 +515,7 @@ fn dashed_polyline_keyboard_editor_double_click_and_pointer_transparent() {
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(10.0), px(70.0))
@@ -531,7 +531,7 @@ fn dashed_polyline_keyboard_editor_double_click_and_pointer_transparent() {
             .create_node(
                 root,
                 NodeKind::Text(ui_core::tree::TextNodeId(1)),
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(10.0), px(120.0))
@@ -541,7 +541,7 @@ fn dashed_polyline_keyboard_editor_double_click_and_pointer_transparent() {
             )
             .expect("ed");
         w.tree.rare_mut(ed).expect("rare").focus_policy = FocusPolicy::TabStop;
-        w.editors.insert(ed, TextEditor::new(false));
+        w.editors.insert(ed, TextEditor::new());
         w.texts.set(ed, TextContent::default());
         (btn, ed)
     };
@@ -641,7 +641,7 @@ fn render_layered_opacity_sequence(backend: HeadlessBackend) -> (RgbaImage, Rgba
             .create_node(
                 root,
                 NodeKind::Box,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .absolute()
                         .inset_xy(px(20.0), px(20.0))
@@ -655,7 +655,7 @@ fn render_layered_opacity_sequence(backend: HeadlessBackend) -> (RgbaImage, Rgba
             .create_node(
                 layer,
                 NodeKind::Box,
-                Arc::new(LayoutStyle::default().fill()),
+                Rc::new(LayoutStyle::default().fill()),
                 Arc::new(
                     VisualStyle::default()
                         .with_background(Color::hex(0x34E0A1))
@@ -728,7 +728,7 @@ fn physical_pixel_layout_hairline_sharpness_and_chart_wicks_across_dprs() {
             let root = w.tree.root();
             let _ = w.tree.set_layout_style(
                 root,
-                Arc::new(
+                Rc::new(
                     LayoutStyle::default()
                         .column()
                         .fill()
@@ -741,7 +741,7 @@ fn physical_pixel_layout_hairline_sharpness_and_chart_wicks_across_dprs() {
                 .create_node(
                     root,
                     NodeKind::Box,
-                    Arc::new(
+                    Rc::new(
                         LayoutStyle::default()
                             .row()
                             .width_percent(1.0)
@@ -759,7 +759,7 @@ fn physical_pixel_layout_hairline_sharpness_and_chart_wicks_across_dprs() {
                 .create_node(
                     box_node,
                     NodeKind::Box,
-                    Arc::new(LayoutStyle::default().flex_grow(1.0).height_percent(1.0)),
+                    Rc::new(LayoutStyle::default().flex_grow(1.0).height_percent(1.0)),
                     VisualStyle::default_arc(),
                 )
                 .expect("left");
@@ -768,7 +768,7 @@ fn physical_pixel_layout_hairline_sharpness_and_chart_wicks_across_dprs() {
                 .create_node(
                     box_node,
                     NodeKind::Box,
-                    Arc::new(LayoutStyle::default().width(px(1.0)).height_percent(1.0)),
+                    Rc::new(LayoutStyle::default().width(px(1.0)).height_percent(1.0)),
                     Arc::new(VisualStyle::default().with_background(Color::rgb8(255, 255, 255))),
                 )
                 .expect("div");
@@ -777,7 +777,7 @@ fn physical_pixel_layout_hairline_sharpness_and_chart_wicks_across_dprs() {
                 .create_node(
                     box_node,
                     NodeKind::Box,
-                    Arc::new(LayoutStyle::default().flex_grow(1.0).height_percent(1.0)),
+                    Rc::new(LayoutStyle::default().flex_grow(1.0).height_percent(1.0)),
                     VisualStyle::default_arc(),
                 )
                 .expect("right");
@@ -787,7 +787,7 @@ fn physical_pixel_layout_hairline_sharpness_and_chart_wicks_across_dprs() {
                 .create_node(
                     root,
                     NodeKind::Box,
-                    Arc::new(
+                    Rc::new(
                         LayoutStyle::default()
                             .row()
                             .size(px(30.0), px(16.0))
@@ -806,7 +806,7 @@ fn physical_pixel_layout_hairline_sharpness_and_chart_wicks_across_dprs() {
                 .create_node(
                     pill_node,
                     NodeKind::Box,
-                    Arc::new(LayoutStyle::default().size(px(12.0), px(12.0))),
+                    Rc::new(LayoutStyle::default().size(px(12.0), px(12.0))),
                     Arc::new(
                         VisualStyle::default()
                             .with_background(Color::rgb8(240, 240, 240))
@@ -820,7 +820,7 @@ fn physical_pixel_layout_hairline_sharpness_and_chart_wicks_across_dprs() {
                 .create_node(
                     root,
                     NodeKind::Chart(ChartNodeId(7)),
-                    Arc::new(LayoutStyle::default().width_percent(1.0).height(px(80.0))),
+                    Rc::new(LayoutStyle::default().width_percent(1.0).height(px(80.0))),
                     VisualStyle::default_arc(),
                 )
                 .expect("chart");
@@ -862,15 +862,15 @@ fn physical_pixel_layout_hairline_sharpness_and_chart_wicks_across_dprs() {
         let g_div = w.tree.geometry(div_node).expect("g_div");
         let g_right = w.tree.geometry(right_node).expect("g_right");
         assert_eq!(
-            g_div.device_rect.width().0,
+            g_div.device_rect[2] - g_div.device_rect[0],
             expected_hairline,
             "dpr={dpr}: divider width mismatch"
         );
-        assert_eq!(g_left.device_rect.x1.0, g_div.device_rect.x0.0);
-        assert_eq!(g_div.device_rect.x1.0, g_right.device_rect.x0.0);
+        assert_eq!(g_left.device_rect[2], g_div.device_rect[0]);
+        assert_eq!(g_div.device_rect[2], g_right.device_rect[0]);
 
-        let sample_x = ((g_left.device_rect.x0.0 + g_left.device_rect.x1.0) / 2) as u32;
-        let top_y = g_box.device_rect.y0.0 as u32;
+        let sample_x = ((g_left.device_rect[0] + g_left.device_rect[2]) / 2) as u32;
+        let top_y = g_box.device_rect[1] as u32;
         let mut lit_border_rows = 0i32;
         for y in top_y.saturating_sub(2)..=(top_y + 3) {
             if img.pixel_at(sample_x, y)[0] > 200 {
@@ -884,18 +884,16 @@ fn physical_pixel_layout_hairline_sharpness_and_chart_wicks_across_dprs() {
 
         let g_pill = w.tree.geometry(pill_node).expect("g_pill");
         let g_dot = w.tree.geometry(dot_node).expect("g_dot");
-        let pill_cy =
-            g_pill.physical_rect.origin.y.value() + g_pill.physical_rect.size.height.value() * 0.5;
-        let dot_cy =
-            g_dot.physical_rect.origin.y.value() + g_dot.physical_rect.size.height.value() * 0.5;
+        let pill_cy = g_pill.physical_rect[1] + g_pill.physical_rect[3] * 0.5;
+        let dot_cy = g_dot.physical_rect[1] + g_dot.physical_rect[3] * 0.5;
         assert!(
             (pill_cy - dot_cy).abs() < 0.01,
             "dpr={dpr}: centered circle center {dot_cy} must match pill center {pill_cy}"
         );
 
         let g_chart = w.tree.geometry(chart_node).expect("g_chart");
-        let grid_x = (g_chart.device_rect.x0.0 + (15.0 * dpr) as i32) as u32;
-        let grid_y_approx = (g_chart.device_rect.y0.0 + (40.0 * dpr).round() as i32) as u32;
+        let grid_x = (g_chart.device_rect[0] + (15.0 * dpr) as i32) as u32;
+        let grid_y_approx = (g_chart.device_rect[1] + (40.0 * dpr).round() as i32) as u32;
         let mut lit_grid_rows = 0i32;
         for y in grid_y_approx.saturating_sub(3)..=(grid_y_approx + 3) {
             if img.pixel_at(grid_x, y)[0] > 200 {
@@ -907,10 +905,10 @@ fn physical_pixel_layout_hairline_sharpness_and_chart_wicks_across_dprs() {
             "dpr={dpr}: chart horizontal 1px gridline must span exact {expected_hairline} rows, got {lit_grid_rows}"
         );
 
-        let wick_y = (g_chart.device_rect.y0.0 + (14.0 * dpr).round() as i32) as u32;
+        let wick_y = (g_chart.device_rect[1] + (14.0 * dpr).round() as i32) as u32;
         for i in 0..5 {
             let cx =
-                (g_chart.device_rect.x0.0 as f32 + (25.0 + i as f32 * 37.3) * dpr).round() as u32;
+                (g_chart.device_rect[0] as f32 + (25.0 + i as f32 * 37.3) * dpr).round() as u32;
             let mut lit_wick_cols = 0i32;
             for x in cx.saturating_sub(3)..=(cx + 3) {
                 if img.pixel_at(x, wick_y)[1] > 180 {

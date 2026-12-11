@@ -7,12 +7,19 @@ use ui_core::{
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPoint, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     style::{Cursor, FontSlant, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
-    text::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
     tree::{DirtyFlags, FocusPolicy, NodeId},
 };
-use ui_kit::prelude::*;
+use ui_kit::{
+    controls::{
+        button::{ButtonTone, IconButton},
+        select::{Select, SelectOption},
+    },
+    kit::{context::UiContext, icon::IconName, interactive::wire_click_handler},
+    theme::{ControlSize, TextRole, blend_over},
+};
 use widget::services::LanguageState;
 
 use crate::{
@@ -110,7 +117,6 @@ pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) 
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        ctx.window.layout.clear_cache(node);
         let mut child = ctx.window.tree.first_child(node);
         while let Some(next) = child {
             stack.push(next);
@@ -126,7 +132,6 @@ pub fn remove_node_and_clear_layout(ctx: &mut UiContext<'_>, node: NodeId) {
         ctx.window.remove_node(node);
     }
     let root = ctx.window.tree.root();
-    ctx.window.layout.clear_cache(root);
     ctx.window.tree.mark_dirty(root, DirtyFlags::LAYOUT);
     ctx.window.mark_scene_dirty();
 }
@@ -134,7 +139,6 @@ pub fn remove_node_and_clear_layout(ctx: &mut UiContext<'_>, node: NodeId) {
 fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
     let mut cursor = Some(start);
     while let Some(node) = cursor {
-        ctx.window.layout.clear_cache(node);
         cursor = ctx.window.tree.parent(node);
     }
     let root = ctx.window.tree.root();

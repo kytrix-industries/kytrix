@@ -62,7 +62,7 @@ use ui_core::{
     event::{InputKind, KeyCode, KeyState, Modifiers},
     headless::{HeadlessApp, HeadlessBackend},
     math::{LogicalSize, ScaleFactor, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     tree::WindowId,
 };
 use ui_kit::theme::{Density as KitDensity, MarketColorScheme as KitMarketColorScheme};

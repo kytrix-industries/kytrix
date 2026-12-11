@@ -14,7 +14,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use ui_core::{
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     resources::{DecodedImage, ResourceId},
 };
 use widget::prelude::{ChannelSender, KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel};

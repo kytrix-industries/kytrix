@@ -12,10 +12,23 @@ use ui_core::{
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::TextWrap,
-    tree::{NodeId, dirty::DirtyFlags},
+    text::shaper::TextWrap,
+    tree::{DirtyFlags, NodeId},
 };
-use ui_kit::prelude::*;
+use ui_kit::{
+    controls::{
+        button::{ButtonTone, IconButton},
+        feedback::{Badge, BadgeTone},
+        select::{Select, SelectOption},
+    },
+    finance::metric::{FeedStatus, FeedStatusPill},
+    kit::{
+        context::UiContext,
+        format::{format_compact_volume, format_percent, format_price},
+        icon::IconName,
+    },
+    theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
+};
 use widget::prelude::*;
 
 use crate::{
@@ -1262,12 +1275,12 @@ impl CandlestickWidget {
             .ui
             .window
             .tree
-            .set_layout_style(self.panel_divider, Arc::new(div_layout));
+            .set_layout_style(self.panel_divider, Rc::new(div_layout));
         let _ = ctx
             .ui
             .window
             .tree
-            .set_layout_style(self.panel_slot, Arc::new(slot_layout));
+            .set_layout_style(self.panel_slot, Rc::new(slot_layout));
         ctx.ui.window.mark_scene_dirty();
     }
 
@@ -1683,13 +1696,11 @@ fn clear_children_clean(ctx: &mut UiContext<'_>, parent: NodeId) {
     for child in children {
         remove_subtree_clean(ctx, child);
     }
-    ctx.window.layout.clear_cache(parent);
 }
 
 fn remove_subtree_clean(ctx: &mut UiContext<'_>, root: NodeId) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        ctx.window.layout.clear_cache(node);
         let mut child = ctx.window.tree.first_child(node);
         while let Some(c) = child {
             stack.push(c);

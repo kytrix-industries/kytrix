@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Instant};
 use kytrix_model::KytrixDataSource;
 use tokio::{runtime::Handle, sync::mpsc, time::Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
-use ui_core::platform::Dispatcher;
+use ui_core::platform::types::Dispatcher;
 use widget::prelude::{ChannelSender, StreamScope, WidgetChannel};
 
 use crate::model::{FearAndGreedError, FearAndGreedSnapshot, REFRESH_INTERVAL};

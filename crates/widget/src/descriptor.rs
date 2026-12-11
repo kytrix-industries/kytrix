@@ -1,6 +1,6 @@
 use market_model::{CapabilityId, InstrumentKind, VenueId};
 use ui_core::math::{LogicalSize, px};
-use ui_kit::kit::IconName;
+use ui_kit::kit::icon::IconName;
 
 use crate::{identity::WidgetId, persistence::WidgetConfigSchemaVersion};
 

@@ -1,49 +1,108 @@
-use bytemuck::{Pod, Zeroable};
-use color::{AlphaColor, DisplayP3, LinearSrgb, Oklab, Oklch, Srgb};
+use color::{AlphaColor, LinearSrgb, Oklab, Srgb};
+
+const LUT_BASE: u32 = 0x3900_0000;
+const LUT_SHIFT: u32 = 14;
+const LUT_LEN: usize = ((0x3F80_0000 - LUT_BASE) >> LUT_SHIFT) as usize;
+
+const fn pow_u32(mut b: f64, mut e: u32) -> f64 {
+    let mut out = 1.0;
+    while e > 0 {
+        if e & 1 != 0 {
+            out *= b;
+        }
+        b *= b;
+        e >>= 1;
+    }
+    out
+}
+
+const fn nth_root(x: f64, n: u32) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let (nf, nm1, mut y, mut i) = (n as f64, (n - 1) as f64, 1.0, 0);
+    while i < 64 {
+        y = (nm1 * y + x / pow_u32(y, n - 1)) / nf;
+        i += 1;
+    }
+    y
+}
+
+const SRGB_TO_LINEAR_LUT: [f32; 256] = {
+    let (mut t, mut i) = ([0.0f32; 256], 0usize);
+    while i < 256 {
+        let x = i as f64 / 255.0;
+        t[i] = (if x <= 0.04045 {
+            x / 12.92
+        } else {
+            pow_u32(nth_root((x + 0.055) / 1.055, 5), 12)
+        }) as f32;
+        i += 1;
+    }
+    t
+};
+
+const LINEAR_TO_SRGB_LUT: [u8; LUT_LEN] = {
+    let (mut t, mut i) = ([0u8; LUT_LEN], 0usize);
+    while i < LUT_LEN {
+        let x =
+            f32::from_bits(LUT_BASE + ((i as u32) << LUT_SHIFT) + (1 << (LUT_SHIFT - 1))) as f64;
+        let s = if x <= 0.0031308 {
+            x * 12.92
+        } else {
+            1.055 * pow_u32(nth_root(x, 12), 5) - 0.055
+        };
+        let v = s * 255.0 + 0.5;
+        t[i] = if v <= 0.0 {
+            0
+        } else if v >= 255.0 {
+            255
+        } else {
+            v as u8
+        };
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
+pub fn srgb_u8_to_linear(v: u8) -> f32 {
+    SRGB_TO_LINEAR_LUT[v as usize]
+}
+#[inline(always)]
+pub fn linear_to_srgb_u8(v: f32) -> u8 {
+    let b = v.to_bits();
+    if b > LUT_BASE && b < 0x3F80_0000 {
+        LINEAR_TO_SRGB_LUT[((b - LUT_BASE) >> LUT_SHIFT) as usize]
+    } else if b.wrapping_sub(0x3F80_0000) <= 0x4000_0000 {
+        255
+    } else {
+        0
+    }
+}
+#[inline(always)]
+pub fn srgb_f32_to_linear(x: f32) -> f32 {
+    if x >= 1.0 {
+        1.0
+    } else if x > 0.04045 {
+        ((x + 0.055) / 1.055).powf(2.4)
+    } else if x > 0.0 {
+        x / 12.92
+    } else {
+        0.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ColorSpace {
     #[default]
     Oklab,
-    Oklch,
     LinearSrgb,
     Srgb,
-    DisplayP3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Color {
-    Srgb {
-        r: f32,
-        g: f32,
-        b: f32,
-        a: f32,
-    },
-    LinearSrgb {
-        r: f32,
-        g: f32,
-        b: f32,
-        a: f32,
-    },
-    DisplayP3 {
-        r: f32,
-        g: f32,
-        b: f32,
-        a: f32,
-    },
-    Oklab {
-        l: f32,
-        a_ch: f32,
-        b_ch: f32,
-        alpha: f32,
-    },
-    Oklch {
-        l: f32,
-        c: f32,
-        h: f32,
-        alpha: f32,
-    },
-}
+pub struct Color(ColorSpace, [f32; 4]);
 
 impl Default for Color {
     fn default() -> Self {
@@ -52,319 +111,114 @@ impl Default for Color {
 }
 
 impl Color {
-    pub const TRANSPARENT: Self = Self::Srgb {
-        r: 0.0,
-        g: 0.0,
-        b: 0.0,
-        a: 0.0,
-    };
-    pub const BLACK: Self = Self::Srgb {
-        r: 0.0,
-        g: 0.0,
-        b: 0.0,
-        a: 1.0,
-    };
-    pub const WHITE: Self = Self::Srgb {
-        r: 1.0,
-        g: 1.0,
-        b: 1.0,
-        a: 1.0,
-    };
+    pub const TRANSPARENT: Self = Self::srgb(0.0, 0.0, 0.0, 0.0);
+    pub const BLACK: Self = Self::srgb(0.0, 0.0, 0.0, 1.0);
+    pub const WHITE: Self = Self::srgb(1.0, 1.0, 1.0, 1.0);
 
     pub const fn srgb(r: f32, g: f32, b: f32, a: f32) -> Self {
-        Self::Srgb { r, g, b, a }
+        Self(ColorSpace::Srgb, [r, g, b, a])
     }
-
     pub const fn linear(r: f32, g: f32, b: f32, a: f32) -> Self {
-        Self::LinearSrgb { r, g, b, a }
+        Self(ColorSpace::LinearSrgb, [r, g, b, a])
     }
-
-    pub const fn display_p3(r: f32, g: f32, b: f32, a: f32) -> Self {
-        Self::DisplayP3 { r, g, b, a }
-    }
-
-    pub const fn oklab(l: f32, a_ch: f32, b_ch: f32, alpha: f32) -> Self {
-        Self::Oklab {
-            l,
-            a_ch,
-            b_ch,
-            alpha,
-        }
-    }
-
-    pub const fn oklch(l: f32, c: f32, h: f32, alpha: f32) -> Self {
-        Self::Oklch { l, c, h, alpha }
-    }
-
     pub fn rgb8(r: u8, g: u8, b: u8) -> Self {
         Self::rgba8(r, g, b, 255)
     }
-
     pub fn rgba8(r: u8, g: u8, b: u8, a: u8) -> Self {
-        Self::Srgb {
-            r: f32::from(r) / 255.0,
-            g: f32::from(g) / 255.0,
-            b: f32::from(b) / 255.0,
-            a: f32::from(a) / 255.0,
-        }
+        Self(ColorSpace::Srgb, [r, g, b, a].map(|v| v as f32 / 255.0))
     }
-
     pub fn hex(rgb: u32) -> Self {
-        let r = ((rgb >> 16) & 0xFF) as u8;
-        let g = ((rgb >> 8) & 0xFF) as u8;
-        let b = (rgb & 0xFF) as u8;
-        Self::rgb8(r, g, b)
+        Self::rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
     }
-
-    pub fn alpha(self) -> f32 {
-        match self {
-            Self::Srgb { a, .. } | Self::LinearSrgb { a, .. } | Self::DisplayP3 { a, .. } => a,
-            Self::Oklab { alpha, .. } | Self::Oklch { alpha, .. } => alpha,
-        }
+    pub const fn alpha(self) -> f32 {
+        self.1[3]
     }
-
     pub fn is_transparent(self) -> bool {
-        let a = self.alpha();
-        !a.is_finite() || a <= 0.0
+        !self.1[3].is_finite() || self.1[3] <= 0.0
     }
-
-    pub fn with_opacity(self, factor: f32) -> Self {
-        let base = self.alpha();
-        let clean_base = if base.is_finite() {
-            base.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let clean_factor = if factor.is_finite() {
-            factor.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let next = (clean_base * clean_factor).clamp(0.0, 1.0);
-        match self {
-            Self::Srgb { r, g, b, .. } => Self::Srgb { r, g, b, a: next },
-            Self::LinearSrgb { r, g, b, .. } => Self::LinearSrgb { r, g, b, a: next },
-            Self::DisplayP3 { r, g, b, .. } => Self::DisplayP3 { r, g, b, a: next },
-            Self::Oklab { l, a_ch, b_ch, .. } => Self::Oklab {
-                l,
-                a_ch,
-                b_ch,
-                alpha: next,
-            },
-            Self::Oklch { l, c, h, .. } => Self::Oklch {
-                l,
-                c,
-                h,
-                alpha: next,
-            },
-        }
+    pub fn with_opacity(mut self, factor: f32) -> Self {
+        self.1[3] = (unit(self.1[3]) * unit(factor)).clamp(0.0, 1.0);
+        self
     }
 
     fn to_linear_alpha(self) -> AlphaColor<LinearSrgb> {
-        match self {
-            Self::Srgb { r, g, b, a } => {
-                AlphaColor::<Srgb>::new([sanitize(r), sanitize(g), sanitize(b), sanitize_alpha(a)])
-                    .convert::<LinearSrgb>()
-            }
-            Self::LinearSrgb { r, g, b, a } => AlphaColor::<LinearSrgb>::new([
-                sanitize(r),
-                sanitize(g),
-                sanitize(b),
-                sanitize_alpha(a),
+        let [c0, c1, c2, a] = self.1;
+        match self.0 {
+            ColorSpace::Srgb => AlphaColor::new([
+                srgb_f32_to_linear(c0),
+                srgb_f32_to_linear(c1),
+                srgb_f32_to_linear(c2),
+                unit(a),
             ]),
-            Self::DisplayP3 { r, g, b, a } => AlphaColor::<DisplayP3>::new([
-                sanitize(r),
-                sanitize(g),
-                sanitize(b),
-                sanitize_alpha(a),
-            ])
-            .convert::<LinearSrgb>(),
-            Self::Oklab {
-                l,
-                a_ch,
-                b_ch,
-                alpha,
-            } => AlphaColor::<Oklab>::new([
-                sanitize(l),
-                sanitize(a_ch),
-                sanitize(b_ch),
-                sanitize_alpha(alpha),
-            ])
-            .convert::<LinearSrgb>(),
-            Self::Oklch { l, c, h, alpha } => AlphaColor::<Oklch>::new([
-                sanitize(l),
-                sanitize(c),
-                sanitize(h),
-                sanitize_alpha(alpha),
-            ])
-            .convert::<LinearSrgb>(),
+            ColorSpace::LinearSrgb => AlphaColor::new([c0, c1, c2, a].map(unit)),
+            ColorSpace::Oklab => {
+                let cl = |v: f32| {
+                    if v.is_finite() {
+                        v.clamp(-16.0, 16.0)
+                    } else {
+                        0.0
+                    }
+                };
+                let raw: AlphaColor<LinearSrgb> =
+                    AlphaColor::<Oklab>::new([cl(c0), cl(c1), cl(c2), unit(a)]).convert();
+                AlphaColor::new(raw.components.map(unit))
+            }
         }
     }
 
-    pub fn to_premul_linear(self) -> PremulRgba {
-        let lin = self.to_linear_alpha();
-        let a = lin.components[3].clamp(0.0, 1.0);
-        PremulRgba([
-            lin.components[0].clamp(0.0, 1.0) * a,
-            lin.components[1].clamp(0.0, 1.0) * a,
-            lin.components[2].clamp(0.0, 1.0) * a,
-            a,
-        ])
+    pub fn to_premul_linear(self) -> [f32; 4] {
+        let c = self.to_linear_alpha().components;
+        let a = unit(c[3]);
+        [unit(c[0]) * a, unit(c[1]) * a, unit(c[2]) * a, a]
     }
 
     pub fn to_srgb_u8(self) -> [u8; 4] {
-        let srgb: AlphaColor<Srgb> = self.to_linear_alpha().convert();
+        if self.0 == ColorSpace::Srgb {
+            return self.1.map(|v| (unit(v) * 255.0).round() as u8);
+        }
+        let c = self.to_linear_alpha().components;
         [
-            (srgb.components[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-            (srgb.components[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-            (srgb.components[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-            (srgb.components[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+            linear_to_srgb_u8(c[0]),
+            linear_to_srgb_u8(c[1]),
+            linear_to_srgb_u8(c[2]),
+            (unit(c[3]) * 255.0).round() as u8,
         ]
     }
 
     pub fn lerp(self, other: Self, t: f32, space: ColorSpace) -> Self {
         let t = if t.is_finite() { t } else { 0.0 };
-        let a = self.to_linear_alpha();
-        let b = other.to_linear_alpha();
-        match space {
-            ColorSpace::LinearSrgb => {
-                let c = a.lerp_rect(b, t);
-                Self::LinearSrgb {
-                    r: c.components[0],
-                    g: c.components[1],
-                    b: c.components[2],
-                    a: c.components[3].clamp(0.0, 1.0),
-                }
-            }
+        if space == ColorSpace::Srgb && self.0 == ColorSpace::Srgb && other.0 == ColorSpace::Srgb {
+            let mut c = [0, 1, 2, 3].map(|i| {
+                let x = unit(self.1[i]);
+                x + (unit(other.1[i]) - x) * t
+            });
+            c[3] = c[3].clamp(0.0, 1.0);
+            return Self(ColorSpace::Srgb, c);
+        }
+        let (a, b) = (self.to_linear_alpha(), other.to_linear_alpha());
+        let mut c = match space {
+            ColorSpace::LinearSrgb => a.lerp_rect(b, t).components,
             ColorSpace::Srgb => {
-                let ca: AlphaColor<Srgb> = a.convert();
-                let cb: AlphaColor<Srgb> = b.convert();
-                let c = ca.lerp_rect(cb, t);
-                Self::Srgb {
-                    r: c.components[0],
-                    g: c.components[1],
-                    b: c.components[2],
-                    a: c.components[3].clamp(0.0, 1.0),
-                }
-            }
-            ColorSpace::DisplayP3 => {
-                let ca: AlphaColor<DisplayP3> = a.convert();
-                let cb: AlphaColor<DisplayP3> = b.convert();
-                let c = ca.lerp_rect(cb, t);
-                Self::DisplayP3 {
-                    r: c.components[0],
-                    g: c.components[1],
-                    b: c.components[2],
-                    a: c.components[3].clamp(0.0, 1.0),
-                }
+                a.convert::<Srgb>()
+                    .lerp_rect(b.convert::<Srgb>(), t)
+                    .components
             }
             ColorSpace::Oklab => {
-                let ca: AlphaColor<Oklab> = a.convert();
-                let cb: AlphaColor<Oklab> = b.convert();
-                let c = ca.lerp_rect(cb, t);
-                Self::Oklab {
-                    l: c.components[0],
-                    a_ch: c.components[1],
-                    b_ch: c.components[2],
-                    alpha: c.components[3].clamp(0.0, 1.0),
-                }
+                a.convert::<Oklab>()
+                    .lerp_rect(b.convert::<Oklab>(), t)
+                    .components
             }
-            ColorSpace::Oklch => {
-                let ca: AlphaColor<Oklch> = a.convert();
-                let cb: AlphaColor<Oklch> = b.convert();
-                let c = ca.lerp(cb, t, color::HueDirection::Shorter);
-                Self::Oklch {
-                    l: c.components[0],
-                    c: c.components[1],
-                    h: c.components[2],
-                    alpha: c.components[3].clamp(0.0, 1.0),
-                }
-            }
-        }
+        };
+        c[3] = unit(c[3]);
+        Self(space, c)
     }
 }
 
-fn sanitize(v: f32) -> f32 {
-    if v.is_finite() { v } else { 0.0 }
-}
-
-fn sanitize_alpha(v: f32) -> f32 {
+#[inline(always)]
+fn unit(v: f32) -> f32 {
     if v.is_finite() {
         v.clamp(0.0, 1.0)
     } else {
         0.0
     }
-}
-
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
-pub struct PremulRgba(pub [f32; 4]);
-
-impl PremulRgba {
-    pub const TRANSPARENT: Self = Self([0.0, 0.0, 0.0, 0.0]);
-    pub const WHITE: Self = Self([1.0, 1.0, 1.0, 1.0]);
-    pub const BLACK: Self = Self([0.0, 0.0, 0.0, 1.0]);
-
-    pub fn scale(self, factor: f32) -> Self {
-        let f = if factor.is_finite() {
-            factor.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        Self([self.0[0] * f, self.0[1] * f, self.0[2] * f, self.0[3] * f])
-    }
-
-    pub fn over(self, dst: Self) -> Self {
-        let inv = (1.0 - self.0[3]).max(0.0);
-        Self([
-            self.0[0] + dst.0[0] * inv,
-            self.0[1] + dst.0[1] * inv,
-            self.0[2] + dst.0[2] * inv,
-            self.0[3] + dst.0[3] * inv,
-        ])
-    }
-
-    pub fn to_rgba8_srgb(self) -> [u8; 4] {
-        let a = self.0[3].clamp(0.0, 1.0);
-        if a <= 0.0 {
-            return [0, 0, 0, 0];
-        }
-        let inv_a = 1.0 / a;
-        let lin = AlphaColor::<LinearSrgb>::new([
-            (self.0[0] * inv_a).clamp(0.0, 1.0),
-            (self.0[1] * inv_a).clamp(0.0, 1.0),
-            (self.0[2] * inv_a).clamp(0.0, 1.0),
-            a,
-        ]);
-        let srgb: AlphaColor<Srgb> = lin.convert();
-        [
-            (srgb.components[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-            (srgb.components[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-            (srgb.components[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-            (a * 255.0).round() as u8,
-        ]
-    }
-
-    pub fn from_straight_srgb_u8(rgba: [u8; 4]) -> Self {
-        Color::rgba8(rgba[0], rgba[1], rgba[2], rgba[3]).to_premul_linear()
-    }
-}
-
-pub fn srgb_u8_to_linear(v: u8) -> f32 {
-    let x = f32::from(v) / 255.0;
-    if x <= 0.04045 {
-        x / 12.92
-    } else {
-        ((x + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-pub fn linear_to_srgb_u8(v: f32) -> u8 {
-    let x = v.clamp(0.0, 1.0);
-    let s = if x <= 0.0031308 {
-        x * 12.92
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    };
-    (s.clamp(0.0, 1.0) * 255.0).round() as u8
 }

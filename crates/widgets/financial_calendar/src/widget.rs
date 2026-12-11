@@ -8,7 +8,7 @@ use ui_core::{
     math::{LogicalSize, px},
     tree::NodeId,
 };
-use ui_kit::{finance::DataGridModel, kit::IconName};
+use ui_kit::{finance::data_grid::DataGridModel, kit::icon::IconName};
 use widget::prelude::*;
 
 use crate::{

@@ -1,0 +1,37 @@
+struct TexQuad { rect: vec4<f32>, uv: vec4<f32>, color: vec4<f32>, radii: vec4<f32>, info: vec4<u32>, };
+@group(1) @binding(0) var<storage, read> tex_quads: array<TexQuad>;
+@group(2) @binding(0) var src_tex: texture_2d<f32>;
+@group(2) @binding(1) var src_samp: sampler;
+struct TexVsOut {
+    @builtin(position) clip_pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) local_pos: vec2<f32>,
+    @location(2) world_pos: vec2<f32>, @location(3) @interpolate(flat) idx: u32,
+};
+@vertex
+fn vs_tex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> TexVsOut {
+    let q = tex_quads[ii];
+    let pad = select(0.0, 1.0, q.info.z == 2u);
+    let local_abs = expanded_quad(q.rect, pad, vi);
+    let half = q.rect.zw * 0.5;
+    let lp = local_abs - (q.rect.xy + half);
+    let c = clamp((lp + half) / max(q.rect.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+    let world = apply_motion(local_abs, q.info.y);
+    return TexVsOut(to_ndc(world), mix(q.uv.xy, q.uv.zw, c), lp, world, ii);
+}
+@fragment
+fn fs_tex(in: TexVsOut) -> @location(0) vec4<f32> {
+    let q = tex_quads[in.idx];
+    let s = textureSample(src_tex, src_samp, in.uv);
+    var cov = eval_clip(in.world_pos, q.info.x);
+    if q.info.z == 2u { cov *= clamp(0.5 - sd_rounded_rect(in.local_pos, q.rect.zw * 0.5, q.radii), 0.0, 1.0); }
+    let op = motions[q.info.y].params.x;
+    if q.info.z == 0u {
+        let m = s.a * cov;
+        if m <= 0.0001 { discard; }
+        return q.color * (op * m);
+    }
+    let a = clamp(s.a, 0.0, 1.0);
+    if a <= 0.0001 || cov <= 0.0001 { discard; }
+    let lin = srgb_premul_to_linear(s, a);
+    let mul = select(q.color * (op * cov), vec4<f32>(q.color.a * op * cov), q.info.z == 1u);
+    return lin * mul;
+}

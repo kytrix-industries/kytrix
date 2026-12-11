@@ -11,10 +11,13 @@ use ui_core::{
     color::Color,
     math::{LogicalEdges, LogicalPoint, LogicalRect, px},
     style::{LayoutStyle, VisualStyle},
-    text::{TextAlign, TextOverflow, TextWrap},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     tree::NodeId,
 };
-use ui_kit::prelude::*;
+use ui_kit::{
+    kit::{context::UiContext, surface::GlassOverlay},
+    theme::{TextRole, Theme},
+};
 use widget::services::LanguageState;
 
 use crate::model::{DisplayPrecision, TimelineSnapshot, format_absolute_time, format_clock_time};

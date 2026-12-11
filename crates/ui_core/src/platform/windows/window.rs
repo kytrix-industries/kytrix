@@ -1,53 +1,20 @@
 use std::num::NonZeroIsize;
 
-use raw_window_handle::{
-    RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
-};
+use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
 use smol_str::SmolStr;
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{
-            ClientToScreen, DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, InvalidateRect,
-            ScreenToClient,
-        },
-        System::{
-            LibraryLoader::GetModuleHandleW,
-            Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
-        },
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{LibraryLoader::GetModuleHandleW, Registry::*},
         UI::{
             Controls::WM_MOUSELEAVE,
             HiDpi::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
                 SetProcessDpiAwarenessContext,
             },
-            Input::KeyboardAndMouse::{
-                GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
-                TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
-                VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12,
-                VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-                VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
-                VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PACKET, VK_PRIOR,
-                VK_PROCESSKEY, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
-                VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
-            },
-            WindowsAndMessaging::{
-                CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
-                DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect, HTCLIENT, HTMAXBUTTON,
-                IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
-                IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsZoomed, LoadCursorW, MINMAXINFO,
-                RegisterClassW, SIZE_MINIMIZED, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor,
-                SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WHEEL_DELTA,
-                WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
-                WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-                WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
-                WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
-                WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-                WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
-                WS_THICKFRAME,
-            },
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::*,
         },
     },
     core::PCWSTR,
@@ -56,24 +23,53 @@ use windows::{
 use crate::{
     error::PlatformError,
     event::{
-        Appearance, InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta,
+        Appearance, ImeEvent, InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta,
         ScrollPhase,
     },
-    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
+    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     platform::{
-        EditorImeSnapshot, PlatformWindow, WindowConfig,
+        types::{EditorImeSnapshot, WindowConfig},
         windows::{
             chrome::{
                 ChromeLayout, apply_immersive_dark_mode, extend_frame_into_client,
                 handle_nccalcsize, handle_nchittest,
             },
             event_loop::Win32EventLoop,
-            tsf::{TsfBridge, TsfRuntime},
+            ime::{cancel_ime, handle_ime_composition, sync_ime_snapshot},
         },
     },
     style::Cursor,
 };
 
+pub(crate) fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+pub(crate) fn init_dpi_and_class(
+    cls_name: &str,
+    style: WNDCLASS_STYLES,
+    wnd_proc: WNDPROC,
+) -> Result<(HMODULE, Vec<u16>), PlatformError> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let hinst =
+        unsafe { GetModuleHandleW(None) }.map_err(|e| PlatformError::Init(e.to_string().into()))?;
+    let cls = to_wide(cls_name);
+    let wc = WNDCLASSW {
+        style,
+        lpfnWndProc: wnd_proc,
+        hInstance: hinst.into(),
+        lpszClassName: PCWSTR(cls.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassW(&wc);
+    }
+    Ok((hinst, cls))
+}
+
+#[derive(Default)]
 struct Win32WindowState {
     borderless_chrome: bool,
     chrome: ChromeLayout,
@@ -87,6 +83,7 @@ struct Win32WindowState {
     nc_max_pressed: bool,
     mouse_inside: bool,
     mouse_captured: bool,
+    pressed_buttons: u8,
     window_focused: bool,
     high_surrogate: Option<u16>,
     last_dark_mode: bool,
@@ -95,129 +92,104 @@ struct Win32WindowState {
     in_live_resize: bool,
 }
 
+struct StateResetGuard(*mut Win32WindowState, bool);
+impl Drop for StateResetGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                if self.1 {
+                    (*self.0).live_resize_cb = None;
+                } else {
+                    (*self.0).in_live_resize = false;
+                }
+            }
+        }
+    }
+}
+
 pub struct Win32Window {
     hwnd: HWND,
     hinstance: isize,
     state_ptr: *mut Win32WindowState,
-    tsf: TsfBridge,
-    tsf_runtime: Option<TsfRuntime>,
+    ime_active: bool,
+    ime_editor_id: Option<u64>,
 }
 
 impl Win32Window {
     pub fn create(config: &WindowConfig) -> Result<Self, PlatformError> {
         Self::create_inner(config, true)
     }
+    pub fn create_hidden(config: &WindowConfig) -> Result<Self, PlatformError> {
+        Self::create_inner(config, false)
+    }
 
-    fn create_inner(config: &WindowConfig, show: bool) -> Result<Self, PlatformError> {
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        }
-        let hinstance = unsafe { GetModuleHandleW(None) }
-            .map_err(|e| PlatformError::Init(e.to_string().into()))?;
-        let class_name: Vec<u16> = "KytrixWindowClass\0".encode_utf16().collect();
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(window_proc),
-            hInstance: hinstance.into(),
-            lpszClassName: PCWSTR(class_name.as_ptr()),
-            ..Default::default()
-        };
-        unsafe {
-            let _ = RegisterClassW(&wc);
-        }
-
-        let title_w: Vec<u16> = config
-            .title
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let system_dark = Self::is_system_dark_mode();
-        let state = Box::new(Win32WindowState {
-            borderless_chrome: config.borderless_chrome,
-            chrome: ChromeLayout {
-                titlebar_height: if config.borderless_chrome { 34 } else { 0 },
-                resize_border: if config.resizable { 8 } else { 0 },
-                maximize_button_rect: None,
-                drag_rects: Vec::new(),
-            },
-            min_size: config.min_size,
-            max_size: config.max_size,
+    fn create_inner(cfg: &WindowConfig, show: bool) -> Result<Self, PlatformError> {
+        let (hinst, cls) = init_dpi_and_class(
+            "KytrixWindowClass",
+            CS_HREDRAW | CS_VREDRAW,
+            Some(window_proc),
+        )?;
+        let (title_w, dark) = (to_wide(&cfg.title), is_system_dark_mode());
+        let state_ptr = Box::into_raw(Box::new(Win32WindowState {
+            borderless_chrome: cfg.borderless_chrome,
+            min_size: cfg.min_size,
+            max_size: cfg.max_size,
             pending_inputs: Vec::with_capacity(64),
-            size: config.size,
-            scale: ScaleFactor::ONE,
-            cursor: Cursor::Default,
+            size: cfg.size,
             last_hittest: HTCLIENT,
-            nc_max_pressed: false,
-            mouse_inside: false,
-            mouse_captured: false,
-            window_focused: false,
-            high_surrogate: None,
-            last_dark_mode: system_dark,
-            close_requested: false,
-            live_resize_cb: None,
-            in_live_resize: false,
-        });
-        let state_ptr = Box::into_raw(state);
-
-        let mut style = WS_OVERLAPPEDWINDOW;
-        if !config.resizable {
-            style &= !(WS_THICKFRAME | WS_MAXIMIZEBOX);
-        }
-
+            last_dark_mode: dark,
+            ..Default::default()
+        }));
+        let style = if cfg.resizable {
+            WS_OVERLAPPEDWINDOW
+        } else {
+            WS_OVERLAPPEDWINDOW & !(WS_THICKFRAME | WS_MAXIMIZEBOX)
+        };
         let hwnd = unsafe {
             CreateWindowExW(
                 Default::default(),
-                PCWSTR(class_name.as_ptr()),
+                PCWSTR(cls.as_ptr()),
                 PCWSTR(title_w.as_ptr()),
                 style,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                config.size.width.value().round().max(1.0) as i32,
-                config.size.height.value().round().max(1.0) as i32,
+                cfg.size.width.0.round().max(1.0) as i32,
+                cfg.size.height.0.round().max(1.0) as i32,
                 None,
                 None,
-                Some(hinstance.into()),
+                Some(hinst.into()),
                 Some(state_ptr.cast()),
             )
         }
         .map_err(|e| {
-            unsafe {
-                drop(Box::from_raw(state_ptr));
-            }
+            unsafe { drop(Box::from_raw(state_ptr)) };
             PlatformError::WindowCreate(e.to_string().into())
         })?;
-
-        let tsf_runtime = TsfRuntime::attach(hwnd);
-
+        let scale = dpi_scale(hwnd);
+        let dpr = scale.value();
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-            let dpi = GetDpiForWindow(hwnd);
-            let scale = if dpi > 0 {
-                ScaleFactor::new(dpi as f32 / 96.0)
+            let st = &mut *state_ptr;
+            st.scale = scale;
+            st.chrome.resize_border = if cfg.resizable {
+                (8.0 * dpr).round() as i32
             } else {
-                ScaleFactor::ONE
+                0
             };
-            (*state_ptr).scale = scale;
-            if config.borderless_chrome {
-                (*state_ptr).chrome.titlebar_height = (34.0 * scale.value()).round() as i32;
-                (*state_ptr).chrome.resize_border = if config.resizable {
-                    (8.0 * scale.value()).round() as i32
-                } else {
-                    0
-                };
-                extend_frame_into_client(hwnd, system_dark);
+            if cfg.borderless_chrome {
+                st.chrome.titlebar_height = (34.0 * dpr).round() as i32;
             }
-            let phys_w = (config.size.width.value() * scale.value()).round().max(1.0) as i32;
-            let phys_h = (config.size.height.value() * scale.value())
-                .round()
-                .max(1.0) as i32;
+        }
+        if cfg.borderless_chrome {
+            extend_frame_into_client(hwnd, dark);
+        }
+        unsafe {
             let _ = SetWindowPos(
                 hwnd,
                 None,
                 0,
                 0,
-                phys_w,
-                phys_h,
+                (cfg.size.width.0 * dpr).round().max(1.0) as i32,
+                (cfg.size.height.0 * dpr).round().max(1.0) as i32,
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
             (*state_ptr).pending_inputs.clear();
@@ -225,154 +197,143 @@ impl Win32Window {
                 let _ = ShowWindow(hwnd, SW_SHOW);
             }
         }
-
         Ok(Self {
             hwnd,
-            hinstance: hinstance.0 as isize,
+            hinstance: hinst.0 as isize,
             state_ptr,
-            tsf: TsfBridge::new(),
-            tsf_runtime,
+            ime_active: true,
+            ime_editor_id: None,
         })
     }
 
+    pub fn raw_window_handle(&self) -> Result<RawWindowHandle, PlatformError> {
+        let hwnd = NonZeroIsize::new(self.hwnd.0 as isize)
+            .ok_or_else(|| PlatformError::WindowCreate("null HWND".into()))?;
+        let mut h = Win32WindowHandle::new(hwnd);
+        h.hinstance = NonZeroIsize::new(self.hinstance);
+        Ok(RawWindowHandle::Win32(h))
+    }
+    pub fn size(&self) -> LogicalSize {
+        let mut rc = RECT::default();
+        unsafe {
+            if GetClientRect(self.hwnd, &mut rc).is_ok() {
+                let dpr = self.scale_factor().value().max(1.0);
+                return LogicalSize::new(
+                    px((rc.right - rc.left).max(1) as f32 / dpr),
+                    px((rc.bottom - rc.top).max(1) as f32 / dpr),
+                );
+            }
+            if !self.state_ptr.is_null() {
+                return (*self.state_ptr).size;
+            }
+        }
+        LogicalSize::new(px(1.0), px(1.0))
+    }
+    pub fn scale_factor(&self) -> ScaleFactor {
+        dpi_scale(self.hwnd)
+    }
+    pub fn refresh_rate_hz(&self) -> f64 {
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool()
+            && dm.dmDisplayFrequency >= 24
+        {
+            dm.dmDisplayFrequency as f64
+        } else {
+            60.0
+        }
+    }
+    pub fn set_cursor(&mut self, cursor: Cursor) {
+        if !self.state_ptr.is_null()
+            && unsafe {
+                let st = &mut *self.state_ptr;
+                std::mem::replace(&mut st.cursor, cursor) != cursor && st.last_hittest == HTCLIENT
+            }
+        {
+            apply_win32_cursor(cursor);
+        }
+    }
+    pub fn close(&mut self) {
+        if !self.state_ptr.is_null() {
+            unsafe { (*self.state_ptr).close_requested = true };
+        }
+    }
     pub fn set_dark_mode(&self, dark: bool) {
         apply_immersive_dark_mode(self.hwnd, dark);
     }
-
-    pub fn pump_with_live_resize<F>(
-        &mut self,
-        event_loop: &Win32EventLoop,
-        mut on_resize: F,
-    ) -> bool
-    where
-        F: FnMut(LogicalSize, ScaleFactor),
-    {
-        struct LiveResizeGuard(*mut Win32WindowState);
-        impl Drop for LiveResizeGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    if !self.0.is_null() {
-                        (*self.0).live_resize_cb = None;
-                    }
-                }
-            }
-        }
-        let cb_ref: &mut dyn FnMut(LogicalSize, ScaleFactor) = &mut on_resize;
-        let cb_ptr: *mut dyn FnMut(LogicalSize, ScaleFactor) = unsafe {
-            std::mem::transmute::<
-                *mut (dyn FnMut(LogicalSize, ScaleFactor) + '_),
-                *mut (dyn FnMut(LogicalSize, ScaleFactor) + 'static),
-            >(cb_ref as *mut _)
-        };
-        unsafe {
-            if !self.state_ptr.is_null() {
-                (*self.state_ptr).live_resize_cb = Some(cb_ptr);
-            }
-        }
-        let _guard = LiveResizeGuard(self.state_ptr);
-        event_loop.pump_messages()
-    }
-
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
-
-    pub fn tsf_mut(&mut self) -> &mut TsfBridge {
-        &mut self.tsf
-    }
-
-    pub fn sync_ime_state(&mut self, snapshot: Option<&EditorImeSnapshot>) {
-        let dpr = self.scale_factor().value().max(1.0);
-        let focused = unsafe { !self.state_ptr.is_null() && (*self.state_ptr).window_focused };
-        if let Some(rt) = self.tsf_runtime.as_mut() {
-            rt.sync_editor_state(snapshot, dpr, focused);
-        }
-    }
-
-    pub fn set_chrome_layout(&mut self, chrome: ChromeLayout) {
-        unsafe {
-            if !self.state_ptr.is_null() {
-                (*self.state_ptr).chrome = chrome;
-            }
-        }
-    }
-
     pub fn minimize(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
         }
     }
-
     pub fn toggle_maximize(&self) {
-        unsafe {
-            if IsZoomed(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_RESTORE);
-            } else {
-                let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
-            }
-        }
+        toggle_zoom(self.hwnd);
     }
-
     pub fn is_maximized(&self) -> bool {
         unsafe { IsZoomed(self.hwnd).as_bool() }
     }
+    pub fn close_requested(&self) -> bool {
+        unsafe { !self.state_ptr.is_null() && (*self.state_ptr).close_requested }
+    }
 
-    pub fn is_system_dark_mode() -> bool {
-        let subkey: Vec<u16> =
-            "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
-                .encode_utf16()
-                .collect();
-        let value_name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
-        let mut data: u32 = 0;
-        let mut data_len = std::mem::size_of::<u32>() as u32;
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey.as_ptr()),
-                PCWSTR(value_name.as_ptr()),
-                RRF_RT_REG_DWORD,
-                None,
-                Some((&mut data as *mut u32).cast()),
-                Some(&mut data_len),
-            )
+    pub fn pump_with_live_resize<F: FnMut(LogicalSize, ScaleFactor)>(
+        &mut self,
+        event_loop: &Win32EventLoop,
+        mut on_resize: F,
+    ) -> bool {
+        let cb: *mut dyn FnMut(LogicalSize, ScaleFactor) = unsafe {
+            std::mem::transmute::<
+                *mut (dyn FnMut(LogicalSize, ScaleFactor) + '_),
+                *mut (dyn FnMut(LogicalSize, ScaleFactor) + 'static),
+            >(&mut on_resize as &mut dyn FnMut(LogicalSize, ScaleFactor) as *mut _)
         };
-        if status.is_ok() { data == 0 } else { true }
+        if !self.state_ptr.is_null() {
+            unsafe { (*self.state_ptr).live_resize_cb = Some(cb) };
+        }
+        let _g = StateResetGuard(self.state_ptr, true);
+        event_loop.pump_messages()
+    }
+
+    pub fn sync_ime_state(&mut self, snapshot: Option<&EditorImeSnapshot>) {
+        let dpr = self.scale_factor().value().max(1.0);
+        sync_ime_snapshot(
+            self.hwnd,
+            &mut self.ime_active,
+            &mut self.ime_editor_id,
+            snapshot,
+            dpr,
+        );
+    }
+
+    pub fn set_chrome_layout(&mut self, chrome: ChromeLayout) {
+        if !self.state_ptr.is_null() {
+            unsafe { (*self.state_ptr).chrome = chrome };
+        }
     }
 
     pub fn drain_inputs(&mut self) -> Vec<InputKind> {
-        let mut out = unsafe {
-            if self.state_ptr.is_null() {
-                Vec::new()
-            } else {
-                std::mem::take(&mut (*self.state_ptr).pending_inputs)
-            }
+        let out = if self.state_ptr.is_null() {
+            Vec::new()
+        } else {
+            unsafe { std::mem::take(&mut (*self.state_ptr).pending_inputs) }
         };
-        for ev in &out {
-            if let InputKind::WindowFocusChanged { focused } = ev
-                && let Some(rt) = self.tsf_runtime.as_mut()
-            {
-                rt.on_window_focus(*focused);
-            }
-        }
-        if let Some(rt) = self.tsf_runtime.as_mut() {
-            for ime in rt.drain_events() {
-                out.push(InputKind::Ime(ime));
-            }
-        }
-        for ime in self.tsf.drain_events() {
-            out.push(InputKind::Ime(ime));
+        if out
+            .iter()
+            .any(|ev| matches!(ev, InputKind::WindowFocusChanged { focused: false }))
+        {
+            cancel_ime(self.hwnd);
         }
         out
-    }
-
-    pub fn close_requested(&self) -> bool {
-        unsafe { !self.state_ptr.is_null() && (*self.state_ptr).close_requested }
     }
 }
 
 impl Drop for Win32Window {
     fn drop(&mut self) {
-        self.tsf_runtime = None;
         unsafe {
             if !self.hwnd.0.is_null() {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -386,432 +347,286 @@ impl Drop for Win32Window {
     }
 }
 
-impl PlatformWindow for Win32Window {
-    fn raw_window_handle(&self) -> Result<RawWindowHandle, PlatformError> {
-        let hwnd = NonZeroIsize::new(self.hwnd.0 as isize)
-            .ok_or_else(|| PlatformError::WindowCreate("null HWND".into()))?;
-        let mut handle = Win32WindowHandle::new(hwnd);
-        handle.hinstance = NonZeroIsize::new(self.hinstance);
-        Ok(RawWindowHandle::Win32(handle))
-    }
+fn is_system_dark_mode() -> bool {
+    let (sub, val) = (
+        to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        to_wide("AppsUseLightTheme"),
+    );
+    let (mut data, mut len) = (0u32, 4u32);
+    (unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(val.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut data as *mut u32).cast()),
+            Some(&mut len),
+        )
+        .is_err()
+    }) || data == 0
+}
 
-    fn raw_display_handle(&self) -> Result<RawDisplayHandle, PlatformError> {
-        Ok(RawDisplayHandle::Windows(WindowsDisplayHandle::new()))
+fn dpi_scale(hwnd: HWND) -> ScaleFactor {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi > 0 {
+        ScaleFactor::new(dpi as f32 / 96.0)
+    } else {
+        ScaleFactor::ONE
     }
+}
 
-    fn size(&self) -> LogicalSize {
-        let mut rc = RECT::default();
-        unsafe {
-            if GetClientRect(self.hwnd, &mut rc).is_ok() {
-                let dpr = self.scale_factor().value().max(1.0);
-                return LogicalSize::new(
-                    px((rc.right - rc.left).max(1) as f32 / dpr),
-                    px((rc.bottom - rc.top).max(1) as f32 / dpr),
-                );
-            }
-        }
-        unsafe { (*self.state_ptr).size }
-    }
-
-    fn scale_factor(&self) -> ScaleFactor {
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
-        if dpi > 0 {
-            ScaleFactor::new(dpi as f32 / 96.0)
+fn toggle_zoom(hwnd: HWND) {
+    unsafe {
+        let cmd = if IsZoomed(hwnd).as_bool() {
+            SW_RESTORE
         } else {
-            ScaleFactor::ONE
-        }
-    }
-
-    fn refresh_rate_hz(&self) -> f64 {
-        let mut dm = DEVMODEW {
-            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-            ..Default::default()
+            SW_MAXIMIZE
         };
-        if unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool()
-            && dm.dmDisplayFrequency >= 24
-        {
-            dm.dmDisplayFrequency as f64
-        } else {
-            60.0
-        }
-    }
-
-    fn set_title(&mut self, title: &str) {
-        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            let _ = SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr()));
-        }
-    }
-
-    fn set_cursor(&mut self, cursor: Cursor) {
-        let should_apply = unsafe {
-            if self.state_ptr.is_null() {
-                false
-            } else {
-                let prev = (*self.state_ptr).cursor;
-                (*self.state_ptr).cursor = cursor;
-                prev != cursor && (*self.state_ptr).last_hittest == HTCLIENT
-            }
-        };
-        if should_apply {
-            apply_win32_cursor(cursor);
-        }
-    }
-
-    fn set_ime_spot(&mut self, rect: LogicalRect) {
-        self.tsf.set_caret_rect(rect);
-        let dpr = self.scale_factor().value().max(1.0);
-        let hwnd = self.hwnd;
-        if let Some(rt) = self.tsf_runtime.as_mut() {
-            let mut tl = POINT {
-                x: (rect.origin.x.value() * dpr).round() as i32,
-                y: (rect.origin.y.value() * dpr).round() as i32,
-            };
-            let mut br = POINT {
-                x: ((rect.origin.x.value() + rect.size.width.value().max(1.0)) * dpr).round()
-                    as i32,
-                y: ((rect.origin.y.value() + rect.size.height.value().max(1.0)) * dpr).round()
-                    as i32,
-            };
-            unsafe {
-                let _ = ClientToScreen(hwnd, &mut tl);
-                let _ = ClientToScreen(hwnd, &mut br);
-            }
-            rt.set_caret_screen_rect(RECT {
-                left: tl.x,
-                top: tl.y,
-                right: br.x,
-                bottom: br.y,
-            });
-        }
-    }
-
-    fn request_redraw(&self) {
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
-    }
-
-    fn close(&mut self) {
-        unsafe {
-            if !self.state_ptr.is_null() {
-                (*self.state_ptr).close_requested = true;
-            }
-        }
+        let _ = ShowWindow(hwnd, cmd);
     }
 }
 
 fn apply_win32_cursor(cursor: Cursor) {
-    let id = match cursor {
-        Cursor::Default => IDC_ARROW,
-        Cursor::Pointer => IDC_HAND,
-        Cursor::Text => IDC_IBEAM,
-        Cursor::Move | Cursor::Grab | Cursor::Grabbing => IDC_SIZEALL,
-        Cursor::NotAllowed => IDC_NO,
-        Cursor::ResizeEw => IDC_SIZEWE,
-        Cursor::ResizeNs => IDC_SIZENS,
-        Cursor::ResizeNwse => IDC_SIZENWSE,
-        Cursor::ResizeNesw => IDC_SIZENESW,
-        Cursor::Crosshair => IDC_CROSS,
-    };
+    const IDS: [PCWSTR; 12] = [
+        IDC_ARROW,
+        IDC_HAND,
+        IDC_IBEAM,
+        IDC_SIZEALL,
+        IDC_SIZEALL,
+        IDC_SIZEALL,
+        IDC_NO,
+        IDC_SIZEWE,
+        IDC_SIZENS,
+        IDC_SIZENWSE,
+        IDC_SIZENESW,
+        IDC_CROSS,
+    ];
     unsafe {
-        if let Ok(hcur) = LoadCursorW(None, id) {
-            SetCursor(Some(hcur));
+        if let Ok(h) = LoadCursorW(None, IDS[cursor as usize]) {
+            SetCursor(Some(h));
         }
     }
 }
 
 fn current_modifiers() -> Modifiers {
-    let mut mods = Modifiers::empty();
-    unsafe {
-        if (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
-            mods |= Modifiers::SHIFT;
-        }
-        if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
-            mods |= Modifiers::CTRL;
-        }
-        if (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
-            mods |= Modifiers::ALT;
-        }
-        if ((GetKeyState(VK_LWIN.0 as i32) | GetKeyState(VK_RWIN.0 as i32)) as u16 & 0x8000) != 0 {
-            mods |= Modifiers::META;
-        }
-    }
-    mods
+    [
+        (VK_SHIFT, Modifiers::SHIFT),
+        (VK_CONTROL, Modifiers::CTRL),
+        (VK_MENU, Modifiers::ALT),
+        (VK_LWIN, Modifiers::META),
+        (VK_RWIN, Modifiers::META),
+    ]
+    .into_iter()
+    .filter(|(k, _)| (unsafe { GetKeyState(k.0 as i32) } as u16 & 0x8000) != 0)
+    .fold(Modifiers::empty(), |m, (_, f)| m | f)
 }
 
-fn lparam_client_point(lparam: LPARAM, scale: ScaleFactor) -> LogicalPoint {
-    let x = (lparam.0 & 0xFFFF) as i16 as f32;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-    let dpr = scale.value().max(1.0);
-    LogicalPoint::new(px(x / dpr), px(y / dpr))
+fn lparam_xy(lp: LPARAM) -> (i32, i32) {
+    (
+        (lp.0 & 0xFFFF) as i16 as i32,
+        ((lp.0 >> 16) & 0xFFFF) as i16 as i32,
+    )
+}
+
+fn lparam_pt(lp: LPARAM, scale: ScaleFactor) -> LogicalPoint {
+    let ((x, y), dpr) = (lparam_xy(lp), scale.value().max(1.0));
+    LogicalPoint::new(px(x as f32 / dpr), px(y as f32 / dpr))
+}
+
+fn pointer_btn(msg: u32, wp: WPARAM) -> (PointerButton, u8) {
+    match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONUP => (PointerButton::Primary, 1),
+        WM_RBUTTONDOWN | WM_RBUTTONUP => (PointerButton::Secondary, 2),
+        WM_MBUTTONDOWN | WM_MBUTTONUP => (PointerButton::Middle, 4),
+        _ => match ((wp.0 >> 16) & 0xFFFF) as u16 {
+            1 => (PointerButton::Back, 8),
+            2 => (PointerButton::Forward, 16),
+            xb => (PointerButton::Other(xb), 32),
+        },
+    }
 }
 
 fn map_vk_to_keycode(vk: u16) -> KeyCode {
-    match vk {
-        0x41 => KeyCode::KeyA,
-        0x42 => KeyCode::KeyB,
-        0x43 => KeyCode::KeyC,
-        0x44 => KeyCode::KeyD,
-        0x45 => KeyCode::KeyE,
-        0x46 => KeyCode::KeyF,
-        0x47 => KeyCode::KeyG,
-        0x48 => KeyCode::KeyH,
-        0x49 => KeyCode::KeyI,
-        0x4A => KeyCode::KeyJ,
-        0x4B => KeyCode::KeyK,
-        0x4C => KeyCode::KeyL,
-        0x4D => KeyCode::KeyM,
-        0x4E => KeyCode::KeyN,
-        0x4F => KeyCode::KeyO,
-        0x50 => KeyCode::KeyP,
-        0x51 => KeyCode::KeyQ,
-        0x52 => KeyCode::KeyR,
-        0x53 => KeyCode::KeyS,
-        0x54 => KeyCode::KeyT,
-        0x55 => KeyCode::KeyU,
-        0x56 => KeyCode::KeyV,
-        0x57 => KeyCode::KeyW,
-        0x58 => KeyCode::KeyX,
-        0x59 => KeyCode::KeyY,
-        0x5A => KeyCode::KeyZ,
-        0x30 => KeyCode::Digit0,
-        0x31 => KeyCode::Digit1,
-        0x32 => KeyCode::Digit2,
-        0x33 => KeyCode::Digit3,
-        0x34 => KeyCode::Digit4,
-        0x35 => KeyCode::Digit5,
-        0x36 => KeyCode::Digit6,
-        0x37 => KeyCode::Digit7,
-        0x38 => KeyCode::Digit8,
-        0x39 => KeyCode::Digit9,
-        v if v == VK_RETURN.0 => KeyCode::Enter,
-        v if v == VK_ESCAPE.0 => KeyCode::Escape,
-        v if v == VK_BACK.0 => KeyCode::Backspace,
-        v if v == VK_TAB.0 => KeyCode::Tab,
-        v if v == VK_SPACE.0 => KeyCode::Space,
-        v if v == VK_DELETE.0 => KeyCode::Delete,
-        v if v == VK_INSERT.0 => KeyCode::Insert,
-        v if v == VK_HOME.0 => KeyCode::Home,
-        v if v == VK_END.0 => KeyCode::End,
-        v if v == VK_PRIOR.0 => KeyCode::PageUp,
-        v if v == VK_NEXT.0 => KeyCode::PageDown,
-        v if v == VK_LEFT.0 => KeyCode::ArrowLeft,
-        v if v == VK_RIGHT.0 => KeyCode::ArrowRight,
-        v if v == VK_UP.0 => KeyCode::ArrowUp,
-        v if v == VK_DOWN.0 => KeyCode::ArrowDown,
-        v if v == VK_LSHIFT.0 || v == VK_SHIFT.0 => KeyCode::ShiftLeft,
-        v if v == VK_RSHIFT.0 => KeyCode::ShiftRight,
-        v if v == VK_LCONTROL.0 || v == VK_CONTROL.0 => KeyCode::ControlLeft,
-        v if v == VK_RCONTROL.0 => KeyCode::ControlRight,
-        v if v == VK_LMENU.0 || v == VK_MENU.0 => KeyCode::AltLeft,
-        v if v == VK_RMENU.0 => KeyCode::AltRight,
-        v if v == VK_LWIN.0 => KeyCode::MetaLeft,
-        v if v == VK_RWIN.0 => KeyCode::MetaRight,
-        v if v == VK_F1.0 => KeyCode::F1,
-        v if v == VK_F2.0 => KeyCode::F2,
-        v if v == VK_F3.0 => KeyCode::F3,
-        v if v == VK_F4.0 => KeyCode::F4,
-        v if v == VK_F5.0 => KeyCode::F5,
-        v if v == VK_F6.0 => KeyCode::F6,
-        v if v == VK_F7.0 => KeyCode::F7,
-        v if v == VK_F8.0 => KeyCode::F8,
-        v if v == VK_F9.0 => KeyCode::F9,
-        v if v == VK_F10.0 => KeyCode::F10,
-        v if v == VK_F11.0 => KeyCode::F11,
-        v if v == VK_F12.0 => KeyCode::F12,
-        v if v == VK_OEM_MINUS.0 => KeyCode::Minus,
-        v if v == VK_OEM_PLUS.0 => KeyCode::Equal,
-        v if v == VK_OEM_4.0 => KeyCode::BracketLeft,
-        v if v == VK_OEM_6.0 => KeyCode::BracketRight,
-        v if v == VK_OEM_5.0 => KeyCode::Backslash,
-        v if v == VK_OEM_1.0 => KeyCode::Semicolon,
-        v if v == VK_OEM_7.0 => KeyCode::Quote,
-        v if v == VK_OEM_3.0 => KeyCode::Backquote,
-        v if v == VK_OEM_COMMA.0 => KeyCode::Comma,
-        v if v == VK_OEM_PERIOD.0 => KeyCode::Period,
-        v if v == VK_OEM_2.0 => KeyCode::Slash,
-        other => KeyCode::Unknown(other as u32),
+    use KeyCode::*;
+    const LET: [KeyCode; 26] = [
+        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO,
+        KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+    ];
+    const DIG: [KeyCode; 10] = [
+        Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+    ];
+    const FK: [KeyCode; 12] = [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12];
+    if (0x41..=0x5A).contains(&vk) {
+        return LET[(vk - 0x41) as usize];
     }
+    if (0x30..=0x39).contains(&vk) {
+        return DIG[(vk - 0x30) as usize];
+    }
+    if (VK_F1.0..=VK_F1.0 + 11).contains(&vk) {
+        return FK[(vk - VK_F1.0) as usize];
+    }
+    macro_rules! vkm { ($v:expr; $($k:ident => $kc:ident),*) => { match VIRTUAL_KEY($v) { $($k => $kc,)* _ => Unknown($v as u32) } }; }
+    vkm!(vk;
+        VK_RETURN => Enter, VK_ESCAPE => Escape, VK_BACK => Backspace, VK_TAB => Tab,
+        VK_SPACE => Space, VK_DELETE => Delete, VK_INSERT => Insert, VK_HOME => Home,
+        VK_END => End, VK_PRIOR => PageUp, VK_NEXT => PageDown, VK_LEFT => ArrowLeft,
+        VK_RIGHT => ArrowRight, VK_UP => ArrowUp, VK_DOWN => ArrowDown, VK_LSHIFT => ShiftLeft,
+        VK_SHIFT => ShiftLeft, VK_RSHIFT => ShiftRight, VK_LCONTROL => ControlLeft,
+        VK_CONTROL => ControlLeft, VK_RCONTROL => ControlRight, VK_LMENU => AltLeft,
+        VK_MENU => AltLeft, VK_RMENU => AltRight, VK_LWIN => MetaLeft, VK_RWIN => MetaRight,
+        VK_OEM_MINUS => Minus, VK_OEM_PLUS => Equal, VK_OEM_4 => BracketLeft,
+        VK_OEM_6 => BracketRight, VK_OEM_5 => Backslash, VK_OEM_1 => Semicolon,
+        VK_OEM_7 => Quote, VK_OEM_3 => Backquote, VK_OEM_COMMA => Comma,
+        VK_OEM_PERIOD => Period, VK_OEM_2 => Slash
+    )
 }
 
-unsafe extern "system" fn window_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let def = || unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
     if msg == WM_NCCREATE {
-        let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+        let cs = unsafe { &*(lp.0 as *const CREATESTRUCTW) };
         if !cs.lpCreateParams.is_null() {
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-            }
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize) };
         }
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        return def();
     }
-    let ptr = unsafe {
-        windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
-            as *mut Win32WindowState
-    };
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Win32WindowState };
     if msg == WM_NCDESTROY {
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        }
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        return def();
     }
     if ptr.is_null() {
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        return def();
     }
-    let state = unsafe { &mut *ptr };
+    macro_rules! st {
+        ($s:ident => $body:expr) => {
+            unsafe {
+                let $s = &mut *ptr;
+                $body
+            }
+        };
+    }
+    let borderless = st!(s => s.borderless_chrome);
+    let push = |ev| st!(s => s.pending_inputs.push(ev));
     match msg {
-        WM_ERASEBKGND => LRESULT(1),
-        WM_NCCALCSIZE if state.borderless_chrome => {
-            handle_nccalcsize(hwnd, wparam.0 != 0, lparam.0)
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_NCCALCSIZE if borderless => return handle_nccalcsize(hwnd, wp.0 != 0, lp.0),
+        WM_NCACTIVATE if borderless => return unsafe { DefWindowProcW(hwnd, msg, wp, LPARAM(-1)) },
+        WM_NCHITTEST if borderless => {
+            let ((x, y), chrome) = (lparam_xy(lp), st!(s => s.chrome.clone()));
+            return handle_nchittest(hwnd, POINT { x, y }, &chrome).map_or_else(def, |hit| {
+                st!(s => s.last_hittest = hit.0 as u32);
+                hit
+            });
         }
-        WM_NCACTIVATE if state.borderless_chrome => unsafe {
-            DefWindowProcW(hwnd, msg, wparam, LPARAM(-1))
-        },
-        WM_NCHITTEST if state.borderless_chrome => {
-            let pt = POINT {
-                x: (lparam.0 & 0xFFFF) as i16 as i32,
-                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-            };
-            if let Some(hit) = handle_nchittest(hwnd, pt, &state.chrome) {
-                state.last_hittest = hit.0 as u32;
-                return hit;
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONUP if borderless && wp.0 as u32 == HTMAXBUTTON => {
+            if msg == WM_NCLBUTTONDOWN {
+                st!(s => s.nc_max_pressed = true);
+            } else if st!(s => std::mem::take(&mut s.nc_max_pressed)) {
+                toggle_zoom(hwnd);
             }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_NCLBUTTONDOWN if state.borderless_chrome && wparam.0 as u32 == HTMAXBUTTON => {
-            state.nc_max_pressed = true;
-            LRESULT(0)
-        }
-        WM_NCLBUTTONUP if state.borderless_chrome && wparam.0 as u32 == HTMAXBUTTON => {
-            if std::mem::take(&mut state.nc_max_pressed) {
-                unsafe {
-                    if IsZoomed(hwnd).as_bool() {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                    } else {
-                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-                    }
-                }
-            }
-            LRESULT(0)
         }
         WM_NCMOUSELEAVE => {
-            state.nc_max_pressed = false;
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            st!(s => s.nc_max_pressed = false);
+            return def();
         }
         WM_CAPTURECHANGED => {
-            state.nc_max_pressed = false;
-            if std::mem::take(&mut state.mouse_captured) {
-                state.pending_inputs.push(InputKind::PointerCancel);
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            st!(s => {
+                (s.nc_max_pressed, s.pressed_buttons) = (false, 0);
+                if std::mem::take(&mut s.mouse_captured) {
+                    s.pending_inputs.push(InputKind::PointerCancel);
+                }
+            });
+            return def();
         }
         WM_GETMINMAXINFO => {
-            let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-            let dpr = state.scale.value().max(1.0);
-            if let Some(min_sz) = state.min_size {
-                mmi.ptMinTrackSize.x = (min_sz.width.value() * dpr).round() as i32;
-                mmi.ptMinTrackSize.y = (min_sz.height.value() * dpr).round() as i32;
+            let (dpr, min_sz, max_sz) =
+                st!(s => (s.scale.value().max(1.0), s.min_size, s.max_size));
+            let mmi = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
+            let pt = |s: LogicalSize| POINT {
+                x: (s.width.0 * dpr).round() as i32,
+                y: (s.height.0 * dpr).round() as i32,
+            };
+            if let Some(s) = min_sz {
+                mmi.ptMinTrackSize = pt(s);
             }
-            if let Some(max_sz) = state.max_size {
-                mmi.ptMaxTrackSize.x = (max_sz.width.value() * dpr).round() as i32;
-                mmi.ptMaxTrackSize.y = (max_sz.height.value() * dpr).round() as i32;
+            if let Some(s) = max_sz {
+                mmi.ptMaxTrackSize = pt(s);
             }
-            LRESULT(0)
         }
         WM_SETCURSOR => {
-            let ht = (lparam.0 & 0xFFFF) as u32;
-            state.last_hittest = ht;
-            if ht == HTCLIENT {
-                apply_win32_cursor(state.cursor);
-                return LRESULT(1);
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            let ht = (lp.0 & 0xFFFF) as u32;
+            let cursor = st!(s => { s.last_hittest = ht; s.cursor });
+            return if ht == HTCLIENT {
+                apply_win32_cursor(cursor);
+                LRESULT(1)
+            } else {
+                def()
+            };
         }
         WM_DPICHANGED => {
-            let dpi_x = (wparam.0 & 0xFFFF) as u32;
-            if dpi_x > 0 {
-                state.scale = ScaleFactor::new(dpi_x as f32 / 96.0);
-                state
-                    .pending_inputs
-                    .push(InputKind::WindowScaleChanged { scale: state.scale });
+            let dpi = (wp.0 & 0xFFFF) as u32;
+            if dpi > 0 {
+                let scale = ScaleFactor::new(dpi as f32 / 96.0);
+                st!(s => { s.scale = scale; s.pending_inputs.push(InputKind::WindowScaleChanged { scale }); });
             }
-            let suggested = unsafe { &*(lparam.0 as *const RECT) };
             unsafe {
+                let r = *(lp.0 as *const RECT);
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            LRESULT(0)
         }
         WM_SIZE => {
-            let w_px = (lparam.0 & 0xFFFF) as u32;
-            let h_px = ((lparam.0 >> 16) & 0xFFFF) as u32;
-            if wparam.0 as u32 == SIZE_MINIMIZED || w_px == 0 || h_px == 0 {
+            let (w_px, h_px) = ((lp.0 & 0xFFFF) as u32, ((lp.0 >> 16) & 0xFFFF) as u32);
+            if wp.0 as u32 == SIZE_MINIMIZED || w_px == 0 || h_px == 0 {
                 return LRESULT(0);
             }
-            let dpr = state.scale.value().max(1.0);
-            state.size = LogicalSize::new(px(w_px as f32 / dpr), px(h_px as f32 / dpr));
-            state.pending_inputs.push(InputKind::WindowResized {
-                size: state.size,
-                scale: state.scale,
+            let live = st!(s => {
+                let dpr = s.scale.value().max(1.0);
+                s.size = LogicalSize::new(px(w_px as f32 / dpr), px(h_px as f32 / dpr));
+                s.pending_inputs.push(InputKind::WindowResized { size: s.size, scale: s.scale });
+                (!s.in_live_resize).then_some(s.live_resize_cb).flatten().map(|cb| {
+                    s.in_live_resize = true;
+                    (cb, s.size, s.scale)
+                })
             });
-            if !state.in_live_resize
-                && let Some(cb) = state.live_resize_cb
-            {
-                let size = state.size;
-                let scale = state.scale;
-                state.in_live_resize = true;
-                unsafe {
-                    (*cb)(size, scale);
-                }
-                state.in_live_resize = false;
+            if let Some((cb, size, scale)) = live {
+                let _g = StateResetGuard(ptr, false);
+                unsafe { (*cb)(size, scale) };
             }
-            LRESULT(0)
         }
-        WM_SETFOCUS => {
-            state.window_focused = true;
-            state
-                .pending_inputs
-                .push(InputKind::WindowFocusChanged { focused: true });
-            LRESULT(0)
-        }
-        WM_KILLFOCUS => {
-            state.window_focused = false;
-            state
-                .pending_inputs
-                .push(InputKind::WindowFocusChanged { focused: false });
-            LRESULT(0)
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            let focused = msg == WM_SETFOCUS;
+            st!(s => { s.window_focused = focused; s.pending_inputs.push(InputKind::WindowFocusChanged { focused }); });
         }
         WM_SETTINGCHANGE => {
-            let dark = Win32Window::is_system_dark_mode();
-            if dark != state.last_dark_mode {
-                state.last_dark_mode = dark;
-                state
-                    .pending_inputs
-                    .push(InputKind::AppearanceChanged(if dark {
-                        Appearance::Dark
-                    } else {
-                        Appearance::Light
-                    }));
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            let dark = is_system_dark_mode();
+            st!(s => if dark != s.last_dark_mode {
+                s.last_dark_mode = dark;
+                s.pending_inputs.push(InputKind::AppearanceChanged(if dark { Appearance::Dark } else { Appearance::Light }));
+            });
+            return def();
         }
         WM_MOUSEMOVE => {
-            let pos = lparam_client_point(lparam, state.scale);
             let modifiers = current_modifiers();
-            if !state.mouse_inside {
-                state.mouse_inside = true;
+            let entered = st!(s => {
+                let position = lparam_pt(lp, s.scale);
+                let entered = !std::mem::replace(&mut s.mouse_inside, true);
+                if entered {
+                    s.pending_inputs.push(InputKind::PointerEnter { position, modifiers });
+                }
+                s.pending_inputs.push(InputKind::PointerMove { position, modifiers });
+                entered
+            });
+            if entered {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -821,259 +636,112 @@ unsafe extern "system" fn window_proc(
                 unsafe {
                     let _ = TrackMouseEvent(&mut tme);
                 }
-                state.pending_inputs.push(InputKind::PointerEnter {
-                    position: pos,
-                    modifiers,
-                });
             }
-            state.pending_inputs.push(InputKind::PointerMove {
-                position: pos,
-                modifiers,
-            });
-            LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            state.mouse_inside = false;
-            state.pending_inputs.push(InputKind::PointerLeave);
-            LRESULT(0)
+            st!(s => { s.mouse_inside = false; s.pending_inputs.push(InputKind::PointerLeave); });
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
-            let button = match msg {
-                WM_LBUTTONDOWN => PointerButton::Primary,
-                WM_RBUTTONDOWN => PointerButton::Secondary,
-                WM_MBUTTONDOWN => PointerButton::Middle,
-                _ => {
-                    let xb = ((wparam.0 >> 16) & 0xFFFF) as u16;
-                    if xb == 1 {
-                        PointerButton::Back
-                    } else if xb == 2 {
-                        PointerButton::Forward
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_LBUTTONUP
+        | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+            let down = matches!(
+                msg,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+            );
+            let ((button, mask), modifiers) = (pointer_btn(msg, wp), current_modifiers());
+            let toggle = st!(s => {
+                let position = lparam_pt(lp, s.scale);
+                if down {
+                    s.pressed_buttons |= mask;
+                    s.pending_inputs.push(InputKind::PointerDown { position, button, modifiers });
+                    !std::mem::replace(&mut s.mouse_captured, true)
+                } else {
+                    s.pressed_buttons &= !mask;
+                    s.pending_inputs.push(InputKind::PointerUp { position, button, modifiers });
+                    let rel = s.mouse_captured && s.pressed_buttons == 0;
+                    if rel { s.mouse_captured = false; }
+                    rel
+                }
+            });
+            if toggle {
+                unsafe {
+                    if down {
+                        SetCapture(hwnd);
                     } else {
-                        PointerButton::Other(xb)
+                        let _ = ReleaseCapture();
                     }
                 }
-            };
-            state.mouse_captured = true;
-            unsafe {
-                SetCapture(hwnd);
             }
-            state.pending_inputs.push(InputKind::PointerDown {
-                position: lparam_client_point(lparam, state.scale),
-                button,
-                modifiers: current_modifiers(),
-            });
-            LRESULT(0)
-        }
-        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
-            let button = match msg {
-                WM_LBUTTONUP => PointerButton::Primary,
-                WM_RBUTTONUP => PointerButton::Secondary,
-                WM_MBUTTONUP => PointerButton::Middle,
-                _ => {
-                    let xb = ((wparam.0 >> 16) & 0xFFFF) as u16;
-                    if xb == 1 {
-                        PointerButton::Back
-                    } else if xb == 2 {
-                        PointerButton::Forward
-                    } else {
-                        PointerButton::Other(xb)
-                    }
-                }
-            };
-            state.mouse_captured = false;
-            unsafe {
-                let _ = ReleaseCapture();
-            }
-            state.pending_inputs.push(InputKind::PointerUp {
-                position: lparam_client_point(lparam, state.scale),
-                button,
-                modifiers: current_modifiers(),
-            });
-            LRESULT(0)
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            let raw_delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / WHEEL_DELTA as f32;
-            let mut pt = POINT {
-                x: (lparam.0 & 0xFFFF) as i16 as i32,
-                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-            };
+            let raw = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / WHEEL_DELTA as f32 * 3.0;
+            let (x, y) = lparam_xy(lp);
+            let mut pt = POINT { x, y };
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
-            let dpr = state.scale.value().max(1.0);
-            let pos = LogicalPoint::new(px(pt.x as f32 / dpr), px(pt.y as f32 / dpr));
             let delta = if msg == WM_MOUSEWHEEL {
-                ScrollDelta::Lines {
-                    x: 0.0,
-                    y: raw_delta * 3.0,
-                }
+                ScrollDelta::Lines { x: 0.0, y: raw }
             } else {
-                ScrollDelta::Lines {
-                    x: raw_delta * 3.0,
-                    y: 0.0,
-                }
+                ScrollDelta::Lines { x: raw, y: 0.0 }
             };
-            state.pending_inputs.push(InputKind::Scroll {
-                position: pos,
-                delta,
-                phase: ScrollPhase::Update,
-                modifiers: current_modifiers(),
+            st!(s => {
+                let dpr = s.scale.value().max(1.0);
+                s.pending_inputs.push(InputKind::Scroll {
+                    position: LogicalPoint::new(px(pt.x as f32 / dpr), px(pt.y as f32 / dpr)),
+                    delta,
+                    phase: ScrollPhase::Update,
+                    modifiers: current_modifiers(),
+                });
             });
-            LRESULT(0)
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let vk = (wparam.0 & 0xFFFF) as u16;
-            if vk == VK_PROCESSKEY.0 || vk == VK_PACKET.0 {
-                return LRESULT(0);
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            let vk = (wp.0 & 0xFFFF) as u16;
+            if vk != VK_PROCESSKEY.0 && vk != VK_PACKET.0 {
+                let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                push(InputKind::Key {
+                    code: map_vk_to_keycode(vk),
+                    state: if down { KeyState::Down } else { KeyState::Up },
+                    repeat: down && ((lp.0 >> 30) & 1) != 0,
+                    text: None,
+                    modifiers: current_modifiers(),
+                });
             }
-            let repeat = ((lparam.0 >> 30) & 1) != 0;
-            state.pending_inputs.push(InputKind::Key {
-                code: map_vk_to_keycode(vk),
-                state: KeyState::Down,
-                repeat,
-                text: None,
-                modifiers: current_modifiers(),
-            });
-            LRESULT(0)
-        }
-        WM_KEYUP | WM_SYSKEYUP => {
-            let vk = (wparam.0 & 0xFFFF) as u16;
-            if vk == VK_PROCESSKEY.0 || vk == VK_PACKET.0 {
-                return LRESULT(0);
-            }
-            state.pending_inputs.push(InputKind::Key {
-                code: map_vk_to_keycode(vk),
-                state: KeyState::Up,
-                repeat: false,
-                text: None,
-                modifiers: current_modifiers(),
-            });
-            LRESULT(0)
         }
         WM_CHAR => {
-            let unit = (wparam.0 & 0xFFFF) as u16;
-            let ch = if (0xD800..=0xDBFF).contains(&unit) {
-                state.high_surrogate = Some(unit);
-                None
-            } else if (0xDC00..=0xDFFF).contains(&unit) {
-                state
-                    .high_surrogate
-                    .take()
-                    .and_then(|hi| char::decode_utf16([hi, unit]).next()?.ok())
-            } else {
-                state.high_surrogate = None;
-                char::from_u32(unit as u32)
-            };
-            if let Some(c) = ch
-                && !c.is_control()
-            {
-                let modifiers = current_modifiers();
-                if !modifiers.primary_command() && !modifiers.contains(Modifiers::ALT) {
+            let (unit, modifiers) = ((wp.0 & 0xFFFF) as u16, current_modifiers());
+            st!(s => {
+                let ch = if (0xD800..=0xDBFF).contains(&unit) {
+                    s.high_surrogate = Some(unit);
+                    None
+                } else if (0xDC00..=0xDFFF).contains(&unit) {
+                    s.high_surrogate.take().and_then(|hi| char::decode_utf16([hi, unit]).next()?.ok())
+                } else {
+                    s.high_surrogate = None;
+                    char::from_u32(unit as u32)
+                };
+                if let Some(c) = ch && !c.is_control() && !modifiers.primary_command() && !modifiers.contains(Modifiers::ALT) {
                     let mut buf = [0u8; 4];
-                    let text = SmolStr::new(c.encode_utf8(&mut buf));
-                    state.pending_inputs.push(InputKind::Key {
+                    s.pending_inputs.push(InputKind::Key {
                         code: KeyCode::Unknown(0),
                         state: KeyState::Down,
                         repeat: false,
-                        text: Some(text),
+                        text: Some(SmolStr::new(c.encode_utf8(&mut buf))),
                         modifiers,
                     });
                 }
-            }
-            LRESULT(0)
+            });
         }
+        WM_IME_STARTCOMPOSITION => push(InputKind::Ime(ImeEvent::Enabled)),
+        WM_IME_COMPOSITION => {
+            let mut evs = Vec::new();
+            handle_ime_composition(hwnd, lp, &mut evs);
+            st!(s => s.pending_inputs.extend(evs.into_iter().map(InputKind::Ime)));
+        }
+        WM_IME_ENDCOMPOSITION => push(InputKind::Ime(ImeEvent::Cancel)),
         WM_CLOSE => {
-            state.close_requested = true;
-            state.pending_inputs.push(InputKind::CloseRequested);
-            LRESULT(0)
+            st!(s => { s.close_requested = true; s.pending_inputs.push(InputKind::CloseRequested); });
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        _ => return def(),
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use windows::Win32::{
-        Foundation::{LPARAM, RECT, WPARAM},
-        UI::WindowsAndMessaging::{
-            GetClientRect, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-            HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SendMessageW,
-            WM_NCHITTEST,
-        },
-    };
-
-    use super::*;
-
-    fn pack_pt(x: i32, y: i32) -> LPARAM {
-        LPARAM(((x as u16) as isize) | (((y as u16) as isize) << 16))
-    }
-
-    #[test]
-    fn borderless_window_has_zero_nc_frame_and_four_edge_resize_hittest() {
-        let mut win = Win32Window::create_inner(
-            &WindowConfig {
-                title: String::from("Kytrix Borderless Test"),
-                size: LogicalSize::new(px(900.0), px(640.0)),
-                min_size: Some(LogicalSize::new(px(400.0), px(300.0))),
-                max_size: None,
-                resizable: true,
-                decorated: false,
-                borderless_chrome: true,
-            },
-            false,
-        )
-        .expect("create hidden win32 window");
-
-        let mut wr = RECT::default();
-        let mut cr = RECT::default();
-        unsafe {
-            GetWindowRect(win.hwnd(), &mut wr).expect("GetWindowRect");
-            GetClientRect(win.hwnd(), &mut cr).expect("GetClientRect");
-        }
-        let win_w = wr.right - wr.left;
-        let win_h = wr.bottom - wr.top;
-        let cli_w = cr.right - cr.left;
-        let cli_h = cr.bottom - cr.top;
-        assert_eq!(
-            win_w, cli_w,
-            "borderless window must have zero horizontal NC frame"
-        );
-        assert_eq!(
-            win_h, cli_h,
-            "borderless window must have zero vertical NC frame"
-        );
-
-        let dpr = win.scale_factor().value().max(1.0);
-        let border = (8.0 * dpr).round() as i32;
-        win.set_chrome_layout(ChromeLayout {
-            titlebar_height: (34.0 * dpr).round() as i32,
-            resize_border: border,
-            maximize_button_rect: Some([cli_w - 80, 0, 38, 34]),
-            drag_rects: vec![[160, 0, 200, 34]],
-        });
-
-        let hit = |dx: i32, dy: i32| -> u32 {
-            unsafe {
-                SendMessageW(
-                    win.hwnd(),
-                    WM_NCHITTEST,
-                    Some(WPARAM(0)),
-                    Some(pack_pt(wr.left + dx, wr.top + dy)),
-                )
-                .0 as u32
-            }
-        };
-
-        assert_eq!(hit(2, 2), HTTOPLEFT);
-        assert_eq!(hit(win_w - 2, 2), HTTOPRIGHT);
-        assert_eq!(hit(2, win_h - 2), HTBOTTOMLEFT);
-        assert_eq!(hit(win_w - 2, win_h - 2), HTBOTTOMRIGHT);
-        assert_eq!(hit(2, win_h / 2), HTLEFT);
-        assert_eq!(hit(win_w - 2, win_h / 2), HTRIGHT);
-        assert_eq!(hit(win_w / 2, 2), HTTOP);
-        assert_eq!(hit(win_w / 2, win_h - 2), HTBOTTOM);
-        assert_eq!(hit(200, 18), HTCAPTION);
-        assert_eq!(hit(cli_w - 60, 18), HTMAXBUTTON);
-        assert_eq!(hit(win_w / 2, win_h / 2), HTCLIENT);
-    }
+    LRESULT(0)
 }

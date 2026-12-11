@@ -11,13 +11,15 @@ use ui_core::{
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, LayoutStyle, VisualStyle},
-    text::{TextOverflow, TextWrap},
+    text::shaper::{TextOverflow, TextWrap},
     tree::{FocusPolicy, NodeId},
 };
 use ui_kit::{
-    controls::{Badge, BadgeTone},
+    controls::feedback::{Badge, BadgeTone},
     kit::{
-        GlassOverlay, OverlayDirection, OverlayTransition, Separator, UiContext, wire_click_handler,
+        context::UiContext,
+        interactive::{OverlayDirection, OverlayTransition, wire_click_handler},
+        surface::{GlassOverlay, Separator},
     },
     theme::{SurfaceRole, TextRole, Theme, ThemeConfig},
 };

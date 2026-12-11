@@ -6,9 +6,10 @@ use ui_core::{
 };
 use ui_kit::{
     controls::{
-        AlertBanner, AlertTone, Badge, BadgeTone, Button, ButtonTone, ProgressBar, Spinner,
+        button::{Button, ButtonTone},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar, Spinner},
     },
-    kit::{IconName, Separator, UiContext},
+    kit::{context::UiContext, icon::IconName, surface::Separator},
     theme::{ControlSize, TextRole},
 };
 

@@ -5,7 +5,7 @@ use kytrix_model::{KytrixError, NewsItem as StreamNewsItem, NewsKind};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
-use ui_kit::kit::IconName;
+use ui_kit::kit::icon::IconName;
 use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
 
 pub const MAX_NEWS_ITEMS: usize = 50;

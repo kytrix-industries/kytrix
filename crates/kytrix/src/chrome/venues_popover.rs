@@ -11,12 +11,19 @@ use ui_core::{
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{LogicalEdges, LogicalPoint, px},
     style::{LayoutStyle, VisualStyle},
-    text::{TextOverflow, TextWrap},
+    text::shaper::{TextOverflow, TextWrap},
     tree::NodeId,
 };
 use ui_kit::{
-    controls::{Badge, BadgeTone, Button, ButtonTone},
-    kit::{GlassOverlay, OverlayDirection, OverlayTransition, Separator, UiContext},
+    controls::{
+        button::{Button, ButtonTone},
+        feedback::{Badge, BadgeTone},
+    },
+    kit::{
+        context::UiContext,
+        interactive::{OverlayDirection, OverlayTransition},
+        surface::{GlassOverlay, Separator},
+    },
     theme::{ControlSize, TextRole, Theme},
 };
 

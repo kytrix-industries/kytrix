@@ -2,16 +2,30 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use bytes::Bytes;
 use ui_core::{
-    animation::PropertyKind,
     color::Color,
     event::{InputKind, KeyCode, KeyState, Modifiers},
     headless::{HeadlessApp, HeadlessBackend},
-    math::{LogicalEdges, LogicalSize, ScaleFactor, px},
+    math::{LogicalSize, ScaleFactor, px},
     reactive::ReactiveRuntime,
     resources::{DecodedImage, ImageContent, ResourceId},
     style::{LayoutStyle, VisualStyle},
 };
-use ui_kit::{kit::surface::SeparatorOrientation, prelude::*};
+use ui_kit::{
+    kit::{
+        context::UiContext,
+        format::{format_compact_volume, format_percent, format_price, format_signed_delta},
+        icon::{Icon, IconName},
+        interactive::{
+            OverlayDirection, OverlayTransition, attach_button_motion, attach_input_motion,
+            attach_row_motion, wire_click_handler,
+        },
+        surface::{CanvasRoot, ContentBox, EmptyState, GlassOverlay, GlassPanel, Separator},
+    },
+    theme::{
+        ControlSize, Density, DensityMetrics, MarketColorScheme, SurfaceRole, TextRole, Theme,
+        ThemeConfig, ThemeSignal, blend_over, relative_luminance, wcag_contrast_ratio,
+    },
+};
 
 #[test]
 fn theme_contrast_tokens_and_signal_full_coverage() {
@@ -19,6 +33,7 @@ fn theme_contrast_tokens_and_signal_full_coverage() {
         blend_over(Color::TRANSPARENT, Color::TRANSPARENT),
         Color::TRANSPARENT
     );
+    assert_eq!(relative_luminance(Color::TRANSPARENT), 0.0);
     let semi = Color::srgb(1.0, 1.0, 1.0, 0.5);
     let blended = blend_over(semi, Color::BLACK);
     assert!(blended.alpha() > 0.99);
@@ -29,18 +44,6 @@ fn theme_contrast_tokens_and_signal_full_coverage() {
     assert!(cr_trans > 1.0);
     assert!((cr_dark_on_light - cr_light_on_dark).abs() < 0.01);
 
-    let lc_dark_on_light = apca_lc(Color::BLACK, Color::WHITE);
-    assert!(lc_dark_on_light > 90.0);
-    let lc_light_on_dark = apca_lc(Color::WHITE, Color::BLACK);
-    assert!(lc_light_on_dark < -90.0);
-    let lc_low = apca_lc(Color::hex(0x404040), Color::hex(0x424242));
-    assert_eq!(lc_low, 0.0);
-    let lc_semi = apca_lc(
-        Color::srgb(0.02, 0.02, 0.02, 0.5),
-        Color::srgb(0.01, 0.01, 0.01, 1.0),
-    );
-    assert_eq!(lc_semi, 0.0);
-
     let theme = Theme::dark();
     for role in [
         SurfaceRole::Canvas,
@@ -50,16 +53,11 @@ fn theme_contrast_tokens_and_signal_full_coverage() {
         SurfaceRole::Control,
         SurfaceRole::FlatRow,
     ] {
-        let blur = theme.backdrop_blur_for(role);
-        assert_eq!(blur.value() > 0.0, role.allows_backdrop_blur());
+        let vis = theme.surface_visual(role);
+        assert!(vis.backdrop_blur.value() >= 0.0);
     }
-    assert_ne!(theme.market_soft(true), theme.market_soft(false));
-    assert_ne!(theme.market_border(true), theme.market_border(false));
+    assert_ne!(theme.market_color(true), theme.market_color(false));
     assert_eq!(theme.series_color(0), theme.series_color(6));
-
-    let _ = theme.radius.control_radii();
-    let _ = theme.radius.panel_radii();
-    let _ = theme.radius.overlay_radii();
 
     for density in [Density::Compact, Density::Balanced, Density::Comfortable] {
         let m = DensityMetrics::for_density(density);
@@ -130,40 +128,15 @@ fn kit_formatters_all_branches_covered() {
     assert_eq!(format_compact_volume(2_500_000.0).as_str(), "2.50M");
     assert_eq!(format_compact_volume(2_500.0).as_str(), "2.50K");
     assert_eq!(format_compact_volume(42.5).as_str(), "42.50");
-
-    assert_eq!(format_funding_rate(f64::NAN).as_str(), "--");
-    assert_eq!(format_funding_rate(0.01).as_str(), "+0.0100%");
-    assert_eq!(format_funding_rate(-0.01).as_str(), "-0.0100%");
-    assert_eq!(format_funding_rate(0.0).as_str(), "0.0000%");
-
-    let no_dot = split_trailing_zeros("100");
-    assert_eq!(no_dot.main.as_str(), "100");
-    assert_eq!(no_dot.trailing_zeros.as_str(), "");
-
-    let no_zero = split_trailing_zeros("12.34");
-    assert_eq!(no_zero.main.as_str(), "12.34");
-    assert_eq!(no_zero.trailing_zeros.as_str(), "");
-
-    let all_zero = split_trailing_zeros("12.00");
-    assert_eq!(all_zero.main.as_str(), "12.");
-    assert_eq!(all_zero.trailing_zeros.as_str(), "00");
-
-    let part = format_quantity_split(1.25, 4);
-    assert_eq!(part.main.as_str(), "1.25");
-    assert_eq!(part.trailing_zeros.as_str(), "00");
+    assert_eq!(format_compact_volume(999_999.999).as_str(), "1.00M");
+    assert!(format_price(1e39, 2).len() > 30);
+    assert!(format_price(1e39, 0).len() > 30);
 }
 
 #[test]
 fn kit_context_icons_surfaces_and_interactive_full_coverage() {
-    let st = InteractiveState::enabled()
-        .with_disabled(true)
-        .with_selected(true)
-        .with_focused(true)
-        .with_invalid(true);
-    assert!(st.disabled && st.selected && st.focused && st.invalid);
-
-    for sz in 10u32..30u32 {
-        for &name in &IconName::ALL {
+    for sz in 10u32..42u32 {
+        for &name in IconName::ALL {
             let img = Icon::new(name)
                 .size(px(sz as f32))
                 .rasterize(ScaleFactor::ONE);
@@ -202,9 +175,6 @@ fn kit_context_icons_surfaces_and_interactive_full_coverage() {
             px(4.0),
         );
         ctx.animate_fill(img_node, Color::BLACK, Color::WHITE, 0.1);
-        ctx.animate_pulse_opacity(img_node, 0.4, 1.0, 0.5);
-        ctx.animate_infinite_spin(img_node);
-        ctx.animate_spring_scalar(img_node, PropertyKind::ScaleX, 0.9, 1.0);
 
         let dead = ctx.mount_box(root, LayoutStyle::default(), VisualStyle::default());
         ctx.window.remove_node(dead);
@@ -214,22 +184,15 @@ fn kit_context_icons_surfaces_and_interactive_full_coverage() {
 
         Icon::new(IconName::Info).mount(&mut ctx, root);
 
-        let gp_default = GlassPanel::default()
-            .padded(LogicalEdges::all(px(6.0)))
-            .clip_rounded(false)
-            .mount(&mut ctx, root);
-        PanelHeader::new("Header Only").mount(&mut ctx, gp_default);
-        PanelHeader::new("Header Sub")
-            .subtitle("sub")
-            .mount(&mut ctx, gp_default);
+        let _ = GlassPanel::default().mount(&mut ctx, root);
         let _ = GlassOverlay::default().mount(&mut ctx, root);
         let _ = ContentBox::default().mount(&mut ctx, root);
 
         let sep_h = Separator::horizontal().margin(px(2.0));
-        assert_eq!(sep_h.orientation, SeparatorOrientation::Horizontal);
+        assert!(sep_h.horizontal);
         sep_h.mount(&mut ctx, root);
         let sep_v = Separator::vertical().margin(px(2.0));
-        assert_eq!(sep_v.orientation, SeparatorOrientation::Vertical);
+        assert!(!sep_v.horizontal);
         sep_v.mount(&mut ctx, root);
 
         EmptyState::new("Empty")
@@ -237,12 +200,6 @@ fn kit_context_icons_surfaces_and_interactive_full_coverage() {
             .icon(None)
             .mount(&mut ctx, root);
         EmptyState::new("Empty With Icon").mount(&mut ctx, root);
-        Skeleton::new(px(80.0), px(12.0))
-            .animated(true)
-            .mount(&mut ctx, root);
-        Skeleton::new(px(80.0), px(12.0))
-            .animated(false)
-            .mount(&mut ctx, root);
 
         let btn = ctx.mount_box(
             root,
@@ -273,7 +230,6 @@ fn kit_context_icons_surfaces_and_interactive_full_coverage() {
             false,
             true,
         );
-        attach_swatch_motion(&mut ctx, btn, true);
         wire_click_handler(&mut ctx, btn, true, || {});
         wire_click_handler(&mut ctx, btn, false, move || {
             act_cb.set(act_cb.get() + 1);

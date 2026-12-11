@@ -21,14 +21,17 @@ use ui_core::{
     app::Window,
     event::{InputKind, KeyCode, KeyState, Modifiers},
     math::{LogicalEdges, LogicalSize, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     reactive::ReactiveRuntime,
     style::{LayoutStyle, VisualStyle},
     tree::NodeId,
 };
 use ui_kit::{
-    controls::{Button, ButtonTone},
-    kit::{CanvasRoot, GlassOverlay, UiContext},
+    controls::button::{Button, ButtonTone},
+    kit::{
+        context::UiContext,
+        surface::{CanvasRoot, GlassOverlay},
+    },
     theme::{TextRole, ThemeSignal},
 };
 use widget::{

@@ -7,12 +7,25 @@ use ui_core::{
     chart::{ChartContent, ChartLayer, DiscInstance},
     color::Color,
     math::{LogicalEdges, LogicalPoint, px},
-    platform::Dispatcher,
+    platform::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
-    text::{TextAlign, TextOverflow, TextStyle, TextWrap},
+    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
     tree::{DirtyFlags, NodeId},
 };
-use ui_kit::prelude::*;
+use ui_kit::{
+    controls::{
+        button::{ButtonTone, IconButton},
+        feedback::{Badge, BadgeTone},
+        navigation::ScrollArea,
+    },
+    finance::gauge::ArcGauge,
+    kit::{
+        context::UiContext,
+        icon::IconName,
+        surface::{ContentBox, EmptyState, Separator},
+    },
+    theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
+};
 use widget::services::LanguageState;
 
 use crate::model::{
@@ -80,7 +93,6 @@ pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) 
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        ctx.window.layout.clear_cache(node);
         let mut child = ctx.window.tree.first_child(node);
         while let Some(next) = child {
             stack.push(next);
@@ -93,7 +105,6 @@ pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
 fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
     let mut cursor = Some(start);
     while let Some(node) = cursor {
-        ctx.window.layout.clear_cache(node);
         cursor = ctx.window.tree.parent(node);
     }
     let root = ctx.window.tree.root();
@@ -166,7 +177,6 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, args: BodyRenderA
             .column()
             .fill()
             .min_size(px(0.0), px(0.0)),
-        show_scrollbar: false,
         ..ScrollArea::new()
     };
     let (_, viewport) = scroll.mount(ctx, root);

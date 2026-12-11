@@ -4,7 +4,7 @@ use ahash::AHashMap;
 use market_model::{CatalogReader, ListingKey, MarketDataSource, PositionSide, VenueRoute};
 use time::UtcOffset;
 use ui_core::{math::px, tree::NodeId};
-use ui_kit::prelude::*;
+use ui_kit::{finance::data_grid::DataGridModel, kit::icon::IconName};
 use widget::prelude::*;
 
 use crate::{

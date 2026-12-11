@@ -9,7 +9,7 @@ use ui_core::{
     math::{LogicalSize, px},
     tree::NodeId,
 };
-use ui_kit::{controls::VirtualListModel, kit::IconName};
+use ui_kit::{controls::virtual_list::VirtualListModel, kit::icon::IconName};
 use widget::prelude::*;
 
 use crate::{

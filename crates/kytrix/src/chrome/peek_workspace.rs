@@ -10,12 +10,22 @@ use ui_core::{
     interaction::{EventPhase, Propagation, RoutedEvent},
     math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, px},
     style::{Clip, Cursor, InheritValue, InheritedPatch, LayoutStyle, ShadowStyle, VisualStyle},
-    text::{TextOverflow, TextWrap},
+    text::shaper::{TextOverflow, TextWrap},
     tree::{FocusPolicy, NodeId},
 };
 use ui_kit::{
-    controls::{Badge, BadgeTone, Button, ButtonTone, IconButton, ScrollArea, TextInput},
-    kit::{Icon, IconName, Separator, UiContext, wire_click_handler},
+    controls::{
+        button::{Button, ButtonTone, IconButton},
+        feedback::{Badge, BadgeTone},
+        input::TextInput,
+        navigation::ScrollArea,
+    },
+    kit::{
+        context::UiContext,
+        icon::{Icon, IconName},
+        interactive::wire_click_handler,
+        surface::Separator,
+    },
     theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
 };
 use widget::{
@@ -763,7 +773,7 @@ impl PeekWorkspaceOverlay {
         morph_layout.clip = Clip::Rounded(CornerRadii::all(px(state.radius)));
         let _ = window
             .tree
-            .set_layout_style(self.morph_container, Arc::new(morph_layout));
+            .set_layout_style(self.morph_container, Rc::new(morph_layout));
         let morph_visual = theme
             .surface_visual(SurfaceRole::GlassOverlay)
             .with_radius(px(state.radius));
@@ -785,7 +795,7 @@ impl PeekWorkspaceOverlay {
         };
         let _ = window
             .tree
-            .set_layout_style(self.strip_layer, Arc::new(strip_layout));
+            .set_layout_style(self.strip_layer, Rc::new(strip_layout));
         let _ = window.tree.set_visual_style(
             self.strip_layer,
             Arc::new(VisualStyle::default().with_opacity(state.strip_opacity)),
@@ -802,7 +812,7 @@ impl PeekWorkspaceOverlay {
         };
         let _ = window
             .tree
-            .set_layout_style(self.panel_layer, Arc::new(panel_layout));
+            .set_layout_style(self.panel_layer, Rc::new(panel_layout));
         let _ = window.tree.set_visual_style(
             self.panel_layer,
             Arc::new(VisualStyle::default().with_opacity(state.panel_opacity)),

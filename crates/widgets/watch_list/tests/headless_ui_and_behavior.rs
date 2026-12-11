@@ -31,7 +31,7 @@ use ui_core::{
     headless::HeadlessBackend,
     math::{LogicalSize, px},
 };
-use ui_kit::kit::IconName;
+use ui_kit::kit::icon::IconName;
 use watch_list::{MAX_WATCH_LIST_ENTRIES, WatchListConfig, WatchListWidget};
 use widget::{
     prelude::*,

@@ -7,8 +7,11 @@ use ui_core::{
     tree::NodeId,
 };
 use ui_kit::{
-    controls::{AlertBanner, AlertTone, Button, ButtonTone, Spinner},
-    kit::{EmptyState, IconName, UiContext},
+    controls::{
+        button::{Button, ButtonTone},
+        feedback::{AlertBanner, AlertTone, Spinner},
+    },
+    kit::{context::UiContext, icon::IconName, surface::EmptyState},
     theme::{ControlSize, TextRole},
 };
 
@@ -250,7 +253,7 @@ impl WidgetSurface {
         let _ = ctx
             .window
             .tree
-            .set_layout_style(self.banner_slot, std::sync::Arc::new(banner_layout));
+            .set_layout_style(self.banner_slot, Rc::new(banner_layout));
 
         if let Some(failure) = self.state.failure().filter(|_| show_banner) {
             let banner = AlertBanner::new(failure.message.resolve(lang), AlertTone::Danger)
@@ -280,7 +283,7 @@ impl WidgetSurface {
         let _ = ctx
             .window
             .tree
-            .set_layout_style(self.content_slot, std::sync::Arc::new(content_layout));
+            .set_layout_style(self.content_slot, Rc::new(content_layout));
 
         let overlay_layout = if show_overlay {
             LayoutStyle::default()
@@ -300,7 +303,7 @@ impl WidgetSurface {
         let _ = ctx
             .window
             .tree
-            .set_layout_style(self.overlay_slot, std::sync::Arc::new(overlay_layout));
+            .set_layout_style(self.overlay_slot, Rc::new(overlay_layout));
 
         if show_overlay {
             match &self.state {
