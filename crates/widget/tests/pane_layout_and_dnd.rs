@@ -8,15 +8,16 @@ use market_model::{CapabilityId, InstrumentSelection, ListingKey, VenueId, Venue
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use ui::{
+    event::{InputKind, Modifiers, PointerButton},
     headless::{HeadlessApp, HeadlessBackend},
     kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
-    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
+    math::{CornerRadii, LogicalPoint, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
-    style::LayoutStyle,
+    style::{Cursor, LayoutStyle},
     theme::{ThemeConfig, ThemeSignal},
     tree::NodeId,
 };
-use widget::prelude::*;
+use widget::{pane::SASH_THICKNESS_PX, prelude::*};
 
 fn test_translate() -> Translate {
     let yaml = "widget:\n  empty:\n    title: Empty Pane\n    hint: Choose a widget\n  tab:\n    new: New Tab\n  mock:\n    candle: Candlestick\n    note: Notes\nwindow:\n  pane:\n    select_widget: Select Widget\n";
@@ -548,4 +549,226 @@ fn tab_drag_out_to_split_moves_tab_config_and_warm_snapshot() {
         pane.content,
         PaneContentSpec::TabbedWidget { ref tabs, .. } if tabs.len() == 1
     ));
+}
+
+#[test]
+fn sash_visual_states_and_drag_cursor_stay_locked_for_both_orientations() {
+    assert_eq!(SASH_THICKNESS_PX, 4.0);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = headless
+        .create_window(
+            "Sash Visual & Cursor Test",
+            LogicalSize::new(px(1200.0), px(800.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme_signal = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
+    let host = WidgetHost::new(
+        headless.reactive_mut(),
+        rt.handle().clone(),
+        Dispatcher::new(),
+        theme_signal,
+        test_translate(),
+    );
+    let registry = WidgetRegistry::new();
+    let theme = host.current_theme(headless.reactive());
+    let canvas = {
+        let mut ui = UiContext::new(headless.window_mut(win).expect("win"), Arc::clone(&theme));
+        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+    };
+
+    let ws_id = WorkspaceId::new_static("ws-sash");
+    let doc = WorkspacesDocument {
+        schema_version: 1,
+        entries: vec![WorkspaceEntry {
+            id: ws_id.clone(),
+            name: SmolStr::new_static("Sash"),
+            layout: WorkspaceLayout::Split {
+                orientation: SplitOrientation::Horizontal,
+                ratio: SplitRatio::HALF,
+                head: Box::new(WorkspaceLayout::Pane {
+                    pane: PaneSpec::empty(),
+                }),
+                tail: Box::new(WorkspaceLayout::Split {
+                    orientation: SplitOrientation::Vertical,
+                    ratio: SplitRatio::HALF,
+                    head: Box::new(WorkspaceLayout::Pane {
+                        pane: PaneSpec::empty(),
+                    }),
+                    tail: Box::new(WorkspaceLayout::Pane {
+                        pane: PaneSpec::empty(),
+                    }),
+                }),
+            },
+        }],
+        active: Some(ws_id),
+    };
+
+    let mut manager = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        WorkspaceManager::mount(
+            window,
+            reactive,
+            canvas,
+            doc,
+            &registry,
+            &host,
+            FollowMissingTabPolicy::PreviewSlot,
+        )
+    };
+    headless.step_window(win, 16.0).expect("step");
+
+    let splits = manager.stage().tree().split_ids();
+    assert_eq!(splits.len(), 2);
+    let cases = [
+        (splits[0], SplitOrientation::Horizontal, Cursor::ResizeEw),
+        (splits[1], SplitOrientation::Vertical, Cursor::ResizeNs),
+    ];
+
+    for (split_id, orientation, expected_cursor) in cases {
+        let sash = manager.stage().sash_node(split_id).expect("sash node");
+        let sash_rect = {
+            let w = headless.window(win).expect("win");
+            assert!(w.children(sash).is_empty());
+            let vis = w.visual_style(sash).expect("sash vis");
+            assert!(vis.background.is_transparent());
+            assert_eq!(vis.corner_radius, CornerRadii::all(theme.radius.panel));
+            let st = w.state_style(sash).expect("sash state style");
+            assert_eq!(st.rest.fill.expect("rest fill").alpha(), 0.0);
+            assert!(
+                (st.hover.expect("hover").fill.expect("hover fill").alpha() - 0.60).abs() < 1e-4
+            );
+            assert_eq!(
+                st.pressed.expect("pressed").fill.expect("pressed fill"),
+                theme.palette.accent
+            );
+            w.node_geometry(sash).expect("sash geom").world_rect
+        };
+
+        match orientation {
+            SplitOrientation::Horizontal => {
+                assert!((sash_rect.size.width.value() - 4.0).abs() < 0.5);
+                assert!(sash_rect.size.height.value() > 100.0);
+            }
+            SplitOrientation::Vertical => {
+                assert!((sash_rect.size.height.value() - 4.0).abs() < 0.5);
+                assert!(sash_rect.size.width.value() > 100.0);
+            }
+        }
+
+        let center = LogicalPoint::new(
+            px(sash_rect.origin.x.value() + sash_rect.size.width.value() * 0.5),
+            px(sash_rect.origin.y.value() + sash_rect.size.height.value() * 0.5),
+        );
+
+        let hover_out = headless.inject_input(
+            win,
+            InputKind::PointerMove {
+                position: center,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        assert_eq!(hover_out.cursor, expected_cursor);
+        headless.step_window(win, 160.0).expect("hover settle");
+        let hover_fill = headless
+            .window(win)
+            .expect("win")
+            .node_motion(sash)
+            .fill
+            .expect("hover motion fill");
+        assert!((hover_fill.alpha() - 0.60).abs() < 0.05);
+
+        let initial_ratio = manager.stage().tree().ratio(split_id).expect("ratio");
+        let down_out = headless.inject_input(
+            win,
+            InputKind::PointerDown {
+                position: center,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        assert_eq!(down_out.cursor, expected_cursor);
+        assert_eq!(
+            headless.window(win).expect("win").pointer_capture(),
+            Some(sash)
+        );
+        {
+            let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+            manager.tick_pending(window, reactive, &registry, &host);
+        }
+        headless.step_window(win, 120.0).expect("press settle");
+        let press_fill = headless
+            .window(win)
+            .expect("win")
+            .node_motion(sash)
+            .fill
+            .expect("press motion fill");
+        assert!((press_fill.alpha() - 1.0).abs() < 0.05);
+
+        let drag_pt = match orientation {
+            SplitOrientation::Horizontal => {
+                LogicalPoint::new(px(center.x.value() - 120.0), px(center.y.value() + 40.0))
+            }
+            SplitOrientation::Vertical => {
+                LogicalPoint::new(px(center.x.value() + 40.0), px(center.y.value() - 120.0))
+            }
+        };
+        let drag_out = headless.inject_input(
+            win,
+            InputKind::PointerMove {
+                position: drag_pt,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        assert_eq!(drag_out.cursor, expected_cursor);
+        assert_eq!(
+            headless.window(win).expect("win").pointer_capture(),
+            Some(sash)
+        );
+        {
+            let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+            manager.tick_pending(window, reactive, &registry, &host);
+        }
+        headless.step_window(win, 16.0).expect("drag step");
+        assert_ne!(
+            manager.stage().tree().ratio(split_id).expect("ratio"),
+            initial_ratio
+        );
+        let drag_fill = headless
+            .window(win)
+            .expect("win")
+            .node_motion(sash)
+            .fill
+            .expect("drag motion fill");
+        assert!((drag_fill.alpha() - 1.0).abs() < 0.05);
+
+        let outside = LogicalPoint::new(px(20.0), px(200.0));
+        let up_out = headless.inject_input(
+            win,
+            InputKind::PointerUp {
+                position: outside,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        assert_eq!(up_out.cursor, Cursor::Default);
+        assert_eq!(headless.window(win).expect("win").pointer_capture(), None);
+        {
+            let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+            manager.tick_pending(window, reactive, &registry, &host);
+        }
+        headless.step_window(win, 160.0).expect("rest settle");
+        let rest_fill = headless
+            .window(win)
+            .expect("win")
+            .node_motion(sash)
+            .fill
+            .map_or(0.0, |c| c.alpha());
+        assert!(rest_fill < 0.05);
+    }
 }

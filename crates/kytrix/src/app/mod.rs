@@ -56,7 +56,7 @@ use crate::{
 };
 
 const WORKSPACE_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
-pub const WORKSPACE_INSET_X_PX: f32 = 8.0;
+pub const WORKSPACE_INSET_X_PX: f32 = 4.0;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ShellHostCommand {
@@ -505,7 +505,22 @@ impl ShellApp {
             return true;
         }
         let outcome = window.handle_input(input);
-        self.last_cursor = outcome.cursor;
+        match input {
+            InputKind::PointerMove { .. }
+            | InputKind::PointerEnter { .. }
+            | InputKind::PointerDown { .. }
+            | InputKind::PointerUp { .. }
+            | InputKind::PointerCancel => {
+                self.last_cursor = outcome.cursor;
+            }
+            InputKind::PointerLeave if window.pointer_capture().is_none() => {
+                self.last_cursor = ui::style::Cursor::Default;
+            }
+            InputKind::WindowFocusChanged { focused: false } => {
+                self.last_cursor = ui::style::Cursor::Default;
+            }
+            _ => {}
+        }
         outcome.handled
     }
 

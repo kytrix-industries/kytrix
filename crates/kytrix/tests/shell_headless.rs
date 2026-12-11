@@ -27,8 +27,8 @@ use kytrix::{
         services::{ShellServices, build_proxy_table},
     },
     chrome::{
-        FROST_EDGE_HEIGHT_PX, STATUSBAR_HEIGHT, TITLEBAR_HEIGHT, WORKSPACE_POPOVER_WIDTH,
-        evaluate_circadian_backdrop,
+        FROST_EDGE_HEIGHT_PX, STATUSBAR_HEIGHT, STATUSBAR_INSET_X_PX, TITLEBAR_HEIGHT,
+        WORKSPACE_POPOVER_WIDTH, evaluate_circadian_backdrop,
     },
     market_hours::{EquityRegion, MarketSessionStatus, evaluate_global_sessions, format_countdown},
     selector::SelectorKind,
@@ -66,7 +66,7 @@ use ui::{
     headless::{HeadlessApp, HeadlessBackend},
     math::{LogicalPoint, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
-    style::Clip,
+    style::{Clip, Cursor},
     theme::{Density as KitDensity, MarketColorScheme as KitMarketColorScheme},
     tree::{NodeId, WindowId},
 };
@@ -1800,6 +1800,8 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         assert!(pane_vis.shadow.is_none());
         assert!(pane_vis.gradient.is_none());
         assert_eq!(pane_vis.border.width, px(0.0));
+        assert_eq!(WORKSPACE_INSET_X_PX, 4.0);
+        assert_eq!(STATUSBAR_INSET_X_PX, 4.0);
         let stage_rect = win
             .node_geometry(stage_node)
             .expect("stage geom")
@@ -1810,6 +1812,11 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         let expected_h = 640.0 - TITLEBAR_HEIGHT - STATUSBAR_HEIGHT;
         assert!((stage_rect.size.width.0 - expected_w).abs() < 1.0);
         assert!((stage_rect.size.height.0 - expected_h).abs() < 1.0);
+        let sb_left_rect = win
+            .node_geometry(shell.statusbar().left_slot_node())
+            .expect("sb left geom")
+            .world_rect;
+        assert!((sb_left_rect.origin.x.0 - STATUSBAR_INSET_X_PX).abs() < 1.0);
     }
 
     let img_day = headless.readback(win_id).expect("day readback");
@@ -2223,4 +2230,126 @@ fn window_controls_icon_tint_only_and_overlay_titlebar_dismiss() {
     h.step_ms(16.0);
     assert!(!h.shell.statusbar().sessions_popover_open());
     assert!(!h.shell.has_blocking_overlay());
+}
+
+fn find_node_by_a11y_label(win: &ui::app::Window, root: NodeId, label: &str) -> Option<NodeId> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if win.a11y_label(node) == Some(label) {
+            return Some(node);
+        }
+        stack.extend(win.children(node));
+    }
+    None
+}
+
+#[test]
+fn shell_sash_drag_keeps_resize_cursor_across_leave_and_key_events() {
+    let mut h = TestHarness::build(false, None, "2026-06-15T12:00:00Z".parse().expect("ts"));
+    h.step_ms(16.0);
+
+    assert_eq!(WORKSPACE_INSET_X_PX, 4.0);
+    assert_eq!(STATUSBAR_INSET_X_PX, 4.0);
+
+    let split_right_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        find_node_by_a11y_label(win, h.shell.workspace_slot_node(), "Split right")
+            .expect("split right button")
+    };
+    h.click_node(split_right_btn);
+    h.step_ms(16.0);
+
+    let split_down_btn = {
+        let win = h.headless.window(h.win_id).expect("win");
+        find_node_by_a11y_label(win, h.shell.workspace_slot_node(), "Split down")
+            .expect("split down button")
+    };
+    h.click_node(split_down_btn);
+    h.step_ms(16.0);
+
+    let splits = h.shell.manager().stage().tree().split_ids();
+    assert_eq!(splits.len(), 2);
+
+    for split_id in splits {
+        let orientation = h
+            .shell
+            .manager()
+            .stage()
+            .tree()
+            .orientation(split_id)
+            .expect("orientation");
+        let expected_cursor = match orientation {
+            widget::persistence::SplitOrientation::Horizontal => Cursor::ResizeEw,
+            widget::persistence::SplitOrientation::Vertical => Cursor::ResizeNs,
+        };
+        let sash = h
+            .shell
+            .manager()
+            .stage()
+            .sash_node(split_id)
+            .expect("sash node");
+        let center = h.node_center(sash);
+        let before_ratio = h
+            .shell
+            .manager()
+            .stage()
+            .tree()
+            .ratio(split_id)
+            .expect("ratio");
+
+        h.move_pointer(center);
+        assert_eq!(h.shell.current_cursor(), expected_cursor);
+
+        h.pointer_down(center);
+        assert_eq!(h.shell.current_cursor(), expected_cursor);
+        assert_eq!(
+            h.headless.window(h.win_id).expect("win").pointer_capture(),
+            Some(sash)
+        );
+        h.step_ms(16.0);
+
+        let drag_pt = match orientation {
+            widget::persistence::SplitOrientation::Horizontal => {
+                LogicalPoint::new(px(center.x.0 - 110.0), px(center.y.0 + 35.0))
+            }
+            widget::persistence::SplitOrientation::Vertical => {
+                LogicalPoint::new(px(center.x.0 + 35.0), px(center.y.0 - 110.0))
+            }
+        };
+        h.move_pointer(drag_pt);
+        assert_eq!(h.shell.current_cursor(), expected_cursor);
+
+        {
+            let (win, reactive) = h
+                .headless
+                .window_and_reactive_mut(h.win_id)
+                .expect("window");
+            let _ = h
+                .shell
+                .handle_input(win, reactive, &InputKind::PointerLeave);
+        }
+        assert_eq!(h.shell.current_cursor(), expected_cursor);
+
+        h.key_down(KeyCode::ShiftLeft, Modifiers::SHIFT);
+        assert_eq!(h.shell.current_cursor(), expected_cursor);
+
+        h.step_ms(16.0);
+        let after_ratio = h
+            .shell
+            .manager()
+            .stage()
+            .tree()
+            .ratio(split_id)
+            .expect("ratio");
+        assert_ne!(after_ratio, before_ratio);
+
+        let release_pt = LogicalPoint::new(px(12.0), px(12.0));
+        h.pointer_up(release_pt);
+        assert_eq!(h.shell.current_cursor(), Cursor::Default);
+        assert_eq!(
+            h.headless.window(h.win_id).expect("win").pointer_capture(),
+            None
+        );
+        h.step_ms(16.0);
+    }
 }

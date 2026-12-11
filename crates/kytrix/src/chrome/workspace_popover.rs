@@ -343,7 +343,8 @@ impl WorkspacePopover {
                 let mut layout = card_layout_style(anchor_left);
                 layout.clip = Clip::Rounded(CornerRadii::all(theme.radius.overlay));
                 let _ = window.set_layout_style(card, layout);
-                let _ = window.set_visual_style(card, theme.surface_visual(SurfaceRole::GlassOverlay));
+                let _ =
+                    window.set_visual_style(card, theme.surface_visual(SurfaceRole::GlassOverlay));
                 self.last_anchor_left = Some(anchor_left);
                 self.last_shell_theme = Some(theme.config);
                 window.mark_scene_dirty();
@@ -351,7 +352,8 @@ impl WorkspacePopover {
             card
         };
 
-        let scroll_height = compute_scroll_height(input.entries.len(), input.viewport.height.value());
+        let scroll_height =
+            compute_scroll_height(input.entries.len(), input.viewport.height.value());
         let sig = PopoverSignature {
             theme: theme.config,
             locale: input.tr.locale(),
@@ -941,8 +943,8 @@ fn card_layout_style(anchor_left: f32) -> LayoutStyle {
 }
 
 fn compute_anchor_left(anchor_x: Option<f32>, viewport_width: f32) -> f32 {
-    let max_left = (viewport_width - WORKSPACE_POPOVER_WIDTH - POPOVER_EDGE_MARGIN)
-        .max(POPOVER_EDGE_MARGIN);
+    let max_left =
+        (viewport_width - WORKSPACE_POPOVER_WIDTH - POPOVER_EDGE_MARGIN).max(POPOVER_EDGE_MARGIN);
     anchor_x
         .filter(|x| x.is_finite())
         .unwrap_or(POPOVER_EDGE_MARGIN)
@@ -955,6 +957,7 @@ fn compute_scroll_height(entry_count: usize, viewport_height: f32) -> Option<f32
     }
     let natural_h = entry_count as f32 * WORKSPACE_ROW_HEIGHT
         + (entry_count.saturating_sub(1)) as f32 * WORKSPACE_ROW_GAP;
-    let max_h = (viewport_height - POPOVER_TOP_OFFSET - 150.0).clamp(96.0, MAX_LIST_VIEWPORT_HEIGHT);
+    let max_h =
+        (viewport_height - POPOVER_TOP_OFFSET - 150.0).clamp(96.0, MAX_LIST_VIEWPORT_HEIGHT);
     (natural_h > max_h).then_some(max_h)
 }

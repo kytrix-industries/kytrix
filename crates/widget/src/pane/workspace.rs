@@ -10,7 +10,7 @@ use ui::{
     kit::{context::UiContext, icon::IconName},
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     reactive::{ReactiveRuntime, ScopeId},
-    style::{Cursor, LayoutStyle, VisualStyle},
+    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     tree::NodeId,
 };
 
@@ -39,7 +39,8 @@ use crate::{
     warm_cache::{WarmKey, WorkspaceWarmCache},
 };
 
-pub const SASH_THICKNESS_PX: f32 = 6.0;
+pub const SASH_THICKNESS_PX: f32 = 4.0;
+const SASH_HOVER_OPACITY: f32 = 0.60;
 
 #[derive(Clone, Debug)]
 enum StagePointerEvent {
@@ -1016,6 +1017,7 @@ impl WorkspaceStage {
         let Some(nodes) = self.split_containers.get(&split_id) else {
             return false;
         };
+        let sash = nodes.sash;
         let container_rect = window
             .node_geometry(nodes.container)
             .map_or(LogicalRect::default(), |g| g.world_rect);
@@ -1052,7 +1054,7 @@ impl WorkspaceStage {
             head_min,
             tail_min,
         });
-        window.capture_pointer(self.stage_root);
+        window.capture_pointer(sash);
         true
     }
 
@@ -1066,21 +1068,24 @@ impl WorkspaceStage {
     }
 
     pub fn cancel_sash_drag(&mut self, window: &mut Window) -> bool {
-        window.release_pointer(self.stage_root);
         let Some((split_id, original)) = self.drag.cancel_sash() else {
             return false;
         };
+        if let Some(nodes) = self.split_containers.get(&split_id) {
+            window.release_pointer(nodes.sash);
+        }
         self.apply_split_ratio(split_id, original, window)
     }
 
     pub fn finish_sash_drag(&mut self, window: &mut Window) -> bool {
-        window.release_pointer(self.stage_root);
-        if self.drag.finish_sash().is_some() {
-            self.document_dirty = true;
-            true
-        } else {
-            false
+        let Some(split_id) = self.drag.finish_sash() else {
+            return false;
+        };
+        if let Some(nodes) = self.split_containers.get(&split_id) {
+            window.release_pointer(nodes.sash);
         }
+        self.document_dirty = true;
+        true
     }
 
     pub fn begin_pane_drag(
@@ -1927,76 +1932,76 @@ impl WorkspaceStage {
                 };
                 let container = ctx.mount_box(parent, container_layout, VisualStyle::default());
 
-                let (head_layout, sash_layout, tail_layout, hairline_layout, cursor) =
-                    match orientation {
-                        SplitOrientation::Horizontal => (
-                            LayoutStyle::default()
-                                .column()
-                                .height_percent(1.0)
-                                .flex_grow(r)
-                                .flex_basis(px(0.0))
-                                .min_size(head_min.width, head_min.height),
-                            LayoutStyle::default()
-                                .width(px(SASH_THICKNESS_PX))
-                                .height_percent(1.0)
-                                .align_center()
-                                .justify_center()
-                                .flex_shrink(0.0),
-                            LayoutStyle::default()
-                                .column()
-                                .height_percent(1.0)
-                                .flex_grow(1.0 - r)
-                                .flex_basis(px(0.0))
-                                .min_size(tail_min.width, tail_min.height),
-                            LayoutStyle::default().width(px(1.0)).height_percent(1.0),
-                            Cursor::ResizeEw,
-                        ),
-                        SplitOrientation::Vertical => (
-                            LayoutStyle::default()
-                                .column()
-                                .width_percent(1.0)
-                                .flex_grow(r)
-                                .flex_basis(px(0.0))
-                                .min_size(head_min.width, head_min.height),
-                            LayoutStyle::default()
-                                .width_percent(1.0)
-                                .height(px(SASH_THICKNESS_PX))
-                                .align_center()
-                                .justify_center()
-                                .flex_shrink(0.0),
-                            LayoutStyle::default()
-                                .column()
-                                .width_percent(1.0)
-                                .flex_grow(1.0 - r)
-                                .flex_basis(px(0.0))
-                                .min_size(tail_min.width, tail_min.height),
-                            LayoutStyle::default().width_percent(1.0).height(px(1.0)),
-                            Cursor::ResizeNs,
-                        ),
-                    };
+                let (head_layout, sash_layout, tail_layout, cursor) = match orientation {
+                    SplitOrientation::Horizontal => (
+                        LayoutStyle::default()
+                            .column()
+                            .height_percent(1.0)
+                            .flex_grow(r)
+                            .flex_basis(px(0.0))
+                            .min_size(head_min.width, head_min.height),
+                        LayoutStyle::default()
+                            .width(px(SASH_THICKNESS_PX))
+                            .height_percent(1.0)
+                            .flex_shrink(0.0),
+                        LayoutStyle::default()
+                            .column()
+                            .height_percent(1.0)
+                            .flex_grow(1.0 - r)
+                            .flex_basis(px(0.0))
+                            .min_size(tail_min.width, tail_min.height),
+                        Cursor::ResizeEw,
+                    ),
+                    SplitOrientation::Vertical => (
+                        LayoutStyle::default()
+                            .column()
+                            .width_percent(1.0)
+                            .flex_grow(r)
+                            .flex_basis(px(0.0))
+                            .min_size(head_min.width, head_min.height),
+                        LayoutStyle::default()
+                            .width_percent(1.0)
+                            .height(px(SASH_THICKNESS_PX))
+                            .flex_shrink(0.0),
+                        LayoutStyle::default()
+                            .column()
+                            .width_percent(1.0)
+                            .flex_grow(1.0 - r)
+                            .flex_basis(px(0.0))
+                            .min_size(tail_min.width, tail_min.height),
+                        Cursor::ResizeNs,
+                    ),
+                };
 
                 let head_slot = ctx.mount_box(container, head_layout, VisualStyle::default());
-                let sash = ctx.mount_box(container, sash_layout, VisualStyle::default());
+                let accent = ctx.theme.palette.accent;
+                let sash = ctx.mount_box(
+                    container,
+                    sash_layout,
+                    VisualStyle::default().with_radius(ctx.theme.radius.panel),
+                );
                 ctx.set_cursor(sash, cursor);
+                ctx.window.set_state_style(
+                    sash,
+                    NodeStateStyle::default()
+                        .with_rest(StateStyleTarget::default().with_fill(accent.with_opacity(0.0)))
+                        .with_hover(
+                            StateStyleTarget::default()
+                                .with_fill(accent.with_opacity(SASH_HOVER_OPACITY)),
+                        )
+                        .with_pressed(StateStyleTarget::default().with_fill(accent))
+                        .with_durations(
+                            ctx.theme.motion.hover_duration_s,
+                            ctx.theme.motion.press_duration_s,
+                        ),
+                );
                 ctx.set_a11y(
                     sash,
                     accesskit::Role::Splitter,
                     SmolStr::new_static("pane splitter"),
                     None,
                 );
-                let divider = ctx.theme.palette.divider;
-                ctx.mount_box(
-                    sash,
-                    hairline_layout,
-                    VisualStyle::default().with_background(divider),
-                );
-                wire_sash_pointer_down(
-                    ctx.window,
-                    sash,
-                    self.stage_root,
-                    *id,
-                    Rc::clone(&self.pointer_events),
-                );
+                wire_sash_pointer_down(ctx.window, sash, *id, Rc::clone(&self.pointer_events));
                 let tail_slot = ctx.mount_box(container, tail_layout, VisualStyle::default());
 
                 self.split_containers.insert(
@@ -2045,33 +2050,23 @@ fn unmount_pane_runtime(
 fn wire_sash_pointer_down(
     window: &mut Window,
     sash: NodeId,
-    stage_root: NodeId,
     split_id: SplitId,
     queue: PointerEventQueue,
 ) {
-    let handler = Rc::new(RefCell::new(
-        move |ev: &ui::interaction::DispatchedEvent, win: &mut Window| {
-            if let RoutedEvent::PointerDown {
-                position,
-                button: PointerButton::Primary,
-                ..
-            } = ev.event
-            {
-                win.capture_pointer(stage_root);
-                queue
-                    .borrow_mut()
-                    .push(StagePointerEvent::SashDown { split_id, position });
-                return Propagation::Stop;
-            }
-            Propagation::Continue
-        },
-    ));
-    let h1 = Rc::clone(&handler);
     window.on_event(sash, EventPhase::Target, move |ev, win| {
-        (h1.borrow_mut())(ev, win)
-    });
-    window.on_event(sash, EventPhase::Bubble, move |ev, win| {
-        (handler.borrow_mut())(ev, win)
+        if let RoutedEvent::PointerDown {
+            position,
+            button: PointerButton::Primary,
+            ..
+        } = ev.event
+        {
+            win.capture_pointer(sash);
+            queue
+                .borrow_mut()
+                .push(StagePointerEvent::SashDown { split_id, position });
+            return Propagation::Stop;
+        }
+        Propagation::Continue
     });
 }
 
@@ -2108,11 +2103,7 @@ fn wire_stage_pointer_events(window: &mut Window, stage_root: NodeId, queue: Poi
     window.on_event(stage_root, EventPhase::Target, move |ev, _| {
         (h1.borrow_mut())(ev)
     });
-    let h2 = Rc::clone(&handler);
     window.on_event(stage_root, EventPhase::Capture, move |ev, _| {
-        (h2.borrow_mut())(ev)
-    });
-    window.on_event(stage_root, EventPhase::Bubble, move |ev, _| {
         (handler.borrow_mut())(ev)
     });
 }

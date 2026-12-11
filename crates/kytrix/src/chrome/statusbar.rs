@@ -39,10 +39,11 @@ use crate::market_hours::{
 };
 
 pub const STATUSBAR_HEIGHT: f32 = 24.0;
+pub const STATUSBAR_INSET_X_PX: f32 = 4.0;
 
 const POPOVER_WIDTH: f32 = 328.0;
 const POPOVER_BOTTOM_OFFSET: f32 = 28.0;
-const POPOVER_EDGE_MARGIN: f32 = 8.0;
+const POPOVER_EDGE_MARGIN: f32 = STATUSBAR_INSET_X_PX;
 const POPOVER_Z_INDEX: i32 = 190;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +158,7 @@ impl StatusBar {
                 .row()
                 .width_percent(1.0)
                 .height(px(STATUSBAR_HEIGHT))
-                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                .padding(LogicalEdges::xy(px(STATUSBAR_INSET_X_PX), px(0.0)))
                 .align_center()
                 .justify_between()
                 .gap(px(8.0), px(0.0)),
