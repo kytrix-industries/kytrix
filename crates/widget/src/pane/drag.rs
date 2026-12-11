@@ -1,11 +1,9 @@
-use std::{rc::Rc, sync::Arc};
-
-use ui_core::{
+use ui::{
+    kit::context::UiContext,
     math::{LogicalPoint, LogicalRect, px},
     style::{LayoutStyle, VisualStyle},
     tree::NodeId,
 };
-use ui_kit::kit::context::UiContext;
 
 use crate::{
     identity::{PaneId, SplitId, TabId},
@@ -223,9 +221,7 @@ impl DropPreviewOverlay {
             VisualStyle::default(),
         );
         ctx.set_z_index(node, DROP_PREVIEW_Z_INDEX);
-        if let Ok(rare) = ctx.window.tree.rare_mut(node) {
-            rare.pointer_transparent = true;
-        }
+        ctx.window.set_pointer_transparent(node, true);
         Self {
             node,
             visible: false,
@@ -250,11 +246,8 @@ impl DropPreviewOverlay {
             .with_background(ctx.theme.palette.accent.with_opacity(0.08))
             .with_border(px(1.5), ctx.theme.palette.accent.with_opacity(0.76))
             .with_radius(ctx.theme.radius.panel);
-        let _ = ctx.window.tree.set_layout_style(self.node, Rc::new(layout));
-        let _ = ctx
-            .window
-            .tree
-            .set_visual_style(self.node, Arc::new(visual));
+        ctx.set_layout_style(self.node, layout);
+        ctx.set_visual_style(self.node, visual);
         self.visible = true;
         ctx.window.mark_scene_dirty();
     }
@@ -263,10 +256,7 @@ impl DropPreviewOverlay {
         if !self.visible {
             return;
         }
-        let _ = ctx.window.tree.set_layout_style(
-            self.node,
-            Rc::new(LayoutStyle::default().absolute().display_none()),
-        );
+        ctx.set_layout_style(self.node, LayoutStyle::default().absolute().display_none());
         self.visible = false;
         ctx.window.mark_scene_dirty();
     }

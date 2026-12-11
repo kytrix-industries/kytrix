@@ -2,11 +2,11 @@ use std::any::Any;
 
 use market_model::InstrumentSelection;
 use smol_str::SmolStr;
-use ui_core::{
+use ui::{
+    kit::context::UiContext,
     reactive::{ReactiveRuntime, ScopeId},
     tree::NodeId,
 };
-use ui_kit::kit::context::UiContext;
 
 use crate::{
     descriptor::WidgetDescriptor,

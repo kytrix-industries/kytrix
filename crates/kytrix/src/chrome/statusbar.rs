@@ -3,27 +3,23 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 use data_core::{WsConnectionMetrics, WsConnectionState};
 use i18n::{Locale, Translate};
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
+use ui::{
     app::Window,
-    chart::{ChartContent, ChartLayer, DiscInstance},
     color::Color,
+    controls::feedback::{Badge, BadgeTone},
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextOverflow, TextWrap},
-    tree::{FocusPolicy, NodeId},
-};
-use ui_kit::{
-    controls::feedback::{Badge, BadgeTone},
     kit::{
         context::UiContext,
         interactive::{OverlayDirection, OverlayTransition, wire_click_handler},
-        surface::{GlassOverlay, Separator},
+        surface::{GlassOverlay, Separator, StatusBeacon},
     },
+    math::{LogicalEdges, px},
+    style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::{TextOverflow, TextWrap},
     theme::{SurfaceRole, TextRole, Theme, ThemeConfig},
+    tree::{FocusPolicy, NodeId},
 };
-use widget::status::clear_children;
 
 use crate::market_hours::{
     EquityRegion, GlobalSessionsSnapshot, MarketSessionStatus, RegionSessionSnapshot,
@@ -165,20 +161,18 @@ impl StatusBar {
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let p = theme.palette;
 
-        let _ = ctx.window.tree.set_visual_style(
+        ctx.set_visual_style(
             self.root,
-            Arc::new(
-                theme
-                    .surface_visual(SurfaceRole::FlatRow)
-                    .with_background(p.titlebar),
-            ),
+            theme
+                .surface_visual(SurfaceRole::FlatRow)
+                .with_background(p.titlebar),
         );
-        let _ = ctx.window.tree.set_visual_style(
+        ctx.set_visual_style(
             self.divider,
-            Arc::new(VisualStyle::default().with_background(p.divider)),
+            VisualStyle::default().with_background(p.divider),
         );
 
-        clear_children(&mut ctx, self.left_slot);
+        ctx.clear_children(self.left_slot);
         let sessions_open = current_popover == ActivePopover::Sessions;
         for snap in [&sessions.americas, &sessions.europe, &sessions.asia] {
             mount_session_chip(
@@ -192,7 +186,7 @@ impl StatusBar {
             );
         }
 
-        clear_children(&mut ctx, self.right_slot);
+        ctx.clear_children(self.right_slot);
         let ws_open = current_popover == ActivePopover::Ws;
         if ws_metrics.is_empty() {
             mount_idle_ws_chip(
@@ -288,7 +282,7 @@ impl StatusBar {
                 );
             }
         } else if let Some(prev) = self.active_scrim.take()
-            && ctx.window.tree.is_alive(prev)
+            && ctx.window.is_alive(prev)
         {
             ctx.window.remove_node(prev);
         }
@@ -312,7 +306,6 @@ impl StatusBar {
         ctx.set_z_index(scrim, POPOVER_Z_INDEX);
         let pop_dismiss = Rc::clone(&self.active_popover);
         ctx.window
-            .interaction
             .on_event(scrim, EventPhase::Target, move |ev, _| {
                 if let RoutedEvent::PointerDown {
                     button: PointerButton::Primary,
@@ -334,9 +327,7 @@ impl StatusBar {
             ActivePopover::None => return,
         };
         let anchor_row = ctx.mount_box(scrim, anchor_layout, VisualStyle::default());
-        if let Ok(rare) = ctx.window.tree.rare_mut(anchor_row) {
-            rare.pointer_transparent = true;
-        }
+        ctx.window.set_pointer_transparent(anchor_row, true);
 
         let card = GlassOverlay::new()
             .layout(
@@ -822,26 +813,15 @@ fn mount_ws_popover_body(
 fn mount_status_dot(
     ctx: &mut UiContext<'_>,
     parent: NodeId,
-    theme: &Theme,
+    _theme: &Theme,
     color: Color,
     glow: bool,
 ) {
-    let mut disc = DiscInstance::new(LogicalPoint::new(px(3.5), px(3.5)), 2.3, color);
-    if glow {
-        disc = disc.with_glow(
-            theme.palette.glow.beacon_width * 0.60,
-            theme.palette.glow.beacon_alpha,
-        );
-    }
-    let mut chart = ChartContent::default();
-    chart.layers.push(ChartLayer::Discs(vec![disc]));
-    ctx.mount_chart(
-        parent,
-        chart,
-        LayoutStyle::default()
-            .size(px(7.0), px(7.0))
-            .flex_shrink(0.0),
-    );
+    StatusBeacon::new(color)
+        .diameter(px(7.0))
+        .radius(2.3)
+        .glow_scale(if glow { 0.60 } else { 0.0 })
+        .mount(ctx, parent);
 }
 
 fn session_dot_color(status: MarketSessionStatus, theme: &Theme) -> (Color, bool) {

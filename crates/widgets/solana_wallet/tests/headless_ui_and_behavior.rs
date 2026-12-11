@@ -21,12 +21,12 @@ use solana_wallet::{
 };
 use time::UtcOffset;
 use tokio::sync::watch;
-use ui_core::{
+use ui::{
     event::{InputKind, KeyCode, KeyState, Modifiers},
     headless::HeadlessBackend,
+    kit::icon::IconName,
     math::{LogicalSize, px},
 };
-use ui_kit::kit::icon::IconName;
 use widget::{
     prelude::*,
     test_support::{
@@ -969,7 +969,7 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, host| {
             let source = Arc::new(TestSource::new(
                 vec![wallet_selection(ADDR_1, 1)],
@@ -1035,7 +1035,6 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(
@@ -1054,7 +1053,6 @@ fn timezone_locale_warm_cache_resize_and_standard_ui_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(

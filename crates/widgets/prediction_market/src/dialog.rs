@@ -7,15 +7,7 @@ use market_model::{
     PredictionEventCard, PredictionEventRef, PredictionEventsPage, PredictionEventsQuery, VenueId,
 };
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
-    interaction::PopupId,
-    math::{LogicalEdges, px},
-    platform::types::Dispatcher,
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextOverflow, TextWrap},
-    tree::{FocusPolicy, NodeId},
-};
-use ui_kit::{
+use ui::{
     controls::{
         button::{Button, ButtonTone},
         feedback::{Badge, BadgeTone, Spinner},
@@ -23,13 +15,19 @@ use ui_kit::{
         overlay::Dialog,
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
+    interaction::PopupId,
     kit::{
         context::UiContext,
         icon::IconName,
         interactive::wire_click_handler,
         surface::{ContentBox, EmptyState},
     },
+    math::{LogicalEdges, px},
+    runtime::types::Dispatcher,
+    style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole},
+    tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
 
@@ -217,8 +215,8 @@ impl PredictionEventDialog {
             return;
         };
         mounted.ignore_dismiss.set(true);
-        ui.window.interaction.popups.discard(mounted.popup_id);
-        if ui.window.tree.is_alive(mounted.scrim_node) {
+        ui.window.discard_popup(mounted.popup_id);
+        if ui.window.is_alive(mounted.scrim_node) {
             remove_subtree_and_cache(ui, mounted.scrim_node);
         }
         ui.window.mark_scene_dirty();
@@ -236,11 +234,11 @@ impl PredictionEventDialog {
             .mounted
             .as_ref()
             .and_then(|m| m.search_text_node)
-            .is_some_and(|node| ui.window.interaction.focus.focused() == Some(node));
+            .is_some_and(|node| ui.window.focused_node() == Some(node));
 
         if needs_shell {
             self.close(ui);
-            let win_w = ui.window.viewport.width.value().max(320.0);
+            let win_w = ui.window.viewport().width.value().max(320.0);
             let dialog_w = (win_w - 40.0).clamp(320.0, 580.0);
 
             let cancel_q = Rc::clone(actions);
@@ -291,7 +289,7 @@ impl PredictionEventDialog {
             if !needs_shell {
                 restore_focus = mounted
                     .search_text_node
-                    .is_some_and(|node| ui.window.interaction.focus.focused() == Some(node));
+                    .is_some_and(|node| ui.window.focused_node() == Some(node));
             }
             let body_slot = mounted.body_slot;
             let search_node =
@@ -300,10 +298,7 @@ impl PredictionEventDialog {
                 mounted.search_text_node = search_node;
             }
             if restore_focus && let Some(node) = search_node {
-                ui.window
-                    .interaction
-                    .focus
-                    .focus(&ui.window.tree, node, false);
+                ui.window.focus_node(node, false);
             }
             self.body_dirty = false;
         }
@@ -320,7 +315,7 @@ impl PredictionEventDialog {
     ) -> Option<NodeId> {
         clear_children_and_cache(ui, body_slot);
 
-        let win_h = ui.window.viewport.height.value().max(320.0);
+        let win_h = ui.window.viewport().height.value().max(320.0);
         let panel_h = (win_h - 210.0).clamp(180.0, 380.0);
 
         let container = ui.mount_box(
@@ -700,15 +695,9 @@ fn mount_event_card_row(
     }
 }
 
-pub fn clear_layout_cache_recursive(ui: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let mut child = ui.window.tree.first_child(node);
-        while let Some(c) = child {
-            stack.push(c);
-            child = ui.window.tree.next_sibling(c);
-        }
-    }
+pub fn clear_layout_cache_recursive(ui: &mut UiContext<'_>, _root: NodeId) {
+    let root = ui.root();
+    ui.window.mark_layout_dirty(root);
 }
 
 pub fn remove_subtree_and_cache(ui: &mut UiContext<'_>, root: NodeId) {
@@ -716,8 +705,5 @@ pub fn remove_subtree_and_cache(ui: &mut UiContext<'_>, root: NodeId) {
 }
 
 pub fn clear_children_and_cache(ui: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ui.window.tree.children(parent).collect();
-    for child in children {
-        remove_subtree_and_cache(ui, child);
-    }
+    ui.clear_children(parent);
 }

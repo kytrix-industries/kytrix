@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use ui_core::color::Color;
+use ui::color::Color;
 
 pub const SHIP_TYPES: [ShipType; 20] = [
     ShipType::Tanker,

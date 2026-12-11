@@ -5,11 +5,11 @@ use market_model::{
     CapabilityId, CatalogReader, InstrumentSelection, ListingKey, MarketDataSource,
 };
 use smol_str::SmolStr;
-use ui_core::tree::NodeId;
-use ui_kit::{
+use ui::{
     controls::button::{ButtonTone, IconButton},
     kit::icon::IconName,
     theme::ControlSize,
+    tree::NodeId,
 };
 use widget::prelude::*;
 

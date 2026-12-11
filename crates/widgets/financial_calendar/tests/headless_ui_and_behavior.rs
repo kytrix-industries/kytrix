@@ -16,12 +16,12 @@ use kytrix_model::{
 };
 use smol_str::SmolStr;
 use time::{Date, Month, UtcOffset};
-use ui_core::{
+use ui::{
     event::{KeyCode, Modifiers},
     headless::HeadlessBackend,
+    kit::icon::IconName,
     math::{LogicalPx, LogicalSize, px},
 };
-use ui_kit::kit::icon::IconName;
 use widget::{
     prelude::*,
     test_support::{
@@ -487,10 +487,10 @@ fn signed_out_sign_in_grouped_grid_ordering_and_importance_dots() {
     ] {
         let cell = find_node_by_a11y(harness.window(), accesskit::Role::Cell, label)
             .unwrap_or_else(|| panic!("expected importance cell for {label}"));
-        let dot_count = harness.window().tree.children(cell.id).count();
+        let dot_count = harness.window().children(cell.id).len();
         assert_eq!(dot_count, expected_dots);
-        for dot in harness.window().tree.children(cell.id) {
-            let visual = harness.window().tree.visual_style(dot).expect("dot visual");
+        for dot in harness.window().children(cell.id) {
+            let visual = harness.window().visual_style(dot).expect("dot visual");
             assert_eq!(visual.backdrop_blur, LogicalPx::ZERO);
         }
     }
@@ -499,11 +499,7 @@ fn signed_out_sign_in_grouped_grid_ordering_and_importance_dots() {
         if node.a11y_role == Some(accesskit::Role::Row)
             || node.a11y_role == Some(accesskit::Role::RowHeader)
         {
-            let visual = harness
-                .window()
-                .tree
-                .visual_style(node.id)
-                .expect("row visual");
+            let visual = harness.window().visual_style(node.id).expect("row visual");
             assert_eq!(visual.backdrop_blur, LogicalPx::ZERO);
         }
     }
@@ -860,7 +856,7 @@ fn locale_dark_light_resize_standard_gates_and_warm_cache_workspace_switch() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, host| {
             let hub = Arc::new(FakeKytrixHub::new());
             hub.state.write().calendar = Ok(model_calendar(sample_diverse_events()));
@@ -909,7 +905,6 @@ fn locale_dark_light_resize_standard_gates_and_warm_cache_workspace_switch() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(
@@ -928,7 +923,6 @@ fn locale_dark_light_resize_standard_gates_and_warm_cache_workspace_switch() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(

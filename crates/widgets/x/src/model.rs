@@ -11,8 +11,10 @@ use kytrix_model::{
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
-use ui_core::resources::{DecodedImage, ResourceId};
-use ui_kit::kit::icon::IconName;
+use ui::{
+    kit::icon::IconName,
+    resources::{DecodedImage, ResourceId},
+};
 use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
 
 use crate::media::plausible_media_url;

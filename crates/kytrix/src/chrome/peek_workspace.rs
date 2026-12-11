@@ -2,31 +2,29 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use i18n::{Locale, Translate};
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
+use ui::{
     animation::Easing,
     app::Window,
     color::Color,
-    event::{KeyCode, PointerButton},
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, px},
-    style::{Clip, Cursor, InheritValue, InheritedPatch, LayoutStyle, ShadowStyle, VisualStyle},
-    text::shaper::{TextOverflow, TextWrap},
-    tree::{FocusPolicy, NodeId},
-};
-use ui_kit::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{Badge, BadgeTone},
         input::TextInput,
         navigation::ScrollArea,
     },
+    event::{KeyCode, PointerButton},
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
         interactive::wire_click_handler,
         surface::Separator,
     },
+    math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, px},
+    style::{Clip, Cursor, InheritValue, InheritedPatch, LayoutStyle, ShadowStyle, VisualStyle},
+    text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, Theme, ThemeConfig},
+    tree::{FocusPolicy, NodeId},
 };
 use widget::{
     persistence::{WorkspaceEntry, WorkspaceId, WorkspaceNameError, validate_workspace_name},
@@ -191,7 +189,6 @@ impl PeekWorkspaceOverlay {
 
         let ev_hz = Rc::clone(&internal_events);
         ctx.window
-            .interaction
             .on_event(hotzone, EventPhase::Target, move |ev, _| match ev.event {
                 RoutedEvent::PointerEnter { .. } => {
                     ev_hz.borrow_mut().push(InternalEvent::HotzoneEnter);
@@ -225,7 +222,6 @@ impl PeekWorkspaceOverlay {
 
         let ev_morph = Rc::clone(&internal_events);
         ctx.window
-            .interaction
             .on_event(morph_container, EventPhase::Target, move |ev, _| {
                 match ev.event {
                     RoutedEvent::PointerEnter { .. } => {
@@ -561,10 +557,7 @@ impl PeekWorkspaceOverlay {
             && self.panel_opacity >= 0.5
             && let Some(text_node) = self.form_text_node
         {
-            window
-                .interaction
-                .focus
-                .focus(&window.tree, text_node, false);
+            let _ = window.focus_node(text_node, false);
             self.pending_focus_input = false;
         }
 
@@ -607,10 +600,10 @@ impl PeekWorkspaceOverlay {
         let Some(text_node) = self.form_text_node else {
             return;
         };
-        let Some(editor) = window.editors.get(&text_node) else {
+        let Some(live_text) = window.editor_text(text_node) else {
             return;
         };
-        let live = SmolStr::new(editor.text());
+        let live = SmolStr::new(live_text);
         self.form_placeholder_active = live.is_empty();
         self.form_draft = live;
     }
@@ -706,8 +699,8 @@ impl PeekWorkspaceOverlay {
     fn submit_form(&mut self, window: &Window, entries: &[WorkspaceEntry], tr: &Translate) {
         if let Some(live) = self
             .form_text_node
-            .and_then(|n| window.editors.get(&n))
-            .map(|e| SmolStr::new(e.text()))
+            .and_then(|n| window.editor_text(n))
+            .map(SmolStr::new)
         {
             self.form_draft = live;
         }
@@ -771,15 +764,11 @@ impl PeekWorkspaceOverlay {
             .inset_xy(state.morph_rect.origin.x, state.morph_rect.origin.y)
             .size(state.morph_rect.size.width, state.morph_rect.size.height);
         morph_layout.clip = Clip::Rounded(CornerRadii::all(px(state.radius)));
-        let _ = window
-            .tree
-            .set_layout_style(self.morph_container, Rc::new(morph_layout));
+        let _ = window.set_layout_style(self.morph_container, morph_layout);
         let morph_visual = theme
             .surface_visual(SurfaceRole::GlassOverlay)
             .with_radius(px(state.radius));
-        let _ = window
-            .tree
-            .set_visual_style(self.morph_container, Arc::new(morph_visual));
+        let _ = window.set_visual_style(self.morph_container, morph_visual);
 
         let strip_layout = if state.strip_opacity <= 0.001 {
             LayoutStyle::default().display_none()
@@ -793,12 +782,10 @@ impl PeekWorkspaceOverlay {
                 .justify_center()
                 .gap(px(0.0), px(4.0))
         };
-        let _ = window
-            .tree
-            .set_layout_style(self.strip_layer, Rc::new(strip_layout));
-        let _ = window.tree.set_visual_style(
+        let _ = window.set_layout_style(self.strip_layer, strip_layout);
+        let _ = window.set_visual_style(
             self.strip_layer,
-            Arc::new(VisualStyle::default().with_opacity(state.strip_opacity)),
+            VisualStyle::default().with_opacity(state.strip_opacity),
         );
 
         let panel_layout = if state.panel_opacity <= 0.001 {
@@ -810,12 +797,10 @@ impl PeekWorkspaceOverlay {
                 .size(px(PANEL_WIDTH), px(state.panel_height))
                 .overflow_hidden()
         };
-        let _ = window
-            .tree
-            .set_layout_style(self.panel_layer, Rc::new(panel_layout));
-        let _ = window.tree.set_visual_style(
+        let _ = window.set_layout_style(self.panel_layer, panel_layout);
+        let _ = window.set_visual_style(
             self.panel_layer,
-            Arc::new(VisualStyle::default().with_opacity(state.panel_opacity)),
+            VisualStyle::default().with_opacity(state.panel_opacity),
         );
         set_subtree_pointer_events(window, self.panel_layer, state.panel_opacity >= 0.5);
         window.mark_scene_dirty();
@@ -1077,7 +1062,6 @@ impl PeekWorkspaceOverlay {
 
         let ev_key = Rc::clone(&self.internal_events);
         ctx.window
-            .interaction
             .on_event(text_node, EventPhase::Target, move |ev, _| {
                 if let RoutedEvent::KeyDown { key, .. } = ev.event {
                     match key {
@@ -1517,7 +1501,7 @@ fn mount_settings_row(
 }
 
 fn set_subtree_pointer_events(window: &mut Window, node: NodeId, enabled: bool) {
-    let _ = window.tree.set_inherited_patch(
+    let _ = window.set_inherited_patch(
         node,
         InheritedPatch {
             pointer_events: InheritValue::Value(enabled),

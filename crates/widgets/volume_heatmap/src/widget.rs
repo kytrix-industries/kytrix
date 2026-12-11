@@ -2,11 +2,11 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use market_model::{CatalogReader, MarketDataSource, VenueId, VenueRoute};
 use smol_str::SmolStr;
-use ui_core::{
+use ui::{
+    kit::icon::IconName,
     math::{LogicalPoint, LogicalSize, px},
     tree::NodeId,
 };
-use ui_kit::kit::icon::IconName;
 use widget::prelude::*;
 
 use crate::{
@@ -79,9 +79,9 @@ impl VolumeHeatmapWidget {
     }
 
     fn estimate_body_size(&self, ctx: &WidgetContext<'_>) -> LogicalSize {
-        let viewport = ctx.ui.window.viewport;
+        let viewport = ctx.ui.window.viewport();
         if viewport == self.last_viewport
-            && let Some(geom) = ctx.ui.window.tree.geometry(self.body_slot)
+            && let Some(geom) = ctx.ui.window.node_geometry(self.body_slot)
             && geom.world_rect.size.width.value() > 16.0
             && geom.world_rect.size.height.value() > 16.0
         {
@@ -422,7 +422,7 @@ impl VolumeHeatmapWidget {
 
     fn flush_body(&mut self, ctx: &mut WidgetContext<'_>) {
         let size = self.estimate_body_size(ctx);
-        self.last_viewport = ctx.ui.window.viewport;
+        self.last_viewport = ctx.ui.window.viewport();
         self.last_body_size = size;
         let state = BodyRenderState {
             tiles: &self.tiles,
@@ -592,13 +592,13 @@ impl Widget for VolumeHeatmapWidget {
             }
         }
 
-        let current_viewport = ctx.ui.window.viewport;
+        let current_viewport = ctx.ui.window.viewport();
         if current_viewport != self.last_viewport {
             self.toolbar_dirty = true;
             self.body_dirty = true;
         } else if !self.body_dirty
             && self.has_loaded_snapshot
-            && let Some(geom) = ctx.ui.window.tree.geometry(self.body_slot)
+            && let Some(geom) = ctx.ui.window.node_geometry(self.body_slot)
         {
             let actual = geom.world_rect.size;
             let dw = (actual.width.value() - self.last_body_size.width.value()).abs();

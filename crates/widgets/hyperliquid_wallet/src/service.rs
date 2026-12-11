@@ -15,7 +15,7 @@ use market_model::{
 use smol_str::SmolStr;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
-use ui_core::platform::types::Dispatcher;
+use ui::runtime::types::Dispatcher;
 use widget::async_bridge::{ChannelSender, StreamScope, WidgetChannel};
 
 use crate::{

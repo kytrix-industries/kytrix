@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ matrix.job }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: windows-x64
+            os: windows-2025
+          - job: macos-arm64
+            os: macos-26
+          - job: linux-x64
+            os: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install native dependencies (linux)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            protobuf-compiler pkg-config \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libasound2-dev libfreetype-dev libfontconfig1-dev \
+            cmake libclang-dev mesa-vulkan-drivers vulkan-tools sway
+          for lib in /usr/lib/llvm-*/lib/libclang.so; do
+            if [ -e "$lib" ]; then
+              echo "LIBCLANG_PATH=$(dirname "$lib")" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+
+      - name: Install native dependencies (macos)
+        if: startsWith(matrix.os, 'macos')
+        shell: bash
+        run: |
+          brew install protobuf cmake libomp
+          LIBCLANG="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          if [ -e "$LIBCLANG/libclang.dylib" ]; then
+            echo "LIBCLANG_PATH=$LIBCLANG" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install native dependencies (windows)
+        if: startsWith(matrix.os, 'windows')
+        shell: pwsh
+        run: |
+          choco install protoc cmake llvm -y --no-progress
+          $llvm = 'C:\Program Files\LLVM\bin'
+          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$llvm" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Install Rust toolchains
+        run: |
+          rustup toolchain install stable --component llvm-tools-preview
+          rustup toolchain install nightly --component rustfmt,clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+          key: ci-${{ matrix.job }}
+
+      - name: Format check
+        run: cargo +nightly fmt --all -- --check
+
+      - name: Clippy check
+        env:
+          AWS_LC_SYS_PREBUILT_NASM: ${{ matrix.job == 'windows-x64' && '1' || '0' }}
+        run: cargo +nightly clippy --workspace --all-targets -- -D warnings
+
+      - name: Workspace tests
+        env:
+          AWS_LC_SYS_PREBUILT_NASM: ${{ matrix.job == 'windows-x64' && '1' || '0' }}
+        run: ${{ startsWith(matrix.os, 'macos') && 'cargo test --workspace -- --test-threads=1' || 'cargo test --workspace' }}
+
+      - name: UI 100% coverage gate
+        run: cargo xtask coverage --crate ui
+
+      - name: UI performance gate
+        run: cargo xtask perf-gate

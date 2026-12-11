@@ -2,25 +2,22 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use i18n::Translate;
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
+use ui::{
     app::Window,
-    chart::{ChartContent, ChartLayer, DiscInstance, PolylineLayer},
     color::Color,
-    math::{LogicalEdges, LogicalPoint, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextOverflow, TextStyle, TextWrap},
-    tree::{FocusPolicy, NodeId},
-};
-use ui_kit::{
     controls::button::{ButtonTone, IconButton},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
         interactive::wire_click_handler,
+        surface::{StatusBeacon, VectorGlyph},
     },
+    math::{LogicalEdges, LogicalPoint, px},
+    style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::{TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, Theme},
+    tree::{FocusPolicy, NodeId},
 };
-use widget::status::clear_children;
 
 pub const TITLEBAR_HEIGHT: f32 = 34.0;
 
@@ -110,35 +107,30 @@ impl TitleBar {
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let p = theme.palette;
 
-        let _ = ctx
-            .window
-            .tree
-            .set_visual_style(self.root, Arc::new(titlebar_surface_visual(theme)));
-        let _ = ctx.window.tree.set_visual_style(
+        ctx.set_visual_style(self.root, titlebar_surface_visual(theme));
+        ctx.set_visual_style(
             self.divider,
-            Arc::new(VisualStyle::default().with_background(p.divider)),
+            VisualStyle::default().with_background(p.divider),
         );
 
         let left_pad = if state.macos_insets { 78.0 } else { 10.0 };
         let right_pad = if state.macos_insets { 10.0 } else { 0.0 };
-        let _ = ctx.window.tree.set_layout_style(
+        ctx.set_layout_style(
             self.content_slot,
-            std::rc::Rc::new(
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .height(px(TITLEBAR_HEIGHT - 1.0))
-                    .padding(LogicalEdges::new(
-                        px(left_pad),
-                        px(0.0),
-                        px(right_pad),
-                        px(0.0),
-                    ))
-                    .align_center(),
-            ),
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(TITLEBAR_HEIGHT - 1.0))
+                .padding(LogicalEdges::new(
+                    px(left_pad),
+                    px(0.0),
+                    px(right_pad),
+                    px(0.0),
+                ))
+                .align_center(),
         );
 
-        clear_children(&mut ctx, self.content_slot);
+        ctx.clear_children(self.content_slot);
         self.left_drag_spacer = None;
         self.right_drag_spacer = None;
         self.venues_trigger = None;
@@ -253,7 +245,6 @@ impl TitleBar {
                 VisualStyle::default(),
                 p.text_secondary,
                 IconName::Minimize,
-                false,
                 move || {
                     q_min.borrow_mut().push(TitleBarAction::Minimize);
                 },
@@ -265,8 +256,11 @@ impl TitleBar {
                 win_controls,
                 VisualStyle::default(),
                 p.text_secondary,
-                IconName::Maximize,
-                state.is_maximized,
+                if state.is_maximized {
+                    IconName::Restore
+                } else {
+                    IconName::Maximize
+                },
                 move || {
                     q_max.borrow_mut().push(TitleBarAction::ToggleMaximize);
                 },
@@ -280,7 +274,6 @@ impl TitleBar {
                 VisualStyle::default().with_background(p.danger_soft),
                 p.danger,
                 IconName::Close,
-                false,
                 move || {
                     q_close.borrow_mut().push(TitleBarAction::CloseWindow);
                 },
@@ -306,22 +299,18 @@ impl TitleBar {
         self.maximize_button
     }
 
-    pub fn compute_drag_rects(&self, window: &Window) -> Vec<[i32; 4]> {
-        let mut rects = Vec::with_capacity(2);
-        for node in [self.left_drag_spacer, self.right_drag_spacer]
+    pub fn drag_nodes(&self) -> Vec<NodeId> {
+        [self.left_drag_spacer, self.right_drag_spacer]
             .into_iter()
             .flatten()
-        {
-            if let Some(geom) = window.tree.geometry(node) {
-                let (_, dev) = window.scale.snap_rect(geom.world_rect);
-                let w = dev[2] - dev[0];
-                let h = dev[3] - dev[1];
-                if w > 0 && h > 0 {
-                    rects.push([dev[0], dev[1], w, h]);
-                }
-            }
-        }
-        rects
+            .collect()
+    }
+
+    pub fn compute_drag_rects(&self, window: &Window) -> Vec<[i32; 4]> {
+        self.drag_nodes()
+            .into_iter()
+            .filter_map(|node| window.snapped_device_rect(node))
+            .collect()
     }
 }
 
@@ -343,32 +332,23 @@ fn mount_brand_monogram(ctx: &mut UiContext<'_>, parent: NodeId, theme: &Theme) 
             .with_border(px(1.0), p.accent_cta_border)
             .with_radius(theme.radius.control),
     );
-    let mut chart = ChartContent::default();
-    let sw = px(1.6);
-    chart.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-        vec![
-            LogicalPoint::new(px(3.2), px(2.0)),
-            LogicalPoint::new(px(3.2), px(10.0)),
-        ],
-        sw,
-        p.on_accent,
-    )));
-    chart.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-        vec![
-            LogicalPoint::new(px(8.8), px(2.2)),
-            LogicalPoint::new(px(4.2), px(6.0)),
-            LogicalPoint::new(px(9.0), px(9.8)),
-        ],
-        sw,
-        p.on_accent,
-    )));
-    ctx.mount_chart(
-        badge,
-        chart,
-        LayoutStyle::default()
-            .size(px(12.0), px(12.0))
-            .flex_shrink(0.0),
-    );
+    VectorGlyph::new(px(12.0), px(12.0), px(1.6), p.on_accent)
+        .stroke(
+            vec![
+                LogicalPoint::new(px(3.2), px(2.0)),
+                LogicalPoint::new(px(3.2), px(10.0)),
+            ],
+            false,
+        )
+        .stroke(
+            vec![
+                LogicalPoint::new(px(8.8), px(2.2)),
+                LogicalPoint::new(px(4.2), px(6.0)),
+                LogicalPoint::new(px(9.0), px(9.8)),
+            ],
+            false,
+        )
+        .mount(ctx, badge);
 }
 
 fn mount_workspace_pill(
@@ -465,19 +445,11 @@ fn mount_venues_trigger(
     } else {
         p.text_muted
     };
-    let mut dot = DiscInstance::new(LogicalPoint::new(px(4.0), px(4.0)), 2.5, dot_color);
-    if state.loaded_venues > 0 {
-        dot = dot.with_glow(p.glow.beacon_width * 0.65, p.glow.beacon_alpha);
-    }
-    let mut chart = ChartContent::default();
-    chart.layers.push(ChartLayer::Discs(vec![dot]));
-    ctx.mount_chart(
-        pill,
-        chart,
-        LayoutStyle::default()
-            .size(px(8.0), px(8.0))
-            .flex_shrink(0.0),
-    );
+    StatusBeacon::new(dot_color)
+        .diameter(px(8.0))
+        .radius(2.5)
+        .glow_scale(if state.loaded_venues > 0 { 0.65 } else { 0.0 })
+        .mount(ctx, pill);
 
     let venues_title = tr
         .try_text("window.market_participants.title")
@@ -543,18 +515,11 @@ fn mount_update_badge(
         q.borrow_mut().push(TitleBarAction::OpenUpdater);
     });
 
-    let mut chart = ChartContent::default();
-    chart.layers.push(ChartLayer::Discs(vec![
-        DiscInstance::new(LogicalPoint::new(px(3.5), px(3.5)), 2.2, p.info)
-            .with_glow(p.glow.beacon_width * 0.55, p.glow.beacon_alpha),
-    ]));
-    ctx.mount_chart(
-        pill,
-        chart,
-        LayoutStyle::default()
-            .size(px(7.0), px(7.0))
-            .flex_shrink(0.0),
-    );
+    StatusBeacon::new(p.info)
+        .diameter(px(7.0))
+        .radius(2.2)
+        .glow_scale(0.55)
+        .mount(ctx, pill);
 
     let ts = theme
         .text_style(TextRole::Micro, p.info)
@@ -574,7 +539,6 @@ fn mount_window_control(
     visual: VisualStyle,
     icon_color: Color,
     icon: IconName,
-    restore_glyph: bool,
     on_click: impl FnMut() + 'static,
 ) -> NodeId {
     let btn = ctx.mount_box(
@@ -591,49 +555,9 @@ fn mount_window_control(
     ctx.set_cursor(btn, Cursor::Pointer);
     ctx.set_focusable(btn, FocusPolicy::TabStop);
     wire_click_handler(ctx, btn, false, on_click);
-    if restore_glyph {
-        mount_restore_icon(ctx, btn, icon_color);
-    } else {
-        Icon::new(icon)
-            .size(px(11.0))
-            .color(icon_color)
-            .mount(ctx, btn);
-    }
+    Icon::new(icon)
+        .size(px(11.0))
+        .color(icon_color)
+        .mount(ctx, btn);
     btn
-}
-
-fn mount_restore_icon(ctx: &mut UiContext<'_>, parent: NodeId, color: Color) {
-    let mut chart = ChartContent::default();
-    let sw = px(1.2);
-    chart.layers.push(ChartLayer::Polyline(
-        PolylineLayer::new(
-            vec![
-                LogicalPoint::new(px(1.5), px(3.5)),
-                LogicalPoint::new(px(8.0), px(3.5)),
-                LogicalPoint::new(px(8.0), px(9.5)),
-                LogicalPoint::new(px(1.5), px(9.5)),
-            ],
-            sw,
-            color,
-        )
-        .closed(true),
-    ));
-    chart.layers.push(ChartLayer::Polyline(PolylineLayer::new(
-        vec![
-            LogicalPoint::new(px(3.5), px(3.5)),
-            LogicalPoint::new(px(3.5), px(1.5)),
-            LogicalPoint::new(px(9.8), px(1.5)),
-            LogicalPoint::new(px(9.8), px(7.5)),
-            LogicalPoint::new(px(8.0), px(7.5)),
-        ],
-        sw,
-        color,
-    )));
-    ctx.mount_chart(
-        parent,
-        chart,
-        LayoutStyle::default()
-            .size(px(11.0), px(11.0))
-            .flex_shrink(0.0),
-    );
 }

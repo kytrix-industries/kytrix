@@ -7,18 +7,15 @@ use std::{
 use i18n::{Locale, Translate};
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     app::FrameOutcome,
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
-    headless::{DomDumpNode, HeadlessApp, HeadlessBackend},
-    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
-    platform::types::Dispatcher,
-    render::types::RgbaImage,
-    tree::{NodeId, WindowId},
-};
-use ui_kit::{
+    headless::{DomDumpNode, HeadlessApp, HeadlessBackend, RgbaImage},
     kit::{context::UiContext, surface::CanvasRoot},
+    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
+    runtime::types::Dispatcher,
     theme::{Density, MarketColorScheme, ThemeConfig, ThemeSignal},
+    tree::{NodeId, WindowId},
 };
 
 use crate::{
@@ -80,7 +77,7 @@ impl WidgetTestHarness {
             registry,
             doc,
             LogicalSize::new(px(1280.0), px(800.0)),
-            HeadlessBackend::CpuReference,
+            HeadlessBackend::WgpuAuto,
             setup_services,
         )
     }
@@ -118,7 +115,7 @@ impl WidgetTestHarness {
             registry,
             doc,
             LogicalSize::new(px(1280.0), px(800.0)),
-            HeadlessBackend::CpuReference,
+            HeadlessBackend::WgpuAuto,
             setup_services,
         )
     }
@@ -145,7 +142,7 @@ impl WidgetTestHarness {
         let spy = Arc::new(HostSpy::new());
 
         let mut host = {
-            let reactive = &mut headless.app.reactive;
+            let reactive = headless.reactive_mut();
             let theme = ThemeSignal::new(reactive, ThemeConfig::default());
             WidgetHost::new(
                 reactive,
@@ -171,14 +168,11 @@ impl WidgetTestHarness {
         setup_services(runtime.handle(), &services, &mut host);
 
         let mut manager = {
-            let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("window");
+            let (window, reactive) = headless.window_and_reactive_mut(win).expect("window");
             let theme = host.current_theme(reactive);
             let canvas = {
                 let mut ui = UiContext::new(window, theme);
-                CanvasRoot::mount(
-                    &mut ui,
-                    ui_core::style::LayoutStyle::default().column().fill(),
-                )
+                CanvasRoot::mount(&mut ui, ui::style::LayoutStyle::default().column().fill())
             };
             WorkspaceManager::mount(
                 window,
@@ -219,7 +213,6 @@ impl WidgetTestHarness {
         {
             let (window, reactive) = self
                 .headless
-                .app
                 .window_and_reactive_mut(self.win)
                 .expect("window");
             self.manager
@@ -269,7 +262,7 @@ impl WidgetTestHarness {
         }
     }
 
-    pub fn window(&self) -> &ui_core::app::Window {
+    pub fn window(&self) -> &ui::app::Window {
         self.headless.window(self.win).expect("window")
     }
 
@@ -283,8 +276,7 @@ impl WidgetTestHarness {
 
     pub fn rect_of(&self, node: NodeId) -> LogicalRect {
         self.window()
-            .tree
-            .geometry(node)
+            .node_geometry(node)
             .expect("node geometry")
             .world_rect
     }
@@ -436,7 +428,6 @@ impl WidgetTestHarness {
         {
             let (window, reactive) = self
                 .headless
-                .app
                 .window_and_reactive_mut(self.win)
                 .expect("window");
             let mut cfg = self.host.theme.get_untracked(reactive).config;
@@ -452,7 +443,6 @@ impl WidgetTestHarness {
         {
             let (window, reactive) = self
                 .headless
-                .app
                 .window_and_reactive_mut(self.win)
                 .expect("window");
             let mut cfg = self.host.theme.get_untracked(reactive).config;
@@ -468,7 +458,6 @@ impl WidgetTestHarness {
         {
             let (window, reactive) = self
                 .headless
-                .app
                 .window_and_reactive_mut(self.win)
                 .expect("window");
             let mut cfg = self.host.theme.get_untracked(reactive).config;
@@ -484,7 +473,6 @@ impl WidgetTestHarness {
         {
             let (window, reactive) = self
                 .headless
-                .app
                 .window_and_reactive_mut(self.win)
                 .expect("window");
             self.host.language.set_language(reactive, lang);
@@ -498,7 +486,6 @@ impl WidgetTestHarness {
         {
             let (window, reactive) = self
                 .headless
-                .app
                 .window_and_reactive_mut(self.win)
                 .expect("window");
             self.host.set_time_zone(reactive, offset);

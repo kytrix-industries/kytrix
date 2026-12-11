@@ -9,18 +9,16 @@ use config::{AppConfig, DownloadSite};
 use data_core::{DownloadFailure, DownloadId, DownloadRequest, DownloadStatus, DownloadTask};
 use i18n::Locale;
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
-    math::{LogicalEdges, px},
-    style::{LayoutStyle, VisualStyle},
-    tree::NodeId,
-};
-use ui_kit::{
+use ui::{
     controls::{
         button::{Button, ButtonTone, SegmentedControl, SegmentedOption},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar},
     },
     kit::{context::UiContext, icon::IconName, surface::Separator},
+    math::{LogicalEdges, px},
+    style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole},
+    tree::NodeId,
 };
 
 use super::{

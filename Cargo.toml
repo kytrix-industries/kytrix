@@ -1,8 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/ui_core",
-    "crates/ui_kit",
+    "crates/ui",
     "crates/foundation/i18n",
     "crates/foundation/i18n_locales",
     "crates/foundation/transport",
@@ -75,6 +74,7 @@ color = "0.3.3"
 const-hex = "1.19.3"
 core-foundation = "0.10.1"
 core-foundation-sys = "0.8.7"
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 dashmap = "6.2.1"
 dicebear-core = "10.7.0"
 dicebear-styles = { version = "10.6.0", default-features = false }
@@ -86,7 +86,6 @@ embed-resource = "3.0.12"
 env_logger = "0.11.12"
 etagere = "0.3.0"
 flate2 = "1.1.11"
-fontique = "0.12.0"
 futures = "0.3.34"
 hmac = "0.13.0"
 http = "1.5.0"
@@ -111,8 +110,6 @@ llama_sys = { path = "crates/ai/llama_sys", default-features = false }
 local_ai = { path = "crates/ai/local_ai" }
 log = "0.4.35"
 longbridge-proto = "5.3.0"
-# W6：`global_shipping_chokepoint` 的海岸线资产要在装载期三角化（偶奇填充、带洞）。
-# 只有该 widget 消费 lyon；引擎与 ui_kit 都不做 tessellation（设计 §5.5）。
 lyon = "1.0.19"
 # P13 图片色彩管理（D-8）：image 0.25.10 的**非可选**依赖（`Cargo.lock` 已在 0.8.1），
 # 这里只是把它提到直接依赖；不引入新的编译单元。
@@ -126,6 +123,7 @@ objc2-app-kit = { version = "0.3.2", features = [
     "NSAccessibilityConstants",
     "NSAccessibilityElement",
     "NSAccessibilityProtocols",
+    "NSAppearance",
     "NSApplication",
     "NSAttributedString",
     "NSButton",
@@ -151,6 +149,7 @@ objc2-app-kit = { version = "0.3.2", features = [
     "NSView",
     "NSWindow",
     "NSWorkspace",
+    "objc2-core-graphics",
 ] }
 objc2-core-foundation = { version = "0.3.2", features = ["std", "alloc", "CFString"] }
 objc2-core-graphics = { version = "0.3.2", features = [
@@ -159,6 +158,8 @@ objc2-core-graphics = { version = "0.3.2", features = [
     "CGColor",
     "CGColorSpace",
     "CGContext",
+    "CGEvent",
+    "CGEventTypes",
     "CGGeometry",
 ] }
 objc2-foundation = { version = "0.3.2", features = [
@@ -227,9 +228,6 @@ rand = "0.10.3"
 raw-window-handle = "0.6.2"
 reqwest = { version = "0.13.5", default-features = false }
 rodio = { version = "0.23.0", default-features = false }
-# 图标矢量栅格：`ui_core` 的资源管线按**物理像素**用 resvg 栅格 SVG（引擎内建 SVG 资源），
-# `ui_kit` 只在构建期把 Phosphor SVG 改写成白色模板。resvg 与 usvg 同版 0.46.0；
-# 关掉默认特性（text / system-fonts / raster-images）——图标是纯路径，不需要字体与内嵌位图解码。
 resvg = { version = "0.46.0", default-features = false }
 rust_decimal = { version = "1.43.0", features = ["serde", "std", "serde-with-str"] }
 usvg = { version = "0.46.0", default-features = false }
@@ -242,7 +240,6 @@ serde-saphyr = { version = "2.1.1", default-features = false, features = [
 serde_json = "1.0.154"
 sha1 = "0.11.0"
 sha2 = "0.11.1"
-skrifa = "0.44.0"
 smallvec = "1.16.5"
 smol_str = "0.3.7"
 swash = "0.2.10"
@@ -263,7 +260,6 @@ unicode-segmentation = "1.13.3"
 url = "2.5.8"
 uuid = { version = "1.29.2", features = ["v4"] }
 wayland-client = "0.31.15"
-wayland-cursor = "0.31.14"
 wayland-protocols = { version = "0.32.13", features = [
     "client",
     "staging",
@@ -277,13 +273,12 @@ wgpu = { version = "31.0.1", default-features = false, features = [
     "wgsl",
 ] }
 windows = "0.62.2"
-windows-core = "0.62.2"
 xkbcommon = { version = "0.9.0", default-features = false, features = ["wayland"] }
 yawc = { version = "0.5.0", default-features = false }
 zeroize = "1.9.1"
 
 # Workspace members
-ui_kit = { path = "crates/ui_kit" }
+ui = { path = "crates/ui" }
 candlestick = { path = "crates/widgets/candlestick" }
 coin_market_cap_fear_and_greed_index = { path = "crates/widgets/coin_market_cap_fear_and_greed_index" }
 cryptocurrency_etf = { path = "crates/widgets/cryptocurrency_etf" }
@@ -315,7 +310,6 @@ perpetual_statistics = { path = "crates/widgets/perpetual_statistics" }
 pentagon_pizza_index = { path = "crates/widgets/pentagon_pizza_index" }
 prediction_market = { path = "crates/widgets/prediction_market" }
 solana_wallet = { path = "crates/widgets/solana_wallet" }
-ui_core = { path = "crates/ui_core" }
 volume_heatmap = { path = "crates/widgets/volume_heatmap" }
 watch_list = { path = "crates/widgets/watch_list" }
 x = { path = "crates/widgets/x" }

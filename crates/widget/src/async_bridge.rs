@@ -12,7 +12,7 @@ use ahash::AHashMap;
 use parking_lot::Mutex;
 use tokio::{runtime::Handle, sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
-use ui_core::platform::types::Dispatcher;
+use ui::runtime::types::Dispatcher;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StreamEpoch(u64);

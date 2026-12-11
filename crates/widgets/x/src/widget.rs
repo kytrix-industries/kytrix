@@ -5,12 +5,12 @@ use i18n::Locale;
 use kytrix_model::{KytrixDataSource, MediaStore, MutationOutcome, XStreamEvent, XUserProfile};
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{
+use ui::{
+    kit::icon::IconName,
     math::{LogicalSize, px},
     text::shaper::TextShaper,
     tree::NodeId,
 };
-use ui_kit::kit::icon::IconName;
 use widget::prelude::*;
 
 use crate::{
@@ -215,15 +215,15 @@ impl XWidget {
     }
 
     fn measured_feed_viewport(&self, ctx: &WidgetContext<'_>) -> (f32, f32) {
-        if let Some(geom) = ctx.ui.window.tree.geometry(self.body_slot) {
+        if let Some(geom) = ctx.ui.window.node_geometry(self.body_slot) {
             let w = geom.world_rect.size.width.value();
             let h = geom.world_rect.size.height.value();
             if w > 40.0 && h > 24.0 {
                 return (w, h);
             }
         }
-        let est_w = (ctx.ui.window.viewport.width.value() - 16.0).max(240.0);
-        let est_h = (ctx.ui.window.viewport.height.value() - 48.0).max(160.0);
+        let est_w = (ctx.ui.window.viewport().width.value() - 16.0).max(240.0);
+        let est_h = (ctx.ui.window.viewport().height.value() - 48.0).max(160.0);
         (
             if est_w > 40.0 {
                 est_w
@@ -815,7 +815,7 @@ impl XWidget {
     }
 
     fn sync_layout_metrics(&mut self, ctx: &mut WidgetContext<'_>) {
-        let viewport = ctx.ui.window.viewport;
+        let viewport = ctx.ui.window.viewport();
         if viewport != self.last_viewport {
             self.last_viewport = viewport;
             self.body_dirty = true;
@@ -823,7 +823,7 @@ impl XWidget {
                 dialog.mark_shell_dirty();
             }
         }
-        if let Some(geom) = ctx.ui.window.tree.geometry(self.body_slot) {
+        if let Some(geom) = ctx.ui.window.node_geometry(self.body_slot) {
             let measured_w = geom.world_rect.size.width.value();
             let measured_h = geom.world_rect.size.height.value();
             if measured_w > 40.0
@@ -946,7 +946,7 @@ impl Widget for XWidget {
         let last_account_gen = ctx.host.account.generation();
         let last_language = ctx.host.language.current();
         let last_time_zone = ctx.host.current_time_zone(ctx.reactive);
-        let last_viewport = ctx.ui.window.viewport;
+        let last_viewport = ctx.ui.window.viewport();
 
         let matching_warm = init
             .warm

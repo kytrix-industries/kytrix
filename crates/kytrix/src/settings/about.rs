@@ -1,13 +1,6 @@
-use std::{rc::Rc, sync::Arc};
-
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
+use ui::{
     app::Window,
-    math::px,
-    style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
-    tree::NodeId,
-};
-use ui_kit::{
     controls::{
         button::{Button, ButtonTone},
         feedback::{
@@ -16,7 +9,10 @@ use ui_kit::{
         },
     },
     kit::{context::UiContext, icon::IconName, surface::Separator},
+    math::px,
+    style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole, Theme},
+    tree::NodeId,
 };
 
 use super::{
@@ -148,9 +144,7 @@ impl AboutView {
                 .flex_shrink(0.0)
                 .display_none()
         };
-        let _ = window
-            .tree
-            .set_layout_style(self.spinner_node, Rc::new(spin_lay));
+        let _ = window.set_layout_style(self.spinner_node, spin_lay);
 
         self.status_badge
             .set_content(window, status_label, status_tone, theme);
@@ -165,9 +159,7 @@ impl AboutView {
                 .width_percent(1.0)
                 .display_none()
         };
-        let _ = window
-            .tree
-            .set_layout_style(self.progress_wrap, Rc::new(prog_lay));
+        let _ = window.set_layout_style(self.progress_wrap, prog_lay);
 
         let banner_lay = match ctx.updater_phase {
             UpdaterPhase::ReadyToInstall { .. } => {
@@ -195,22 +187,17 @@ impl AboutView {
                 .width_percent(1.0)
                 .display_none(),
         };
-        let _ = window
-            .tree
-            .set_layout_style(self.banner_wrap, Rc::new(banner_lay));
+        let _ = window.set_layout_style(self.banner_wrap, banner_lay);
 
         let check_busy = matches!(
             ctx.updater_phase,
             UpdaterPhase::Checking | UpdaterPhase::Downloading { .. } | UpdaterPhase::Installing(_)
         );
-        if let Some(vis) = window.tree.visual_style(self.check_btn).cloned() {
-            let mut next_vis = (*vis).clone();
+        if let Some(mut next_vis) = window.visual_style(self.check_btn) {
             next_vis.opacity = if check_busy { 0.50 } else { 1.0 };
-            let _ = window
-                .tree
-                .set_visual_style(self.check_btn, Arc::new(next_vis));
+            let _ = window.set_visual_style(self.check_btn, next_vis);
         }
-        let _ = window.tree.merge_inherited_patch(
+        let _ = window.merge_inherited_patch(
             self.check_btn,
             InheritedPatch {
                 enabled: InheritValue::Value(!check_busy),
@@ -235,9 +222,7 @@ impl AboutView {
         } else {
             LayoutStyle::default().display_none()
         };
-        let _ = window
-            .tree
-            .set_layout_style(self.notes_wrap, Rc::new(notes_lay));
+        let _ = window.set_layout_style(self.notes_wrap, notes_lay);
     }
 }
 
@@ -304,14 +289,12 @@ pub(super) fn mount_about(
     );
     let spinner_node = Spinner::new(px(14.0)).mount(ui, status_row);
     if !show_spinner {
-        let _ = ui.window.tree.set_layout_style(
+        ui.set_layout_style(
             spinner_node,
-            Rc::new(
-                LayoutStyle::default()
-                    .size(px(14.0), px(14.0))
-                    .flex_shrink(0.0)
-                    .display_none(),
-            ),
+            LayoutStyle::default()
+                .size(px(14.0), px(14.0))
+                .flex_shrink(0.0)
+                .display_none(),
         );
     }
     let status_badge = Badge::new(status_label)

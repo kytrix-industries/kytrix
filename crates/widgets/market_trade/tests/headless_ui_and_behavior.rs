@@ -26,12 +26,12 @@ use market_trade::{MarketTradeTabConfig, MarketTradeWidget};
 use parking_lot::Mutex;
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     event::Modifiers,
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, px},
+    theme::{Density, MarketColorScheme},
 };
-use ui_kit::theme::{Density, MarketColorScheme};
 use widget::{
     prelude::*,
     test_support::{
@@ -349,7 +349,7 @@ fn descriptor_and_config_roundtrip() {
     assert_eq!(desc.id.as_str(), "kytrix.market_trade");
     assert_eq!(desc.display_name_key, "widget.names.market_trade");
     assert_eq!(desc.category, WidgetCategory::Market);
-    assert_eq!(desc.icon, ui_kit::kit::icon::IconName::Activity);
+    assert_eq!(desc.icon, ui::kit::icon::IconName::Activity);
     assert_eq!(desc.config_schema_version, WidgetConfigSchemaVersion::V1);
     assert_eq!(
         desc.instrument_role,
@@ -570,20 +570,18 @@ fn buy_sell_coloring_market_scheme_timezone_and_locale_switching() {
     assert_contains_text(harness.window(), "22:13:20.123");
     assert_contains_text(harness.window(), "--:--:--.---");
 
-    let intl_theme = harness.host.current_theme(&harness.headless.app.reactive);
+    let intl_theme = harness.host.current_theme(harness.headless.reactive());
     let buy_node = find_node_by_text(harness.window(), "100.10").expect("buy price node");
     let sell_node = find_node_by_text(harness.window(), "99.90").expect("sell price node");
     let buy_color = harness
         .window()
-        .texts
-        .get(buy_node.id)
+        .text_content(buy_node.id)
         .and_then(|c| c.style_override.as_ref())
         .expect("buy style")
         .color;
     let sell_color = harness
         .window()
-        .texts
-        .get(sell_node.id)
+        .text_content(sell_node.id)
         .and_then(|c| c.style_override.as_ref())
         .expect("sell style")
         .color;
@@ -595,7 +593,6 @@ fn buy_sell_coloring_market_scheme_timezone_and_locale_switching() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         let mut cfg = harness.host.theme.get_untracked(reactive).config;
@@ -606,20 +603,18 @@ fn buy_sell_coloring_market_scheme_timezone_and_locale_switching() {
             .refresh_theme_or_locale(window, reactive, &harness.host);
     }
     harness.pump_frame(16.6);
-    let asia_theme = harness.host.current_theme(&harness.headless.app.reactive);
+    let asia_theme = harness.host.current_theme(harness.headless.reactive());
     let buy_asia_node = find_node_by_text(harness.window(), "100.10").expect("buy asia node");
     let sell_asia_node = find_node_by_text(harness.window(), "99.90").expect("sell asia node");
     let buy_asia_color = harness
         .window()
-        .texts
-        .get(buy_asia_node.id)
+        .text_content(buy_asia_node.id)
         .and_then(|c| c.style_override.as_ref())
         .expect("buy asia style")
         .color;
     let sell_asia_color = harness
         .window()
-        .texts
-        .get(sell_asia_node.id)
+        .text_content(sell_asia_node.id)
         .and_then(|c| c.style_override.as_ref())
         .expect("sell asia style")
         .color;
@@ -777,7 +772,7 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, host| {
             register_hub(services, &hub_setup);
             host.set_instrument_formatter(format_test_instrument);
@@ -795,7 +790,6 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.stage_mut().activate_tab(
@@ -827,7 +821,6 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.stage_mut().activate_tab(
@@ -849,7 +842,6 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         let _ws2 = harness
@@ -884,7 +876,6 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(
@@ -913,7 +904,6 @@ fn multi_tab_switching_warm_cache_restore_and_follow_group_sync() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         harness.manager.stage_mut().with_pane_widget(

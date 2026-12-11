@@ -1,20 +1,18 @@
 use config::{AppConfig, DataTimeZone, MarketColorScheme, UiDensity};
 use i18n::Locale;
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
+use ui::{
     app::Window,
-    math::{LogicalEdges, px},
-    style::{LayoutStyle, VisualStyle},
-    tree::NodeId,
-};
-use ui_kit::{
     controls::{
         button::{Button, ButtonTone, SegmentedControl, SegmentedControlHandle, SegmentedOption},
         feedback::{Badge, BadgeTone},
         toggle::{Switch, SwitchHandle},
     },
     kit::{context::UiContext, surface::Separator},
+    math::{LogicalEdges, px},
+    style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole, Theme},
+    tree::NodeId,
 };
 
 use super::{

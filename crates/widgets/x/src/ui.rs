@@ -4,29 +4,27 @@ use ahash::AHashMap;
 use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     color::Color,
-    event::PointerButton,
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, LogicalPx, px},
-    platform::types::Dispatcher,
-    resources::{ImageContent, ImageFit},
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextContent, TextOverflow, TextSpan, TextWrap},
-    tree::{DirtyFlags, NodeId, NodeKind, VirtualListState},
-};
-use ui_kit::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
+    event::PointerButton,
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
         interactive::wire_click_handler,
         surface::ContentBox,
     },
+    math::{LogicalEdges, LogicalPoint, LogicalPx, px},
+    resources::{ImageContent, ImageFit},
+    runtime::types::Dispatcher,
+    style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::{TextContent, TextOverflow, TextSpan, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, blend_over},
+    tree::{NodeId, VirtualListState},
 };
 use widget::services::LanguageState;
 
@@ -67,33 +65,17 @@ pub enum UiAction {
 pub type UiActionQueue = Rc<RefCell<Vec<UiAction>>>;
 
 pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ctx.window.tree.children(parent).collect();
-    for child in children {
-        clear_subtree_layout_cache(ctx, child);
-        ctx.window.remove_node(child);
-    }
+    ctx.clear_children(parent);
     invalidate_ancestors_layout(ctx, parent);
 }
 
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let mut child = ctx.window.tree.first_child(node);
-        while let Some(next) = child {
-            stack.push(next);
-            child = ctx.window.tree.next_sibling(next);
-        }
-    }
     invalidate_ancestors_layout(ctx, root);
 }
 
-fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
-    let mut cursor = Some(start);
-    while let Some(node) = cursor {
-        cursor = ctx.window.tree.parent(node);
-    }
-    let root = ctx.window.tree.root();
-    ctx.window.tree.mark_dirty(root, DirtyFlags::LAYOUT);
+fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
+    let root = ctx.root();
+    ctx.window.mark_layout_dirty(root);
 }
 
 pub fn render_avatar(
@@ -709,51 +691,47 @@ fn render_tweet_text(
             underline: Some(true),
         })
         .collect();
-    let node = ctx
-        .window
-        .tree
-        .create_node(
-            parent,
-            NodeKind::Text(UiContext::alloc_text_id()),
-            Rc::new(LayoutStyle::default().width_percent(1.0).min_width(px(0.0))),
-            VisualStyle::default_arc(),
-        )
-        .expect("tweet text requires live parent");
-    ctx.window.texts.set(
-        node,
-        TextContent {
-            text,
-            spans,
-            style_override: Some(style),
-            version: 1,
-        },
+    let node = ctx.mount_text_styled(
+        parent,
+        text.clone(),
+        style.clone(),
+        LayoutStyle::default().width_percent(1.0).min_width(px(0.0)),
     );
+    if !spans.is_empty() {
+        ctx.window.set_text_content(
+            node,
+            TextContent {
+                text,
+                spans,
+                style_override: Some(style),
+                version: 1,
+            },
+        );
+    }
     ctx.window.mark_scene_dirty();
 
     if !links.is_empty() {
         ctx.set_cursor(node, Cursor::Pointer);
         let queue = Rc::clone(actions);
         let wake = dispatcher.clone();
-        ctx.window
-            .interaction
-            .on_event(node, EventPhase::Target, move |ev, _| {
-                if let RoutedEvent::Click {
+        ctx.window.on_event(node, EventPhase::Target, move |ev, _| {
+            if let RoutedEvent::Click {
+                position,
+                button: PointerButton::Primary,
+                ..
+            } = ev.event
+            {
+                queue.borrow_mut().push(UiAction::ClickTweetText {
+                    node,
                     position,
-                    button: PointerButton::Primary,
-                    ..
-                } = ev.event
-                {
-                    queue.borrow_mut().push(UiAction::ClickTweetText {
-                        node,
-                        position,
-                        links: Arc::clone(&links),
-                        fallback_url: fallback_url.clone(),
-                    });
-                    wake.wake();
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
+                    links: Arc::clone(&links),
+                    fallback_url: fallback_url.clone(),
+                });
+                wake.wake();
+                return Propagation::Stop;
+            }
+            Propagation::Continue
+        });
     }
     node
 }
@@ -884,7 +862,7 @@ fn render_media_tile(
             msg_style.wrap = TextWrap::NoWrap;
             msg_style.overflow = TextOverflow::Ellipsis;
             msg_style.max_lines = Some(1);
-            msg_style.align = ui_core::text::shaper::TextAlign::Center;
+            msg_style.align = ui::text::shaper::TextAlign::Center;
             ctx.mount_text_styled(
                 col,
                 failed_label,

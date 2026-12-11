@@ -1,0 +1,1298 @@
+use std::{
+    mem::{align_of, offset_of, size_of},
+    rc::Rc,
+    sync::Arc,
+};
+
+use bytes::Bytes;
+use image::ImageEncoder;
+use moxcms::ColorProfile;
+use proptest::prelude::*;
+
+use crate::{
+    animation::{
+        AnalyticSpring, AnimationTimeline, AnimationValue, Easing, GpuMotionSlot, MotionTable,
+        NodeMotionSnapshot, PropertyKind, RepeatMode, SpringConfig, TransitionCurve,
+    },
+    app::App,
+    chart::{
+        BarInstance, ChartContent, ChartLayer, ChartStore, ColoredMesh, ColoredVertex,
+        DiscInstance, GpuChartVertex, PolylineLayer, TessellatedChart,
+    },
+    color::Color,
+    event::{KeyCode, Modifiers},
+    headless::{HeadlessApp, HeadlessBackend},
+    math::{Affine2D, LogicalPoint, LogicalSize, ScaleFactor, Vec2, px},
+    resources::{
+        DecodedImage, ImageContent, ImageFit, ParsedSvg, ResourceId, ResourceManager,
+        decode_image_bytes,
+    },
+    scene::{
+        BackdropBlurItem, BatchPlan, ChartDrawItem, DisplayList, EffectQuad, GpuClipEntry,
+        RenderBatch, TexQuad, TexSource,
+    },
+    style::{Clip, LayoutStyle, ShadowStyle, TransformStyle, VisualStyle},
+    text::{
+        edit::TextEditor,
+        shaper::{TextAlign, TextContent, TextStyle},
+    },
+    tree::{ChartNodeId, FocusPolicy, ImageNodeId, NodeKind, TextNodeId},
+};
+
+#[test]
+fn static_wgsl_rust_abi_layout_proof() {
+    assert_eq!(size_of::<GpuClipEntry>(), 48);
+    assert_eq!(align_of::<GpuClipEntry>(), 4);
+    assert_eq!(offset_of!(GpuClipEntry, rect), 0);
+    assert_eq!(offset_of!(GpuClipEntry, radii), 16);
+    assert_eq!(offset_of!(GpuClipEntry, parent), 32);
+    assert_eq!(offset_of!(GpuClipEntry, motion_id), 36);
+
+    assert_eq!(size_of::<GpuMotionSlot>(), 80);
+    assert_eq!(offset_of!(GpuMotionSlot, affine_row0), 0);
+    assert_eq!(offset_of!(GpuMotionSlot, affine_row1), 16);
+    assert_eq!(offset_of!(GpuMotionSlot, color_override), 32);
+    assert_eq!(offset_of!(GpuMotionSlot, border_override), 48);
+    assert_eq!(offset_of!(GpuMotionSlot, params), 64);
+
+    assert_eq!(size_of::<EffectQuad>(), 240);
+    assert_eq!(offset_of!(EffectQuad, rect), 0);
+    assert_eq!(offset_of!(EffectQuad, radii), 16);
+    assert_eq!(offset_of!(EffectQuad, fills), 32);
+    assert_eq!(offset_of!(EffectQuad, border_shadow), 64);
+    assert_eq!(offset_of!(EffectQuad, rim), 128);
+    assert_eq!(offset_of!(EffectQuad, metrics), 192);
+    assert_eq!(offset_of!(EffectQuad, meta), 216);
+
+    assert_eq!(size_of::<TexQuad>(), 80);
+    assert_eq!(offset_of!(TexQuad, rect), 0);
+    assert_eq!(offset_of!(TexQuad, uv), 16);
+    assert_eq!(offset_of!(TexQuad, color), 32);
+    assert_eq!(offset_of!(TexQuad, radii), 48);
+    assert_eq!(offset_of!(TexQuad, meta), 64);
+
+    assert_eq!(size_of::<BackdropBlurItem>(), 48);
+    assert_eq!(size_of::<GpuChartVertex>(), 32);
+    assert_eq!(offset_of!(GpuChartVertex, pos), 0);
+    assert_eq!(offset_of!(GpuChartVertex, color), 8);
+    assert_eq!(offset_of!(GpuChartVertex, aa_coord), 24);
+    assert_eq!(offset_of!(GpuChartVertex, aa_feather), 28);
+}
+
+#[test]
+fn svg_vs_png_semitransparent_premul_parity_and_resource_dedupe() {
+    for alpha in [64u8, 128u8, 191u8, 255u8] {
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([220, 80, 40, alpha]));
+        img.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let png_dec = decode_image_bytes(&png_bytes).unwrap();
+        let af = alpha as f32 / 255.0;
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"rgb(220,80,40)\" fill-opacity=\"{af:.6}\"/></svg>"
+        );
+        let svg_dec = ParsedSvg::parse(svg.as_bytes())
+            .unwrap()
+            .rasterize(8, 8)
+            .unwrap();
+        for i in 0..png_dec.pixels.len() {
+            assert!(
+                png_dec.pixels[i].abs_diff(svg_dec.pixels[i]) <= 1,
+                "alpha={alpha} byte={i} png={} svg={}",
+                png_dec.pixels[i],
+                svg_dec.pixels[i]
+            );
+        }
+    }
+
+    let bad = DecodedImage::from_premul_rgba8(10, 10, Bytes::from_static(&[1, 2, 3]));
+    assert_eq!((bad.width, bad.height, bad.pixels.len()), (0, 0, 0));
+
+    let mut rm = ResourceManager::new(1024);
+    let raw = Bytes::from(vec![255u8; 16]);
+    let id_4x1 = rm.register_decoded_image(DecodedImage::from_premul_rgba8(4, 1, raw.clone()));
+    let id_2x2 = rm.register_decoded_image(DecodedImage::from_premul_rgba8(2, 2, raw));
+    assert_ne!(id_4x1, id_2x2);
+}
+
+#[test]
+fn zero_size_clip_blocks_all_pixels_and_multi_window_shared_atlas_renders() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let w1 = app
+        .create_window(
+            "win1",
+            LogicalSize::new(px(160.0), px(80.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+    let w2 = app
+        .create_window(
+            "win2",
+            LogicalSize::new(px(160.0), px(80.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+
+    let (t1, t2) = {
+        let win1 = app.window_mut(w1).unwrap();
+        win1.set_clear_color(Color::BLACK);
+        let r1 = win1.root();
+        let zclip = win1
+            .create_box(
+                r1,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.3), px(10.3))
+                    .size(px(0.0), px(20.0))
+                    .clip(Clip::Bounds),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        win1.create_box(
+            zclip,
+            LayoutStyle::default().size(px(40.0), px(40.0)),
+            VisualStyle::default().with_background(Color::WHITE),
+        )
+        .unwrap();
+        let tn1 = win1
+            .create_text(
+                r1,
+                TextNodeId(1),
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(8.0), px(36.0)),
+                VisualStyle::default(),
+                TextContent::styled("Hello", TextStyle::default().with_color(Color::WHITE)),
+            )
+            .unwrap();
+
+        let win2 = app.window_mut(w2).unwrap();
+        win2.set_clear_color(Color::BLACK);
+        let r2 = win2.root();
+        let tn2 = win2
+            .create_text(
+                r2,
+                TextNodeId(2),
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(8.0), px(36.0)),
+                VisualStyle::default(),
+                TextContent::styled("Hello", TextStyle::default().with_color(Color::WHITE)),
+            )
+            .unwrap();
+        (tn1, tn2)
+    };
+
+    app.step_window(w1, 16.0).unwrap();
+    let img1 = app.readback(w1).unwrap();
+    for y in 8..32u32 {
+        for x in 8..50u32 {
+            assert_eq!(img1.pixel_at(x, y)[0], 0);
+        }
+    }
+    app.step_window(w2, 16.0).unwrap();
+
+    app.window_mut(w1).unwrap().set_text_content(
+        t1,
+        TextContent::styled("World89", TextStyle::default().with_color(Color::WHITE)),
+    );
+    app.window_mut(w1).unwrap().mark_scene_dirty();
+    app.step_window(w1, 16.0).unwrap();
+
+    app.window_mut(w2).unwrap().set_text_content(
+        t2,
+        TextContent::styled("World89", TextStyle::default().with_color(Color::WHITE)),
+    );
+    app.window_mut(w2).unwrap().mark_scene_dirty();
+    app.step_window(w2, 16.0).unwrap();
+    let img2 = app.readback(w2).unwrap();
+    let lit = img2
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 40)
+        .count();
+    assert!(
+        lit > 40,
+        "window 2 must render newly rasterized glyphs, lit={lit}"
+    );
+}
+
+#[test]
+fn warp_vs_auto_visual_parity() {
+    let render = |backend| {
+        let mut app = HeadlessApp::new(backend);
+        let win = app.create_window(
+            "parity",
+            LogicalSize::new(px(160.0), px(96.0)),
+            ScaleFactor::new(1.25),
+        )?;
+        {
+            let w = app.window_mut(win).unwrap();
+            let root = w.root();
+            w.create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(12.0), px(12.0))
+                    .size(px(120.0), px(60.0)),
+                VisualStyle::default()
+                    .with_background(Color::hex(0x283040))
+                    .with_border(px(1.0), Color::hex(0x60A5FA))
+                    .with_radius(px(8.0)),
+            )
+            .unwrap();
+        }
+        app.step_window(win, 16.0)?;
+        app.readback(win)
+    };
+    let auto = render(HeadlessBackend::WgpuAuto).unwrap();
+    if let Ok(sw) = render(HeadlessBackend::WgpuSoftware) {
+        let diff = sw.diff(&auto, 2).unwrap();
+        assert!(diff.differing_ratio() < 0.01, "diff={diff:?}");
+    }
+}
+
+#[derive(Clone, Debug)]
+enum PrimSpec {
+    Quad {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        shadow: f32,
+        moved: bool,
+    },
+    Tex {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        page: u16,
+    },
+}
+
+fn arb_prim() -> impl Strategy<Value = PrimSpec> {
+    prop_oneof![
+        (
+            0.0f32..180.0,
+            0.0f32..180.0,
+            4.0f32..40.0,
+            4.0f32..40.0,
+            prop_oneof![Just(0.0f32), Just(6.0f32), Just(f32::NAN)],
+            any::<bool>()
+        )
+            .prop_map(|(x, y, w, h, shadow, moved)| PrimSpec::Quad {
+                x,
+                y,
+                w,
+                h,
+                shadow,
+                moved
+            }),
+        (
+            0.0f32..180.0,
+            0.0f32..180.0,
+            4.0f32..32.0,
+            4.0f32..32.0,
+            0u16..3u16
+        )
+            .prop_map(|(x, y, w, h, page)| PrimSpec::Tex { x, y, w, h, page }),
+    ]
+}
+
+fn rect_overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+}
+
+proptest! {
+    #[test]
+    fn prop_batch_plan_painters_algorithm_order_proof(
+        prims in prop::collection::vec(arb_prim(), 1..48),
+    ) {
+        let mut app = App::new();
+        let wid = app.create_window("bp", LogicalSize::new(px(256.0), px(256.0)), ScaleFactor::ONE);
+        let root = app.window(wid).unwrap().root();
+        let mut motion = MotionTable::new();
+        let (moved_slot, _) = motion.bind_node_with_parent(
+            root,
+            0,
+            Vec2::ZERO,
+            1.0,
+            NodeMotionSnapshot {
+                translate: Vec2::new(60.0, 0.0),
+                ..NodeMotionSnapshot::IDENTITY
+            },
+        );
+
+        let mut dl = DisplayList::new();
+        dl.reset([256, 256], Color::BLACK);
+        let mut footprints: Vec<[f32; 4]> = Vec::new();
+        for (idx, p) in prims.iter().enumerate() {
+            let tag = idx as u32 + 1;
+            match *p {
+                PrimSpec::Quad { x, y, w, h, shadow, moved } => {
+                    let mid = if moved { moved_slot } else { 0 };
+                    let mut q = EffectQuad::solid([x, y, w, h], [0.0; 4], [1.0; 4], 0, mid);
+                    q.meta[4] = tag;
+                    let pad = if shadow != 0.0 {
+                        q.meta[3] = 1;
+                        q.metrics[1] = shadow;
+                        let sb = if shadow.is_finite() && shadow > 0.0 { shadow } else { 0.0 };
+                        (sb * 2.5 + 2.0).max(2.0)
+                    } else {
+                        1.0
+                    };
+                    let dx = if moved { 60.0 } else { 0.0 };
+                    footprints.push([x - pad + dx, y - pad, w + pad * 2.0, h + pad * 2.0]);
+                    dl.emit_quad(q);
+                }
+                PrimSpec::Tex { x, y, w, h, page } => {
+                    let q = TexQuad {
+                        rect: [x, y, w, h],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [1.0; 4],
+                        radii: [0.0; 4],
+                        meta: [0, 0, TexQuad::MODE_MASK, tag],
+                    };
+                    footprints.push([x, y, w, h]);
+                    dl.emit_tex_quad(q, TexSource::Atlas(page));
+                }
+            }
+        }
+
+        let mut plan = BatchPlan::default();
+        plan.rebuild(&dl, Some(&motion));
+        let mut out_order = Vec::new();
+        for b in &plan.batches {
+            match *b {
+                RenderBatch::Quads { start, count } => {
+                    for q in &plan.quads[start as usize..(start + count) as usize] {
+                        out_order.push(q.meta[4] as usize - 1);
+                    }
+                }
+                RenderBatch::TexQuads { start, count, .. } => {
+                    for q in &plan.tex_quads[start as usize..(start + count) as usize] {
+                        out_order.push(q.meta[3] as usize - 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        prop_assert_eq!(out_order.len(), footprints.len());
+        let mut pos_in_plan = vec![0usize; footprints.len()];
+        for (rank, &orig_idx) in out_order.iter().enumerate() {
+            pos_in_plan[orig_idx] = rank;
+        }
+        for i in 0..footprints.len() {
+            for j in (i + 1)..footprints.len() {
+                if rect_overlaps(footprints[i], footprints[j]) {
+                    prop_assert!(
+                        pos_in_plan[i] < pos_in_plan[j],
+                        "painter's order violated for overlapping pair ({i}, {j})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_chart_tessellation_bounded_and_valid_indices(
+        x0 in prop_oneof![0.0f32..500.0f32, Just(67_108_864.0f32), Just(f32::NAN)],
+        dx in prop_oneof![0.0f32..200.0f32, Just(1e8f32)],
+        dash in prop_oneof![0.0f32..20.0f32, Just(1e-10f32), Just(f32::NAN)],
+        gap in prop_oneof![0.0f32..20.0f32, Just(1e-10f32), Just(f32::INFINITY)],
+        closed in any::<bool>(),
+        bad_idx in prop::collection::vec(0u32..20u32, 0..18),
+    ) {
+        let mut content = ChartContent::new();
+        content.push_bars(vec![BarInstance::candle(x0, 6.0, 10.0, 20.0, 5.0, 25.0, Color::WHITE).with_glow(4.0, 0.5)]);
+        let mut pl = PolylineLayer::new(
+            vec![
+                LogicalPoint::new(px(x0), px(10.0)),
+                LogicalPoint::new(px(x0 + dx), px(10.0)),
+                LogicalPoint::new(px(x0 + dx), px(30.0)),
+            ],
+            px(1.5),
+            Color::hex(0x60A5FA),
+        )
+        .closed(closed);
+        pl = pl.with_dash(dash, gap);
+        content.push_polyline(pl);
+        content.layers.push(ChartLayer::Discs(vec![
+            DiscInstance::new(LogicalPoint::new(px(x0), px(20.0)), 4.0, Color::WHITE).with_glow(3.0, 0.4),
+        ]));
+        content.push_mesh(ColoredMesh {
+            vertices: vec![
+                ColoredVertex::new(0.0, 0.0, Color::WHITE),
+                ColoredVertex::new(10.0, 0.0, Color::WHITE),
+                ColoredVertex::new(5.0, 10.0, Color::WHITE),
+            ],
+            indices: bad_idx,
+        });
+        let mut tess = TessellatedChart::default();
+        tess.build_from_content(&content, LogicalPoint::ZERO, ScaleFactor::new(1.25));
+        prop_assert_eq!(tess.indices.len() % 3, 0);
+        for &idx in &tess.indices {
+            prop_assert!((idx as usize) < tess.vertices.len());
+        }
+        for v in &tess.vertices {
+            prop_assert!(v.pos[0].is_finite() && v.pos[1].is_finite());
+            prop_assert!(v.color.iter().all(|c| c.is_finite()));
+            prop_assert!(v.aa_coord.is_finite() && v.aa_feather.is_finite());
+        }
+        let mut store = ChartStore::default();
+        let mut app = App::new();
+        let wid = app.create_window("cs", LogicalSize::new(px(100.0), px(100.0)), ScaleFactor::ONE);
+        let root = app.window(wid).unwrap().root();
+        store.set(root, content);
+        let got = store.get_or_tessellate(root, LogicalPoint::ZERO, ScaleFactor::ONE);
+        prop_assert!(got.is_some());
+        store.remove(root);
+        prop_assert!(store.get(root).is_none());
+    }
+}
+
+#[test]
+fn animation_spring_critical_bezier_bisect_timeline_and_motion_table() {
+    assert_eq!(SpringConfig::default(), SpringConfig::SNAPPY);
+
+    let nan_sp = AnalyticSpring::new(SpringConfig::SNAPPY, f64::NAN, 10.0, f64::INFINITY);
+    assert!(nan_sp.sample(0.05).0.is_finite());
+
+    let crit = AnalyticSpring::new(SpringConfig::new(100.0, 20.0, 1.0), 0.0, 100.0, 10.0);
+    assert!(crit.settle_duration() > 0.0);
+    let (cv, cvel) = crit.sample(0.1);
+    assert!(cv.is_finite() && cvel.is_finite());
+
+    let over = AnalyticSpring::new(SpringConfig::new(100.0, 40.0, 1.0), 0.0, 100.0, 0.0);
+    assert!(over.settle_duration() > 0.0);
+    let (ov_p, ov_v) = over.sample(0.1);
+    assert!(ov_p.is_finite() && ov_v.is_finite());
+
+    let settled_now = AnalyticSpring::new(SpringConfig::SNAPPY, 5.0, 5.0, 0.0);
+    assert_eq!(settled_now.settle_duration(), 0.0);
+    let high_vel = AnalyticSpring::new(SpringConfig::new(1e8, 100.0, 1.0), 0.0, 0.0, 1.0);
+    assert!(high_vel.settle_duration() > 0.0);
+
+    let bisect_v = Easing::CubicBezier(0.0, 0.0, 0.0, 1.0).eval(5e-4);
+    assert!(bisect_v.is_finite() && bisect_v > 0.0);
+    let ease = Easing::CubicBezier(0.25, 0.1, 0.25, 1.0);
+    assert_eq!(ease.eval(0.0), 0.0);
+    assert_eq!(ease.eval(1.0), 1.0);
+    assert!(ease.eval(0.5).is_finite());
+
+    assert_eq!(AnimationValue::Color(Color::WHITE).as_scalar(), 1.0);
+    assert_eq!(AnimationValue::Color(Color::WHITE).as_color(), Color::WHITE);
+    assert_eq!(
+        AnimationValue::Scalar(0.5).as_color(),
+        Color::srgb(0.5, 0.5, 0.5, 1.0)
+    );
+
+    assert!(
+        NodeMotionSnapshot {
+            rim_boost: Some(1.0),
+            ..NodeMotionSnapshot::IDENTITY
+        }
+        .is_effective_identity()
+    );
+    assert!(
+        !NodeMotionSnapshot {
+            rim_boost: Some(2.0),
+            ..NodeMotionSnapshot::IDENTITY
+        }
+        .is_effective_identity()
+    );
+
+    let mut app = App::new();
+    let wid = app.create_window(
+        "anim-cov",
+        LogicalSize::new(px(100.0), px(100.0)),
+        ScaleFactor::ONE,
+    );
+    let root = app.window(wid).unwrap().root();
+    let n2 = app
+        .window_mut(wid)
+        .unwrap()
+        .create_box(root, LayoutStyle::default(), VisualStyle::default())
+        .unwrap();
+
+    let mut tl = AnimationTimeline::new();
+    tl.sync_clock(f64::NAN);
+    assert!(!tl.has_any_for(root));
+    assert_eq!(tl.advance(f64::NAN), 0);
+
+    let h_delay = tl.start_scalar(
+        Some(root),
+        PropertyKind::CustomScalar,
+        0.0,
+        1.0,
+        TransitionCurve::Timed {
+            duration_s: 0.0,
+            easing: Easing::Linear,
+            repeat: RepeatMode::Once,
+        },
+        0.5,
+    );
+    assert!(tl.has_any_for(root));
+    assert!(tl.node_motion_state(root).is_some());
+    assert_eq!(tl.advance(0.1), 0);
+    assert_eq!(tl.advance(0.6), 1);
+    assert!(tl.is_finished(h_delay));
+    tl.cancel(h_delay);
+    tl.cancel(h_delay);
+
+    let _ = tl.start_scalar(
+        None,
+        PropertyKind::Opacity,
+        0.0,
+        1.0,
+        TransitionCurve::Timed {
+            duration_s: f64::NAN,
+            easing: Easing::Linear,
+            repeat: RepeatMode::Once,
+        },
+        f64::NAN,
+    );
+
+    let _ =
+        tl.start_scalar_phase_locked(None, PropertyKind::Opacity, 0.0, 1.0, 0.0, Easing::Linear);
+    let _ = tl.start_scalar_phase_locked(
+        Some(root),
+        PropertyKind::Opacity,
+        0.0,
+        1.0,
+        1.0,
+        Easing::Linear,
+    );
+    tl.set_reduce_motion(true);
+    tl.set_reduce_motion(false);
+    assert!(!tl.reduce_motion());
+
+    assert_eq!(GpuMotionSlot::default(), GpuMotionSlot::IDENTITY);
+    let ov = GpuMotionSlot::from_snapshot_scaled(
+        NodeMotionSnapshot {
+            translate: Vec2::new(1e38, 0.0),
+            ..NodeMotionSnapshot::IDENTITY
+        },
+        Vec2::ZERO,
+        100.0,
+    );
+    assert_eq!(ov.affine(), Affine2D::IDENTITY);
+    let bad_dpr =
+        GpuMotionSlot::from_snapshot_scaled(NodeMotionSnapshot::IDENTITY, Vec2::ZERO, 0.0);
+    assert_eq!(bad_dpr.affine(), Affine2D::IDENTITY);
+
+    let mut table = MotionTable::new();
+    let gen0 = table.generation();
+    let (o1, _) = table.bind_node_full(
+        root,
+        0,
+        Vec2::ZERO,
+        1.0,
+        NodeMotionSnapshot::IDENTITY,
+        false,
+        [0.0, 0.0, 20.0, 20.0],
+        Affine2D::translate(5.0, 6.0),
+    );
+    let (o1_reuse, _) = table.bind_node_full(
+        root,
+        0,
+        Vec2::ZERO,
+        1.0,
+        NodeMotionSnapshot::IDENTITY,
+        false,
+        [0.0, 0.0, 20.0, 20.0],
+        Affine2D::IDENTITY,
+    );
+    assert_eq!(o1, o1_reuse);
+    let (_, i2) = table.bind_node_with_parent(n2, 0, Vec2::ZERO, 1.0, NodeMotionSnapshot::IDENTITY);
+    let (o1_new, _) =
+        table.bind_node_with_parent(root, i2, Vec2::ZERO, 1.0, NodeMotionSnapshot::IDENTITY);
+    assert_ne!(o1_new, o1);
+    let _ = table.bind_node_with_parent(n2, 999, Vec2::ZERO, 1.0, NodeMotionSnapshot::IDENTITY);
+    assert!(table.generation() > gen0);
+    table.remove_node(root);
+    let _ = table.refresh_from_timeline(&tl);
+}
+
+#[test]
+fn chart_vertical_axis_bars_mesh_and_missing_store() {
+    assert!(
+        ColoredMesh::area_strip(&[], 10.0, Color::WHITE, Color::BLACK)
+            .vertices
+            .is_empty()
+    );
+    assert!(
+        ColoredMesh::area_strip(
+            &[LogicalPoint::new(px(1.0), px(2.0))],
+            10.0,
+            Color::WHITE,
+            Color::BLACK,
+        )
+        .vertices
+        .is_empty()
+    );
+    let strip = ColoredMesh::area_strip(
+        &[
+            LogicalPoint::new(px(0.0), px(10.0)),
+            LogicalPoint::new(px(20.0), px(5.0)),
+        ],
+        30.0,
+        Color::WHITE,
+        Color::BLACK,
+    );
+    assert_eq!(strip.vertices.len(), 4);
+    assert_eq!(strip.indices.len(), 6);
+
+    let mut content = ChartContent::new();
+    let mut nan_bar = BarInstance::volume_bar(10.0, 4.0, 10.0, 20.0, Color::WHITE);
+    nan_bar.x_center = f32::NAN;
+    let mut no_body = BarInstance::volume_bar(20.0, 0.0, 10.0, 20.0, Color::WHITE);
+    no_body.body_width = 0.0;
+    let transp_body = BarInstance::volume_bar(30.0, 4.0, 10.0, 20.0, Color::TRANSPARENT);
+    let mut nan_wick = BarInstance::candle(40.0, 4.0, 10.0, 20.0, 5.0, 25.0, Color::WHITE);
+    nan_wick.wick_width = f32::NAN;
+    let mut transp_wick = BarInstance::candle(50.0, 4.0, 10.0, 20.0, 5.0, 25.0, Color::WHITE);
+    transp_wick.wick_color = Color::TRANSPARENT;
+    let flat_wick = BarInstance::candle(60.0, 4.0, 10.0, 20.0, 15.0, 15.0, Color::WHITE);
+    content.push_bars(vec![
+        nan_bar,
+        BarInstance::volume_bar(15.0, 4.0, 10.0, 20.0, Color::WHITE),
+        no_body,
+        transp_body,
+        nan_wick,
+        transp_wick,
+        flat_wick,
+    ]);
+
+    content.push_polyline(PolylineLayer::new(
+        vec![LogicalPoint::new(px(1.0), px(1.0))],
+        px(1.0),
+        Color::WHITE,
+    ));
+    content.push_polyline(PolylineLayer::new(
+        vec![
+            LogicalPoint::new(px(1.0), px(1.0)),
+            LogicalPoint::new(px(2.0), px(2.0)),
+        ],
+        px(f32::NAN),
+        Color::WHITE,
+    ));
+    content.push_polyline(PolylineLayer::new(
+        vec![
+            LogicalPoint::new(px(1.0), px(1.0)),
+            LogicalPoint::new(px(2.0), px(2.0)),
+        ],
+        px(0.0),
+        Color::WHITE,
+    ));
+    content.push_polyline(PolylineLayer::new(
+        vec![
+            LogicalPoint::new(px(1.0), px(1.0)),
+            LogicalPoint::new(px(2.0), px(2.0)),
+        ],
+        px(1.0),
+        Color::TRANSPARENT,
+    ));
+    content.push_polyline(PolylineLayer::new(
+        vec![
+            LogicalPoint::new(px(10.0), px(10.0)),
+            LogicalPoint::new(px(10.0), px(50.0)),
+        ],
+        px(1.0),
+        Color::WHITE,
+    ));
+    content.push_polyline(
+        PolylineLayer::new(
+            vec![
+                LogicalPoint::new(px(20.0), px(10.0)),
+                LogicalPoint::new(px(20.0), px(50.0)),
+            ],
+            px(1.0),
+            Color::WHITE,
+        )
+        .with_dash(4.0, 4.0),
+    );
+    content.push_polyline(PolylineLayer::new(
+        vec![
+            LogicalPoint::new(px(30.0), px(10.0)),
+            LogicalPoint::new(px(30.0), px(10.0)),
+        ],
+        px(1.0),
+        Color::WHITE,
+    ));
+    content.push_polyline(PolylineLayer::new(
+        vec![
+            LogicalPoint::new(px(10.0), px(10.0)),
+            LogicalPoint::new(px(50.0), px(10.0)),
+        ],
+        px(1.0),
+        Color::WHITE,
+    ));
+    content.push_polyline(
+        PolylineLayer::new(
+            vec![
+                LogicalPoint::new(px(10.0), px(20.0)),
+                LogicalPoint::new(px(50.0), px(20.0)),
+            ],
+            px(1.0),
+            Color::WHITE,
+        )
+        .with_dash(4.0, 4.0),
+    );
+    content.push_polyline(PolylineLayer::new(
+        vec![
+            LogicalPoint::new(px(10.0), px(10.0)),
+            LogicalPoint::new(px(30.0), px(30.0)),
+        ],
+        px(1.0),
+        Color::WHITE,
+    ));
+    content.push_polyline(
+        PolylineLayer::new(
+            vec![
+                LogicalPoint::new(px(10.0), px(10.0)),
+                LogicalPoint::new(px(10.0), px(10.0)),
+                LogicalPoint::new(px(40.0), px(20.0)),
+            ],
+            px(1.0),
+            Color::WHITE,
+        )
+        .with_dash(4.0, 4.0),
+    );
+    content.layers.push(ChartLayer::Discs(vec![
+        DiscInstance::new(LogicalPoint::new(px(10.0), px(10.0)), 3.0, Color::WHITE),
+        DiscInstance::new(LogicalPoint::new(px(20.0), px(10.0)), 3.0, Color::WHITE)
+            .with_glow(4.0, 0.5),
+    ]));
+
+    let mut tess = TessellatedChart::default();
+    tess.build_from_content(&content, LogicalPoint::ZERO, ScaleFactor::ONE);
+    assert!(!tess.is_empty());
+
+    let mut store = ChartStore::default();
+    let mut app = App::new();
+    let wid = app.create_window(
+        "ch-miss",
+        LogicalSize::new(px(100.0), px(100.0)),
+        ScaleFactor::ONE,
+    );
+    let root = app.window(wid).unwrap().root();
+    assert!(
+        store
+            .get_or_tessellate(root, LogicalPoint::ZERO, ScaleFactor::ONE)
+            .is_none()
+    );
+}
+
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn png_with_icc(icc: Option<Vec<u8>>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut enc = image::codecs::png::PngEncoder::new(&mut buf);
+    if let Some(profile) = icc {
+        enc.set_icc_profile(profile).unwrap();
+    }
+    let pixels = [
+        200u8, 80, 40, 128, 200, 80, 40, 128, 200, 80, 40, 128, 200, 80, 40, 128,
+    ];
+    enc.write_image(&pixels, 2, 2, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    buf
+}
+
+#[test]
+fn resources_decode_exif_icc_errors_and_svg_lru_eviction() {
+    assert!(decode_image_bytes(b"not an image").is_err());
+
+    let valid_png = png_with_icc(None);
+    assert!(decode_image_bytes(&valid_png[..valid_png.len() - 12]).is_err());
+
+    let mut base_rect = Vec::new();
+    let rect_img = image::RgbaImage::from_pixel(2, 3, image::Rgba([100, 150, 200, 255]));
+    rect_img
+        .write_to(
+            &mut std::io::Cursor::new(&mut base_rect),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    let mut exif_data = Vec::new();
+    exif_data.extend_from_slice(b"II");
+    exif_data.extend_from_slice(&42u16.to_le_bytes());
+    exif_data.extend_from_slice(&8u32.to_le_bytes());
+    exif_data.extend_from_slice(&1u16.to_le_bytes());
+    exif_data.extend_from_slice(&0x0112u16.to_le_bytes());
+    exif_data.extend_from_slice(&3u16.to_le_bytes());
+    exif_data.extend_from_slice(&1u32.to_le_bytes());
+    exif_data.extend_from_slice(&6u16.to_le_bytes());
+    exif_data.extend_from_slice(&[0u8, 0u8]);
+    exif_data.extend_from_slice(&0u32.to_le_bytes());
+    let mut exif_chunk = Vec::new();
+    exif_chunk.extend_from_slice(&(exif_data.len() as u32).to_be_bytes());
+    exif_chunk.extend_from_slice(b"eXIf");
+    exif_chunk.extend_from_slice(&exif_data);
+    let crc = png_crc32(&exif_chunk[4..]);
+    exif_chunk.extend_from_slice(&crc.to_be_bytes());
+    let mut oriented_png = Vec::with_capacity(base_rect.len() + exif_chunk.len());
+    oriented_png.extend_from_slice(&base_rect[..33]);
+    oriented_png.extend_from_slice(&exif_chunk);
+    oriented_png.extend_from_slice(&base_rect[33..]);
+    let oriented_dec = decode_image_bytes(&oriented_png).unwrap();
+    assert_eq!((oriented_dec.width, oriented_dec.height), (3, 2));
+
+    let p3_icc = ColorProfile::new_display_p3().encode().unwrap();
+    let p3_dec = decode_image_bytes(&png_with_icc(Some(p3_icc))).unwrap();
+    assert_eq!(p3_dec.pixels[3], 128);
+
+    let gray_icc = ColorProfile::new_gray_with_gamma(2.2).encode().unwrap();
+    assert!(decode_image_bytes(&png_with_icc(Some(gray_icc))).is_ok());
+    assert!(decode_image_bytes(&png_with_icc(Some(vec![1, 2, 3, 4]))).is_ok());
+
+    assert!(ParsedSvg::parse(b"not svg").is_err());
+
+    let mut rm = ResourceManager::new(64);
+    assert!(rm.load_svg_sync(Bytes::from_static(b"not svg")).is_err());
+
+    let oversized = DecodedImage::from_premul_rgba8(8, 8, Bytes::from(vec![255u8; 256]));
+    let big_id = rm.register_decoded_image(oversized);
+    assert!(rm.image(big_id).is_some());
+
+    let mut rm2 = ResourceManager::new(64);
+    let img_a = DecodedImage::from_premul_rgba8(4, 4, Bytes::from(vec![10u8; 64]));
+    let img_b = DecodedImage::from_premul_rgba8(4, 4, Bytes::from(vec![20u8; 64]));
+    let id_a = rm2.register_decoded_image(img_a.clone());
+    let _ = rm2.register_decoded_image(img_b);
+    assert!(rm2.image(id_a).is_none());
+    let id_a2 = rm2.register_decoded_image(img_a.clone());
+    assert_eq!(id_a, id_a2);
+    let id_a3 = rm2.register_decoded_image(img_a);
+    assert_eq!(id_a, id_a3);
+    assert!(rm2.image(ResourceId(999)).is_none());
+
+    let svg_raw = Bytes::from_static(
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"white\"/></svg>",
+    );
+    let mut rm3 = ResourceManager::new(128);
+    let svg_id = rm3.load_svg_sync(svg_raw.clone()).unwrap();
+    assert_eq!(rm3.load_svg_sync(svg_raw).unwrap(), svg_id);
+    let img_id = rm3.register_decoded_image(DecodedImage::from_premul_rgba8(
+        2,
+        2,
+        Bytes::from(vec![255u8; 16]),
+    ));
+    assert!(rm3.image(svg_id).is_none());
+    assert!(rm3.svg_raster(ResourceId(999), 4, 4).is_none());
+    assert!(rm3.svg_raster(img_id, 4, 4).is_none());
+
+    let r1 = rm3.svg_raster(svg_id, 2, 2).unwrap();
+    let r2 = rm3.svg_raster(svg_id, 4, 4).unwrap();
+    let r2_hit = rm3.svg_raster(svg_id, 4, 4).unwrap();
+    assert!(Arc::ptr_eq(&r2, &r2_hit));
+    assert_eq!(r1.width, 2);
+    let r3 = rm3.svg_raster(svg_id, 6, 6).unwrap();
+    assert_eq!(r3.width, 6);
+    assert!(rm3.eviction_count() >= 1);
+}
+
+#[test]
+fn scene_batch_plan_transforms_shadows_images_and_text_editor_align() {
+    let mut dl = DisplayList::new();
+    dl.pop_clip();
+    dl.emit_chart(ChartDrawItem {
+        clip_id: 0,
+        motion_id: 0,
+        tess: Arc::new(TessellatedChart::default()),
+    });
+    assert!(dl.charts.is_empty());
+
+    dl.reset([256, 256], Color::BLACK);
+    dl.items.push(RenderBatch::TexQuads {
+        start: 0,
+        count: 0,
+        source: TexSource::Atlas(0),
+    });
+    dl.emit_quad(EffectQuad::solid(
+        [10.0, 10.0, 20.0, 20.0],
+        [0.0; 4],
+        [1.0; 4],
+        0,
+        1,
+    ));
+    for (idx, rect) in [
+        [10.0, 10.0, 0.0, 10.0],
+        [10.0, 10.0, 10.0, 0.0],
+        [10.0, 10.0, f32::INFINITY, 10.0],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        dl.emit_tex_quad(
+            TexQuad {
+                rect,
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0; 4],
+                radii: [0.0; 4],
+                meta: [0, 1, TexQuad::MODE_MASK, 0],
+            },
+            TexSource::Atlas(idx as u16),
+        );
+    }
+    let mut plan = BatchPlan::default();
+    plan.rebuild(&dl, None);
+    assert!(plan.draw_call_count >= 1);
+
+    let mut mt_app = App::new();
+    let mt_wid = mt_app.create_window(
+        "xf-rect",
+        LogicalSize::new(px(100.0), px(100.0)),
+        ScaleFactor::ONE,
+    );
+    let mt_root = mt_app.window(mt_wid).unwrap().root();
+    let mt_child = mt_app
+        .window_mut(mt_wid)
+        .unwrap()
+        .create_box(mt_root, LayoutStyle::default(), VisualStyle::default())
+        .unwrap();
+    let mut mt = MotionTable::new();
+    let (id_slot, _) =
+        mt.bind_node_with_parent(mt_root, 0, Vec2::ZERO, 1.0, NodeMotionSnapshot::IDENTITY);
+    let (moved_slot, _) = mt.bind_node_full(
+        mt_child,
+        0,
+        Vec2::ZERO,
+        1.0,
+        NodeMotionSnapshot::IDENTITY,
+        false,
+        [0.0, 0.0, 20.0, 20.0],
+        Affine2D::translate(5.0, 5.0),
+    );
+    let mut dl2 = DisplayList::new();
+    dl2.reset([256, 256], Color::BLACK);
+    for (idx, mid) in [0u32, id_slot, moved_slot].into_iter().enumerate() {
+        dl2.emit_tex_quad(
+            TexQuad {
+                rect: [10.0, 10.0, 20.0, 20.0],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0; 4],
+                radii: [0.0; 4],
+                meta: [0, mid, TexQuad::MODE_MASK, 0],
+            },
+            TexSource::Atlas(idx as u16),
+        );
+    }
+    plan.rebuild(&dl2, Some(&mt));
+    assert!(plan.draw_call_count >= 1);
+
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "scene-cov",
+            LogicalSize::new(px(400.0), px(300.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+
+    let (ed_end, ed_center, ed_start) = {
+        let w = app.window_mut(win).unwrap();
+        let root = w.root();
+        let _ = w.set_layout_style(root, LayoutStyle::default().column().fill());
+
+        let blur1 = w
+            .create_box(
+                root,
+                LayoutStyle::default().size(px(40.0), px(40.0)),
+                VisualStyle::default()
+                    .with_backdrop_blur(px(4.0))
+                    .with_opacity(1e-25),
+            )
+            .unwrap();
+        let blur2 = w
+            .create_box(
+                blur1,
+                LayoutStyle::default().size(px(20.0), px(20.0)),
+                VisualStyle::default()
+                    .with_backdrop_blur(px(4.0))
+                    .with_opacity(1e-25),
+            )
+            .unwrap();
+        let _ = w
+            .create_box(
+                blur2,
+                LayoutStyle::default().size(px(10.0), px(10.0)),
+                VisualStyle::default().with_background(Color::WHITE),
+            )
+            .unwrap();
+
+        let _ = w
+            .create_box(
+                root,
+                LayoutStyle::default().size(px(30.0), px(20.0)),
+                VisualStyle::default()
+                    .with_background(Color::WHITE)
+                    .with_transform(TransformStyle {
+                        translate: LogicalPoint::new(px(5.0), px(3.0)),
+                        ..Default::default()
+                    }),
+            )
+            .unwrap();
+
+        let _ = w
+            .create_chart(
+                root,
+                ChartNodeId(1),
+                LayoutStyle::default().size(px(40.0), px(20.0)),
+                VisualStyle::default(),
+                ChartContent::new(),
+            )
+            .unwrap();
+
+        for sh in [
+            ShadowStyle {
+                blur: px(0.0),
+                spread: px(2.0),
+                color: Color::BLACK,
+                ..Default::default()
+            },
+            ShadowStyle {
+                blur: px(0.0),
+                spread: px(0.0),
+                color: Color::BLACK,
+                ..Default::default()
+            },
+        ] {
+            let _ = w
+                .create_box(
+                    root,
+                    LayoutStyle::default().size(px(20.0), px(10.0)),
+                    VisualStyle::default().with_shadow(sh),
+                )
+                .unwrap();
+        }
+
+        for ish in [
+            ShadowStyle {
+                blur: px(0.0),
+                spread: px(2.0),
+                offset: LogicalPoint::ZERO,
+                color: Color::BLACK,
+            },
+            ShadowStyle {
+                blur: px(0.0),
+                spread: px(0.0),
+                offset: LogicalPoint::new(px(1.0), px(0.0)),
+                color: Color::BLACK,
+            },
+            ShadowStyle {
+                blur: px(0.0),
+                spread: px(0.0),
+                offset: LogicalPoint::ZERO,
+                color: Color::BLACK,
+            },
+        ] {
+            let _ = w
+                .create_box(
+                    root,
+                    LayoutStyle::default().size(px(20.0), px(10.0)),
+                    VisualStyle::default().with_inner_shadow(ish),
+                )
+                .unwrap();
+        }
+
+        let _ = w
+            .create_node(
+                root,
+                NodeKind::Image(ImageNodeId(1)),
+                Rc::new(LayoutStyle::default().size(px(20.0), px(20.0))),
+                VisualStyle::default_arc(),
+            )
+            .unwrap();
+        let valid_dec = Arc::new(DecodedImage::from_premul_rgba8(
+            2,
+            2,
+            Bytes::from(vec![255u8; 16]),
+        ));
+        let _ = w
+            .create_image(
+                root,
+                ImageNodeId(2),
+                LayoutStyle::default().size(px(20.0), px(20.0)),
+                VisualStyle::default(),
+                ImageContent::new(
+                    ResourceId(1),
+                    Arc::new(DecodedImage {
+                        width: 0,
+                        height: 2,
+                        pixels: Bytes::new(),
+                    }),
+                ),
+            )
+            .unwrap();
+        let _ = w
+            .create_image(
+                root,
+                ImageNodeId(3),
+                LayoutStyle::default().size(px(20.0), px(20.0)),
+                VisualStyle::default(),
+                ImageContent::new(
+                    ResourceId(2),
+                    Arc::new(DecodedImage {
+                        width: 2,
+                        height: 0,
+                        pixels: Bytes::new(),
+                    }),
+                ),
+            )
+            .unwrap();
+        let _ = w
+            .create_image(
+                root,
+                ImageNodeId(4),
+                LayoutStyle::default().size(px(0.0), px(20.0)),
+                VisualStyle::default(),
+                ImageContent::new(ResourceId(3), Arc::clone(&valid_dec)),
+            )
+            .unwrap();
+        let _ = w
+            .create_image(
+                root,
+                ImageNodeId(5),
+                LayoutStyle::default().size(px(20.0), px(0.0)),
+                VisualStyle::default(),
+                ImageContent::new(ResourceId(4), Arc::clone(&valid_dec)),
+            )
+            .unwrap();
+        let _ = w
+            .create_image(
+                root,
+                ImageNodeId(6),
+                LayoutStyle::default().size(px(20.0), px(20.0)),
+                VisualStyle::default(),
+                ImageContent::new(ResourceId(5), Arc::clone(&valid_dec)).with_fit(ImageFit::Fill),
+            )
+            .unwrap();
+        let _ = w
+            .create_image(
+                root,
+                ImageNodeId(7),
+                LayoutStyle::default().size(px(20.0), px(20.0)),
+                VisualStyle::default(),
+                ImageContent::new(ResourceId(6), Arc::clone(&valid_dec))
+                    .with_fit(ImageFit::Contain),
+            )
+            .unwrap();
+        let _ = w
+            .create_image(
+                root,
+                ImageNodeId(8),
+                LayoutStyle::default().size(px(20.0), px(20.0)),
+                VisualStyle::default(),
+                ImageContent::new(ResourceId(7), valid_dec).with_fit(ImageFit::Cover),
+            )
+            .unwrap();
+
+        let no_text_ed = w
+            .create_node(
+                root,
+                NodeKind::Text(TextNodeId(10)),
+                Rc::new(LayoutStyle::default().size(px(80.0), px(20.0))),
+                VisualStyle::default_arc(),
+            )
+            .unwrap();
+        w.insert_editor(no_text_ed, TextEditor::default());
+
+        let ed_end = w
+            .create_text(
+                root,
+                TextNodeId(11),
+                LayoutStyle::default().size(px(80.0), px(20.0)),
+                VisualStyle::default(),
+                TextContent::styled("", TextStyle::default().with_align(TextAlign::End)),
+            )
+            .unwrap();
+        w.set_focus_policy(ed_end, FocusPolicy::TabStop);
+        w.insert_editor(ed_end, TextEditor::default());
+
+        let ed_center = w
+            .create_text(
+                root,
+                TextNodeId(12),
+                LayoutStyle::default().size(px(80.0), px(20.0)),
+                VisualStyle::default(),
+                TextContent::styled("", TextStyle::default().with_align(TextAlign::Center)),
+            )
+            .unwrap();
+        w.set_focus_policy(ed_center, FocusPolicy::TabStop);
+        w.insert_editor(ed_center, TextEditor::default());
+
+        let ed_start = w
+            .create_text(
+                root,
+                TextNodeId(13),
+                LayoutStyle::default().size(px(80.0), px(20.0)),
+                VisualStyle::default(),
+                TextContent::styled("", TextStyle::default().with_align(TextAlign::Start)),
+            )
+            .unwrap();
+        w.set_focus_policy(ed_start, FocusPolicy::TabStop);
+        let mut ph_ed = TextEditor::new();
+        ph_ed.set_placeholder("Type...", Color::WHITE);
+        w.insert_editor(ed_start, ph_ed);
+
+        w.focus_node(ed_end, true);
+        (ed_end, ed_center, ed_start)
+    };
+
+    app.step_window(win, 16.0).unwrap();
+
+    {
+        let w = app.window_mut(win).unwrap();
+        w.set_editor_text(ed_end, "abc");
+        w.mark_scene_dirty();
+    }
+    app.step_window(win, 16.0).unwrap();
+
+    app.key_tap(win, KeyCode::ArrowLeft, Modifiers::empty());
+    app.window_mut(win).unwrap().mark_scene_dirty();
+    app.step_window(win, 16.0).unwrap();
+
+    {
+        let w = app.window_mut(win).unwrap();
+        w.focus_node(ed_center, true);
+        w.mark_scene_dirty();
+    }
+    app.step_window(win, 16.0).unwrap();
+
+    {
+        let w = app.window_mut(win).unwrap();
+        w.focus_node(ed_start, true);
+        w.mark_scene_dirty();
+    }
+    let mut premul = [200u8, 100, 50, 128, 10, 20, 30, 0, 10, 20, 30, 255];
+    crate::resources::premultiply_srgba8(&mut premul);
+    assert_eq!(premul[4..8], [0, 0, 0, 0]);
+    assert_eq!(premul[8..12], [10, 20, 30, 255]);
+    assert!(premul[0] < 200);
+    let color_q =
+        crate::scene::TexQuad::glyph([0.0, 0.0], [0, 0, 8, 8], 256.0, [1.0; 4], 0, 0, true);
+    assert_eq!(color_q.meta[2], crate::scene::TexQuad::MODE_COLOR);
+
+    app.step_window(win, 16.0).unwrap();
+}

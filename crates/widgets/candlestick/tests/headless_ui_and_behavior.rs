@@ -27,7 +27,7 @@ use market_model::{
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     event::Modifiers,
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, px},
@@ -882,7 +882,6 @@ fn timeframe_adjustment_multi_tab_warm_cache_and_follow_group() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("win");
         assert!(harness.manager.stage_mut().activate_tab(
@@ -905,7 +904,6 @@ fn timeframe_adjustment_multi_tab_warm_cache_and_follow_group() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("win");
         assert!(harness.manager.stage_mut().activate_tab(
@@ -925,7 +923,6 @@ fn timeframe_adjustment_multi_tab_warm_cache_and_follow_group() {
     let ws2_id = {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("win");
         harness
@@ -946,7 +943,6 @@ fn timeframe_adjustment_multi_tab_warm_cache_and_follow_group() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("win");
         assert!(harness.manager.switch_workspace(
@@ -964,7 +960,6 @@ fn timeframe_adjustment_multi_tab_warm_cache_and_follow_group() {
     let second_pane = {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("win");
         let mut env = StageEnv::new(window, reactive, &harness.registry, &harness.host);
@@ -1006,7 +1001,6 @@ fn timeframe_adjustment_multi_tab_warm_cache_and_follow_group() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("win");
         assert!(harness.manager.stage_mut().activate_tab(
@@ -1134,15 +1128,21 @@ fn error_retry_recovery_and_empty_waiting_states() {
     let retry_cx = retry_btn.x + retry_btn.width * 0.5;
     let retry_cy = retry_btn.y + retry_btn.height * 0.5;
     let hit = err_harness
-        .window()
-        .hitboxes
-        .hit_test(ui_core::math::LogicalPoint::new(px(retry_cx), px(retry_cy)));
+        .headless
+        .inject_input(
+            err_harness.win,
+            ui::event::InputKind::PointerMove {
+                position: ui::math::LogicalPoint::new(px(retry_cx), px(retry_cy)),
+                modifiers: ui::event::Modifiers::empty(),
+            },
+        )
+        .target;
     assert!(
         hit.is_some(),
         "retry button at ({retry_cx},{retry_cy}) [{:.1}x{:.1}] had no hitbox (viewport {:?})",
         retry_btn.width,
         retry_btn.height,
-        err_harness.window().viewport
+        err_harness.window().viewport()
     );
 
     should_fail.store(false, Ordering::SeqCst);
@@ -1234,7 +1234,7 @@ fn standard_ui_gates_timezone_locale_and_idle() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, _host| {
             register_hub(services, &hub_setup);
         },

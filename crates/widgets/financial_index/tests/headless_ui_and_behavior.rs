@@ -28,12 +28,12 @@ use kytrix_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use tokio::sync::watch;
-use ui_core::{
+use ui::{
     event::{KeyCode, Modifiers},
     headless::HeadlessBackend,
     math::{LogicalSize, px},
+    theme::MarketColorScheme,
 };
-use ui_kit::theme::MarketColorScheme;
 use widget::{
     prelude::*,
     test_support::{
@@ -394,7 +394,6 @@ fn set_market_scheme(harness: &mut WidgetTestHarness, scheme: MarketColorScheme)
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         let mut cfg = harness.host.theme.get_untracked(reactive).config;
@@ -1052,7 +1051,7 @@ fn locale_warm_cache_resize_and_standard_ui_gates() {
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, host| {
             let source = Arc::new(TestSource::new(Ok(sample_manifest()), 5, None));
             let user_id = SmolStr::new_static("test-user-01");
@@ -1102,7 +1101,6 @@ fn locale_warm_cache_resize_and_standard_ui_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(
@@ -1121,7 +1119,6 @@ fn locale_warm_cache_resize_and_standard_ui_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(

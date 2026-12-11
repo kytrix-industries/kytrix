@@ -4,8 +4,7 @@ use ahash::AHashMap;
 use i18n::Locale;
 use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
-use ui_core::tree::NodeId;
-use ui_kit::kit::icon::IconName;
+use ui::{kit::icon::IconName, tree::NodeId};
 use widget::prelude::*;
 
 use crate::{
@@ -494,7 +493,7 @@ impl FinancialIndexWidget {
     }
 
     fn sync_viewport_size(&mut self, ctx: &WidgetContext<'_>) {
-        if let Some(geom) = ctx.ui.window.tree.geometry(self.body_slot) {
+        if let Some(geom) = ctx.ui.window.node_geometry(self.body_slot) {
             let w = geom.world_rect.size.width.value().round().max(0.0) as u32;
             let h = geom.world_rect.size.height.value().round().max(0.0) as u32;
             if w > 0 && h > 0 && (w, h) != self.last_viewport_size {

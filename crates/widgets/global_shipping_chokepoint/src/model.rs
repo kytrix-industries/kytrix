@@ -6,7 +6,7 @@ use kytrix_model::{KytrixError, ShippingPosition, ShippingShip, ShippingUpdate};
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
-use ui_kit::kit::icon::IconName;
+use ui::kit::icon::IconName;
 use widget::prelude::{FailureSpec, LanguageState, LocalizedText, NoticeSpec};
 
 use crate::{

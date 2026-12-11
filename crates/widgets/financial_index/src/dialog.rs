@@ -6,15 +6,7 @@ use std::{
 use ahash::AHashSet;
 use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
-    interaction::PopupId,
-    math::{LogicalEdges, px},
-    platform::types::Dispatcher,
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextOverflow, TextStyle, TextWrap},
-    tree::{FocusPolicy, NodeId},
-};
-use ui_kit::{
+use ui::{
     controls::{
         button::{Button, ButtonTone},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
@@ -22,13 +14,19 @@ use ui_kit::{
         overlay::Dialog,
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
+    interaction::PopupId,
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
         interactive::wire_click_handler,
         surface::{ContentBox, EmptyState, Separator},
     },
+    math::{LogicalEdges, px},
+    runtime::types::Dispatcher,
+    style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::{TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole},
+    tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
 
@@ -276,8 +274,8 @@ impl IndexSelector {
             return;
         };
         mounted.ignore_dismiss.set(true);
-        ctx.window.interaction.popups.discard(mounted.popup_id);
-        if ctx.window.tree.is_alive(mounted.scrim_node) {
+        ctx.window.discard_popup(mounted.popup_id);
+        if ctx.window.is_alive(mounted.scrim_node) {
             clear_subtree_layout_cache(ctx, mounted.scrim_node);
             ctx.window.remove_node(mounted.scrim_node);
         }
@@ -303,7 +301,7 @@ impl IndexSelector {
             .mounted
             .as_ref()
             .and_then(|m| m.search_text_node)
-            .is_some_and(|node| ctx.window.interaction.focus.focused() == Some(node));
+            .is_some_and(|node| ctx.window.focused_node() == Some(node));
 
         if needs_shell {
             self.close(ctx);
@@ -365,7 +363,7 @@ impl IndexSelector {
             if !needs_shell {
                 restore_search_focus = mounted
                     .search_text_node
-                    .is_some_and(|node| ctx.window.interaction.focus.focused() == Some(node));
+                    .is_some_and(|node| ctx.window.focused_node() == Some(node));
             }
             let body_slot = mounted.body_slot;
             let search_node = self.render_body(
@@ -380,10 +378,7 @@ impl IndexSelector {
                 mounted.search_text_node = search_node;
             }
             if restore_search_focus && let Some(node) = search_node {
-                ctx.window
-                    .interaction
-                    .focus
-                    .focus(&ctx.window.tree, node, false);
+                ctx.window.focus_node(node, false);
             }
             self.body_dirty = false;
         }
@@ -927,8 +922,7 @@ impl IndexSelector {
 
 fn root_window_size(ctx: &UiContext<'_>) -> (f32, f32) {
     ctx.window
-        .tree
-        .geometry(ctx.root())
+        .node_geometry(ctx.root())
         .map(|g| {
             (
                 g.world_rect.size.width.value(),

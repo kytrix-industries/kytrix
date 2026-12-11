@@ -1,6 +1,6 @@
 mod bump;
 mod coverage;
-mod test_inventory;
+mod perf_gate;
 
 use std::{io, path::PathBuf, process::ExitCode};
 
@@ -29,13 +29,13 @@ fn run_cli(args: Vec<String>) -> Result<ExitCode, CliError> {
             Ok(ExitCode::SUCCESS)
         }
 
-        "test-inventory" => {
-            run_test_inventory(args)?;
+        "coverage" => {
+            run_coverage(args)?;
             Ok(ExitCode::SUCCESS)
         }
 
-        "coverage" => {
-            run_coverage(args)?;
+        "perf-gate" => {
+            run_perf_gate(args)?;
             Ok(ExitCode::SUCCESS)
         }
 
@@ -53,38 +53,6 @@ fn run_bump(mut args: impl Iterator<Item = String>) -> Result<(), CliError> {
     let root = repository_root()?;
     let outcome = run(&root, kind)?;
     print_outcome(&outcome);
-
-    Ok(())
-}
-
-fn inventory_mode(
-    mut args: impl Iterator<Item = String>,
-) -> Result<test_inventory::InventoryMode, CliError> {
-    let mode = match args.next().as_deref() {
-        None => test_inventory::InventoryMode::Write,
-        Some("--check") => test_inventory::InventoryMode::Check,
-        Some(flag) => return Err(CliError::UnexpectedArgument(flag.to_owned())),
-    };
-    if let Some(extra) = args.next() {
-        return Err(CliError::UnexpectedArgument(extra));
-    }
-    Ok(mode)
-}
-
-fn run_test_inventory(args: impl Iterator<Item = String>) -> Result<(), CliError> {
-    let mode = inventory_mode(args)?;
-    let root = repository_root()?;
-    let outcome = test_inventory::run(&root, mode)?;
-    let inventory = test_inventory::INVENTORY_PATH;
-    let details = format!(
-        "{} locations in {} scanned files",
-        outcome.locations, outcome.scanned_files
-    );
-
-    match mode {
-        test_inventory::InventoryMode::Write => println!("wrote {inventory} ({details})"),
-        test_inventory::InventoryMode::Check => println!("{inventory} is up to date ({details})"),
-    }
 
     Ok(())
 }
@@ -121,6 +89,43 @@ fn run_coverage(args: impl Iterator<Item = String>) -> Result<(), CliError> {
     Ok(())
 }
 
+fn parse_perf_gate_options(
+    mut args: impl Iterator<Item = String>,
+) -> Result<perf_gate::PerfGateOptions, CliError> {
+    let mut opts = perf_gate::PerfGateOptions::default();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--save-baseline" => {
+                let p = args.next().ok_or(CliError::MissingPerfGateArg)?;
+                opts.save_baseline = Some(PathBuf::from(p));
+            }
+            "--baseline" => {
+                let p = args.next().ok_or(CliError::MissingPerfGateArg)?;
+                opts.baseline = Some(PathBuf::from(p));
+            }
+            "--max-regression-pct" => {
+                let raw = args.next().ok_or(CliError::MissingPerfGateArg)?;
+                let pct = raw
+                    .parse::<f64>()
+                    .map_err(|_| CliError::UnexpectedArgument(raw))?;
+                opts.max_regression_pct = pct;
+            }
+            "--skip-bench-compile" => {
+                opts.skip_bench_compile = true;
+            }
+            other => return Err(CliError::UnexpectedArgument(other.to_owned())),
+        }
+    }
+    Ok(opts)
+}
+
+fn run_perf_gate(args: impl Iterator<Item = String>) -> Result<(), CliError> {
+    let opts = parse_perf_gate_options(args)?;
+    let root = repository_root()?;
+    perf_gate::run(&root, &opts)?;
+    Ok(())
+}
+
 fn repository_root() -> Result<PathBuf, CliError> {
     let current_dir = std::env::current_dir().map_err(CliError::CurrentDirectory)?;
     Ok(find_repository_root(&current_dir)?)
@@ -151,93 +156,44 @@ fn print_usage() {
     println!(concat!(
         "Usage:\n",
         "  cargo xtask bump-version <major|minor|patch>\n",
-        "  cargo xtask test-inventory [--check]\n",
-        "  cargo xtask coverage [--group foundation|data|ui_kit | --crate <name>]\n",
+        "  cargo xtask coverage [--group foundation|data|ui | --crate <name>]\n",
+        "  cargo xtask perf-gate [--baseline <path>] [--save-baseline <path>] [--max-regression-pct <pct>]\n",
         "\n",
         "bump-version bumps [workspace.package] version in Cargo.toml and the top-level\n",
         "version in Packager.toml, and creates release_notes/vX.Y.Z/en.md and zh-CN.md\n",
         "when the version directory is missing. A version directory that already exists\n",
         "must hold both files.\n",
         "\n",
-        "test-inventory scans crates/ui_core/src and crates/ui_core/examples for feature\n",
-        "gates, include_str! uses and #[ignore] attributes, then writes\n",
-        "tools/test-quality-inventory.md. --check regenerates the inventory in memory\n",
-        "and fails when the checked-in file differs.\n"
+        "coverage runs LLVM source-based coverage (lines, functions, regions = 100.00%)\n",
+        "against foundation, data, and ui crates.\n",
+        "\n",
+        "perf-gate validates ui structural invariants, latency redlines, Criterion bench\n",
+        "compilation, and optional baseline regression comparisons.\n",
     ));
 }
 
 #[derive(Debug, Error)]
 enum CliError {
-    #[error("missing subcommand; expected `bump-version` or `test-inventory`")]
+    #[error("missing command (expected `bump-version`, `coverage`, or `perf-gate`)")]
     MissingCommand,
-    #[error("unknown subcommand `{0}`; expected `bump-version` or `test-inventory`")]
+    #[error("unknown command `{0}` (expected `bump-version`, `coverage`, or `perf-gate`)")]
     UnknownCommand(String),
-    #[error("missing bump kind; expected major, minor, or patch")]
+    #[error("missing version bump kind (expected `major`, `minor`, or `patch`)")]
     MissingKind,
-    #[error("unknown bump kind `{0}`; expected major, minor, or patch")]
+    #[error("invalid version bump kind `{0}` (expected `major`, `minor`, or `patch`)")]
     InvalidKind(String),
+    #[error("missing value for coverage flag")]
+    MissingCoverageArg,
+    #[error("missing value for perf-gate flag")]
+    MissingPerfGateArg,
     #[error("unexpected argument `{0}`")]
     UnexpectedArgument(String),
-    #[error("could not determine the current directory: {0}")]
-    CurrentDirectory(#[source] io::Error),
+    #[error("failed to read current directory: {0}")]
+    CurrentDirectory(io::Error),
     #[error(transparent)]
     Bump(#[from] bump::BumpError),
-    #[error("missing value for coverage filter flag")]
-    MissingCoverageArg,
-    #[error(transparent)]
-    Inventory(#[from] test_inventory::InventoryError),
     #[error(transparent)]
     Coverage(#[from] coverage::CoverageError),
-}
-
-#[cfg(test)]
-mod tests {
-    use test_inventory::InventoryMode;
-
-    use super::*;
-
-    #[test]
-    fn missing_and_unknown_subcommands_are_reported() {
-        assert!(matches!(run_cli(Vec::new()), Err(CliError::MissingCommand)));
-        assert!(matches!(
-            run_cli(vec!["nope".to_owned()]),
-            Err(CliError::UnknownCommand(command)) if command == "nope"
-        ));
-    }
-
-    #[test]
-    fn inventory_mode_defaults_to_writing() {
-        assert_eq!(
-            inventory_mode(std::iter::empty()).expect("default inventory mode"),
-            InventoryMode::Write
-        );
-    }
-
-    #[test]
-    fn inventory_check_flag_is_parsed() {
-        assert_eq!(
-            inventory_mode(["--check".to_owned()].into_iter()).expect("check inventory mode"),
-            InventoryMode::Check
-        );
-    }
-
-    #[test]
-    fn inventory_unknown_and_duplicate_arguments_are_reported() {
-        assert!(matches!(
-            inventory_mode(["--bogus".to_owned()].into_iter()),
-            Err(CliError::UnexpectedArgument(argument)) if argument == "--bogus"
-        ));
-        assert!(matches!(
-            inventory_mode(["--check".to_owned(), "--check".to_owned()].into_iter()),
-            Err(CliError::UnexpectedArgument(argument)) if argument == "--check"
-        ));
-    }
-
-    #[test]
-    fn the_test_inventory_subcommand_rejects_unknown_flags_before_touching_the_filesystem() {
-        assert!(matches!(
-            run_cli(vec!["test-inventory".to_owned(), "--bogus".to_owned()]),
-            Err(CliError::UnexpectedArgument(argument)) if argument == "--bogus"
-        ));
-    }
+    #[error(transparent)]
+    PerfGate(#[from] perf_gate::PerfGateError),
 }

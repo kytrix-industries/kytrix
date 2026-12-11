@@ -21,8 +21,7 @@ thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-ui_core.workspace = true
-ui_kit.workspace = true
+ui = { workspace = true }
 widget.workspace = true
 
 [dev-dependencies]

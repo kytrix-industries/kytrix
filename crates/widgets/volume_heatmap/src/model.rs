@@ -13,7 +13,7 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
-use ui_kit::{
+use ui::{
     finance::treemap::TreemapTone,
     kit::format::{format_percent, format_price},
 };

@@ -241,8 +241,7 @@ fn localize_kytrix_error(error: &KytrixError, lang: &LanguageState) -> SmolStr {
 pub fn logged_out_notice(lang: &LanguageState) -> NoticeSpec {
     let raw = lang.text("widget.pentagon_pizza_index.logged_out");
     let clean = strip_paragraph_markup(raw.as_str());
-    NoticeSpec::new(LocalizedText::literal(clean))
-        .with_icon(Some(ui_kit::kit::icon::IconName::Lock))
+    NoticeSpec::new(LocalizedText::literal(clean)).with_icon(Some(ui::kit::icon::IconName::Lock))
 }
 
 pub fn strip_paragraph_markup(raw: &str) -> SmolStr {

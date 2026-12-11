@@ -9,9 +9,7 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
-use ui_kit::kit::format::{
-    format_compact_volume, format_percent, format_price, format_signed_delta,
-};
+use ui::kit::format::{format_compact_volume, format_percent, format_price, format_signed_delta};
 use widget::services::{LanguageState, WidgetHost};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

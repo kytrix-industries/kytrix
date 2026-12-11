@@ -8,15 +8,7 @@ use ahash::AHashMap;
 use i18n::t;
 use kytrix_model::{XSelection, XSelectionStatus, XUserProfile};
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
-    interaction::PopupId,
-    math::{LogicalEdges, px},
-    platform::types::Dispatcher,
-    style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextOverflow, TextWrap},
-    tree::NodeId,
-};
-use ui_kit::{
+use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
@@ -25,12 +17,18 @@ use ui_kit::{
         tabs::{TabBar, TabItem, TabStyle},
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
+    interaction::PopupId,
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
         surface::{ContentBox, EmptyState},
     },
+    math::{LogicalEdges, px},
+    runtime::types::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole},
+    tree::NodeId,
 };
 use widget::services::LanguageState;
 
@@ -73,6 +71,7 @@ struct MountedDialog {
     popup_id: PopupId,
     active_input_node: Option<NodeId>,
     ignore_dismiss: Rc<Cell<bool>>,
+    dismissed: Rc<Cell<bool>>,
 }
 
 pub struct ManageAccountsDialog {
@@ -173,12 +172,9 @@ impl ManageAccountsDialog {
         let Some(mounted) = self.mounted.as_ref() else {
             return false;
         };
-        !ctx.window
-            .interaction
-            .popups
-            .entries()
-            .last()
-            .is_some_and(|entry| entry.id == mounted.popup_id)
+        mounted.dismissed.get()
+            || !ctx.window.has_open_popups()
+            || !ctx.window.is_alive(mounted.scrim_node)
     }
 
     pub fn close(&mut self, ctx: &mut UiContext<'_>) {
@@ -186,8 +182,8 @@ impl ManageAccountsDialog {
             return;
         };
         mounted.ignore_dismiss.set(true);
-        ctx.window.interaction.popups.discard(mounted.popup_id);
-        if ctx.window.tree.is_alive(mounted.scrim_node) {
+        ctx.window.discard_popup(mounted.popup_id);
+        if ctx.window.is_alive(mounted.scrim_node) {
             clear_subtree_layout_cache(ctx, mounted.scrim_node);
             ctx.window.remove_node(mounted.scrim_node);
         }
@@ -200,7 +196,7 @@ impl ManageAccountsDialog {
             .mounted
             .as_ref()
             .and_then(|mounted| mounted.active_input_node)
-            .is_some_and(|node| ctx.window.interaction.focus.focused() == Some(node));
+            .is_some_and(|node| ctx.window.focused_node() == Some(node));
 
         if needs_shell {
             self.close(ctx);
@@ -211,6 +207,8 @@ impl ManageAccountsDialog {
             let close_wake = state.dispatcher.clone();
             let ignore_dismiss = Rc::new(Cell::new(false));
             let dismiss_flag = Rc::clone(&ignore_dismiss);
+            let dismissed = Rc::new(Cell::new(false));
+            let dismissed_flag = Rc::clone(&dismissed);
             let dismiss_actions = Rc::clone(state.actions);
             let dismiss_wake = state.dispatcher.clone();
 
@@ -230,6 +228,7 @@ impl ManageAccountsDialog {
                             close_wake.wake();
                         },
                         Some(Box::new(move |_, _| {
+                            dismissed_flag.set(true);
                             if !dismiss_flag.get() {
                                 dismiss_actions
                                     .borrow_mut()
@@ -246,6 +245,7 @@ impl ManageAccountsDialog {
                 popup_id,
                 active_input_node: None,
                 ignore_dismiss,
+                dismissed,
             });
             self.shell_dirty = false;
             self.body_dirty = true;
@@ -257,7 +257,7 @@ impl ManageAccountsDialog {
             if !needs_shell {
                 restore_input_focus = mounted
                     .active_input_node
-                    .is_some_and(|node| ctx.window.interaction.focus.focused() == Some(node));
+                    .is_some_and(|node| ctx.window.focused_node() == Some(node));
             }
             let body_slot = mounted.body_slot;
             let input_node = self.render_body(ctx, body_slot, restore_input_focus, state);
@@ -265,10 +265,7 @@ impl ManageAccountsDialog {
                 mounted.active_input_node = input_node;
             }
             if restore_input_focus && let Some(node) = input_node {
-                ctx.window
-                    .interaction
-                    .focus
-                    .focus(&ctx.window.tree, node, false);
+                ctx.window.focus_node(node, false);
             }
             self.body_dirty = false;
         }
@@ -1060,6 +1057,6 @@ fn render_retry_empty_state(
 }
 
 fn root_window_size(ctx: &UiContext<'_>) -> (f32, f32) {
-    let vp = ctx.window.viewport;
+    let vp = ctx.window.viewport();
     (vp.width.value().max(360.0), vp.height.value().max(260.0))
 }

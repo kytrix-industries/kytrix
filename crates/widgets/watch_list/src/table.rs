@@ -3,15 +3,8 @@ use std::{cell::RefCell, rc::Rc};
 use ahash::AHashMap;
 use market_model::{InstrumentSelection, ListingKey};
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
+use ui::{
     color::Color,
-    math::{LogicalEdges, LogicalPx, px},
-    platform::types::Dispatcher,
-    style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextWrap},
-    tree::NodeId,
-};
-use ui_kit::{
     controls::{
         button::{ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
@@ -24,7 +17,12 @@ use ui_kit::{
         numeric::NumericText,
     },
     kit::{context::UiContext, icon::IconName, surface::Separator},
+    math::{LogicalEdges, LogicalPx, px},
+    runtime::types::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, TerminalPalette, TextRole, blend_over},
+    tree::NodeId,
 };
 use widget::services::LanguageState;
 
@@ -108,35 +106,17 @@ pub struct BodyRenderContext<'a> {
 }
 
 pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ctx.window.tree.children(parent).collect();
-    for child in children {
-        clear_subtree_layout_cache(ctx, child);
-        ctx.window.remove_node(child);
-    }
+    ctx.clear_children(parent);
     invalidate_ancestors_layout(ctx, parent);
 }
 
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let mut child = ctx.window.tree.first_child(node);
-        while let Some(next) = child {
-            stack.push(next);
-            child = ctx.window.tree.next_sibling(next);
-        }
-    }
     invalidate_ancestors_layout(ctx, root);
 }
 
-fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
-    let mut cursor = Some(start);
-    while let Some(node) = cursor {
-        cursor = ctx.window.tree.parent(node);
-    }
-    let root = ctx.window.tree.root();
-    ctx.window
-        .tree
-        .mark_dirty(root, ui_core::tree::DirtyFlags::LAYOUT);
+fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
+    let root = ctx.root();
+    ctx.window.mark_layout_dirty(root);
 }
 
 pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, state: &mut BodyRenderContext<'_>) {
@@ -191,8 +171,7 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, state: &mut BodyR
 
     let total_body_h = ctx
         .window
-        .tree
-        .geometry(body_slot)
+        .node_geometry(body_slot)
         .map(|g| g.world_rect.size.height.value())
         .filter(|h| *h > 40.0)
         .unwrap_or(600.0);
@@ -568,12 +547,13 @@ fn mount_cell_numeric(
         parent,
         LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0),
     );
-    if let Some(content) = ctx.window.texts.get_mut(node)
+    if let Some(mut content) = ctx.window.text_content(node).cloned()
         && let Some(style) = content.style_override.as_mut()
     {
         style.wrap = TextWrap::NoWrap;
         style.overflow = TextOverflow::Ellipsis;
         style.max_lines = Some(1);
+        ctx.window.set_text_content(node, content);
     }
     node
 }

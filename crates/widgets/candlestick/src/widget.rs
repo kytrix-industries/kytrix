@@ -6,28 +6,26 @@ use market_model::{
     MarketDataSource, MarketError, TimeFrame, venues_supporting,
 };
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
+use ui::{
     chart::ChartContent,
-    event::PointerButton,
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::TextWrap,
-    tree::{DirtyFlags, NodeId},
-};
-use ui_kit::{
     controls::{
         button::{ButtonTone, IconButton},
         feedback::{Badge, BadgeTone},
         select::{Select, SelectOption},
     },
+    event::PointerButton,
     finance::metric::{FeedStatus, FeedStatusPill},
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         format::{format_compact_volume, format_percent, format_price},
         icon::IconName,
     },
+    math::{LogicalEdges, LogicalPoint, px},
+    style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::TextWrap,
     theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
+    tree::NodeId,
 };
 use widget::prelude::*;
 
@@ -270,9 +268,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-        if let Ok(rare) = ctx.ui.window.tree.rare_mut(legend_overlay) {
-            rare.pointer_transparent = true;
-        }
+        ctx.ui.window.set_pointer_transparent(legend_overlay, true);
 
         wire_chart_events(&mut ctx.ui, plot_canvas_box, Rc::clone(&actions));
 
@@ -340,7 +336,7 @@ impl InstrumentTabWidget for CandlestickWidget {
             VisualStyle::default(),
         );
 
-        let vp = ctx.ui.window.viewport;
+        let vp = ctx.ui.window.viewport();
         let est_plot_w = (vp.width.value() - Y_AXIS_WIDTH - 24.0).max(200.0);
         let est_plot_h = (vp.height.value() - READOUT_HEIGHT - X_AXIS_HEIGHT - 60.0).max(160.0);
         let est_strip_w = (vp.width.value() - 24.0).max(200.0);
@@ -486,10 +482,7 @@ impl InstrumentTabWidget for CandlestickWidget {
         self.stop_network();
         clear_children_clean(&mut ctx.ui, self.toolbar_slot);
         if self.drag_state.take().is_some() {
-            ctx.ui
-                .window
-                .interaction
-                .release_pointer(self.plot_canvas_box);
+            ctx.ui.window.release_pointer(self.plot_canvas_box);
         }
         if tab.selection.is_some() {
             tab.warm = Some(CandlestickWarm {
@@ -525,7 +518,7 @@ impl InstrumentTabWidget for CandlestickWidget {
             self.reconcile_catalog_change(active_tab, ctx);
         }
 
-        if let Some(geom) = ctx.ui.window.tree.geometry(self.plot_canvas_box) {
+        if let Some(geom) = ctx.ui.window.node_geometry(self.plot_canvas_box) {
             let w = geom.world_rect.size.width.value();
             let h = geom.world_rect.size.height.value();
             if w > 10.0
@@ -538,7 +531,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                 needs_chart = true;
             }
         }
-        if let Some(geom) = ctx.ui.window.tree.geometry(self.readout_strip) {
+        if let Some(geom) = ctx.ui.window.node_geometry(self.readout_strip) {
             let w = geom.world_rect.size.width.value();
             if w > 10.0 && (w - self.last_strip_width).abs() > 1.0 {
                 self.last_strip_width = w;
@@ -584,10 +577,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                             start_x: pos.x.value(),
                             start_scroll: self.viewport.scroll_offset,
                         });
-                        ctx.ui
-                            .window
-                            .interaction
-                            .capture_pointer(self.plot_canvas_box);
+                        ctx.ui.window.capture_pointer(self.plot_canvas_box);
                     }
                 }
                 UiAction::ChartPointerMove(pos) => {
@@ -611,10 +601,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                 }
                 UiAction::ChartPointerUp => {
                     if self.drag_state.take().is_some() {
-                        ctx.ui
-                            .window
-                            .interaction
-                            .release_pointer(self.plot_canvas_box);
+                        ctx.ui.window.release_pointer(self.plot_canvas_box);
                     }
                 }
                 UiAction::ChartPointerLeave => {
@@ -821,35 +808,15 @@ impl InstrumentTabWidget for CandlestickWidget {
         active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
-        let body_vis =
-            Arc::new(VisualStyle::default().with_background(body_surface_color(&ctx.ui.theme)));
-        let _ = ctx
-            .ui
-            .window
-            .tree
-            .set_visual_style(self.body_root, body_vis);
+        let body_vis = VisualStyle::default().with_background(body_surface_color(&ctx.ui.theme));
+        ctx.ui.set_visual_style(self.body_root, body_vis);
         let divider_col = ctx.ui.theme.palette.divider;
-        let div_vis = Arc::new(VisualStyle::default().with_background(divider_col));
-        let _ = ctx
-            .ui
-            .window
-            .tree
-            .set_visual_style(self.readout_divider, Arc::clone(&div_vis));
-        let _ = ctx
-            .ui
-            .window
-            .tree
-            .set_visual_style(self.yaxis_divider, Arc::clone(&div_vis));
-        let _ = ctx
-            .ui
-            .window
-            .tree
-            .set_visual_style(self.xaxis_divider, Arc::clone(&div_vis));
-        let _ = ctx
-            .ui
-            .window
-            .tree
-            .set_visual_style(self.panel_divider, div_vis);
+        let div_vis = VisualStyle::default().with_background(divider_col);
+        ctx.ui
+            .set_visual_style(self.readout_divider, div_vis.clone());
+        ctx.ui.set_visual_style(self.yaxis_divider, div_vis.clone());
+        ctx.ui.set_visual_style(self.xaxis_divider, div_vis.clone());
+        ctx.ui.set_visual_style(self.panel_divider, div_vis);
 
         if let Some(reason) = self.waiting_reason {
             active_tab.status = notice_for_waiting_reason(reason, &ctx.host.language);
@@ -880,10 +847,7 @@ impl InstrumentTabWidget for CandlestickWidget {
     fn unmount(&mut self, ctx: &mut WidgetContext<'_>) {
         self.stop_network();
         if self.drag_state.take().is_some() {
-            ctx.ui
-                .window
-                .interaction
-                .release_pointer(self.plot_canvas_box);
+            ctx.ui.window.release_pointer(self.plot_canvas_box);
         }
         clear_children_clean(&mut ctx.ui, self.toolbar_slot);
     }
@@ -1271,16 +1235,8 @@ impl CandlestickWidget {
                 .display_none()
                 .overflow_hidden()
         };
-        let _ = ctx
-            .ui
-            .window
-            .tree
-            .set_layout_style(self.panel_divider, Rc::new(div_layout));
-        let _ = ctx
-            .ui
-            .window
-            .tree
-            .set_layout_style(self.panel_slot, Rc::new(slot_layout));
+        ctx.ui.set_layout_style(self.panel_divider, div_layout);
+        ctx.ui.set_layout_style(self.panel_slot, slot_layout);
         ctx.ui.window.mark_scene_dirty();
     }
 
@@ -1385,8 +1341,7 @@ impl CandlestickWidget {
     fn clear_chart_surface(&mut self, ctx: &mut WidgetContext<'_>) {
         ctx.ui
             .window
-            .charts
-            .set(self.chart_node, ChartContent::default());
+            .set_chart(self.chart_node, ChartContent::default());
         clear_children_clean(&mut ctx.ui, self.yaxis_column);
         clear_children_clean(&mut ctx.ui, self.xaxis_row);
         clear_children_clean(&mut ctx.ui, self.legend_overlay);
@@ -1416,8 +1371,7 @@ impl CandlestickWidget {
 
         ctx.ui
             .window
-            .charts
-            .set(self.chart_node, output.content.clone());
+            .set_chart(self.chart_node, output.content.clone());
 
         clear_children_clean(&mut ctx.ui, self.yaxis_column);
         for label in &output.y_labels {
@@ -1479,9 +1433,7 @@ impl CandlestickWidget {
                     .absolute()
                     .inset_xy(px(6.0), px(legend.y)),
             );
-            if let Ok(rare) = ctx.ui.window.tree.rare_mut(node) {
-                rare.pointer_transparent = true;
-            }
+            ctx.ui.window.set_pointer_transparent(node, true);
         }
 
         mark_root_layout_dirty(&mut ctx.ui);
@@ -1678,7 +1630,7 @@ impl CandlestickWidget {
     }
 
     fn to_plot_local(&self, ctx: &WidgetContext<'_>, screen: LogicalPoint) -> Option<LogicalPoint> {
-        let geom = ctx.ui.window.tree.geometry(self.plot_canvas_box)?;
+        let geom = ctx.ui.window.node_geometry(self.plot_canvas_box)?;
         let origin = geom.world_rect.origin;
         Some(LogicalPoint::new(
             px(screen.x.value() - origin.x.value()),
@@ -1687,34 +1639,17 @@ impl CandlestickWidget {
     }
 }
 
-fn body_surface_color(theme: &Theme) -> ui_core::color::Color {
+fn body_surface_color(theme: &Theme) -> ui::color::Color {
     blend_over(theme.palette.glass_panel, theme.palette.canvas)
 }
 
 fn clear_children_clean(ctx: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ctx.window.tree.children(parent).collect();
-    for child in children {
-        remove_subtree_clean(ctx, child);
-    }
-}
-
-fn remove_subtree_clean(ctx: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let mut child = ctx.window.tree.first_child(node);
-        while let Some(c) = child {
-            stack.push(c);
-            child = ctx.window.tree.next_sibling(c);
-        }
-    }
-    ctx.window.remove_node(root);
+    ctx.clear_children(parent);
 }
 
 fn mark_root_layout_dirty(ctx: &mut UiContext<'_>) {
     let root = ctx.root();
-    ctx.window
-        .tree
-        .mark_dirty(root, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+    ctx.window.mark_layout_dirty(root);
     ctx.window.mark_scene_dirty();
 }
 
@@ -1724,7 +1659,7 @@ fn wire_chart_events(
     actions: Rc<RefCell<Vec<UiAction>>>,
 ) {
     let handler = Rc::new(RefCell::new(
-        move |ev: &ui_core::interaction::DispatchedEvent| match ev.event {
+        move |ev: &ui::interaction::DispatchedEvent| match ev.event {
             RoutedEvent::PointerMove { position, .. } => {
                 actions
                     .borrow_mut()
@@ -1770,12 +1705,10 @@ fn wire_chart_events(
     ));
     let h_target = Rc::clone(&handler);
     ctx.window
-        .interaction
         .on_event(plot_node, EventPhase::Target, move |ev, _| {
             (h_target.borrow_mut())(ev)
         });
     ctx.window
-        .interaction
         .on_event(plot_node, EventPhase::Bubble, move |ev, _| {
             (handler.borrow_mut())(ev)
         });

@@ -1,19 +1,17 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc};
 
 use smol_str::SmolStr;
-use ui_core::{
+use ui::{
     animation::{AnimationHandle, Easing, PropertyKind, RepeatMode, TransitionCurve},
     app::Window,
     color::Color,
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
+    kit::context::UiContext,
     math::{CornerRadii, LogicalPoint, LogicalRect, LogicalSize, px},
     style::{Clip, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
-    tree::{FocusPolicy, NodeId},
-};
-use ui_kit::{
-    kit::context::UiContext,
     theme::{SurfaceRole, Theme},
+    tree::{FocusPolicy, NodeId},
 };
 
 use crate::{
@@ -89,7 +87,6 @@ impl GalleryOverlay {
         ctx.set_z_index(scrim, 180);
         let q_scrim = Rc::clone(&actions);
         ctx.window
-            .interaction
             .on_event(scrim, EventPhase::Target, move |ev, _| {
                 if let RoutedEvent::PointerDown {
                     button: PointerButton::Primary,
@@ -254,29 +251,25 @@ impl GalleryOverlay {
         );
         self.view = Some(view);
 
-        let _ = ctx.window.tree.set_layout_style(
+        ctx.set_layout_style(
             self.morph_pane_layer,
-            Rc::new(
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(px(0.0), px(0.0))
-                    .size(clamped_start.size.width, clamped_start.size.height)
-                    .overflow_hidden(),
-            ),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .size(clamped_start.size.width, clamped_start.size.height)
+                .overflow_hidden(),
         );
-        let _ = ctx.window.tree.set_layout_style(
+        ctx.set_layout_style(
             self.morph_gallery_layer,
-            Rc::new(
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(px(0.0), px(0.0))
-                    .size(px(target_w), px(target_h))
-                    .overflow_hidden(),
-            ),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .size(px(target_w), px(target_h))
+                .overflow_hidden(),
         );
         set_subtree_pointer_events(ctx.window, self.morph_gallery_layer, false);
 
-        let handle = ctx.window.timeline.start_scalar(
+        let handle = ctx.window.animate_scalar(
             None,
             PropertyKind::CustomScalar,
             0.0,
@@ -290,16 +283,13 @@ impl GalleryOverlay {
         );
         self.anim_handle = Some(handle);
 
-        let initial_raw = if ctx.window.timeline.is_finished(handle) {
+        let initial_raw = if ctx.window.is_animation_finished(handle) {
             1.0
         } else {
             0.0
         };
         self.apply_open_frame(ctx, initial_raw);
-        ctx.window
-            .interaction
-            .focus
-            .focus(&ctx.window.tree, self.morph_container, false);
+        let _ = ctx.window.focus_node(self.morph_container, false);
     }
 
     pub fn begin_close(
@@ -316,13 +306,11 @@ impl GalleryOverlay {
 
         let stage_origin = ctx
             .window
-            .tree
-            .geometry(stage_root)
+            .node_geometry(stage_root)
             .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
         let live_layout = ctx
             .window
-            .tree
-            .geometry(layout_root)
+            .node_geometry(layout_root)
             .map_or(self.layout_size, |g| g.world_rect.size);
         let layout_w = live_layout.width.value().max(1.0);
         let layout_h = live_layout.height.value().max(1.0);
@@ -334,7 +322,7 @@ impl GalleryOverlay {
         };
         let target_rect = self
             .placeholder_well
-            .and_then(|well| ctx.window.tree.geometry(well))
+            .and_then(|well| ctx.window.node_geometry(well))
             .map(|g| {
                 LogicalRect::new(
                     px(g.world_rect.origin.x.value() - stage_origin.x.value()),
@@ -352,34 +340,30 @@ impl GalleryOverlay {
         self.progress = 0.0;
         self.phase = GalleryPhase::Closing;
 
-        ctx.window.interaction.focus.blur();
+        let _ = ctx.window.blur_focus();
         set_subtree_pointer_events(ctx.window, self.morph_gallery_layer, false);
 
-        let _ = ctx.window.tree.set_layout_style(
+        ctx.set_layout_style(
             self.morph_gallery_layer,
-            Rc::new(
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(px(0.0), px(0.0))
-                    .size(px(layout_w), px(layout_h))
-                    .overflow_hidden(),
-            ),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .size(px(layout_w), px(layout_h))
+                .overflow_hidden(),
         );
-        let _ = ctx.window.tree.set_layout_style(
+        ctx.set_layout_style(
             self.morph_pane_layer,
-            Rc::new(
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(px(0.0), px(0.0))
-                    .size(target_rect.size.width, target_rect.size.height)
-                    .overflow_hidden(),
-            ),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .size(target_rect.size.width, target_rect.size.height)
+                .overflow_hidden(),
         );
         if let Some(container) = pane_container {
-            let _ = ctx.window.tree.reparent(container, self.morph_pane_layer);
+            let _ = ctx.window.reparent(container, self.morph_pane_layer);
         }
 
-        let handle = ctx.window.timeline.start_scalar(
+        let handle = ctx.window.animate_scalar(
             None,
             PropertyKind::CustomScalar,
             0.0,
@@ -393,7 +377,7 @@ impl GalleryOverlay {
         );
         self.anim_handle = Some(handle);
 
-        let initial_raw = if ctx.window.timeline.is_finished(handle) {
+        let initial_raw = if ctx.window.is_animation_finished(handle) {
             1.0
         } else {
             0.0
@@ -418,8 +402,7 @@ impl GalleryOverlay {
         }
         let width = ctx
             .window
-            .tree
-            .geometry(layout_root)
+            .node_geometry(layout_root)
             .map_or(self.layout_size.width.value(), |g| {
                 g.world_rect.size.width.value()
             })
@@ -460,8 +443,7 @@ impl GalleryOverlay {
     ) -> Option<GalleryAction> {
         let width = ctx
             .window
-            .tree
-            .geometry(layout_root)
+            .node_geometry(layout_root)
             .map_or(self.layout_size.width.value(), |g| {
                 g.world_rect.size.width.value()
             })
@@ -504,10 +486,7 @@ impl GalleryOverlay {
                     };
                     view.rebuild_body(ctx, &input, Rc::clone(&self.actions));
                     if let Some(search_node) = view.search_text_node {
-                        ctx.window
-                            .interaction
-                            .focus
-                            .focus(&ctx.window.tree, search_node, false);
+                        let _ = ctx.window.focus_node(search_node, false);
                     }
                 }
                 None
@@ -543,13 +522,12 @@ impl GalleryOverlay {
         let Some(handle) = self.anim_handle else {
             return GalleryTickOutcome::Idle;
         };
-        let finished = ctx.window.timeline.is_finished(handle);
+        let finished = ctx.window.is_animation_finished(handle);
         let raw = if finished {
             1.0
         } else {
             ctx.window
-                .timeline
-                .value(handle)
+                .animation_value(handle)
                 .map_or(1.0, |v| v.as_scalar())
                 .clamp(0.0, 1.0)
         };
@@ -590,20 +568,19 @@ impl GalleryOverlay {
         if !self.phase.is_active() {
             return;
         }
-        let _ = ctx.window.tree.set_visual_style(
+        ctx.set_visual_style(
             self.morph_container,
-            Arc::new(ctx.theme.surface_visual(SurfaceRole::GlassOverlay)),
+            ctx.theme.surface_visual(SurfaceRole::GlassOverlay),
         );
         if self.phase == GalleryPhase::Open {
-            let _ = ctx.window.tree.set_visual_style(
+            ctx.set_visual_style(
                 self.scrim,
-                Arc::new(VisualStyle::default().with_background(ctx.theme.palette.scrim)),
+                VisualStyle::default().with_background(ctx.theme.palette.scrim),
             );
         }
         let width = ctx
             .window
-            .tree
-            .geometry(layout_root)
+            .node_geometry(layout_root)
             .map_or(self.layout_size.width.value(), |g| {
                 g.world_rect.size.width.value()
             })
@@ -642,13 +619,13 @@ impl GalleryOverlay {
 
         apply_scrim_visual(ctx.window, &ctx.theme, self.scrim, scrim_op);
         apply_morph_rect(ctx.window, &ctx.theme, self.morph_container, rect, false);
-        let _ = ctx.window.tree.set_visual_style(
+        ctx.set_visual_style(
             self.morph_pane_layer,
-            Arc::new(VisualStyle::default().with_opacity(out_op)),
+            VisualStyle::default().with_opacity(out_op),
         );
-        let _ = ctx.window.tree.set_visual_style(
+        ctx.set_visual_style(
             self.morph_gallery_layer,
-            Arc::new(VisualStyle::default().with_opacity(in_op)),
+            VisualStyle::default().with_opacity(in_op),
         );
         ctx.window.mark_scene_dirty();
     }
@@ -667,13 +644,13 @@ impl GalleryOverlay {
 
         apply_scrim_visual(ctx.window, &ctx.theme, self.scrim, scrim_op);
         apply_morph_rect(ctx.window, &ctx.theme, self.morph_container, rect, false);
-        let _ = ctx.window.tree.set_visual_style(
+        ctx.set_visual_style(
             self.morph_gallery_layer,
-            Arc::new(VisualStyle::default().with_opacity(gallery_out)),
+            VisualStyle::default().with_opacity(gallery_out),
         );
-        let _ = ctx.window.tree.set_visual_style(
+        ctx.set_visual_style(
             self.morph_pane_layer,
-            Arc::new(VisualStyle::default().with_opacity(pane_in)),
+            VisualStyle::default().with_opacity(pane_in),
         );
         ctx.window.mark_scene_dirty();
     }
@@ -701,38 +678,30 @@ impl GalleryOverlay {
         );
 
         if let Some(container) = pane_container {
-            let _ = ctx.window.tree.reparent(container, hidden_park);
+            let _ = ctx.window.reparent(container, hidden_park);
         }
-        let _ = ctx.window.tree.set_layout_style(
+        ctx.set_layout_style(self.morph_pane_layer, LayoutStyle::default().display_none());
+        ctx.set_visual_style(
             self.morph_pane_layer,
-            Rc::new(LayoutStyle::default().display_none()),
-        );
-        let _ = ctx.window.tree.set_visual_style(
-            self.morph_pane_layer,
-            Arc::new(VisualStyle::default().with_opacity(0.0)),
+            VisualStyle::default().with_opacity(0.0),
         );
 
-        let _ = ctx.window.tree.set_layout_style(
+        ctx.set_layout_style(
             self.morph_gallery_layer,
-            Rc::new(
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(px(0.0), px(0.0))
-                    .fill()
-                    .overflow_hidden(),
-            ),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .fill()
+                .overflow_hidden(),
         );
-        let _ = ctx.window.tree.set_visual_style(
+        ctx.set_visual_style(
             self.morph_gallery_layer,
-            Arc::new(VisualStyle::default().with_opacity(1.0)),
+            VisualStyle::default().with_opacity(1.0),
         );
         set_subtree_pointer_events(ctx.window, self.morph_gallery_layer, true);
 
         if let Some(search_node) = self.view.as_ref().and_then(|v| v.search_text_node) {
-            ctx.window
-                .interaction
-                .focus
-                .focus(&ctx.window.tree, search_node, false);
+            let _ = ctx.window.focus_node(search_node, false);
         }
         ctx.window.mark_scene_dirty();
     }
@@ -751,33 +720,26 @@ impl GalleryOverlay {
         self.gallery_layer_opacity = 0.0;
 
         clear_children(ctx, self.morph_gallery_layer);
-        let _ = ctx.window.tree.set_layout_style(
+        ctx.set_layout_style(
             self.scrim,
-            Rc::new(
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(px(0.0), px(0.0))
-                    .fill()
-                    .display_none(),
-            ),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .fill()
+                .display_none(),
         );
-        let _ = ctx.window.tree.set_layout_style(
+        ctx.set_layout_style(
             self.morph_container,
-            Rc::new(
-                LayoutStyle::default()
-                    .absolute()
-                    .inset_xy(px(0.0), px(0.0))
-                    .size(px(0.0), px(0.0))
-                    .display_none(),
-            ),
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(0.0), px(0.0))
+                .size(px(0.0), px(0.0))
+                .display_none(),
         );
-        let _ = ctx.window.tree.set_layout_style(
-            self.morph_pane_layer,
-            Rc::new(LayoutStyle::default().display_none()),
-        );
-        let _ = ctx.window.tree.set_layout_style(
+        ctx.set_layout_style(self.morph_pane_layer, LayoutStyle::default().display_none());
+        ctx.set_layout_style(
             self.morph_gallery_layer,
-            Rc::new(LayoutStyle::default().display_none()),
+            LayoutStyle::default().display_none(),
         );
         ctx.window.mark_scene_dirty();
         pane_id
@@ -785,13 +747,13 @@ impl GalleryOverlay {
 
     fn cancel_anim(&mut self, window: &mut Window) {
         if let Some(handle) = self.anim_handle.take() {
-            window.timeline.cancel(handle);
+            window.cancel_animation(handle);
         }
     }
 }
 
 fn set_subtree_pointer_events(window: &mut Window, node: NodeId, enabled: bool) {
-    let _ = window.tree.set_inherited_patch(
+    let _ = window.set_inherited_patch(
         node,
         InheritedPatch {
             pointer_events: InheritValue::Value(enabled),
@@ -811,20 +773,15 @@ fn lerp_rect(a: LogicalRect, b: LogicalRect, p: f32) -> LogicalRect {
 }
 
 fn apply_scrim_visual(window: &mut Window, theme: &Theme, scrim: NodeId, factor: f32) {
-    let _ = window.tree.set_layout_style(
+    let _ = window.set_layout_style(
         scrim,
-        Rc::new(
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(0.0), px(0.0))
-                .fill(),
-        ),
+        LayoutStyle::default()
+            .absolute()
+            .inset_xy(px(0.0), px(0.0))
+            .fill(),
     );
     let color = theme.palette.scrim.with_opacity(factor.clamp(0.0, 1.0));
-    let _ = window.tree.set_visual_style(
-        scrim,
-        Arc::new(VisualStyle::default().with_background(color)),
-    );
+    let _ = window.set_visual_style(scrim, VisualStyle::default().with_background(color));
 }
 
 fn apply_morph_rect(
@@ -846,9 +803,6 @@ fn apply_morph_rect(
             .size(rect.size.width, rect.size.height)
     };
     layout.clip = Clip::Rounded(CornerRadii::all(theme.radius.overlay));
-    let _ = window.tree.set_layout_style(morph, Rc::new(layout));
-    let _ = window.tree.set_visual_style(
-        morph,
-        Arc::new(theme.surface_visual(SurfaceRole::GlassOverlay)),
-    );
+    let _ = window.set_layout_style(morph, layout);
+    let _ = window.set_visual_style(morph, theme.surface_visual(SurfaceRole::GlassOverlay));
 }

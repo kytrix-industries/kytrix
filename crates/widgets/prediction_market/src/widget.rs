@@ -13,27 +13,24 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui_core::{
-    event::PointerButton,
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    layout::LayoutStore,
-    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextWrap},
-    tree::NodeId,
-};
-use ui_kit::{
+use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
         select::{Select, SelectOption},
     },
+    event::PointerButton,
     finance::{
         depth_bar::{DepthRow, DepthSide},
         plot_frame::{PlotTooltipPlacement, mount_clamped_tooltip},
     },
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName, surface::EmptyState},
+    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
+    style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, TextRole},
+    tree::NodeId,
 };
 use widget::prelude::*;
 
@@ -295,9 +292,7 @@ impl Widget for PredictionMarketWidget {
                 .flex_shrink(0.0),
             VisualStyle::default().with_background(palette.divider),
         );
-        if let Ok(rare) = ctx.ui.window.tree.rare_mut(splitter_line) {
-            rare.pointer_transparent = true;
-        }
+        ctx.ui.window.set_pointer_transparent(splitter_line, true);
 
         let book_section = ctx.ui.mount_box(
             split_area,
@@ -399,7 +394,7 @@ impl Widget for PredictionMarketWidget {
             seen_catalog_gen: combined_catalog_gen(ctx),
             last_language: ctx.host.language.current(),
             last_time_zone: ctx.host.current_time_zone(ctx.reactive),
-            last_viewport: ctx.ui.window.viewport,
+            last_viewport: ctx.ui.window.viewport(),
             last_chart_size: LogicalSize::ZERO,
             last_book_height: 0.0,
         };
@@ -557,8 +552,7 @@ impl Widget for PredictionMarketWidget {
                         let next_local = ctx
                             .ui
                             .window
-                            .tree
-                            .geometry(self.chart_canvas_box)
+                            .node_geometry(self.chart_canvas_box)
                             .map(|g| world_pos.x.value() - g.world_rect.origin.x.value());
                         if next_local != self.pointer_local_x {
                             self.pointer_local_x = next_local;
@@ -576,8 +570,7 @@ impl Widget for PredictionMarketWidget {
                         let area_h = ctx
                             .ui
                             .window
-                            .tree
-                            .geometry(self.split_area)
+                            .node_geometry(self.split_area)
                             .map_or(0.0, |g| g.world_rect.size.height.value());
                         if area_h > 1.0 {
                             self.split_drag = Some(SplitDragState {
@@ -585,14 +578,11 @@ impl Widget for PredictionMarketWidget {
                                 start_ratio: clamp_order_book_ratio(self.config.order_book_ratio),
                                 area_height: area_h,
                             });
-                            ctx.ui
-                                .window
-                                .interaction
-                                .capture_pointer(self.splitter_node);
+                            ctx.ui.window.capture_pointer(self.splitter_node);
                             let accent = ctx.ui.theme.palette.accent_border;
-                            let _ = ctx.ui.window.tree.set_visual_style(
+                            ctx.ui.set_visual_style(
                                 self.splitter_line,
-                                Arc::new(VisualStyle::default().with_background(accent)),
+                                VisualStyle::default().with_background(accent),
                             );
                         }
                     }
@@ -616,14 +606,11 @@ impl Widget for PredictionMarketWidget {
                 }
                 WidgetAction::SplitDragEnd => {
                     if let Some(drag) = self.split_drag.take() {
-                        ctx.ui
-                            .window
-                            .interaction
-                            .release_pointer(self.splitter_node);
+                        ctx.ui.window.release_pointer(self.splitter_node);
                         let divider = ctx.ui.theme.palette.divider;
-                        let _ = ctx.ui.window.tree.set_visual_style(
+                        ctx.ui.set_visual_style(
                             self.splitter_line,
-                            Arc::new(VisualStyle::default().with_background(divider)),
+                            VisualStyle::default().with_background(divider),
                         );
                         if (self.config.order_book_ratio - drag.start_ratio).abs() > 0.001 {
                             ctx.mark_config_dirty();
@@ -733,7 +720,7 @@ impl Widget for PredictionMarketWidget {
             }
         }
 
-        let viewport = ctx.ui.window.viewport;
+        let viewport = ctx.ui.window.viewport();
         if viewport != self.last_viewport {
             let was_narrow = self.last_viewport.width.value() < NARROW_BREAKPOINT;
             let is_narrow = viewport.width.value() < NARROW_BREAKPOINT;
@@ -748,7 +735,7 @@ impl Widget for PredictionMarketWidget {
             dirty.book_body = true;
         }
 
-        if let Some(geom) = ctx.ui.window.tree.geometry(self.chart_canvas_box) {
+        if let Some(geom) = ctx.ui.window.node_geometry(self.chart_canvas_box) {
             let size = geom.world_rect.size;
             if size.width.value() > 1.0
                 && size.height.value() > 1.0
@@ -761,7 +748,7 @@ impl Widget for PredictionMarketWidget {
             }
         }
 
-        if let Some(geom) = ctx.ui.window.tree.geometry(self.book_content) {
+        if let Some(geom) = ctx.ui.window.node_geometry(self.book_content) {
             let h = geom.world_rect.size.height.value();
             if h > 1.0 && (h - self.last_book_height).abs() > 1.0 {
                 self.last_book_height = h;
@@ -1183,22 +1170,22 @@ impl PredictionMarketWidget {
 
     fn apply_theme_to_shell(&self, ui: &mut UiContext<'_>) {
         let palette = ui.theme.palette;
-        let _ = ui.window.tree.set_visual_style(
+        ui.set_visual_style(
             self.body_root,
-            Arc::new(VisualStyle::default().with_background(palette.glass_panel)),
+            VisualStyle::default().with_background(palette.glass_panel),
         );
         let line_color = if self.split_drag.is_some() {
             palette.accent_border
         } else {
             palette.divider
         };
-        let _ = ui.window.tree.set_visual_style(
+        ui.set_visual_style(
             self.splitter_line,
-            Arc::new(VisualStyle::default().with_background(line_color)),
+            VisualStyle::default().with_background(line_color),
         );
-        let _ = ui.window.tree.set_visual_style(
+        ui.set_visual_style(
             self.book_header_bar,
-            Arc::new(VisualStyle::default().with_background(palette.content)),
+            VisualStyle::default().with_background(palette.content),
         );
     }
 
@@ -1227,14 +1214,8 @@ impl PredictionMarketWidget {
         } else {
             LayoutStyle::default().display_none()
         };
-        let _ = ui
-            .window
-            .tree
-            .set_layout_style(self.splitter_node, Rc::new(splitter_layout));
-        let _ = ui
-            .window
-            .tree
-            .set_layout_style(self.book_section, Rc::new(book_layout));
+        ui.set_layout_style(self.splitter_node, splitter_layout);
+        ui.set_layout_style(self.book_section, book_layout);
         invalidate_layout(ui);
     }
 
@@ -1259,7 +1240,7 @@ impl PredictionMarketWidget {
 
     fn render_toolbar_bar(&mut self, ctx: &mut WidgetContext<'_>) {
         clear_children_and_cache(&mut ctx.ui, self.toolbar_slot);
-        let is_narrow = ctx.ui.window.viewport.width.value() < NARROW_BREAKPOINT;
+        let is_narrow = ctx.ui.window.viewport().width.value() < NARROW_BREAKPOINT;
         let market_ready = self.has_loaded_prediction_route(ctx);
 
         let event_full_label = self
@@ -1367,17 +1348,13 @@ impl PredictionMarketWidget {
         clear_children_and_cache(&mut ctx.ui, self.market_bar);
 
         let Some(snapshot) = self.snapshot.as_ref() else {
-            let _ = ctx.ui.window.tree.set_layout_style(
-                self.market_bar,
-                Rc::new(LayoutStyle::default().display_none()),
-            );
+            ctx.ui
+                .set_layout_style(self.market_bar, LayoutStyle::default().display_none());
             return;
         };
         let Some(selected) = snapshot.selected_choice(self.config.market.as_ref()) else {
-            let _ = ctx.ui.window.tree.set_layout_style(
-                self.market_bar,
-                Rc::new(LayoutStyle::default().display_none()),
-            );
+            ctx.ui
+                .set_layout_style(self.market_bar, LayoutStyle::default().display_none());
             return;
         };
 
@@ -1386,29 +1363,25 @@ impl PredictionMarketWidget {
             .markets_in_group(selected.group.key.as_str())
             .collect();
         if groups.len() <= 1 && markets_in_group.len() <= 1 {
-            let _ = ctx.ui.window.tree.set_layout_style(
-                self.market_bar,
-                Rc::new(LayoutStyle::default().display_none()),
-            );
+            ctx.ui
+                .set_layout_style(self.market_bar, LayoutStyle::default().display_none());
             return;
         }
 
-        let _ = ctx.ui.window.tree.set_layout_style(
+        ctx.ui.set_layout_style(
             self.market_bar,
-            Rc::new(
-                LayoutStyle::default()
-                    .row()
-                    .width_percent(1.0)
-                    .height(px(MARKET_BAR_HEIGHT))
-                    .flex_shrink(0.0)
-                    .padding(LogicalEdges::xy(px(8.0), px(0.0)))
-                    .align_center()
-                    .gap(px(6.0), px(0.0))
-                    .overflow_hidden(),
-            ),
+            LayoutStyle::default()
+                .row()
+                .width_percent(1.0)
+                .height(px(MARKET_BAR_HEIGHT))
+                .flex_shrink(0.0)
+                .padding(LogicalEdges::xy(px(8.0), px(0.0)))
+                .align_center()
+                .gap(px(6.0), px(0.0))
+                .overflow_hidden(),
         );
 
-        let is_narrow = ctx.ui.window.viewport.width.value() < NARROW_BREAKPOINT;
+        let is_narrow = ctx.ui.window.viewport().width.value() < NARROW_BREAKPOINT;
 
         if groups.len() > 1 {
             let group_w = if is_narrow { 112.0 } else { 156.0 };
@@ -1537,7 +1510,7 @@ impl PredictionMarketWidget {
             .map(|o| o.label.clone())
             .unwrap_or_else(|| format_smolstr!("{settled}"));
 
-        let is_narrow = ctx.ui.window.viewport.width.value() < NARROW_BREAKPOINT;
+        let is_narrow = ctx.ui.window.viewport().width.value() < NARROW_BREAKPOINT;
         let width = if is_narrow { 72.0 } else { 88.0 };
         let q_select = Rc::clone(&self.actions);
         let wake_select = ctx.host.dispatcher.clone();
@@ -1570,11 +1543,10 @@ impl PredictionMarketWidget {
         let avail_w = ctx
             .ui
             .window
-            .tree
-            .geometry(self.legend_bar)
+            .node_geometry(self.legend_bar)
             .map(|g| g.world_rect.size.width.value())
             .filter(|&w| w > 1.0)
-            .unwrap_or_else(|| (ctx.ui.window.viewport.width.value() - 24.0).max(120.0));
+            .unwrap_or_else(|| (ctx.ui.window.viewport().width.value() - 24.0).max(120.0));
 
         let max_items = ((avail_w / 128.0).floor() as usize).clamp(1, snapshot.series.len().max(1));
         let shown = snapshot.series.len().min(max_items);
@@ -1766,7 +1738,7 @@ impl PredictionMarketWidget {
     }
 
     fn resolve_chart_dimensions(&self, ui: &UiContext<'_>) -> (f32, f32) {
-        if let Some(geom) = ui.window.tree.geometry(self.chart_canvas_box)
+        if let Some(geom) = ui.window.node_geometry(self.chart_canvas_box)
             && geom.world_rect.size.width.value() > 1.0
             && geom.world_rect.size.height.value() > 1.0
         {
@@ -1775,12 +1747,11 @@ impl PredictionMarketWidget {
                 geom.world_rect.size.height.value(),
             );
         }
-        let vp = ui.window.viewport;
+        let vp = ui.window.viewport();
         let header_bottom = ui
             .window
-            .tree
             .parent(self.toolbar_slot)
-            .and_then(|hdr| ui.window.tree.geometry(hdr))
+            .and_then(|hdr| ui.window.node_geometry(hdr))
             .map(|g| g.world_rect.origin.y.value() + g.world_rect.size.height.value())
             .unwrap_or_else(|| ui.theme.density.header_height.value() + 1.0);
         let market_bar_h = if self.has_market_bar() {
@@ -1799,9 +1770,8 @@ impl PredictionMarketWidget {
         };
         let chart_w = ui
             .window
-            .tree
             .parent(self.toolbar_slot)
-            .and_then(|hdr| ui.window.tree.geometry(hdr))
+            .and_then(|hdr| ui.window.node_geometry(hdr))
             .map(|g| g.world_rect.size.width.value())
             .filter(|&w| w > 1.0)
             .unwrap_or_else(|| (vp.width.value() - 4.0).max(160.0));
@@ -2147,12 +2117,11 @@ impl PredictionMarketWidget {
         let row_h = ui.theme.density.row_height.value().max(18.0);
         let content_h = ui
             .window
-            .tree
-            .geometry(self.book_content)
+            .node_geometry(self.book_content)
             .map(|g| g.world_rect.size.height.value())
             .filter(|&h| h > 1.0)
             .unwrap_or_else(|| {
-                let vp_h = ui.window.viewport.height.value();
+                let vp_h = ui.window.viewport().height.value();
                 let pane_h =
                     ui.theme.density.header_height.value() + MARKET_BAR_HEIGHT + LEGEND_BAR_HEIGHT;
                 let avail = (vp_h - pane_h).max(MIN_BOOK_HEIGHT);
@@ -2171,12 +2140,11 @@ fn wire_chart_events(
     ui: &mut UiContext<'_>,
     node: NodeId,
     actions: &WidgetActionQueue,
-    dispatcher: &ui_core::platform::types::Dispatcher,
+    dispatcher: &ui::runtime::types::Dispatcher,
 ) {
     let q = Rc::clone(actions);
     let wake = dispatcher.clone();
     ui.window
-        .interaction
         .on_event(node, EventPhase::Target, move |ev, _| match ev.event {
             RoutedEvent::PointerMove { position, .. } | RoutedEvent::PointerEnter { position } => {
                 q.borrow_mut()
@@ -2198,12 +2166,11 @@ fn wire_splitter_events(
     splitter: NodeId,
     split_area: NodeId,
     actions: &WidgetActionQueue,
-    dispatcher: &ui_core::platform::types::Dispatcher,
+    dispatcher: &ui::runtime::types::Dispatcher,
 ) {
     let q_t = Rc::clone(actions);
     let wake_t = dispatcher.clone();
     ui.window
-        .interaction
         .on_event(splitter, EventPhase::Target, move |ev, win| {
             match ev.event {
                 RoutedEvent::PointerDown {
@@ -2238,7 +2205,6 @@ fn wire_splitter_events(
     let q_b = Rc::clone(actions);
     let wake_b = dispatcher.clone();
     ui.window
-        .interaction
         .on_event(split_area, EventPhase::Bubble, move |ev, _| {
             match ev.event {
                 RoutedEvent::PointerMove { position, .. } => {
@@ -2264,12 +2230,11 @@ fn wire_book_scroll(
     ui: &mut UiContext<'_>,
     book_content: NodeId,
     actions: &WidgetActionQueue,
-    dispatcher: &ui_core::platform::types::Dispatcher,
+    dispatcher: &ui::runtime::types::Dispatcher,
 ) {
     let q = Rc::clone(actions);
     let wake = dispatcher.clone();
     ui.window
-        .interaction
         .on_event(book_content, EventPhase::Bubble, move |ev, _| {
             if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
                 q.borrow_mut().push(WidgetAction::ScrollBook(delta_y));
@@ -2290,20 +2255,19 @@ fn combined_catalog_gen(ctx: &WidgetContext<'_>) -> u64 {
 }
 
 fn invalidate_layout(ui: &mut UiContext<'_>) {
-    ui.window.layout = LayoutStore::new();
+    let root = ui.root();
+    ui.window.mark_layout_dirty(root);
     ui.window.mark_scene_dirty();
 }
 
 fn set_subtree_pointer_transparent(ui: &mut UiContext<'_>, root: NodeId) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if let Ok(rare) = ui.window.tree.rare_mut(node) {
-            rare.pointer_transparent = true;
-        }
-        let mut child = ui.window.tree.first_child(node);
+        ui.window.set_pointer_transparent(node, true);
+        let mut child = ui.window.first_child(node);
         while let Some(c) = child {
             stack.push(c);
-            child = ui.window.tree.next_sibling(c);
+            child = ui.window.next_sibling(c);
         }
     }
 }

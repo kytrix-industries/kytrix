@@ -25,12 +25,13 @@ use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use ui_core::{
+use ui::{
     event::{InputKind, KeyCode, KeyState, Modifiers},
     headless::HeadlessBackend,
+    kit::icon::IconName,
     math::{LogicalRect, LogicalSize, px},
+    theme::Density,
 };
-use ui_kit::{kit::icon::IconName, theme::Density};
 use widget::{
     prelude::*,
     test_support::{
@@ -1554,7 +1555,7 @@ fn theme_locale_timezone_resize_standard_gates_and_warm_cache_restore() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, host| {
             services.insert::<dyn KytrixDataSource>(source_for_host);
             services.insert::<dyn MediaStore>(media_for_host);
@@ -1601,7 +1602,6 @@ fn theme_locale_timezone_resize_standard_gates_and_warm_cache_restore() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(
@@ -1616,7 +1616,6 @@ fn theme_locale_timezone_resize_standard_gates_and_warm_cache_restore() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(

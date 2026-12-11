@@ -12,16 +12,14 @@ use market_model::{CapabilityId, InstrumentSelection, ListingKey, VenueId, Venue
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use tempfile::tempdir;
-use ui_core::{
+use ui::{
     headless::{HeadlessApp, HeadlessBackend},
-    math::{LogicalSize, ScaleFactor, px},
-    platform::types::Dispatcher,
-    style::LayoutStyle,
-    tree::NodeId,
-};
-use ui_kit::{
     kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
+    math::{LogicalSize, ScaleFactor, px},
+    runtime::types::Dispatcher,
+    style::LayoutStyle,
     theme::{ThemeConfig, ThemeSignal},
+    tree::NodeId,
 };
 use widget::prelude::*;
 
@@ -124,7 +122,7 @@ fn background_workspace_warm_cache_stops_streams_and_restores_on_frame_one() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::CpuReference);
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
     let win = headless
         .create_window(
             "Warm Cache Test",
@@ -132,9 +130,9 @@ fn background_workspace_warm_cache_stops_streams_and_restores_on_frame_one() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let theme = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
     let host = WidgetHost::new(
-        &mut headless.app.reactive,
+        headless.reactive_mut(),
         rt.handle().clone(),
         Dispatcher::new(),
         theme,
@@ -152,12 +150,12 @@ fn background_workspace_warm_cache_stops_streams_and_restores_on_frame_one() {
         .expect("register");
 
     let canvas = {
-        let th = host.current_theme(&headless.app.reactive);
+        let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
         CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let mut manager = {
-        let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         WorkspaceManager::mount(
             window,
             reactive,
@@ -171,7 +169,7 @@ fn background_workspace_warm_cache_stops_streams_and_restores_on_frame_one() {
     let ws1 = manager.active_id().clone();
     let p1 = manager.stage().pane_ids()[0].clone();
     {
-        let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         assert!(manager.set_pane_widget(
             &p1,
             &WidgetId::new_static("test.warm_candle"),
@@ -196,7 +194,7 @@ fn background_workspace_warm_cache_stops_streams_and_restores_on_frame_one() {
     assert_eq!(tracker.warm_hits.load(Ordering::SeqCst), 0);
 
     {
-        let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         let _ws2 = manager
             .add_workspace(
                 SmolStr::new_static("WS 2"),
@@ -216,7 +214,7 @@ fn background_workspace_warm_cache_stops_streams_and_restores_on_frame_one() {
     assert!(steady.idle);
 
     {
-        let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         assert!(manager.switch_workspace(&ws1, window, reactive, &registry, &host));
     }
     assert_eq!(tracker.warm_hits.load(Ordering::SeqCst), 1);
@@ -326,7 +324,7 @@ fn workspace_manager_round_trips_through_debounced_workspace_store() {
     assert!(recovery.is_none());
     let store = Rc::new(store);
 
-    let mut headless = HeadlessApp::new(HeadlessBackend::CpuReference);
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
     let win = headless
         .create_window(
             "Store Roundtrip Test",
@@ -334,9 +332,9 @@ fn workspace_manager_round_trips_through_debounced_workspace_store() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let theme = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
     let host = WidgetHost::new(
-        &mut headless.app.reactive,
+        headless.reactive_mut(),
         rt.handle().clone(),
         Dispatcher::new(),
         theme,
@@ -352,11 +350,11 @@ fn workspace_manager_round_trips_through_debounced_workspace_store() {
         .expect("register");
 
     let canvas = {
-        let th = host.current_theme(&headless.app.reactive);
+        let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
         CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
     };
-    let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+    let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
     let mut manager = WorkspaceManager::mount(
         window,
         reactive,

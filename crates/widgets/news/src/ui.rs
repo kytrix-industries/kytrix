@@ -3,28 +3,26 @@ use std::{cell::RefCell, rc::Rc};
 use i18n::t;
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     color::Color,
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalEdges, px},
-    platform::types::Dispatcher,
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::TextWrap,
-    tree::{DirtyFlags, FocusPolicy, NodeId},
-};
-use ui_kit::{
     controls::{
         button::{ButtonTone, IconButton},
         feedback::{Badge, BadgeTone},
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
         interactive::wire_click_handler,
         surface::EmptyState,
     },
+    math::{LogicalEdges, px},
+    runtime::types::Dispatcher,
+    style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::TextWrap,
     theme::{ControlSize, TextRole, blend_over},
+    tree::{FocusPolicy, NodeId},
 };
 use widget::prelude::LanguageState;
 
@@ -58,33 +56,17 @@ pub const fn category_badge_tone(category: NewsCategory) -> BadgeTone {
 }
 
 pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ctx.window.tree.children(parent).collect();
-    for child in children {
-        clear_subtree_layout_cache(ctx, child);
-        ctx.window.remove_node(child);
-    }
+    ctx.clear_children(parent);
     invalidate_ancestors_layout(ctx, parent);
 }
 
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let mut child = ctx.window.tree.first_child(node);
-        while let Some(next) = child {
-            stack.push(next);
-            child = ctx.window.tree.next_sibling(next);
-        }
-    }
     invalidate_ancestors_layout(ctx, root);
 }
 
-fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
-    let mut cursor = Some(start);
-    while let Some(node) = cursor {
-        cursor = ctx.window.tree.parent(node);
-    }
-    let root = ctx.window.tree.root();
-    ctx.window.tree.mark_dirty(root, DirtyFlags::LAYOUT);
+fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
+    let root = ctx.root();
+    ctx.window.mark_layout_dirty(root);
 }
 
 pub fn render_toolbar(
@@ -165,8 +147,7 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, input: &mut BodyR
 
     let viewport_h = ctx
         .window
-        .tree
-        .geometry(body_slot)
+        .node_geometry(body_slot)
         .map(|g| g.world_rect.size.height.value())
         .filter(|&h| h > 40.0)
         .unwrap_or(input.fallback_height)
@@ -207,7 +188,6 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, input: &mut BodyR
     let q_target = Rc::clone(input.actions);
     let wake_target = input.dispatcher.clone();
     ctx.window
-        .interaction
         .on_event(list_root, EventPhase::Target, move |ev, _| {
             if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
                 q_target.borrow_mut().push(UiAction::ScrollFeed(delta_y));

@@ -6,7 +6,7 @@ use std::{
 use kytrix_model::KytrixDataSource;
 use tokio::{runtime::Handle, sync::mpsc, time::Instant as TokioInstant};
 use tokio_util::sync::CancellationToken;
-use ui_core::platform::types::Dispatcher;
+use ui::runtime::types::Dispatcher;
 use widget::prelude::{ChannelSender, StreamScope, WidgetChannel};
 
 use crate::model::{CalendarSnapshot, FinancialCalendarError, REFRESH_INTERVAL};

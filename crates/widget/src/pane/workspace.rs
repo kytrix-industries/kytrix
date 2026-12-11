@@ -3,18 +3,16 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use ahash::AHashMap;
 use market_model::InstrumentSelection;
 use smol_str::SmolStr;
-use ui_core::{
+use ui::{
     app::Window,
     event::{KeyCode, PointerButton},
     interaction::{EventPhase, Propagation, RoutedEvent},
+    kit::{context::UiContext, icon::IconName},
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     reactive::{ReactiveRuntime, ScopeId},
     style::{Cursor, LayoutStyle, VisualStyle},
-    tree::NodeId,
-};
-use ui_kit::{
-    kit::{context::UiContext, icon::IconName},
     theme::SurfaceRole,
+    tree::NodeId,
 };
 
 use crate::{
@@ -263,16 +261,14 @@ impl WorkspaceStage {
         self.close_follow_popover(env.window);
         let stage_origin = env
             .window
-            .tree
-            .geometry(self.stage_root)
+            .node_geometry(self.stage_root)
             .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
         let layout_size = env
             .window
-            .tree
-            .geometry(self.layout_root)
+            .node_geometry(self.layout_root)
             .map(|g| g.world_rect.size)
             .filter(|s| s.width.value() > 1.0 && s.height.value() > 1.0)
-            .unwrap_or(env.window.viewport);
+            .unwrap_or(env.window.viewport());
         let (pane_container, current_widget, start_rect) = {
             let Some(pane) = self.panes.get(pane_id) else {
                 return false;
@@ -281,8 +277,7 @@ impl WorkspaceStage {
             let current = pane.widget.as_ref().map(|w| w.descriptor().id.clone());
             let rect = env
                 .window
-                .tree
-                .geometry(container)
+                .node_geometry(container)
                 .map(|g| {
                     LogicalRect::new(
                         px(g.world_rect.origin.x.value() - stage_origin.x.value()),
@@ -318,10 +313,9 @@ impl WorkspaceStage {
         self.rebuild_split_dom(env.window, env.reactive, env.host);
         let _ = env
             .window
-            .tree
             .reparent(pane_container, self.gallery.morph_pane_layer());
 
-        if env.window.timeline.reduce_motion() {
+        if env.window.reduce_motion() {
             let mut ui = UiContext::new(env.window, theme);
             let _ = self
                 .gallery
@@ -364,7 +358,7 @@ impl WorkspaceStage {
             if !started {
                 return false;
             }
-            if ui.window.timeline.reduce_motion() {
+            if ui.window.reduce_motion() {
                 matches!(
                     self.gallery
                         .tick_animation(&mut ui, self.hidden_park, pane_container),
@@ -741,12 +735,10 @@ impl WorkspaceStage {
             return false;
         }
         let stage_origin = window
-            .tree
-            .geometry(self.stage_root)
+            .node_geometry(self.stage_root)
             .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
         let badge_rect = window
-            .tree
-            .geometry(pane.chrome.follow_slot)
+            .node_geometry(pane.chrome.follow_slot)
             .map_or(LogicalRect::default(), |g| g.world_rect);
         let anchor_x = (badge_rect.origin.x.value() - stage_origin.x.value() - 96.0).max(8.0);
         let anchor_y = (badge_rect.origin.y.value() - stage_origin.y.value()
@@ -1027,8 +1019,7 @@ impl WorkspaceStage {
             return false;
         };
         let container_rect = window
-            .tree
-            .geometry(nodes.container)
+            .node_geometry(nodes.container)
             .map_or(LogicalRect::default(), |g| g.world_rect);
         let Some((orientation, head_min_sz, tail_min_sz)) = self.tree.split_children_min_sizes(
             split_id,
@@ -1063,7 +1054,7 @@ impl WorkspaceStage {
             head_min,
             tail_min,
         });
-        window.interaction.capture_pointer(self.stage_root);
+        window.capture_pointer(self.stage_root);
         true
     }
 
@@ -1077,7 +1068,7 @@ impl WorkspaceStage {
     }
 
     pub fn cancel_sash_drag(&mut self, window: &mut Window) -> bool {
-        window.interaction.release_pointer(self.stage_root);
+        window.release_pointer(self.stage_root);
         let Some((split_id, original)) = self.drag.cancel_sash() else {
             return false;
         };
@@ -1085,7 +1076,7 @@ impl WorkspaceStage {
     }
 
     pub fn finish_sash_drag(&mut self, window: &mut Window) -> bool {
-        window.interaction.release_pointer(self.stage_root);
+        window.release_pointer(self.stage_root);
         if self.drag.finish_sash().is_some() {
             self.document_dirty = true;
             true
@@ -1102,7 +1093,7 @@ impl WorkspaceStage {
     ) {
         self.close_follow_popover(window);
         self.drag.begin_pane_or_tab(origin, start_pos);
-        window.interaction.capture_pointer(self.stage_root);
+        window.capture_pointer(self.stage_root);
     }
 
     pub fn update_pane_drag(
@@ -1116,13 +1107,12 @@ impl WorkspaceStage {
             .panes
             .iter()
             .filter_map(|(id, p)| {
-                let geom = window.tree.geometry(p.chrome.container)?;
+                let geom = window.node_geometry(p.chrome.container)?;
                 Some((id.clone(), geom.world_rect))
             })
             .collect();
         let stage_origin = window
-            .tree
-            .geometry(self.stage_root)
+            .node_geometry(self.stage_root)
             .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
         let preview = self
             .drag
@@ -1142,7 +1132,7 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) -> bool {
-        window.interaction.release_pointer(self.stage_root);
+        window.release_pointer(self.stage_root);
         let theme = host.current_theme(reactive);
         let mut ui = UiContext::new(window, theme);
         self.drop_overlay.hide(&mut ui);
@@ -1157,7 +1147,7 @@ impl WorkspaceStage {
         host: &WidgetHost,
         warm_cache: &mut WorkspaceWarmCache,
     ) -> bool {
-        window.interaction.release_pointer(self.stage_root);
+        window.release_pointer(self.stage_root);
         let theme = host.current_theme(reactive);
         {
             let mut ui = UiContext::new(window, theme);
@@ -1201,12 +1191,11 @@ impl WorkspaceStage {
         let Some(pane) = self.panes.get(target_pane) else {
             return;
         };
-        let Some(geom) = window.tree.geometry(pane.chrome.container) else {
+        let Some(geom) = window.node_geometry(pane.chrome.container) else {
             return;
         };
         let stage_origin = window
-            .tree
-            .geometry(self.stage_root)
+            .node_geometry(self.stage_root)
             .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
         let preview = crate::pane::drag::zone_preview_rect(geom.world_rect, zone);
         let theme = host.current_theme(reactive);
@@ -1457,13 +1446,13 @@ impl WorkspaceStage {
     ) {
         self.close_follow_popover(window);
         let stage_theme = host.current_theme(reactive);
-        window.clear_color = stage_theme.palette.canvas;
-        if let Some(canvas_parent) = window.tree.parent(self.stage_root)
-            && canvas_parent != window.tree.root()
+        window.set_clear_color(stage_theme.palette.canvas);
+        if let Some(canvas_parent) = window.parent(self.stage_root)
+            && canvas_parent != window.root()
         {
-            let _ = window.tree.set_visual_style(
+            let _ = window.set_visual_style(
                 canvas_parent,
-                Arc::new(stage_theme.surface_visual(SurfaceRole::Canvas)),
+                stage_theme.surface_visual(SurfaceRole::Canvas),
             );
         }
         let active_gallery_pane = self.gallery.active_pane().cloned();
@@ -1845,15 +1834,13 @@ impl WorkspaceStage {
         }
         if let Some(nodes) = self.split_containers.get(&split_id) {
             let r = ratio.get();
-            if let Some(old_head) = window.tree.layout_style(nodes.head_slot) {
-                let mut next = (**old_head).clone();
+            if let Some(mut next) = window.layout_style(nodes.head_slot) {
                 next.taffy.flex_grow = r;
-                let _ = window.tree.set_layout_style(nodes.head_slot, Rc::new(next));
+                let _ = window.set_layout_style(nodes.head_slot, next);
             }
-            if let Some(old_tail) = window.tree.layout_style(nodes.tail_slot) {
-                let mut next = (**old_tail).clone();
+            if let Some(mut next) = window.layout_style(nodes.tail_slot) {
                 next.taffy.flex_grow = 1.0 - r;
-                let _ = window.tree.set_layout_style(nodes.tail_slot, Rc::new(next));
+                let _ = window.set_layout_style(nodes.tail_slot, next);
             }
             window.mark_scene_dirty();
         }
@@ -1870,11 +1857,9 @@ impl WorkspaceStage {
         let morph_pane_layer = self.gallery.morph_pane_layer();
         for (pid, pane) in &self.panes {
             let hoisted_in_morph = active_gallery_pane.as_ref() == Some(pid)
-                && window.tree.parent(pane.chrome.container) == Some(morph_pane_layer);
+                && window.parent(pane.chrome.container) == Some(morph_pane_layer);
             if !hoisted_in_morph {
-                let _ = window
-                    .tree
-                    .reparent(pane.chrome.container, self.hidden_park);
+                let _ = window.reparent(pane.chrome.container, self.hidden_park);
             }
         }
         let theme = host.current_theme(reactive);
@@ -1892,9 +1877,7 @@ impl WorkspaceStage {
                 self.gallery
                     .mount_placeholder_well(&mut ui, self.layout_root);
             } else {
-                let _ = window
-                    .tree
-                    .reparent(pane.chrome.container, self.layout_root);
+                let _ = window.reparent(pane.chrome.container, self.layout_root);
             }
             window.mark_scene_dirty();
             return;
@@ -1923,7 +1906,7 @@ impl WorkspaceStage {
                 if self.gallery.active_pane() == Some(pane_id) {
                     self.gallery.mount_placeholder_well(ctx, parent);
                 } else if let Some(pane) = self.panes.get(pane_id) {
-                    let _ = ctx.window.tree.reparent(pane.chrome.container, parent);
+                    let _ = ctx.window.reparent(pane.chrome.container, parent);
                 }
             }
             SplitNode::Split {
@@ -2077,7 +2060,7 @@ fn wire_sash_pointer_down(
     queue: PointerEventQueue,
 ) {
     let handler = Rc::new(RefCell::new(
-        move |ev: &ui_core::interaction::DispatchedEvent, win: &mut Window| {
+        move |ev: &ui::interaction::DispatchedEvent, win: &mut Window| {
             if let RoutedEvent::PointerDown {
                 position,
                 button: PointerButton::Primary,
@@ -2094,21 +2077,17 @@ fn wire_sash_pointer_down(
         },
     ));
     let h1 = Rc::clone(&handler);
-    window
-        .interaction
-        .on_event(sash, EventPhase::Target, move |ev, win| {
-            (h1.borrow_mut())(ev, win)
-        });
-    window
-        .interaction
-        .on_event(sash, EventPhase::Bubble, move |ev, win| {
-            (handler.borrow_mut())(ev, win)
-        });
+    window.on_event(sash, EventPhase::Target, move |ev, win| {
+        (h1.borrow_mut())(ev, win)
+    });
+    window.on_event(sash, EventPhase::Bubble, move |ev, win| {
+        (handler.borrow_mut())(ev, win)
+    });
 }
 
 fn wire_stage_pointer_events(window: &mut Window, stage_root: NodeId, queue: PointerEventQueue) {
     let handler = Rc::new(RefCell::new(
-        move |ev: &ui_core::interaction::DispatchedEvent| match ev.event {
+        move |ev: &ui::interaction::DispatchedEvent| match ev.event {
             RoutedEvent::PointerMove { position, .. } => {
                 queue
                     .borrow_mut()
@@ -2136,22 +2115,16 @@ fn wire_stage_pointer_events(window: &mut Window, stage_root: NodeId, queue: Poi
         },
     ));
     let h1 = Rc::clone(&handler);
-    window
-        .interaction
-        .on_event(stage_root, EventPhase::Target, move |ev, _| {
-            (h1.borrow_mut())(ev)
-        });
+    window.on_event(stage_root, EventPhase::Target, move |ev, _| {
+        (h1.borrow_mut())(ev)
+    });
     let h2 = Rc::clone(&handler);
-    window
-        .interaction
-        .on_event(stage_root, EventPhase::Capture, move |ev, _| {
-            (h2.borrow_mut())(ev)
-        });
-    window
-        .interaction
-        .on_event(stage_root, EventPhase::Bubble, move |ev, _| {
-            (handler.borrow_mut())(ev)
-        });
+    window.on_event(stage_root, EventPhase::Capture, move |ev, _| {
+        (h2.borrow_mut())(ev)
+    });
+    window.on_event(stage_root, EventPhase::Bubble, move |ev, _| {
+        (handler.borrow_mut())(ev)
+    });
 }
 
 pub type WorkspaceSaveCallback = Box<dyn FnMut(WorkspacesDocument)>;

@@ -2,15 +2,8 @@ use std::{cell::RefCell, rc::Rc};
 
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     color::Color,
-    math::{LogicalEdges, LogicalPx, px},
-    platform::types::Dispatcher,
-    style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextOverflow, TextWrap},
-    tree::{DirtyFlags, NodeId},
-};
-use ui_kit::{
     controls::{
         button::{ButtonTone, IconButton},
         select::{Select, SelectOption},
@@ -23,7 +16,12 @@ use ui_kit::{
         icon::{Icon, IconName},
         surface::ContentBox,
     },
+    math::{LogicalEdges, LogicalPx, px},
+    runtime::types::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, TextRole, Theme, blend_over},
+    tree::NodeId,
 };
 use widget::services::LanguageState;
 
@@ -88,33 +86,17 @@ pub fn importance_color(importance: Importance, theme: &Theme) -> Color {
 }
 
 pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ctx.window.tree.children(parent).collect();
-    for child in children {
-        clear_subtree_layout_cache(ctx, child);
-        ctx.window.remove_node(child);
-    }
+    ctx.clear_children(parent);
     invalidate_ancestors_layout(ctx, parent);
 }
 
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let mut child = ctx.window.tree.first_child(node);
-        while let Some(next) = child {
-            stack.push(next);
-            child = ctx.window.tree.next_sibling(next);
-        }
-    }
     invalidate_ancestors_layout(ctx, root);
 }
 
-fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
-    let mut cursor = Some(start);
-    while let Some(node) = cursor {
-        cursor = ctx.window.tree.parent(node);
-    }
-    let root = ctx.window.tree.root();
-    ctx.window.tree.mark_dirty(root, DirtyFlags::LAYOUT);
+fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
+    let root = ctx.root();
+    ctx.window.mark_layout_dirty(root);
 }
 
 pub fn mount_body_slots(ctx: &mut UiContext<'_>, body_slot: NodeId) -> BodySlots {
@@ -169,13 +151,13 @@ pub fn mount_body_slots(ctx: &mut UiContext<'_>, body_slot: NodeId) -> BodySlots
 
 pub fn refresh_body_slot_theme(ctx: &mut UiContext<'_>, slots: BodySlots) {
     let surface_bg = blend_over(ctx.theme.palette.glass_panel, ctx.theme.palette.canvas);
-    let _ = ctx.window.tree.set_visual_style(
+    ctx.set_visual_style(
         slots.root,
-        std::sync::Arc::new(VisualStyle::default().with_background(surface_bg)),
+        VisualStyle::default().with_background(surface_bg),
     );
-    let _ = ctx.window.tree.set_visual_style(
+    ctx.set_visual_style(
         slots.divider,
-        std::sync::Arc::new(VisualStyle::default().with_background(ctx.theme.palette.divider)),
+        VisualStyle::default().with_background(ctx.theme.palette.divider),
     );
     ctx.window.mark_scene_dirty();
 }
@@ -257,20 +239,12 @@ pub fn update_countdown_in_place(
         return false;
     };
     let label = format_countdown(remaining_secs);
-    let changed = ctx
-        .window
-        .texts
-        .get_mut(text_node)
-        .is_some_and(|content| content.set_text(label.clone()));
+    let changed =
+        ctx.window.text(text_node).is_some() && ctx.window.set_text(text_node, label.clone());
     if changed {
-        ctx.window
-            .tree
-            .mark_dirty(text_node, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
         invalidate_ancestors_layout(ctx, text_node);
-        if let Some(pill) = handles.countdown_pill
-            && let Ok(rare) = ctx.window.tree.rare_mut(pill)
-        {
-            rare.a11y_value = Some(label);
+        if let Some(pill) = handles.countdown_pill {
+            ctx.window.set_a11y_value(pill, Some(label));
         }
         ctx.window.mark_scene_dirty();
     }

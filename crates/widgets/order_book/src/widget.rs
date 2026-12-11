@@ -1,7 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::Arc,
 };
 
 use ahash::AHashMap;
@@ -11,15 +10,7 @@ use market_model::{
     CapabilityId, CatalogReader, InstrumentSelection, MarketDataSource, MarketError,
 };
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    layout::LayoutStore,
-    math::{LogicalEdges, LogicalSize, px},
-    style::{LayoutStyle, VisualStyle},
-    text::shaper::TextAlign,
-    tree::NodeId,
-};
-use ui_kit::{
+use ui::{
     controls::{
         feedback::RatioBar,
         select::{Select, SelectOption},
@@ -28,11 +19,16 @@ use ui_kit::{
         depth_bar::{DepthRow, DepthSide},
         numeric::NumericText,
     },
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
     },
+    math::{LogicalEdges, LogicalSize, px},
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::TextAlign,
     theme::{ControlSize, TextRole},
+    tree::NodeId,
 };
 use widget::prelude::*;
 
@@ -262,7 +258,6 @@ impl InstrumentTabWidget for OrderBookWidget {
         let asks_q = Rc::clone(&scroll_actions);
         ctx.ui
             .window
-            .interaction
             .on_event(asks_slot, EventPhase::Bubble, move |ev, _| {
                 if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
                     asks_q.borrow_mut().push(ScrollAction::Asks(delta_y));
@@ -273,7 +268,6 @@ impl InstrumentTabWidget for OrderBookWidget {
         let bids_q = Rc::clone(&scroll_actions);
         ctx.ui
             .window
-            .interaction
             .on_event(bids_slot, EventPhase::Bubble, move |ev, _| {
                 if let RoutedEvent::Scroll { delta_y, .. } = ev.event {
                     bids_q.borrow_mut().push(ScrollAction::Bids(delta_y));
@@ -303,7 +297,7 @@ impl InstrumentTabWidget for OrderBookWidget {
             prev_bid_sizes: AHashMap::with_capacity(64),
             asks_scroll_offset: 0,
             bids_scroll_offset: 0,
-            last_viewport: ctx.ui.window.viewport,
+            last_viewport: ctx.ui.window.viewport(),
             last_asks_cap: 0,
             last_bids_cap: 0,
             seen_host_catalog_gen: ctx.host.catalog.generation(),
@@ -682,7 +676,7 @@ impl InstrumentTabWidget for OrderBookWidget {
             }
         }
 
-        let viewport = ctx.ui.window.viewport;
+        let viewport = ctx.ui.window.viewport();
         let viewport_changed = viewport != self.last_viewport;
         let was_narrow = self.last_viewport.width.value() < NARROW_VIEWPORT_BREAKPOINT_PX;
         let is_narrow = viewport.width.value() < NARROW_VIEWPORT_BREAKPOINT_PX;
@@ -864,7 +858,7 @@ impl OrderBookWidget {
             .map(|o| o.label.clone())
             .unwrap_or_else(|| SmolStr::new_static("1x"));
 
-        let is_narrow = ctx.ui.window.viewport.width.value() < NARROW_VIEWPORT_BREAKPOINT_PX;
+        let is_narrow = ctx.ui.window.viewport().width.value() < NARROW_VIEWPORT_BREAKPOINT_PX;
         let price_width = if is_narrow {
             NARROW_PRICE_SELECT_WIDTH_PX
         } else {
@@ -947,17 +941,15 @@ impl OrderBookWidget {
         ui: &UiContext<'_>,
     ) -> (usize, usize) {
         let row_h = ui.theme.density.row_height.value().max(16.0);
-        let viewport = ui.window.viewport;
+        let viewport = ui.window.viewport();
         if viewport == self.last_viewport {
             let asks_h = ui
                 .window
-                .tree
-                .geometry(self.asks_slot)
+                .node_geometry(self.asks_slot)
                 .map_or(0.0, |g| g.world_rect.size.height.value());
             let bids_h = ui
                 .window
-                .tree
-                .geometry(self.bids_slot)
+                .node_geometry(self.bids_slot)
                 .map_or(0.0, |g| g.world_rect.size.height.value());
             if asks_h > 1.0 && bids_h > 1.0 {
                 let asks_cap = ((asks_h / row_h).floor() as usize).min(tab.config.window_size);
@@ -997,25 +989,23 @@ impl OrderBookWidget {
         let sunken_bg = ctx.ui.theme.palette.content;
         let body_bg = ctx.ui.theme.palette.glass_panel;
 
-        let _ = ctx.ui.window.tree.set_visual_style(
+        ctx.ui.set_visual_style(
             self.body_root,
-            Arc::new(VisualStyle::default().with_background(body_bg)),
+            VisualStyle::default().with_background(body_bg),
         );
-        let _ = ctx.ui.window.tree.set_visual_style(
+        ctx.ui.set_visual_style(
             self.divider_top,
-            Arc::new(VisualStyle::default().with_background(divider_color)),
+            VisualStyle::default().with_background(divider_color),
         );
-        let _ = ctx.ui.window.tree.set_visual_style(
+        ctx.ui.set_visual_style(
             self.divider_bottom,
-            Arc::new(VisualStyle::default().with_background(divider_color)),
+            VisualStyle::default().with_background(divider_color),
         );
-        let _ = ctx.ui.window.tree.set_visual_style(
+        ctx.ui.set_visual_style(
             self.mid_bar,
-            Arc::new(
-                VisualStyle::default()
-                    .with_background(sunken_bg)
-                    .with_border(px(1.0), divider_color),
-            ),
+            VisualStyle::default()
+                .with_background(sunken_bg)
+                .with_border(px(1.0), divider_color),
         );
 
         self.render_header(ctx);
@@ -1293,19 +1283,13 @@ fn current_reader_generation(ctx: &WidgetContext<'_>) -> u64 {
 }
 
 fn invalidate_layout(ui: &mut UiContext<'_>) {
-    ui.window.layout = LayoutStore::new();
+    let root = ui.root();
+    ui.window.mark_layout_dirty(root);
     ui.window.mark_scene_dirty();
 }
 
-fn remove_node_and_clear_layout(ui: &mut UiContext<'_>, root: NodeId) {
-    ui.window.remove_node(root);
-}
-
 fn clear_subtree(ui: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ui.window.tree.children(parent).collect();
-    for child in children {
-        remove_node_and_clear_layout(ui, child);
-    }
+    ui.clear_children(parent);
 }
 
 fn strip_html_tags(input: &str) -> SmolStr {

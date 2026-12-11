@@ -13,9 +13,9 @@ use tokio::{
     task::{Id as TaskId, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
-use ui_core::{
-    platform::types::Dispatcher,
+use ui::{
     resources::{DecodedImage, ResourceId},
+    runtime::types::Dispatcher,
 };
 use widget::prelude::{ChannelSender, KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel};
 

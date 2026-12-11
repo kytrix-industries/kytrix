@@ -15,11 +15,11 @@ use parking_lot::RwLock;
 use smol_str::SmolStr;
 use time::UtcOffset;
 use tokio::runtime::Handle;
-use ui_core::{
-    platform::types::Dispatcher,
+use ui::{
     reactive::{ReactiveRuntime, Signal},
+    runtime::types::Dispatcher,
+    theme::{Theme, ThemeSignal},
 };
-use ui_kit::theme::{Theme, ThemeSignal};
 
 use crate::{
     descriptor::InstrumentCapabilitySpec,

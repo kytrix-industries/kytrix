@@ -13,29 +13,27 @@ use smol_str::{SmolStr, format_smolstr};
 use time::OffsetDateTime;
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
-use ui_core::{
+use ui::{
     app::Window,
-    event::{KeyCode, PointerButton},
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalEdges, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextWrap},
-    tree::{FocusPolicy, NodeId, ScrollAxes},
-};
-use ui_kit::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, RatioBar, Spinner},
         input::TextInput,
         navigation::ScrollArea,
     },
+    event::{KeyCode, PointerButton},
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::IconName,
         interactive::{OverlayDirection, OverlayTransition},
         surface::{EmptyState, GlassOverlay, Separator},
     },
+    math::{LogicalEdges, px},
+    style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, Theme},
+    tree::{FocusPolicy, NodeId, ScrollAxes},
 };
 use widget::{
     descriptor::InstrumentCapabilitySpec,
@@ -730,7 +728,7 @@ impl PredictionSelector {
 
     pub fn unmount(&mut self, window: &mut Window) {
         if let Some(scrim) = self.mounted_scrim.take()
-            && window.tree.is_alive(scrim)
+            && window.is_alive(scrim)
         {
             window.remove_node(scrim);
         }
@@ -740,7 +738,7 @@ impl PredictionSelector {
 
     pub fn unmount_animated(&mut self, window: &mut Window, theme: &Theme) {
         if let Some(scrim) = self.mounted_scrim.take()
-            && window.tree.is_alive(scrim)
+            && window.is_alive(scrim)
         {
             OverlayTransition::animate_scrim_exit_and_remove(
                 window,
@@ -766,7 +764,7 @@ impl PredictionSelector {
             true
         } else {
             self.search_text_node
-                .is_some_and(|node| window.interaction.focus.focused() == Some(node))
+                .is_some_and(|node| window.focused_node() == Some(node))
         };
 
         self.unmount(window);
@@ -775,7 +773,7 @@ impl PredictionSelector {
             return;
         }
 
-        let viewport = window.viewport;
+        let viewport = window.viewport();
         let modal_w = if viewport.width.value() > 0.0 {
             (viewport.width.value() - 24.0).clamp(480.0, MODAL_WIDTH)
         } else {
@@ -807,7 +805,6 @@ impl PredictionSelector {
 
         let scrim_q = Rc::clone(&self.actions);
         ctx.window
-            .interaction
             .on_event(scrim, EventPhase::Target, move |ev, _| {
                 if let RoutedEvent::Click {
                     button: PointerButton::Primary,
@@ -829,14 +826,12 @@ impl PredictionSelector {
             )
             .z_index(MODAL_Z_INDEX)
             .mount(&mut ctx, scrim);
-        if let Ok(rare) = ctx.window.tree.rare_mut(modal) {
-            rare.is_popup_root = true;
-            rare.a11y_label = Some(tr.text("shell.selector.prediction_title"));
-        }
+        ctx.set_popup_root(modal, true);
+        ctx.window
+            .set_a11y_label(modal, tr.text("shell.selector.prediction_title"));
 
         let key_q = Rc::clone(&self.actions);
         ctx.window
-            .interaction
             .on_event(modal, EventPhase::Bubble, move |ev, _| {
                 if let RoutedEvent::KeyDown { key, .. } = ev.event {
                     match key {
@@ -912,10 +907,7 @@ impl PredictionSelector {
         self.dirty = false;
 
         if should_focus_search {
-            ctx.window
-                .interaction
-                .focus
-                .focus(&ctx.window.tree, search_node, false);
+            let _ = ctx.window.focus_node(search_node, false);
         }
     }
 
@@ -1301,26 +1293,24 @@ impl PredictionSelector {
         for phase in [EventPhase::Target, EventPhase::Bubble] {
             let ev = ev_for_click.clone();
             let q = Rc::clone(&click_q);
-            ctx.window
-                .interaction
-                .on_event(box_node, phase, move |dispatched, _| {
-                    if let RoutedEvent::Click {
-                        button: PointerButton::Primary,
-                        click_count,
-                        ..
-                    } = dispatched.event
-                    {
-                        if click_count >= 2 {
-                            q.borrow_mut()
-                                .push(PredictionAction::ConfirmCard(ev.clone()));
-                        } else {
-                            q.borrow_mut()
-                                .push(PredictionAction::SelectCard(ev.clone()));
-                        }
-                        return Propagation::Stop;
+            ctx.window.on_event(box_node, phase, move |dispatched, _| {
+                if let RoutedEvent::Click {
+                    button: PointerButton::Primary,
+                    click_count,
+                    ..
+                } = dispatched.event
+                {
+                    if click_count >= 2 {
+                        q.borrow_mut()
+                            .push(PredictionAction::ConfirmCard(ev.clone()));
+                    } else {
+                        q.borrow_mut()
+                            .push(PredictionAction::SelectCard(ev.clone()));
                     }
-                    Propagation::Continue
-                });
+                    return Propagation::Stop;
+                }
+                Propagation::Continue
+            });
         }
 
         let top_group = ctx.mount_box(

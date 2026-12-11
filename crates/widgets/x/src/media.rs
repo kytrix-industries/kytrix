@@ -9,7 +9,7 @@ use smol_str::{SmolStr, format_smolstr};
 use thiserror::Error;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
-use ui_core::resources::{DecodedImage, ResourceId, decode_image_bytes};
+use ui::resources::{DecodedImage, ResourceId, decode_image_bytes};
 
 pub const MEDIA_MAX_BYTES: usize = 32 * 1_024 * 1_024;
 pub const MEDIA_URL_MAX_BYTES: usize = 2_048;

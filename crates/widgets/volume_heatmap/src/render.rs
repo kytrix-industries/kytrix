@@ -1,16 +1,8 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc};
 
 use market_model::VenueId;
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalPoint, LogicalRect, LogicalSize, px},
-    platform::types::Dispatcher,
-    style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextWrap},
-    tree::{DirtyFlags, NodeId},
-};
-use ui_kit::{
+use ui::{
     controls::{
         button::{ButtonTone, IconButton},
         select::{Select, SelectOption},
@@ -19,8 +11,14 @@ use ui_kit::{
         plot_frame::{PlotTooltipLine, PlotTooltipPlacement, mount_clamped_tooltip},
         treemap::{TreemapHoverCallback, TreemapItem, TreemapLayoutRect, TreemapView},
     },
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName, surface::EmptyState},
+    math::{LogicalPoint, LogicalRect, LogicalSize, px},
+    runtime::types::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, TextRole, blend_over},
+    tree::NodeId,
 };
 use widget::services::LanguageState;
 
@@ -79,43 +77,26 @@ pub struct BodyRenderState<'a> {
 }
 
 pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ctx.window.tree.children(parent).collect();
-    for child in children {
-        clear_subtree_layout_cache(ctx, child);
-        ctx.window.remove_node(child);
-    }
+    ctx.clear_children(parent);
     invalidate_ancestors_layout(ctx, parent);
 }
 
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let mut child = ctx.window.tree.first_child(node);
-        while let Some(next) = child {
-            stack.push(next);
-            child = ctx.window.tree.next_sibling(next);
-        }
-    }
     invalidate_ancestors_layout(ctx, root);
 }
 
 pub fn remove_node_and_clear_layout(ctx: &mut UiContext<'_>, node: NodeId) {
-    if ctx.window.tree.is_alive(node) {
-        clear_subtree_layout_cache(ctx, node);
+    if ctx.window.is_alive(node) {
         ctx.window.remove_node(node);
     }
-    let root = ctx.window.tree.root();
-    ctx.window.tree.mark_dirty(root, DirtyFlags::LAYOUT);
+    let root = ctx.root();
+    ctx.window.mark_layout_dirty(root);
     ctx.window.mark_scene_dirty();
 }
 
-fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
-    let mut cursor = Some(start);
-    while let Some(node) = cursor {
-        cursor = ctx.window.tree.parent(node);
-    }
-    let root = ctx.window.tree.root();
-    ctx.window.tree.mark_dirty(root, DirtyFlags::LAYOUT);
+fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
+    let root = ctx.root();
+    ctx.window.mark_layout_dirty(root);
 }
 
 pub fn render_toolbar(
@@ -146,7 +127,7 @@ pub fn render_toolbar(
         .map(|opt| opt.label.clone())
         .unwrap_or_else(|| placeholder.clone());
 
-    let select_width = if ctx.window.viewport.width.value() < NARROW_VIEWPORT_WIDTH_PX {
+    let select_width = if ctx.window.viewport().width.value() < NARROW_VIEWPORT_WIDTH_PX {
         NARROW_SELECT_WIDTH_PX
     } else {
         WIDE_SELECT_WIDTH_PX
@@ -224,19 +205,16 @@ pub fn update_countdown_text(
     let Some(node) = handles.countdown_node else {
         return false;
     };
-    if !ctx.window.tree.is_alive(node) {
+    if !ctx.window.is_alive(node) {
         return false;
     }
-    if ctx.window.texts.set_plain(node, text.clone()) {
+    if ctx.window.set_text(node, text.clone()) {
         ctx.set_a11y(
             node,
             accesskit::Role::Status,
             text.clone(),
             Some(text.clone()),
         );
-        ctx.window
-            .tree
-            .mark_dirty(node, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
         ctx.window.mark_scene_dirty();
     }
     true
@@ -314,7 +292,7 @@ pub fn render_body(
         .hovered(state.hovered)
         .mount(ctx, container, Some(on_hover));
 
-    let tile_nodes: Vec<NodeId> = ctx.window.tree.children(treemap_root).collect();
+    let tile_nodes: Vec<NodeId> = ctx.window.children(treemap_root);
     for (&tile_node, layout_rect) in tile_nodes.iter().zip(&rects) {
         let tile = &state.tiles[layout_rect.index];
         ctx.set_a11y(
@@ -334,7 +312,6 @@ pub fn render_body(
     let q_move_t = Rc::clone(state.actions);
     let d_move_t = state.dispatcher.clone();
     ctx.window
-        .interaction
         .on_event(treemap_root, EventPhase::Target, move |ev, _| {
             match ev.event {
                 RoutedEvent::PointerMove { position, .. } => {
@@ -354,7 +331,6 @@ pub fn render_body(
     let q_move_b = Rc::clone(state.actions);
     let d_move_b = state.dispatcher.clone();
     ctx.window
-        .interaction
         .on_event(treemap_root, EventPhase::Bubble, move |ev, _| {
             match ev.event {
                 RoutedEvent::PointerMove { position, .. } => {
@@ -371,10 +347,8 @@ pub fn render_body(
         LayoutStyle::default().absolute().inset_all(px(0.0)),
         VisualStyle::default(),
     );
-    if let Ok(rare) = ctx.window.tree.rare_mut(tooltip_layer) {
-        rare.pointer_transparent = true;
-        rare.z_index = 110;
-    }
+    ctx.window.set_pointer_transparent(tooltip_layer, true);
+    ctx.set_z_index(tooltip_layer, 110);
 
     handles.treemap_root = Some(treemap_root);
     handles.tooltip_layer = Some(tooltip_layer);
@@ -414,7 +388,7 @@ pub fn update_hover_in_place(
     }
 
     if let Some(tooltip_layer) = handles.tooltip_layer
-        && ctx.window.tree.is_alive(tooltip_layer)
+        && ctx.window.is_alive(tooltip_layer)
     {
         clear_children_and_layout_cache(ctx, tooltip_layer);
         if let Some(idx) = next_hovered {
@@ -445,7 +419,7 @@ fn apply_tile_hover_style(
     let Some(tile) = tiles.get(tile_index) else {
         return;
     };
-    if !ctx.window.tree.is_alive(tile_node) {
+    if !ctx.window.is_alive(tile_node) {
         return;
     }
 
@@ -480,10 +454,7 @@ fn apply_tile_hover_style(
             },
         )
         .with_radius(radius);
-    let _ = ctx
-        .window
-        .tree
-        .set_visual_style(tile_node, Arc::new(visual));
+    ctx.set_visual_style(tile_node, visual);
 }
 
 fn mount_tooltip_for_tile(
@@ -515,7 +486,7 @@ fn mount_tooltip_for_tile(
         pointer_world,
         handles
             .treemap_root
-            .and_then(|root| ctx.window.tree.geometry(root)),
+            .and_then(|root| ctx.window.node_geometry(root)),
     ) {
         (Some(world), Some(geom)) => (
             (world.x.value() - geom.world_rect.origin.x.value()).clamp(0.0, container_w),
@@ -578,7 +549,7 @@ fn mount_tooltip_for_tile(
 }
 
 fn refine_tile_texts(ctx: &mut UiContext<'_>, tile_node: NodeId, rect: LogicalRect) {
-    let text_nodes: Vec<NodeId> = ctx.window.tree.children(tile_node).collect();
+    let text_nodes: Vec<NodeId> = ctx.window.children(tile_node);
     if text_nodes.is_empty() {
         return;
     }
@@ -592,24 +563,22 @@ fn refine_tile_texts(ctx: &mut UiContext<'_>, tile_node: NodeId, rect: LogicalRe
     for (idx, &text_node) in text_nodes.iter().enumerate() {
         let should_hide = hide_all || (idx > 0 && hide_sub);
         if should_hide {
-            let _ = ctx
-                .window
-                .tree
-                .set_layout_style(text_node, Rc::new(LayoutStyle::default().display_none()));
+            ctx.set_layout_style(text_node, LayoutStyle::default().display_none());
             continue;
         }
         let layout = LayoutStyle::default()
             .max_size(px(max_text_w), px(tile_h))
             .min_width(px(0.0));
-        let _ = ctx.window.tree.set_layout_style(text_node, Rc::new(layout));
+        ctx.set_layout_style(text_node, layout);
 
-        if let Some(content) = ctx.window.texts.get_mut(text_node)
+        if let Some(mut content) = ctx.window.text_content(text_node).cloned()
             && let Some(style) = content.style_override.as_mut()
         {
             style.wrap = TextWrap::NoWrap;
             style.overflow = TextOverflow::Ellipsis;
             style.max_lines = Some(1);
             style.align = TextAlign::Center;
+            ctx.window.set_text_content(text_node, content);
         }
     }
 }

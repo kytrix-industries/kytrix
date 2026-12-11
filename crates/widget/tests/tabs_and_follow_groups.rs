@@ -7,16 +7,14 @@ use i18n::{I18n, Locale, Translate};
 use market_model::{CapabilityId, InstrumentSelection, ListingKey, VenueId, VenueRoute};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use ui_core::{
+use ui::{
     headless::{HeadlessApp, HeadlessBackend},
-    math::{LogicalSize, ScaleFactor, px},
-    platform::types::Dispatcher,
-    style::LayoutStyle,
-    tree::NodeId,
-};
-use ui_kit::{
     kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
+    math::{LogicalSize, ScaleFactor, px},
+    runtime::types::Dispatcher,
+    style::LayoutStyle,
     theme::{Theme, ThemeConfig, ThemeSignal, blend_over, wcag_contrast_ratio},
+    tree::NodeId,
 };
 use widget::prelude::*;
 
@@ -263,7 +261,7 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::CpuReference);
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
     let win = headless
         .create_window(
             "Follow Test",
@@ -271,9 +269,9 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let theme = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
     let host = WidgetHost::new(
-        &mut headless.app.reactive,
+        headless.reactive_mut(),
         rt.handle().clone(),
         Dispatcher::new(),
         theme,
@@ -289,11 +287,11 @@ fn multi_tab_active_only_and_preview_slot_follow_semantics() {
     registry.register_widget::<MockNews>().expect("news");
 
     let canvas = {
-        let th = host.current_theme(&headless.app.reactive);
+        let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
         CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
     };
-    let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+    let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
     let mut manager = WorkspaceManager::mount(
         window,
         reactive,
@@ -569,7 +567,7 @@ fn follow_groups_are_strictly_scoped_to_their_own_workspace() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::CpuReference);
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
     let win = headless
         .create_window(
             "Workspace Scope Test",
@@ -577,9 +575,9 @@ fn follow_groups_are_strictly_scoped_to_their_own_workspace() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let theme = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
     let host = WidgetHost::new(
-        &mut headless.app.reactive,
+        headless.reactive_mut(),
         rt.handle().clone(),
         Dispatcher::new(),
         theme,
@@ -589,11 +587,11 @@ fn follow_groups_are_strictly_scoped_to_their_own_workspace() {
     registry.register_tabbed::<MockCandle>().expect("candle");
 
     let canvas = {
-        let th = host.current_theme(&headless.app.reactive);
+        let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
         CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
     };
-    let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+    let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
     let mut manager = WorkspaceManager::mount(
         window,
         reactive,

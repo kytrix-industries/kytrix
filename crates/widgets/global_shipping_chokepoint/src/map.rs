@@ -1,9 +1,9 @@
-use ui_core::{
+use ui::{
     chart::{ChartContent, ChartLayer, ColoredMesh, ColoredVertex, PolylineLayer},
     color::Color,
     math::{LogicalPoint, px},
+    theme::Theme,
 };
-use ui_kit::theme::Theme;
 
 use crate::{
     model::{self, MAX_ZOOM, MIN_ZOOM, Projection, Vessel},

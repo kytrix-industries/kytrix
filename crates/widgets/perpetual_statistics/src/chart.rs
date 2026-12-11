@@ -1,17 +1,15 @@
 use market_model::{LongShortRatioPoint, OpenInterestPoint, TakerVolumePoint};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     chart::{BarInstance, ChartContent, ChartLayer, ColoredMesh, DiscInstance, PolylineLayer},
     color::Color,
-    math::{LogicalPoint, px},
-};
-use ui_kit::{
     finance::plot_frame::{
         NiceScale, PlotRect, PlotTooltipLine, compute_nice_scale, push_horizontal_grid,
         push_vertical_crosshair,
     },
     kit::format::format_percent,
+    math::{LogicalPoint, px},
     theme::Theme,
 };
 use widget::prelude::LanguageState;

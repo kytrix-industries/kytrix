@@ -5,15 +5,7 @@ use std::{
 
 use data_core::EvmAddress;
 use smol_str::SmolStr;
-use ui_core::{
-    interaction::PopupId,
-    math::{LogicalEdges, px},
-    platform::types::Dispatcher,
-    style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextOverflow, TextWrap},
-    tree::NodeId,
-};
-use ui_kit::{
+use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone},
@@ -21,12 +13,18 @@ use ui_kit::{
         overlay::Dialog,
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
+    interaction::PopupId,
     kit::{
         context::UiContext,
         icon::IconName,
         surface::{ContentBox, EmptyState},
     },
+    math::{LogicalEdges, px},
+    runtime::types::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole},
+    tree::NodeId,
 };
 use widget::services::LanguageState;
 
@@ -51,6 +49,7 @@ struct MountedDialog {
     popup_id: PopupId,
     input_text_node: Option<NodeId>,
     ignore_dismiss: Rc<Cell<bool>>,
+    dismissed: Rc<Cell<bool>>,
 }
 
 struct DialogBodyRender<'a> {
@@ -128,12 +127,9 @@ impl ManageWalletsDialog {
 
     pub fn was_dismissed_externally(&self, ui: &UiContext<'_>) -> bool {
         self.mounted.as_ref().is_some_and(|mounted| {
-            !ui.window
-                .interaction
-                .popups
-                .entries()
-                .iter()
-                .any(|entry| entry.id == mounted.popup_id)
+            mounted.dismissed.get()
+                || !ui.window.has_open_popups()
+                || !ui.window.is_alive(mounted.scrim_node)
         })
     }
 
@@ -142,8 +138,8 @@ impl ManageWalletsDialog {
             return;
         };
         mounted.ignore_dismiss.set(true);
-        ui.window.interaction.popups.discard(mounted.popup_id);
-        if ui.window.tree.is_alive(mounted.scrim_node) {
+        ui.window.discard_popup(mounted.popup_id);
+        if ui.window.is_alive(mounted.scrim_node) {
             remove_subtree_and_cache(ui, mounted.scrim_node);
         }
         ui.window.mark_scene_dirty();
@@ -162,17 +158,19 @@ impl ManageWalletsDialog {
             .mounted
             .as_ref()
             .and_then(|m| m.input_text_node)
-            .is_some_and(|node| ui.window.interaction.focus.focused() == Some(node));
+            .is_some_and(|node| ui.window.focused_node() == Some(node));
 
         if needs_shell {
             self.close(ui);
-            let win_w = ui.window.viewport.width.value().max(340.0);
+            let win_w = ui.window.viewport().width.value().max(340.0);
             let dialog_w = (win_w - 40.0).clamp(320.0, 560.0);
 
             let cancel_q = Rc::clone(actions);
             let cancel_wake = dispatcher.clone();
             let ignore_dismiss = Rc::new(Cell::new(false));
             let dismiss_flag = Rc::clone(&ignore_dismiss);
+            let dismissed = Rc::new(Cell::new(false));
+            let dismissed_flag = Rc::clone(&dismissed);
             let dismiss_q = Rc::clone(actions);
             let dismiss_wake = dispatcher.clone();
 
@@ -192,6 +190,7 @@ impl ManageWalletsDialog {
                             cancel_wake.wake();
                         },
                         Some(Box::new(move |_, _| {
+                            dismissed_flag.set(true);
                             if !dismiss_flag.get() {
                                 dismiss_q.borrow_mut().push(DialogAction::Close);
                                 dismiss_wake.wake();
@@ -206,6 +205,7 @@ impl ManageWalletsDialog {
                 popup_id,
                 input_text_node: None,
                 ignore_dismiss,
+                dismissed,
             });
             self.shell_dirty = false;
             self.body_dirty = true;
@@ -218,7 +218,7 @@ impl ManageWalletsDialog {
             if !needs_shell {
                 restore_focus = mounted
                     .input_text_node
-                    .is_some_and(|node| ui.window.interaction.focus.focused() == Some(node));
+                    .is_some_and(|node| ui.window.focused_node() == Some(node));
             }
             let body_slot = mounted.body_slot;
             let input_node = self.render_body(
@@ -236,10 +236,7 @@ impl ManageWalletsDialog {
                 mounted.input_text_node = input_node;
             }
             if restore_focus && let Some(node) = input_node {
-                ui.window
-                    .interaction
-                    .focus
-                    .focus(&ui.window.tree, node, false);
+                ui.window.focus_node(node, false);
             }
             self.body_dirty = false;
         }
@@ -260,7 +257,7 @@ impl ManageWalletsDialog {
         } = render;
         clear_children_and_cache(ui, body_slot);
 
-        let win_h = ui.window.viewport.height.value().max(320.0);
+        let win_h = ui.window.viewport().height.value().max(320.0);
         let panel_h = (win_h - 220.0).clamp(200.0, 360.0);
 
         let container = ui.mount_box(
@@ -459,19 +456,11 @@ fn mount_address_row(
 }
 
 pub fn clear_layout_cache_recursive(ui: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let mut child = ui.window.tree.first_child(node);
-        while let Some(c) = child {
-            stack.push(c);
-            child = ui.window.tree.next_sibling(c);
-        }
-    }
     invalidate_ancestors(ui, root);
 }
 
 pub fn remove_subtree_and_cache(ui: &mut UiContext<'_>, root: NodeId) {
-    let parent = ui.window.tree.parent(root);
+    let parent = ui.window.parent(root);
     ui.window.remove_node(root);
     if let Some(p) = parent {
         invalidate_ancestors(ui, p);
@@ -479,20 +468,11 @@ pub fn remove_subtree_and_cache(ui: &mut UiContext<'_>, root: NodeId) {
 }
 
 pub fn clear_children_and_cache(ui: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ui.window.tree.children(parent).collect();
-    for child in children {
-        remove_subtree_and_cache(ui, child);
-    }
+    ui.clear_children(parent);
     invalidate_ancestors(ui, parent);
 }
 
-fn invalidate_ancestors(ui: &mut UiContext<'_>, start: NodeId) {
-    let mut cursor = Some(start);
-    while let Some(node) = cursor {
-        cursor = ui.window.tree.parent(node);
-    }
-    let root = ui.window.tree.root();
-    ui.window
-        .tree
-        .mark_dirty(root, ui_core::tree::DirtyFlags::LAYOUT);
+fn invalidate_ancestors(ui: &mut UiContext<'_>, _start: NodeId) {
+    let root = ui.root();
+    ui.window.mark_layout_dirty(root);
 }

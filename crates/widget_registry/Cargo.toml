@@ -43,6 +43,5 @@ serde_json = { workspace = true }
 smol_str = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
-ui_core = { workspace = true }
-ui_kit = { workspace = true }
+ui = { workspace = true }
 widget = { workspace = true, features = ["test-support"] }

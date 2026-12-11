@@ -24,7 +24,7 @@ use market_model::{
 use news::{NewsSoundPlayer, NewsSoundPlayerHandle};
 use smol_str::{SmolStr, format_smolstr};
 use time::{Date, Month};
-use ui_core::{
+use ui::{
     headless::HeadlessBackend,
     math::{LogicalSize, px},
 };
@@ -476,7 +476,6 @@ fn render_market_page(out_dir: &Path) {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("win");
         assert!(harness.manager.open_gallery(
@@ -499,7 +498,6 @@ fn render_market_page(out_dir: &Path) {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("win");
         assert!(harness.manager.close_gallery(

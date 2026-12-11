@@ -3,16 +3,14 @@ use std::fmt::Write;
 use market_model::TimeFrame;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     chart::{BarInstance, ChartContent, ChartLayer, DiscInstance, PolylineLayer},
     color::Color,
-    math::{LogicalPoint, px},
-};
-use ui_kit::{
     finance::plot_frame::{
         PlotRect, compute_nice_scale, push_horizontal_grid, push_vertical_crosshair,
     },
     kit::format::{format_compact_volume, format_price},
+    math::{LogicalPoint, px},
     theme::Theme,
 };
 
@@ -694,8 +692,9 @@ fn render_macd_subplot(
 
     let bar_w = (frame.input.viewport.candle_width * 0.65).max(1.5);
     let mut bars = Vec::with_capacity(frame.vis_end - frame.vis_start);
-    for i in frame.vis_start..frame.vis_end {
-        if let Some(h_val) = macd.hist[i] {
+    for (offset, hist_opt) in macd.hist[frame.vis_start..frame.vis_end].iter().enumerate() {
+        if let Some(h_val) = *hist_opt {
+            let i = frame.vis_start + offset;
             let cx = frame.input.viewport.index_to_x(i, frame.count, frame.width);
             if cx + bar_w < 0.0 || cx - bar_w > frame.width {
                 continue;

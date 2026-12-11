@@ -30,13 +30,13 @@ use perpetual_statistics::{
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     event::InputKind,
     headless::HeadlessBackend,
+    kit::icon::IconName,
     math::{LogicalRect, LogicalSize, px},
     tree::NodeId,
 };
-use ui_kit::kit::icon::IconName;
 use widget::{
     descriptor::{InstrumentCapabilitySpec, InstrumentKindFilter, InstrumentRole, WidgetCategory},
     identity::{PaneId, TabId, WidgetId, WorkspaceId},
@@ -683,7 +683,6 @@ fn verify_widget_end_to_end<W: InstrumentTabWidget<TabConfig = PerpetualStatisti
         {
             let (window, reactive) = harness
                 .headless
-                .app
                 .window_and_reactive_mut(harness.win)
                 .expect("window");
             harness.host.theme.toggle_market_scheme(reactive);
@@ -697,7 +696,6 @@ fn verify_widget_end_to_end<W: InstrumentTabWidget<TabConfig = PerpetualStatisti
         {
             let (window, reactive) = harness
                 .headless
-                .app
                 .window_and_reactive_mut(harness.win)
                 .expect("window");
             harness.host.theme.toggle_market_scheme(reactive);
@@ -1072,7 +1070,7 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_runtime, services, _host| {
             services.insert::<dyn CatalogReader>(hub as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(scripted as Arc<dyn MarketDataSource>);
@@ -1087,7 +1085,6 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
     let (follower_pane_id, spot_pane_id) = {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         let mut env = StageEnv::new(window, reactive, &harness.registry, &harness.host);
@@ -1147,7 +1144,6 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.stage_mut().activate_tab(
@@ -1179,7 +1175,6 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(
@@ -1236,7 +1231,6 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(
@@ -1256,7 +1250,6 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.stage_mut().activate_tab(
@@ -1274,7 +1267,6 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
     let _ws2_id = {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         harness
@@ -1294,7 +1286,6 @@ fn multi_tab_warm_cache_workspace_restore_follow_sync_and_spot_rejection() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(

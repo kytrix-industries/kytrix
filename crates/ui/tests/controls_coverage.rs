@@ -1,0 +1,641 @@
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+use smol_str::SmolStr;
+use ui::{
+    color::Color,
+    controls::{
+        button::{Button, ButtonTone, IconButton, SegmentedControl, SegmentedOption},
+        feedback::{AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar, RatioBar, Spinner},
+        markdown::MarkdownView,
+        navigation::ScrollArea,
+        overlay::Dialog,
+        select::{Select, SelectOption},
+        tabs::{TabBar, TabItem, TabStyle},
+        toggle::{CheckState, Checkbox, Switch},
+        virtual_list::{VirtualList, VirtualListModel},
+    },
+    event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
+    headless::{HeadlessApp, HeadlessBackend},
+    kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
+    math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
+    style::LayoutStyle,
+    theme::{ControlSize, TextRole, Theme},
+    tree::{NodeId, ScrollAxes},
+};
+
+fn center_of(app: &HeadlessApp, win: ui::tree::WindowId, node: NodeId) -> LogicalPoint {
+    let g = app.window(win).unwrap().node_rect(node).unwrap();
+    LogicalPoint::new(
+        px(g.origin.x.value() + g.size.width.value() * 0.5),
+        px(g.origin.y.value() + g.size.height.value() * 0.5),
+    )
+}
+
+#[test]
+fn buttons_icon_buttons_segmented_and_feedback_full_coverage() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "btn-feedback-cov",
+            LogicalSize::new(px(720.0), px(640.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+
+    let seg_picks = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let sp = Rc::clone(&seg_picks);
+
+    let (plain_btn, seg_nodes, seg_mount_nodes) = {
+        let w = app.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .padding(LogicalEdges::all(px(8.0)))
+                .gap(px(0.0), px(6.0)),
+        );
+
+        let b_plain = Button::new("Plain")
+            .tone(ButtonTone::Ghost)
+            .size(ControlSize::Xs)
+            .leading_icon(IconName::Search)
+            .trailing_icon(IconName::ChevronDown)
+            .full_width(true)
+            .tabular(true)
+            .mount(&mut ctx, root);
+        for tone in [
+            ButtonTone::Primary,
+            ButtonTone::Default,
+            ButtonTone::Secondary,
+            ButtonTone::Ghost,
+            ButtonTone::Buy,
+            ButtonTone::Sell,
+            ButtonTone::Danger,
+        ] {
+            Button::new("Tone")
+                .tone(tone)
+                .active(true)
+                .mount(&mut ctx, root);
+        }
+        Button::new("Dis").disabled(true).mount(&mut ctx, root);
+
+        IconButton::new(IconName::Settings, "Settings")
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Xs)
+            .active(true)
+            .mount_with(&mut ctx, root, || {});
+        IconButton::new(IconName::Bell, "Bell")
+            .tone(ButtonTone::Secondary)
+            .size(ControlSize::Md)
+            .mount_with(&mut ctx, root, || {});
+        IconButton::new(IconName::Lock, "Lock")
+            .tone(ButtonTone::Ghost)
+            .disabled(true)
+            .mount_with(&mut ctx, root, || {});
+
+        SegmentedControl::new(vec![SegmentedOption::new("only", "Only")], 0)
+            .size(ControlSize::Sm)
+            .mount(&mut ctx, root);
+        let sm_nodes = SegmentedControl::new(
+            vec![
+                SegmentedOption::new("a", "A"),
+                SegmentedOption::new("b", "B"),
+            ],
+            0,
+        )
+        .mount(&mut ctx, root)
+        .buttons()
+        .to_vec();
+        let s_nodes = SegmentedControl::new(
+            vec![
+                SegmentedOption::new("a", "A"),
+                SegmentedOption::new("b", "B"),
+                SegmentedOption::new("c", "C"),
+            ],
+            1,
+        )
+        .mount_with(&mut ctx, root, move |i| sp.borrow_mut().push(i))
+        .buttons()
+        .to_vec();
+
+        for tone in [
+            BadgeTone::Neutral,
+            BadgeTone::Accent,
+            BadgeTone::Up,
+            BadgeTone::Down,
+            BadgeTone::Warning,
+            BadgeTone::Danger,
+            BadgeTone::Info,
+        ] {
+            let mut b = Badge::new("B").tone(tone).live_dot(true);
+            b.tabular = tone == BadgeTone::Neutral;
+            b.mount(&mut ctx, root);
+            ProgressBar::new(0.5)
+                .tone(tone)
+                .height(px(6.0))
+                .mount(&mut ctx, root);
+        }
+        ProgressBar::new(0.0).mount(&mut ctx, root);
+
+        RatioBar::new(0.0).height(px(6.0)).mount(&mut ctx, root);
+        RatioBar::new(0.5).mount(&mut ctx, root);
+        RatioBar::new(1.0).mount(&mut ctx, root);
+
+        Spinner::new(px(14.0)).mount(&mut ctx, root);
+        Spinner::new(px(14.0))
+            .color(Color::WHITE)
+            .mount(&mut ctx, root);
+
+        AlertBanner::new("Plain", AlertTone::Info).mount(&mut ctx, root);
+        for tone in [
+            AlertTone::Info,
+            AlertTone::Success,
+            AlertTone::Warning,
+            AlertTone::Danger,
+        ] {
+            AlertBanner::new("Alert", tone)
+                .detail("Detail")
+                .mount(&mut ctx, root);
+        }
+        (b_plain, s_nodes, sm_nodes)
+    };
+
+    app.step_window(win, 16.0).expect("step");
+    let bp = center_of(&app, win, plain_btn);
+    app.click(win, bp.x.value(), bp.y.value());
+
+    let smp = center_of(&app, win, seg_mount_nodes[1]);
+    app.click(win, smp.x.value(), smp.y.value());
+
+    let sp0 = center_of(&app, win, seg_nodes[0]);
+    app.click(win, sp0.x.value(), sp0.y.value());
+    app.key_tap(win, KeyCode::ArrowRight, Modifiers::empty());
+    app.key_tap(win, KeyCode::ArrowLeft, Modifiers::empty());
+    app.key_tap(win, KeyCode::Home, Modifiers::empty());
+    app.key_tap(win, KeyCode::End, Modifiers::empty());
+    app.key_tap(win, KeyCode::KeyX, Modifiers::empty());
+    assert_eq!(seg_picks.borrow().as_slice(), &[0, 2, 0, 0, 2]);
+}
+
+#[test]
+fn menu_tabs_select_and_virtual_list_full_coverage() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "menu-select-tabs-cov",
+            LogicalSize::new(px(760.0), px(720.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+
+    let tab_picks = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let sel_picks = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let vl_scrolls = Rc::new(RefCell::new(Vec::<f32>::new()));
+
+    let tp = Rc::clone(&tab_picks);
+    let sp = Rc::clone(&sel_picks);
+    let vs = Rc::clone(&vl_scrolls);
+
+    let (
+        tab_nodes,
+        sel_empty_trigger,
+        sel_mount_trigger,
+        sel_trigger,
+        sel_custom_a11y_trigger,
+        vl_root,
+    ) = {
+        let w = app.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .padding(LogicalEdges::all(px(8.0)))
+                .gap(px(0.0), px(6.0)),
+        );
+
+        TabBar::new(vec![TabItem::new("one", "One")], 0)
+            .style(TabStyle::Segmented)
+            .mount_with(&mut ctx, root, |_| {});
+        TabBar::new(vec![TabItem::new("a", "A"), TabItem::new("b", "B")], 0)
+            .style(TabStyle::CompactPanel)
+            .mount(&mut ctx, root);
+        TabBar::new(vec![TabItem::new("a", "A"), TabItem::new("b", "B")], 1)
+            .style(TabStyle::Segmented)
+            .mount(&mut ctx, root);
+        let t_nodes = TabBar::new(
+            vec![
+                TabItem::new("a", "A"),
+                TabItem::new("b", "B"),
+                TabItem::new("c", "C"),
+            ],
+            1,
+        )
+        .style(TabStyle::Underline)
+        .mount_with(&mut ctx, root, move |i| tp.borrow_mut().push(i))
+        .tabs()
+        .to_vec();
+
+        let s_empty_trig = Select::new(vec![], None)
+            .placeholder("None")
+            .size(ControlSize::Xs)
+            .width(px(120.0))
+            .popup_min_width(px(160.0))
+            .animate_enter(false)
+            .mount(&mut ctx, root);
+        Select::new(vec![SelectOption::new("x", "X")], None)
+            .disabled(true)
+            .mount(&mut ctx, root);
+        let sm_trig = Select::new(
+            vec![
+                SelectOption::new("m1", "MountOne"),
+                SelectOption::new("m2", "MountTwo"),
+            ],
+            Some(0),
+        )
+        .animate_enter(false)
+        .mount(&mut ctx, root);
+        let s_trig = Select::new(
+            vec![
+                SelectOption::new("a", "Alpha").meta("m1"),
+                SelectOption::new("b", "Beta"),
+            ],
+            None,
+        )
+        .mount_with(&mut ctx, root, move |i| sp.borrow_mut().push(i));
+        let s_custom_trig = Select::new(
+            vec![
+                SelectOption::new("c1", "One"),
+                SelectOption::new("c2", "Two"),
+            ],
+            Some(0),
+        )
+        .mount(&mut ctx, root);
+        ctx.set_a11y(
+            s_custom_trig,
+            accesskit::Role::ComboBox,
+            SmolStr::new_static("Custom Label"),
+            Some(SmolStr::new_static("One")),
+        );
+
+        let mut vl_empty = VirtualListModel::uniform(0, px(24.0), px(100.0));
+        vl_empty.keep_on_newest = true;
+        VirtualList::default().mount(&mut ctx, root, &vl_empty, None, |_, _, _| {});
+        VirtualList::new("empty-named")
+            .empty_title("Nothing here")
+            .mount(&mut ctx, root, &vl_empty, None, |_, _, _| {});
+
+        let mut vl_model = VirtualListModel::uniform(20, px(24.0), px(72.0));
+        assert!(!vl_model.scroll_by(f32::NAN));
+        assert!(vl_model.scroll_by(40.0));
+        let (vl_r, _, _) = VirtualList::new("rows").separators(true).mount(
+            &mut ctx,
+            root,
+            &vl_model,
+            Some(Rc::new(RefCell::new(move |dy| vs.borrow_mut().push(dy)))),
+            |ctx, slot, r| {
+                ctx.mount_text(
+                    slot,
+                    SmolStr::new(format!("r{r}")),
+                    TextRole::Body,
+                    ctx.theme.palette.text_primary,
+                    LayoutStyle::default(),
+                );
+            },
+        );
+        VirtualList::new("no-sep").separators(false).mount(
+            &mut ctx,
+            root,
+            &vl_model,
+            None,
+            |_, _, _| {},
+        );
+
+        (t_nodes, s_empty_trig, sm_trig, s_trig, s_custom_trig, vl_r)
+    };
+
+    app.step_window(win, 16.0).expect("step");
+
+    let t0 = center_of(&app, win, tab_nodes[0]);
+    app.click(win, t0.x.value(), t0.y.value());
+    app.key_tap(win, KeyCode::ArrowRight, Modifiers::empty());
+    app.key_tap(win, KeyCode::ArrowLeft, Modifiers::empty());
+    app.key_tap(win, KeyCode::Home, Modifiers::empty());
+    app.key_tap(win, KeyCode::End, Modifiers::empty());
+    app.key_tap(win, KeyCode::KeyA, Modifiers::empty());
+    assert_eq!(tab_picks.borrow().as_slice(), &[0, 2, 0, 0, 2]);
+
+    let sep = center_of(&app, win, sel_empty_trigger);
+    app.click(win, sep.x.value(), sep.y.value());
+    assert!(!app.window(win).unwrap().has_open_popups());
+
+    {
+        let w = app.window_mut(win).unwrap();
+        w.focus_node(sel_mount_trigger, true);
+    }
+    app.key_tap(win, KeyCode::Space, Modifiers::empty());
+    app.step_window(win, 16.0).expect("mount select open");
+    assert!(app.window(win).unwrap().has_open_popups());
+    app.key_tap(win, KeyCode::Enter, Modifiers::empty());
+    app.step_window(win, 160.0).expect("mount select exit");
+    assert!(!app.window(win).unwrap().has_open_popups());
+
+    let stp = center_of(&app, win, sel_trigger);
+    app.click(win, stp.x.value(), stp.y.value());
+    app.step_window(win, 16.0).expect("sel open");
+    assert!(app.window(win).unwrap().has_open_popups());
+    app.key_tap(win, KeyCode::ArrowDown, Modifiers::empty());
+    app.key_tap(win, KeyCode::ArrowUp, Modifiers::empty());
+    app.key_tap(win, KeyCode::KeyQ, Modifiers::empty());
+    {
+        let w = app.window_mut(win).unwrap();
+        w.focus_node(sel_trigger, true);
+    }
+    app.key_tap(win, KeyCode::Space, Modifiers::empty());
+    app.step_window(win, 160.0)
+        .expect("sel keyboard toggle close");
+    assert!(!app.window(win).unwrap().has_open_popups());
+
+    app.click(win, stp.x.value(), stp.y.value());
+    app.step_window(win, 16.0).expect("sel reopen");
+    assert!(app.window(win).unwrap().has_open_popups());
+    app.click(win, stp.x.value(), stp.y.value());
+    app.step_window(win, 160.0)
+        .expect("sel owner click dismiss");
+    assert!(!app.window(win).unwrap().has_open_popups());
+
+    app.click(win, stp.x.value(), stp.y.value());
+    app.step_window(win, 16.0).expect("sel reopen pick");
+    let open_list = app.window(win).unwrap().top_popup_root().unwrap();
+    let first_opt = app.window(win).unwrap().first_child(open_list).unwrap();
+    let fop = center_of(&app, win, first_opt);
+    app.click(win, fop.x.value(), fop.y.value());
+    app.step_window(win, 160.0).expect("sel pick exit");
+    assert_eq!(sel_picks.borrow().as_slice(), &[1, 0, 0]);
+
+    let sc_pt = center_of(&app, win, sel_custom_a11y_trigger);
+    app.click(win, sc_pt.x.value(), sc_pt.y.value());
+    app.step_window(win, 16.0).expect("custom select open");
+    let custom_list = app.window(win).unwrap().top_popup_root().unwrap();
+    let second_opt = app
+        .window(win)
+        .unwrap()
+        .children(custom_list)
+        .last()
+        .copied()
+        .unwrap();
+    let sop = center_of(&app, win, second_opt);
+    app.click(win, sop.x.value(), sop.y.value());
+    app.step_window(win, 160.0).expect("custom select exit");
+    {
+        let w = app.window(win).unwrap();
+        assert_eq!(w.a11y_label(sel_custom_a11y_trigger), Some("Custom Label"));
+        assert_eq!(w.a11y_value(sel_custom_a11y_trigger), Some("Two"));
+    }
+
+    let vlp = center_of(&app, win, vl_root);
+    app.inject_input(
+        win,
+        InputKind::Scroll {
+            position: vlp,
+            delta: ScrollDelta::Pixels(LogicalPoint::new(px(0.0), px(30.0))),
+            phase: ScrollPhase::Update,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: vlp,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(!vl_scrolls.borrow().is_empty());
+}
+
+#[test]
+fn navigation_overlays_toggles_and_markdown_full_coverage() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "nav-ov-tog-md",
+            LogicalSize::new(px(900.0), px(1800.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+
+    let theme = Theme::dark();
+    let dialog_events = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+
+    let de1 = Rc::clone(&dialog_events);
+    let de2 = Rc::clone(&dialog_events);
+
+    {
+        let w = app.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .column()
+                .padding(LogicalEdges::all(px(6.0)))
+                .gap(px(0.0), px(4.0)),
+        );
+
+        let _ = ScrollArea::default()
+            .axes(ScrollAxes::Horizontal)
+            .mount(&mut ctx, root);
+        let _ = ScrollArea::new()
+            .layout(LayoutStyle::default().size(px(120.0), px(30.0)))
+            .mount(&mut ctx, root);
+
+        Checkbox::new("Bounce", CheckState::Checked).mount_with(&mut ctx, root, || {});
+        Checkbox::new("DisChk", CheckState::Indeterminate)
+            .disabled(true)
+            .mount_with(&mut ctx, root, || {});
+        Switch::new(false)
+            .disabled(true)
+            .mount_with(&mut ctx, root, || {});
+        Switch::new(true).mount_with(&mut ctx, root, || {});
+        Switch::new(false).mount_with(&mut ctx, root, || {});
+
+        MarkdownView::new(
+            "# H1\n## H2\n### H3\n\n> Quoted *italic* ~~strike~~ `code` line1\nline2  \nline3\n\n1. First\n2. Second\n\n- Bullet\n\n```rust\nlet x = 1;\n```\n\n---\n\n[Link1](https://a.test) and [Link2](https://b.test)\n\n<!-- html -->\n\n| A | B |\n|---|---|\n| 1 | 2 |\n",
+        )
+        .compact(false)
+        .mount(&mut ctx, root);
+    }
+
+    app.step_window(win, 16.0).expect("step");
+
+    let (dlg_scrim, dlg_modal, dlg_pid) = {
+        let w = app.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let win_root = ctx.root();
+
+        let (_, _, nd_pid) = Dialog::new("NonDismiss")
+            .width(px(300.0))
+            .dismissible(false)
+            .show_confirm(false)
+            .animate_enter(false)
+            .cancel_label("Close")
+            .mount_with(&mut ctx, win_root, || {}, || {}, None);
+        ctx.window.discard_popup(nd_pid);
+        let (scrim, _, pid) = Dialog::new("FullDlg")
+            .description("Desc")
+            .confirm_label("Yes", ButtonTone::Primary)
+            .cancel_label("No")
+            .width(px(320.0))
+            .dismissible(true)
+            .mount_with(
+                &mut ctx,
+                win_root,
+                move || de1.borrow_mut().push("confirm"),
+                move || de2.borrow_mut().push("cancel"),
+                None,
+            );
+        let modal = ctx.window.first_child(scrim).unwrap();
+        (scrim, modal, pid)
+    };
+    app.step_window(win, 16.0).expect("overlays mounted");
+
+    let (hdr_close, cancel_btn, confirm_btn) = {
+        let w = app.window(win).unwrap();
+        let hdr = w.first_child(dlg_modal).unwrap();
+        let hdr_last = w.children(hdr).last().copied().unwrap();
+        let footer = w.children(dlg_modal).last().copied().unwrap();
+        let c_btn = w.first_child(footer).unwrap();
+        let ok_btn = w.next_sibling(c_btn).unwrap();
+        (hdr_last, c_btn, ok_btn)
+    };
+    for btn in [hdr_close, cancel_btn, confirm_btn] {
+        let p = center_of(&app, win, btn);
+        app.click(win, p.x.value(), p.y.value());
+    }
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(4.0), px(4.0)),
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: LogicalPoint::new(px(4.0), px(4.0)),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert!(dialog_events.borrow().contains(&"confirm"));
+    assert!(dialog_events.borrow().contains(&"cancel"));
+
+    {
+        let w = app.window_mut(win).unwrap();
+        Dialog::dismiss(w, dlg_scrim, Some(dlg_modal), dlg_pid, &theme);
+        Dialog::dismiss(w, dlg_scrim, None, dlg_pid, &theme);
+    }
+    app.step_window(win, 200.0).expect("dismissed");
+
+    {
+        let w = app.window_mut(win).unwrap();
+        let mut ctx = UiContext::new(w, Arc::clone(&theme));
+        let root = ctx.root();
+
+        let mut empty_seg = SegmentedControl::new(vec![], 0).mount(&mut ctx, root);
+        assert_eq!(empty_seg.selected(), 0);
+        assert!(!empty_seg.set_selected(ctx.window, 0, &theme));
+        let seg_root = empty_seg.root();
+        ctx.remove_node(seg_root);
+
+        let mut seg = SegmentedControl::new(
+            vec![
+                SegmentedOption::new("a", "A"),
+                SegmentedOption::new("b", "B"),
+                SegmentedOption::new("c", "C"),
+            ],
+            0,
+        )
+        .mount(&mut ctx, root);
+        assert_eq!(seg.selected(), 0);
+        let b0 = seg.buttons()[0];
+        let b1 = seg.buttons()[1];
+        let b1_label = ctx.window.first_child(b1).unwrap();
+        ctx.window.remove_node(b0);
+        ctx.window.remove_node(b1_label);
+        assert!(seg.set_selected(ctx.window, 1, &theme));
+        assert!(seg.set_selected(ctx.window, 2, &theme));
+        assert_eq!(seg.selected(), 2);
+        let seg_r = seg.root();
+        ctx.window.remove_node(seg_r);
+        assert!(!seg.set_selected(ctx.window, 0, &theme));
+
+        let mut empty_tabs = TabBar::new(vec![], 0).mount(&mut ctx, root);
+        assert_eq!(empty_tabs.active(), 0);
+        assert!(!empty_tabs.set_active(ctx.window, 0, &theme));
+        let et_root = empty_tabs.root();
+        ctx.window.remove_node(et_root);
+
+        let mut seg_tabs = TabBar::new(vec![TabItem::new("x", "X"), TabItem::new("y", "Y")], 0)
+            .style(TabStyle::Segmented)
+            .mount(&mut ctx, root);
+        assert!(seg_tabs.set_active(ctx.window, 1, &theme));
+        assert_eq!(seg_tabs.active(), 1);
+        let t0 = seg_tabs.tabs()[0];
+        let t1 = seg_tabs.tabs()[1];
+        let t1_label = ctx.window.first_child(t1).unwrap();
+        ctx.window
+            .set_text_content(t1_label, ui::text::shaper::TextContent::plain("Y"));
+        assert!(seg_tabs.set_active(ctx.window, 0, &theme));
+        ctx.window.remove_node(t0);
+        ctx.window.remove_node(t1_label);
+        assert!(seg_tabs.set_active(ctx.window, 1, &theme));
+        let st_root = seg_tabs.root();
+        ctx.window.remove_node(st_root);
+        assert!(!seg_tabs.set_active(ctx.window, 0, &theme));
+
+        let mut badge_no_dot = Badge::new("NO_DOT")
+            .tone(BadgeTone::Neutral)
+            .live_dot(false)
+            .mount(&mut ctx, root);
+        badge_no_dot.set_content(ctx.window, "CHANGED", BadgeTone::Danger, &theme);
+        let bnd_root = badge_no_dot.root();
+        ctx.window.remove_node(bnd_root);
+        badge_no_dot.set_content(ctx.window, "DEAD", BadgeTone::Up, &theme);
+
+        let mut banner = AlertBanner::new("Warn", AlertTone::Warning)
+            .detail("Some detail")
+            .mount(&mut ctx, root);
+        banner.set_content(ctx.window, AlertTone::Danger, "Err", None, &theme);
+        let bn_root = banner.root();
+        ctx.window.remove_node(bn_root);
+        banner.set_content(ctx.window, AlertTone::Info, "Dead", None, &theme);
+
+        let mut prog = ProgressBar::new(0.5).mount(&mut ctx, root);
+        assert!((prog.value() - 0.5).abs() < 1e-4);
+        assert!(prog.set_value(ctx.window, 0.0));
+        assert_eq!(prog.value(), 0.0);
+
+        let mut ratio = RatioBar::new(0.5).mount(&mut ctx, root);
+        let _ = ratio.root();
+        assert!(ratio.set_ratio(ctx.window, 0.0));
+        assert!(ratio.set_ratio(ctx.window, 1.0));
+
+        let mut dis_cb = Checkbox::new("DisMut", CheckState::Checked)
+            .disabled(true)
+            .mount_with(&mut ctx, root, || {});
+        assert_eq!(dis_cb.state(), CheckState::Checked);
+        assert!(dis_cb.set_state(ctx.window, CheckState::Unchecked, &theme));
+        assert!(dis_cb.set_state(ctx.window, CheckState::Indeterminate, &theme));
+        assert_eq!(dis_cb.state(), CheckState::Indeterminate);
+
+        let mut dis_sw = Switch::new(true)
+            .disabled(true)
+            .mount_with(&mut ctx, root, || {});
+        assert!(dis_sw.checked());
+        assert!(dis_sw.set_checked(ctx.window, false, &theme));
+        assert!(!dis_sw.checked());
+        assert!(dis_sw.set_checked(ctx.window, true, &theme));
+    }
+}

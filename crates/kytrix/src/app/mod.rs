@@ -17,22 +17,20 @@ use kytrix_model::{AuthSessionState, PlanCode, SessionEntitlements, WalletKind};
 use market_model::{VenueId, VenueLoadState};
 use smol_str::{SmolStr, format_smolstr};
 use tokio::sync::watch;
-use ui_core::{
+use ui::{
     app::Window,
-    event::{InputKind, KeyCode, KeyState, Modifiers},
-    math::{LogicalEdges, LogicalSize, px},
-    platform::types::Dispatcher,
-    reactive::ReactiveRuntime,
-    style::{LayoutStyle, VisualStyle},
-    tree::NodeId,
-};
-use ui_kit::{
     controls::button::{Button, ButtonTone},
+    event::{InputKind, KeyCode, KeyState, Modifiers},
     kit::{
         context::UiContext,
         surface::{CanvasRoot, GlassOverlay},
     },
+    math::{LogicalEdges, LogicalSize, px},
+    reactive::ReactiveRuntime,
+    runtime::types::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
     theme::{TextRole, ThemeSignal},
+    tree::NodeId,
 };
 use widget::{
     follow::FollowMissingTabPolicy,
@@ -109,7 +107,7 @@ pub struct ShellApp {
     kytrix_ws_rx: watch::Receiver<Option<WsConnectionMetrics>>,
     is_maximized: bool,
     macos_insets: bool,
-    last_cursor: ui_core::style::Cursor,
+    last_cursor: ui::style::Cursor,
     last_sessions_sec: i64,
     cached_sessions: GlobalSessionsSnapshot,
     now_fn: Arc<dyn Fn() -> Timestamp + Send + Sync>,
@@ -334,7 +332,7 @@ impl ShellApp {
             kytrix_ws_rx,
             is_maximized: false,
             macos_insets,
-            last_cursor: ui_core::style::Cursor::Default,
+            last_cursor: ui::style::Cursor::Default,
             last_sessions_sec: now_ts.as_second(),
             cached_sessions,
             now_fn,
@@ -423,13 +421,13 @@ impl ShellApp {
 
     pub fn dismiss_recovery_alert(&mut self, window: &mut Window) {
         if let Some(node) = self.recovery_modal_node.take()
-            && window.tree.is_alive(node)
+            && window.is_alive(node)
         {
             window.remove_node(node);
         }
     }
 
-    pub fn current_cursor(&self) -> ui_core::style::Cursor {
+    pub fn current_cursor(&self) -> ui::style::Cursor {
         self.last_cursor
     }
 
@@ -743,7 +741,7 @@ impl ShellApp {
             downloads: downloads.as_ref(),
             ai_state: &ai_state,
             tr,
-            viewport: window.viewport,
+            viewport: window.viewport(),
         };
         let settings_events = self.settings_modal.drain_events(&settings_ctx);
         for ev in settings_events {
@@ -844,17 +842,14 @@ impl ShellApp {
         }
 
         let stage_size = window
-            .tree
-            .geometry(self.middle_stage_node)
+            .node_geometry(self.middle_stage_node)
             .map(|g| g.world_rect.size)
             .filter(|s| s.width.value() > 1.0 && s.height.value() > 1.0)
             .unwrap_or_else(|| {
+                let vp = window.viewport();
                 LogicalSize::new(
-                    window.viewport.width,
-                    px(
-                        (window.viewport.height.value() - TITLEBAR_HEIGHT - STATUSBAR_HEIGHT)
-                            .max(120.0),
-                    ),
+                    vp.width,
+                    px((vp.height.value() - TITLEBAR_HEIGHT - STATUSBAR_HEIGHT).max(120.0)),
                 )
             });
 
@@ -881,7 +876,7 @@ impl ShellApp {
             downloads: downloads.as_ref(),
             ai_state: &ai_state,
             tr: tr_now,
-            viewport: window.viewport,
+            viewport: window.viewport(),
         };
         self.settings_modal
             .sync(window, reactive, &theme, &settings_ctx_render);
@@ -894,7 +889,7 @@ impl ShellApp {
             &theme,
             &self.services.updater,
             &updater_phase,
-            window.viewport,
+            window.viewport(),
             tr_now,
         );
 
@@ -916,9 +911,9 @@ impl ShellApp {
             format_instrument_label(&snap, sel, &tr_fmt)
         });
         let theme = self.host.current_theme(reactive);
-        let _ = window.tree.set_visual_style(
+        let _ = window.set_visual_style(
             self.canvas_node,
-            Arc::new(theme.surface_visual(ui_kit::theme::SurfaceRole::Canvas)),
+            theme.surface_visual(ui::theme::SurfaceRole::Canvas),
         );
         self.manager
             .refresh_theme_or_locale(window, reactive, &self.host);
@@ -1004,7 +999,7 @@ impl ShellApp {
                 .fill()
                 .align_center()
                 .justify_center(),
-            VisualStyle::default().with_background(ui_core::color::Color::rgba8(4, 5, 8, 138)),
+            VisualStyle::default().with_background(ui::color::Color::rgba8(4, 5, 8, 138)),
         );
         ui.set_z_index(scrim, 250);
         let card = GlassOverlay::new()

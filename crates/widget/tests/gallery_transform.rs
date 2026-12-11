@@ -1,14 +1,12 @@
 use i18n::Locale;
 use market_model::CapabilityId;
 use smol_str::SmolStr;
-use ui_core::{
+use ui::{
     event::{KeyCode, Modifiers},
     headless::HeadlessBackend,
+    kit::icon::IconName,
     math::{LogicalSize, px},
     style::LayoutStyle,
-};
-use ui_kit::{
-    kit::icon::IconName,
     theme::{Density, TextRole},
 };
 use widget::{
@@ -323,13 +321,13 @@ fn interrupt_opening_cancel_with_escape_and_window_resize_retargets_slot() {
         build_mock_registry(),
         doc,
         LogicalSize::new(px(1200.0), px(760.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         |_, _, _| {},
     );
     h.pump_until_idle(20);
 
     {
-        let (window, reactive) = h.headless.app.window_and_reactive_mut(h.win).expect("win");
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
         assert!(
             h.manager
                 .open_gallery(&tr, window, reactive, &h.registry, &h.host)
@@ -351,7 +349,7 @@ fn interrupt_opening_cancel_with_escape_and_window_resize_retargets_slot() {
     );
 
     {
-        let (window, reactive) = h.headless.app.window_and_reactive_mut(h.win).expect("win");
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
         assert!(
             h.manager
                 .open_gallery(&tr, window, reactive, &h.registry, &h.host)
@@ -384,13 +382,13 @@ fn search_filter_pills_narrow_layout_and_theme_locale_live_switch() {
         build_mock_registry(),
         doc,
         LogicalSize::new(px(1200.0), px(760.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         |_, _, _| {},
     );
     h.pump_until_idle(20);
 
     {
-        let (window, reactive) = h.headless.app.window_and_reactive_mut(h.win).expect("win");
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
         assert!(
             h.manager
                 .open_gallery(&tl, window, reactive, &h.registry, &h.host)

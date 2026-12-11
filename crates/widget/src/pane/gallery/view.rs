@@ -2,25 +2,23 @@ use std::{rc::Rc, sync::Arc};
 
 use ahash::AHashMap;
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
+use ui::{
     color::Color,
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
-    tree::{FocusPolicy, NodeId, ScrollAxes},
-};
-use ui_kit::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         input::TextInput,
     },
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
         interactive::wire_click_handler,
         surface::EmptyState,
     },
+    math::{LogicalEdges, LogicalPoint, px},
+    style::{Cursor, LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole, Theme},
+    tree::{FocusPolicy, NodeId, ScrollAxes},
 };
 
 use crate::{
@@ -68,7 +66,7 @@ pub(crate) struct GalleryView {
     body_content: NodeId,
     count_text: Option<NodeId>,
     clear_button: Option<NodeId>,
-    clear_button_layout: Option<Rc<LayoutStyle>>,
+    clear_button_layout: Option<LayoutStyle>,
     pub search_text_node: Option<NodeId>,
     pub search_placeholder_active: bool,
     pub visible_count: usize,
@@ -129,9 +127,7 @@ impl GalleryView {
                 .overflow_scroll(),
             VisualStyle::default(),
         );
-        ctx.window
-            .scroll
-            .set_scroll(body_viewport, ScrollAxes::Vertical);
+        ctx.enable_scroll(body_viewport, ScrollAxes::Vertical);
         ctx.set_a11y(
             body_viewport,
             accesskit::Role::ScrollView,
@@ -183,11 +179,11 @@ impl GalleryView {
     pub fn apply_hover(&self, ctx: &mut UiContext<'_>, node: NodeId, entered: bool) {
         if let Some((base, hover)) = self.hover_styles.get(&node) {
             let style = if entered {
-                Arc::clone(hover)
+                (**hover).clone()
             } else {
-                Arc::clone(base)
+                (**base).clone()
             };
-            let _ = ctx.window.tree.set_visual_style(node, style);
+            ctx.set_visual_style(node, style);
             ctx.window.mark_scene_dirty();
         }
     }
@@ -199,7 +195,7 @@ impl GalleryView {
         query: &str,
     ) -> Option<SmolStr> {
         let text_node = self.search_text_node?;
-        let live = ctx.window.editors.get(&text_node)?.text();
+        let live = ctx.window.editor_text(text_node)?;
         let live_smol = SmolStr::new(&live);
         self.search_placeholder_active = live_smol.is_empty();
         (live_smol.as_str() != query).then_some(live_smol)
@@ -208,28 +204,17 @@ impl GalleryView {
     pub fn update_header_counts(&self, ctx: &mut UiContext<'_>, query: &str) {
         if let Some(count_node) = self.count_text {
             let label = format_smolstr!("{} / {}", self.visible_count, self.total_count);
-            let mut content = ctx
-                .window
-                .texts
-                .get(count_node)
-                .cloned()
-                .unwrap_or_default();
-            if content.text != label {
-                content.text = label;
-                content.version = content.version.wrapping_add(1);
-                ctx.window.texts.set(count_node, content);
-                ctx.window.mark_scene_dirty();
-            }
+            let _ = ctx.window.set_text(count_node, label);
         }
         if let Some(clear_node) = self.clear_button
             && let Some(base_layout) = &self.clear_button_layout
         {
             let target = if query.is_empty() {
-                Rc::new(LayoutStyle::default().display_none())
+                LayoutStyle::default().display_none()
             } else {
-                Rc::clone(base_layout)
+                base_layout.clone()
             };
-            let _ = ctx.window.tree.set_layout_style(clear_node, target);
+            ctx.set_layout_style(clear_node, target);
             ctx.window.mark_scene_dirty();
         }
     }
@@ -407,12 +392,9 @@ impl GalleryView {
             .mount_with(ctx, search_wrap, move || {
                 q_clear.borrow_mut().push(GalleryAction::ClearSearch);
             });
-        self.clear_button_layout = ctx.window.tree.layout_style(clear_btn).cloned();
+        self.clear_button_layout = ctx.window.layout_style(clear_btn);
         if input.query.is_empty() {
-            let _ = ctx
-                .window
-                .tree
-                .set_layout_style(clear_btn, Rc::new(LayoutStyle::default().display_none()));
+            ctx.set_layout_style(clear_btn, LayoutStyle::default().display_none());
         }
         self.clear_button = Some(clear_btn);
 
@@ -455,7 +437,7 @@ impl GalleryView {
                 .overflow_hidden(),
             VisualStyle::default().with_background(p.content),
         );
-        ctx.window.scroll.set_scroll(bar, ScrollAxes::Horizontal);
+        ctx.enable_scroll(bar, ScrollAxes::Horizontal);
 
         let all_label = format_smolstr!(
             "{} ({})",
@@ -512,9 +494,8 @@ impl GalleryView {
         actions: GalleryActionQueue,
     ) {
         clear_children(ctx, self.body_content);
-        if let Some(scroll_state) = ctx.window.scroll.get_mut(self.body_viewport) {
-            scroll_state.offset = LogicalPoint::ZERO;
-        }
+        ctx.window
+            .restore_scroll_offset(self.body_viewport, LogicalPoint::ZERO);
         let q = input.query.trim().to_lowercase();
         let cols = cols_for_width(input.available_width);
         self.last_layout_cols = cols;
@@ -989,7 +970,6 @@ impl GalleryView {
         self.hover_styles
             .insert(node, (Arc::new(base), Arc::new(hover)));
         ctx.window
-            .interaction
             .on_event(node, EventPhase::Target, move |ev, _| match ev.event {
                 RoutedEvent::PointerEnter { .. } => {
                     actions.borrow_mut().push(GalleryAction::HoverNode {

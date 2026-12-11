@@ -6,20 +6,18 @@ use config::{AccountMeta, AccountWalletKind, AppConfig};
 use i18n::Locale;
 use kytrix_model::{AccountIdentity, AuthSessionState, EntitlementValue, PlanCode, WalletKind};
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
+use ui::{
     chart::{ChartContent, ChartLayer, PolylineLayer},
-    math::{LogicalEdges, LogicalPoint, px},
-    resources::{DecodedImage, ImageContent, ImageFit, ResourceId, ResourceManager},
-    style::{LayoutStyle, VisualStyle},
-    tree::NodeId,
-};
-use ui_kit::{
     controls::{
         button::{Button, ButtonTone},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, Spinner},
     },
     kit::{context::UiContext, icon::IconName, surface::Separator},
+    math::{LogicalEdges, LogicalPoint, px},
+    resources::{DecodedImage, ImageContent, ImageFit, ResourceId, ResourceManager},
+    style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole},
+    tree::NodeId,
 };
 
 use super::{

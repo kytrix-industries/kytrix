@@ -1,18 +1,16 @@
 use std::rc::Rc;
 
 use smol_str::SmolStr;
-use ui_core::{
-    math::{LogicalEdges, px},
-    style::{LayoutStyle, VisualStyle},
-    tree::NodeId,
-};
-use ui_kit::{
+use ui::{
     controls::{
         button::{Button, ButtonTone},
         feedback::{AlertBanner, AlertTone, Spinner},
     },
     kit::{context::UiContext, icon::IconName, surface::EmptyState},
+    math::{LogicalEdges, px},
+    style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole},
+    tree::NodeId,
 };
 
 use crate::services::LanguageState;
@@ -250,10 +248,7 @@ impl WidgetSurface {
                 .flex_shrink(0.0)
                 .display_none()
         };
-        let _ = ctx
-            .window
-            .tree
-            .set_layout_style(self.banner_slot, Rc::new(banner_layout));
+        ctx.set_layout_style(self.banner_slot, banner_layout);
 
         if let Some(failure) = self.state.failure().filter(|_| show_banner) {
             let banner = AlertBanner::new(failure.message.resolve(lang), AlertTone::Danger)
@@ -281,10 +276,7 @@ impl WidgetSurface {
         } else {
             LayoutStyle::default().column().fill().display_none()
         };
-        let _ = ctx
-            .window
-            .tree
-            .set_layout_style(self.content_slot, Rc::new(content_layout));
+        ctx.set_layout_style(self.content_slot, content_layout);
 
         let overlay_layout = if show_overlay {
             LayoutStyle::default()
@@ -301,10 +293,7 @@ impl WidgetSurface {
                 .inset_all(px(0.0))
                 .display_none()
         };
-        let _ = ctx
-            .window
-            .tree
-            .set_layout_style(self.overlay_slot, Rc::new(overlay_layout));
+        ctx.set_layout_style(self.overlay_slot, overlay_layout);
 
         if show_overlay {
             match &self.state {
@@ -352,8 +341,5 @@ impl WidgetSurface {
 }
 
 pub fn clear_children(ctx: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ctx.window.tree.children(parent).collect();
-    for child in children {
-        ctx.window.remove_node(child);
-    }
+    ctx.clear_children(parent);
 }

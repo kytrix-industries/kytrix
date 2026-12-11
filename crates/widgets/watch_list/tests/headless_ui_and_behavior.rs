@@ -26,12 +26,12 @@ use parking_lot::Mutex;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use tokio::sync::watch;
-use ui_core::{
+use ui::{
     event::Modifiers,
     headless::HeadlessBackend,
+    kit::icon::IconName,
     math::{LogicalSize, px},
 };
-use ui_kit::kit::icon::IconName;
 use watch_list::{MAX_WATCH_LIST_ENTRIES, WatchListConfig, WatchListWidget};
 use widget::{
     prelude::*,
@@ -607,12 +607,11 @@ fn add_via_picker_live_updates_monotonic_rejection_coloring_and_duplicate_guard(
     assert_contains_text(harness.window(), "1.25K BTC");
     assert_contains_text(harness.window(), "81.25M USDT");
 
-    let theme = harness.host.current_theme(&harness.headless.app.reactive);
+    let theme = harness.host.current_theme(harness.headless.reactive());
     let up_node = find_node_by_text(harness.window(), "65,000").expect("up price node");
     let up_color = harness
         .window()
-        .texts
-        .get(up_node.id)
+        .text_content(up_node.id)
         .and_then(|c| c.style_override.as_ref())
         .map(|s| s.color)
         .expect("up price style");
@@ -668,8 +667,7 @@ fn add_via_picker_live_updates_monotonic_rejection_coloring_and_duplicate_guard(
     let down_node = find_node_by_text(harness.window(), "58,000").expect("down price node");
     let down_color = harness
         .window()
-        .texts
-        .get(down_node.id)
+        .text_content(down_node.id)
         .and_then(|c| c.style_override.as_ref())
         .map(|s| s.color)
         .expect("down price style");
@@ -692,8 +690,7 @@ fn add_via_picker_live_updates_monotonic_rejection_coloring_and_duplicate_guard(
     let flat_node = find_node_by_text(harness.window(), "60,000").expect("flat price node");
     let flat_color = harness
         .window()
-        .texts
-        .get(flat_node.id)
+        .text_content(flat_node.id)
         .and_then(|c| c.style_override.as_ref())
         .map(|s| s.color)
         .expect("flat price style");
@@ -1086,7 +1083,7 @@ fn follow_group_1_publish_and_highlight_end_to_end() {
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, _host| {
             let rig = Arc::new(FakeMarketRig::new());
             rig.set_fetch_ok(
@@ -1166,7 +1163,6 @@ fn follow_group_1_publish_and_highlight_end_to_end() {
     let outcome_unlisted = {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         harness
@@ -1249,7 +1245,7 @@ fn workspace_switch_warm_cache_and_standard_ui_a11y_gates() {
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, _host| {
             let rig = Arc::new(FakeMarketRig::new());
             rig.set_fetch_ok(
@@ -1289,7 +1285,6 @@ fn workspace_switch_warm_cache_and_standard_ui_a11y_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(
@@ -1310,7 +1305,6 @@ fn workspace_switch_warm_cache_and_standard_ui_a11y_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(

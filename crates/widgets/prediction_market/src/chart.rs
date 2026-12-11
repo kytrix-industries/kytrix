@@ -2,15 +2,13 @@ use data_core::Decimal;
 use market_model::PredictionRange;
 use smol_str::{SmolStr, format_smolstr};
 use time::{OffsetDateTime, UtcOffset};
-use ui_core::{
+use ui::{
     chart::{ChartContent, ChartLayer, DiscInstance, PolylineLayer},
     color::Color,
-    math::{LogicalPoint, px},
-};
-use ui_kit::{
     finance::plot_frame::{
         PlotRect, PlotTooltipLine, push_horizontal_grid, push_vertical_crosshair,
     },
+    math::{LogicalPoint, px},
     theme::Theme,
 };
 use widget::services::LanguageState;

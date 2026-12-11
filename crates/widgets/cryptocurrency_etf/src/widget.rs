@@ -3,13 +3,11 @@ use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 use i18n::Locale;
 use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
-use ui_core::{
-    math::{LogicalPoint, LogicalSize},
-    tree::NodeId,
-};
-use ui_kit::{
+use ui::{
     kit::{context::UiContext, icon::IconName},
+    math::{LogicalPoint, LogicalSize},
     theme::MarketColorScheme,
+    tree::NodeId,
 };
 use widget::prelude::*;
 
@@ -309,7 +307,7 @@ impl CryptocurrencyEtfWidget {
     }
 
     fn actual_plot_size(&self, ui: &UiContext<'_>) -> Option<LogicalSize> {
-        let geom = ui.window.tree.geometry(self.shell.plot_canvas_box)?;
+        let geom = ui.window.node_geometry(self.shell.plot_canvas_box)?;
         let w = geom.world_rect.size.width.value();
         let h = geom.world_rect.size.height.value();
         (w > 10.0 && h > 10.0).then_some(geom.world_rect.size)
@@ -319,7 +317,7 @@ impl CryptocurrencyEtfWidget {
         if let Some(actual) = self.actual_plot_size(ui) {
             return actual;
         }
-        estimate_plot_size(ui.window.viewport, self.config.fund.is_all())
+        estimate_plot_size(ui.window.viewport(), self.config.fund.is_all())
     }
 
     fn to_canvas_local(
@@ -327,7 +325,7 @@ impl CryptocurrencyEtfWidget {
         ui: &UiContext<'_>,
         screen: LogicalPoint,
     ) -> Option<(f32, f32, LogicalSize)> {
-        let geom = ui.window.tree.geometry(self.shell.plot_canvas_box)?;
+        let geom = ui.window.node_geometry(self.shell.plot_canvas_box)?;
         let rect = geom.world_rect;
         if rect.size.width.value() <= 10.0 || rect.size.height.value() <= 10.0 {
             return None;
@@ -439,7 +437,7 @@ impl CryptocurrencyEtfWidget {
             self.toolbar_dirty = false;
         }
 
-        let is_narrow = ctx.ui.window.viewport.width.value() < NARROW_BREAKPOINT_PX;
+        let is_narrow = ctx.ui.window.viewport().width.value() < NARROW_BREAKPOINT_PX;
 
         if self.controls_dirty {
             let available_funds: Arc<[SmolStr]> = self
@@ -551,7 +549,7 @@ impl Widget for CryptocurrencyEtfWidget {
         let last_account_gen = ctx.host.account.generation();
         let last_language = ctx.host.language.current();
         let last_market_scheme = ctx.ui.theme.config.market_scheme;
-        let last_viewport = ctx.ui.window.viewport;
+        let last_viewport = ctx.ui.window.viewport();
 
         let actions: UiActionQueue = Rc::new(RefCell::new(Vec::new()));
         let shell = mount_body_shell(
@@ -648,7 +646,7 @@ impl Widget for CryptocurrencyEtfWidget {
         self.sync_countdown_tick(ctx);
         self.handle_actions(ctx);
 
-        let viewport = ctx.ui.window.viewport;
+        let viewport = ctx.ui.window.viewport();
         if viewport != self.last_viewport {
             let was_narrow = self.last_viewport.width.value() < NARROW_BREAKPOINT_PX;
             let is_narrow = viewport.width.value() < NARROW_BREAKPOINT_PX;

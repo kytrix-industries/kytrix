@@ -1,4 +1,4 @@
-use ui_core::math::{LogicalSize, px};
+use ui::math::{LogicalSize, px};
 
 use crate::{
     identity::{PaneId, SplitId},

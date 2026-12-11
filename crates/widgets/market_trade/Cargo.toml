@@ -14,8 +14,7 @@ serde = { workspace = true, features = ["derive"] }
 smol_str = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-ui_core = { workspace = true }
-ui_kit = { workspace = true }
+ui = { workspace = true }
 widget = { workspace = true }
 
 [dev-dependencies]

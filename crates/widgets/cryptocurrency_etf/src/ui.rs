@@ -1,28 +1,26 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc};
 
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
+use ui::{
     chart::ChartContent,
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
-    platform::types::Dispatcher,
-    style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
-    tree::{DirtyFlags, NodeId},
-};
-use ui_kit::{
     controls::{
         button::{ButtonTone, IconButton},
         select::{Select, SelectOption},
         tabs::{TabBar, TabItem, TabStyle},
     },
     finance::plot_frame::{PlotTooltipPlacement, mount_clamped_tooltip},
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
         surface::{ContentBox, EmptyState},
     },
+    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
+    runtime::types::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, Theme, blend_over},
+    tree::NodeId,
 };
 use widget::services::LanguageState;
 
@@ -81,51 +79,26 @@ pub struct BodyShell {
     pub x_axis_row: NodeId,
 }
 
-pub fn body_surface_color(theme: &Theme) -> ui_core::color::Color {
+pub fn body_surface_color(theme: &Theme) -> ui::color::Color {
     blend_over(theme.palette.glass_panel, theme.palette.canvas)
 }
 
 pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ctx.window.tree.children(parent).collect();
-    for child in children {
-        remove_subtree_clean(ctx, child);
-    }
+    ctx.clear_children(parent);
     invalidate_ancestors_layout(ctx, parent);
 }
 
 pub fn remove_subtree_clean(ctx: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let mut child = ctx.window.tree.first_child(node);
-        while let Some(next) = child {
-            stack.push(next);
-            child = ctx.window.tree.next_sibling(next);
-        }
-    }
     ctx.window.remove_node(root);
 }
 
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let mut child = ctx.window.tree.first_child(node);
-        while let Some(next) = child {
-            stack.push(next);
-            child = ctx.window.tree.next_sibling(next);
-        }
-    }
     invalidate_ancestors_layout(ctx, root);
 }
 
-pub fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
-    let mut cursor = Some(start);
-    while let Some(node) = cursor {
-        cursor = ctx.window.tree.parent(node);
-    }
-    let root = ctx.window.tree.root();
-    ctx.window
-        .tree
-        .mark_dirty(root, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+pub fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
+    let root = ctx.root();
+    ctx.window.mark_layout_dirty(root);
     ctx.window.mark_scene_dirty();
 }
 
@@ -309,9 +282,7 @@ pub fn mount_body_shell(
             .overflow_hidden(),
         VisualStyle::default(),
     );
-    if let Ok(rare) = ctx.window.tree.rare_mut(tooltip_host) {
-        rare.pointer_transparent = true;
-    }
+    ctx.window.set_pointer_transparent(tooltip_host, true);
 
     let right_divider = ctx.mount_box(
         plot_row,
@@ -381,7 +352,7 @@ fn wire_chart_events(
     wake: Dispatcher,
 ) {
     let handler = Rc::new(RefCell::new(
-        move |ev: &ui_core::interaction::DispatchedEvent| match ev.event {
+        move |ev: &ui::interaction::DispatchedEvent| match ev.event {
             RoutedEvent::PointerMove { position, .. } | RoutedEvent::PointerEnter { position } => {
                 actions.borrow_mut().push(UiAction::PointerMove(position));
                 wake.wake();
@@ -397,12 +368,10 @@ fn wire_chart_events(
     ));
     let h_target = Rc::clone(&handler);
     ctx.window
-        .interaction
         .on_event(plot_node, EventPhase::Target, move |ev, _| {
             (h_target.borrow_mut())(ev)
         });
     ctx.window
-        .interaction
         .on_event(plot_node, EventPhase::Bubble, move |ev, _| {
             (handler.borrow_mut())(ev)
         });
@@ -487,20 +456,12 @@ pub fn update_countdown_in_place(
     let Some(text_node) = handles.countdown_text else {
         return false;
     };
-    let changed = ctx
-        .window
-        .texts
-        .get_mut(text_node)
-        .is_some_and(|content| content.set_text(label.clone()));
+    let changed =
+        ctx.window.text(text_node).is_some() && ctx.window.set_text(text_node, label.clone());
     if changed {
-        ctx.window
-            .tree
-            .mark_dirty(text_node, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
         invalidate_ancestors_layout(ctx, text_node);
-        if let Some(pill) = handles.countdown_pill
-            && let Ok(rare) = ctx.window.tree.rare_mut(pill)
-        {
-            rare.a11y_value = Some(label.clone());
+        if let Some(pill) = handles.countdown_pill {
+            ctx.window.set_a11y_value(pill, Some(label.clone()));
         }
         ctx.window.mark_scene_dirty();
     }
@@ -527,20 +488,18 @@ pub fn render_controls(
     clear_children_and_layout_cache(ctx, controls_bar);
 
     let pad_x = if input.is_narrow { px(6.0) } else { px(8.0) };
-    let _ = ctx.window.tree.set_layout_style(
+    ctx.set_layout_style(
         controls_bar,
-        Rc::new(
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .height(px(CONTROLS_HEIGHT_PX))
-                .padding(LogicalEdges::xy(pad_x, px(0.0)))
-                .align_center()
-                .justify_between()
-                .gap(px(6.0), px(0.0))
-                .flex_shrink(0.0)
-                .overflow_hidden(),
-        ),
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .height(px(CONTROLS_HEIGHT_PX))
+            .padding(LogicalEdges::xy(pad_x, px(0.0)))
+            .align_center()
+            .justify_between()
+            .gap(px(6.0), px(0.0))
+            .flex_shrink(0.0)
+            .overflow_hidden(),
     );
 
     let asset_items: Vec<TabItem> = EtfAsset::ALL
@@ -657,25 +616,20 @@ pub fn render_kpi_strip(
     clear_children_and_layout_cache(ctx, kpi_strip);
 
     let Some(kpi) = kpi else {
-        let _ = ctx
-            .window
-            .tree
-            .set_layout_style(kpi_strip, Rc::new(LayoutStyle::default().display_none()));
+        ctx.set_layout_style(kpi_strip, LayoutStyle::default().display_none());
         return;
     };
 
     let pad_x = if is_narrow { px(6.0) } else { px(8.0) };
-    let _ = ctx.window.tree.set_layout_style(
+    ctx.set_layout_style(
         kpi_strip,
-        Rc::new(
-            LayoutStyle::default()
-                .row()
-                .width_percent(1.0)
-                .padding(LogicalEdges::xy(pad_x, px(6.0)))
-                .gap(px(6.0), px(0.0))
-                .flex_shrink(0.0)
-                .overflow_hidden(),
-        ),
+        LayoutStyle::default()
+            .row()
+            .width_percent(1.0)
+            .padding(LogicalEdges::xy(pad_x, px(6.0)))
+            .gap(px(6.0), px(0.0))
+            .flex_shrink(0.0)
+            .overflow_hidden(),
     );
 
     mount_kpi_tile(
@@ -720,8 +674,8 @@ fn mount_kpi_tile(
     parent: NodeId,
     label: SmolStr,
     value: SmolStr,
-    value_color: ui_core::color::Color,
-    swatch_color: Option<ui_core::color::Color>,
+    value_color: ui::color::Color,
+    swatch_color: Option<ui::color::Color>,
     is_narrow: bool,
 ) {
     let tile_pad_x = if is_narrow { px(7.0) } else { px(10.0) };
@@ -797,26 +751,18 @@ fn mount_kpi_tile(
 }
 
 pub fn render_empty_asset_body(ctx: &mut UiContext<'_>, shell: &BodyShell, lang: &LanguageState) {
-    let _ = ctx.window.tree.set_layout_style(
-        shell.kpi_strip,
-        Rc::new(LayoutStyle::default().display_none()),
-    );
-    let _ = ctx.window.tree.set_layout_style(
-        shell.chart_section,
-        Rc::new(LayoutStyle::default().display_none()),
-    );
-    let _ = ctx.window.tree.set_layout_style(
+    ctx.set_layout_style(shell.kpi_strip, LayoutStyle::default().display_none());
+    ctx.set_layout_style(shell.chart_section, LayoutStyle::default().display_none());
+    ctx.set_layout_style(
         shell.empty_body_slot,
-        Rc::new(
-            LayoutStyle::default()
-                .column()
-                .flex_grow(1.0)
-                .width_percent(1.0)
-                .min_size(px(0.0), px(0.0))
-                .align_center()
-                .justify_center()
-                .padding(LogicalEdges::all(px(16.0))),
-        ),
+        LayoutStyle::default()
+            .column()
+            .flex_grow(1.0)
+            .width_percent(1.0)
+            .min_size(px(0.0), px(0.0))
+            .align_center()
+            .justify_center()
+            .padding(LogicalEdges::all(px(16.0))),
     );
     clear_children_and_layout_cache(ctx, shell.empty_body_slot);
     EmptyState::new(lang.text("error.cryptocurrency_etf.no_data"))
@@ -828,27 +774,12 @@ pub fn render_empty_asset_body(ctx: &mut UiContext<'_>, shell: &BodyShell, lang:
 pub fn apply_shell_theme(ctx: &mut UiContext<'_>, shell: &BodyShell, lang: &LanguageState) {
     let bg = body_surface_color(&ctx.theme);
     let divider = ctx.theme.palette.divider;
-    let _ = ctx.window.tree.set_visual_style(
-        shell.body_root,
-        Arc::new(VisualStyle::default().with_background(bg)),
-    );
-    let divider_vis = Arc::new(VisualStyle::default().with_background(divider));
-    let _ = ctx
-        .window
-        .tree
-        .set_visual_style(shell.controls_divider, Arc::clone(&divider_vis));
-    let _ = ctx
-        .window
-        .tree
-        .set_visual_style(shell.left_divider, Arc::clone(&divider_vis));
-    let _ = ctx
-        .window
-        .tree
-        .set_visual_style(shell.right_divider, Arc::clone(&divider_vis));
-    let _ = ctx
-        .window
-        .tree
-        .set_visual_style(shell.x_divider, divider_vis);
+    ctx.set_visual_style(shell.body_root, VisualStyle::default().with_background(bg));
+    let divider_vis = VisualStyle::default().with_background(divider);
+    ctx.set_visual_style(shell.controls_divider, divider_vis.clone());
+    ctx.set_visual_style(shell.left_divider, divider_vis.clone());
+    ctx.set_visual_style(shell.right_divider, divider_vis.clone());
+    ctx.set_visual_style(shell.x_divider, divider_vis);
     ctx.set_a11y(
         shell.plot_canvas_box,
         accesskit::Role::Canvas,
@@ -866,24 +797,19 @@ pub fn render_chart_full(
     is_narrow: bool,
     lang: &LanguageState,
 ) {
-    let _ = ctx.window.tree.set_layout_style(
-        shell.empty_body_slot,
-        Rc::new(LayoutStyle::default().display_none()),
-    );
-    let _ = ctx.window.tree.set_layout_style(
+    ctx.set_layout_style(shell.empty_body_slot, LayoutStyle::default().display_none());
+    ctx.set_layout_style(
         shell.chart_section,
-        Rc::new(
-            LayoutStyle::default()
-                .column()
-                .flex_grow(1.0)
-                .width_percent(1.0)
-                .min_size(px(0.0), px(0.0))
-                .padding(LogicalEdges::xy(
-                    if is_narrow { px(6.0) } else { px(8.0) },
-                    px(2.0),
-                ))
-                .overflow_hidden(),
-        ),
+        LayoutStyle::default()
+            .column()
+            .flex_grow(1.0)
+            .width_percent(1.0)
+            .min_size(px(0.0), px(0.0))
+            .padding(LogicalEdges::xy(
+                if is_narrow { px(6.0) } else { px(8.0) },
+                px(2.0),
+            ))
+            .overflow_hidden(),
     );
 
     let axis_w = if is_narrow {
@@ -891,58 +817,42 @@ pub fn render_chart_full(
     } else {
         LEFT_AXIS_WIDTH_PX
     };
-    let _ = ctx.window.tree.set_layout_style(
+    ctx.set_layout_style(
         shell.left_axis_col,
-        Rc::new(
+        LayoutStyle::default()
+            .width(px(axis_w))
+            .height_percent(1.0)
+            .relative()
+            .flex_shrink(0.0)
+            .overflow_hidden(),
+    );
+
+    if built.show_net_assets {
+        ctx.set_layout_style(
+            shell.right_divider,
+            LayoutStyle::default()
+                .width(px(1.0))
+                .height_percent(1.0)
+                .flex_shrink(0.0),
+        );
+        ctx.set_layout_style(
+            shell.right_axis_col,
             LayoutStyle::default()
                 .width(px(axis_w))
                 .height_percent(1.0)
                 .relative()
                 .flex_shrink(0.0)
                 .overflow_hidden(),
-        ),
-    );
-
-    if built.show_net_assets {
-        let _ = ctx.window.tree.set_layout_style(
-            shell.right_divider,
-            Rc::new(
-                LayoutStyle::default()
-                    .width(px(1.0))
-                    .height_percent(1.0)
-                    .flex_shrink(0.0),
-            ),
-        );
-        let _ = ctx.window.tree.set_layout_style(
-            shell.right_axis_col,
-            Rc::new(
-                LayoutStyle::default()
-                    .width(px(axis_w))
-                    .height_percent(1.0)
-                    .relative()
-                    .flex_shrink(0.0)
-                    .overflow_hidden(),
-            ),
         );
     } else {
-        let _ = ctx.window.tree.set_layout_style(
-            shell.right_divider,
-            Rc::new(LayoutStyle::default().display_none()),
-        );
-        let _ = ctx.window.tree.set_layout_style(
-            shell.right_axis_col,
-            Rc::new(LayoutStyle::default().display_none()),
-        );
+        ctx.set_layout_style(shell.right_divider, LayoutStyle::default().display_none());
+        ctx.set_layout_style(shell.right_axis_col, LayoutStyle::default().display_none());
     }
 
     render_legend_strip(ctx, shell.legend_strip, built.show_net_assets, lang);
 
     ctx.window
-        .charts
-        .set(shell.chart_node, built.content.clone());
-    ctx.window
-        .tree
-        .mark_dirty(shell.chart_node, DirtyFlags::PAINT);
+        .set_chart(shell.chart_node, built.content.clone());
 
     clear_children_and_layout_cache(ctx, shell.left_axis_col);
     mount_y_axis_labels(
@@ -1011,15 +921,9 @@ pub fn render_chart_hover_only(
     canvas_h: f32,
 ) {
     ctx.window
-        .charts
-        .set(shell.chart_node, built.content.clone());
-    ctx.window
-        .tree
-        .mark_dirty(shell.chart_node, DirtyFlags::PAINT);
+        .set_chart(shell.chart_node, built.content.clone());
     mount_tooltip_overlay(ctx, shell.tooltip_host, built, canvas_w, canvas_h);
-    ctx.window
-        .tree
-        .mark_dirty(shell.tooltip_host, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+    ctx.window.mark_layout_dirty(shell.tooltip_host);
     ctx.window.mark_scene_dirty();
 }
 

@@ -6,17 +6,15 @@ use market_model::{
 };
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     chart::{BarInstance, ChartContent, PolylineLayer},
     color::Color,
+    kit::{context::UiContext, surface::GlassOverlay},
     math::{LogicalEdges, LogicalPoint, LogicalRect, px},
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
-    tree::NodeId,
-};
-use ui_kit::{
-    kit::{context::UiContext, surface::GlassOverlay},
     theme::{TextRole, Theme},
+    tree::NodeId,
 };
 use widget::services::LanguageState;
 
@@ -329,9 +327,7 @@ pub fn mount_timeline_tooltip(
         )
         .z_index(110)
         .mount(ctx, parent);
-    if let Ok(rare) = ctx.window.tree.rare_mut(card) {
-        rare.pointer_transparent = true;
-    }
+    ctx.window.set_pointer_transparent(card, true);
     ctx.set_a11y(card, accesskit::Role::Tooltip, tooltip.title.clone(), None);
 
     let mut title_style = ctx

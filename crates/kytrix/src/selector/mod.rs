@@ -9,10 +9,13 @@ use std::sync::{
 use i18n::{Locale, Translate};
 use market_model::{CapabilityId, InstrumentKind};
 use smol_str::SmolStr;
-use ui_core::{app::Window, event::KeyCode, math::LogicalSize, tree::NodeId};
-use ui_kit::{
+use ui::{
+    app::Window,
+    event::KeyCode,
     kit::interactive::{OverlayDirection, OverlayTransition},
+    math::LogicalSize,
     theme::{Theme, ThemeConfig},
+    tree::NodeId,
 };
 use widget::{
     descriptor::InstrumentKindFilter,
@@ -211,7 +214,7 @@ impl InstrumentSelectorModal {
         let catalog_gen = catalog.generation();
         let locale = tr.locale();
         let theme_cfg = theme.config;
-        let viewport = window.viewport;
+        let viewport = window.viewport();
         let ai_model_id = services.ai_translator.loaded_model_id();
 
         let mut needs_rebuild = self.last_locale != Some(locale)
@@ -269,7 +272,7 @@ impl InstrumentSelectorModal {
 
         self.last_locale = Some(tr.locale());
         self.last_theme_config = Some(theme.config);
-        self.last_viewport = window.viewport;
+        self.last_viewport = window.viewport();
         self.last_ai_model_id = services.ai_translator.loaded_model_id();
         self.last_catalog_gen = services.catalog.snapshot().generation();
 
@@ -330,7 +333,7 @@ impl InstrumentSelectorModal {
 
     fn flush_pending_unmounts(&mut self, window: &mut Window, theme: &Theme) {
         for (scrim, modal) in self.pending_unmount.drain(..) {
-            if window.tree.is_alive(scrim) {
+            if window.is_alive(scrim) {
                 OverlayTransition::animate_scrim_exit_and_remove(
                     window,
                     scrim,

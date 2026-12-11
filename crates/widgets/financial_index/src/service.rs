@@ -6,7 +6,7 @@ use kytrix_model::{KytrixDataSource, SessionEntitlements};
 use smol_str::SmolStr;
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
-use ui_core::platform::types::Dispatcher;
+use ui::runtime::types::Dispatcher;
 use widget::prelude::{ChannelSender, KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel};
 
 use crate::model::{

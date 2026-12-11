@@ -1,18 +1,10 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc};
 
 use market_model::PositionSide;
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     color::Color,
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalPx, px},
-    platform::types::Dispatcher,
-    style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextWrap},
-    tree::{DirtyFlags, NodeId},
-};
-use ui_kit::{
     finance::{
         data_grid::{
             DataGrid, DataGridModel, DataGridRowKind, GridColumn, GridScrollCallback,
@@ -20,8 +12,14 @@ use ui_kit::{
         },
         numeric::NumericText,
     },
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::context::UiContext,
+    math::{LogicalPx, px},
+    runtime::types::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{SurfaceRole, TextRole, blend_over},
+    tree::NodeId,
 };
 use widget::services::LanguageState;
 
@@ -69,33 +67,17 @@ pub fn build_columns(lang: &LanguageState) -> Vec<GridColumn> {
 }
 
 pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ctx.window.tree.children(parent).collect();
-    for child in children {
-        clear_subtree_layout_cache(ctx, child);
-        ctx.window.remove_node(child);
-    }
+    ctx.clear_children(parent);
     invalidate_ancestors_layout(ctx, parent);
 }
 
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let mut child = ctx.window.tree.first_child(node);
-        while let Some(next) = child {
-            stack.push(next);
-            child = ctx.window.tree.next_sibling(next);
-        }
-    }
     invalidate_ancestors_layout(ctx, root);
 }
 
-fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
-    let mut cursor = Some(start);
-    while let Some(node) = cursor {
-        cursor = ctx.window.tree.parent(node);
-    }
-    let root = ctx.window.tree.root();
-    ctx.window.tree.mark_dirty(root, DirtyFlags::LAYOUT);
+fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
+    let root = ctx.root();
+    ctx.window.mark_layout_dirty(root);
 }
 
 pub fn render_body(
@@ -219,7 +201,6 @@ pub fn render_body(
             let actions = Rc::clone(state.actions);
             let dispatcher = state.dispatcher.clone();
             ctx.window
-                .interaction
                 .on_event(row_node, EventPhase::Target, move |ev, _| match ev.event {
                     RoutedEvent::PointerEnter { .. } => {
                         actions.borrow_mut().push(UiAction::HoverRow(row_id));
@@ -263,7 +244,7 @@ pub fn apply_row_visual_states(
     hovered_row_id: Option<u64>,
 ) {
     for &(row_id, node) in mounted_rows {
-        if !ctx.window.tree.is_alive(node) {
+        if !ctx.window.is_alive(node) {
             continue;
         }
         let mut visual = ctx.theme.surface_visual(SurfaceRole::FlatRow);
@@ -277,7 +258,7 @@ pub fn apply_row_visual_states(
                 .with_background(ctx.theme.palette.hover_veil)
                 .with_radius(ctx.theme.radius.control);
         }
-        let _ = ctx.window.tree.set_visual_style(node, Arc::new(visual));
+        ctx.set_visual_style(node, visual);
     }
     ctx.window.mark_scene_dirty();
 }
@@ -377,11 +358,12 @@ fn mount_cell_numeric(ctx: &mut UiContext<'_>, parent: NodeId, value: SmolStr, c
             parent,
             LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0),
         );
-    if let Some(content) = ctx.window.texts.get_mut(node)
+    if let Some(mut content) = ctx.window.text_content(node).cloned()
         && let Some(style) = content.style_override.as_mut()
     {
         style.wrap = TextWrap::NoWrap;
         style.overflow = TextOverflow::Ellipsis;
         style.max_lines = Some(1);
+        ctx.window.set_text_content(node, content);
     }
 }

@@ -4,23 +4,21 @@ use i18n::{I18n, Locale, Translate};
 use market_model::{CapabilityId, InstrumentSelection, ListingKey, VenueId, VenueRoute};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use ui_core::{
+use ui::{
     chart::{BarInstance, ChartContent, ChartLayer},
-    headless::{HeadlessApp, HeadlessBackend},
-    math::{LogicalEdges, LogicalSize, ScaleFactor, px},
-    platform::types::Dispatcher,
-    style::{LayoutStyle, VisualStyle},
-    tree::NodeId,
-};
-use ui_kit::{
     controls::feedback::{Badge, BadgeTone},
     finance::{
         depth_bar::{DepthRow, DepthSide},
         metric::{FeedStatus, FeedStatusPill},
         numeric::NumericText,
     },
+    headless::{HeadlessApp, HeadlessBackend},
     kit::{context::UiContext, format::format_percent, icon::IconName, surface::CanvasRoot},
+    math::{LogicalEdges, LogicalSize, ScaleFactor, px},
+    runtime::types::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
     theme::{TextRole, ThemeConfig, ThemeSignal},
+    tree::NodeId,
 };
 use widget::{persistence::SplitOrientation, prelude::*};
 
@@ -525,9 +523,9 @@ fn render_workspace(out_path: &str) {
         )
         .expect("win");
 
-    let theme_sig = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
+    let theme_sig = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
     let mut host = WidgetHost::new(
-        &mut headless.app.reactive,
+        headless.reactive_mut(),
         rt.handle().clone(),
         Dispatcher::new(),
         theme_sig,
@@ -548,7 +546,7 @@ fn render_workspace(out_path: &str) {
     registry.register_widget::<ShowcaseNews>().expect("news");
 
     let stage_host = {
-        let th = host.current_theme(&headless.app.reactive);
+        let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
         let canvas = CanvasRoot::mount(
             &mut ui,
@@ -623,7 +621,7 @@ fn render_workspace(out_path: &str) {
     };
 
     let mut manager = {
-        let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         WorkspaceManager::mount(
             window,
             reactive,
@@ -637,7 +635,7 @@ fn render_workspace(out_path: &str) {
 
     headless.step_window(win, 16.6).expect("layout pass");
     {
-        let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         manager
             .stage_mut()
             .open_follow_picker(&book_pane_id, window, reactive, &host);

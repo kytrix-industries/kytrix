@@ -1,0 +1,607 @@
+use std::{cell::Cell, hint::black_box, rc::Rc};
+
+use criterion::{Criterion, criterion_group, criterion_main};
+use smol_str::SmolStr;
+use ui::{
+    animation::{AnalyticSpring, Easing, PropertyKind, RepeatMode, SpringConfig, TransitionCurve},
+    app::{App, Window},
+    chart::{BarInstance, ChartContent, ChartLayer, PolylineLayer},
+    color::{Color, linear_to_srgb_u8, srgb_u8_to_linear},
+    finance::{
+        data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
+        numeric::NumericText,
+        treemap::compute_treemap_layout,
+    },
+    headless::{HeadlessApp, HeadlessBackend},
+    interaction::{EventPhase, Propagation},
+    kit::{
+        context::UiContext,
+        format::{format_compact_volume, format_price, format_signed_delta},
+        surface::CanvasRoot,
+    },
+    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
+    reactive::ReactiveRuntime,
+    style::{Clip, LayoutStyle, VisualStyle},
+    text::{
+        edit::TextBuffer,
+        shaper::{TextShaper, TextStyle, TextWrap},
+    },
+    theme::{TextRole, Theme},
+};
+
+fn make_window() -> Window {
+    let mut app = App::new();
+    let id = app.create_window(
+        "bench",
+        LogicalSize::new(px(1280.0), px(720.0)),
+        ScaleFactor::ONE,
+    );
+    Window::new(
+        id,
+        "bench",
+        LogicalSize::new(px(1280.0), px(720.0)),
+        ScaleFactor::ONE,
+    )
+}
+
+fn bench_reactive(c: &mut Criterion) {
+    let mut g = c.benchmark_group("reactive");
+    let mut win = make_window();
+
+    {
+        let mut rt = ReactiveRuntime::new();
+        let sig = rt.create_signal(0usize);
+        let acc = Rc::new(Cell::new(0usize));
+        let a = Rc::clone(&acc);
+        rt.create_effect(&mut win, None, move |rt, _| {
+            a.set(*rt.read(sig).expect("sig"));
+        });
+        let mut i = 0usize;
+        g.bench_function("signal_write_flush_1_effect", |b| {
+            b.iter(|| {
+                i = i.wrapping_add(1);
+                rt.write(sig, black_box(i));
+                rt.flush(&mut win);
+            });
+        });
+        black_box(acc.get());
+    }
+
+    {
+        let mut rt = ReactiveRuntime::new();
+        let sig = rt.create_signal(0usize);
+        let acc = Rc::new(Cell::new(0usize));
+        for _ in 0..100 {
+            let a = Rc::clone(&acc);
+            rt.create_effect(&mut win, None, move |rt, _| {
+                a.set(a.get().wrapping_add(*rt.read(sig).expect("sig")));
+            });
+        }
+        let mut i = 0usize;
+        g.bench_function("signal_fanout_100_effects", |b| {
+            b.iter(|| {
+                i = i.wrapping_add(1);
+                rt.write(sig, black_box(i));
+                rt.flush(&mut win);
+            });
+        });
+        black_box(acc.get());
+    }
+
+    {
+        let mut rt = ReactiveRuntime::new();
+        let sigs: Vec<_> = (0..100).map(|i| rt.create_signal(i)).collect();
+        let s_clone = sigs.clone();
+        let acc = Rc::new(Cell::new(0usize));
+        let a = Rc::clone(&acc);
+        rt.create_effect(&mut win, None, move |rt, _| {
+            let mut sum = 0usize;
+            for &s in &s_clone {
+                sum += *rt.read(s).expect("sig");
+            }
+            a.set(sum);
+        });
+        let mut i = 0usize;
+        g.bench_function("diamond_100_signals_batch_dedup", |b| {
+            b.iter(|| {
+                i = i.wrapping_add(1);
+                let base = black_box(i);
+                rt.batch_flush(&mut win, |rt| {
+                    for (k, &s) in sigs.iter().enumerate() {
+                        rt.write(s, base + k);
+                    }
+                });
+            });
+        });
+        black_box(acc.get());
+    }
+
+    {
+        let mut rt = ReactiveRuntime::new();
+        let sig = rt.create_signal(0.0f32);
+        let txt = rt.create_signal(SmolStr::new_static("BTC"));
+        let tx = rt.tx();
+        let acc = Rc::new(Cell::new(0.0f32));
+        let a = Rc::clone(&acc);
+        rt.create_effect(&mut win, None, move |rt, _| {
+            let v = *rt.read(sig).expect("sig");
+            let _ = rt.read(txt).expect("txt");
+            a.set(v);
+        });
+        let mut i = 0u32;
+        g.bench_function("reactive_tx_scalar_write_flush", |b| {
+            b.iter(|| {
+                i = i.wrapping_add(1);
+                tx.write(sig, black_box(i as f32));
+                rt.flush(&mut win);
+            });
+        });
+        black_box(acc.get());
+    }
+
+    {
+        let mut rt = ReactiveRuntime::new();
+        let cond = rt.create_signal(true);
+        let s1 = rt.create_signal(1usize);
+        let s2 = rt.create_signal(2usize);
+        let acc = Rc::new(Cell::new(0usize));
+        let a = Rc::clone(&acc);
+        rt.create_effect(&mut win, None, move |rt, _| {
+            let v = if *rt.read(cond).expect("cond") {
+                *rt.read(s1).expect("s1")
+            } else {
+                *rt.read(s2).expect("s2")
+            };
+            a.set(v);
+        });
+        let mut i = 0usize;
+        g.bench_function("dynamic_branch_relink_toggle", |b| {
+            b.iter(|| {
+                i = i.wrapping_add(1);
+                rt.write(cond, (i & 1) == 0);
+                rt.flush(&mut win);
+            });
+        });
+        black_box(acc.get());
+    }
+
+    {
+        let mut rt = ReactiveRuntime::new();
+        let mut i = 0usize;
+        g.bench_function("scope_create_100_effects_and_dispose", |b| {
+            b.iter(|| {
+                i = i.wrapping_add(1);
+                let sc = rt.create_scope(None);
+                let sig = rt.create_signal_scoped(i, Some(sc));
+                for _ in 0..100 {
+                    rt.create_effect(&mut win, Some(sc), move |rt, _| {
+                        black_box(*rt.read(sig).expect("sig"));
+                    });
+                }
+                rt.dispose_scope(sc);
+            });
+        });
+    }
+
+    g.finish();
+}
+
+fn bench_layout_and_scene(c: &mut Criterion) {
+    let mut g = c.benchmark_group("layout_and_scene");
+
+    {
+        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let win = headless
+            .create_window(
+                "bench-layout",
+                LogicalSize::new(px(1280.0), px(720.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("win");
+        let leaf = {
+            let w = headless.window_mut(win).expect("w");
+            let mut ctx = UiContext::new(w, Theme::dark());
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().column());
+            for i in 0..300 {
+                let row = ctx.mount_box(
+                    root,
+                    LayoutStyle::default()
+                        .row()
+                        .width(px(400.0))
+                        .height(px(20.0))
+                        .clip(Clip::Bounds),
+                    VisualStyle::default(),
+                );
+                ctx.mount_text(
+                    row,
+                    format!("Orderbook Level {i}: Bid 98432.50 / Ask 98433.00"),
+                    TextRole::Label,
+                    ctx.theme.palette.text_primary,
+                    LayoutStyle::default(),
+                );
+            }
+            let boundary = ctx.mount_box(
+                root,
+                LayoutStyle::default()
+                    .row()
+                    .width(px(240.0))
+                    .height(px(28.0))
+                    .clip(Clip::Bounds),
+                VisualStyle::default(),
+            );
+            ctx.mount_text(
+                boundary,
+                "98432.50",
+                TextRole::Label,
+                ctx.theme.palette.text_primary,
+                LayoutStyle::default(),
+            )
+        };
+        let _ = headless.step_window(win, 16.0).expect("init");
+        let mut counter = 0u64;
+        g.bench_function("incremental_layout_600_nodes", |b| {
+            b.iter(|| {
+                counter += 1;
+                let w = headless.window_mut(win).expect("w");
+                let label = format!("{:.2}", 98400.0 + (counter % 97) as f64 * 0.25);
+                let _ = w.set_text(leaf, label);
+                let out = headless.step_window(win, 16.0).expect("step");
+                black_box(out);
+            });
+        });
+    }
+
+    {
+        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let win = headless
+            .create_window(
+                "bench-motion-only",
+                LogicalSize::new(px(1280.0), px(720.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("win");
+        let anim_node = {
+            let w = headless.window_mut(win).expect("w");
+            let root = w.root();
+            let row_ls = LayoutStyle::default()
+                .row()
+                .height(px(20.0))
+                .width(px(1200.0));
+            let cell_ls = LayoutStyle::default().width(px(100.0)).height(px(18.0));
+            let vs = VisualStyle::default().with_background(Color::hex(0x181C24));
+            let mut target = root;
+            for r in 0..80 {
+                let row = w.create_box(root, row_ls.clone(), vs.clone()).expect("row");
+                for c in 0..10 {
+                    let cell = w
+                        .create_box(row, cell_ls.clone(), vs.clone())
+                        .expect("cell");
+                    if r == 0 && c == 0 {
+                        target = cell;
+                    }
+                }
+            }
+            w.animate_scalar(
+                Some(target),
+                PropertyKind::Opacity,
+                0.2,
+                1.0,
+                TransitionCurve::Timed {
+                    duration_s: 100.0,
+                    easing: Easing::Linear,
+                    repeat: RepeatMode::Infinite,
+                },
+                0.0,
+            );
+            target
+        };
+        let _ = headless.step_window(win, 16.0).expect("init");
+        g.bench_function("motion_only_step_800_nodes", |b| {
+            b.iter(|| {
+                let out = headless.step_window(win, 16.0).expect("step");
+                black_box((out.motion_only_update, anim_node));
+            });
+        });
+    }
+
+    {
+        g.bench_function("remove_100_interactive_rows", |b| {
+            b.iter(|| {
+                let mut app = App::new();
+                let win = app.create_window(
+                    "bench-rm",
+                    LogicalSize::new(px(800.0), px(600.0)),
+                    ScaleFactor::ONE,
+                );
+                let w = app.window_mut(win).expect("w");
+                let root = w.root();
+                let ls = LayoutStyle::default().height(px(24.0));
+                let vs = VisualStyle::default();
+                let mut rows = Vec::with_capacity(500);
+                for _ in 0..500 {
+                    let row = w.create_box(root, ls.clone(), vs.clone()).expect("row");
+                    w.on_event(row, EventPhase::Target, |_, _| Propagation::Continue);
+                    rows.push(row);
+                }
+                for row in rows.into_iter().take(100) {
+                    w.remove_node(row);
+                }
+                black_box(w.children(root).len());
+            });
+        });
+    }
+
+    {
+        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let win = headless
+            .create_window(
+                "bench-a11y",
+                LogicalSize::new(px(1280.0), px(720.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("win");
+        let target = {
+            let w = headless.window_mut(win).expect("w");
+            let root = w.root();
+            let ls = LayoutStyle::default().width(px(80.0)).height(px(16.0));
+            let vs = VisualStyle::default();
+            let mut last = root;
+            for i in 0..800 {
+                let n = w.create_box(root, ls.clone(), vs.clone()).expect("node");
+                w.set_a11y(n, accesskit::Role::Button, format!("item-{i}"), None);
+                last = n;
+            }
+            last
+        };
+        headless.activate_a11y(win);
+        let _ = headless.step_window(win, 16.0).expect("init");
+        let _ = headless.take_a11y_update(win);
+        let mut seq = 0u64;
+        g.bench_function("a11y_incremental_1_of_800", |b| {
+            b.iter(|| {
+                seq += 1;
+                let w = headless.window_mut(win).expect("w");
+                w.set_a11y_value(target, Some(SmolStr::from(format!("{seq}"))));
+                let upd = headless.take_a11y_update(win);
+                black_box(upd.map(|u| u.nodes.len()));
+            });
+        });
+    }
+
+    g.finish();
+}
+
+fn bench_text_and_animation(c: &mut Criterion) {
+    let mut g = c.benchmark_group("text_and_animation");
+
+    let cfgs = [
+        SpringConfig::SNAPPY,
+        SpringConfig::GENTLE,
+        SpringConfig::BOUNCY,
+        SpringConfig::new(200.0, 2.0, 1.0),
+    ];
+    g.bench_function("spring_create_1000", |b| {
+        b.iter(|| {
+            let mut acc = 0.0f64;
+            for i in 0..1000 {
+                let s = AnalyticSpring::new(cfgs[i % cfgs.len()], 0.0, 1.0, (i as f64) * 0.01);
+                acc += s.settle_duration();
+            }
+            black_box(acc);
+        });
+    });
+
+    let mut shaper = TextShaper::new();
+    let base =
+        "Kytrix 金融终端高密度行情与新闻流分析 — BTC/USDT 突破 98,500 美元大关，机构资金持续流入。";
+    let mut long_text = String::with_capacity(2400);
+    for _ in 0..36 {
+        long_text.push_str(base);
+    }
+    let style = TextStyle {
+        wrap: TextWrap::NoWrap,
+        ..TextStyle::default()
+    };
+    let mut seq = 0u64;
+    g.bench_function("parley_shape_long_line_2000", |b| {
+        b.iter(|| {
+            seq += 1;
+            let mut s = long_text.clone();
+            s.push_str(&(seq % 1000).to_string());
+            let shaped = shaper.shape(&s, &[], &style, None);
+            black_box(shaped.width);
+        });
+    });
+
+    let mut seed = String::with_capacity(32768);
+    for i in 0..1024 {
+        seed.push_str(&format!("line {i:04}: BTC/USDT 98432.50 中文测试\n"));
+    }
+    let mut buf = TextBuffer::from_text(&seed);
+    g.bench_function("text_buffer_32kb_ops", |b| {
+        b.iter(|| {
+            let mut acc = 0usize;
+            for step in 0..100 {
+                let pos = (step * 251) % buf.len().max(1);
+                acc += buf.prev_grapheme_boundary(pos);
+                acc += buf.next_grapheme_boundary(pos);
+                acc += buf.byte_to_utf16(pos);
+                buf.insert(pos, "x");
+                buf.delete_range(pos, pos + 1);
+            }
+            black_box(acc);
+        });
+    });
+
+    g.bench_function("srgb_linear_roundtrip_1m", |b| {
+        b.iter(|| {
+            let mut acc = 0u32;
+            for i in 0..1_000_000u32 {
+                let lin = srgb_u8_to_linear((i & 255) as u8);
+                acc = acc.wrapping_add(u32::from(linear_to_srgb_u8(lin)));
+            }
+            black_box(acc);
+        });
+    });
+
+    g.finish();
+}
+
+fn bench_render_and_finance(c: &mut Criterion) {
+    let mut g = c.benchmark_group("render_and_finance");
+
+    {
+        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let win = headless
+            .create_window(
+                "bench-chart",
+                LogicalSize::new(px(1280.0), px(720.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("win");
+        {
+            let w = headless.window_mut(win).expect("w");
+            let mut ctx = UiContext::new(w, Theme::dark());
+            let root = ctx.root();
+            let mut content = ChartContent::default();
+            let mut bars = Vec::with_capacity(2000);
+            let mut pts = Vec::with_capacity(1000);
+            for i in 0..2000 {
+                let x = (i as f32) * 0.6;
+                let h = 40.0 + ((i * 17) % 180) as f32;
+                let col = if i % 2 == 0 {
+                    Color::hex(0x2EA043)
+                } else {
+                    Color::hex(0xF85149)
+                };
+                bars.push(BarInstance::candle(
+                    x,
+                    4.0,
+                    300.0 - h * 0.4,
+                    300.0 + h * 0.4,
+                    300.0 - h * 0.6,
+                    300.0 + h * 0.6,
+                    col,
+                ));
+                if i < 1000 {
+                    pts.push(LogicalPoint::new(
+                        px(x * 2.0),
+                        px(320.0 + (i as f32 * 0.05).sin() * 120.0),
+                    ));
+                }
+            }
+            content.layers.push(ChartLayer::Bars(bars));
+            content.layers.push(ChartLayer::Polyline(PolylineLayer::new(
+                pts,
+                px(1.5),
+                Color::hex(0x58A6FF),
+            )));
+            ctx.mount_chart(
+                root,
+                content,
+                LayoutStyle::default().width(px(1200.0)).height(px(640.0)),
+            );
+        }
+        let _ = headless.step_window(win, 16.0).expect("init");
+        g.bench_function("chart_2000_candles_wgpu_repaint", |b| {
+            b.iter(|| {
+                headless.window_mut(win).expect("w").mark_scene_dirty();
+                let out = headless.step_window(win, 16.0).expect("step");
+                black_box(out.render_stats.chart_triangles);
+            });
+        });
+    }
+
+    {
+        let mut weights = Vec::with_capacity(4000);
+        for i in 0..4000 {
+            weights.push(1_000_000.0 / ((i as f64) + 1.0).powf(2.2));
+        }
+        let bounds = LogicalRect::new(px(0.0), px(0.0), px(1200.0), px(800.0));
+        g.bench_function("treemap_4000_power_law", |b| {
+            b.iter(|| {
+                let rects = compute_treemap_layout(&weights, bounds, 1.0);
+                black_box(rects.len());
+            });
+        });
+    }
+
+    g.bench_function("format_price_10k", |b| {
+        b.iter(|| {
+            let mut acc = 0usize;
+            for i in 0..10_000u64 {
+                let v = 98_432.125 + (i as f64) * 0.01;
+                acc += format_price(v, 2).len();
+                acc += format_compact_volume(v * 1234.5).len();
+                acc += format_signed_delta((i as f64) - 5000.0, 2).len();
+            }
+            black_box(acc);
+        });
+    });
+
+    {
+        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let win = headless
+            .create_window(
+                "bench-grid",
+                LogicalSize::new(px(1200.0), px(900.0)),
+                ScaleFactor::ONE,
+            )
+            .expect("win");
+        let theme = Theme::dark();
+        let cols = vec![
+            GridColumn::new("c0", "Sym", 1.2),
+            GridColumn::new("c1", "Last", 1.0).numeric(),
+            GridColumn::new("c2", "Chg", 1.0).numeric(),
+            GridColumn::new("c3", "High", 1.0).numeric(),
+            GridColumn::new("c4", "Low", 1.0).numeric(),
+            GridColumn::new("c5", "Vol", 1.1).numeric(),
+            GridColumn::new("c6", "Funding", 0.9).numeric(),
+            GridColumn::new("c7", "OI", 1.0).numeric(),
+        ];
+        let mut model = DataGridModel::uniform(50_000, theme.density.row_height, px(840.0));
+        model.scroll_to(px(500_000.0));
+        g.bench_function("data_grid_virtual_mount_50k", |b| {
+            b.iter(|| {
+                let w = headless.window_mut(win).expect("w");
+                let root = w.root();
+                w.clear_children(root);
+                let mut ctx = UiContext::new(w, theme.clone());
+                let grid = DataGrid::new(cols.clone());
+                let (_, range, rows) = grid.mount_virtual_with(
+                    &mut ctx,
+                    root,
+                    &model,
+                    |_| DataGridRowKind::Cells,
+                    |ctx, cell, r, c, _| {
+                        if c == 0 {
+                            ctx.mount_text(
+                                cell,
+                                "BTC-USDT",
+                                TextRole::Label,
+                                ctx.theme.palette.text_primary,
+                                LayoutStyle::default(),
+                            );
+                        } else {
+                            NumericText::raw(format_price(98_000.0 + (r % 500) as f64 * 0.25, 2))
+                                .dim_trailing_zeros(true)
+                                .mount(ctx, cell, LayoutStyle::default().width_percent(1.0));
+                        }
+                    },
+                );
+                black_box((range, rows.len()));
+            });
+        });
+    }
+
+    g.finish();
+}
+
+criterion_group!(
+    ui_benches,
+    bench_reactive,
+    bench_layout_and_scene,
+    bench_text_and_animation,
+    bench_render_and_finance
+);
+criterion_main!(ui_benches);

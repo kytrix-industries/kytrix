@@ -3,8 +3,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use ahash::AHashMap;
 use market_model::{CatalogReader, ListingKey, MarketDataSource, PositionSide, VenueRoute};
 use time::UtcOffset;
-use ui_core::{math::px, tree::NodeId};
-use ui_kit::{finance::data_grid::DataGridModel, kit::icon::IconName};
+use ui::{finance::data_grid::DataGridModel, kit::icon::IconName, math::px, tree::NodeId};
 use widget::prelude::*;
 
 use crate::{
@@ -163,8 +162,7 @@ impl ForceOrderWidget {
         let row_h = ctx.ui.theme.density.row_height.value().max(1.0);
         ctx.ui
             .window
-            .tree
-            .geometry(self.body_slot)
+            .node_geometry(self.body_slot)
             .map(|geom| geom.world_rect.size.height.value())
             .filter(|h| *h > GRID_HEADER_HEIGHT_PX + row_h)
             .map(|h| (h - GRID_HEADER_HEIGHT_PX).max(row_h))

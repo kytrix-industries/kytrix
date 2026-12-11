@@ -58,14 +58,14 @@ use tempfile::TempDir;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use transport::{ProxyRule, RouteKey};
-use ui_core::{
+use ui::{
     event::{InputKind, KeyCode, KeyState, Modifiers},
     headless::{HeadlessApp, HeadlessBackend},
     math::{LogicalSize, ScaleFactor, px},
-    platform::types::Dispatcher,
+    runtime::types::Dispatcher,
+    theme::{Density as KitDensity, MarketColorScheme as KitMarketColorScheme},
     tree::WindowId,
 };
-use ui_kit::theme::{Density as KitDensity, MarketColorScheme as KitMarketColorScheme};
 use url::Url;
 use widget::{
     descriptor::{InstrumentCapabilitySpec, InstrumentKindFilter},
@@ -343,7 +343,7 @@ impl TestHarness {
             kytrix_ws_metrics,
         };
 
-        let mut headless = HeadlessApp::new(HeadlessBackend::CpuReference);
+        let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
         let win_id = headless
             .create_window(
                 "Kytrix Test",
@@ -354,7 +354,6 @@ impl TestHarness {
         let dispatcher = Dispatcher::new();
         let shell = {
             let (win, reactive) = headless
-                .app
                 .window_and_reactive_mut(win_id)
                 .expect("window + reactive");
             ShellApp::mount_with_clock(
@@ -389,7 +388,6 @@ impl TestHarness {
         let anim = {
             let (win, reactive) = self
                 .headless
-                .app
                 .window_and_reactive_mut(self.win_id)
                 .expect("window");
             self.shell.tick_frame(win, reactive, dt_ms / 1000.0)
@@ -410,7 +408,6 @@ impl TestHarness {
         };
         let (win, reactive) = self
             .headless
-            .app
             .window_and_reactive_mut(self.win_id)
             .expect("window");
         self.shell.handle_input(win, reactive, &input)
@@ -419,7 +416,6 @@ impl TestHarness {
     fn sync_config(&mut self) {
         let (win, reactive) = self
             .headless
-            .app
             .window_and_reactive_mut(self.win_id)
             .expect("window");
         self.shell.sync_theme_and_locale(win, reactive);
@@ -669,7 +665,7 @@ fn settings_antigravity_search_live_theme_proxy_venues_and_account() {
     h.sync_config();
     h.step_ms(16.0);
 
-    let theme = h.shell.host().current_theme(&h.headless.app.reactive);
+    let theme = h.shell.host().current_theme(h.headless.reactive());
     assert_eq!(theme.config.market_scheme, KitMarketColorScheme::Asia);
     assert_eq!(theme.config.density, KitDensity::Compact);
     assert!(theme.config.reduce_motion);
@@ -677,7 +673,7 @@ fn settings_antigravity_search_live_theme_proxy_venues_and_account() {
     assert_eq!(
         h.shell
             .host()
-            .current_time_zone(&h.headless.app.reactive)
+            .current_time_zone(h.headless.reactive())
             .whole_hours(),
         8
     );
@@ -1201,8 +1197,7 @@ fn shell_overlays_animate_enter_and_deferred_exit_cleanly() {
         h.headless
             .window(h.win_id)
             .expect("win")
-            .timeline
-            .has_active(),
+            .has_active_animations(),
         "Opening Settings modal must launch GPU enter animations"
     );
     h.step_ms(160.0);
@@ -1214,8 +1209,7 @@ fn shell_overlays_animate_enter_and_deferred_exit_cleanly() {
         h.headless
             .window(h.win_id)
             .expect("win")
-            .timeline
-            .has_active(),
+            .has_active_animations(),
         "Closing Settings modal must run 110ms exit animation before removal"
     );
     h.step_ms(140.0);
@@ -1227,8 +1221,7 @@ fn shell_overlays_animate_enter_and_deferred_exit_cleanly() {
         h.headless
             .window(h.win_id)
             .expect("win")
-            .timeline
-            .has_active()
+            .has_active_animations()
     );
     h.step_ms(160.0);
 
@@ -1331,7 +1324,6 @@ fn settings_modal_retained_shell_and_about_spinner() {
         .headless
         .window(h.win_id)
         .expect("win")
-        .timeline
         .node_motion(spin0)
         .rotate_rad;
 
@@ -1355,7 +1347,6 @@ fn settings_modal_retained_shell_and_about_spinner() {
         .headless
         .window(h.win_id)
         .expect("win")
-        .timeline
         .node_motion(spin0)
         .rotate_rad;
     assert_ne!(ang0, ang1);

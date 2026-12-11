@@ -5,7 +5,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use smol_str::SmolStr;
 pub use transform::{CLOSE_DURATION_S, GalleryOverlay, OPEN_DURATION_S};
-use ui_core::{math::LogicalRect, tree::NodeId};
+use ui::{math::LogicalRect, tree::NodeId};
 
 use crate::{
     descriptor::WidgetCategory,

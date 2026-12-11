@@ -5,13 +5,15 @@ use market_model::{
     venues_supporting,
 };
 use time::UtcOffset;
-use ui_core::{math::px, style::LayoutStyle, tree::NodeId};
-use ui_kit::{
+use ui::{
     finance::{
         data_grid::{DataGrid, DataGridModel, DataGridRowKind, GridColumn},
         numeric::NumericText,
     },
     kit::icon::IconName,
+    math::px,
+    style::LayoutStyle,
+    tree::NodeId,
 };
 use widget::{prelude::*, status::clear_children};
 
@@ -216,8 +218,7 @@ impl MarketTradeWidget {
         let row_h = ctx.ui.theme.density.row_height.value().max(1.0);
         ctx.ui
             .window
-            .tree
-            .geometry(self.body_slot)
+            .node_geometry(self.body_slot)
             .map(|geom| geom.world_rect.size.height.value())
             .filter(|h| *h > GRID_HEADER_HEIGHT_PX + row_h)
             .map(|h| (h - GRID_HEADER_HEIGHT_PX).max(row_h))

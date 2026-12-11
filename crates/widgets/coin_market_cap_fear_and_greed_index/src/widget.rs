@@ -4,8 +4,7 @@ use i18n::Locale;
 use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::tree::NodeId;
-use ui_kit::kit::icon::IconName;
+use ui::{kit::icon::IconName, tree::NodeId};
 use widget::prelude::*;
 
 use crate::{

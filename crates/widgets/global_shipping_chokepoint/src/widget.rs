@@ -4,8 +4,7 @@ use i18n::Locale;
 use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{math::LogicalPoint, tree::NodeId};
-use ui_kit::kit::icon::IconName;
+use ui::{kit::icon::IconName, math::LogicalPoint, tree::NodeId};
 use widget::prelude::*;
 
 use crate::{
@@ -235,7 +234,7 @@ impl GlobalShippingChokepointWidget {
     }
 
     fn map_origin_and_size(&self, ctx: &WidgetContext<'_>) -> ([f32; 2], [f32; 2]) {
-        if let Some(geom) = ctx.ui.window.tree.geometry(self.stage.map_root) {
+        if let Some(geom) = ctx.ui.window.node_geometry(self.stage.map_root) {
             let w = geom.world_rect.size.width.value();
             let h = geom.world_rect.size.height.value();
             if w > 1.0 && h > 1.0 {
@@ -265,7 +264,7 @@ impl GlobalShippingChokepointWidget {
                 self.hover_dirty = true;
             }
         }
-        let win_w = ctx.ui.window.viewport.width.value();
+        let win_w = ctx.ui.window.viewport().width.value();
         if (win_w - self.last_window_width).abs() > 0.5 {
             self.last_window_width = win_w;
             self.toolbar_dirty = true;
@@ -319,10 +318,7 @@ impl GlobalShippingChokepointWidget {
             UiAction::PointerDown(pos) => {
                 self.dragging = true;
                 self.last_pointer = Some(pos);
-                ctx.ui
-                    .window
-                    .interaction
-                    .capture_pointer(self.stage.map_root);
+                ctx.ui.window.capture_pointer(self.stage.map_root);
                 if self.hovered_mmsi.take().is_some() {
                     self.hover_dirty = true;
                     self.map_dirty = true;
@@ -358,10 +354,7 @@ impl GlobalShippingChokepointWidget {
                 let was_dragging = self.dragging;
                 self.dragging = false;
                 self.last_pointer = Some(pos);
-                ctx.ui
-                    .window
-                    .interaction
-                    .release_pointer(self.stage.map_root);
+                ctx.ui.window.release_pointer(self.stage.map_root);
                 if was_dragging {
                     self.map_dirty = true;
                 }
@@ -380,10 +373,7 @@ impl GlobalShippingChokepointWidget {
             }
             UiAction::PointerCancel => {
                 self.dragging = false;
-                ctx.ui
-                    .window
-                    .interaction
-                    .release_pointer(self.stage.map_root);
+                ctx.ui.window.release_pointer(self.stage.map_root);
                 if self.hovered_mmsi.take().is_some() {
                     self.hover_dirty = true;
                 }
@@ -555,8 +545,8 @@ impl Widget for GlobalShippingChokepointWidget {
         );
 
         let fallback_viewport = [
-            ctx.ui.window.viewport.width.value().max(320.0),
-            (ctx.ui.window.viewport.height.value() - 40.0).max(200.0),
+            ctx.ui.window.viewport().width.value().max(320.0),
+            (ctx.ui.window.viewport().height.value() - 40.0).max(200.0),
         ];
 
         let matching_warm = init
@@ -590,7 +580,7 @@ impl Widget for GlobalShippingChokepointWidget {
             last_account_gen,
             last_language,
             last_time_zone,
-            last_window_width: ctx.ui.window.viewport.width.value(),
+            last_window_width: ctx.ui.window.viewport().width.value(),
             viewport_size,
             scene: None,
             store,

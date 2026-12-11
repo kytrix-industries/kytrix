@@ -22,12 +22,13 @@ use market_model::{
 use parking_lot::Mutex;
 use smol_str::{SmolStr, format_smolstr};
 use tokio::sync::watch;
-use ui_core::{
+use ui::{
     event::InputKind,
     headless::HeadlessBackend,
+    kit::icon::IconName,
     math::{LogicalRect, LogicalSize, px},
+    theme::Density,
 };
-use ui_kit::{kit::icon::IconName, theme::Density};
 use volume_heatmap::{
     DEFAULT_ATTEMPT_TIMEOUT, DEFAULT_REFRESH_INTERVAL, HeatmapTiming, MAX_TICKERS_PER_ROUTE,
     TILE_LIMIT, VolumeHeatmapConfig, VolumeHeatmapWidget,
@@ -427,7 +428,7 @@ fn decode_saved_heatmap_config(harness: &WidgetTestHarness) -> VolumeHeatmapConf
     find_widget(&entry.layout).expect("volume_heatmap pane in saved document")
 }
 
-fn treemap_tile_nodes(harness: &WidgetTestHarness) -> Vec<ui_core::headless::DomDumpNode> {
+fn treemap_tile_nodes(harness: &WidgetTestHarness) -> Vec<ui::headless::DomDumpNode> {
     let treemap_group = find_node_by_a11y(harness.window(), accesskit::Role::Group, "treemap")
         .expect("treemap group node");
     harness
@@ -916,7 +917,7 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, _host| {
             let rig = Arc::new(FakeHeatmapRig::new());
             let coins = [
@@ -963,7 +964,6 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         harness.host.theme.toggle_market_scheme(reactive);
@@ -978,7 +978,6 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         harness.host.theme.toggle_market_scheme(reactive);
@@ -1060,7 +1059,6 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(
@@ -1078,7 +1076,6 @@ fn visual_gates_market_color_scheme_locale_resize_and_warm_cache_restore() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(

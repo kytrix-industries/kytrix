@@ -33,12 +33,12 @@ use market_model::{
 use parking_lot::Mutex;
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     event::{KeyCode, Modifiers},
     headless::HeadlessBackend,
     math::{LogicalSize, px},
+    theme::MarketColorScheme,
 };
-use ui_kit::theme::MarketColorScheme;
 use widget::{
     persistence::decode_or_default,
     prelude::*,
@@ -1123,7 +1123,7 @@ fn visual_gates_market_scheme_locale_resize_warm_cache_and_idle() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, _host| {
             let rig = Arc::new(FakeHyperliquidRig::new());
             rig.seed_default_wallet(addr, now);
@@ -1142,8 +1142,7 @@ fn visual_gates_market_scheme_locale_resize_warm_cache_and_idle() {
     let upnl_rect = harness.rect_of(upnl_node.id);
     let intl_color = harness
         .window()
-        .texts
-        .get(upnl_node.id)
+        .text_content(upnl_node.id)
         .and_then(|c| c.style_override.as_ref())
         .map(|s| s.color)
         .expect("upnl color");
@@ -1151,7 +1150,6 @@ fn visual_gates_market_scheme_locale_resize_warm_cache_and_idle() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         let mut tcfg = harness.host.theme.get_untracked(reactive).config;
@@ -1166,8 +1164,7 @@ fn visual_gates_market_scheme_locale_resize_warm_cache_and_idle() {
     let upnl_asia = find_node_by_text(harness.window(), "+400.00").expect("upnl asia");
     let asia_color = harness
         .window()
-        .texts
-        .get(upnl_asia.id)
+        .text_content(upnl_asia.id)
         .and_then(|c| c.style_override.as_ref())
         .map(|s| s.color)
         .expect("upnl asia color");
@@ -1192,7 +1189,6 @@ fn visual_gates_market_scheme_locale_resize_warm_cache_and_idle() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         harness
@@ -1206,7 +1202,6 @@ fn visual_gates_market_scheme_locale_resize_warm_cache_and_idle() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         harness

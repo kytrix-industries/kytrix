@@ -3,16 +3,9 @@ use std::{cell::RefCell, rc::Rc};
 use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     chart::{ChartContent, ChartLayer, DiscInstance},
     color::Color,
-    math::{LogicalEdges, LogicalPoint, px},
-    platform::types::Dispatcher,
-    style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
-    tree::{DirtyFlags, NodeId},
-};
-use ui_kit::{
     controls::{
         button::{ButtonTone, IconButton},
         feedback::{Badge, BadgeTone},
@@ -24,7 +17,12 @@ use ui_kit::{
         icon::IconName,
         surface::{ContentBox, EmptyState, Separator},
     },
+    math::{LogicalEdges, LogicalPoint, px},
+    runtime::types::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
+    tree::NodeId,
 };
 use widget::services::LanguageState;
 
@@ -82,33 +80,17 @@ pub fn sentiment_color(level: SentimentLevel, theme: &Theme) -> Color {
 }
 
 pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ctx.window.tree.children(parent).collect();
-    for child in children {
-        clear_subtree_layout_cache(ctx, child);
-        ctx.window.remove_node(child);
-    }
+    ctx.clear_children(parent);
     invalidate_ancestors_layout(ctx, parent);
 }
 
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let mut child = ctx.window.tree.first_child(node);
-        while let Some(next) = child {
-            stack.push(next);
-            child = ctx.window.tree.next_sibling(next);
-        }
-    }
     invalidate_ancestors_layout(ctx, root);
 }
 
-fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
-    let mut cursor = Some(start);
-    while let Some(node) = cursor {
-        cursor = ctx.window.tree.parent(node);
-    }
-    let root = ctx.window.tree.root();
-    ctx.window.tree.mark_dirty(root, DirtyFlags::LAYOUT);
+fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
+    let root = ctx.root();
+    ctx.window.mark_layout_dirty(root);
 }
 
 pub fn render_toolbar(

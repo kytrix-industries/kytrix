@@ -7,12 +7,7 @@ use config::{AppConfig, NamedProxyConfig, ProxyProtocol, ProxyRoute, SecretKey};
 use i18n::Locale;
 use kytrix_client::ROUTE_X_MEDIA;
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
-    math::{LogicalEdges, px},
-    style::{LayoutStyle, VisualStyle},
-    tree::NodeId,
-};
-use ui_kit::{
+use ui::{
     controls::{
         button::{Button, ButtonTone, SegmentedControl, SegmentedOption},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
@@ -22,7 +17,10 @@ use ui_kit::{
         icon::IconName,
         surface::{EmptyState, Separator},
     },
+    math::{LogicalEdges, px},
+    style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole},
+    tree::NodeId,
 };
 use zeroize::Zeroizing;
 

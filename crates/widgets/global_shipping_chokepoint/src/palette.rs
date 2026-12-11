@@ -1,5 +1,4 @@
-use ui_core::color::Color;
-use ui_kit::theme::Theme;
+use ui::{color::Color, theme::Theme};
 
 use crate::ship::{SHIP_TYPE_COUNT, ship_colors};
 

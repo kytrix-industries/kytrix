@@ -1,0 +1,172 @@
+use std::ptr;
+
+use windows::Win32::{
+    Foundation::*,
+    System::{DataExchange::*, Memory::*, Ole::CF_UNICODETEXT},
+};
+
+use crate::{
+    error::PlatformError,
+    platform::{types::Clipboard, windows::window::to_wide},
+};
+
+pub(crate) trait ClipboardApi {
+    fn open(&self, owner: HWND) -> bool;
+    fn close(&self);
+    fn empty(&self) -> Result<(), PlatformError>;
+    fn get_unicode_text(&self) -> Result<String, PlatformError>;
+    fn set_unicode_text(&self, wide: &[u16]) -> Result<(), PlatformError>;
+}
+
+pub(crate) struct RealWin32ClipboardApi;
+
+fn clipboard_err(e: windows::core::Error) -> PlatformError {
+    PlatformError::Clipboard(e.to_string().into())
+}
+
+pub(crate) fn alloc_and_write_unicode_text(
+    bytes: usize,
+    wide: &[u16],
+    commit: &mut dyn FnMut(HGLOBAL) -> Result<(), PlatformError>,
+) -> Result<(), PlatformError> {
+    let hg = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }.map_err(clipboard_err)?;
+    let dst = unsafe { GlobalLock(hg) } as *mut u16;
+    let res = write_locked_utf16(
+        dst,
+        wide,
+        &mut || unsafe {
+            let _ = GlobalUnlock(hg);
+        },
+        &mut || commit(hg),
+    );
+    if res.is_err() {
+        unsafe {
+            let _ = GlobalFree(Some(hg));
+        }
+    }
+    res
+}
+
+impl ClipboardApi for RealWin32ClipboardApi {
+    fn open(&self, owner: HWND) -> bool {
+        unsafe { OpenClipboard(Some(owner)) }.is_ok()
+    }
+    fn close(&self) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+    fn empty(&self) -> Result<(), PlatformError> {
+        unsafe { EmptyClipboard() }.map_err(clipboard_err)
+    }
+    fn get_unicode_text(&self) -> Result<String, PlatformError> {
+        let h = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }.map_err(clipboard_err)?;
+        let (hg, max) = (HGLOBAL(h.0), unsafe { GlobalSize(HGLOBAL(h.0)) } / 2);
+        let p = unsafe { GlobalLock(hg) } as *const u16;
+        decode_locked_utf16(p, max, &mut || unsafe {
+            let _ = GlobalUnlock(hg);
+        })
+    }
+    fn set_unicode_text(&self, wide: &[u16]) -> Result<(), PlatformError> {
+        alloc_and_write_unicode_text(wide.len() * 2, wide, &mut |hg| {
+            unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hg.0))) }
+                .map(|_| ())
+                .map_err(clipboard_err)
+        })
+    }
+}
+
+pub(crate) fn decode_locked_utf16(
+    p: *const u16,
+    max: usize,
+    unlock: &mut dyn FnMut(),
+) -> Result<String, PlatformError> {
+    if p.is_null() {
+        return Err(PlatformError::Clipboard("failed to lock clipboard".into()));
+    }
+    let text = unsafe {
+        let len = (0..max).take_while(|&i| *p.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+    };
+    unlock();
+    Ok(text)
+}
+
+pub(crate) fn write_locked_utf16(
+    dst: *mut u16,
+    wide: &[u16],
+    unlock: &mut dyn FnMut(),
+    commit: &mut dyn FnMut() -> Result<(), PlatformError>,
+) -> Result<(), PlatformError> {
+    if dst.is_null() {
+        return Err(PlatformError::Clipboard(
+            "failed to lock global alloc".into(),
+        ));
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+    }
+    unlock();
+    commit()
+}
+
+pub(crate) struct ClipboardGuard<'a> {
+    api: &'a dyn ClipboardApi,
+}
+
+impl Drop for ClipboardGuard<'_> {
+    fn drop(&mut self) {
+        self.api.close();
+    }
+}
+
+pub(crate) fn open_clipboard_with_retry(
+    api: &dyn ClipboardApi,
+    owner: HWND,
+) -> Result<ClipboardGuard<'_>, PlatformError> {
+    for _ in 0..8 {
+        if api.open(owner) {
+            return Ok(ClipboardGuard { api });
+        }
+        std::thread::yield_now();
+    }
+    Err(PlatformError::Clipboard("clipboard busy".into()))
+}
+
+pub(crate) fn clipboard_get_text(
+    api: &dyn ClipboardApi,
+    owner: HWND,
+) -> Result<String, PlatformError> {
+    let _guard = open_clipboard_with_retry(api, owner)?;
+    api.get_unicode_text()
+}
+
+pub(crate) fn clipboard_set_text(
+    api: &dyn ClipboardApi,
+    owner: HWND,
+    text: &str,
+) -> Result<(), PlatformError> {
+    let wide = to_wide(text);
+    let _guard = open_clipboard_with_retry(api, owner)?;
+    api.empty()?;
+    api.set_unicode_text(&wide)
+}
+
+pub struct Win32Clipboard {
+    owner: HWND,
+}
+
+impl Win32Clipboard {
+    pub fn new(owner: HWND) -> Self {
+        Self { owner }
+    }
+}
+
+impl Clipboard for Win32Clipboard {
+    fn get_text(&mut self) -> Result<String, PlatformError> {
+        clipboard_get_text(&RealWin32ClipboardApi, self.owner)
+    }
+    fn set_text(&mut self, text: &str) -> Result<(), PlatformError> {
+        clipboard_set_text(&RealWin32ClipboardApi, self.owner, text)
+    }
+}

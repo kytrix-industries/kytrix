@@ -3,18 +3,16 @@ use std::sync::{Arc, mpsc::Sender};
 use config::{AppConfig, BinanceSpotHttpOrigin, BinanceSpotWsOrigin, LongbridgeRegion, OkxRegion};
 use i18n::Locale;
 use smol_str::SmolStr;
-use ui_core::{
-    math::px,
-    style::{LayoutStyle, VisualStyle},
-    tree::NodeId,
-};
-use ui_kit::{
+use ui::{
     controls::{
         button::{Button, ButtonTone, SegmentedControl, SegmentedOption},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
     },
     kit::{context::UiContext, icon::IconName, surface::Separator},
+    math::px,
+    style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole},
+    tree::NodeId,
 };
 use zeroize::Zeroizing;
 

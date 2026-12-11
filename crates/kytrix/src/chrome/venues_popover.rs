@@ -3,28 +3,25 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use i18n::{Locale, Translate};
 use market_model::{VenueId, VenueLoadState};
 use smol_str::SmolStr;
-use ui_core::{
+use ui::{
     app::Window,
-    chart::{ChartContent, ChartLayer, DiscInstance},
     color::Color,
-    event::PointerButton,
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, px},
-    style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextOverflow, TextWrap},
-    tree::NodeId,
-};
-use ui_kit::{
     controls::{
         button::{Button, ButtonTone},
         feedback::{Badge, BadgeTone},
     },
+    event::PointerButton,
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         interactive::{OverlayDirection, OverlayTransition},
-        surface::{GlassOverlay, Separator},
+        surface::{GlassOverlay, Separator, StatusBeacon},
     },
+    math::{LogicalEdges, px},
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextOverflow, TextWrap},
     theme::{ControlSize, TextRole, Theme},
+    tree::NodeId,
 };
 
 use crate::app::services::venue_display_name;
@@ -92,7 +89,7 @@ impl VenuesPopover {
 
         let is_entering = self.active_scrim.is_none();
         if let Some(prev) = self.active_scrim.take()
-            && window.tree.is_alive(prev)
+            && window.is_alive(prev)
         {
             window.remove_node(prev);
         }
@@ -117,7 +114,6 @@ impl VenuesPopover {
         ctx.set_z_index(scrim, POPOVER_Z_INDEX);
         let q_dismiss = Rc::clone(&self.actions);
         ctx.window
-            .interaction
             .on_event(scrim, EventPhase::Target, move |ev, _| {
                 if let RoutedEvent::PointerDown {
                     button: PointerButton::Primary,
@@ -263,19 +259,11 @@ fn mount_venue_row(
 
     let (dot_color, glow, status_text, status_color) =
         venue_status_presentation(state, missing_creds, &ctx.theme, tr);
-    let mut disc = DiscInstance::new(LogicalPoint::new(px(4.0), px(4.0)), 2.8, dot_color);
-    if glow {
-        disc = disc.with_glow(p.glow.beacon_width * 0.65, p.glow.beacon_alpha);
-    }
-    let mut dot_chart = ChartContent::default();
-    dot_chart.layers.push(ChartLayer::Discs(vec![disc]));
-    ctx.mount_chart(
-        left,
-        dot_chart,
-        LayoutStyle::default()
-            .size(px(8.0), px(8.0))
-            .flex_shrink(0.0),
-    );
+    StatusBeacon::new(dot_color)
+        .diameter(px(8.0))
+        .radius(2.8)
+        .glow_scale(if glow { 0.65 } else { 0.0 })
+        .mount(ctx, left);
 
     let text_col = ctx.mount_box(
         left,

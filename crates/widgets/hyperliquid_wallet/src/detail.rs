@@ -4,14 +4,7 @@ use data_core::{Decimal, EvmAddress};
 use market_model::{ListingKey, PositionSide, TradeSide, hyperliquid::HyperliquidOrderKind};
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{
-    math::{LogicalEdges, px},
-    platform::types::Dispatcher,
-    style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextWrap},
-    tree::NodeId,
-};
-use ui_kit::{
+use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Spinner},
@@ -28,7 +21,12 @@ use ui_kit::{
         icon::IconName,
         surface::{EmptyState, Separator},
     },
+    math::{LogicalEdges, px},
+    runtime::types::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, TextRole},
+    tree::NodeId,
 };
 use widget::services::LanguageState;
 
@@ -443,12 +441,13 @@ fn mount_display_cell(
             cell,
             LayoutStyle::default().min_width(px(0.0)).flex_shrink(1.0),
         );
-        if let Some(content) = ctx.window.texts.get_mut(node)
+        if let Some(mut content) = ctx.window.text_content(node).cloned()
             && let Some(style) = content.style_override.as_mut()
         {
             style.wrap = TextWrap::NoWrap;
             style.overflow = TextOverflow::Ellipsis;
             style.max_lines = Some(1);
+            ctx.window.set_text_content(node, content);
         }
         return;
     }

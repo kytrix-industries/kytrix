@@ -8,7 +8,7 @@ use kytrix_model::{
 use smol_str::SmolStr;
 use tokio::{runtime::Handle, sync::watch};
 use tokio_util::sync::CancellationToken;
-use ui_core::platform::types::Dispatcher;
+use ui::runtime::types::Dispatcher;
 use widget::prelude::{ChannelSender, KeyedRpcRunner, RpcCompletion, StreamScope, WidgetChannel};
 
 use crate::model::{SelectionData, SessionQuota, SolanaWalletError, extract_solana_wallet_limit};

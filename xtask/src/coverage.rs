@@ -1,4 +1,6 @@
 use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -18,7 +20,7 @@ pub enum CoverageScope {
 pub enum CoverageGroup {
     Foundation,
     Data,
-    UiKit,
+    Ui,
 }
 
 impl CoverageGroup {
@@ -26,7 +28,7 @@ impl CoverageGroup {
         match value {
             "foundation" => Some(Self::Foundation),
             "data" => Some(Self::Data),
-            "ui_kit" => Some(Self::UiKit),
+            "ui" => Some(Self::Ui),
             _ => None,
         }
     }
@@ -35,7 +37,7 @@ impl CoverageGroup {
         match self {
             Self::Foundation => "foundation",
             Self::Data => "data",
-            Self::UiKit => "ui_kit",
+            Self::Ui => "ui",
         }
     }
 }
@@ -89,7 +91,7 @@ pub enum CoverageError {
     MissingLlvmTool { tool: String, sysroot: PathBuf },
     #[error("no coverage target crates found for the requested scope")]
     NoTargets,
-    #[error("crate `{0}` not found under crates/foundation, crates/data, or crates/ui_kit")]
+    #[error("crate `{0}` not found under crates/foundation, crates/data, or crates/ui")]
     CrateNotFound(String),
     #[error("io error on {path:?}: {source}")]
     Io {
@@ -146,7 +148,7 @@ fn discover_targets(root: &Path, scope: &CoverageScope) -> Result<Vec<CrateTarge
     for group in [
         CoverageGroup::Foundation,
         CoverageGroup::Data,
-        CoverageGroup::UiKit,
+        CoverageGroup::Ui,
     ] {
         let group_dir = root.join("crates").join(group.dir_name());
         if group_dir.is_dir() {
@@ -313,17 +315,20 @@ fn measure_crate(
     let executables = compile_test_binaries(root, target_dir, &build_prof_dir, &target.package)?;
     let prof_pattern = crate_prof_dir.join("%p-%m.profraw");
 
-    let run_out = Command::new("cargo")
+    let mut test_cmd = Command::new("cargo");
+    test_cmd
         .current_dir(root)
         .args(["test", "-p", &target.package, "--lib", "--tests"])
         .env("CARGO_TARGET_DIR", target_dir)
         .env("RUSTFLAGS", "-C instrument-coverage")
-        .env("LLVM_PROFILE_FILE", &prof_pattern)
-        .output()
-        .map_err(|source| CoverageError::Spawn {
-            program: "cargo".to_owned(),
-            source,
-        })?;
+        .env("LLVM_PROFILE_FILE", &prof_pattern);
+    if cfg!(target_os = "macos") {
+        test_cmd.args(["--", "--test-threads=1"]);
+    }
+    let run_out = test_cmd.output().map_err(|source| CoverageError::Spawn {
+        program: "cargo".to_owned(),
+        source,
+    })?;
 
     if !run_out.status.success() {
         let mut combined = String::from_utf8_lossy(&run_out.stdout).into_owned();
@@ -411,12 +416,6 @@ fn measure_crate(
         let full_funcs = s.functions.covered == s.functions.count;
         let full_regions = s.regions.covered == s.regions.count;
         if !(full_lines && full_funcs && full_regions) {
-            let detail = show_uncovered_file(
-                tools,
-                &executables,
-                &merged_profdata,
-                Path::new(&entry.filename),
-            );
             report.failures.push(FileCoverageFailure {
                 file: PathBuf::from(entry.filename),
                 lines_covered: s.lines.covered,
@@ -425,8 +424,19 @@ fn measure_crate(
                 functions_total: s.functions.count,
                 regions_covered: s.regions.covered,
                 regions_total: s.regions.count,
-                detail,
+                detail: String::new(),
             });
+        }
+    }
+
+    if !report.failures.is_empty() {
+        let files: Vec<PathBuf> = report.failures.iter().map(|f| f.file.clone()).collect();
+        let details = show_uncovered_files(tools, &executables, &merged_profdata, &files);
+        for f in &mut report.failures {
+            let key = canonicalize_normalized(&f.file);
+            if let Some(d) = details.get(&key) {
+                f.detail = d.clone();
+            }
         }
     }
 
@@ -539,24 +549,100 @@ fn append_objects(cmd: &mut Command, executables: &[PathBuf]) {
     }
 }
 
-fn show_uncovered_file(
+fn show_uncovered_files(
     tools: &LlvmTools,
     executables: &[PathBuf],
     profdata: &Path,
-    file: &Path,
-) -> String {
+    files: &[PathBuf],
+) -> HashMap<String, String> {
+    let mut out_map: HashMap<String, String> = HashMap::new();
+    if files.is_empty() {
+        return out_map;
+    }
     let mut cmd = Command::new(&tools.cov);
-    cmd.arg("show");
+    cmd.arg("export");
     append_objects(&mut cmd, executables);
     cmd.arg(format!("--instr-profile={}", profdata.display()))
-        .arg("--show-instantiations=false")
-        .arg("--show-line-counts-or-regions")
-        .arg("--use-color=false")
-        .arg(file);
-    match cmd.output() {
-        Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
-        Err(_) => String::new(),
+        .arg("--skip-expansions");
+    for file in files {
+        cmd.arg(file);
     }
+    let Ok(out) = cmd.output() else {
+        return out_map;
+    };
+    let Ok(parsed) = serde_json::from_slice::<LlvmCovFullExport>(&out.stdout) else {
+        return out_map;
+    };
+    let wanted: HashSet<String> = files.iter().map(|f| canonicalize_normalized(f)).collect();
+    let mut groups: HashMap<(String, u64, u64), Vec<LlvmCovFunction>> = HashMap::new();
+    for data in parsed.data {
+        for func in data.functions {
+            let Some(first) = func.regions.first() else {
+                continue;
+            };
+            let Some(raw_file) = func.filenames.get(first[5] as usize) else {
+                continue;
+            };
+            let norm = canonicalize_normalized(Path::new(raw_file));
+            if !wanted.contains(&norm) {
+                continue;
+            }
+            groups
+                .entry((norm, first[0], first[1]))
+                .or_default()
+                .push(func);
+        }
+    }
+    let mut per_file: HashMap<String, Vec<(u64, u64, String)>> = HashMap::new();
+    for ((file_key, start_line, start_col), list) in groups {
+        let mut best: Option<(usize, u64, &LlvmCovFunction)> = None;
+        for cand in &list {
+            let zero_cnt = cand
+                .regions
+                .iter()
+                .filter(|r| r[4] == 0 && r[7] == 0)
+                .count();
+            let replace = match best {
+                None => true,
+                Some((bz, bc, _)) => zero_cnt < bz || (zero_cnt == bz && cand.count > bc),
+            };
+            if replace {
+                best = Some((zero_cnt, cand.count, cand));
+            }
+        }
+        let Some((min_z, cnt, best_fn)) = best else {
+            continue;
+        };
+        if min_z == 0 && cnt > 0 {
+            continue;
+        }
+        let mut locs = String::new();
+        for r in best_fn.regions.iter().filter(|r| r[4] == 0 && r[7] == 0) {
+            if !locs.is_empty() {
+                locs.push_str(", ");
+            }
+            let _ = write!(locs, "L{}:C{}-L{}:C{}", r[0], r[1], r[2], r[3]);
+        }
+        let line = format!(
+            "L{start_line}:C{start_col} minZ={min_z} cnt={cnt} nInst={} {} -> {locs}",
+            list.len(),
+            best_fn.name
+        );
+        per_file
+            .entry(file_key)
+            .or_default()
+            .push((start_line, start_col, line));
+    }
+    for (file_key, mut rows) in per_file {
+        rows.sort_by_key(|(l, c, _)| (*l, *c));
+        let mut buf = String::new();
+        for (_, _, row) in rows {
+            buf.push_str(&row);
+            buf.push('\n');
+        }
+        out_map.insert(file_key, buf);
+    }
+    out_map
 }
 
 fn canonicalize_normalized(path: &Path) -> String {
@@ -606,16 +692,8 @@ fn print_reports(reports: &[CrateCoverageReport]) {
                 f.regions_covered,
                 f.regions_total,
             );
-            let lines: Vec<&str> = f.detail.lines().collect();
-            for (idx, line) in lines.iter().enumerate() {
-                if line.contains("|      0|") {
-                    eprintln!("    {line}");
-                } else if line.contains("^0") {
-                    if idx > 0 {
-                        eprintln!("    {}", lines[idx - 1]);
-                    }
-                    eprintln!("    {line}");
-                }
+            for line in f.detail.lines() {
+                eprintln!("    {line}");
             }
         }
     }
@@ -668,4 +746,22 @@ struct LlvmCovSummary {
 struct LlvmCovMetric {
     count: u64,
     covered: u64,
+}
+
+#[derive(Deserialize)]
+struct LlvmCovFullExport {
+    data: Vec<LlvmCovFullData>,
+}
+
+#[derive(Deserialize)]
+struct LlvmCovFullData {
+    functions: Vec<LlvmCovFunction>,
+}
+
+#[derive(Deserialize)]
+struct LlvmCovFunction {
+    name: String,
+    count: u64,
+    filenames: Vec<String>,
+    regions: Vec<[u64; 8]>,
 }

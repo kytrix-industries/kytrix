@@ -4,8 +4,7 @@ use i18n::Locale;
 use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::tree::NodeId;
-use ui_kit::kit::icon::IconName;
+use ui::{kit::icon::IconName, tree::NodeId};
 use widget::prelude::*;
 
 use crate::{
@@ -209,8 +208,7 @@ impl NewsWidget {
         let measured = ctx
             .ui
             .window
-            .tree
-            .geometry(self.body_slot)
+            .node_geometry(self.body_slot)
             .map(|g| {
                 [
                     g.world_rect.size.width.value(),
@@ -219,8 +217,8 @@ impl NewsWidget {
             })
             .filter(|&[w, h]| w > 1.0 && h > 1.0)
             .unwrap_or([
-                ctx.ui.window.viewport.width.value(),
-                (ctx.ui.window.viewport.height.value() - 40.0).max(200.0),
+                ctx.ui.window.viewport().width.value(),
+                (ctx.ui.window.viewport().height.value() - 40.0).max(200.0),
             ]);
         if (measured[0] - self.last_viewport[0]).abs() > 0.5
             || (measured[1] - self.last_viewport[1]).abs() > 0.5
@@ -310,8 +308,8 @@ impl Widget for NewsWidget {
         let last_time_zone = ctx.host.current_time_zone(ctx.reactive);
         let sound_handle = ctx.host.service::<NewsSoundPlayerHandle>();
         let fallback_viewport = [
-            ctx.ui.window.viewport.width.value().max(260.0),
-            (ctx.ui.window.viewport.height.value() - 40.0).max(200.0),
+            ctx.ui.window.viewport().width.value().max(260.0),
+            (ctx.ui.window.viewport().height.value() - 40.0).max(200.0),
         ];
 
         let matching_warm = init

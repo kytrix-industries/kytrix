@@ -8,7 +8,7 @@ use market_model::{
 };
 use smol_str::SmolStr;
 use thiserror::Error;
-use ui_kit::kit::icon::IconName;
+use ui::kit::icon::IconName;
 use widget::{
     services::LanguageState,
     status::{FailureSpec, LocalizedText, NoticeSpec},

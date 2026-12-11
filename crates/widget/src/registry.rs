@@ -1,7 +1,7 @@
 use ahash::AHashMap;
 use smol_str::SmolStr;
 use thiserror::Error;
-use ui_core::tree::NodeId;
+use ui::tree::NodeId;
 
 use crate::{
     contract::{

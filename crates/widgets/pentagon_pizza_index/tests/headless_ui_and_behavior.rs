@@ -15,7 +15,7 @@ use pentagon_pizza_index::{
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     headless::HeadlessBackend,
     math::{LogicalSize, px},
 };
@@ -474,7 +474,7 @@ fn timezone_locale_warm_cache_and_standard_ui_gates() {
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, host| {
             let hub = Arc::new(FakeKytrixHub::new());
             hub.state.write().pizza =
@@ -535,7 +535,6 @@ fn timezone_locale_warm_cache_and_standard_ui_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(
@@ -554,7 +553,6 @@ fn timezone_locale_warm_cache_and_standard_ui_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(

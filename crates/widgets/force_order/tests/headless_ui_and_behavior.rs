@@ -26,12 +26,13 @@ use parking_lot::Mutex;
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use tokio::sync::watch;
-use ui_core::{
+use ui::{
     event::Modifiers,
     headless::HeadlessBackend,
+    kit::icon::IconName,
     math::{LogicalSize, px},
+    theme::MarketColorScheme,
 };
-use ui_kit::{kit::icon::IconName, theme::MarketColorScheme};
 use widget::{
     prelude::*,
     test_support::{
@@ -1083,7 +1084,7 @@ fn timezone_market_color_scheme_warm_cache_and_standard_ui_gates() {
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, _host| {
             let rig = Arc::new(FakeForceOrderRig::new());
             let btc = binance_perp_entry(
@@ -1147,12 +1148,11 @@ fn timezone_market_color_scheme_warm_cache_and_standard_ui_gates() {
     harness.set_time_zone(UtcOffset::UTC);
     assert_contains_text(harness.window(), "22:13:20.123");
 
-    let intl_theme = harness.host.current_theme(&harness.headless.app.reactive);
+    let intl_theme = harness.host.current_theme(harness.headless.reactive());
     let btc_pair_node = find_node_by_text(harness.window(), "BTC").expect("btc pair node");
     let eth_pair_node = find_node_by_text(harness.window(), "ETH").expect("eth pair node");
-    let text_color_of = |w: &ui_core::app::Window, id: ui_core::tree::NodeId| {
-        w.texts
-            .get(id)
+    let text_color_of = |w: &ui::app::Window, id: ui::tree::NodeId| {
+        w.text_content(id)
             .and_then(|c| c.style_override.as_ref())
             .map(|s| s.color)
             .expect("text style color")
@@ -1177,7 +1177,6 @@ fn timezone_market_color_scheme_warm_cache_and_standard_ui_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         let mut cfg = harness.host.theme.get_untracked(reactive).config;
@@ -1189,7 +1188,7 @@ fn timezone_market_color_scheme_warm_cache_and_standard_ui_gates() {
     }
     harness.pump_frame(16.6);
 
-    let asia_theme = harness.host.current_theme(&harness.headless.app.reactive);
+    let asia_theme = harness.host.current_theme(harness.headless.reactive());
     assert_ne!(asia_theme.palette.market_up, intl_theme.palette.market_up);
     let btc_asia = find_node_by_text(harness.window(), "BTC").expect("btc asia");
     let eth_asia = find_node_by_text(harness.window(), "ETH").expect("eth asia");
@@ -1207,7 +1206,6 @@ fn timezone_market_color_scheme_warm_cache_and_standard_ui_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         let mut cfg = harness.host.theme.get_untracked(reactive).config;
@@ -1222,7 +1220,6 @@ fn timezone_market_color_scheme_warm_cache_and_standard_ui_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(
@@ -1239,7 +1236,6 @@ fn timezone_market_color_scheme_warm_cache_and_standard_ui_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(

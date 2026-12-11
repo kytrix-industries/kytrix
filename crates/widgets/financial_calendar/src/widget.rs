@@ -4,11 +4,12 @@ use i18n::Locale;
 use kytrix_model::KytrixDataSource;
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{
+use ui::{
+    finance::data_grid::DataGridModel,
+    kit::icon::IconName,
     math::{LogicalSize, px},
     tree::NodeId,
 };
-use ui_kit::{finance::data_grid::DataGridModel, kit::icon::IconName};
 use widget::prelude::*;
 
 use crate::{
@@ -113,22 +114,20 @@ impl FinancialCalendarWidget {
     fn available_filter_width(&self, ctx: &WidgetContext<'_>) -> f32 {
         ctx.ui
             .window
-            .tree
-            .geometry(self.body_slots.filter_slot)
+            .node_geometry(self.body_slots.filter_slot)
             .map(|g| g.world_rect.size.width.value())
             .filter(|&w| w > 1.0)
-            .unwrap_or_else(|| ctx.ui.window.viewport.width.value())
+            .unwrap_or_else(|| ctx.ui.window.viewport().width.value())
     }
 
     fn measured_grid_viewport_height(&self, ctx: &WidgetContext<'_>) -> f32 {
         ctx.ui
             .window
-            .tree
-            .geometry(self.body_slots.grid_slot)
+            .node_geometry(self.body_slots.grid_slot)
             .map(|g| (g.world_rect.size.height.value() - GRID_HEADER_HEIGHT_PX).max(40.0))
             .filter(|&h| h > 40.0)
             .unwrap_or_else(|| {
-                let est = ctx.ui.window.viewport.height.value() - 91.0;
+                let est = ctx.ui.window.viewport().height.value() - 91.0;
                 if est > 40.0 {
                     est
                 } else {
@@ -377,7 +376,7 @@ impl FinancialCalendarWidget {
     }
 
     fn sync_layout_metrics(&mut self, ctx: &mut WidgetContext<'_>) {
-        let viewport = ctx.ui.window.viewport;
+        let viewport = ctx.ui.window.viewport();
         let width = self.available_filter_width(ctx);
         let narrow = is_narrow_width(width);
         if viewport != self.last_viewport {
@@ -387,7 +386,7 @@ impl FinancialCalendarWidget {
             self.last_narrow = narrow;
             self.filter_dirty = true;
         }
-        if let Some(geom) = ctx.ui.window.tree.geometry(self.body_slots.grid_slot) {
+        if let Some(geom) = ctx.ui.window.node_geometry(self.body_slots.grid_slot) {
             let measured_h =
                 (geom.world_rect.size.height.value() - GRID_HEADER_HEIGHT_PX).max(40.0);
             if geom.world_rect.size.height.value() > GRID_HEADER_HEIGHT_PX + 10.0
@@ -486,7 +485,7 @@ impl Widget for FinancialCalendarWidget {
         let last_account_gen = ctx.host.account.generation();
         let last_language = ctx.host.language.current();
         let last_time_zone = ctx.host.current_time_zone(ctx.reactive);
-        let last_viewport = ctx.ui.window.viewport;
+        let last_viewport = ctx.ui.window.viewport();
         let last_narrow = is_narrow_width(last_viewport.width.value());
         let body_slots = mount_body_slots(&mut ctx.ui, init.body_slot);
 

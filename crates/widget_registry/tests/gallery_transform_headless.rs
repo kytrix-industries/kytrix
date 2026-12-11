@@ -1,11 +1,11 @@
 use i18n::Locale;
 use smol_str::SmolStr;
-use ui_core::{
+use ui::{
     event::{KeyCode, Modifiers},
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, px},
+    theme::Density,
 };
-use ui_kit::theme::Density;
 use widget::{
     descriptor::WidgetCategory,
     identity::{PaneId, WorkspaceId as WidgetWorkspaceId},
@@ -220,7 +220,7 @@ fn all_23_real_widgets_gallery_transform_sections_two_column_geometry_and_commit
     );
 
     {
-        let (window, reactive) = h.headless.app.window_and_reactive_mut(h.win).expect("win");
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
         assert!(
             h.manager
                 .open_gallery(&tl, window, reactive, &h.registry, &h.host)

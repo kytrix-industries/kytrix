@@ -29,12 +29,12 @@ use kytrix_model::{
 use smol_str::SmolStr;
 use time::UtcOffset;
 use tokio::sync::watch;
-use ui_core::{
+use ui::{
     event::{InputKind, Modifiers},
     headless::HeadlessBackend,
     math::{LogicalSize, px},
+    theme::Theme,
 };
-use ui_kit::theme::Theme;
 use widget::{
     prelude::*,
     test_support::{
@@ -376,15 +376,13 @@ fn spawn_widget_harness(
 }
 
 fn a11y_value_of(
-    window: &ui_core::app::Window,
+    window: &ui::app::Window,
     role: accesskit::Role,
     label_needle: &str,
 ) -> Option<SmolStr> {
-    let node = find_node_by_a11y(window, role, label_needle)?;
-    window
-        .tree
-        .rare(node.id)
-        .and_then(|rare| rare.a11y_value.clone())
+    find_node_by_a11y(window, role, label_needle)?
+        .a11y_value
+        .map(SmolStr::from)
 }
 
 fn wait_for_keyframe_delivery(
@@ -963,7 +961,7 @@ fn locale_theme_warm_cache_restore_resize_and_standard_ui_gates() {
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, host| {
             services.insert::<dyn KytrixDataSource>(source_for_host);
             host.account.set(Some(user_id_for_host));
@@ -1021,7 +1019,6 @@ fn locale_theme_warm_cache_restore_resize_and_standard_ui_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(
@@ -1038,7 +1035,6 @@ fn locale_theme_warm_cache_restore_resize_and_standard_ui_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(

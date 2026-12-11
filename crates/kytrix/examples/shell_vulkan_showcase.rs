@@ -39,10 +39,10 @@ use smol_str::{SmolStr, format_smolstr};
 use tempfile::TempDir;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use ui_core::{
+use ui::{
     headless::{HeadlessApp, HeadlessBackend},
     math::{LogicalSize, ScaleFactor, px},
-    platform::types::Dispatcher,
+    runtime::types::Dispatcher,
 };
 use url::Url;
 use widget::{
@@ -426,14 +426,11 @@ fn build_workspace_doc(
 fn step_and_render(
     shell: &mut ShellApp,
     headless: &mut HeadlessApp,
-    win_id: ui_core::tree::WindowId,
+    win_id: ui::tree::WindowId,
     dt_ms: f64,
 ) {
     {
-        let (win, reactive) = headless
-            .app
-            .window_and_reactive_mut(win_id)
-            .expect("window");
+        let (win, reactive) = headless.window_and_reactive_mut(win_id).expect("window");
         shell.tick_frame(win, reactive, dt_ms / 1000.0);
     }
     headless.step_window(win_id, dt_ms).expect("step window");
@@ -697,7 +694,6 @@ fn main() {
     let dispatcher = Dispatcher::new();
     let mut shell = {
         let (win, reactive) = headless
-            .app
             .window_and_reactive_mut(win_id)
             .expect("window + reactive");
         ShellApp::mount_with_clock(

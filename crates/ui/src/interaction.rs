@@ -1,0 +1,1056 @@
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+use ahash::AHashMap;
+use smol_str::SmolStr;
+
+use crate::{
+    app::Window,
+    event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton, ScrollDelta},
+    math::{LogicalPoint, LogicalRect, LogicalSize, px},
+    style::Cursor,
+    tree::{DomTree, FocusPolicy, NodeId, ScrollStore},
+};
+
+#[derive(Clone, Debug, Default)]
+pub struct FocusManager {
+    focused: Option<NodeId>,
+    active_trap: Option<NodeId>,
+    focus_visible: bool,
+}
+
+impl FocusManager {
+    pub fn focused(&self) -> Option<NodeId> {
+        self.focused
+    }
+    pub fn focus_visible(&self) -> bool {
+        self.focus_visible
+    }
+    pub fn set_trap(&mut self, trap_root: Option<NodeId>) {
+        self.active_trap = trap_root;
+    }
+    pub fn active_trap(&self) -> Option<NodeId> {
+        self.active_trap
+    }
+    pub fn focus(&mut self, tree: &DomTree, node: NodeId, kbd: bool) -> bool {
+        let trapped = self
+            .active_trap
+            .is_some_and(|t| tree.is_alive(t) && !tree.is_same_or_ancestor(t, node));
+        if !tree.is_alive(node)
+            || !tree.is_effectively_visible(node)
+            || !tree.inherited_style(node).is_none_or(|s| s.enabled)
+            || !tree
+                .rare(node)
+                .is_some_and(|r| r.focus_policy != FocusPolicy::None)
+            || trapped
+        {
+            return false;
+        }
+        let changed = self.focused != Some(node) || self.focus_visible != kbd;
+        (self.focused, self.focus_visible) = (Some(node), kbd);
+        changed
+    }
+    pub fn blur(&mut self) -> bool {
+        self.focus_visible = false;
+        self.focused.take().is_some()
+    }
+    pub(crate) fn on_removed(&mut self, pred: &dyn Fn(NodeId) -> bool) {
+        if self.focused.is_some_and(pred) {
+            (self.focused, self.focus_visible) = (None, false);
+        }
+        if self.active_trap.is_some_and(pred) {
+            self.active_trap = None;
+        }
+    }
+    pub fn reveal_focused(&self, tree: &DomTree, scroll: &mut ScrollStore) -> bool {
+        self.focused.is_some_and(|f| reveal_node(tree, scroll, f))
+    }
+    fn tab_step(&mut self, tree: &DomTree, fwd: bool) -> Option<NodeId> {
+        let root = self
+            .active_trap
+            .filter(|&t| tree.is_alive(t))
+            .unwrap_or_else(|| tree.root());
+        let mut stops = Vec::new();
+        collect_tab_stops(tree, root, &mut stops);
+        if stops.is_empty() {
+            return None;
+        }
+        let idx = match self
+            .focused
+            .and_then(|f| stops.iter().position(|&n| n == f))
+        {
+            Some(i) => (i + if fwd { 1 } else { stops.len() - 1 }) % stops.len(),
+            None => {
+                if fwd {
+                    0
+                } else {
+                    stops.len() - 1
+                }
+            }
+        };
+        (self.focused, self.focus_visible) = (Some(stops[idx]), true);
+        Some(stops[idx])
+    }
+}
+
+fn collect_tab_stops(tree: &DomTree, node: NodeId, out: &mut Vec<NodeId>) {
+    if tree
+        .layout_style(node)
+        .is_some_and(|s| s.taffy.display == taffy::style::Display::None)
+        || tree
+            .inherited_style(node)
+            .is_some_and(|s| !s.enabled || !s.visible)
+    {
+        return;
+    }
+    if tree
+        .rare(node)
+        .is_some_and(|r| r.focus_policy == FocusPolicy::TabStop)
+    {
+        out.push(node);
+    }
+    tree.children_slice(node)
+        .iter()
+        .for_each(|&c| collect_tab_stops(tree, c, out));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PopupId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopupKind {
+    Popover,
+    Modal { dismissible: bool },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PopupSide {
+    #[default]
+    Bottom,
+    Top,
+    Right,
+    Left,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PopupPlacement {
+    pub anchor: LogicalRect,
+    pub side: PopupSide,
+    pub offset: f32,
+    pub margin: f32,
+}
+
+impl PopupPlacement {
+    pub fn compute_origin(self, popup: LogicalSize, vp: LogicalSize) -> LogicalPoint {
+        use crate::math::{fin_f32, nn_f32};
+        let (pw, ph, vw, vh) = (
+            nn_f32(popup.width.0),
+            nn_f32(popup.height.0),
+            nn_f32(vp.width.0),
+            nn_f32(vp.height.0),
+        );
+        let (m, off) = (nn_f32(self.margin), fin_f32(self.offset, 0.0));
+        let (ax, ay, aw, ah) = (
+            fin_f32(self.anchor.origin.x.0, 0.0),
+            fin_f32(self.anchor.origin.y.0, 0.0),
+            nn_f32(self.anchor.size.width.0),
+            nn_f32(self.anchor.size.height.0),
+        );
+        let axis = |a: f32, aspan: f32, pspan: f32, vspan: f32, after_pref: bool| {
+            let (after, before) = (a + aspan + off, a - pspan - off);
+            let pick = if after_pref {
+                after + pspan + m <= vspan || before < m
+            } else {
+                before < m && after + pspan + m <= vspan
+            };
+            if pick { after } else { before }
+        };
+        let (x, y) = match self.side {
+            PopupSide::Bottom => (ax, axis(ay, ah, ph, vh, true)),
+            PopupSide::Top => (ax, axis(ay, ah, ph, vh, false)),
+            PopupSide::Right => (axis(ax, aw, pw, vw, true), ay),
+            PopupSide::Left => (axis(ax, aw, pw, vw, false), ay),
+        };
+        LogicalPoint::new(
+            px(x.clamp(m, (vw - pw - m).max(m))),
+            px(y.clamp(m, (vh - ph - m).max(m))),
+        )
+    }
+}
+
+pub type PopupDismissHandler = Box<dyn FnMut(PopupId, &mut Window)>;
+pub(crate) type ClosedPopup = (PopupId, NodeId, Option<PopupDismissHandler>);
+
+pub struct PopupEntry {
+    pub id: PopupId,
+    pub root: NodeId,
+    pub owner: Option<NodeId>,
+    pub kind: PopupKind,
+    pub placement: Option<PopupPlacement>,
+    on_dismiss: Option<PopupDismissHandler>,
+}
+
+#[derive(Default)]
+pub struct PopupStack {
+    entries: Vec<PopupEntry>,
+    next_id: u32,
+}
+
+impl PopupStack {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn top_modal(&self) -> Option<&PopupEntry> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| matches!(e.kind, PopupKind::Modal { .. }))
+    }
+    pub fn entries(&self) -> &[PopupEntry] {
+        &self.entries
+    }
+    pub fn open(
+        &mut self,
+        root: NodeId,
+        kind: PopupKind,
+        placement: Option<PopupPlacement>,
+        cb: Option<PopupDismissHandler>,
+    ) -> PopupId {
+        self.push_entry(root, None, kind, placement, cb)
+    }
+    pub fn open_owned(
+        &mut self,
+        root: NodeId,
+        owner: NodeId,
+        kind: PopupKind,
+        placement: Option<PopupPlacement>,
+        cb: Option<PopupDismissHandler>,
+    ) -> PopupId {
+        self.push_entry(root, Some(owner), kind, placement, cb)
+    }
+    fn push_entry(
+        &mut self,
+        root: NodeId,
+        owner: Option<NodeId>,
+        kind: PopupKind,
+        placement: Option<PopupPlacement>,
+        on_dismiss: Option<PopupDismissHandler>,
+    ) -> PopupId {
+        let id = PopupId(self.next_id.max(1));
+        self.next_id = id.0.wrapping_add(1).max(1);
+        self.entries.push(PopupEntry {
+            id,
+            root,
+            owner,
+            kind,
+            placement,
+            on_dismiss,
+        });
+        id
+    }
+    pub fn discard(&mut self, id: PopupId) -> Vec<PopupId> {
+        self.take_closed(id)
+            .into_iter()
+            .map(|(pid, _, _)| pid)
+            .collect()
+    }
+    pub(crate) fn take_closed(&mut self, id: PopupId) -> Vec<ClosedPopup> {
+        self.entries
+            .iter()
+            .position(|e| e.id == id)
+            .map_or_else(Vec::new, |pos| {
+                let mut e = self.entries.remove(pos);
+                vec![(e.id, e.root, e.on_dismiss.take())]
+            })
+    }
+    fn pop_down_to(&mut self, target: usize) -> Vec<ClosedPopup> {
+        self.entries
+            .drain(target..)
+            .rev()
+            .map(|mut e| (e.id, e.root, e.on_dismiss.take()))
+            .collect()
+    }
+    pub(crate) fn take_dismiss_top(&mut self) -> Vec<ClosedPopup> {
+        if self
+            .entries
+            .last()
+            .is_some_and(|t| !matches!(t.kind, PopupKind::Modal { dismissible: false }))
+        {
+            self.pop_down_to(self.entries.len() - 1)
+        } else {
+            Vec::new()
+        }
+    }
+    pub(crate) fn take_outside_click(
+        &mut self,
+        tree: &DomTree,
+        hit: Option<NodeId>,
+    ) -> (bool, Vec<ClosedPopup>) {
+        let Some(top) = self.entries.last() else {
+            return (false, Vec::new());
+        };
+        let modal_pos = self
+            .entries
+            .iter()
+            .rposition(|e| matches!(e.kind, PopupKind::Modal { .. }));
+        let floor = modal_pos.unwrap_or(0);
+        if let Some(h) = hit {
+            if let Some(i) = (floor..self.entries.len())
+                .rev()
+                .find(|&i| tree.is_same_or_ancestor(self.entries[i].root, h))
+            {
+                return (false, self.pop_down_to(i + 1));
+            }
+            if let Some(i) = (floor..self.entries.len()).rev().find(|&i| {
+                self.entries[i]
+                    .owner
+                    .is_some_and(|o| tree.is_same_or_ancestor(o, h))
+            }) {
+                return match self.entries[i].kind {
+                    PopupKind::Modal { dismissible: false } => (true, Vec::new()),
+                    _ => (true, self.pop_down_to(i)),
+                };
+            }
+        }
+        match top.kind {
+            PopupKind::Modal { dismissible: false } => (true, Vec::new()),
+            PopupKind::Modal { dismissible: true } => {
+                (true, self.pop_down_to(self.entries.len() - 1))
+            }
+            PopupKind::Popover => {
+                let dis = self.pop_down_to(modal_pos.map_or(0, |i| i + 1));
+                (self.top_modal().is_some(), dis)
+            }
+        }
+    }
+    pub(crate) fn take_owned_in_subtree(
+        &mut self,
+        tree: &DomTree,
+        removed: NodeId,
+    ) -> Vec<(PopupId, NodeId)> {
+        let mut out = Vec::new();
+        self.entries.retain(|e| {
+            let drop = e
+                .owner
+                .is_some_and(|o| tree.is_same_or_ancestor(removed, o));
+            if drop {
+                out.push((e.id, e.root));
+            }
+            !drop
+        });
+        out
+    }
+    pub(crate) fn remove_matching(&mut self, pred: impl Fn(NodeId) -> bool) {
+        self.entries.retain(|e| !pred(e.root));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventPhase {
+    Capture,
+    Target,
+    Bubble,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Propagation {
+    #[default]
+    Continue,
+    Stop,
+    StopImmediate,
+}
+
+#[derive(Clone, Debug)]
+pub enum RoutedEvent {
+    PointerEnter {
+        position: LogicalPoint,
+    },
+    PointerLeave,
+    PointerMove {
+        position: LogicalPoint,
+        modifiers: Modifiers,
+    },
+    PointerDown {
+        position: LogicalPoint,
+        button: PointerButton,
+        modifiers: Modifiers,
+        click_count: u8,
+    },
+    PointerUp {
+        position: LogicalPoint,
+        button: PointerButton,
+        modifiers: Modifiers,
+    },
+    PointerCancel,
+    Click {
+        position: LogicalPoint,
+        button: PointerButton,
+        modifiers: Modifiers,
+        click_count: u8,
+    },
+    KeyDown {
+        key: KeyCode,
+        modifiers: Modifiers,
+        repeat: bool,
+        text: Option<SmolStr>,
+    },
+    KeyUp {
+        key: KeyCode,
+        modifiers: Modifiers,
+    },
+    FocusIn,
+    FocusOut,
+    Scroll {
+        position: LogicalPoint,
+        delta_x: f32,
+        delta_y: f32,
+        modifiers: Modifiers,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct DispatchedEvent {
+    pub target: NodeId,
+    pub current: NodeId,
+    pub phase: EventPhase,
+    pub event: RoutedEvent,
+    pub current_rect: LogicalRect,
+}
+
+pub type EventHandler = Box<dyn FnMut(&DispatchedEvent, &mut Window) -> Propagation>;
+pub type EditorChangeHandler = Box<dyn FnMut(&str)>;
+
+#[derive(Clone, Debug, Default)]
+pub struct DispatchOutcome {
+    pub target: Option<NodeId>,
+    pub cursor: Cursor,
+    pub handled: bool,
+    pub focus_changed: bool,
+    pub scroll_changed: bool,
+    pub hovered_changed: bool,
+}
+
+#[derive(Default)]
+pub struct InteractionEngine {
+    pub focus: FocusManager,
+    pub popups: PopupStack,
+    hovered_chain: Vec<NodeId>,
+    pub pointer_capture: Option<NodeId>,
+    pub pressed_node: Option<NodeId>,
+    last_pointer_pos: LogicalPoint,
+    clock_s: f64,
+    last_down_time_s: f64,
+    last_down_pos: LogicalPoint,
+    last_down_button: Option<PointerButton>,
+    pub click_count: u8,
+    handlers: AHashMap<NodeId, Vec<(EventPhase, EventHandler)>>,
+    editor_change_handlers: AHashMap<NodeId, Vec<EditorChangeHandler>>,
+}
+
+fn restore_handlers<T>(map: &mut AHashMap<NodeId, Vec<T>>, node: NodeId, mut list: Vec<T>) {
+    if let Some(ex) = map.get_mut(&node) {
+        list.append(ex);
+        *ex = list;
+    } else {
+        map.insert(node, list);
+    }
+}
+
+impl InteractionEngine {
+    pub fn set_clock(&mut self, now_s: f64) {
+        if now_s.is_finite() {
+            self.clock_s = now_s;
+        }
+    }
+    pub fn on_event(
+        &mut self,
+        node: NodeId,
+        phase: EventPhase,
+        h: impl FnMut(&DispatchedEvent, &mut Window) -> Propagation + 'static,
+    ) {
+        self.handlers
+            .entry(node)
+            .or_default()
+            .push((phase, Box::new(h)));
+    }
+    pub fn on_editor_change(&mut self, node: NodeId, h: impl FnMut(&str) + 'static) {
+        self.editor_change_handlers
+            .entry(node)
+            .or_default()
+            .push(Box::new(h));
+    }
+    pub fn emit_editor_change(&mut self, node: NodeId, text: &str) {
+        let Some(mut list) = self.editor_change_handlers.remove(&node) else {
+            return;
+        };
+        let res = catch_unwind(AssertUnwindSafe(|| list.iter_mut().for_each(|cb| cb(text))));
+        restore_handlers(&mut self.editor_change_handlers, node, list);
+        if let Err(p) = res {
+            resume_unwind(p);
+        }
+    }
+    pub fn capture_pointer(&mut self, n: NodeId) {
+        self.pointer_capture = Some(n);
+    }
+    pub fn release_pointer(&mut self, n: NodeId) {
+        if self.pointer_capture == Some(n) {
+            self.pointer_capture = None;
+        }
+    }
+    pub fn pointer_capture(&self) -> Option<NodeId> {
+        self.pointer_capture
+    }
+    pub fn is_hovered(&self, n: NodeId) -> bool {
+        self.hovered_chain.contains(&n)
+    }
+    pub fn on_node_removed(&mut self, tree: &DomTree, removed: NodeId) {
+        let (mut list, mut stack) = (Vec::new(), vec![removed]);
+        while let Some(n) = stack.pop() {
+            list.push(n);
+            stack.extend_from_slice(tree.children_slice(n));
+        }
+        self.clear_matching(|n| tree.is_same_or_ancestor(removed, n), &list);
+    }
+    pub(crate) fn clear_matching(&mut self, pred: impl Fn(NodeId) -> bool, nodes: &[NodeId]) {
+        self.clear_matching_dyn(&pred, nodes);
+    }
+    fn clear_matching_dyn(&mut self, pred: &dyn Fn(NodeId) -> bool, nodes: &[NodeId]) {
+        self.focus.on_removed(pred);
+        if self.pointer_capture.is_some_and(pred) {
+            self.pointer_capture = None;
+        }
+        if self.pressed_node.is_some_and(pred) {
+            self.pressed_node = None;
+        }
+        self.hovered_chain.retain(|&n| !pred(n));
+        if !self.handlers.is_empty() || !self.editor_change_handlers.is_empty() {
+            for &n in nodes {
+                self.handlers.remove(&n);
+                self.editor_change_handlers.remove(&n);
+            }
+        }
+    }
+}
+
+fn fire_dismissed(win: &mut Window, dis: Vec<ClosedPopup>) {
+    for (pid, _, cb) in dis {
+        if let Some(mut f) = cb {
+            f(pid, win);
+        }
+    }
+}
+
+fn cancel_pointer(win: &mut Window) -> (Option<NodeId>, bool) {
+    let tgt = {
+        let ie = win.interaction_mut();
+        ie.pointer_capture.take().or(ie.pressed_node.take())
+    };
+    let handled = tgt.is_some_and(|t| dispatch_path(win, t, RoutedEvent::PointerCancel));
+    (tgt, handled)
+}
+
+pub(crate) fn dispatch_window_input(win: &mut Window, input: &InputKind) -> DispatchOutcome {
+    let f_before = win.interaction().focus.focused();
+    let mut out = DispatchOutcome::default();
+    match *input {
+        InputKind::PointerMove {
+            position,
+            modifiers,
+        }
+        | InputKind::PointerEnter {
+            position,
+            modifiers,
+        } => {
+            win.interaction_mut().last_pointer_pos = position;
+            let (tgt, mut cur) = resolve_pointer(win, position);
+            out.hovered_changed = update_hover(win, tgt, position);
+            out.handled = tgt.is_some_and(|t| {
+                dispatch_path(
+                    win,
+                    t,
+                    RoutedEvent::PointerMove {
+                        position,
+                        modifiers,
+                    },
+                )
+            });
+            if out.handled || out.hovered_changed {
+                cur = resolve_pointer(win, position).1;
+            }
+            (out.target, out.cursor) = (tgt, cur);
+        }
+        InputKind::PointerLeave => {
+            let last_pos = win.interaction().last_pointer_pos;
+            out.hovered_changed = update_hover(win, None, last_pos);
+        }
+        InputKind::WindowFocusChanged { focused: false } => {
+            cancel_pointer(win);
+            let last_pos = win.interaction().last_pointer_pos;
+            out.hovered_changed = update_hover(win, None, last_pos);
+            if let Some(f) = win.interaction().focus.focused()
+                && let Some(ed) = win.editors_mut().get_mut(&f)
+            {
+                ed.break_history_coalescing();
+            }
+        }
+        InputKind::PointerDown {
+            position,
+            button,
+            modifiers,
+        } => {
+            win.interaction_mut().last_pointer_pos = position;
+            let hit = win.hitboxes().hit_test(position);
+            let cur0 = hit.map_or(Cursor::Default, |h| h.cursor);
+            let (blocked, dis) = {
+                let (ie, tree, _) = win.interaction_tree_scroll_mut();
+                ie.popups.take_outside_click(tree, hit.map(|h| h.node))
+            };
+            fire_dismissed(win, dis);
+            if blocked {
+                return DispatchOutcome {
+                    cursor: cur0,
+                    handled: true,
+                    focus_changed: win.interaction().focus.focused() != f_before,
+                    ..Default::default()
+                };
+            }
+            let tgt = win
+                .interaction()
+                .pointer_capture
+                .filter(|&n| win.tree().is_alive(n))
+                .or(hit.filter(|h| h.enabled).map(|h| h.node));
+            win.interaction_mut().pressed_node = tgt;
+            let focused_now = tgt.is_some_and(|t| {
+                let pf = win.interaction().focus.focused();
+                let (hit_focusable, changed) = {
+                    let (ie, tree, _) = win.interaction_tree_scroll_mut();
+                    let (mut hit, mut chg) = (false, false);
+                    for c in std::iter::successors(Some(t), |&n| tree.parent(n)) {
+                        if ie.focus.focus(tree, c, false) {
+                            (hit, chg) = (true, true);
+                            break;
+                        }
+                        if pf == Some(c) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    (hit, chg)
+                };
+                if changed {
+                    let next = win.interaction().focus.focused();
+                    emit_focus_diff(win, pf, next);
+                }
+                hit_focusable
+            });
+            let click_count = {
+                let ie = win.interaction_mut();
+                let (dx, dy) = (
+                    position.x.0 - ie.last_down_pos.x.0,
+                    position.y.0 - ie.last_down_pos.y.0,
+                );
+                let multi = ie.last_down_button == Some(button)
+                    && (ie.clock_s - ie.last_down_time_s).max(0.0) <= 0.45
+                    && dx * dx + dy * dy <= 25.0;
+                ie.click_count = if multi {
+                    ie.click_count.saturating_add(1).min(3)
+                } else {
+                    1
+                };
+                (ie.last_down_time_s, ie.last_down_pos, ie.last_down_button) =
+                    (ie.clock_s, position, Some(button));
+                ie.click_count
+            };
+            let handled = tgt.is_some_and(|t| {
+                dispatch_path(
+                    win,
+                    t,
+                    RoutedEvent::PointerDown {
+                        position,
+                        button,
+                        modifiers,
+                        click_count,
+                    },
+                )
+            });
+            if !focused_now
+                && !handled
+                && win.interaction().focus.focused() == f_before
+                && f_before.is_some()
+                && win.interaction().focus.active_trap().is_none()
+                && win.interaction_mut().focus.blur()
+            {
+                emit_focus_diff(win, f_before, None);
+            }
+            (out.target, out.handled, out.cursor) =
+                (tgt, handled, capture_cursor(win).unwrap_or(cur0));
+        }
+        InputKind::PointerUp {
+            position,
+            button,
+            modifiers,
+        } => {
+            win.interaction_mut().last_pointer_pos = position;
+            let active = resolve_pointer(win, position)
+                .0
+                .filter(|&t| win.tree().inherited_style(t).is_none_or(|s| s.enabled));
+            let up = active.is_some_and(|t| {
+                dispatch_path(
+                    win,
+                    t,
+                    RoutedEvent::PointerUp {
+                        position,
+                        button,
+                        modifiers,
+                    },
+                )
+            });
+            let pressed = win.interaction_mut().pressed_node.take();
+            let click = match (pressed, active) {
+                (Some(p), Some(t)) => lca(win.tree(), p, t).is_some_and(|n| {
+                    let click_count = win.interaction().click_count.max(1);
+                    dispatch_path(
+                        win,
+                        n,
+                        RoutedEvent::Click {
+                            position,
+                            button,
+                            modifiers,
+                            click_count,
+                        },
+                    )
+                }),
+                _ => false,
+            };
+            win.interaction_mut().pointer_capture = None;
+            let (pt, pc) = resolve_pointer(win, position);
+            (out.target, out.cursor, out.handled, out.hovered_changed) =
+                (active, pc, up || click, update_hover(win, pt, position));
+        }
+        InputKind::PointerCancel => {
+            let (tgt, handled) = cancel_pointer(win);
+            let pos = win.interaction().last_pointer_pos;
+            let (pt, pc) = resolve_pointer(win, pos);
+            (out.target, out.cursor, out.handled, out.hovered_changed) =
+                (tgt, pc, handled, update_hover(win, pt, pos));
+        }
+        InputKind::Scroll {
+            position,
+            delta,
+            modifiers,
+            ..
+        } => {
+            let (dx, dy) = match delta {
+                ScrollDelta::Pixels(p) => (p.x.0, p.y.0),
+                ScrollDelta::Lines { x, y } => (x * 40.0, y * 40.0),
+            };
+            let hit = win.hitboxes().hit_test(position).map(|h| h.node);
+            if win
+                .interaction()
+                .popups
+                .top_modal()
+                .is_some_and(|m| hit.is_none_or(|n| !win.tree().is_same_or_ancestor(m.root, n)))
+            {
+                out.handled = true;
+            } else {
+                let ev = hit.is_some_and(|t| {
+                    dispatch_path(
+                        win,
+                        t,
+                        RoutedEvent::Scroll {
+                            position,
+                            delta_x: dx,
+                            delta_y: dy,
+                            modifiers,
+                        },
+                    )
+                });
+                out.scroll_changed = !ev && {
+                    let (_, tree, scroll) = win.interaction_tree_scroll_mut();
+                    route_scroll(tree, scroll, hit, dx, dy)
+                };
+                (out.target, out.handled) = (hit, ev || out.scroll_changed);
+            }
+        }
+        InputKind::Key {
+            code,
+            state,
+            modifiers,
+            repeat,
+            ref text,
+        } => {
+            if state == KeyState::Down {
+                if code == KeyCode::Escape && !win.interaction().popups.is_empty() {
+                    let dis = win.interaction_mut().popups.take_dismiss_top();
+                    if !dis.is_empty() {
+                        fire_dismissed(win, dis);
+                        (out.handled, out.focus_changed) =
+                            (true, win.interaction().focus.focused() != f_before);
+                        return out;
+                    }
+                }
+                if code == KeyCode::Tab {
+                    let (prev, next) = {
+                        let (ie, tree, _) = win.interaction_tree_scroll_mut();
+                        let prev = ie.focus.focused();
+                        let next = ie
+                            .focus
+                            .tab_step(tree, !modifiers.contains(Modifiers::SHIFT));
+                        (prev, next)
+                    };
+                    if next != prev {
+                        emit_focus_diff(win, prev, next);
+                        (out.target, out.handled, out.focus_changed) = (next, true, true);
+                        out.scroll_changed = {
+                            let (ie, tree, scroll) = win.interaction_tree_scroll_mut();
+                            ie.focus.reveal_focused(tree, scroll)
+                        };
+                        return out;
+                    }
+                }
+            }
+            let tgt = match (
+                win.interaction().focus.focused(),
+                win.interaction().popups.top_modal(),
+            ) {
+                (f, Some(m)) => Some(
+                    f.filter(|&n| win.tree().is_same_or_ancestor(m.root, n))
+                        .unwrap_or(m.root),
+                ),
+                (f, None) => f.or_else(|| Some(win.tree().root())),
+            };
+            let ev = if state == KeyState::Down {
+                RoutedEvent::KeyDown {
+                    key: code,
+                    modifiers,
+                    repeat,
+                    text: text.clone(),
+                }
+            } else {
+                RoutedEvent::KeyUp {
+                    key: code,
+                    modifiers,
+                }
+            };
+            (out.target, out.handled) = (tgt, tgt.is_some_and(|t| dispatch_path(win, t, ev)));
+        }
+        _ => {}
+    }
+    out.focus_changed = win.interaction().focus.focused() != f_before;
+    out
+}
+
+pub(crate) fn emit_focus_diff(win: &mut Window, prev: Option<NodeId>, next: Option<NodeId>) {
+    if let Some(old) = prev {
+        if let Some(ed) = win.editors_mut().get_mut(&old) {
+            ed.break_history_coalescing();
+        }
+        if win.tree().is_alive(old) {
+            dispatch_path(win, old, RoutedEvent::FocusOut);
+        }
+    }
+    if let Some(n) = next
+        && win.tree().is_alive(n)
+    {
+        dispatch_path(win, n, RoutedEvent::FocusIn);
+    }
+}
+
+fn capture_cursor(win: &Window) -> Option<Cursor> {
+    win.interaction()
+        .pointer_capture
+        .filter(|&n| win.tree().is_alive(n))
+        .map(|c| {
+            win.tree()
+                .inherited_style(c)
+                .map_or(Cursor::Default, |s| s.cursor)
+        })
+}
+
+fn resolve_pointer(win: &Window, pos: LogicalPoint) -> (Option<NodeId>, Cursor) {
+    if let Some(cur) = capture_cursor(win) {
+        return (win.interaction().pointer_capture, cur);
+    }
+    let hit = win.hitboxes().hit_test(pos).filter(|h| {
+        win.interaction()
+            .popups
+            .top_modal()
+            .is_none_or(|m| win.tree().is_same_or_ancestor(m.root, h.node))
+    });
+    (
+        hit.map(|h| h.node),
+        hit.map_or(Cursor::Default, |h| h.cursor),
+    )
+}
+
+fn ancestor_path(tree: &DomTree, start: Option<NodeId>) -> Vec<NodeId> {
+    let mut path: Vec<NodeId> = std::iter::successors(start, |&n| tree.parent(n)).collect();
+    path.reverse();
+    path
+}
+
+fn update_hover(win: &mut Window, tgt: Option<NodeId>, pos: LogicalPoint) -> bool {
+    let next = ancestor_path(win.tree(), tgt);
+    if next == win.interaction().hovered_chain {
+        return false;
+    }
+    let common = win
+        .interaction()
+        .hovered_chain
+        .iter()
+        .zip(&next)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let leave: Vec<_> = win.interaction().hovered_chain[common..]
+        .iter()
+        .copied()
+        .rev()
+        .collect();
+    let enter = next[common..].to_vec();
+    win.interaction_mut().hovered_chain = next;
+    for n in leave {
+        invoke(win, n, n, EventPhase::Target, &RoutedEvent::PointerLeave);
+    }
+    let ev = RoutedEvent::PointerEnter { position: pos };
+    for n in enter {
+        invoke(win, n, n, EventPhase::Target, &ev);
+    }
+    true
+}
+
+pub(crate) fn reveal_node(tree: &DomTree, scroll: &mut ScrollStore, node: NodeId) -> bool {
+    let Some(tg) = tree.geometry(node) else {
+        return false;
+    };
+    let (mut chg, mut iy) = (false, 0.0f32);
+    for anc in std::iter::successors(tree.parent(node), |&n| tree.parent(n)).take(4096) {
+        let Some(st) = scroll.get_mut(anc) else {
+            continue;
+        };
+        let ag = tree.geometry(anc).expect("live ancestor");
+        let top = tg.world_rect.origin.y.0 - iy - ag.world_rect.origin.y.0;
+        let (bot, vh, cy) = (
+            top + tg.world_rect.size.height.0,
+            ag.world_rect.size.height.0,
+            st.offset.y.0,
+        );
+        let ny = if top < cy {
+            top
+        } else if bot > cy + vh {
+            bot - vh
+        } else {
+            cy
+        };
+        if (ny - cy).abs() > 0.5 {
+            st.offset.y = px(ny);
+            st.clamp();
+            chg = true;
+        }
+        iy += st.offset.y.0;
+    }
+    chg
+}
+
+pub(crate) fn route_scroll(
+    tree: &DomTree,
+    scroll: &mut ScrollStore,
+    tgt: Option<NodeId>,
+    dx: f32,
+    dy: f32,
+) -> bool {
+    let (mut rx, mut ry) = (
+        if dx.is_finite() { dx } else { 0.0 },
+        if dy.is_finite() { dy } else { 0.0 },
+    );
+    if rx == 0.0 && ry == 0.0 {
+        return false;
+    }
+    let (mut cur, mut any) = (tgt, false);
+    while let Some(n) = cur {
+        if let Some(st) = scroll.get_mut(n) {
+            let c = st.apply_delta(LogicalPoint::new(px(rx), px(ry)));
+            if c.x.0 != 0.0 || c.y.0 != 0.0 {
+                (rx, ry) = (rx - c.x.0, ry - c.y.0);
+                any |= c.x.0.abs() > 1e-4 || c.y.0.abs() > 1e-4;
+                if rx.abs() <= 1e-3 && ry.abs() <= 1e-3 {
+                    break;
+                }
+            }
+        }
+        cur = tree.parent(n);
+    }
+    any
+}
+
+pub(crate) fn dispatch_path(win: &mut Window, tgt: NodeId, ev: RoutedEvent) -> bool {
+    if !win.tree().is_alive(tgt) {
+        return false;
+    }
+    let path = ancestor_path(win.tree(), Some(tgt));
+    let ancs = &path[..path.len().saturating_sub(1)];
+    ancs.iter()
+        .any(|&n| invoke(win, tgt, n, EventPhase::Capture, &ev) != Propagation::Continue)
+        || invoke(win, tgt, tgt, EventPhase::Target, &ev) != Propagation::Continue
+        || ancs
+            .iter()
+            .rev()
+            .any(|&n| invoke(win, tgt, n, EventPhase::Bubble, &ev) != Propagation::Continue)
+}
+
+fn invoke(
+    win: &mut Window,
+    tgt: NodeId,
+    cur: NodeId,
+    phase: EventPhase,
+    ev: &RoutedEvent,
+) -> Propagation {
+    if !win.tree().is_alive(cur) {
+        return Propagation::Continue;
+    }
+    let Some(mut list) = win.interaction_mut().handlers.remove(&cur) else {
+        return Propagation::Continue;
+    };
+    let de = DispatchedEvent {
+        target: tgt,
+        current: cur,
+        phase,
+        event: ev.clone(),
+        current_rect: win.node_screen_rect(cur),
+    };
+    let mut out = Propagation::Continue;
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        for (hp, h) in &mut list {
+            if *hp == phase {
+                match h(&de, win) {
+                    Propagation::Continue => {}
+                    Propagation::Stop => out = Propagation::Stop,
+                    Propagation::StopImmediate => {
+                        out = Propagation::StopImmediate;
+                        break;
+                    }
+                }
+            }
+        }
+    }));
+    if win.tree().is_alive(cur) {
+        restore_handlers(&mut win.interaction_mut().handlers, cur, list);
+    }
+    if let Err(p) = res {
+        resume_unwind(p);
+    }
+    out
+}
+
+fn lca(tree: &DomTree, a: NodeId, b: NodeId) -> Option<NodeId> {
+    if !tree.is_alive(a) || !tree.is_alive(b) {
+        return None;
+    }
+    if tree.is_same_or_ancestor(a, b) {
+        return Some(a);
+    }
+    if tree.is_ancestor(b, a) {
+        return Some(b);
+    }
+    std::iter::successors(tree.parent(a), |&n| tree.parent(n))
+        .take(4096)
+        .find(|&c| tree.is_ancestor(c, b))
+}

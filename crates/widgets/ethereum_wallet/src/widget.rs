@@ -5,11 +5,12 @@ use i18n::Locale;
 use kytrix_model::{KytrixDataSource, MutationOutcome};
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{
+use ui::{
+    controls::virtual_list::VirtualListModel,
+    kit::icon::IconName,
     math::{LogicalSize, px},
     tree::NodeId,
 };
-use ui_kit::{controls::virtual_list::VirtualListModel, kit::icon::IconName};
 use widget::prelude::*;
 
 use crate::{
@@ -176,12 +177,11 @@ impl EthereumWalletWidget {
     fn measured_feed_viewport_height(&self, ctx: &WidgetContext<'_>) -> f32 {
         ctx.ui
             .window
-            .tree
-            .geometry(self.body_slot)
+            .node_geometry(self.body_slot)
             .map(|geom| geom.world_rect.size.height.value())
             .filter(|&height| height > 24.0)
             .unwrap_or_else(|| {
-                let estimated = ctx.ui.window.viewport.height.value() - 48.0;
+                let estimated = ctx.ui.window.viewport().height.value() - 48.0;
                 if estimated > 24.0 {
                     estimated
                 } else {
@@ -612,14 +612,14 @@ impl EthereumWalletWidget {
     }
 
     fn sync_layout_metrics(&mut self, ctx: &mut WidgetContext<'_>) {
-        let viewport = ctx.ui.window.viewport;
+        let viewport = ctx.ui.window.viewport();
         if viewport != self.last_viewport {
             self.last_viewport = viewport;
             if let Some(dialog) = self.dialog.as_mut() {
                 dialog.mark_shell_dirty();
             }
         }
-        if let Some(geom) = ctx.ui.window.tree.geometry(self.body_slot) {
+        if let Some(geom) = ctx.ui.window.node_geometry(self.body_slot) {
             let measured = geom.world_rect.size.height.value();
             if measured > 24.0 && (measured - self.viewport_height).abs() > 1.0 {
                 let row_count = self.feed.len().max(1);
@@ -732,7 +732,7 @@ impl Widget for EthereumWalletWidget {
         let last_account_gen = ctx.host.account.generation();
         let last_language = ctx.host.language.current();
         let last_time_zone = ctx.host.current_time_zone(ctx.reactive);
-        let last_viewport = ctx.ui.window.viewport;
+        let last_viewport = ctx.ui.window.viewport();
 
         let matching_warm = init
             .warm

@@ -24,13 +24,11 @@ use news::{
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use tokio::sync::watch;
-use ui_core::{
+use ui::{
     event::Modifiers,
     headless::HeadlessBackend,
-    math::{LogicalSize, px},
-};
-use ui_kit::{
     kit::icon::IconName,
+    math::{LogicalSize, px},
     theme::{Density, Theme},
 };
 use widget::{
@@ -268,15 +266,13 @@ fn spawn_widget_harness(
 }
 
 fn a11y_value_of(
-    window: &ui_core::app::Window,
+    window: &ui::app::Window,
     role: accesskit::Role,
     label_needle: &str,
 ) -> Option<SmolStr> {
-    let node = find_node_by_a11y(window, role, label_needle)?;
-    window
-        .tree
-        .rare(node.id)
-        .and_then(|rare| rare.a11y_value.clone())
+    find_node_by_a11y(window, role, label_needle)?
+        .a11y_value
+        .map(SmolStr::from)
 }
 
 fn wait_for_empty_active(harness: &mut WidgetTestHarness) {
@@ -609,7 +605,7 @@ fn live_sound_throttle_mute_toggle_fifty_item_cap_and_virtual_wheel_scroll() {
 
     let img_after_live = harness.readback();
     assert_region_changed(&img_before_live, &img_after_live, body_rect, 0.01);
-    let top_band = ui_core::math::LogicalRect::new(
+    let top_band = ui::math::LogicalRect::new(
         body_rect.origin.x,
         body_rect.origin.y,
         body_rect.size.width,
@@ -893,7 +889,7 @@ fn warm_cache_frame_one_restore_theme_resize_and_standard_ui_gates() {
         registry,
         document,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, host| {
             let source = Arc::new(TestSource::new(None));
             let user_id = SmolStr::new_static("news-test-user");
@@ -941,7 +937,6 @@ fn warm_cache_frame_one_restore_theme_resize_and_standard_ui_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(
@@ -958,7 +953,6 @@ fn warm_cache_frame_one_restore_theme_resize_and_standard_ui_gates() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(

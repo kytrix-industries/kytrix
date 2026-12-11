@@ -5,27 +5,25 @@ use data_core::{Decimal, EvmAddress};
 use market_model::{CatalogReader, HyperliquidWalletSource};
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
-use ui_core::{
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
-    platform::types::Dispatcher,
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextWrap},
-    tree::{FocusPolicy, NodeId},
-};
-use ui_kit::{
+use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone},
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::IconName,
         interactive::wire_click_handler,
         surface::{EmptyState, Separator},
     },
+    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
+    runtime::types::Dispatcher,
+    style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole, blend_over},
+    tree::{FocusPolicy, NodeId},
 };
 use widget::prelude::*;
 
@@ -276,15 +274,15 @@ impl HyperliquidWalletWidget {
         clear_children_and_cache(&mut ctx.ui, self.body_slot);
         self.timeline_slots.clear();
 
-        let body_geom = ctx.ui.window.tree.geometry(self.body_slot);
+        let body_geom = ctx.ui.window.node_geometry(self.body_slot);
         let body_w = body_geom
             .map(|g| g.world_rect.size.width.value())
             .filter(|w| *w > 40.0)
-            .unwrap_or_else(|| ctx.ui.window.viewport.width.value().max(360.0));
+            .unwrap_or_else(|| ctx.ui.window.viewport().width.value().max(360.0));
         let body_h = body_geom
             .map(|g| g.world_rect.size.height.value())
             .filter(|h| *h > 40.0)
-            .unwrap_or_else(|| (ctx.ui.window.viewport.height.value() - 40.0).max(240.0));
+            .unwrap_or_else(|| (ctx.ui.window.viewport().height.value() - 40.0).max(240.0));
 
         let surface_bg = blend_over(
             ctx.ui.theme.palette.glass_panel,
@@ -435,9 +433,9 @@ impl HyperliquidWalletWidget {
         let Some(&slot) = self.timeline_slots.get(&address) else {
             return;
         };
-        if !ctx.ui.window.tree.is_alive(slot.container)
-            || !ctx.ui.window.tree.is_alive(slot.canvas)
-            || !ctx.ui.window.tree.is_alive(slot.tooltip_slot)
+        if !ctx.ui.window.is_alive(slot.container)
+            || !ctx.ui.window.is_alive(slot.canvas)
+            || !ctx.ui.window.is_alive(slot.tooltip_slot)
         {
             return;
         }
@@ -450,8 +448,7 @@ impl HyperliquidWalletWidget {
         let (canvas_w, canvas_h) = ctx
             .ui
             .window
-            .tree
-            .geometry(slot.container)
+            .node_geometry(slot.container)
             .map(|g| {
                 (
                     g.world_rect.size.width.value().max(160.0),
@@ -474,7 +471,7 @@ impl HyperliquidWalletWidget {
             lang: &ctx.host.language,
         });
 
-        ctx.ui.window.charts.set(slot.canvas, built.content);
+        ctx.ui.window.set_chart(slot.canvas, built.content);
         clear_children_and_cache(&mut ctx.ui, slot.tooltip_slot);
         if let Some(tooltip) = &built.tooltip {
             mount_timeline_tooltip(&mut ctx.ui, slot.tooltip_slot, canvas_w, canvas_h, tooltip);
@@ -700,7 +697,7 @@ impl HyperliquidWalletWidget {
                 }
                 OverviewUiAction::TimelineHover { address, world_pos } => {
                     if let Some(&slot) = self.timeline_slots.get(&address)
-                        && let Some(geom) = ctx.ui.window.tree.geometry(slot.container)
+                        && let Some(geom) = ctx.ui.window.node_geometry(slot.container)
                     {
                         let local = LogicalPoint::new(
                             px(world_pos.x.value() - geom.world_rect.origin.x.value()),
@@ -952,7 +949,7 @@ impl Widget for HyperliquidWalletWidget {
         self.drain_overview_actions(ctx);
         self.drain_detail_actions(ctx);
 
-        if let Some(geom) = ctx.ui.window.tree.geometry(self.body_slot) {
+        if let Some(geom) = ctx.ui.window.node_geometry(self.body_slot) {
             let size = geom.world_rect.size;
             if size.width.value() > 1.0
                 && size.height.value() > 1.0
@@ -1364,9 +1361,7 @@ fn mount_overview_card(
             align: TextAlign::Start,
         },
     );
-    if let Ok(rare) = ui.window.tree.rare_mut(title_node) {
-        rare.pointer_transparent = true;
-    }
+    ui.window.set_pointer_transparent(title_node, true);
 
     let start_label = mount_positioned_label(
         ui,
@@ -1380,9 +1375,7 @@ fn mount_overview_card(
             align: TextAlign::Start,
         },
     );
-    if let Ok(rare) = ui.window.tree.rare_mut(start_label) {
-        rare.pointer_transparent = true;
-    }
+    ui.window.set_pointer_transparent(start_label, true);
 
     let end_x = (card_width - 44.0).max(60.0);
     let end_label = mount_positioned_label(
@@ -1397,9 +1390,7 @@ fn mount_overview_card(
             align: TextAlign::End,
         },
     );
-    if let Ok(rare) = ui.window.tree.rare_mut(end_label) {
-        rare.pointer_transparent = true;
-    }
+    ui.window.set_pointer_transparent(end_label, true);
 
     let built = match (overview_snap, timeline_snap) {
         (Some(overview), Some(timeline)) => Some(build_timeline_chart(TimelineChartInput {
@@ -1430,9 +1421,7 @@ fn mount_overview_card(
         LayoutStyle::default().absolute().inset_all(px(0.0)),
         VisualStyle::default(),
     );
-    if let Ok(rare) = ui.window.tree.rare_mut(tooltip_slot) {
-        rare.pointer_transparent = true;
-    }
+    ui.window.set_pointer_transparent(tooltip_slot, true);
     if let Some(tooltip) = built.as_ref().and_then(|b| b.tooltip.as_ref()) {
         mount_timeline_tooltip(ui, tooltip_slot, card_width, TIMELINE_HEIGHT, tooltip);
     }
@@ -1441,7 +1430,6 @@ fn mount_overview_card(
         let hover_q = Rc::clone(actions);
         let hover_wake = dispatcher.clone();
         ui.window
-            .interaction
             .on_event(timeline_box, phase, move |ev, _| match ev.event {
                 RoutedEvent::PointerMove { position, .. }
                 | RoutedEvent::PointerEnter { position } => {
@@ -1459,7 +1447,6 @@ fn mount_overview_card(
         let leave_q = Rc::clone(actions);
         let leave_wake = dispatcher.clone();
         ui.window
-            .interaction
             .on_event(timeline_box, EventPhase::Target, move |ev, _| {
                 if matches!(ev.event, RoutedEvent::PointerLeave) {
                     leave_q
@@ -1483,7 +1470,7 @@ fn mount_metric_column(
     parent: NodeId,
     label: SmolStr,
     value: SmolStr,
-    value_color: ui_core::color::Color,
+    value_color: ui::color::Color,
 ) -> NodeId {
     let col = ui.mount_box(
         parent,
@@ -1523,7 +1510,7 @@ fn mount_metric_column(
 
 struct PositionedLabel {
     text: SmolStr,
-    color: ui_core::color::Color,
+    color: ui::color::Color,
     x: f32,
     y: f32,
     width: f32,

@@ -10,7 +10,7 @@ use tokio::{
     time::{Instant as TokioInstant, timeout},
 };
 use tokio_util::sync::CancellationToken;
-use ui_core::platform::types::Dispatcher;
+use ui::runtime::types::Dispatcher;
 use widget::prelude::{ChannelSender, StreamScope, WidgetChannel};
 
 use crate::model::{ATTEMPT_TIMEOUT, EtfError, EtfSnapshot, REFRESH_INTERVAL, parse_etf};

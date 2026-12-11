@@ -153,7 +153,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             protobuf-compiler libfuse2 \
-            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
             libasound2-dev libfreetype-dev libfontconfig1-dev \
             cmake libclang-dev
           for lib in /usr/lib/llvm-*/lib/libclang.so; do
@@ -230,22 +230,6 @@ jobs:
           grep -Fxq "version = \"$VERSION\"" Packager.toml \
             || { echo "Packager.toml does not contain version = \"$VERSION\" after the rewrite"; exit 1; }
           echo "Packager.toml version $VERSION"
-
-      - name: Cache pinned shader toolchain
-        uses: actions/cache@v4
-        with:
-          path: target/shader-toolchain
-          key: shader-toolchain-2026.23.1-${{ matrix.job }}
-
-      - name: Install pinned shader toolchain (windows)
-        if: startsWith(matrix.os, 'windows')
-        shell: pwsh
-        run: ./tools/install-shader-toolchain.ps1
-
-      - name: Install pinned shader toolchain (macos/linux)
-        if: ${{ !startsWith(matrix.os, 'windows') }}
-        shell: bash
-        run: bash tools/install-shader-toolchain.sh
 
       - name: Build
         shell: bash

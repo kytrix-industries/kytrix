@@ -11,22 +11,20 @@ use market_model::{
 use smol_str::{SmolStr, format_smolstr};
 use time::UtcOffset;
 use tokio::sync::mpsc;
-use ui_core::{
+use ui::{
     chart::ChartContent,
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
-    style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextContent},
-    tree::{DirtyFlags, NodeId},
-};
-use ui_kit::{
     controls::{
         button::{ButtonTone, IconButton},
         select::{Select, SelectOption},
     },
     finance::plot_frame::{PlotTooltipPlacement, mount_clamped_tooltip},
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName},
+    math::{LogicalEdges, LogicalPoint, LogicalSize, px},
+    style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextContent},
     theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
+    tree::NodeId,
 };
 use widget::prelude::*;
 
@@ -316,10 +314,8 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-        if let Ok(rare) = ctx.ui.window.tree.rare_mut(tooltip_host) {
-            rare.pointer_transparent = true;
-        }
-        let _ = ctx.ui.window.tree.set_inherited_patch(
+        ctx.ui.window.set_pointer_transparent(tooltip_host, true);
+        let _ = ctx.ui.window.set_inherited_patch(
             tooltip_host,
             InheritedPatch {
                 pointer_events: InheritValue::Value(false),
@@ -372,7 +368,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
             VisualStyle::default(),
         );
 
-        let vp = ctx.ui.window.viewport;
+        let vp = ctx.ui.window.viewport();
         let est_plot = estimate_plot_size(vp, has_left);
 
         Self {
@@ -724,7 +720,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
             }
         }
 
-        let viewport = ctx.ui.window.viewport;
+        let viewport = ctx.ui.window.viewport();
         if viewport != self.last_viewport {
             let was_narrow = self.last_viewport.width.value() < NARROW_BREAKPOINT_PX;
             let is_narrow = viewport.width.value() < NARROW_BREAKPOINT_PX;
@@ -946,7 +942,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
         self.countdown_text_node = None;
 
         let has_selection = tab.selection.is_some();
-        let is_narrow = ctx.ui.window.viewport.width.value() < NARROW_BREAKPOINT_PX;
+        let is_narrow = ctx.ui.window.viewport().width.value() < NARROW_BREAKPOINT_PX;
         let refresh_disabled = !has_selection || self.refresh_in_flight;
 
         let q_refresh = Rc::clone(&self.toolbar_actions);
@@ -1054,10 +1050,9 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
         style.align = TextAlign::Center;
         let next_version = ui
             .window
-            .texts
-            .get(text_node)
+            .text_content(text_node)
             .map_or(1, |c| c.version.wrapping_add(1));
-        ui.window.texts.set(
+        ui.window.set_text_content(
             text_node,
             TextContent {
                 text: next.clone(),
@@ -1074,9 +1069,6 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
                 Some(next),
             );
         }
-        ui.window
-            .tree
-            .mark_dirty(text_node, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
         ui.window.mark_scene_dirty();
     }
 
@@ -1087,13 +1079,12 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
         clear_subtree(ui, self.x_axis_row);
         clear_subtree(ui, self.tooltip_host);
         ui.window
-            .charts
-            .set(self.chart_node, ChartContent::default());
+            .set_chart(self.chart_node, ChartContent::default());
         mark_root_layout_dirty(ui);
     }
 
     fn actual_plot_size(&self, ui: &UiContext<'_>) -> Option<LogicalSize> {
-        let geom = ui.window.tree.geometry(self.plot_canvas_box)?;
+        let geom = ui.window.node_geometry(self.plot_canvas_box)?;
         let w = geom.world_rect.size.width.value();
         let h = geom.world_rect.size.height.value();
         (w > 10.0 && h > 10.0).then_some(geom.world_rect.size)
@@ -1103,7 +1094,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
         if let Some(actual) = self.actual_plot_size(ui) {
             return actual;
         }
-        estimate_plot_size(ui.window.viewport, M::METRIC.has_left_axis())
+        estimate_plot_size(ui.window.viewport(), M::METRIC.has_left_axis())
     }
 
     fn to_canvas_local(
@@ -1111,7 +1102,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
         ui: &UiContext<'_>,
         screen: LogicalPoint,
     ) -> Option<(f32, LogicalSize)> {
-        let geom = ui.window.tree.geometry(self.plot_canvas_box)?;
+        let geom = ui.window.node_geometry(self.plot_canvas_box)?;
         let rect = geom.world_rect;
         if rect.size.width.value() <= 10.0 || rect.size.height.value() <= 10.0 {
             return None;
@@ -1122,7 +1113,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
     fn render_body(&mut self, ctx: &mut WidgetContext<'_>) {
         let divider_col = ctx.ui.theme.palette.divider;
         let body_bg = body_surface_color(&ctx.ui.theme);
-        let is_narrow = ctx.ui.window.viewport.width.value() < NARROW_BREAKPOINT_PX;
+        let is_narrow = ctx.ui.window.viewport().width.value() < NARROW_BREAKPOINT_PX;
         let left_w = if is_narrow {
             NARROW_LEFT_AXIS_WIDTH_PX
         } else {
@@ -1134,53 +1125,49 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
             RIGHT_AXIS_WIDTH_PX
         };
 
-        let _ = ctx.ui.window.tree.set_visual_style(
+        ctx.ui.set_visual_style(
             self.body_root,
-            Arc::new(VisualStyle::default().with_background(body_bg)),
+            VisualStyle::default().with_background(body_bg),
         );
-        let _ = ctx.ui.window.tree.set_visual_style(
+        ctx.ui.set_visual_style(
             self.header_divider,
-            Arc::new(VisualStyle::default().with_background(divider_col)),
+            VisualStyle::default().with_background(divider_col),
         );
-        let _ = ctx.ui.window.tree.set_visual_style(
+        ctx.ui.set_visual_style(
             self.left_axis_divider,
-            Arc::new(VisualStyle::default().with_background(divider_col)),
+            VisualStyle::default().with_background(divider_col),
         );
-        let _ = ctx.ui.window.tree.set_visual_style(
+        ctx.ui.set_visual_style(
             self.right_axis_divider,
-            Arc::new(VisualStyle::default().with_background(divider_col)),
+            VisualStyle::default().with_background(divider_col),
         );
-        let _ = ctx.ui.window.tree.set_visual_style(
+        ctx.ui.set_visual_style(
             self.x_axis_divider,
-            Arc::new(VisualStyle::default().with_background(divider_col)),
+            VisualStyle::default().with_background(divider_col),
         );
 
         let has_left = M::METRIC.has_left_axis();
         if has_left {
-            let _ = ctx.ui.window.tree.set_layout_style(
+            ctx.ui.set_layout_style(
                 self.left_axis_col,
-                Rc::new(
-                    LayoutStyle::default()
-                        .column()
-                        .width(px(left_w))
-                        .height_percent(1.0)
-                        .flex_shrink(0.0)
-                        .relative()
-                        .overflow_hidden(),
-                ),
-            );
-        }
-        let _ = ctx.ui.window.tree.set_layout_style(
-            self.right_axis_col,
-            Rc::new(
                 LayoutStyle::default()
                     .column()
-                    .width(px(right_w))
+                    .width(px(left_w))
                     .height_percent(1.0)
                     .flex_shrink(0.0)
                     .relative()
                     .overflow_hidden(),
-            ),
+            );
+        }
+        ctx.ui.set_layout_style(
+            self.right_axis_col,
+            LayoutStyle::default()
+                .column()
+                .width(px(right_w))
+                .height_percent(1.0)
+                .flex_shrink(0.0)
+                .relative()
+                .overflow_hidden(),
         );
 
         let Some(series) = self.series.clone() else {
@@ -1209,7 +1196,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
             lang: &ctx.host.language,
         });
 
-        ctx.ui.window.charts.set(self.chart_node, built.content);
+        ctx.ui.window.set_chart(self.chart_node, built.content);
 
         clear_subtree(&mut ctx.ui, self.legend_strip);
         let legend_group = ctx.ui.mount_box(
@@ -1389,11 +1376,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
             lang: &ctx.host.language,
         });
 
-        ctx.ui.window.charts.set(self.chart_node, built.content);
-        ctx.ui
-            .window
-            .tree
-            .mark_dirty(self.chart_node, DirtyFlags::PAINT);
+        ctx.ui.window.set_chart(self.chart_node, built.content);
 
         clear_subtree(&mut ctx.ui, self.tooltip_host);
         if let Some(tip) = built.tooltip {
@@ -1410,10 +1393,7 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
                 &tip.lines,
             );
         }
-        ctx.ui
-            .window
-            .tree
-            .mark_dirty(self.tooltip_host, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+        ctx.ui.window.mark_layout_dirty(self.tooltip_host);
         ctx.ui.window.mark_scene_dirty();
     }
 }
@@ -1458,7 +1438,7 @@ fn wire_chart_events(
     actions: Rc<RefCell<Vec<ChartAction>>>,
 ) {
     let handler = Rc::new(RefCell::new(
-        move |ev: &ui_core::interaction::DispatchedEvent| match ev.event {
+        move |ev: &ui::interaction::DispatchedEvent| match ev.event {
             RoutedEvent::PointerMove { position, .. } | RoutedEvent::PointerEnter { position } => {
                 actions
                     .borrow_mut()
@@ -1474,12 +1454,10 @@ fn wire_chart_events(
     ));
     let h_target = Rc::clone(&handler);
     ui.window
-        .interaction
         .on_event(plot_node, EventPhase::Target, move |ev, _| {
             (h_target.borrow_mut())(ev)
         });
     ui.window
-        .interaction
         .on_event(plot_node, EventPhase::Bubble, move |ev, _| {
             (handler.borrow_mut())(ev)
         });
@@ -1506,34 +1484,17 @@ fn estimate_plot_size(viewport: LogicalSize, has_left_axis: bool) -> LogicalSize
     LogicalSize::new(px(w), px(h))
 }
 
-fn body_surface_color(theme: &Theme) -> ui_core::color::Color {
+fn body_surface_color(theme: &Theme) -> ui::color::Color {
     blend_over(theme.palette.glass_panel, theme.palette.canvas)
 }
 
 fn clear_subtree(ui: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ui.window.tree.children(parent).collect();
-    for child in children {
-        remove_subtree_clean(ui, child);
-    }
-}
-
-fn remove_subtree_clean(ui: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let mut child = ui.window.tree.first_child(node);
-        while let Some(c) = child {
-            stack.push(c);
-            child = ui.window.tree.next_sibling(c);
-        }
-    }
-    ui.window.remove_node(root);
+    ui.clear_children(parent);
 }
 
 fn mark_root_layout_dirty(ui: &mut UiContext<'_>) {
     let root = ui.root();
-    ui.window
-        .tree
-        .mark_dirty(root, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
+    ui.window.mark_layout_dirty(root);
     ui.window.mark_scene_dirty();
 }
 

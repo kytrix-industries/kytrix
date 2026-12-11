@@ -2,11 +2,11 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use i18n::Locale;
 use smol_str::SmolStr;
-use ui_core::{
+use ui::{
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, px},
+    theme::{Density, MarketColorScheme},
 };
-use ui_kit::theme::{Density, MarketColorScheme};
 use widget::{
     descriptor::{InstrumentKindFilter, InstrumentRole, WidgetCategory},
     identity::{PaneId, WidgetId, WorkspaceId},
@@ -174,7 +174,7 @@ fn all_23_widgets_mount_render_switch_theme_and_locale_and_settle_idle_headlessl
             registry,
             doc,
             LogicalSize::new(px(960.0), px(600.0)),
-            HeadlessBackend::CpuReference,
+            HeadlessBackend::WgpuAuto,
             |_, _, _| {},
         );
         harness.pump_frames(3, 16.6);

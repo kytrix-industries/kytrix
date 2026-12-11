@@ -20,29 +20,27 @@ use data_core::DownloadTask;
 use i18n::{Locale, Translate};
 use kytrix_model::{AccountIdentity, AuthSessionState, SessionEntitlements};
 use smol_str::SmolStr;
-use ui_core::{
+use ui::{
     app::Window,
-    event::{KeyCode, Modifiers},
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalSize, px},
-    reactive::{ReactiveRuntime, ScopeId, Signal},
-    style::{Cursor, LayoutStyle, VisualStyle},
-    tree::{DirtyFlags, FocusPolicy, NodeId},
-};
-use ui_kit::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Badge},
         input::TextInput,
         navigation::ScrollArea,
     },
+    event::{KeyCode, Modifiers},
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
         interactive::{OverlayDirection, OverlayTransition, wire_click_handler},
         surface::{ContentBox, GlassOverlay, Separator},
     },
+    math::{LogicalEdges, LogicalPoint, LogicalPx, LogicalSize, px},
+    reactive::{ReactiveRuntime, ScopeId, Signal},
+    style::{Cursor, LayoutStyle, VisualStyle},
     theme::{ControlSize, Density, MarketColorScheme, SurfaceRole, TextRole, Theme},
+    tree::{FocusPolicy, NodeId},
 };
 use zeroize::Zeroizing;
 
@@ -297,18 +295,14 @@ pub struct SettingsModal {
 impl SettingsModal {
     pub fn mount(window: &mut Window, overlay_root: NodeId) -> Self {
         let root = window
-            .tree
-            .create_node(
+            .create_box(
                 overlay_root,
-                ui_core::tree::NodeKind::Box,
-                std::rc::Rc::new(LayoutStyle::default().absolute().inset_all(px(0.0))),
-                VisualStyle::default_arc(),
+                LayoutStyle::default().absolute().inset_all(px(0.0)),
+                VisualStyle::default(),
             )
             .expect("settings modal requires live overlay root");
-        if let Ok(rare) = window.tree.rare_mut(root) {
-            rare.z_index = MODAL_Z_INDEX;
-            rare.pointer_transparent = true;
-        }
+        window.set_z_index(root, MODAL_Z_INDEX);
+        window.set_pointer_transparent(root, true);
         let (async_tx, async_rx) = mpsc::channel();
         Self {
             root,
@@ -599,14 +593,14 @@ impl SettingsModal {
         let need_shell = self
             .shell
             .as_ref()
-            .is_none_or(|s| s.shell_key != next_shell_key || !window.tree.is_alive(s.scrim));
+            .is_none_or(|s| s.shell_key != next_shell_key || !window.is_alive(s.scrim));
 
         if need_shell {
             let is_entering = self.shell.is_none();
             if let Some(old) = self.shell.take() {
-                self.saved_nav_scroll = window.scroll.offset(old.nav_scroll);
-                self.saved_body_scroll = window.scroll.offset(old.body_scroll);
-                if window.tree.is_alive(old.scrim) {
+                self.saved_nav_scroll = window.scroll_offset(old.nav_scroll);
+                self.saved_body_scroll = window.scroll_offset(old.body_scroll);
+                if window.is_alive(old.scrim) {
                     window.remove_node(old.scrim);
                 }
             }
@@ -657,16 +651,15 @@ impl SettingsModal {
         reactive.write(rm_sig, theme.config.reduce_motion);
         let _ = reactive.flush(window);
 
-        if window.tree.is_alive(search_input_node)
+        if window.is_alive(search_input_node)
             && window
-                .editors
-                .get(&search_input_node)
-                .is_some_and(|e| e.text() != self.search_query.as_str())
+                .editor_text(search_input_node)
+                .is_some_and(|text| text != self.search_query.as_str())
         {
             window.set_editor_text(search_input_node, self.search_query.as_str());
         }
 
-        if need_account_card && window.tree.is_alive(account_card_slot) {
+        if need_account_card && window.is_alive(account_card_slot) {
             clear_node_children(window, account_card_slot);
             let mut ui = UiContext::new(window, Arc::clone(theme));
             self.mount_account_card(&mut ui, account_card_slot, cfg.as_ref(), ctx);
@@ -682,8 +675,8 @@ impl SettingsModal {
 
         self.sync_active_page_body(window, theme, cfg.as_ref(), ctx, body_scroll, body_inner);
 
-        if need_submodal && window.tree.is_alive(submodal_slot) {
-            let cur_focus = window.interaction.focus.focused();
+        if need_submodal && window.is_alive(submodal_slot) {
+            let cur_focus = window.focused_node();
             if let Some(f) = cur_focus
                 && let Some((field, _)) = self.focus_nodes.iter().find(|(_, n)| *n == f)
             {
@@ -696,13 +689,13 @@ impl SettingsModal {
                 self.mount_active_submodal(&mut ui, submodal_slot, ctx, &mut focus);
             }
             self.focus_nodes
-                .retain(|(f, n)| *f == FocusedField::Search && window.tree.is_alive(*n));
+                .retain(|(f, n)| *f == FocusedField::Search && window.is_alive(*n));
             self.focus_nodes.extend(focus.nodes.iter().copied());
             if let Some(active_field) = self.focused_field
                 && active_field != FocusedField::Search
                 && let Some((_, node)) = focus.nodes.iter().find(|(f, _)| *f == active_field)
             {
-                let _ = window.interaction.focus.focus(&window.tree, *node, false);
+                let _ = window.focus_node(*node, false);
             }
             if let Some(sh) = self.shell.as_mut() {
                 sh.rendered_submodal_rev = Some(self.submodal_rev);
@@ -727,10 +720,8 @@ impl SettingsModal {
         let reduce_motion_sig =
             reactive.create_signal_scoped(theme.config.reduce_motion, Some(scope));
 
-        if let Ok(rare) = window.tree.rare_mut(self.root) {
-            rare.z_index = MODAL_Z_INDEX;
-            rare.pointer_transparent = true;
-        }
+        window.set_z_index(self.root, MODAL_Z_INDEX);
+        window.set_pointer_transparent(self.root, true);
 
         let mut focus = FocusRegistry::new(self.focused_field);
         let (
@@ -760,15 +751,13 @@ impl SettingsModal {
             );
             ui.set_z_index(scrim, MODAL_Z_INDEX);
             let scrim_actions = Rc::clone(&self.actions);
-            ui.window
-                .interaction
-                .on_event(scrim, EventPhase::Target, move |ev, _| {
-                    if matches!(ev.event, RoutedEvent::Click { .. }) && ev.target == scrim {
-                        push_action(&scrim_actions, SettingsAction::CloseModal);
-                        return Propagation::Stop;
-                    }
-                    Propagation::Continue
-                });
+            ui.window.on_event(scrim, EventPhase::Target, move |ev, _| {
+                if matches!(ev.event, RoutedEvent::Click { .. }) && ev.target == scrim {
+                    push_action(&scrim_actions, SettingsAction::CloseModal);
+                    return Propagation::Stop;
+                }
+                Propagation::Continue
+            });
 
             let (modal_w, modal_h) = modal_dimensions(ctx.viewport);
             let modal = GlassOverlay::new()
@@ -805,20 +794,16 @@ impl SettingsModal {
                 VisualStyle::default(),
             );
             ui.set_z_index(submodal_slot, SUBMODAL_Z_INDEX);
-            if let Ok(r) = ui.window.tree.rare_mut(submodal_slot) {
-                r.pointer_transparent = true;
-            }
+            ui.window.set_pointer_transparent(submodal_slot, true);
 
             if is_entering {
                 OverlayTransition::animate_scrim_enter(&mut ui, scrim);
                 OverlayTransition::animate_enter(&mut ui, modal, OverlayDirection::Center);
             }
-            if let Some(state) = ui.window.scroll.get_mut(nav_scroll) {
-                state.offset = self.saved_nav_scroll;
-            }
-            if let Some(state) = ui.window.scroll.get_mut(body_scroll) {
-                state.offset = self.saved_body_scroll;
-            }
+            ui.window
+                .restore_scroll_offset(nav_scroll, self.saved_nav_scroll);
+            ui.window
+                .restore_scroll_offset(body_scroll, self.saved_body_scroll);
 
             (
                 scrim,
@@ -842,20 +827,18 @@ impl SettingsModal {
         reactive.create_effect(window, Some(scope), move |rt, win| {
             let vp = *rt.read(viewport_sig).expect("viewport");
             let (w, h) = modal_dimensions(vp);
-            let _ = win.tree.set_layout_style(
+            let _ = win.set_layout_style(
                 modal,
-                Rc::new(
-                    LayoutStyle::default()
-                        .row()
-                        .size(px(w), px(h))
-                        .overflow_hidden(),
-                ),
+                LayoutStyle::default()
+                    .row()
+                    .size(px(w), px(h))
+                    .overflow_hidden(),
             );
         });
 
         reactive.create_effect(window, Some(scope), move |rt, win| {
             let en = *rt.read(reduce_motion_sig).expect("rm");
-            win.timeline.set_reduce_motion(en);
+            win.set_reduce_motion(en);
         });
 
         let tr_page = ctx.tr.clone();
@@ -864,13 +847,7 @@ impl SettingsModal {
         let nav_rows_act = Rc::clone(&nav_rows_rc);
         reactive.create_effect(window, Some(scope), move |rt, win| {
             let active = *rt.read(active_page_sig).expect("active_page");
-            if win
-                .texts
-                .set_plain(detail_title_node, search::page_label(active, &tr_page))
-            {
-                win.tree
-                    .mark_dirty(detail_title_node, DirtyFlags::LAYOUT | DirtyFlags::PAINT);
-            }
+            let _ = win.set_text(detail_title_node, search::page_label(active, &tr_page));
             for item in nav_rows_act.iter() {
                 let is_active = item.page == active;
                 let vis = if is_active {
@@ -881,7 +858,7 @@ impl SettingsModal {
                 } else {
                     VisualStyle::default().with_radius(theme_page.radius.control)
                 };
-                let _ = win.tree.set_visual_style(item.row, Arc::new(vis));
+                let _ = win.set_visual_style(item.row, vis);
                 let ic_col = if is_active {
                     theme_page.palette.accent
                 } else {
@@ -896,11 +873,10 @@ impl SettingsModal {
                 } else {
                     theme_page.palette.text_primary
                 };
-                if let Some(mut c) = win.texts.get(item.label_node).cloned() {
+                if let Some(mut c) = win.text_content(item.label_node).cloned() {
                     c.style_override = Some(theme_page.text_style(TextRole::Label, fg));
                     c.version = c.version.wrapping_add(1);
-                    win.texts.set(item.label_node, c);
-                    win.tree.mark_dirty(item.label_node, DirtyFlags::PAINT);
+                    win.set_text_content(item.label_node, c);
                 }
             }
         });
@@ -916,13 +892,13 @@ impl SettingsModal {
                 .width_percent(1.0)
                 .padding(LogicalEdges::xy(px(8.0), px(20.0)))
                 .align_center();
-            let _ = win.tree.set_layout_style(
+            let _ = win.set_layout_style(
                 empty_box,
-                Rc::new(if show_empty {
+                if show_empty {
                     empty_lay
                 } else {
                     empty_lay.display_none()
-                }),
+                },
             );
             for &(sec, sec_node) in &nav_sections {
                 let any_in_sec = nav_rows_search
@@ -932,13 +908,13 @@ impl SettingsModal {
                     .column()
                     .width_percent(1.0)
                     .gap(px(0.0), px(2.0));
-                let _ = win.tree.set_layout_style(
+                let _ = win.set_layout_style(
                     sec_node,
-                    Rc::new(if any_in_sec {
+                    if any_in_sec {
                         sec_lay
                     } else {
                         sec_lay.display_none()
-                    }),
+                    },
                 );
             }
             for item in nav_rows_search.iter() {
@@ -950,10 +926,8 @@ impl SettingsModal {
                     .padding(LogicalEdges::xy(px(8.0), px(0.0)))
                     .align_center()
                     .gap(px(8.0), px(0.0));
-                let _ = win.tree.set_layout_style(
-                    item.row,
-                    Rc::new(if vis { row_lay } else { row_lay.display_none() }),
-                );
+                let _ = win
+                    .set_layout_style(item.row, if vis { row_lay } else { row_lay.display_none() });
             }
         });
 
@@ -986,7 +960,7 @@ impl SettingsModal {
         body_scroll: NodeId,
         body_inner: NodeId,
     ) {
-        if !window.tree.is_alive(body_inner) {
+        if !window.is_alive(body_inner) {
             return;
         }
         match self.active_page {
@@ -1043,7 +1017,7 @@ impl SettingsModal {
                 if page_changed {
                     reset_body_scroll(window, body_scroll);
                 }
-                let cur_focus = window.interaction.focus.focused();
+                let cur_focus = window.focused_node();
                 if let Some(f) = cur_focus
                     && let Some((field, _)) = self.focus_nodes.iter().find(|(_, n)| *n == f)
                 {
@@ -1111,13 +1085,13 @@ impl SettingsModal {
                     }
                 }
                 self.focus_nodes
-                    .retain(|(f, n)| *f == FocusedField::Search && window.tree.is_alive(*n));
+                    .retain(|(f, n)| *f == FocusedField::Search && window.is_alive(*n));
                 self.focus_nodes.extend(focus.nodes.iter().copied());
                 if let Some(active_field) = self.focused_field
                     && active_field != FocusedField::Search
                     && let Some((_, node)) = focus.nodes.iter().find(|(f, _)| *f == active_field)
                 {
-                    let _ = window.interaction.focus.focus(&window.tree, *node, false);
+                    let _ = window.focus_node(*node, false);
                 }
                 if let Some(sh) = self.shell.as_mut() {
                     sh.active_view = Some(ActivePageView::Dynamic {
@@ -1797,16 +1771,11 @@ fn modal_dimensions(viewport: LogicalSize) -> (f32, f32) {
 }
 
 fn clear_node_children(window: &mut Window, parent: NodeId) {
-    let kids: Vec<NodeId> = window.tree.children(parent).collect();
-    for c in kids {
-        window.remove_node(c);
-    }
+    window.clear_children(parent);
 }
 
 fn reset_body_scroll(window: &mut Window, body_scroll: NodeId) {
-    if let Some(st) = window.scroll.get_mut(body_scroll) {
-        st.offset = LogicalPoint::ZERO;
-    }
+    window.restore_scroll_offset(body_scroll, LogicalPoint::ZERO);
 }
 
 fn mount_save_error_dialog(
@@ -2011,7 +1980,6 @@ pub(super) fn mount_text_field(
 
     let focus_actions = Rc::clone(actions);
     ui.window
-        .interaction
         .on_event(text_node, EventPhase::Target, move |ev, _| {
             if matches!(ev.event, RoutedEvent::FocusIn) {
                 push_action(&focus_actions, SettingsAction::FocusField(field));
@@ -2021,7 +1989,6 @@ pub(super) fn mount_text_field(
 
     let click_actions = Rc::clone(actions);
     ui.window
-        .interaction
         .on_event(container, EventPhase::Target, move |ev, _| {
             if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
                 push_action(&click_actions, SettingsAction::FocusField(field));
@@ -2113,7 +2080,6 @@ pub(super) fn mount_secret_field(
     let buffer = Rc::new(RefCell::new(value.to_owned()));
     let key_actions = Rc::clone(actions);
     ui.window
-        .interaction
         .on_event(text_node, EventPhase::Target, move |ev, _| {
             match &ev.event {
                 RoutedEvent::FocusIn => {
@@ -2161,7 +2127,6 @@ pub(super) fn mount_secret_field(
 
     let click_actions = Rc::clone(actions);
     ui.window
-        .interaction
         .on_event(container, EventPhase::Target, move |ev, _| {
             if matches!(ev.event, RoutedEvent::PointerDown { .. }) {
                 push_action(&click_actions, SettingsAction::FocusField(field));
@@ -2382,15 +2347,13 @@ pub(super) fn mount_submodal_frame(
     ui.set_z_index(scrim, SUBMODAL_Z_INDEX);
     if dismissible {
         let dismiss_actions = Rc::clone(actions);
-        ui.window
-            .interaction
-            .on_event(scrim, EventPhase::Target, move |ev, _| {
-                if matches!(ev.event, RoutedEvent::Click { .. }) && ev.target == scrim {
-                    push_action(&dismiss_actions, SettingsAction::DismissSubModal);
-                    return Propagation::Stop;
-                }
-                Propagation::Continue
-            });
+        ui.window.on_event(scrim, EventPhase::Target, move |ev, _| {
+            if matches!(ev.event, RoutedEvent::Click { .. }) && ev.target == scrim {
+                push_action(&dismiss_actions, SettingsAction::DismissSubModal);
+                return Propagation::Stop;
+            }
+            Propagation::Continue
+        });
     }
 
     let modal = GlassOverlay::new()

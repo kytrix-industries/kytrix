@@ -1,8 +1,7 @@
-use ui_core::{
+use ui::{
     app::Window,
-    headless::{DomDumpNode, dump_dom_nodes},
+    headless::{DomDumpNode, RgbaImage, dump_dom_nodes},
     math::LogicalRect,
-    render::types::RgbaImage,
     tree::NodeId,
 };
 
@@ -57,8 +56,7 @@ pub fn assert_not_contains_text(window: &Window, needle: &str) {
 
 pub fn assert_non_zero_area(window: &Window, node: NodeId) {
     let geom = window
-        .tree
-        .geometry(node)
+        .node_geometry(node)
         .expect("node must have computed geometry");
     assert!(
         geom.world_rect.size.width.value() > 0.5 && geom.world_rect.size.height.value() > 0.5,
@@ -68,8 +66,8 @@ pub fn assert_non_zero_area(window: &Window, node: NodeId) {
 }
 
 pub fn assert_contained_within(window: &Window, child: NodeId, container: NodeId, tolerance: f32) {
-    let cg = window.tree.geometry(child).expect("child geometry");
-    let pg = window.tree.geometry(container).expect("container geometry");
+    let cg = window.node_geometry(child).expect("child geometry");
+    let pg = window.node_geometry(container).expect("container geometry");
     let cr = cg.world_rect;
     let pr = pg.world_rect;
     assert!(
@@ -130,12 +128,11 @@ pub fn assert_no_visible_text_overlap(window: &Window) {
 fn has_higher_z_ancestor(window: &Window, mut node: NodeId) -> i32 {
     let mut best = 0i32;
     loop {
-        if let Some(r) = window.tree.rare(node)
-            && r.z_index > best
-        {
-            best = r.z_index;
+        let z = window.z_index(node);
+        if z > best {
+            best = z;
         }
-        let Some(p) = window.tree.parent(node) else {
+        let Some(p) = window.parent(node) else {
             break;
         };
         node = p;

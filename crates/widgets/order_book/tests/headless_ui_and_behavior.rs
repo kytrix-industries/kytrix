@@ -28,12 +28,12 @@ use order_book::{
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     event::Modifiers,
     headless::HeadlessBackend,
     math::{LogicalRect, LogicalSize, px},
+    theme::MarketColorScheme,
 };
-use ui_kit::theme::MarketColorScheme;
 use widget::{
     prelude::*,
     test_support::{
@@ -1068,7 +1068,7 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_runtime, services, _host| {
             register_hub(services, &hub_setup);
         },
@@ -1082,7 +1082,6 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
     let second_pane_id = {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         let mut env = StageEnv::new(window, reactive, &harness.registry, &harness.host);
@@ -1117,7 +1116,6 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.stage_mut().activate_tab(
@@ -1151,7 +1149,6 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.stage_mut().activate_tab(
@@ -1169,7 +1166,6 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
     let ws2_id = {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         harness
@@ -1189,7 +1185,6 @@ fn multi_tab_warm_cache_workspace_restore_and_follow_group_sync() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("window");
         assert!(harness.manager.switch_workspace(

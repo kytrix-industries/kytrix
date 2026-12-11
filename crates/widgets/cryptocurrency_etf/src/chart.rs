@@ -1,14 +1,12 @@
 use smol_str::SmolStr;
-use ui_core::{
+use ui::{
     chart::{BarInstance, ChartContent, ChartLayer, ColoredMesh, DiscInstance, PolylineLayer},
     color::Color,
-    math::{LogicalPoint, px},
-};
-use ui_kit::{
     finance::plot_frame::{
         NiceScale, PlotRect, PlotTooltipLine, compute_nice_scale, push_horizontal_grid,
         push_vertical_crosshair,
     },
+    math::{LogicalPoint, px},
     theme::Theme,
 };
 use widget::prelude::LanguageState;

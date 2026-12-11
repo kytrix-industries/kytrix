@@ -8,28 +8,26 @@ use data_core::ReleaseManifest;
 use download::DEFAULT_RELEASES_PAGE_URL;
 use i18n::Translate;
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
+use ui::{
     app::Window,
-    event::PointerButton,
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalSize, px},
-    style::{LayoutStyle, VisualStyle},
-    tree::{NodeId, ScrollAxes},
-};
-use ui_kit::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar, Spinner},
         markdown::MarkdownView,
         navigation::ScrollArea,
     },
+    event::PointerButton,
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         icon::IconName,
         interactive::{OverlayDirection, OverlayTransition},
         surface::{GlassOverlay, Separator},
     },
+    math::{LogicalEdges, LogicalSize, px},
+    style::{LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole, Theme},
+    tree::{NodeId, ScrollAxes},
 };
 
 use crate::updater::{UpdaterController, UpdaterPhase};
@@ -94,24 +92,20 @@ impl UpdaterDialog {
 
     pub fn mount(&mut self, window: &mut Window, parent: NodeId) {
         if let Some(prev) = self.host_node.take()
-            && window.tree.is_alive(prev)
+            && window.is_alive(prev)
         {
             window.remove_node(prev);
         }
         self.parent_node = Some(parent);
         let host = window
-            .tree
-            .create_node(
+            .create_box(
                 parent,
-                ui_core::tree::NodeKind::Box,
-                std::rc::Rc::new(LayoutStyle::default().absolute().inset_all(px(0.0))),
-                VisualStyle::default_arc(),
+                LayoutStyle::default().absolute().inset_all(px(0.0)),
+                VisualStyle::default(),
             )
             .expect("updater dialog mount requires live parent");
-        if let Ok(rare) = window.tree.rare_mut(host) {
-            rare.z_index = SCRIM_Z_INDEX;
-            rare.pointer_transparent = true;
-        }
+        window.set_z_index(host, SCRIM_Z_INDEX);
+        window.set_pointer_transparent(host, true);
         self.host_node = Some(host);
         self.active_scrim = None;
         self.active_modal = None;
@@ -174,15 +168,13 @@ impl UpdaterDialog {
 
         let is_entering = self.active_scrim.is_none();
         if let Some(prev) = self.active_scrim.take()
-            && window.tree.is_alive(prev)
+            && window.is_alive(prev)
         {
             window.remove_node(prev);
         }
         self.active_modal = None;
-        if let Ok(rare) = window.tree.rare_mut(host) {
-            rare.z_index = SCRIM_Z_INDEX;
-            rare.pointer_transparent = true;
-        }
+        window.set_z_index(host, SCRIM_Z_INDEX);
+        window.set_pointer_transparent(host, true);
 
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let palette = ctx.theme.palette;
@@ -210,7 +202,6 @@ impl UpdaterDialog {
             let reset_on_failed = matches!(phase, UpdaterPhase::Failed { .. });
             let updater_ref = Arc::clone(updater);
             ctx.window
-                .interaction
                 .on_event(scrim, EventPhase::Target, move |ev, _| {
                     if let RoutedEvent::Click {
                         button: PointerButton::Primary,
@@ -247,10 +238,9 @@ impl UpdaterDialog {
         }
         self.active_scrim = Some(scrim);
         self.active_modal = Some(modal);
-        if let Ok(rare) = ctx.window.tree.rare_mut(modal) {
-            rare.is_popup_root = true;
-            rare.a11y_label = Some(tr.text("window.updater.available"));
-        }
+        ctx.set_popup_root(modal, true);
+        ctx.window
+            .set_a11y_label(modal, tr.text("window.updater.available"));
 
         match phase {
             UpdaterPhase::Available(manifest) => {
@@ -849,27 +839,23 @@ impl UpdaterDialog {
 
     fn ensure_host(&mut self, window: &mut Window) -> NodeId {
         if let Some(host) = self.host_node
-            && window.tree.is_alive(host)
+            && window.is_alive(host)
         {
             return host;
         }
         let parent = self
             .parent_node
-            .filter(|&node| window.tree.is_alive(node))
-            .unwrap_or_else(|| window.tree.root());
+            .filter(|&node| window.is_alive(node))
+            .unwrap_or_else(|| window.root());
         let host = window
-            .tree
-            .create_node(
+            .create_box(
                 parent,
-                ui_core::tree::NodeKind::Box,
-                std::rc::Rc::new(LayoutStyle::default().absolute().inset_all(px(0.0))),
-                VisualStyle::default_arc(),
+                LayoutStyle::default().absolute().inset_all(px(0.0)),
+                VisualStyle::default(),
             )
             .expect("updater dialog host node requires live parent");
-        if let Ok(rare) = window.tree.rare_mut(host) {
-            rare.z_index = SCRIM_Z_INDEX;
-            rare.pointer_transparent = true;
-        }
+        window.set_z_index(host, SCRIM_Z_INDEX);
+        window.set_pointer_transparent(host, true);
         self.host_node = Some(host);
         host
     }

@@ -23,9 +23,7 @@ use transport::{
     ProxyAuth, ProxyEndpoint, ProxyRule, ProxyTable, RouteKey, Socks5Endpoint, TransportHub,
     TransportPolicy,
 };
-use ui_kit::theme::{
-    Density as KitDensity, MarketColorScheme as KitMarketColorScheme, ThemeConfig,
-};
+use ui::theme::{Density as KitDensity, MarketColorScheme as KitMarketColorScheme, ThemeConfig};
 use venue_binance::BinanceAdapter;
 use venue_hyperliquid::HyperliquidAdapter;
 use venue_longbridge::LongbridgeAdapter;

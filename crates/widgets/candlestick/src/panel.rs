@@ -1,19 +1,17 @@
 use std::{cell::RefCell, rc::Rc};
 
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
-    math::{LogicalEdges, px},
-    style::{LayoutStyle, VisualStyle},
-    text::shaper::TextWrap,
-    tree::{NodeId, ScrollAxes},
-};
-use ui_kit::{
+use ui::{
     controls::{
         button::{ButtonTone, IconButton},
         toggle::{CheckState, Checkbox},
     },
     kit::{context::UiContext, icon::IconName},
+    math::{LogicalEdges, px},
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::TextWrap,
     theme::{ControlSize, SurfaceRole, TextRole},
+    tree::{NodeId, ScrollAxes},
 };
 use widget::services::LanguageState;
 
@@ -259,7 +257,7 @@ pub fn mount_indicator_panel(
             .overflow_scroll(),
         VisualStyle::default(),
     );
-    ctx.window.scroll.set_scroll(body, ScrollAxes::Vertical);
+    ctx.enable_scroll(body, ScrollAxes::Vertical);
 
     mount_section_label(ctx, body, lang.text("widget.candlestick.indicator.main"));
     mount_line_series_card(ctx, body, lang, IndicatorKind::Ma, &config.ma, &sink);

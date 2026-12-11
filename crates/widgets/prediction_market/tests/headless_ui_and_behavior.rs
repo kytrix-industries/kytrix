@@ -27,12 +27,12 @@ use prediction_market::{
 };
 use smol_str::SmolStr;
 use time::UtcOffset;
-use ui_core::{
+use ui::{
     event::InputKind,
     headless::HeadlessBackend,
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
+    theme::Density,
 };
-use ui_kit::theme::Density;
 use widget::{
     identity::{PaneId, WorkspaceId},
     prelude::*,
@@ -1249,7 +1249,7 @@ fn standard_ui_gates_warm_cache_restore_and_idle() {
         registry,
         doc,
         LogicalSize::new(px(1280.0), px(800.0)),
-        HeadlessBackend::CpuReference,
+        HeadlessBackend::WgpuAuto,
         move |_rt, services, _host| {
             services.insert::<dyn CatalogReader>(hub as Arc<dyn CatalogReader>);
             services.insert::<dyn MarketDataSource>(scripted as Arc<dyn MarketDataSource>);
@@ -1278,7 +1278,6 @@ fn standard_ui_gates_warm_cache_restore_and_idle() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("win");
         assert!(harness.manager.switch_workspace(
@@ -1297,7 +1296,6 @@ fn standard_ui_gates_warm_cache_restore_and_idle() {
     {
         let (window, reactive) = harness
             .headless
-            .app
             .window_and_reactive_mut(harness.win)
             .expect("win");
         assert!(harness.manager.switch_workspace(

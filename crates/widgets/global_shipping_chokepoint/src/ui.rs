@@ -1,24 +1,22 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc};
 
 use i18n::Locale;
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
+use ui::{
     chart::ChartContent,
-    event::PointerButton,
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, px},
-    platform::types::Dispatcher,
-    style::{Cursor, FontSlant, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
-    tree::{DirtyFlags, FocusPolicy, NodeId},
-};
-use ui_kit::{
     controls::{
         button::{ButtonTone, IconButton},
         select::{Select, SelectOption},
     },
+    event::PointerButton,
+    interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{context::UiContext, icon::IconName, interactive::wire_click_handler},
+    math::{LogicalEdges, LogicalPoint, px},
+    runtime::types::Dispatcher,
+    style::{Cursor, FontSlant, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, blend_over},
+    tree::{FocusPolicy, NodeId},
 };
 use widget::services::LanguageState;
 
@@ -106,43 +104,26 @@ pub fn reset_view_label(lang: &LanguageState) -> SmolStr {
 }
 
 pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) {
-    let children: Vec<NodeId> = ctx.window.tree.children(parent).collect();
-    for child in children {
-        clear_subtree_layout_cache(ctx, child);
-        ctx.window.remove_node(child);
-    }
+    ctx.clear_children(parent);
     invalidate_ancestors_layout(ctx, parent);
 }
 
 pub fn clear_subtree_layout_cache(ctx: &mut UiContext<'_>, root: NodeId) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let mut child = ctx.window.tree.first_child(node);
-        while let Some(next) = child {
-            stack.push(next);
-            child = ctx.window.tree.next_sibling(next);
-        }
-    }
     invalidate_ancestors_layout(ctx, root);
 }
 
 pub fn remove_node_and_clear_layout(ctx: &mut UiContext<'_>, node: NodeId) {
-    if ctx.window.tree.is_alive(node) {
-        clear_subtree_layout_cache(ctx, node);
+    if ctx.window.is_alive(node) {
         ctx.window.remove_node(node);
     }
-    let root = ctx.window.tree.root();
-    ctx.window.tree.mark_dirty(root, DirtyFlags::LAYOUT);
+    let root = ctx.root();
+    ctx.window.mark_layout_dirty(root);
     ctx.window.mark_scene_dirty();
 }
 
-fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, start: NodeId) {
-    let mut cursor = Some(start);
-    while let Some(node) = cursor {
-        cursor = ctx.window.tree.parent(node);
-    }
-    let root = ctx.window.tree.root();
-    ctx.window.tree.mark_dirty(root, DirtyFlags::LAYOUT);
+fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
+    let root = ctx.root();
+    ctx.window.mark_layout_dirty(root);
 }
 
 pub fn render_toolbar(
@@ -186,7 +167,7 @@ pub fn render_toolbar(
                 .text("widget.global_shipping_chokepoint.filter.all")
         });
 
-    let select_width = if ctx.window.viewport.width.value() < NARROW_VIEWPORT_WIDTH_PX {
+    let select_width = if ctx.window.viewport().width.value() < NARROW_VIEWPORT_WIDTH_PX {
         NARROW_SELECT_WIDTH_PX
     } else {
         WIDE_SELECT_WIDTH_PX
@@ -323,9 +304,9 @@ pub fn update_map_stage_backdrop(
     dragging: bool,
     lang: &LanguageState,
 ) {
-    let _ = ctx.window.tree.set_visual_style(
+    ctx.set_visual_style(
         stage.map_root,
-        Arc::new(VisualStyle::default().with_background(palette.ocean)),
+        VisualStyle::default().with_background(palette.ocean),
     );
     ctx.set_cursor(
         stage.map_root,
@@ -345,10 +326,7 @@ pub fn update_map_stage_backdrop(
 }
 
 pub fn update_map_chart(ctx: &mut UiContext<'_>, stage: MapStageHandles, content: ChartContent) {
-    ctx.window.charts.set(stage.chart_node, content);
-    ctx.window
-        .tree
-        .mark_dirty(stage.chart_node, DirtyFlags::PAINT);
+    ctx.window.set_chart(stage.chart_node, content);
     ctx.window.mark_scene_dirty();
 }
 
@@ -421,7 +399,7 @@ pub fn render_hud(ctx: &mut UiContext<'_>, stage: MapStageHandles, input: &HudRe
             .with_radius(ctx.theme.radius.control)
             .with_border(px(1.0), ctx.theme.palette.panel_rim.bottom_hairline),
     );
-    let _ = ctx.window.tree.set_inherited_patch(
+    let _ = ctx.window.set_inherited_patch(
         credit_btn,
         InheritedPatch {
             pointer_events: InheritValue::Value(true),
@@ -853,7 +831,7 @@ fn label_text_style(kind: LabelKind, palette: &MapPalette) -> TextStyle {
 }
 
 fn set_pointer_events(ctx: &mut UiContext<'_>, node: NodeId, enabled: bool) {
-    let _ = ctx.window.tree.set_inherited_patch(
+    let _ = ctx.window.set_inherited_patch(
         node,
         InheritedPatch {
             pointer_events: InheritValue::Value(enabled),
@@ -876,7 +854,6 @@ fn wire_attribution_click(
     });
     for phase in [EventPhase::Target, EventPhase::Bubble] {
         ctx.window
-            .interaction
             .on_event(node, phase, move |ev, _| match ev.event {
                 RoutedEvent::PointerDown { .. } | RoutedEvent::PointerUp { .. } => {
                     Propagation::Stop
@@ -895,7 +872,7 @@ fn wire_map_pointer_events(
     let q = Rc::clone(actions);
     let d = dispatcher.clone();
     let handler = Rc::new(RefCell::new(
-        move |ev: &ui_core::interaction::DispatchedEvent| match ev.event {
+        move |ev: &ui::interaction::DispatchedEvent| match ev.event {
             RoutedEvent::PointerDown {
                 position,
                 button: PointerButton::Primary,
@@ -943,12 +920,10 @@ fn wire_map_pointer_events(
 
     let h_target = Rc::clone(&handler);
     ctx.window
-        .interaction
         .on_event(map_root, EventPhase::Target, move |ev, _| {
             (h_target.borrow_mut())(ev)
         });
     ctx.window
-        .interaction
         .on_event(map_root, EventPhase::Bubble, move |ev, _| {
             (handler.borrow_mut())(ev)
         });

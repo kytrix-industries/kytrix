@@ -1,24 +1,22 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc};
 
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
+use ui::{
     chart::{ChartContent, ChartLayer, DiscInstance},
+    controls::button::{Button, ButtonTone, IconButton},
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
-    math::{LogicalEdges, LogicalPoint, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
-    text::shaper::TextStyle,
-    tree::{FocusPolicy, NodeId, ScrollAxes},
-};
-use ui_kit::{
-    controls::button::{Button, ButtonTone, IconButton},
     kit::{
         context::UiContext,
         icon::{Icon, IconName},
         interactive::wire_click_handler,
         surface::{EmptyState, GlassOverlay, GlassPanel},
     },
+    math::{LogicalEdges, LogicalPoint, px},
+    style::{Cursor, LayoutStyle, VisualStyle},
+    text::shaper::TextStyle,
     theme::{ControlSize, SurfaceRole, TextRole},
+    tree::{FocusPolicy, NodeId, ScrollAxes},
 };
 
 use crate::{
@@ -155,9 +153,7 @@ impl PaneChrome {
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-        ctx.window
-            .scroll
-            .set_scroll(left_slot, ScrollAxes::Horizontal);
+        ctx.enable_scroll(left_slot, ScrollAxes::Horizontal);
 
         let toolbar_slot = ctx.mount_box(
             header_row,
@@ -289,20 +285,17 @@ impl PaneChrome {
         } else {
             ctx.theme.surface_visual(SurfaceRole::GlassPanel)
         };
-        let _ = ctx
-            .window
-            .tree
-            .set_visual_style(self.container, Arc::new(visual));
+        ctx.set_visual_style(self.container, visual);
     }
 
     pub fn refresh_theme(&mut self, ctx: &mut UiContext<'_>) {
-        let _ = ctx.window.tree.set_visual_style(
+        ctx.set_visual_style(
             self.container,
-            Arc::new(ctx.theme.surface_visual(SurfaceRole::GlassPanel)),
+            ctx.theme.surface_visual(SurfaceRole::GlassPanel),
         );
-        let _ = ctx.window.tree.set_visual_style(
+        ctx.set_visual_style(
             self.divider,
-            Arc::new(VisualStyle::default().with_background(ctx.theme.palette.divider)),
+            VisualStyle::default().with_background(ctx.theme.palette.divider),
         );
 
         clear_children(ctx, self.chrome_slot);
@@ -390,10 +383,7 @@ impl PaneChrome {
         } else {
             LayoutStyle::default().display_none()
         };
-        let _ = ctx
-            .window
-            .tree
-            .set_layout_style(self.close_button, Rc::new(layout));
+        ctx.set_layout_style(self.close_button, layout);
         ctx.window.mark_scene_dirty();
     }
 
@@ -679,23 +669,21 @@ impl PaneChrome {
                 let q_drag = Rc::clone(&self.actions);
                 let pid_drag = self.pane_id.clone();
                 let tid_drag = tab.id.clone();
-                ctx.window
-                    .interaction
-                    .on_event(pill, EventPhase::Target, move |ev, _| {
-                        if let RoutedEvent::PointerDown {
-                            position,
-                            button: PointerButton::Primary,
-                            ..
-                        } = ev.event
-                        {
-                            q_drag.borrow_mut().push(ChromeAction::BeginTabDrag {
-                                pane_id: pid_drag.clone(),
-                                tab_id: tid_drag.clone(),
-                                start_pos: position,
-                            });
-                        }
-                        Propagation::Continue
-                    });
+                ctx.window.on_event(pill, EventPhase::Target, move |ev, _| {
+                    if let RoutedEvent::PointerDown {
+                        position,
+                        button: PointerButton::Primary,
+                        ..
+                    } = ev.event
+                    {
+                        q_drag.borrow_mut().push(ChromeAction::BeginTabDrag {
+                            pane_id: pid_drag.clone(),
+                            tab_id: tid_drag.clone(),
+                            start_pos: position,
+                        });
+                    }
+                    Propagation::Continue
+                });
             }
         }
 
@@ -745,7 +733,7 @@ impl PaneChrome {
         let q = Rc::clone(&self.actions);
         let pid = self.pane_id.clone();
         let handler = Rc::new(RefCell::new(
-            move |ev: &ui_core::interaction::DispatchedEvent| {
+            move |ev: &ui::interaction::DispatchedEvent| {
                 if let RoutedEvent::PointerDown {
                     position,
                     button: PointerButton::Primary,
@@ -762,11 +750,9 @@ impl PaneChrome {
         ));
         let h1 = Rc::clone(&handler);
         ctx.window
-            .interaction
             .on_event(node, EventPhase::Target, move |ev, _| (h1.borrow_mut())(ev));
         let h2 = handler;
         ctx.window
-            .interaction
             .on_event(node, EventPhase::Bubble, move |ev, _| (h2.borrow_mut())(ev));
     }
 }

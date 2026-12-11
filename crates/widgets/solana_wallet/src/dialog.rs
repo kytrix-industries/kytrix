@@ -5,15 +5,7 @@ use std::{
 
 use i18n::t;
 use smol_str::{SmolStr, format_smolstr};
-use ui_core::{
-    interaction::PopupId,
-    math::{LogicalEdges, px},
-    platform::types::Dispatcher,
-    style::{LayoutStyle, VisualStyle},
-    text::shaper::{TextAlign, TextOverflow, TextWrap},
-    tree::NodeId,
-};
-use ui_kit::{
+use ui::{
     controls::{
         button::{Button, ButtonTone, IconButton},
         feedback::{AlertBanner, Badge, BadgeTone, Spinner},
@@ -21,12 +13,18 @@ use ui_kit::{
         overlay::Dialog,
         virtual_list::{ScrollCallback, VirtualList, VirtualListModel},
     },
+    interaction::PopupId,
     kit::{
         context::UiContext,
         icon::IconName,
         surface::{ContentBox, EmptyState},
     },
+    math::{LogicalEdges, px},
+    runtime::types::Dispatcher,
+    style::{LayoutStyle, VisualStyle},
+    text::shaper::{TextAlign, TextOverflow, TextWrap},
     theme::{ControlSize, SurfaceRole, TextRole},
+    tree::NodeId,
 };
 use widget::services::LanguageState;
 
@@ -138,8 +136,8 @@ impl ManageAddressesDialog {
             return;
         };
         mounted.ignore_dismiss.set(true);
-        ctx.window.interaction.popups.discard(mounted.popup_id);
-        if ctx.window.tree.is_alive(mounted.scrim_node) {
+        ctx.window.discard_popup(mounted.popup_id);
+        if ctx.window.is_alive(mounted.scrim_node) {
             clear_subtree_layout_cache(ctx, mounted.scrim_node);
             ctx.window.remove_node(mounted.scrim_node);
         }
@@ -160,7 +158,7 @@ impl ManageAddressesDialog {
             .mounted
             .as_ref()
             .and_then(|m| m.input_text_node)
-            .is_some_and(|node| ctx.window.interaction.focus.focused() == Some(node));
+            .is_some_and(|node| ctx.window.focused_node() == Some(node));
 
         if needs_shell {
             self.close(ctx);
@@ -219,7 +217,7 @@ impl ManageAddressesDialog {
             if !needs_shell {
                 restore_focus = mounted
                     .input_text_node
-                    .is_some_and(|node| ctx.window.interaction.focus.focused() == Some(node));
+                    .is_some_and(|node| ctx.window.focused_node() == Some(node));
             }
             let body_slot = mounted.body_slot;
             let env = DialogRenderEnv {
@@ -233,10 +231,7 @@ impl ManageAddressesDialog {
                 mounted.input_text_node = input_node;
             }
             if restore_focus && let Some(node) = input_node {
-                ctx.window
-                    .interaction
-                    .focus
-                    .focus(&ctx.window.tree, node, false);
+                ctx.window.focus_node(node, false);
             }
             self.body_dirty = false;
         }
@@ -386,12 +381,13 @@ impl ManageAddressesDialog {
                     submit_wake.wake();
                 },
             );
-        if let Some(content) = ctx.window.texts.get_mut(input_text_node)
+        if let Some(mut content) = ctx.window.text_content(input_text_node).cloned()
             && let Some(style) = content.style_override.as_mut()
         {
             style.wrap = TextWrap::NoWrap;
             style.overflow = TextOverflow::Ellipsis;
             style.max_lines = Some(1);
+            ctx.window.set_text_content(input_text_node, content);
         }
 
         let add_wrap = ctx.mount_box(
@@ -639,8 +635,7 @@ impl Default for ManageAddressesDialog {
 fn root_window_size(ctx: &UiContext<'_>) -> (f32, f32) {
     let root = ctx.root();
     ctx.window
-        .tree
-        .geometry(root)
+        .node_geometry(root)
         .map(|g| {
             (
                 g.world_rect.size.width.value(),

@@ -7,16 +7,14 @@ use i18n::{I18n, Locale, Translate};
 use market_model::{CapabilityId, InstrumentSelection, ListingKey, VenueId, VenueRoute};
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
-use ui_core::{
+use ui::{
     headless::{HeadlessApp, HeadlessBackend},
-    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
-    platform::types::Dispatcher,
-    style::LayoutStyle,
-    tree::NodeId,
-};
-use ui_kit::{
     kit::{context::UiContext, icon::IconName, surface::CanvasRoot},
+    math::{LogicalPoint, LogicalSize, ScaleFactor, px},
+    runtime::types::Dispatcher,
+    style::LayoutStyle,
     theme::{ThemeConfig, ThemeSignal},
+    tree::NodeId,
 };
 use widget::prelude::*;
 
@@ -69,7 +67,7 @@ impl Widget for NoteWidget {
         ctx.ui.mount_text(
             init.body_slot,
             SmolStr::new_static("note body"),
-            ui_kit::theme::TextRole::Body,
+            ui::theme::TextRole::Body,
             ctx.ui.theme.palette.text_primary,
             LayoutStyle::default(),
         );
@@ -121,7 +119,7 @@ impl InstrumentTabWidget for MockCandleView {
         ctx.ui.mount_text(
             body_slot,
             SmolStr::new_static("candle"),
-            ui_kit::theme::TextRole::Body,
+            ui::theme::TextRole::Body,
             ctx.ui.theme.palette.text_primary,
             LayoutStyle::default(),
         );
@@ -164,7 +162,7 @@ fn split_dock_swap_maximize_preserve_live_widgets_without_remount() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::CpuReference);
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
     let win = headless
         .create_window(
             "Pane Layout Test",
@@ -172,9 +170,9 @@ fn split_dock_swap_maximize_preserve_live_widgets_without_remount() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let theme = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
     let host = WidgetHost::new(
-        &mut headless.app.reactive,
+        headless.reactive_mut(),
         rt.handle().clone(),
         Dispatcher::new(),
         theme,
@@ -187,14 +185,14 @@ fn split_dock_swap_maximize_preserve_live_widgets_without_remount() {
     registry.register_widget::<NoteWidget>().expect("register");
 
     let canvas = {
-        let th = host.current_theme(&headless.app.reactive);
+        let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
         CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
     };
 
     let doc = WorkspacesDocument::single_default("Desk 1");
     let mut manager = {
-        let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         WorkspaceManager::mount(
             window,
             reactive,
@@ -211,7 +209,7 @@ fn split_dock_swap_maximize_preserve_live_widgets_without_remount() {
 
     let note_id = WidgetId::new_static("test.note");
     let (pane_b, pane_c) = {
-        let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         assert!(manager.set_pane_widget(&pane_a, &note_id, window, reactive, &registry, &host));
         let b = manager
             .split_pane(
@@ -238,7 +236,7 @@ fn split_dock_swap_maximize_preserve_live_widgets_without_remount() {
 
     headless.step_window(win, 16.6).expect("step");
     {
-        let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         assert!(manager.stage_mut().dock_pane(
             &pane_c,
             &pane_a,
@@ -261,7 +259,7 @@ fn split_dock_swap_maximize_preserve_live_widgets_without_remount() {
     assert_eq!(manager.stage().maximized_pane(), Some(&pane_a));
     headless.step_window(win, 16.6).expect("step");
     {
-        let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         assert!(
             manager
                 .stage_mut()
@@ -277,8 +275,7 @@ fn split_dock_swap_maximize_preserve_live_widgets_without_remount() {
         let geom = headless
             .window(win)
             .expect("win")
-            .tree
-            .geometry(node)
+            .node_geometry(node)
             .expect("geometry");
         assert!(geom.world_rect.size.width.value() >= 200.0);
         assert!(geom.world_rect.size.height.value() >= 120.0);
@@ -291,7 +288,7 @@ fn ratio_is_immutable_under_shrink_and_sash_drag_cancel_restores_exact_ratio() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::CpuReference);
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
     let win = headless
         .create_window(
             "Ratio Test",
@@ -299,9 +296,9 @@ fn ratio_is_immutable_under_shrink_and_sash_drag_cancel_restores_exact_ratio() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let theme = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
     let host = WidgetHost::new(
-        &mut headless.app.reactive,
+        headless.reactive_mut(),
         rt.handle().clone(),
         Dispatcher::new(),
         theme,
@@ -309,7 +306,7 @@ fn ratio_is_immutable_under_shrink_and_sash_drag_cancel_restores_exact_ratio() {
     );
     let registry = WidgetRegistry::new();
     let canvas = {
-        let th = host.current_theme(&headless.app.reactive);
+        let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
         CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
     };
@@ -342,7 +339,7 @@ fn ratio_is_immutable_under_shrink_and_sash_drag_cancel_restores_exact_ratio() {
     };
 
     let mut manager = {
-        let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         WorkspaceManager::mount(
             window,
             reactive,
@@ -372,8 +369,7 @@ fn ratio_is_immutable_under_shrink_and_sash_drag_cancel_restores_exact_ratio() {
         let geom = headless
             .window(win)
             .expect("win")
-            .tree
-            .geometry(node)
+            .node_geometry(node)
             .expect("geom");
         assert!(geom.world_rect.size.height.value() >= 100.0);
         assert!(geom.world_rect.size.width.value() >= 100.0);
@@ -425,7 +421,7 @@ fn tab_drag_out_to_split_moves_tab_config_and_warm_snapshot() {
         .enable_all()
         .build()
         .expect("rt");
-    let mut headless = HeadlessApp::new(HeadlessBackend::CpuReference);
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
     let win = headless
         .create_window(
             "Tabs Drag Test",
@@ -433,9 +429,9 @@ fn tab_drag_out_to_split_moves_tab_config_and_warm_snapshot() {
             ScaleFactor::ONE,
         )
         .expect("win");
-    let theme = ThemeSignal::new(&mut headless.app.reactive, ThemeConfig::default());
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
     let host = WidgetHost::new(
-        &mut headless.app.reactive,
+        headless.reactive_mut(),
         rt.handle().clone(),
         Dispatcher::new(),
         theme,
@@ -447,13 +443,13 @@ fn tab_drag_out_to_split_moves_tab_config_and_warm_snapshot() {
         .expect("register");
 
     let canvas = {
-        let th = host.current_theme(&headless.app.reactive);
+        let th = host.current_theme(headless.reactive());
         let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
         CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
     };
     let doc = WorkspacesDocument::single_default("Tabs");
     let mut manager = {
-        let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         WorkspaceManager::mount(
             window,
             reactive,
@@ -468,7 +464,7 @@ fn tab_drag_out_to_split_moves_tab_config_and_warm_snapshot() {
     let pane_a = manager.stage().pane_ids()[0].clone();
     let candle_id = WidgetId::new_static("test.candlestick");
     let new_pane = {
-        let (window, reactive) = headless.app.window_and_reactive_mut(win).expect("win");
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
         assert!(manager.set_pane_widget(&pane_a, &candle_id, window, reactive, &registry, &host));
         let first_tab = manager
             .stage()
