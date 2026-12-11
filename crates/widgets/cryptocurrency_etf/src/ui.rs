@@ -19,7 +19,7 @@ use ui::{
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextStyle, TextWrap},
-    theme::{ControlSize, TextRole, Theme, blend_over},
+    theme::{ControlSize, TextRole},
     tree::NodeId,
 };
 use widget::services::LanguageState;
@@ -79,10 +79,6 @@ pub struct BodyShell {
     pub x_axis_row: NodeId,
 }
 
-pub fn body_surface_color(theme: &Theme) -> ui::color::Color {
-    blend_over(theme.palette.glass_panel, theme.palette.canvas)
-}
-
 pub fn clear_children_and_layout_cache(ctx: &mut UiContext<'_>, parent: NodeId) {
     ctx.clear_children(parent);
     invalidate_ancestors_layout(ctx, parent);
@@ -130,7 +126,6 @@ pub fn mount_body_shell(
     lang: &LanguageState,
 ) -> BodyShell {
     clear_children_and_layout_cache(ctx, body_slot);
-    let bg = body_surface_color(&ctx.theme);
     let divider = ctx.theme.palette.divider;
 
     let body_root = ctx.mount_box(
@@ -140,7 +135,7 @@ pub fn mount_body_shell(
             .fill()
             .min_size(px(0.0), px(0.0))
             .overflow_hidden(),
-        VisualStyle::default().with_background(bg),
+        VisualStyle::default(),
     );
 
     let controls_bar = ctx.mount_box(
@@ -772,9 +767,8 @@ pub fn render_empty_asset_body(ctx: &mut UiContext<'_>, shell: &BodyShell, lang:
 }
 
 pub fn apply_shell_theme(ctx: &mut UiContext<'_>, shell: &BodyShell, lang: &LanguageState) {
-    let bg = body_surface_color(&ctx.theme);
     let divider = ctx.theme.palette.divider;
-    ctx.set_visual_style(shell.body_root, VisualStyle::default().with_background(bg));
+    ctx.set_visual_style(shell.body_root, VisualStyle::default());
     let divider_vis = VisualStyle::default().with_background(divider);
     ctx.set_visual_style(shell.controls_divider, divider_vis.clone());
     ctx.set_visual_style(shell.left_divider, divider_vis.clone());

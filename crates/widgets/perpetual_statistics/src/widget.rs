@@ -23,7 +23,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, LogicalSize, px},
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextContent},
-    theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
+    theme::{ControlSize, SurfaceRole, TextRole},
     tree::NodeId,
 };
 use widget::prelude::*;
@@ -193,7 +193,6 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
 
     fn mount_view(body_slot: NodeId, toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
         let divider_col = ctx.ui.theme.palette.divider;
-        let body_bg = body_surface_color(&ctx.ui.theme);
 
         let body_root = ctx.ui.mount_box(
             body_slot,
@@ -202,7 +201,7 @@ impl<M: PerpetualStatisticsMetric> InstrumentTabWidget for PerpetualStatisticsWi
                 .fill()
                 .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
-            VisualStyle::default().with_background(body_bg),
+            VisualStyle::default(),
         );
 
         let legend_strip = ctx.ui.mount_surface(
@@ -1112,7 +1111,6 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
 
     fn render_body(&mut self, ctx: &mut WidgetContext<'_>) {
         let divider_col = ctx.ui.theme.palette.divider;
-        let body_bg = body_surface_color(&ctx.ui.theme);
         let is_narrow = ctx.ui.window.viewport().width.value() < NARROW_BREAKPOINT_PX;
         let left_w = if is_narrow {
             NARROW_LEFT_AXIS_WIDTH_PX
@@ -1125,10 +1123,8 @@ impl<M: PerpetualStatisticsMetric> PerpetualStatisticsWidget<M> {
             RIGHT_AXIS_WIDTH_PX
         };
 
-        ctx.ui.set_visual_style(
-            self.body_root,
-            VisualStyle::default().with_background(body_bg),
-        );
+        ctx.ui
+            .set_visual_style(self.body_root, VisualStyle::default());
         ctx.ui.set_visual_style(
             self.header_divider,
             VisualStyle::default().with_background(divider_col),
@@ -1482,10 +1478,6 @@ fn estimate_plot_size(viewport: LogicalSize, has_left_axis: bool) -> LogicalSize
     let w = (viewport.width.value() - left - right - 16.0).max(120.0);
     let h = (viewport.height.value() - 36.0 - LEGEND_HEIGHT_PX - X_AXIS_HEIGHT_PX - 12.0).max(96.0);
     LogicalSize::new(px(w), px(h))
-}
-
-fn body_surface_color(theme: &Theme) -> ui::color::Color {
-    blend_over(theme.palette.glass_panel, theme.palette.canvas)
 }
 
 fn clear_subtree(ui: &mut UiContext<'_>, parent: NodeId) {

@@ -14,13 +14,13 @@ use crate::{
         HeadlessApp, HeadlessBackend, ImageDiffMetrics, RegionStats, RenderStats, RgbaImage,
     },
     interaction::{PopupKind, PopupPlacement, PopupSide},
-    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
+    math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2, px},
     render::types::RendererBackend,
     resources::{DecodedImage, ImageContent, ResourceId},
     scene::DisplayList,
     style::{
-        FocusRingStyle, InheritValue, InheritedPatch, LayoutStyle, NodeStateStyle, RimLightStyle,
-        StateStyleTarget, VisualStyle,
+        AmbientSpotlight, CanvasBackdrop, FocusRingStyle, InheritValue, InheritedPatch,
+        LayoutStyle, NodeStateStyle, ProgressiveFrost, StateStyleTarget, VisualStyle,
     },
     text::{
         atlas::GlyphAtlas,
@@ -757,13 +757,7 @@ fn app_and_window_facade_dead_nodes_a11y_actions_and_editor_paths_covered() {
             .create_box(
                 r,
                 LayoutStyle::default().size(px(80.0), px(40.0)),
-                VisualStyle::default().with_rim(RimLightStyle {
-                    top_highlight: Color::WHITE,
-                    side_highlight: Color::WHITE,
-                    bottom_hairline: Color::hex(0x334455),
-                    inner_top_sheen: Color::TRANSPARENT,
-                    sheen_depth_px: 0.0,
-                }),
+                VisualStyle::default().with_border(px(1.0), Color::hex(0x334455)),
             )
             .unwrap();
         w.set_state_style(
@@ -1075,6 +1069,68 @@ fn app_and_window_facade_dead_nodes_a11y_actions_and_editor_paths_covered() {
             avail_max,
         );
     }
+
+    struct OkRender;
+    impl RendererBackend for OkRender {
+        fn backend_name(&self) -> &'static str {
+            "ok"
+        }
+        fn render_frame(
+            &mut self,
+            _dl: &DisplayList,
+            _motion: &MotionTable,
+            _atlas: &mut GlyphAtlas,
+        ) -> Result<RenderStats, RenderError> {
+            Ok(RenderStats::default())
+        }
+        fn render_motion_only(
+            &mut self,
+            _dl: &DisplayList,
+            _motion: &MotionTable,
+            _atlas: &mut GlyphAtlas,
+        ) -> Result<RenderStats, RenderError> {
+            Ok(RenderStats::default())
+        }
+        fn completed_fence(&self) -> u64 {
+            0
+        }
+        fn readback(&mut self) -> Result<RgbaImage, RenderError> {
+            Err(RenderError::Readback("unused".into()))
+        }
+    }
+
+    let mut ok_render = OkRender;
+    let bwid = raw_app.create_window("b", LogicalSize::new(px(80.0), px(80.0)), ScaleFactor::ONE);
+    let bd = CanvasBackdrop {
+        base: Color::hex(0x18181C),
+        spotlight: AmbientSpotlight {
+            origin_norm: Vec2::new(0.5, 0.0),
+            spread_norm: Vec2::new(1.0, 0.9),
+            color: Color::hex(0x48BFFF),
+            core_intensity: 0.22,
+            glow_intensity: 0.14,
+            falloff_power: 1.5,
+        },
+        frost: ProgressiveFrost {
+            top_height: px(48.0),
+            bottom_height: px(48.0),
+            tint: Color::rgba8(200, 228, 255, 16),
+            diffusion: 0.65,
+            grain: 0.008,
+        },
+    };
+    raw_app
+        .step_window_with(bwid, 0.016, 0.016, &mut ok_render)
+        .unwrap();
+    raw_app
+        .window_mut(bwid)
+        .unwrap()
+        .set_canvas_backdrop(Some(bd));
+    let bd_out = raw_app
+        .step_window_with(bwid, 0.032, 0.016, &mut ok_render)
+        .unwrap();
+    assert!(bd_out.motion_only_update);
+    assert!(raw_app.close_window(bwid));
 
     assert!(raw_app.close_window(rwid));
     assert!(raw_app.window_and_reactive_mut(rwid).is_none());

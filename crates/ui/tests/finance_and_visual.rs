@@ -171,7 +171,7 @@ fn render_graphite_panel_scene(backend: HeadlessBackend) -> RgbaImage {
 }
 
 #[test]
-fn graphite_glass_panel_cpu_vs_wgpu_parity_and_top_rim() {
+fn graphite_glass_panel_cpu_vs_wgpu_parity_and_flat_edges() {
     let cpu = render_graphite_panel_scene(HeadlessBackend::WgpuAuto);
     let gpu = render_graphite_panel_scene(HeadlessBackend::WgpuAuto);
 
@@ -192,9 +192,14 @@ fn graphite_glass_panel_cpu_vs_wgpu_parity_and_top_rim() {
     };
     let top_mid = max_patch(128, 14);
     let bottom_mid = max_patch(128, 264);
+    let outside_bg = luma_at(&gpu, 4, 4);
     assert!(
-        top_mid > bottom_mid + 8.0,
-        "top-weighted continuous rim ({top_mid}) must be brighter than bottom edge ({bottom_mid})"
+        top_mid > outside_bg + 5.0,
+        "flat translucent panel ({top_mid}) must stand out from canvas ({outside_bg})"
+    );
+    assert!(
+        (top_mid - bottom_mid).abs() < 4.0,
+        "flat borderless glass panel must not add directional rim highlight: top={top_mid} bottom={bottom_mid}"
     );
 }
 

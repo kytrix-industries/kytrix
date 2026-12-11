@@ -5,7 +5,7 @@ use crate::{
     color::Color,
     math::{LogicalPoint, LogicalPx, px},
     reactive::{ReactiveRuntime, Signal},
-    style::{FocusRingStyle, GradientKind, GradientStyle, RimLightStyle, ShadowStyle, VisualStyle},
+    style::{FocusRingStyle, GradientKind, GradientStyle, ShadowStyle, VisualStyle},
     text::shaper::TextStyle,
 };
 
@@ -162,8 +162,6 @@ default_tokens!(MotionTokens {
     overlay_scale_from: f32 = 0.97,
     overlay_enter_offset_px: f32 = 4.0,
     overlay_exit_offset_px: f32 = 3.0,
-    rim_boost_hover: f32 = 1.30,
-    rim_boost_press: f32 = 0.82,
 });
 
 default_tokens!(ChartGlowTokens {
@@ -218,17 +216,11 @@ define_palette! { |up, down, red, accent, warning, info| {
     canvas: Color = h(0x18181C),
     canvas_ambient: Color = h(0x23222A),
     titlebar: Color = h(0x1E1D23),
-    glass_panel: Color = rgba(45.0, 44.0, 51.0, 0.88),
-    glass_panel_top: Color = rgba(50.0, 49.0, 56.0, 0.88),
-    glass_panel_bottom: Color = rgba(41.0, 40.0, 46.0, 0.88),
+    glass_panel: Color = rgba(45.0, 44.0, 51.0, 0.80),
     glass_overlay: Color = rgba(36.0, 36.0, 42.0, 0.92),
-    glass_overlay_top: Color = rgba(40.0, 40.0, 47.0, 0.92),
-    glass_overlay_bottom: Color = rgba(31.0, 31.0, 37.0, 0.92),
     content: Color = h(0x212026),
     content_border: Color = w(0.016),
     control: Color = h(0x3F3E49),
-    control_top: Color = h(0x474652),
-    control_bottom: Color = h(0x373640),
     control_subtle: Color = h(0x2A2931),
     hover_veil: Color = w(0.025),
     active_veil: Color = Color::srgb(0.0, 0.0, 0.0, 0.16),
@@ -239,13 +231,10 @@ define_palette! { |up, down, red, accent, warning, info| {
     text_muted: Color = h(0x858380),
     text_dim: Color = h(0x575554),
     accent: Color = accent,
-    accent_top: Color = h(0xE8E2D6),
-    accent_bottom: Color = h(0xC8C0B0),
     accent_hover: Color = h(0xEAE4D8),
     accent_press: Color = h(0xC4BCB0),
     accent_soft: Color = accent.with_opacity(0.055),
     accent_border: Color = accent.with_opacity(0.34),
-    accent_cta_border: Color = w(0.24),
     on_accent: Color = h(0x151311),
     focus_ring: Color = accent.with_opacity(0.68),
     market_up: Color = up,
@@ -262,14 +251,7 @@ define_palette! { |up, down, red, accent, warning, info| {
     info_soft: Color = info.with_opacity(0.065),
     chart_series: [Color; 6] = [h(0xE5A84B), h(0x7DA5D8), h(0xB29AF0), h(0x5CC2B6), h(0xE57A9E), h(0xA8A6A1)],
     grid_line: Color = w(0.012),
-    panel_rim: RimLightStyle = RimLightStyle::new(w(0.062), w(0.020), w(0.007), Color::TRANSPARENT, 0.0),
-    overlay_rim: RimLightStyle = RimLightStyle::new(w(0.082), w(0.028), w(0.009), Color::TRANSPARENT, 0.0),
-    control_rim: RimLightStyle = RimLightStyle::new(w(0.038), w(0.010), w(0.032), w(0.014), 2.0),
-    panel_shadow: ShadowStyle = sh(5.0, 16.0, -2.0, 0.54),
-    panel_inner_shadow: ShadowStyle = sh(-1.5, 10.0, 0.0, 0.30),
     overlay_shadow: ShadowStyle = sh(12.0, 30.0, -4.0, 0.72),
-    overlay_inner_shadow: ShadowStyle = sh(-1.5, 12.0, 0.0, 0.36),
-    control_shadow: ShadowStyle = sh(2.0, 5.0, 0.0, 0.44),
     glow: ChartGlowTokens = ChartGlowTokens::default(),
 }}
 
@@ -328,59 +310,29 @@ pub struct Theme {
 fn build_surfaces(p: &TerminalPalette, r: &RadiusTokens) -> [Arc<VisualStyle>; 6] {
     let grad = |kind, start, end| GradientStyle { kind, start, end };
     let v = || VisualStyle::default();
-    let glass = |blur, bg, t, b, rad, rim, s0, s1| {
-        Arc::new(
-            v().with_backdrop_blur(px(blur))
-                .with_background(bg)
-                .with_gradient(grad(GradientKind::Vertical, t, b))
-                .with_radius(rad)
-                .with_rim(rim)
-                .with_shadow(s0)
-                .with_inner_shadow(s1),
-        )
-    };
     [
         Arc::new(v().with_background(p.canvas).with_gradient(grad(
             GradientKind::Radial,
             p.canvas_ambient,
             p.canvas,
         ))),
-        glass(
-            PANEL_BACKDROP_BLUR_PX,
-            p.glass_panel,
-            p.glass_panel_top,
-            p.glass_panel_bottom,
-            r.panel,
-            p.panel_rim,
-            p.panel_shadow,
-            p.panel_inner_shadow,
+        Arc::new(
+            v().with_backdrop_blur(px(PANEL_BACKDROP_BLUR_PX))
+                .with_background(p.glass_panel)
+                .with_radius(r.panel),
         ),
-        glass(
-            OVERLAY_BACKDROP_BLUR_PX,
-            p.glass_overlay,
-            p.glass_overlay_top,
-            p.glass_overlay_bottom,
-            r.overlay,
-            p.overlay_rim,
-            p.overlay_shadow,
-            p.overlay_inner_shadow,
+        Arc::new(
+            v().with_backdrop_blur(px(OVERLAY_BACKDROP_BLUR_PX))
+                .with_background(p.glass_overlay)
+                .with_radius(r.overlay)
+                .with_shadow(p.overlay_shadow),
         ),
         Arc::new(
             v().with_background(p.content)
                 .with_radius(r.control)
                 .with_border(px(1.0), p.content_border),
         ),
-        Arc::new(
-            v().with_background(p.control)
-                .with_gradient(grad(
-                    GradientKind::Vertical,
-                    p.control_top,
-                    p.control_bottom,
-                ))
-                .with_radius(r.control)
-                .with_rim(p.control_rim)
-                .with_shadow(p.control_shadow),
-        ),
+        Arc::new(v().with_background(p.control).with_radius(r.control)),
         VisualStyle::default_arc(),
     ]
 }

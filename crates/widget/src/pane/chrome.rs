@@ -546,7 +546,6 @@ impl PaneChrome {
                 (
                     VisualStyle::default()
                         .with_background(ctx.theme.palette.control)
-                        .with_border(px(1.0), ctx.theme.palette.control_rim.bottom_hairline)
                         .with_radius(ctx.theme.radius.control),
                     if tab.pinned {
                         ctx.theme.palette.text_primary

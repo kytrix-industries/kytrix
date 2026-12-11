@@ -18,7 +18,7 @@ use ui::{
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
-    theme::{SurfaceRole, TextRole, blend_over},
+    theme::{SurfaceRole, TextRole},
     tree::NodeId,
 };
 use widget::services::LanguageState;
@@ -87,7 +87,6 @@ pub fn render_body(
 ) -> Vec<(u64, NodeId)> {
     clear_children_and_layout_cache(ctx, body_slot);
 
-    let surface_bg = blend_over(ctx.theme.palette.glass_panel, ctx.theme.palette.canvas);
     let container = ctx.mount_box(
         body_slot,
         LayoutStyle::default()
@@ -95,7 +94,7 @@ pub fn render_body(
             .fill()
             .min_size(px(0.0), px(0.0))
             .overflow_hidden(),
-        VisualStyle::default().with_background(surface_bg),
+        VisualStyle::default(),
     );
 
     let columns = build_columns(state.lang);

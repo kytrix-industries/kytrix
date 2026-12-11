@@ -12,7 +12,7 @@ use std::{
 use config::{AccountMeta, AccountWalletKind, AppConfig};
 use data_core::{DownloadTask, WsConnectionMetrics};
 use i18n::{Locale, Translate};
-use jiff::Timestamp;
+use jiff::{Timestamp, tz::TimeZone};
 use kytrix_model::{AuthSessionState, PlanCode, SessionEntitlements, WalletKind};
 use market_model::{VenueId, VenueLoadState};
 use smol_str::{SmolStr, format_smolstr};
@@ -21,10 +21,7 @@ use ui::{
     app::Window,
     controls::button::{Button, ButtonTone},
     event::{InputKind, KeyCode, KeyState, Modifiers},
-    kit::{
-        context::UiContext,
-        surface::{CanvasRoot, GlassOverlay},
-    },
+    kit::{context::UiContext, surface::GlassOverlay},
     math::{LogicalEdges, LogicalSize, px},
     reactive::ReactiveRuntime,
     runtime::types::Dispatcher,
@@ -46,9 +43,9 @@ use crate::{
         services::{ShellServices, format_instrument_label, theme_config_from_app_config},
     },
     chrome::{
-        PeekAccountSummary, PeekWorkspaceAction, PeekWorkspaceOverlay, STATUSBAR_HEIGHT, StatusBar,
-        TITLEBAR_HEIGHT, TitleBar, TitleBarAction, TitleBarState, VenuesPopover,
-        VenuesPopoverAction,
+        BACKDROP_QUANTIZE_SECS, PeekAccountSummary, PeekWorkspaceAction, PeekWorkspaceOverlay,
+        STATUSBAR_HEIGHT, StatusBar, TITLEBAR_HEIGHT, TitleBar, TitleBarAction, TitleBarState,
+        VenuesPopover, VenuesPopoverAction, evaluate_circadian_backdrop,
     },
     market_hours::{GlobalSessionsSnapshot, evaluate_global_sessions},
     selector::InstrumentSelectorModal,
@@ -63,6 +60,7 @@ use crate::{
 };
 
 const WORKSPACE_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
+pub const WORKSPACE_INSET_X_PX: f32 = 8.0;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ShellHostCommand {
@@ -93,6 +91,7 @@ pub struct ShellApp {
     recovery_dismiss_requested: Rc<Cell<bool>>,
     canvas_node: NodeId,
     middle_stage_node: NodeId,
+    workspace_slot_node: NodeId,
     overlay_root: NodeId,
     pending_pickers: PendingPickerQueue,
     pending_commands: PendingCommandQueue,
@@ -109,8 +108,10 @@ pub struct ShellApp {
     macos_insets: bool,
     last_cursor: ui::style::Cursor,
     last_sessions_sec: i64,
+    last_backdrop_bucket: i64,
     cached_sessions: GlobalSessionsSnapshot,
     now_fn: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    backdrop_tz: TimeZone,
     chrome_dirty: bool,
     last_titlebar_state: Option<TitleBarState>,
 }
@@ -140,6 +141,26 @@ impl ShellApp {
         dispatcher: Dispatcher,
         macos_insets: bool,
         now_fn: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    ) -> Self {
+        Self::mount_with_clock_and_tz(
+            window,
+            reactive,
+            services,
+            dispatcher,
+            macos_insets,
+            now_fn,
+            TimeZone::system(),
+        )
+    }
+
+    pub fn mount_with_clock_and_tz(
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        services: ShellServices,
+        dispatcher: Dispatcher,
+        macos_insets: bool,
+        now_fn: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+        backdrop_tz: TimeZone,
     ) -> Self {
         let i18n_store = Arc::new(i18n_locales::load_embedded().expect("embedded i18n locales"));
         let initial_cfg = services.config.current();
@@ -228,10 +249,30 @@ impl ShellApp {
         let workspace_store = Arc::new(workspace_store);
         let initial_doc: WorkspacesDocument = workspace_store.current();
 
+        let now_ts = now_fn();
         let theme = host.current_theme(reactive);
-        let (canvas_node, titlebar, middle_stage_node, statusbar, overlay_root, peek_overlay) = {
+        window.set_canvas_backdrop(Some(evaluate_circadian_backdrop(
+            now_ts,
+            &backdrop_tz,
+            theme.palette.canvas,
+        )));
+        let (
+            canvas_node,
+            titlebar,
+            middle_stage_node,
+            workspace_slot_node,
+            statusbar,
+            overlay_root,
+            peek_overlay,
+        ) = {
             let mut ui = UiContext::new(window, Arc::clone(&theme));
-            let canvas = CanvasRoot::mount(&mut ui, LayoutStyle::default().column().fill());
+            let root = ui.root();
+            ui.set_layout_style(root, LayoutStyle::default().fill());
+            let canvas = ui.mount_box(
+                root,
+                LayoutStyle::default().column().fill(),
+                VisualStyle::default(),
+            );
             let title_slot = ui.mount_box(
                 canvas,
                 LayoutStyle::default()
@@ -247,8 +288,17 @@ impl ShellApp {
                     .column()
                     .width_percent(1.0)
                     .flex_grow(1.0)
-                    .min_height(px(0.0))
-                    .overflow_hidden(),
+                    .min_size(px(0.0), px(0.0))
+                    .relative(),
+                VisualStyle::default(),
+            );
+            let workspace_slot = ui.mount_box(
+                middle,
+                LayoutStyle::default()
+                    .column()
+                    .fill()
+                    .min_size(px(0.0), px(0.0))
+                    .padding(LogicalEdges::xy(px(WORKSPACE_INSET_X_PX), px(0.0))),
                 VisualStyle::default(),
             );
             let status_slot = ui.mount_box(
@@ -265,13 +315,13 @@ impl ShellApp {
             let tb = TitleBar::mount(window, title_slot, &theme);
             let sb = StatusBar::mount(window, status_slot, canvas, &theme);
             let peek = PeekWorkspaceOverlay::mount(window, middle, &theme);
-            (canvas, tb, middle, sb, canvas, peek)
+            (canvas, tb, middle, workspace_slot, sb, canvas, peek)
         };
 
         let mut manager = WorkspaceManager::mount(
             window,
             reactive,
-            middle_stage_node,
+            workspace_slot_node,
             initial_doc,
             &registry,
             &host,
@@ -298,7 +348,6 @@ impl ShellApp {
         let market_ws_rx = services.market_ws_metrics.clone();
         let kytrix_ws_rx = services.kytrix_ws_metrics.clone();
 
-        let now_ts = now_fn();
         let cached_sessions = evaluate_global_sessions(now_ts);
 
         let mut app = Self {
@@ -318,6 +367,7 @@ impl ShellApp {
             recovery_dismiss_requested: Rc::new(Cell::new(false)),
             canvas_node,
             middle_stage_node,
+            workspace_slot_node,
             overlay_root,
             pending_pickers,
             pending_commands,
@@ -334,8 +384,10 @@ impl ShellApp {
             macos_insets,
             last_cursor: ui::style::Cursor::Default,
             last_sessions_sec: now_ts.as_second(),
+            last_backdrop_bucket: now_ts.as_second().div_euclid(BACKDROP_QUANTIZE_SECS),
             cached_sessions,
             now_fn,
+            backdrop_tz,
             chrome_dirty: true,
             last_titlebar_state: None,
         };
@@ -413,6 +465,10 @@ impl ShellApp {
 
     pub fn titlebar(&self) -> &TitleBar {
         &self.titlebar
+    }
+
+    pub const fn workspace_slot_node(&self) -> NodeId {
+        self.workspace_slot_node
     }
 
     pub fn has_recovery_alert(&self) -> bool {
@@ -601,6 +657,16 @@ impl ShellApp {
             self.last_sessions_sec = now_ts.as_second();
             self.cached_sessions = evaluate_global_sessions(now_ts);
             self.chrome_dirty = true;
+        }
+        let backdrop_bucket = now_ts.as_second().div_euclid(BACKDROP_QUANTIZE_SECS);
+        if backdrop_bucket != self.last_backdrop_bucket {
+            self.last_backdrop_bucket = backdrop_bucket;
+            let base = self.host.current_theme(reactive).palette.canvas;
+            window.set_canvas_backdrop(Some(evaluate_circadian_backdrop(
+                now_ts,
+                &self.backdrop_tz,
+                base,
+            )));
         }
 
         self.manager
@@ -911,10 +977,14 @@ impl ShellApp {
             format_instrument_label(&snap, sel, &tr_fmt)
         });
         let theme = self.host.current_theme(reactive);
-        let _ = window.set_visual_style(
-            self.canvas_node,
-            theme.surface_visual(ui::theme::SurfaceRole::Canvas),
-        );
+        let _ = window.set_visual_style(self.canvas_node, VisualStyle::default());
+        let now_ts = (self.now_fn)();
+        self.last_backdrop_bucket = now_ts.as_second().div_euclid(BACKDROP_QUANTIZE_SECS);
+        window.set_canvas_backdrop(Some(evaluate_circadian_backdrop(
+            now_ts,
+            &self.backdrop_tz,
+            theme.palette.canvas,
+        )));
         self.manager
             .refresh_theme_or_locale(window, reactive, &self.host);
         self.chrome_dirty = true;

@@ -106,15 +106,10 @@ fn button_hover_press_focus_visible_and_reduce_motion_gates() {
         mid.motion_only_update,
         "Default Button hover must use zero-layout motion_only_update fast path"
     );
-    let rim_mid = app
-        .window(win)
-        .expect("win")
-        .node_motion(glass_btn)
-        .rim_boost
-        .unwrap_or(1.0);
+    let fill_mid = app.window(win).expect("win").node_motion(glass_btn).fill;
     assert!(
-        rim_mid > 1.05,
-        "Default Button hover must boost top-weighted control rim, got {rim_mid}"
+        fill_mid.is_some(),
+        "Default Button hover must animate fill color via motion slot"
     );
 
     app.step_window(win, 80.0).expect("hover settle");

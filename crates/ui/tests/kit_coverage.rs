@@ -229,11 +229,11 @@ fn kit_context_icons_surfaces_and_interactive_full_coverage() {
             VisualStyle::default().with_background(Color::TRANSPARENT),
         );
         ctx.set_focusable(btn, ui::tree::FocusPolicy::TabStop);
-        attach_button_motion(&mut ctx, btn, Color::TRANSPARENT, None, false, false);
-        attach_button_motion(&mut ctx, btn, theme.palette.control, None, false, false);
-        attach_button_motion(&mut ctx, btn, theme.palette.accent, None, false, false);
-        attach_button_motion(&mut ctx, btn, theme.palette.content, None, false, false);
-        attach_button_motion(&mut ctx, btn, Color::TRANSPARENT, None, false, true);
+        attach_button_motion(&mut ctx, btn, Color::TRANSPARENT, None, false);
+        attach_button_motion(&mut ctx, btn, theme.palette.control, None, false);
+        attach_button_motion(&mut ctx, btn, theme.palette.accent, None, false);
+        attach_button_motion(&mut ctx, btn, theme.palette.content, None, false);
+        attach_button_motion(&mut ctx, btn, Color::TRANSPARENT, None, true);
         attach_row_motion(&mut ctx, btn, Color::TRANSPARENT, true);
         attach_row_motion(&mut ctx, btn, theme.palette.content, false);
         attach_input_motion(

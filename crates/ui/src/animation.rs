@@ -263,7 +263,7 @@ macro_rules! anim_enum {
 
 anim_enum! {
     RepeatMode { Once, Infinite }
-    PropertyKind { Opacity, TranslateX, TranslateY, ScaleX, ScaleY, Rotate, Fill, BorderColor, RimBoost, CustomScalar }
+    PropertyKind { Opacity, TranslateX, TranslateY, ScaleX, ScaleY, Rotate, Fill, BorderColor, CustomScalar }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -329,7 +329,6 @@ pub struct NodeMotionSnapshot {
     pub rotate_rad: f32,
     pub fill: Option<Color>,
     pub border_color: Option<Color>,
-    pub rim_boost: Option<f32>,
 }
 
 impl Default for NodeMotionSnapshot {
@@ -346,7 +345,6 @@ impl NodeMotionSnapshot {
         rotate_rad: 0.0,
         fill: None,
         border_color: None,
-        rim_boost: None,
     };
 
     pub fn is_effective_identity(self) -> bool {
@@ -358,7 +356,6 @@ impl NodeMotionSnapshot {
             && self.opacity.is_none_or(|o| (o - 1.0).abs() <= 1e-5)
             && self.fill.is_none()
             && self.border_color.is_none()
-            && self.rim_boost.is_none_or(|r| (r - 1.0).abs() <= 1e-5)
     }
 }
 
@@ -687,7 +684,6 @@ impl AnimationTimeline {
                 PropertyKind::Rotate => snap.rotate_rad = s(0.0),
                 PropertyKind::Fill => snap.fill = Some(e.current.as_color()),
                 PropertyKind::BorderColor => snap.border_color = Some(e.current.as_color()),
-                PropertyKind::RimBoost => snap.rim_boost = Some(s(1.0).max(0.0)),
                 PropertyKind::CustomScalar => {}
             }
         }
@@ -751,7 +747,7 @@ impl GpuMotionSlot {
         affine_row1: [0.0, 1.0, 0.0, 0.0],
         color_override: [0.0; 4],
         border_override: [0.0; 4],
-        params: [1.0, 0.0, 0.0, 1.0],
+        params: [1.0, 0.0, 0.0, 0.0],
     };
 
     fn with_affine(mut self, xf: Affine2D) -> Self {
@@ -803,7 +799,7 @@ impl GpuMotionSlot {
                 fin_f32(snap.opacity.unwrap_or(1.0), 1.0).clamp(0.0, 1.0),
                 f32::from(u8::from(snap.fill.is_some())),
                 f32::from(u8::from(snap.border_color.is_some())),
-                fin_f32(snap.rim_boost.unwrap_or(1.0), 1.0).clamp(0.0, 4.0),
+                0.0,
             ],
             ..Self::IDENTITY
         }
@@ -818,7 +814,7 @@ impl GpuMotionSlot {
 
     pub fn without_paint_overrides(mut self) -> Self {
         (self.color_override, self.border_override, self.params) =
-            ([0.0; 4], [0.0; 4], [self.params[0], 0.0, 0.0, 1.0]);
+            ([0.0; 4], [0.0; 4], [self.params[0], 0.0, 0.0, 0.0]);
         self
     }
 

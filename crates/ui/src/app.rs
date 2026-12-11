@@ -27,9 +27,9 @@ use crate::{
     reactive::{GenSlab, ReactiveRuntime, ScopeId},
     render::types::RendererBackend,
     resources::{ImageContent, ResourceManager},
-    scene::{DisplayList, paint_scene},
+    scene::{DisplayList, GpuAmbientBackdrop, paint_scene},
     style::{
-        InheritedPatch, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle,
+        CanvasBackdrop, InheritedPatch, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle,
         resolve_dirty_subtrees,
     },
     text::{
@@ -137,6 +137,8 @@ pub struct Window {
     viewport: LogicalSize,
     scale: ScaleFactor,
     clear_color: Color,
+    canvas_backdrop: Option<CanvasBackdrop>,
+    backdrop_dirty: bool,
     last_render_stats: RenderStats,
     frame_index: u64,
     clipboard: Box<dyn Clipboard>,
@@ -183,6 +185,8 @@ impl Window {
             viewport,
             scale,
             clear_color: Color::hex(0x0B0F17),
+            canvas_backdrop: None,
+            backdrop_dirty: false,
             last_render_stats: RenderStats::default(),
             frame_index: 0,
             clipboard: Box::new(String::new()),
@@ -228,6 +232,16 @@ impl Window {
         if self.clear_color != color {
             self.clear_color = color;
             self.mark_scene_dirty();
+        }
+    }
+    pub const fn canvas_backdrop(&self) -> Option<&CanvasBackdrop> {
+        self.canvas_backdrop.as_ref()
+    }
+    pub fn set_canvas_backdrop(&mut self, backdrop: Option<CanvasBackdrop>) {
+        if self.canvas_backdrop != backdrop {
+            self.canvas_backdrop = backdrop;
+            self.backdrop_dirty = true;
+            self.pacer.request_redraw();
         }
     }
     pub const fn frame_index(&self) -> u64 {
@@ -1504,7 +1518,7 @@ impl Window {
             let rbd = style
                 .rest
                 .border_color
-                .or_else(|| vis.map(|v| v.rim.map_or(v.border.color, |r| r.bottom_hairline)))
+                .or_else(|| vis.map(|v| v.border.color))
                 .unwrap_or(Color::TRANSPARENT);
             let cur = self.timeline.node_motion(node);
             let curve = TransitionCurve::Timed {
@@ -1544,12 +1558,6 @@ impl Window {
                 |f: fn(StateStyleTarget) -> Option<f32>| style.targets().any(|t| f(t).is_some());
             let sc = any_p(|t| t.scale) && tgt.scale.unwrap_or(1.0) != pt.scale.unwrap_or(1.0);
             for (en, prop, f, t) in [
-                (
-                    any_p(|t| t.rim_boost),
-                    PropertyKind::RimBoost,
-                    cur.rim_boost.unwrap_or(1.0),
-                    tgt.rim_boost.unwrap_or(1.0),
-                ),
                 (
                     sc,
                     PropertyKind::ScaleX,
@@ -1656,6 +1664,7 @@ impl Window {
 
     pub fn needs_work(&self) -> bool {
         self.scene_dirty
+            || self.backdrop_dirty
             || !self.has_ever_painted
             || self.tree.dirty.paint_dirty
             || self.tree.dirty.layout_dirty
@@ -1715,7 +1724,8 @@ impl Window {
             || self.tree.dirty.paint_dirty
             || self.tree.dirty.layout_dirty
             || !self.tree.dirty.style_cascade.is_empty();
-        if !structural && anim == 0 {
+        let bd_dirty = self.backdrop_dirty;
+        if !structural && anim == 0 && !bd_dirty {
             return Ok(FrameOutcome {
                 frame_index: self.frame_index,
                 idle: true,
@@ -1725,24 +1735,40 @@ impl Window {
         let vp = self.viewport_px();
         self.frame_index += 1;
         atlas.begin_frame(self.frame_index, renderer.completed_fence());
-        if !structural && anim > 0 && self.has_ever_painted {
-            let (changed, dmg) = self.motion.refresh_from_timeline_damage(&self.timeline);
-            if !changed {
+        if !structural {
+            let (motion_changed, dmg) = if anim > 0 {
+                self.motion.refresh_from_timeline_damage(&self.timeline)
+            } else {
+                (false, None)
+            };
+            self.backdrop_dirty = false;
+            if !motion_changed && !bd_dirty {
                 return Ok(FrameOutcome {
                     frame_index: self.frame_index,
                     idle: true,
                     ..Default::default()
                 });
             }
+            if bd_dirty {
+                let dpr = self.scale.value().max(1.0);
+                self.display_list.ambient_backdrop = self
+                    .canvas_backdrop
+                    .map(|b| GpuAmbientBackdrop::from_style(b, dpr));
+            }
             let stats = renderer.render_motion_only(&self.display_list, &self.motion, atlas)?;
             self.last_render_stats = stats;
             self.pacer
                 .record_rendered(now_s, stats.frame_time_us as f64 / 1000.0);
+            let damage_rect = if bd_dirty {
+                Some([0.0, 0.0, vp[0] as f32, vp[1] as f32])
+            } else {
+                clamp_damage(dmg, vp)
+            };
             return Ok(FrameOutcome {
                 frame_index: self.frame_index,
                 did_render: true,
                 motion_only_update: true,
-                damage_rect: clamp_damage(dmg, vp),
+                damage_rect,
                 render_stats: stats,
                 ..Default::default()
             });
@@ -1815,7 +1841,7 @@ impl Window {
         self.pacer
             .record_rendered(now_s, stats.frame_time_us as f64 / 1000.0);
         self.tree.clear_all_dirty_queues();
-        (self.scene_dirty, self.has_ever_painted) = (false, true);
+        (self.scene_dirty, self.backdrop_dirty, self.has_ever_painted) = (false, false, true);
         Ok(FrameOutcome {
             frame_index: self.frame_index,
             did_cascade,

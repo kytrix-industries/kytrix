@@ -20,7 +20,7 @@ use ui::{
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, TextRole, Theme, blend_over},
+    theme::{ControlSize, TextRole, Theme},
     tree::NodeId,
 };
 use widget::services::LanguageState;
@@ -101,7 +101,6 @@ fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
 
 pub fn mount_body_slots(ctx: &mut UiContext<'_>, body_slot: NodeId) -> BodySlots {
     clear_children_and_layout_cache(ctx, body_slot);
-    let surface_bg = blend_over(ctx.theme.palette.glass_panel, ctx.theme.palette.canvas);
     let root = ctx.mount_box(
         body_slot,
         LayoutStyle::default()
@@ -109,7 +108,7 @@ pub fn mount_body_slots(ctx: &mut UiContext<'_>, body_slot: NodeId) -> BodySlots
             .fill()
             .min_size(px(0.0), px(0.0))
             .overflow_hidden(),
-        VisualStyle::default().with_background(surface_bg),
+        VisualStyle::default(),
     );
     let filter_slot = ctx.mount_box(
         root,
@@ -150,11 +149,7 @@ pub fn mount_body_slots(ctx: &mut UiContext<'_>, body_slot: NodeId) -> BodySlots
 }
 
 pub fn refresh_body_slot_theme(ctx: &mut UiContext<'_>, slots: BodySlots) {
-    let surface_bg = blend_over(ctx.theme.palette.glass_panel, ctx.theme.palette.canvas);
-    ctx.set_visual_style(
-        slots.root,
-        VisualStyle::default().with_background(surface_bg),
-    );
+    ctx.set_visual_style(slots.root, VisualStyle::default());
     ctx.set_visual_style(
         slots.divider,
         VisualStyle::default().with_background(ctx.theme.palette.divider),

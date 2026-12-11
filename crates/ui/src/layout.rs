@@ -93,7 +93,6 @@ fn is_pure_circle(tree: &DomTree, node: NodeId, w: f32, h: f32, dpr: f32) -> boo
         && (w - h).abs() <= 0.75
         && tree.visual_style(node).is_some_and(|v| {
             v.border.width.0 <= 0.0
-                && v.rim.is_none()
                 && v.corner_radius
                     .to_array()
                     .iter()

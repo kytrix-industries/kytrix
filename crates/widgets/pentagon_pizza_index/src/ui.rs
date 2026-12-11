@@ -165,7 +165,6 @@ pub fn render_body(
     clear_children_and_layout_cache(ctx, body_slot);
 
     let palette = ctx.theme.palette;
-    let surface_bg = blend_over(palette.glass_panel, palette.canvas);
     let root = ctx.mount_box(
         body_slot,
         LayoutStyle::default()
@@ -176,7 +175,7 @@ pub fn render_body(
             .justify_center()
             .padding(LogicalEdges::all(px(14.0)))
             .overflow_hidden(),
-        VisualStyle::default().with_background(surface_bg),
+        VisualStyle::default(),
     );
 
     let Some(reading) = reading else {

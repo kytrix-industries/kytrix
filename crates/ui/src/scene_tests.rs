@@ -55,14 +55,13 @@ fn static_wgsl_rust_abi_layout_proof() {
     assert_eq!(offset_of!(GpuMotionSlot, border_override), 48);
     assert_eq!(offset_of!(GpuMotionSlot, params), 64);
 
-    assert_eq!(size_of::<EffectQuad>(), 240);
+    assert_eq!(size_of::<EffectQuad>(), 144);
     assert_eq!(offset_of!(EffectQuad, rect), 0);
     assert_eq!(offset_of!(EffectQuad, radii), 16);
     assert_eq!(offset_of!(EffectQuad, fills), 32);
     assert_eq!(offset_of!(EffectQuad, border_shadow), 64);
-    assert_eq!(offset_of!(EffectQuad, rim), 128);
-    assert_eq!(offset_of!(EffectQuad, metrics), 192);
-    assert_eq!(offset_of!(EffectQuad, meta), 216);
+    assert_eq!(offset_of!(EffectQuad, metrics), 96);
+    assert_eq!(offset_of!(EffectQuad, meta), 120);
 
     assert_eq!(size_of::<TexQuad>(), 80);
     assert_eq!(offset_of!(TexQuad, rect), 0);
@@ -491,21 +490,6 @@ fn animation_spring_critical_bezier_bisect_timeline_and_motion_table() {
     assert_eq!(
         AnimationValue::Scalar(0.5).as_color(),
         Color::srgb(0.5, 0.5, 0.5, 1.0)
-    );
-
-    assert!(
-        NodeMotionSnapshot {
-            rim_boost: Some(1.0),
-            ..NodeMotionSnapshot::IDENTITY
-        }
-        .is_effective_identity()
-    );
-    assert!(
-        !NodeMotionSnapshot {
-            rim_boost: Some(2.0),
-            ..NodeMotionSnapshot::IDENTITY
-        }
-        .is_effective_identity()
     );
 
     let mut app = App::new();
@@ -1083,35 +1067,6 @@ fn scene_batch_plan_transforms_shadows_images_and_text_editor_align() {
                     root,
                     LayoutStyle::default().size(px(20.0), px(10.0)),
                     VisualStyle::default().with_shadow(sh),
-                )
-                .unwrap();
-        }
-
-        for ish in [
-            ShadowStyle {
-                blur: px(0.0),
-                spread: px(2.0),
-                offset: LogicalPoint::ZERO,
-                color: Color::BLACK,
-            },
-            ShadowStyle {
-                blur: px(0.0),
-                spread: px(0.0),
-                offset: LogicalPoint::new(px(1.0), px(0.0)),
-                color: Color::BLACK,
-            },
-            ShadowStyle {
-                blur: px(0.0),
-                spread: px(0.0),
-                offset: LogicalPoint::ZERO,
-                color: Color::BLACK,
-            },
-        ] {
-            let _ = w
-                .create_box(
-                    root,
-                    LayoutStyle::default().size(px(20.0), px(10.0)),
-                    VisualStyle::default().with_inner_shadow(ish),
                 )
                 .unwrap();
         }

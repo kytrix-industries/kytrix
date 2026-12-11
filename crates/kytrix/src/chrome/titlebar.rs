@@ -47,7 +47,6 @@ pub struct TitleBarState {
 pub struct TitleBar {
     root: NodeId,
     content_slot: NodeId,
-    divider: NodeId,
     left_drag_spacer: Option<NodeId>,
     right_drag_spacer: Option<NodeId>,
     venues_trigger: Option<NodeId>,
@@ -58,7 +57,6 @@ pub struct TitleBar {
 impl TitleBar {
     pub fn mount(window: &mut Window, parent: NodeId, theme: &Arc<Theme>) -> Self {
         let mut ctx = UiContext::new(window, Arc::clone(theme));
-        let visual = titlebar_surface_visual(theme);
         let root = ctx.mount_box(
             parent,
             LayoutStyle::default()
@@ -66,29 +64,20 @@ impl TitleBar {
                 .width_percent(1.0)
                 .height(px(TITLEBAR_HEIGHT))
                 .flex_shrink(0.0),
-            visual,
+            VisualStyle::default(),
         );
         let content_slot = ctx.mount_box(
             root,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
-                .height(px(TITLEBAR_HEIGHT - 1.0))
+                .height(px(TITLEBAR_HEIGHT))
                 .align_center(),
             VisualStyle::default(),
-        );
-        let divider = ctx.mount_box(
-            root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(theme.palette.divider),
         );
         Self {
             root,
             content_slot,
-            divider,
             left_drag_spacer: None,
             right_drag_spacer: None,
             venues_trigger: None,
@@ -107,11 +96,7 @@ impl TitleBar {
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let p = theme.palette;
 
-        ctx.set_visual_style(self.root, titlebar_surface_visual(theme));
-        ctx.set_visual_style(
-            self.divider,
-            VisualStyle::default().with_background(p.divider),
-        );
+        ctx.set_visual_style(self.root, VisualStyle::default());
 
         let left_pad = if state.macos_insets { 78.0 } else { 10.0 };
         let right_pad = if state.macos_insets { 10.0 } else { 0.0 };
@@ -120,7 +105,7 @@ impl TitleBar {
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
-                .height(px(TITLEBAR_HEIGHT - 1.0))
+                .height(px(TITLEBAR_HEIGHT))
                 .padding(LogicalEdges::new(
                     px(left_pad),
                     px(0.0),
@@ -233,7 +218,7 @@ impl TitleBar {
                 LayoutStyle::default()
                     .row()
                     .align_center()
-                    .height(px(TITLEBAR_HEIGHT - 1.0))
+                    .height(px(TITLEBAR_HEIGHT))
                     .flex_shrink(0.0),
                 VisualStyle::default(),
             );
@@ -314,10 +299,6 @@ impl TitleBar {
     }
 }
 
-fn titlebar_surface_visual(theme: &Theme) -> VisualStyle {
-    VisualStyle::default().with_background(theme.palette.titlebar)
-}
-
 fn mount_brand_monogram(ctx: &mut UiContext<'_>, parent: NodeId, theme: &Theme) {
     let p = theme.palette;
     let badge = ctx.mount_box(
@@ -329,7 +310,6 @@ fn mount_brand_monogram(ctx: &mut UiContext<'_>, parent: NodeId, theme: &Theme) 
             .flex_shrink(0.0),
         VisualStyle::default()
             .with_background(p.accent)
-            .with_border(px(1.0), p.accent_cta_border)
             .with_radius(theme.radius.control),
     );
     VectorGlyph::new(px(12.0), px(12.0), px(1.6), p.on_accent)

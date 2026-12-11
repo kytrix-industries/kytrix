@@ -21,7 +21,7 @@ use ui::{
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole, blend_over},
+    theme::{ControlSize, SurfaceRole, TextRole},
     tree::NodeId,
 };
 use widget::services::LanguageState;
@@ -168,7 +168,6 @@ pub fn render_feed(ctx: &mut UiContext<'_>, state: FeedRenderState<'_>) {
 
     clear_children_and_layout_cache(ctx, body_slot);
 
-    let surface_bg = blend_over(ctx.theme.palette.glass_panel, ctx.theme.palette.canvas);
     let root = ctx.mount_box(
         body_slot,
         LayoutStyle::default()
@@ -176,7 +175,7 @@ pub fn render_feed(ctx: &mut UiContext<'_>, state: FeedRenderState<'_>) {
             .fill()
             .min_size(px(0.0), px(0.0))
             .overflow_hidden(),
-        VisualStyle::default().with_background(surface_bg),
+        VisualStyle::default(),
     );
 
     let mut model = VirtualListModel::uniform(

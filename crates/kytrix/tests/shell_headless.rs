@@ -19,14 +19,17 @@ use data_core::{
     parse_decimal,
 };
 use i18n::{Locale, Translate};
-use jiff::Timestamp;
+use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
     app::{
-        ShellApp, ShellHostCommand,
+        ShellApp, ShellHostCommand, WORKSPACE_INSET_X_PX,
         ai_runtime::SwappableLocalTranslator,
         services::{ShellServices, build_proxy_table},
     },
-    chrome::{PANEL_WIDTH, PeekPhase, STRIP_WIDTH},
+    chrome::{
+        FROST_EDGE_HEIGHT_PX, PANEL_WIDTH, PeekPhase, STATUSBAR_HEIGHT, STRIP_WIDTH,
+        TITLEBAR_HEIGHT, evaluate_circadian_backdrop,
+    },
     market_hours::{EquityRegion, MarketSessionStatus, evaluate_global_sessions, format_countdown},
     selector::SelectorKind,
     settings::{
@@ -63,6 +66,7 @@ use ui::{
     headless::{HeadlessApp, HeadlessBackend},
     math::{LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
+    style::Clip,
     theme::{Density as KitDensity, MarketColorScheme as KitMarketColorScheme},
     tree::WindowId,
 };
@@ -605,6 +609,21 @@ fn peek_workspace_container_transform_and_crud() {
     assert!((expanded.morph_rect.size.width.0 - PANEL_WIDTH).abs() < 0.5);
     assert!(expanded.panel_opacity > 0.99);
     assert!(expanded.strip_opacity < 0.01);
+    {
+        let win = h.headless.window(h.win_id).expect("win");
+        let middle = win
+            .parent(h.shell.workspace_slot_node())
+            .expect("middle stage");
+        let morph_node = *win.children(middle).last().expect("peek morph container");
+        let morph_world = win
+            .node_geometry(morph_node)
+            .expect("morph geom")
+            .world_rect;
+        assert!(
+            morph_world.origin.y.0 >= TITLEBAR_HEIGHT + 7.0,
+            "peek drawer must stay below titlebar: {morph_world:?}"
+        );
+    }
 
     h.shell.peek_overlay_mut().toggle_pin();
     h.shell.peek_overlay_mut().hover_leave();
@@ -1350,4 +1369,213 @@ fn settings_modal_retained_shell_and_about_spinner() {
         .node_motion(spin0)
         .rotate_rad;
     assert_ne!(ang0, ang1);
+}
+
+#[test]
+fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
+    let tz = TimeZone::UTC;
+    let base = ui::color::Color::hex(0x18181C);
+    let ts_at = |iso: &str| iso.parse::<Timestamp>().expect("timestamp");
+
+    let night = evaluate_circadian_backdrop(ts_at("2026-06-15T03:00:00Z"), &tz, base);
+    let pre_day = evaluate_circadian_backdrop(ts_at("2026-06-15T08:45:00Z"), &tz, base);
+    let mid_day = evaluate_circadian_backdrop(ts_at("2026-06-15T09:00:00Z"), &tz, base);
+    let post_day = evaluate_circadian_backdrop(ts_at("2026-06-15T09:15:00Z"), &tz, base);
+    let day_a = evaluate_circadian_backdrop(ts_at("2026-06-15T13:00:00Z"), &tz, base);
+    let day_b = evaluate_circadian_backdrop(ts_at("2026-06-15T15:00:00Z"), &tz, base);
+    let pre_eve = evaluate_circadian_backdrop(ts_at("2026-06-15T17:45:00Z"), &tz, base);
+    let mid_eve = evaluate_circadian_backdrop(ts_at("2026-06-15T18:00:00Z"), &tz, base);
+    let eve = evaluate_circadian_backdrop(ts_at("2026-06-15T21:00:00Z"), &tz, base);
+    let pre_mid = evaluate_circadian_backdrop(ts_at("2026-06-15T23:45:00Z"), &tz, base);
+    let at_mid = evaluate_circadian_backdrop(ts_at("2026-06-16T00:00:00Z"), &tz, base);
+    let post_mid = evaluate_circadian_backdrop(ts_at("2026-06-16T00:15:00Z"), &tz, base);
+
+    assert_eq!(day_a, day_b);
+    assert_eq!(day_a, post_day);
+    assert_eq!(day_a, pre_eve);
+    assert_eq!(night, pre_day);
+    assert_eq!(night, post_mid);
+    assert_eq!(eve, pre_mid);
+    assert_eq!(day_a.frost.top_height, px(FROST_EDGE_HEIGHT_PX));
+    assert_eq!(day_a.frost.bottom_height, px(FROST_EDGE_HEIGHT_PX));
+    assert!(night.spotlight.core_intensity < day_a.spotlight.core_intensity);
+    assert!(
+        mid_day.spotlight.core_intensity > pre_day.spotlight.core_intensity
+            && mid_day.spotlight.core_intensity < post_day.spotlight.core_intensity
+    );
+    assert!(
+        at_mid.spotlight.core_intensity < pre_mid.spotlight.core_intensity
+            && at_mid.spotlight.core_intensity > post_mid.spotlight.core_intensity
+    );
+    let day_rgb = day_a.spotlight.color.to_srgb_u8();
+    let eve_rgb = eve.spotlight.color.to_srgb_u8();
+    let mid_eve_rgb = mid_eve.spotlight.color.to_srgb_u8();
+    assert!(day_rgb[2] > day_rgb[0] + 100);
+    assert!(eve_rgb[0] > eve_rgb[2] + 100);
+    assert!(mid_eve_rgb[0] > day_rgb[0] && mid_eve_rgb[0] < eve_rgb[0]);
+
+    let shared_clock = Arc::new(Mutex::new(ts_at("2026-06-15T13:00:00Z")));
+    let clock_reader = Arc::clone(&shared_clock);
+    let tmp = TempDir::new().expect("tempdir");
+    let cfg_path = tmp.path().join("config.json");
+    let ws_path = tmp.path().join("workspaces.json");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let handle = rt.handle().clone();
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let (config_hub, config_recovery) =
+        ConfigHub::open_at(cfg_path, Arc::clone(&secrets) as Arc<dyn SecretStore>)
+            .expect("config hub");
+    let market = Arc::new(FakeMarketHub::new());
+    let kytrix = Arc::new(FakeKytrixHub::new());
+    let downloads = Arc::new(FakeDownloadManager::new());
+    let fetcher: Arc<dyn ReleaseFetcher> = Arc::new(FakeReleaseFetcher::with_manifest(None));
+    let installer = Arc::new(FakeInstallerBackend::new());
+    let updater = UpdaterController::new(
+        handle.clone(),
+        Version::new(0, 0, 3),
+        fetcher,
+        Arc::clone(&downloads) as Arc<dyn DownloadManager>,
+        Arc::clone(&installer) as Arc<dyn InstallerBackend>,
+    );
+    let ai_translator = SwappableLocalTranslator::new(handle.clone());
+    let (_m_tx, market_ws_metrics) = watch::channel(Arc::from(Vec::<WsConnectionMetrics>::new()));
+    let (_k_tx, kytrix_ws_metrics) = watch::channel(None);
+    let services = ShellServices {
+        runtime: handle,
+        config: Arc::new(config_hub),
+        config_recovery,
+        workspaces_path: ws_path,
+        secrets: Arc::clone(&secrets) as Arc<dyn SecretStore>,
+        transport: None,
+        venue_directory: Arc::clone(&market) as Arc<dyn VenueDirectory>,
+        catalog: Arc::clone(&market) as Arc<dyn CatalogReader>,
+        market_data: Arc::clone(&market) as Arc<dyn MarketDataSource>,
+        hl_wallet: Arc::clone(&market) as Arc<dyn HyperliquidWalletSource>,
+        auth: Arc::clone(&kytrix) as Arc<dyn KytrixAuthService>,
+        kytrix_data: Arc::clone(&kytrix) as Arc<dyn KytrixDataSource>,
+        media_store: Arc::clone(&kytrix) as Arc<dyn MediaStore>,
+        downloads: Arc::clone(&downloads) as Arc<dyn DownloadManager>,
+        updater,
+        ai_translator,
+        market_ws_metrics,
+        kytrix_ws_metrics,
+    };
+
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win_id = headless
+        .create_window(
+            "Kytrix Circadian",
+            LogicalSize::new(px(1024.0), px(640.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let mut shell = {
+        let (win, reactive) = headless
+            .window_and_reactive_mut(win_id)
+            .expect("win + reactive");
+        ShellApp::mount_with_clock_and_tz(
+            win,
+            reactive,
+            services,
+            Dispatcher::new(),
+            false,
+            Arc::new(move || *clock_reader.lock()),
+            TimeZone::UTC,
+        )
+    };
+    headless.step_window(win_id, 16.0).expect("day frame");
+
+    {
+        let win = headless.window(win_id).expect("win");
+        let tb_root = shell.titlebar().root_node();
+        let sb_root = shell.statusbar().root_node();
+        assert!(
+            win.visual_style(tb_root)
+                .expect("tb vis")
+                .background
+                .is_transparent()
+        );
+        assert!(
+            win.visual_style(sb_root)
+                .expect("sb vis")
+                .background
+                .is_transparent()
+        );
+        assert_eq!(win.children(tb_root).len(), 1);
+        assert_eq!(win.children(sb_root).len(), 1);
+
+        let ws_slot = shell.workspace_slot_node();
+        let middle = win.parent(ws_slot).expect("middle");
+        let stage_node = win.children(ws_slot)[0];
+        let layout_root = win.children(stage_node)[0];
+        for node in [middle, ws_slot, stage_node, layout_root] {
+            assert_eq!(
+                win.layout_style(node).expect("layout").clip,
+                Clip::None,
+                "workspace ancestors must not clip overlay outer shadows"
+            );
+        }
+        let pane_node = win.children(layout_root)[0];
+        let pane_vis = win.visual_style(pane_node).expect("pane vis");
+        assert!(pane_vis.shadow.is_none());
+        assert!(pane_vis.gradient.is_none());
+        assert_eq!(pane_vis.border.width, px(0.0));
+        let peek_morph = *win.children(middle).last().expect("peek morph");
+        let peek_vis = win.visual_style(peek_morph).expect("peek vis");
+        assert!(peek_vis.shadow.is_some());
+        assert!(peek_vis.gradient.is_none());
+        assert_eq!(peek_vis.border.width, px(0.0));
+        let stage_rect = win
+            .node_geometry(stage_node)
+            .expect("stage geom")
+            .world_rect;
+        assert!((stage_rect.origin.x.0 - WORKSPACE_INSET_X_PX).abs() < 1.0);
+        assert!((stage_rect.origin.y.0 - TITLEBAR_HEIGHT).abs() < 1.0);
+        let expected_w = 1024.0 - WORKSPACE_INSET_X_PX * 2.0;
+        let expected_h = 640.0 - TITLEBAR_HEIGHT - STATUSBAR_HEIGHT;
+        assert!((stage_rect.size.width.0 - expected_w).abs() < 1.0);
+        assert!((stage_rect.size.height.0 - expected_h).abs() < 1.0);
+    }
+
+    let img_day = headless.readback(win_id).expect("day readback");
+    let p_day = img_day.pixel_at(512, 4);
+    assert!(
+        p_day[2] > p_day[0] + 15,
+        "transparent titlebar should expose glacier blue glow at 13:00: {p_day:?}"
+    );
+
+    *shared_clock.lock() = ts_at("2026-06-15T21:00:00Z");
+    {
+        let (win, reactive) = headless
+            .window_and_reactive_mut(win_id)
+            .expect("win + reactive");
+        shell.tick_frame(win, reactive, 0.016);
+    }
+    headless.step_window(win_id, 16.0).expect("evening frame");
+    let img_eve = headless.readback(win_id).expect("evening readback");
+    let p_eve = img_eve.pixel_at(512, 4);
+    assert!(
+        p_eve[0] > p_eve[2] + 15,
+        "transparent titlebar should shift to warm amber glow at 21:00: {p_eve:?}"
+    );
+
+    {
+        let (win, reactive) = headless
+            .window_and_reactive_mut(win_id)
+            .expect("win + reactive");
+        shell.sync_theme_and_locale(win, reactive);
+    }
+    headless
+        .step_window(win_id, 16.0)
+        .expect("post theme sync frame");
+    let ws_slot_vis = headless
+        .window(win_id)
+        .expect("win")
+        .visual_style(shell.workspace_slot_node())
+        .expect("slot vis");
+    assert!(ws_slot_vis.background.is_transparent());
 }

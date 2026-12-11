@@ -145,8 +145,10 @@ copy_structs! {
     GradientStyle { kind: GradientKind, start: Color, end: Color }
     #[derive(Default)] FocusRingStyle { width: LogicalPx, offset: LogicalPx, color: Color }
     TransformStyle { translate: LogicalPoint, scale: Vec2, rotate_rad: f32, pivot_norm: Vec2 }
-    RimLightStyle { top_highlight: Color, side_highlight: Color, bottom_hairline: Color, inner_top_sheen: Color, sheen_depth_px: f32 }
-    #[derive(Default)] StateStyleTarget { fill: Option<Color>, border_color: Option<Color>, rim_boost: Option<f32>, scale: Option<f32>, translate_y: Option<f32>, opacity: Option<f32> }
+    AmbientSpotlight { origin_norm: Vec2, spread_norm: Vec2, color: Color, core_intensity: f32, glow_intensity: f32, falloff_power: f32 }
+    ProgressiveFrost { top_height: LogicalPx, bottom_height: LogicalPx, tint: Color, diffusion: f32, grain: f32 }
+    CanvasBackdrop { base: Color, spotlight: AmbientSpotlight, frost: ProgressiveFrost }
+    #[derive(Default)] StateStyleTarget { fill: Option<Color>, border_color: Option<Color>, scale: Option<f32>, translate_y: Option<f32>, opacity: Option<f32> }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -195,33 +197,13 @@ impl TransformStyle {
     }
 }
 
-impl RimLightStyle {
-    pub const fn new(
-        top_highlight: Color,
-        side_highlight: Color,
-        bottom_hairline: Color,
-        inner_top_sheen: Color,
-        sheen_depth_px: f32,
-    ) -> Self {
-        Self {
-            top_highlight,
-            side_highlight,
-            bottom_hairline,
-            inner_top_sheen,
-            sheen_depth_px,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct VisualStyle {
     pub background: Color,
     pub gradient: Option<GradientStyle>,
     pub border: BorderStyle,
-    pub rim: Option<RimLightStyle>,
     pub corner_radius: CornerRadii,
     pub shadow: Option<ShadowStyle>,
-    pub inner_shadow: Option<ShadowStyle>,
     pub backdrop_blur: LogicalPx,
     pub opacity: f32,
     pub transform: TransformStyle,
@@ -234,10 +216,8 @@ impl Default for VisualStyle {
             background: Color::TRANSPARENT,
             gradient: None,
             border: BorderStyle::default(),
-            rim: None,
             corner_radius: CornerRadii::ZERO,
             shadow: None,
-            inner_shadow: None,
             backdrop_blur: LogicalPx::ZERO,
             opacity: 1.0,
             transform: TransformStyle::default(),
@@ -255,20 +235,11 @@ impl VisualStyle {
         val with_background(color: Color) => background;
         val with_transform(transform: TransformStyle) => transform;
         opt with_shadow(shadow: ShadowStyle) => shadow;
-        opt with_inner_shadow(shadow: ShadowStyle) => inner_shadow;
         opt with_gradient(gradient: GradientStyle) => gradient;
         opt with_focus_ring(ring: FocusRingStyle) => focus_ring;
     }
     pub fn with_border(mut self, width: LogicalPx, color: Color) -> Self {
         self.border = BorderStyle { width, color };
-        self
-    }
-    pub fn with_rim(mut self, rim: RimLightStyle) -> Self {
-        self.rim = Some(rim);
-        if self.border.width.0 <= 0.0 {
-            self.border.width = px(1.0);
-        }
-        self.border.color = rim.bottom_hairline;
         self
     }
     pub fn with_backdrop_blur(mut self, blur: LogicalPx) -> Self {
@@ -374,7 +345,6 @@ impl StateStyleTarget {
     builder_methods! {
         opt with_fill(c: Color) => fill;
         opt with_border_color(c: Color) => border_color;
-        opt with_rim_boost(b: f32) => rim_boost;
         opt with_scale(s: f32) => scale;
         opt with_opacity(o: f32) => opacity;
     }
@@ -382,7 +352,6 @@ impl StateStyleTarget {
         Self {
             fill: o.fill.or(self.fill),
             border_color: o.border_color.or(self.border_color),
-            rim_boost: o.rim_boost.or(self.rim_boost),
             scale: o.scale.or(self.scale),
             translate_y: o.translate_y.or(self.translate_y),
             opacity: o.opacity.or(self.opacity),

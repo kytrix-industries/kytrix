@@ -11,7 +11,7 @@ use crate::{
     layout::snap_hairline_px,
     math::{Affine2D, CornerRadii, LogicalRect, Vec2, fin_f32, nn_f32, px},
     resources::{DecodedImage, ImageFit, ResourceId},
-    style::{Clip, GradientKind, NodeStateStyle, VisualStyle},
+    style::{CanvasBackdrop, Clip, GradientKind, NodeStateStyle, VisualStyle},
     text::{
         atlas::{AtlasKind, GlyphAtlas, GlyphKey},
         shaper::{ShapedLine, ShapedParagraph, TextAlign, TextShaper},
@@ -27,9 +27,41 @@ macro_rules! gpu_structs {
 
 gpu_structs! {
     GpuClipEntry { rect: [f32; 4], radii: [f32; 4], parent: i32, motion_id: u32, pad: [u32; 2] }
-    EffectQuad { rect: [f32; 4], radii: [f32; 4], fills: [[f32; 4]; 2], border_shadow: [[f32; 4]; 4], rim: [[f32; 4]; 4], metrics: [f32; 6], meta: [u32; 6] }
+    EffectQuad { rect: [f32; 4], radii: [f32; 4], fills: [[f32; 4]; 2], border_shadow: [[f32; 4]; 2], metrics: [f32; 6], meta: [u32; 6] }
     BackdropBlurItem { rect: [f32; 4], radii: [f32; 4], blur_px: f32, clip_id: u32, motion_id: u32, pad: u32 }
+    GpuAmbientBackdrop { base_color: [f32; 4], spot_color: [f32; 4], frost_tint: [f32; 4], spot_geom: [f32; 4], spot_curve: [f32; 4], frost_params: [f32; 4] }
     TexQuad { rect: [f32; 4], uv: [f32; 4], color: [f32; 4], radii: [f32; 4], meta: [u32; 4] }
+}
+
+impl GpuAmbientBackdrop {
+    pub fn from_style(backdrop: CanvasBackdrop, dpr: f32) -> Self {
+        let scale = fin_f32(dpr, 1.0).max(1.0);
+        let sp = backdrop.spotlight;
+        let fr = backdrop.frost;
+        Self {
+            base_color: backdrop.base.to_premul_linear(),
+            spot_color: sp.color.to_premul_linear(),
+            frost_tint: fr.tint.to_premul_linear(),
+            spot_geom: [
+                fin_f32(sp.origin_norm.x, 0.5),
+                fin_f32(sp.origin_norm.y, 0.0),
+                1.0 / fin_f32(sp.spread_norm.x, 1.0).max(0.05),
+                1.0 / fin_f32(sp.spread_norm.y, 1.0).max(0.05),
+            ],
+            spot_curve: [
+                nn_f32(sp.core_intensity).min(2.0),
+                nn_f32(sp.glow_intensity).min(2.0),
+                fin_f32(sp.falloff_power, 1.6).clamp(0.25, 8.0),
+                scale,
+            ],
+            frost_params: [
+                nn_f32(fr.top_height.0) * scale,
+                nn_f32(fr.bottom_height.0) * scale,
+                nn_f32(fr.diffusion).min(2.0),
+                nn_f32(fr.grain).min(0.15),
+            ],
+        }
+    }
 }
 
 impl EffectQuad {
@@ -122,6 +154,7 @@ pub struct DisplayList {
     pub generation: u64,
     pub viewport_px: [u32; 2],
     pub clear_color: Color,
+    pub ambient_backdrop: Option<GpuAmbientBackdrop>,
     pub clips: Vec<GpuClipEntry>,
     pub quads: Vec<EffectQuad>,
     pub tex_quads: Vec<TexQuad>,
@@ -142,6 +175,7 @@ impl DisplayList {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.viewport_px = [vp[0].max(1), vp[1].max(1)];
         self.clear_color = clear;
+        self.ambient_backdrop = None;
         self.clips.clear();
         self.quads.clear();
         self.tex_quads.clear();
@@ -590,14 +624,17 @@ pub(crate) fn paint_scene(
     gpu_fence: u64,
 ) {
     let vp = w.viewport_px();
-    let (focused_node, focus_visible, dpr, root, clear_color) = (
+    let (focused_node, focus_visible, dpr, root, clear_color, backdrop) = (
         w.interaction().focus.focused(),
         w.interaction().focus.focus_visible(),
         w.scale().value().max(1.0),
         w.tree().root(),
         w.clear_color(),
+        w.canvas_backdrop().copied(),
     );
     w.display_list_mut().reset(vp, clear_color);
+    w.display_list_mut().ambient_backdrop =
+        backdrop.map(|b| GpuAmbientBackdrop::from_style(b, dpr));
     w.hitboxes_mut().clear();
     w.motion_mut().clear();
     Painter {
@@ -906,16 +943,12 @@ impl Painter<'_> {
                 });
         }
         let sh = vis.shadow.unwrap_or_default();
-        let ish = vis.inner_shadow.unwrap_or_default();
         let has_sh = !sh.color.is_transparent() && (sh.blur.0 > 0.0 || sh.spread.0 != 0.0);
-        let has_ish = !ish.color.is_transparent()
-            && (ish.blur.0 > 0.0 || ish.spread.0 != 0.0 || ish.offset != Default::default());
         let has_bd = vis.border.width.0 > 0.0 && !vis.border.color.is_transparent();
         let anim_bd =
             snap.border_color.is_some() || st.is_some_and(NodeStateStyle::animates_border);
         let anim_fill = snap.fill.is_some() || st.is_some_and(NodeStateStyle::animates_fill);
-        if !(has_sh || has_ish || has_bd || vis.rim.is_some() || vis.gradient.is_some() || anim_bd)
-        {
+        if !(has_sh || has_bd || vis.gradient.is_some() || anim_bd) {
             if !vis.background.is_transparent() || anim_fill {
                 self.emit_solid(dr, dev_r, premul_opt(vis.background, op), motion_id);
             }
@@ -937,40 +970,17 @@ impl Painter<'_> {
             ([bg, [0.0; 4]], 0, 0.0)
         };
         let bw_raw = vis.border.width.0;
-        let hb = || snap_hairline_px(if bw_raw > 0.0 { bw_raw } else { 1.0 }, dpr);
-        let (rim, bcol, bw) = match vis.rim {
-            Some(r) => (
-                [
-                    premul_opt(r.top_highlight, op),
-                    premul_opt(r.side_highlight, op),
-                    premul_opt(r.inner_top_sheen, op),
-                    [0.0, 0.0, (r.sheen_depth_px * dpr).max(2.0), 1.0],
-                ],
-                premul_opt(r.bottom_hairline, op),
-                hb(),
-            ),
-            None => (
-                [[0.0; 4]; 4],
-                premul_opt(vis.border.color, op),
-                if bw_raw > 0.0 || anim_bd { hb() } else { 0.0 },
-            ),
+        let bcol = premul_opt(vis.border.color, op);
+        let bw = if bw_raw > 0.0 || anim_bd {
+            snap_hairline_px(if bw_raw > 0.0 { bw_raw } else { 1.0 }, dpr)
+        } else {
+            0.0
         };
         self.w.display_list_mut().emit_quad(EffectQuad {
             rect: dr,
             radii: dev_r,
             fills,
-            border_shadow: [
-                bcol,
-                premul_opt(sh.color, op),
-                premul_opt(ish.color, op),
-                [
-                    ish.offset.x.0 * dpr,
-                    ish.offset.y.0 * dpr,
-                    ish.blur.0.max(0.0) * dpr,
-                    ish.spread.0 * dpr,
-                ],
-            ],
-            rim,
+            border_shadow: [bcol, premul_opt(sh.color, op)],
             metrics: [
                 bw,
                 sh.blur.0.max(0.0) * dpr,

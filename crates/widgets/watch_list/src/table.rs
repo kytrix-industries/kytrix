@@ -21,7 +21,7 @@ use ui::{
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
-    theme::{ControlSize, TerminalPalette, TextRole, blend_over},
+    theme::{ControlSize, TerminalPalette, TextRole},
     tree::NodeId,
 };
 use widget::services::LanguageState;
@@ -122,7 +122,6 @@ fn invalidate_ancestors_layout(ctx: &mut UiContext<'_>, _start: NodeId) {
 pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, state: &mut BodyRenderContext<'_>) {
     clear_children_and_layout_cache(ctx, body_slot);
 
-    let surface_bg = blend_over(ctx.theme.palette.glass_panel, ctx.theme.palette.canvas);
     let container = ctx.mount_box(
         body_slot,
         LayoutStyle::default()
@@ -130,7 +129,7 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, state: &mut BodyR
             .fill()
             .min_size(px(0.0), px(0.0))
             .overflow_hidden(),
-        VisualStyle::default().with_background(surface_bg),
+        VisualStyle::default(),
     );
 
     if let Some(message) = state.feedback_banner {

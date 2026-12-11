@@ -22,7 +22,7 @@ use ui::{
     runtime::types::Dispatcher,
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
-    theme::{ControlSize, SurfaceRole, TextRole, blend_over},
+    theme::{ControlSize, SurfaceRole, TextRole},
     tree::{FocusPolicy, NodeId},
 };
 use widget::prelude::*;
@@ -284,10 +284,6 @@ impl HyperliquidWalletWidget {
             .filter(|h| *h > 40.0)
             .unwrap_or_else(|| (ctx.ui.window.viewport().height.value() - 40.0).max(240.0));
 
-        let surface_bg = blend_over(
-            ctx.ui.theme.palette.glass_panel,
-            ctx.ui.theme.palette.canvas,
-        );
         let root = ctx.ui.mount_box(
             self.body_slot,
             LayoutStyle::default()
@@ -295,7 +291,7 @@ impl HyperliquidWalletWidget {
                 .fill()
                 .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
-            VisualStyle::default().with_background(surface_bg),
+            VisualStyle::default(),
         );
 
         match self.page {

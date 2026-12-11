@@ -1,8 +1,10 @@
+pub mod backdrop;
 pub mod peek_workspace;
 pub mod statusbar;
 pub mod titlebar;
 pub mod venues_popover;
 
+pub use backdrop::{BACKDROP_QUANTIZE_SECS, FROST_EDGE_HEIGHT_PX, evaluate_circadian_backdrop};
 pub use peek_workspace::{
     PANEL_WIDTH, PEEK_CLOSE_DURATION_S, PEEK_HOVER_CLOSE_DELAY_S, PEEK_HOVER_OPEN_DELAY_S,
     PEEK_OPEN_DURATION_S, PeekAccountSummary, PeekPhase, PeekTickInput, PeekWorkspaceAction,

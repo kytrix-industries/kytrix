@@ -98,28 +98,28 @@ fn radii_density_flat_content_and_surface_blur_discipline() {
     );
     let content_vis = theme.surface_visual(SurfaceRole::Content);
     assert_eq!(content_vis.backdrop_blur, px(0.0));
-    assert!(
-        content_vis.inner_shadow.is_none(),
-        "L2 content area must be flat with zero inner shadow"
-    );
+    assert!(content_vis.shadow.is_none());
     let control_vis = theme.surface_visual(SurfaceRole::Control);
     assert_eq!(
         control_vis.backdrop_blur,
         px(0.0),
         "L3 interior controls must not use backdrop blur"
     );
+    assert!(control_vis.shadow.is_none());
+    assert!(control_vis.gradient.is_none());
+    assert_eq!(control_vis.border.width, px(0.0));
 
     let panel_vis = theme.surface_visual(SurfaceRole::GlassPanel);
     assert!(panel_vis.backdrop_blur.value() > 0.0);
-    assert!(panel_vis.shadow.is_some());
-    assert!(panel_vis.inner_shadow.is_some());
-    assert!(panel_vis.rim.is_some());
+    assert!(panel_vis.shadow.is_none());
+    assert!(panel_vis.gradient.is_none());
+    assert_eq!(panel_vis.border.width, px(0.0));
 
     let overlay_vis = theme.surface_visual(SurfaceRole::GlassOverlay);
     assert!(overlay_vis.backdrop_blur.value() > panel_vis.backdrop_blur.value());
     assert!(overlay_vis.shadow.is_some());
-    assert!(overlay_vis.inner_shadow.is_some());
-    assert!(overlay_vis.rim.is_some());
+    assert!(overlay_vis.gradient.is_none());
+    assert_eq!(overlay_vis.border.width, px(0.0));
 }
 
 #[test]

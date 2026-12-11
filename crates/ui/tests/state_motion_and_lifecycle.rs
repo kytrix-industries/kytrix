@@ -6,10 +6,7 @@ use ui::{
     event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
     headless::{HeadlessApp, HeadlessBackend},
     math::{CornerRadii, LogicalPoint, LogicalSize, ScaleFactor, px},
-    style::{
-        Clip, FocusRingStyle, LayoutStyle, NodeStateStyle, RimLightStyle, StateStyleTarget,
-        VisualStyle,
-    },
+    style::{Clip, FocusRingStyle, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     text::{
         edit::TextEditor,
         shaper::{TextContent, TextStyle, TextWrap},
@@ -46,13 +43,7 @@ fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
         let root = win.root();
         let _ = win.set_layout_style(root, LayoutStyle::default().fill());
 
-        let rim = RimLightStyle::new(
-            Color::srgb(1.0, 1.0, 1.0, 0.45),
-            Color::srgb(0.85, 0.90, 1.0, 0.28),
-            Color::srgb(1.0, 1.0, 1.0, 0.14),
-            Color::srgb(1.0, 1.0, 1.0, 0.05),
-            18.0,
-        );
+        let base_border = Color::srgb(1.0, 1.0, 1.0, 0.14);
         let btn = win
             .create_box(
                 root,
@@ -66,8 +57,7 @@ fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
                 VisualStyle::default()
                     .with_background(Color::hex(0x181B22))
                     .with_radius(px(4.0))
-                    .with_border(px(1.0), rim.bottom_hairline)
-                    .with_rim(rim),
+                    .with_border(px(1.0), base_border),
             )
             .expect("btn");
         win.set_focus_policy(btn, FocusPolicy::TabStop);
@@ -77,21 +67,18 @@ fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
                 .with_rest(
                     StateStyleTarget::default()
                         .with_fill(Color::hex(0x181B22))
-                        .with_border_color(rim.bottom_hairline)
-                        .with_rim_boost(1.0)
+                        .with_border_color(base_border)
                         .with_scale(1.0),
                 )
                 .with_hover(
                     StateStyleTarget::default()
                         .with_fill(Color::hex(0x283244))
                         .with_border_color(Color::srgb(1.0, 1.0, 1.0, 0.30))
-                        .with_rim_boost(1.35)
                         .with_scale(1.0),
                 )
                 .with_pressed(
                     StateStyleTarget::default()
                         .with_fill(Color::hex(0x11151C))
-                        .with_rim_boost(0.80)
                         .with_scale(0.98),
                 )
                 .with_focus_ring(FocusRingStyle {
@@ -121,8 +108,7 @@ fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
                 VisualStyle::default()
                     .with_backdrop_blur(px(10.0))
                     .with_background(Color::srgb(0.12, 0.14, 0.18, 0.82))
-                    .with_radius(px(5.0))
-                    .with_rim(rim),
+                    .with_radius(px(5.0)),
             )
             .expect("overlay");
         (btn, overlay)
@@ -145,8 +131,8 @@ fn interactive_state_hover_press_focus_ring_and_exit_lifecycle() {
     );
     let slot_mid = app.window(win_id).expect("win").gpu_motion_slot(btn);
     assert!(
-        slot_mid.params[3] > 1.05,
-        "rim_boost should brighten on hover"
+        slot_mid.params[1] > 0.5 && slot_mid.params[2] > 0.5,
+        "hover must activate fill and border color overrides on gpu motion slot"
     );
     let inherit_slot = app
         .window(win_id)

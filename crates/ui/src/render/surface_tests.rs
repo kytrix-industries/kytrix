@@ -27,7 +27,8 @@ use crate::{
     },
     resources::{DecodedImage, ResourceId},
     scene::{
-        BackdropBlurItem, ChartDrawItem, DisplayList, EffectQuad, RenderBatch, TexQuad, TexSource,
+        BackdropBlurItem, ChartDrawItem, DisplayList, EffectQuad, GpuAmbientBackdrop, RenderBatch,
+        TexQuad, TexSource,
     },
     text::atlas::{AtlasKind, GlyphAtlas},
 };
@@ -805,6 +806,7 @@ fn backend_helpers_default_trait_and_wgpu_pass_edge_paths_covered() {
     let mut big_atlas = GlyphAtlas::new(512, 2);
     big_atlas.begin_frame(1, 0);
     let _ = big_atlas.alloc_upload_for_test(AtlasKind::Mask, 4, 4);
+    dl2.ambient_backdrop = Some(GpuAmbientBackdrop::default());
     hr.render_frame(&dl2, &motion, &mut big_atlas)
         .expect("render 3 init");
     for _ in 0..530 {

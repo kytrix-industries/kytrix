@@ -54,14 +54,10 @@ fn apply_tab_item(
         return;
     }
     let (vis, fg) = tab_visual(theme, style, active);
-    let (rest_bg, has_rim, rest_b) = (
-        vis.background,
-        vis.rim.is_some(),
-        vis.rim.map(|rm| rm.bottom_hairline),
-    );
+    let rest_bg = vis.background;
     let _ = window.set_visual_style(tab, vis);
     window.set_a11y_selected(tab, Some(active));
-    let st = build_button_state_style(theme, rest_bg, rest_b, has_rim);
+    let st = build_button_state_style(theme, rest_bg, None);
     window.set_state_style(tab, st);
     let cur = window.node_motion(tab);
     window.animate_color(
@@ -206,11 +202,7 @@ impl TabBar {
         for (idx, item) in self.items.iter().enumerate() {
             let active = idx == active_idx;
             let (vis, fg) = tab_visual(&ctx.theme, self.style, active);
-            let (rest_bg, has_rim, rest_b) = (
-                vis.background,
-                vis.rim.is_some(),
-                vis.rim.map(|rm| rm.bottom_hairline),
-            );
+            let rest_bg = vis.background;
             let tab = ctx.mount_box(
                 bar,
                 ls().column()
@@ -229,7 +221,7 @@ impl TabBar {
                 Cursor::Pointer,
             );
             ctx.set_a11y_selected(tab, Some(active));
-            attach_button_motion(ctx, tab, rest_bg, rest_b, has_rim, false);
+            attach_button_motion(ctx, tab, rest_bg, None, false);
             let row = ctx.mount_box_plain(tab, row_c(0.0).flex_grow(1.0));
             let lbl = ctx.text(row, item.label.clone(), TextRole::Label, fg);
             let ind = if matches!(self.style, TabStyle::Underline) {

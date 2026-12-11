@@ -126,7 +126,6 @@ impl InstrumentTabWidget for OrderBookWidget {
     fn mount_view(body_slot: NodeId, toolbar_slot: NodeId, ctx: &mut WidgetContext<'_>) -> Self {
         let divider_color = ctx.ui.theme.palette.divider;
         let sunken_bg = ctx.ui.theme.palette.content;
-        let body_bg = ctx.ui.theme.palette.glass_panel;
 
         let body_root = ctx.ui.mount_box(
             body_slot,
@@ -135,7 +134,7 @@ impl InstrumentTabWidget for OrderBookWidget {
                 .fill()
                 .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
-            VisualStyle::default().with_background(body_bg),
+            VisualStyle::default(),
         );
         ctx.ui.set_a11y(
             body_root,
@@ -987,12 +986,9 @@ impl OrderBookWidget {
     ) {
         let divider_color = ctx.ui.theme.palette.divider;
         let sunken_bg = ctx.ui.theme.palette.content;
-        let body_bg = ctx.ui.theme.palette.glass_panel;
 
-        ctx.ui.set_visual_style(
-            self.body_root,
-            VisualStyle::default().with_background(body_bg),
-        );
+        ctx.ui
+            .set_visual_style(self.body_root, VisualStyle::default());
         ctx.ui.set_visual_style(
             self.divider_top,
             VisualStyle::default().with_background(divider_color),

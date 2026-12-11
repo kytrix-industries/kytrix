@@ -9,8 +9,8 @@ use crate::{
     chart::GpuChartVertex,
     resources::ResourceId,
     scene::{
-        BackdropBlurItem, BatchPlan, DisplayList, EffectQuad, GpuClipEntry, RenderBatch, TexQuad,
-        TexSource,
+        BackdropBlurItem, BatchPlan, DisplayList, EffectQuad, GpuAmbientBackdrop, GpuClipEntry,
+        RenderBatch, TexQuad, TexSource,
     },
     text::atlas::{AtlasKind, GlyphAtlas},
 };
@@ -201,18 +201,21 @@ const_idx!(
     P_CHART = 2,
     P_LAYER = 3,
     P_KAWASE_DOWN = 4,
-    P_BD_COMP = 5
+    P_BD_COMP = 5,
+    P_AMBIENT = 6
 );
 
 pub(crate) struct RenderPipelines {
     pub format: TextureFormat,
-    bgls: [BindGroupLayout; 4],
-    pipes: [RenderPipeline; 6],
+    bgls: [BindGroupLayout; 5],
+    pipes: [RenderPipeline; 7],
     samplers: [Sampler; 2],
     atlas_pages: Vec<(Texture, BindGroup, AtlasKind, u64, u64)>,
     atlas_seq: u64,
     fallback_bg: BindGroup,
     frame_uniform: Buffer,
+    ambient_uniform: Buffer,
+    ambient_bg: BindGroup,
     bufs: [DynBuf; 7],
     bgs: [BindGroup; 4],
     chart_ranges: Vec<(u32, u32, i32)>,
@@ -253,6 +256,7 @@ impl RenderPipelines {
             mk_bgl(&[ro(0)]),
             mk_bgl(&[uni(0), t1, s2]),
             mk_bgl(&tex_samp_entries(0, 1)),
+            mk_bgl(&[uni(0)]),
         ];
         macro_rules! sh {
             ($f:literal) => {
@@ -269,6 +273,7 @@ impl RenderPipelines {
             sh!("shaders/tex.wgsl"),
             sh!("shaders/chart.wgsl"),
             sh!("shaders/backdrop.wgsl"),
+            sh!("shaders/ambient.wgsl"),
         ];
         let mk_pl = |ls: &[Option<&BindGroupLayout>]| {
             dev.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -281,6 +286,7 @@ impl RenderPipelines {
             mk_pl(&[Some(&bgls[0]), Some(&bgls[1])]),
             mk_pl(&[Some(&bgls[0]), Some(&bgls[1]), Some(&bgls[3])]),
             mk_pl(&[Some(&bgls[0]), Some(&bgls[2])]),
+            mk_pl(&[Some(&bgls[0]), Some(&bgls[4])]),
         ];
         let chart_vbl = VertexBufferLayout {
             array_stride: size_of::<GpuChartVertex>() as u64,
@@ -301,6 +307,7 @@ impl RenderPipelines {
                 false,
                 true,
             ),
+            (3, 4, "vs_ambient", "fs_ambient", false, false),
         ];
         let pipes = std::array::from_fn(|i| {
             let (pi, si, vs, fs, cvb, pm) = spec[i];
@@ -347,6 +354,12 @@ impl RenderPipelines {
         let (fb_tex, fallback_bg) = rgba_tex_bg(dev, &bgls[3], &samplers[0], 1, 1);
         write_rgba8(q, &fb_tex, 0, 0, 1, 1, &[0; 4]);
         let frame_uniform = mk_buf(dev, 16, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+        let ambient_uniform = mk_buf(
+            dev,
+            size_of::<GpuAmbientBackdrop>() as u64,
+            BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        );
+        let ambient_bg = buf_bg(dev, &bgls[4], &[&ambient_uniform]);
         let su = BufferUsages::STORAGE;
         let bufs = [
             (64, size_of::<GpuClipEntry>(), su),
@@ -377,6 +390,8 @@ impl RenderPipelines {
             atlas_seq: 0,
             fallback_bg,
             frame_uniform,
+            ambient_uniform,
+            ambient_bg,
             bufs,
             bgs,
             chart_ranges: Vec::new(),
@@ -472,6 +487,9 @@ impl RenderPipelines {
         let (vp_w, vp_h) = (tw as f32, th as f32);
         let mut frame_realloc =
             self.bufs[B_MOTIONS].write_bytes(dev, q, bytemuck::cast_slice(motion.slots()));
+        if let Some(amb) = dl.ambient_backdrop {
+            q.write_buffer(&self.ambient_uniform, 0, bytemuck::bytes_of(&amb));
+        }
         if !(motion_only && self.uploaded_gen == dl.generation && dl.generation != 0) {
             let fu = [vp_w, vp_h, 1.0 / vp_w, 1.0 / vp_h];
             q.write_buffer(&self.frame_uniform, 0, bytemuck::bytes_of(&fu));
@@ -500,16 +518,9 @@ impl RenderPipelines {
             b: cp[2] as f64,
             a: cp[3] as f64,
         };
+        let has_ambient = dl.ambient_backdrop.is_some();
         self.ensure_aux_targets(dev, tw, th, !dl.backdrop_blurs.is_empty(), &plan.batches);
         let (mut lstack, mut cleared, mut cur) = (Vec::<(usize, f32)>::new(), false, 0usize);
-        let next_load = |empty: bool, cleared: &mut bool| {
-            if empty && !*cleared {
-                *cleared = true;
-                LoadOp::Clear(clear)
-            } else {
-                LoadOp::Load
-            }
-        };
         let pop_layer = |s: &Self,
                          enc: &mut CommandEncoder,
                          st: &[(usize, f32)],
@@ -522,7 +533,7 @@ impl RenderPipelines {
             s.draw_layer_quad(
                 (dev, q, enc),
                 dst,
-                next_load(st.is_empty(), cl),
+                st.is_empty().then_some((cl, clear, has_ambient)),
                 P_LAYER,
                 &u,
                 &s.layers.2[slot].1,
@@ -556,8 +567,14 @@ impl RenderPipelines {
                 }
                 RenderBatch::BackdropBlur(idx) => {
                     if lstack.is_empty() && !cleared {
-                        cleared = true;
-                        let _ = begin_pass(enc, target_view, LoadOp::Clear(clear));
+                        let _ = self.open_target_pass(
+                            enc,
+                            target_view,
+                            true,
+                            &mut cleared,
+                            clear,
+                            has_ambient,
+                        );
                     }
                     if let Some(bd) = dl.backdrop_blurs.get(idx as usize) {
                         let (at, av) =
@@ -572,8 +589,14 @@ impl RenderPipelines {
                     let dst = lstack
                         .last()
                         .map_or(target_view, |&(i, _)| &self.layers.2[i].1);
-                    let mut pass = begin_pass(enc, dst, next_load(lstack.is_empty(), &mut cleared));
-                    pass.set_bind_group(0, &self.bgs[BG_FRAME], &[]);
+                    let mut pass = self.open_target_pass(
+                        enc,
+                        dst,
+                        lstack.is_empty(),
+                        &mut cleared,
+                        clear,
+                        has_ambient,
+                    );
                     let mut next = Some(first);
                     while let Some(draw) = next.and_then(as_draw_batch) {
                         self.record_batch(&mut pass, draw);
@@ -587,9 +610,39 @@ impl RenderPipelines {
             pop_layer(self, enc, &lstack, &mut cleared, slot, op);
         }
         if !cleared {
-            let _ = begin_pass(enc, target_view, LoadOp::Clear(clear));
+            let _ = self.open_target_pass(enc, target_view, true, &mut cleared, clear, has_ambient);
         }
         self.chart_tris
+    }
+
+    fn open_target_pass<'a>(
+        &'a self,
+        enc: &'a mut CommandEncoder,
+        dst: &'a TextureView,
+        is_root: bool,
+        cleared: &mut bool,
+        clear: Color,
+        has_ambient: bool,
+    ) -> RenderPass<'a> {
+        let init_root = is_root && !*cleared;
+        if init_root {
+            *cleared = true;
+        }
+        let load = if !init_root {
+            LoadOp::Load
+        } else if has_ambient {
+            LoadOp::DontCare(unsafe { LoadOpDontCare::enabled() })
+        } else {
+            LoadOp::Clear(clear)
+        };
+        let mut pass = begin_pass(enc, dst, load);
+        pass.set_bind_group(0, &self.bgs[BG_FRAME], &[]);
+        if init_root && has_ambient {
+            pass.set_pipeline(&self.pipes[P_AMBIENT]);
+            pass.set_bind_group(1, &self.ambient_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        pass
     }
 
     fn ensure_aux_targets(
@@ -664,7 +717,7 @@ impl RenderPipelines {
             self.draw_layer_quad(
                 (dev, q, enc),
                 &views[d],
-                LoadOp::Load,
+                None,
                 P_KAWASE_DOWN,
                 &u,
                 &views[s],
@@ -699,7 +752,7 @@ impl RenderPipelines {
             f32::from_bits(bd.clip_id),
             f32::from_bits(bd.motion_id),
         ];
-        self.draw_layer_quad((dev, q, enc), av, LoadOp::Load, P_BD_COMP, &u, fv, 6);
+        self.draw_layer_quad((dev, q, enc), av, None, P_BD_COMP, &u, fv, 6);
     }
 
     fn upload_charts(&mut self, dev: &Device, q: &Queue, dl: &DisplayList) {
@@ -753,7 +806,7 @@ impl RenderPipelines {
         &self,
         (dev, q, enc): (&Device, &Queue, &mut CommandEncoder),
         dst: &TextureView,
-        load: LoadOp<Color>,
+        init: Option<(&mut bool, Color, bool)>,
         pipe: usize,
         val: &[f32; 12],
         src: &TextureView,
@@ -770,9 +823,15 @@ impl RenderPipelines {
                 BindingResource::Sampler(&self.samplers[1]),
             ],
         );
-        let mut pass = begin_pass(enc, dst, load);
+        let mut pass = match init {
+            Some((cl, clear, has_amb)) => self.open_target_pass(enc, dst, true, cl, clear, has_amb),
+            None => {
+                let mut pass = begin_pass(enc, dst, LoadOp::Load);
+                pass.set_bind_group(0, &self.bgs[BG_FRAME], &[]);
+                pass
+            }
+        };
         pass.set_pipeline(&self.pipes[pipe]);
-        pass.set_bind_group(0, &self.bgs[BG_FRAME], &[]);
         pass.set_bind_group(1, &bg, &[]);
         pass.draw(0..verts, 0..1);
     }

@@ -4,8 +4,11 @@ use ui::{
     chart::{BarInstance, ChartContent, ChartLayer, DiscInstance, PolylineLayer},
     color::Color,
     headless::{HeadlessApp, HeadlessBackend, RgbaImage},
-    math::{CornerRadii, LogicalPoint, LogicalSize, ScaleFactor, px},
-    style::{Clip, LayoutStyle, RimLightStyle, ShadowStyle, VisualStyle},
+    math::{CornerRadii, LogicalPoint, LogicalSize, ScaleFactor, Vec2, px},
+    style::{
+        AmbientSpotlight, CanvasBackdrop, Clip, LayoutStyle, ProgressiveFrost, ShadowStyle,
+        VisualStyle,
+    },
     tree::ChartNodeId,
 };
 
@@ -15,91 +18,6 @@ fn luma_at(img: &RgbaImage, x: u32, y: u32) -> f32 {
     let g = img.pixels[idx + 1] as f32;
     let b = img.pixels[idx + 2] as f32;
     0.2126 * r + 0.7152 * g + 0.0722 * b
-}
-
-fn render_rim_scene(backend: HeadlessBackend) -> RgbaImage {
-    let mut app = HeadlessApp::new(backend);
-    let win = app
-        .create_window(
-            "rim-test",
-            LogicalSize::new(px(240.0), px(160.0)),
-            ScaleFactor::ONE,
-        )
-        .expect("create window");
-
-    {
-        let w = app.window_mut(win).expect("window");
-        w.set_clear_color(Color::hex(0x090A0C));
-        let root = w.root();
-        let _ = w.set_layout_style(root, LayoutStyle::default().fill());
-        let rim = RimLightStyle::new(
-            Color::srgb(1.0, 0.99, 0.96, 0.55),
-            Color::srgb(1.0, 0.99, 0.96, 0.30),
-            Color::srgb(1.0, 1.0, 1.0, 0.05),
-            Color::srgb(1.0, 0.99, 0.96, 0.06),
-            18.0,
-        );
-        w.create_box(
-            root,
-            LayoutStyle::default()
-                .absolute()
-                .inset_xy(px(20.0), px(20.0))
-                .size(px(200.0), px(120.0)),
-            VisualStyle::default()
-                .with_background(Color::hex(0x2B2A30))
-                .with_radius(px(4.0))
-                .with_border(px(1.5), rim.bottom_hairline)
-                .with_rim(rim),
-        )
-        .expect("create card");
-    }
-
-    app.step_window(win, 16.0).expect("step");
-    app.readback(win).expect("readback")
-}
-
-#[test]
-fn rim_light_top_weighted_continuous_and_parity() {
-    let cpu = render_rim_scene(HeadlessBackend::WgpuAuto);
-    let gpu = render_rim_scene(HeadlessBackend::WgpuAuto);
-
-    let max_patch_luma = |img: &RgbaImage, cx: u32, cy: u32| -> f32 {
-        let mut best = 0.0f32;
-        for dy in 0..=2 {
-            for dx in 0..=2 {
-                best = best.max(luma_at(img, cx + dx, cy + dy));
-            }
-        }
-        best
-    };
-
-    for img in [&cpu, &gpu] {
-        let top_mid = max_patch_luma(img, 118, 20);
-        let top_left = max_patch_luma(img, 26, 20);
-        let side_upper = max_patch_luma(img, 20, 40);
-        let side_lower = max_patch_luma(img, 20, 120);
-        let bottom_mid = max_patch_luma(img, 118, 138);
-        assert!(
-            (top_mid - top_left).abs() < 8.0,
-            "expected continuous top edge: mid={top_mid} left={top_left}"
-        );
-        assert!(
-            top_mid > side_upper + 8.0,
-            "expected top edge ({top_mid}) brighter than upper side ({side_upper})"
-        );
-        assert!(
-            side_upper > side_lower + 6.0,
-            "expected upper side ({side_upper}) brighter than lower side ({side_lower})"
-        );
-        assert!(
-            side_upper > bottom_mid + 8.0,
-            "expected upper side ({side_upper}) brighter than bottom edge ({bottom_mid})"
-        );
-    }
-
-    let diff = cpu.diff(&gpu, 4).expect("diff");
-    let ratio = diff.differing_pixels as f32 / diff.total_pixels.max(1) as f32;
-    assert!(ratio < 0.03, "cpu vs gpu rim parity mismatch: {diff:?}");
 }
 
 fn render_shadows_with_rounded_clip(backend: HeadlessBackend) -> RgbaImage {
@@ -132,12 +50,6 @@ fn render_shadows_with_rounded_clip(backend: HeadlessBackend) -> RgbaImage {
                     blur: px(16.0),
                     spread: px(0.0),
                     color: Color::srgb(0.0, 0.0, 0.0, 0.72),
-                })
-                .with_inner_shadow(ShadowStyle {
-                    offset: LogicalPoint::new(px(0.0), px(-4.0)),
-                    blur: px(12.0),
-                    spread: px(0.0),
-                    color: Color::srgb(0.0, 0.0, 0.0, 0.55),
                 }),
         )
         .expect("create panel");
@@ -148,7 +60,7 @@ fn render_shadows_with_rounded_clip(backend: HeadlessBackend) -> RgbaImage {
 }
 
 #[test]
-fn rounded_clip_preserves_outer_shadow_and_renders_inner_shadow_with_parity() {
+fn rounded_clip_preserves_outer_shadow_with_parity() {
     let cpu = render_shadows_with_rounded_clip(HeadlessBackend::WgpuAuto);
     let gpu = render_shadows_with_rounded_clip(HeadlessBackend::WgpuAuto);
 
@@ -157,20 +69,20 @@ fn rounded_clip_preserves_outer_shadow_and_renders_inner_shadow_with_parity() {
         let below_panel_shadow = luma_at(img, 120, 141);
         assert!(
             below_panel_shadow + 15.0 < far_bg,
-            "{name}: expected visible outer drop shadow below rounded-clipped panel: shadow={below_panel_shadow} bg={far_bg}"
+            "{name}: expected visible outer drop shadow below rounded-clipped overlay: shadow={below_panel_shadow} bg={far_bg}"
         );
         let inner_center = luma_at(img, 120, 75);
         let inner_bottom = luma_at(img, 120, 132);
         assert!(
-            inner_bottom + 10.0 < inner_center,
-            "{name}: expected inner shadow darkening bottom interior: bottom={inner_bottom} center={inner_center}"
+            (inner_bottom - inner_center).abs() < 2.0,
+            "{name}: expected flat interior without inner shadow: bottom={inner_bottom} center={inner_center}"
         );
     }
 
     let diff = cpu.diff(&gpu, 4).expect("diff");
     assert!(
         diff.differing_ratio() < 0.02,
-        "cpu vs gpu outer+inner shadow parity failed: {diff:?}"
+        "cpu vs gpu outer shadow parity failed: {diff:?}"
     );
 }
 
@@ -825,4 +737,279 @@ fn physical_pixel_layout_hairline_sharpness_and_chart_wicks_across_dprs() {
             );
         }
     }
+}
+
+fn mean_patch_rgb(img: &RgbaImage, cx: u32, cy: u32, half: u32) -> [f32; 3] {
+    let x0 = cx.saturating_sub(half);
+    let y0 = cy.saturating_sub(half);
+    let x1 = (cx + half).min(img.width.saturating_sub(1));
+    let y1 = (cy + half).min(img.height.saturating_sub(1));
+    let (mut sr, mut sg, mut sb, mut n) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let p = img.pixel_at(x, y);
+            sr += p[0] as f32;
+            sg += p[1] as f32;
+            sb += p[2] as f32;
+            n += 1.0;
+        }
+    }
+    let inv = 1.0 / n.max(1.0);
+    [sr * inv, sg * inv, sb * inv]
+}
+
+fn mean_patch_luma(img: &RgbaImage, cx: u32, cy: u32, half: u32) -> f32 {
+    let [r, g, b] = mean_patch_rgb(img, cx, cy, half);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+fn sample_backdrop(spot: Color, tint: Color) -> CanvasBackdrop {
+    CanvasBackdrop {
+        base: Color::hex(0x18181C),
+        spotlight: AmbientSpotlight {
+            origin_norm: Vec2::new(0.5, 0.0),
+            spread_norm: Vec2::new(1.05, 0.90),
+            color: spot,
+            core_intensity: 0.22,
+            glow_intensity: 0.14,
+            falloff_power: 1.55,
+        },
+        frost: ProgressiveFrost {
+            top_height: px(48.0),
+            bottom_height: px(48.0),
+            tint,
+            diffusion: 0.65,
+            grain: 0.006,
+        },
+    }
+}
+
+#[test]
+fn canvas_backdrop_spotlight_frost_and_dpr_scaling() {
+    let glacier = sample_backdrop(Color::hex(0x48BFFF), Color::rgba8(200, 228, 255, 16));
+    let amber = sample_backdrop(Color::hex(0xFF9838), Color::rgba8(255, 214, 176, 15));
+    let cloned = glacier;
+    assert_eq!(glacier, cloned);
+    assert_ne!(glacier, amber);
+    assert!(!format!("{glacier:?}").is_empty());
+
+    for dpr in [1.0f32, 1.5, 2.0] {
+        let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let win = app
+            .create_window(
+                "backdrop-dpr",
+                LogicalSize::new(px(320.0), px(220.0)),
+                ScaleFactor::new(dpr),
+            )
+            .expect("win");
+        {
+            let w = app.window_mut(win).expect("w");
+            w.set_canvas_backdrop(Some(glacier));
+            assert_eq!(w.canvas_backdrop(), Some(&glacier));
+        }
+        let out = app.step_window(win, 16.0).expect("step");
+        assert!(out.did_render);
+        assert!(out.render_stats.draw_calls >= 1);
+        let img = app.readback(win).expect("readback");
+        let w_px = img.width;
+        let h_px = img.height;
+        let top_center = mean_patch_rgb(&img, w_px / 2, (4.0 * dpr) as u32, 2);
+        let mid_center = mean_patch_rgb(&img, w_px / 2, (80.0 * dpr) as u32, 3);
+        let far_corner = mean_patch_rgb(&img, (10.0 * dpr) as u32, h_px - (64.0 * dpr) as u32, 2);
+        assert!(
+            top_center[2] > top_center[0] + 25.0,
+            "dpr={dpr}: glacier blue spotlight should dominate blue at top center: {top_center:?}"
+        );
+        let top_luma = 0.2126 * top_center[0] + 0.7152 * top_center[1] + 0.0722 * top_center[2];
+        let mid_luma = 0.2126 * mid_center[0] + 0.7152 * mid_center[1] + 0.0722 * mid_center[2];
+        let far_luma = 0.2126 * far_corner[0] + 0.7152 * far_corner[1] + 0.0722 * far_corner[2];
+        assert!(
+            top_luma > mid_luma + 10.0 && mid_luma > far_luma + 3.0,
+            "dpr={dpr}: expected top ({top_luma}) > mid ({mid_luma}) > far ({far_luma})"
+        );
+
+        let top_x = (12.0 * dpr) as u32;
+        let tf_near = mean_patch_luma(&img, top_x, (3.0 * dpr) as u32, 2);
+        let tf_mid = mean_patch_luma(&img, top_x, (22.0 * dpr) as u32, 2);
+        let tf_far = mean_patch_luma(&img, top_x, (56.0 * dpr) as u32, 2);
+        assert!(
+            tf_near > tf_mid + 2.0 && tf_mid > tf_far + 2.0,
+            "dpr={dpr}: top 48px frost should fade top->bottom: near={tf_near} mid={tf_mid} far={tf_far}"
+        );
+
+        let bot_x = (24.0 * dpr) as u32;
+        let bf_near = mean_patch_luma(&img, bot_x, h_px - (3.0 * dpr) as u32, 2);
+        let bf_mid = mean_patch_luma(&img, bot_x, h_px - (22.0 * dpr) as u32, 2);
+        let bf_far = mean_patch_luma(&img, bot_x, h_px - (56.0 * dpr) as u32, 2);
+        assert!(
+            bf_near > bf_mid + 2.0 && bf_mid > bf_far + 2.0,
+            "dpr={dpr}: bottom 48px frost should fade bottom->top: near={bf_near} mid={bf_mid} far={bf_far}"
+        );
+    }
+}
+
+#[test]
+fn canvas_backdrop_fast_path_multi_window_and_layer_interactions() {
+    let glacier = sample_backdrop(Color::hex(0x48BFFF), Color::rgba8(200, 228, 255, 16));
+    let amber = sample_backdrop(Color::hex(0xFF9838), Color::rgba8(255, 214, 176, 15));
+    let invalid = CanvasBackdrop {
+        base: Color::hex(0x18181C),
+        spotlight: AmbientSpotlight {
+            origin_norm: Vec2::new(f32::NAN, f32::INFINITY),
+            spread_norm: Vec2::new(-1.0, f32::NAN),
+            color: Color::hex(0x48BFFF),
+            core_intensity: f32::NAN,
+            glow_intensity: -2.0,
+            falloff_power: f32::NAN,
+        },
+        frost: ProgressiveFrost {
+            top_height: px(f32::NAN),
+            bottom_height: px(-10.0),
+            tint: Color::TRANSPARENT,
+            diffusion: f32::NAN,
+            grain: -1.0,
+        },
+    };
+
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win_a = app
+        .create_window(
+            "win-a",
+            LogicalSize::new(px(260.0), px(180.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win_a");
+    let win_b = app
+        .create_window(
+            "win-b",
+            LogicalSize::new(px(260.0), px(180.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win_b");
+    let win_c = app
+        .create_window(
+            "win-c",
+            LogicalSize::new(px(260.0), px(180.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win_c");
+
+    {
+        let w = app.window_mut(win_a).expect("w_a");
+        let root = w.root();
+        let _ = w.set_layout_style(root, LayoutStyle::default().fill());
+        w.create_box(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(16.0), px(72.0))
+                .size(px(80.0), px(40.0)),
+            VisualStyle::default().with_background(Color::hex(0x282830)),
+        )
+        .expect("box");
+        w.set_canvas_backdrop(Some(glacier));
+    }
+    {
+        let w = app.window_mut(win_b).expect("w_b");
+        let root = w.root();
+        let _ = w.set_layout_style(root, LayoutStyle::default().fill());
+        w.create_box(
+            root,
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(24.0), px(52.0))
+                .size(px(120.0), px(64.0)),
+            VisualStyle::default()
+                .with_backdrop_blur(px(10.0))
+                .with_background(Color::srgb(0.18, 0.17, 0.20, 0.78)),
+        )
+        .expect("glass");
+        w.set_canvas_backdrop(Some(amber));
+    }
+    {
+        let w = app.window_mut(win_c).expect("w_c");
+        w.set_clear_color(Color::hex(0x101418));
+        let root = w.root();
+        let _ = w.set_layout_style(root, LayoutStyle::default().fill());
+        let layer = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(20.0), px(60.0))
+                    .size(px(90.0), px(50.0)),
+                VisualStyle::default().with_opacity(0.55),
+            )
+            .expect("layer");
+        w.create_box(
+            layer,
+            LayoutStyle::default().fill(),
+            VisualStyle::default().with_background(Color::hex(0x34E0A1)),
+        )
+        .expect("layer child");
+        w.set_canvas_backdrop(Some(glacier));
+    }
+
+    app.step_window(win_a, 16.0).expect("step a1");
+    app.step_window(win_b, 16.0).expect("step b1");
+    app.step_window(win_c, 16.0).expect("step c1");
+
+    let img_a1 = app.readback(win_a).expect("rb a1");
+    let img_b1 = app.readback(win_b).expect("rb b1");
+    let img_c1 = app.readback(win_c).expect("rb c1");
+    let pa1 = mean_patch_rgb(&img_a1, 130, 6, 2);
+    let pb1 = mean_patch_rgb(&img_b1, 130, 6, 2);
+    let pc1 = mean_patch_rgb(&img_c1, 130, 6, 2);
+    assert!(pa1[2] > pa1[0] + 20.0, "win_a glacier blue: {pa1:?}");
+    assert!(pb1[0] > pb1[2] + 20.0, "win_b warm amber: {pb1:?}");
+    assert!(pc1[2] > pc1[0] + 20.0, "win_c layer backdrop: {pc1:?}");
+
+    {
+        let w = app.window_mut(win_a).expect("w_a");
+        w.set_canvas_backdrop(Some(glacier));
+        assert!(!w.needs_work());
+    }
+    let idle_out = app.step_window(win_a, 16.0).expect("idle a");
+    assert!(idle_out.idle);
+
+    let rebuilds_before = app.batch_rebuilds(win_a);
+    {
+        let w = app.window_mut(win_a).expect("w_a");
+        w.set_canvas_backdrop(Some(amber));
+        assert!(w.needs_work());
+    }
+    let fast_out = app.step_window(win_a, 16.0).expect("fast a");
+    assert!(!fast_out.did_layout);
+    assert!(!fast_out.did_paint);
+    assert!(fast_out.did_render);
+    assert!(fast_out.motion_only_update);
+    assert_eq!(app.batch_rebuilds(win_a), rebuilds_before);
+
+    let img_a2 = app.readback(win_a).expect("rb a2");
+    let pa2 = mean_patch_rgb(&img_a2, 130, 6, 2);
+    assert!(
+        pa2[0] > pa2[2] + 20.0,
+        "fast path updated win_a to amber: {pa2:?}"
+    );
+    let after_fast = app.step_window(win_a, 16.0).expect("after fast a");
+    assert!(after_fast.idle);
+
+    {
+        let w = app.window_mut(win_a).expect("w_a");
+        w.set_canvas_backdrop(Some(invalid));
+    }
+    app.step_window(win_a, 16.0).expect("sanitized a");
+
+    {
+        let w = app.window_mut(win_c).expect("w_c");
+        w.set_canvas_backdrop(None);
+    }
+    let c_none = app.step_window(win_c, 16.0).expect("c none");
+    assert!(c_none.motion_only_update);
+    let img_c2 = app.readback(win_c).expect("rb c2");
+    let pc2 = mean_patch_rgb(&img_c2, 130, 6, 2);
+    assert!(
+        (pc2[0] - 16.0).abs() <= 2.0 && (pc2[2] - 24.0).abs() <= 2.0,
+        "clearing backdrop restores clear_color: {pc2:?}"
+    );
 }

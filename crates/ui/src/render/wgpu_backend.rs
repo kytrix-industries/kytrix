@@ -242,12 +242,14 @@ impl WgpuRenderer {
             surf.present(&self.queue, frame);
         }
         self.fence += 1;
-        Ok(self.plan.stats(
+        let mut stats = self.plan.stats(
             chart_tris,
             upload_bytes,
             t0.elapsed().as_micros() as u64,
             self.backend_label,
-        ))
+        );
+        stats.draw_calls += usize::from(dl.ambient_backdrop.is_some());
+        Ok(stats)
     }
 }
 

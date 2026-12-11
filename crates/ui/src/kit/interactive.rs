@@ -108,28 +108,25 @@ pub(crate) fn state_target(
     fill: Color,
     border: Option<Color>,
     scale: Option<f32>,
-    rim: Option<f32>,
 ) -> StateStyleTarget {
     StateStyleTarget {
         fill: Some(fill),
         border_color: border,
         scale,
-        rim_boost: rim,
         ..Default::default()
     }
 }
 pub(crate) fn st_bg(fill: Color) -> StateStyleTarget {
-    state_target(fill, None, None, None)
+    state_target(fill, None, None)
 }
 pub(crate) fn st_b(fill: Color, border: Color) -> StateStyleTarget {
-    state_target(fill, Some(border), None, None)
+    state_target(fill, Some(border), None)
 }
 
 pub(crate) fn build_button_state_style(
     theme: &Theme,
     rest_bg: Color,
     rest_b: Option<Color>,
-    has_rim: bool,
 ) -> NodeStateStyle {
     let (p, m) = (theme.palette, theme.motion);
     let (hbg, pbg) = if rest_bg == p.accent {
@@ -145,24 +142,9 @@ pub(crate) fn build_button_state_style(
     let hb = rest_b.map(|b| blend_over(Color::srgb(1.0, 1.0, 1.0, 0.03), b));
     let pb = rest_b.map(|b| blend_over(Color::srgb(0.0, 0.0, 0.0, 0.12), b));
     NodeStateStyle::default()
-        .with_rest(state_target(
-            rest_bg,
-            rest_b,
-            Some(1.0),
-            has_rim.then_some(1.0),
-        ))
-        .with_hover(state_target(
-            hbg,
-            hb,
-            Some(1.0),
-            has_rim.then_some(m.rim_boost_hover),
-        ))
-        .with_pressed(state_target(
-            pbg,
-            pb,
-            Some(m.press_scale),
-            has_rim.then_some(m.rim_boost_press),
-        ))
+        .with_rest(state_target(rest_bg, rest_b, Some(1.0)))
+        .with_hover(state_target(hbg, hb, Some(1.0)))
+        .with_pressed(state_target(pbg, pb, Some(m.press_scale)))
         .with_focus_ring(theme.focus_ring())
         .with_durations(m.hover_duration_s, m.press_duration_s)
 }
@@ -172,13 +154,12 @@ pub fn attach_button_motion(
     node: NodeId,
     rest_bg: Color,
     rest_b: Option<Color>,
-    has_rim: bool,
     disabled: bool,
 ) {
     if disabled {
         return;
     }
-    let st = build_button_state_style(&ctx.theme, rest_bg, rest_b, has_rim);
+    let st = build_button_state_style(&ctx.theme, rest_bg, rest_b);
     ctx.window.set_state_style(node, st);
 }
 

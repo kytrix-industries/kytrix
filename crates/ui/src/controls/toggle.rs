@@ -61,9 +61,9 @@ fn build_indicator_style(
     let m = theme.motion;
     NodeStateStyle::default()
         .with_state_source(src)
-        .with_rest(state_target(rest.0, Some(rest.1), Some(1.0), None))
-        .with_hover(state_target(hover.0, Some(hover.1), Some(1.0), None))
-        .with_pressed(state_target(press_bg, press_b, Some(m.press_scale), None))
+        .with_rest(state_target(rest.0, Some(rest.1), Some(1.0)))
+        .with_hover(state_target(hover.0, Some(hover.1), Some(1.0)))
+        .with_pressed(state_target(press_bg, press_b, Some(m.press_scale)))
         .with_durations(m.hover_duration_s, m.press_duration_s)
 }
 

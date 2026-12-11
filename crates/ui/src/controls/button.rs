@@ -18,7 +18,7 @@ use crate::{
         surface::ContentBox,
     },
     math::{LogicalEdges, px},
-    style::{Cursor, GradientKind, GradientStyle, LayoutStyle, VisualStyle},
+    style::{Cursor, LayoutStyle, VisualStyle},
     theme::{ControlSize, SurfaceRole, Theme},
     tree::NodeId,
 };
@@ -39,16 +39,7 @@ fn resolve_visual(theme: &Theme, tone: ButtonTone, active: bool) -> (VisualStyle
     let (p, r) = (&theme.palette, theme.radius.control);
     let b = |bg, bc| border_vis(bg, r, bc);
     match tone {
-        ButtonTone::Primary => (
-            b(p.accent, p.accent_cta_border)
-                .with_gradient(GradientStyle {
-                    kind: GradientKind::Vertical,
-                    start: p.accent_top,
-                    end: p.accent_bottom,
-                })
-                .with_shadow(p.control_shadow),
-            p.on_accent,
-        ),
+        ButtonTone::Primary => (bg_vis(p.accent, r), p.on_accent),
         ButtonTone::Default => (theme.surface_visual(SurfaceRole::Control), p.text_primary),
         ButtonTone::Secondary => (b(p.control_subtle, p.content_border), p.text_primary),
         ButtonTone::Ghost if active => (b(p.accent_soft, p.accent_border), p.accent),
@@ -60,9 +51,7 @@ fn resolve_visual(theme: &Theme, tone: ButtonTone, active: bool) -> (VisualStyle
 }
 
 fn rest_border_of(vis: &VisualStyle) -> Option<Color> {
-    vis.rim.map(|r| r.bottom_hairline).or_else(|| {
-        (vis.border.width.0 > 0.0 && !vis.border.color.is_transparent()).then_some(vis.border.color)
-    })
+    (vis.border.width.0 > 0.0 && !vis.border.color.is_transparent()).then_some(vis.border.color)
 }
 
 fn mount_shell(
@@ -76,9 +65,8 @@ fn mount_shell(
     on_click: Option<Box<dyn FnMut()>>,
 ) -> (NodeId, Color) {
     let (mut vis, fg) = resolve_visual(&ctx.theme, tone, active);
-    let (rest_bg, has_rim, rest_b) = (vis.background, vis.rim.is_some(), rest_border_of(&vis));
+    let (rest_bg, rest_b) = (vis.background, rest_border_of(&vis));
     if disabled {
-        vis.shadow = None;
         vis = vis.with_opacity(0.50);
     }
     let node = ctx.mount_box(parent, layout, vis);
@@ -90,7 +78,7 @@ fn mount_shell(
         disabled,
         Cursor::Pointer,
     );
-    attach_button_motion(ctx, node, rest_bg, rest_b, has_rim, disabled);
+    attach_button_motion(ctx, node, rest_bg, rest_b, disabled);
     if let Some(cb) = on_click {
         wire_click_handler(ctx, node, disabled, cb);
     }
@@ -246,9 +234,9 @@ fn apply_segment_button(
         ButtonTone::Ghost
     };
     let (vis, fg) = resolve_visual(theme, tone, selected);
-    let (rest_bg, has_rim, rest_b) = (vis.background, vis.rim.is_some(), rest_border_of(&vis));
+    let (rest_bg, rest_b) = (vis.background, rest_border_of(&vis));
     let _ = window.set_visual_style(btn, vis);
-    let st = build_button_state_style(theme, rest_bg, rest_b, has_rim);
+    let st = build_button_state_style(theme, rest_bg, rest_b);
     window.set_state_style(btn, st);
     let cur = window.node_motion(btn);
     window.animate_color(

@@ -12,7 +12,7 @@ use ui::{
         CornerRadii, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2,
         normalize_corner_radii, px, sd_rounded_rect,
     },
-    style::{LayoutStyle, ShadowStyle, TransformStyle, VisualStyle},
+    style::{GradientKind, GradientStyle, LayoutStyle, ShadowStyle, TransformStyle, VisualStyle},
     tree::ChartNodeId,
 };
 
@@ -302,35 +302,17 @@ fn core_engine_edge_paths_color_math_anim_chart_tree_and_scene() {
                 )
                 .unwrap();
         }
-
-        for ish in [
-            ShadowStyle {
-                blur: px(0.0),
-                spread: px(2.0),
-                offset: LogicalPoint::ZERO,
-                color: Color::BLACK,
-            },
-            ShadowStyle {
-                blur: px(0.0),
-                spread: px(0.0),
-                offset: LogicalPoint::new(px(1.0), px(0.0)),
-                color: Color::BLACK,
-            },
-            ShadowStyle {
-                blur: px(0.0),
-                spread: px(0.0),
-                offset: LogicalPoint::ZERO,
-                color: Color::BLACK,
-            },
-        ] {
-            let _ = w
-                .create_box(
-                    hroot,
-                    LayoutStyle::default().size(px(20.0), px(10.0)),
-                    VisualStyle::default().with_inner_shadow(ish),
-                )
-                .unwrap();
-        }
+        let _ = w
+            .create_box(
+                hroot,
+                LayoutStyle::default().size(px(20.0), px(10.0)),
+                VisualStyle::default().with_gradient(GradientStyle {
+                    kind: GradientKind::Vertical,
+                    start: Color::WHITE,
+                    end: Color::BLACK,
+                }),
+            )
+            .unwrap();
     }
     headless.step_window(hwin, 16.0).unwrap();
 }

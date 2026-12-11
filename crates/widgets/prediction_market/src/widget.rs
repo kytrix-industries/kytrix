@@ -186,7 +186,7 @@ impl Widget for PredictionMarketWidget {
                 .fill()
                 .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
-            VisualStyle::default().with_background(palette.glass_panel),
+            VisualStyle::default(),
         );
         ctx.ui.set_a11y(
             body_root,
@@ -1170,10 +1170,7 @@ impl PredictionMarketWidget {
 
     fn apply_theme_to_shell(&self, ui: &mut UiContext<'_>) {
         let palette = ui.theme.palette;
-        ui.set_visual_style(
-            self.body_root,
-            VisualStyle::default().with_background(palette.glass_panel),
-        );
+        ui.set_visual_style(self.body_root, VisualStyle::default());
         let line_color = if self.split_drag.is_some() {
             palette.accent_border
         } else {

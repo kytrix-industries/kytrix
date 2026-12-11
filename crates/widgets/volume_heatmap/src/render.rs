@@ -17,7 +17,7 @@ use ui::{
     runtime::types::Dispatcher,
     style::{LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextOverflow, TextWrap},
-    theme::{ControlSize, TextRole, blend_over},
+    theme::{ControlSize, TextRole},
     tree::NodeId,
 };
 use widget::services::LanguageState;
@@ -232,7 +232,6 @@ pub fn render_body(
     handles.tile_nodes.clear();
     handles.tile_rects.clear();
 
-    let surface_bg = blend_over(ctx.theme.palette.glass_panel, ctx.theme.palette.canvas);
     let container = ctx.mount_box(
         body_slot,
         LayoutStyle::default()
@@ -241,7 +240,7 @@ pub fn render_body(
             .min_size(px(0.0), px(0.0))
             .relative()
             .overflow_hidden(),
-        VisualStyle::default().with_background(surface_bg),
+        VisualStyle::default(),
     );
 
     if state.tiles.is_empty() {

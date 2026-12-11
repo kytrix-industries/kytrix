@@ -11,7 +11,6 @@ use ui::{
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     reactive::{ReactiveRuntime, ScopeId},
     style::{Cursor, LayoutStyle, VisualStyle},
-    theme::SurfaceRole,
     tree::NodeId,
 };
 
@@ -162,8 +161,8 @@ impl WorkspaceStage {
             LayoutStyle::default()
                 .column()
                 .fill()
-                .relative()
-                .overflow_hidden(),
+                .min_size(px(0.0), px(0.0))
+                .relative(),
             VisualStyle::default(),
         );
         let layout_root = ui.mount_box(
@@ -171,8 +170,7 @@ impl WorkspaceStage {
             LayoutStyle::default()
                 .column()
                 .fill()
-                .min_size(px(0.0), px(0.0))
-                .overflow_hidden(),
+                .min_size(px(0.0), px(0.0)),
             VisualStyle::default(),
         );
         let hidden_park = ui.mount_box(
@@ -1447,14 +1445,6 @@ impl WorkspaceStage {
         self.close_follow_popover(window);
         let stage_theme = host.current_theme(reactive);
         window.set_clear_color(stage_theme.palette.canvas);
-        if let Some(canvas_parent) = window.parent(self.stage_root)
-            && canvas_parent != window.root()
-        {
-            let _ = window.set_visual_style(
-                canvas_parent,
-                stage_theme.surface_visual(SurfaceRole::Canvas),
-            );
-        }
         let active_gallery_pane = self.gallery.active_pane().cloned();
         let gallery_animating = self.gallery.phase().is_animating();
         let pane_ids: Vec<PaneId> = self.panes.keys().cloned().collect();

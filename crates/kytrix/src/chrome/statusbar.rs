@@ -17,7 +17,7 @@ use ui::{
     math::{LogicalEdges, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::{TextOverflow, TextWrap},
-    theme::{SurfaceRole, TextRole, Theme, ThemeConfig},
+    theme::{TextRole, Theme, ThemeConfig},
     tree::{FocusPolicy, NodeId},
 };
 
@@ -51,7 +51,6 @@ struct RenderSignature {
 
 pub struct StatusBar {
     root: NodeId,
-    divider: NodeId,
     left_slot: NodeId,
     right_slot: NodeId,
     overlay_root: NodeId,
@@ -71,7 +70,6 @@ impl StatusBar {
     ) -> Self {
         let mut ctx = UiContext::new(window, Arc::clone(theme));
         let active_popover = Rc::new(Cell::new(ActivePopover::None));
-        let p = theme.palette;
 
         let root = ctx.mount_box(
             bar_parent,
@@ -80,24 +78,14 @@ impl StatusBar {
                 .width_percent(1.0)
                 .height(px(STATUSBAR_HEIGHT))
                 .flex_shrink(0.0),
-            theme
-                .surface_visual(SurfaceRole::FlatRow)
-                .with_background(p.titlebar),
-        );
-        let divider = ctx.mount_box(
-            root,
-            LayoutStyle::default()
-                .width_percent(1.0)
-                .height(px(1.0))
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(p.divider),
+            VisualStyle::default(),
         );
         let row = ctx.mount_box(
             root,
             LayoutStyle::default()
                 .row()
                 .width_percent(1.0)
-                .height(px(STATUSBAR_HEIGHT - 1.0))
+                .height(px(STATUSBAR_HEIGHT))
                 .padding(LogicalEdges::xy(px(8.0), px(0.0)))
                 .align_center()
                 .justify_between()
@@ -125,7 +113,6 @@ impl StatusBar {
 
         Self {
             root,
-            divider,
             left_slot,
             right_slot,
             overlay_root,
@@ -159,18 +146,7 @@ impl StatusBar {
         self.last_sig = Some(sig);
 
         let mut ctx = UiContext::new(window, Arc::clone(theme));
-        let p = theme.palette;
-
-        ctx.set_visual_style(
-            self.root,
-            theme
-                .surface_visual(SurfaceRole::FlatRow)
-                .with_background(p.titlebar),
-        );
-        ctx.set_visual_style(
-            self.divider,
-            VisualStyle::default().with_background(p.divider),
-        );
+        ctx.set_visual_style(self.root, VisualStyle::default());
 
         ctx.clear_children(self.left_slot);
         let sessions_open = current_popover == ActivePopover::Sessions;
@@ -212,6 +188,10 @@ impl StatusBar {
 
         self.rebuild_popover(&mut ctx, theme, current_popover, sessions, ws_metrics, tr);
         ctx.window.mark_scene_dirty();
+    }
+
+    pub const fn root_node(&self) -> NodeId {
+        self.root
     }
 
     pub fn toggle_sessions_popover(&mut self) {

@@ -124,7 +124,6 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, args: BodyRenderA
     clear_children_and_layout_cache(ctx, body_slot);
 
     let palette = ctx.theme.palette;
-    let surface_bg = blend_over(palette.glass_panel, palette.canvas);
     let root = ctx.mount_box(
         body_slot,
         LayoutStyle::default()
@@ -132,7 +131,7 @@ pub fn render_body(ctx: &mut UiContext<'_>, body_slot: NodeId, args: BodyRenderA
             .fill()
             .min_size(px(0.0), px(0.0))
             .overflow_hidden(),
-        VisualStyle::default().with_background(surface_bg),
+        VisualStyle::default(),
     );
 
     let Some(snapshot) = args.snapshot else {

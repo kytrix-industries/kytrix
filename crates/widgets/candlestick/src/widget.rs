@@ -24,7 +24,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::TextWrap,
-    theme::{ControlSize, SurfaceRole, TextRole, Theme, blend_over},
+    theme::{ControlSize, SurfaceRole, TextRole},
     tree::NodeId,
 };
 use widget::prelude::*;
@@ -175,7 +175,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                 .fill()
                 .min_size(px(0.0), px(0.0))
                 .overflow_hidden(),
-            VisualStyle::default().with_background(body_surface_color(&ctx.ui.theme)),
+            VisualStyle::default(),
         );
 
         let readout_strip = ctx.ui.mount_surface(
@@ -808,8 +808,8 @@ impl InstrumentTabWidget for CandlestickWidget {
         active_tab: &mut TabSlot<Self::TabConfig, Self::TabWarm>,
         ctx: &mut WidgetContext<'_>,
     ) {
-        let body_vis = VisualStyle::default().with_background(body_surface_color(&ctx.ui.theme));
-        ctx.ui.set_visual_style(self.body_root, body_vis);
+        ctx.ui
+            .set_visual_style(self.body_root, VisualStyle::default());
         let divider_col = ctx.ui.theme.palette.divider;
         let div_vis = VisualStyle::default().with_background(divider_col);
         ctx.ui
@@ -1637,10 +1637,6 @@ impl CandlestickWidget {
             px(screen.y.value() - origin.y.value()),
         ))
     }
-}
-
-fn body_surface_color(theme: &Theme) -> ui::color::Color {
-    blend_over(theme.palette.glass_panel, theme.palette.canvas)
 }
 
 fn clear_children_clean(ctx: &mut UiContext<'_>, parent: NodeId) {
