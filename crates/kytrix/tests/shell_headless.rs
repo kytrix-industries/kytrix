@@ -22,7 +22,7 @@ use i18n::{Locale, Translate};
 use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
     app::{
-        ShellApp, ShellHostCommand, WORKSPACE_INSET_X_PX,
+        ShellApp, ShellHostCommand, WORKSPACE_DRAG_Z_INDEX, WORKSPACE_INSET_X_PX,
         ai_runtime::SwappableLocalTranslator,
         services::{ShellServices, build_proxy_table},
     },
@@ -2518,4 +2518,130 @@ fn overlays_first_open_multiframe_hitboxes_align_without_prior_click() {
             .is_same_or_ancestor(ws_card, ws_hit),
         "status bar ws popover top-left edge must hit card accurately after enter animation settles"
     );
+}
+
+#[test]
+fn shell_pane_drag_overhangs_titlebar_statusbar_and_handles_global_escape_and_blur() {
+    let mut h = TestHarness::build(false, None, Timestamp::from_second(1_760_000_000).unwrap());
+    let first_pane = h.shell.manager().stage().pane_ids()[0].clone();
+    let split_btn_rect = {
+        let container = h
+            .shell
+            .manager()
+            .stage()
+            .pane_container(&first_pane)
+            .expect("first pane");
+        let win = h.headless.window(h.win_id).expect("win");
+        let split_btn =
+            find_node_by_a11y_label(win, container, "Split right").expect("split right btn");
+        win.node_rect(split_btn).expect("split rect")
+    };
+    h.click_point(LogicalPoint::new(
+        px(split_btn_rect.origin.x.0 + split_btn_rect.size.width.0 * 0.5),
+        px(split_btn_rect.origin.y.0 + split_btn_rect.size.height.0 * 0.5),
+    ));
+    h.step_ms(16.0);
+    h.step_ms(16.0);
+    let panes = h.shell.manager().stage().pane_ids();
+    assert_eq!(panes.len(), 2);
+
+    let left_pane = panes[0].clone();
+    let left_rect = {
+        let container = h
+            .shell
+            .manager()
+            .stage()
+            .pane_container(&left_pane)
+            .expect("left pane");
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .node_rect(container)
+            .expect("left rect")
+    };
+    let ws_slot = h.shell.workspace_slot_node();
+    assert_eq!(h.headless.window(h.win_id).expect("win").z_index(ws_slot), 0);
+
+    let titlebar_before = h.headless.readback(h.win_id).expect("before shot");
+
+    let grab = LogicalPoint::new(px(left_rect.origin.x.0 + 48.0), px(left_rect.origin.y.0 + 14.0));
+    h.pointer_down(grab);
+    h.step_ms(16.0);
+    let over_titlebar = LogicalPoint::new(px(grab.x.0 + 180.0), px(10.0));
+    h.move_pointer(over_titlebar);
+    let anim_after_lift = h.step_ms(16.0);
+    assert!(anim_after_lift);
+    assert_eq!(
+        h.headless.window(h.win_id).expect("win").z_index(ws_slot),
+        WORKSPACE_DRAG_Z_INDEX
+    );
+    assert_eq!(h.shell.current_cursor(), Cursor::Grabbing);
+
+    for _ in 0..20 {
+        h.step_ms(16.6);
+    }
+    let titlebar_during = h.headless.readback(h.win_id).expect("during shot");
+    let top_diff = titlebar_before
+        .region_stats(
+            (over_titlebar.x.0 as u32).saturating_sub(20),
+            4,
+            120,
+            (TITLEBAR_HEIGHT as u32).saturating_sub(8),
+            [0, 0, 0, 0],
+            0,
+        )
+        .mean_rgba;
+    let during_stats = titlebar_during
+        .region_stats(
+            (over_titlebar.x.0 as u32).saturating_sub(20),
+            4,
+            120,
+            (TITLEBAR_HEIGHT as u32).saturating_sub(8),
+            [0, 0, 0, 0],
+            0,
+        )
+        .mean_rgba;
+    let delta = (top_diff[0] - during_stats[0]).abs()
+        + (top_diff[1] - during_stats[1]).abs()
+        + (top_diff[2] - during_stats[2]).abs();
+    assert!(
+        delta > 3.0,
+        "floating 1:1 pane dragged over titlebar must visibly paint above titlebar (delta={delta})"
+    );
+
+    assert!(h.key_down(KeyCode::Escape, Modifiers::default()));
+    let mut settled = false;
+    for _ in 0..40 {
+        if !h.step_ms(16.6) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled);
+    assert_eq!(h.headless.window(h.win_id).expect("win").z_index(ws_slot), 0);
+    assert!(!h.shell.manager().is_drag_visual_active());
+
+    h.pointer_down(grab);
+    h.step_ms(16.0);
+    h.move_pointer(LogicalPoint::new(px(grab.x.0 + 160.0), px(845.0)));
+    h.step_ms(16.0);
+    assert_eq!(
+        h.headless.window(h.win_id).expect("win").z_index(ws_slot),
+        WORKSPACE_DRAG_Z_INDEX
+    );
+    {
+        let (win, reactive) = h.headless.window_and_reactive_mut(h.win_id).expect("win");
+        let _ = h.shell.handle_input(
+            win,
+            reactive,
+            &InputKind::WindowFocusChanged { focused: false },
+        );
+    }
+    for _ in 0..40 {
+        if !h.step_ms(16.6) {
+            break;
+        }
+    }
+    assert_eq!(h.headless.window(h.win_id).expect("win").z_index(ws_slot), 0);
+    assert!(!h.shell.manager().is_drag_visual_active());
 }

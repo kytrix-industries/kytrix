@@ -220,15 +220,28 @@ impl LayoutStore {
         }
         while let Some(n) = self.scratch.pop() {
             let ver = tree.layout_style_version(n);
+            let mut updated = false;
             if let Some(st) = tree.layout_style(n)
                 && let Some(s) = self.slots.get_mut(n.index() as usize)
                 && (s.scaled_style_version != ver || (s.scaled_dpr - dpr).abs() > 1e-4)
             {
                 s.scaled_style = scale_taffy_style(&st.taffy, dpr);
                 (s.scaled_style_version, s.scaled_dpr) = (ver, dpr);
+                updated = true;
             }
             if full {
                 self.scratch.extend_from_slice(tree.children_slice(n));
+            } else {
+                for &c in tree.children_slice(n) {
+                    let need_child = updated
+                        || self.slots.get(c.index() as usize).is_some_and(|s| {
+                            s.scaled_style_version != tree.layout_style_version(c)
+                                || (s.scaled_dpr - dpr).abs() > 1e-4
+                        });
+                    if need_child {
+                        self.scratch.push(c);
+                    }
+                }
             }
         }
     }
@@ -276,7 +289,7 @@ impl LayoutStore {
         }
         self.epoch = self.epoch.wrapping_add(1).max(1);
         let (raw, root_id) = (tree.drain_dirty(true), tree.root());
-        let mut full = vp_chg || raw.contains(&root_id);
+        let full = vp_chg || raw.contains(&root_id);
         let mut sub_roots: Vec<NodeId> = Vec::new();
         let mut use_root = full;
         if full {
@@ -286,7 +299,6 @@ impl LayoutStore {
                 tree.layout_style(n)
                     .is_some_and(|s| s.taffy.position.is_out_of_flow())
             });
-            full = use_root;
             for &n in &raw {
                 if !tree.is_alive(n) {
                     continue;

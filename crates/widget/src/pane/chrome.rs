@@ -15,7 +15,7 @@ use ui::{
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, LayoutStyle, VisualStyle},
     text::shaper::TextStyle,
-    theme::{ControlSize, SurfaceRole, TextRole},
+    theme::{ControlSize, SurfaceRole, TextRole, blend_over},
     tree::{FocusPolicy, NodeId, ScrollAxes},
 };
 
@@ -282,6 +282,21 @@ impl PaneChrome {
     pub fn set_morph_surface(&self, ctx: &mut UiContext<'_>, stripped: bool) {
         let visual = if stripped {
             VisualStyle::default()
+        } else {
+            ctx.theme.surface_visual(SurfaceRole::GlassPanel)
+        };
+        ctx.set_visual_style(self.container, visual);
+    }
+
+    pub fn set_floating_drag_surface(&self, ctx: &mut UiContext<'_>, floating: bool) {
+        let visual = if floating {
+            let p = ctx.theme.palette;
+            let solid_glass = blend_over(p.glass_panel, p.canvas);
+            VisualStyle::default()
+                .with_background(solid_glass)
+                .with_border(px(1.0), p.accent_border)
+                .with_radius(ctx.theme.radius.panel)
+                .with_shadow(p.overlay_shadow)
         } else {
             ctx.theme.surface_visual(SurfaceRole::GlassPanel)
         };

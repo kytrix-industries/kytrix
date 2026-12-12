@@ -1,9 +1,25 @@
-use ui::math::{LogicalSize, px};
+use ahash::AHashMap;
+use ui::math::{LogicalRect, LogicalSize, px};
 
 use crate::{
     identity::{PaneId, SplitId},
     persistence::{PaneSpec, SplitOrientation, SplitRatio, WorkspaceLayout},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SplitSide {
+    Head,
+    Tail,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParentSplitInfo {
+    pub split_id: SplitId,
+    pub side: SplitSide,
+    pub orientation: SplitOrientation,
+    pub ratio: SplitRatio,
+    pub sibling_leaf: Option<PaneId>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SplitPlacement {
@@ -228,17 +244,127 @@ impl SplitTree {
     }
 
     pub fn dock_pane(&mut self, source: &PaneId, target: &PaneId, zone: DockZone) -> bool {
+        self.dock_pane_returning_split(source, target, zone)
+            .is_some()
+    }
+
+    pub fn dock_pane_returning_split(
+        &mut self,
+        source: &PaneId,
+        target: &PaneId,
+        zone: DockZone,
+    ) -> Option<Option<SplitId>> {
         if source == target || !self.contains_pane(source) || !self.contains_pane(target) {
-            return false;
+            return None;
         }
         let Some((orientation, placement)) = zone.to_split() else {
-            return self.swap_panes(source, target);
+            return self.swap_panes(source, target).then_some(None);
         };
         if !self.remove_pane(source) {
-            return false;
+            return None;
         }
         self.split_pane(target, orientation, placement, source.clone())
-            .is_some()
+            .map(Some)
+    }
+
+    pub fn parent_split_of(&self, target: &PaneId) -> Option<ParentSplitInfo> {
+        fn walk(node: &SplitNode, target: &PaneId) -> Option<ParentSplitInfo> {
+            let SplitNode::Split {
+                id,
+                orientation,
+                ratio,
+                head,
+                tail,
+            } = node
+            else {
+                return None;
+            };
+            if matches!(head.as_ref(), SplitNode::Leaf { pane_id } if pane_id == target) {
+                let sibling_leaf = match tail.as_ref() {
+                    SplitNode::Leaf { pane_id } => Some(pane_id.clone()),
+                    SplitNode::Split { .. } => None,
+                };
+                return Some(ParentSplitInfo {
+                    split_id: *id,
+                    side: SplitSide::Head,
+                    orientation: *orientation,
+                    ratio: *ratio,
+                    sibling_leaf,
+                });
+            }
+            if matches!(tail.as_ref(), SplitNode::Leaf { pane_id } if pane_id == target) {
+                let sibling_leaf = match head.as_ref() {
+                    SplitNode::Leaf { pane_id } => Some(pane_id.clone()),
+                    SplitNode::Split { .. } => None,
+                };
+                return Some(ParentSplitInfo {
+                    split_id: *id,
+                    side: SplitSide::Tail,
+                    orientation: *orientation,
+                    ratio: *ratio,
+                    sibling_leaf,
+                });
+            }
+            walk(head, target).or_else(|| walk(tail, target))
+        }
+        walk(&self.root, target)
+    }
+
+    pub fn compute_pane_rects(
+        &self,
+        root_rect: LogicalRect,
+        sash_px: f32,
+    ) -> AHashMap<PaneId, LogicalRect> {
+        fn walk(
+            node: &SplitNode,
+            rect: LogicalRect,
+            sash_px: f32,
+            out: &mut AHashMap<PaneId, LogicalRect>,
+        ) {
+            match node {
+                SplitNode::Leaf { pane_id } => {
+                    out.insert(pane_id.clone(), rect);
+                }
+                SplitNode::Split {
+                    orientation,
+                    ratio,
+                    head,
+                    tail,
+                    ..
+                } => {
+                    let x = rect.origin.x.value();
+                    let y = rect.origin.y.value();
+                    let w = rect.size.width.value().max(0.0);
+                    let h = rect.size.height.value().max(0.0);
+                    let r = ratio.get();
+                    let (head_rect, tail_rect) = match orientation {
+                        SplitOrientation::Horizontal => {
+                            let avail = (w - sash_px).max(0.0);
+                            let hw = avail * r;
+                            let tw = (avail - hw).max(0.0);
+                            (
+                                LogicalRect::new(px(x), px(y), px(hw), px(h)),
+                                LogicalRect::new(px(x + hw + sash_px), px(y), px(tw), px(h)),
+                            )
+                        }
+                        SplitOrientation::Vertical => {
+                            let avail = (h - sash_px).max(0.0);
+                            let hh = avail * r;
+                            let th = (avail - hh).max(0.0);
+                            (
+                                LogicalRect::new(px(x), px(y), px(w), px(hh)),
+                                LogicalRect::new(px(x), px(y + hh + sash_px), px(w), px(th)),
+                            )
+                        }
+                    };
+                    walk(head, head_rect, sash_px, out);
+                    walk(tail, tail_rect, sash_px, out);
+                }
+            }
+        }
+        let mut out = AHashMap::new();
+        walk(&self.root, root_rect, sash_px, &mut out);
+        out
     }
 
     pub fn set_ratio(&mut self, split_id: SplitId, ratio: SplitRatio) -> bool {

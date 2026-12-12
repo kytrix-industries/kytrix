@@ -21,12 +21,16 @@ use crate::{
     identity::{PaneId, SplitId, TabId, WidgetId, WidgetInstanceId, WorkspaceId},
     pane::{
         chrome::{ChromeAction, ChromeActionQueue, PaneChrome, mount_follow_picker_popover},
-        drag::{DragOrigin, DropPreviewOverlay, PaneDragController, SashDragSession},
+        drag::{
+            DragOrigin, DropPreviewOverlay, FloatingDragOverlay, PaneDragController,
+            PaneDragPhase, PaneDragStateSnapshot, PaneFlightAnim, SashDragSession, SplitFlexAnim,
+            SplitFlexSpec,
+        },
         gallery::{
             GalleryAction, GalleryOverlay, GalleryPhase, GalleryStateSnapshot,
             transform::{GalleryOpenParams, GalleryTickOutcome},
         },
-        tree::{DockZone, SplitNode, SplitPlacement, SplitTree},
+        tree::{DockZone, ParentSplitInfo, SplitNode, SplitPlacement, SplitSide, SplitTree},
     },
     persistence::{
         FollowGroup, PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio,
@@ -125,6 +129,20 @@ impl<'a> StageEnv<'a> {
     }
 }
 
+#[derive(Default)]
+struct ActiveDragState {
+    phase: PaneDragPhase,
+    hoisted_pane: Option<PaneId>,
+    hoisted_target_slot: Option<NodeId>,
+    original_tree: Option<SplitTree>,
+    original_parent: Option<ParentSplitInfo>,
+    split_anim: Option<SplitFlexAnim>,
+    flight_anim: Option<PaneFlightAnim>,
+    cached_pane_rects: Vec<(PaneId, LogicalRect)>,
+    pane_rects_dirty: bool,
+    last_layout_rect: LogicalRect,
+}
+
 pub struct WorkspaceStage {
     workspace_id: WorkspaceId,
     stage_root: NodeId,
@@ -139,7 +157,9 @@ pub struct WorkspaceStage {
     actions: ChromeActionQueue,
     pointer_events: PointerEventQueue,
     drag: PaneDragController,
+    drag_state: ActiveDragState,
     drop_overlay: DropPreviewOverlay,
+    floating_drag: FloatingDragOverlay,
     gallery: GalleryOverlay,
     gallery_needs_refresh: bool,
     follow_popover: Option<(PaneId, NodeId)>,
@@ -180,6 +200,7 @@ impl WorkspaceStage {
             VisualStyle::default(),
         );
         let drop_overlay = DropPreviewOverlay::mount(&mut ui, stage_root);
+        let floating_drag = FloatingDragOverlay::mount(&mut ui, stage_root);
         let gallery = GalleryOverlay::mount(&mut ui, stage_root);
 
         let pointer_events: PointerEventQueue = Rc::new(RefCell::new(Vec::new()));
@@ -201,7 +222,9 @@ impl WorkspaceStage {
             actions,
             pointer_events,
             drag: PaneDragController::default(),
+            drag_state: ActiveDragState::default(),
             drop_overlay,
+            floating_drag,
             gallery,
             gallery_needs_refresh: false,
             follow_popover: None,
@@ -249,11 +272,65 @@ impl WorkspaceStage {
         self.gallery.phase()
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_dragging() || self.drag_state.phase.is_dragging()
+    }
+
+    pub const fn is_drag_visual_active(&self) -> bool {
+        self.drag_state.phase.is_visual_active()
+    }
+
+    pub fn is_animating(&self, window: &Window) -> bool {
+        self.gallery.phase().is_animating()
+            || self.drag_state.split_anim.is_some()
+            || self
+                .drag_state
+                .flight_anim
+                .as_ref()
+                .is_some_and(|f| !f.is_morph_finished())
+            || self.drag_state.phase.is_settling()
+            || self.drop_overlay.is_animating(window)
+            || self.floating_drag.is_host_animating(window)
+    }
+
+    pub fn drag_state(&self, window: &Window) -> PaneDragStateSnapshot {
+        let stage_origin = window
+            .node_geometry(self.stage_root)
+            .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
+        let split_reflow_progress = self.drag_state.split_anim.map(|a| a.current_t()).or_else(
+            || (self.drag_state.phase == PaneDragPhase::DraggingPane).then_some(1.0),
+        );
+        PaneDragStateSnapshot {
+            phase: self.drag_state.phase,
+            floating_rect: self.floating_drag.current_world_rect(window, stage_origin),
+            floating_opacity: self.floating_drag.current_opacity(window),
+            preview_pane: self.drop_overlay.active_pane().cloned(),
+            preview_zone: self.drop_overlay.active_zone(),
+            preview_rect: self.drop_overlay.current_rect(window),
+            preview_opacity: self.drop_overlay.current_opacity(window),
+            split_reflow_progress,
+            is_animating: self.is_animating(window),
+        }
+    }
+
+    pub const fn drop_preview_node(&self) -> NodeId {
+        self.drop_overlay.node()
+    }
+
+    pub const fn floating_pane_host_node(&self) -> NodeId {
+        self.floating_drag.pane_host()
+    }
+
+    pub const fn floating_tab_host_node(&self) -> NodeId {
+        self.floating_drag.tab_host()
+    }
+
     pub fn gallery_state(&self, registry: &WidgetRegistry) -> GalleryStateSnapshot {
         self.gallery.snapshot(registry)
     }
 
     pub fn open_gallery(&mut self, pane_id: &PaneId, env: &mut StageEnv<'_>) -> bool {
+        self.finalize_drag_immediate(env.window, env.reactive, env.host);
         if self.gallery.phase().is_active() || !self.panes.contains_key(pane_id) {
             return false;
         }
@@ -509,6 +586,7 @@ impl WorkspaceStage {
         env: &mut StageEnv<'_>,
         warm_cache: &mut WorkspaceWarmCache,
     ) -> Option<PaneId> {
+        self.finalize_drag_immediate(env.window, env.reactive, env.host);
         self.cancel_gallery_immediate(env.window, env.reactive, env.host);
         self.close_follow_popover(env.window);
         if self.maximized.is_some() {
@@ -533,6 +611,7 @@ impl WorkspaceStage {
         host: &WidgetHost,
         warm_cache: &mut WorkspaceWarmCache,
     ) -> bool {
+        self.finalize_drag_immediate(window, reactive, host);
         self.cancel_gallery_immediate(window, reactive, host);
         self.close_follow_popover(window);
         if !self.tree.remove_pane(pane_id) {
@@ -590,6 +669,7 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) -> bool {
+        self.finalize_drag_immediate(window, reactive, host);
         if !self.panes.contains_key(pane_id) {
             return false;
         }
@@ -631,6 +711,7 @@ impl WorkspaceStage {
         env: &mut StageEnv<'_>,
         warm_cache: &mut WorkspaceWarmCache,
     ) -> bool {
+        self.finalize_drag_immediate(env.window, env.reactive, env.host);
         if !self.panes.contains_key(pane_id) {
             return false;
         }
@@ -1093,10 +1174,25 @@ impl WorkspaceStage {
         origin: DragOrigin,
         start_pos: LogicalPoint,
         window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
     ) {
+        if self.drag_state.phase.is_visual_active() {
+            self.finalize_drag_immediate(window, reactive, host);
+        }
+        if self.gallery.phase().is_active() {
+            return;
+        }
+        if matches!(origin, DragOrigin::Pane(_))
+            && (!self.tree.is_split() || self.maximized.is_some())
+        {
+            return;
+        }
         self.close_follow_popover(window);
         self.drag.begin_pane_or_tab(origin, start_pos);
-        window.capture_pointer(self.stage_root);
+        self.drag_state.phase = PaneDragPhase::Pending;
+        self.floating_drag.set_capture_cursor(window, false);
+        window.capture_pointer(self.floating_drag.capture_node());
     }
 
     pub fn update_pane_drag(
@@ -1106,27 +1202,64 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) {
-        let pane_rects: Vec<(PaneId, LogicalRect)> = self
-            .panes
-            .iter()
-            .filter_map(|(id, p)| {
-                let geom = window.node_geometry(p.chrome.container)?;
-                Some((id.clone(), geom.world_rect))
-            })
-            .collect();
-        let stage_origin = window
-            .node_geometry(self.stage_root)
-            .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
-        let preview = self
+        let Some(just_activated) = self.drag.check_activation(current_pos) else {
+            return;
+        };
+        let Some((origin, start_pos)) = self
             .drag
-            .update_pane_drag(current_pos, &pane_rects)
-            .map(|t| t.preview_rect);
-        let theme = host.current_theme(reactive);
-        let mut ui = UiContext::new(window, theme);
-        match preview {
-            Some(rect) => self.drop_overlay.show(&mut ui, rect, stage_origin),
-            None => self.drop_overlay.hide(&mut ui),
+            .pane_drag
+            .as_ref()
+            .map(|s| (s.origin.clone(), s.start_pos))
+        else {
+            return;
+        };
+        if just_activated {
+            let ok = match &origin {
+                DragOrigin::Pane(source_id) => {
+                    self.activate_pane_drag(source_id, start_pos, current_pos, window, reactive, host)
+                }
+                DragOrigin::Tab { pane_id, tab_id } => self.activate_tab_drag(
+                    (pane_id, tab_id),
+                    (start_pos, current_pos),
+                    window,
+                    reactive,
+                    host,
+                ),
+            };
+            if !ok {
+                window.release_pointer(self.floating_drag.capture_node());
+                self.floating_drag.set_capture_cursor(window, false);
+                let _ = self.drag.cancel_pane_drag();
+                self.drag_state.phase = PaneDragPhase::Idle;
+                return;
+            }
+        } else {
+            let dx = current_pos.x.value() - start_pos.x.value();
+            let dy = current_pos.y.value() - start_pos.y.value();
+            self.floating_drag.update_translate(window, dx, dy);
         }
+
+        self.sync_cached_pane_rects(window);
+        let target = self
+            .drag
+            .evaluate_drop_target(current_pos, &self.drag_state.cached_pane_rects)
+            .cloned();
+        self.drop_overlay.set_target(window, target.as_ref());
+    }
+
+    pub fn cancel_active_drag(
+        &mut self,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) -> bool {
+        if self.drag.sash_drag.is_some() {
+            return self.cancel_sash_drag(window);
+        }
+        if self.drag.pane_drag.is_some() {
+            return self.cancel_pane_drag(window, reactive, host);
+        }
+        false
     }
 
     pub fn cancel_pane_drag(
@@ -1135,11 +1268,17 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) -> bool {
-        window.release_pointer(self.stage_root);
-        let theme = host.current_theme(reactive);
-        let mut ui = UiContext::new(window, theme);
-        self.drop_overlay.hide(&mut ui);
-        self.drag.cancel_pane_drag()
+        window.release_pointer(self.floating_drag.capture_node());
+        self.floating_drag.set_capture_cursor(window, false);
+        let Some(session) = self.drag.cancel_pane_drag() else {
+            return false;
+        };
+        if !session.active {
+            self.drag_state.phase = PaneDragPhase::Idle;
+            return true;
+        }
+        self.begin_cancel_settle(session.origin, window, reactive, host);
+        true
     }
 
     pub fn finish_pane_drag(
@@ -1150,35 +1289,27 @@ impl WorkspaceStage {
         host: &WidgetHost,
         warm_cache: &mut WorkspaceWarmCache,
     ) -> bool {
-        window.release_pointer(self.stage_root);
-        let theme = host.current_theme(reactive);
-        {
-            let mut ui = UiContext::new(window, theme);
-            self.drop_overlay.hide(&mut ui);
-        }
-        let Some((origin, target)) = self.drag.finish_pane_drag() else {
+        window.release_pointer(self.floating_drag.capture_node());
+        self.floating_drag.set_capture_cursor(window, false);
+        let Some(session) = self.drag.finish_pane_drag() else {
             return false;
         };
-        match origin {
-            DragOrigin::Pane(source_pane) => self.dock_pane(
-                &source_pane,
-                &target.target_pane,
-                target.zone,
-                window,
-                reactive,
-                host,
-            ),
+        if !session.active {
+            self.drag_state.phase = PaneDragPhase::Idle;
+            return false;
+        }
+        self.drop_overlay.set_target(window, None);
+        let Some(target) = session.drop_target else {
+            self.begin_cancel_settle(session.origin, window, reactive, host);
+            return false;
+        };
+        match session.origin {
+            DragOrigin::Pane(source_pane) => {
+                self.finish_pane_drop(source_pane, target, window, reactive, host)
+            }
             DragOrigin::Tab { pane_id, tab_id } => {
                 let mut env = StageEnv::new(window, reactive, registry, host);
-                self.drag_tab_out_to_split(
-                    &pane_id,
-                    &tab_id,
-                    &target.target_pane,
-                    target.zone,
-                    &mut env,
-                    warm_cache,
-                )
-                .is_some()
+                self.finish_tab_drop(&pane_id, &tab_id, target, &mut env, warm_cache)
             }
         }
     }
@@ -1197,13 +1328,776 @@ impl WorkspaceStage {
         let Some(geom) = window.node_geometry(pane.chrome.container) else {
             return;
         };
-        let stage_origin = window
-            .node_geometry(self.stage_root)
-            .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
         let preview = crate::pane::drag::zone_preview_rect(geom.world_rect, zone);
         let theme = host.current_theme(reactive);
         let mut ui = UiContext::new(window, theme);
-        self.drop_overlay.show(&mut ui, preview, stage_origin);
+        self.drop_overlay.show_immediate(&mut ui, preview);
+    }
+
+    fn activate_pane_drag(
+        &mut self,
+        source_id: &PaneId,
+        start_pos: LogicalPoint,
+        current_pos: LogicalPoint,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) -> bool {
+        let Some(parent_info) = self.tree.parent_split_of(source_id) else {
+            return false;
+        };
+        let Some(split_nodes) = self.split_containers.get(&parent_info.split_id) else {
+            return false;
+        };
+        let source_slot = match parent_info.side {
+            SplitSide::Head => split_nodes.head_slot,
+            SplitSide::Tail => split_nodes.tail_slot,
+        };
+        let Some(pane_container) = self.panes.get(source_id).map(|p| p.chrome.container) else {
+            return false;
+        };
+        let Some(source_world) = window.node_geometry(pane_container).map(|g| g.world_rect) else {
+            return false;
+        };
+        let stage_origin = window
+            .node_geometry(self.stage_root)
+            .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
+        let source_local = LogicalRect::new(
+            px(source_world.origin.x.value() - stage_origin.x.value()),
+            px(source_world.origin.y.value() - stage_origin.y.value()),
+            source_world.size.width,
+            source_world.size.height,
+        );
+        let init_translate = LogicalPoint::new(
+            px(current_pos.x.value() - start_pos.x.value()),
+            px(current_pos.y.value() - start_pos.y.value()),
+        );
+        let full_side_grow = match parent_info.side {
+            SplitSide::Head => parent_info.ratio.get(),
+            SplitSide::Tail => 1.0 - parent_info.ratio.get(),
+        };
+
+        let _ = window.reparent(pane_container, self.floating_drag.pane_host());
+        let theme = host.current_theme(reactive);
+        {
+            let mut ui = UiContext::new(window, theme);
+            if let Some(pane) = self.panes.get(source_id) {
+                pane.chrome.set_floating_drag_surface(&mut ui, true);
+            }
+            self.floating_drag
+                .activate_pane(&mut ui, source_local, init_translate);
+            self.drop_overlay.prepare_for_drag(&mut ui);
+        }
+        self.floating_drag.set_capture_cursor(window, true);
+
+        let reduce = window.reduce_motion();
+        let mut anim = SplitFlexAnim::new(
+            SplitFlexSpec {
+                split_id: parent_info.split_id,
+                collapsed_side: parent_info.side,
+                orientation: parent_info.orientation,
+                full_side_grow,
+            },
+            0.0,
+            1.0,
+            window.clock_s(),
+            reduce,
+        );
+        let init_t = anim.sample(window.clock_s(), reduce);
+        self.apply_split_flex_frame(anim.spec, init_t, window);
+
+        self.drag_state.phase = PaneDragPhase::DraggingPane;
+        self.drag_state.hoisted_pane = Some(source_id.clone());
+        self.drag_state.hoisted_target_slot = Some(source_slot);
+        self.drag_state.original_tree = Some(self.tree.clone());
+        self.drag_state.original_parent = Some(parent_info);
+        self.drag_state.split_anim = (!anim.is_finished()).then_some(anim);
+        self.drag_state.flight_anim = None;
+        self.drag_state.pane_rects_dirty = true;
+        true
+    }
+
+    fn activate_tab_drag(
+        &mut self,
+        (pane_id, tab_id): (&PaneId, &TabId),
+        (start_pos, current_pos): (LogicalPoint, LogicalPoint),
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) -> bool {
+        let Some(tab_item) = self
+            .pane_tab_headers(pane_id, host)
+            .and_then(|tabs| tabs.into_iter().find(|t| &t.id == tab_id))
+        else {
+            return false;
+        };
+        let stage_origin = window
+            .node_geometry(self.stage_root)
+            .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
+        let local_origin = LogicalPoint::new(
+            px(start_pos.x.value() - stage_origin.x.value() - 36.0),
+            px(start_pos.y.value() - stage_origin.y.value() - 13.0),
+        );
+        let init_translate = LogicalPoint::new(
+            px(current_pos.x.value() - start_pos.x.value()),
+            px(current_pos.y.value() - start_pos.y.value()),
+        );
+        let theme = host.current_theme(reactive);
+        {
+            let mut ui = UiContext::new(window, theme);
+            self.floating_drag
+                .activate_tab(&mut ui, &tab_item, local_origin, init_translate);
+            self.drop_overlay.prepare_for_drag(&mut ui);
+        }
+        self.floating_drag.set_capture_cursor(window, true);
+        self.drag_state.phase = PaneDragPhase::DraggingTab;
+        self.drag_state.hoisted_pane = None;
+        self.drag_state.hoisted_target_slot = None;
+        self.drag_state.original_tree = None;
+        self.drag_state.original_parent = None;
+        self.drag_state.split_anim = None;
+        self.drag_state.flight_anim = None;
+        self.drag_state.pane_rects_dirty = true;
+        true
+    }
+
+    fn begin_cancel_settle(
+        &mut self,
+        origin: DragOrigin,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        self.drop_overlay.set_target(window, None);
+        if window.reduce_motion() {
+            self.finalize_drag_immediate(window, reactive, host);
+            return;
+        }
+        match origin {
+            DragOrigin::Pane(_) => {
+                let now_s = window.clock_s();
+                let mut anim = if let Some(mut existing) = self.drag_state.split_anim.take() {
+                    existing.retarget(0.0, now_s, false);
+                    existing
+                } else if let Some(parent_info) = &self.drag_state.original_parent {
+                    let full_side_grow = match parent_info.side {
+                        SplitSide::Head => parent_info.ratio.get(),
+                        SplitSide::Tail => 1.0 - parent_info.ratio.get(),
+                    };
+                    SplitFlexAnim::new(
+                        SplitFlexSpec {
+                            split_id: parent_info.split_id,
+                            collapsed_side: parent_info.side,
+                            orientation: parent_info.orientation,
+                            full_side_grow,
+                        },
+                        1.0,
+                        0.0,
+                        now_s,
+                        false,
+                    )
+                } else {
+                    self.finalize_drag_immediate(window, reactive, host);
+                    return;
+                };
+                let t = anim.sample(now_s, false);
+                self.apply_split_flex_frame(anim.spec, t, window);
+                self.floating_drag.start_pane_gpu_flight(window, 0.0, 0.0);
+                self.drag_state.split_anim = (!anim.is_finished()).then_some(anim);
+                self.drag_state.flight_anim = Some(PaneFlightAnim::GpuTranslate);
+                self.drag_state.phase = PaneDragPhase::SettlingCancel;
+            }
+            DragOrigin::Tab { .. } => {
+                self.floating_drag.start_tab_fade_out(window);
+                self.drag_state.phase = PaneDragPhase::SettlingTabCancel;
+            }
+        }
+    }
+
+    fn finish_pane_drop(
+        &mut self,
+        source_pane: PaneId,
+        target: crate::pane::drag::DropTarget,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) -> bool {
+        let stage_origin = window
+            .node_geometry(self.stage_root)
+            .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
+        let layout_rect = window
+            .node_geometry(self.layout_root)
+            .map_or_else(
+                || LogicalRect::new(px(0.0), px(0.0), window.viewport().width, window.viewport().height),
+                |g| g.world_rect,
+            );
+        let cur_local = self
+            .floating_drag
+            .current_local_rect(window)
+            .unwrap_or(self.floating_drag.base_local_rect());
+        let prev_t = self
+            .drag_state
+            .split_anim
+            .map_or(1.0, |a| a.current_t());
+        let original_parent = self.drag_state.original_parent.clone();
+
+        if target.zone == DockZone::CenterSwap {
+            if let Some(orig) = self.drag_state.original_tree.take() {
+                self.tree = orig;
+            }
+            if !self.tree.swap_panes(&source_pane, &target.target_pane) {
+                self.begin_cancel_settle(DragOrigin::Pane(source_pane), window, reactive, host);
+                return false;
+            }
+            if self.maximized.is_some() {
+                self.maximized = None;
+            }
+            self.document_dirty = true;
+            if window.reduce_motion() {
+                self.drag_state.hoisted_pane = None;
+                self.drag_state.hoisted_target_slot = None;
+                self.drag_state.original_parent = None;
+                self.drag_state.split_anim = None;
+                self.drag_state.flight_anim = None;
+                self.drag_state.phase = PaneDragPhase::Idle;
+                let theme = host.current_theme(reactive);
+                {
+                    let mut ui = UiContext::new(window, theme);
+                    if let Some(p) = self.panes.get(&source_pane) {
+                        p.chrome.set_floating_drag_surface(&mut ui, false);
+                    }
+                }
+                self.floating_drag.deactivate_immediate(window);
+                self.drop_overlay.deactivate_immediate(window);
+                self.rebuild_split_dom(window, reactive, host);
+                return true;
+            }
+
+            let final_rects = self.tree.compute_pane_rects(layout_rect, SASH_THICKNESS_PX);
+            let target_world = final_rects
+                .get(&source_pane)
+                .copied()
+                .unwrap_or(target.preview_rect);
+            let target_local = LogicalRect::new(
+                px(target_world.origin.x.value() - stage_origin.x.value()),
+                px(target_world.origin.y.value() - stage_origin.y.value()),
+                target_world.size.width,
+                target_world.size.height,
+            );
+            self.drag_state.hoisted_pane = Some(source_pane);
+            self.rebuild_split_dom(window, reactive, host);
+
+            let now_s = window.clock_s();
+            let split_anim = original_parent.and_then(|parent_info| {
+                self.split_containers.contains_key(&parent_info.split_id).then(|| {
+                    let (anim_side, full_side_grow) =
+                        if parent_info.sibling_leaf.as_ref() == Some(&target.target_pane) {
+                            match parent_info.side {
+                                SplitSide::Head => (SplitSide::Tail, 1.0 - parent_info.ratio.get()),
+                                SplitSide::Tail => (SplitSide::Head, parent_info.ratio.get()),
+                            }
+                        } else {
+                            let grow = match parent_info.side {
+                                SplitSide::Head => parent_info.ratio.get(),
+                                SplitSide::Tail => 1.0 - parent_info.ratio.get(),
+                            };
+                            (parent_info.side, grow)
+                        };
+                    let mut anim = SplitFlexAnim::new(
+                        SplitFlexSpec {
+                            split_id: parent_info.split_id,
+                            collapsed_side: anim_side,
+                            orientation: parent_info.orientation,
+                            full_side_grow,
+                        },
+                        prev_t,
+                        0.0,
+                        now_s,
+                        false,
+                    );
+                    let init_t = anim.sample(now_s, false);
+                    self.apply_split_flex_frame(anim.spec, init_t, window);
+                    anim
+                })
+            });
+            self.drag_state.split_anim = split_anim.filter(|a| !a.is_finished());
+            self.start_pane_landing_flight(cur_local, target_local, window, reactive, host);
+            self.drag_state.phase = PaneDragPhase::SettlingSwap;
+            return true;
+        }
+
+        if let Some(orig) = self.drag_state.original_tree.take() {
+            self.tree = orig;
+        }
+        let Some(Some(new_split_id)) =
+            self.tree
+                .dock_pane_returning_split(&source_pane, &target.target_pane, target.zone)
+        else {
+            self.begin_cancel_settle(DragOrigin::Pane(source_pane), window, reactive, host);
+            return false;
+        };
+        if self.maximized.is_some() {
+            self.maximized = None;
+        }
+        self.document_dirty = true;
+        if window.reduce_motion() {
+            self.drag_state.hoisted_pane = None;
+            self.drag_state.hoisted_target_slot = None;
+            self.drag_state.original_parent = None;
+            self.drag_state.split_anim = None;
+            self.drag_state.flight_anim = None;
+            self.drag_state.phase = PaneDragPhase::Idle;
+            let theme = host.current_theme(reactive);
+            {
+                let mut ui = UiContext::new(window, theme);
+                if let Some(p) = self.panes.get(&source_pane) {
+                    p.chrome.set_floating_drag_surface(&mut ui, false);
+                }
+            }
+            self.floating_drag.deactivate_immediate(window);
+            self.drop_overlay.deactivate_immediate(window);
+            self.rebuild_split_dom(window, reactive, host);
+            return true;
+        }
+
+        let final_rects = self.tree.compute_pane_rects(layout_rect, SASH_THICKNESS_PX);
+        let target_world = final_rects
+            .get(&source_pane)
+            .copied()
+            .unwrap_or(target.preview_rect);
+        let target_local = LogicalRect::new(
+            px(target_world.origin.x.value() - stage_origin.x.value()),
+            px(target_world.origin.y.value() - stage_origin.y.value()),
+            target_world.size.width,
+            target_world.size.height,
+        );
+        let new_parent = self.tree.parent_split_of(&source_pane);
+        self.drag_state.hoisted_pane = Some(source_pane);
+        self.rebuild_split_dom(window, reactive, host);
+
+        let now_s = window.clock_s();
+        let split_anim = new_parent
+            .filter(|p| p.split_id == new_split_id)
+            .map(|p| {
+                let mut anim = SplitFlexAnim::new(
+                    SplitFlexSpec {
+                        split_id: p.split_id,
+                        collapsed_side: p.side,
+                        orientation: p.orientation,
+                        full_side_grow: 0.5,
+                    },
+                    1.0,
+                    0.0,
+                    now_s,
+                    false,
+                );
+                let init_t = anim.sample(now_s, false);
+                self.apply_split_flex_frame(anim.spec, init_t, window);
+                anim
+            });
+        self.drag_state.split_anim = split_anim.filter(|a| !a.is_finished());
+        self.start_pane_landing_flight(cur_local, target_local, window, reactive, host);
+        self.drag_state.phase = PaneDragPhase::SettlingSplit;
+        true
+    }
+
+    fn finish_tab_drop(
+        &mut self,
+        source_pane: &PaneId,
+        tab_id: &TabId,
+        target: crate::pane::drag::DropTarget,
+        env: &mut StageEnv<'_>,
+        warm_cache: &mut WorkspaceWarmCache,
+    ) -> bool {
+        let Some(new_pane_id) = self.drag_tab_out_to_split(
+            source_pane,
+            tab_id,
+            &target.target_pane,
+            target.zone,
+            env,
+            warm_cache,
+        ) else {
+            self.floating_drag.start_tab_fade_out(env.window);
+            self.drag_state.phase = PaneDragPhase::SettlingTabCancel;
+            return false;
+        };
+        if env.window.reduce_motion() {
+            self.floating_drag.deactivate_immediate(env.window);
+            self.drop_overlay.deactivate_immediate(env.window);
+            self.drag_state.phase = PaneDragPhase::Idle;
+            return true;
+        }
+        let now_s = env.window.clock_s();
+        let split_anim = self.tree.parent_split_of(&new_pane_id).map(|p| {
+            let mut anim = SplitFlexAnim::new(
+                SplitFlexSpec {
+                    split_id: p.split_id,
+                    collapsed_side: p.side,
+                    orientation: p.orientation,
+                    full_side_grow: 0.5,
+                },
+                1.0,
+                0.0,
+                now_s,
+                false,
+            );
+            let init_t = anim.sample(now_s, false);
+            self.apply_split_flex_frame(anim.spec, init_t, env.window);
+            anim
+        });
+        self.drag_state.split_anim = split_anim.filter(|a| !a.is_finished());
+        self.floating_drag.start_tab_fade_out(env.window);
+        self.drag_state.phase = PaneDragPhase::SettlingTabSplit;
+        true
+    }
+
+    fn start_pane_landing_flight(
+        &mut self,
+        cur_local: LogicalRect,
+        target_local: LogicalRect,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        let same_size = (cur_local.size.width.value() - target_local.size.width.value()).abs()
+            <= 1.0
+            && (cur_local.size.height.value() - target_local.size.height.value()).abs() <= 1.0;
+        if same_size {
+            let base = self.floating_drag.base_local_rect().origin;
+            let target_dx = target_local.origin.x.value() - base.x.value();
+            let target_dy = target_local.origin.y.value() - base.y.value();
+            self.floating_drag
+                .start_pane_gpu_flight(window, target_dx, target_dy);
+            self.drag_state.flight_anim = Some(PaneFlightAnim::GpuTranslate);
+        } else {
+            let panel_radius = host.current_theme(reactive).radius.panel.value();
+            self.floating_drag.update_translate(window, 0.0, 0.0);
+            self.floating_drag
+                .set_pane_local_rect(window, cur_local, panel_radius);
+            self.floating_drag.start_pane_opacity_to_solid(window);
+            let anim = PaneFlightAnim::start_morph(
+                cur_local,
+                target_local,
+                window.clock_s(),
+                window.reduce_motion(),
+            );
+            self.drag_state.flight_anim = Some(anim);
+        }
+    }
+
+    fn tick_drag_animations(
+        &mut self,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        if !self.drag_state.phase.is_visual_active() {
+            return;
+        }
+        let now_s = window.clock_s();
+        let reduce = window.reduce_motion();
+
+        if let Some(mut anim) = self.drag_state.split_anim {
+            let prev_t = anim.current_t();
+            let t = anim.sample(now_s, reduce);
+            let finished = anim.is_finished();
+            if (t - prev_t).abs() > 1e-5 || finished {
+                self.apply_split_flex_frame(anim.spec, t, window);
+                self.drag_state.pane_rects_dirty = true;
+            }
+            if finished {
+                if t <= 0.001 {
+                    self.restore_split_slot_styles(anim.spec.split_id, window);
+                }
+                self.drag_state.split_anim = None;
+            } else {
+                self.drag_state.split_anim = Some(anim);
+            }
+            if self.drag_state.phase == PaneDragPhase::DraggingPane
+                && let Some(last_pos) = self.drag.pane_drag.as_ref().map(|s| s.last_pos)
+            {
+                self.sync_cached_pane_rects(window);
+                let target = self
+                    .drag
+                    .evaluate_drop_target(last_pos, &self.drag_state.cached_pane_rects)
+                    .cloned();
+                self.drop_overlay.set_target(window, target.as_ref());
+            }
+        }
+
+        if let Some(ref mut flight) = self.drag_state.flight_anim
+            && let Some((rect, _)) = flight.sample_morph(now_s, reduce)
+        {
+            let panel_radius = host.current_theme(reactive).radius.panel.value();
+            self.floating_drag
+                .set_pane_local_rect(window, rect, panel_radius);
+        }
+
+        match self.drag_state.phase {
+            PaneDragPhase::SettlingCancel
+            | PaneDragPhase::SettlingSplit
+            | PaneDragPhase::SettlingSwap => {
+                let split_done = self.drag_state.split_anim.is_none();
+                let flight_done = self
+                    .drag_state
+                    .flight_anim
+                    .as_ref()
+                    .is_none_or(PaneFlightAnim::is_morph_finished);
+                let host_done = !self.floating_drag.is_host_animating(window);
+                if split_done && flight_done && host_done {
+                    self.complete_pane_settle(window, reactive, host);
+                }
+            }
+            PaneDragPhase::SettlingTabCancel | PaneDragPhase::SettlingTabSplit => {
+                let split_done = self.drag_state.split_anim.is_none();
+                let host_done = !self.floating_drag.is_host_animating(window);
+                let preview_done = !self.drop_overlay.is_animating(window);
+                if split_done && host_done && preview_done {
+                    self.floating_drag.deactivate_immediate(window);
+                    self.drop_overlay.deactivate_immediate(window);
+                    self.drag_state.phase = PaneDragPhase::Idle;
+                    self.drag_state.pane_rects_dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn complete_pane_settle(
+        &mut self,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        let hoisted_pane = self.drag_state.hoisted_pane.take();
+        let target_slot = self.drag_state.hoisted_target_slot.take();
+        self.drag_state.original_tree = None;
+        self.drag_state.original_parent = None;
+        self.drag_state.split_anim = None;
+        self.drag_state.flight_anim = None;
+        self.drag_state.phase = PaneDragPhase::Idle;
+        self.drag_state.pane_rects_dirty = true;
+
+        let mut reparented = false;
+        if let Some(pid) = &hoisted_pane {
+            let theme = host.current_theme(reactive);
+            {
+                let mut ui = UiContext::new(window, theme);
+                if let Some(pane) = self.panes.get(pid) {
+                    pane.chrome.set_floating_drag_surface(&mut ui, false);
+                }
+            }
+            if let (Some(slot), Some(pane)) = (target_slot, self.panes.get(pid))
+                && window.is_alive(slot)
+            {
+                reparented = window.reparent(pane.chrome.container, slot).is_ok();
+            }
+        }
+        self.floating_drag.deactivate_immediate(window);
+        self.drop_overlay.deactivate_immediate(window);
+        if hoisted_pane.is_some() && !reparented {
+            self.rebuild_split_dom(window, reactive, host);
+        }
+    }
+
+    fn finalize_drag_immediate(
+        &mut self,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        window.release_pointer(self.floating_drag.capture_node());
+        self.floating_drag.set_capture_cursor(window, false);
+        let _ = self.drag.cancel_pane_drag();
+        let was_phase = self.drag_state.phase;
+        if was_phase == PaneDragPhase::DraggingPane
+            && let Some(orig) = self.drag_state.original_tree.take()
+        {
+            self.tree = orig;
+        }
+        if let Some(pid) = self.drag_state.hoisted_pane.take() {
+            let theme = host.current_theme(reactive);
+            let mut ui = UiContext::new(window, theme);
+            if let Some(pane) = self.panes.get(&pid) {
+                pane.chrome.set_floating_drag_surface(&mut ui, false);
+            }
+        }
+        self.drag_state.hoisted_target_slot = None;
+        self.drag_state.original_tree = None;
+        self.drag_state.original_parent = None;
+        self.drag_state.split_anim = None;
+        self.drag_state.flight_anim = None;
+        self.drag_state.phase = PaneDragPhase::Idle;
+        self.drag_state.pane_rects_dirty = true;
+        self.floating_drag.deactivate_immediate(window);
+        self.drop_overlay.deactivate_immediate(window);
+        if matches!(
+            was_phase,
+            PaneDragPhase::DraggingPane
+                | PaneDragPhase::SettlingCancel
+                | PaneDragPhase::SettlingSplit
+                | PaneDragPhase::SettlingSwap
+                | PaneDragPhase::SettlingTabSplit
+        ) {
+            self.rebuild_split_dom(window, reactive, host);
+        }
+    }
+
+    fn sync_cached_pane_rects(&mut self, window: &Window) {
+        let cur_layout = window
+            .node_geometry(self.layout_root)
+            .map_or(LogicalRect::ZERO, |g| g.world_rect);
+        if !self.drag_state.pane_rects_dirty && cur_layout == self.drag_state.last_layout_rect {
+            return;
+        }
+        self.drag_state.last_layout_rect = cur_layout;
+        self.drag_state.pane_rects_dirty = false;
+        self.drag_state.cached_pane_rects.clear();
+        for (id, pane) in &self.panes {
+            if self.drag_state.hoisted_pane.as_ref() == Some(id) {
+                continue;
+            }
+            if let Some(geom) = window.node_geometry(pane.chrome.container)
+                && geom.world_rect.size.width.value() > 1.0
+                && geom.world_rect.size.height.value() > 1.0
+            {
+                self.drag_state
+                    .cached_pane_rects
+                    .push((id.clone(), geom.world_rect));
+            }
+        }
+    }
+
+    fn apply_split_flex_frame(&self, spec: SplitFlexSpec, t: f32, window: &mut Window) {
+        let Some(nodes) = self.split_containers.get(&spec.split_id) else {
+            return;
+        };
+        let t = t.clamp(0.0, 1.0);
+        let side_grow = (spec.full_side_grow * (1.0 - t)).max(0.0);
+        let other_grow = (1.0 - side_grow).max(0.0);
+        let sash_px = (SASH_THICKNESS_PX * (1.0 - t)).max(0.0);
+        let collapsed = t >= 0.999;
+
+        let (collapsed_slot, other_slot) = match spec.collapsed_side {
+            SplitSide::Head => (nodes.head_slot, nodes.tail_slot),
+            SplitSide::Tail => (nodes.tail_slot, nodes.head_slot),
+        };
+
+        let collapsed_layout = if collapsed {
+            LayoutStyle::default().display_none()
+        } else {
+            match spec.orientation {
+                SplitOrientation::Horizontal => LayoutStyle::default()
+                    .column()
+                    .height_percent(1.0)
+                    .flex_grow(side_grow)
+                    .flex_basis(px(0.0))
+                    .min_size(px(0.0), px(0.0))
+                    .overflow_hidden(),
+                SplitOrientation::Vertical => LayoutStyle::default()
+                    .column()
+                    .width_percent(1.0)
+                    .flex_grow(side_grow)
+                    .flex_basis(px(0.0))
+                    .min_size(px(0.0), px(0.0))
+                    .overflow_hidden(),
+            }
+        };
+        let other_layout = match spec.orientation {
+            SplitOrientation::Horizontal => LayoutStyle::default()
+                .column()
+                .height_percent(1.0)
+                .flex_grow(other_grow)
+                .flex_basis(px(0.0))
+                .min_size(px(0.0), px(0.0)),
+            SplitOrientation::Vertical => LayoutStyle::default()
+                .column()
+                .width_percent(1.0)
+                .flex_grow(other_grow)
+                .flex_basis(px(0.0))
+                .min_size(px(0.0), px(0.0)),
+        };
+        let sash_layout = if collapsed || sash_px <= 0.1 {
+            LayoutStyle::default().display_none()
+        } else {
+            match spec.orientation {
+                SplitOrientation::Horizontal => LayoutStyle::default()
+                    .width(px(sash_px))
+                    .height_percent(1.0)
+                    .flex_shrink(0.0),
+                SplitOrientation::Vertical => LayoutStyle::default()
+                    .width_percent(1.0)
+                    .height(px(sash_px))
+                    .flex_shrink(0.0),
+            }
+        };
+
+        let _ = window.set_layout_style(collapsed_slot, collapsed_layout);
+        let _ = window.set_layout_style(other_slot, other_layout);
+        let _ = window.set_layout_style(nodes.sash, sash_layout);
+    }
+
+    fn restore_split_slot_styles(&self, split_id: SplitId, window: &mut Window) {
+        let Some(nodes) = self.split_containers.get(&split_id) else {
+            return;
+        };
+        let Some(ratio) = self.tree.ratio(split_id) else {
+            return;
+        };
+        let Some((orientation, head_min, tail_min)) = self.tree.split_children_min_sizes(
+            split_id,
+            &|pid| {
+                self.panes.get(pid).map_or_else(
+                    || LogicalSize::new(px(DEFAULT_PANE_MIN_WIDTH), px(DEFAULT_PANE_MIN_HEIGHT)),
+                    PaneRuntime::min_size,
+                )
+            },
+            SASH_THICKNESS_PX,
+        ) else {
+            return;
+        };
+        let r = ratio.get();
+        let (head_layout, sash_layout, tail_layout) = match orientation {
+            SplitOrientation::Horizontal => (
+                LayoutStyle::default()
+                    .column()
+                    .height_percent(1.0)
+                    .flex_grow(r)
+                    .flex_basis(px(0.0))
+                    .min_size(head_min.width, head_min.height),
+                LayoutStyle::default()
+                    .width(px(SASH_THICKNESS_PX))
+                    .height_percent(1.0)
+                    .flex_shrink(0.0),
+                LayoutStyle::default()
+                    .column()
+                    .height_percent(1.0)
+                    .flex_grow(1.0 - r)
+                    .flex_basis(px(0.0))
+                    .min_size(tail_min.width, tail_min.height),
+            ),
+            SplitOrientation::Vertical => (
+                LayoutStyle::default()
+                    .column()
+                    .width_percent(1.0)
+                    .flex_grow(r)
+                    .flex_basis(px(0.0))
+                    .min_size(head_min.width, head_min.height),
+                LayoutStyle::default()
+                    .width_percent(1.0)
+                    .height(px(SASH_THICKNESS_PX))
+                    .flex_shrink(0.0),
+                LayoutStyle::default()
+                    .column()
+                    .width_percent(1.0)
+                    .flex_grow(1.0 - r)
+                    .flex_basis(px(0.0))
+                    .min_size(tail_min.width, tail_min.height),
+            ),
+        };
+        let _ = window.set_layout_style(nodes.head_slot, head_layout);
+        let _ = window.set_layout_style(nodes.sash, sash_layout);
+        let _ = window.set_layout_style(nodes.tail_slot, tail_layout);
     }
 
     pub fn process_pending(
@@ -1230,6 +2124,7 @@ impl WorkspaceStage {
         for ev in pointer_events {
             match ev {
                 StagePointerEvent::SashDown { split_id, position } => {
+                    self.finalize_drag_immediate(window, reactive, host);
                     self.begin_sash_drag(split_id, position, window);
                 }
                 StagePointerEvent::PointerMove(pos) => {
@@ -1345,14 +2240,20 @@ impl WorkspaceStage {
                     self.close_pane(&pane_id, window, reactive, host, warm_cache);
                 }
                 ChromeAction::BeginPaneDrag { pane_id, start_pos } => {
-                    self.begin_pane_drag(DragOrigin::Pane(pane_id), start_pos, window);
+                    self.begin_pane_drag(DragOrigin::Pane(pane_id), start_pos, window, reactive, host);
                 }
                 ChromeAction::BeginTabDrag {
                     pane_id,
                     tab_id,
                     start_pos,
                 } => {
-                    self.begin_pane_drag(DragOrigin::Tab { pane_id, tab_id }, start_pos, window);
+                    self.begin_pane_drag(
+                        DragOrigin::Tab { pane_id, tab_id },
+                        start_pos,
+                        window,
+                        reactive,
+                        host,
+                    );
                 }
             }
         }
@@ -1438,6 +2339,8 @@ impl WorkspaceStage {
             }
         }
 
+        self.tick_drag_animations(window, reactive, host);
+
         self.flush_follow_hub(window, reactive, host);
     }
 
@@ -1452,6 +2355,7 @@ impl WorkspaceStage {
         window.set_clear_color(stage_theme.palette.canvas);
         let active_gallery_pane = self.gallery.active_pane().cloned();
         let gallery_animating = self.gallery.phase().is_animating();
+        let hoisted_drag_pane = self.drag_state.hoisted_pane.clone();
         let pane_ids: Vec<PaneId> = self.panes.keys().cloned().collect();
         for pid in pane_ids {
             let mut outbox = WidgetOutbox::default();
@@ -1461,6 +2365,8 @@ impl WorkspaceStage {
                 pane.chrome.refresh_theme(&mut ui);
                 if gallery_animating && active_gallery_pane.as_ref() == Some(&pid) {
                     pane.chrome.set_morph_surface(&mut ui, true);
+                } else if hoisted_drag_pane.as_ref() == Some(&pid) {
+                    pane.chrome.set_floating_drag_surface(&mut ui, true);
                 }
                 pane.chrome.render_follow_badge(&mut ui);
                 pane.surface.refresh_presentation(&mut ui, &host.language);
@@ -1500,7 +2406,33 @@ impl WorkspaceStage {
         if self.gallery.phase().is_active() {
             self.gallery_needs_refresh = true;
         }
+        {
+            let theme = host.current_theme(reactive);
+            let mut ui = UiContext::new(window, theme);
+            self.drop_overlay.refresh_theme(&mut ui);
+            self.floating_drag.refresh_theme(&mut ui);
+        }
         self.rebuild_split_dom(window, reactive, host);
+        if let Some(anim) = self.drag_state.split_anim {
+            self.apply_split_flex_frame(anim.spec, anim.current_t(), window);
+        } else if self.drag_state.phase == PaneDragPhase::DraggingPane
+            && let Some(parent_info) = &self.drag_state.original_parent
+        {
+            let full_side_grow = match parent_info.side {
+                SplitSide::Head => parent_info.ratio.get(),
+                SplitSide::Tail => 1.0 - parent_info.ratio.get(),
+            };
+            self.apply_split_flex_frame(
+                SplitFlexSpec {
+                    split_id: parent_info.split_id,
+                    collapsed_side: parent_info.side,
+                    orientation: parent_info.orientation,
+                    full_side_grow,
+                },
+                1.0,
+                window,
+            );
+        }
     }
 
     pub fn dehydrate_and_unmount(
@@ -1510,6 +2442,7 @@ impl WorkspaceStage {
         host: &WidgetHost,
         warm_cache: &mut WorkspaceWarmCache,
     ) -> WorkspaceLayout {
+        self.finalize_drag_immediate(window, reactive, host);
         self.cancel_gallery_immediate(window, reactive, host);
         let snapshot = self.snapshot_layout();
         self.close_follow_popover(window);
@@ -1850,10 +2783,15 @@ impl WorkspaceStage {
     ) {
         let active_gallery_pane = self.gallery.active_pane().cloned();
         let morph_pane_layer = self.gallery.morph_pane_layer();
+        let hoisted_drag_pane = self.drag_state.hoisted_pane.clone();
+        let floating_pane_host = self.floating_drag.pane_host();
+        self.drag_state.hoisted_target_slot = None;
         for (pid, pane) in &self.panes {
             let hoisted_in_morph = active_gallery_pane.as_ref() == Some(pid)
                 && window.parent(pane.chrome.container) == Some(morph_pane_layer);
-            if !hoisted_in_morph {
+            let hoisted_in_drag = hoisted_drag_pane.as_ref() == Some(pid)
+                && window.parent(pane.chrome.container) == Some(floating_pane_host);
+            if !hoisted_in_morph && !hoisted_in_drag {
                 let _ = window.reparent(pane.chrome.container, self.hidden_park);
             }
         }
@@ -1900,6 +2838,8 @@ impl WorkspaceStage {
             SplitNode::Leaf { pane_id } => {
                 if self.gallery.active_pane() == Some(pane_id) {
                     self.gallery.mount_placeholder_well(ctx, parent);
+                } else if self.drag_state.hoisted_pane.as_ref() == Some(pane_id) {
+                    self.drag_state.hoisted_target_slot = Some(parent);
                 } else if let Some(pane) = self.panes.get(pane_id) {
                     let _ = ctx.window.reparent(pane.chrome.container, parent);
                 }
@@ -2361,6 +3301,22 @@ impl WorkspaceManager {
 
     pub fn gallery_phase(&self) -> GalleryPhase {
         self.active_stage.gallery_phase()
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.active_stage.is_dragging()
+    }
+
+    pub const fn is_drag_visual_active(&self) -> bool {
+        self.active_stage.is_drag_visual_active()
+    }
+
+    pub fn is_animating(&self, window: &Window) -> bool {
+        self.active_stage.is_animating(window)
+    }
+
+    pub fn drag_state(&self, window: &Window) -> PaneDragStateSnapshot {
+        self.active_stage.drag_state(window)
     }
 
     pub fn gallery_state(&self, registry: &WidgetRegistry) -> GalleryStateSnapshot {

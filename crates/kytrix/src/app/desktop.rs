@@ -59,7 +59,10 @@ impl WindowDelegate for KytrixDelegate {
         let Some(shell) = self.shell.as_ref() else {
             return ChromeRegions::default();
         };
-        if shell.has_blocking_overlay() || window.has_open_popups() {
+        if shell.has_blocking_overlay()
+            || shell.manager().is_drag_visual_active()
+            || window.has_open_popups()
+        {
             return ChromeRegions::default();
         }
         ChromeRegions {

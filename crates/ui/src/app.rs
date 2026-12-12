@@ -153,6 +153,7 @@ pub struct Window {
     caret_reset_s: f64,
     last_caret_visible: bool,
     scene_dirty: bool,
+    motion_dirty: bool,
     has_ever_painted: bool,
     reconcile_dirty: bool,
 }
@@ -201,6 +202,7 @@ impl Window {
             caret_reset_s: 0.0,
             last_caret_visible: true,
             scene_dirty: true,
+            motion_dirty: false,
             has_ever_painted: false,
             reconcile_dirty: true,
         }
@@ -723,8 +725,13 @@ impl Window {
         delay_s: f64,
     ) -> AnimationHandle {
         self.pacer.request_redraw();
-        self.timeline
-            .start_scalar(node, property, from, to, curve, delay_s)
+        let handle = self
+            .timeline
+            .start_scalar(node, property, from, to, curve, delay_s);
+        if node.is_some() {
+            self.motion_dirty = true;
+        }
+        handle
     }
     pub fn animate_scalar_phase_locked(
         &mut self,
@@ -736,11 +743,44 @@ impl Window {
         easing: Easing,
     ) -> AnimationHandle {
         self.pacer.request_redraw();
-        self.timeline
-            .start_scalar_phase_locked(node, property, from, to, period_s, easing)
+        let handle = self
+            .timeline
+            .start_scalar_phase_locked(node, property, from, to, period_s, easing);
+        if node.is_some() {
+            self.motion_dirty = true;
+        }
+        handle
+    }
+    pub fn set_motion_scalar(
+        &mut self,
+        node: NodeId,
+        property: PropertyKind,
+        value: f32,
+    ) -> bool {
+        if !self.tree.is_alive(node) {
+            return false;
+        }
+        let changed = self.timeline.set_scalar(node, property, value);
+        if changed {
+            self.motion_dirty = true;
+            self.pacer.request_redraw();
+        }
+        changed
+    }
+    pub fn clear_motion_property(&mut self, node: NodeId, property: PropertyKind) -> bool {
+        let changed = self.timeline.clear_property(node, property);
+        if changed {
+            self.motion_dirty = true;
+            self.pacer.request_redraw();
+        }
+        changed
     }
     pub fn cancel_node_animations(&mut self, node: NodeId) {
-        self.timeline.cancel_node(node);
+        if self.timeline.has_any_for(node) {
+            self.timeline.cancel_node(node);
+            self.motion_dirty = true;
+            self.pacer.request_redraw();
+        }
     }
     pub fn animate_color(
         &mut self,
@@ -755,9 +795,16 @@ impl Window {
         delay_s: f64,
     ) -> AnimationHandle {
         self.pacer.request_redraw();
-        self.timeline.start_color(
+        let handle = self.timeline.start_color(
             node, property, from, to, space, duration_s, easing, repeat, delay_s,
-        )
+        );
+        if node.is_some() {
+            self.motion_dirty = true;
+        }
+        handle
+    }
+    pub fn clock_s(&self) -> f64 {
+        self.timeline.now_s()
     }
     pub fn node_motion(&self, node: NodeId) -> NodeMotionSnapshot {
         self.timeline.node_motion(node)
@@ -842,6 +889,7 @@ impl Window {
     }
     pub fn cancel_animation(&mut self, handle: AnimationHandle) {
         self.timeline.cancel(handle);
+        self.motion_dirty = true;
     }
     pub fn animation_value(&self, handle: AnimationHandle) -> Option<AnimationValue> {
         self.timeline.value(handle)
@@ -1664,8 +1712,22 @@ impl Window {
         ]
     }
 
+    fn node_needs_layer_slot(&self, node: NodeId) -> bool {
+        let Some(vis) = self.tree.visual_style(node) else {
+            return false;
+        };
+        if vis.backdrop_blur.0 > 0.0 || self.tree.child_count(node) == 0 {
+            return false;
+        }
+        let snap = self.timeline.node_motion(node);
+        vis.opacity.clamp(0.0, 1.0) < 0.999
+            || snap.opacity.is_some_and(|o| o < 0.999)
+            || self.timeline.node_has_active_opacity(node)
+    }
+
     pub fn needs_work(&self) -> bool {
         self.scene_dirty
+            || self.motion_dirty
             || self.backdrop_dirty
             || !self.has_ever_painted
             || self.tree.dirty.paint_dirty
@@ -1714,9 +1776,21 @@ impl Window {
             self.last_caret_visible = caret_vis;
             self.tree.mark_dirty(en, DirtyFlags::PAINT);
         }
-        if anim > 0
+        let motion_pending = anim > 0 || self.motion_dirty;
+        if motion_pending
             && self.timeline.any_animated_node(|n| {
-                self.timeline.has_active_for(n) && !self.motion.has_slot(n) && self.is_paintable(n)
+                if !self.is_paintable(n) {
+                    return false;
+                }
+                if !self.motion.has_slot(n) {
+                    return true;
+                }
+                if self.timeline.node_has_affine_track(n)
+                    && !self.motion.is_affine_animated(self.motion.slot_of(n))
+                {
+                    return true;
+                }
+                self.node_needs_layer_slot(n) && !self.motion.is_layer_slot(n)
             })
         {
             self.scene_dirty = true;
@@ -1727,7 +1801,7 @@ impl Window {
             || self.tree.dirty.layout_dirty
             || !self.tree.dirty.style_cascade.is_empty();
         let bd_dirty = self.backdrop_dirty;
-        if !structural && anim == 0 && !bd_dirty {
+        if !structural && !motion_pending && !bd_dirty {
             return Ok(FrameOutcome {
                 frame_index: self.frame_index,
                 idle: true,
@@ -1738,12 +1812,13 @@ impl Window {
         self.frame_index += 1;
         atlas.begin_frame(self.frame_index, renderer.completed_fence());
         if !structural {
-            let refresh = if anim > 0 {
+            let refresh = if motion_pending {
                 self.motion.refresh_from_timeline_damage(&self.timeline)
             } else {
                 MotionRefresh::default()
             };
             self.backdrop_dirty = false;
+            self.motion_dirty = false;
             if !refresh.changed && !bd_dirty {
                 return Ok(FrameOutcome {
                     frame_index: self.frame_index,
@@ -1850,7 +1925,12 @@ impl Window {
         self.pacer
             .record_rendered(now_s, stats.frame_time_us as f64 / 1000.0);
         self.tree.clear_all_dirty_queues();
-        (self.scene_dirty, self.backdrop_dirty, self.has_ever_painted) = (false, false, true);
+        (
+            self.scene_dirty,
+            self.motion_dirty,
+            self.backdrop_dirty,
+            self.has_ever_painted,
+        ) = (false, false, false, true);
         if sync_hover_from_hitboxes(self) {
             self.reconcile_interactive_states();
             self.pacer.request_redraw();

@@ -39,6 +39,20 @@ impl SpringConfig {
         }
     }
 
+    pub fn critical(stiffness: f64, mass: f64) -> Self {
+        let k = if stiffness.is_finite() && stiffness > 1e-6 {
+            stiffness
+        } else {
+            380.0
+        };
+        let m = if mass.is_finite() && mass > 1e-6 {
+            mass
+        } else {
+            1.0
+        };
+        Self::new(k, 2.0 * (k * m).sqrt(), m)
+    }
+
     pub fn sanitized(self) -> Self {
         let f = |v: f64, m: f64, lo: f64, hi: f64, fb: f64| {
             if v.is_finite() && v > m {
@@ -263,7 +277,7 @@ macro_rules! anim_enum {
 
 anim_enum! {
     RepeatMode { Once, Infinite }
-    PropertyKind { Opacity, TranslateX, TranslateY, ScaleX, ScaleY, Rotate, Fill, BorderColor, CustomScalar }
+    PropertyKind { Opacity, TranslateX, TranslateY, ScaleX, ScaleY, Rotate, Fill, BorderColor, RectX, RectY, RectW, RectH, CustomScalar }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -329,6 +343,10 @@ pub struct NodeMotionSnapshot {
     pub rotate_rad: f32,
     pub fill: Option<Color>,
     pub border_color: Option<Color>,
+    pub rect_x: Option<f32>,
+    pub rect_y: Option<f32>,
+    pub rect_w: Option<f32>,
+    pub rect_h: Option<f32>,
 }
 
 impl Default for NodeMotionSnapshot {
@@ -345,7 +363,23 @@ impl NodeMotionSnapshot {
         rotate_rad: 0.0,
         fill: None,
         border_color: None,
+        rect_x: None,
+        rect_y: None,
+        rect_w: None,
+        rect_h: None,
     };
+
+    pub fn rect_override(self) -> Option<[f32; 4]> {
+        match (self.rect_x, self.rect_y, self.rect_w, self.rect_h) {
+            (Some(x), Some(y), Some(w), Some(h)) => Some([
+                fin_f32(x, 0.0),
+                fin_f32(y, 0.0),
+                fin_f32(w, 0.0).max(0.0),
+                fin_f32(h, 0.0).max(0.0),
+            ]),
+            _ => None,
+        }
+    }
 
     pub fn is_effective_identity(self) -> bool {
         self.translate.x.abs() <= 1e-5
@@ -356,6 +390,10 @@ impl NodeMotionSnapshot {
             && self.opacity.is_none_or(|o| (o - 1.0).abs() <= 1e-5)
             && self.fill.is_none()
             && self.border_color.is_none()
+            && self.rect_x.is_none()
+            && self.rect_y.is_none()
+            && self.rect_w.is_none()
+            && self.rect_h.is_none()
     }
 }
 
@@ -403,9 +441,88 @@ impl AnimationTimeline {
                         | PropertyKind::ScaleX
                         | PropertyKind::ScaleY
                         | PropertyKind::Rotate
+                        | PropertyKind::RectX
+                        | PropertyKind::RectY
+                        | PropertyKind::RectW
+                        | PropertyKind::RectH
                 )
             })
         })
+    }
+    pub fn node_has_active_opacity(&self, node: NodeId) -> bool {
+        self.node_bindings.get(&node).is_some_and(|list| {
+            list.iter().any(|&(p, h)| {
+                p == PropertyKind::Opacity && self.entry_ref(h).is_some_and(|e| !e.finished)
+            })
+        })
+    }
+    pub fn set_scalar(&mut self, node: NodeId, prop: PropertyKind, value: f32) -> bool {
+        let v = fin_f32(value, 0.0);
+        if let Some(h) = self
+            .node_bindings
+            .get(&node)
+            .and_then(|list| list.iter().find_map(|&(p, h)| (p == prop).then_some(h)))
+        {
+            let mut unchanged = false;
+            let mut was_running = false;
+            if let Some(e) = self.tracks.get_mut(h.index, h.generation) {
+                if e.finished && (e.current.as_scalar() - v).abs() <= 1e-5 {
+                    unchanged = true;
+                } else {
+                    was_running = !e.finished;
+                    e.start_s = self.now_s;
+                    e.delay_s = 0.0;
+                    e.current = AnimationValue::Scalar(v);
+                    e.velocity = 0.0;
+                    e.finished = true;
+                    e.state = TrackState::Timed(
+                        0.0,
+                        Easing::Linear,
+                        RepeatMode::Once,
+                        TimedKind::Scalar(v, v),
+                    );
+                }
+            }
+            if unchanged {
+                return false;
+            }
+            if was_running
+                && let Some(pos) = self.active_running.iter().position(|&i| i == h.index)
+            {
+                self.active_running.swap_remove(pos);
+            }
+            return true;
+        }
+        let state = TrackState::Timed(
+            0.0,
+            Easing::Linear,
+            RepeatMode::Once,
+            TimedKind::Scalar(v, v),
+        );
+        let (index, generation) = self.tracks.insert(TrackEntry {
+            node: Some(node),
+            property: prop,
+            start_s: self.now_s,
+            delay_s: 0.0,
+            current: AnimationValue::Scalar(v),
+            velocity: 0.0,
+            finished: true,
+            state,
+        });
+        let h = AnimationHandle { index, generation };
+        self.node_bindings.entry(node).or_default().push((prop, h));
+        true
+    }
+    pub fn clear_property(&mut self, node: NodeId, prop: PropertyKind) -> bool {
+        let Some(h) = self
+            .node_bindings
+            .get(&node)
+            .and_then(|list| list.iter().find_map(|&(p, h)| (p == prop).then_some(h)))
+        else {
+            return false;
+        };
+        self.cancel(h);
+        true
     }
     pub fn has_any_for(&self, n: NodeId) -> bool {
         self.node_bindings.get(&n).is_some_and(|l| !l.is_empty())
@@ -684,6 +801,10 @@ impl AnimationTimeline {
                 PropertyKind::Rotate => snap.rotate_rad = s(0.0),
                 PropertyKind::Fill => snap.fill = Some(e.current.as_color()),
                 PropertyKind::BorderColor => snap.border_color = Some(e.current.as_color()),
+                PropertyKind::RectX => snap.rect_x = Some(s(0.0)),
+                PropertyKind::RectY => snap.rect_y = Some(s(0.0)),
+                PropertyKind::RectW => snap.rect_w = Some(s(0.0).max(0.0)),
+                PropertyKind::RectH => snap.rect_h = Some(s(0.0).max(0.0)),
                 PropertyKind::CustomScalar => {}
             }
         }
@@ -732,6 +853,7 @@ pub struct GpuMotionSlot {
     pub affine_row1: [f32; 4],
     pub color_override: [f32; 4],
     pub border_override: [f32; 4],
+    pub rect_override: [f32; 4],
     pub params: [f32; 4],
 }
 
@@ -747,6 +869,7 @@ impl GpuMotionSlot {
         affine_row1: [0.0, 1.0, 0.0, 0.0],
         color_override: [0.0; 4],
         border_override: [0.0; 4],
+        rect_override: [0.0; 4],
         params: [1.0, 0.0, 0.0, 0.0],
     };
 
@@ -792,14 +915,19 @@ impl GpuMotionSlot {
         } else {
             Affine2D::IDENTITY
         };
+        let (rect_override, has_rect) = match snap.rect_override() {
+            Some([x, y, w, h]) => ([x * dpr, y * dpr, w * dpr, h * dpr], 1.0),
+            None => ([0.0; 4], 0.0),
+        };
         Self {
             color_override: snap.fill.map_or([0.0; 4], Color::to_premul_linear),
             border_override: snap.border_color.map_or([0.0; 4], Color::to_premul_linear),
+            rect_override,
             params: [
                 fin_f32(snap.opacity.unwrap_or(1.0), 1.0).clamp(0.0, 1.0),
                 f32::from(u8::from(snap.fill.is_some())),
                 f32::from(u8::from(snap.border_color.is_some())),
-                0.0,
+                has_rect,
             ],
             ..Self::IDENTITY
         }
@@ -813,9 +941,37 @@ impl GpuMotionSlot {
     }
 
     pub fn without_paint_overrides(mut self) -> Self {
-        (self.color_override, self.border_override, self.params) =
-            ([0.0; 4], [0.0; 4], [self.params[0], 0.0, 0.0, 0.0]);
+        (
+            self.color_override,
+            self.border_override,
+            self.rect_override,
+            self.params,
+        ) = (
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [self.params[0], 0.0, 0.0, 0.0],
+        );
         self
+    }
+
+    pub fn without_opacity(mut self) -> Self {
+        self.params[0] = 1.0;
+        self
+    }
+
+    pub fn without_opacity_and_overrides(mut self) -> Self {
+        (
+            self.color_override,
+            self.border_override,
+            self.rect_override,
+            self.params,
+        ) = ([0.0; 4], [0.0; 4], [0.0; 4], [1.0, 0.0, 0.0, 0.0]);
+        self
+    }
+
+    pub fn has_rect_override(&self) -> bool {
+        self.params[3] > 0.5
     }
 
     pub fn affine(&self) -> Affine2D {
@@ -833,13 +989,21 @@ impl GpuMotionSlot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotRole {
+    Own,
+    Inherit,
+    LayerOwn,
+    LayerInherit,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SlotMeta {
     node: Option<NodeId>,
     parent_slot: u32,
     pivot: Vec2,
     dpr: f32,
-    inherit_only: bool,
+    role: SlotRole,
     affine_animated: bool,
     base_rect: [f32; 4],
     static_tf: Affine2D,
@@ -851,7 +1015,7 @@ impl SlotMeta {
         parent_slot: 0,
         pivot: Vec2::ZERO,
         dpr: 1.0,
-        inherit_only: true,
+        role: SlotRole::Inherit,
         affine_animated: false,
         base_rect: [0.0; 4],
         static_tf: Affine2D::IDENTITY,
@@ -869,7 +1033,7 @@ pub struct MotionRefresh {
 pub struct MotionTable {
     slots: Vec<GpuMotionSlot>,
     meta: Vec<SlotMeta>,
-    node_slots: AHashMap<NodeId, (u32, u32)>,
+    node_slots: AHashMap<NodeId, (u32, u32, u32)>,
     generation: u64,
 }
 
@@ -898,8 +1062,11 @@ impl MotionTable {
     }
 
     pub fn remove_node(&mut self, node: NodeId) {
-        if let Some((o, i)) = self.node_slots.remove(&node) {
-            for id in [o, i] {
+        if let Some((o, i, l)) = self.node_slots.remove(&node) {
+            for id in [o, i, l] {
+                if id == 0 {
+                    continue;
+                }
                 let m = &mut self.meta[id as usize];
                 (
                     m.node,
@@ -938,7 +1105,7 @@ impl MotionTable {
         dpr: f32,
         snap: NodeMotionSnapshot,
     ) -> (u32, u32) {
-        self.bind_node_full(
+        let (o, i, _) = self.bind_node_full(
             node,
             parent_slot,
             pivot,
@@ -947,7 +1114,9 @@ impl MotionTable {
             false,
             [0.0; 4],
             Affine2D::IDENTITY,
-        )
+            false,
+        );
+        (o, i)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -961,7 +1130,8 @@ impl MotionTable {
         affine_animated: bool,
         base_rect: [f32; 4],
         static_tf: Affine2D,
-    ) -> (u32, u32) {
+        is_layer: bool,
+    ) -> (u32, u32, u32) {
         let vp = if (parent_slot as usize) < self.slots.len() {
             parent_slot
         } else {
@@ -974,18 +1144,61 @@ impl MotionTable {
             parent_slot: vp,
             pivot,
             dpr,
-            inherit_only: false,
+            role: SlotRole::Own,
             affine_animated: eff_affine,
             base_rect,
             static_tf,
         };
+        if is_layer {
+            let (o, i, l) = match self.node_slots.get(&node).copied() {
+                Some((o, i, l)) if l != 0 && vp < l => (o, i, l),
+                _ => {
+                    let l = self.slots.len() as u32;
+                    let o = l + 1;
+                    let i = l + 2;
+                    self.slots.extend_from_slice(&[comp, comp, comp]);
+                    self.meta.extend_from_slice(&[own_m, own_m, own_m]);
+                    self.node_slots.insert(node, (o, i, l));
+                    (o, i, l)
+                }
+            };
+            (self.slots[l as usize], self.meta[l as usize]) = (comp, own_m);
+            (self.slots[o as usize], self.meta[o as usize]) = (
+                comp.without_opacity(),
+                SlotMeta {
+                    node: None,
+                    parent_slot: l,
+                    pivot,
+                    dpr,
+                    role: SlotRole::LayerOwn,
+                    affine_animated: eff_affine,
+                    base_rect,
+                    static_tf: Affine2D::IDENTITY,
+                },
+            );
+            (self.slots[i as usize], self.meta[i as usize]) = (
+                comp.without_opacity_and_overrides(),
+                SlotMeta {
+                    node: None,
+                    parent_slot: l,
+                    pivot,
+                    dpr,
+                    role: SlotRole::LayerInherit,
+                    affine_animated: eff_affine,
+                    base_rect,
+                    static_tf: Affine2D::IDENTITY,
+                },
+            );
+            self.generation = self.generation.wrapping_add(1);
+            return (o, i, l);
+        }
         let (o, i) = match self.node_slots.get(&node).copied() {
-            Some((o, i)) if vp < o => (o, i),
+            Some((o, i, 0)) if vp < o => (o, i),
             _ => {
                 let o = self.slots.len() as u32;
                 self.slots.extend_from_slice(&[comp, comp]);
                 self.meta.extend_from_slice(&[own_m, own_m]);
-                self.node_slots.insert(node, (o, o + 1));
+                self.node_slots.insert(node, (o, o + 1, 0));
                 (o, o + 1)
             }
         };
@@ -997,24 +1210,29 @@ impl MotionTable {
                 parent_slot: o,
                 pivot,
                 dpr,
-                inherit_only: true,
+                role: SlotRole::Inherit,
                 affine_animated: eff_affine,
                 base_rect,
                 static_tf: Affine2D::IDENTITY,
             },
         );
         self.generation = self.generation.wrapping_add(1);
-        (o, i)
+        (o, i, 0)
     }
 
     pub fn has_slot(&self, n: NodeId) -> bool {
         self.node_slots.contains_key(&n)
     }
+    pub fn is_layer_slot(&self, n: NodeId) -> bool {
+        self.node_slots.get(&n).is_some_and(|&(_, _, l)| l != 0)
+    }
     pub fn slot_of(&self, n: NodeId) -> u32 {
-        self.node_slots.get(&n).map_or(0, |&(o, _)| o)
+        self.node_slots
+            .get(&n)
+            .map_or(0, |&(o, _, l)| if l != 0 { l } else { o })
     }
     pub fn inherit_slot_of(&self, n: NodeId) -> u32 {
-        self.node_slots.get(&n).map_or(0, |&(_, i)| i)
+        self.node_slots.get(&n).map_or(0, |&(_, i, _)| i)
     }
     pub fn is_affine_animated(&self, slot: u32) -> bool {
         self.meta
@@ -1045,12 +1263,16 @@ impl MotionTable {
         for idx in 1..self.slots.len() {
             let m = self.meta[idx];
             let vp = m.parent_slot;
-            let next = if m.inherit_only {
-                self.slots[vp as usize].without_paint_overrides()
-            } else if let Some(n) = m.node {
-                self.compose_local(vp, tl.node_motion(n), m.pivot, m.dpr, m.static_tf)
-            } else {
-                GpuMotionSlot::IDENTITY
+            let next = match m.role {
+                SlotRole::Own => match m.node {
+                    Some(n) => {
+                        self.compose_local(vp, tl.node_motion(n), m.pivot, m.dpr, m.static_tf)
+                    }
+                    None => GpuMotionSlot::IDENTITY,
+                },
+                SlotRole::Inherit => self.slots[vp as usize].without_paint_overrides(),
+                SlotRole::LayerOwn => self.slots[vp as usize].without_opacity(),
+                SlotRole::LayerInherit => self.slots[vp as usize].without_opacity_and_overrides(),
             };
             if self.slots[idx] != next {
                 if self.slots[idx].affine_row0 != next.affine_row0
@@ -1058,9 +1280,19 @@ impl MotionTable {
                 {
                     affine_chg = true;
                 }
-                if !m.inherit_only && m.base_rect[2] > 0.0 && m.base_rect[3] > 0.0 {
-                    let old_r = transform_phys_rect(m.base_rect, self.slots[idx].affine());
-                    let new_r = transform_phys_rect(m.base_rect, next.affine());
+                if m.role == SlotRole::Own {
+                    let old_base = if self.slots[idx].has_rect_override() {
+                        self.slots[idx].rect_override
+                    } else {
+                        m.base_rect
+                    };
+                    let new_base = if next.has_rect_override() {
+                        next.rect_override
+                    } else {
+                        m.base_rect
+                    };
+                    let old_r = transform_phys_rect(old_base, self.slots[idx].affine());
+                    let new_r = transform_phys_rect(new_base, next.affine());
                     dmg = union_phys_rect(union_phys_rect(dmg, old_r), new_r);
                 }
                 self.slots[idx] = next;

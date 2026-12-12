@@ -36,9 +36,10 @@ pub mod prelude {
         },
         pane::{
             CLOSE_DURATION_S, ChromeAction, DockZone, DragOrigin, DropPreviewOverlay, DropTarget,
-            GalleryOverlay, GalleryPhase, GalleryStateSnapshot, OPEN_DURATION_S, PaneChrome,
-            PaneDragController, SplitNode, SplitPlacement, SplitTree, StageEnv, WorkspaceManager,
-            WorkspaceStage,
+            FLOATING_DRAG_Z_INDEX, FLOATING_PANE_OPACITY, FLOATING_TAB_OPACITY, GalleryOverlay,
+            GalleryPhase, GalleryStateSnapshot, OPEN_DURATION_S, PaneChrome, PaneDragController,
+            PaneDragPhase, PaneDragStateSnapshot, ParentSplitInfo, SplitNode, SplitPlacement,
+            SplitSide, SplitTree, StageEnv, WorkspaceManager, WorkspaceStage,
         },
         persistence::{
             InstrumentTabSpec, PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio,

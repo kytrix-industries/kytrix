@@ -1,6 +1,6 @@
 struct FrameUniforms { viewport: vec2<f32>, inv_viewport: vec2<f32>, };
 struct ClipEntry { rect: vec4<f32>, radii: vec4<f32>, parent: i32, motion_id: u32, pad1: u32, pad2: u32, };
-struct MotionSlot { affine_row0: vec4<f32>, affine_row1: vec4<f32>, color_override: vec4<f32>, border_override: vec4<f32>, params: vec4<f32>, };
+struct MotionSlot { affine_row0: vec4<f32>, affine_row1: vec4<f32>, color_override: vec4<f32>, border_override: vec4<f32>, rect_override: vec4<f32>, params: vec4<f32>, };
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<storage, read> clips: array<ClipEntry>;
 @group(0) @binding(2) var<storage, read> motions: array<MotionSlot>;

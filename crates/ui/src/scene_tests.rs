@@ -48,12 +48,13 @@ fn static_wgsl_rust_abi_layout_proof() {
     assert_eq!(offset_of!(GpuClipEntry, parent), 32);
     assert_eq!(offset_of!(GpuClipEntry, motion_id), 36);
 
-    assert_eq!(size_of::<GpuMotionSlot>(), 80);
+    assert_eq!(size_of::<GpuMotionSlot>(), 96);
     assert_eq!(offset_of!(GpuMotionSlot, affine_row0), 0);
     assert_eq!(offset_of!(GpuMotionSlot, affine_row1), 16);
     assert_eq!(offset_of!(GpuMotionSlot, color_override), 32);
     assert_eq!(offset_of!(GpuMotionSlot, border_override), 48);
-    assert_eq!(offset_of!(GpuMotionSlot, params), 64);
+    assert_eq!(offset_of!(GpuMotionSlot, rect_override), 64);
+    assert_eq!(offset_of!(GpuMotionSlot, params), 80);
 
     assert_eq!(size_of::<EffectQuad>(), 144);
     assert_eq!(offset_of!(EffectQuad, rect), 0);
@@ -573,7 +574,7 @@ fn animation_spring_critical_bezier_bisect_timeline_and_motion_table() {
 
     let mut table = MotionTable::new();
     let gen0 = table.generation();
-    let (o1, _) = table.bind_node_full(
+    let (o1, _, _) = table.bind_node_full(
         root,
         0,
         Vec2::ZERO,
@@ -582,8 +583,9 @@ fn animation_spring_critical_bezier_bisect_timeline_and_motion_table() {
         false,
         [0.0, 0.0, 20.0, 20.0],
         Affine2D::translate(5.0, 6.0),
+        false,
     );
-    let (o1_reuse, _) = table.bind_node_full(
+    let (o1_reuse, _, _) = table.bind_node_full(
         root,
         0,
         Vec2::ZERO,
@@ -592,6 +594,7 @@ fn animation_spring_critical_bezier_bisect_timeline_and_motion_table() {
         false,
         [0.0, 0.0, 20.0, 20.0],
         Affine2D::IDENTITY,
+        false,
     );
     assert_eq!(o1, o1_reuse);
     let (_, i2) = table.bind_node_with_parent(n2, 0, Vec2::ZERO, 1.0, NodeMotionSnapshot::IDENTITY);
@@ -958,7 +961,7 @@ fn scene_batch_plan_transforms_shadows_images_and_text_editor_align() {
     let mut mt = MotionTable::new();
     let (id_slot, _) =
         mt.bind_node_with_parent(mt_root, 0, Vec2::ZERO, 1.0, NodeMotionSnapshot::IDENTITY);
-    let (moved_slot, _) = mt.bind_node_full(
+    let (moved_slot, _, _) = mt.bind_node_full(
         mt_child,
         0,
         Vec2::ZERO,
@@ -967,6 +970,7 @@ fn scene_batch_plan_transforms_shadows_images_and_text_editor_align() {
         false,
         [0.0, 0.0, 20.0, 20.0],
         Affine2D::translate(5.0, 5.0),
+        false,
     );
     let mut dl2 = DisplayList::new();
     dl2.reset([256, 256], Color::BLACK);
@@ -1354,4 +1358,209 @@ fn image_node_animates_tint_via_motion_slot_without_background_quad() {
     assert!(hover_px[0] > 200 && hover_px[1] < 100 && hover_px[2] < 100);
     assert_eq!(hover_img.pixel_at(14, 14), [0, 0, 0, 255]);
     let _ = icon;
+}
+
+proptest! {
+    #[test]
+    fn prop_critical_spring_zero_overshoot_and_velocity_continuity(
+        stiffness in 80.0f64..900.0,
+        from in -1000.0f64..1000.0,
+        to in -1000.0f64..1000.0,
+        retarget in -1000.0f64..1000.0,
+        mid_frac in 0.1f64..0.6,
+    ) {
+        let cfg = SpringConfig::critical(stiffness, 1.0);
+        let sp = AnalyticSpring::new(cfg, from, to, 0.0);
+        let dur = sp.settle_duration();
+        let lo = from.min(to) - 1e-4;
+        let hi = from.max(to) + 1e-4;
+        let mut prev_dist = (from - to).abs();
+        for step in 1..=20 {
+            let t = dur * (step as f64 / 20.0);
+            let (val, _) = sp.sample(t);
+            prop_assert!(val >= lo && val <= hi, "val={val} outside [{lo}, {hi}]");
+            let dist = (val - to).abs();
+            prop_assert!(dist <= prev_dist + 1e-3, "non-monotonic dist={dist} prev={prev_dist}");
+            prev_dist = dist;
+        }
+        let (end_val, end_vel) = sp.sample(dur + 0.05);
+        prop_assert!((end_val - to).abs() <= 1e-3);
+        prop_assert!(end_vel.abs() <= 1e-3);
+
+        let mid_t = dur * mid_frac;
+        let (mid_val, mid_vel) = sp.sample(mid_t);
+        let sp2 = AnalyticSpring::new(cfg, mid_val, retarget, mid_vel);
+        let (s0, v0) = sp2.sample(0.0);
+        prop_assert!((s0 - mid_val).abs() <= 1e-4);
+        prop_assert!((v0 - mid_vel).abs() <= 1e-4);
+        let (s_end, _) = sp2.sample(sp2.settle_duration() + 0.05);
+        prop_assert!((s_end - retarget).abs() <= 1e-3);
+    }
+}
+
+#[test]
+fn motion_only_set_scalar_and_rect_override_gpu_readback() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "motion-rect-override",
+            LogicalSize::new(px(240.0), px(180.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+
+    let (preview_node, mover_node) = {
+        let w = app.window_mut(win).unwrap();
+        w.set_clear_color(Color::hex(0x000000));
+        let root = w.root();
+        let preview = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(1.0), px(1.0)),
+                VisualStyle::default()
+                    .with_background(Color::srgb(0.2, 0.8, 0.4, 0.25))
+                    .with_border(px(2.0), Color::hex(0x46C98E))
+                    .with_radius(px(4.0)),
+            )
+            .unwrap();
+        w.set_motion_scalar(preview, PropertyKind::RectX, 10.0);
+        w.set_motion_scalar(preview, PropertyKind::RectY, 10.0);
+        w.set_motion_scalar(preview, PropertyKind::RectW, 80.0);
+        w.set_motion_scalar(preview, PropertyKind::RectH, 120.0);
+        w.set_motion_scalar(preview, PropertyKind::Opacity, 1.0);
+
+        let mover = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(120.0), px(20.0))
+                    .size(px(40.0), px(40.0)),
+                VisualStyle::default().with_background(Color::hex(0xEF6E78)),
+            )
+            .unwrap();
+        w.set_motion_scalar(mover, PropertyKind::TranslateX, 0.0);
+        w.set_motion_scalar(mover, PropertyKind::TranslateY, 0.0);
+        (preview, mover)
+    };
+
+    app.step_window(win, 16.0).unwrap();
+    let img0 = app.readback(win).unwrap();
+    let border_left_0 = img0.pixel_at(11, 60);
+    assert!(border_left_0[1] > 140);
+    assert_eq!(img0.pixel_at(200, 140), [0, 0, 0, 255]);
+    assert!(img0.pixel_at(140, 40)[0] > 200);
+
+    {
+        let w = app.window_mut(win).unwrap();
+        let curve = TransitionCurve::Spring(SpringConfig::critical(450.0, 1.0));
+        w.animate_scalar(Some(preview_node), PropertyKind::RectX, 10.0, 100.0, curve, 0.0);
+        w.animate_scalar(Some(preview_node), PropertyKind::RectY, 10.0, 80.0, curve, 0.0);
+        w.animate_scalar(Some(preview_node), PropertyKind::RectW, 80.0, 120.0, curve, 0.0);
+        w.animate_scalar(Some(preview_node), PropertyKind::RectH, 120.0, 60.0, curve, 0.0);
+        assert!(w.set_motion_scalar(mover_node, PropertyKind::TranslateX, 40.0));
+        assert!(w.set_motion_scalar(mover_node, PropertyKind::TranslateY, 20.0));
+    }
+
+    let mid = app.step_window(win, 32.0).unwrap();
+    assert!(mid.did_render);
+    assert!(mid.motion_only_update);
+    assert!(!mid.did_layout);
+    assert!(!mid.did_paint);
+
+    let mid_snap = app.window(win).unwrap().node_motion(preview_node);
+    let mid_rect = mid_snap.rect_override().expect("rect override active");
+    assert!(mid_rect[0] > 10.0 && mid_rect[0] < 100.0);
+    assert!(mid_rect[2] > 80.0 && mid_rect[2] < 120.0);
+
+    for _ in 0..25 {
+        let out = app.step_window(win, 16.0).unwrap();
+        if !out.idle {
+            assert!(out.motion_only_update);
+            assert!(!out.did_layout);
+            assert!(!out.did_paint);
+        }
+    }
+
+    let img_end = app.readback(win).unwrap();
+    assert_eq!(img_end.pixel_at(20, 60), [0, 0, 0, 255]);
+    assert!(img_end.pixel_at(101, 110)[1] > 140);
+    assert!(img_end.pixel_at(218, 110)[1] > 140);
+    assert!(img_end.pixel_at(180, 60)[0] > 200);
+    assert_eq!(img_end.pixel_at(130, 30), [0, 0, 0, 255]);
+}
+
+#[test]
+fn animated_push_layer_single_opacity_gpu_readback() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "push-layer-single-opacity",
+            LogicalSize::new(px(120.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+
+    let host = {
+        let w = app.window_mut(win).unwrap();
+        w.set_clear_color(Color::hex(0x000000));
+        let root = w.root();
+        let host = w
+            .create_box(
+                root,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(10.0))
+                    .size(px(80.0), px(80.0)),
+                VisualStyle::default(),
+            )
+            .unwrap();
+        let back = w
+            .create_box(
+                host,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(0.0), px(0.0))
+                    .size(px(80.0), px(80.0)),
+                VisualStyle::default().with_background(Color::hex(0xFFFFFF)),
+            )
+            .unwrap();
+        let _front = w
+            .create_box(
+                back,
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(10.0))
+                    .size(px(60.0), px(60.0)),
+                VisualStyle::default().with_background(Color::hex(0xFFFFFF)),
+            )
+            .unwrap();
+        w.set_motion_scalar(host, PropertyKind::Opacity, 0.5);
+        host
+    };
+
+    app.step_window(win, 16.0).unwrap();
+    let img = app.readback(win).unwrap();
+    let overlap_px = img.pixel_at(50, 50);
+    let expected_srgb = ((0.5f32).powf(1.0 / 2.2) * 255.0).round() as i32;
+    assert!(
+        (i32::from(overlap_px[0]) - expected_srgb).abs() <= 14,
+        "expected uniform 0.5 linear layer opacity (~{expected_srgb}), got {:?}",
+        overlap_px
+    );
+
+    {
+        let w = app.window_mut(win).unwrap();
+        assert!(w.set_motion_scalar(host, PropertyKind::Opacity, 0.8));
+    }
+    let fast = app.step_window(win, 16.0).unwrap();
+    assert!(fast.did_render);
+    assert!(fast.motion_only_update);
+    assert!(!fast.did_layout);
+    assert!(!fast.did_paint);
+    let img2 = app.readback(win).unwrap();
+    assert!(img2.pixel_at(50, 50)[0] > overlap_px[0] + 25);
 }

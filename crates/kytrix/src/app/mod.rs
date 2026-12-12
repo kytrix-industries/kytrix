@@ -56,6 +56,7 @@ use crate::{
 
 const WORKSPACE_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
 pub const WORKSPACE_INSET_X_PX: f32 = 4.0;
+pub const WORKSPACE_DRAG_Z_INDEX: i32 = 10;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ShellHostCommand {
@@ -100,6 +101,7 @@ pub struct ShellApp {
     ai_state_rx: watch::Receiver<AiModelRuntimeState>,
     is_maximized: bool,
     macos_insets: bool,
+    workspace_slot_raised: bool,
     last_cursor: ui::style::Cursor,
 }
 
@@ -322,6 +324,7 @@ impl ShellApp {
             ai_state_rx,
             is_maximized: false,
             macos_insets,
+            workspace_slot_raised: false,
             last_cursor: ui::style::Cursor::Default,
         };
 
@@ -478,6 +481,9 @@ impl ShellApp {
                 self.last_cursor = ui::style::Cursor::Default;
             }
             InputKind::WindowFocusChanged { focused: false } => {
+                self.manager
+                    .stage_mut()
+                    .cancel_active_drag(window, reactive, &self.host);
                 self.last_cursor = ui::style::Cursor::Default;
             }
             _ => {}
@@ -516,6 +522,13 @@ impl ShellApp {
             }
             if self.statusbar.sessions_popover_open() || self.statusbar.ws_popover_open() {
                 self.statusbar.close_popovers();
+                return true;
+            }
+            if self.manager.is_dragging() {
+                self.manager
+                    .stage_mut()
+                    .cancel_active_drag(window, reactive, &self.host);
+                self.last_cursor = ui::style::Cursor::Default;
                 return true;
             }
             return false;
@@ -576,6 +589,18 @@ impl ShellApp {
 
         self.manager
             .tick_pending(window, reactive, &self.registry, &self.host);
+
+        let want_raised = self.manager.is_drag_visual_active();
+        if want_raised != self.workspace_slot_raised {
+            self.workspace_slot_raised = want_raised;
+            window.set_z_index(
+                self.workspace_slot_node,
+                if want_raised { WORKSPACE_DRAG_Z_INDEX } else { 0 },
+            );
+        }
+        if self.manager.drag_state(window).phase.is_dragging() {
+            self.last_cursor = ui::style::Cursor::Grabbing;
+        }
 
         let queued_pickers: Vec<_> = self.pending_pickers.borrow_mut().drain(..).collect();
         for (req, cb) in queued_pickers {
@@ -843,7 +868,7 @@ impl ShellApp {
             tr_now,
         );
 
-        self.manager.gallery_phase().is_animating()
+        self.manager.is_animating(window)
     }
 
     pub fn sync_theme_and_locale(&mut self, window: &mut Window, reactive: &mut ReactiveRuntime) {

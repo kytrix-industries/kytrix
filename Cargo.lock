@@ -7258,6 +7258,7 @@ dependencies = [
  "log",
  "market_model",
  "parking_lot 0.13.0",
+ "proptest",
  "serde",
  "serde_json",
  "smol_str",

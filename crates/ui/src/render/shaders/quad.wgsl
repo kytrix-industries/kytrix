@@ -10,10 +10,12 @@ struct QuadVsOut {
 @vertex
 fn vs_quad(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> QuadVsOut {
     let q = quads[ii];
+    let m = motions[q.motion_id];
+    let rect = select(q.rect, m.rect_override, m.params.w > 0.5);
     let pad = select(max(2.0, max(q.shadow_blur, 0.0) * 2.5 + abs(q.shadow_spread) + max(abs(q.shadow_offset.x), abs(q.shadow_offset.y)) + 2.0), 1.0, q.flags == 0u);
-    let local_abs = expanded_quad(q.rect, pad, vi);
+    let local_abs = expanded_quad(rect, pad, vi);
     let world = apply_motion(local_abs, q.motion_id);
-    return QuadVsOut(to_ndc(world), local_abs - (q.rect.xy + q.rect.zw * 0.5), world, ii);
+    return QuadVsOut(to_ndc(world), local_abs - (rect.xy + rect.zw * 0.5), world, ii);
 }
 fn shadow_coverage(p: vec2<f32>, half: vec2<f32>, radii: vec4<f32>, blur: f32, spread: f32) -> f32 {
     let d = sd_rounded_rect(p, max(half + vec2<f32>(spread), vec2<f32>(0.5)), max(radii + vec4<f32>(spread), vec4<f32>(0.0)));
@@ -29,7 +31,9 @@ fn over_premul(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> { return src + dst *
 fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     let q = quads[in.idx];
     let m = motions[q.motion_id];
-    let half = q.rect.zw * 0.5;
+    let rect = select(q.rect, m.rect_override, m.params.w > 0.5);
+    if rect.z <= 0.5 || rect.w <= 0.5 { discard; }
+    let half = rect.zw * 0.5;
     let clip_cov = eval_clip(in.world_pos, q.clip_id);
     if clip_cov <= 0.0001 { discard; }
     let outer_cov = clamp(0.5 - sd_rounded_rect(in.local_pos, half, q.radii), 0.0, 1.0);
@@ -47,7 +51,7 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     if outer_cov > 0.0001 {
         var fill_col = q.fill_a;
         if q.gradient_kind == 1u || q.gradient_kind == 2u {
-            let t = select(clamp((in.local_pos.y + half.y) / max(q.rect.w, 1.0), 0.0, 1.0), clamp((in.local_pos.x + half.x) / max(q.rect.z, 1.0), 0.0, 1.0), q.gradient_kind == 1u);
+            let t = select(clamp((in.local_pos.y + half.y) / max(rect.w, 1.0), 0.0, 1.0), clamp((in.local_pos.x + half.x) / max(rect.z, 1.0), 0.0, 1.0), q.gradient_kind == 1u);
             let bg = mix(q.fill_a, q.fill_b, t);
             fill_col = select(bg, vec4<f32>(clamp(m.color_override.rgb + (bg - (q.fill_a + q.fill_b) * 0.5).rgb, vec3<f32>(0.0), vec3<f32>(m.color_override.a)), m.color_override.a), m.params.y > 0.5);
         } else if m.params.y > 0.5 {

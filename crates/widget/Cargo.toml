@@ -30,4 +30,5 @@ uuid.workspace = true
 [dev-dependencies]
 i18n_locales.workspace = true
 image.workspace = true
+proptest.workspace = true
 widget = { path = ".", features = ["test-support"] }

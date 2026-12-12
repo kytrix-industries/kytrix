@@ -706,14 +706,17 @@ impl Painter<'_> {
             .flatten();
         let static_tf = vis.transform.to_affine(lr);
         let has_static_tf = !static_tf.is_identity();
-        let (snap, need_slot) = match self.w.timeline().node_motion_state(node) {
-            Some((s, act)) => (
-                s,
-                act || !s.is_effective_identity() || st.is_some() || has_static_tf,
-            ),
-            None => (NodeMotionSnapshot::IDENTITY, st.is_some() || has_static_tf),
+        let has_bd = vis.backdrop_blur.0 > 0.0;
+        let (snap, has_binding) = match self.w.timeline().node_motion_state(node) {
+            Some((s, _)) => (s, true),
+            None => (NodeMotionSnapshot::IDENTITY, false),
         };
-        let (own_slot, inherit_slot) = if need_slot {
+        let anim_layer = snap.opacity.is_some_and(|o| o < 0.999)
+            || self.w.timeline().node_has_active_opacity(node);
+        let layer = !has_bd && child_cnt > 0 && (node_op < 0.999 || anim_layer);
+        let need_slot =
+            has_binding || st.is_some() || has_static_tf || (layer && w.inherit_slot != 0);
+        let (own_slot, inherit_slot, layer_slot) = if need_slot {
             let affine_anim = self.w.timeline().node_has_affine_track(node);
             let static_phys = if has_static_tf {
                 Affine2D {
@@ -733,9 +736,10 @@ impl Painter<'_> {
                 affine_anim,
                 dr,
                 static_phys,
+                layer,
             )
         } else {
-            (w.inherit_slot, w.inherit_slot)
+            (w.inherit_slot, w.inherit_slot, w.inherit_slot)
         };
         let world_tf = if own_slot != 0 {
             self.w.motion().logical_affine(own_slot, dpr)
@@ -743,20 +747,18 @@ impl Painter<'_> {
             w.tf
         };
         let untr = own_slot == 0 && world_tf.is_identity();
-        let on_screen = !untr || hits_aabb(dr, w.clip_aabb);
+        let on_screen = !untr || snap.rect_override().is_some() || hits_aabb(dr, w.clip_aabb);
         let has_out = vis.shadow.is_some()
             || vis.focus_ring.is_some()
             || st.as_ref().is_some_and(|s| s.focus_ring.is_some());
         if untr && !on_screen && !has_out && clip != Clip::None && self.w.editors().is_empty() {
             return;
         }
-        let has_bd = vis.backdrop_blur.0 > 0.0;
-        let layer = !has_bd && node_op < 0.999 && child_cnt > 0;
         let eff_op = if layer { 1.0 } else { w.op * node_op };
         if layer {
             self.w
                 .display_list_mut()
-                .push_layer(dr, node_op * w.op, inherit_slot);
+                .push_layer(dr, node_op * w.op, layer_slot);
         }
         let radii = vis.corner_radius;
         let dev_r = radii.to_array().map(|r| r * dpr);

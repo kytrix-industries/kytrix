@@ -1681,7 +1681,7 @@ fn hitbox_list_sync_motion_updates_boxes_and_clips_at_hidpi() {
         let static_tf = Affine2D::translate(5.0, 5.0);
 
         let mut motion = MotionTable::new();
-        let (_, panel_inherit) = motion.bind_node_full(
+        let (_, panel_inherit, _) = motion.bind_node_full(
             panel,
             0,
             Vec2::new(300.0 * dpr, 150.0 * dpr),
@@ -1690,6 +1690,7 @@ fn hitbox_list_sync_motion_updates_boxes_and_clips_at_hidpi() {
             true,
             [100.0 * dpr, 50.0 * dpr, 400.0 * dpr, 200.0 * dpr],
             Affine2D::IDENTITY,
+            false,
         );
         let _ = motion.bind_node_with_parent(
             opacity_node,
@@ -1765,4 +1766,77 @@ fn hitbox_list_sync_motion_updates_boxes_and_clips_at_hidpi() {
         let opacity_only = motion.refresh_from_timeline_damage(&tl);
         assert!(opacity_only.changed && !opacity_only.affine_changed);
     }
+}
+
+#[test]
+fn oof_dirty_does_not_force_full_tree_write_back() {
+    let mut app = App::new();
+    let wid = app.create_window(
+        "oof-isolation",
+        LogicalSize::new(px(800.0), px(600.0)),
+        ScaleFactor::ONE,
+    );
+    let mut tree = DomTree::new(wid);
+    let root = tree.root();
+    let mut scroll = ScrollStore::new();
+    let mut layout = LayoutStore::new();
+    let _ = tree.set_layout_style(root, Rc::new(LayoutStyle::default().column().fill()));
+
+    let static_panel = tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            Rc::new(LayoutStyle::default().column().fill()),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    for _ in 0..40 {
+        tree.create_node(
+            static_panel,
+            NodeKind::Box,
+            Rc::new(LayoutStyle::default().size(px(100.0), px(12.0))),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    }
+    let floating = tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            Rc::new(
+                LayoutStyle::default()
+                    .absolute()
+                    .inset_xy(px(10.0), px(10.0))
+                    .size(px(120.0), px(80.0)),
+            ),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+
+    let vp = LogicalSize::new(px(800.0), px(600.0));
+    let mut meas = |_: &DomTree,
+                    _: NodeId,
+                    _: NodeKind,
+                    k: taffy::Size<Option<f32>>,
+                    _: taffy::Size<taffy::AvailableSpace>| {
+        LogicalSize::new(px(k.width.unwrap_or(0.0)), px(k.height.unwrap_or(0.0)))
+    };
+    let initial = layout.compute(&mut tree, &mut scroll, vp, ScaleFactor::ONE, &mut meas);
+    assert!(initial.nodes_snapped >= 42);
+
+    let _ = tree.set_layout_style(
+        floating,
+        Rc::new(
+            LayoutStyle::default()
+                .absolute()
+                .inset_xy(px(45.0), px(30.0))
+                .size(px(160.0), px(90.0)),
+        ),
+    );
+    let report = layout.compute(&mut tree, &mut scroll, vp, ScaleFactor::ONE, &mut meas);
+    assert_eq!(report.nodes_snapped, 1);
+    assert!(report.cache_hits >= 1);
+    let g = tree.geometry(floating).unwrap();
+    assert_eq!(g.world_rect.origin.x.value(), 45.0);
+    assert_eq!(g.world_rect.size.width.value(), 160.0);
 }
