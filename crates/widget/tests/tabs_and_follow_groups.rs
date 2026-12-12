@@ -674,3 +674,312 @@ fn follow_groups_are_strictly_scoped_to_their_own_workspace() {
         Some(&btc)
     );
 }
+
+#[test]
+fn follow_button_left_placement_icons_coloring_zero_layout_switch_and_popover() {
+    use ui::{
+        event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton},
+        math::LogicalPoint,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = headless
+        .create_window(
+            "Follow Chrome Test",
+            LogicalSize::new(px(1200.0), px(800.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+    let theme = ThemeSignal::new(headless.reactive_mut(), ThemeConfig::default());
+    let store = Arc::new(i18n_locales::load_embedded().expect("locales"));
+    let host = WidgetHost::new(
+        headless.reactive_mut(),
+        rt.handle().clone(),
+        Dispatcher::new(),
+        theme,
+        Translate::new(store, Locale::En),
+    );
+    let mut registry = WidgetRegistry::new();
+    registry.register_tabbed::<MockCandle>().expect("candle");
+    registry.register_widget::<MockNews>().expect("news");
+
+    let canvas = {
+        let th = host.current_theme(headless.reactive());
+        let mut ui = UiContext::new(headless.window_mut(win).expect("win"), th);
+        CanvasRoot::mount(&mut ui, LayoutStyle::default().column())
+    };
+    let layout = WorkspaceLayout::Split {
+        orientation: SplitOrientation::Horizontal,
+        ratio: SplitRatio::HALF,
+        head: Box::new(WorkspaceLayout::Pane {
+            pane: PaneSpec {
+                id: PaneId::new_static("p-follow"),
+                content: PaneContentSpec::TabbedWidget {
+                    widget_id: SmolStr::new_static("test.candle"),
+                    tabs: vec![],
+                    active_tab: 0,
+                },
+                follow_group: None,
+            },
+        }),
+        tail: Box::new(WorkspaceLayout::Pane {
+            pane: PaneSpec {
+                id: PaneId::new_static("p-news"),
+                content: PaneContentSpec::Widget {
+                    widget_id: SmolStr::new_static("test.news"),
+                    config: None,
+                },
+                follow_group: None,
+            },
+        }),
+    };
+    let doc = WorkspacesDocument {
+        schema_version: 1,
+        entries: vec![WorkspaceEntry {
+            id: WorkspaceId::new_static("ws-follow"),
+            name: SmolStr::new_static("Follow"),
+            layout,
+        }],
+        active: Some(WorkspaceId::new_static("ws-follow")),
+    };
+    let mut manager = {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        WorkspaceManager::mount(
+            window,
+            reactive,
+            canvas,
+            doc,
+            &registry,
+            &host,
+            FollowMissingTabPolicy::PreviewSlot,
+        )
+    };
+    headless.step_window(win, 16.0).expect("step");
+
+    let p_follow = PaneId::new_static("p-follow");
+    let p_news = PaneId::new_static("p-news");
+    let follow_nodes = manager
+        .stage()
+        .pane_chrome_nodes(&p_follow)
+        .expect("follow nodes");
+    let news_nodes = manager
+        .stage()
+        .pane_chrome_nodes(&p_news)
+        .expect("news nodes");
+
+    {
+        let w = headless.window(win).expect("win");
+        let cur_theme = host.current_theme(headless.reactive());
+        assert!(
+            w.layout_style(news_nodes.follow_button)
+                .expect("news ls")
+                .is_display_none()
+        );
+        assert!(
+            !w.layout_style(follow_nodes.follow_button)
+                .expect("follow ls")
+                .is_display_none()
+        );
+        let drag_r = w
+            .node_geometry(follow_nodes.drag_handle)
+            .expect("drag")
+            .world_rect;
+        let follow_r = w
+            .node_geometry(follow_nodes.follow_button)
+            .expect("follow")
+            .world_rect;
+        let left_r = w
+            .node_geometry(follow_nodes.left_slot)
+            .expect("left")
+            .world_rect;
+        assert!(drag_r.origin.x.0 + drag_r.size.width.0 <= follow_r.origin.x.0 + 0.5);
+        assert!(follow_r.origin.x.0 + follow_r.size.width.0 <= left_r.origin.x.0 + 0.5);
+
+        let vis = w.visual_style(follow_nodes.follow_button).expect("vis");
+        assert!(vis.background.is_transparent());
+        assert_eq!(vis.border.width.0, 0.0);
+        assert_eq!(
+            w.tooltip(follow_nodes.follow_button),
+            Some("Follow Group None")
+        );
+        let ic = w.image_content(follow_nodes.follow_icon).expect("ic");
+        assert_eq!(ic.resource_id, IconName::SquareLogo.resource_id());
+        assert_eq!(ic.tint, cur_theme.palette.text_muted);
+    }
+
+    let expected_icons = [
+        IconName::NumberSquareOne,
+        IconName::NumberSquareTwo,
+        IconName::NumberSquareThree,
+        IconName::NumberSquareFour,
+        IconName::NumberSquareFive,
+        IconName::NumberSquareSix,
+        IconName::NumberSquareSeven,
+        IconName::NumberSquareEight,
+        IconName::NumberSquareNine,
+    ];
+    for (idx, group) in FollowGroup::ALL.iter().copied().enumerate() {
+        {
+            let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+            assert!(manager.stage_mut().set_pane_follow_group(
+                &p_follow,
+                Some(group),
+                window,
+                reactive,
+                &host,
+            ));
+        }
+        let outcome = headless.step_window(win, 16.0).expect("step");
+        assert_eq!(outcome.layout_report.roots_computed, 0);
+        assert_eq!(outcome.layout_report.nodes_snapped, 0);
+        assert_eq!(manager.stage().pane_chrome_nodes(&p_follow), Some(follow_nodes));
+        let w = headless.window(win).expect("win");
+        let ic = w.image_content(follow_nodes.follow_icon).expect("ic");
+        assert_eq!(ic.resource_id, expected_icons[idx].resource_id());
+        assert_eq!(ic.tint, follow_group_colors(group).foreground);
+        assert_eq!(
+            w.tooltip(follow_nodes.follow_button),
+            Some(format!("Follow Group {}", group.number()).as_str())
+        );
+        let fvis = w.visual_style(follow_nodes.follow_button).expect("vis");
+        assert!(fvis.background.is_transparent());
+        assert_eq!(fvis.border.width.0, 0.0);
+    }
+
+    let click_at = |headless: &mut HeadlessApp, manager: &mut WorkspaceManager, pt: LogicalPoint| {
+        headless.inject_input(
+            win,
+            InputKind::PointerDown {
+                position: pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        headless.inject_input(
+            win,
+            InputKind::PointerUp {
+                position: pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        {
+            let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+            manager.tick_pending(window, reactive, &registry, &host);
+        }
+        headless.step_window(win, 16.0).expect("step");
+        {
+            let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+            manager.tick_pending(window, reactive, &registry, &host);
+        }
+        headless.step_window(win, 16.0).expect("step");
+    };
+
+    let follow_pt = headless
+        .window(win)
+        .expect("win")
+        .node_geometry(follow_nodes.follow_button)
+        .expect("fb")
+        .world_rect
+        .center();
+    click_at(&mut headless, &mut manager, follow_pt);
+    let pop_root = manager
+        .stage()
+        .active_popover_root()
+        .expect("follow picker open");
+    {
+        let w = headless.window(win).expect("win");
+        let fvis = w.visual_style(follow_nodes.follow_button).expect("vis");
+        assert!(fvis.background.is_transparent());
+        assert_eq!(fvis.border.width.0, 0.0);
+        assert_eq!(w.active_tooltip(), None);
+        let add_btn = w.children(follow_nodes.left_slot).last().copied().expect("add tab");
+        let add_vis = w.visual_style(add_btn).expect("add vis");
+        assert!(add_vis.background.is_transparent());
+        assert_eq!(add_vis.border.width.0, 0.0);
+        assert_eq!(w.tooltip(add_btn), Some("Add instrument tab"));
+    }
+    let (none_pt, btn_rect, pop_rect) = {
+        let w = headless.window(win).expect("win");
+        let children = w.children(pop_root);
+        assert_eq!(children.len(), 5);
+        let none_row = children[1];
+        let none_ic = w.children(none_row)[0];
+        assert_eq!(
+            w.image_content(none_ic).expect("none ic").resource_id,
+            IconName::SquareLogo.resource_id()
+        );
+        for (row_idx, &row) in children[2..].iter().enumerate() {
+            let tiles = w.children(row);
+            assert_eq!(tiles.len(), 3);
+            for (col_idx, &tile) in tiles.iter().enumerate() {
+                let g_idx = row_idx * 3 + col_idx;
+                let tile_ic = w.children(tile)[0];
+                let ic = w.image_content(tile_ic).expect("tile ic");
+                assert_eq!(ic.resource_id, expected_icons[g_idx].resource_id());
+                assert_eq!(ic.tint, follow_group_colors(FollowGroup::ALL[g_idx]).foreground);
+            }
+        }
+        (
+            w.node_geometry(none_row).expect("none").world_rect.center(),
+            w.node_geometry(follow_nodes.follow_button)
+                .expect("btn")
+                .world_rect,
+            w.node_geometry(pop_root).expect("pop").world_rect,
+        )
+    };
+    assert!((pop_rect.origin.x.0 - btn_rect.origin.x.0).abs() <= 2.0);
+    assert!(pop_rect.origin.y.0 >= btn_rect.origin.y.0 + btn_rect.size.height.0);
+
+    click_at(&mut headless, &mut manager, none_pt);
+    assert_eq!(manager.stage().active_popover_root(), None);
+    assert_eq!(manager.stage().pane_follow_group(&p_follow), None);
+    assert_eq!(
+        headless
+            .window(win)
+            .expect("win")
+            .image_content(follow_nodes.follow_icon)
+            .expect("ic")
+            .resource_id,
+        IconName::SquareLogo.resource_id()
+    );
+
+    click_at(&mut headless, &mut manager, follow_pt);
+    assert!(manager.stage().active_popover_root().is_some());
+    let split_pt = headless
+        .window(win)
+        .expect("win")
+        .node_geometry(follow_nodes.split_button)
+        .expect("sb")
+        .world_rect
+        .center();
+    click_at(&mut headless, &mut manager, split_pt);
+    let split_pop = manager
+        .stage()
+        .active_popover_root()
+        .expect("split menu replaces follow picker");
+    assert_eq!(
+        headless.window(win).expect("win").children(split_pop).len(),
+        4
+    );
+    headless.inject_input(
+        win,
+        InputKind::Key {
+            code: KeyCode::Escape,
+            state: KeyState::Down,
+            modifiers: Modifiers::empty(),
+            repeat: false,
+            text: None,
+        },
+    );
+    {
+        let (window, reactive) = headless.window_and_reactive_mut(win).expect("win");
+        manager.tick_pending(window, reactive, &registry, &host);
+    }
+    headless.step_window(win, 16.0).expect("step");
+    assert_eq!(manager.stage().active_popover_root(), None);
+}

@@ -1174,13 +1174,17 @@ window:
     refresh: Refresh
     title: Markets
   pane:
+    add_tab: Add instrument tab
     close: Close pane
+    drag_handle: Drag pane
+    follow_group: Follow Group
+    follow_none: None
     select_widget: Select widget
     split: Split pane
-    split_keep_bottom: Split then keep on the bottom
-    split_keep_left: Split then keep on the left
-    split_keep_right: Split then keep on the right
-    split_keep_top: Split then keep on the top
+    split_keep_bottom: Split vertically, stay bottom
+    split_keep_left: Split horizontally, stay left
+    split_keep_right: Split horizontally, stay right
+    split_keep_top: Split vertically, stay top
   settings: Settings
   sidebar: Sidebar
   system:

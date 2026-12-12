@@ -31,13 +31,17 @@ use crate::{
     resources::{ImageContent, ResourceManager},
     scene::{DisplayList, GpuAmbientBackdrop, paint_scene},
     style::{
-        CanvasBackdrop, InheritedPatch, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle,
-        resolve_dirty_subtrees,
+        CanvasBackdrop, Cursor, InheritedPatch, LayoutStyle, NodeStateStyle, StateStyleTarget,
+        VisualStyle, resolve_dirty_subtrees,
     },
     text::{
         atlas::GlyphAtlas,
         edit::TextEditor,
         shaper::{ShapedParagraph, TextContent, TextShaper, TextStore, TextStyle},
+    },
+    tooltip::{
+        TooltipController, TooltipStyle, dismiss_tooltip, sync_tooltip_after_hover,
+        sync_tooltip_text_change, tick_tooltip,
     },
     tree::{
         ChartNodeId, DirtyFlags, DomTree, FocusPolicy, HitboxList, ImageNodeId, LayoutGeometry,
@@ -132,6 +136,7 @@ pub struct Window {
     timeline: AnimationTimeline,
     motion: MotionTable,
     interaction: InteractionEngine,
+    tooltip: TooltipController,
     a11y: A11yProjector,
     display_list: DisplayList,
     hitboxes: HitboxList,
@@ -181,6 +186,7 @@ impl Window {
             timeline: AnimationTimeline::default(),
             motion: MotionTable::default(),
             interaction: InteractionEngine::default(),
+            tooltip: TooltipController::default(),
             a11y,
             display_list: DisplayList::default(),
             hitboxes: HitboxList::default(),
@@ -475,7 +481,9 @@ impl Window {
         self.set_a11y_label_inner(node, label.into());
     }
     fn set_a11y_label_inner(&mut self, node: NodeId, label: SmolStr) {
-        if let Ok(r) = self.tree.rare_mut(node) {
+        if let Ok(r) = self.tree.rare_mut(node)
+            && r.a11y_label.as_ref() != Some(&label)
+        {
             r.a11y_label = Some(label);
             self.tree.mark_dirty(node, DirtyFlags::A11Y);
         }
@@ -499,7 +507,9 @@ impl Window {
         }
     }
     pub fn set_a11y_expanded(&mut self, node: NodeId, expanded: Option<bool>) {
-        if let Ok(r) = self.tree.rare_mut(node) {
+        if let Ok(r) = self.tree.rare_mut(node)
+            && r.a11y_expanded != expanded
+        {
             r.a11y_expanded = expanded;
             self.tree.mark_dirty(node, DirtyFlags::A11Y);
         }
@@ -521,6 +531,30 @@ impl Window {
             r.a11y_numeric = numeric;
             self.tree.mark_dirty(node, DirtyFlags::A11Y);
         }
+    }
+    pub fn set_tooltip(&mut self, node: NodeId, text: Option<SmolStr>) {
+        let normalized = text.filter(|t| !t.is_empty());
+        if let Ok(r) = self.tree.rare_mut(node) {
+            if r.tooltip == normalized {
+                return;
+            }
+            r.tooltip = normalized.clone();
+        } else {
+            return;
+        }
+        sync_tooltip_text_change(self, node, normalized.as_ref());
+    }
+    pub fn tooltip(&self, node: NodeId) -> Option<&str> {
+        self.tree.rare(node).and_then(|r| r.tooltip.as_deref())
+    }
+    pub fn set_tooltip_style(&mut self, style: TooltipStyle) {
+        self.tooltip.set_style(style);
+    }
+    pub fn active_tooltip(&self) -> Option<(NodeId, NodeId)> {
+        self.tooltip.active()
+    }
+    pub fn next_timer_deadline_s(&self) -> Option<f64> {
+        self.tooltip.next_deadline_s()
     }
     pub fn mark_layout_dirty(&mut self, node: NodeId) {
         self.tree.mark_dirty(
@@ -573,7 +607,18 @@ impl Window {
         self.tree.mark_dirty(node, DirtyFlags::PAINT);
         self.pacer.request_redraw();
     }
+    pub fn image_content(&self, node: NodeId) -> Option<&ImageContent> {
+        self.images.get(&node)
+    }
     pub fn set_image(&mut self, node: NodeId, content: ImageContent) {
+        if self.images.get(&node).is_some_and(|prev| {
+            prev.resource_id == content.resource_id
+                && prev.fit == content.fit
+                && prev.tint == content.tint
+                && Arc::ptr_eq(&prev.image, &content.image)
+        }) {
+            return;
+        }
         self.images.insert(node, content);
         self.tree.mark_dirty(node, DirtyFlags::PAINT);
         self.pacer.request_redraw();
@@ -687,6 +732,7 @@ impl Window {
         placement: Option<PopupPlacement>,
         on_dismiss: Option<PopupDismissHandler>,
     ) -> PopupId {
+        dismiss_tooltip(self, false);
         self.mark_scene_dirty();
         self.interaction
             .popups
@@ -700,6 +746,7 @@ impl Window {
         placement: Option<PopupPlacement>,
         on_dismiss: Option<PopupDismissHandler>,
     ) -> PopupId {
+        dismiss_tooltip(self, false);
         self.mark_scene_dirty();
         self.interaction
             .popups
@@ -837,8 +884,12 @@ impl Window {
     pub(crate) fn charts_mut(&mut self) -> &mut ChartStore {
         &mut self.charts
     }
+    #[cfg(test)]
     pub(crate) fn images(&self) -> &AHashMap<NodeId, ImageContent> {
         &self.images
+    }
+    pub(crate) fn images_mut(&mut self) -> &mut AHashMap<NodeId, ImageContent> {
+        &mut self.images
     }
     pub(crate) fn editors(&self) -> &AHashMap<NodeId, TextEditor> {
         &self.editors
@@ -863,6 +914,15 @@ impl Window {
     }
     pub(crate) fn interaction_mut(&mut self) -> &mut InteractionEngine {
         &mut self.interaction
+    }
+    pub(crate) fn tooltip_controller(&self) -> &TooltipController {
+        &self.tooltip
+    }
+    pub(crate) fn tooltip_controller_mut(&mut self) -> &mut TooltipController {
+        &mut self.tooltip
+    }
+    pub(crate) fn is_node_paintable(&self, node: NodeId) -> bool {
+        self.is_paintable(node)
     }
     pub(crate) fn display_list(&self) -> &DisplayList {
         &self.display_list
@@ -1078,6 +1138,15 @@ impl Window {
             self.reconcile_dirty = true;
         }
     }
+    pub fn capture_pointer_with_cursor(&mut self, node: NodeId, cursor: Cursor) {
+        if self.tree.is_alive(node) {
+            self.interaction.capture_pointer_with_cursor(node, cursor);
+            if self.interaction.pressed_node.is_some() {
+                self.interaction.pressed_node = Some(node);
+            }
+            self.reconcile_dirty = true;
+        }
+    }
     pub fn release_pointer(&mut self, node: NodeId) {
         self.interaction.release_pointer(node);
         self.reconcile_dirty = true;
@@ -1150,6 +1219,57 @@ impl Window {
     pub fn set_state_style(&mut self, node: NodeId, style: NodeStateStyle) {
         if !self.tree.is_alive(node) {
             return;
+        }
+        if self.state_styles.get(&node) == Some(&style) {
+            return;
+        }
+        let prev_state = self.applied_states.get(&node).copied().unwrap_or(0);
+        if prev_state == 0 {
+            if self.timeline.has_any_for(node) {
+                let _ = self.timeline.clear_property(node, PropertyKind::Fill);
+                let _ = self.timeline.clear_property(node, PropertyKind::BorderColor);
+                self.motion_dirty = true;
+            }
+        } else {
+            let next_tgt = resolve_target(&style, prev_state);
+            let cur = self.timeline.node_motion(node);
+            match next_tgt.fill {
+                Some(col) => {
+                    let _ = self.timeline.start_color(
+                        Some(node),
+                        PropertyKind::Fill,
+                        cur.fill.unwrap_or(col),
+                        col,
+                        ColorSpace::Oklab,
+                        0.0,
+                        Easing::Linear,
+                        RepeatMode::Once,
+                        0.0,
+                    );
+                }
+                None => {
+                    let _ = self.timeline.clear_property(node, PropertyKind::Fill);
+                }
+            }
+            match next_tgt.border_color {
+                Some(col) => {
+                    let _ = self.timeline.start_color(
+                        Some(node),
+                        PropertyKind::BorderColor,
+                        cur.border_color.unwrap_or(col),
+                        col,
+                        ColorSpace::Oklab,
+                        0.0,
+                        Easing::Linear,
+                        RepeatMode::Once,
+                        0.0,
+                    );
+                }
+                None => {
+                    let _ = self.timeline.clear_property(node, PropertyKind::BorderColor);
+                }
+            }
+            self.motion_dirty = true;
         }
         self.state_styles.insert(node, style);
         self.applied_states.entry(node).or_default();
@@ -1305,11 +1425,14 @@ impl Window {
                 .popups
                 .take_owned_in_subtree(&self.tree, node)
         };
+        let mut stale_tip = None;
         if let Ok(nodes) = self.tree.remove_subtree(node) {
             if nodes.len() <= 16 {
+                stale_tip = self.tooltip.on_nodes_removed(|n| nodes.contains(&n));
                 self.purge_removed(&nodes, |n| nodes.contains(&n));
             } else {
                 let set: AHashSet<NodeId> = nodes.iter().copied().collect();
+                stale_tip = self.tooltip.on_nodes_removed(|n| set.contains(&n));
                 self.purge_removed(&nodes, |n| set.contains(&n));
             }
             let (has_ed, has_st, has_sc) = (
@@ -1340,6 +1463,11 @@ impl Window {
         }
         for (_, root) in owned {
             self.remove_node(root);
+        }
+        if let Some(tip_root) = stale_tip
+            && self.tree.is_alive(tip_root)
+        {
+            self.remove_node(tip_root);
         }
         self.reconcile_dirty = true;
         self.pacer.request_redraw();
@@ -1448,6 +1576,27 @@ impl Window {
         }
         self.reconcile_dirty = true;
         self.reconcile_interactive_states();
+        if matches!(
+            input,
+            InputKind::PointerDown { .. }
+                | InputKind::Scroll { .. }
+                | InputKind::Key {
+                    state: KeyState::Down,
+                    ..
+                }
+                | InputKind::PointerLeave
+                | InputKind::PointerCancel
+                | InputKind::WindowFocusChanged { focused: false }
+        ) {
+            dismiss_tooltip(self, false);
+        } else if matches!(
+            input,
+            InputKind::PointerMove { .. }
+                | InputKind::PointerEnter { .. }
+                | InputKind::PointerUp { .. }
+        ) {
+            sync_tooltip_after_hover(self);
+        }
         out
     }
 
@@ -1747,9 +1896,11 @@ impl Window {
         renderer: &mut dyn RendererBackend,
     ) -> Result<FrameOutcome, RenderError> {
         self.interaction.set_clock(now_s);
+        self.timeline.sync_clock(now_s);
         if self.reconcile_dirty || !self.tree.dirty.style_cascade.is_empty() {
             self.reconcile_interactive_states();
         }
+        tick_tooltip(self, now_s);
         let anim = self.timeline.advance(now_s);
         let mut rm = Vec::new();
         self.deferred_removals.retain(|&(n, h)| {
@@ -1841,6 +1992,7 @@ impl Window {
                 .record_rendered(now_s, stats.frame_time_us as f64 / 1000.0);
             if refresh.affine_changed && sync_hover_from_hitboxes(self) {
                 self.reconcile_interactive_states();
+                sync_tooltip_after_hover(self);
                 self.pacer.request_redraw();
             }
             let damage_rect = if bd_dirty {
@@ -1897,6 +2049,7 @@ impl Window {
             LayoutReport::default()
         };
         self.apply_popups();
+        self.position_tooltip();
         if !full_damage {
             for &n in &tracked_dirty {
                 if self.tree.is_alive(n) {
@@ -1933,6 +2086,7 @@ impl Window {
         ) = (false, false, false, true);
         if sync_hover_from_hitboxes(self) {
             self.reconcile_interactive_states();
+            sync_tooltip_after_hover(self);
             self.pacer.request_redraw();
         }
         Ok(FrameOutcome {
@@ -1983,6 +2137,40 @@ impl Window {
                 self.tree.set_geometry(d, dg);
                 stack.extend(self.tree.children(d));
             }
+        }
+    }
+
+    fn position_tooltip(&mut self) {
+        let Some((anchor, root)) = self.tooltip.active() else {
+            return;
+        };
+        if !self.tree.is_alive(anchor) || !self.tree.is_alive(root) {
+            return;
+        }
+        let Some(tip_geom) = self.tree.geometry(root) else {
+            return;
+        };
+        let anchor_rect = self.node_screen_rect(anchor);
+        let origin = self
+            .tooltip
+            .placement_for(anchor_rect)
+            .compute_origin(tip_geom.local_rect.size, self.viewport);
+        self.set_world_origin(root, origin);
+        let dpr = self.scale.value().max(1.0);
+        let g = self.tree.geometry(root).expect("tooltip root geometry");
+        let (dx, dy) = (
+            (origin.x.0 * dpr).round() - g.physical_rect[0],
+            (origin.y.0 * dpr).round() - g.physical_rect[1],
+        );
+        if dx.abs() <= 0.5 && dy.abs() <= 0.5 {
+            return;
+        }
+        let mut stack = vec![root];
+        while let Some(d) = stack.pop() {
+            let mut dg = self.tree.geometry(d).expect("tooltip descendant geometry");
+            shift_geom(&mut dg, dx, dy, dpr);
+            self.tree.set_geometry(d, dg);
+            stack.extend(self.tree.children(d));
         }
     }
 }

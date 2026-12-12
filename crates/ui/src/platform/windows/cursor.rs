@@ -1,0 +1,210 @@
+use std::sync::OnceLock;
+
+use windows::{
+    Win32::{
+        Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+            DeleteObject, HBITMAP,
+        },
+        UI::WindowsAndMessaging::{
+            CreateIconIndirect, DestroyIcon, HCURSOR, HICON, ICONINFO, IDC_ARROW, IDC_CROSS,
+            IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+            IDC_SIZEWE, LoadCursorW, SetCursor,
+        },
+    },
+    core::{BOOL, PCWSTR},
+};
+
+use crate::{math::ScaleFactor, resources::ParsedSvg, style::Cursor};
+
+const STANDARD_IDS: [PCWSTR; 12] = [
+    IDC_ARROW,
+    IDC_HAND,
+    IDC_IBEAM,
+    IDC_SIZEALL,
+    IDC_SIZEALL,
+    IDC_SIZEALL,
+    IDC_NO,
+    IDC_SIZEWE,
+    IDC_SIZENS,
+    IDC_SIZENWSE,
+    IDC_SIZENESW,
+    IDC_CROSS,
+];
+
+const GRAB_SVG_SOURCE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill="#FFFFFF" stroke="#111111" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M11.6 15.8V8.4a1.45 1.45 0 0 1 2.9 0v6.2V6.6a1.45 1.45 0 0 1 2.9 0v7.8V7.6a1.45 1.45 0 0 1 2.9 0v7.4V10.4a1.45 1.45 0 0 1 2.9 0v8.2c0 3.4-2.1 6-5.2 6h-4.6c-2.2 0-3.7-1.1-4.8-2.9l-2.8-4.5a1.5 1.5 0 0 1 2.4-1.8l1.9 2.2c.6.6 1.5.2 1.5-.6z"/><path fill="none" stroke="#111111" stroke-width="1.4" stroke-linecap="round" d="M14.5 13.8v2.2M17.4 13.6v2.4M20.3 14.2v2.2"/></svg>"##;
+
+const GRABBING_SVG_SOURCE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill="#FFFFFF" stroke="#111111" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M10.4 16.4c-.6-1.4-2.4-1.2-2.6.4-.2 1.7.8 3.6 2 5 1.1 1.4 2.4 2.2 4.2 2.2h4.6c2.9 0 5-2.3 5-5.4v-4.2a1.45 1.45 0 0 0-2.9 0v1.1v-2.1a1.45 1.45 0 0 0-2.9 0v1.6v-2.2a1.45 1.45 0 0 0-2.9 0v2.2v-1.8a1.45 1.45 0 0 0-2.9 0v3.2c0 .6-.8.9-1.6 0z"/><path fill="none" stroke="#111111" stroke-width="1.4" stroke-linecap="round" d="M14.9 13.6v2.8M17.8 13.2v3.2M20.7 13.8v2.8"/></svg>"##;
+
+static GRAB_SVG: OnceLock<ParsedSvg> = OnceLock::new();
+static GRABBING_SVG: OnceLock<ParsedSvg> = OnceLock::new();
+
+pub(crate) fn cursor_pixel_size(scale: ScaleFactor) -> u32 {
+    let raw = (32.0 * scale.value().max(1.0)).round();
+    (raw as u32).clamp(24, 128)
+}
+
+fn parsed_grab_svg() -> &'static ParsedSvg {
+    GRAB_SVG.get_or_init(|| {
+        ParsedSvg::parse(GRAB_SVG_SOURCE.as_bytes()).expect("embedded grab cursor svg must parse")
+    })
+}
+
+fn parsed_grabbing_svg() -> &'static ParsedSvg {
+    GRABBING_SVG.get_or_init(|| {
+        ParsedSvg::parse(GRABBING_SVG_SOURCE.as_bytes())
+            .expect("embedded grabbing cursor svg must parse")
+    })
+}
+
+fn build_argb_cursor(svg: &ParsedSvg, size_px: u32) -> Option<HCURSOR> {
+    let decoded = svg.rasterize(size_px, size_px).ok()?;
+    let w = decoded.width as i32;
+    let h = decoded.height as i32;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let hbm_color: HBITMAP =
+        unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }.ok()?;
+    if bits_ptr.is_null() {
+        unsafe {
+            let _ = DeleteObject(hbm_color.into());
+        }
+        return None;
+    }
+    let byte_len = decoded.pixels.len();
+    let dst = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), byte_len) };
+    for (d, s) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(decoded.pixels.as_chunks::<4>().0)
+    {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
+    }
+    let hbm_mask: HBITMAP = unsafe { CreateBitmap(w, h, 1, 1, None) };
+    if hbm_mask.is_invalid() {
+        unsafe {
+            let _ = DeleteObject(hbm_color.into());
+        }
+        return None;
+    }
+    let hotspot = size_px / 2;
+    let info = ICONINFO {
+        fIcon: BOOL(0),
+        xHotspot: hotspot,
+        yHotspot: hotspot,
+        hbmMask: hbm_mask,
+        hbmColor: hbm_color,
+    };
+    let hicon = unsafe { CreateIconIndirect(&info) }.ok();
+    unsafe {
+        let _ = DeleteObject(hbm_color.into());
+        let _ = DeleteObject(hbm_mask.into());
+    }
+    hicon.map(|icon| HCURSOR(icon.0))
+}
+
+fn destroy_custom(handle: HCURSOR) {
+    if !handle.is_invalid() {
+        unsafe {
+            let _ = DestroyIcon(HICON(handle.0));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Win32CursorBank {
+    standard: [HCURSOR; 12],
+    custom_size_px: u32,
+    grab: HCURSOR,
+    grabbing: HCURSOR,
+}
+
+impl Win32CursorBank {
+    fn standard_handle(&mut self, cursor: Cursor) -> HCURSOR {
+        let idx = cursor as usize;
+        if self.standard[idx].is_invalid()
+            && let Ok(h) = unsafe { LoadCursorW(None, STANDARD_IDS[idx]) }
+        {
+            self.standard[idx] = h;
+        }
+        self.standard[idx]
+    }
+
+    fn ensure_custom(&mut self, scale: ScaleFactor) -> (HCURSOR, HCURSOR) {
+        let target_px = cursor_pixel_size(scale);
+        if self.custom_size_px != target_px || self.grab.is_invalid() || self.grabbing.is_invalid()
+        {
+            let next_grab =
+                build_argb_cursor(parsed_grab_svg(), target_px).unwrap_or_default();
+            let next_grabbing =
+                build_argb_cursor(parsed_grabbing_svg(), target_px).unwrap_or_default();
+            let prev_grab = std::mem::replace(&mut self.grab, next_grab);
+            let prev_grabbing = std::mem::replace(&mut self.grabbing, next_grabbing);
+            self.custom_size_px = target_px;
+            destroy_custom(prev_grab);
+            destroy_custom(prev_grabbing);
+        }
+        (self.grab, self.grabbing)
+    }
+
+    pub(crate) fn resolve(&mut self, cursor: Cursor, scale: ScaleFactor) -> HCURSOR {
+        match cursor {
+            Cursor::Grab => {
+                let (grab, _) = self.ensure_custom(scale);
+                if grab.is_invalid() {
+                    self.standard_handle(Cursor::Move)
+                } else {
+                    grab
+                }
+            }
+            Cursor::Grabbing => {
+                let (_, grabbing) = self.ensure_custom(scale);
+                if grabbing.is_invalid() {
+                    self.standard_handle(Cursor::Move)
+                } else {
+                    grabbing
+                }
+            }
+            other => self.standard_handle(other),
+        }
+    }
+
+    pub(crate) fn apply(&mut self, cursor: Cursor, scale: ScaleFactor) {
+        let handle = self.resolve(cursor, scale);
+        if !handle.is_invalid() {
+            unsafe {
+                SetCursor(Some(handle));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn cached_custom_size_px(&self) -> u32 {
+        self.custom_size_px
+    }
+}
+
+impl Drop for Win32CursorBank {
+    fn drop(&mut self) {
+        destroy_custom(std::mem::take(&mut self.grab));
+        destroy_custom(std::mem::take(&mut self.grabbing));
+    }
+}

@@ -5,7 +5,10 @@ pub mod lifecycle;
 pub mod tree;
 pub mod workspace;
 
-pub use chrome::{ChromeAction, PaneChrome, mount_follow_picker_popover};
+pub use chrome::{
+    ChromeAction, PANE_POPOVER_Z_INDEX, PaneChrome, PaneChromeNodes, mount_follow_picker_popover,
+    mount_split_menu_popover,
+};
 pub use drag::{
     DRAG_THRESHOLD_PX, DROP_PREVIEW_Z_INDEX, DragOrigin, DropPreviewOverlay, DropTarget,
     FLOATING_DRAG_Z_INDEX, FLOATING_PANE_OPACITY, FLOATING_TAB_OPACITY, FloatingDragOverlay,

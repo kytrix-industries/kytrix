@@ -257,8 +257,20 @@ impl DragHarness {
     }
 
     fn pane_drag_point(&self, pane_id: &PaneId) -> LogicalPoint {
+        let nodes = self
+            .manager
+            .stage()
+            .pane_chrome_nodes(pane_id)
+            .expect("pane chrome nodes");
+        let win = self.headless.window(self.win).expect("win");
+        if let Some(geom) = win.node_geometry(nodes.drag_handle)
+            && geom.world_rect.size.width.value() > 0.5
+            && geom.world_rect.size.height.value() > 0.5
+        {
+            return geom.world_rect.center();
+        }
         let r = self.pane_rect(pane_id);
-        LogicalPoint::new(px(r.origin.x.value() + 40.0), px(r.origin.y.value() + 14.0))
+        LogicalPoint::new(px(r.origin.x.value() + 14.0), px(r.origin.y.value() + 14.0))
     }
 
     fn pointer_down(&mut self, pos: LogicalPoint) {
@@ -999,4 +1011,222 @@ fn pane_drag_preemption_theme_refresh_and_reduce_motion() {
     assert_eq!(rm_done.phase, PaneDragPhase::Idle);
     assert!(!rm_done.is_animating);
     assert!(rm.pane_rect(&rm_left).origin.y.value() > rm.pane_rect(&rm_right).origin.y.value() + 200.0);
+}
+
+#[test]
+fn pane_drag_only_via_left_handle_with_immediate_grabbing_and_negative_middle_guards() {
+    let single = DragHarness::build(WorkspaceLayout::Pane {
+        pane: pane_spec_with("only", "test.red_block"),
+    });
+    let only = PaneId::new_static("only");
+    let only_nodes = single
+        .manager
+        .stage()
+        .pane_chrome_nodes(&only)
+        .expect("only chrome");
+    assert!(
+        single
+            .headless
+            .window(single.win)
+            .expect("win")
+            .layout_style(only_nodes.drag_handle)
+            .expect("ls")
+            .is_display_none()
+    );
+
+    let mut h = DragHarness::build(two_pane_layout(0.5));
+    let left = PaneId::new_static("p-left");
+    let left_nodes = h.manager.stage().pane_chrome_nodes(&left).expect("left chrome");
+    {
+        let win = h.headless.window(h.win).expect("win");
+        assert!(!win.layout_style(left_nodes.drag_handle).expect("ls").is_display_none());
+        let handle_rect = win.node_geometry(left_nodes.drag_handle).expect("h").world_rect;
+        let left_slot_rect = win.node_geometry(left_nodes.left_slot).expect("l").world_rect;
+        assert!(handle_rect.origin.x.value() + handle_rect.size.width.value() <= left_slot_rect.origin.x.value() + 0.5);
+        assert_eq!(
+            win.image_content(left_nodes.drag_icon).expect("icon").resource_id,
+            IconName::DotsSixVertical.resource_id()
+        );
+    }
+
+    let handle_pt = h.pane_drag_point(&left);
+    let hover_handle = h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: handle_pt,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(hover_handle.cursor, Cursor::Grab);
+
+    let down_handle = h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: handle_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(down_handle.cursor, Cursor::Grabbing);
+    h.tick_and_render(16.0);
+
+    let small_move = h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(handle_pt.x.value() + 2.0), px(handle_pt.y.value() + 1.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(small_move.cursor, Cursor::Grabbing);
+    assert_eq!(
+        h.manager.drag_state(h.headless.window(h.win).expect("win")).phase,
+        PaneDragPhase::Pending
+    );
+
+    let up_same = h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: handle_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(up_same.cursor, Cursor::Grab);
+    h.tick_and_render(16.0);
+    assert_eq!(
+        h.manager.drag_state(h.headless.window(h.win).expect("win")).phase,
+        PaneDragPhase::Idle
+    );
+
+    let _ = h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: handle_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let _ = h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: handle_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.tick_and_render(16.0);
+    assert_eq!(
+        h.manager.drag_state(h.headless.window(h.win).expect("win")).phase,
+        PaneDragPhase::Idle
+    );
+
+    let title_mid = {
+        let win = h.headless.window(h.win).expect("win");
+        let r = win.node_geometry(left_nodes.left_slot).expect("slot").world_rect;
+        LogicalPoint::new(
+            px(r.origin.x.value() + r.size.width.value() * 0.5),
+            px(r.origin.y.value() + r.size.height.value() * 0.5),
+        )
+    };
+    let hover_title = h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: title_mid,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_ne!(hover_title.cursor, Cursor::Grab);
+    h.pointer_down(title_mid);
+    h.pointer_move(LogicalPoint::new(
+        px(title_mid.x.value() + 140.0),
+        px(title_mid.y.value() + 80.0),
+    ));
+    assert_eq!(
+        h.manager.drag_state(h.headless.window(h.win).expect("win")).phase,
+        PaneDragPhase::Idle
+    );
+    h.pointer_up(LogicalPoint::new(
+        px(title_mid.x.value() + 140.0),
+        px(title_mid.y.value() + 80.0),
+    ));
+
+    let tab_layout = WorkspaceLayout::Split {
+        orientation: SplitOrientation::Horizontal,
+        ratio: SplitRatio::HALF,
+        head: Box::new(WorkspaceLayout::Pane {
+            pane: PaneSpec {
+                id: PaneId::new_static("p-tab"),
+                content: PaneContentSpec::TabbedWidget {
+                    widget_id: SmolStr::new_static("test.tabbed_drag"),
+                    tabs: vec![
+                        widget::persistence::InstrumentTabSpec {
+                            id: TabId::new_static("t1"),
+                            selection: Some(make_selection('a')),
+                            pinned: true,
+                            config: None,
+                        },
+                        widget::persistence::InstrumentTabSpec {
+                            id: TabId::new_static("t2"),
+                            selection: Some(make_selection('b')),
+                            pinned: true,
+                            config: None,
+                        },
+                    ],
+                    active_tab: 0,
+                },
+                follow_group: None,
+            },
+        }),
+        tail: Box::new(WorkspaceLayout::Pane {
+            pane: pane_spec_with("p-other", "test.blue_block"),
+        }),
+    };
+    let mut th = DragHarness::build(tab_layout);
+    let tab_pane = PaneId::new_static("p-tab");
+    let tab_nodes = th.manager.stage().pane_chrome_nodes(&tab_pane).expect("tab chrome");
+    let tab_empty_pt = {
+        let win = th.headless.window(th.win).expect("win");
+        assert_eq!(win.children(tab_nodes.left_slot).len(), 3);
+        let r = win.node_geometry(tab_nodes.left_slot).expect("slot").world_rect;
+        LogicalPoint::new(
+            px(r.origin.x.value() + r.size.width.value() - 12.0),
+            px(r.origin.y.value() + r.size.height.value() * 0.5),
+        )
+    };
+    let hover_tab_empty = th.headless.inject_input(
+        th.win,
+        InputKind::PointerMove {
+            position: tab_empty_pt,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_ne!(hover_tab_empty.cursor, Cursor::Grab);
+    th.pointer_down(tab_empty_pt);
+    th.pointer_move(LogicalPoint::new(
+        px(tab_empty_pt.x.value() + 120.0),
+        px(tab_empty_pt.y.value() + 80.0),
+    ));
+    assert_eq!(
+        th.manager.drag_state(th.headless.window(th.win).expect("win")).phase,
+        PaneDragPhase::Idle
+    );
+    th.pointer_up(LogicalPoint::new(
+        px(tab_empty_pt.x.value() + 120.0),
+        px(tab_empty_pt.y.value() + 80.0),
+    ));
+
+    let tab_handle_pt = th.pane_drag_point(&tab_pane);
+    th.pointer_down(tab_handle_pt);
+    th.pointer_move(LogicalPoint::new(
+        px(tab_handle_pt.x.value() + 120.0),
+        px(tab_handle_pt.y.value() + 80.0),
+    ));
+    assert_eq!(
+        th.manager.drag_state(th.headless.window(th.win).expect("win")).phase,
+        PaneDragPhase::DraggingPane
+    );
+    th.pointer_up(LogicalPoint::new(
+        px(tab_handle_pt.x.value() + 120.0),
+        px(tab_handle_pt.y.value() + 80.0),
+    ));
 }

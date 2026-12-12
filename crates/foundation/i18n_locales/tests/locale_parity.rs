@@ -23,4 +23,101 @@ fn embedded_locales_have_complete_key_and_placeholder_parity() {
         let zh_params = catalog.placeholders(Locale::ZhCn, key.as_str());
         assert_eq!(en_params, zh_params, "placeholder mismatch for key `{key}`");
     }
+
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "window.pane.drag_handle")
+            .as_deref(),
+        Some("拖动面板")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "window.pane.drag_handle")
+            .as_deref(),
+        Some("Drag pane")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "window.pane.follow_group")
+            .as_deref(),
+        Some("跟随分组")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "window.pane.follow_group")
+            .as_deref(),
+        Some("Follow Group")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "window.pane.follow_none")
+            .as_deref(),
+        Some("无分组")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "window.pane.follow_none")
+            .as_deref(),
+        Some("None")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "window.pane.split_keep_left")
+            .as_deref(),
+        Some("横向拆分并停留在左侧")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "window.pane.split_keep_right")
+            .as_deref(),
+        Some("横向拆分并停留在右侧")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "window.pane.split_keep_top")
+            .as_deref(),
+        Some("纵向拆分并停留在上方")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "window.pane.split_keep_bottom")
+            .as_deref(),
+        Some("纵向拆分并停留在下方")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "window.pane.split_keep_left")
+            .as_deref(),
+        Some("Split horizontally, stay left")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "window.pane.split_keep_right")
+            .as_deref(),
+        Some("Split horizontally, stay right")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "window.pane.split_keep_top")
+            .as_deref(),
+        Some("Split vertically, stay top")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "window.pane.split_keep_bottom")
+            .as_deref(),
+        Some("Split vertically, stay bottom")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::ZhCn, "window.pane.add_tab")
+            .as_deref(),
+        Some("添加标的标签")
+    );
+    assert_eq!(
+        catalog
+            .try_text(Locale::En, "window.pane.add_tab")
+            .as_deref(),
+        Some("Add instrument tab")
+    );
 }

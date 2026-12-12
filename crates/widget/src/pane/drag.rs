@@ -6,7 +6,7 @@ use ui::{
     chart::{ChartContent, ChartLayer, DiscInstance},
     kit::context::UiContext,
     math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, px},
-    style::{Clip, Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
+    style::{Clip, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     theme::{TextRole, blend_over},
     tree::NodeId,
 };
@@ -697,21 +697,6 @@ impl FloatingDragOverlay {
         self.base_local_rect
     }
 
-    pub fn set_capture_cursor(&self, window: &mut Window, grabbing: bool) {
-        let cursor = if grabbing {
-            InheritValue::Value(Cursor::Grabbing)
-        } else {
-            InheritValue::Unset
-        };
-        let _ = window.set_inherited_patch(
-            self.capture_node,
-            InheritedPatch {
-                cursor,
-                ..Default::default()
-            },
-        );
-    }
-
     pub fn activate_pane(
         &mut self,
         ctx: &mut UiContext<'_>,
@@ -1015,7 +1000,6 @@ impl FloatingDragOverlay {
     }
 
     pub fn deactivate_immediate(&mut self, window: &mut Window) {
-        self.set_capture_cursor(window, false);
         window.cancel_node_animations(self.pane_host);
         window.cancel_node_animations(self.tab_host);
         if self.mode != FloatingMode::None {

@@ -20,8 +20,9 @@ use crate::{
     event::{InputKind, KeyCode, Modifiers, PointerButton, ScrollDelta, ScrollPhase},
     headless::{HeadlessApp, HeadlessBackend},
     interaction::{
-        EventPhase, FocusManager, InteractionEngine, PopupKind, PopupPlacement, PopupSide,
-        Propagation, RoutedEvent, dispatch_path, emit_focus_diff, reveal_node, route_scroll,
+        EventPhase, FocusManager, InteractionEngine, PopupAlign, PopupKind, PopupPlacement,
+        PopupSide, Propagation, RoutedEvent, dispatch_path, emit_focus_diff, reveal_node,
+        route_scroll,
     },
     math::{CornerRadii, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, px},
     runtime::types::Dispatcher,
@@ -706,6 +707,7 @@ fn popup_exit_freezes_position_clears_a11y_and_owner_lifecycle() {
             Some(PopupPlacement {
                 anchor,
                 side: PopupSide::Bottom,
+                align: PopupAlign::Start,
                 offset: 4.0,
                 margin: 6.0,
             }),
@@ -1297,11 +1299,13 @@ proptest! {
         margin in -10.0f32..100.0f32,
         offset in -20.0f32..40.0f32,
         side_i in 0usize..4usize,
+        align_end in any::<bool>(),
     ) {
         let side = [PopupSide::Bottom, PopupSide::Top, PopupSide::Right, PopupSide::Left][side_i];
         let p = PopupPlacement {
             anchor: LogicalRect::new(px(ax), px(ay), px(aw), px(ah)),
             side,
+            align: if align_end { PopupAlign::End } else { PopupAlign::Start },
             offset,
             margin,
         };
@@ -2239,4 +2243,55 @@ fn a11y_incremental_nested_subtrees_reparent_and_hide_consumer_invariants() {
         .expect("clear + rebuild update");
     consumer.update_and_process_changes(u_rebuild, &mut handler);
     assert!(has(&consumer, rebuilt_leaf));
+}
+
+#[test]
+fn popup_placement_align_start_and_end_with_clamp_and_flip() {
+    let vp = LogicalSize::new(px(800.0), px(600.0));
+    let popup = LogicalSize::new(px(180.0), px(120.0));
+
+    let left_anchor = LogicalRect::new(px(24.0), px(30.0), px(22.0), px(22.0));
+    let start_origin = PopupPlacement {
+        anchor: left_anchor,
+        side: PopupSide::Bottom,
+        align: PopupAlign::Start,
+        offset: 4.0,
+        margin: 6.0,
+    }
+    .compute_origin(popup, vp);
+    assert!((start_origin.x.0 - 24.0).abs() < 1e-3);
+    assert!((start_origin.y.0 - 56.0).abs() < 1e-3);
+
+    let mid_right_anchor = LogicalRect::new(px(360.0), px(30.0), px(22.0), px(22.0));
+    let end_origin = PopupPlacement {
+        anchor: mid_right_anchor,
+        side: PopupSide::Bottom,
+        align: PopupAlign::End,
+        offset: 4.0,
+        margin: 6.0,
+    }
+    .compute_origin(popup, vp);
+    assert!((end_origin.x.0 - (360.0 + 22.0 - 180.0)).abs() < 1e-3);
+    assert!((end_origin.y.0 - 56.0).abs() < 1e-3);
+
+    let clamped_left = PopupPlacement {
+        anchor: LogicalRect::new(px(20.0), px(30.0), px(22.0), px(22.0)),
+        side: PopupSide::Bottom,
+        align: PopupAlign::End,
+        offset: 4.0,
+        margin: 6.0,
+    }
+    .compute_origin(popup, vp);
+    assert!((clamped_left.x.0 - 6.0).abs() < 1e-3);
+
+    let bottom_flipped = PopupPlacement {
+        anchor: LogicalRect::new(px(360.0), px(550.0), px(22.0), px(22.0)),
+        side: PopupSide::Bottom,
+        align: PopupAlign::End,
+        offset: 4.0,
+        margin: 6.0,
+    }
+    .compute_origin(popup, vp);
+    assert!((bottom_flipped.x.0 - (360.0 + 22.0 - 180.0)).abs() < 1e-3);
+    assert!((bottom_flipped.y.0 - (550.0 - 120.0 - 4.0)).abs() < 1e-3);
 }

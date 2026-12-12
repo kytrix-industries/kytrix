@@ -55,6 +55,7 @@ use crate::{
                 clipboard_get_text, clipboard_set_text, decode_locked_utf16,
                 open_clipboard_with_retry, write_locked_utf16,
             },
+            cursor::{Win32CursorBank, cursor_pixel_size},
             event_loop::{
                 Win32EventLoop, clamp_timer_due_100ns, create_high_res_timer, create_wake_window,
                 signal_wake,
@@ -66,7 +67,7 @@ use crate::{
                 with_imc,
             },
             window::{
-                Win32Host, Win32Window, apply_cursor_id, client_logical_size, decode_utf16_unit,
+                Win32Host, Win32Window, client_logical_size, decode_utf16_unit,
                 display_refresh_rate_hz, dpi_scale, map_vk_to_keycode, modifiers_from_key_state,
                 pointer_btn, read_hkcu_dword_is_dark, real_show_window, replace_dark_mode_reader,
                 replace_show_window, run_desktop_with, to_wide, win32_raw_window_handle,
@@ -1012,8 +1013,6 @@ fn window_helpers_and_wndproc_complete() {
     assert_eq!(display_refresh_rate_hz(PCWSTR(bad_dev.as_ptr()), 24), 60.0);
     assert_eq!(display_refresh_rate_hz(PCWSTR::null(), u32::MAX), 60.0);
 
-    apply_cursor_id(PCWSTR::null());
-
     assert!(read_hkcu_dword_is_dark(
         "Software\\KytrixNonExistentTestKey_XYZ",
         "NoVal"
@@ -1727,4 +1726,64 @@ proptest! {
         let b = char_index_to_byte(&text, char_off);
         prop_assert!(b <= text.len() && text.is_char_boundary(b));
     }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn win32_custom_grab_and_grabbing_cursors_are_distinct_dpi_scaled_and_leak_free() {
+    use windows::Win32::System::Threading::{
+        GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+    };
+
+    assert_eq!(cursor_pixel_size(ScaleFactor::new(1.0)), 32);
+    assert_eq!(cursor_pixel_size(ScaleFactor::new(1.5)), 48);
+    assert_eq!(cursor_pixel_size(ScaleFactor::new(2.0)), 64);
+
+    let mut bank = Win32CursorBank::default();
+    let move_h = bank.resolve(Cursor::Move, ScaleFactor::ONE);
+    let grab_1x = bank.resolve(Cursor::Grab, ScaleFactor::ONE);
+    let grabbing_1x = bank.resolve(Cursor::Grabbing, ScaleFactor::ONE);
+    assert!(!grab_1x.is_invalid());
+    assert!(!grabbing_1x.is_invalid());
+    assert_ne!(grab_1x, grabbing_1x);
+    assert_ne!(grab_1x, move_h);
+    assert_ne!(grabbing_1x, move_h);
+    assert_eq!(bank.cached_custom_size_px(), 32);
+
+    assert_eq!(bank.resolve(Cursor::Grab, ScaleFactor::ONE), grab_1x);
+    assert_eq!(bank.resolve(Cursor::Grabbing, ScaleFactor::ONE), grabbing_1x);
+
+    let grab_15x = bank.resolve(Cursor::Grab, ScaleFactor::new(1.5));
+    let grabbing_15x = bank.resolve(Cursor::Grabbing, ScaleFactor::new(1.5));
+    assert!(!grab_15x.is_invalid());
+    assert!(!grabbing_15x.is_invalid());
+    assert_ne!(grab_15x, grabbing_15x);
+    assert_eq!(bank.cached_custom_size_px(), 48);
+
+    let grab_2x = bank.resolve(Cursor::Grab, ScaleFactor::new(2.0));
+    assert!(!grab_2x.is_invalid());
+    assert_eq!(bank.cached_custom_size_px(), 64);
+    drop(bank);
+
+    let proc = unsafe { GetCurrentProcess() };
+    let before_gdi = unsafe { GetGuiResources(proc, GR_GDIOBJECTS) };
+    let before_user = unsafe { GetGuiResources(proc, GR_USEROBJECTS) };
+    for _ in 0..64 {
+        let mut temp = Win32CursorBank::default();
+        for s in [1.0f32, 1.5, 2.0, 1.25] {
+            let g = temp.resolve(Cursor::Grab, ScaleFactor::new(s));
+            let gb = temp.resolve(Cursor::Grabbing, ScaleFactor::new(s));
+            assert!(!g.is_invalid() && !gb.is_invalid() && g != gb);
+        }
+    }
+    let after_gdi = unsafe { GetGuiResources(proc, GR_GDIOBJECTS) };
+    let after_user = unsafe { GetGuiResources(proc, GR_USEROBJECTS) };
+    assert!(
+        after_gdi <= before_gdi + 16,
+        "GDI handles grew from {before_gdi} to {after_gdi}"
+    );
+    assert!(
+        after_user <= before_user + 16,
+        "USER handles grew from {before_user} to {after_user}"
+    );
 }

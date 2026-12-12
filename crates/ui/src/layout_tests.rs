@@ -12,7 +12,10 @@ use crate::{
     app::App,
     color::{Color, ColorSpace, nth_root, pow_u32},
     error::NodeError,
-    layout::{LayoutStore, scale_logical_length, scale_taffy_style, snap_hairline_px},
+    layout::{
+        LayoutStore, scale_logical_length, scale_taffy_style, snap_centered_icon_px,
+        snap_hairline_px,
+    },
     math::{
         Affine2D, CornerRadii, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2,
         normalize_corner_radii, px, snap_box_edges,
@@ -2118,4 +2121,148 @@ fn layout_mixed_boundary_and_root_dirty_still_invalidates_boundary_ancestors() {
     let g = tree.geometry(parked).unwrap();
     assert!((g.world_rect.size.width.value() - 1200.0).abs() <= 1.0);
     assert!((g.world_rect.size.height.value() - 800.0).abs() <= 1.0);
+}
+
+#[test]
+fn snap_centered_icon_px_preserves_parity_across_all_container_sizes() {
+    for cap in 1u32..=128 {
+        for d_step in 1u32..=128 {
+            let desired = d_step as f32 * 0.5;
+            let snapped = snap_centered_icon_px(cap, desired);
+            assert!(snapped >= 1 && snapped <= cap);
+            assert_eq!(
+                (cap - snapped) & 1,
+                0,
+                "cap={cap} desired={desired} snapped={snapped}"
+            );
+            let clamped = desired.clamp(1.0, cap as f32);
+            assert!(
+                (snapped as f32 - clamped).abs() <= 1.5,
+                "cap={cap} desired={desired} snapped={snapped}"
+            );
+        }
+    }
+}
+
+#[test]
+fn centered_icon_margins_zero_error_and_invariant_under_subpixel_offsets() {
+    use crate::{
+        theme::{ControlSize, Density, Theme, ThemeConfig},
+        tree::ImageNodeId,
+    };
+
+    let fracs = [0.0f32, 0.1, 0.25, 0.49, 0.5, 0.51, 0.75, 0.99];
+    let scales = [1.0f32, 1.25, 1.5, 1.75, 2.0];
+    let densities = [Density::Compact, Density::Balanced, Density::Comfortable];
+
+    for density in densities {
+        let theme = Theme::from_config(ThemeConfig {
+            density,
+            ..Default::default()
+        });
+        let header_h = theme.density.header_height;
+        let dim = theme.density.control_height(ControlSize::Xs);
+        let default_icon = px((((dim.0 * 0.60) / 2.0).round() * 2.0).clamp(12.0, 18.0));
+        let badge_icon = if dim.0 <= 20.5 { px(14.0) } else { px(16.0) };
+
+        for scale in scales {
+            let dpr = ScaleFactor::new(scale);
+            let mut app = App::new();
+            let wid = app.create_window("parity", LogicalSize::new(px(600.0), px(400.0)), dpr);
+            let mut tree = DomTree::new(wid);
+            let root = tree.root();
+            let _ = tree.set_layout_style(root, Rc::new(LayoutStyle::default().fill()));
+
+            for icon_sz in [default_icon, badge_icon] {
+                for &fx in &fracs {
+                    for &fy in &fracs {
+                        let holder = tree
+                            .create_node(
+                                root,
+                                NodeKind::Box,
+                                Rc::new(
+                                    LayoutStyle::default()
+                                        .absolute()
+                                        .inset_xy(px(20.0 + fx / scale), px(20.0 + fy / scale))
+                                        .row()
+                                        .width(px(120.0))
+                                        .height(header_h)
+                                        .align_center(),
+                                ),
+                                VisualStyle::default_arc(),
+                            )
+                            .unwrap();
+                        let btn = tree
+                            .create_node(
+                                holder,
+                                NodeKind::Box,
+                                Rc::new(
+                                    LayoutStyle::default()
+                                        .row()
+                                        .size(dim, dim)
+                                        .align_center()
+                                        .justify_center()
+                                        .flex_shrink(0.0),
+                                ),
+                                VisualStyle::default_arc(),
+                            )
+                            .unwrap();
+                        let icon = tree
+                            .create_node(
+                                btn,
+                                NodeKind::Image(ImageNodeId(1)),
+                                Rc::new(
+                                    LayoutStyle::default()
+                                        .size(icon_sz, icon_sz)
+                                        .flex_shrink(0.0),
+                                ),
+                                VisualStyle::default_arc(),
+                            )
+                            .unwrap();
+
+                        let mut scroll = ScrollStore::new();
+                        let mut layout = LayoutStore::new();
+                        let mut meas = |_: &DomTree,
+                                        _: NodeId,
+                                        _: NodeKind,
+                                        k: taffy::Size<Option<f32>>,
+                                        _: taffy::Size<taffy::AvailableSpace>| {
+                            LogicalSize::new(
+                                px(k.width.unwrap_or(0.0)),
+                                px(k.height.unwrap_or(0.0)),
+                            )
+                        };
+                        let _ = layout.compute(
+                            &mut tree,
+                            &mut scroll,
+                            LogicalSize::new(px(600.0), px(400.0)),
+                            dpr,
+                            &mut meas,
+                        );
+
+                        let hg = tree.geometry(holder).unwrap().physical_rect;
+                        let bg = tree.geometry(btn).unwrap().physical_rect;
+                        let ig = tree.geometry(icon).unwrap().physical_rect;
+                        let ml = (ig[0] - bg[0]) as i32;
+                        let mr = ((bg[0] + bg[2]) - (ig[0] + ig[2])) as i32;
+                        let mt = (ig[1] - bg[1]) as i32;
+                        let mb = ((bg[1] + bg[3]) - (ig[1] + ig[3])) as i32;
+                        let bt = (bg[1] - hg[1]) as i32;
+                        let bb = ((hg[1] + hg[3]) - (bg[1] + bg[3])) as i32;
+                        assert_eq!(
+                            (ml, mt),
+                            (mr, mb),
+                            "density={density:?} scale={scale} icon={icon_sz:?} f=({fx},{fy}) bg={bg:?} ig={ig:?}"
+                        );
+                        assert_eq!(ig[2], ig[3]);
+                        assert_eq!(
+                            bt, bb,
+                            "button vertical centering in header failed: density={density:?} scale={scale} hg={hg:?} bg={bg:?}"
+                        );
+                        tree.remove_subtree(holder).unwrap();
+                    }
+                }
+            }
+        }
+    }
 }

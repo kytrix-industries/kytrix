@@ -7,7 +7,8 @@ use crate::{
     color::Color,
     event::KeyCode,
     interaction::{
-        EventPhase, PopupId, PopupKind, PopupPlacement, PopupSide, Propagation, RoutedEvent,
+        EventPhase, PopupAlign, PopupId, PopupKind, PopupPlacement, PopupSide, Propagation,
+        RoutedEvent,
     },
     kit::{
         context::{UiContext, ls, row_bar},
@@ -301,6 +302,7 @@ fn open_popup(rt: &Rc<SelectRt>, window: &mut Window, from_kb: bool) {
             Some(PopupPlacement {
                 anchor,
                 side: PopupSide::Bottom,
+                align: PopupAlign::Start,
                 offset: 4.0,
                 margin: 6.0,
             }),

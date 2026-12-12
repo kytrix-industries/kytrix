@@ -8,6 +8,7 @@ use crate::{
     chart::TessellatedChart,
     color::Color,
     headless::RenderStats,
+    kit::icon::{IconName, rasterize_icon},
     layout::snap_hairline_px,
     math::{Affine2D, CornerRadii, LogicalRect, Vec2, fin_f32, nn_f32, px},
     resources::{DecodedImage, ImageFit, ResourceId},
@@ -1008,19 +1009,31 @@ impl Painter<'_> {
     }
 
     fn emit_image(&mut self, node: NodeId, dr: [f32; 4], dev_r: [f32; 4], op: f32, motion_id: u32) {
-        let Some(img) = self.w.images().get(&node) else {
-            return;
-        };
-        if img.image.width == 0 || img.image.height == 0 || dr[2] <= 0.5 || dr[3] <= 0.5 {
+        if dr[2] <= 0.5 || dr[3] <= 0.5 {
             return;
         }
-        let (iw, ih, bw, bh) = (
-            img.image.width as f32,
-            img.image.height as f32,
-            dr[2],
-            dr[3],
-        );
-        let (rect, uv) = match img.fit {
+        let target_px = dr[2].min(dr[3]).round().clamp(1.0, 1024.0) as u32;
+        let (rid, dec, fit, tint) = {
+            let Some(img) = self.w.images_mut().get_mut(&node) else {
+                return;
+            };
+            if img.image.width == 0 || img.image.height == 0 {
+                return;
+            }
+            if (img.image.width != target_px || img.image.height != target_px)
+                && let Some(icon_name) = IconName::from_resource_id(img.resource_id)
+            {
+                img.image = rasterize_icon(icon_name, target_px);
+            }
+            (
+                img.resource_id,
+                Arc::clone(&img.image),
+                img.fit,
+                premul_opt(img.tint, op),
+            )
+        };
+        let (iw, ih, bw, bh) = (dec.width as f32, dec.height as f32, dr[2], dr[3]);
+        let (rect, uv) = match fit {
             ImageFit::Fill => (dr, [0.0, 0.0, 1.0, 1.0]),
             ImageFit::Contain => {
                 let s = (bw / iw).min(bh / ih);
@@ -1040,11 +1053,6 @@ impl Painter<'_> {
                 (dr, [u0, v0, u0 + us, v0 + vs])
             }
         };
-        let (rid, dec, tint) = (
-            img.resource_id,
-            Arc::clone(&img.image),
-            premul_opt(img.tint, op),
-        );
         let idx = self.w.display_list().images.len() as u32;
         self.w.display_list_mut().images.push((rid, dec));
         self.w.display_list_mut().emit_tex_quad(

@@ -13,7 +13,7 @@ fn vs_tex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> T
     let local_abs = expanded_quad(q.rect, pad, vi);
     let half = q.rect.zw * 0.5;
     let lp = local_abs - (q.rect.xy + half);
-    let c = clamp((lp + half) / max(q.rect.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+    let c = (lp + half) / max(q.rect.zw, vec2<f32>(1.0));
     let world = apply_motion(local_abs, q.info.y);
     return TexVsOut(to_ndc(world), mix(q.uv.xy, q.uv.zw, c), lp, world, ii);
 }
@@ -21,7 +21,12 @@ fn vs_tex(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> T
 fn fs_tex(in: TexVsOut) -> @location(0) vec4<f32> {
     let q = tex_quads[in.idx];
     let m = motions[q.info.y];
-    let s = textureSample(src_tex, src_samp, in.uv);
+    let half_tex = 0.5 / vec2<f32>(textureDimensions(src_tex));
+    let uv_mid = (q.uv.xy + q.uv.zw) * 0.5;
+    let uv_lo = min(q.uv.xy + half_tex, uv_mid);
+    let uv_hi = max(q.uv.zw - half_tex, uv_mid);
+    let uv = select(in.uv, clamp(in.uv, uv_lo, uv_hi), q.info.z == 2u);
+    let s = textureSample(src_tex, src_samp, uv);
     var cov = eval_clip(in.world_pos, q.info.x);
     if q.info.z == 2u { cov *= clamp(0.5 - sd_rounded_rect(in.local_pos, q.rect.zw * 0.5, q.radii), 0.0, 1.0); }
     let op = m.params.x;

@@ -424,6 +424,7 @@ pub struct RareData {
     pub a11y_selected: Option<bool>,
     pub a11y_modal: bool,
     pub a11y_numeric: Option<(f64, f64, f64)>,
+    pub tooltip: Option<SmolStr>,
 }
 
 #[derive(Default)]

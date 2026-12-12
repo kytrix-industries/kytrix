@@ -177,6 +177,11 @@ impl DesktopApp {
             if let Some(deadline) = pacer.next_deadline_s(now_after, active) {
                 let wait_ms = ((deadline - now_after) * 1000.0).clamp(1.0, 16.0);
                 host.wait_for_next_frame(true, wait_ms);
+            } else if let Some(deadline) =
+                app.window(win_id).and_then(Window::next_timer_deadline_s)
+            {
+                let wait_ms = ((deadline - now_after) * 1000.0).clamp(1.0, 250.0);
+                host.wait_for_next_frame(false, wait_ms);
             } else {
                 host.wait_for_next_frame(false, 250.0);
             }

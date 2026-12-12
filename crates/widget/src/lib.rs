@@ -28,7 +28,7 @@ pub mod prelude {
         },
         follow::{
             FollowBroadcast, FollowGroupBadgeColors, FollowMissingTabPolicy, FollowOutcome,
-            InstrumentFollowHub, follow_group_colors, follow_group_label,
+            InstrumentFollowHub, follow_group_colors, follow_group_icon, follow_group_label,
         },
         identity::{
             FollowGroup, InvalidWidgetId, PaneId, SplitId, TabId, WidgetId, WidgetInstanceId,
@@ -38,11 +38,11 @@ pub mod prelude {
             CLOSE_DURATION_S, ChromeAction, DockZone, DragOrigin, DropPreviewOverlay, DropTarget,
             FLOATING_DRAG_Z_INDEX, FLOATING_PANE_OPACITY, FLOATING_TAB_OPACITY, GalleryOverlay,
             GalleryPhase, GalleryStateSnapshot, OPEN_DURATION_S, PANE_ENTER_DURATION_S,
-            PANE_ENTER_SCALE_FROM, PANE_EXIT_DURATION_S, PANE_EXIT_SCALE_TO, PaneChrome,
-            PaneClosePhase, PaneDragController, PaneDragPhase, PaneDragStateSnapshot,
-            PaneEnterPhase, PaneLifecycleSnapshot, ParentSplitInfo, SPLIT_ENTER_REVEAL_THRESHOLD_T,
-            SplitAnimKind, SplitNode, SplitPlacement, SplitSide, SplitTree, StageEnv,
-            WorkspaceManager, WorkspaceStage,
+            PANE_ENTER_SCALE_FROM, PANE_EXIT_DURATION_S, PANE_EXIT_SCALE_TO, PANE_POPOVER_Z_INDEX,
+            PaneChrome, PaneChromeNodes, PaneClosePhase, PaneDragController, PaneDragPhase,
+            PaneDragStateSnapshot, PaneEnterPhase, PaneLifecycleSnapshot, ParentSplitInfo,
+            SPLIT_ENTER_REVEAL_THRESHOLD_T, SplitAnimKind, SplitNode, SplitPlacement, SplitSide,
+            SplitTree, StageEnv, WorkspaceManager, WorkspaceStage,
         },
         persistence::{
             InstrumentTabSpec, PaneContentSpec, PaneSpec, SplitOrientation, SplitRatio,

@@ -4,7 +4,7 @@ use smol_str::SmolStr;
 use ui::{
     color::Color,
     controls::{
-        button::{Button, ButtonTone, IconButton, SegmentedControl, SegmentedOption},
+        button::{Button, ButtonTone, IconButton, IconButtonStyle, IconTintColors, SegmentedControl, SegmentedOption},
         feedback::{AlertBanner, AlertTone, Badge, BadgeTone, ProgressBar, RatioBar, Spinner},
         markdown::MarkdownView,
         navigation::ScrollArea,
@@ -91,6 +91,17 @@ fn buttons_icon_buttons_segmented_and_feedback_full_coverage() {
             .mount_with(&mut ctx, root, || {});
         IconButton::new(IconName::Lock, "Lock")
             .tone(ButtonTone::Ghost)
+            .disabled(true)
+            .mount_with(&mut ctx, root, || {});
+        IconButton::new(IconName::Close, "TintClose")
+            .size(ControlSize::Xs)
+            .style(IconButtonStyle::TintOnly)
+            .tooltip("TintClose")
+            .mount_with(&mut ctx, root, || {});
+        IconButton::new(IconName::Bell, "TintAccent")
+            .size(ControlSize::Xs)
+            .style(IconButtonStyle::TintOnly)
+            .tint_colors(IconTintColors::accent(&ctx.theme))
             .disabled(true)
             .mount_with(&mut ctx, root, || {});
 

@@ -1174,13 +1174,17 @@ window:
     refresh: 刷新
     title: 市场
   pane:
+    add_tab: 添加标的标签
     close: 关闭面板
+    drag_handle: 拖动面板
+    follow_group: 跟随分组
+    follow_none: 无分组
     select_widget: 选择部件
     split: 拆分面板
-    split_keep_bottom: 拆分并保留下方
-    split_keep_left: 拆分并保留左侧
-    split_keep_right: 拆分并保留右侧
-    split_keep_top: 拆分并保留上方
+    split_keep_bottom: 纵向拆分并停留在下方
+    split_keep_left: 横向拆分并停留在左侧
+    split_keep_right: 横向拆分并停留在右侧
+    split_keep_top: 纵向拆分并停留在上方
   settings: 设置
   sidebar: 侧边栏
   system:

@@ -26,6 +26,10 @@ macro_rules! define_icons {
             pub const fn resource_id(self) -> ResourceId {
                 ResourceId(ICON_RESOURCE_ID_BASE | (self as u32))
             }
+            pub fn from_resource_id(id: ResourceId) -> Option<Self> {
+                id.0.checked_sub(ICON_RESOURCE_ID_BASE)
+                    .and_then(|idx| Self::ALL.get(idx as usize).copied())
+            }
             pub const fn svg_source(self) -> &'static str {
                 match self {
                     $(Self::$variant => include_str!(concat!("../../assets/phosphor-icons/assets/regular/", $file, ".svg"))),*
@@ -50,6 +54,16 @@ define_icons! {
     Grid => "squares-four", Layers => "stack", Wallet => "wallet", Calendar => "calendar-dots",
     Activity => "pulse", Flame => "flame", Compass => "compass", Clock => "clock",
     FilterOff => "funnel-x", ArrowLeft => "arrow-left", Link => "link",
+    DotsSixVertical => "dots-six-vertical",
+    NumberSquareOne => "number-square-one", NumberSquareTwo => "number-square-two",
+    NumberSquareThree => "number-square-three", NumberSquareFour => "number-square-four",
+    NumberSquareFive => "number-square-five", NumberSquareSix => "number-square-six",
+    NumberSquareSeven => "number-square-seven", NumberSquareEight => "number-square-eight",
+    NumberSquareNine => "number-square-nine", SquareLogo => "square-logo",
+    CirclesThreePlus => "circles-three-plus", CornersOut => "corners-out",
+    CornersIn => "corners-in", SquareSplitHorizontal => "square-split-horizontal",
+    ColumnsPlusRight => "columns-plus-right", ColumnsPlusLeft => "columns-plus-left",
+    RowsPlusBottom => "rows-plus-bottom", RowsPlusTop => "rows-plus-top",
 }
 
 struct IconLruEntry {
@@ -141,7 +155,7 @@ pub(crate) fn rasterize_icon_with_budget(
     })
 }
 
-fn rasterize_icon(name: IconName, physical_px: u32) -> Arc<DecodedImage> {
+pub(crate) fn rasterize_icon(name: IconName, physical_px: u32) -> Arc<DecodedImage> {
     rasterize_icon_with_budget(name, physical_px, ICON_CACHE_MAX_BYTES)
 }
 

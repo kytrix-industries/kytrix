@@ -815,3 +815,118 @@ fn backend_helpers_default_trait_and_wgpu_pass_edge_paths_covered() {
     hr.render_frame(&dl2, &motion, &mut big_atlas)
         .expect("render 4 full fallback");
 }
+
+#[test]
+fn mode_image_unscaled_1to1_texel_exact_no_pad_stretch_or_edge_crop() {
+    let mut hr = WgpuRenderer::new_headless(64, 64, WgpuBackendMode::Auto).expect("renderer");
+    let mut atlas = GlyphAtlas::new(256, 2);
+    let motion = MotionTable::new();
+    let mut dl = DisplayList::new();
+    dl.reset([64, 64], Color::BLACK);
+
+    let (w, h) = (14usize, 14usize);
+    let mut px_buf = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let on_border = x == 0 || x == w - 1 || y == 0 || y == h - 1;
+            let on_cross = (x == 6 || y == 6) && (3..=10).contains(&x) && (3..=10).contains(&y);
+            let o = (y * w + x) * 4;
+            if on_border || on_cross {
+                px_buf[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+            } else {
+                px_buf[o..o + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+    let decoded = Arc::new(DecodedImage::from_premul_rgba8(
+        w as u32,
+        h as u32,
+        Bytes::from(px_buf),
+    ));
+    let idx = dl.images.len() as u32;
+    dl.images.push((ResourceId(777_001), decoded));
+    dl.emit_tex_quad(
+        TexQuad {
+            rect: [10.0, 12.0, 14.0, 14.0],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            radii: [0.0; 4],
+            meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+        },
+        TexSource::Image(idx),
+    );
+
+    hr.render_frame(&dl, &motion, &mut atlas).expect("render");
+    let out = hr.readback().expect("readback");
+
+    for y in 0..h {
+        for x in 0..w {
+            let on_border = x == 0 || x == w - 1 || y == 0 || y == h - 1;
+            let on_cross = (x == 6 || y == 6) && (3..=10).contains(&x) && (3..=10).contains(&y);
+            let p = out.pixel_at(10 + x as u32, 12 + y as u32);
+            if on_border || on_cross {
+                assert!(
+                    p[0] >= 250 && p[1] >= 250 && p[2] >= 250,
+                    "expected crisp white at ({x},{y}), got {p:?}"
+                );
+            } else {
+                assert!(
+                    p[0] <= 2 && p[1] <= 2 && p[2] <= 2,
+                    "expected crisp black without bilinear smear at ({x},{y}), got {p:?}"
+                );
+            }
+        }
+    }
+    for (ox, oy) in [(9, 12), (24, 12), (10, 11), (10, 26), (9, 11), (24, 26)] {
+        let p = out.pixel_at(ox, oy);
+        assert!(p[0] <= 2 && p[1] <= 2 && p[2] <= 2, "bleed at ({ox},{oy}): {p:?}");
+    }
+}
+
+#[test]
+fn mode_image_cover_uv_subrect_clamps_without_bleed_and_rounded_aa_works() {
+    let mut hr = WgpuRenderer::new_headless(64, 64, WgpuBackendMode::Auto).expect("renderer");
+    let mut atlas = GlyphAtlas::new(256, 2);
+    let motion = MotionTable::new();
+    let mut dl = DisplayList::new();
+    dl.reset([64, 64], Color::BLACK);
+
+    let mut px_buf = vec![0u8; 8 * 8 * 4];
+    for y in 0..8usize {
+        for x in 0..8usize {
+            let o = (y * 8 + x) * 4;
+            if (2..6).contains(&x) && (2..6).contains(&y) {
+                px_buf[o..o + 4].copy_from_slice(&[0, 255, 0, 255]);
+            } else {
+                px_buf[o..o + 4].copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+    }
+    let decoded = Arc::new(DecodedImage::from_premul_rgba8(8, 8, Bytes::from(px_buf)));
+    let idx = dl.images.len() as u32;
+    dl.images.push((ResourceId(777_002), decoded));
+    dl.emit_tex_quad(
+        TexQuad {
+            rect: [16.0, 16.0, 16.0, 16.0],
+            uv: [0.25, 0.25, 0.75, 0.75],
+            color: [1.0, 1.0, 1.0, 1.0],
+            radii: [4.0; 4],
+            meta: [0, 0, TexQuad::MODE_IMAGE, 0],
+        },
+        TexSource::Image(idx),
+    );
+
+    hr.render_frame(&dl, &motion, &mut atlas).expect("render");
+    let out = hr.readback().expect("readback");
+
+    for y in 15..33u32 {
+        for x in 15..33u32 {
+            let p = out.pixel_at(x, y);
+            assert!(p[0] <= 2, "red bleed outside sub-UV at ({x},{y}): {p:?}");
+        }
+    }
+    let center = out.pixel_at(24, 24);
+    assert!(center[1] >= 250 && center[0] <= 2);
+    let corner = out.pixel_at(16, 16);
+    assert!(corner[1] < 200, "rounded corner should clip/AA, got {corner:?}");
+}

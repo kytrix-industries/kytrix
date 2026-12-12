@@ -2240,24 +2240,47 @@ fn shell_sash_drag_keeps_resize_cursor_across_leave_and_key_events() {
     assert_eq!(WORKSPACE_INSET_X_PX, 4.0);
     assert_eq!(STATUSBAR_INSET_X_PX, 4.0);
 
-    let split_right_btn = {
-        let win = h.headless.window(h.win_id).expect("win");
-        find_node_by_a11y_label(win, h.shell.workspace_slot_node(), "Split right")
-            .expect("split right button")
-    };
-    h.click_node(split_right_btn);
+    let first_pane = h.shell.manager().stage().pane_ids()[0].clone();
+    let split_btn = h
+        .shell
+        .manager()
+        .stage()
+        .pane_chrome_nodes(&first_pane)
+        .expect("chrome")
+        .split_button;
+    h.click_node(split_btn);
+    h.step_ms(16.0);
+    let pop1 = h
+        .shell
+        .manager()
+        .stage()
+        .active_popover_root()
+        .expect("split menu 1");
+    let horiz_item = h.headless.window(h.win_id).expect("win").children(pop1)[0];
+    h.click_node(horiz_item);
     for _ in 0..40 {
         if !h.step_ms(16.6) {
             break;
         }
     }
 
-    let split_down_btn = {
-        let win = h.headless.window(h.win_id).expect("win");
-        find_node_by_a11y_label(win, h.shell.workspace_slot_node(), "Split down")
-            .expect("split down button")
-    };
-    h.click_node(split_down_btn);
+    let split_btn_2 = h
+        .shell
+        .manager()
+        .stage()
+        .pane_chrome_nodes(&first_pane)
+        .expect("chrome 2")
+        .split_button;
+    h.click_node(split_btn_2);
+    h.step_ms(16.0);
+    let pop2 = h
+        .shell
+        .manager()
+        .stage()
+        .active_popover_root()
+        .expect("split menu 2");
+    let vert_item = h.headless.window(h.win_id).expect("win").children(pop2)[2];
+    h.click_node(vert_item);
     for _ in 0..40 {
         if !h.step_ms(16.6) {
             break;
@@ -2532,48 +2555,84 @@ fn overlays_first_open_multiframe_hitboxes_align_without_prior_click() {
 fn shell_pane_drag_overhangs_titlebar_statusbar_and_handles_global_escape_and_blur() {
     let mut h = TestHarness::build(false, None, Timestamp::from_second(1_760_000_000).unwrap());
     let first_pane = h.shell.manager().stage().pane_ids()[0].clone();
-    let split_btn_rect = {
-        let container = h
-            .shell
-            .manager()
-            .stage()
-            .pane_container(&first_pane)
-            .expect("first pane");
-        let win = h.headless.window(h.win_id).expect("win");
-        let split_btn =
-            find_node_by_a11y_label(win, container, "Split right").expect("split right btn");
-        win.node_rect(split_btn).expect("split rect")
-    };
-    h.click_point(LogicalPoint::new(
-        px(split_btn_rect.origin.x.0 + split_btn_rect.size.width.0 * 0.5),
-        px(split_btn_rect.origin.y.0 + split_btn_rect.size.height.0 * 0.5),
-    ));
+    let split_btn = h
+        .shell
+        .manager()
+        .stage()
+        .pane_chrome_nodes(&first_pane)
+        .expect("first pane chrome")
+        .split_button;
+    h.click_node(split_btn);
     h.step_ms(16.0);
-    h.step_ms(16.0);
+    let pop = h
+        .shell
+        .manager()
+        .stage()
+        .active_popover_root()
+        .expect("split dropdown");
+    let keep_left_item = h.headless.window(h.win_id).expect("win").children(pop)[0];
+    h.click_node(keep_left_item);
+    for _ in 0..40 {
+        if !h.step_ms(16.6) {
+            break;
+        }
+    }
     let panes = h.shell.manager().stage().pane_ids();
     assert_eq!(panes.len(), 2);
 
     let left_pane = panes[0].clone();
-    let left_rect = {
-        let container = h
-            .shell
-            .manager()
-            .stage()
-            .pane_container(&left_pane)
-            .expect("left pane");
-        h.headless
-            .window(h.win_id)
-            .expect("win")
-            .node_rect(container)
-            .expect("left rect")
+    let left_nodes = h
+        .shell
+        .manager()
+        .stage()
+        .pane_chrome_nodes(&left_pane)
+        .expect("left pane chrome");
+    let (grab, middle_header) = {
+        let win = h.headless.window(h.win_id).expect("win");
+        let handle_rect = win.node_rect(left_nodes.drag_handle).expect("handle rect");
+        let slot_rect = win.node_rect(left_nodes.left_slot).expect("slot rect");
+        if let Some(max_btn) = h.shell.titlebar().maximize_button_node() {
+            let max_icon = win.children(max_btn)[0];
+            assert_eq!(
+                win.image_content(max_icon).expect("tb max").resource_id,
+                ui::kit::icon::IconName::Maximize.resource_id()
+            );
+        }
+        (handle_rect.center(), slot_rect.center())
     };
     let ws_slot = h.shell.workspace_slot_node();
     assert_eq!(h.headless.window(h.win_id).expect("win").z_index(ws_slot), 0);
 
+    h.move_pointer(middle_header);
+    assert_ne!(h.shell.current_cursor(), Cursor::Grab);
+    h.pointer_down(middle_header);
+    h.step_ms(16.0);
+    h.move_pointer(LogicalPoint::new(
+        px(middle_header.x.0 + 120.0),
+        px(middle_header.y.0 + 60.0),
+    ));
+    h.step_ms(16.0);
+    assert!(!h.shell.manager().is_drag_visual_active());
+    {
+        let (win, reactive) = h.headless.window_and_reactive_mut(h.win_id).expect("win");
+        let _ = h.shell.handle_input(
+            win,
+            reactive,
+            &InputKind::PointerUp {
+                position: middle_header,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::default(),
+            },
+        );
+    }
+    h.step_ms(16.0);
+
     let titlebar_before = h.headless.readback(h.win_id).expect("before shot");
 
-    let grab = LogicalPoint::new(px(left_rect.origin.x.0 + 48.0), px(left_rect.origin.y.0 + 14.0));
+    h.move_pointer(grab);
+    assert_eq!(h.shell.current_cursor(), Cursor::Grab);
     h.pointer_down(grab);
+    assert_eq!(h.shell.current_cursor(), Cursor::Grabbing);
     h.step_ms(16.0);
     let over_titlebar = LogicalPoint::new(px(grab.x.0 + 180.0), px(10.0));
     h.move_pointer(over_titlebar);
@@ -2661,13 +2720,23 @@ fn shell_tick_frame_drives_pane_add_and_close_lifecycle_animations() {
     h.step_ms(16.0);
 
     let first_pane = h.shell.manager().stage().pane_ids()[0].clone();
-    let (split_right_btn, _, _) = h
+    let split_btn = h
         .shell
         .manager()
         .stage()
-        .pane_action_buttons(&first_pane)
-        .expect("action buttons");
-    h.click_node(split_right_btn);
+        .pane_chrome_nodes(&first_pane)
+        .expect("chrome nodes")
+        .split_button;
+    h.click_node(split_btn);
+    h.step_ms(16.0);
+    let pop = h
+        .shell
+        .manager()
+        .stage()
+        .active_popover_root()
+        .expect("split menu");
+    let keep_left_item = h.headless.window(h.win_id).expect("win").children(pop)[0];
+    h.click_node(keep_left_item);
     let animating_after_split = h.step_ms(16.0);
     assert!(animating_after_split);
     assert_eq!(h.shell.manager().stage().pane_count(), 2);
@@ -2685,12 +2754,13 @@ fn shell_tick_frame_drives_pane_add_and_close_lifecycle_animations() {
     let panes = h.shell.manager().stage().pane_ids();
     assert_eq!(panes.len(), 2);
     let second_pane = panes[1].clone();
-    let (_, _, close_btn) = h
+    let close_btn = h
         .shell
         .manager()
         .stage()
-        .pane_action_buttons(&second_pane)
-        .expect("close btn");
+        .pane_chrome_nodes(&second_pane)
+        .expect("close btn")
+        .close_button;
     h.click_node(close_btn);
     let animating_after_close = h.step_ms(16.0);
     assert!(animating_after_close);

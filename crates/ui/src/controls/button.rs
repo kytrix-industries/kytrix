@@ -11,14 +11,14 @@ use crate::{
     color::{Color, ColorSpace},
     kit::{
         context::{UiContext, bg_vis, border_vis, mono_ts, row_c},
-        icon::IconName,
+        icon::{Icon, IconName},
         interactive::{
             attach_button_motion, build_button_state_style, wire_click_handler, wire_roving_keys,
         },
         surface::ContentBox,
     },
-    math::{LogicalEdges, px},
-    style::{Cursor, LayoutStyle, VisualStyle},
+    math::{LogicalEdges, LogicalPx, px},
+    style::{Cursor, LayoutStyle, NodeStateStyle, StateStyleTarget, VisualStyle},
     theme::{ControlSize, SurfaceRole, Theme},
     tree::NodeId,
 };
@@ -171,42 +171,287 @@ impl Button {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IconButtonNodes {
+    pub button: NodeId,
+    pub icon: NodeId,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IconButtonStyle {
+    #[default]
+    Surface,
+    TintOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IconTintColors {
+    pub rest: Color,
+    pub hover: Color,
+    pub pressed: Color,
+}
+
+impl IconTintColors {
+    pub fn neutral(theme: &Theme) -> Self {
+        let p = theme.palette;
+        Self {
+            rest: p.text_secondary,
+            hover: p.text_primary,
+            pressed: p.text_primary.with_opacity(0.72),
+        }
+    }
+
+    pub fn muted(theme: &Theme) -> Self {
+        let p = theme.palette;
+        Self {
+            rest: p.text_muted,
+            hover: p.text_primary,
+            pressed: p.text_primary.with_opacity(0.72),
+        }
+    }
+
+    pub fn accent(theme: &Theme) -> Self {
+        let p = theme.palette;
+        Self {
+            rest: p.accent,
+            hover: p.accent,
+            pressed: p.accent.with_opacity(0.75),
+        }
+    }
+
+    pub fn danger(theme: &Theme) -> Self {
+        let p = theme.palette;
+        Self {
+            rest: p.text_secondary,
+            hover: p.danger,
+            pressed: p.danger.with_opacity(0.75),
+        }
+    }
+}
+
+pub fn icon_tint_state_style(
+    theme: &Theme,
+    source: NodeId,
+    colors: IconTintColors,
+) -> NodeStateStyle {
+    let m = theme.motion;
+    NodeStateStyle::default()
+        .with_state_source(source)
+        .with_rest(StateStyleTarget {
+            fill: Some(colors.rest),
+            ..Default::default()
+        })
+        .with_hover(StateStyleTarget {
+            fill: Some(colors.hover),
+            ..Default::default()
+        })
+        .with_pressed(StateStyleTarget {
+            fill: Some(colors.pressed),
+            ..Default::default()
+        })
+        .with_durations(m.hover_duration_s, m.press_duration_s)
+}
+
 widget_struct! {
     pub struct IconButton {
         tone: ButtonTone = ButtonTone::Ghost,
+        style: IconButtonStyle = IconButtonStyle::Surface,
         size: ControlSize = ControlSize::Sm,
         active: bool = false,
         disabled: bool = false,
+        icon_size: Option<LogicalPx> = None,
+        icon_color: Option<Color> = None,
+        tint_colors: Option<IconTintColors> = None,
+        cursor: Cursor = Cursor::Pointer,
+        tooltip: Option<SmolStr> = None,
     }
     new(icon: IconName => icon: IconName = icon, a11y_label: impl Into<SmolStr> => label: SmolStr = a11y_label.into())
     setters {
         const tone: ButtonTone;
+        const style: IconButtonStyle;
         const size: ControlSize;
         const active: bool;
         const disabled: bool;
+        const_some icon_size: LogicalPx;
+        const_some icon_color: Color;
+        const_some tint_colors: IconTintColors;
+        const cursor: Cursor;
+        into_some tooltip: SmolStr;
     }
 }
 
 impl IconButton {
+    pub fn button_layout(dim: LogicalPx) -> LayoutStyle {
+        row_c(0.0).size(dim, dim).justify_center().flex_shrink(0.0)
+    }
+
+    fn resolved_icon_px(&self, dim: LogicalPx) -> LogicalPx {
+        self.icon_size
+            .unwrap_or_else(|| px((((dim.0 * 0.60) / 2.0).round() * 2.0).clamp(12.0, 18.0)))
+    }
+
+    fn resolved_tint_colors(&self, theme: &Theme) -> IconTintColors {
+        if let Some(c) = self.tint_colors {
+            return c;
+        }
+        if let Some(c) = self.icon_color {
+            return IconTintColors {
+                rest: c,
+                hover: c,
+                pressed: c.with_opacity(0.75),
+            };
+        }
+        if self.active {
+            return IconTintColors::accent(theme);
+        }
+        match self.tone {
+            ButtonTone::Danger => IconTintColors::danger(theme),
+            _ => IconTintColors::neutral(theme),
+        }
+    }
+
+    pub fn mount_with_nodes(
+        &self,
+        ctx: &mut UiContext<'_>,
+        parent: NodeId,
+        on_click: impl FnMut() + 'static,
+    ) -> IconButtonNodes {
+        let dim = ctx.theme.density.control_height(self.size);
+        let icon_sz = self.resolved_icon_px(dim);
+        let layout = Self::button_layout(dim);
+        let nodes = match self.style {
+            IconButtonStyle::Surface => {
+                let (button, fg) = mount_shell(
+                    ctx,
+                    parent,
+                    layout,
+                    self.label.clone(),
+                    self.tone,
+                    self.active,
+                    self.disabled,
+                    Some(Box::new(on_click)),
+                );
+                if self.cursor != Cursor::Pointer && !self.disabled {
+                    ctx.set_cursor(button, self.cursor);
+                }
+                let color = self.icon_color.unwrap_or(fg);
+                let icon = ctx.icon(button, self.icon, icon_sz.0, color);
+                ctx.set_pointer_transparent(icon);
+                IconButtonNodes { button, icon }
+            }
+            IconButtonStyle::TintOnly => {
+                let mut vis = VisualStyle::default().with_radius(ctx.theme.radius.control);
+                if self.disabled {
+                    vis = vis.with_opacity(0.50);
+                }
+                let button = ctx.mount_box(parent, layout, vis);
+                ctx.configure_interactive(
+                    button,
+                    accesskit::Role::Button,
+                    self.label.clone(),
+                    None,
+                    self.disabled,
+                    self.cursor,
+                );
+                let m = ctx.theme.motion;
+                ctx.window.set_state_style(
+                    button,
+                    NodeStateStyle::default()
+                        .with_focus_ring(ctx.theme.focus_ring())
+                        .with_durations(m.hover_duration_s, m.press_duration_s),
+                );
+                wire_click_handler(ctx, button, self.disabled, on_click);
+                let colors = self.resolved_tint_colors(&ctx.theme);
+                let icon = ctx.icon(button, self.icon, icon_sz.0, colors.rest);
+                ctx.set_pointer_transparent(icon);
+                if !self.disabled {
+                    ctx.window.set_state_style(
+                        icon,
+                        icon_tint_state_style(&ctx.theme, button, colors),
+                    );
+                }
+                IconButtonNodes { button, icon }
+            }
+        };
+        if let Some(tip) = &self.tooltip {
+            ctx.window.set_tooltip(nodes.button, Some(tip.clone()));
+        }
+        nodes
+    }
+
     pub fn mount_with(
         &self,
         ctx: &mut UiContext<'_>,
         parent: NodeId,
         on_click: impl FnMut() + 'static,
     ) -> NodeId {
-        let dim = ctx.theme.density.control_height(self.size);
-        let (node, fg) = mount_shell(
-            ctx,
-            parent,
-            row_c(0.0).size(dim, dim).justify_center(),
-            self.label.clone(),
-            self.tone,
-            self.active,
-            self.disabled,
-            Some(Box::new(on_click)),
+        self.mount_with_nodes(ctx, parent, on_click).button
+    }
+
+    pub fn apply_in_place(&self, window: &mut Window, theme: &Theme, nodes: IconButtonNodes) {
+        if !window.is_alive(nodes.button) {
+            return;
+        }
+        let dim = theme.density.control_height(self.size);
+        if window
+            .layout_style(nodes.button)
+            .is_some_and(|ls| !ls.is_display_none())
+        {
+            let _ = window.set_layout_style(nodes.button, Self::button_layout(dim));
+        }
+        let icon_sz = self.resolved_icon_px(dim);
+        let _ = window.set_layout_style(
+            nodes.icon,
+            LayoutStyle::default()
+                .size(icon_sz, icon_sz)
+                .flex_shrink(0.0),
         );
-        ctx.icon(node, self.icon, (dim.0 * 0.56).clamp(11.0, 16.0), fg);
-        node
+        window.set_a11y_label(nodes.button, self.label.clone());
+        window.set_tooltip(nodes.button, self.tooltip.clone());
+        match self.style {
+            IconButtonStyle::Surface => {
+                let (mut vis, fg) = resolve_visual(theme, self.tone, self.active);
+                let (rest_bg, rest_b) = (vis.background, rest_border_of(&vis));
+                if self.disabled {
+                    vis = vis.with_opacity(0.50);
+                }
+                let _ = window.set_visual_style(nodes.button, vis);
+                if !self.disabled {
+                    let st = build_button_state_style(theme, rest_bg, rest_b);
+                    window.set_state_style(nodes.button, st);
+                }
+                let color = self.icon_color.unwrap_or(fg);
+                Icon::new(self.icon)
+                    .size(icon_sz)
+                    .color(color)
+                    .update_node(window, nodes.icon, color);
+            }
+            IconButtonStyle::TintOnly => {
+                let mut vis = VisualStyle::default().with_radius(theme.radius.control);
+                if self.disabled {
+                    vis = vis.with_opacity(0.50);
+                }
+                let _ = window.set_visual_style(nodes.button, vis);
+                let m = theme.motion;
+                window.set_state_style(
+                    nodes.button,
+                    NodeStateStyle::default()
+                        .with_focus_ring(theme.focus_ring())
+                        .with_durations(m.hover_duration_s, m.press_duration_s),
+                );
+                let colors = self.resolved_tint_colors(theme);
+                Icon::new(self.icon)
+                    .size(icon_sz)
+                    .color(colors.rest)
+                    .update_node(window, nodes.icon, colors.rest);
+                if !self.disabled {
+                    window.set_state_style(
+                        nodes.icon,
+                        icon_tint_state_style(theme, nodes.button, colors),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -236,9 +481,9 @@ fn apply_segment_button(
     let (vis, fg) = resolve_visual(theme, tone, selected);
     let (rest_bg, rest_b) = (vis.background, rest_border_of(&vis));
     let _ = window.set_visual_style(btn, vis);
+    let cur = window.node_motion(btn);
     let st = build_button_state_style(theme, rest_bg, rest_b);
     window.set_state_style(btn, st);
-    let cur = window.node_motion(btn);
     window.animate_color(
         Some(btn),
         PropertyKind::Fill,

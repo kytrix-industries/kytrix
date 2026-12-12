@@ -83,6 +83,7 @@ impl<'a> UiContext<'a> {
     pub fn new(window: &'a mut Window, theme: Arc<Theme>) -> Self {
         window.set_clear_color(theme.palette.canvas);
         window.set_reduce_motion(theme.config.reduce_motion);
+        window.set_tooltip_style(theme.tooltip_style());
         Self { window, theme }
     }
     pub fn root(&self) -> NodeId {
@@ -343,6 +344,9 @@ impl<'a> UiContext<'a> {
                 ..Default::default()
             },
         );
+    }
+    pub fn set_tooltip(&mut self, node: NodeId, text: impl Into<SmolStr>) {
+        self.window.set_tooltip(node, Some(text.into()));
     }
     pub fn set_enabled(&mut self, node: NodeId, enabled: bool) {
         self.patch_inh(

@@ -131,10 +131,19 @@ pub enum PopupSide {
     Left,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PopupAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PopupPlacement {
     pub anchor: LogicalRect,
     pub side: PopupSide,
+    pub align: PopupAlign,
     pub offset: f32,
     pub margin: f32,
 }
@@ -164,11 +173,16 @@ impl PopupPlacement {
             };
             if pick { after } else { before }
         };
+        let align = |a: f32, aspan: f32, pspan: f32| match self.align {
+            PopupAlign::Start => a,
+            PopupAlign::Center => a + (aspan - pspan) * 0.5,
+            PopupAlign::End => a + aspan - pspan,
+        };
         let (x, y) = match self.side {
-            PopupSide::Bottom => (ax, axis(ay, ah, ph, vh, true)),
-            PopupSide::Top => (ax, axis(ay, ah, ph, vh, false)),
-            PopupSide::Right => (axis(ax, aw, pw, vw, true), ay),
-            PopupSide::Left => (axis(ax, aw, pw, vw, false), ay),
+            PopupSide::Bottom => (align(ax, aw, pw), axis(ay, ah, ph, vh, true)),
+            PopupSide::Top => (align(ax, aw, pw), axis(ay, ah, ph, vh, false)),
+            PopupSide::Right => (axis(ax, aw, pw, vw, true), align(ay, ah, ph)),
+            PopupSide::Left => (axis(ax, aw, pw, vw, false), align(ay, ah, ph)),
         };
         LogicalPoint::new(
             px(x.clamp(m, (vw - pw - m).max(m))),
@@ -435,6 +449,7 @@ pub struct InteractionEngine {
     pub popups: PopupStack,
     hovered_chain: Vec<NodeId>,
     pub pointer_capture: Option<NodeId>,
+    pointer_capture_cursor: Option<Cursor>,
     pub pressed_node: Option<NodeId>,
     pointer_inside: bool,
     last_pointer_pos: LogicalPoint,
@@ -491,17 +506,29 @@ impl InteractionEngine {
     }
     pub fn capture_pointer(&mut self, n: NodeId) {
         self.pointer_capture = Some(n);
+        self.pointer_capture_cursor = None;
+    }
+    pub fn capture_pointer_with_cursor(&mut self, n: NodeId, cursor: Cursor) {
+        self.pointer_capture = Some(n);
+        self.pointer_capture_cursor = Some(cursor);
     }
     pub fn release_pointer(&mut self, n: NodeId) {
         if self.pointer_capture == Some(n) {
             self.pointer_capture = None;
+            self.pointer_capture_cursor = None;
         }
     }
     pub fn pointer_capture(&self) -> Option<NodeId> {
         self.pointer_capture
     }
+    pub fn pointer_capture_cursor(&self) -> Option<Cursor> {
+        self.pointer_capture_cursor
+    }
     pub fn is_hovered(&self, n: NodeId) -> bool {
         self.hovered_chain.contains(&n)
+    }
+    pub(crate) fn hovered_chain(&self) -> &[NodeId] {
+        &self.hovered_chain
     }
     pub fn pointer_inside(&self) -> bool {
         self.pointer_inside
@@ -524,6 +551,7 @@ impl InteractionEngine {
         self.focus.on_removed(pred);
         if self.pointer_capture.is_some_and(pred) {
             self.pointer_capture = None;
+            self.pointer_capture_cursor = None;
         }
         if self.pressed_node.is_some_and(pred) {
             self.pressed_node = None;
@@ -549,6 +577,7 @@ fn fire_dismissed(win: &mut Window, dis: Vec<ClosedPopup>) {
 fn cancel_pointer(win: &mut Window) -> (Option<NodeId>, bool) {
     let tgt = {
         let ie = win.interaction_mut();
+        ie.pointer_capture_cursor = None;
         ie.pointer_capture.take().or(ie.pressed_node.take())
     };
     let handled = tgt.is_some_and(|t| dispatch_path(win, t, RoutedEvent::PointerCancel));
@@ -740,7 +769,11 @@ pub(crate) fn dispatch_window_input(win: &mut Window, input: &InputKind) -> Disp
                 }),
                 _ => false,
             };
-            win.interaction_mut().pointer_capture = None;
+            {
+                let ie = win.interaction_mut();
+                ie.pointer_capture = None;
+                ie.pointer_capture_cursor = None;
+            }
             let (pt, pc) = resolve_pointer(win, position);
             (out.target, out.cursor, out.handled, out.hovered_changed) =
                 (active, pc, up || click, update_hover(win, pt, position));
@@ -875,13 +908,15 @@ pub(crate) fn emit_focus_diff(win: &mut Window, prev: Option<NodeId>, next: Opti
 }
 
 fn capture_cursor(win: &Window) -> Option<Cursor> {
-    win.interaction()
-        .pointer_capture
+    let ie = win.interaction();
+    ie.pointer_capture
         .filter(|&n| win.tree().is_alive(n))
         .map(|c| {
-            win.tree()
-                .inherited_style(c)
-                .map_or(Cursor::Default, |s| s.cursor)
+            ie.pointer_capture_cursor.unwrap_or_else(|| {
+                win.tree()
+                    .inherited_style(c)
+                    .map_or(Cursor::Default, |s| s.cursor)
+            })
         })
 }
 

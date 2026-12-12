@@ -6,8 +6,12 @@ use smol_str::SmolStr;
 use ui::{
     app::Window,
     event::{KeyCode, PointerButton},
-    interaction::{EventPhase, Propagation, RoutedEvent},
-    kit::{context::UiContext, icon::IconName},
+    interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
+    kit::{
+        context::UiContext,
+        icon::IconName,
+        interactive::{OverlayDirection, OverlayTransition},
+    },
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     reactive::{ReactiveRuntime, ScopeId},
     style::{
@@ -23,7 +27,10 @@ use crate::{
     follow::{FollowMissingTabPolicy, FollowOutcome, InstrumentFollowHub},
     identity::{PaneId, SplitId, TabId, WidgetId, WidgetInstanceId, WorkspaceId},
     pane::{
-        chrome::{ChromeAction, ChromeActionQueue, PaneChrome, mount_follow_picker_popover},
+        chrome::{
+            ChromeAction, ChromeActionQueue, PaneChrome, PaneChromeNodes,
+            mount_follow_picker_popover, mount_split_menu_popover,
+        },
         drag::{
             DragOrigin, DropPreviewOverlay, FloatingDragOverlay, PaneDragController,
             PaneDragPhase, PaneDragStateSnapshot, PaneFlightAnim, SashDragSession,
@@ -152,6 +159,19 @@ struct ActiveDragState {
     last_layout_rect: LogicalRect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanePopoverKind {
+    FollowPicker,
+    SplitMenu,
+}
+
+struct ActivePanePopover {
+    pane_id: PaneId,
+    kind: PanePopoverKind,
+    root: NodeId,
+    popup_id: PopupId,
+}
+
 pub struct WorkspaceStage {
     workspace_id: WorkspaceId,
     stage_root: NodeId,
@@ -172,7 +192,7 @@ pub struct WorkspaceStage {
     floating_drag: FloatingDragOverlay,
     gallery: GalleryOverlay,
     gallery_needs_refresh: bool,
-    follow_popover: Option<(PaneId, NodeId)>,
+    active_popover: Option<ActivePanePopover>,
     document_dirty: bool,
 }
 
@@ -238,7 +258,7 @@ impl WorkspaceStage {
             floating_drag,
             gallery,
             gallery_needs_refresh: false,
-            follow_popover: None,
+            active_popover: None,
             document_dirty: false,
         };
 
@@ -351,7 +371,7 @@ impl WorkspaceStage {
         if self.gallery.phase().is_active() || !self.panes.contains_key(pane_id) {
             return false;
         }
-        self.close_follow_popover(env.window);
+        self.close_active_popover_immediate(env.window, env.reactive, env.host);
         let stage_origin = env
             .window
             .node_geometry(self.stage_root)
@@ -528,14 +548,12 @@ impl WorkspaceStage {
             .map(|p| p.chrome.container)
     }
 
-    pub fn pane_action_buttons(&self, pane_id: &PaneId) -> Option<(NodeId, NodeId, NodeId)> {
-        self.panes.get(pane_id).map(|p| {
-            (
-                p.chrome.split_right_button,
-                p.chrome.split_down_button,
-                p.chrome.close_button,
-            )
-        })
+    pub fn pane_chrome_nodes(&self, pane_id: &PaneId) -> Option<PaneChromeNodes> {
+        self.panes.get(pane_id).map(|p| p.chrome.nodes())
+    }
+
+    pub fn active_popover_root(&self) -> Option<NodeId> {
+        self.active_popover.as_ref().map(|p| p.root)
     }
 
     pub const fn hidden_park_node(&self) -> NodeId {
@@ -633,7 +651,7 @@ impl WorkspaceStage {
     ) -> Option<PaneId> {
         self.finalize_drag_immediate(env.window, env.reactive, env.host);
         self.cancel_gallery_immediate(env.window, env.reactive, env.host);
-        self.close_follow_popover(env.window);
+        self.close_active_popover_immediate(env.window, env.reactive, env.host);
         let new_spec = PaneSpec::empty();
         self.complete_new_pane_split(target, orientation, placement, new_spec, env, warm_cache)
     }
@@ -648,7 +666,7 @@ impl WorkspaceStage {
     ) -> bool {
         self.finalize_drag_immediate(window, reactive, host);
         self.cancel_gallery_immediate(window, reactive, host);
-        self.close_follow_popover(window);
+        self.close_active_popover_immediate(window, reactive, host);
         if !self.panes.contains_key(pane_id) || self.panes.len() <= 1 {
             return false;
         }
@@ -659,7 +677,7 @@ impl WorkspaceStage {
             let theme = host.current_theme(reactive);
             let mut ui = UiContext::new(window, theme);
             for pane in self.panes.values_mut() {
-                pane.chrome.set_maximized(&mut ui, false);
+                pane.chrome.set_maximized(&mut ui, &host.language, false);
             }
             if !self.tree.remove_pane(pane_id) {
                 return false;
@@ -751,13 +769,13 @@ impl WorkspaceStage {
         host: &WidgetHost,
     ) -> bool {
         self.finalize_lifecycle_immediate(window, reactive, host);
-        self.close_follow_popover(window);
+        self.close_active_popover_immediate(window, reactive, host);
         if self.maximized.is_some() {
             self.maximized = None;
             let theme = host.current_theme(reactive);
             let mut ui = UiContext::new(window, theme);
             for pane in self.panes.values_mut() {
-                pane.chrome.set_maximized(&mut ui, false);
+                pane.chrome.set_maximized(&mut ui, &host.language, false);
             }
         }
         if !self.tree.dock_pane(source, target, zone) {
@@ -791,7 +809,7 @@ impl WorkspaceStage {
         if !self.panes.contains_key(pane_id) {
             return false;
         }
-        self.close_follow_popover(window);
+        self.close_active_popover_immediate(window, reactive, host);
         if self.maximized.as_ref() == Some(pane_id) {
             self.maximized = None;
         } else {
@@ -802,7 +820,7 @@ impl WorkspaceStage {
         let mut ui = UiContext::new(window, theme);
         for (id, pane) in &mut self.panes {
             pane.chrome
-                .set_maximized(&mut ui, max_id.as_ref() == Some(id));
+                .set_maximized(&mut ui, &host.language, max_id.as_ref() == Some(id));
         }
         self.rebuild_split_dom(window, reactive, host);
         true
@@ -833,7 +851,7 @@ impl WorkspaceStage {
         if !self.panes.contains_key(pane_id) {
             return false;
         }
-        self.close_follow_popover(env.window);
+        self.close_active_popover_immediate(env.window, env.reactive, env.host);
         if let Some(entering) = self.lifecycle.entering.remove(pane_id)
             && let EnteringPhaseState::WaitingForSpace { split_id } = entering.phase
             && self.lifecycle.split_anims.remove(&split_id).is_some()
@@ -859,7 +877,7 @@ impl WorkspaceStage {
             let theme = env.host.current_theme(env.reactive);
             let mut ui = UiContext::new(env.window, theme);
             if let Some(pane) = self.panes.get_mut(pane_id) {
-                pane.chrome.set_maximized(&mut ui, true);
+                pane.chrome.set_maximized(&mut ui, &env.host.language, true);
             }
             if self.gallery.active_pane() != Some(pane_id)
                 && let Some(pane) = self.panes.get(pane_id)
@@ -891,7 +909,7 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) -> bool {
-        self.close_follow_popover(window);
+        self.close_active_popover(window, reactive, host);
         let (supports, changed) = {
             let Some(pane) = self.panes.get_mut(pane_id) else {
                 return false;
@@ -903,7 +921,8 @@ impl WorkspaceStage {
             pane.follow_group = group;
             let theme = host.current_theme(reactive);
             let mut ui = UiContext::new(window, theme);
-            pane.chrome.set_follow_state(&mut ui, true, group);
+            pane.chrome
+                .set_follow_state(&mut ui, &host.language, true, group);
             (true, changed)
         };
         if !supports {
@@ -952,48 +971,162 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) -> bool {
-        if let Some((open_pane, _)) = &self.follow_popover
-            && open_pane == pane_id
-        {
-            self.close_follow_popover(window);
+        if self.active_popover.as_ref().is_some_and(|p| {
+            p.pane_id == *pane_id && p.kind == PanePopoverKind::FollowPicker
+        }) {
+            self.close_active_popover(window, reactive, host);
             return false;
         }
-        self.close_follow_popover(window);
-        let Some(pane) = self.panes.get(pane_id) else {
-            return false;
+        self.close_active_popover_immediate(window, reactive, host);
+        let (trigger, current) = {
+            let Some(pane) = self.panes.get(pane_id) else {
+                return false;
+            };
+            if !pane.supports_follow() {
+                return false;
+            }
+            (pane.chrome.follow_button, pane.follow_group)
         };
-        if !pane.supports_follow() {
-            return false;
-        }
-        let stage_origin = window
-            .node_geometry(self.stage_root)
-            .map_or(LogicalPoint::ZERO, |g| g.world_rect.origin);
-        let badge_rect = window
-            .node_geometry(pane.chrome.follow_slot)
-            .map_or(LogicalRect::default(), |g| g.world_rect);
-        let anchor_x = (badge_rect.origin.x.value() - stage_origin.x.value() - 96.0).max(8.0);
-        let anchor_y = (badge_rect.origin.y.value() - stage_origin.y.value()
-            + badge_rect.size.height.value()
-            + 4.0)
-            .max(32.0);
-        let current = pane.follow_group;
         let theme = host.current_theme(reactive);
-        let mut ui = UiContext::new(window, theme);
-        let node = mount_follow_picker_popover(
-            &mut ui,
-            self.stage_root,
-            LogicalPoint::new(px(anchor_x), px(anchor_y)),
-            pane_id.clone(),
-            current,
-            Rc::clone(&self.actions),
-        );
-        self.follow_popover = Some((pane_id.clone(), node));
+        let (root, popup_id) = {
+            let mut ui = UiContext::new(window, theme);
+            if let Some(pane) = self.panes.get_mut(pane_id) {
+                pane.chrome
+                    .set_follow_menu_open(&mut ui, &host.language, true);
+            }
+            mount_follow_picker_popover(
+                &mut ui,
+                trigger,
+                pane_id.clone(),
+                current,
+                &host.language,
+                Rc::clone(&self.actions),
+            )
+        };
+        self.active_popover = Some(ActivePanePopover {
+            pane_id: pane_id.clone(),
+            kind: PanePopoverKind::FollowPicker,
+            root,
+            popup_id,
+        });
         true
     }
 
-    pub fn close_follow_popover(&mut self, window: &mut Window) {
-        if let Some((_, node)) = self.follow_popover.take() {
-            window.remove_node(node);
+    pub fn open_split_menu(
+        &mut self,
+        pane_id: &PaneId,
+        window: &mut Window,
+        reactive: &mut ReactiveRuntime,
+        host: &WidgetHost,
+    ) -> bool {
+        if self
+            .active_popover
+            .as_ref()
+            .is_some_and(|p| p.pane_id == *pane_id && p.kind == PanePopoverKind::SplitMenu)
+        {
+            self.close_active_popover(window, reactive, host);
+            return false;
+        }
+        self.close_active_popover_immediate(window, reactive, host);
+        if self.maximized.is_some() {
+            return false;
+        }
+        let Some(trigger) = self.panes.get(pane_id).map(|p| p.chrome.split) else {
+            return false;
+        };
+        let theme = host.current_theme(reactive);
+        let (root, popup_id) = {
+            let mut ui = UiContext::new(window, theme);
+            if let Some(pane) = self.panes.get_mut(pane_id) {
+                pane.chrome
+                    .set_split_menu_open(&mut ui, &host.language, true);
+            }
+            mount_split_menu_popover(
+                &mut ui,
+                trigger,
+                pane_id.clone(),
+                &host.language,
+                Rc::clone(&self.actions),
+            )
+        };
+        self.active_popover = Some(ActivePanePopover {
+            pane_id: pane_id.clone(),
+            kind: PanePopoverKind::SplitMenu,
+            root,
+            popup_id,
+        });
+        true
+    }
+
+    pub fn close_active_popover(
+        &mut self,
+        window: &mut Window,
+        reactive: &ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        if let Some(pop) = self.active_popover.take() {
+            window.discard_popup(pop.popup_id);
+            let theme = host.current_theme(reactive);
+            OverlayTransition::animate_exit_and_remove(
+                window,
+                pop.root,
+                &theme,
+                OverlayDirection::FromTop,
+            );
+            self.reset_popover_trigger(&pop.pane_id, pop.kind, window, reactive, host);
+        }
+    }
+
+    pub fn close_active_popover_immediate(
+        &mut self,
+        window: &mut Window,
+        reactive: &ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        if let Some(pop) = self.active_popover.take() {
+            window.discard_popup(pop.popup_id);
+            window.remove_node(pop.root);
+            self.reset_popover_trigger(&pop.pane_id, pop.kind, window, reactive, host);
+        }
+    }
+
+    fn reset_popover_trigger(
+        &mut self,
+        pane_id: &PaneId,
+        kind: PanePopoverKind,
+        window: &mut Window,
+        reactive: &ReactiveRuntime,
+        host: &WidgetHost,
+    ) {
+        let Some(pane) = self.panes.get_mut(pane_id) else {
+            return;
+        };
+        let theme = host.current_theme(reactive);
+        let mut ui = UiContext::new(window, theme);
+        match kind {
+            PanePopoverKind::FollowPicker => {
+                pane.chrome
+                    .set_follow_menu_open(&mut ui, &host.language, false);
+            }
+            PanePopoverKind::SplitMenu => {
+                pane.chrome
+                    .set_split_menu_open(&mut ui, &host.language, false);
+            }
+        }
+    }
+
+    fn handle_popover_dismissed(&mut self, popup_id: PopupId) {
+        if self
+            .active_popover
+            .as_ref()
+            .is_some_and(|p| p.popup_id == popup_id)
+            && let Some(pop) = self.active_popover.take()
+            && let Some(pane) = self.panes.get_mut(&pop.pane_id)
+        {
+            match pop.kind {
+                PanePopoverKind::FollowPicker => pane.chrome.mark_follow_menu_closed_state(),
+                PanePopoverKind::SplitMenu => pane.chrome.mark_split_menu_closed_state(),
+            }
         }
     }
 
@@ -1184,7 +1317,7 @@ impl WorkspaceStage {
         warm_cache: &mut WorkspaceWarmCache,
     ) -> Option<PaneId> {
         self.cancel_gallery_immediate(env.window, env.reactive, env.host);
-        self.close_follow_popover(env.window);
+        self.close_active_popover_immediate(env.window, env.reactive, env.host);
         if !self.panes.contains_key(target_pane) {
             return None;
         }
@@ -1340,11 +1473,18 @@ impl WorkspaceStage {
         {
             return;
         }
-        self.close_follow_popover(window);
+        self.close_active_popover_immediate(window, reactive, host);
+        let is_pane_drag = matches!(origin, DragOrigin::Pane(_));
         self.drag.begin_pane_or_tab(origin, start_pos);
         self.drag_state.phase = PaneDragPhase::Pending;
-        self.floating_drag.set_capture_cursor(window, false);
-        window.capture_pointer(self.floating_drag.capture_node());
+        if is_pane_drag {
+            window.capture_pointer_with_cursor(
+                self.floating_drag.capture_node(),
+                Cursor::Grabbing,
+            );
+        } else {
+            window.capture_pointer(self.floating_drag.capture_node());
+        }
     }
 
     pub fn update_pane_drag(
@@ -1380,7 +1520,6 @@ impl WorkspaceStage {
             };
             if !ok {
                 window.release_pointer(self.floating_drag.capture_node());
-                self.floating_drag.set_capture_cursor(window, false);
                 let _ = self.drag.cancel_pane_drag();
                 self.drag_state.phase = PaneDragPhase::Idle;
                 return;
@@ -1421,7 +1560,6 @@ impl WorkspaceStage {
         host: &WidgetHost,
     ) -> bool {
         window.release_pointer(self.floating_drag.capture_node());
-        self.floating_drag.set_capture_cursor(window, false);
         let Some(session) = self.drag.cancel_pane_drag() else {
             return false;
         };
@@ -1442,7 +1580,6 @@ impl WorkspaceStage {
         warm_cache: &mut WorkspaceWarmCache,
     ) -> bool {
         window.release_pointer(self.floating_drag.capture_node());
-        self.floating_drag.set_capture_cursor(window, false);
         let Some(session) = self.drag.finish_pane_drag() else {
             return false;
         };
@@ -1541,7 +1678,6 @@ impl WorkspaceStage {
                 .activate_pane(&mut ui, source_local, init_translate);
             self.drop_overlay.prepare_for_drag(&mut ui);
         }
-        self.floating_drag.set_capture_cursor(window, true);
 
         let reduce = window.reduce_motion();
         let mut anim = SplitFlexAnim::new(
@@ -1603,7 +1739,7 @@ impl WorkspaceStage {
                 .activate_tab(&mut ui, &tab_item, local_origin, init_translate);
             self.drop_overlay.prepare_for_drag(&mut ui);
         }
-        self.floating_drag.set_capture_cursor(window, true);
+        window.capture_pointer_with_cursor(self.floating_drag.capture_node(), Cursor::Grabbing);
         self.drag_state.phase = PaneDragPhase::DraggingTab;
         self.drag_state.hoisted_pane = None;
         self.drag_state.hoisted_target_slot = None;
@@ -2048,7 +2184,6 @@ impl WorkspaceStage {
         host: &WidgetHost,
     ) {
         window.release_pointer(self.floating_drag.capture_node());
-        self.floating_drag.set_capture_cursor(window, false);
         let _ = self.drag.cancel_pane_drag();
         let was_phase = self.drag_state.phase;
         if was_phase == PaneDragPhase::DraggingPane
@@ -2295,8 +2430,8 @@ impl WorkspaceStage {
                         self.cancel_sash_drag(window);
                     } else if self.drag.pane_drag.is_some() {
                         self.cancel_pane_drag(window, reactive, host);
-                    } else if self.follow_popover.is_some() {
-                        self.close_follow_popover(window);
+                    } else if self.active_popover.is_some() {
+                        self.close_active_popover(window, reactive, host);
                     } else if matches!(
                         self.gallery.phase(),
                         GalleryPhase::Open | GalleryPhase::Opening
@@ -2367,18 +2502,19 @@ impl WorkspaceStage {
                     let mut env = StageEnv::new(window, reactive, registry, host);
                     self.open_gallery(&pane_id, &mut env);
                 }
+                ChromeAction::ToggleSplitMenu { pane_id } => {
+                    self.open_split_menu(&pane_id, window, reactive, host);
+                }
                 ChromeAction::SplitPane {
                     pane_id,
                     orientation,
+                    placement,
                 } => {
                     let mut env = StageEnv::new(window, reactive, registry, host);
-                    self.split_pane(
-                        &pane_id,
-                        orientation,
-                        SplitPlacement::After,
-                        &mut env,
-                        warm_cache,
-                    );
+                    self.split_pane(&pane_id, orientation, placement, &mut env, warm_cache);
+                }
+                ChromeAction::PopoverDismissed { popup_id } => {
+                    self.handle_popover_dismissed(popup_id);
                 }
                 ChromeAction::ToggleMaximize { pane_id } => {
                     self.toggle_maximize(&pane_id, window, reactive, host);
@@ -2387,7 +2523,19 @@ impl WorkspaceStage {
                     self.close_pane(&pane_id, window, reactive, host, warm_cache);
                 }
                 ChromeAction::BeginPaneDrag { pane_id, start_pos } => {
-                    self.begin_pane_drag(DragOrigin::Pane(pane_id), start_pos, window, reactive, host);
+                    let handle_active = self
+                        .panes
+                        .get(&pane_id)
+                        .is_some_and(|p| window.pointer_capture() == Some(p.chrome.drag_handle));
+                    if handle_active {
+                        self.begin_pane_drag(
+                            DragOrigin::Pane(pane_id),
+                            start_pos,
+                            window,
+                            reactive,
+                            host,
+                        );
+                    }
                 }
                 ChromeAction::BeginTabDrag {
                     pane_id,
@@ -2498,7 +2646,7 @@ impl WorkspaceStage {
         reactive: &mut ReactiveRuntime,
         host: &WidgetHost,
     ) {
-        self.close_follow_popover(window);
+        self.close_active_popover_immediate(window, reactive, host);
         let stage_theme = host.current_theme(reactive);
         window.set_clear_color(stage_theme.palette.canvas);
         let active_gallery_pane = self.gallery.active_pane().cloned();
@@ -2510,7 +2658,7 @@ impl WorkspaceStage {
             if let Some(pane) = self.panes.get_mut(&pid) {
                 let theme = host.current_theme(reactive);
                 let mut ui = UiContext::new(window, Arc::clone(&theme));
-                pane.chrome.refresh_theme(&mut ui);
+                pane.chrome.refresh_theme_or_locale(&mut ui, &host.language);
                 if gallery_animating && active_gallery_pane.as_ref() == Some(&pid) {
                     pane.chrome.set_morph_surface(&mut ui, true);
                 } else if hoisted_drag_pane.as_ref() == Some(&pid) {
@@ -2523,11 +2671,10 @@ impl WorkspaceStage {
                 ) {
                     pane.chrome.set_transition_surface(&mut ui, true);
                 }
-                pane.chrome.render_follow_badge(&mut ui);
                 pane.surface.refresh_presentation(&mut ui, &host.language);
                 if let Some(widget) = pane.widget.as_mut() {
                     if let Some(tabs) = widget.tab_headers(host) {
-                        pane.chrome.render_tab_strip(&mut ui, &tabs);
+                        pane.chrome.render_tab_strip(&mut ui, &host.language, &tabs);
                     } else {
                         let desc = widget.descriptor();
                         pane.chrome.render_title_header(
@@ -2565,14 +2712,13 @@ impl WorkspaceStage {
             {
                 let theme = host.current_theme(reactive);
                 let mut ui = UiContext::new(window, Arc::clone(&theme));
-                pane.chrome.refresh_theme(&mut ui);
+                pane.chrome.refresh_theme_or_locale(&mut ui, &host.language);
                 pane.chrome.set_transition_surface(&mut ui, true);
-                pane.chrome.render_follow_badge(&mut ui);
                 pane.surface.refresh_presentation(&mut ui, &host.language);
                 let mut outbox = WidgetOutbox::default();
                 if let Some(widget) = pane.widget.as_mut() {
                     if let Some(tabs) = widget.tab_headers(host) {
-                        pane.chrome.render_tab_strip(&mut ui, &tabs);
+                        pane.chrome.render_tab_strip(&mut ui, &host.language, &tabs);
                     } else {
                         let desc = widget.descriptor();
                         pane.chrome.render_title_header(
@@ -2657,7 +2803,7 @@ impl WorkspaceStage {
         self.finalize_lifecycle_immediate(window, reactive, host);
         self.cancel_gallery_immediate(window, reactive, host);
         let snapshot = self.snapshot_layout();
-        self.close_follow_popover(window);
+        self.close_active_popover_immediate(window, reactive, host);
         let ws_id = self.workspace_id.clone();
         for (pane_id, mut pane) in self.panes.drain() {
             if let Some(widget) = pane.widget.as_mut() {
@@ -2757,6 +2903,7 @@ impl WorkspaceStage {
                 self.hidden_park,
                 spec.id.clone(),
                 Rc::clone(&self.actions),
+                &env.host.language,
                 false,
                 spec.follow_group,
                 can_close,
@@ -2830,10 +2977,10 @@ impl WorkspaceStage {
 
         {
             let mut ui = UiContext::new(env.window, theme);
-            chrome.set_follow_state(&mut ui, supports_follow, effective_group);
+            chrome.set_follow_state(&mut ui, &env.host.language, supports_follow, effective_group);
             if let Some(w) = &widget {
                 if let Some(tabs) = w.tab_headers(env.host) {
-                    chrome.render_tab_strip(&mut ui, &tabs);
+                    chrome.render_tab_strip(&mut ui, &env.host.language, &tabs);
                 } else {
                     let desc = w.descriptor();
                     chrome.render_title_header(
@@ -2888,7 +3035,7 @@ impl WorkspaceStage {
             {
                 let theme = host.current_theme(reactive);
                 let mut ui = UiContext::new(window, theme);
-                pane.chrome.render_tab_strip(&mut ui, &tabs);
+                pane.chrome.render_tab_strip(&mut ui, &host.language, &tabs);
             }
         }
         if let Some(selection) = outbox.publish_follow
@@ -3273,7 +3420,7 @@ impl WorkspaceStage {
             let theme = env.host.current_theme(env.reactive);
             let mut ui = UiContext::new(env.window, theme);
             for pane in self.panes.values_mut() {
-                pane.chrome.set_maximized(&mut ui, false);
+                pane.chrome.set_maximized(&mut ui, &env.host.language, false);
             }
             self.tree
                 .split_pane(target, orientation, placement, new_id.clone())?;

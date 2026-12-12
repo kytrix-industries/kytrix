@@ -7,6 +7,7 @@ use crate::{
     reactive::{ReactiveRuntime, Signal},
     style::{FocusRingStyle, GradientKind, GradientStyle, ShadowStyle, VisualStyle},
     text::shaper::TextStyle,
+    tooltip::TooltipStyle,
 };
 
 pub const PANEL_BACKDROP_BLUR_PX: f32 = 14.0;
@@ -119,7 +120,7 @@ impl DensityMetrics {
         const T: [[f32; 8]; 3] = [
             [22.0, 20.0, 24.0, 28.0, 8.0, 6.0, 28.0, 11.5],
             [26.0, 22.0, 26.0, 30.0, 10.0, 8.0, 30.0, 12.0],
-            [30.0, 24.0, 28.0, 34.0, 12.0, 10.0, 34.0, 12.5],
+            [30.0, 24.0, 28.0, 34.0, 12.0, 10.0, 32.0, 12.5],
         ];
         let m = T[d as usize];
         Self {
@@ -363,6 +364,22 @@ impl Theme {
             width: px(2.0),
             offset: px(1.0),
             color: self.palette.focus_ring,
+        }
+    }
+    pub fn tooltip_style(&self) -> TooltipStyle {
+        let p = self.palette;
+        TooltipStyle {
+            background: blend_over(p.glass_overlay, p.canvas),
+            border_color: Color::srgb(1.0, 1.0, 1.0, 0.08),
+            text_color: p.text_primary,
+            corner_radius: self.radius.control,
+            font_size: px(11.0),
+            shadow: ShadowStyle {
+                offset: LogicalPoint::new(px(0.0), px(4.0)),
+                blur: px(12.0),
+                spread: px(-2.0),
+                color: Color::srgb(0.0, 0.0, 0.0, 0.48),
+            },
         }
     }
     pub(crate) fn surface_visual_arc(&self, role: SurfaceRole) -> Arc<VisualStyle> {

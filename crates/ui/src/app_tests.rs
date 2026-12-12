@@ -13,7 +13,7 @@ use crate::{
     headless::{
         HeadlessApp, HeadlessBackend, ImageDiffMetrics, RegionStats, RenderStats, RgbaImage,
     },
-    interaction::{PopupKind, PopupPlacement, PopupSide},
+    interaction::{PopupAlign, PopupKind, PopupPlacement, PopupSide},
     math::{LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2, px},
     render::types::RendererBackend,
     resources::{DecodedImage, ImageContent, ResourceId},
@@ -645,6 +645,7 @@ fn app_and_window_facade_dead_nodes_a11y_actions_and_editor_paths_covered() {
             Some(PopupPlacement {
                 anchor: LogicalRect::new(px(10.0), px(10.0), px(20.0), px(20.0)),
                 side: PopupSide::Bottom,
+                align: PopupAlign::Start,
                 offset: 4.0,
                 margin: 4.0,
             }),
@@ -697,6 +698,7 @@ fn app_and_window_facade_dead_nodes_a11y_actions_and_editor_paths_covered() {
             Some(PopupPlacement {
                 anchor: LogicalRect::new(px(10.0), px(10.0), px(20.0), px(20.0)),
                 side: PopupSide::Bottom,
+                align: PopupAlign::Start,
                 offset: 4.0,
                 margin: 4.0,
             }),
@@ -1227,4 +1229,503 @@ fn stationary_pointer_hover_syncs_after_node_rebuild_and_ignores_never_entered_w
     };
     app.step_window(wid, 16.0).unwrap();
     assert!(!app.window(wid).unwrap().is_hovered(box_c));
+}
+
+#[test]
+fn set_image_identical_content_is_noop_and_keeps_frame_idle() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let wid = app
+        .create_window(
+            "image-noop",
+            LogicalSize::new(px(160.0), px(80.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+    let icon_node = {
+        let w = app.window_mut(wid).unwrap();
+        let root = w.root();
+        let theme = crate::theme::Theme::from_config(crate::theme::ThemeConfig::default());
+        let mut ctx = crate::kit::context::UiContext::new(w, theme);
+        crate::kit::icon::Icon::new(crate::kit::icon::IconName::SquareLogo)
+            .size(px(16.0))
+            .color(Color::hex(0x66D2FF))
+            .mount(&mut ctx, root)
+    };
+    let first = app.step_window(wid, 16.0).unwrap();
+    assert!(!first.idle);
+    let settled = app.step_window(wid, 16.0).unwrap();
+    assert!(settled.idle);
+
+    {
+        let w = app.window_mut(wid).unwrap();
+        crate::kit::icon::Icon::new(crate::kit::icon::IconName::SquareLogo)
+            .size(px(16.0))
+            .color(Color::hex(0x66D2FF))
+            .update_node(w, icon_node, Color::hex(0x66D2FF));
+    }
+    let after_same = app.step_window(wid, 16.0).unwrap();
+    assert!(after_same.idle);
+
+    {
+        let w = app.window_mut(wid).unwrap();
+        crate::kit::icon::Icon::new(crate::kit::icon::IconName::NumberSquareOne)
+            .size(px(16.0))
+            .color(Color::hex(0x66D2FF))
+            .update_node(w, icon_node, Color::hex(0x66D2FF));
+    }
+    let after_diff = app.step_window(wid, 16.0).unwrap();
+    assert!(!after_diff.idle);
+}
+
+#[test]
+fn capture_pointer_with_cursor_is_immediate_zero_cascade_and_clears_atomically() {
+    use crate::{
+        event::PointerButton,
+        interaction::{EventPhase, Propagation, RoutedEvent},
+        style::{Cursor, InheritValue, InheritedPatch},
+    };
+
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let wid = app
+        .create_window(
+            "capture-cursor",
+            LogicalSize::new(px(200.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .unwrap();
+    let handle = {
+        let w = app.window_mut(wid).unwrap();
+        let root = w.root();
+        let node = w
+            .create_box(
+                root,
+                LayoutStyle::default().size(px(40.0), px(40.0)),
+                VisualStyle::default().with_background(Color::hex(0x334455)),
+            )
+            .unwrap();
+        let _ = w.set_inherited_patch(
+            node,
+            InheritedPatch {
+                cursor: InheritValue::Value(Cursor::Grab),
+                ..Default::default()
+            },
+        );
+        w.on_event(node, EventPhase::Target, move |ev, win| {
+            if matches!(
+                ev.event,
+                RoutedEvent::PointerDown {
+                    button: PointerButton::Primary,
+                    ..
+                }
+            ) {
+                win.capture_pointer_with_cursor(node, Cursor::Grabbing);
+                return Propagation::Stop;
+            }
+            Propagation::Continue
+        });
+        node
+    };
+    app.step_window(wid, 16.0).unwrap();
+    assert!(app.step_window(wid, 16.0).unwrap().idle);
+
+    let pt = LogicalPoint::new(px(20.0), px(20.0));
+    let hover = app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: pt,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(hover.cursor, Cursor::Grab);
+
+    let down = app.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(down.cursor, Cursor::Grabbing);
+    let frame_after_down = app.step_window(wid, 16.0).unwrap();
+    assert!(frame_after_down.idle);
+
+    let moved_away = app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: LogicalPoint::new(px(150.0), px(90.0)),
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(moved_away.cursor, Cursor::Grabbing);
+
+    let up = app.inject_input(
+        wid,
+        InputKind::PointerUp {
+            position: pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(up.cursor, Cursor::Grab);
+    assert_eq!(app.window(wid).unwrap().pointer_capture(), None);
+
+    let down2 = app.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(down2.cursor, Cursor::Grabbing);
+    let _ = app.inject_input(wid, InputKind::WindowFocusChanged { focused: false });
+    assert_eq!(app.window(wid).unwrap().pointer_capture(), None);
+    let after_blur = app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: pt,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(after_blur.cursor, Cursor::Grab);
+
+    let down3 = app.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(down3.cursor, Cursor::Grabbing);
+    app.window_mut(wid).unwrap().remove_node(handle);
+    assert_eq!(app.window(wid).unwrap().pointer_capture(), None);
+}
+
+#[test]
+fn tooltip_delay_zero_idle_frames_warm_handoff_clamping_and_dismissal() {
+    use crate::{
+        controls::button::{IconButton, IconButtonStyle},
+        kit::{context::UiContext, icon::IconName},
+        theme::{ControlSize, Theme},
+    };
+
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let wid = app
+        .create_window(
+            "tooltip-test",
+            LogicalSize::new(px(240.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("win");
+
+    let (btn_a, btn_right, btn_bottom) = {
+        let mut ctx = UiContext::new(app.window_mut(wid).unwrap(), Theme::dark());
+        let root = ctx.root();
+        ctx.set_layout_style(root, LayoutStyle::default().fill());
+        let a_box = ctx.mount_box_plain(
+            root,
+            LayoutStyle::default().absolute().inset_xy(px(40.0), px(12.0)),
+        );
+        let a = IconButton::new(IconName::Settings, "Settings")
+            .size(ControlSize::Xs)
+            .style(IconButtonStyle::TintOnly)
+            .tooltip("Settings Tip")
+            .mount_with_nodes(&mut ctx, a_box, || {})
+            .button;
+        let r_box = ctx.mount_box_plain(
+            root,
+            LayoutStyle::default().absolute().inset_xy(px(218.0), px(12.0)),
+        );
+        let r = IconButton::new(IconName::Close, "Close")
+            .size(ControlSize::Xs)
+            .style(IconButtonStyle::TintOnly)
+            .tooltip("Very Long Right Edge Tooltip Text")
+            .mount_with_nodes(&mut ctx, r_box, || {})
+            .button;
+        let b_box = ctx.mount_box_plain(
+            root,
+            LayoutStyle::default().absolute().inset_xy(px(80.0), px(98.0)),
+        );
+        let b = IconButton::new(IconName::Maximize, "Bottom")
+            .size(ControlSize::Xs)
+            .style(IconButtonStyle::TintOnly)
+            .tooltip("Bottom Edge Tooltip")
+            .mount_with_nodes(&mut ctx, b_box, || {})
+            .button;
+        (a, r, b)
+    };
+    app.step_window(wid, 16.0).unwrap();
+
+    let center_of = |app: &HeadlessApp, n: NodeId| {
+        app.window(wid).unwrap().node_rect(n).unwrap().center()
+    };
+    let pt_a = center_of(&app, btn_a);
+    let pt_r = center_of(&app, btn_right);
+    let pt_b = center_of(&app, btn_bottom);
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: pt_a,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_until_idle(wid, 16.0, 20).unwrap();
+    assert_eq!(app.window(wid).unwrap().active_tooltip(), None);
+    assert!(app.window(wid).unwrap().next_timer_deadline_s().is_some());
+
+    let dwell_outcome = app.step_window(wid, 100.0).unwrap();
+    assert!(dwell_outcome.idle);
+    assert_eq!(app.window(wid).unwrap().active_tooltip(), None);
+
+    let show_outcome = app.step_window(wid, 350.0).unwrap();
+    assert!(!show_outcome.idle);
+    let (anchor, tip_root) = app
+        .window(wid)
+        .unwrap()
+        .active_tooltip()
+        .expect("tooltip visible after 420ms");
+    assert_eq!(anchor, btn_a);
+    {
+        let w = app.window(wid).unwrap();
+        assert!(!w.has_open_popups());
+        assert_eq!(w.a11y_role(tip_root), Some(Role::Tooltip));
+        assert_eq!(w.a11y_label(tip_root), Some("Settings Tip"));
+        assert!(w.is_pointer_transparent(tip_root));
+        let ar = w.node_rect(btn_a).unwrap();
+        let tr = w.node_rect(tip_root).unwrap();
+        assert!(tr.origin.y.0 >= ar.origin.y.0 + ar.size.height.0);
+        let a_mid = ar.origin.x.0 + ar.size.width.0 * 0.5;
+        let t_mid = tr.origin.x.0 + tr.size.width.0 * 0.5;
+        assert!((a_mid - t_mid).abs() <= 1.5);
+    }
+
+    app.window_mut(wid)
+        .unwrap()
+        .set_tooltip(btn_a, Some("Updated Tip".into()));
+    app.step_window(wid, 16.0).unwrap();
+    assert_eq!(
+        app.window(wid).unwrap().a11y_label(tip_root),
+        Some("Updated Tip")
+    );
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: pt_r,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(wid, 16.0).unwrap();
+    let (anchor_r, tip_r) = app
+        .window(wid)
+        .unwrap()
+        .active_tooltip()
+        .expect("warm handoff immediate");
+    assert_eq!(anchor_r, btn_right);
+    {
+        let w = app.window(wid).unwrap();
+        let tr = w.node_rect(tip_r).unwrap();
+        assert!(tr.origin.x.0 >= 5.5);
+        assert!(tr.origin.x.0 + tr.size.width.0 <= 240.0 - 5.5);
+    }
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: pt_b,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(wid, 16.0).unwrap();
+    let (anchor_b, tip_b) = app
+        .window(wid)
+        .unwrap()
+        .active_tooltip()
+        .expect("bottom tooltip");
+    assert_eq!(anchor_b, btn_bottom);
+    {
+        let w = app.window(wid).unwrap();
+        let br = w.node_rect(btn_bottom).unwrap();
+        let tr = w.node_rect(tip_b).unwrap();
+        assert!(tr.origin.y.0 + tr.size.height.0 <= br.origin.y.0 + 0.5);
+    }
+
+    app.inject_input(
+        wid,
+        InputKind::PointerDown {
+            position: pt_b,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(app.window(wid).unwrap().active_tooltip(), None);
+    app.inject_input(
+        wid,
+        InputKind::PointerUp {
+            position: pt_b,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(wid, 500.0).unwrap();
+    assert!(app.window(wid).unwrap().active_tooltip().is_some());
+
+    app.key_tap(wid, crate::event::KeyCode::Escape, Modifiers::empty());
+    assert_eq!(app.window(wid).unwrap().active_tooltip(), None);
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: pt_a,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(wid, 500.0).unwrap();
+    assert!(app.window(wid).unwrap().active_tooltip().is_some());
+    app.scroll(wid, pt_a.x.0, pt_a.y.0, 0.0, -1.0);
+    assert_eq!(app.window(wid).unwrap().active_tooltip(), None);
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: pt_a,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(wid, 500.0).unwrap();
+    assert!(app.window(wid).unwrap().active_tooltip().is_some());
+    let root = app.window(wid).unwrap().root();
+    let pop = app
+        .window_mut(wid)
+        .unwrap()
+        .create_box(
+            root,
+            LayoutStyle::default().absolute().size(px(40.0), px(40.0)),
+            VisualStyle::default(),
+        )
+        .unwrap();
+    let pid = app
+        .window_mut(wid)
+        .unwrap()
+        .open_owned_popup(pop, btn_a, PopupKind::Popover, None, None);
+    assert_eq!(app.window(wid).unwrap().active_tooltip(), None);
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: pt_a,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(wid, 600.0).unwrap();
+    assert_eq!(app.window(wid).unwrap().active_tooltip(), None);
+    app.window_mut(wid).unwrap().discard_popup(pid);
+    app.window_mut(wid).unwrap().remove_node(pop);
+
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: pt_a,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(wid, 500.0).unwrap();
+    assert!(app.window(wid).unwrap().active_tooltip().is_some());
+    app.window_mut(wid).unwrap().remove_node(btn_a);
+    assert_eq!(app.window(wid).unwrap().active_tooltip(), None);
+}
+
+#[test]
+fn tint_only_icon_button_motion_only_fast_path_and_no_stale_color_override() {
+    use crate::{
+        controls::button::{IconButton, IconButtonStyle, IconTintColors},
+        kit::{context::UiContext, icon::IconName},
+        theme::{ControlSize, Theme},
+    };
+
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let wid = app
+        .create_window(
+            "tint-btn",
+            LogicalSize::new(px(160.0), px(80.0)),
+            ScaleFactor::new(1.25),
+        )
+        .expect("win");
+    let theme = Theme::dark();
+    let nodes = {
+        let mut ctx = UiContext::new(app.window_mut(wid).unwrap(), Arc::clone(&theme));
+        let root = ctx.root();
+        ctx.set_layout_style(root, LayoutStyle::default().fill());
+        IconButton::new(IconName::SquareSplitHorizontal, "Split")
+            .size(ControlSize::Xs)
+            .style(IconButtonStyle::TintOnly)
+            .mount_with_nodes(&mut ctx, root, || {})
+    };
+    app.step_window(wid, 16.0).unwrap();
+    {
+        let w = app.window(wid).unwrap();
+        let vis = w.visual_style(nodes.button).unwrap();
+        assert!(vis.background.is_transparent());
+        assert_eq!(vis.border.width.0, 0.0);
+        assert_eq!(w.display_list().quads.len(), 0);
+    }
+
+    let center = app
+        .window(wid)
+        .unwrap()
+        .node_rect(nodes.button)
+        .unwrap()
+        .center();
+    app.inject_input(
+        wid,
+        InputKind::PointerMove {
+            position: center,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    let hover_frame = app.step_window(wid, 16.0).unwrap();
+    assert!(hover_frame.motion_only_update);
+    assert!(!hover_frame.did_layout);
+    assert!(!hover_frame.did_paint);
+
+    app.step_window(wid, 200.0).unwrap();
+    let hovered_slot = app.window(wid).unwrap().gpu_motion_slot(nodes.icon);
+    let exp_hover = theme.palette.text_primary.to_premul_linear();
+    for (actual, expected) in hovered_slot.color_override.iter().zip(exp_hover.iter()) {
+        assert!((actual - expected).abs() <= 0.02);
+    }
+
+    let custom_hover = Color::hex(0x66D2FF);
+    let updated_spec = IconButton::new(IconName::SquareSplitHorizontal, "Split")
+        .size(ControlSize::Xs)
+        .style(IconButtonStyle::TintOnly)
+        .tint_colors(IconTintColors {
+            rest: Color::hex(0x56E0AA),
+            hover: custom_hover,
+            pressed: custom_hover.with_opacity(0.75),
+        });
+    updated_spec.apply_in_place(app.window_mut(wid).unwrap(), &theme, nodes);
+    app.step_window(wid, 16.0).unwrap();
+    let hovered_after = app.window(wid).unwrap().gpu_motion_slot(nodes.icon);
+    let exp_custom = custom_hover.to_premul_linear();
+    for (actual, expected) in hovered_after.color_override.iter().zip(exp_custom.iter()) {
+        assert!((actual - expected).abs() <= 0.02);
+    }
+
+    app.inject_input(wid, InputKind::PointerLeave);
+    app.step_window(wid, 250.0).unwrap();
+    let rest_spec = IconButton::new(IconName::SquareSplitHorizontal, "Split")
+        .size(ControlSize::Xs)
+        .style(IconButtonStyle::TintOnly)
+        .active(true);
+    rest_spec.apply_in_place(app.window_mut(wid).unwrap(), &theme, nodes);
+    app.step_window(wid, 16.0).unwrap();
+    let rest_slot = app.window(wid).unwrap().gpu_motion_slot(nodes.icon);
+    assert_eq!(rest_slot.params[1], 0.0);
+    assert_eq!(
+        app.window(wid).unwrap().image_content(nodes.icon).unwrap().tint,
+        theme.palette.accent
+    );
 }

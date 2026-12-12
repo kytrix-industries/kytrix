@@ -570,17 +570,25 @@ fn close_pane_two_phase_fade_scale_then_unmount_then_squeeze_gpu_readback() {
         WorkspaceLayout::Pane { ref pane } if pane.id == left
     ));
     assert!(!h.close(&left), "last surviving pane must not be closable");
-    let (_, _, left_close_btn) = h
+    let left_nodes = h
         .manager
         .stage()
-        .pane_action_buttons(&left)
-        .expect("left buttons");
+        .pane_chrome_nodes(&left)
+        .expect("left chrome");
     assert!(
         h.headless
             .window(h.win)
             .expect("win")
-            .layout_style(left_close_btn)
+            .layout_style(left_nodes.close_button)
             .expect("ls")
+            .is_display_none()
+    );
+    assert!(
+        h.headless
+            .window(h.win)
+            .expect("win")
+            .layout_style(left_nodes.drag_handle)
+            .expect("drag ls")
             .is_display_none()
     );
     assert_eq!(h.unmount_count(), 0);
@@ -1111,17 +1119,17 @@ fn rapid_consecutive_splits_animate_concurrently() {
 }
 
 #[test]
-fn maximized_pane_hides_split_and_close_buttons_and_restores_properly() {
+fn maximized_pane_hides_drag_split_and_close_buttons_and_restores_properly() {
     let mut h = LifecycleHarness::build(two_pane_layout(0.5));
     let left = PaneId::new_static("p-left");
 
     let check_buttons = |h: &LifecycleHarness, pane: &PaneId| -> (bool, bool, bool) {
-        let (sr, sd, cl) = h.manager.stage().pane_action_buttons(pane).expect("btns");
+        let nodes = h.manager.stage().pane_chrome_nodes(pane).expect("chrome");
         let w = h.headless.window(h.win).expect("win");
         (
-            !w.layout_style(sr).expect("sr").is_display_none(),
-            !w.layout_style(sd).expect("sd").is_display_none(),
-            !w.layout_style(cl).expect("cl").is_display_none(),
+            !w.layout_style(nodes.drag_handle).expect("drag").is_display_none(),
+            !w.layout_style(nodes.split_button).expect("split").is_display_none(),
+            !w.layout_style(nodes.close_button).expect("close").is_display_none(),
         )
     };
 
@@ -1152,7 +1160,7 @@ fn maximized_pane_hides_split_and_close_buttons_and_restores_properly() {
         pane: pane_spec_with("p-only", "test.red_block"),
     });
     let only = PaneId::new_static("p-only");
-    assert_eq!(check_buttons(&single, &only), (true, true, false));
+    assert_eq!(check_buttons(&single, &only), (false, true, false));
     {
         let (window, reactive) = single.headless.window_and_reactive_mut(single.win).expect("win");
         assert!(single.manager.stage_mut().toggle_maximize(&only, window, reactive, &single.host));
@@ -1164,7 +1172,312 @@ fn maximized_pane_hides_split_and_close_buttons_and_restores_properly() {
         assert!(single.manager.stage_mut().toggle_maximize(&only, window, reactive, &single.host));
     }
     single.step_frame(16.0);
-    assert_eq!(check_buttons(&single, &only), (true, true, false));
+    assert_eq!(check_buttons(&single, &only), (false, true, false));
+}
+
+#[test]
+fn pane_chrome_flat_order_stable_node_ids_and_non_active_maximize_icons() {
+    let mut h = LifecycleHarness::build(two_pane_layout(0.5));
+    let left = PaneId::new_static("p-left");
+    let nodes = h.manager.stage().pane_chrome_nodes(&left).expect("nodes");
+
+    {
+        let win = h.headless.window(h.win).expect("win");
+        assert_eq!(
+            win.children(nodes.header_row),
+            vec![
+                nodes.drag_handle,
+                nodes.follow_button,
+                nodes.left_slot,
+                nodes.toolbar_slot,
+                nodes.chrome_slot,
+            ]
+        );
+        assert_eq!(
+            win.children(nodes.chrome_slot),
+            vec![
+                nodes.select_widget_button,
+                nodes.maximize_button,
+                nodes.split_button,
+                nodes.close_button,
+            ]
+        );
+        assert_eq!(win.children(nodes.split_button), vec![nodes.split_icon]);
+        assert_eq!(
+            win.image_content(nodes.drag_icon).expect("drag").resource_id,
+            IconName::DotsSixVertical.resource_id()
+        );
+        assert_eq!(
+            win.image_content(nodes.select_widget_icon).expect("sel").resource_id,
+            IconName::CirclesThreePlus.resource_id()
+        );
+        assert_eq!(
+            win.image_content(nodes.maximize_icon).expect("max").resource_id,
+            IconName::CornersOut.resource_id()
+        );
+        assert_eq!(
+            win.image_content(nodes.split_icon).expect("split").resource_id,
+            IconName::SquareSplitHorizontal.resource_id()
+        );
+        assert_eq!(
+            win.image_content(nodes.close_icon).expect("close").resource_id,
+            IconName::Close.resource_id()
+        );
+
+        let theme = h.host.current_theme(h.headless.reactive());
+        let max_vis = win.visual_style(nodes.maximize_button).expect("max vis");
+        assert!(max_vis.background.is_transparent());
+        assert_eq!(max_vis.border.width.0, 0.0);
+        assert_eq!(
+            win.image_content(nodes.maximize_icon).expect("max").tint,
+            theme.palette.text_secondary
+        );
+    }
+
+    {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        assert!(h.manager.stage_mut().toggle_maximize(&left, window, reactive, &h.host));
+    }
+    h.step_frame(16.0);
+    assert_eq!(h.manager.stage().pane_chrome_nodes(&left), Some(nodes));
+    {
+        let win = h.headless.window(h.win).expect("win");
+        let theme = h.host.current_theme(h.headless.reactive());
+        assert_eq!(
+            win.image_content(nodes.maximize_icon).expect("min").resource_id,
+            IconName::CornersIn.resource_id()
+        );
+        let max_vis = win.visual_style(nodes.maximize_button).expect("max vis");
+        assert!(max_vis.background.is_transparent());
+        assert_eq!(max_vis.border.width.0, 0.0);
+        assert_eq!(
+            win.image_content(nodes.maximize_icon).expect("min").tint,
+            theme.palette.text_secondary
+        );
+    }
+
+    {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        h.host.language.set_language(reactive, Locale::ZhCn);
+        h.manager.refresh_theme_or_locale(window, reactive, &h.host);
+    }
+    h.step_frame(16.0);
+    assert_eq!(h.manager.stage().pane_chrome_nodes(&left), Some(nodes));
+    {
+        let win = h.headless.window(h.win).expect("win");
+        let theme = h.host.current_theme(h.headless.reactive());
+        assert_eq!(
+            win.image_content(nodes.maximize_icon).expect("min").resource_id,
+            IconName::CornersIn.resource_id()
+        );
+        let max_vis = win.visual_style(nodes.maximize_button).expect("max vis");
+        assert!(max_vis.background.is_transparent());
+        assert_eq!(max_vis.border.width.0, 0.0);
+        assert_eq!(
+            win.image_content(nodes.maximize_icon).expect("min").tint,
+            theme.palette.text_secondary
+        );
+    }
+
+    {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        assert!(h.manager.stage_mut().toggle_maximize(&left, window, reactive, &h.host));
+    }
+    h.step_frame(16.0);
+    assert_eq!(h.manager.stage().pane_chrome_nodes(&left), Some(nodes));
+    assert_eq!(
+        h.headless
+            .window(h.win)
+            .expect("win")
+            .image_content(nodes.maximize_icon)
+            .expect("restored")
+            .resource_id,
+        IconName::CornersOut.resource_id()
+    );
+}
+
+#[test]
+fn split_dropdown_all_four_directions_alignment_and_dismissal() {
+    use ui::event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton};
+
+    let click_at = |h: &mut LifecycleHarness, pt: LogicalPoint| {
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerDown {
+                position: pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerUp {
+                position: pt,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        h.step_frame(16.0);
+        h.step_frame(16.0);
+    };
+
+    let expected_items = [
+        (
+            IconName::ColumnsPlusRight,
+            "横向拆分并停留在左侧",
+            "Split horizontally, stay left",
+        ),
+        (
+            IconName::ColumnsPlusLeft,
+            "横向拆分并停留在右侧",
+            "Split horizontally, stay right",
+        ),
+        (
+            IconName::RowsPlusBottom,
+            "纵向拆分并停留在上方",
+            "Split vertically, stay top",
+        ),
+        (
+            IconName::RowsPlusTop,
+            "纵向拆分并停留在下方",
+            "Split vertically, stay bottom",
+        ),
+    ];
+
+    for (idx, (expected_icon, zh_label, en_label)) in expected_items.iter().enumerate() {
+        let mut h = LifecycleHarness::build(WorkspaceLayout::Pane {
+            pane: pane_spec_with("p-orig", "test.red_block"),
+        });
+        let orig = PaneId::new_static("p-orig");
+        let nodes = h.manager.stage().pane_chrome_nodes(&orig).expect("nodes");
+        let split_pt = h
+            .headless
+            .window(h.win)
+            .expect("win")
+            .node_geometry(nodes.split_button)
+            .expect("btn")
+            .world_rect
+            .center();
+
+        click_at(&mut h, split_pt);
+        let pop_root = h
+            .manager
+            .stage()
+            .active_popover_root()
+            .expect("split menu open");
+        let (item_center, btn_rect, pop_rect) = {
+            let win = h.headless.window(h.win).expect("win");
+            let theme = h.host.current_theme(h.headless.reactive());
+            let split_vis = win.visual_style(nodes.split_button).expect("vis");
+            assert!(split_vis.background.is_transparent());
+            assert_eq!(split_vis.border.width.0, 0.0);
+            assert_eq!(
+                win.image_content(nodes.split_icon).expect("icon").tint,
+                theme.palette.accent
+            );
+            let rows = win.children(pop_root);
+            assert_eq!(rows.len(), 4);
+            let row = rows[idx];
+            assert_eq!(win.a11y_label(row), Some(*en_label));
+            let row_children = win.children(row);
+            assert_eq!(
+                win.image_content(row_children[0]).expect("icon").resource_id,
+                expected_icon.resource_id()
+            );
+            (
+                win.node_geometry(row).expect("row").world_rect.center(),
+                win.node_geometry(nodes.split_button).expect("btn").world_rect,
+                win.node_geometry(pop_root).expect("pop").world_rect,
+            )
+        };
+        assert!(pop_rect.origin.y.value() >= btn_rect.origin.y.value() + btn_rect.size.height.value());
+        assert!(
+            ((pop_rect.origin.x.value() + pop_rect.size.width.value())
+                - (btn_rect.origin.x.value() + btn_rect.size.width.value()))
+                .abs()
+                <= 8.0
+        );
+
+        click_at(&mut h, item_center);
+        h.pump_until_settled(50);
+        assert_eq!(h.manager.stage().active_popover_root(), None);
+        assert_eq!(h.manager.stage().pane_count(), 2);
+        let ids = h.manager.stage().pane_ids();
+        let other = ids.iter().find(|id| *id != &orig).expect("new pane").clone();
+        let r_orig = h.pane_rect(&orig);
+        let r_new = h.pane_rect(&other);
+        match idx {
+            0 => assert!(r_orig.origin.x.value() < r_new.origin.x.value()),
+            1 => assert!(r_orig.origin.x.value() > r_new.origin.x.value()),
+            2 => assert!(r_orig.origin.y.value() < r_new.origin.y.value()),
+            3 => assert!(r_orig.origin.y.value() > r_new.origin.y.value()),
+            _ => unreachable!(),
+        }
+
+        let _ = zh_label;
+    }
+
+    let mut h = LifecycleHarness::build(WorkspaceLayout::Pane {
+        pane: pane_spec_with("p-zh", "test.red_block"),
+    });
+    {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        h.host.language.set_language(reactive, Locale::ZhCn);
+        h.manager.refresh_theme_or_locale(window, reactive, &h.host);
+    }
+    h.step_frame(16.0);
+    let orig = PaneId::new_static("p-zh");
+    let nodes = h.manager.stage().pane_chrome_nodes(&orig).expect("nodes");
+    let split_pt = h
+        .headless
+        .window(h.win)
+        .expect("win")
+        .node_geometry(nodes.split_button)
+        .expect("btn")
+        .world_rect
+        .center();
+    click_at(&mut h, split_pt);
+    let pop_root = h.manager.stage().active_popover_root().expect("zh menu");
+    {
+        let win = h.headless.window(h.win).expect("win");
+        let rows = win.children(pop_root);
+        assert_eq!(rows.len(), 4);
+        for (i, (_, zh_label, _)) in expected_items.iter().enumerate() {
+            assert_eq!(win.a11y_label(rows[i]), Some(*zh_label));
+        }
+    }
+
+    click_at(&mut h, split_pt);
+    assert_eq!(h.manager.stage().active_popover_root(), None);
+    {
+        let win = h.headless.window(h.win).expect("win");
+        let theme = h.host.current_theme(h.headless.reactive());
+        assert!(win.visual_style(nodes.split_button).expect("vis").background.is_transparent());
+        assert_eq!(
+            win.image_content(nodes.split_icon).expect("icon").tint,
+            theme.palette.text_secondary
+        );
+    }
+
+    click_at(&mut h, split_pt);
+    assert!(h.manager.stage().active_popover_root().is_some());
+    click_at(&mut h, LogicalPoint::new(px(40.0), px(400.0)));
+    assert_eq!(h.manager.stage().active_popover_root(), None);
+
+    click_at(&mut h, split_pt);
+    assert!(h.manager.stage().active_popover_root().is_some());
+    h.headless.inject_input(
+        h.win,
+        InputKind::Key {
+            code: KeyCode::Escape,
+            state: KeyState::Down,
+            modifiers: Modifiers::empty(),
+            repeat: false,
+            text: None,
+        },
+    );
+    h.step_frame(16.0);
+    assert_eq!(h.manager.stage().active_popover_root(), None);
 }
 
 #[test]
@@ -1376,6 +1689,335 @@ proptest! {
         }
         if ids.len() == 1 {
             prop_assert!((total_area - 1200.0 * 800.0).abs() <= 2.0);
+        }
+    }
+}
+
+#[test]
+fn pane_header_tint_only_buttons_tooltips_and_four_quadrant_gpu_centering_gate() {
+    use ui::{
+        event::{InputKind, Modifiers, PointerButton},
+        style::Cursor,
+        theme::{Density, MarketColorScheme},
+    };
+
+    let mut h = LifecycleHarness::build(two_pane_layout(0.5));
+    let left = PaneId::new_static("p-left");
+    let nodes = h.manager.stage().pane_chrome_nodes(&left).expect("nodes");
+
+    {
+        let win = h.headless.window(h.win).expect("win");
+        let theme = h.host.current_theme(h.headless.reactive());
+        for (btn, ic, expected_rest) in [
+            (nodes.drag_handle, nodes.drag_icon, theme.palette.text_muted),
+            (
+                nodes.select_widget_button,
+                nodes.select_widget_icon,
+                theme.palette.text_secondary,
+            ),
+            (
+                nodes.maximize_button,
+                nodes.maximize_icon,
+                theme.palette.text_secondary,
+            ),
+            (
+                nodes.split_button,
+                nodes.split_icon,
+                theme.palette.text_secondary,
+            ),
+            (
+                nodes.close_button,
+                nodes.close_icon,
+                theme.palette.text_secondary,
+            ),
+        ] {
+            let vis = win.visual_style(btn).expect("vis");
+            assert!(vis.background.is_transparent());
+            assert_eq!(vis.border.width.0, 0.0);
+            assert_eq!(win.image_content(ic).expect("ic").tint, expected_rest);
+        }
+    }
+
+    let close_pt = h
+        .headless
+        .window(h.win)
+        .expect("win")
+        .node_rect(nodes.close_button)
+        .expect("close")
+        .center();
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: close_pt,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.step_frame(200.0);
+    {
+        let win = h.headless.window(h.win).expect("win");
+        let theme = h.host.current_theme(h.headless.reactive());
+        let close_slot = win.gpu_motion_slot(nodes.close_icon);
+        let exp_primary = theme.palette.text_primary.to_premul_linear();
+        let danger = theme.palette.danger.to_premul_linear();
+        for (actual, expected) in close_slot.color_override.iter().zip(exp_primary.iter()) {
+            assert!((actual - expected).abs() <= 0.02);
+        }
+        let max_danger_diff = close_slot.color_override[..3]
+            .iter()
+            .zip(danger[..3].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_danger_diff > 0.2);
+        assert!(win.visual_style(nodes.close_button).expect("vis").background.is_transparent());
+    }
+
+    let en_tips = [
+        (nodes.drag_handle, "Drag pane"),
+        (nodes.select_widget_button, "Select widget"),
+        (nodes.maximize_button, "Maximize"),
+        (nodes.split_button, "Split pane"),
+        (nodes.close_button, "Close pane"),
+    ];
+    for (idx, &(btn, expected)) in en_tips.iter().enumerate() {
+        let pt = h
+            .headless
+            .window(h.win)
+            .expect("win")
+            .node_rect(btn)
+            .expect("btn")
+            .center();
+        let out = h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: pt,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        if btn == nodes.drag_handle {
+            assert_eq!(out.cursor, Cursor::Grab);
+        }
+        h.step_frame(if idx == 0 { 500.0 } else { 16.0 });
+        let win = h.headless.window(h.win).expect("win");
+        let (anchor, tip_root) = win.active_tooltip().expect("en tooltip visible");
+        assert_eq!(anchor, btn);
+        assert_eq!(win.a11y_label(tip_root), Some(expected));
+    }
+
+    {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        h.host.language.set_language(reactive, Locale::ZhCn);
+        h.manager.refresh_theme_or_locale(window, reactive, &h.host);
+    }
+    h.step_frame(16.0);
+    let zh_tips = [
+        (nodes.drag_handle, "拖动面板"),
+        (nodes.select_widget_button, "选择部件"),
+        (nodes.maximize_button, "最大化"),
+        (nodes.split_button, "拆分面板"),
+        (nodes.close_button, "关闭面板"),
+    ];
+    for &(btn, expected) in &zh_tips {
+        let pt = h
+            .headless
+            .window(h.win)
+            .expect("win")
+            .node_rect(btn)
+            .expect("btn")
+            .center();
+        h.headless.inject_input(
+            h.win,
+            InputKind::PointerMove {
+                position: pt,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        h.step_frame(16.0);
+        let win = h.headless.window(h.win).expect("win");
+        let (anchor, tip_root) = win.active_tooltip().expect("zh tooltip visible");
+        assert_eq!(anchor, btn);
+        assert_eq!(win.a11y_label(tip_root), Some(expected));
+    }
+
+    let drag_pt = h
+        .headless
+        .window(h.win)
+        .expect("win")
+        .node_rect(nodes.drag_handle)
+        .expect("drag")
+        .center();
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: drag_pt,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.step_frame(16.0);
+    assert!(h.headless.window(h.win).expect("win").active_tooltip().is_some());
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerDown {
+            position: drag_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(h.headless.window(h.win).expect("win").active_tooltip(), None);
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerUp {
+            position: drag_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.step_frame(16.0);
+
+    {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        assert!(h.manager.stage_mut().toggle_maximize(&left, window, reactive, &h.host));
+    }
+    h.step_frame(16.0);
+    let max_pt = h
+        .headless
+        .window(h.win)
+        .expect("win")
+        .node_rect(nodes.maximize_button)
+        .expect("max")
+        .center();
+    h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: max_pt,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    h.step_frame(500.0);
+    {
+        let win = h.headless.window(h.win).expect("win");
+        let (anchor, tip_root) = win.active_tooltip().expect("restore tooltip");
+        assert_eq!(anchor, nodes.maximize_button);
+        assert_eq!(win.a11y_label(tip_root), Some("还原"));
+    }
+
+    for &density in &[Density::Compact, Density::Balanced, Density::Comfortable] {
+        for &scale in &[1.0f32, 1.25, 1.5] {
+            for &(rh, rv) in &[(0.5f32, 0.5f32), (0.37, 0.41), (0.33, 0.63)] {
+                let quad_layout = WorkspaceLayout::Split {
+                    orientation: SplitOrientation::Horizontal,
+                    ratio: SplitRatio::clamped(rh),
+                    head: Box::new(WorkspaceLayout::Split {
+                        orientation: SplitOrientation::Vertical,
+                        ratio: SplitRatio::clamped(rv),
+                        head: Box::new(WorkspaceLayout::Pane {
+                            pane: pane_spec_with("p-tl", "test.red_block"),
+                        }),
+                        tail: Box::new(WorkspaceLayout::Pane {
+                            pane: pane_spec_with("p-bl", "test.red_block"),
+                        }),
+                    }),
+                    tail: Box::new(WorkspaceLayout::Split {
+                        orientation: SplitOrientation::Vertical,
+                        ratio: SplitRatio::clamped(rv),
+                        head: Box::new(WorkspaceLayout::Pane {
+                            pane: pane_spec_with("p-tr", "test.red_block"),
+                        }),
+                        tail: Box::new(WorkspaceLayout::Pane {
+                            pane: pane_spec_with("p-br", "test.red_block"),
+                        }),
+                    }),
+                };
+                let mut qh = LifecycleHarness::build(quad_layout);
+                qh.headless.resize_window(
+                    qh.win,
+                    LogicalSize::new(px(1280.0), px(860.0)),
+                    ScaleFactor::new(scale),
+                );
+                {
+                    let (window, reactive) = qh.headless.window_and_reactive_mut(qh.win).expect("w");
+                    qh.host.theme.set_config(
+                        reactive,
+                        ThemeConfig {
+                            market_scheme: MarketColorScheme::International,
+                            density,
+                            reduce_motion: true,
+                        },
+                    );
+                    qh.manager.refresh_theme_or_locale(window, reactive, &qh.host);
+                }
+                qh.step_frame(16.0);
+                qh.step_frame(16.0);
+
+                let check_gpu = density == Density::Compact && (scale - 1.25).abs() < 1e-4;
+                let frame = check_gpu.then(|| qh.headless.readback(qh.win).expect("readback"));
+                let win = qh.headless.window(qh.win).expect("win");
+                for pid_str in ["p-tl", "p-tr", "p-bl", "p-br"] {
+                    let pid = PaneId::new_static(pid_str);
+                    let pn = qh.manager.stage().pane_chrome_nodes(&pid).expect("pn");
+                    let hg = win.node_geometry(pn.header_row).expect("hdr").physical_rect;
+                    for (bname, btn, ic, symmetric) in [
+                        ("drag", pn.drag_handle, pn.drag_icon, true),
+                        ("select", pn.select_widget_button, pn.select_widget_icon, false),
+                        ("max", pn.maximize_button, pn.maximize_icon, true),
+                        ("split", pn.split_button, pn.split_icon, true),
+                        ("close", pn.close_button, pn.close_icon, true),
+                    ] {
+                        let bg = win.node_geometry(btn).expect("bg").physical_rect;
+                        let ig = win.node_geometry(ic).expect("ig").physical_rect;
+                        let img = win.image_content(ic).expect("img");
+                        let (l, r) = ((ig[0] - bg[0]) as i32, ((bg[0] + bg[2]) - (ig[0] + ig[2])) as i32);
+                        let (t, b) = ((ig[1] - bg[1]) as i32, ((bg[1] + bg[3]) - (ig[1] + ig[3])) as i32);
+                        let (ht, hb) = ((bg[1] - hg[1]) as i32, ((hg[1] + hg[3]) - (bg[1] + bg[3])) as i32);
+                        assert_eq!(
+                            (l, t),
+                            (r, b),
+                            "density={density:?} scale={scale} ratio=({rh},{rv}) pane={pid_str} btn={bname} bg={bg:?} ig={ig:?}"
+                        );
+                        assert_eq!(
+                            ht, hb,
+                            "header vertical mismatch density={density:?} scale={scale} pane={pid_str} btn={bname}"
+                        );
+                        assert_eq!(
+                            (img.image.width, img.image.height),
+                            (ig[2] as u32, ig[3] as u32),
+                            "raster mismatch density={density:?} scale={scale} pane={pid_str} btn={bname}"
+                        );
+
+                        if symmetric
+                            && let Some(ref fb) = frame
+                        {
+                            let (bx0, by0, bw, bh) =
+                                (bg[0] as u32, bg[1] as u32, bg[2] as u32, bg[3] as u32);
+                            let bg_px = fb.pixel_at(bx0 + 1, by0 + 1);
+                            let (mut wsum, mut wx, mut wy) = (0.0f64, 0.0f64, 0.0f64);
+                            for dy in 1..bh - 1 {
+                                for dx in 1..bw - 1 {
+                                    let p = fb.pixel_at(bx0 + dx, by0 + dy);
+                                    let diff = (p[0] as i32 - bg_px[0] as i32).abs()
+                                        + (p[1] as i32 - bg_px[1] as i32).abs()
+                                        + (p[2] as i32 - bg_px[2] as i32).abs();
+                                    if diff > 12 {
+                                        let f = diff as f64;
+                                        wsum += f;
+                                        wx += (dx as f64 + 0.5) * f;
+                                        wy += (dy as f64 + 0.5) * f;
+                                    }
+                                }
+                            }
+                            assert!(wsum > 100.0, "empty icon render {pid_str}/{bname}");
+                            let cx = wx / wsum;
+                            let cy = wy / wsum;
+                            assert!(
+                                (cx - bw as f64 * 0.5).abs() <= 0.06
+                                    && (cy - bh as f64 * 0.5).abs() <= 0.06,
+                                "GPU pixel centroid off-center ratio=({rh},{rv}) {pid_str}/{bname}: ({cx:.3},{cy:.3}) vs ({:.2},{:.2})",
+                                bw as f64 * 0.5,
+                                bh as f64 * 0.5
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

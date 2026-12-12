@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use market_model::InstrumentSelection;
 use smol_str::SmolStr;
-use ui::color::Color;
+use ui::{color::Color, kit::icon::IconName};
 
 use crate::identity::{FollowGroup, PaneId};
 
@@ -45,6 +45,23 @@ pub fn follow_group_label(group: FollowGroup) -> SmolStr {
         7 => SmolStr::new_static("7"),
         8 => SmolStr::new_static("8"),
         _ => SmolStr::new_static("9"),
+    }
+}
+
+pub const fn follow_group_icon(group: Option<FollowGroup>) -> IconName {
+    match group {
+        Some(g) => match g.number() {
+            1 => IconName::NumberSquareOne,
+            2 => IconName::NumberSquareTwo,
+            3 => IconName::NumberSquareThree,
+            4 => IconName::NumberSquareFour,
+            5 => IconName::NumberSquareFive,
+            6 => IconName::NumberSquareSix,
+            7 => IconName::NumberSquareSeven,
+            8 => IconName::NumberSquareEight,
+            _ => IconName::NumberSquareNine,
+        },
+        None => IconName::SquareLogo,
     }
 }
 

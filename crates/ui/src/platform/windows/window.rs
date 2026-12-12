@@ -42,6 +42,7 @@ use crate::{
                 handle_nchittest,
             },
             clipboard::Win32Clipboard,
+            cursor::Win32CursorBank,
             event_loop::Win32EventLoop,
             ime::{cancel_ime, handle_ime_composition, sync_ime_snapshot},
         },
@@ -116,6 +117,7 @@ struct Win32WindowState {
     scale: ScaleFactor,
     nc_size_delta: (i32, i32),
     cursor: Cursor,
+    cursors: Win32CursorBank,
     last_hittest: u32,
     nc_max_pressed: bool,
     nc_max_hovered: bool,
@@ -301,12 +303,12 @@ impl Win32Window {
     }
 
     pub fn set_cursor(&mut self, cursor: Cursor) {
-        let should_apply = unsafe {
+        unsafe {
             let st = &mut *self.state_ptr;
-            std::mem::replace(&mut st.cursor, cursor) != cursor && st.last_hittest == HTCLIENT
-        };
-        if should_apply {
-            apply_win32_cursor(cursor);
+            if std::mem::replace(&mut st.cursor, cursor) != cursor && st.last_hittest == HTCLIENT {
+                let scale = st.scale;
+                st.cursors.apply(cursor, scale);
+            }
         }
     }
 
@@ -647,32 +649,6 @@ fn toggle_zoom(hwnd: HWND) {
     show_window(hwnd, cmd);
 }
 
-pub(crate) fn apply_cursor_id(id: PCWSTR) {
-    unsafe {
-        if let Ok(h) = LoadCursorW(None, id) {
-            SetCursor(Some(h));
-        }
-    }
-}
-
-fn apply_win32_cursor(cursor: Cursor) {
-    const IDS: [PCWSTR; 12] = [
-        IDC_ARROW,
-        IDC_HAND,
-        IDC_IBEAM,
-        IDC_SIZEALL,
-        IDC_SIZEALL,
-        IDC_SIZEALL,
-        IDC_NO,
-        IDC_SIZEWE,
-        IDC_SIZENS,
-        IDC_SIZENWSE,
-        IDC_SIZENESW,
-        IDC_CROSS,
-    ];
-    apply_cursor_id(IDS[cursor as usize]);
-}
-
 pub(crate) fn modifiers_from_key_state(is_down: &mut dyn FnMut(VIRTUAL_KEY) -> bool) -> Modifiers {
     [
         (VK_SHIFT, Modifiers::SHIFT),
@@ -899,19 +875,32 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_SETCURSOR => {
             let ht = (lp.0 & 0xFFFF) as u32;
-            let cursor = st!(s => { s.last_hittest = ht; s.cursor });
-            return if ht == HTCLIENT {
-                apply_win32_cursor(cursor);
-                LRESULT(1)
-            } else {
-                def()
-            };
+            let handled = st!(s => {
+                s.last_hittest = ht;
+                if ht == HTCLIENT {
+                    let (cursor, scale) = (s.cursor, s.scale);
+                    s.cursors.apply(cursor, scale);
+                    true
+                } else {
+                    false
+                }
+            });
+            return if handled { LRESULT(1) } else { def() };
         }
         WM_DPICHANGED => {
             let dpi = (wp.0 & 0xFFFF) as u32;
             if dpi > 0 {
                 let scale = ScaleFactor::new(dpi as f32 / 96.0);
-                st!(s => { s.scale = scale; s.pending_inputs.push(InputKind::WindowScaleChanged { scale }); });
+                st!(s => {
+                    s.scale = scale;
+                    s.pending_inputs.push(InputKind::WindowScaleChanged { scale });
+                    if s.last_hittest == HTCLIENT
+                        && matches!(s.cursor, Cursor::Grab | Cursor::Grabbing)
+                    {
+                        let cursor = s.cursor;
+                        s.cursors.apply(cursor, scale);
+                    }
+                });
             }
             let zoomed = unsafe {
                 let r = *(lp.0 as *const RECT);

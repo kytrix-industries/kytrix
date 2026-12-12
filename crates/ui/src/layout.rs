@@ -7,7 +7,8 @@ use taffy::{
     LayoutInput, LayoutOutput, LayoutPartialTree, LengthPercentage, LengthPercentageAuto,
     NodeId as TaffyNodeId, RunMode, Size, TraversePartialTree, TraverseTree, compute_cached_layout,
     compute_flexbox_layout, compute_hidden_layout, compute_leaf_layout, compute_oof_layout,
-    compute_root_layout, style::Display,
+    compute_root_layout,
+    style::{AlignItems, Display, JustifyContent},
 };
 
 use crate::{
@@ -100,6 +101,84 @@ fn is_pure_circle(tree: &DomTree, node: NodeId, w: f32, h: f32, dpr: f32) -> boo
         })
 }
 
+pub fn snap_centered_icon_px(container_px: u32, desired_px: f32) -> u32 {
+    let cap = container_px.max(1);
+    let d = fin_f32(desired_px, 1.0).clamp(1.0, cap as f32);
+    let raw = (d.round() as u32).clamp(1, cap);
+    if ((cap ^ raw) & 1) == 0 {
+        return raw;
+    }
+    if d >= raw as f32 && raw < cap {
+        raw + 1
+    } else if raw > 1 {
+        raw - 1
+    } else if raw < cap {
+        raw + 1
+    } else {
+        raw
+    }
+}
+
+fn snap_image_box(
+    tree: &DomTree,
+    node: NodeId,
+    l: Layout,
+    p_snap: [f32; 4],
+) -> Option<([f32; 4], [i32; 4])> {
+    if !matches!(tree.kind(node), Some(NodeKind::Image(_))) {
+        return None;
+    }
+    let (w, h) = (l.size.width, l.size.height);
+    if !(w.is_finite() && h.is_finite() && w > 0.5 && h > 0.5) {
+        return None;
+    }
+    let (pw, ph) = (p_snap[2], p_snap[3]);
+    if !(pw.is_finite() && ph.is_finite() && pw >= 1.0 && ph >= 1.0) {
+        return None;
+    }
+    let parent_centered_single = tree.parent(node).is_some_and(|p| {
+        tree.child_count(p) == 1
+            && tree.layout_style(p).is_some_and(|st| {
+                st.taffy.justify_content == JustifyContent::CENTER
+                    && st.taffy.align_items == AlignItems::CENTER
+            })
+    });
+    let sym_center =
+        (l.location.x * 2.0 + w - pw).abs() <= 1.0 && (l.location.y * 2.0 + h - ph).abs() <= 1.0;
+    if parent_centered_single
+        && sym_center
+        && (w - h).abs() <= 0.5
+        && w <= pw + 0.5
+        && h <= ph + 0.5
+    {
+        let (pw_u, ph_u) = (pw.round().max(1.0) as u32, ph.round().max(1.0) as u32);
+        let sz = if ((pw_u ^ ph_u) & 1) == 0 {
+            snap_centered_icon_px(pw_u.min(ph_u), w)
+        } else {
+            (w.round() as u32).clamp(1, pw_u.min(ph_u))
+        };
+        let ox = p_snap[0].round() as i32 + ((pw_u.saturating_sub(sz)) / 2) as i32;
+        let oy = p_snap[1].round() as i32 + ((ph_u.saturating_sub(sz)) / 2) as i32;
+        let sz_i = sz as i32;
+        return Some((
+            [ox as f32, oy as f32, sz as f32, sz as f32],
+            [ox, oy, ox.saturating_add(sz_i), oy.saturating_add(sz_i)],
+        ));
+    }
+    let is_inset = l.location.x > 0.0 || l.location.y > 0.0 || w + 0.5 < pw || h + 0.5 < ph;
+    if is_inset {
+        let ix = (p_snap[0] + fin_f32(l.location.x, 0.0)).round() as i32;
+        let iy = (p_snap[1] + fin_f32(l.location.y, 0.0)).round() as i32;
+        let iw = w.round().max(1.0) as i32;
+        let ih = h.round().max(1.0) as i32;
+        return Some((
+            [ix as f32, iy as f32, iw as f32, ih as f32],
+            [ix, iy, ix.saturating_add(iw), iy.saturating_add(ih)],
+        ));
+    }
+    None
+}
+
 fn snap_physical_box(circle: bool, o: [f32; 2], w: f32, h: f32) -> ([f32; 4], [i32; 4]) {
     let (x0, y0, pw, ph) = (fin_f32(o[0], 0.0), fin_f32(o[1], 0.0), nn_f32(w), nn_f32(h));
     let (phys, dev) = snap_box_edges(
@@ -122,7 +201,7 @@ struct LayoutSlot {
     scaled_dpr: f32,
     dirty_gen: u64,
     last_p_unr: [f32; 2],
-    last_p_snap: [f32; 2],
+    last_p_snap: [f32; 4],
     last_hidden: bool,
 }
 
@@ -145,7 +224,7 @@ impl Default for LayoutSlot {
             scaled_dpr: 0.0,
             dirty_gen: 0,
             last_p_unr: [f32::NAN; 2],
-            last_p_snap: [f32::NAN; 2],
+            last_p_snap: [f32::NAN; 4],
             last_hidden: false,
         }
     }
@@ -401,7 +480,7 @@ impl LayoutStore {
         }
         let (cache_hits, cache_misses) = (ad.hits, ad.misses);
         let seeds: Vec<_> = if use_root {
-            vec![(root_id, [0.0; 2], [0.0; 2], false)]
+            vec![(root_id, [0.0; 2], [0.0; 4], false)]
         } else {
             sub_roots
                 .iter()
@@ -423,7 +502,7 @@ impl LayoutStore {
         &mut self,
         tree: &mut DomTree,
         scroll: &mut ScrollStore,
-        seeds: &[(NodeId, [f32; 2], [f32; 2], bool)],
+        seeds: &[(NodeId, [f32; 2], [f32; 4], bool)],
         dpr: f32,
         full: bool,
     ) -> usize {
@@ -446,13 +525,17 @@ impl LayoutStore {
                     .layout_style(node)
                     .is_some_and(|st| st.taffy.display == Display::None);
             let unr = [p_unr[0] + l.location.x, p_unr[1] + l.location.y];
-            let circle = is_pure_circle(tree, node, l.size.width, l.size.height, dpr);
-            let orig = if circle {
-                [p_snap[0] + l.location.x, p_snap[1] + l.location.y]
+            let (phys, dev) = if let Some(snapped) = snap_image_box(tree, node, l, p_snap) {
+                snapped
             } else {
-                unr
+                let circle = is_pure_circle(tree, node, l.size.width, l.size.height, dpr);
+                let orig = if circle {
+                    [p_snap[0] + l.location.x, p_snap[1] + l.location.y]
+                } else {
+                    unr
+                };
+                snap_physical_box(circle, orig, l.size.width, l.size.height)
             };
-            let (phys, dev) = snap_physical_box(circle, orig, l.size.width, l.size.height);
             let inv = 1.0 / dpr;
             let lr = |r: [f32; 4]| {
                 LogicalRect::new(
@@ -490,7 +573,7 @@ impl LayoutStore {
                 );
                 sc.clamp();
             }
-            let sn = [phys[0], phys[1]];
+            let sn = phys;
             if !hidden {
                 stack.extend(
                     self.slots[idx]
