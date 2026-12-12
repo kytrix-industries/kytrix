@@ -167,7 +167,7 @@ pub fn apply_macos_cursor(cursor: Cursor) {
         Cursor::Grabbing => NSCursor::closedHandCursor(),
         Cursor::NotAllowed => NSCursor::operationNotAllowedCursor(),
         Cursor::ResizeEw => NSCursor::columnResizeCursor(),
-        Cursor::ResizeNs => NSCursor::rowResizeCursor(),
+        Cursor::ResizeNs | Cursor::RowResize => NSCursor::rowResizeCursor(),
         Cursor::ResizeNwse | Cursor::ResizeNesw => NSCursor::arrowCursor(),
         Cursor::Crosshair => NSCursor::crosshairCursor(),
     };

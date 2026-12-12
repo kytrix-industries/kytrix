@@ -6,20 +6,19 @@ use ui::{
     app::Window,
     chart::ChartContent,
     color::Color,
-    controls::button::{ButtonTone, IconButton, IconButtonNodes, IconButtonStyle, IconTintColors, icon_tint_state_style},
+    controls::button::{IconButton, IconButtonNodes, IconButtonStyle, IconTintColors, icon_tint_state_style},
     event::PointerButton,
     interaction::{EventPhase, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
         format::{format_compact_volume, format_percent, format_price},
         icon::IconName,
-        interactive::{attach_button_motion, wire_click_handler},
     },
     math::{LogicalEdges, LogicalPoint, px},
     style::{Cursor, InheritValue, InheritedPatch, LayoutStyle, VisualStyle},
     text::shaper::{TextAlign, TextStyle, TextWrap},
     theme::{ControlSize, TextRole, Theme},
-    tree::{FocusPolicy, NodeId},
+    tree::NodeId,
 };
 use widget::prelude::LanguageState;
 
@@ -125,8 +124,8 @@ struct PaneDomSlot {
     crosshair_v: NodeId,
     crosshair_h: NodeId,
     legend: PaneLegendDom,
-    auto_y_btn: NodeId,
-    auto_y_text: NodeId,
+    auto_y_panel: NodeId,
+    auto_y_btn: IconButtonNodes,
     auto_y_shown: bool,
     hover_actions: Option<HoverActionsDom>,
     yaxis_divider: NodeId,
@@ -404,6 +403,11 @@ impl PersistentChartOverlay {
             ctx.set_z_index(action_bar, 14);
             ctx.window.set_pointer_transparent(action_bar, true);
 
+            let group_vis = VisualStyle::default()
+                .with_background(p.glass_overlay)
+                .with_border(px(1.0), p.content_border)
+                .with_radius(ctx.theme.radius.micro);
+
             let hover_actions = if is_main {
                 None
             } else {
@@ -414,10 +418,7 @@ impl PersistentChartOverlay {
                         .align_center()
                         .gap(px(2.0), px(0.0))
                         .padding(LogicalEdges::xy(px(2.0), px(0.0))),
-                    VisualStyle::default()
-                        .with_background(p.glass_overlay)
-                        .with_border(px(1.0), p.content_border)
-                        .with_radius(ctx.theme.radius.micro),
+                    group_vis.clone(),
                 );
                 let _ = ctx.window.set_inherited_patch(
                     container,
@@ -458,10 +459,9 @@ impl PersistentChartOverlay {
                     .set_layout_style(move_down.button, action_icon_layout(false));
 
                 let pe_cl = Rc::clone(&pane_events);
-                let close = IconButton::new(IconName::Close, close_label.clone())
+                let close = IconButton::new(IconName::Trash, close_label.clone())
                     .size(ControlSize::Xs)
                     .style(IconButtonStyle::TintOnly)
-                    .tone(ButtonTone::Danger)
                     .icon_size(px(12.0))
                     .tooltip(close_label.clone())
                     .mount_with_nodes(ctx, container, move || {
@@ -484,42 +484,27 @@ impl PersistentChartOverlay {
                 })
             };
 
-            let auto_vis = VisualStyle::default()
-                .with_background(p.control)
-                .with_border(px(1.0), p.content_border)
-                .with_radius(ctx.theme.radius.micro);
-            let auto_y_btn = ctx.mount_box(
+            let auto_y_panel = ctx.mount_box(
                 action_bar,
-                auto_y_btn_layout(false),
-                auto_vis.clone(),
+                auto_y_panel_layout(false),
+                group_vis,
             );
-            ctx.set_a11y(
-                auto_y_btn,
-                accesskit::Role::Button,
-                reset_y_label.clone(),
+            let pe_auto = Rc::clone(&pane_events);
+            let auto_y_btn = IconButton::new(IconName::LightningA, reset_y_label.clone())
+                .size(ControlSize::Xs)
+                .style(IconButtonStyle::TintOnly)
+                .icon_size(px(12.0))
+                .tooltip(reset_y_label.clone())
+                .mount_with_nodes(ctx, auto_y_panel, move || {
+                    pe_auto.borrow_mut().push(PaneOverlayEvent::ResetAutoY(slot));
+                });
+            let _ = ctx
+                .window
+                .set_layout_style(auto_y_btn.button, action_icon_layout(true));
+            ctx.window.set_a11y_value(
+                auto_y_btn.button,
                 Some(SmolStr::new_static(if is_main { "MAIN" } else { "" })),
             );
-            ctx.set_focusable(auto_y_btn, FocusPolicy::TabStop);
-            ctx.set_cursor(auto_y_btn, Cursor::Pointer);
-            ctx.window
-                .set_tooltip(auto_y_btn, Some(reset_y_label.clone()));
-            attach_button_motion(ctx, auto_y_btn, p.control, Some(p.content_border), false);
-            {
-                let pe = Rc::clone(&pane_events);
-                wire_click_handler(ctx, auto_y_btn, false, move || {
-                    pe.borrow_mut().push(PaneOverlayEvent::ResetAutoY(slot));
-                });
-            }
-            let mut auto_ts = mono_legend_style(&ctx.theme, p.text_primary);
-            auto_ts.font_weight = 600;
-            auto_ts.align = TextAlign::Center;
-            let auto_y_text = ctx.mount_text_styled(
-                auto_y_btn,
-                "A",
-                auto_ts,
-                LayoutStyle::default().flex_shrink(0.0),
-            );
-            ctx.window.set_pointer_transparent(auto_y_text, true);
 
             let yaxis_divider = ctx.mount_box(
                 row,
@@ -684,8 +669,8 @@ impl PersistentChartOverlay {
                 crosshair_v,
                 crosshair_h,
                 legend,
+                auto_y_panel,
                 auto_y_btn,
-                auto_y_text,
                 auto_y_shown: false,
                 hover_actions,
                 yaxis_divider,
@@ -718,7 +703,7 @@ impl PersistentChartOverlay {
                     .display_none(),
                 VisualStyle::default(),
             );
-            ctx.set_cursor(handle, Cursor::ResizeNs);
+            ctx.set_cursor(handle, Cursor::RowResize);
             ctx.set_z_index(handle, 12);
 
             let line_y = (SPLITTER_HIT_HEIGHT - 1.0) * 0.5;
@@ -1006,16 +991,11 @@ impl PersistentChartOverlay {
         let pill_vis = VisualStyle::default()
             .with_background(p.control)
             .with_radius(ctx.theme.radius.micro);
-        let auto_vis = VisualStyle::default()
-            .with_background(p.control)
-            .with_border(px(1.0), p.content_border)
-            .with_radius(ctx.theme.radius.micro);
         let group_vis = VisualStyle::default()
             .with_background(p.glass_overlay)
             .with_border(px(1.0), p.content_border)
             .with_radius(ctx.theme.radius.micro);
         let neutral_tint = IconTintColors::neutral(&ctx.theme);
-        let danger_tint = IconTintColors::danger(&ctx.theme);
 
         let chart_label = lang.text("widget.candlestick.chart");
         let reset_y_label = lang.text("widget.candlestick.axis_reset_y");
@@ -1042,13 +1022,15 @@ impl PersistentChartOverlay {
             }
             let _ = ctx
                 .window
-                .set_visual_style(pane.auto_y_btn, auto_vis.clone());
-            attach_button_motion(ctx, pane.auto_y_btn, p.control, Some(p.content_border), false);
-            ctx.window.set_text_color(pane.auto_y_text, p.text_primary);
+                .set_visual_style(pane.auto_y_panel, group_vis.clone());
             ctx.window
-                .set_a11y_label(pane.auto_y_btn, reset_y_label.clone());
+                .set_a11y_label(pane.auto_y_btn.button, reset_y_label.clone());
             ctx.window
-                .set_tooltip(pane.auto_y_btn, Some(reset_y_label.clone()));
+                .set_tooltip(pane.auto_y_btn.button, Some(reset_y_label.clone()));
+            ctx.window.set_state_style(
+                pane.auto_y_btn.icon,
+                icon_tint_state_style(&ctx.theme, pane.auto_y_btn.button, neutral_tint),
+            );
 
             if let Some(ha) = &mut pane.hover_actions {
                 let _ = ctx
@@ -1076,7 +1058,7 @@ impl PersistentChartOverlay {
                     .set_tooltip(ha.close.button, Some(close_label.clone()));
                 ctx.window.set_state_style(
                     ha.close.icon,
-                    icon_tint_state_style(&ctx.theme, ha.close.button, danger_tint),
+                    icon_tint_state_style(&ctx.theme, ha.close.button, neutral_tint),
                 );
             }
 
@@ -1138,7 +1120,7 @@ impl PersistentChartOverlay {
 
             if pane.auto_y_shown {
                 pane.auto_y_shown = false;
-                let _ = window.set_layout_style(pane.auto_y_btn, auto_y_btn_layout(false));
+                let _ = window.set_layout_style(pane.auto_y_panel, auto_y_panel_layout(false));
             }
             if let Some(ha) = &mut pane.hover_actions
                 && ha.visible
@@ -1278,7 +1260,7 @@ impl PersistentChartOverlay {
                     if slot > 0 {
                         window.set_a11y_label(pane_dom.plot_box, code.clone());
                     }
-                    window.set_a11y_value(pane_dom.auto_y_btn, Some(code.clone()));
+                    window.set_a11y_value(pane_dom.auto_y_btn.button, Some(code.clone()));
                     if let Some(ha) = &pane_dom.hover_actions {
                         window.set_a11y_value(ha.move_up.button, Some(code.clone()));
                         window.set_a11y_value(ha.move_down.button, Some(code.clone()));
@@ -1289,8 +1271,8 @@ impl PersistentChartOverlay {
                 let want_auto = has_data && viewport.has_manual_y(rect.pane);
                 if pane_dom.auto_y_shown != want_auto {
                     pane_dom.auto_y_shown = want_auto;
-                    let _ =
-                        window.set_layout_style(pane_dom.auto_y_btn, auto_y_btn_layout(want_auto));
+                    let _ = window
+                        .set_layout_style(pane_dom.auto_y_panel, auto_y_panel_layout(want_auto));
                 }
 
                 if let Some(ha) = &mut pane_dom.hover_actions {
@@ -1318,7 +1300,8 @@ impl PersistentChartOverlay {
                 window.set_motion_scalar(pane_dom.hover_y_pill, PropertyKind::Opacity, 0.0);
                 if pane_dom.auto_y_shown {
                     pane_dom.auto_y_shown = false;
-                    let _ = window.set_layout_style(pane_dom.auto_y_btn, auto_y_btn_layout(false));
+                    let _ =
+                        window.set_layout_style(pane_dom.auto_y_panel, auto_y_panel_layout(false));
                 }
                 if let Some(ha) = &mut pane_dom.hover_actions
                     && ha.visible
@@ -1370,7 +1353,8 @@ impl PersistentChartOverlay {
             let want_auto = has_data && viewport.has_manual_y(layout.panes[slot].pane);
             if pane_dom.auto_y_shown != want_auto {
                 pane_dom.auto_y_shown = want_auto;
-                let _ = window.set_layout_style(pane_dom.auto_y_btn, auto_y_btn_layout(want_auto));
+                let _ =
+                    window.set_layout_style(pane_dom.auto_y_panel, auto_y_panel_layout(want_auto));
             }
         }
     }
@@ -1932,12 +1916,10 @@ fn pane_row_layout_flex() -> LayoutStyle {
         .overflow_hidden()
 }
 
-fn auto_y_btn_layout(visible: bool) -> LayoutStyle {
+fn auto_y_panel_layout(visible: bool) -> LayoutStyle {
     let base = LayoutStyle::default()
         .row()
-        .height(px(ACTION_BTN_DIM))
-        .min_width(px(ACTION_BTN_DIM))
-        .padding(LogicalEdges::xy(px(5.0), px(0.0)))
+        .size(px(ACTION_BTN_DIM), px(ACTION_BTN_DIM))
         .align_center()
         .justify_center()
         .flex_shrink(0.0);

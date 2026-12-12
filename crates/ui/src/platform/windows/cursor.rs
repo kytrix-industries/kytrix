@@ -22,7 +22,7 @@ use windows::{
 use crate::resources::DecodedImage;
 use crate::{math::ScaleFactor, resources::ParsedSvg, style::Cursor};
 
-const STANDARD_IDS: [PCWSTR; 12] = [
+const STANDARD_IDS: [PCWSTR; 13] = [
     IDC_ARROW,
     IDC_HAND,
     IDC_IBEAM,
@@ -35,14 +35,18 @@ const STANDARD_IDS: [PCWSTR; 12] = [
     IDC_SIZENWSE,
     IDC_SIZENESW,
     IDC_CROSS,
+    IDC_SIZENS,
 ];
 
 const GRAB_SVG_SOURCE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill="#FFFFFF" stroke="#000000" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" d="M12.5 23.4c-.8 0-1.1-.8-1.3-1.8-.3-1-1.9-2.5-3.8-4.3-.9-.8-1-2.2 0-2.7.8-.3 2.3-.2 3.2.2l.8.5-.7-6.2a1.45 1.45 0 0 1 2.85-.3l.95 2.4V8a1.5 1.5 0 0 1 3 0v1a1.5 1.5 0 0 1 3 0v3a1.45 1.45 0 0 1 2.9 0v3c0 2.8-1.3 5.4-3.4 7.5-.6.6-1 .9-1.5.9z"/><path fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" d="M14.5 11.2v2.5M17.5 8.8v4.9M20.5 11.8v2.5M11.4 15.3l.8 1.4"/></svg>"##;
 
 const GRABBING_SVG_SOURCE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill="#FFFFFF" stroke="#000000" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" d="M12.5 23.4c-.8 0-1.1-.8-1.3-1.8-.3-1.1-1.6-2.2-1.6-3.9v-1.5c0-1.2.8-2 1.9-2.1V13a1.5 1.5 0 0 1 3 0v-1a1.5 1.5 0 0 1 3 0v1a1.5 1.5 0 0 1 3 0v.4a1.1 1.15 0 0 1 2 .8v2.3c0 2.3-1 4.4-2.5 6-.6.6-1 .9-1.5.9z"/><path fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" d="M14.5 12.6v1.9M17.5 12.4v2.1M20.5 13.4v1.7M11.5 14.3c0 .9.2 1.6.8 2.2"/></svg>"##;
 
+const ROW_RESIZE_SVG_SOURCE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill="#FFFFFF" stroke="#000000" stroke-width="1.1" stroke-linejoin="miter" d="M16 5.5L20.5 10.5H17.5V13H24.5V15H7.5V13H14.5V10.5H11.5Z"/><path fill="#FFFFFF" stroke="#000000" stroke-width="1.1" stroke-linejoin="miter" d="M16 26.5L20.5 21.5H17.5V19H24.5V17H7.5V19H14.5V21.5H11.5Z"/></svg>"##;
+
 static GRAB_SVG: OnceLock<ParsedSvg> = OnceLock::new();
 static GRABBING_SVG: OnceLock<ParsedSvg> = OnceLock::new();
+static ROW_RESIZE_SVG: OnceLock<ParsedSvg> = OnceLock::new();
 
 pub(crate) fn cursor_pixel_size(scale: ScaleFactor) -> u32 {
     let dpi = (scale.value().max(1.0) * 96.0).round() as u32;
@@ -63,6 +67,13 @@ fn parsed_grabbing_svg() -> &'static ParsedSvg {
     })
 }
 
+fn parsed_row_resize_svg() -> &'static ParsedSvg {
+    ROW_RESIZE_SVG.get_or_init(|| {
+        ParsedSvg::parse(ROW_RESIZE_SVG_SOURCE.as_bytes())
+            .expect("embedded row-resize cursor svg must parse")
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn rasterize_custom_cursors(size_px: u32) -> (DecodedImage, DecodedImage) {
     (
@@ -73,6 +84,13 @@ pub(crate) fn rasterize_custom_cursors(size_px: u32) -> (DecodedImage, DecodedIm
             .rasterize(size_px, size_px)
             .expect("grabbing cursor raster"),
     )
+}
+
+#[cfg(test)]
+pub(crate) fn rasterize_row_resize_cursor(size_px: u32) -> DecodedImage {
+    parsed_row_resize_svg()
+        .rasterize(size_px, size_px)
+        .expect("row-resize cursor raster")
 }
 
 fn build_argb_cursor(svg: &ParsedSvg, size_px: u32) -> Option<HCURSOR> {
@@ -149,10 +167,11 @@ fn destroy_custom(handle: HCURSOR) {
 
 #[derive(Default)]
 pub(crate) struct Win32CursorBank {
-    standard: [HCURSOR; 12],
+    standard: [HCURSOR; 13],
     custom_size_px: u32,
     grab: HCURSOR,
     grabbing: HCURSOR,
+    row_resize: HCURSOR,
 }
 
 impl Win32CursorBank {
@@ -166,26 +185,33 @@ impl Win32CursorBank {
         self.standard[idx]
     }
 
-    fn ensure_custom(&mut self, scale: ScaleFactor) -> (HCURSOR, HCURSOR) {
+    fn ensure_custom(&mut self, scale: ScaleFactor) -> (HCURSOR, HCURSOR, HCURSOR) {
         let target_px = cursor_pixel_size(scale);
-        if self.custom_size_px != target_px || self.grab.is_invalid() || self.grabbing.is_invalid()
+        if self.custom_size_px != target_px
+            || self.grab.is_invalid()
+            || self.grabbing.is_invalid()
+            || self.row_resize.is_invalid()
         {
             let next_grab = build_argb_cursor(parsed_grab_svg(), target_px).unwrap_or_default();
             let next_grabbing =
                 build_argb_cursor(parsed_grabbing_svg(), target_px).unwrap_or_default();
+            let next_row_resize =
+                build_argb_cursor(parsed_row_resize_svg(), target_px).unwrap_or_default();
             let prev_grab = std::mem::replace(&mut self.grab, next_grab);
             let prev_grabbing = std::mem::replace(&mut self.grabbing, next_grabbing);
+            let prev_row_resize = std::mem::replace(&mut self.row_resize, next_row_resize);
             self.custom_size_px = target_px;
             destroy_custom(prev_grab);
             destroy_custom(prev_grabbing);
+            destroy_custom(prev_row_resize);
         }
-        (self.grab, self.grabbing)
+        (self.grab, self.grabbing, self.row_resize)
     }
 
     pub(crate) fn resolve(&mut self, cursor: Cursor, scale: ScaleFactor) -> HCURSOR {
         match cursor {
             Cursor::Grab => {
-                let (grab, _) = self.ensure_custom(scale);
+                let (grab, _, _) = self.ensure_custom(scale);
                 if grab.is_invalid() {
                     self.standard_handle(Cursor::Move)
                 } else {
@@ -193,11 +219,19 @@ impl Win32CursorBank {
                 }
             }
             Cursor::Grabbing => {
-                let (_, grabbing) = self.ensure_custom(scale);
+                let (_, grabbing, _) = self.ensure_custom(scale);
                 if grabbing.is_invalid() {
                     self.standard_handle(Cursor::Move)
                 } else {
                     grabbing
+                }
+            }
+            Cursor::RowResize => {
+                let (_, _, row_resize) = self.ensure_custom(scale);
+                if row_resize.is_invalid() {
+                    self.standard_handle(Cursor::ResizeNs)
+                } else {
+                    row_resize
                 }
             }
             other => self.standard_handle(other),
@@ -223,5 +257,6 @@ impl Drop for Win32CursorBank {
     fn drop(&mut self) {
         destroy_custom(std::mem::take(&mut self.grab));
         destroy_custom(std::mem::take(&mut self.grabbing));
+        destroy_custom(std::mem::take(&mut self.row_resize));
     }
 }

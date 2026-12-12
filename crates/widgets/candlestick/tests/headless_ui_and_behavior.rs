@@ -895,7 +895,7 @@ fn pane_top_right_actions_reorder_close_persistence_and_hover_crosshair_suppress
     let rsi_y_y = rsi.yaxis_rect.origin.y.value() + rsi.yaxis_rect.size.height.value() * 0.5;
     h.drag((rsi_y_x, rsi_y_y), (rsi_y_x, rsi_y_y - 40.0), 3);
     h.pump_frames(3, 16.6);
-    assert!(find_pane_button(h.window(), "Reset Y", "RSI").is_some());
+    let rsi_reset_btn = find_pane_button(h.window(), "Reset Y", "RSI").expect("RSI reset Y button");
 
     h.hover(
         rsi.plot_rect.origin.x.value() + rsi.plot_rect.size.width.value() * 0.5,
@@ -903,6 +903,35 @@ fn pane_top_right_actions_reorder_close_persistence_and_hover_crosshair_suppress
     );
     h.pump_frames(3, 16.6);
     let rsi_close = find_pane_button(h.window(), "Close pane", "RSI").expect("RSI close button");
+    let rsi_reset_panel = h.window().parent(rsi_reset_btn).expect("reset panel");
+    let rsi_actions_panel = h.window().parent(rsi_close).expect("actions panel");
+    let reset_panel_rect = h.window().node_rect(rsi_reset_panel).expect("reset panel rect");
+    let actions_panel_rect = h
+        .window()
+        .node_rect(rsi_actions_panel)
+        .expect("actions panel rect");
+    assert!(
+        (reset_panel_rect.size.width.value() - reset_panel_rect.size.height.value()).abs() <= 0.5,
+        "reset Y toolbar panel must be square: {:?}",
+        reset_panel_rect.size
+    );
+    assert!(
+        (reset_panel_rect.size.height.value() - actions_panel_rect.size.height.value()).abs() <= 0.5,
+        "reset Y panel height must match hover actions panel height"
+    );
+    assert_eq!(
+        h.window().visual_style(rsi_reset_panel),
+        h.window().visual_style(rsi_actions_panel),
+        "reset Y panel visual appearance must match left actions toolbar panel"
+    );
+    let rsi_up = find_pane_button(h.window(), "Move pane up", "RSI").expect("RSI move-up button");
+    let close_icon = h.window().children(rsi_close)[0];
+    let up_icon = h.window().children(rsi_up)[0];
+    assert_eq!(
+        h.window().state_style(close_icon).map(|s| s.hover),
+        h.window().state_style(up_icon).map(|s| s.hover),
+        "close (trash) button must use the same non-danger hover tint as move up/down"
+    );
     h.click_node(rsi_close);
     h.pump_frames(6, 16.6);
     assert!(find_node_by_a11y(h.window(), accesskit::Role::Canvas, "RSI").is_none());
@@ -1563,7 +1592,14 @@ fn live_ticker_fusion_canvas_grabbing_and_splitter_hover_drag() {
         px(split_rect.origin.y.value() + split_rect.size.height.value() * 0.5),
     );
 
-    h.hover(split_center.x.value(), split_center.y.value());
+    let split_hover = h.headless.inject_input(
+        h.win,
+        InputKind::PointerMove {
+            position: split_center,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    assert_eq!(split_hover.cursor, Cursor::RowResize);
     h.pump_frames(10, 16.6);
     let accent_line = h.window().children(splitter)[1];
     let hover_motion = h.window().node_motion(accent_line);

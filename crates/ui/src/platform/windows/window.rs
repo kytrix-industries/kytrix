@@ -895,7 +895,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     s.scale = scale;
                     s.pending_inputs.push(InputKind::WindowScaleChanged { scale });
                     if s.last_hittest == HTCLIENT
-                        && matches!(s.cursor, Cursor::Grab | Cursor::Grabbing)
+                        && matches!(s.cursor, Cursor::Grab | Cursor::Grabbing | Cursor::RowResize)
                     {
                         let cursor = s.cursor;
                         s.cursors.apply(cursor, scale);

@@ -39,7 +39,7 @@ macro_rules! def_enum {
 }
 
 def_enum! {
-    Cursor { #[default] Default, Pointer, Text, Move, Grab, Grabbing, NotAllowed, ResizeEw, ResizeNs, ResizeNwse, ResizeNesw, Crosshair }
+    Cursor { #[default] Default, Pointer, Text, Move, Grab, Grabbing, NotAllowed, ResizeEw, ResizeNs, ResizeNwse, ResizeNesw, Crosshair, RowResize }
     FontSlant { #[default] Normal, Italic }
 }
 

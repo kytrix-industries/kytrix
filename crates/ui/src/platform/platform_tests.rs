@@ -55,7 +55,10 @@ use crate::{
                 clipboard_get_text, clipboard_set_text, decode_locked_utf16,
                 open_clipboard_with_retry, write_locked_utf16,
             },
-            cursor::{Win32CursorBank, cursor_pixel_size, rasterize_custom_cursors},
+            cursor::{
+                Win32CursorBank, cursor_pixel_size, rasterize_custom_cursors,
+                rasterize_row_resize_cursor,
+            },
             event_loop::{
                 Win32EventLoop, clamp_timer_due_100ns, create_high_res_timer, create_wake_window,
                 signal_wake,
@@ -1765,22 +1768,32 @@ fn win32_custom_grab_and_grabbing_cursors_are_distinct_dpi_scaled_and_leak_free(
         (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
     };
     let (grab_img, grabbing_img) = rasterize_custom_cursors(32);
+    let row_resize_img = rasterize_row_resize_cursor(32);
     let (gx, gy, gw, gh) = alpha_bbox(&grab_img);
     let (bx, by, bw, bh) = alpha_bbox(&grabbing_img);
+    let (rx, ry, rw, rh) = alpha_bbox(&row_resize_img);
     assert_eq!((gw, gh), (18, 18));
     assert_eq!((bw, bh), (14, 14));
     assert_eq!(gy + gh, by + bh);
     assert!(gx < bx && gy < by);
+    assert!(rw >= 16 && rh >= 20);
+    assert_eq!(rx + (rx + rw - 1), 31);
+    assert_eq!(ry + (ry + rh - 1), 31);
 
     let mut bank = Win32CursorBank::default();
     let move_h = bank.resolve(Cursor::Move, ScaleFactor::ONE);
+    let ns_h = bank.resolve(Cursor::ResizeNs, ScaleFactor::ONE);
     let grab_1x = bank.resolve(Cursor::Grab, ScaleFactor::ONE);
     let grabbing_1x = bank.resolve(Cursor::Grabbing, ScaleFactor::ONE);
+    let row_resize_1x = bank.resolve(Cursor::RowResize, ScaleFactor::ONE);
     assert!(!grab_1x.is_invalid());
     assert!(!grabbing_1x.is_invalid());
+    assert!(!row_resize_1x.is_invalid());
     assert_ne!(grab_1x, grabbing_1x);
     assert_ne!(grab_1x, move_h);
     assert_ne!(grabbing_1x, move_h);
+    assert_ne!(row_resize_1x, ns_h);
+    assert_ne!(row_resize_1x, grab_1x);
     assert_eq!(bank.cached_custom_size_px(), sz_1x);
 
     let mut info = ICONINFO::default();
@@ -1793,17 +1806,34 @@ fn win32_custom_grab_and_grabbing_cursors_are_distinct_dpi_scaled_and_leak_free(
     assert_eq!(info.xHotspot, sz_1x / 2);
     assert_eq!(info.yHotspot, sz_1x / 2);
 
+    let mut rr_info = ICONINFO::default();
+    unsafe {
+        GetIconInfo(HICON(row_resize_1x.0), &mut rr_info).expect("GetIconInfo row_resize");
+        let _ = windows::Win32::Graphics::Gdi::DeleteObject(rr_info.hbmColor.into());
+        let _ = windows::Win32::Graphics::Gdi::DeleteObject(rr_info.hbmMask.into());
+    }
+    assert!(!rr_info.fIcon.as_bool());
+    assert_eq!(rr_info.xHotspot, sz_1x / 2);
+    assert_eq!(rr_info.yHotspot, sz_1x / 2);
+
     assert_eq!(bank.resolve(Cursor::Grab, ScaleFactor::ONE), grab_1x);
     assert_eq!(
         bank.resolve(Cursor::Grabbing, ScaleFactor::ONE),
         grabbing_1x
     );
+    assert_eq!(
+        bank.resolve(Cursor::RowResize, ScaleFactor::ONE),
+        row_resize_1x
+    );
 
     let grab_15x = bank.resolve(Cursor::Grab, ScaleFactor::new(1.5));
     let grabbing_15x = bank.resolve(Cursor::Grabbing, ScaleFactor::new(1.5));
+    let row_resize_15x = bank.resolve(Cursor::RowResize, ScaleFactor::new(1.5));
     assert!(!grab_15x.is_invalid());
     assert!(!grabbing_15x.is_invalid());
+    assert!(!row_resize_15x.is_invalid());
     assert_ne!(grab_15x, grabbing_15x);
+    assert_ne!(row_resize_15x, grab_15x);
     assert_eq!(bank.cached_custom_size_px(), sz_15x);
 
     let grab_2x = bank.resolve(Cursor::Grab, ScaleFactor::new(2.0));
@@ -1819,7 +1849,8 @@ fn win32_custom_grab_and_grabbing_cursors_are_distinct_dpi_scaled_and_leak_free(
         for s in [1.0f32, 1.5, 2.0, 1.25] {
             let g = temp.resolve(Cursor::Grab, ScaleFactor::new(s));
             let gb = temp.resolve(Cursor::Grabbing, ScaleFactor::new(s));
-            assert!(!g.is_invalid() && !gb.is_invalid() && g != gb);
+            let rr = temp.resolve(Cursor::RowResize, ScaleFactor::new(s));
+            assert!(!g.is_invalid() && !gb.is_invalid() && !rr.is_invalid() && g != gb && g != rr);
         }
     }
     let after_gdi = unsafe { GetGuiResources(proc, GR_GDIOBJECTS) };

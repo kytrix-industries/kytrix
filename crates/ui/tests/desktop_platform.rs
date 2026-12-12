@@ -147,7 +147,7 @@ fn main() {
         tree::{FocusPolicy, NodeId, TextNodeId},
     };
 
-    const CURSORS: [Cursor; 13] = [
+    const CURSORS: [Cursor; 14] = [
         Cursor::Pointer,
         Cursor::Text,
         Cursor::Grab,
@@ -156,6 +156,7 @@ fn main() {
         Cursor::NotAllowed,
         Cursor::ResizeEw,
         Cursor::ResizeNs,
+        Cursor::RowResize,
         Cursor::ResizeNwse,
         Cursor::ResizeNesw,
         Cursor::Crosshair,
