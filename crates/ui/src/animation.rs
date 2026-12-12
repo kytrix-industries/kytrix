@@ -858,6 +858,13 @@ impl SlotMeta {
     };
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MotionRefresh {
+    pub changed: bool,
+    pub affine_changed: bool,
+    pub damage: Option<[f32; 4]>,
+}
+
 #[derive(Clone, Debug)]
 pub struct MotionTable {
     slots: Vec<GpuMotionSlot>,
@@ -1015,15 +1022,25 @@ impl MotionTable {
             .is_some_and(|m| m.affine_animated)
     }
 
-    pub fn refresh_from_timeline(&mut self, tl: &AnimationTimeline) -> bool {
-        self.refresh_from_timeline_damage(tl).0
+    pub fn logical_affine(&self, id: u32, dpr: f32) -> Affine2D {
+        let mut a = self.get(id).affine();
+        let s = if dpr.is_finite() && dpr > 0.0 {
+            dpr
+        } else {
+            1.0
+        };
+        a.tx /= s;
+        a.ty /= s;
+        a
     }
 
-    pub fn refresh_from_timeline_damage(
-        &mut self,
-        tl: &AnimationTimeline,
-    ) -> (bool, Option<[f32; 4]>) {
+    pub fn refresh_from_timeline(&mut self, tl: &AnimationTimeline) -> bool {
+        self.refresh_from_timeline_damage(tl).changed
+    }
+
+    pub fn refresh_from_timeline_damage(&mut self, tl: &AnimationTimeline) -> MotionRefresh {
         let mut chg = false;
+        let mut affine_chg = false;
         let mut dmg: Option<[f32; 4]> = None;
         for idx in 1..self.slots.len() {
             let m = self.meta[idx];
@@ -1036,6 +1053,11 @@ impl MotionTable {
                 GpuMotionSlot::IDENTITY
             };
             if self.slots[idx] != next {
+                if self.slots[idx].affine_row0 != next.affine_row0
+                    || self.slots[idx].affine_row1 != next.affine_row1
+                {
+                    affine_chg = true;
+                }
                 if !m.inherit_only && m.base_rect[2] > 0.0 && m.base_rect[3] > 0.0 {
                     let old_r = transform_phys_rect(m.base_rect, self.slots[idx].affine());
                     let new_r = transform_phys_rect(m.base_rect, next.affine());
@@ -1048,7 +1070,11 @@ impl MotionTable {
         if chg {
             self.generation = self.generation.wrapping_add(1);
         }
-        (chg, dmg)
+        MotionRefresh {
+            changed: chg,
+            affine_changed: affine_chg,
+            damage: dmg,
+        }
     }
 
     pub fn slots(&self) -> &[GpuMotionSlot] {

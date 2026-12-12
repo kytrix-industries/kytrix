@@ -7,6 +7,7 @@ use config::{
 };
 use data_core::{DownloadManager, ReleaseFetcher, WsConnectionMetrics};
 use download::{DownloadProvider, HttpReleaseFetcher};
+use jiff::{Timestamp, tz::TimeZone};
 use kytrix_client::{
     AuthClient, KytrixClient, KytrixEndpoints, ROUTE_ACCOUNT, ROUTE_KYTRIX, XMediaStore,
 };
@@ -49,6 +50,8 @@ pub const ROUTE_MODEL_DOWNLOAD: &str = "model_download";
 #[derive(Clone)]
 pub struct ShellServices {
     pub runtime: Handle,
+    pub clock: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    pub local_time_zone: TimeZone,
     pub config: Arc<ConfigHub>,
     pub config_recovery: Option<RecoveryInfo>,
     pub workspaces_path: PathBuf,
@@ -155,6 +158,8 @@ pub fn build_production_services(runtime: Handle) -> Result<ShellServices, confi
 
     Ok(ShellServices {
         runtime,
+        clock: Arc::new(Timestamp::now),
+        local_time_zone: TimeZone::system(),
         config,
         config_recovery,
         workspaces_path: config::workspaces_file(),

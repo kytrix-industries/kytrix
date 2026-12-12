@@ -327,8 +327,12 @@ impl TestHarness {
             watch::channel(Arc::from(Vec::<WsConnectionMetrics>::new()));
         let (kytrix_ws_tx, kytrix_ws_metrics) = watch::channel(None);
 
+        let clock = Arc::new(Mutex::new(clock_ts));
+        let clock_reader = Arc::clone(&clock);
         let services = ShellServices {
             runtime: handle,
+            clock: Arc::new(move || *clock_reader.lock()),
+            local_time_zone: TimeZone::UTC,
             config: Arc::new(config_hub),
             config_recovery,
             workspaces_path: ws_path,
@@ -357,20 +361,11 @@ impl TestHarness {
             )
             .expect("headless window");
         let dispatcher = Dispatcher::new();
-        let clock = Arc::new(Mutex::new(clock_ts));
-        let clock_reader = Arc::clone(&clock);
         let shell = {
             let (win, reactive) = headless
                 .window_and_reactive_mut(win_id)
                 .expect("window + reactive");
-            ShellApp::mount_with_clock(
-                win,
-                reactive,
-                services,
-                dispatcher,
-                false,
-                Arc::new(move || *clock_reader.lock()),
-            )
+            ShellApp::mount(win, reactive, services, dispatcher, false)
         };
 
         let mut h = Self {
@@ -1722,6 +1717,8 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
     let (_k_tx, kytrix_ws_metrics) = watch::channel(None);
     let services = ShellServices {
         runtime: handle,
+        clock: Arc::new(move || *clock_reader.lock()),
+        local_time_zone: TimeZone::UTC,
         config: Arc::new(config_hub),
         config_recovery,
         workspaces_path: ws_path,
@@ -1753,15 +1750,7 @@ fn circadian_backdrop_schedule_transparent_chrome_and_floating_workspace() {
         let (win, reactive) = headless
             .window_and_reactive_mut(win_id)
             .expect("win + reactive");
-        ShellApp::mount_with_clock_and_tz(
-            win,
-            reactive,
-            services,
-            Dispatcher::new(),
-            false,
-            Arc::new(move || *clock_reader.lock()),
-            TimeZone::UTC,
-        )
+        ShellApp::mount(win, reactive, services, Dispatcher::new(), false)
     };
     headless.step_window(win_id, 16.0).expect("day frame");
 
@@ -2352,4 +2341,181 @@ fn shell_sash_drag_keeps_resize_cursor_across_leave_and_key_events() {
         );
         h.step_ms(16.0);
     }
+}
+
+#[test]
+fn overlays_first_open_multiframe_hitboxes_align_without_prior_click() {
+    let fixed: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
+    let mut h = TestHarness::build(false, None, fixed);
+
+    let settings_btn = h
+        .shell
+        .titlebar()
+        .settings_button_node()
+        .expect("settings button");
+    h.click_node(settings_btn);
+    h.step_ms(1.0);
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.settings_modal().is_open());
+
+    let (close_btn, close_rect) = {
+        let modal = h
+            .shell
+            .settings_modal()
+            .active_modal_node()
+            .expect("settings modal");
+        let close_label = h.shell.host().language.translate().text("common.close");
+        let win = h.headless.window(h.win_id).expect("win");
+        let btn =
+            find_node_by_a11y_label(win, modal, close_label.as_str()).expect("settings close btn");
+        let rect = win.node_rect(btn).expect("close rect");
+        (btn, rect)
+    };
+    let close_upper_right = LogicalPoint::new(
+        px(close_rect.origin.x.0 + close_rect.size.width.0 - 2.0),
+        px(close_rect.origin.y.0 + 2.0),
+    );
+    h.move_pointer(close_upper_right);
+    assert!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .is_hovered(close_btn),
+        "settings close button upper-right must hover immediately after enter animation settles"
+    );
+    assert_eq!(h.shell.current_cursor(), Cursor::Pointer);
+    h.click_point(close_upper_right);
+    h.step_ms(180.0);
+    assert!(!h.shell.settings_modal().is_open());
+
+    let ws_trigger = h
+        .shell
+        .titlebar()
+        .workspace_trigger_node()
+        .expect("workspace trigger");
+    h.click_node(ws_trigger);
+    h.step_ms(1.0);
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.workspace_popover().is_open());
+
+    let (add_btn, add_rect) = {
+        let card = h
+            .shell
+            .workspace_popover()
+            .active_card_node()
+            .expect("workspace card");
+        let add_label = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .text("shell.workspace.add");
+        let win = h.headless.window(h.win_id).expect("win");
+        let btn =
+            find_node_by_a11y_label(win, card, add_label.as_str()).expect("workspace add btn");
+        let rect = win.node_rect(btn).expect("add rect");
+        (btn, rect)
+    };
+    let add_bottom_right = LogicalPoint::new(
+        px(add_rect.origin.x.0 + add_rect.size.width.0 - 2.0),
+        px(add_rect.origin.y.0 + add_rect.size.height.0 - 2.0),
+    );
+    h.move_pointer(add_bottom_right);
+    assert!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .is_hovered(add_btn),
+        "workspace popover add button must hover accurately after enter animation settles"
+    );
+    assert_eq!(h.shell.current_cursor(), Cursor::Pointer);
+    h.click_point(add_bottom_right);
+    h.step_ms(16.0);
+    assert!(h.shell.workspace_popover().has_active_form());
+    h.key_down(KeyCode::Escape, Modifiers::default());
+    h.step_ms(16.0);
+    h.key_down(KeyCode::Escape, Modifiers::default());
+    h.step_ms(180.0);
+    assert!(!h.shell.workspace_popover().is_open());
+
+    let venues_trigger = h
+        .shell
+        .titlebar()
+        .venues_trigger_node()
+        .expect("venues trigger");
+    h.click_node(venues_trigger);
+    h.step_ms(1.0);
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.venues_popover().is_open());
+
+    let (load_btn, load_rect) = {
+        let card = h
+            .shell
+            .venues_popover()
+            .active_card_node()
+            .expect("venues card");
+        let load_label = h
+            .shell
+            .host()
+            .language
+            .translate()
+            .text("shell.venues.load");
+        let win = h.headless.window(h.win_id).expect("win");
+        let btn = find_node_by_a11y_label(win, card, load_label.as_str()).expect("venue load btn");
+        let rect = win.node_rect(btn).expect("load rect");
+        (btn, rect)
+    };
+    let load_bottom_right = LogicalPoint::new(
+        px(load_rect.origin.x.0 + load_rect.size.width.0 - 2.0),
+        px(load_rect.origin.y.0 + load_rect.size.height.0 - 2.0),
+    );
+    h.move_pointer(load_bottom_right);
+    assert!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .is_hovered(load_btn),
+        "venues popover load button must hover accurately after enter animation settles"
+    );
+    assert_eq!(h.shell.current_cursor(), Cursor::Pointer);
+    h.key_down(KeyCode::Escape, Modifiers::default());
+    h.step_ms(180.0);
+    assert!(!h.shell.venues_popover().is_open());
+
+    h.shell.statusbar_mut().toggle_ws_popover();
+    h.step_ms(1.0);
+    for _ in 0..12 {
+        h.step_ms(16.0);
+    }
+    assert!(h.shell.statusbar().ws_popover_open());
+    let (ws_card, ws_rect) = {
+        let card = h
+            .shell
+            .statusbar()
+            .active_card_node()
+            .expect("ws popover card");
+        let win = h.headless.window(h.win_id).expect("win");
+        let rect = win.node_rect(card).expect("ws card rect");
+        (card, rect)
+    };
+    let ws_top_left = LogicalPoint::new(px(ws_rect.origin.x.0 + 2.0), px(ws_rect.origin.y.0 + 2.0));
+    let ws_hit = h
+        .headless
+        .window(h.win_id)
+        .expect("win")
+        .hit_test(ws_top_left)
+        .expect("ws top-left hit");
+    assert!(
+        h.headless
+            .window(h.win_id)
+            .expect("win")
+            .is_same_or_ancestor(ws_card, ws_hit),
+        "status bar ws popover top-left edge must hit card accurately after enter animation settles"
+    );
 }

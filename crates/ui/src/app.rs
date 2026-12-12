@@ -8,8 +8,9 @@ use taffy::{AvailableSpace, style::Display};
 use crate::{
     a11y::{A11yProjector, from_a11y_id},
     animation::{
-        AnimationHandle, AnimationTimeline, AnimationValue, Easing, GpuMotionSlot, MotionTable,
-        NodeMotionSnapshot, PropertyKind, RepeatMode, TransitionCurve, union_phys_rect,
+        AnimationHandle, AnimationTimeline, AnimationValue, Easing, GpuMotionSlot, MotionRefresh,
+        MotionTable, NodeMotionSnapshot, PropertyKind, RepeatMode, TransitionCurve,
+        union_phys_rect,
     },
     chart::{ChartContent, ChartStore},
     color::{Color, ColorSpace},
@@ -1737,21 +1738,24 @@ impl Window {
         self.frame_index += 1;
         atlas.begin_frame(self.frame_index, renderer.completed_fence());
         if !structural {
-            let (motion_changed, dmg) = if anim > 0 {
+            let refresh = if anim > 0 {
                 self.motion.refresh_from_timeline_damage(&self.timeline)
             } else {
-                (false, None)
+                MotionRefresh::default()
             };
             self.backdrop_dirty = false;
-            if !motion_changed && !bd_dirty {
+            if !refresh.changed && !bd_dirty {
                 return Ok(FrameOutcome {
                     frame_index: self.frame_index,
                     idle: true,
                     ..Default::default()
                 });
             }
+            let dpr = self.scale.value().max(1.0);
+            if refresh.affine_changed {
+                self.hitboxes.sync_motion(&self.motion, dpr);
+            }
             if bd_dirty {
-                let dpr = self.scale.value().max(1.0);
                 self.display_list.ambient_backdrop = self
                     .canvas_backdrop
                     .map(|b| GpuAmbientBackdrop::from_style(b, dpr));
@@ -1760,10 +1764,14 @@ impl Window {
             self.last_render_stats = stats;
             self.pacer
                 .record_rendered(now_s, stats.frame_time_us as f64 / 1000.0);
+            if refresh.affine_changed && sync_hover_from_hitboxes(self) {
+                self.reconcile_interactive_states();
+                self.pacer.request_redraw();
+            }
             let damage_rect = if bd_dirty {
                 Some([0.0, 0.0, vp[0] as f32, vp[1] as f32])
             } else {
-                clamp_damage(dmg, vp)
+                clamp_damage(refresh.damage, vp)
             };
             return Ok(FrameOutcome {
                 frame_index: self.frame_index,

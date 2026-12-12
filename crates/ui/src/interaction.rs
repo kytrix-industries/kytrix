@@ -908,7 +908,7 @@ fn ancestor_path(tree: &DomTree, start: Option<NodeId>) -> Vec<NodeId> {
 }
 
 pub(crate) fn sync_hover_from_hitboxes(win: &mut Window) -> bool {
-    if !win.interaction().pointer_inside {
+    if !win.interaction().pointer_inside || win.interaction().pressed_node.is_some() {
         return false;
     }
     let pos = win.interaction().last_pointer_pos;

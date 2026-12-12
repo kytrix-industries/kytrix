@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 use crate::{
+    animation::MotionTable,
     error::NodeError,
     math::{
         Affine2D, CornerRadii, LogicalEdges, LogicalPoint, LogicalPx, LogicalRect, LogicalSize,
@@ -127,7 +128,14 @@ fn in_rounded(r: LogicalRect, radii: CornerRadii, tf: Affine2D, pt: LogicalPoint
     ) <= 0.0
 }
 
-type HitClip = (LogicalRect, CornerRadii, Affine2D, u32);
+#[derive(Clone, Copy, Debug)]
+struct HitClip {
+    rect: LogicalRect,
+    radii: CornerRadii,
+    transform: Affine2D,
+    parent: u32,
+    motion_id: u32,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Hitbox {
@@ -137,6 +145,7 @@ pub struct Hitbox {
     pub world_transform: Affine2D,
     pub corner_radii: CornerRadii,
     pub clip_id: u32,
+    pub motion_id: u32,
     pub pointer_events: bool,
     pub enabled: bool,
     pub cursor: Cursor,
@@ -149,15 +158,13 @@ impl Hitbox {
         }
         let mut cid = self.clip_id;
         for _ in 0..64 {
-            let Some(&(r, cr, tf, p)) =
-                (cid != u32::MAX).then(|| clips.get(cid as usize)).flatten()
-            else {
+            let Some(clip) = (cid != u32::MAX).then(|| clips.get(cid as usize)).flatten() else {
                 break;
             };
-            if !in_rounded(r, cr, tf, pt) {
+            if !in_rounded(clip.rect, clip.radii, clip.transform, pt) {
                 return false;
             }
-            cid = p;
+            cid = clip.parent;
         }
         in_rounded(self.local_rect, self.corner_radii, self.world_transform, pt)
     }
@@ -180,14 +187,41 @@ impl HitboxList {
         parent: u32,
         rect: LogicalRect,
         radii: CornerRadii,
-        tf: Affine2D,
+        transform: Affine2D,
+        motion_id: u32,
     ) -> u32 {
         let id = self.clips.len() as u32;
-        self.clips.push((rect, radii, tf, parent));
+        self.clips.push(HitClip {
+            rect,
+            radii,
+            transform,
+            parent,
+            motion_id,
+        });
         id
     }
     pub fn push(&mut self, hb: Hitbox) {
         self.boxes.push(hb);
+    }
+    pub fn sync_motion(&mut self, motion: &MotionTable, dpr: f32) {
+        for clip in &mut self.clips {
+            if clip.motion_id != 0 {
+                clip.transform = motion.logical_affine(clip.motion_id, dpr);
+            }
+        }
+        for hb in &mut self.boxes {
+            if hb.motion_id != 0 {
+                let tf = motion.logical_affine(hb.motion_id, dpr);
+                if tf != hb.world_transform {
+                    hb.world_transform = tf;
+                    hb.world_aabb = if tf.is_identity() {
+                        hb.local_rect
+                    } else {
+                        tf.transform_rect(hb.local_rect)
+                    };
+                }
+            }
+        }
     }
     pub(crate) fn remove_matching(&mut self, pred: impl Fn(NodeId) -> bool) {
         self.boxes.retain(|b| !pred(b.node));

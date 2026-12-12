@@ -12,7 +12,6 @@ use std::{
 use config::{AccountMeta, AccountWalletKind, AppConfig};
 use data_core::DownloadTask;
 use i18n::{Locale, Translate};
-use jiff::{Timestamp, tz::TimeZone};
 use kytrix_model::{AuthSessionState, SessionEntitlements, WalletKind};
 use market_model::{VenueId, VenueLoadState};
 use smol_str::{SmolStr, format_smolstr};
@@ -112,44 +111,6 @@ impl ShellApp {
         dispatcher: Dispatcher,
         macos_insets: bool,
     ) -> Self {
-        Self::mount_with_clock(
-            window,
-            reactive,
-            services,
-            dispatcher,
-            macos_insets,
-            Arc::new(Timestamp::now),
-        )
-    }
-
-    pub fn mount_with_clock(
-        window: &mut Window,
-        reactive: &mut ReactiveRuntime,
-        services: ShellServices,
-        dispatcher: Dispatcher,
-        macos_insets: bool,
-        now_fn: Arc<dyn Fn() -> Timestamp + Send + Sync>,
-    ) -> Self {
-        Self::mount_with_clock_and_tz(
-            window,
-            reactive,
-            services,
-            dispatcher,
-            macos_insets,
-            now_fn,
-            TimeZone::system(),
-        )
-    }
-
-    pub fn mount_with_clock_and_tz(
-        window: &mut Window,
-        reactive: &mut ReactiveRuntime,
-        services: ShellServices,
-        dispatcher: Dispatcher,
-        macos_insets: bool,
-        now_fn: Arc<dyn Fn() -> Timestamp + Send + Sync>,
-        backdrop_tz: TimeZone,
-    ) -> Self {
         let i18n_store = Arc::new(i18n_locales::load_embedded().expect("embedded i18n locales"));
         let initial_cfg = services.config.current();
         let translate = Translate::new(i18n_store, initial_cfg.locale);
@@ -241,8 +202,8 @@ impl ShellApp {
         let mut backdrop = CircadianBackdropController::new(
             &services.runtime,
             host.dispatcher.clone(),
-            Arc::clone(&now_fn),
-            backdrop_tz,
+            Arc::clone(&services.clock),
+            services.local_time_zone.clone(),
         );
         backdrop.sync(window, theme.palette.canvas);
         let (canvas_node, titlebar, workspace_slot_node, statusbar, overlay_root) = {
@@ -295,7 +256,7 @@ impl ShellApp {
                     dispatcher: host.dispatcher.clone(),
                     market_ws_rx: services.market_ws_metrics.clone(),
                     kytrix_ws_rx: services.kytrix_ws_metrics.clone(),
-                    clock: now_fn,
+                    clock: Arc::clone(&services.clock),
                 },
             );
             (canvas, tb, workspace_slot, sb, canvas)

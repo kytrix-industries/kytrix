@@ -5,12 +5,16 @@ use proptest::prelude::*;
 use smol_str::SmolStr;
 
 use crate::{
+    animation::{
+        AnimationTimeline, Easing, MotionTable, NodeMotionSnapshot, PropertyKind, RepeatMode,
+        TransitionCurve,
+    },
     app::App,
     color::{Color, ColorSpace, nth_root, pow_u32},
     error::NodeError,
     layout::{LayoutStore, scale_logical_length, scale_taffy_style, snap_hairline_px},
     math::{
-        Affine2D, CornerRadii, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor,
+        Affine2D, CornerRadii, LogicalPoint, LogicalRect, LogicalSize, ScaleFactor, Vec2,
         normalize_corner_radii, px, snap_box_edges,
     },
     reactive::{GenSlab, ReactiveRuntime},
@@ -1165,6 +1169,7 @@ fn tree_hitboxes_virtual_list_scroll_and_stale_guards() {
         LogicalRect::new(px(0.0), px(0.0), px(10.0), px(10.0)),
         CornerRadii::ZERO,
         Affine2D::IDENTITY,
+        0,
     );
     hitboxes.push(Hitbox {
         node: child,
@@ -1173,6 +1178,7 @@ fn tree_hitboxes_virtual_list_scroll_and_stale_guards() {
         world_transform: Affine2D::IDENTITY,
         corner_radii: CornerRadii::ZERO,
         clip_id: clip,
+        motion_id: 0,
         pointer_events: true,
         enabled: true,
         cursor: Cursor::Default,
@@ -1191,6 +1197,7 @@ fn tree_hitboxes_virtual_list_scroll_and_stale_guards() {
         world_transform: Affine2D::scale(0.0, 0.0),
         corner_radii: CornerRadii::ZERO,
         clip_id: HitboxList::NO_CLIP,
+        motion_id: 0,
         pointer_events: true,
         enabled: true,
         cursor: Cursor::Default,
@@ -1214,6 +1221,7 @@ fn tree_hitboxes_virtual_list_scroll_and_stale_guards() {
         world_transform: rot,
         corner_radii: CornerRadii::ZERO,
         clip_id: HitboxList::NO_CLIP,
+        motion_id: 0,
         pointer_events: true,
         enabled: true,
         cursor: Cursor::Default,
@@ -1235,6 +1243,7 @@ fn tree_hitboxes_virtual_list_scroll_and_stale_guards() {
         world_transform: Affine2D::IDENTITY,
         corner_radii: CornerRadii::ZERO,
         clip_id: HitboxList::NO_CLIP,
+        motion_id: 0,
         pointer_events: true,
         enabled: true,
         cursor: Cursor::Default,
@@ -1253,6 +1262,7 @@ fn tree_hitboxes_virtual_list_scroll_and_stale_guards() {
         world_transform: Affine2D::IDENTITY,
         corner_radii: CornerRadii::all(px(20.0)),
         clip_id: HitboxList::NO_CLIP,
+        motion_id: 0,
         pointer_events: true,
         enabled: true,
         cursor: Cursor::Default,
@@ -1597,4 +1607,162 @@ fn reactive_all_types_tx_batches_links_nesting_and_disposal() {
     let _ = rt.create_effect(win, None, move |rt, _| {
         let _ = rt.read(s_sub);
     });
+}
+
+#[test]
+fn hitbox_list_sync_motion_updates_boxes_and_clips_at_hidpi() {
+    let mut app = App::new();
+    let wid = app.create_window(
+        "sync-motion",
+        LogicalSize::new(px(600.0), px(400.0)),
+        ScaleFactor::ONE,
+    );
+    let mut tree = DomTree::new(wid);
+    let root = tree.root();
+    let panel = tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            LayoutStyle::default_rc(),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let close_btn = tree
+        .create_node(
+            panel,
+            NodeKind::Box,
+            LayoutStyle::default_rc(),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let static_node = tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            LayoutStyle::default_rc(),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+    let opacity_node = tree
+        .create_node(
+            root,
+            NodeKind::Box,
+            LayoutStyle::default_rc(),
+            VisualStyle::default_arc(),
+        )
+        .unwrap();
+
+    for dpr in [1.0f32, 1.5f32] {
+        let mut tl = AnimationTimeline::new();
+        let curve = TransitionCurve::Timed {
+            duration_s: 0.15,
+            easing: Easing::Linear,
+            repeat: RepeatMode::Once,
+        };
+        tl.start_scalar(Some(panel), PropertyKind::ScaleX, 0.9, 1.0, curve, 0.0);
+        tl.start_scalar(Some(panel), PropertyKind::ScaleY, 0.9, 1.0, curve, 0.0);
+        tl.start_scalar(Some(panel), PropertyKind::TranslateY, 10.0, 0.0, curve, 0.0);
+        tl.start_scalar(
+            Some(opacity_node),
+            PropertyKind::Opacity,
+            0.0,
+            1.0,
+            TransitionCurve::Timed {
+                duration_s: 0.30,
+                easing: Easing::Linear,
+                repeat: RepeatMode::Once,
+            },
+            0.0,
+        );
+
+        let panel_rect = LogicalRect::new(px(100.0), px(50.0), px(400.0), px(200.0));
+        let btn_rect = LogicalRect::new(px(470.0), px(54.0), px(24.0), px(24.0));
+        let static_rect = LogicalRect::new(px(10.0), px(10.0), px(20.0), px(20.0));
+        let static_tf = Affine2D::translate(5.0, 5.0);
+
+        let mut motion = MotionTable::new();
+        let (_, panel_inherit) = motion.bind_node_full(
+            panel,
+            0,
+            Vec2::new(300.0 * dpr, 150.0 * dpr),
+            dpr,
+            tl.node_motion(panel),
+            true,
+            [100.0 * dpr, 50.0 * dpr, 400.0 * dpr, 200.0 * dpr],
+            Affine2D::IDENTITY,
+        );
+        let _ = motion.bind_node_with_parent(
+            opacity_node,
+            0,
+            Vec2::ZERO,
+            dpr,
+            NodeMotionSnapshot {
+                opacity: Some(0.0),
+                ..NodeMotionSnapshot::IDENTITY
+            },
+        );
+
+        let init_tf = motion.logical_affine(panel_inherit, dpr);
+        let mut hitboxes = HitboxList::default();
+        hitboxes.push(Hitbox {
+            node: static_node,
+            local_rect: static_rect,
+            world_aabb: static_tf.transform_rect(static_rect),
+            world_transform: static_tf,
+            corner_radii: CornerRadii::ZERO,
+            clip_id: HitboxList::NO_CLIP,
+            motion_id: 0,
+            pointer_events: true,
+            enabled: true,
+            cursor: Cursor::Default,
+        });
+        let clip_id = hitboxes.push_clip(
+            HitboxList::NO_CLIP,
+            panel_rect,
+            CornerRadii::ZERO,
+            init_tf,
+            panel_inherit,
+        );
+        hitboxes.push(Hitbox {
+            node: close_btn,
+            local_rect: btn_rect,
+            world_aabb: init_tf.transform_rect(btn_rect),
+            world_transform: init_tf,
+            corner_radii: CornerRadii::ZERO,
+            clip_id,
+            motion_id: panel_inherit,
+            pointer_events: true,
+            enabled: true,
+            cursor: Cursor::Pointer,
+        });
+
+        let resting_upper_right = LogicalPoint::new(px(492.0), px(56.0));
+        let initial_shifted = LogicalPoint::new(px(460.0), px(74.0));
+        assert!(hitboxes.hit_test(resting_upper_right).is_none());
+        assert_eq!(
+            hitboxes.hit_test(initial_shifted).map(|h| h.node),
+            Some(close_btn)
+        );
+
+        tl.advance(0.15);
+        let refresh = motion.refresh_from_timeline_damage(&tl);
+        assert!(refresh.changed && refresh.affine_changed);
+        hitboxes.sync_motion(&motion, dpr);
+
+        assert_eq!(
+            hitboxes.hit_test(resting_upper_right).map(|h| h.node),
+            Some(close_btn)
+        );
+        assert!(hitboxes.hit_test(initial_shifted).is_none());
+        assert_eq!(
+            hitboxes
+                .hit_test(LogicalPoint::new(px(20.0), px(20.0)))
+                .map(|h| h.node),
+            Some(static_node)
+        );
+
+        tl.advance(0.25);
+        let opacity_only = motion.refresh_from_timeline_damage(&tl);
+        assert!(opacity_only.changed && !opacity_only.affine_changed);
+    }
 }

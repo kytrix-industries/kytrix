@@ -738,9 +738,7 @@ impl Painter<'_> {
             (w.inherit_slot, w.inherit_slot)
         };
         let world_tf = if own_slot != 0 {
-            let mut a = self.w.motion().get(own_slot).affine();
-            (a.tx, a.ty) = (a.tx / dpr, a.ty / dpr);
-            a
+            self.w.motion().logical_affine(own_slot, dpr)
         } else {
             w.tf
         };
@@ -774,6 +772,7 @@ impl Painter<'_> {
                 world_transform: world_tf,
                 corner_radii: radii,
                 clip_id: w.hit_clip,
+                motion_id: own_slot,
                 pointer_events: true,
                 enabled,
                 cursor,
@@ -812,7 +811,10 @@ impl Painter<'_> {
                     r.to_array().map(|v| v * dpr),
                     inherit_slot,
                 );
-                let hc = self.w.hitboxes_mut().push_clip(w.hit_clip, lr, r, world_tf);
+                let hc = self
+                    .w
+                    .hitboxes_mut()
+                    .push_clip(w.hit_clip, lr, r, world_tf, inherit_slot);
                 let aabb = if untr {
                     [
                         w.clip_aabb[0].max(dr[0]),

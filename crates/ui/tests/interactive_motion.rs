@@ -21,7 +21,7 @@ use ui::{
         surface::{CanvasRoot, GlassPanel},
     },
     math::{LogicalEdges, LogicalPoint, LogicalSize, ScaleFactor, px},
-    style::{LayoutStyle, VisualStyle},
+    style::{Cursor, LayoutStyle, VisualStyle},
     theme::{ControlSize, TextRole, Theme, ThemeConfig},
     tree::{NodeId, ScrollAxes},
 };
@@ -645,5 +645,192 @@ fn select_in_place_exit_no_scale_and_125dpi_wgpu_snapshots() {
                 .abs()
                 < 1.0,
         "scrolled Select popup must align with scrolled trigger screen rect: popup={sp_rect:?}, trig={scrolled_screen:?}"
+    );
+}
+
+fn find_descendant_by_label(win: &ui::app::Window, root: NodeId, label: &str) -> Option<NodeId> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if win.a11y_label(node) == Some(label) {
+            return Some(node);
+        }
+        stack.extend(win.children(node));
+    }
+    None
+}
+
+#[test]
+fn overlay_enter_multiframe_syncs_hitboxes_clips_and_stationary_hover() {
+    for scale in [ScaleFactor::ONE, ScaleFactor::new(1.5)] {
+        let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+        let win = app
+            .create_window(
+                "overlay-enter-hitbox-sync",
+                LogicalSize::new(px(960.0), px(640.0)),
+                scale,
+            )
+            .expect("window");
+
+        let cancelled = Rc::new(Cell::new(0u32));
+        let cancel_cb = Rc::clone(&cancelled);
+        let (scrim, close_btn) = {
+            let w = app.window_mut(win).expect("win");
+            let mut ctx = UiContext::new(w, Theme::dark());
+            let root = CanvasRoot::mount(&mut ctx, LayoutStyle::default().fill());
+            let (scrim, _, _) = Dialog::new("Settings Test").width(px(800.0)).mount_with(
+                &mut ctx,
+                root,
+                || {},
+                move || {
+                    cancel_cb.set(cancel_cb.get() + 1);
+                },
+                None,
+            );
+            let close_btn =
+                find_descendant_by_label(ctx.window, scrim, "Close dialog").expect("close button");
+            (scrim, close_btn)
+        };
+
+        let f0 = app.step_window(win, 0.0).expect("frame 0");
+        assert!(f0.did_paint);
+
+        let close_rect = app
+            .window(win)
+            .expect("win")
+            .node_rect(close_btn)
+            .expect("close rect");
+        let upper_right = LogicalPoint::new(
+            px(close_rect.origin.x.0 + close_rect.size.width.0 - 2.0),
+            px(close_rect.origin.y.0 + 2.0),
+        );
+
+        let hit_t0 = app.window(win).expect("win").hit_test(upper_right);
+        assert!(
+            hit_t0.is_none_or(|n| !app
+                .window(win)
+                .expect("win")
+                .is_same_or_ancestor(close_btn, n)),
+            "at t=0 scale=0.97 ty=+4, resting upper-right must not hit close_btn yet (scale={scale:?})"
+        );
+
+        app.inject_input(
+            win,
+            InputKind::PointerMove {
+                position: upper_right,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        assert!(!app.window(win).expect("win").is_hovered(close_btn));
+
+        let rebuilds_before = app.batch_rebuilds(win);
+        let f_mid = app.step_window(win, 50.0).expect("mid enter");
+        assert!(f_mid.motion_only_update && !f_mid.did_layout && !f_mid.did_paint);
+
+        let f_done = app.step_window(win, 120.0).expect("settled enter");
+        assert!(f_done.motion_only_update && !f_done.did_layout && !f_done.did_paint);
+        assert_eq!(app.batch_rebuilds(win), rebuilds_before);
+
+        {
+            let w = app.window(win).expect("win");
+            assert!(w.is_alive(scrim));
+            let hit_settled = w.hit_test(upper_right).expect("settled upper-right hit");
+            assert!(
+                w.is_same_or_ancestor(close_btn, hit_settled),
+                "after enter settles via motion_only_update, resting upper-right must hit close_btn (scale={scale:?})"
+            );
+            assert!(
+                w.is_hovered(close_btn),
+                "stationary pointer must gain hover once overlay animates under it (scale={scale:?})"
+            );
+        }
+
+        let move_out = app.inject_input(
+            win,
+            InputKind::PointerMove {
+                position: upper_right,
+                modifiers: Modifiers::empty(),
+            },
+        );
+        assert_eq!(move_out.cursor, Cursor::Pointer);
+
+        app.click(win, upper_right.x.0, upper_right.y.0);
+        assert_eq!(cancelled.get(), 1);
+    }
+}
+
+#[test]
+fn press_scale_button_edge_hold_does_not_oscillate() {
+    let mut app = HeadlessApp::new(HeadlessBackend::WgpuAuto);
+    let win = app
+        .create_window(
+            "press-scale-edge",
+            LogicalSize::new(px(320.0), px(120.0)),
+            ScaleFactor::ONE,
+        )
+        .expect("window");
+
+    let btn = {
+        let w = app.window_mut(win).expect("win");
+        let mut ctx = UiContext::new(w, Theme::dark());
+        let root = CanvasRoot::mount(
+            &mut ctx,
+            LayoutStyle::default()
+                .row()
+                .padding(LogicalEdges::all(px(24.0)))
+                .align_center(),
+        );
+        Button::new("Wide Action Button")
+            .tone(ButtonTone::Default)
+            .size(ControlSize::Md)
+            .mount(&mut ctx, root)
+    };
+
+    app.step_window(win, 16.0).expect("initial");
+    let rect = app
+        .window(win)
+        .expect("win")
+        .node_rect(btn)
+        .expect("btn rect");
+    let edge_pt = LogicalPoint::new(
+        px(rect.origin.x.0 + 0.5),
+        px(rect.origin.y.0 + rect.size.height.0 * 0.5),
+    );
+
+    app.inject_input(
+        win,
+        InputKind::PointerMove {
+            position: edge_pt,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    app.step_window(win, 150.0).expect("hover settle");
+    assert!(app.window(win).expect("win").is_hovered(btn));
+
+    app.inject_input(
+        win,
+        InputKind::PointerDown {
+            position: edge_pt,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::empty(),
+        },
+    );
+    for _ in 0..5 {
+        let _ = app.step_window(win, 30.0).expect("hold frame");
+        assert!(app.window(win).expect("win").is_hovered(btn));
+    }
+    let scale_x = app
+        .window(win)
+        .expect("win")
+        .gpu_motion_slot(btn)
+        .affine()
+        .m00;
+    assert!(
+        (scale_x - 0.98).abs() < 0.01,
+        "held button must settle stably at press_scale 0.98, got {scale_x}"
+    );
+    let settled = app.step_window(win, 30.0).expect("post-settle idle");
+    assert!(
+        settled.idle,
+        "held press_scale button on 1px edge must become idle instead of oscillating"
     );
 }

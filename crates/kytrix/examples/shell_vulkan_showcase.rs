@@ -11,7 +11,7 @@ use data_core::{
     DownloadTask, ReleaseFetchError, ReleaseFetcher, ReleaseFormat, ReleaseManifest,
     ReleasePlatformAsset, UnixMillis, WsConnectionMetrics, WsConnectionState, parse_decimal,
 };
-use jiff::Timestamp;
+use jiff::{Timestamp, tz::TimeZone};
 use kytrix::{
     app::{ShellApp, ai_runtime::SwappableLocalTranslator, services::ShellServices},
     settings::search::SettingsPageId,
@@ -661,8 +661,11 @@ fn main() {
         updated_at,
     }));
 
+    let fixed_clock: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
     let services = ShellServices {
         runtime: handle,
+        clock: Arc::new(move || fixed_clock),
+        local_time_zone: TimeZone::UTC,
         config,
         config_recovery,
         workspaces_path: ws_path,
@@ -682,7 +685,6 @@ fn main() {
         kytrix_ws_metrics,
     };
 
-    let fixed_clock: Timestamp = "2026-07-15T14:30:00Z".parse().expect("ts");
     let mut headless = HeadlessApp::new(HeadlessBackend::WgpuAuto);
     let win_id = headless
         .create_window(
@@ -696,14 +698,7 @@ fn main() {
         let (win, reactive) = headless
             .window_and_reactive_mut(win_id)
             .expect("window + reactive");
-        ShellApp::mount_with_clock(
-            win,
-            reactive,
-            services,
-            dispatcher,
-            false,
-            Arc::new(move || fixed_clock),
-        )
+        ShellApp::mount(win, reactive, services, dispatcher, false)
     };
 
     shell.services().updater.check_now();
