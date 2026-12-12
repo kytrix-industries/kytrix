@@ -9,7 +9,6 @@ use ui::{
     interaction::{EventPhase, PopupId, Propagation, RoutedEvent},
     kit::{
         context::UiContext,
-        icon::IconName,
         interactive::{OverlayDirection, OverlayTransition},
     },
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
@@ -2695,11 +2694,6 @@ impl WorkspaceStage {
                     };
                     widget.on_theme_or_locale(&mut ctx);
                 } else {
-                    pane.chrome.render_title_header(
-                        &mut ui,
-                        IconName::Terminal,
-                        host.language.text("widget.empty.title"),
-                    );
                     pane.chrome.render_empty_body(&mut ui, &host.language);
                 }
             }
@@ -2739,11 +2733,6 @@ impl WorkspaceStage {
                     };
                     widget.on_theme_or_locale(&mut ctx);
                 } else {
-                    pane.chrome.render_title_header(
-                        &mut ui,
-                        IconName::Terminal,
-                        host.language.text("widget.empty.title"),
-                    );
                     pane.chrome.render_empty_body(&mut ui, &host.language);
                 }
             }
@@ -2990,11 +2979,6 @@ impl WorkspaceStage {
                     );
                 }
             } else {
-                chrome.render_title_header(
-                    &mut ui,
-                    IconName::Terminal,
-                    env.host.language.text("widget.empty.title"),
-                );
                 chrome.render_empty_body(&mut ui, &env.host.language);
             }
         }

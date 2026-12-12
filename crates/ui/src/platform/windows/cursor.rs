@@ -6,15 +6,20 @@ use windows::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
             DeleteObject, HBITMAP,
         },
-        UI::WindowsAndMessaging::{
-            CreateIconIndirect, DestroyIcon, HCURSOR, HICON, ICONINFO, IDC_ARROW, IDC_CROSS,
-            IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-            IDC_SIZEWE, LoadCursorW, SetCursor,
+        UI::{
+            HiDpi::GetSystemMetricsForDpi,
+            WindowsAndMessaging::{
+                CreateIconIndirect, DestroyIcon, HCURSOR, HICON, ICONINFO, IDC_ARROW, IDC_CROSS,
+                IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+                IDC_SIZEWE, LoadCursorW, SM_CXCURSOR, SetCursor,
+            },
         },
     },
     core::{BOOL, PCWSTR},
 };
 
+#[cfg(test)]
+use crate::resources::DecodedImage;
 use crate::{math::ScaleFactor, resources::ParsedSvg, style::Cursor};
 
 const STANDARD_IDS: [PCWSTR; 12] = [
@@ -32,16 +37,17 @@ const STANDARD_IDS: [PCWSTR; 12] = [
     IDC_CROSS,
 ];
 
-const GRAB_SVG_SOURCE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill="#FFFFFF" stroke="#111111" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M11.6 15.8V8.4a1.45 1.45 0 0 1 2.9 0v6.2V6.6a1.45 1.45 0 0 1 2.9 0v7.8V7.6a1.45 1.45 0 0 1 2.9 0v7.4V10.4a1.45 1.45 0 0 1 2.9 0v8.2c0 3.4-2.1 6-5.2 6h-4.6c-2.2 0-3.7-1.1-4.8-2.9l-2.8-4.5a1.5 1.5 0 0 1 2.4-1.8l1.9 2.2c.6.6 1.5.2 1.5-.6z"/><path fill="none" stroke="#111111" stroke-width="1.4" stroke-linecap="round" d="M14.5 13.8v2.2M17.4 13.6v2.4M20.3 14.2v2.2"/></svg>"##;
+const GRAB_SVG_SOURCE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill="#FFFFFF" stroke="#000000" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" d="M12.5 23.4c-.8 0-1.1-.8-1.3-1.8-.3-1-1.9-2.5-3.8-4.3-.9-.8-1-2.2 0-2.7.8-.3 2.3-.2 3.2.2l.8.5-.7-6.2a1.45 1.45 0 0 1 2.85-.3l.95 2.4V8a1.5 1.5 0 0 1 3 0v1a1.5 1.5 0 0 1 3 0v3a1.45 1.45 0 0 1 2.9 0v3c0 2.8-1.3 5.4-3.4 7.5-.6.6-1 .9-1.5.9z"/><path fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" d="M14.5 11.2v2.5M17.5 8.8v4.9M20.5 11.8v2.5M11.4 15.3l.8 1.4"/></svg>"##;
 
-const GRABBING_SVG_SOURCE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill="#FFFFFF" stroke="#111111" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M10.4 16.4c-.6-1.4-2.4-1.2-2.6.4-.2 1.7.8 3.6 2 5 1.1 1.4 2.4 2.2 4.2 2.2h4.6c2.9 0 5-2.3 5-5.4v-4.2a1.45 1.45 0 0 0-2.9 0v1.1v-2.1a1.45 1.45 0 0 0-2.9 0v1.6v-2.2a1.45 1.45 0 0 0-2.9 0v2.2v-1.8a1.45 1.45 0 0 0-2.9 0v3.2c0 .6-.8.9-1.6 0z"/><path fill="none" stroke="#111111" stroke-width="1.4" stroke-linecap="round" d="M14.9 13.6v2.8M17.8 13.2v3.2M20.7 13.8v2.8"/></svg>"##;
+const GRABBING_SVG_SOURCE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill="#FFFFFF" stroke="#000000" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" d="M12.5 23.4c-.8 0-1.1-.8-1.3-1.8-.3-1.1-1.6-2.2-1.6-3.9v-1.5c0-1.2.8-2 1.9-2.1V13a1.5 1.5 0 0 1 3 0v-1a1.5 1.5 0 0 1 3 0v1a1.5 1.5 0 0 1 3 0v.4a1.1 1.15 0 0 1 2 .8v2.3c0 2.3-1 4.4-2.5 6-.6.6-1 .9-1.5.9z"/><path fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" d="M14.5 12.6v1.9M17.5 12.4v2.1M20.5 13.4v1.7M11.5 14.3c0 .9.2 1.6.8 2.2"/></svg>"##;
 
 static GRAB_SVG: OnceLock<ParsedSvg> = OnceLock::new();
 static GRABBING_SVG: OnceLock<ParsedSvg> = OnceLock::new();
 
 pub(crate) fn cursor_pixel_size(scale: ScaleFactor) -> u32 {
-    let raw = (32.0 * scale.value().max(1.0)).round();
-    (raw as u32).clamp(24, 128)
+    let dpi = (scale.value().max(1.0) * 96.0).round() as u32;
+    let metric = unsafe { GetSystemMetricsForDpi(SM_CXCURSOR, dpi) };
+    metric.clamp(24, 256) as u32
 }
 
 fn parsed_grab_svg() -> &'static ParsedSvg {
@@ -55,6 +61,18 @@ fn parsed_grabbing_svg() -> &'static ParsedSvg {
         ParsedSvg::parse(GRABBING_SVG_SOURCE.as_bytes())
             .expect("embedded grabbing cursor svg must parse")
     })
+}
+
+#[cfg(test)]
+pub(crate) fn rasterize_custom_cursors(size_px: u32) -> (DecodedImage, DecodedImage) {
+    (
+        parsed_grab_svg()
+            .rasterize(size_px, size_px)
+            .expect("grab cursor raster"),
+        parsed_grabbing_svg()
+            .rasterize(size_px, size_px)
+            .expect("grabbing cursor raster"),
+    )
 }
 
 fn build_argb_cursor(svg: &ParsedSvg, size_px: u32) -> Option<HCURSOR> {
@@ -152,8 +170,7 @@ impl Win32CursorBank {
         let target_px = cursor_pixel_size(scale);
         if self.custom_size_px != target_px || self.grab.is_invalid() || self.grabbing.is_invalid()
         {
-            let next_grab =
-                build_argb_cursor(parsed_grab_svg(), target_px).unwrap_or_default();
+            let next_grab = build_argb_cursor(parsed_grab_svg(), target_px).unwrap_or_default();
             let next_grabbing =
                 build_argb_cursor(parsed_grabbing_svg(), target_px).unwrap_or_default();
             let prev_grab = std::mem::replace(&mut self.grab, next_grab);

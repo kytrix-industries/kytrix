@@ -1297,6 +1297,40 @@ fn pane_chrome_flat_order_stable_node_ids_and_non_active_maximize_icons() {
 }
 
 #[test]
+fn empty_pane_header_left_slot_stays_empty_on_mount_and_refresh() {
+    let only = PaneId::new_static("empty-only");
+    let mut h = LifecycleHarness::build(WorkspaceLayout::Pane {
+        pane: PaneSpec {
+            id: only.clone(),
+            content: PaneContentSpec::Empty,
+            follow_group: None,
+        },
+    });
+    let nodes = h.manager.stage().pane_chrome_nodes(&only).expect("nodes");
+    assert!(
+        h.headless
+            .window(h.win)
+            .expect("win")
+            .children(nodes.left_slot)
+            .is_empty()
+    );
+
+    {
+        let (window, reactive) = h.headless.window_and_reactive_mut(h.win).expect("win");
+        h.host.language.set_language(reactive, Locale::ZhCn);
+        h.manager.refresh_theme_or_locale(window, reactive, &h.host);
+    }
+    h.step_frame(16.0);
+    assert!(
+        h.headless
+            .window(h.win)
+            .expect("win")
+            .children(nodes.left_slot)
+            .is_empty()
+    );
+}
+
+#[test]
 fn split_dropdown_all_four_directions_alignment_and_dismissal() {
     use ui::event::{InputKind, KeyCode, KeyState, Modifiers, PointerButton};
 

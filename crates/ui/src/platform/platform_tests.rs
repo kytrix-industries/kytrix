@@ -55,7 +55,7 @@ use crate::{
                 clipboard_get_text, clipboard_set_text, decode_locked_utf16,
                 open_clipboard_with_retry, write_locked_utf16,
             },
-            cursor::{Win32CursorBank, cursor_pixel_size},
+            cursor::{Win32CursorBank, cursor_pixel_size, rasterize_custom_cursors},
             event_loop::{
                 Win32EventLoop, clamp_timer_due_100ns, create_high_res_timer, create_wake_window,
                 signal_wake,
@@ -1731,13 +1731,46 @@ proptest! {
 #[cfg(target_os = "windows")]
 #[test]
 fn win32_custom_grab_and_grabbing_cursors_are_distinct_dpi_scaled_and_leak_free() {
-    use windows::Win32::System::Threading::{
-        GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+    use windows::Win32::{
+        System::Threading::{GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources},
+        UI::HiDpi::GetSystemMetricsForDpi,
     };
 
-    assert_eq!(cursor_pixel_size(ScaleFactor::new(1.0)), 32);
-    assert_eq!(cursor_pixel_size(ScaleFactor::new(1.5)), 48);
-    assert_eq!(cursor_pixel_size(ScaleFactor::new(2.0)), 64);
+    let expected_px =
+        |dpi: u32| unsafe { GetSystemMetricsForDpi(SM_CXCURSOR, dpi) }.clamp(24, 256) as u32;
+    let sz_1x = expected_px(96);
+    let sz_125x = expected_px(120);
+    let sz_15x = expected_px(144);
+    let sz_175x = expected_px(168);
+    let sz_2x = expected_px(192);
+    assert_eq!(cursor_pixel_size(ScaleFactor::new(1.0)), sz_1x);
+    assert_eq!(cursor_pixel_size(ScaleFactor::new(1.25)), sz_125x);
+    assert_eq!(cursor_pixel_size(ScaleFactor::new(1.5)), sz_15x);
+    assert_eq!(cursor_pixel_size(ScaleFactor::new(1.75)), sz_175x);
+    assert_eq!(cursor_pixel_size(ScaleFactor::new(2.0)), sz_2x);
+
+    let alpha_bbox = |img: &crate::resources::DecodedImage| -> (u32, u32, u32, u32) {
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (img.width, 0, img.height, 0);
+        for y in 0..img.height {
+            for x in 0..img.width {
+                let a = img.pixels[((y * img.width + x) * 4 + 3) as usize];
+                if a > 16 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+    };
+    let (grab_img, grabbing_img) = rasterize_custom_cursors(32);
+    let (gx, gy, gw, gh) = alpha_bbox(&grab_img);
+    let (bx, by, bw, bh) = alpha_bbox(&grabbing_img);
+    assert_eq!((gw, gh), (18, 18));
+    assert_eq!((bw, bh), (14, 14));
+    assert_eq!(gy + gh, by + bh);
+    assert!(gx < bx && gy < by);
 
     let mut bank = Win32CursorBank::default();
     let move_h = bank.resolve(Cursor::Move, ScaleFactor::ONE);
@@ -1748,21 +1781,34 @@ fn win32_custom_grab_and_grabbing_cursors_are_distinct_dpi_scaled_and_leak_free(
     assert_ne!(grab_1x, grabbing_1x);
     assert_ne!(grab_1x, move_h);
     assert_ne!(grabbing_1x, move_h);
-    assert_eq!(bank.cached_custom_size_px(), 32);
+    assert_eq!(bank.cached_custom_size_px(), sz_1x);
+
+    let mut info = ICONINFO::default();
+    unsafe {
+        GetIconInfo(HICON(grab_1x.0), &mut info).expect("GetIconInfo");
+        let _ = windows::Win32::Graphics::Gdi::DeleteObject(info.hbmColor.into());
+        let _ = windows::Win32::Graphics::Gdi::DeleteObject(info.hbmMask.into());
+    }
+    assert!(!info.fIcon.as_bool());
+    assert_eq!(info.xHotspot, sz_1x / 2);
+    assert_eq!(info.yHotspot, sz_1x / 2);
 
     assert_eq!(bank.resolve(Cursor::Grab, ScaleFactor::ONE), grab_1x);
-    assert_eq!(bank.resolve(Cursor::Grabbing, ScaleFactor::ONE), grabbing_1x);
+    assert_eq!(
+        bank.resolve(Cursor::Grabbing, ScaleFactor::ONE),
+        grabbing_1x
+    );
 
     let grab_15x = bank.resolve(Cursor::Grab, ScaleFactor::new(1.5));
     let grabbing_15x = bank.resolve(Cursor::Grabbing, ScaleFactor::new(1.5));
     assert!(!grab_15x.is_invalid());
     assert!(!grabbing_15x.is_invalid());
     assert_ne!(grab_15x, grabbing_15x);
-    assert_eq!(bank.cached_custom_size_px(), 48);
+    assert_eq!(bank.cached_custom_size_px(), sz_15x);
 
     let grab_2x = bank.resolve(Cursor::Grab, ScaleFactor::new(2.0));
     assert!(!grab_2x.is_invalid());
-    assert_eq!(bank.cached_custom_size_px(), 64);
+    assert_eq!(bank.cached_custom_size_px(), sz_2x);
     drop(bank);
 
     let proc = unsafe { GetCurrentProcess() };

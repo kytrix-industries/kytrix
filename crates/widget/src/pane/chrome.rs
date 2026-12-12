@@ -196,7 +196,7 @@ fn header_row_layout(header_h: LogicalPx) -> LayoutStyle {
         .width_percent(1.0)
         .height(header_h)
         .flex_shrink(0.0)
-        .padding(LogicalEdges::xy(px(6.0), px(0.0)))
+        .padding(LogicalEdges::xy(px(4.0), px(0.0)))
         .align_center()
         .gap(px(4.0), px(0.0))
         .overflow_hidden()
