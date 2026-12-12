@@ -6,9 +6,13 @@ pub const PERIOD_MIN: u16 = 1;
 pub const PERIOD_MAX: u16 = 500;
 pub const MAX_INDICATOR_LINES: usize = 6;
 pub const INDICATOR_PALETTE_LEN: usize = 6;
-pub const SUBPLOT_WEIGHT_MIN: u16 = 80;
-pub const SUBPLOT_WEIGHT_MAX: u16 = 450;
-pub const SUBPLOT_WEIGHT_DEFAULT: u16 = 180;
+pub const MAX_PANES: usize = 5;
+pub const MAX_SUBPLOT_PANES: usize = 4;
+pub const MAX_SPLITTERS: usize = MAX_PANES - 1;
+pub const PANE_WEIGHT_MIN: u32 = 100;
+pub const PANE_WEIGHT_MAX: u32 = 100_000;
+pub const MAIN_WEIGHT_DEFAULT: u32 = 10_000;
+pub const SUB_WEIGHT_DEFAULT: u32 = 2_600;
 pub const TZ_OFFSET_MIN: i8 = -12;
 pub const TZ_OFFSET_MAX: i8 = 14;
 
@@ -61,60 +65,8 @@ impl ChartTimeZone {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubplotWeights {
-    #[serde(default = "default_subplot_weight")]
-    pub vol: u16,
-    #[serde(default = "default_subplot_weight")]
-    pub macd: u16,
-    #[serde(default = "default_subplot_weight")]
-    pub rsi: u16,
-    #[serde(default = "default_subplot_weight")]
-    pub kdj: u16,
-}
-
-impl Default for SubplotWeights {
-    fn default() -> Self {
-        Self {
-            vol: SUBPLOT_WEIGHT_DEFAULT,
-            macd: SUBPLOT_WEIGHT_DEFAULT,
-            rsi: SUBPLOT_WEIGHT_DEFAULT,
-            kdj: SUBPLOT_WEIGHT_DEFAULT,
-        }
-    }
-}
-
-impl SubplotWeights {
-    pub fn sanitize(&mut self) {
-        self.vol = self.vol.clamp(SUBPLOT_WEIGHT_MIN, SUBPLOT_WEIGHT_MAX);
-        self.macd = self.macd.clamp(SUBPLOT_WEIGHT_MIN, SUBPLOT_WEIGHT_MAX);
-        self.rsi = self.rsi.clamp(SUBPLOT_WEIGHT_MIN, SUBPLOT_WEIGHT_MAX);
-        self.kdj = self.kdj.clamp(SUBPLOT_WEIGHT_MIN, SUBPLOT_WEIGHT_MAX);
-    }
-
-    pub const fn get(self, kind: IndicatorKind) -> u16 {
-        match kind {
-            IndicatorKind::Vol => self.vol,
-            IndicatorKind::Macd => self.macd,
-            IndicatorKind::Rsi => self.rsi,
-            IndicatorKind::Kdj => self.kdj,
-            IndicatorKind::Ma | IndicatorKind::Ema => SUBPLOT_WEIGHT_DEFAULT,
-        }
-    }
-
-    pub fn set(&mut self, kind: IndicatorKind, weight: u16) {
-        let clamped = weight.clamp(SUBPLOT_WEIGHT_MIN, SUBPLOT_WEIGHT_MAX);
-        match kind {
-            IndicatorKind::Vol => self.vol = clamped,
-            IndicatorKind::Macd => self.macd = clamped,
-            IndicatorKind::Rsi => self.rsi = clamped,
-            IndicatorKind::Kdj => self.kdj = clamped,
-            IndicatorKind::Ma | IndicatorKind::Ema => {}
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IndicatorKind {
     Ma,
     Ema,
@@ -136,7 +88,7 @@ impl IndicatorKind {
 
     pub const MAIN_OVERLAYS: [Self; 2] = [Self::Ma, Self::Ema];
 
-    pub const SUB_PLOTS: [Self; 4] = [Self::Vol, Self::Macd, Self::Rsi, Self::Kdj];
+    pub const SUB_PLOTS: [Self; MAX_SUBPLOT_PANES] = [Self::Vol, Self::Macd, Self::Rsi, Self::Kdj];
 
     pub const fn label_key(self) -> &'static str {
         match self {
@@ -162,6 +114,204 @@ impl IndicatorKind {
 
     pub const fn is_main_overlay(self) -> bool {
         matches!(self, Self::Ma | Self::Ema)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneId {
+    Main,
+    Vol,
+    Macd,
+    Rsi,
+    Kdj,
+}
+
+impl PaneId {
+    pub const ALL: [Self; MAX_PANES] = [Self::Main, Self::Vol, Self::Macd, Self::Rsi, Self::Kdj];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Main => 0,
+            Self::Vol => 1,
+            Self::Macd => 2,
+            Self::Rsi => 3,
+            Self::Kdj => 4,
+        }
+    }
+
+    pub const fn bit(self) -> u8 {
+        1u8 << self.index()
+    }
+
+    pub const fn from_subplot(kind: IndicatorKind) -> Option<Self> {
+        match kind {
+            IndicatorKind::Vol => Some(Self::Vol),
+            IndicatorKind::Macd => Some(Self::Macd),
+            IndicatorKind::Rsi => Some(Self::Rsi),
+            IndicatorKind::Kdj => Some(Self::Kdj),
+            IndicatorKind::Ma | IndicatorKind::Ema => None,
+        }
+    }
+
+    pub const fn subplot_kind(self) -> Option<IndicatorKind> {
+        match self {
+            Self::Main => None,
+            Self::Vol => Some(IndicatorKind::Vol),
+            Self::Macd => Some(IndicatorKind::Macd),
+            Self::Rsi => Some(IndicatorKind::Rsi),
+            Self::Kdj => Some(IndicatorKind::Kdj),
+        }
+    }
+
+    pub const fn is_main(self) -> bool {
+        matches!(self, Self::Main)
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Main => "MAIN",
+            Self::Vol => "VOL",
+            Self::Macd => "MACD",
+            Self::Rsi => "RSI",
+            Self::Kdj => "KDJ",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneWeights {
+    #[serde(default = "default_main_weight")]
+    pub main: u32,
+    #[serde(default = "default_sub_weight")]
+    pub vol: u32,
+    #[serde(default = "default_sub_weight")]
+    pub macd: u32,
+    #[serde(default = "default_sub_weight")]
+    pub rsi: u32,
+    #[serde(default = "default_sub_weight")]
+    pub kdj: u32,
+}
+
+impl Default for PaneWeights {
+    fn default() -> Self {
+        Self {
+            main: MAIN_WEIGHT_DEFAULT,
+            vol: SUB_WEIGHT_DEFAULT,
+            macd: SUB_WEIGHT_DEFAULT,
+            rsi: SUB_WEIGHT_DEFAULT,
+            kdj: SUB_WEIGHT_DEFAULT,
+        }
+    }
+}
+
+impl PaneWeights {
+    pub fn sanitize(&mut self) {
+        self.main = self.main.clamp(PANE_WEIGHT_MIN, PANE_WEIGHT_MAX);
+        self.vol = self.vol.clamp(PANE_WEIGHT_MIN, PANE_WEIGHT_MAX);
+        self.macd = self.macd.clamp(PANE_WEIGHT_MIN, PANE_WEIGHT_MAX);
+        self.rsi = self.rsi.clamp(PANE_WEIGHT_MIN, PANE_WEIGHT_MAX);
+        self.kdj = self.kdj.clamp(PANE_WEIGHT_MIN, PANE_WEIGHT_MAX);
+    }
+
+    pub const fn get(self, pane: PaneId) -> u32 {
+        match pane {
+            PaneId::Main => self.main,
+            PaneId::Vol => self.vol,
+            PaneId::Macd => self.macd,
+            PaneId::Rsi => self.rsi,
+            PaneId::Kdj => self.kdj,
+        }
+    }
+
+    pub fn set(&mut self, pane: PaneId, weight: u32) {
+        let clamped = weight.clamp(PANE_WEIGHT_MIN, PANE_WEIGHT_MAX);
+        match pane {
+            PaneId::Main => self.main = clamped,
+            PaneId::Vol => self.vol = clamped,
+            PaneId::Macd => self.macd = clamped,
+            PaneId::Rsi => self.rsi = clamped,
+            PaneId::Kdj => self.kdj = clamped,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubplotOrder(pub [IndicatorKind; MAX_SUBPLOT_PANES]);
+
+impl Default for SubplotOrder {
+    fn default() -> Self {
+        Self(IndicatorKind::SUB_PLOTS)
+    }
+}
+
+impl SubplotOrder {
+    pub fn sanitize(&mut self) {
+        let mut out = [IndicatorKind::Vol; MAX_SUBPLOT_PANES];
+        let mut seen = [false; MAX_SUBPLOT_PANES];
+        let mut count = 0usize;
+
+        for kind in self.0 {
+            if let Some(pos) = IndicatorKind::SUB_PLOTS.iter().position(|&k| k == kind)
+                && !seen[pos]
+            {
+                seen[pos] = true;
+                out[count] = kind;
+                count += 1;
+            }
+        }
+        for (pos, &kind) in IndicatorKind::SUB_PLOTS.iter().enumerate() {
+            if !seen[pos] && count < MAX_SUBPLOT_PANES {
+                out[count] = kind;
+                count += 1;
+            }
+        }
+        self.0 = out;
+    }
+
+    pub fn enabled_subplots(
+        self,
+        indicators: &CandlestickIndicatorConfig,
+    ) -> ([IndicatorKind; MAX_SUBPLOT_PANES], usize) {
+        let mut out = [IndicatorKind::Vol; MAX_SUBPLOT_PANES];
+        let mut count = 0usize;
+        for kind in self.0 {
+            if !kind.is_main_overlay() && indicators.is_enabled(kind) {
+                out[count] = kind;
+                count += 1;
+            }
+        }
+        (out, count)
+    }
+
+    pub fn move_enabled(
+        &mut self,
+        indicators: &CandlestickIndicatorConfig,
+        kind: IndicatorKind,
+        delta: isize,
+    ) -> bool {
+        if delta == 0 || kind.is_main_overlay() || !indicators.is_enabled(kind) {
+            return false;
+        }
+        let Some(pos) = self.0.iter().position(|&k| k == kind) else {
+            return false;
+        };
+        if delta < 0 {
+            for j in (0..pos).rev() {
+                if indicators.is_enabled(self.0[j]) {
+                    self.0.swap(pos, j);
+                    return true;
+                }
+            }
+        } else {
+            for j in (pos + 1)..MAX_SUBPLOT_PANES {
+                if indicators.is_enabled(self.0[j]) {
+                    self.0.swap(pos, j);
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -365,18 +515,6 @@ impl CandlestickIndicatorConfig {
             .count()
     }
 
-    pub fn enabled_subplots(&self) -> ([IndicatorKind; 4], usize) {
-        let mut out = [IndicatorKind::Vol; 4];
-        let mut count = 0usize;
-        for kind in IndicatorKind::SUB_PLOTS {
-            if self.is_enabled(kind) {
-                out[count] = kind;
-                count += 1;
-            }
-        }
-        (out, count)
-    }
-
     pub fn reset_defaults(&mut self, kind: IndicatorKind) {
         match kind {
             IndicatorKind::Ma => {
@@ -421,8 +559,10 @@ pub struct CandlestickTabConfig {
     pub price_scale: PriceScaleMode,
     #[serde(rename = "time_zone", default)]
     pub time_zone: ChartTimeZone,
-    #[serde(rename = "subplot_weights", default)]
-    pub subplot_weights: SubplotWeights,
+    #[serde(rename = "pane_weights", default)]
+    pub pane_weights: PaneWeights,
+    #[serde(rename = "subplot_order", default)]
+    pub subplot_order: SubplotOrder,
     #[serde(rename = "indicator", default)]
     pub indicator: CandlestickIndicatorConfig,
 }
@@ -434,7 +574,8 @@ impl Default for CandlestickTabConfig {
             adjustment: Adjustment::None,
             price_scale: PriceScaleMode::Linear,
             time_zone: ChartTimeZone::Local,
-            subplot_weights: SubplotWeights::default(),
+            pane_weights: PaneWeights::default(),
+            subplot_order: SubplotOrder::default(),
             indicator: CandlestickIndicatorConfig::default(),
         }
     }
@@ -443,8 +584,22 @@ impl Default for CandlestickTabConfig {
 impl CandlestickTabConfig {
     pub fn sanitize(&mut self) {
         self.time_zone.sanitize();
-        self.subplot_weights.sanitize();
+        self.pane_weights.sanitize();
+        self.subplot_order.sanitize();
         self.indicator.sanitize();
+    }
+
+    pub fn active_panes(&self) -> ([PaneId; MAX_PANES], usize) {
+        let mut out = [PaneId::Main; MAX_PANES];
+        let mut count = 1usize;
+        let (subs, sub_count) = self.subplot_order.enabled_subplots(&self.indicator);
+        for &kind in subs.iter().take(sub_count) {
+            if let Some(pane) = PaneId::from_subplot(kind) {
+                out[count] = pane;
+                count += 1;
+            }
+        }
+        (out, count)
     }
 
     pub fn sanitize_for_route(
@@ -539,8 +694,12 @@ const fn default_timeframe() -> TimeFrame {
     TimeFrame::Minute1
 }
 
-const fn default_subplot_weight() -> u16 {
-    SUBPLOT_WEIGHT_DEFAULT
+const fn default_main_weight() -> u32 {
+    MAIN_WEIGHT_DEFAULT
+}
+
+const fn default_sub_weight() -> u32 {
+    SUB_WEIGHT_DEFAULT
 }
 
 const fn default_true() -> bool {

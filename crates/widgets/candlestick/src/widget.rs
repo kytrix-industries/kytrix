@@ -16,7 +16,6 @@ use market_model::{
 use rust_decimal::prelude::ToPrimitive as _;
 use smol_str::{SmolStr, format_smolstr};
 use ui::{
-    chart::ChartContent,
     controls::{
         button::{Button, ButtonTone},
         select::{Select, SelectOption, SelectTone},
@@ -35,15 +34,18 @@ use widget::prelude::*;
 
 use crate::{
     config::{
-        CandlestickTabConfig, ChartTimeZone, IndicatorKind, PriceScaleMode, SUBPLOT_WEIGHT_MAX,
-        SUBPLOT_WEIGHT_MIN, adjustment_label_key, quick_timeframes_for_route,
-        timeframe_short_label,
+        CandlestickTabConfig, ChartTimeZone, IndicatorKind, MAX_PANES, PaneId, PriceScaleMode,
+        adjustment_label_key, quick_timeframes_for_route, timeframe_short_label,
     },
     goto_popover::{GoToAction, GoToPopoverHandle, open_goto_popover},
     indicators::IndicatorEngine,
     modal::{IndicatorModal, IndicatorModalAction, apply_modal_action},
-    overlay::{PersistentChartOverlay, SplitterEvent, X_AXIS_HEIGHT, Y_AXIS_WIDTH},
-    scene::{BaseSceneOutput, SceneScratch, build_base_chart_scene, evaluate_crosshair},
+    overlay::{
+        PaneOverlayEvent, PersistentChartOverlay, SplitterEvent, X_AXIS_HEIGHT, Y_AXIS_WIDTH,
+    },
+    scene::{
+        MultiPaneSceneOutput, SceneScratch, build_chart_panes_scene, evaluate_crosshair,
+    },
     store::{
         CandleStore, CandlestickWarm, DEFAULT_STEP_PX, INITIAL_HISTORY_LIMIT, MAX_CANDLES,
         MIN_STEP_PX,
@@ -52,7 +54,10 @@ use crate::{
         TIME_ZONE_PRESETS, format_close_countdown, format_timezone_button_label,
         format_timezone_preset_label, now_unix_ms, resolve_utc_offset, timeframe_millis,
     },
-    viewport::{BandLayout, ChartViewport, YTransform},
+    viewport::{
+        ChartViewport, DirtyPanes, PANE_GAP_PX, PaneLayout, PaneYManual, YTransform,
+        effective_min_heights, resize_adjacent_pane_weights,
+    },
 };
 
 const TOP_TOOLBAR_HEIGHT: f32 = 30.0;
@@ -71,9 +76,14 @@ pub const fn supports_live_ticker_fusion(
 }
 
 static BASE_CHART_BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
+static PANE_CHART_BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn base_chart_builds_total() -> u64 {
     BASE_CHART_BUILD_COUNTER.load(Ordering::Relaxed)
+}
+
+pub fn pane_chart_builds_total() -> u64 {
+    PANE_CHART_BUILD_COUNTER.load(Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -123,23 +133,43 @@ enum UiAction {
     ToggleGoToPopover,
     GoToLatest,
     ResetXAxis,
-    ResetYAxis,
     Retry,
-    ChartPointerMove(LogicalPoint),
-    ChartPointerDown(LogicalPoint),
-    ChartPointerUp,
-    ChartPointerLeave,
-    ChartWheel {
+    PanePlotPointerMove {
+        slot: usize,
+        position: LogicalPoint,
+    },
+    PanePlotPointerDown {
+        slot: usize,
+        position: LogicalPoint,
+    },
+    PanePlotPointerUp {
+        slot: usize,
+    },
+    PanePlotPointerLeave {
+        slot: usize,
+    },
+    PanePlotWheel {
+        slot: usize,
         position: LogicalPoint,
         delta_x: f32,
         delta_y: f32,
     },
-    YAxisPointerDown {
+    PaneYAxisPointerDown {
+        slot: usize,
         position: LogicalPoint,
         click_count: u8,
     },
-    YAxisPointerMove(LogicalPoint),
-    YAxisPointerUp,
+    PaneYAxisPointerMove {
+        slot: usize,
+        position: LogicalPoint,
+    },
+    PaneYAxisPointerUp {
+        slot: usize,
+    },
+    PaneYAxisWheel {
+        slot: usize,
+        delta_y: f32,
+    },
     XAxisPointerDown {
         position: LogicalPoint,
         click_count: u8,
@@ -151,12 +181,16 @@ enum UiAction {
 #[derive(Clone, Copy, Debug)]
 enum DragState {
     CanvasPan {
+        slot: usize,
+        pane: PaneId,
         start_x: f32,
         start_y: f32,
         start_scroll: f32,
         start_y_manual: Option<(f64, f64)>,
     },
     YAxisScale {
+        slot: usize,
+        pane: PaneId,
         start_y: f32,
         start_range: (f64, f64),
     },
@@ -165,11 +199,15 @@ enum DragState {
         start_step: f32,
         start_scroll: f32,
     },
-    SubPlotResize {
-        splitter_idx: usize,
-        kind: IndicatorKind,
+    PaneResize {
+        divider_idx: usize,
+        upper: PaneId,
+        lower: PaneId,
         start_y: f32,
-        start_weight: u16,
+        start_upper_h: f32,
+        start_lower_h: f32,
+        start_upper_w: u32,
+        start_lower_w: u32,
     },
 }
 
@@ -179,10 +217,7 @@ pub struct CandlestickWidget {
     top_left: NodeId,
     top_right: NodeId,
     top_divider: NodeId,
-    plot_canvas_box: NodeId,
-    chart_node: NodeId,
-    yaxis_divider: NodeId,
-    yaxis_column: NodeId,
+    panes_stack: NodeId,
     xaxis_divider: NodeId,
     xaxis_and_corner: NodeId,
     xaxis_row: NodeId,
@@ -206,6 +241,7 @@ pub struct CandlestickWidget {
     modal_actions: Rc<RefCell<Vec<IndicatorModalAction>>>,
     goto_actions: Rc<RefCell<Vec<GoToAction>>>,
     splitter_events: Rc<RefCell<Vec<SplitterEvent>>>,
+    pane_events: Rc<RefCell<Vec<PaneOverlayEvent>>>,
 
     channel: WidgetChannel<FeedEvent>,
     streams: StreamScope<StreamSlot>,
@@ -224,20 +260,20 @@ pub struct CandlestickWidget {
     indicators: IndicatorEngine,
     viewport: ChartViewport,
     scratch: SceneScratch,
-    last_bands: BandLayout,
-    last_main_transform: Option<YTransform>,
-    last_sub_transforms: Vec<(IndicatorKind, YTransform)>,
+    last_layout: PaneLayout,
+    last_transforms: [Option<YTransform>; MAX_PANES],
     last_visible_start: usize,
     last_lod_active: bool,
     last_rendered_bars: usize,
     base_chart_builds: u64,
+    pane_chart_builds: u64,
 
-    hover_local: Option<LogicalPoint>,
+    hover_state: Option<(usize, LogicalPoint)>,
     last_legend_index: Option<usize>,
     drag_state: Option<DragState>,
-    last_plot_size: (f32, f32),
+    last_plot_w: f32,
+    last_stack_h: f32,
     last_custom_x_shown: bool,
-    last_custom_y_shown: bool,
 
     history_exhausted: bool,
     oldest_requested_before: Option<i64>,
@@ -253,6 +289,10 @@ pub struct CandlestickWidget {
 impl CandlestickWidget {
     pub fn base_chart_builds(&self) -> u64 {
         self.base_chart_builds
+    }
+
+    pub fn pane_chart_builds(&self) -> u64 {
+        self.pane_chart_builds
     }
 
     pub fn store_len(&self) -> usize {
@@ -317,6 +357,7 @@ impl InstrumentTabWidget for CandlestickWidget {
             Rc::new(RefCell::new(Vec::new()));
         let goto_actions: Rc<RefCell<Vec<GoToAction>>> = Rc::new(RefCell::new(Vec::new()));
         let splitter_events: Rc<RefCell<Vec<SplitterEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let pane_events: Rc<RefCell<Vec<PaneOverlayEvent>>> = Rc::new(RefCell::new(Vec::new()));
         let divider_col = ctx.ui.theme.palette.divider;
 
         let body_root = ctx.ui.mount_box(
@@ -384,64 +425,18 @@ impl InstrumentTabWidget for CandlestickWidget {
             VisualStyle::default(),
         );
 
-        let plot_and_yaxis = ctx.ui.mount_box(
+        let panes_stack = ctx.ui.mount_box(
             chart_region,
             LayoutStyle::default()
-                .row()
+                .column()
                 .flex_grow(1.0)
                 .width_percent(1.0)
                 .min_size(px(0.0), px(0.0))
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-
-        let plot_canvas_box = ctx.ui.mount_box(
-            plot_and_yaxis,
-            LayoutStyle::default()
-                .column()
-                .flex_grow(1.0)
-                .height_percent(1.0)
-                .min_size(px(0.0), px(0.0))
+                .gap(px(0.0), px(PANE_GAP_PX))
                 .relative()
                 .overflow_hidden(),
             VisualStyle::default(),
         );
-        ctx.ui.set_cursor(plot_canvas_box, Cursor::Crosshair);
-        ctx.ui.set_a11y(
-            plot_canvas_box,
-            accesskit::Role::Canvas,
-            ctx.text("widget.candlestick.chart"),
-            None,
-        );
-
-        let chart_node = ctx.ui.mount_chart(
-            plot_canvas_box,
-            ChartContent::default(),
-            LayoutStyle::default().fill(),
-        );
-        ctx.ui.window.set_pointer_transparent(chart_node, true);
-
-        let yaxis_divider = ctx.ui.mount_box(
-            plot_and_yaxis,
-            LayoutStyle::default()
-                .width(px(1.0))
-                .height_percent(1.0)
-                .flex_shrink(0.0),
-            VisualStyle::default().with_background(divider_col),
-        );
-
-        let yaxis_column = ctx.ui.mount_box(
-            plot_and_yaxis,
-            LayoutStyle::default()
-                .column()
-                .width(px(Y_AXIS_WIDTH))
-                .height_percent(1.0)
-                .flex_shrink(0.0)
-                .relative()
-                .overflow_hidden(),
-            VisualStyle::default(),
-        );
-        ctx.ui.set_cursor(yaxis_column, Cursor::ResizeNs);
 
         let xaxis_divider = ctx.ui.mount_box(
             chart_region,
@@ -555,25 +550,34 @@ impl InstrumentTabWidget for CandlestickWidget {
 
         let overlay = PersistentChartOverlay::mount(
             &mut ctx.ui,
-            plot_canvas_box,
-            yaxis_column,
+            panes_stack,
             xaxis_row,
+            &ctx.host.language,
             Rc::clone(&splitter_events),
+            Rc::clone(&pane_events),
         );
 
         let has_candles = Rc::new(Cell::new(false));
-        wire_plot_events(
-            &mut ctx.ui,
-            plot_canvas_box,
-            Rc::clone(&actions),
-            Rc::clone(&has_candles),
-        );
-        wire_yaxis_events(&mut ctx.ui, yaxis_column, Rc::clone(&actions));
+        for slot in 0..MAX_PANES {
+            wire_pane_plot_events(
+                &mut ctx.ui,
+                slot,
+                overlay.pane_plot_node(slot),
+                Rc::clone(&actions),
+                Rc::clone(&has_candles),
+            );
+            wire_pane_yaxis_events(
+                &mut ctx.ui,
+                slot,
+                overlay.pane_yaxis_node(slot),
+                Rc::clone(&actions),
+            );
+        }
         wire_xaxis_events(&mut ctx.ui, xaxis_row, Rc::clone(&actions));
 
         let vp = ctx.ui.window.viewport();
         let est_plot_w = (vp.width.value() - Y_AXIS_WIDTH - 24.0).max(200.0);
-        let est_plot_h =
+        let est_stack_h =
             (vp.height.value() - TOP_TOOLBAR_HEIGHT - BOTTOM_TOOLBAR_HEIGHT - X_AXIS_HEIGHT - 40.0)
                 .max(160.0);
 
@@ -587,10 +591,7 @@ impl InstrumentTabWidget for CandlestickWidget {
             top_left,
             top_right,
             top_divider,
-            plot_canvas_box,
-            chart_node,
-            yaxis_divider,
-            yaxis_column,
+            panes_stack,
             xaxis_divider,
             xaxis_and_corner,
             xaxis_row,
@@ -611,6 +612,7 @@ impl InstrumentTabWidget for CandlestickWidget {
             modal_actions,
             goto_actions,
             splitter_events,
+            pane_events,
             channel,
             streams,
             rpc,
@@ -626,19 +628,19 @@ impl InstrumentTabWidget for CandlestickWidget {
             indicators: IndicatorEngine::default(),
             viewport: ChartViewport::default(),
             scratch: SceneScratch::default(),
-            last_bands: BandLayout::default(),
-            last_main_transform: None,
-            last_sub_transforms: Vec::new(),
+            last_layout: PaneLayout::default(),
+            last_transforms: [None; MAX_PANES],
             last_visible_start: 0,
             last_lod_active: false,
             last_rendered_bars: 0,
             base_chart_builds: 0,
-            hover_local: None,
+            pane_chart_builds: 0,
+            hover_state: None,
             last_legend_index: None,
             drag_state: None,
-            last_plot_size: (est_plot_w, est_plot_h),
+            last_plot_w: est_plot_w,
+            last_stack_h: est_stack_h,
             last_custom_x_shown: false,
-            last_custom_y_shown: false,
             history_exhausted: false,
             oldest_requested_before: None,
             pending_anchor_target: None,
@@ -692,7 +694,7 @@ impl InstrumentTabWidget for CandlestickWidget {
         self.stop_network();
         self.close_all_popups(ctx);
         self.release_active_drag(ctx);
-        self.hover_local = None;
+        self.hover_state = None;
         self.last_legend_index = None;
         self.store.clear();
         self.has_candles.set(false);
@@ -734,7 +736,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                 step_px: DEFAULT_STEP_PX,
                 scroll_offset: 0.0,
                 x_custom_zoom: false,
-                y_manual: None,
+                y_manual: PaneYManual::default(),
             };
             false
         };
@@ -773,7 +775,10 @@ impl InstrumentTabWidget for CandlestickWidget {
         let mut needs_top_toolbar = false;
         let mut needs_bottom_toolbar = false;
         let mut needs_status_overlay = false;
-        let mut needs_base_chart = false;
+        let mut dirty_panes = DirtyPanes::NONE;
+        let mut rebuild_x_ticks = false;
+        let mut relayout_panes = false;
+        let mut force_legend = false;
         let mut needs_crosshair_only = false;
         let mut needs_status_dot = false;
 
@@ -787,17 +792,20 @@ impl InstrumentTabWidget for CandlestickWidget {
             self.reconcile_catalog_change(active_tab, ctx);
         }
 
-        if let Some(geom) = ctx.ui.window.node_geometry(self.plot_canvas_box) {
-            let w = geom.world_rect.size.width.value();
-            let h = geom.world_rect.size.height.value();
-            if w > 10.0
-                && h > 10.0
-                && ((w - self.last_plot_size.0).abs() > 1.0
-                    || (h - self.last_plot_size.1).abs() > 1.0)
+        if let Some(geom) = ctx.ui.window.node_geometry(self.panes_stack) {
+            let sw = geom.world_rect.size.width.value();
+            let sh = geom.world_rect.size.height.value();
+            let pw = (sw - Y_AXIS_WIDTH - 1.0).max(20.0);
+            if sw > 20.0
+                && sh > 20.0
+                && ((pw - self.last_plot_w).abs() > 1.0 || (sh - self.last_stack_h).abs() > 1.0)
             {
-                self.last_plot_size = (w, h);
-                self.viewport.clamp(self.store.len(), w);
-                needs_base_chart = true;
+                self.last_plot_w = pw;
+                self.last_stack_h = sh;
+                self.viewport.clamp(self.store.len(), pw);
+                dirty_panes = DirtyPanes::ALL;
+                rebuild_x_ticks = true;
+                relayout_panes = true;
             }
         }
 
@@ -808,50 +816,78 @@ impl InstrumentTabWidget for CandlestickWidget {
                 SplitterEvent::Hover(idx, hovered) => {
                     self.overlay
                         .set_splitter_hovered(ctx.ui.window, &ctx.ui.theme, idx, hovered);
+                    if hovered && self.hover_state.take().is_some() {
+                        needs_crosshair_only = true;
+                    }
                 }
                 SplitterEvent::Down(idx, pos) => {
-                    if let Some(div) = self.last_bands.dividers.get(idx)
+                    if let Some(div) = self.last_layout.active_dividers().get(idx).copied()
+                        && idx + 1 < self.last_layout.count
                         && let Some(handle) = self.overlay.splitter_node(idx)
                     {
-                        self.drag_state = Some(DragState::SubPlotResize {
-                            splitter_idx: idx,
-                            kind: div.subplot_kind,
+                        let upper_rect = self.last_layout.panes[idx];
+                        let lower_rect = self.last_layout.panes[idx + 1];
+                        self.drag_state = Some(DragState::PaneResize {
+                            divider_idx: idx,
+                            upper: div.upper_pane,
+                            lower: div.lower_pane,
                             start_y: pos.y.value(),
-                            start_weight: active_tab.config.subplot_weights.get(div.subplot_kind),
+                            start_upper_h: upper_rect.height,
+                            start_lower_h: lower_rect.height,
+                            start_upper_w: active_tab.config.pane_weights.get(div.upper_pane),
+                            start_lower_w: active_tab.config.pane_weights.get(div.lower_pane),
                         });
                         ctx.ui
                             .window
                             .capture_pointer_with_cursor(handle, Cursor::Grabbing);
                         self.overlay
                             .set_splitter_dragging(ctx.ui.window, &ctx.ui.theme, Some(idx));
+                        self.hover_state = None;
                         needs_crosshair_only = true;
                     }
                 }
                 SplitterEvent::Move(idx, pos) => {
-                    if let Some(DragState::SubPlotResize {
-                        splitter_idx,
-                        kind,
+                    if let Some(DragState::PaneResize {
+                        divider_idx,
+                        upper,
+                        lower,
                         start_y,
-                        start_weight,
+                        start_upper_h,
+                        start_lower_h,
+                        start_upper_w,
+                        start_lower_w,
                     }) = self.drag_state
-                        && splitter_idx == idx
+                        && divider_idx == idx
                     {
                         let dy = pos.y.value() - start_y;
-                        let plot_h = self.last_plot_size.1.max(100.0);
-                        let delta_weight = (-dy / plot_h * 1000.0).round() as i32;
-                        let next_w = (i32::from(start_weight) + delta_weight)
-                            .clamp(i32::from(SUBPLOT_WEIGHT_MIN), i32::from(SUBPLOT_WEIGHT_MAX))
-                            as u16;
-                        if active_tab.config.subplot_weights.get(kind) != next_w {
-                            active_tab.config.subplot_weights.set(kind, next_w);
+                        let (active_arr, active_count) = active_tab.config.active_panes();
+                        let total_gap =
+                            PANE_GAP_PX * (active_count.saturating_sub(1) as f32);
+                        let usable_h = (self.last_stack_h - total_gap).max(20.0);
+                        let mins = effective_min_heights(usable_h, &active_arr[..active_count]);
+                        let min_upper = mins.get(idx).copied().unwrap_or(44.0);
+                        let min_lower = mins.get(idx + 1).copied().unwrap_or(44.0);
+                        if resize_adjacent_pane_weights(
+                            &mut active_tab.config.pane_weights,
+                            upper,
+                            lower,
+                            start_upper_h,
+                            start_lower_h,
+                            start_upper_w,
+                            start_lower_w,
+                            dy,
+                            min_upper,
+                            min_lower,
+                        ) {
                             self.persist_config(active_tab, ctx);
-                            needs_base_chart = true;
+                            relayout_panes = true;
+                            dirty_panes.merge(DirtyPanes::pair(upper, lower));
                         }
                     }
                 }
                 SplitterEvent::Up(idx) => {
-                    if let Some(DragState::SubPlotResize { splitter_idx, .. }) = self.drag_state
-                        && splitter_idx == idx
+                    if let Some(DragState::PaneResize { divider_idx, .. }) = self.drag_state
+                        && divider_idx == idx
                     {
                         self.drag_state = None;
                         if let Some(handle) = self.overlay.splitter_node(idx) {
@@ -860,6 +896,68 @@ impl InstrumentTabWidget for CandlestickWidget {
                         self.overlay
                             .set_splitter_dragging(ctx.ui.window, &ctx.ui.theme, None);
                         needs_crosshair_only = true;
+                    }
+                }
+            }
+        }
+
+        let pane_evs: Vec<PaneOverlayEvent> = std::mem::take(&mut *self.pane_events.borrow_mut());
+        for pev in pane_evs {
+            match pev {
+                PaneOverlayEvent::WrapperHover(slot, hovered) => {
+                    if hovered {
+                        self.overlay.sync_wrapper_hover(ctx.ui.window, Some(slot));
+                    } else if self.overlay.hovered_wrapper_slot() == Some(slot) {
+                        self.overlay.sync_wrapper_hover(ctx.ui.window, None);
+                    }
+                }
+                PaneOverlayEvent::ResetAutoY(slot) => {
+                    if let Some(rect) = self.last_layout.active_panes().get(slot)
+                        && self.viewport.reset_pane_y(rect.pane)
+                    {
+                        dirty_panes.insert(rect.pane);
+                    }
+                }
+                PaneOverlayEvent::MoveSubplot(slot, delta) => {
+                    if let Some(rect) = self.last_layout.active_panes().get(slot)
+                        && let Some(kind) = rect.pane.subplot_kind()
+                        && active_tab.config.subplot_order.move_enabled(
+                            &active_tab.config.indicator,
+                            kind,
+                            delta,
+                        )
+                    {
+                        self.persist_config(active_tab, ctx);
+                        self.overlay.sync_wrapper_hover(ctx.ui.window, None);
+                        self.hover_state = None;
+                        relayout_panes = true;
+                        dirty_panes = DirtyPanes::ALL;
+                        force_legend = true;
+                    }
+                }
+                PaneOverlayEvent::CloseSubplot(slot) => {
+                    if let Some(rect) = self.last_layout.active_panes().get(slot)
+                        && let Some(kind) = rect.pane.subplot_kind()
+                    {
+                        active_tab.config.indicator.set_enabled(kind, false);
+                        self.viewport.reset_pane_y(rect.pane);
+                        self.persist_config(active_tab, ctx);
+                        self.indicators
+                            .recompute_all(&self.store, &active_tab.config.indicator);
+                        self.overlay.sync_wrapper_hover(ctx.ui.window, None);
+                        self.hover_state = None;
+                        if let Some(modal) = &mut self.indicator_modal {
+                            modal.refresh_list(
+                                &mut ctx.ui,
+                                &active_tab.config.indicator,
+                                &ctx.host.language,
+                                Rc::clone(&self.modal_actions),
+                            );
+                        }
+                        needs_top_toolbar = true;
+                        relayout_panes = true;
+                        dirty_panes = DirtyPanes::ALL;
+                        force_legend = true;
                     }
                 }
             }
@@ -895,16 +993,17 @@ impl InstrumentTabWidget for CandlestickWidget {
                 UiAction::SelectPriceScale(mode) => {
                     if active_tab.config.price_scale != mode {
                         active_tab.config.price_scale = mode;
-                        self.viewport.reset_y();
+                        self.viewport.reset_pane_y(PaneId::Main);
                         self.persist_config(active_tab, ctx);
-                        needs_base_chart = true;
+                        dirty_panes.insert(PaneId::Main);
                     }
                 }
                 UiAction::SelectTimeZone(tz) => {
                     if active_tab.config.time_zone != tz {
                         active_tab.config.time_zone = tz;
                         self.persist_config(active_tab, ctx);
-                        needs_base_chart = true;
+                        rebuild_x_ticks = true;
+                        dirty_panes.insert(PaneId::Main);
                     }
                 }
                 UiAction::OpenIndicatorModal => {
@@ -946,85 +1045,99 @@ impl InstrumentTabWidget for CandlestickWidget {
                         self.restart_for_config_change(active_tab, ctx);
                     } else if !self.store.is_empty() {
                         self.viewport.jump_to_latest();
-                        needs_base_chart = true;
+                        dirty_panes = DirtyPanes::ALL;
+                        rebuild_x_ticks = true;
                     }
                 }
                 UiAction::ResetXAxis => {
-                    self.viewport
-                        .reset_x(self.store.len(), self.last_plot_size.0);
+                    self.viewport.reset_x(self.store.len(), self.last_plot_w);
                     needs_bottom_toolbar = true;
-                    needs_base_chart = true;
-                }
-                UiAction::ResetYAxis => {
-                    self.viewport.reset_y();
-                    needs_bottom_toolbar = true;
-                    needs_base_chart = true;
+                    dirty_panes = DirtyPanes::ALL;
+                    rebuild_x_ticks = true;
                 }
                 UiAction::Retry => {
                     self.retry_active(active_tab, ctx);
                 }
-                UiAction::ChartPointerDown(pos) => {
-                    if !self.store.is_empty() {
+                UiAction::PanePlotPointerDown { slot, position } => {
+                    if !self.store.is_empty()
+                        && let Some(rect) = self.last_layout.active_panes().get(slot)
+                    {
                         self.drag_state = Some(DragState::CanvasPan {
-                            start_x: pos.x.value(),
-                            start_y: pos.y.value(),
+                            slot,
+                            pane: rect.pane,
+                            start_x: position.x.value(),
+                            start_y: position.y.value(),
                             start_scroll: self.viewport.scroll_offset,
-                            start_y_manual: self.viewport.y_manual,
+                            start_y_manual: self.viewport.y_manual_for(rect.pane),
                         });
-                        ctx.ui
-                            .window
-                            .capture_pointer_with_cursor(self.plot_canvas_box, Cursor::Grabbing);
+                        ctx.ui.window.capture_pointer_with_cursor(
+                            self.overlay.pane_plot_node(slot),
+                            Cursor::Grabbing,
+                        );
                         needs_crosshair_only = true;
                     }
                 }
-                UiAction::ChartPointerMove(pos) => {
-                    if let Some(local) = self.to_plot_local(ctx, pos) {
-                        self.hover_local = Some(local);
-                        if let Some(DragState::CanvasPan {
-                            start_x,
-                            start_y,
-                            start_scroll,
-                            start_y_manual,
-                        }) = self.drag_state
-                        {
-                            let dx = pos.x.value() - start_x;
-                            let mut changed = self.viewport.pan_from(
+                UiAction::PanePlotPointerMove { slot, position } => {
+                    if let Some(DragState::CanvasPan {
+                        slot: drag_slot,
+                        pane,
+                        start_x,
+                        start_y,
+                        start_scroll,
+                        start_y_manual,
+                    }) = self.drag_state
+                    {
+                        if drag_slot == slot {
+                            let dx = position.x.value() - start_x;
+                            let x_changed = self.viewport.pan_from(
                                 start_scroll,
                                 dx,
                                 self.store.len(),
-                                self.last_plot_size.0,
+                                self.last_plot_w,
                             );
-                            if let Some(y_range) = start_y_manual {
-                                let dy = pos.y.value() - start_y;
-                                if self.viewport.pan_manual_y(
-                                    y_range,
-                                    dy,
-                                    self.last_bands.main.draw_height,
-                                ) {
-                                    changed = true;
-                                }
+                            let mut y_changed = false;
+                            if let Some(y_range) = start_y_manual
+                                && let Some(rect) = self.last_layout.rect_of(pane)
+                            {
+                                let dy = position.y.value() - start_y;
+                                y_changed =
+                                    self.viewport
+                                        .pan_pane_y(pane, y_range, dy, rect.draw_height);
                             }
-                            if changed {
-                                needs_base_chart = true;
+                            if x_changed {
+                                dirty_panes = DirtyPanes::ALL;
+                                rebuild_x_ticks = true;
+                            } else if y_changed {
+                                dirty_panes.insert(pane);
                             }
-                        } else {
-                            needs_crosshair_only = true;
                         }
+                    } else if slot < self.last_layout.count
+                        && let Some(local) = self.to_pane_plot_local(ctx, slot, position)
+                    {
+                        self.hover_state = Some((slot, local));
+                        needs_crosshair_only = true;
                     }
                 }
-                UiAction::ChartPointerUp => {
-                    if matches!(self.drag_state, Some(DragState::CanvasPan { .. })) {
+                UiAction::PanePlotPointerUp { slot } => {
+                    if matches!(self.drag_state, Some(DragState::CanvasPan { slot: s, .. }) if s == slot)
+                    {
                         self.drag_state = None;
-                        ctx.ui.window.release_pointer(self.plot_canvas_box);
+                        ctx.ui
+                            .window
+                            .release_pointer(self.overlay.pane_plot_node(slot));
                         needs_crosshair_only = true;
                     }
                 }
-                UiAction::ChartPointerLeave => {
-                    if self.drag_state.is_none() && self.hover_local.take().is_some() {
+                UiAction::PanePlotPointerLeave { slot } => {
+                    if self.drag_state.is_none()
+                        && self.hover_state.is_some_and(|(s, _)| s == slot)
+                    {
+                        self.hover_state = None;
                         needs_crosshair_only = true;
                     }
                 }
-                UiAction::ChartWheel {
+                UiAction::PanePlotWheel {
+                    slot,
                     position,
                     delta_x,
                     delta_y,
@@ -1036,54 +1149,80 @@ impl InstrumentTabWidget for CandlestickWidget {
                             delta_x
                         };
                         let anchor_x = self
-                            .to_plot_local(ctx, position)
-                            .map_or(self.last_plot_size.0, |p| p.x.value());
+                            .to_pane_plot_local(ctx, slot, position)
+                            .map_or(self.last_plot_w, |p| p.x.value());
                         if self.viewport.zoom_at(
                             delta,
                             anchor_x,
                             self.store.len(),
-                            self.last_plot_size.0,
+                            self.last_plot_w,
                         ) {
-                            needs_base_chart = true;
+                            dirty_panes = DirtyPanes::ALL;
+                            rebuild_x_ticks = true;
                         }
                     }
                 }
-                UiAction::YAxisPointerDown {
+                UiAction::PaneYAxisPointerDown {
+                    slot,
                     position,
                     click_count,
                 } => {
-                    if click_count >= 2 {
-                        if self.viewport.has_custom_y() {
-                            self.viewport.reset_y();
-                            needs_bottom_toolbar = true;
-                            needs_base_chart = true;
+                    if let Some(rect) = self.last_layout.active_panes().get(slot).copied() {
+                        if click_count >= 2 {
+                            if self.viewport.reset_pane_y(rect.pane) {
+                                dirty_panes.insert(rect.pane);
+                            }
+                        } else if let Some(tr) = self.last_transforms[rect.pane.index()] {
+                            self.drag_state = Some(DragState::YAxisScale {
+                                slot,
+                                pane: rect.pane,
+                                start_y: position.y.value(),
+                                start_range: (tr.domain_min, tr.domain_max),
+                            });
+                            ctx.ui
+                                .window
+                                .capture_pointer(self.overlay.pane_yaxis_node(slot));
+                            self.hover_state = None;
+                            needs_crosshair_only = true;
                         }
-                    } else if let Some(tr) = self.last_main_transform {
-                        self.drag_state = Some(DragState::YAxisScale {
-                            start_y: position.y.value(),
-                            start_range: (tr.domain_min, tr.domain_max),
-                        });
-                        ctx.ui.window.capture_pointer(self.yaxis_column);
-                        needs_crosshair_only = true;
                     }
                 }
-                UiAction::YAxisPointerMove(pos) => {
+                UiAction::PaneYAxisPointerMove { slot, position } => {
                     if let Some(DragState::YAxisScale {
+                        slot: ds,
+                        pane,
                         start_y,
                         start_range,
                     }) = self.drag_state
+                        && ds == slot
                     {
-                        let dy = pos.y.value() - start_y;
-                        if self.viewport.scale_manual_y(start_range, dy) {
-                            needs_base_chart = true;
+                        let dy = position.y.value() - start_y;
+                        if self.viewport.scale_pane_y(pane, start_range, dy) {
+                            dirty_panes.insert(pane);
                         }
                     }
                 }
-                UiAction::YAxisPointerUp => {
-                    if matches!(self.drag_state, Some(DragState::YAxisScale { .. })) {
+                UiAction::PaneYAxisPointerUp { slot } => {
+                    if matches!(self.drag_state, Some(DragState::YAxisScale { slot: s, .. }) if s == slot)
+                    {
                         self.drag_state = None;
-                        ctx.ui.window.release_pointer(self.yaxis_column);
+                        ctx.ui
+                            .window
+                            .release_pointer(self.overlay.pane_yaxis_node(slot));
                         needs_crosshair_only = true;
+                    }
+                }
+                UiAction::PaneYAxisWheel { slot, delta_y } => {
+                    if !self.store.is_empty()
+                        && let Some(rect) = self.last_layout.active_panes().get(slot).copied()
+                        && let Some(tr) = self.last_transforms[rect.pane.index()]
+                        && self.viewport.wheel_scale_pane_y(
+                            rect.pane,
+                            (tr.domain_min, tr.domain_max),
+                            delta_y,
+                        )
+                    {
+                        dirty_panes.insert(rect.pane);
                     }
                 }
                 UiAction::XAxisPointerDown {
@@ -1091,10 +1230,10 @@ impl InstrumentTabWidget for CandlestickWidget {
                     click_count,
                 } => {
                     if click_count >= 2 {
-                        self.viewport
-                            .reset_x(self.store.len(), self.last_plot_size.0);
+                        self.viewport.reset_x(self.store.len(), self.last_plot_w);
                         needs_bottom_toolbar = true;
-                        needs_base_chart = true;
+                        dirty_panes = DirtyPanes::ALL;
+                        rebuild_x_ticks = true;
                     } else if !self.store.is_empty() {
                         self.drag_state = Some(DragState::XAxisZoom {
                             start_x: position.x.value(),
@@ -1102,6 +1241,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                             start_scroll: self.viewport.scroll_offset,
                         });
                         ctx.ui.window.capture_pointer(self.xaxis_row);
+                        self.hover_state = None;
                         needs_crosshair_only = true;
                     }
                 }
@@ -1118,9 +1258,10 @@ impl InstrumentTabWidget for CandlestickWidget {
                             start_scroll,
                             dx,
                             self.store.len(),
-                            self.last_plot_size.0,
+                            self.last_plot_w,
                         ) {
-                            needs_base_chart = true;
+                            dirty_panes = DirtyPanes::ALL;
+                            rebuild_x_ticks = true;
                         }
                     }
                 }
@@ -1148,7 +1289,8 @@ impl InstrumentTabWidget for CandlestickWidget {
                     } else {
                         self.close_goto_popover(ctx, true);
                         if self.jump_to_timestamp(ts, active_tab, ctx) {
-                            needs_base_chart = true;
+                            dirty_panes = DirtyPanes::ALL;
+                            rebuild_x_ticks = true;
                         }
                     }
                 }
@@ -1205,7 +1347,36 @@ impl InstrumentTabWidget for CandlestickWidget {
                         self.indicators
                             .recompute_all(&self.store, &active_tab.config.indicator);
                         needs_top_toolbar = true;
-                        needs_base_chart = true;
+                        force_legend = true;
+
+                        match other {
+                            IndicatorModalAction::SetEnabled(kind, enabled) => {
+                                if !enabled
+                                    && let Some(pane) = PaneId::from_subplot(kind)
+                                {
+                                    self.viewport.reset_pane_y(pane);
+                                }
+                                if PaneId::from_subplot(kind).is_some() {
+                                    relayout_panes = true;
+                                    dirty_panes = DirtyPanes::ALL;
+                                } else {
+                                    dirty_panes.insert(PaneId::Main);
+                                }
+                            }
+                            other_param => {
+                                if let Some(kind) = modal_action_indicator(&other_param) {
+                                    if let Some(pane) = PaneId::from_subplot(kind) {
+                                        self.viewport.reset_pane_y(pane);
+                                        dirty_panes.insert(pane);
+                                    } else {
+                                        dirty_panes.insert(PaneId::Main);
+                                    }
+                                } else {
+                                    dirty_panes = DirtyPanes::ALL;
+                                }
+                            }
+                        }
+
                         if let Some(modal) = &mut self.indicator_modal {
                             if refresh_list {
                                 modal.refresh_list(
@@ -1259,7 +1430,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                         continue;
                     }
                     self.store.merge_initial_history(candles);
-                    self.viewport.clamp(self.store.len(), self.last_plot_size.0);
+                    self.viewport.clamp(self.store.len(), self.last_plot_w);
                     self.indicators
                         .recompute_all(&self.store, &active_tab.config.indicator);
                     self.last_error = None;
@@ -1271,7 +1442,10 @@ impl InstrumentTabWidget for CandlestickWidget {
                     }
                     self.sync_countdown_timer(active_tab.config.timeframe);
                     needs_status_overlay = true;
-                    needs_base_chart = true;
+                    relayout_panes = true;
+                    dirty_panes = DirtyPanes::ALL;
+                    rebuild_x_ticks = true;
+                    force_legend = true;
                 }
                 FeedEvent::LiveCandle(candle) => {
                     if self.store.historical_anchor().is_some() {
@@ -1286,7 +1460,7 @@ impl InstrumentTabWidget for CandlestickWidget {
                         if outcome.appended_new_bar && self.viewport.scroll_offset > 0.0 {
                             self.viewport.scroll_offset += 1.0;
                         }
-                        self.viewport.clamp(self.store.len(), self.last_plot_size.0);
+                        self.viewport.clamp(self.store.len(), self.last_plot_w);
                         if outcome.tail_only && !was_empty {
                             self.indicators.update_tail(
                                 &self.store,
@@ -1300,7 +1474,12 @@ impl InstrumentTabWidget for CandlestickWidget {
                         if outcome.appended_new_bar || !self.countdown_active {
                             self.sync_countdown_timer(active_tab.config.timeframe);
                         }
-                        needs_base_chart = true;
+                        if was_empty {
+                            relayout_panes = true;
+                        }
+                        dirty_panes = DirtyPanes::ALL;
+                        rebuild_x_ticks = outcome.appended_new_bar || was_empty;
+                        force_legend = true;
                     }
                     if was_empty || self.waiting_reason.is_some() || self.last_error.is_some() {
                         self.waiting_reason = None;
@@ -1333,7 +1512,8 @@ impl InstrumentTabWidget for CandlestickWidget {
                             &active_tab.config.indicator,
                             false,
                         );
-                        needs_base_chart = true;
+                        dirty_panes = DirtyPanes::ALL;
+                        force_legend = true;
                     }
                 }
                 FeedEvent::TickerEnded => {
@@ -1374,10 +1554,12 @@ impl InstrumentTabWidget for CandlestickWidget {
                             self.history_exhausted = true;
                         }
                         if inserted > 0 {
-                            self.viewport.clamp(self.store.len(), self.last_plot_size.0);
+                            self.viewport.clamp(self.store.len(), self.last_plot_w);
                             self.indicators
                                 .recompute_all(&self.store, &active_tab.config.indicator);
-                            needs_base_chart = true;
+                            dirty_panes = DirtyPanes::ALL;
+                            rebuild_x_ticks = true;
+                            force_legend = true;
                         }
                     }
                     Err(_) => {
@@ -1397,21 +1579,23 @@ impl InstrumentTabWidget for CandlestickWidget {
                             self.viewport.center_on_index(
                                 idx,
                                 self.store.len(),
-                                self.last_plot_size.0,
+                                self.last_plot_w,
                             );
                         }
                         self.waiting_reason = None;
                         self.last_error = None;
                         needs_status_overlay = true;
-                        needs_base_chart = true;
+                        relayout_panes = true;
+                        dirty_panes = DirtyPanes::ALL;
+                        rebuild_x_ticks = true;
+                        force_legend = true;
                     }
                 }
             }
         }
 
         let custom_x = self.viewport.has_custom_x();
-        let custom_y = self.viewport.has_custom_y();
-        if custom_x != self.last_custom_x_shown || custom_y != self.last_custom_y_shown {
+        if custom_x != self.last_custom_x_shown {
             needs_bottom_toolbar = true;
         }
 
@@ -1427,9 +1611,9 @@ impl InstrumentTabWidget for CandlestickWidget {
             self.rebuild_status_overlay(ctx);
         }
 
-        if needs_base_chart {
-            self.render_base_chart(active_tab, ctx);
-            self.update_crosshair_and_legends(active_tab, ctx, true);
+        if !dirty_panes.is_empty() || rebuild_x_ticks || relayout_panes {
+            self.render_panes(active_tab, ctx, dirty_panes, rebuild_x_ticks, relayout_panes);
+            self.update_crosshair_and_legends(active_tab, ctx, force_legend);
             if !self.store.is_empty() && self.last_visible_start <= PREFETCH_EDGE_BARS {
                 self.maybe_prefetch_older_history(active_tab, ctx);
             }
@@ -1465,7 +1649,6 @@ impl InstrumentTabWidget for CandlestickWidget {
         let p = ctx.ui.theme.palette;
         let div_vis = VisualStyle::default().with_background(p.divider);
         ctx.ui.set_visual_style(self.top_divider, div_vis.clone());
-        ctx.ui.set_visual_style(self.yaxis_divider, div_vis.clone());
         ctx.ui.set_visual_style(self.xaxis_divider, div_vis.clone());
         ctx.ui
             .set_visual_style(self.corner_divider, div_vis.clone());
@@ -1473,21 +1656,15 @@ impl InstrumentTabWidget for CandlestickWidget {
         let flat = ctx.ui.theme.surface_visual(SurfaceRole::FlatRow);
         ctx.ui.set_visual_style(self.top_toolbar, flat.clone());
         ctx.ui.set_visual_style(self.bottom_toolbar, flat);
-        self.overlay.apply_theme(ctx.ui.window, &ctx.ui.theme);
-
-        ctx.ui.set_a11y(
-            self.plot_canvas_box,
-            accesskit::Role::Canvas,
-            ctx.text("widget.candlestick.chart"),
-            None,
-        );
+        self.overlay
+            .apply_theme_and_locale(&mut ctx.ui, &ctx.host.language);
 
         self.rebuild_top_toolbar(active_tab, ctx);
         if self.chrome_visible {
             self.rebuild_bottom_toolbar(active_tab, ctx);
         }
         self.rebuild_status_overlay(ctx);
-        self.render_base_chart(active_tab, ctx);
+        self.render_panes(active_tab, ctx, DirtyPanes::ALL, true, true);
         self.update_crosshair_and_legends(active_tab, ctx, true);
     }
 
@@ -1519,17 +1696,21 @@ impl CandlestickWidget {
 
     fn release_active_drag(&mut self, ctx: &mut WidgetContext<'_>) {
         match self.drag_state.take() {
-            Some(DragState::CanvasPan { .. }) => {
-                ctx.ui.window.release_pointer(self.plot_canvas_box);
+            Some(DragState::CanvasPan { slot, .. }) => {
+                ctx.ui
+                    .window
+                    .release_pointer(self.overlay.pane_plot_node(slot));
             }
-            Some(DragState::YAxisScale { .. }) => {
-                ctx.ui.window.release_pointer(self.yaxis_column);
+            Some(DragState::YAxisScale { slot, .. }) => {
+                ctx.ui
+                    .window
+                    .release_pointer(self.overlay.pane_yaxis_node(slot));
             }
             Some(DragState::XAxisZoom { .. }) => {
                 ctx.ui.window.release_pointer(self.xaxis_row);
             }
-            Some(DragState::SubPlotResize { splitter_idx, .. }) => {
-                if let Some(handle) = self.overlay.splitter_node(splitter_idx) {
+            Some(DragState::PaneResize { divider_idx, .. }) => {
+                if let Some(handle) = self.overlay.splitter_node(divider_idx) {
                     ctx.ui.window.release_pointer(handle);
                 }
                 self.overlay
@@ -1562,23 +1743,6 @@ impl CandlestickWidget {
         }
         self.chrome_visible = visible;
         if visible {
-            ctx.ui.set_layout_style(
-                self.yaxis_divider,
-                LayoutStyle::default()
-                    .width(px(1.0))
-                    .height_percent(1.0)
-                    .flex_shrink(0.0),
-            );
-            ctx.ui.set_layout_style(
-                self.yaxis_column,
-                LayoutStyle::default()
-                    .column()
-                    .width(px(Y_AXIS_WIDTH))
-                    .height_percent(1.0)
-                    .flex_shrink(0.0)
-                    .relative()
-                    .overflow_hidden(),
-            );
             ctx.ui.set_layout_style(
                 self.xaxis_divider,
                 LayoutStyle::default()
@@ -1617,8 +1781,6 @@ impl CandlestickWidget {
             );
         } else {
             let hidden = LayoutStyle::default().display_none();
-            ctx.ui.set_layout_style(self.yaxis_divider, hidden.clone());
-            ctx.ui.set_layout_style(self.yaxis_column, hidden.clone());
             ctx.ui.set_layout_style(self.xaxis_divider, hidden.clone());
             ctx.ui
                 .set_layout_style(self.xaxis_and_corner, hidden.clone());
@@ -1643,7 +1805,7 @@ impl CandlestickWidget {
                 && let Some(idx) = self.store.nearest_index_for_timestamp(target_ts)
             {
                 self.viewport
-                    .center_on_index(idx, self.store.len(), self.last_plot_size.0);
+                    .center_on_index(idx, self.store.len(), self.last_plot_w);
                 return true;
             }
         }
@@ -1713,7 +1875,7 @@ impl CandlestickWidget {
             self.supported_timeframes = vec![tab.config.timeframe];
             self.supported_adjustments = vec![Adjustment::None];
             self.feed_status = FeedStatus::Disconnected;
-            self.clear_chart_surface(ctx);
+            self.clear_chart_surface(ctx, false);
             self.rebuild_top_toolbar(tab, ctx);
             ctx.ui.clear_children(self.bottom_left);
             ctx.ui.clear_children(self.bottom_right);
@@ -1773,12 +1935,12 @@ impl CandlestickWidget {
                 .recompute_all(&self.store, &tab.config.indicator);
             self.feed_status = FeedStatus::Reconnecting { attempt: 1, max: 3 };
             self.waiting_reason = None;
-            self.render_base_chart(tab, ctx);
+            self.render_panes(tab, ctx, DirtyPanes::ALL, true, true);
             self.update_crosshair_and_legends(tab, ctx, true);
         } else {
             self.feed_status = FeedStatus::Reconnecting { attempt: 1, max: 3 };
             self.waiting_reason = Some(WaitingReason::Connecting);
-            self.clear_chart_surface(ctx);
+            self.clear_chart_surface(ctx, true);
         }
 
         self.rebuild_top_toolbar(tab, ctx);
@@ -1813,7 +1975,7 @@ impl CandlestickWidget {
         );
         self.supported_timeframes = vec![tab.config.timeframe];
         self.supported_adjustments = vec![Adjustment::None];
-        self.clear_chart_surface(ctx);
+        self.clear_chart_surface(ctx, true);
         self.rebuild_top_toolbar(tab, ctx);
         self.rebuild_bottom_toolbar(tab, ctx);
         self.rebuild_status_overlay(ctx);
@@ -1863,8 +2025,8 @@ impl CandlestickWidget {
         self.has_candles.set(false);
         self.indicators.clear();
         self.viewport.scroll_offset = 0.0;
-        self.viewport.reset_y();
-        self.hover_local = None;
+        self.viewport.reset_all_y();
+        self.hover_state = None;
         self.last_legend_index = None;
         self.history_exhausted = false;
         self.oldest_requested_before = None;
@@ -2338,8 +2500,6 @@ impl CandlestickWidget {
             });
 
         self.last_custom_x_shown = self.viewport.has_custom_x();
-        self.last_custom_y_shown = self.viewport.has_custom_y();
-
         if self.last_custom_x_shown {
             let rx_act = Rc::clone(&self.actions);
             Button::new(lang.text("widget.candlestick.axis_reset_x"))
@@ -2347,15 +2507,6 @@ impl CandlestickWidget {
                 .size(ControlSize::Xs)
                 .mount_with(&mut ctx.ui, self.bottom_right, move || {
                     rx_act.borrow_mut().push(UiAction::ResetXAxis);
-                });
-        }
-        if self.last_custom_y_shown {
-            let ry_act = Rc::clone(&self.actions);
-            Button::new(lang.text("widget.candlestick.axis_reset_y"))
-                .tone(ButtonTone::Secondary)
-                .size(ControlSize::Xs)
-                .mount_with(&mut ctx.ui, self.bottom_right, move || {
-                    ry_act.borrow_mut().push(UiAction::ResetYAxis);
                 });
         }
 
@@ -2575,64 +2726,101 @@ impl CandlestickWidget {
         }
     }
 
-    fn clear_chart_surface(&mut self, ctx: &mut WidgetContext<'_>) {
+    fn clear_chart_surface(&mut self, ctx: &mut WidgetContext<'_>, keep_empty_frame: bool) {
         self.has_candles.set(false);
-        ctx.ui
-            .window
-            .set_chart(self.chart_node, ChartContent::default());
-        self.overlay.hide_all(ctx.ui.window);
-        self.last_main_transform = None;
-        self.last_sub_transforms.clear();
+        self.overlay.hide_all(ctx.ui.window, keep_empty_frame);
+        self.last_layout = PaneLayout::default();
+        self.last_transforms = [None; MAX_PANES];
         self.last_legend_index = None;
         self.last_lod_active = false;
         self.last_rendered_bars = 0;
     }
 
-    fn render_base_chart(
+    fn render_panes(
         &mut self,
         tab: &TabSlot<CandlestickTabConfig, CandlestickWarm>,
         ctx: &mut WidgetContext<'_>,
+        dirty: DirtyPanes,
+        rebuild_x_ticks: bool,
+        relayout_panes: bool,
     ) {
         if self.store.is_empty() {
-            self.clear_chart_surface(ctx);
+            self.clear_chart_surface(ctx, self.chrome_visible);
             return;
         }
         self.has_candles.set(true);
-        let (plot_w, plot_h) = self.last_plot_size;
+        let plot_w = self.last_plot_w;
+        let stack_h = self.last_stack_h;
         let offset = resolve_utc_offset(tab.config.time_zone);
-        let output: BaseSceneOutput = build_base_chart_scene(
+
+        let mut output: MultiPaneSceneOutput = build_chart_panes_scene(
             &mut self.store,
             &self.indicators,
             &tab.config,
             &self.viewport,
             plot_w,
-            plot_h,
+            stack_h,
             self.price_decimals,
             offset,
             &ctx.ui.theme,
+            dirty,
+            rebuild_x_ticks,
             &mut self.scratch,
         );
 
-        ctx.ui
-            .window
-            .set_chart(self.chart_node, output.content.clone());
-        self.base_chart_builds = self.base_chart_builds.wrapping_add(1);
-        BASE_CHART_BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let layout_changed = relayout_panes || output.layout != self.last_layout;
+        if layout_changed {
+            self.overlay.sync_pane_layout(
+                ctx.ui.window,
+                &output.layout,
+                &self.viewport,
+                true,
+            );
+        } else {
+            self.overlay.sync_auto_y_buttons(
+                ctx.ui.window,
+                &output.layout,
+                &self.viewport,
+                true,
+            );
+        }
+
         let cd = self.current_countdown(tab.config.timeframe);
-        self.overlay.sync_base_axes(
-            ctx.ui.window,
-            &ctx.ui.theme,
-            &output,
-            plot_w,
-            plot_h,
-            cd.as_deref(),
-        );
-        self.last_bands = output.bands;
-        self.last_main_transform = Some(output.main_transform);
-        self.last_sub_transforms = output.sub_transforms;
+        for slot in 0..output.layout.count {
+            if let Some(pane_scene) = output.pane_scenes[slot].take() {
+                let pane = pane_scene.pane;
+                let pane_h = output.layout.panes[slot].height;
+                self.last_transforms[pane.index()] = Some(pane_scene.transform);
+                self.overlay.sync_pane_scene(
+                    ctx.ui.window,
+                    &ctx.ui.theme,
+                    slot,
+                    pane_scene,
+                    pane_h,
+                    if pane.is_main() { cd.as_deref() } else { None },
+                );
+            }
+        }
+
+        if let Some(x_ticks) = &output.x_ticks {
+            self.overlay.sync_x_ticks(ctx.ui.window, x_ticks, plot_w);
+        }
+
+        if output.rebuilt_panes > 0 {
+            self.base_chart_builds = self.base_chart_builds.wrapping_add(1);
+            self.pane_chart_builds = self
+                .pane_chart_builds
+                .wrapping_add(output.rebuilt_panes as u64);
+            BASE_CHART_BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+            PANE_CHART_BUILD_COUNTER.fetch_add(output.rebuilt_panes as u64, Ordering::Relaxed);
+        }
+
+        self.last_layout = output.layout;
         self.last_visible_start = output.visible_start;
         self.last_lod_active = output.lod_active;
-        self.last_rendered_bars = output.rendered_bars;
+        if dirty.contains(PaneId::Main) {
+            self.last_rendered_bars = output.rendered_bars;
+        }
     }
 
     fn update_crosshair_and_legends(
@@ -2641,32 +2829,29 @@ impl CandlestickWidget {
         ctx: &mut WidgetContext<'_>,
         force_legend: bool,
     ) {
-        if self.store.is_empty() {
-            self.overlay.sync_crosshair(
-                ctx.ui.window,
-                None,
-                self.last_plot_size.0,
-                self.last_plot_size.1,
-            );
+        if self.store.is_empty() || self.last_layout.count == 0 {
+            self.overlay
+                .sync_crosshair(ctx.ui.window, None, &self.last_layout, self.last_plot_w);
             return;
         }
 
-        let (plot_w, plot_h) = self.last_plot_size;
+        let plot_w = self.last_plot_w;
         let crosshair = if self.drag_state.is_some() {
             None
         } else {
-            self.hover_local.and_then(|hover| {
-                let main_tr = self.last_main_transform?;
+            self.hover_state.and_then(|(slot, local)| {
+                let rect = self.last_layout.active_panes().get(slot)?;
+                let tr = self.last_transforms[rect.pane.index()]?;
                 let offset = resolve_utc_offset(tab.config.time_zone);
                 evaluate_crosshair(
-                    hover,
+                    slot,
+                    rect.pane,
+                    local,
                     plot_w,
-                    plot_h,
+                    rect.height,
                     &self.store,
                     &self.viewport,
-                    &self.last_bands,
-                    &main_tr,
-                    &self.last_sub_transforms,
+                    &tr,
                     tab.config.timeframe,
                     offset,
                     self.price_decimals,
@@ -2675,7 +2860,7 @@ impl CandlestickWidget {
         };
 
         self.overlay
-            .sync_crosshair(ctx.ui.window, crosshair.as_ref(), plot_w, plot_h);
+            .sync_crosshair(ctx.ui.window, crosshair.as_ref(), &self.last_layout, plot_w);
 
         let target_idx = crosshair
             .as_ref()
@@ -2690,14 +2875,23 @@ impl CandlestickWidget {
                 &self.store,
                 &self.indicators,
                 &tab.config,
+                &self.last_layout,
                 target_idx,
                 self.price_decimals,
             );
         }
     }
 
-    fn to_plot_local(&self, ctx: &WidgetContext<'_>, pos: LogicalPoint) -> Option<LogicalPoint> {
-        let geom = ctx.ui.window.node_geometry(self.plot_canvas_box)?;
+    fn to_pane_plot_local(
+        &self,
+        ctx: &WidgetContext<'_>,
+        slot: usize,
+        pos: LogicalPoint,
+    ) -> Option<LogicalPoint> {
+        let geom = ctx
+            .ui
+            .window
+            .node_geometry(self.overlay.pane_plot_node(slot))?;
         let origin = geom.world_rect.origin;
         Some(LogicalPoint::new(
             px(pos.x.value() - origin.x.value()),
@@ -2706,8 +2900,35 @@ impl CandlestickWidget {
     }
 }
 
-fn wire_plot_events(
+fn modal_action_indicator(action: &IndicatorModalAction) -> Option<IndicatorKind> {
+    match action {
+        IndicatorModalAction::SetEnabled(k, _)
+        | IndicatorModalAction::SetLinePeriod { kind: k, .. }
+        | IndicatorModalAction::SetLineColor { kind: k, .. }
+        | IndicatorModalAction::AddLine(k)
+        | IndicatorModalAction::RemoveLine { kind: k, .. }
+        | IndicatorModalAction::ResetDefaults(k) => Some(*k),
+        IndicatorModalAction::SetMacdShort { .. }
+        | IndicatorModalAction::SetMacdLong { .. }
+        | IndicatorModalAction::SetMacdSignal { .. }
+        | IndicatorModalAction::SetMacdDif(_)
+        | IndicatorModalAction::SetMacdDea(_) => Some(IndicatorKind::Macd),
+        IndicatorModalAction::SetKdjPeriod { .. }
+        | IndicatorModalAction::SetKdjSmoothing1 { .. }
+        | IndicatorModalAction::SetKdjSmoothing2 { .. }
+        | IndicatorModalAction::SetKdjK(_)
+        | IndicatorModalAction::SetKdjD(_)
+        | IndicatorModalAction::SetKdjJ(_) => Some(IndicatorKind::Kdj),
+        IndicatorModalAction::SearchChanged(_)
+        | IndicatorModalAction::SelectKind(_)
+        | IndicatorModalAction::PeriodInvalid(_)
+        | IndicatorModalAction::Dismiss => None,
+    }
+}
+
+fn wire_pane_plot_events(
     ctx: &mut UiContext<'_>,
+    slot: usize,
     plot_node: NodeId,
     actions: Rc<RefCell<Vec<UiAction>>>,
     has_candles: Rc<Cell<bool>>,
@@ -2717,7 +2938,7 @@ fn wire_plot_events(
             RoutedEvent::PointerMove { position, .. } => {
                 actions
                     .borrow_mut()
-                    .push(UiAction::ChartPointerMove(position));
+                    .push(UiAction::PanePlotPointerMove { slot, position });
                 Propagation::Continue
             }
             RoutedEvent::PointerDown {
@@ -2730,23 +2951,28 @@ fn wire_plot_events(
                 }
                 actions
                     .borrow_mut()
-                    .push(UiAction::ChartPointerDown(position));
+                    .push(UiAction::PanePlotPointerDown { slot, position });
                 Propagation::Stop
             }
             RoutedEvent::PointerUp {
                 button: PointerButton::Primary,
                 ..
             } => {
-                actions.borrow_mut().push(UiAction::ChartPointerUp);
+                actions
+                    .borrow_mut()
+                    .push(UiAction::PanePlotPointerUp { slot });
                 Propagation::Continue
             }
             RoutedEvent::PointerLeave => {
-                actions.borrow_mut().push(UiAction::ChartPointerLeave);
+                actions
+                    .borrow_mut()
+                    .push(UiAction::PanePlotPointerLeave { slot });
                 Propagation::Continue
             }
             RoutedEvent::PointerCancel => {
-                actions.borrow_mut().push(UiAction::ChartPointerUp);
-                actions.borrow_mut().push(UiAction::ChartPointerLeave);
+                let mut q = actions.borrow_mut();
+                q.push(UiAction::PanePlotPointerUp { slot });
+                q.push(UiAction::PanePlotPointerLeave { slot });
                 Propagation::Continue
             }
             RoutedEvent::Scroll {
@@ -2755,7 +2981,8 @@ fn wire_plot_events(
                 delta_y,
                 ..
             } => {
-                actions.borrow_mut().push(UiAction::ChartWheel {
+                actions.borrow_mut().push(UiAction::PanePlotWheel {
+                    slot,
                     position,
                     delta_x,
                     delta_y,
@@ -2772,8 +2999,9 @@ fn wire_plot_events(
     }
 }
 
-fn wire_yaxis_events(
+fn wire_pane_yaxis_events(
     ctx: &mut UiContext<'_>,
+    slot: usize,
     yaxis_node: NodeId,
     actions: Rc<RefCell<Vec<UiAction>>>,
 ) {
@@ -2785,7 +3013,8 @@ fn wire_yaxis_events(
                 click_count,
                 ..
             } => {
-                actions.borrow_mut().push(UiAction::YAxisPointerDown {
+                actions.borrow_mut().push(UiAction::PaneYAxisPointerDown {
+                    slot,
                     position,
                     click_count,
                 });
@@ -2794,7 +3023,7 @@ fn wire_yaxis_events(
             RoutedEvent::PointerMove { position, .. } => {
                 actions
                     .borrow_mut()
-                    .push(UiAction::YAxisPointerMove(position));
+                    .push(UiAction::PaneYAxisPointerMove { slot, position });
                 Propagation::Continue
             }
             RoutedEvent::PointerUp {
@@ -2802,8 +3031,16 @@ fn wire_yaxis_events(
                 ..
             }
             | RoutedEvent::PointerCancel => {
-                actions.borrow_mut().push(UiAction::YAxisPointerUp);
+                actions
+                    .borrow_mut()
+                    .push(UiAction::PaneYAxisPointerUp { slot });
                 Propagation::Continue
+            }
+            RoutedEvent::Scroll { delta_y, .. } => {
+                actions
+                    .borrow_mut()
+                    .push(UiAction::PaneYAxisWheel { slot, delta_y });
+                Propagation::Stop
             }
             _ => Propagation::Continue,
         },

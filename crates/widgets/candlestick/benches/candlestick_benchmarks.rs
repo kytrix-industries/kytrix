@@ -1,15 +1,16 @@
 use std::hint::black_box;
 
 use candlestick::{
-    CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, PriceScaleMode,
+    CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, PaneId,
+    PriceScaleMode,
     indicators::IndicatorEngine,
-    scene::{SceneScratch, build_base_chart_scene, evaluate_crosshair},
+    scene::{SceneScratch, build_chart_panes_scene, evaluate_crosshair},
     simd_kernels::{
         lod_aggregate_ohlcv, lod_aggregate_ohlcv_scalar, min_max_f64, min_max_f64_scalar,
         project_linear_y_to_f32, project_linear_y_to_f32_scalar,
     },
     store::MAX_CANDLES,
-    viewport::ChartViewport,
+    viewport::{ChartViewport, DirtyPanes, PaneYManual},
 };
 use criterion::{Criterion, criterion_group, criterion_main};
 use time::UtcOffset;
@@ -149,11 +150,11 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
         step_px: 10.0,
         scroll_offset: 0.0,
         x_custom_zoom: false,
-        y_manual: None,
+        y_manual: PaneYManual::default(),
     };
     c.bench_function("scene_build_100_visible_all6", |b| {
         b.iter(|| {
-            let out = build_base_chart_scene(
+            let out = build_chart_panes_scene(
                 &mut store,
                 &engine,
                 &tab_cfg,
@@ -163,6 +164,8 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
                 2,
                 UtcOffset::UTC,
                 &theme,
+                DirtyPanes::ALL,
+                true,
                 &mut scratch,
             );
             black_box(out.rendered_bars);
@@ -173,11 +176,11 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
         step_px: 1.0,
         scroll_offset: 0.0,
         x_custom_zoom: true,
-        y_manual: None,
+        y_manual: PaneYManual::default(),
     };
     c.bench_function("scene_build_20k_lod_all6", |b| {
         b.iter(|| {
-            let out = build_base_chart_scene(
+            let out = build_chart_panes_scene(
                 &mut store,
                 &engine,
                 &tab_cfg,
@@ -187,9 +190,31 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
                 2,
                 UtcOffset::UTC,
                 &theme,
+                DirtyPanes::ALL,
+                true,
                 &mut scratch,
             );
             black_box(out.rendered_bars);
+        });
+    });
+
+    c.bench_function("scene_build_single_subplot_only_20k", |b| {
+        b.iter(|| {
+            let out = build_chart_panes_scene(
+                &mut store,
+                &engine,
+                &tab_cfg,
+                &vp_20k_lod,
+                1000.0,
+                600.0,
+                2,
+                UtcOffset::UTC,
+                &theme,
+                DirtyPanes::single(PaneId::Rsi),
+                false,
+                &mut scratch,
+            );
+            black_box(out.rebuilt_panes);
         });
     });
 
@@ -197,7 +222,7 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
     store.ensure_ln_cache();
     c.bench_function("scene_build_100_visible_log", |b| {
         b.iter(|| {
-            let out = build_base_chart_scene(
+            let out = build_chart_panes_scene(
                 &mut store,
                 &engine,
                 &tab_cfg,
@@ -207,6 +232,8 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
                 2,
                 UtcOffset::UTC,
                 &theme,
+                DirtyPanes::ALL,
+                true,
                 &mut scratch,
             );
             black_box(out.rendered_bars);
@@ -214,7 +241,7 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
     });
 
     tab_cfg.price_scale = PriceScaleMode::Linear;
-    let base = build_base_chart_scene(
+    let base = build_chart_panes_scene(
         &mut store,
         &engine,
         &tab_cfg,
@@ -224,21 +251,25 @@ fn bench_scene_and_crosshair(c: &mut Criterion) {
         2,
         UtcOffset::UTC,
         &theme,
+        DirtyPanes::ALL,
+        true,
         &mut scratch,
     );
+    let main_tr = base.pane_scenes[0].as_ref().unwrap().transform;
+    let main_h = base.layout.panes[0].height;
     let mut x = 100.0f32;
     c.bench_function("crosshair_evaluate_only", |b| {
         b.iter(|| {
             x = if x > 900.0 { 100.0 } else { x + 7.0 };
             let ch = evaluate_crosshair(
-                LogicalPoint::new(px(x), px(240.0)),
+                0,
+                PaneId::Main,
+                LogicalPoint::new(px(x), px(120.0)),
                 1000.0,
-                600.0,
+                main_h,
                 &store,
                 &vp_100,
-                &base.bands,
-                &base.main_transform,
-                &base.sub_transforms,
+                &main_tr,
                 tab_cfg.timeframe,
                 UtcOffset::UTC,
                 2,

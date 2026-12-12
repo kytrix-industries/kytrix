@@ -14,8 +14,9 @@ pub use crate::{
     config::{
         CandlestickIndicatorConfig, CandlestickTabConfig, ChartTimeZone, INDICATOR_PALETTE_LEN,
         IndicatorKind, IndicatorLineConfig, KdjIndicatorConfig, LineSeriesIndicatorConfig,
-        MAX_INDICATOR_LINES, MacdIndicatorConfig, PERIOD_MAX, PERIOD_MIN, PriceScaleMode,
-        SubplotWeights, VolumeIndicatorConfig,
+        MAX_INDICATOR_LINES, MAX_PANES, MAX_SPLITTERS, MAX_SUBPLOT_PANES, MacdIndicatorConfig,
+        PERIOD_MAX, PERIOD_MIN, PaneId, PaneWeights, PriceScaleMode, SubplotOrder,
+        VolumeIndicatorConfig,
     },
     store::{CandlePoint, CandleStore, CandlestickWarm},
     widget::CandlestickWidget,

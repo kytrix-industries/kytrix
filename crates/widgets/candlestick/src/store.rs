@@ -3,7 +3,7 @@ use data_core::Decimal;
 use market_model::{Adjustment, Candle, TimeFrame};
 use rust_decimal::prelude::ToPrimitive as _;
 
-use crate::simd_kernels;
+use crate::{simd_kernels, viewport::PaneYManual};
 
 pub const INITIAL_HISTORY_LIMIT: usize = 300;
 pub const MAX_CANDLES: usize = 20_000;
@@ -19,7 +19,7 @@ pub struct CandlestickWarm {
     pub step_px: f32,
     pub scroll_offset: f32,
     pub x_custom_zoom: bool,
-    pub y_manual: Option<(f64, f64)>,
+    pub y_manual: PaneYManual,
     pub timeframe: TimeFrame,
     pub adjustment: Adjustment,
     pub price_decimals: usize,

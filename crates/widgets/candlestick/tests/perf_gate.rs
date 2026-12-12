@@ -6,11 +6,12 @@ use std::{
 
 use candlestick::{
     CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, CandlestickWidget,
+    PaneId as ChartPaneId,
     indicators::IndicatorEngine,
-    scene::{SceneScratch, build_base_chart_scene},
+    scene::{SceneScratch, build_chart_panes_scene},
     store::MAX_CANDLES,
-    viewport::ChartViewport,
-    widget::base_chart_builds_total,
+    viewport::{ChartViewport, DirtyPanes, PaneYManual},
+    widget::{base_chart_builds_total, pane_chart_builds_total},
 };
 use data_core::{
     BoxFuture, DataStream, Decimal, StreamProducer, UnixMillis, data_stream_channel, parse_decimal,
@@ -28,6 +29,7 @@ use market_model::{
 use smol_str::SmolStr;
 use time::UtcOffset;
 use ui::{
+    event::Modifiers,
     headless::HeadlessBackend,
     math::{LogicalSize, px},
     theme::Theme,
@@ -432,13 +434,13 @@ fn perf_gate_suite() {
         step_px: 1.0,
         scroll_offset: 0.0,
         x_custom_zoom: true,
-        y_manual: None,
+        y_manual: PaneYManual::default(),
     };
     let theme = Theme::dark();
     let mut scratch = SceneScratch::default();
     let mut lod_rendered = 0usize;
     let lod_scene_us = measure_median_us(3, 21, || {
-        let out = build_base_chart_scene(
+        let out = build_chart_panes_scene(
             &mut store_20k,
             &engine,
             &tab_cfg,
@@ -448,10 +450,12 @@ fn perf_gate_suite() {
             2,
             UtcOffset::UTC,
             &theme,
+            DirtyPanes::ALL,
+            true,
             &mut scratch,
         );
         lod_rendered = out.rendered_bars;
-        black_box(out.content.version);
+        black_box(out.rebuilt_panes);
     });
     invariants.push(Invariant {
         name: "candlestick_20k_lod_bars_bounded",
@@ -463,6 +467,29 @@ fn perf_gate_suite() {
         name: "candlestick_20k_lod_scene_build_us",
         median_us: lod_scene_us,
         max_us_redline: 2_500.0,
+    });
+
+    let single_pane_us = measure_median_us(5, 31, || {
+        let out = build_chart_panes_scene(
+            &mut store_20k,
+            &engine,
+            &tab_cfg,
+            &vp_lod,
+            1000.0,
+            600.0,
+            2,
+            UtcOffset::UTC,
+            &theme,
+            DirtyPanes::single(ChartPaneId::Rsi),
+            false,
+            &mut scratch,
+        );
+        black_box(out.rebuilt_panes);
+    });
+    metrics.push(Metric {
+        name: "candlestick_single_pane_20k_scene_build_us",
+        median_us: single_pane_us,
+        max_us_redline: 800.0,
     });
 
     let base_ts = 1_700_000_000_000i64;
@@ -544,16 +571,25 @@ fn perf_gate_suite() {
         passed: non_idle == 0,
     });
 
-    let canvas = find_node_by_a11y(harness.window(), accesskit::Role::Canvas, "Candlestick")
+    let main_canvas = find_node_by_a11y(harness.window(), accesskit::Role::Canvas, "Candlestick")
         .expect("candlestick canvas");
+    let main_wrapper = harness.window().parent(main_canvas.id).expect("wrapper");
+    let main_row = harness.window().parent(main_wrapper).expect("main_row");
+    let panes_stack = harness.window().parent(main_row).expect("panes_stack");
+    let stack_rect = harness.window().node_rect(panes_stack).expect("stack_rect");
+
     let baseline_nodes = harness.dom_nodes().len();
     let builds_before_hover = base_chart_builds_total();
     let mut hover_max_churn = 0u64;
     let mut step = 0usize;
     let hover_us = measure_median_us(5, 25, || {
         step += 1;
-        let x = canvas.x + 60.0 + ((step * 17) as f32 % (canvas.width - 120.0).max(40.0));
-        let y = canvas.y + 80.0 + ((step * 13) as f32 % (canvas.height - 140.0).max(40.0));
+        let x = main_canvas.x
+            + 60.0
+            + ((step * 17) as f32 % (main_canvas.width - 120.0).max(40.0));
+        let y = stack_rect.origin.y.value()
+            + 20.0
+            + ((step * 53) as f32 % (stack_rect.size.height.value() - 40.0).max(40.0));
         harness.hover(x, y);
         let cur = harness.dom_nodes().len();
         hover_max_churn = hover_max_churn.max(cur.abs_diff(baseline_nodes) as u64);
@@ -575,6 +611,74 @@ fn perf_gate_suite() {
         name: "candlestick_hover_crosshair_frame_us",
         median_us: hover_us,
         max_us_redline: 6_000.0,
+    });
+
+    let rsi_canvas =
+        find_node_by_a11y(harness.window(), accesskit::Role::Canvas, "RSI").expect("rsi canvas");
+    let rsi_wrapper = harness.window().parent(rsi_canvas.id).expect("rsi wrapper");
+    let rsi_row = harness.window().parent(rsi_wrapper).expect("rsi row");
+    let rsi_yaxis = *harness.window().children(rsi_row).last().expect("rsi yaxis");
+    let rsi_y_rect = harness.window().node_rect(rsi_yaxis).expect("rsi y rect");
+    let pane_builds_before_y = pane_chart_builds_total();
+    let nodes_before_y = harness.dom_nodes().len();
+    harness.wheel_px(
+        rsi_y_rect.origin.x.value() + rsi_y_rect.size.width.value() * 0.5,
+        rsi_y_rect.origin.y.value() + rsi_y_rect.size.height.value() * 0.5,
+        0.0,
+        24.0,
+        Modifiers::empty(),
+    );
+    harness.pump_frame(16.6);
+    let single_y_rebuilds = pane_chart_builds_total().saturating_sub(pane_builds_before_y);
+    let single_y_churn = harness.dom_nodes().len().abs_diff(nodes_before_y) as u64;
+    invariants.push(Invariant {
+        name: "candlestick_single_pane_yaxis_wheel_builds_only_one_pane",
+        actual: single_y_rebuilds,
+        limit: 1,
+        passed: single_y_rebuilds == 1,
+    });
+    invariants.push(Invariant {
+        name: "candlestick_single_pane_yaxis_wheel_zero_node_churn",
+        actual: single_y_churn,
+        limit: 0,
+        passed: single_y_churn == 0,
+    });
+
+    let mut splitters: Vec<_> = harness
+        .window()
+        .children(panes_stack)
+        .into_iter()
+        .filter(|&n| {
+            harness.window().z_index(n) == 12
+                && harness
+                    .window()
+                    .layout_style(n)
+                    .is_some_and(|l| !l.is_display_none())
+        })
+        .collect();
+    splitters.sort_by(|&a, &b| {
+        let ya = harness
+            .window()
+            .node_rect(a)
+            .map_or(0.0, |r| r.origin.y.value());
+        let yb = harness
+            .window()
+            .node_rect(b)
+            .map_or(0.0, |r| r.origin.y.value());
+        ya.total_cmp(&yb)
+    });
+    let sp1_rect = harness.window().node_rect(splitters[1]).expect("sp1 rect");
+    let sp1_x = sp1_rect.origin.x.value() + sp1_rect.size.width.value() * 0.5;
+    let sp1_y = sp1_rect.origin.y.value() + sp1_rect.size.height.value() * 0.5;
+    let pane_builds_before_sp = pane_chart_builds_total();
+    harness.drag((sp1_x, sp1_y), (sp1_x, sp1_y + 20.0), 1);
+    harness.pump_frame(16.6);
+    let adj_split_rebuilds = pane_chart_builds_total().saturating_sub(pane_builds_before_sp);
+    invariants.push(Invariant {
+        name: "candlestick_adjacent_splitter_step_rebuilds_only_two_panes",
+        actual: adj_split_rebuilds,
+        limit: 2,
+        passed: adj_split_rebuilds == 2,
     });
 
     let nodes_before_tick = harness.dom_nodes().len();

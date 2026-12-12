@@ -585,6 +585,9 @@ widget:
     months: Months
     months_one: Month
     outcome_tokens: Outcome tokens
+    pane_close: Close pane
+    pane_move_down: Move pane down
+    pane_move_up: Move pane up
     quarters: Quarters
     quarters_one: Quarter
     scale_linear: Regular

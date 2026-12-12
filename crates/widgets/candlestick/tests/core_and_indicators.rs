@@ -1,7 +1,12 @@
 use candlestick::{
     CandlePoint, CandleStore, CandlestickIndicatorConfig, CandlestickTabConfig, ChartTimeZone,
-    IndicatorKind, PriceScaleMode, SubplotWeights,
+    IndicatorKind, PaneId, PaneWeights, PriceScaleMode, SubplotOrder,
+    config::{MAIN_WEIGHT_DEFAULT, PANE_WEIGHT_MAX, PANE_WEIGHT_MIN, SUB_WEIGHT_DEFAULT},
     indicators::IndicatorEngine,
+    scene::{
+        SUB_BADGE_HEIGHT, SUB_BADGE_SLOT_H, SceneScratch, SubplotBadgeCandidate,
+        build_chart_panes_scene, resolve_subplot_badges,
+    },
     simd_kernels::{
         self, active_simd_level, compute_ema_batch_4_scalar, compute_ema_batch_4_with_level,
         compute_kdj_j_scalar, compute_kdj_j_with_level, compute_macd_hist_scalar,
@@ -15,14 +20,19 @@ use candlestick::{
         format_close_countdown_at, format_date_time_inputs, parse_go_to_datetime,
         resolve_utc_offset,
     },
-    viewport::{ChartViewport, YTransform, allocate_bands, build_lod_bars},
+    viewport::{
+        ChartViewport, DirtyPanes, PANE_GAP_PX, PaneYManual, YTransform, allocate_panes,
+        build_lod_bars, effective_min_heights, resize_adjacent_pane_weights,
+    },
     widget::supports_live_ticker_fusion,
 };
 use data_core::{Decimal, UnixMillis};
 use fearless_simd::Level;
 use market_model::{Adjustment, Candle, CapabilityId, CapabilitySet, TimeFrame, VenueId};
 use proptest::prelude::*;
+use smol_str::SmolStr;
 use time::UtcOffset;
+use ui::{color::Color, theme::Theme};
 
 fn make_candle(
     ts: i64,
@@ -204,6 +214,76 @@ proptest! {
             prop_assert_eq!(simd.high, scalar.high);
             prop_assert_eq!(simd.low, scalar.low);
             prop_assert!((simd.volume - scalar.volume).abs() <= 1e-6);
+        }
+    }
+
+    #[test]
+    fn prop_pane_y_scale_and_pan_semantics(
+        lo in -5000.0f64..5000.0f64,
+        span in 1.0f64..5000.0f64,
+        dy in -320.0f32..320.0f32,
+        pan_dy in -200.0f32..200.0f32,
+    ) {
+        let hi = lo + span;
+        let mid = 0.5 * (lo + hi);
+
+        let mut vp = ChartViewport::default();
+        prop_assert!(vp.scale_pane_y(PaneId::Vol, (0.0, span), dy));
+        let (vlo, vhi) = vp.y_manual_for(PaneId::Vol).unwrap();
+        prop_assert_eq!(vlo, 0.0);
+        prop_assert!(vhi > 0.0 && vhi.is_finite());
+        prop_assert!(!vp.pan_pane_y(PaneId::Vol, (vlo, vhi), pan_dy, 120.0));
+        prop_assert_eq!(vp.y_manual_for(PaneId::Vol), Some((vlo, vhi)));
+
+        for pane in [PaneId::Main, PaneId::Macd, PaneId::Rsi, PaneId::Kdj] {
+            let mut p_vp = ChartViewport::default();
+            prop_assert!(p_vp.scale_pane_y(pane, (lo, hi), dy));
+            let (nlo, nhi) = p_vp.y_manual_for(pane).unwrap();
+            prop_assert!(nlo < nhi);
+            let nmid = 0.5 * (nlo + nhi);
+            prop_assert!((nmid - mid).abs() <= 1e-6 * (1.0 + mid.abs()));
+            if dy > 1.0 {
+                prop_assert!(nhi - nlo > span);
+            } else if dy < -1.0 {
+                prop_assert!(nhi - nlo < span);
+            }
+
+            prop_assert!(p_vp.pan_pane_y(pane, (nlo, nhi), pan_dy, 200.0));
+            let (plo, phi) = p_vp.y_manual_for(pane).unwrap();
+            prop_assert!(((phi - plo) - (nhi - nlo)).abs() <= 1e-6 * (1.0 + (nhi - nlo).abs()));
+        }
+    }
+
+    #[test]
+    fn prop_subplot_value_badge_collision_avoidance_and_offscreen_culling(
+        pane_h in 24.0f32..260.0f32,
+        ys in prop::collection::vec(-40.0f32..300.0f32, 0..=8),
+    ) {
+        let candidates: Vec<SubplotBadgeCandidate> = ys
+            .iter()
+            .enumerate()
+            .map(|(i, &y)| SubplotBadgeCandidate {
+                y_raw: y,
+                label: SmolStr::new(format!("V{i}")),
+                bg: Color::rgb8(40, 180, 120),
+                fg: Color::WHITE,
+            })
+            .collect();
+
+        let resolved = resolve_subplot_badges(&candidates, pane_h);
+        let half = SUB_BADGE_HEIGHT * 0.5;
+        for badge in &resolved {
+            prop_assert!(badge.y_raw >= 0.0 && badge.y_raw <= pane_h);
+            prop_assert!(badge.y_placed - half >= 2.0 - 1e-3);
+            prop_assert!(badge.y_placed + half <= pane_h - 2.0 + 1e-3);
+        }
+        for pair in resolved.windows(2) {
+            prop_assert!(
+                pair[1].y_placed - pair[0].y_placed >= SUB_BADGE_SLOT_H - 1e-3,
+                "badges overlapped: {} vs {}",
+                pair[0].y_placed,
+                pair[1].y_placed
+            );
         }
     }
 }
@@ -451,6 +531,250 @@ fn indicators_edge_period_1_and_period_500_match_incremental() {
 }
 
 #[test]
+fn pane_weights_and_subplot_order_sanitize_and_move_skipping_disabled() {
+    let mut weights = PaneWeights {
+        main: 0,
+        vol: PANE_WEIGHT_MAX + 500,
+        macd: SUB_WEIGHT_DEFAULT,
+        rsi: 10,
+        kdj: MAIN_WEIGHT_DEFAULT,
+    };
+    weights.sanitize();
+    assert_eq!(weights.main, PANE_WEIGHT_MIN);
+    assert_eq!(weights.vol, PANE_WEIGHT_MAX);
+    assert_eq!(weights.rsi, PANE_WEIGHT_MIN);
+
+    let mut order = SubplotOrder([
+        IndicatorKind::Ma,
+        IndicatorKind::Rsi,
+        IndicatorKind::Rsi,
+        IndicatorKind::Ema,
+    ]);
+    order.sanitize();
+    assert_eq!(
+        order.0,
+        [
+            IndicatorKind::Rsi,
+            IndicatorKind::Vol,
+            IndicatorKind::Macd,
+            IndicatorKind::Kdj,
+        ]
+    );
+
+    let mut ind = CandlestickIndicatorConfig::default();
+    ind.vol.enabled = true;
+    ind.macd.enabled = false;
+    ind.rsi.enabled = true;
+    ind.kdj.enabled = false;
+    let mut default_order = SubplotOrder::default();
+    assert!(!default_order.move_enabled(&ind, IndicatorKind::Vol, -1));
+    assert!(!default_order.move_enabled(&ind, IndicatorKind::Rsi, 1));
+    assert!(default_order.move_enabled(&ind, IndicatorKind::Rsi, -1));
+    let (subs, count) = default_order.enabled_subplots(&ind);
+    assert_eq!(count, 2);
+    assert_eq!(&subs[..2], &[IndicatorKind::Rsi, IndicatorKind::Vol]);
+    assert!(default_order.move_enabled(&ind, IndicatorKind::Rsi, 1));
+    let (subs2, _) = default_order.enabled_subplots(&ind);
+    assert_eq!(&subs2[..2], &[IndicatorKind::Vol, IndicatorKind::Rsi]);
+
+    let tab_cfg = CandlestickTabConfig {
+        subplot_order: default_order,
+        pane_weights: weights,
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&tab_cfg).expect("serialize tab config");
+    let decoded: CandlestickTabConfig = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(decoded, tab_cfg);
+}
+
+#[test]
+fn allocate_panes_exact_sum_min_heights_and_adjacent_resize_invariance() {
+    let all_panes = PaneId::ALL;
+    for stack_h in [120.0f32, 320.0, 600.0, 950.0, 1440.0] {
+        for count in 1..=all_panes.len() {
+            let layout = allocate_panes(stack_h, &all_panes[..count], PaneWeights::default());
+            assert_eq!(layout.count, count);
+            assert_eq!(layout.divider_count, count - 1);
+            let sum_h: f32 = layout.active_panes().iter().map(|r| r.height).sum();
+            let gaps = PANE_GAP_PX * (layout.divider_count as f32);
+            assert!((sum_h + gaps - stack_h).abs() <= 1e-2);
+            for i in 0..layout.divider_count {
+                let d = layout.dividers[i];
+                assert_eq!(d.upper_pane, all_panes[i]);
+                assert_eq!(d.lower_pane, all_panes[i + 1]);
+                assert!((d.y - (layout.panes[i].bottom() + PANE_GAP_PX * 0.5)).abs() <= 1e-3);
+            }
+        }
+    }
+
+    let stack_h = 800.0f32;
+    let mut weights = PaneWeights::default();
+    let initial = allocate_panes(stack_h, &all_panes, weights);
+    let usable_h = stack_h - PANE_GAP_PX * 4.0;
+    let mins = effective_min_heights(usable_h, &all_panes);
+    let start_upper_h = initial.panes[1].height;
+    let start_lower_h = initial.panes[2].height;
+    let start_upper_w = weights.get(PaneId::Vol);
+    let start_lower_w = weights.get(PaneId::Macd);
+
+    for dy in [-45.0f32, -18.0, 22.0, 50.0] {
+        let mut w = weights;
+        let changed = resize_adjacent_pane_weights(
+            &mut w,
+            PaneId::Vol,
+            PaneId::Macd,
+            start_upper_h,
+            start_lower_h,
+            start_upper_w,
+            start_lower_w,
+            dy,
+            mins[1],
+            mins[2],
+        );
+        assert!(changed);
+        assert_eq!(
+            w.get(PaneId::Vol) + w.get(PaneId::Macd),
+            start_upper_w + start_lower_w
+        );
+        let next = allocate_panes(stack_h, &all_panes, w);
+        assert_eq!(next.panes[0].height, initial.panes[0].height);
+        assert_eq!(next.panes[0].top, initial.panes[0].top);
+        assert_eq!(next.panes[3].height, initial.panes[3].height);
+        assert_eq!(next.panes[3].top, initial.panes[3].top);
+        assert_eq!(next.panes[4].height, initial.panes[4].height);
+        assert_eq!(next.panes[4].top, initial.panes[4].top);
+        assert!(
+            ((next.panes[1].height + next.panes[2].height) - (start_upper_h + start_lower_h)).abs()
+                <= 1e-3
+        );
+    }
+    weights.sanitize();
+}
+
+#[test]
+fn nice_scale_ticks_across_linear_percent_log_and_tight_subplot_zoom() {
+    let lin = YTransform::new(PriceScaleMode::Linear, 60_123.4, 64_987.6, 60_500.0, 40.0, 360.0, false);
+    let lin_ticks = lin.nice_ticks(PaneId::Main, 420.0, 2);
+    assert!(lin_ticks.len() >= 3);
+    for pair in lin_ticks.windows(2) {
+        assert!(pair[1].y - pair[0].y >= 18.0);
+    }
+
+    let pct = YTransform::new(PriceScaleMode::Percent, 98.0, 107.0, 100.0, 40.0, 360.0, false);
+    let pct_ticks = pct.nice_ticks(PaneId::Main, 420.0, 2);
+    assert!(pct_ticks.len() >= 3);
+    assert!(pct_ticks.iter().all(|t| t.label.ends_with('%')));
+
+    let log_narrow = YTransform::new(
+        PriceScaleMode::Log,
+        100.0f64.ln(),
+        180.0f64.ln(),
+        100.0,
+        40.0,
+        360.0,
+        false,
+    );
+    assert!(log_narrow.nice_ticks(PaneId::Main, 420.0, 2).len() >= 3);
+
+    let log_wide = YTransform::new(
+        PriceScaleMode::Log,
+        1.0f64.ln(),
+        10_000.0f64.ln(),
+        100.0,
+        40.0,
+        360.0,
+        false,
+    );
+    assert!(log_wide.nice_ticks(PaneId::Main, 420.0, 2).len() >= 3);
+
+    let vol = YTransform::new(PriceScaleMode::Linear, 0.0, 15_000.0, 1.0, 20.0, 100.0, false);
+    let vol_ticks = vol.nice_ticks(PaneId::Vol, 124.0, 2);
+    assert!(vol_ticks.len() >= 2);
+    assert!(vol_ticks.iter().all(|t| t.domain >= 0.0));
+
+    let rsi_tight = YTransform::new(PriceScaleMode::Linear, 48.0, 52.0, 1.0, 20.0, 110.0, false);
+    let rsi_ticks = rsi_tight.nice_ticks(PaneId::Rsi, 134.0, 2);
+    assert!(rsi_ticks.len() >= 2);
+    assert!(rsi_ticks.iter().all(|t| t.domain >= 47.0 && t.domain <= 53.0));
+
+    let kdj_high = YTransform::new(PriceScaleMode::Linear, 110.0, 130.0, 1.0, 20.0, 110.0, false);
+    let kdj_ticks = kdj_high.nice_ticks(PaneId::Kdj, 134.0, 2);
+    assert!(kdj_ticks.len() >= 2);
+}
+
+#[test]
+fn selective_dirty_panes_and_badge_overflow_capping() {
+    let mut cfg = CandlestickTabConfig::default();
+    cfg.indicator.vol.enabled = true;
+    cfg.indicator.macd.enabled = true;
+    cfg.indicator.rsi.enabled = true;
+    cfg.indicator.kdj.enabled = true;
+    cfg.sanitize();
+
+    let mut store = CandleStore::default();
+    store.seed_points(make_synthetic_points(120, 1_700_000_000_000, 60_000));
+    let mut engine = IndicatorEngine::default();
+    engine.recompute_all(&store, &cfg.indicator);
+    let vp = ChartViewport::default();
+    let theme = Theme::dark();
+    let mut scratch = SceneScratch::default();
+
+    let single = build_chart_panes_scene(
+        &mut store,
+        &engine,
+        &cfg,
+        &vp,
+        900.0,
+        700.0,
+        2,
+        UtcOffset::UTC,
+        &theme,
+        DirtyPanes::single(PaneId::Rsi),
+        false,
+        &mut scratch,
+    );
+    assert_eq!(single.rebuilt_panes, 1);
+    assert!(single.x_ticks.is_none());
+    let rsi_slot = single.layout.slot_of(PaneId::Rsi).expect("rsi slot");
+    for (slot, scene) in single.pane_scenes.iter().enumerate() {
+        assert_eq!(scene.is_some(), slot == rsi_slot);
+    }
+
+    let pair = build_chart_panes_scene(
+        &mut store,
+        &engine,
+        &cfg,
+        &vp,
+        900.0,
+        700.0,
+        2,
+        UtcOffset::UTC,
+        &theme,
+        DirtyPanes::pair(PaneId::Vol, PaneId::Macd),
+        false,
+        &mut scratch,
+    );
+    assert_eq!(pair.rebuilt_panes, 2);
+    let vol_slot = pair.layout.slot_of(PaneId::Vol).expect("vol slot");
+    let macd_slot = pair.layout.slot_of(PaneId::Macd).expect("macd slot");
+    for (slot, scene) in pair.pane_scenes.iter().enumerate() {
+        assert_eq!(scene.is_some(), slot == vol_slot || slot == macd_slot);
+    }
+
+    let clustered: Vec<SubplotBadgeCandidate> = (0..6)
+        .map(|i| SubplotBadgeCandidate {
+            y_raw: 20.0,
+            label: SmolStr::new(format!("R{i}")),
+            bg: Color::rgb8(100, 120, 220),
+            fg: Color::WHITE,
+        })
+        .collect();
+    let capped = resolve_subplot_badges(&clustered, 40.0);
+    assert_eq!(capped.len(), 2);
+    assert!(capped[1].y_placed - capped[0].y_placed >= SUB_BADGE_SLOT_H - 1e-3);
+}
+
+#[test]
 fn coordinate_transforms_lod_conservation_and_time_axis_parsing() {
     for mode in PriceScaleMode::ALL {
         let (dmin, dmax) = if mode == PriceScaleMode::Log {
@@ -476,7 +800,7 @@ fn coordinate_transforms_lod_conservation_and_time_axis_parsing() {
         step_px: 1.0,
         scroll_offset: 0.0,
         x_custom_zoom: true,
-        y_manual: None,
+        y_manual: PaneYManual::default(),
     };
     let (vs, ve) = vp.visible_range(store.len(), 800.0);
     let mut lod = Vec::new();
@@ -499,10 +823,11 @@ fn coordinate_transforms_lod_conservation_and_time_axis_parsing() {
     cfg.indicator.set_enabled(IndicatorKind::Macd, true);
     cfg.indicator.set_enabled(IndicatorKind::Rsi, true);
     cfg.indicator.set_enabled(IndicatorKind::Kdj, true);
-    let bands = allocate_bands(600.0, &cfg.indicator, SubplotWeights::default());
-    assert_eq!(bands.subs.len(), 4);
-    assert_eq!(bands.dividers.len(), 4);
-    assert!(bands.main.height >= 150.0);
+    let (panes, count) = cfg.active_panes();
+    let layout = allocate_panes(600.0, &panes[..count], cfg.pane_weights);
+    assert_eq!(layout.count, 5);
+    assert_eq!(layout.divider_count, 4);
+    assert!(layout.panes[0].height >= 150.0);
 
     for hours in [-8i8, 0, 8] {
         let off = UtcOffset::from_hms(hours, 0, 0).unwrap();

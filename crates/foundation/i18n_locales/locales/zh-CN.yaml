@@ -585,6 +585,9 @@ widget:
     months: 月
     months_one: 月
     outcome_tokens: 结果代币
+    pane_close: 关闭副图
+    pane_move_down: 下移副图
+    pane_move_up: 上移副图
     quarters: 季度
     quarters_one: 季度
     scale_linear: 常规

@@ -1,24 +1,99 @@
-use smol_str::SmolStr;
-use ui::kit::format::{format_percent, format_price};
+use smol_str::{SmolStr, format_smolstr};
+use ui::{
+    finance::plot_frame::compute_nice_scale,
+    kit::format::{format_compact_volume, format_percent, format_price},
+};
 
 use crate::{
-    config::{CandlestickIndicatorConfig, IndicatorKind, PriceScaleMode, SubplotWeights},
+    config::{
+        MAX_PANES, MAX_SPLITTERS, PANE_WEIGHT_MAX, PANE_WEIGHT_MIN, PaneId, PaneWeights,
+        PriceScaleMode,
+    },
     simd_kernels::{self, LodAggregate},
     store::{CandleStore, DEFAULT_STEP_PX, MAX_STEP_PX, MIN_STEP_PX},
 };
 
 pub const RIGHT_MARGIN_SLOTS: f32 = 1.5;
-pub const BAND_GAP_PX: f32 = 4.0;
+pub const PANE_GAP_PX: f32 = 1.0;
+pub const MIN_MAIN_PANE_HEIGHT: f32 = 80.0;
+pub const MIN_SUB_PANE_HEIGHT: f32 = 44.0;
 pub const SUB_LEGEND_TOP_PAD: f32 = 20.0;
 pub const MAIN_LEGEND_TOP_PAD: f32 = 40.0;
 pub const LOD_THRESHOLD_STEP_PX: f32 = 2.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirtyPanes(u8);
+
+impl DirtyPanes {
+    pub const NONE: Self = Self(0);
+    pub const ALL: Self = Self((1u8 << MAX_PANES) - 1);
+
+    pub const fn single(pane: PaneId) -> Self {
+        Self(pane.bit())
+    }
+
+    pub const fn pair(a: PaneId, b: PaneId) -> Self {
+        Self(a.bit() | b.bit())
+    }
+
+    pub fn insert(&mut self, pane: PaneId) {
+        self.0 |= pane.bit();
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, pane: PaneId) -> bool {
+        (self.0 & pane.bit()) != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn count(self) -> u32 {
+        self.0.count_ones()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PaneYManual([Option<(f64, f64)>; MAX_PANES]);
+
+impl PaneYManual {
+    pub const fn get(self, pane: PaneId) -> Option<(f64, f64)> {
+        self.0[pane.index()]
+    }
+
+    pub fn set(&mut self, pane: PaneId, range: Option<(f64, f64)>) {
+        self.0[pane.index()] = range;
+    }
+
+    pub const fn is_manual(self, pane: PaneId) -> bool {
+        self.0[pane.index()].is_some()
+    }
+
+    pub fn any_manual(self) -> bool {
+        self.0.iter().any(Option::is_some)
+    }
+
+    pub fn clear_all(&mut self) -> bool {
+        let had = self.any_manual();
+        self.0 = [None; MAX_PANES];
+        had
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChartViewport {
     pub step_px: f32,
     pub scroll_offset: f32,
     pub x_custom_zoom: bool,
-    pub y_manual: Option<(f64, f64)>,
+    pub y_manual: PaneYManual,
 }
 
 impl Default for ChartViewport {
@@ -27,7 +102,7 @@ impl Default for ChartViewport {
             step_px: DEFAULT_STEP_PX,
             scroll_offset: 0.0,
             x_custom_zoom: false,
-            y_manual: None,
+            y_manual: PaneYManual::default(),
         }
     }
 }
@@ -40,16 +115,29 @@ impl ChartViewport {
         self.clamp(len, plot_w);
     }
 
-    pub fn reset_y(&mut self) {
-        self.y_manual = None;
+    pub fn y_manual_for(&self, pane: PaneId) -> Option<(f64, f64)> {
+        self.y_manual.get(pane)
+    }
+
+    pub fn has_manual_y(&self, pane: PaneId) -> bool {
+        self.y_manual.is_manual(pane)
+    }
+
+    pub fn reset_pane_y(&mut self, pane: PaneId) -> bool {
+        if self.y_manual.is_manual(pane) {
+            self.y_manual.set(pane, None);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reset_all_y(&mut self) -> bool {
+        self.y_manual.clear_all()
     }
 
     pub fn has_custom_x(&self) -> bool {
         self.x_custom_zoom
-    }
-
-    pub fn has_custom_y(&self) -> bool {
-        self.y_manual.is_some()
     }
 
     pub fn is_at_latest(&self) -> bool {
@@ -201,25 +289,78 @@ impl ChartViewport {
         self.scroll_offset = 0.0;
     }
 
-    pub fn pan_manual_y(&mut self, start_range: (f64, f64), dy_px: f32, draw_h: f32) -> bool {
-        if draw_h <= 1.0 {
+    pub fn pan_pane_y(
+        &mut self,
+        pane: PaneId,
+        start_range: (f64, f64),
+        dy_px: f32,
+        draw_h: f32,
+    ) -> bool {
+        if pane == PaneId::Vol || draw_h <= 1.0 || !dy_px.is_finite() {
+            return false;
+        }
+        if !(start_range.0.is_finite() && start_range.1.is_finite()) {
             return false;
         }
         let span = (start_range.1 - start_range.0).max(1e-9);
         let delta_val = (f64::from(dy_px) / f64::from(draw_h)) * span;
         let next = (start_range.0 + delta_val, start_range.1 + delta_val);
-        self.y_manual = Some(next);
+        self.y_manual.set(pane, Some(next));
         true
     }
 
-    pub fn scale_manual_y(&mut self, start_range: (f64, f64), dy_px: f32) -> bool {
-        let mid = 0.5 * (start_range.0 + start_range.1);
-        let half = ((start_range.1 - start_range.0) * 0.5).max(1e-9);
-        let factor = (1.0 + f64::from(dy_px) / 140.0).clamp(0.1, 10.0);
-        let next_half = half * factor;
-        self.y_manual = Some((mid - next_half, mid + next_half));
+    pub fn scale_pane_y(&mut self, pane: PaneId, start_range: (f64, f64), dy_px: f32) -> bool {
+        if !dy_px.is_finite() {
+            return false;
+        }
+        let factor = (f64::from(dy_px) / 140.0).exp().clamp(0.05, 20.0);
+        self.apply_y_scale_factor(pane, start_range, factor)
+    }
+
+    pub fn wheel_scale_pane_y(
+        &mut self,
+        pane: PaneId,
+        current_range: (f64, f64),
+        delta: f32,
+    ) -> bool {
+        if !delta.is_finite() || delta.abs() < 1e-4 {
+            return false;
+        }
+        let factor = if delta > 0.0 { 1.0 / 1.12 } else { 1.12 };
+        self.apply_y_scale_factor(pane, current_range, factor)
+    }
+
+    fn apply_y_scale_factor(
+        &mut self,
+        pane: PaneId,
+        base_range: (f64, f64),
+        factor: f64,
+    ) -> bool {
+        if !(base_range.0.is_finite() && base_range.1.is_finite() && factor.is_finite()) {
+            return false;
+        }
+        let next = if pane == PaneId::Vol {
+            let top = base_range.1.max(1e-6);
+            let next_top = (top * factor).clamp(1e-6, 1e18);
+            (0.0, next_top)
+        } else {
+            let lo = base_range.0.min(base_range.1);
+            let hi = base_range.0.max(base_range.1);
+            let mid = 0.5 * (lo + hi);
+            let half = ((hi - lo) * 0.5).max(1e-9);
+            let next_half = (half * factor).clamp(1e-9, 1e15);
+            (mid - next_half, mid + next_half)
+        };
+        self.y_manual.set(pane, Some(next));
         true
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NiceTick {
+    pub domain: f64,
+    pub y: f32,
+    pub label: SmolStr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -345,55 +486,261 @@ impl YTransform {
         }
     }
 
-    pub fn tick_domains(&self, count: usize) -> Vec<f64> {
-        let count = count.max(2);
-        let mut out = Vec::with_capacity(count);
-        let span = self.domain_max - self.domain_min;
-        for i in 0..count {
-            let frac = i as f64 / (count - 1) as f64;
-            out.push(self.domain_max - frac * span);
+    pub fn format_pane_value(
+        &self,
+        pane: PaneId,
+        domain_val: f64,
+        price_decimals: usize,
+    ) -> SmolStr {
+        match pane {
+            PaneId::Main => self.format_domain_label(domain_val, price_decimals),
+            PaneId::Vol => format_compact_volume(domain_val.max(0.0)),
+            PaneId::Macd => {
+                let span = (self.domain_max - self.domain_min).abs();
+                let decs = adaptive_decimals_for_span(span, price_decimals.min(4));
+                format_price(clean_neg_zero(domain_val), decs)
+            }
+            PaneId::Rsi | PaneId::Kdj => {
+                let span = (self.domain_max - self.domain_min).abs();
+                let decs = if span < 2.0 { 2 } else { 1 };
+                format_fixed(clean_neg_zero(domain_val), decs)
+            }
+        }
+    }
+
+    pub fn nice_ticks(&self, pane: PaneId, pane_h: f32, price_decimals: usize) -> Vec<NiceTick> {
+        if pane_h <= 16.0 {
+            return Vec::new();
+        }
+        let target = ((self.draw_h / 44.0).floor() as usize).clamp(2, 7);
+        let vis_top_domain = self.y_to_domain(8.0);
+        let vis_bot_domain = self.y_to_domain((pane_h - 8.0).max(8.0));
+        let vis_min = vis_top_domain.min(vis_bot_domain);
+        let vis_max = vis_top_domain.max(vis_bot_domain);
+        if !(vis_min.is_finite() && vis_max.is_finite()) || vis_max <= vis_min + 1e-15 {
+            return Vec::new();
+        }
+
+        let mut raw: Vec<(f64, SmolStr)> = Vec::with_capacity(target + 4);
+        match (pane, self.mode) {
+            (PaneId::Main, PriceScaleMode::Percent) => {
+                let pct_min = (vis_min - self.percent_base) / self.percent_base * 100.0;
+                let pct_max = (vis_max - self.percent_base) / self.percent_base * 100.0;
+                let (pcts, _) = collect_linear_nice(pct_min, pct_max, target, false);
+                for pct in pcts {
+                    let domain = self.percent_base * (1.0 + pct / 100.0);
+                    raw.push((domain, format_percent(clean_neg_zero(pct), 2, true)));
+                }
+            }
+            (PaneId::Main, PriceScaleMode::Log) => {
+                let p_min = vis_min.exp();
+                let p_max = vis_max.exp();
+                if p_min.is_finite() && p_max.is_finite() && p_min > 0.0 && p_max > p_min {
+                    let prices = if p_max / p_min > 4.0 {
+                        collect_log_decade_nice(p_min, p_max, target)
+                    } else {
+                        collect_linear_nice(p_min, p_max, target, true).0
+                    };
+                    for p in prices {
+                        if p > 0.0 && p.is_finite() {
+                            raw.push((p.ln(), format_price(p, price_decimals)));
+                        }
+                    }
+                }
+            }
+            _ => {
+                let non_negative = pane == PaneId::Vol;
+                let (vals, step) = collect_linear_nice(vis_min, vis_max, target, non_negative);
+                for v in vals {
+                    let clean_v = clean_neg_zero(v);
+                    let label = match pane {
+                        PaneId::Main => format_price(clean_v, price_decimals),
+                        PaneId::Vol => format_compact_volume(clean_v.max(0.0)),
+                        PaneId::Macd => {
+                            let decs = adaptive_decimals_for_step(step, price_decimals.min(4));
+                            format_price(clean_v, decs)
+                        }
+                        PaneId::Rsi | PaneId::Kdj => format_oscillator_tick(clean_v, step),
+                    };
+                    raw.push((v, label));
+                }
+            }
+        }
+
+        let mut projected: Vec<NiceTick> = raw
+            .into_iter()
+            .filter_map(|(domain, label)| {
+                let y = self.domain_to_y(domain);
+                if y.is_finite() && y >= 8.0 && y <= pane_h - 8.0 {
+                    Some(NiceTick { domain, y, label })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        projected.sort_by(|a, b| a.y.total_cmp(&b.y));
+
+        let mut out = Vec::with_capacity(projected.len());
+        let mut last_y = f32::NEG_INFINITY;
+        for tick in projected {
+            if (tick.y - last_y).abs() >= 18.0 {
+                last_y = tick.y;
+                out.push(tick);
+            }
         }
         out
     }
 }
 
+fn collect_linear_nice(
+    raw_min: f64,
+    raw_max: f64,
+    target: usize,
+    non_negative: bool,
+) -> (Vec<f64>, f64) {
+    let lo = if non_negative {
+        raw_min.max(0.0)
+    } else {
+        raw_min
+    };
+    let hi = raw_max;
+    if !(lo.is_finite() && hi.is_finite()) || hi <= lo + 1e-15 {
+        return (Vec::new(), 1.0);
+    }
+    let eps = (hi - lo) * 1e-6;
+    let min_wanted = (target / 2).max(2);
+    let try_count = |count: usize| -> (Vec<f64>, f64) {
+        let scale = compute_nice_scale(lo, hi, count);
+        let filtered: Vec<f64> = scale
+            .ticks
+            .into_iter()
+            .filter(|&v| v >= lo - eps && v <= hi + eps && (!non_negative || v >= -eps))
+            .map(|v| if non_negative && v < 0.0 { 0.0 } else { v })
+            .collect();
+        (filtered, scale.step)
+    };
+
+    let (first, step1) = try_count(target.clamp(2, 12));
+    if first.len() >= min_wanted {
+        return (first, step1);
+    }
+    let (second, step2) = try_count((target * 2).clamp(4, 12));
+    if second.len() >= min_wanted {
+        return (second, step2);
+    }
+
+    let mut sub_step = step2;
+    for _ in 0..3 {
+        sub_step = (sub_step * 0.5).max(1e-12);
+        let start_k = (lo / sub_step).ceil() as i64;
+        let end_k = (hi / sub_step).floor() as i64;
+        if end_k >= start_k && (end_k - start_k) <= 24 {
+            let sub: Vec<f64> = (start_k..=end_k)
+                .map(|k| k as f64 * sub_step)
+                .filter(|&v| !non_negative || v >= 0.0)
+                .collect();
+            if sub.len() >= min_wanted {
+                return (sub, sub_step);
+            }
+        }
+    }
+
+    if second.len() >= 2 {
+        return (second, step2);
+    }
+    if first.len() >= 2 {
+        return (first, step1);
+    }
+
+    let mid = 0.5 * (lo + hi);
+    (vec![lo, mid, hi], (hi - lo) * 0.5)
+}
+
+fn collect_log_decade_nice(p_min: f64, p_max: f64, target: usize) -> Vec<f64> {
+    let min_exp = p_min.log10().floor() as i32;
+    let max_exp = p_max.log10().ceil() as i32;
+    let mut mults: &[f64] = &[1.0, 2.0, 5.0];
+    if (max_exp - min_exp) as usize * 3 > target * 2 {
+        mults = &[1.0, 3.0];
+    }
+    if (max_exp - min_exp) as usize * 2 > target * 2 {
+        mults = &[1.0];
+    }
+    let mut out = Vec::new();
+    for exp in min_exp..=max_exp {
+        let base = 10f64.powi(exp);
+        if !base.is_finite() || base <= 0.0 {
+            continue;
+        }
+        for &m in mults {
+            let p = base * m;
+            if p >= p_min * (1.0 - 1e-6) && p <= p_max * (1.0 + 1e-6) {
+                out.push(p);
+            }
+        }
+    }
+    if out.len() < 2 {
+        return collect_linear_nice(p_min, p_max, target, true).0;
+    }
+    out
+}
+
+fn clean_neg_zero(v: f64) -> f64 {
+    if v.abs() < 1e-12 { 0.0 } else { v }
+}
+
+fn adaptive_decimals_for_step(step: f64, base_decimals: usize) -> usize {
+    if !step.is_finite() || step <= 0.0 {
+        return base_decimals;
+    }
+    let needed = if step >= 1.0 {
+        0
+    } else {
+        (-step.log10().floor()).max(0.0) as usize
+    };
+    needed.max(base_decimals.min(2)).min(6)
+}
+
+fn adaptive_decimals_for_span(span: f64, base_decimals: usize) -> usize {
+    if !span.is_finite() || span <= 0.0 {
+        return base_decimals;
+    }
+    adaptive_decimals_for_step(span / 10.0, base_decimals)
+}
+
+fn format_oscillator_tick(val: f64, step: f64) -> SmolStr {
+    if step >= 1.0 && (val - val.round()).abs() < 1e-6 {
+        format_smolstr!("{:.0}", val.round())
+    } else if step >= 0.1 {
+        format_smolstr!("{val:.1}")
+    } else {
+        format_smolstr!("{val:.2}")
+    }
+}
+
+fn format_fixed(val: f64, decimals: usize) -> SmolStr {
+    match decimals {
+        0 => format_smolstr!("{val:.0}"),
+        1 => format_smolstr!("{val:.1}"),
+        2 => format_smolstr!("{val:.2}"),
+        3 => format_smolstr!("{val:.3}"),
+        _ => format_smolstr!("{val:.4}"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PlotBand {
-    pub kind: Option<IndicatorKind>,
+pub struct PaneSlotRect {
+    pub pane: PaneId,
     pub top: f32,
     pub height: f32,
     pub draw_top: f32,
     pub draw_height: f32,
 }
 
-impl PlotBand {
-    pub fn bottom(&self) -> f32 {
-        self.top + self.height
-    }
-
-    pub fn contains_y(&self, y: f32) -> bool {
-        y >= self.top && y <= self.bottom()
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BandDivider {
-    pub subplot_index: usize,
-    pub subplot_kind: IndicatorKind,
-    pub y: f32,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct BandLayout {
-    pub main: PlotBand,
-    pub subs: Vec<PlotBand>,
-    pub dividers: Vec<BandDivider>,
-}
-
-impl Default for PlotBand {
+impl Default for PaneSlotRect {
     fn default() -> Self {
         Self {
-            kind: None,
+            pane: PaneId::Main,
             top: 0.0,
             height: 0.0,
             draw_top: 0.0,
@@ -402,104 +749,226 @@ impl Default for PlotBand {
     }
 }
 
-pub fn allocate_bands(
-    plot_h: f32,
-    indicators: &CandlestickIndicatorConfig,
-    weights: SubplotWeights,
-) -> BandLayout {
-    let plot_h = plot_h.max(20.0);
-    let (enabled_arr, sub_count) = indicators.enabled_subplots();
-    if sub_count == 0 {
-        let draw_top = MAIN_LEGEND_TOP_PAD.min(plot_h * 0.25);
-        let draw_h = (plot_h - draw_top - 8.0).max(8.0);
-        return BandLayout {
-            main: PlotBand {
-                kind: None,
-                top: 0.0,
-                height: plot_h,
-                draw_top,
-                draw_height: draw_h,
-            },
-            subs: Vec::new(),
-            dividers: Vec::new(),
+impl PaneSlotRect {
+    pub fn bottom(&self) -> f32 {
+        self.top + self.height
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneDivider {
+    pub divider_index: usize,
+    pub upper_pane: PaneId,
+    pub lower_pane: PaneId,
+    pub y: f32,
+}
+
+impl Default for PaneDivider {
+    fn default() -> Self {
+        Self {
+            divider_index: 0,
+            upper_pane: PaneId::Main,
+            lower_pane: PaneId::Vol,
+            y: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneLayout {
+    pub panes: [PaneSlotRect; MAX_PANES],
+    pub count: usize,
+    pub dividers: [PaneDivider; MAX_SPLITTERS],
+    pub divider_count: usize,
+}
+
+impl Default for PaneLayout {
+    fn default() -> Self {
+        Self {
+            panes: [PaneSlotRect::default(); MAX_PANES],
+            count: 0,
+            dividers: [PaneDivider::default(); MAX_SPLITTERS],
+            divider_count: 0,
+        }
+    }
+}
+
+impl PaneLayout {
+    pub fn active_panes(&self) -> &[PaneSlotRect] {
+        &self.panes[..self.count]
+    }
+
+    pub fn active_dividers(&self) -> &[PaneDivider] {
+        &self.dividers[..self.divider_count]
+    }
+
+    pub fn slot_of(&self, pane: PaneId) -> Option<usize> {
+        self.active_panes().iter().position(|r| r.pane == pane)
+    }
+
+    pub fn rect_of(&self, pane: PaneId) -> Option<PaneSlotRect> {
+        self.active_panes().iter().copied().find(|r| r.pane == pane)
+    }
+}
+
+pub fn effective_min_heights(usable_h: f32, active: &[PaneId]) -> [f32; MAX_PANES] {
+    let count = active.len().min(MAX_PANES);
+    let mut mins = [0.0f32; MAX_PANES];
+    let mut sum = 0.0f32;
+    for i in 0..count {
+        let m = if active[i].is_main() {
+            MIN_MAIN_PANE_HEIGHT
+        } else {
+            MIN_SUB_PANE_HEIGHT
         };
+        mins[i] = m;
+        sum += m;
     }
-
-    let total_gap = BAND_GAP_PX * (sub_count as f32);
-    let usable_h = (plot_h - total_gap).max(20.0);
-
-    let mut raw_sub_fracs = [0.0f32; 4];
-    let mut sum_sub_frac = 0.0f32;
-    for i in 0..sub_count {
-        let f = f32::from(weights.get(enabled_arr[i])) / 1000.0;
-        raw_sub_fracs[i] = f;
-        sum_sub_frac += f;
+    if sum > usable_h && sum > 0.0 {
+        let scale = usable_h / sum;
+        for m in mins.iter_mut().take(count) {
+            *m *= scale;
+        }
     }
+    mins
+}
 
-    let max_sub_total = 0.62f32;
-    let scale = if sum_sub_frac > max_sub_total {
-        max_sub_total / sum_sub_frac
-    } else {
-        1.0
-    };
-
-    let mut sub_heights = [0.0f32; 4];
-    let mut used_sub_h = 0.0f32;
-    for i in 0..sub_count {
-        let h = (usable_h * raw_sub_fracs[i] * scale).max(28.0);
-        sub_heights[i] = h;
-        used_sub_h += h;
+pub fn allocate_panes(stack_h: f32, active: &[PaneId], weights: PaneWeights) -> PaneLayout {
+    let count = active.len().min(MAX_PANES);
+    if count == 0 {
+        return PaneLayout::default();
     }
+    let stack_h = stack_h.max(20.0);
+    let divider_count = count - 1;
+    let total_gap = PANE_GAP_PX * (divider_count as f32);
+    let usable_h = (stack_h - total_gap).max(20.0);
+    let mins = effective_min_heights(usable_h, &active[..count]);
 
-    let min_main = (usable_h * 0.35).max(40.0);
-    if usable_h - used_sub_h < min_main && used_sub_h > 0.0 {
-        let avail = (usable_h - min_main).max(16.0);
-        let shrink = avail / used_sub_h;
-        used_sub_h = 0.0;
-        for h in &mut sub_heights[..sub_count] {
-            *h = (*h * shrink).max(12.0);
-            used_sub_h += *h;
+    let mut raw_h = [0.0f64; MAX_PANES];
+    let mut pinned = [false; MAX_PANES];
+    let mut remaining_h = f64::from(usable_h);
+
+    for _ in 0..count {
+        let mut free_weight = 0.0f64;
+        for i in 0..count {
+            if !pinned[i] {
+                free_weight += f64::from(weights.get(active[i]).max(1));
+            }
+        }
+        if free_weight <= 0.0 {
+            break;
+        }
+        let mut newly_pinned = false;
+        for i in 0..count {
+            if pinned[i] {
+                continue;
+            }
+            let h = remaining_h * (f64::from(weights.get(active[i]).max(1)) / free_weight);
+            if h < f64::from(mins[i]) {
+                raw_h[i] = f64::from(mins[i]);
+                pinned[i] = true;
+                remaining_h = (remaining_h - raw_h[i]).max(0.0);
+                newly_pinned = true;
+            } else {
+                raw_h[i] = h;
+            }
+        }
+        if !newly_pinned {
+            break;
         }
     }
 
-    let main_h = (usable_h - used_sub_h).max(20.0);
-    let main_pad = MAIN_LEGEND_TOP_PAD.min(main_h * 0.25);
-    let main = PlotBand {
-        kind: None,
-        top: 0.0,
-        height: main_h,
-        draw_top: main_pad,
-        draw_height: (main_h - main_pad - 6.0).max(8.0),
-    };
+    let mut heights = [0.0f32; MAX_PANES];
+    let mut cum_f = 0.0f64;
+    let mut prev_px = 0.0f32;
+    for i in 0..count {
+        cum_f += raw_h[i];
+        let next_px = if i + 1 == count {
+            usable_h
+        } else {
+            let max_here = (usable_h - (count - 1 - i) as f32).max(prev_px + 1.0);
+            (cum_f.round() as f32).clamp(prev_px + 1.0, max_here)
+        };
+        heights[i] = (next_px - prev_px).max(1.0);
+        prev_px = next_px;
+    }
 
-    let mut subs = Vec::with_capacity(sub_count);
-    let mut dividers = Vec::with_capacity(sub_count);
-    let mut cursor_y = main_h;
-    for i in 0..sub_count {
-        let kind = enabled_arr[i];
-        dividers.push(BandDivider {
-            subplot_index: i,
-            subplot_kind: kind,
-            y: cursor_y + BAND_GAP_PX * 0.5,
-        });
-        cursor_y += BAND_GAP_PX;
-        let h = sub_heights[i];
-        let pad = SUB_LEGEND_TOP_PAD.min(h * 0.28);
-        subs.push(PlotBand {
-            kind: Some(kind),
+    let mut panes = [PaneSlotRect::default(); MAX_PANES];
+    let mut dividers = [PaneDivider::default(); MAX_SPLITTERS];
+    let mut cursor_y = 0.0f32;
+    for i in 0..count {
+        let pane = active[i];
+        let h = heights[i];
+        let (top_pad, bot_pad) = if pane.is_main() {
+            (MAIN_LEGEND_TOP_PAD.min(h * 0.25), 6.0)
+        } else {
+            (SUB_LEGEND_TOP_PAD.min(h * 0.28), 4.0)
+        };
+        panes[i] = PaneSlotRect {
+            pane,
             top: cursor_y,
             height: h,
-            draw_top: cursor_y + pad,
-            draw_height: (h - pad - 4.0).max(6.0),
-        });
+            draw_top: top_pad,
+            draw_height: (h - top_pad - bot_pad).max(6.0),
+        };
         cursor_y += h;
+        if i < divider_count {
+            dividers[i] = PaneDivider {
+                divider_index: i,
+                upper_pane: pane,
+                lower_pane: active[i + 1],
+                y: cursor_y + PANE_GAP_PX * 0.5,
+            };
+            cursor_y += PANE_GAP_PX;
+        }
     }
 
-    BandLayout {
-        main,
-        subs,
+    PaneLayout {
+        panes,
+        count,
         dividers,
+        divider_count,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resize_adjacent_pane_weights(
+    weights: &mut PaneWeights,
+    upper: PaneId,
+    lower: PaneId,
+    start_upper_h: f32,
+    start_lower_h: f32,
+    start_upper_w: u32,
+    start_lower_w: u32,
+    dy_px: f32,
+    min_upper_h: f32,
+    min_lower_h: f32,
+) -> bool {
+    let pair_h = (start_upper_h + start_lower_h).max(1.0);
+    let pair_w = start_upper_w.saturating_add(start_lower_w);
+    if pair_w < PANE_WEIGHT_MIN * 2 {
+        return false;
+    }
+    let eff_min_upper = min_upper_h.min(pair_h * 0.5);
+    let eff_min_lower = min_lower_h.min(pair_h * 0.5);
+    let max_upper_h = (pair_h - eff_min_lower).max(eff_min_upper);
+    let next_upper_h = (start_upper_h + dy_px).clamp(eff_min_upper, max_upper_h);
+
+    let ratio = (f64::from(next_upper_h) / f64::from(pair_h)).clamp(0.0, 1.0);
+    let lo_w = PANE_WEIGHT_MIN.max(pair_w.saturating_sub(PANE_WEIGHT_MAX));
+    let hi_w = pair_w
+        .saturating_sub(PANE_WEIGHT_MIN)
+        .min(PANE_WEIGHT_MAX)
+        .max(lo_w);
+    let next_upper_w = ((f64::from(pair_w) * ratio).round() as u32).clamp(lo_w, hi_w);
+    let next_lower_w = pair_w - next_upper_w;
+
+    if weights.get(upper) == next_upper_w && weights.get(lower) == next_lower_w {
+        return false;
+    }
+    weights.set(upper, next_upper_w);
+    weights.set(lower, next_lower_w);
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

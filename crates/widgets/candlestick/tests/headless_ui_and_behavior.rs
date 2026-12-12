@@ -1,14 +1,14 @@
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use candlestick::{
-    CandlestickTabConfig, CandlestickWidget, ChartTimeZone, PriceScaleMode,
-    widget::base_chart_builds_total,
+    CandlestickTabConfig, CandlestickWidget, ChartTimeZone, IndicatorKind, PriceScaleMode,
+    widget::{base_chart_builds_total, pane_chart_builds_total},
 };
 use data_core::{
     BoxFuture, DataStream, Decimal, StreamProducer, UnixMillis, data_stream_channel, parse_decimal,
@@ -26,9 +26,10 @@ use market_model::{
 use smol_str::SmolStr;
 use ui::{
     event::{InputKind, KeyCode, Modifiers, PointerButton},
-    headless::HeadlessBackend,
+    headless::{HeadlessBackend, RgbaImage},
     math::{LogicalPoint, LogicalRect, LogicalSize, px},
     style::Cursor,
+    tree::NodeId,
 };
 use widget::{
     prelude::*,
@@ -324,8 +325,149 @@ fn build_loaded_harness(
     )
 }
 
+static COUNTER_GATE: RwLock<()> = RwLock::new(());
+
+struct PaneDomInfo {
+    plot_rect: LogicalRect,
+    row: NodeId,
+    row_rect: LogicalRect,
+    yaxis_box: NodeId,
+    yaxis_rect: LogicalRect,
+    crosshair_v: NodeId,
+    crosshair_h: NodeId,
+    hover_y_pill: NodeId,
+}
+
+fn inspect_pane(window: &ui::app::Window, canvas_label: &str) -> PaneDomInfo {
+    let canvas = find_node_by_a11y(window, accesskit::Role::Canvas, canvas_label)
+        .unwrap_or_else(|| panic!("canvas `{canvas_label}` not found"));
+    let plot_wrapper = window.parent(canvas.id).expect("plot_wrapper");
+    let row = window.parent(plot_wrapper).expect("pane_row");
+    let yaxis_box = *window.children(row).last().expect("yaxis_box");
+    let plot_children = window.children(canvas.id);
+    let crosshair_v = plot_children[1];
+    let crosshair_h = plot_children[2];
+    let hover_y_pill = window
+        .children(yaxis_box)
+        .into_iter()
+        .find(|&n| window.z_index(n) == 10)
+        .expect("hover_y_pill");
+    PaneDomInfo {
+        plot_rect: window.node_rect(canvas.id).expect("plot rect"),
+        row,
+        row_rect: window.node_rect(row).expect("row rect"),
+        yaxis_box,
+        yaxis_rect: window.node_rect(yaxis_box).expect("yaxis rect"),
+        crosshair_v,
+        crosshair_h,
+        hover_y_pill,
+    }
+}
+
+fn visible_splitters(window: &ui::app::Window, main_row: NodeId) -> Vec<NodeId> {
+    let panes_stack = window.parent(main_row).expect("panes_stack");
+    let mut out: Vec<NodeId> = window
+        .children(panes_stack)
+        .into_iter()
+        .filter(|&n| {
+            window.z_index(n) == 12
+                && window.layout_style(n).is_some_and(|l| !l.is_display_none())
+                && window.node_rect(n).is_some_and(|r| r.size.width.value() > 100.0)
+        })
+        .collect();
+    out.sort_by(|&a, &b| {
+        let ya = window.node_rect(a).map_or(0.0, |r| r.origin.y.value());
+        let yb = window.node_rect(b).map_or(0.0, |r| r.origin.y.value());
+        ya.total_cmp(&yb)
+    });
+    out
+}
+
+fn find_hover_x_pill(window: &ui::app::Window, main_row: NodeId) -> NodeId {
+    let panes_stack = window.parent(main_row).expect("panes_stack");
+    let chart_region = window.parent(panes_stack).expect("chart_region");
+    let xaxis_and_corner = window
+        .children(chart_region)
+        .into_iter()
+        .find(|&n| {
+            n != panes_stack
+                && window.children(n).iter().any(|&c| {
+                    window
+                        .children(c)
+                        .iter()
+                        .any(|&gc| window.z_index(gc) == 10)
+                })
+        })
+        .expect("xaxis_and_corner");
+    let xaxis_row = window.children(xaxis_and_corner)[0];
+    window
+        .children(xaxis_row)
+        .into_iter()
+        .find(|&n| window.z_index(n) == 10)
+        .expect("hover_x_pill")
+}
+
+fn find_pane_button(
+    window: &ui::app::Window,
+    label_needle: &str,
+    pane_code: &str,
+) -> Option<NodeId> {
+    let main = inspect_pane(window, "Candlestick");
+    let panes_stack = window.parent(main.row)?;
+    let mut stack = vec![panes_stack];
+    while let Some(id) = stack.pop() {
+        if window.a11y_role(id) == Some(accesskit::Role::Button)
+            && window
+                .a11y_label(id)
+                .is_some_and(|l| l.contains(label_needle))
+            && window.a11y_value(id) == Some(pane_code)
+            && window
+                .layout_style(id)
+                .is_some_and(|l| !l.is_display_none())
+            && window
+                .node_rect(id)
+                .is_some_and(|r| r.size.width.value() > 1.0 && r.size.height.value() > 1.0)
+        {
+            return Some(id);
+        }
+        stack.extend(window.children(id));
+    }
+    None
+}
+
+fn region_changed_pixels(a: &RgbaImage, b: &RgbaImage, rect: LogicalRect, dpr: f32) -> usize {
+    let x0 = ((rect.origin.x.value() * dpr).ceil() as u32 + 1).min(a.width);
+    let y0 = ((rect.origin.y.value() * dpr).ceil() as u32 + 1).min(a.height);
+    let x1 = (((rect.origin.x.value() + rect.size.width.value()) * dpr).floor() as u32)
+        .saturating_sub(1)
+        .min(a.width);
+    let y1 = (((rect.origin.y.value() + rect.size.height.value()) * dpr).floor() as u32)
+        .saturating_sub(1)
+        .min(a.height);
+    let mut diff = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if a.pixel_at(x, y) != b.pixel_at(x, y) {
+                diff += 1;
+            }
+        }
+    }
+    diff
+}
+
+fn all_subplots_config() -> CandlestickTabConfig {
+    let mut cfg = CandlestickTabConfig::default();
+    cfg.indicator.vol.enabled = true;
+    cfg.indicator.macd.enabled = true;
+    cfg.indicator.rsi.enabled = true;
+    cfg.indicator.kdj.enabled = true;
+    cfg.sanitize();
+    cfg
+}
+
 #[test]
 fn layout_empty_tab_toolbars_visible_pane_header_clean_and_axis_corner_empty() {
+    let _g = COUNTER_GATE.read().unwrap();
     let hub = Arc::new(MockCandlestickHub::new());
     let _sel = hub.setup_binance_btc(vec![Adjustment::None]);
     let mut h = build_loaded_harness(Arc::clone(&hub), None, CandlestickTabConfig::default());
@@ -359,6 +501,7 @@ fn layout_empty_tab_toolbars_visible_pane_header_clean_and_axis_corner_empty() {
 
 #[test]
 fn full_render_wgpu_non_blank_no_overlap_and_hover_zero_base_rebuild() {
+    let _g = COUNTER_GATE.write().unwrap();
     let hub = Arc::new(MockCandlestickHub::new());
     let sel = hub.setup_binance_btc(vec![Adjustment::None]);
     let candles = make_candles(120, 1_700_000_000_000, 60_000);
@@ -374,35 +517,558 @@ fn full_render_wgpu_non_blank_no_overlap_and_hover_zero_base_rebuild() {
     assert_not_blank(&img_before);
     assert_no_visible_text_overlap(h.window());
 
-    let canvas =
-        find_node_by_a11y(h.window(), accesskit::Role::Canvas, "Candlestick").expect("canvas");
-    let plot_rect = LogicalRect::new(
-        px(canvas.x),
-        px(canvas.y),
-        px(canvas.width),
-        px(canvas.height),
-    );
-    assert_region_non_uniform(&img_before, plot_rect);
+    let main = inspect_pane(h.window(), "Candlestick");
+    assert_region_non_uniform(&img_before, main.plot_rect);
 
     let nodes_before = h.dom_nodes().len();
     let builds_before = base_chart_builds_total();
     h.hover(
-        canvas.x + canvas.width * 0.45,
-        canvas.y + canvas.height * 0.42,
+        main.plot_rect.origin.x.value() + main.plot_rect.size.width.value() * 0.45,
+        main.plot_rect.origin.y.value() + main.plot_rect.size.height.value() * 0.42,
     );
     h.hover(
-        canvas.x + canvas.width * 0.55,
-        canvas.y + canvas.height * 0.58,
+        main.plot_rect.origin.x.value() + main.plot_rect.size.width.value() * 0.55,
+        main.plot_rect.origin.y.value() + main.plot_rect.size.height.value() * 0.58,
     );
     let img_after = h.readback();
 
     assert_eq!(h.dom_nodes().len(), nodes_before);
     assert_eq!(base_chart_builds_total(), builds_before);
-    assert_region_changed(&img_before, &img_after, plot_rect, 0.0005);
+    assert_region_changed(&img_before, &img_after, main.plot_rect, 0.0005);
+}
+
+#[test]
+fn per_pane_gpu_clipping_prevents_main_and_subplot_overflow_pixel_verified() {
+    let _g = COUNTER_GATE.write().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let candles = make_candles(120, 1_700_000_000_000, 60_000);
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let mut cfg = CandlestickTabConfig::default();
+    cfg.indicator.vol.enabled = true;
+    cfg.indicator.macd.enabled = true;
+    cfg.indicator.rsi.enabled = true;
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), cfg);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h.pump_until_idle(60);
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(20);
+
+    let dpr = h.window().scale().value().max(1.0);
+    let main = inspect_pane(h.window(), "Candlestick");
+    let vol = inspect_pane(h.window(), "VOL");
+    let macd = inspect_pane(h.window(), "MACD");
+    let rsi = inspect_pane(h.window(), "RSI");
+
+    let img_before = h.readback();
+    let main_yx = main.yaxis_rect.origin.x.value() + main.yaxis_rect.size.width.value() * 0.5;
+    let main_yy = main.yaxis_rect.origin.y.value() + main.yaxis_rect.size.height.value() * 0.65;
+    let pane_builds_before = pane_chart_builds_total();
+    h.drag((main_yx, main_yy), (main_yx, main_yy - 180.0), 6);
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(30);
+    let img_after_main_zoom = h.readback();
+
+    assert!(
+        pane_chart_builds_total() > pane_builds_before,
+        "dragging Main Y-axis must rebuild Main pane"
+    );
+    assert!(
+        region_changed_pixels(&img_before, &img_after_main_zoom, main.plot_rect, dpr) > 50,
+        "Main plot must visually update after Y-axis zoom"
+    );
+    assert_eq!(
+        region_changed_pixels(&img_before, &img_after_main_zoom, vol.row_rect, dpr),
+        0,
+        "VOL pane must have zero overflow pixels when Main Y-axis is aggressively zoomed"
+    );
+    assert_eq!(
+        region_changed_pixels(&img_before, &img_after_main_zoom, macd.row_rect, dpr),
+        0,
+        "MACD pane must have zero overflow pixels when Main Y-axis is aggressively zoomed"
+    );
+    assert_eq!(
+        region_changed_pixels(&img_before, &img_after_main_zoom, rsi.row_rect, dpr),
+        0,
+        "RSI pane must have zero overflow pixels when Main Y-axis is aggressively zoomed"
+    );
+
+    let macd_yx = macd.yaxis_rect.origin.x.value() + macd.yaxis_rect.size.width.value() * 0.5;
+    let macd_yy = macd.yaxis_rect.origin.y.value() + macd.yaxis_rect.size.height.value() * 0.65;
+    h.drag((macd_yx, macd_yy), (macd_yx, macd_yy - 90.0), 6);
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(30);
+    let img_after_macd_zoom = h.readback();
+
+    assert!(
+        region_changed_pixels(&img_after_main_zoom, &img_after_macd_zoom, macd.row_rect, dpr) > 20,
+        "MACD pane must visually update when MACD Y-axis is zoomed"
+    );
+    assert_eq!(
+        region_changed_pixels(&img_after_main_zoom, &img_after_macd_zoom, main.row_rect, dpr),
+        0,
+        "Main pane must be unaffected when MACD Y-axis is zoomed"
+    );
+    assert_eq!(
+        region_changed_pixels(&img_after_main_zoom, &img_after_macd_zoom, vol.row_rect, dpr),
+        0,
+        "VOL pane must be unaffected when MACD Y-axis is zoomed"
+    );
+    assert_eq!(
+        region_changed_pixels(&img_after_main_zoom, &img_after_macd_zoom, rsi.row_rect, dpr),
+        0,
+        "RSI pane must be unaffected when MACD Y-axis is zoomed"
+    );
+}
+
+#[test]
+fn independent_yaxis_drag_wheel_double_click_auto_button_and_scoped_canvas_pan() {
+    let _g = COUNTER_GATE.write().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let candles = make_candles(120, 1_700_000_000_000, 60_000);
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), all_subplots_config());
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h.pump_until_idle(60);
+
+    assert_not_contains_text(h.window(), "Reset Y");
+    assert!(find_pane_button(h.window(), "Reset Y", "MAIN").is_none());
+    assert!(find_pane_button(h.window(), "Reset Y", "VOL").is_none());
+    assert!(find_pane_button(h.window(), "Reset Y", "RSI").is_none());
+
+    let main = inspect_pane(h.window(), "Candlestick");
+    let vol = inspect_pane(h.window(), "VOL");
+    let rsi = inspect_pane(h.window(), "RSI");
+
+    let main_yx = main.yaxis_rect.origin.x.value() + main.yaxis_rect.size.width.value() * 0.5;
+    let main_yy = main.yaxis_rect.origin.y.value() + main.yaxis_rect.size.height.value() * 0.5;
+    h.drag((main_yx, main_yy), (main_yx, main_yy + 60.0), 4);
+    h.pump_frames(4, 16.6);
+    assert_not_contains_text(h.window(), "Reset Y");
+    let main_a = find_pane_button(h.window(), "Reset Y", "MAIN").expect("Main A button visible");
+    assert!(find_pane_button(h.window(), "Reset Y", "VOL").is_none());
+    assert!(find_pane_button(h.window(), "Reset Y", "RSI").is_none());
+
+    let vol_yx = vol.yaxis_rect.origin.x.value() + vol.yaxis_rect.size.width.value() * 0.5;
+    let vol_yy = vol.yaxis_rect.origin.y.value() + vol.yaxis_rect.size.height.value() * 0.5;
+    let builds_before_wheel = pane_chart_builds_total();
+    h.wheel_px(vol_yx, vol_yy, 0.0, 24.0, Modifiers::empty());
+    h.pump_frames(3, 16.6);
+    assert_eq!(
+        pane_chart_builds_total() - builds_before_wheel,
+        1,
+        "wheeling VOL Y-axis must rebuild only 1 pane"
+    );
+    assert!(find_pane_button(h.window(), "Reset Y", "VOL").is_some());
+
+    let rsi_yx = rsi.yaxis_rect.origin.x.value() + rsi.yaxis_rect.size.width.value() * 0.5;
+    let rsi_yy = rsi.yaxis_rect.origin.y.value() + rsi.yaxis_rect.size.height.value() * 0.5;
+    h.drag((rsi_yx, rsi_yy), (rsi_yx, rsi_yy - 70.0), 4);
+    h.pump_frames(4, 16.6);
+    assert!(find_pane_button(h.window(), "Reset Y", "RSI").is_some());
+
+    let dpr = h.window().scale().value().max(1.0);
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(20);
+    let before_main_pan = h.readback();
+    let mp_x = main.plot_rect.origin.x.value() + main.plot_rect.size.width.value() * 0.5;
+    let mp_y = main.plot_rect.origin.y.value() + main.plot_rect.size.height.value() * 0.5;
+    h.drag((mp_x, mp_y), (mp_x, mp_y + 45.0), 4);
+    h.hover(4.0, 4.0);
+    h.pump_until_idle(20);
+    let after_main_pan = h.readback();
+    assert!(
+        region_changed_pixels(&before_main_pan, &after_main_pan, main.plot_rect, dpr) > 30,
+        "vertical drag in manual Main pane must pan Main Y"
+    );
+    assert_eq!(
+        region_changed_pixels(&before_main_pan, &after_main_pan, rsi.row_rect, dpr),
+        0,
+        "vertical drag in Main pane must not shift manual RSI pane"
+    );
+
+    h.double_click(rsi_yx, rsi_yy);
+    h.pump_frames(4, 16.6);
+    assert!(find_pane_button(h.window(), "Reset Y", "RSI").is_none());
+    assert!(find_pane_button(h.window(), "Reset Y", "MAIN").is_some());
+    assert!(find_pane_button(h.window(), "Reset Y", "VOL").is_some());
+
+    h.click_node(main_a);
+    h.pump_frames(4, 16.6);
+    assert!(find_pane_button(h.window(), "Reset Y", "MAIN").is_none());
+    assert!(find_pane_button(h.window(), "Reset Y", "VOL").is_some());
+
+    h.double_click(vol_yx, vol_yy);
+    h.pump_frames(4, 16.6);
+    assert!(find_pane_button(h.window(), "Reset Y", "VOL").is_none());
+}
+
+#[test]
+fn full_width_splitter_hover_hides_all_crosshair_and_resizes_only_adjacent_panes() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let candles = make_candles(120, 1_700_000_000_000, 60_000);
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), all_subplots_config());
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h.pump_until_idle(60);
+
+    let main = inspect_pane(h.window(), "Candlestick");
+    let vol = inspect_pane(h.window(), "VOL");
+    let macd = inspect_pane(h.window(), "MACD");
+    let rsi = inspect_pane(h.window(), "RSI");
+    let kdj = inspect_pane(h.window(), "KDJ");
+    let hover_x_pill = find_hover_x_pill(h.window(), main.row);
+
+    h.hover(
+        main.plot_rect.origin.x.value() + main.plot_rect.size.width.value() * 0.4,
+        main.plot_rect.origin.y.value() + main.plot_rect.size.height.value() * 0.5,
+    );
+    h.pump_frames(2, 16.6);
+
+    for p in [&main, &vol, &macd, &rsi, &kdj] {
+        assert!(
+            h.window().node_motion(p.crosshair_v).opacity.unwrap_or(0.0) > 0.9,
+            "vertical crosshair must synchronize across all panes"
+        );
+    }
+    assert!(h.window().node_motion(main.crosshair_h).opacity.unwrap_or(0.0) > 0.9);
+    assert!(h.window().node_motion(main.hover_y_pill).opacity.unwrap_or(0.0) > 0.9);
+    assert!(h.window().node_motion(hover_x_pill).opacity.unwrap_or(0.0) > 0.9);
+    for p in [&vol, &macd, &rsi, &kdj] {
+        assert!(h.window().node_motion(p.crosshair_h).opacity.unwrap_or(0.0) < 0.05);
+        assert!(h.window().node_motion(p.hover_y_pill).opacity.unwrap_or(0.0) < 0.05);
+    }
+
+    let splitters = visible_splitters(h.window(), main.row);
+    assert_eq!(splitters.len(), 4);
+    let split0_rect = h.window().node_rect(splitters[0]).expect("split0 rect");
+    let full_row_w = main.row_rect.size.width.value();
+    assert!(
+        (split0_rect.size.width.value() - full_row_w).abs() < 2.0,
+        "splitter must span full row width (plot + Y-axis): got {} vs {}",
+        split0_rect.size.width.value(),
+        full_row_w
+    );
+
+    let plot_side_pt = LogicalPoint::new(
+        px(split0_rect.origin.x.value() + main.plot_rect.size.width.value() * 0.5),
+        px(split0_rect.origin.y.value() + split0_rect.size.height.value() * 0.5),
+    );
+    h.hover(plot_side_pt.x.value(), plot_side_pt.y.value());
+    h.pump_frames(10, 16.6);
+    let accent0 = h.window().children(splitters[0])[1];
+    assert!(h.window().node_motion(accent0).opacity.unwrap_or(0.0) > 0.5);
+    for p in [&main, &vol, &macd, &rsi, &kdj] {
+        assert!(h.window().node_motion(p.crosshair_v).opacity.unwrap_or(0.0) < 0.05);
+        assert!(h.window().node_motion(p.crosshair_h).opacity.unwrap_or(0.0) < 0.05);
+        assert!(h.window().node_motion(p.hover_y_pill).opacity.unwrap_or(0.0) < 0.05);
+    }
+    assert!(h.window().node_motion(hover_x_pill).opacity.unwrap_or(0.0) < 0.05);
+
+    let yaxis_side_pt = LogicalPoint::new(
+        px(main.yaxis_rect.origin.x.value() + main.yaxis_rect.size.width.value() * 0.5),
+        plot_side_pt.y,
+    );
+    h.hover(yaxis_side_pt.x.value(), yaxis_side_pt.y.value());
+    h.pump_frames(6, 16.6);
+    assert!(h.window().node_motion(accent0).opacity.unwrap_or(0.0) > 0.5);
+    assert!(h.window().node_motion(hover_x_pill).opacity.unwrap_or(0.0) < 0.05);
+
+    let main_h_before = main.row_rect.size.height.value();
+    let vol_h_before = vol.row_rect.size.height.value();
+    let macd_h_before = macd.row_rect.size.height.value();
+    let rsi_h_before = rsi.row_rect.size.height.value();
+    let kdj_h_before = kdj.row_rect.size.height.value();
+
+    let split1_rect = h.window().node_rect(splitters[1]).expect("split1 rect");
+    let s1x = split1_rect.origin.x.value() + split1_rect.size.width.value() * 0.5;
+    let s1y = split1_rect.origin.y.value() + split1_rect.size.height.value() * 0.5;
+    h.drag((s1x, s1y), (s1x, s1y + 28.0), 4);
+    h.pump_frames(6, 16.6);
+
+    let main_after = inspect_pane(h.window(), "Candlestick");
+    let vol_after = inspect_pane(h.window(), "VOL");
+    let macd_after = inspect_pane(h.window(), "MACD");
+    let rsi_after = inspect_pane(h.window(), "RSI");
+    let kdj_after = inspect_pane(h.window(), "KDJ");
+
+    assert!(
+        vol_after.row_rect.size.height.value() > vol_h_before + 10.0,
+        "VOL height should increase when dragging divider between VOL and MACD downward"
+    );
+    assert!(
+        macd_after.row_rect.size.height.value() < macd_h_before - 10.0,
+        "MACD height should decrease when dragging divider between VOL and MACD downward"
+    );
+    assert!(
+        (main_after.row_rect.size.height.value() - main_h_before).abs() <= 1.0,
+        "Main height must stay invariant when dragging VOL/MACD divider"
+    );
+    assert!(
+        (rsi_after.row_rect.size.height.value() - rsi_h_before).abs() <= 1.0,
+        "RSI height must stay invariant when dragging VOL/MACD divider"
+    );
+    assert!(
+        (kdj_after.row_rect.size.height.value() - kdj_h_before).abs() <= 1.0,
+        "KDJ height must stay invariant when dragging VOL/MACD divider"
+    );
+}
+
+#[test]
+fn pane_top_right_actions_reorder_close_persistence_and_hover_crosshair_suppression() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let candles = make_candles(120, 1_700_000_000_000, 60_000);
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let mut cfg = CandlestickTabConfig::default();
+    cfg.indicator.vol.enabled = true;
+    cfg.indicator.macd.enabled = true;
+    cfg.indicator.rsi.enabled = true;
+    cfg.indicator.kdj.enabled = false;
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), cfg);
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h.pump_until_idle(60);
+
+    let main = inspect_pane(h.window(), "Candlestick");
+    let vol = inspect_pane(h.window(), "VOL");
+    let macd = inspect_pane(h.window(), "MACD");
+    let rsi = inspect_pane(h.window(), "RSI");
+    let hover_x_pill = find_hover_x_pill(h.window(), main.row);
+
+    assert!(find_pane_button(h.window(), "Move pane up", "MAIN").is_none());
+    assert!(find_pane_button(h.window(), "Close pane", "MAIN").is_none());
+    assert!(find_pane_button(h.window(), "Move pane up", "VOL").is_none());
+    assert!(find_pane_button(h.window(), "Move pane down", "RSI").is_none());
+
+    h.hover(
+        macd.plot_rect.origin.x.value() + macd.plot_rect.size.width.value() * 0.5,
+        macd.plot_rect.origin.y.value() + macd.plot_rect.size.height.value() * 0.5,
+    );
+    h.pump_frames(3, 16.6);
+    assert!(h.window().node_motion(macd.crosshair_h).opacity.unwrap_or(0.0) > 0.9);
+
+    let macd_up =
+        find_pane_button(h.window(), "Move pane up", "MACD").expect("MACD move-up button");
+    let macd_up_rect = h.window().node_rect(macd_up).expect("macd up rect");
+    h.hover(
+        macd_up_rect.origin.x.value() + macd_up_rect.size.width.value() * 0.5,
+        macd_up_rect.origin.y.value() + macd_up_rect.size.height.value() * 0.5,
+    );
+    h.pump_frames(3, 16.6);
+    assert!(
+        h.window().node_motion(macd.crosshair_h).opacity.unwrap_or(0.0) < 0.05,
+        "hovering pane top-right action bar must hide crosshair"
+    );
+    assert!(h.window().node_motion(macd.hover_y_pill).opacity.unwrap_or(0.0) < 0.05);
+    assert!(h.window().node_motion(hover_x_pill).opacity.unwrap_or(0.0) < 0.05);
+    assert!(
+        find_pane_button(h.window(), "Move pane up", "MACD").is_some(),
+        "action bar must stay visible while hovered"
+    );
+
+    h.click_node(macd_up);
+    h.pump_frames(6, 16.6);
+    let vol_after_up = inspect_pane(h.window(), "VOL");
+    let macd_after_up = inspect_pane(h.window(), "MACD");
+    assert!(
+        macd_after_up.row_rect.origin.y.value() < vol_after_up.row_rect.origin.y.value(),
+        "MACD must move above VOL after clicking Move pane up"
+    );
+
+    let rsi_y_x = rsi.yaxis_rect.origin.x.value() + rsi.yaxis_rect.size.width.value() * 0.5;
+    let rsi_y_y = rsi.yaxis_rect.origin.y.value() + rsi.yaxis_rect.size.height.value() * 0.5;
+    h.drag((rsi_y_x, rsi_y_y), (rsi_y_x, rsi_y_y - 40.0), 3);
+    h.pump_frames(3, 16.6);
+    assert!(find_pane_button(h.window(), "Reset Y", "RSI").is_some());
+
+    h.hover(
+        rsi.plot_rect.origin.x.value() + rsi.plot_rect.size.width.value() * 0.5,
+        rsi.plot_rect.origin.y.value() + rsi.plot_rect.size.height.value() * 0.5,
+    );
+    h.pump_frames(3, 16.6);
+    let rsi_close = find_pane_button(h.window(), "Close pane", "RSI").expect("RSI close button");
+    h.click_node(rsi_close);
+    h.pump_frames(6, 16.6);
+    assert!(find_node_by_a11y(h.window(), accesskit::Role::Canvas, "RSI").is_none());
+    assert!(find_pane_button(h.window(), "Reset Y", "RSI").is_none());
+
+    let snapshot = h.manager.snapshot_document();
+    let json = serde_json::to_string(&snapshot).expect("serialize doc");
+    let reloaded: widget::persistence::WorkspacesDocument =
+        serde_json::from_str(&json).expect("deserialize doc");
+    if let widget::persistence::WorkspaceLayout::Pane { pane } = &reloaded.entries[0].layout
+        && let widget::persistence::PaneContentSpec::TabbedWidget { tabs, .. } = &pane.content
+    {
+        let decoded: CandlestickTabConfig = tabs[0].config.as_ref().unwrap().decode().unwrap();
+        assert_eq!(decoded.subplot_order.0[0], IndicatorKind::Macd);
+        assert_eq!(decoded.subplot_order.0[1], IndicatorKind::Vol);
+        assert!(!decoded.indicator.rsi.enabled);
+    } else {
+        panic!("expected tabbed candlestick pane");
+    }
+    let _ = vol;
+}
+
+#[test]
+fn subplot_latest_value_badges_render_without_overlap_and_cull_offscreen() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let candles = make_candles(120, 1_700_000_000_000, 60_000);
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel), all_subplots_config());
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h.pump_until_idle(60);
+
+    assert_no_visible_text_overlap(h.window());
+
+    let count_visible_sub_badges = |win: &ui::app::Window, label: &str| -> usize {
+        let p = inspect_pane(win, label);
+        win.children(p.yaxis_box)
+            .into_iter()
+            .filter(|&n| {
+                win.z_index(n) == 6 && win.layout_style(n).is_some_and(|l| !l.is_display_none())
+            })
+            .count()
+    };
+
+    assert_eq!(count_visible_sub_badges(h.window(), "VOL"), 1);
+    assert!(count_visible_sub_badges(h.window(), "MACD") >= 1);
+    assert!(count_visible_sub_badges(h.window(), "RSI") >= 1);
+    assert!(count_visible_sub_badges(h.window(), "KDJ") >= 1);
+
+    h.resize(960.0, 480.0);
+    h.pump_until_idle(40);
+    assert_no_visible_text_overlap(h.window());
+
+    let rsi = inspect_pane(h.window(), "RSI");
+    let rsi_yx = rsi.yaxis_rect.origin.x.value() + rsi.yaxis_rect.size.width.value() * 0.5;
+    let rsi_yy = rsi.yaxis_rect.origin.y.value() + rsi.yaxis_rect.size.height.value() * 0.5;
+    h.drag((rsi_yx, rsi_yy), (rsi_yx, rsi_yy - 160.0), 4);
+    h.pump_frames(4, 16.6);
+    let rp_x = rsi.plot_rect.origin.x.value() + rsi.plot_rect.size.width.value() * 0.5;
+    let rp_y = rsi.plot_rect.origin.y.value() + rsi.plot_rect.size.height.value() * 0.5;
+    h.drag((rp_x, rp_y), (rp_x, rp_y + 240.0), 6);
+    h.pump_frames(4, 16.6);
+    assert_eq!(
+        count_visible_sub_badges(h.window(), "RSI"),
+        0,
+        "subplot latest-value badges must hide when scrolled outside visible Y range"
+    );
+}
+
+#[test]
+fn state_lifecycle_price_scale_timeframe_and_tab_warm_cache() {
+    let _g = COUNTER_GATE.read().unwrap();
+    let hub = Arc::new(MockCandlestickHub::new());
+    let sel = hub.setup_binance_btc(vec![Adjustment::None]);
+    let candles = make_candles(120, 1_700_000_000_000, 60_000);
+    hub.set_on_candles(move |_| Ok(candles.clone()));
+
+    let mut h = build_loaded_harness(Arc::clone(&hub), Some(sel.clone()), all_subplots_config());
+    h.pump_until(Duration::from_secs(3), |harness| {
+        harness.visible_texts().iter().any(|t| t.starts_with("O "))
+    });
+    h.pump_until_idle(40);
+
+    let main = inspect_pane(h.window(), "Candlestick");
+    let macd = inspect_pane(h.window(), "MACD");
+    h.wheel_px(
+        main.yaxis_rect.origin.x.value() + 20.0,
+        main.yaxis_rect.origin.y.value() + 30.0,
+        0.0,
+        24.0,
+        Modifiers::empty(),
+    );
+    h.wheel_px(
+        macd.yaxis_rect.origin.x.value() + 20.0,
+        macd.yaxis_rect.origin.y.value() + 20.0,
+        0.0,
+        24.0,
+        Modifiers::empty(),
+    );
+    h.pump_frames(4, 16.6);
+    assert!(find_pane_button(h.window(), "Reset Y", "MAIN").is_some());
+    assert!(find_pane_button(h.window(), "Reset Y", "MACD").is_some());
+
+    h.click_a11y(accesskit::Role::ComboBox, "Price scale");
+    h.pump_frames(3, 16.6);
+    let log_item =
+        find_node_by_a11y(h.window(), accesskit::Role::ListBoxOption, "Logarithmic").expect("Log");
+    h.click(
+        log_item.x + log_item.width * 0.5,
+        log_item.y + log_item.height * 0.5,
+    );
+    h.pump_frames(4, 16.6);
+    assert!(
+        find_pane_button(h.window(), "Reset Y", "MAIN").is_none(),
+        "switching price scale resets Main Y only"
+    );
+    assert!(
+        find_pane_button(h.window(), "Reset Y", "MACD").is_some(),
+        "switching price scale preserves subplot manual Y"
+    );
+
+    let pane_id = h.primary_pane.clone();
+    let add_btn = {
+        let chrome = h
+            .manager
+            .stage()
+            .pane_chrome_nodes(&pane_id)
+            .expect("chrome");
+        *h.window()
+            .children(chrome.left_slot)
+            .last()
+            .expect("add tab btn")
+    };
+    h.click_node(add_btn);
+    h.pump_frames(4, 16.6);
+    let first_tab_btn = {
+        let chrome = h
+            .manager
+            .stage()
+            .pane_chrome_nodes(&pane_id)
+            .expect("chrome");
+        h.window().children(chrome.left_slot)[0]
+    };
+    h.click_node(first_tab_btn);
+    h.pump_frames(6, 16.6);
+    assert!(
+        find_pane_button(h.window(), "Reset Y", "MACD").is_some(),
+        "switching tabs must restore per-pane manual Y via warm cache"
+    );
+
+    h.click_text("15m");
+    h.pump_frames(6, 16.6);
+    assert!(
+        find_pane_button(h.window(), "Reset Y", "MACD").is_none(),
+        "switching timeframe must reset all panes manual Y"
+    );
+    let _ = sel;
 }
 
 #[test]
 fn timeframe_quick_switch_full_menu_and_conditional_adjustment() {
+    let _g = COUNTER_GATE.read().unwrap();
     let hub = Arc::new(MockCandlestickHub::new());
     let sel = hub.setup_binance_btc(vec![Adjustment::None, Adjustment::Forward]);
     let last_tf = Arc::new(Mutex::new(TimeFrame::Minute1));
@@ -453,6 +1119,7 @@ fn timeframe_quick_switch_full_menu_and_conditional_adjustment() {
 
 #[test]
 fn duplicate_symbol_tabs_isolation_and_restart_template_inheritance() {
+    let _g = COUNTER_GATE.read().unwrap();
     let hub = Arc::new(MockCandlestickHub::new());
     let sel = hub.setup_binance_btc(vec![Adjustment::None]);
     hub.set_on_candles(|_| Ok(make_candles(60, 1_700_000_000_000, 60_000)));
@@ -613,6 +1280,7 @@ fn duplicate_symbol_tabs_isolation_and_restart_template_inheritance() {
 
 #[test]
 fn indicator_modal_search_checkbox_edit_reset_and_escape() {
+    let _g = COUNTER_GATE.read().unwrap();
     let hub = Arc::new(MockCandlestickHub::new());
     let sel = hub.setup_binance_btc(vec![Adjustment::None]);
     hub.set_on_candles(|_| Ok(make_candles(80, 1_700_000_000_000, 60_000)));
@@ -623,14 +1291,9 @@ fn indicator_modal_search_checkbox_edit_reset_and_escape() {
     });
     h.pump_until_idle(60);
 
-    let canvas =
-        find_node_by_a11y(h.window(), accesskit::Role::Canvas, "Candlestick").expect("canvas");
-    let plot_rect = LogicalRect::new(
-        px(canvas.x),
-        px(canvas.y),
-        px(canvas.width),
-        px(canvas.height),
-    );
+    let main_before = inspect_pane(h.window(), "Candlestick");
+    let stack = h.window().parent(main_before.row).expect("panes_stack");
+    let stack_rect = h.window().node_rect(stack).expect("stack rect");
     let img_before = h.readback();
 
     h.click_a11y(accesskit::Role::Button, "Indicators");
@@ -665,12 +1328,13 @@ fn indicator_modal_search_checkbox_edit_reset_and_escape() {
     assert!(find_node_by_a11y(h.window(), accesskit::Role::Dialog, "Chart settings").is_none());
 
     let img_after = h.readback();
-    assert_region_changed(&img_before, &img_after, plot_rect, 0.002);
+    assert_region_changed(&img_before, &img_after, stack_rect, 0.002);
     assert_contains_text(h.window(), "MACD(12,26,9)");
 }
 
 #[test]
 fn goto_popover_validation_remote_jump_and_go_to_latest() {
+    let _g = COUNTER_GATE.read().unwrap();
     let hub = Arc::new(MockCandlestickHub::new());
     let sel = hub.setup_binance_btc(vec![Adjustment::None]);
     let base_ts = 1_700_000_000_000i64;
@@ -709,7 +1373,8 @@ fn goto_popover_validation_remote_jump_and_go_to_latest() {
 }
 
 #[test]
-fn axis_drag_conditional_reset_buttons_and_older_prefetch() {
+fn axis_drag_conditional_reset_x_button_and_older_prefetch() {
+    let _g = COUNTER_GATE.read().unwrap();
     let hub = Arc::new(MockCandlestickHub::new());
     let sel = hub.setup_binance_btc(vec![Adjustment::None]);
     let base_ts = 1_700_000_000_000i64;
@@ -733,20 +1398,12 @@ fn axis_drag_conditional_reset_buttons_and_older_prefetch() {
     assert_not_contains_text(h.window(), "Reset X");
     assert_not_contains_text(h.window(), "Reset Y");
 
-    let canvas =
-        find_node_by_a11y(h.window(), accesskit::Role::Canvas, "Candlestick").expect("canvas");
+    let main = inspect_pane(h.window(), "Candlestick");
+    let panes_stack = h.window().parent(main.row).expect("panes_stack");
+    let stack_rect = h.window().node_rect(panes_stack).expect("stack_rect");
 
-    let yaxis_x = canvas.x + canvas.width + 20.0;
-    let yaxis_y = canvas.y + canvas.height * 0.5;
-    h.drag((yaxis_x, yaxis_y), (yaxis_x, yaxis_y + 80.0), 6);
-    h.pump_frames(4, 16.6);
-    assert_contains_text(h.window(), "Reset Y");
-    h.click_text("Reset Y");
-    h.pump_frames(4, 16.6);
-    assert_not_contains_text(h.window(), "Reset Y");
-
-    let xaxis_x = canvas.x + canvas.width * 0.5;
-    let xaxis_y = canvas.y + canvas.height + 10.0;
+    let xaxis_x = main.plot_rect.origin.x.value() + main.plot_rect.size.width.value() * 0.5;
+    let xaxis_y = stack_rect.origin.y.value() + stack_rect.size.height.value() + 10.0;
     h.drag((xaxis_x, xaxis_y), (xaxis_x - 90.0, xaxis_y), 6);
     h.pump_frames(4, 16.6);
     assert_contains_text(h.window(), "Reset X");
@@ -755,10 +1412,13 @@ fn axis_drag_conditional_reset_buttons_and_older_prefetch() {
     assert_not_contains_text(h.window(), "Reset X");
 
     h.drag(
-        (canvas.x + 80.0, canvas.y + canvas.height * 0.5),
         (
-            canvas.x + canvas.width - 40.0,
-            canvas.y + canvas.height * 0.5,
+            main.plot_rect.origin.x.value() + 80.0,
+            main.plot_rect.origin.y.value() + main.plot_rect.size.height.value() * 0.5,
+        ),
+        (
+            main.plot_rect.origin.x.value() + main.plot_rect.size.width.value() - 40.0,
+            main.plot_rect.origin.y.value() + main.plot_rect.size.height.value() * 0.5,
         ),
         8,
     );
@@ -771,6 +1431,7 @@ fn axis_drag_conditional_reset_buttons_and_older_prefetch() {
 
 #[test]
 fn live_ticker_fusion_canvas_grabbing_and_splitter_hover_drag() {
+    let _g = COUNTER_GATE.read().unwrap();
     let hub = Arc::new(MockCandlestickHub::new());
     let sel = hub.setup_binance_btc(vec![Adjustment::None]);
     let base_ts = 1_700_000_000_000i64;
@@ -868,11 +1529,10 @@ fn live_ticker_fusion_canvas_grabbing_and_splitter_hover_drag() {
     h.pump_frames(4, 16.6);
     assert_contains_text(h.window(), "68,700.00");
 
-    let canvas =
-        find_node_by_a11y(h.window(), accesskit::Role::Canvas, "Candlestick").expect("canvas");
+    let main = inspect_pane(h.window(), "Candlestick");
     let drag_start = LogicalPoint::new(
-        px(canvas.x + canvas.width * 0.5),
-        px(canvas.y + canvas.height * 0.4),
+        px(main.plot_rect.origin.x.value() + main.plot_rect.size.width.value() * 0.5),
+        px(main.plot_rect.origin.y.value() + main.plot_rect.size.height.value() * 0.4),
     );
     h.hover(drag_start.x.value(), drag_start.y.value());
     let down_out = h.headless.inject_input(
@@ -883,11 +1543,7 @@ fn live_ticker_fusion_canvas_grabbing_and_splitter_hover_drag() {
             modifiers: Modifiers::empty(),
         },
     );
-    assert_eq!(
-        down_out.cursor,
-        Cursor::Grabbing,
-        "dragging chart canvas must switch cursor to Grabbing immediately"
-    );
+    assert_eq!(down_out.cursor, Cursor::Grabbing);
     h.pump_frames(2, 16.6);
     let up_out = h.headless.inject_input(
         h.win,
@@ -900,20 +1556,7 @@ fn live_ticker_fusion_canvas_grabbing_and_splitter_hover_drag() {
     assert_eq!(up_out.cursor, Cursor::Crosshair);
     h.pump_frames(2, 16.6);
 
-    let splitter = h
-        .window()
-        .children(canvas.id)
-        .into_iter()
-        .find(|&n| {
-            h.window()
-                .layout_style(n)
-                .is_some_and(|l| !l.is_display_none())
-                && h.window().node_rect(n).is_some_and(|r| {
-                    (r.size.height.value() - 8.0).abs() < 0.5 && r.size.width.value() > 100.0
-                })
-                && h.window().children(n).len() == 2
-        })
-        .expect("visible subplot splitter handle");
+    let splitter = visible_splitters(h.window(), main.row)[0];
     let split_rect = h.window().node_rect(splitter).expect("splitter rect");
     let split_center = LogicalPoint::new(
         px(split_rect.origin.x.value() + split_rect.size.width.value() * 0.5),
@@ -924,10 +1567,7 @@ fn live_ticker_fusion_canvas_grabbing_and_splitter_hover_drag() {
     h.pump_frames(10, 16.6);
     let accent_line = h.window().children(splitter)[1];
     let hover_motion = h.window().node_motion(accent_line);
-    assert!(
-        hover_motion.opacity.unwrap_or(0.0) > 0.5 && hover_motion.scale.y > 2.0,
-        "hovering subplot divider must animate accent fade-in and thickening, got {hover_motion:?}"
-    );
+    assert!(hover_motion.opacity.unwrap_or(0.0) > 0.5 && hover_motion.scale.y > 2.0);
 
     let split_down = h.headless.inject_input(
         h.win,
@@ -937,11 +1577,7 @@ fn live_ticker_fusion_canvas_grabbing_and_splitter_hover_drag() {
             modifiers: Modifiers::empty(),
         },
     );
-    assert_eq!(
-        split_down.cursor,
-        Cursor::Grabbing,
-        "dragging subplot divider must lock cursor to Grabbing"
-    );
+    assert_eq!(split_down.cursor, Cursor::Grabbing);
     h.pump_frames(2, 16.6);
     let _ = h.headless.inject_input(
         h.win,
@@ -951,17 +1587,18 @@ fn live_ticker_fusion_canvas_grabbing_and_splitter_hover_drag() {
             modifiers: Modifiers::empty(),
         },
     );
-    h.hover(canvas.x + 10.0, canvas.y + 10.0);
+    h.hover(
+        main.plot_rect.origin.x.value() + 10.0,
+        main.plot_rect.origin.y.value() + 10.0,
+    );
     h.pump_frames(12, 16.6);
     let rest_motion = h.window().node_motion(accent_line);
-    assert!(
-        rest_motion.opacity.unwrap_or(1.0) < 0.1 && rest_motion.scale.y < 1.2,
-        "leaving subplot divider must smoothly thin and fade out, got {rest_motion:?}"
-    );
+    assert!(rest_motion.opacity.unwrap_or(1.0) < 0.1 && rest_motion.scale.y < 1.2);
 }
 
 #[test]
 fn crosshair_hover_pills_and_hairlines_align_physical_pixels_at_125_dpi() {
+    let _g = COUNTER_GATE.read().unwrap();
     let hub = Arc::new(MockCandlestickHub::new());
     let sel = hub.setup_binance_btc(vec![Adjustment::None]);
     let candles = make_candles(120, 1_700_000_000_000, 60_000);
@@ -977,114 +1614,59 @@ fn crosshair_hover_pills_and_hairlines_align_physical_pixels_at_125_dpi() {
     });
     h.pump_until_idle(60);
 
-    let canvas =
-        find_node_by_a11y(h.window(), accesskit::Role::Canvas, "Candlestick").expect("canvas");
-    let plot_and_yaxis = h.window().parent(canvas.id).expect("plot_and_yaxis");
-    let yaxis_col = *h
-        .window()
-        .children(plot_and_yaxis)
-        .last()
-        .expect("yaxis_column");
-    let hover_y_pill = h
-        .window()
-        .children(yaxis_col)
-        .into_iter()
-        .find(|&n| h.window().z_index(n) == 10)
-        .expect("hover_y_pill");
+    let main = inspect_pane(h.window(), "Candlestick");
+    let vol = inspect_pane(h.window(), "VOL");
+    let hover_x_pill = find_hover_x_pill(h.window(), main.row);
 
-    let chart_region = h.window().parent(plot_and_yaxis).expect("chart_region");
-    let xaxis_and_corner = h
-        .window()
-        .children(chart_region)
-        .into_iter()
-        .find(|&n| {
-            n != plot_and_yaxis
-                && h.window().children(n).iter().any(|&c| {
-                    h.window()
-                        .children(c)
-                        .iter()
-                        .any(|&gc| h.window().z_index(gc) == 10)
-                })
-        })
-        .expect("xaxis_and_corner");
-    let xaxis_row = h.window().children(xaxis_and_corner)[0];
-    let hover_x_pill = h
-        .window()
-        .children(xaxis_row)
-        .into_iter()
-        .find(|&n| h.window().z_index(n) == 10)
-        .expect("hover_x_pill");
+    for pane in [&main, &vol] {
+        let base_px_x = (pane.plot_rect.origin.x.value() * dpr).round() as i32 + 180;
+        let base_px_y = (pane.plot_rect.origin.y.value() * dpr).round() as i32 + 30;
+        for step in 0..8i32 {
+            let lx = (base_px_x + step * 7) as f32 / dpr;
+            let ly = (base_px_y + step) as f32 / dpr;
+            h.hover(lx, ly);
 
-    let canvas_children = h.window().children(canvas.id);
-    let (crosshair_v, crosshair_h) = (canvas_children[1], canvas_children[2]);
+            let y_slot = h.window().gpu_motion_slot(pane.hover_y_pill);
+            let x_slot = h.window().gpu_motion_slot(hover_x_pill);
+            let cv_slot = h.window().gpu_motion_slot(pane.crosshair_v);
+            let ch_slot = h.window().gpu_motion_slot(pane.crosshair_h);
 
-    let base_px_x = (canvas.x * dpr).round() as i32 + 220;
-    let base_px_y = (canvas.y * dpr).round() as i32 + 120;
+            let ty_y = y_slot.affine_row1[2];
+            let tx_x = x_slot.affine_row0[2];
+            let tx_cv = cv_slot.affine_row0[2];
+            let ty_ch = ch_slot.affine_row1[2];
 
-    for step in 0..16i32 {
-        let lx = (base_px_x + step * 7) as f32 / dpr;
-        let ly = (base_px_y + step) as f32 / dpr;
-        h.hover(lx, ly);
-
-        let y_slot = h.window().gpu_motion_slot(hover_y_pill);
-        let x_slot = h.window().gpu_motion_slot(hover_x_pill);
-        let cv_slot = h.window().gpu_motion_slot(crosshair_v);
-        let ch_slot = h.window().gpu_motion_slot(crosshair_h);
-
-        let ty_y = y_slot.affine_row1[2];
-        let tx_x = x_slot.affine_row0[2];
-        let tx_cv = cv_slot.affine_row0[2];
-        let ty_ch = ch_slot.affine_row1[2];
-
-        assert!(
-            (ty_y - ty_y.round()).abs() < 1e-3,
-            "step={step}: hover_y_pill physical ty must be integer, got {ty_y}"
-        );
-        assert!(
-            (tx_x - tx_x.round()).abs() < 1e-3,
-            "step={step}: hover_x_pill physical tx must be integer, got {tx_x}"
-        );
-        assert!(
-            (tx_cv - tx_cv.round()).abs() < 1e-3,
-            "step={step}: crosshair_v physical tx must be integer, got {tx_cv}"
-        );
-        assert!(
-            (ty_ch - ty_ch.round()).abs() < 1e-3,
-            "step={step}: crosshair_h physical ty must be integer, got {ty_ch}"
-        );
+            assert!((ty_y - ty_y.round()).abs() < 1e-3);
+            assert!((tx_x - tx_x.round()).abs() < 1e-3);
+            assert!((tx_cv - tx_cv.round()).abs() < 1e-3);
+            assert!((ty_ch - ty_ch.round()).abs() < 1e-3);
+        }
     }
+
+    let base_px_x = (main.plot_rect.origin.x.value() * dpr).round() as i32 + 220;
+    let base_px_y = (main.plot_rect.origin.y.value() * dpr).round() as i32 + 120;
+    h.hover(base_px_x as f32 / dpr, base_px_y as f32 / dpr);
 
     let img = h.readback();
     let pill_geom = h
         .window()
-        .node_geometry(hover_y_pill)
+        .node_geometry(main.hover_y_pill)
         .expect("hover_y_pill geom");
-    let y_slot = h.window().gpu_motion_slot(hover_y_pill);
+    let y_slot = h.window().gpu_motion_slot(main.hover_y_pill);
     let px0 = pill_geom.physical_rect[0].round() as u32;
     let py0 = (pill_geom.physical_rect[1] + y_slot.affine_row1[2]).round() as u32;
     let pw = pill_geom.physical_rect[2].round() as u32;
     let ph = pill_geom.physical_rect[3].round() as u32;
-    assert_eq!(
-        ph, 25,
-        "20px logical pill at 1.25 DPR must be 25 physical px"
-    );
+    assert_eq!(ph, 25);
 
     let mid_x = px0 + pw - 6;
-    let above_bg = img.pixel_at(mid_x, py0 - 1);
     let top_edge = img.pixel_at(mid_x, py0);
     let interior = img.pixel_at(mid_x, py0 + ph / 2);
     let bot_edge = img.pixel_at(mid_x, py0 + ph - 1);
-    let below_bg = img.pixel_at(mid_x, py0 + ph);
 
     for ch in 0..3 {
-        assert!(
-            top_edge[ch].abs_diff(interior[ch]) <= 2,
-            "pill top edge must be crisp full-alpha without 50% blur: top={top_edge:?} interior={interior:?} bg={above_bg:?}"
-        );
-        assert!(
-            bot_edge[ch].abs_diff(interior[ch]) <= 2,
-            "pill bottom edge must be crisp full-alpha without 50% blur: bot={bot_edge:?} interior={interior:?} bg={below_bg:?}"
-        );
+        assert!(top_edge[ch].abs_diff(interior[ch]) <= 2);
+        assert!(bot_edge[ch].abs_diff(interior[ch]) <= 2);
     }
 
     let mut glyph_rows = 0u32;
@@ -1097,8 +1679,5 @@ fn crosshair_hover_pills_and_hairlines_align_physical_pixels_at_125_dpi() {
             glyph_rows += 1;
         }
     }
-    assert!(
-        glyph_rows >= 10,
-        "hover_y_pill digits at 1.25 DPR must render full untruncated height (>=10 rows), got {glyph_rows}"
-    );
+    assert!(glyph_rows >= 10);
 }
